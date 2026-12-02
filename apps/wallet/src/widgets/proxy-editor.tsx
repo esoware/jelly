@@ -6,7 +6,7 @@ import { Callout } from "@/ui/callout.tsx"
 import { Field } from "@/ui/field.tsx"
 import { Input } from "@/ui/input.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
-import { Select, SelectPopup, SelectItem, SelectTrigger } from "@/ui/select.tsx"
+import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 
 type ProxyRoute = "direct" | ProxySetting["kind"]
 

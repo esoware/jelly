@@ -5,16 +5,14 @@ use jelly_tron::{
 };
 use serde_json::Value;
 
-use crate::common::{
-    Answer, Fallible, Harness, TRX, body_of, funded, key_material, ready, request,
-};
+use crate::common::{Answer, Harness, TRX, body_of, funded, key_material, ready, request};
 
-async fn signed(harness: &Harness) -> Fallible<SignedTx> {
-    let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await?;
-    Ok(harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)])?)
+async fn signed(harness: &Harness) -> SignedTx {
+    let unsigned =
+        harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.expect("a build");
+    harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).expect("a signature")
 }
 
-#[expect(clippy::expect_used, reason = "test helper")]
 fn body(text: &str) -> Value {
     serde_json::from_str(text).expect("a broadcast body is json")
 }
@@ -22,8 +20,8 @@ fn body(text: &str) -> Value {
 #[tokio::test]
 async fn an_accepted_transaction_reports_the_id_that_was_signed() {
     let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(r#"{"result":true}"#));
-    let harness = ready(&fake).await.unwrap();
-    let signed = signed(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
     let txid = harness.adapter.broadcast(&signed).await.unwrap();
     assert_eq!(txid, signed.txid, "the id is sha256(raw_data), which this build already knew");
     assert_eq!(txid.chain(), ChainId::Tron);
@@ -33,8 +31,8 @@ async fn an_accepted_transaction_reports_the_id_that_was_signed() {
 #[tokio::test]
 async fn the_hex_route_carries_exactly_the_bytes_that_were_signed() {
     let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(r#"{"result":true}"#));
-    let harness = ready(&fake).await.unwrap();
-    let signed = signed(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
     harness.adapter.broadcast(&signed).await.unwrap();
 
     let sent = harness.fake.last_body(Route::BroadcastHex).expect("a body");
@@ -52,8 +50,8 @@ async fn a_duplicate_is_a_send_that_already_landed() {
             r#"{"result":false,"code":"DUP_TRANSACTION_ERROR","message":"6475706c6963617465"}"#,
         ),
     );
-    let harness = ready(&fake).await.unwrap();
-    let signed = signed(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
     let txid = harness.adapter.broadcast(&signed).await.unwrap();
     assert_eq!(txid, signed.txid);
     assert_eq!(harness.adapter.in_flight(), 1, "a landed send is still followed until it settles");
@@ -68,8 +66,8 @@ async fn a_rejection_the_network_is_sure_of_is_reported_and_stops_the_follow_up(
                 "message":"62616c616e6365206973206e6f742073756666696369656e74"}"#,
         ),
     );
-    let harness = ready(&fake).await.unwrap();
-    let signed = signed(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
     let error = harness.adapter.broadcast(&signed).await.expect_err("a rejection");
     let ChainError::Rejected(rejection) = error else {
         panic!("a refusal travels as a rejection, not as an endpoint failure");
@@ -88,8 +86,8 @@ async fn a_rejection_the_network_is_sure_of_is_reported_and_stops_the_follow_up(
 async fn a_stale_reference_stops_the_follow_up_too_because_those_bytes_can_never_land() {
     let fake = funded(100_000_000)
         .on(Route::BroadcastHex, Answer::body(r#"{"result":false,"code":"TAPOS_ERROR"}"#));
-    let harness = ready(&fake).await.unwrap();
-    let signed = signed(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
     let error = harness.adapter.broadcast(&signed).await.expect_err("a stale reference");
     let ChainError::Rejected(rejection) = error else { panic!("a refusal is a rejection") };
     assert_eq!(rejection.retry, RetryPolicy::DidNotLand);
@@ -100,8 +98,8 @@ async fn a_stale_reference_stops_the_follow_up_too_because_those_bytes_can_never
 async fn a_busy_node_leaves_the_send_being_followed() {
     let fake = funded(100_000_000)
         .on(Route::BroadcastHex, Answer::body(r#"{"result":false,"code":"SERVER_BUSY"}"#));
-    let harness = ready(&fake).await.unwrap();
-    let signed = signed(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
     let error = harness.adapter.broadcast(&signed).await.expect_err("a busy node");
     let ChainError::Rejected(rejection) = error else { panic!("a refusal is a rejection") };
     assert_eq!(rejection.retry, RetryPolicy::TryAnotherEndpoint);
@@ -111,8 +109,8 @@ async fn a_busy_node_leaves_the_send_being_followed() {
 #[tokio::test]
 async fn a_transport_failure_leaves_the_send_being_followed() {
     let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::Transport);
-    let harness = ready(&fake).await.unwrap();
-    let signed = signed(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
     let error = harness.adapter.broadcast(&signed).await.expect_err("nothing completed");
     assert!(!matches!(error, ChainError::Rejected(_)), "{error:?}");
     assert_eq!(
@@ -127,8 +125,8 @@ async fn a_node_without_the_hex_route_takes_the_json_form_in_the_same_attempt() 
     let fake = funded(100_000_000)
         .on(Route::BroadcastHex, Answer::Status(404))
         .on(Route::BroadcastTransaction, Answer::body(r#"{"result":true}"#));
-    let harness = ready(&fake).await.unwrap();
-    let signed = signed(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
     let txid = harness.adapter.broadcast(&signed).await.unwrap();
     assert_eq!(txid, signed.txid);
     assert_eq!(harness.fake.count(Route::BroadcastTransaction), 1);
@@ -165,14 +163,14 @@ async fn the_json_broadcast_sends_the_contract_body_as_an_object_java_tron_can_r
     let fake = funded(100_000_000)
         .on(Route::BroadcastHex, Answer::Status(404))
         .on(Route::BroadcastTransaction, Answer::body(r#"{"result":true}"#));
-    let harness = ready(&fake).await.unwrap();
-    let signed = signed(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
     harness.adapter.broadcast(&signed).await.unwrap();
 
     let sent = body(&harness.fake.last_body(Route::BroadcastTransaction).unwrap());
     let value = sent.pointer("/raw_data/contract/0/parameter/value").unwrap();
-    let owner = hex::encode(body_of(OWNER).unwrap());
-    let recipient = hex::encode(body_of(RECIPIENT).unwrap());
+    let owner = hex::encode(body_of(OWNER));
+    let recipient = hex::encode(body_of(RECIPIENT));
     assert!(value.is_object(), "java-tron merges parameter.value as an object, got {value}");
     assert_eq!(value.get("owner_address").and_then(Value::as_str), Some(owner.as_str()));
     assert_eq!(value.get("to_address").and_then(Value::as_str), Some(recipient.as_str()));
@@ -184,8 +182,8 @@ async fn a_native_transfer_carries_no_fee_limit_in_the_json_form() {
     let fake = funded(100_000_000)
         .on(Route::BroadcastHex, Answer::Status(405))
         .on(Route::BroadcastTransaction, Answer::body(r#"{"result":true}"#));
-    let harness = ready(&fake).await.unwrap();
-    let signed = signed(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
     harness.adapter.broadcast(&signed).await.unwrap();
     let sent = body(&harness.fake.last_body(Route::BroadcastTransaction).expect("a body"));
     let raw_data = sent.get("raw_data").expect("the decoded object");
@@ -194,8 +192,8 @@ async fn a_native_transfer_carries_no_fee_limit_in_the_json_form() {
 
 #[tokio::test]
 async fn a_signed_transaction_from_another_chain_is_refused() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
-    let signed = signed(&harness).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
+    let signed = signed(&harness).await;
     let foreign = SignedTx {
         raw: signed.raw.clone(),
         txid: TxId::new(ChainId::Ethereum, signed.txid.value()),
@@ -207,9 +205,9 @@ async fn a_signed_transaction_from_another_chain_is_refused() {
 #[tokio::test]
 async fn a_signed_transaction_this_adapter_is_not_following_never_goes_out() {
     let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(r#"{"result":true}"#));
-    let signer = ready(&fake).await.unwrap();
-    let signed = signed(&signer).await.unwrap();
-    let stranger = ready(&fake).await.unwrap();
+    let signer = ready(&fake).await;
+    let signed = signed(&signer).await;
+    let stranger = ready(&fake).await;
     let error = stranger.adapter.broadcast(&signed).await.expect_err("no record of this send");
     assert!(matches!(error, ChainError::Internal { .. }), "{error:?}");
     assert_eq!(fake.count(Route::BroadcastHex), 0, "bytes with no record never leave");
@@ -218,8 +216,8 @@ async fn a_signed_transaction_this_adapter_is_not_following_never_goes_out() {
 #[tokio::test]
 async fn a_send_is_written_out_at_broadcast_and_not_at_signing() {
     let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(r#"{"result":true}"#));
-    let harness = ready(&fake).await.unwrap();
-    let signed = signed(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
     assert_eq!(
         harness.cursors.len(),
         0,
@@ -235,7 +233,7 @@ async fn a_send_is_written_out_at_broadcast_and_not_at_signing() {
 
 #[tokio::test]
 async fn a_build_that_is_abandoned_is_forgotten() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
     let _ = harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
     assert_eq!(harness.adapter.in_flight(), 1);
@@ -249,7 +247,7 @@ async fn a_build_that_is_abandoned_is_forgotten() {
 #[tokio::test]
 async fn a_discard_after_the_bytes_have_left_does_not_stop_the_follow_up() {
     let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(r#"{"result":true}"#));
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
     harness.adapter.broadcast(&signed).await.unwrap();

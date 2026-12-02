@@ -31,13 +31,13 @@ struct Derived {
     addresses: BTreeMap<ScriptKind, String>,
 }
 
-fn suites() -> Result<Vec<Suite>, serde_json::Error> {
-    serde_json::from_str(include_str!("../vectors/addresses.json"))
+fn suites() -> Vec<Suite> {
+    serde_json::from_str(include_str!("../vectors/addresses.json")).expect("the vectors parse")
 }
 
 #[test]
 fn derived_keys_match_the_published_addresses_and_secrets_at_the_default_path() {
-    for suite in suites().unwrap() {
+    for suite in suites() {
         let seed = Seed::from_bytes(&hex::decode(&suite.seed).unwrap()).unwrap();
         for row in &suite.derived {
             let material =
@@ -56,7 +56,7 @@ fn derived_keys_match_the_published_addresses_and_secrets_at_the_default_path() 
 
 #[test]
 fn an_exported_key_imports_to_the_same_address_with_or_without_a_prefix() {
-    for row in suites().unwrap().into_iter().flat_map(|suite| suite.derived) {
+    for row in suites().into_iter().flat_map(|suite| suite.derived) {
         for input in [row.secret.clone(), format!(" 0x{} ", row.secret.to_uppercase())] {
             assert_eq!(ENTRY.recognize_key(&input), Some("32-byte hex key"));
             let imported = ENTRY.import_key(&input, None).unwrap();
@@ -192,5 +192,5 @@ fn the_shipped_endpoints_belong_to_this_chain_and_its_transports() {
         let transport = endpoint["transport"].as_str().unwrap();
         assert!(SPEC.transports.iter().any(|known| known.as_str() == transport), "{transport}");
     }
-    assert_eq!(SPEC.transports.first(), Some(&SPEC.primary_transport));
+    assert_eq!(SPEC.transports[0], SPEC.primary_transport);
 }

@@ -26,7 +26,7 @@ pub(crate) fn subject_public_key_info(certificate: &[u8]) -> Option<&[u8]> {
     if rest.first() == Some(&0xA0) {
         rest = skip(rest)?;
     }
-    for _ in 0..5u8 {
+    for _ in 0..5 {
         rest = skip(rest)?;
     }
     element(rest)
@@ -82,16 +82,13 @@ fn header(input: &[u8]) -> Option<(usize, usize)> {
     if first_length_byte < 0x80 {
         return Some((2, usize::from(first_length_byte)));
     }
-    let count = usize::from(first_length_byte.checked_sub(0x80)?);
+    let count = usize::from(first_length_byte - 0x80);
     if count == 0 || count > 4 {
         return None;
     }
-    let bytes = input.get(2..2usize.checked_add(count)?)?;
-    let mut length = 0usize;
-    for byte in bytes {
-        length = length.checked_mul(256)?.checked_add(usize::from(*byte))?;
-    }
-    Some((2usize.checked_add(count)?, length))
+    let bytes = input.get(2..2 + count)?;
+    let length = bytes.iter().fold(0, |length, byte| length * 256 + usize::from(*byte));
+    Some((2 + count, length))
 }
 
 #[cfg(test)]

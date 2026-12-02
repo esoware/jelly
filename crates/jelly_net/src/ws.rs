@@ -218,9 +218,9 @@ impl WsClient {
             }
 
             let floor_millis = duration_millis(floor);
-            let since_millis = self.clock.elapsed_millis().saturating_sub(last_wake_millis);
+            let since_millis = self.clock.elapsed_millis() - last_wake_millis;
             if since_millis < floor_millis {
-                sleep(Duration::from_millis(floor_millis.saturating_sub(since_millis))).await;
+                sleep(Duration::from_millis(floor_millis - since_millis)).await;
             }
 
             let mut guard = self.watching.lock().await;
@@ -314,9 +314,8 @@ fn closed(endpoint: &EndpointLabel) -> NetError {
 fn handshake_request(endpoint: &EndpointLabel, url: &str) -> Result<Request, NetError> {
     let mut parsed = Url::parse(url).map_err(|_| UrlRejection::Unparsable)?;
     let credentials = Credentials::of(&parsed);
-    // Clearing the userinfo fails only for a URL with no host, and every endpoint has one.
-    let _ = parsed.set_username("");
-    let _ = parsed.set_password(None);
+    parsed.set_username("").expect("an endpoint has a host");
+    parsed.set_password(None).expect("an endpoint has a host");
 
     let refused = |source| NetError::endpoint(endpoint, FailureKind::Protocol, source);
     let mut request = parsed.as_str().into_client_request().map_err(refused)?;
@@ -462,7 +461,7 @@ impl Inner {
             let _ = reply.send(Err(closed(&self.endpoint)));
         }
         // Wake every notification waiter so it sees the socket is dead.
-        self.notices.send_modify(|count| *count = count.wrapping_add(1));
+        self.notices.send_modify(|count| *count += 1);
     }
 
     /// A message with no id is a server push and bumps the counter. An id nobody waits on
@@ -475,7 +474,7 @@ impl Inner {
             return false;
         };
         let Some(id) = envelope.id else {
-            self.notices.send_modify(|count| *count = count.wrapping_add(1));
+            self.notices.send_modify(|count| *count += 1);
             return true;
         };
         let waiter = self.waiters.lock().remove(&id);

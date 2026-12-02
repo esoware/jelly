@@ -73,7 +73,7 @@ impl ChainEntry for MoneroEntry {
         if script.is_some() {
             return Err(KeyError::ScriptNotApplicable { chain: CHAIN });
         }
-        MoneroKeys::from_key_material(key)?.address(0, 0)
+        Ok(MoneroKeys::from_key_material(key)?.address(0, 0))
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
@@ -86,7 +86,7 @@ impl ChainEntry for MoneroEntry {
         major: u32,
         minor: u32,
     ) -> Result<String, KeyError> {
-        MoneroKeys::from_key_material(account)?.address(major, minor)
+        Ok(MoneroKeys::from_key_material(account)?.address(major, minor))
     }
 
     fn subaddress_key(
@@ -100,6 +100,6 @@ impl ChainEntry for MoneroEntry {
 
     /// Monero's own 25-word seed, which carries only the spend key.
     fn account_seed_words(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        MoneroKeys::from_key_material(account)?.to_seed_words()
+        Ok(MoneroKeys::from_key_material(account)?.to_seed_words())
     }
 }

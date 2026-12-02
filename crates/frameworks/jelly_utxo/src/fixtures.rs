@@ -1,4 +1,3 @@
-use std::error::Error;
 use std::slice::from_ref;
 
 use bitcoin::consensus::deserialize;
@@ -17,8 +16,6 @@ use crate::test_util::{
     BITCOIN, BITCOIN_CASH, LITECOIN, TestKey, fixture_txid, test_key, tx_paying, tx_spending,
 };
 use crate::utxo::{Origin, Utxo, units};
-
-pub(crate) type Fallible<T> = Result<T, Box<dyn Error>>;
 
 pub(crate) const TIP: u32 = 800_000;
 
@@ -80,23 +77,23 @@ pub(crate) struct Scene {
 
 /// The scene's table prices change at one base unit per virtual byte, or at the
 /// relay floor if that's higher. Every change figure in the tests assumes that rate.
-pub(crate) fn scene(params: &UtxoParams, kind: ScriptKind) -> Fallible<Scene> {
-    Ok(Scene {
+pub(crate) fn scene(params: &UtxoParams, kind: ScriptKind) -> Scene {
+    Scene {
         params: UtxoParams { long_term_fee_rate: ONE_PER_VB.max(params.min_relay_fee), ..*params },
-        ours: test_key(params, kind, 1)?,
-        theirs: test_key(params, kind, 2)?,
-    })
+        ours: test_key(params, kind, 1),
+        theirs: test_key(params, kind, 2),
+    }
 }
 
-pub(crate) fn bitcoin_scene() -> Fallible<Scene> {
+pub(crate) fn bitcoin_scene() -> Scene {
     scene(&BITCOIN, ScriptKind::P2wpkh)
 }
 
-pub(crate) fn litecoin_scene() -> Fallible<Scene> {
+pub(crate) fn litecoin_scene() -> Scene {
     scene(&LITECOIN, ScriptKind::P2wpkh)
 }
 
-pub(crate) fn bitcoin_cash_scene() -> Fallible<Scene> {
+pub(crate) fn bitcoin_cash_scene() -> Scene {
     scene(&BITCOIN_CASH, ScriptKind::P2pkh)
 }
 
@@ -107,7 +104,7 @@ impl Scene {
             .iter()
             .enumerate()
             .map(|(index, value)| {
-                let seed = u8::try_from(index).unwrap_or(u8::MAX).saturating_add(1);
+                let seed = u8::try_from(index + 1).expect("a scene names at most 255 coins");
                 confirmed(&self.ours, seed, *value)
             })
             .collect()
@@ -215,12 +212,12 @@ pub(crate) struct Received {
 }
 
 /// Two transactions is the smallest history with a knowable fee and sender.
-pub(crate) fn received() -> Fallible<Received> {
-    let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1)?;
-    let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2)?;
+pub(crate) fn received() -> Received {
+    let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+    let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
     let funding = tx_paying(&[(theirs.script_pubkey(), FUNDED_SAT)]);
     let payment = tx_spending(&funding, 0, &[(ours.script_pubkey(), RECEIVED_SAT)]);
-    Ok(Received { ours, theirs, funding, payment })
+    Received { ours, theirs, funding, payment }
 }
 
 /// A transaction `scene` built and signed out of one confirmed coin worth `funded`,
@@ -232,17 +229,16 @@ pub(crate) fn sent_original(
     amount: Option<u64>,
     rate: FeeRate,
     funded: u64,
-) -> Fallible<(Original, Vec<Transaction>)> {
+) -> (Original, Vec<Transaction>) {
     let coin = confirmed(&scene.ours, 1, funded);
-    let built = scene.build(amount, rate, from_ref(&coin))?;
-    let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()])?;
+    let built = scene.build(amount, rate, from_ref(&coin)).expect("the scene builds the send");
+    let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()])
+        .expect("the scene's own key signs");
     let funding = vec![tx_paying(&[(scene.ours.script_pubkey(), funded)])];
     // The input has to name the funding fixture's outpoint for the original to
     // resolve.
-    let mut tx: Transaction = deserialize(signed.raw())?;
-    if let (Some(txin), Some(parent)) = (tx.input.first_mut(), funding.first()) {
-        txin.previous_output = OutPoint { txid: parent.compute_txid(), vout: 0 };
-    }
-    let original = Original::new(tx, &funding)?;
-    Ok((original, funding))
+    let mut tx: Transaction = deserialize(signed.raw()).expect("a signed transaction decodes");
+    tx.input[0].previous_output = OutPoint { txid: funding[0].compute_txid(), vout: 0 };
+    let original = Original::new(tx, &funding).expect("the original resolves against its funding");
+    (original, funding)
 }

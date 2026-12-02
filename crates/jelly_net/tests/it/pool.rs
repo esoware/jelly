@@ -35,8 +35,7 @@ fn refused() -> NetError {
 
 #[tokio::test(start_paused = true)]
 async fn the_walk_returns_the_first_endpoint_that_answers() {
-    let harness =
-        harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]).expect("a pool over three endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
     harness.connector.refused_urls.lock().extend([ENDPOINT_A.to_owned(), ENDPOINT_B.to_owned()]);
 
     let answered = harness
@@ -59,8 +58,7 @@ async fn the_walk_returns_the_first_endpoint_that_answers() {
 
 #[tokio::test(start_paused = true)]
 async fn a_deterministic_rejection_stops_at_the_first_endpoint() {
-    let harness =
-        harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]).expect("a pool over three endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
     let calls = AtomicU32::new(0);
 
     let error = harness
@@ -81,7 +79,7 @@ async fn a_deterministic_rejection_stops_at_the_first_endpoint() {
 
 #[tokio::test(start_paused = true)]
 async fn an_accepted_answer_credits_the_endpoint() {
-    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]).expect("a pool over two endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
 
     let error = harness
         .pool
@@ -103,7 +101,7 @@ async fn a_skipped_endpoint_is_passed_over_without_a_penalty() {
         backoff_ceiling: Duration::from_secs(5),
         ..PacerPolicy::UNTHROTTLED
     };
-    let harness = harness_with(&[ENDPOINT_A, ENDPOINT_B], policy).expect("a pool over two");
+    let harness = harness_with(&[ENDPOINT_A, ENDPOINT_B], policy);
 
     let answered = harness
         .pool
@@ -128,7 +126,7 @@ async fn a_skipped_endpoint_is_passed_over_without_a_penalty() {
 
 #[tokio::test(start_paused = true)]
 async fn a_reported_attempt_names_the_reason_and_not_only_its_class() {
-    let harness = harness(&[ENDPOINT_A]).expect("a pool over one endpoint");
+    let harness = harness(&[ENDPOINT_A]);
     harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
 
     let error = harness
@@ -149,8 +147,7 @@ async fn a_reported_attempt_names_the_reason_and_not_only_its_class() {
 
 #[tokio::test(start_paused = true)]
 async fn the_walk_deadline_stops_the_rotation_early() {
-    let harness =
-        harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]).expect("a pool over three endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
     // The whole walk gets forty-five seconds and every dial burns twenty.
     *harness.connector.advance_on_connect.lock() = Duration::from_secs(20);
     harness.connector.refused_urls.lock().extend([
@@ -185,7 +182,7 @@ async fn the_walk_deadline_stops_the_rotation_early() {
 
 #[tokio::test(start_paused = true)]
 async fn a_hanging_attempt_times_out_and_rotates() {
-    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]).expect("a pool over two endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
 
     let answered = harness
         .pool
@@ -206,7 +203,7 @@ async fn a_hanging_attempt_times_out_and_rotates() {
 
 #[tokio::test(start_paused = true)]
 async fn a_slow_dial_leaves_the_call_only_what_is_left_of_the_attempt() {
-    let harness = harness(&[ENDPOINT_A]).expect("a pool over one endpoint");
+    let harness = harness(&[ENDPOINT_A]);
     *harness.connector.advance_on_connect.lock() = Duration::from_secs(12);
 
     let error = harness
@@ -225,7 +222,7 @@ async fn a_slow_dial_leaves_the_call_only_what_is_left_of_the_attempt() {
 
 #[tokio::test(start_paused = true)]
 async fn an_identity_check_that_never_answers_times_out_and_rotates() {
-    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]).expect("a pool over two endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
     harness.connector.silent_identity_urls.lock().push(ENDPOINT_A.to_owned());
 
     let answered = harness
@@ -242,7 +239,7 @@ async fn an_identity_check_that_never_answers_times_out_and_rotates() {
 
 #[tokio::test(start_paused = true)]
 async fn an_endpoint_on_the_wrong_network_is_never_tried_again() {
-    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]).expect("a pool over two endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
     harness.connector.wrong_network_urls.lock().push(ENDPOINT_A.to_owned());
 
     let answered = harness
@@ -276,7 +273,7 @@ async fn an_endpoint_on_the_wrong_network_is_never_tried_again() {
 
 #[tokio::test(start_paused = true)]
 async fn a_mismatch_rotates_even_when_the_classifier_would_stop() {
-    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]).expect("a pool over two endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
     harness.connector.wrong_network_urls.lock().push(ENDPOINT_A.to_owned());
 
     // `fail` would end the walk at the first failure, but an identity mismatch isn't the
@@ -292,7 +289,7 @@ async fn a_mismatch_rotates_even_when_the_classifier_would_stop() {
 
 #[tokio::test(start_paused = true)]
 async fn the_identity_check_runs_once_per_endpoint() {
-    let harness = harness(&[ENDPOINT_A]).expect("a pool over one endpoint");
+    let harness = harness(&[ENDPOINT_A]);
 
     for _ in 0..3u8 {
         let _ =
@@ -304,7 +301,7 @@ async fn the_identity_check_runs_once_per_endpoint() {
 
 #[tokio::test(start_paused = true)]
 async fn an_empty_pool_reports_no_endpoints() {
-    let harness = harness(&[]).expect("an empty pool");
+    let harness = harness(&[]);
 
     let error = harness
         .pool
@@ -317,8 +314,7 @@ async fn an_empty_pool_reports_no_endpoints() {
 
 #[tokio::test(start_paused = true)]
 async fn a_broadcast_tries_exactly_one_endpoint() {
-    let harness =
-        harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]).expect("a pool over three endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
     harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
 
     let error = harness
@@ -356,7 +352,7 @@ async fn echo(connection: Arc<FakeConnection>) -> Result<String, NetError> {
 
 #[tokio::test(start_paused = true)]
 async fn a_walk_waits_for_its_only_endpoint_to_be_paced_back_in() {
-    let harness = harness_with(&[ENDPOINT_A], ONE_AT_A_TIME).expect("a pool over one endpoint");
+    let harness = harness_with(&[ENDPOINT_A], ONE_AT_A_TIME);
     harness.pool.call("head", rotate, echo).await.expect("the first call spends the token");
 
     let (answered, ()) = tokio::join!(
@@ -371,8 +367,7 @@ async fn a_walk_waits_for_its_only_endpoint_to_be_paced_back_in() {
 /// node's burst and is paced rather than refused.
 #[tokio::test(start_paused = true)]
 async fn calls_at_one_endpoint_are_paced_past_its_burst() {
-    let harness =
-        harness_with(&[ENDPOINT_A, ENDPOINT_B], ONE_AT_A_TIME).expect("a pool over two endpoints");
+    let harness = harness_with(&[ENDPOINT_A, ENDPOINT_B], ONE_AT_A_TIME);
 
     for _ in 0..8u8 {
         let (answered, ()) = tokio::join!(
@@ -386,8 +381,7 @@ async fn calls_at_one_endpoint_are_paced_past_its_burst() {
 
 #[tokio::test(start_paused = true)]
 async fn a_walk_comes_back_to_a_paced_endpoint_after_the_others_fail() {
-    let harness =
-        harness_with(&[ENDPOINT_A, ENDPOINT_B], ONE_AT_A_TIME).expect("a pool over two endpoints");
+    let harness = harness_with(&[ENDPOINT_A, ENDPOINT_B], ONE_AT_A_TIME);
     harness.pool.call_at(ENDPOINT_A, "head", rotate, echo).await.expect("a spends its token");
     harness.connector.refused_urls.lock().push(ENDPOINT_B.to_owned());
 
@@ -406,8 +400,7 @@ async fn a_walk_comes_back_to_a_paced_endpoint_after_the_others_fail() {
 
 #[tokio::test(start_paused = true)]
 async fn a_broadcast_waits_for_a_paced_endpoint_but_never_sends_twice() {
-    let harness =
-        harness_with(&[ENDPOINT_A, ENDPOINT_B], ONE_AT_A_TIME).expect("a pool over two endpoints");
+    let harness = harness_with(&[ENDPOINT_A, ENDPOINT_B], ONE_AT_A_TIME);
     for url in [ENDPOINT_A, ENDPOINT_B] {
         harness.pool.call_at(url, "head", rotate, echo).await.expect("each spends its token");
     }
@@ -433,7 +426,7 @@ async fn a_cooldown_longer_than_the_walk_is_not_waited_for() {
         backoff_ceiling: Duration::from_secs(60),
         ..ONE_AT_A_TIME
     };
-    let harness = harness_with(&[ENDPOINT_A], policy).expect("a pool over one endpoint");
+    let harness = harness_with(&[ENDPOINT_A], policy);
     harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
     let _ = harness.pool.call("head", rotate, echo).await;
 
@@ -448,7 +441,7 @@ async fn a_cooldown_longer_than_the_walk_is_not_waited_for() {
 
 #[tokio::test(start_paused = true)]
 async fn a_quarantined_pin_falls_behind_an_untried_endpoint() {
-    let harness = harness(&[]).expect("an empty pool");
+    let harness = harness(&[]);
     let first = endpoint(ENDPOINT_A).expect("a canonical url").with_origin(EndpointOrigin::Pinned);
     let second = endpoint(ENDPOINT_B).expect("a canonical url");
     let pool = harness.pool_over(vec![first.clone(), second]);
@@ -492,8 +485,7 @@ const fn nowhere(_: &Endpoint) -> Standing {
 
 #[tokio::test(start_paused = true)]
 async fn a_ranked_walk_asks_the_preferred_endpoint_then_the_fallback_and_never_an_excluded_one() {
-    let harness =
-        harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]).expect("a pool over three endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
 
     let error = harness
         .pool
@@ -514,8 +506,7 @@ async fn a_ranked_walk_asks_the_preferred_endpoint_then_the_fallback_and_never_a
 
 #[tokio::test(start_paused = true)]
 async fn a_ranked_broadcast_tries_only_the_preferred_endpoint() {
-    let harness =
-        harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]).expect("a pool over three endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
 
     let error = harness
         .pool
@@ -537,7 +528,7 @@ async fn a_ranked_broadcast_tries_only_the_preferred_endpoint() {
 /// never asked for, while an unranked walk still puts the proven endpoint first.
 #[tokio::test(start_paused = true)]
 async fn an_untried_preferred_endpoint_goes_before_a_fallback_that_has_answered() {
-    let harness = harness(&[ENDPOINT_A, ENDPOINT_C]).expect("a pool over two endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_C]);
     let proven = endpoint(ENDPOINT_A).expect("a canonical url");
     harness.health().record_success(&proven, Duration::from_millis(50));
     let echo = async |connection: Arc<FakeConnection>| Ok(connection.url.clone());
@@ -551,7 +542,7 @@ async fn an_untried_preferred_endpoint_goes_before_a_fallback_that_has_answered(
 
 #[tokio::test(start_paused = true)]
 async fn a_failing_preferred_endpoint_falls_behind_a_healthy_fallback() {
-    let harness = harness(&[ENDPOINT_A, ENDPOINT_C]).expect("a pool over two endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_C]);
     let failing = endpoint(ENDPOINT_C).expect("a canonical url");
     harness.health().record_failure(&failing, &refused());
     assert_eq!(
@@ -571,7 +562,7 @@ async fn a_failing_preferred_endpoint_falls_behind_a_healthy_fallback() {
 
 #[tokio::test(start_paused = true)]
 async fn a_walk_that_excludes_every_endpoint_sends_nothing() {
-    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]).expect("a pool over two endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
 
     let error = harness
         .pool
@@ -729,8 +720,7 @@ fn every_transport_has_a_budget_and_monero_gets_the_slow_one() {
 
 #[tokio::test(start_paused = true)]
 async fn a_call_at_one_endpoint_reaches_that_endpoint_and_no_other() {
-    let harness =
-        harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]).expect("a pool over three endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
 
     let answered = harness
         .pool
@@ -757,7 +747,7 @@ async fn a_call_at_one_endpoint_reaches_that_endpoint_and_no_other() {
 
 #[tokio::test(start_paused = true)]
 async fn a_call_at_an_endpoint_that_answered_badly_is_not_unreachable() {
-    let harness = harness(&[ENDPOINT_A]).expect("a pool over one endpoint");
+    let harness = harness(&[ENDPOINT_A]);
     let error = harness
         .pool
         .call_at(ENDPOINT_A, "follow up", rotate, async |_connection| Err::<(), _>(refused()))
@@ -768,7 +758,7 @@ async fn a_call_at_an_endpoint_that_answered_badly_is_not_unreachable() {
 
 #[tokio::test(start_paused = true)]
 async fn a_call_at_a_removed_or_disqualified_endpoint_is_unreachable() {
-    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]).expect("a pool over two endpoints");
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
     let error = harness
         .pool
         .call_at(ENDPOINT_C, "follow up", rotate, async |connection| Ok(connection.url.clone()))

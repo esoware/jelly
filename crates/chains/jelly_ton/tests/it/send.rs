@@ -4,7 +4,7 @@ use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, KeyKind, ScriptKind, SendAmount,
     TokenId, TxWarningKind, test_util::key_material_of,
 };
-use jelly_ton::{Method, TonError};
+use jelly_ton::Method;
 use serde_json::{Value, json};
 use tonlib_core::cell::Cell;
 use tonlib_core::tlb_types::block::message::{CommonMsgInfo, Message};
@@ -25,13 +25,11 @@ const MISMATCH: &str = "The TON payment does not match the approved preview or s
 const USDT_ATTACHED_NANOGRAM: u128 = 18_000_000;
 
 /// The one internal message a signed V5R1 external message carries, and its mode.
-fn v5_message(raw: &[u8]) -> Result<(Message, u8), TonError> {
-    let message = Message::from_boc(raw)?;
-    let body = WalletExtMsgBodyV5::from_cell(&message.body.value)?;
-    let (Some(first), Some(mode)) = (body.msgs.first(), body.msgs_modes.first()) else {
-        return Err(TonError::Protocol);
-    };
-    Ok((Message::from_cell(first)?, *mode))
+fn v5_message(raw: &[u8]) -> (Message, u8) {
+    let message = Message::from_boc(raw).expect("a signed message parses");
+    let body = WalletExtMsgBodyV5::from_cell(&message.body.value).expect("a V5R1 body parses");
+    let internal = Message::from_cell(&body.msgs[0]).expect("an internal message parses");
+    (internal, body.msgs_modes[0])
 }
 
 const fn bounce_flag(message: &Message) -> Option<bool> {
@@ -53,22 +51,19 @@ fn snake_bytes(mut cell: &Cell) -> Vec<u8> {
 #[tokio::test]
 async fn quote_build_sign_and_broadcast_match_the_ordinary_transfer_vector() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let quote = adapter.quote_fee(&request()).await.unwrap();
     assert_eq!(quote.fee.base_units(), 481_012);
     let tx = adapter.build_tx(&request()).await.unwrap();
     assert_eq!(tx.preview.fee, quote.fee);
-    let signed = adapter.sign_tx(&tx, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     let vectors: Vec<Value> =
         serde_json::from_str(include_str!("../vectors/signing.json")).unwrap();
     let vector = vectors
         .iter()
-        .find(|vector| {
-            vector.get("name").and_then(Value::as_str)
-                == Some("test_ton_sign_wallet_v5r1_transfer_ordinary")
-        })
+        .find(|vector| vector["name"] == "test_ton_sign_wallet_v5r1_transfer_ordinary")
         .unwrap();
-    assert_eq!(Some(signed.txid.value()), vector.get("normalized_hash").unwrap().as_str());
+    assert_eq!(vector["normalized_hash"], signed.txid.value());
     adapter.broadcast(&signed).await.unwrap();
     assert_eq!(node.state.lock().submissions.len(), 1);
     assert_refused(
@@ -81,7 +76,7 @@ async fn quote_build_sign_and_broadcast_match_the_ordinary_transfer_vector() {
 async fn a_send_max_from_an_undeployed_wallet_deploys_it_and_sends_the_whole_balance() {
     let node = Node::new();
     node.state.lock().account_status = String::from("uninitialized");
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let mut request = request();
     request.amount = SendAmount::Max;
     let quote = adapter.quote_fee(&request).await.unwrap();
@@ -90,7 +85,7 @@ async fn a_send_max_from_an_undeployed_wallet_deploys_it_and_sends_the_whole_bal
     assert!(
         tx.preview.warnings.iter().any(|warning| warning.kind == TxWarningKind::AccountActivation)
     );
-    let signed = adapter.sign_tx(&tx, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     let message = Message::from_boc(signed.raw.as_bytes()).unwrap();
     assert!(message.init.is_some());
     let body = WalletExtMsgBodyV5::from_cell(&message.body.value).unwrap();
@@ -100,14 +95,14 @@ async fn a_send_max_from_an_undeployed_wallet_deploys_it_and_sends_the_whole_bal
     let state = node.state.lock();
     let (_, estimate) =
         state.calls.iter().find(|(method, _)| *method == Method::EstimateFee).unwrap();
-    assert!(!estimate.get("init_code").unwrap().as_str().unwrap().is_empty());
-    assert!(!estimate.get("init_data").unwrap().as_str().unwrap().is_empty());
+    assert!(!estimate["init_code"].as_str().unwrap().is_empty());
+    assert!(!estimate["init_data"].as_str().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn a_comment_from_the_request_or_the_field_is_signed_and_shown_but_not_both() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     for (to, comment) in [
         (format!("ton://transfer/{RECIPIENT}?text=order%20123"), None),
         (RECIPIENT.to_owned(), Some(String::from("order 123"))),
@@ -122,8 +117,8 @@ async fn a_comment_from_the_request_or_the_field_is_signed_and_shown_but_not_bot
                 .iter()
                 .any(|detail| detail.label == "Comment" && detail.value == "order 123")
         );
-        let signed = adapter.sign_tx(&tx, &[key().unwrap()]).unwrap();
-        let (outgoing, _) = v5_message(signed.raw.as_bytes()).unwrap();
+        let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+        let (outgoing, _) = v5_message(signed.raw.as_bytes());
         let mut parser = outgoing.body.value.parser();
         assert_eq!(parser.load_u32(32).unwrap(), 0);
         assert_eq!(parser.load_bytes(9).unwrap(), b"order 123");
@@ -146,7 +141,7 @@ async fn a_comment_from_the_request_or_the_field_is_signed_and_shown_but_not_bot
 #[tokio::test]
 async fn long_utf8_comments_round_trip_through_snake_cells_up_to_the_limit() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     // Four-byte characters straddle the 123-byte root and most 127-byte cell boundaries,
     // and 256 of them fill the 1024-byte limit exactly.
     let comment = "\u{1f600}".repeat(256);
@@ -158,8 +153,8 @@ async fn long_utf8_comments_round_trip_through_snake_cells_up_to_the_limit() {
         request.to = to;
         request.comment = explicit_comment;
         let tx = adapter.build_tx(&request).await.unwrap();
-        let signed = adapter.sign_tx(&tx, &[key().unwrap()]).unwrap();
-        let (outgoing, _) = v5_message(signed.raw.as_bytes()).unwrap();
+        let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+        let (outgoing, _) = v5_message(signed.raw.as_bytes());
         let bytes = snake_bytes(&outgoing.body.value);
         assert_eq!(&bytes[..4], [0; 4]);
         assert_eq!(&bytes[4..], comment.as_bytes());
@@ -180,7 +175,7 @@ async fn long_utf8_comments_round_trip_through_snake_cells_up_to_the_limit() {
 async fn inactive_recipients_require_explicit_non_bounceable_addresses() {
     let node = Node::new();
     node.state.lock().recipient_status = String::from("uninitialized");
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     assert_refused(
         &adapter.build_tx(&request()).await.unwrap_err(),
         "This recipient is not active. Ask for its non-bounceable address before sending.",
@@ -196,7 +191,7 @@ async fn a_raw_recipient_bounces_only_when_it_is_deployed() {
     for (status, is_bounceable) in [("active", true), ("uninitialized", false), ("frozen", false)] {
         let node = Node::new();
         node.state.lock().recipient_status = String::from(status);
-        let adapter = node.adapter().await.unwrap();
+        let adapter = node.adapter().await;
         let mut request = request();
         request.to = raw.clone();
         let tx = adapter.build_tx(&request).await.unwrap();
@@ -205,8 +200,8 @@ async fn a_raw_recipient_bounces_only_when_it_is_deployed() {
             TonAddress::from_hex_str(&raw).unwrap().to_base64_url_flags(!is_bounceable, false),
             "{status}"
         );
-        let signed = adapter.sign_tx(&tx, &[key().unwrap()]).unwrap();
-        let (outgoing, _) = v5_message(signed.raw.as_bytes()).unwrap();
+        let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+        let (outgoing, _) = v5_message(signed.raw.as_bytes());
         assert_eq!(bounce_flag(&outgoing), Some(is_bounceable), "{status}");
     }
 }
@@ -215,18 +210,18 @@ async fn a_raw_recipient_bounces_only_when_it_is_deployed() {
 async fn a_friendly_address_keeps_its_own_flag_whatever_the_recipient_state() {
     let node = Node::new();
     node.state.lock().recipient_status = String::from("active");
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let mut request = request();
     request.to = TonAddress::from_base64_url(RECIPIENT).unwrap().to_base64_url_flags(true, false);
     let tx = adapter.build_tx(&request).await.unwrap();
-    let signed = adapter.sign_tx(&tx, &[key().unwrap()]).unwrap();
-    assert_eq!(bounce_flag(&v5_message(signed.raw.as_bytes()).unwrap().0), Some(false));
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    assert_eq!(bounce_flag(&v5_message(signed.raw.as_bytes()).0), Some(false));
 }
 
 #[tokio::test]
 async fn stale_nodes_disabled_keys_and_excessive_fees_are_refused() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     node.state.lock().is_stale = true;
     assert_refused(
         &adapter.quote_fee(&request()).await.unwrap_err(),
@@ -249,7 +244,7 @@ async fn stale_nodes_disabled_keys_and_excessive_fees_are_refused() {
 #[tokio::test]
 async fn insufficient_funds_wrong_keys_and_changed_previews_are_refused() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let mut request = request();
     request.amount = SendAmount::Exact { value: Amount::from_base_units(5_000_000_000) };
     let error = adapter.build_tx(&request).await.unwrap_err();
@@ -259,7 +254,7 @@ async fn insufficient_funds_wrong_keys_and_changed_previews_are_refused() {
     let wrong = key_material_of(KeyKind::Ed25519Seed, vec![2; 32]);
     assert_refused(&adapter.sign_tx(&tx, from_ref(&wrong)).unwrap_err(), MISMATCH);
     tx.preview.to = String::from("changed");
-    assert_refused(&adapter.sign_tx(&tx, &[key().unwrap()]).unwrap_err(), MISMATCH);
+    assert_refused(&adapter.sign_tx(&tx, &[key()]).unwrap_err(), MISMATCH);
     assert!(node.state.lock().submissions.is_empty());
 }
 
@@ -271,7 +266,7 @@ async fn older_wallet_versions_sign_in_their_own_layout_and_deploy_their_own_cod
         (ScriptKind::TonV3r2, false),
         (ScriptKind::TonV3r2, true),
     ] {
-        let watched = watched_as(SECRET, script).unwrap();
+        let watched = watched_as(SECRET, script);
         let node = Node::new();
         {
             let mut state = node.state.lock();
@@ -281,12 +276,12 @@ async fn older_wallet_versions_sign_in_their_own_layout_and_deploy_their_own_cod
                 state.account_status = String::from("uninitialized");
             }
         }
-        let adapter = node.adapter_watching(watched.clone()).await.unwrap();
+        let adapter = node.adapter_watching(watched.clone()).await;
         let tx = adapter.build_tx(&request()).await.unwrap();
         assert_eq!(tx.preview.from, [watched.address.value().to_owned()]);
         assert!(tx.preview.details.iter().any(|detail| detail.label == "Wallet contract"
             && detail.value == if script == ScriptKind::TonV4r2 { "V4R2" } else { "V3R2" }));
-        let signed = adapter.sign_tx(&tx, &[key().unwrap()]).unwrap();
+        let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
         let message = Message::from_boc(signed.raw.as_bytes()).unwrap();
         assert_eq!(message.init.is_some(), is_deploy, "{script}");
         let mut body = message.body.value.parser();
@@ -306,30 +301,30 @@ async fn older_wallet_versions_sign_in_their_own_layout_and_deploy_their_own_cod
 
 #[tokio::test]
 async fn a_v4r2_account_with_another_wallets_code_is_refused() {
-    let watched = watched_as(SECRET, ScriptKind::TonV4r2).unwrap();
+    let watched = watched_as(SECRET, ScriptKind::TonV4r2);
     let node = Node::new();
     node.state.lock().version = ScriptKind::TonV3r2;
-    let adapter = node.adapter_watching(watched).await.unwrap();
+    let adapter = node.adapter_watching(watched).await;
     assert_refused(
         &adapter.build_tx(&request()).await.unwrap_err(),
         "This TON account does not match a V4R2 wallet.",
     );
 }
 
-fn deploy_usdt(node: &Node, balance: u128) -> Result<TonAddress, TonError> {
+fn deploy_usdt(node: &Node, balance: u128) -> TonAddress {
     let mut state = node.state.lock();
-    let jetton = state.jetton(TokenId::UsdtJetton)?;
+    let jetton = state.jetton(TokenId::UsdtJetton);
     jetton.status = String::from("active");
     jetton.balance = balance;
     jetton.position = json!({"lt":"7","hash":ZERO_HASH});
-    Ok(jetton.wallet.clone())
+    jetton.wallet.clone()
 }
 
 #[tokio::test]
 async fn a_jetton_transfer_follows_tep_74_and_attaches_what_mytonwallet_attaches() {
     let node = Node::new();
-    let wallet = deploy_usdt(&node, 2_500_000).unwrap();
-    let adapter = node.adapter().await.unwrap();
+    let wallet = deploy_usdt(&node, 2_500_000);
+    let adapter = node.adapter().await;
     let request = jetton_request(TokenId::UsdtJetton, 1_250_000);
     let quote = adapter.quote_fee(&request).await.unwrap();
     assert_eq!(quote.fee.base_units(), 481_012 + USDT_ATTACHED_NANOGRAM);
@@ -338,8 +333,8 @@ async fn a_jetton_transfer_follows_tep_74_and_attaches_what_mytonwallet_attaches
     assert_eq!(tx.preview.amount.base_units(), 1_250_000);
     assert_eq!(tx.preview.to, RECIPIENT);
     assert_eq!(tx.preview.fee.base_units(), 481_012 + USDT_ATTACHED_NANOGRAM);
-    let signed = adapter.sign_tx(&tx, &[key().unwrap()]).unwrap();
-    let (outgoing, mode) = v5_message(signed.raw.as_bytes()).unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    let (outgoing, mode) = v5_message(signed.raw.as_bytes());
     assert_eq!(mode, 3, "the wallet pays the forwarding fees on top of the attachment");
     let CommonMsgInfo::Int(ref info) = outgoing.info else {
         panic!("expected an internal message");
@@ -369,8 +364,8 @@ async fn a_jetton_transfer_follows_tep_74_and_attaches_what_mytonwallet_attaches
     adapter.broadcast(&signed).await.unwrap();
 
     let other = Node::new();
-    deploy_usdt(&other, 2_500_000).unwrap();
-    let again = other.adapter().await.unwrap().build_tx(&request).await.unwrap();
+    deploy_usdt(&other, 2_500_000);
+    let again = other.adapter().await.build_tx(&request).await.unwrap();
     assert_ne!(
         again.payload.as_bytes(),
         tx.payload.as_bytes(),
@@ -381,8 +376,8 @@ async fn a_jetton_transfer_follows_tep_74_and_attaches_what_mytonwallet_attaches
 #[tokio::test]
 async fn a_jetton_send_needs_the_tokens_and_the_gram_for_its_gas() {
     let node = Node::new();
-    deploy_usdt(&node, 1_000).unwrap();
-    let adapter = node.adapter().await.unwrap();
+    deploy_usdt(&node, 1_000);
+    let adapter = node.adapter().await;
     let error = adapter.build_tx(&jetton_request(TokenId::UsdtJetton, 1_001)).await.unwrap_err();
     assert!(
         matches!(
@@ -411,7 +406,7 @@ async fn a_jetton_send_needs_the_tokens_and_the_gram_for_its_gas() {
 #[tokio::test]
 async fn an_undeployed_jetton_wallet_holds_nothing_to_send() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let error = adapter.build_tx(&jetton_request(TokenId::XautJetton, 1)).await.unwrap_err();
     let ChainError::InsufficientFunds { asset, available, .. } = error else {
         panic!("expected a shortfall, got {error:?}");
@@ -422,28 +417,28 @@ async fn an_undeployed_jetton_wallet_holds_nothing_to_send() {
 #[tokio::test]
 async fn a_jetton_wallet_that_names_another_owner_is_refused() {
     let node = Node::new();
-    deploy_usdt(&node, 1_000).unwrap();
-    node.state.lock().jetton(TokenId::UsdtJetton).unwrap().owner =
-        Some(TonAddress::new(0, [9; 32].into()));
-    let adapter = node.adapter().await.unwrap();
+    deploy_usdt(&node, 1_000);
+    node.state.lock().jetton(TokenId::UsdtJetton).owner = Some(TonAddress::new(0, [9; 32].into()));
+    let adapter = node.adapter().await;
     let error = adapter.build_tx(&jetton_request(TokenId::UsdtJetton, 10)).await.unwrap_err();
     assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
 }
 
 /// The Gram a jetton transfer forwards and its comment, read back out of its signed
 /// forward payload.
-fn forward_comment(raw: &[u8]) -> Result<(u128, EitherRefLayout, Vec<u8>), TonError> {
-    let (outgoing, _) = v5_message(raw)?;
-    let transfer = JettonTransferMessage::from_cell(&outgoing.body.value)?;
-    let forwarded = u128::try_from(&transfer.forward_ton_amount).map_err(|_| TonError::Protocol)?;
-    Ok((forwarded, transfer.forward_payload.layout, snake_bytes(&transfer.forward_payload.value)))
+fn forward_comment(raw: &[u8]) -> (u128, EitherRefLayout, Vec<u8>) {
+    let (outgoing, _) = v5_message(raw);
+    let transfer =
+        JettonTransferMessage::from_cell(&outgoing.body.value).expect("a jetton transfer parses");
+    let forwarded = u128::try_from(&transfer.forward_ton_amount).expect("the forward fits u128");
+    (forwarded, transfer.forward_payload.layout, snake_bytes(&transfer.forward_payload.value))
 }
 
 #[tokio::test]
 async fn a_jetton_comment_rides_in_the_forward_payload_the_recipient_is_notified_with() {
     let node = Node::new();
-    deploy_usdt(&node, 1_000).unwrap();
-    let adapter = node.adapter().await.unwrap();
+    deploy_usdt(&node, 1_000);
+    let adapter = node.adapter().await;
     let mut request = jetton_request(TokenId::UsdtJetton, 10);
     request.to = format!("ton://transfer/{RECIPIENT}?text=deposit%2042");
     let tx = adapter.build_tx(&request).await.unwrap();
@@ -451,8 +446,8 @@ async fn a_jetton_comment_rides_in_the_forward_payload_the_recipient_is_notified
         tx.preview.details.iter().any(|row| row.label == "Comment" && row.value == "deposit 42")
     );
     assert!(!tx.preview.warnings.iter().any(|warning| warning.message.contains("No comment")));
-    let signed = adapter.sign_tx(&tx, &[key().unwrap()]).unwrap();
-    let (forwarded, layout, bytes) = forward_comment(signed.raw.as_bytes()).unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    let (forwarded, layout, bytes) = forward_comment(signed.raw.as_bytes());
     assert_eq!(forwarded, 1, "one nanogram notifies the recipient");
     assert!(matches!(layout, EitherRefLayout::ToCell), "a short comment fits inline");
     assert_eq!(&bytes[..4], [0; 4]);
@@ -460,14 +455,14 @@ async fn a_jetton_comment_rides_in_the_forward_payload_the_recipient_is_notified
     adapter.broadcast(&signed).await.unwrap();
 
     let other = Node::new();
-    deploy_usdt(&other, 1_000).unwrap();
-    let adapter = other.adapter().await.unwrap();
+    deploy_usdt(&other, 1_000);
+    let adapter = other.adapter().await;
     let comment = "\u{1f600}".repeat(256);
     request.to = RECIPIENT.to_owned();
     request.comment = Some(comment.clone());
     let tx = adapter.build_tx(&request).await.unwrap();
-    let signed = adapter.sign_tx(&tx, &[key().unwrap()]).unwrap();
-    let (_, layout, bytes) = forward_comment(signed.raw.as_bytes()).unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    let (_, layout, bytes) = forward_comment(signed.raw.as_bytes());
     assert!(matches!(layout, EitherRefLayout::ToRef), "a long comment travels by reference");
     assert_eq!(&bytes[4..], comment.as_bytes());
 }
@@ -475,8 +470,8 @@ async fn a_jetton_comment_rides_in_the_forward_payload_the_recipient_is_notified
 #[tokio::test]
 async fn a_jetton_transfer_without_a_comment_warns_and_only_ton_tokens_are_sent() {
     let node = Node::new();
-    deploy_usdt(&node, 1_000).unwrap();
-    let adapter = node.adapter().await.unwrap();
+    deploy_usdt(&node, 1_000);
+    let adapter = node.adapter().await;
     let tx = adapter.build_tx(&jetton_request(TokenId::UsdtJetton, 10)).await.unwrap();
     assert!(tx.preview.warnings.iter().any(|warning| warning.message.contains("No comment")));
     assert_refused(

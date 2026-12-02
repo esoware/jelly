@@ -81,9 +81,7 @@ impl RpcSocket {
         let id = self.next_id();
         let request = JsonRpcRequest::new(id, method.as_str(), params)?;
         let raws = self.dispatch(method, id, vec![id], encode_line(request.as_str())).await?;
-        raws.into_iter().next().ok_or_else(|| {
-            ElectrumError::protocol(self.endpoint(), method, "the answer has no result")
-        })
+        Ok(raws.into_iter().next().expect("a group of one id answers with one result"))
     }
 
     /// The unparsed `result` of each call in one JSON-RPC batch, in the order
@@ -217,7 +215,7 @@ impl Inner {
         }
         drop(pending);
         // Wake every notice waiter so it sees the dead socket instead of waiting forever.
-        self.notices.send_modify(|count| *count = count.wrapping_add(1));
+        self.notices.send_modify(|count| *count += 1);
     }
 
     fn deliver(&self, line: &[u8]) -> Result<(), RetireReason> {
@@ -232,7 +230,7 @@ impl Inner {
         // A line with no id is a server push. Its content is ignored, since the sync
         // it triggers re-fetches everything it acts on.
         let Some(id) = message.id else {
-            self.notices.send_modify(|count| *count = count.wrapping_add(1));
+            self.notices.send_modify(|count| *count += 1);
             return Ok(());
         };
         let mut pending = self.pending.lock();
@@ -249,11 +247,8 @@ impl Inner {
         let Some(route) = pending.routes.get(&first).copied() else {
             return Err(RetireReason::Malformed);
         };
-        let Some((method, requested)) =
-            pending.groups.get(&route.group_id).map(|group| (group.method, group.ids.len()))
-        else {
-            return Ok(());
-        };
+        let group = &pending.groups[&route.group_id];
+        let (method, requested) = (group.method, group.ids.len());
         // Fail a short batch now, or its empty slots would wait until the timeout
         // retired the socket.
         if messages.len() != requested {
@@ -297,12 +292,9 @@ impl Pending {
         message: Message,
     ) -> Result<(), RetireReason> {
         if let Some(error) = message.error {
-            let Some(method) = self.groups.get(&route.group_id).map(|group| group.method) else {
-                return Ok(());
-            };
             let failure = ElectrumError::Rpc {
                 endpoint: endpoint.clone(),
-                method,
+                method: self.groups[&route.group_id].method,
                 code: error.code(),
                 message: error.message().to_owned(),
             };
@@ -310,7 +302,7 @@ impl Pending {
             return Ok(());
         }
         let Some(result) = message.result else { return Err(RetireReason::Malformed) };
-        let Some(group) = self.groups.get_mut(&route.group_id) else { return Ok(()) };
+        let group = self.groups.get_mut(&route.group_id).expect("a routed id has its group");
         if group.fill(route.slot, result)
             && let Some(group) = self.take(route.group_id)
         {
@@ -347,11 +339,10 @@ struct Group {
 impl Group {
     /// True once every slot holds an answer.
     fn fill(&mut self, slot: usize, value: Box<RawValue>) -> bool {
-        if let Some(entry) = self.slots.get_mut(slot)
-            && entry.is_none()
-        {
+        let entry = &mut self.slots[slot];
+        if entry.is_none() {
             *entry = Some(value);
-            self.remaining = self.remaining.saturating_sub(1);
+            self.remaining -= 1;
         }
         self.remaining == 0
     }
@@ -377,8 +368,7 @@ async fn read_frames<R: AsyncRead + Unpin>(reader: &mut R, inner: &Inner) -> Ret
             Ok(0) | Err(_) => return RetireReason::Gone,
             Ok(read_bytes) => read_bytes,
         };
-        let Some(slice) = chunk.get(..read_bytes) else { return RetireReason::Gone };
-        frames.extend(slice);
+        frames.extend(&chunk[..read_bytes]);
         while let Some(line) = frames.take_line() {
             if let Err(reason) = inner.deliver(&line) {
                 return reason;

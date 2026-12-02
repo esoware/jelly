@@ -16,7 +16,7 @@ use crate::balance::MoneroBalance;
 use crate::config::MoneroConfig;
 use crate::cursor::Blobs;
 use crate::error::MoneroError;
-use crate::node::{MoneroNode, height_of_index};
+use crate::node::MoneroNode;
 use crate::params::{ASSET, CHAIN, REORG_WINDOW};
 use crate::pending::follow_up;
 use crate::record::{Scanned, record_block, spends_in};
@@ -115,10 +115,10 @@ pub(crate) async fn run(
 async fn scan_to_tip(pass: &Pass<'_>, tip: u64) -> Result<(), MoneroError> {
     let first_probe = pass.config.reorg_overlap_blocks.clamp(1, REORG_WINDOW);
     let mut overlap = 0;
-    let mut rewinds = 0u32;
+    let mut rewinds = 0;
     loop {
         let Some(fork) = scan_forward(pass, tip, overlap).await? else { return Ok(()) };
-        rewinds = rewinds.saturating_add(1);
+        rewinds += 1;
         let can_look_under = pass.state.lock().has_block_below(fork);
         if rewinds > MAX_REWINDS || !can_look_under {
             pass.state.lock().reset_scan();
@@ -133,7 +133,7 @@ async fn scan_to_tip(pass: &Pass<'_>, tip: u64) -> Result<(), MoneroError> {
         pass.state.lock().rewind_to(fork);
         tracing::info!(target: TARGET, fork, "a monero reorganization was located; rewinding");
         pass.blobs.write_scan(pass.state).await?;
-        overlap = overlap.saturating_mul(2).clamp(first_probe, REORG_WINDOW);
+        overlap = (overlap * 2).clamp(first_probe, REORG_WINDOW);
     }
 }
 
@@ -158,7 +158,7 @@ async fn scan_forward(pass: &Pass<'_>, tip: u64, overlap: u64) -> Result<Option<
     if start > tip || pass.deadline.is_expired(pass.clock) {
         return Ok(None);
     }
-    let budget_end = next.saturating_add(pass.config.pass_blocks().saturating_sub(1)).min(tip);
+    let budget_end = next.saturating_add(pass.config.pass_blocks() - 1).min(tip);
 
     let account = Arc::clone(pass.account);
     let mut scanner = spawn_blocking(move || scanner_for(&account, lookahead))
@@ -180,8 +180,8 @@ async fn scan_forward(pass: &Pass<'_>, tip: u64, overlap: u64) -> Result<Option<
         // is measured instead of assumed. Otherwise a node that answers short or
         // from elsewhere would leave unscanned blocks marked scanned.
         let links = links_of(&blocks, asked_from)?;
-        let batch_end = links.last().map_or(asked_from, |link| link.height);
-        let frontier = batch_end.saturating_add(1);
+        let batch_end = links.last().expect("a batch with blocks has links").height;
+        let frontier = batch_end + 1;
         if frontier <= budget_end && !pass.deadline.is_expired(pass.clock) {
             spawn_fetch(pass, &mut fetching, frontier, budget_end);
         }
@@ -193,10 +193,7 @@ async fn scan_forward(pass: &Pass<'_>, tip: u64, overlap: u64) -> Result<Option<
         // Blocks below the frontier were read only to check them. They're already
         // in the state, and noting one again would forget the blocks remembered
         // above it.
-        let checked_only = usize::try_from(next.saturating_sub(asked_from))
-            .unwrap_or(usize::MAX)
-            .min(blocks.len());
-        blocks.drain(..checked_only);
+        blocks.drain(..links.partition_point(|link| link.height < next));
 
         let account = Arc::clone(pass.account);
         let scanned = spawn_blocking(move || scan_blocks(scanner, &account, blocks))
@@ -239,7 +236,7 @@ fn spawn_fetch(
     budget_end: u64,
 ) {
     let node = Arc::clone(pass.node);
-    let to = from.saturating_add(pass.config.batch().saturating_sub(1)).min(budget_end);
+    let to = (from + pass.config.batch() - 1).min(budget_end);
     fetching.spawn(async move { node.blocks(from..=to).await.map(|blocks| (blocks, from)) });
 }
 
@@ -274,7 +271,7 @@ fn scan_blocks(
 ) -> Result<(Scanner, Vec<Scanned>), MoneroError> {
     let mut scanned = Vec::with_capacity(blocks.len());
     for block in blocks {
-        let height = height_of_index(block.block.number())?;
+        let height = block.block.number() as u64;
         let hash = block.block.hash();
         let timestamp_secs = block.block.header.timestamp;
         let spends = spends_in(&block);
@@ -317,7 +314,7 @@ fn apply(
     for block in scanned {
         records.extend(record_block(pass.watched, &mut guard, block, tip));
     }
-    guard.advance_to(batch_end.saturating_add(1));
+    guard.advance_to(batch_end + 1);
     drop(guard);
     Some(records.into_iter().map(WalletEvent::TxDetected).collect())
 }
@@ -351,11 +348,11 @@ fn links_of(blocks: &[ScannableBlock], from: u64) -> Result<Vec<BlockLink>, Mone
     let mut links = Vec::with_capacity(blocks.len());
     let mut expected = from;
     for block in blocks {
-        let height = height_of_index(block.block.number())?;
+        let height = block.block.number() as u64;
         if height != expected {
             return Err(MoneroError::BlockRange { expected, found: height });
         }
-        expected = height.saturating_add(1);
+        expected = height + 1;
         links.push(BlockLink {
             height,
             hash: block.block.hash(),
@@ -432,7 +429,7 @@ mod tests {
         );
         assert!(newest.is_ok(), "the newest hardfork this build reads scans");
 
-        let next = MAX_HARDFORK_VERSION.saturating_add(1);
+        let next = MAX_HARDFORK_VERSION + 1;
         let refused =
             scan_blocks(scanner_for(&account, (1, 1)), &account, vec![block_at_hardfork(next)]);
         assert!(

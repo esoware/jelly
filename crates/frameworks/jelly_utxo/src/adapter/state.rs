@@ -9,7 +9,7 @@ use crate::adapter::watched::Watched;
 use crate::claim::OutpointClaims;
 use crate::error::UtxoError;
 use crate::pass::PendingTx;
-use crate::utxo::Utxo;
+use crate::utxo::{Utxo, sum};
 
 #[derive(Debug, Clone, Default)]
 struct AddressState {
@@ -113,14 +113,12 @@ impl ChainState {
                     continue;
                 }
                 let fee = tx.record.fee.ok_or(UtxoError::UnpricedDescendant { txid: tx.txid })?;
-                total = total
-                    .checked_add(fee)
-                    .ok_or_else(|| UtxoError::overflow("the fees a replacement evicts"))?;
+                total = sum([total, fee]);
                 evicted.insert(tx.txid);
                 has_grown = true;
             }
         }
-        Ok(Descendants { fee: total, count: evicted.len().saturating_sub(1) })
+        Ok(Descendants { fee: total, count: evicted.len() - 1 })
     }
 
     /// Drops every address that is no longer watched.

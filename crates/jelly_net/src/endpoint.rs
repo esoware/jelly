@@ -192,9 +192,7 @@ impl Endpoint {
     /// dropped and a path never lands after the query.
     pub(crate) fn join(&self, path: &str, query: &str) -> String {
         let (base, carried) = self.url.split_once('?').unwrap_or((self.url.as_str(), ""));
-        let width =
-            self.url.len().saturating_add(path.len()).saturating_add(query.len()).saturating_add(2);
-        let mut url = String::with_capacity(width);
+        let mut url = String::with_capacity(self.url.len() + path.len() + query.len() + 2);
         url.push_str(base.trim_end_matches('/'));
         if !path.is_empty() {
             if !path.starts_with('/') {
@@ -289,7 +287,7 @@ fn canonical_parts(
         return Err(UrlRejection::MissingPort);
     };
 
-    let mut url = String::with_capacity(trimmed.len().saturating_add(8));
+    let mut url = String::with_capacity(trimmed.len() + 8);
     url.push_str(scheme);
     url.push_str("://");
     if !parsed.username().is_empty() || parsed.password().is_some() {

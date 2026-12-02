@@ -282,7 +282,7 @@ pub enum KeyError {
     InvalidWordCount { got: usize },
     #[error("Enter 24 TON seed words. You entered {got}.")]
     TonSeedWordCount { got: usize },
-    #[error("Word {} is not in the word list.", index.saturating_add(1))]
+    #[error("Word {} is not in the word list.", index + 1)]
     UnknownWord { index: usize },
     #[error("The seed phrase checksum is incorrect. Check the words and their order.")]
     PhraseChecksum,
@@ -292,12 +292,12 @@ pub enum KeyError {
     InvalidSeedLength { got: usize },
 
     /// `component` counts from zero and leaves out the leading `m`.
-    #[error("Derivation path component {} is invalid.", component.saturating_add(1))]
+    #[error("Derivation path component {} is invalid.", component + 1)]
     InvalidPath { component: usize },
     #[error("The path has {got} components. Use at most {max}.")]
     PathTooDeep { got: usize, max: usize },
     /// `component` counts as in [`KeyError::InvalidPath`].
-    #[error("Add an apostrophe to harden path component {}.", component.saturating_add(1))]
+    #[error("Add an apostrophe to harden path component {}.", component + 1)]
     PathNotHardened { component: usize },
     #[error("Child index {index} exceeds the BIP-32 limit.")]
     ChildIndexOutOfRange { index: u32 },

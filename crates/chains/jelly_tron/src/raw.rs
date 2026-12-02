@@ -97,16 +97,15 @@ impl Header {
     /// a configuration mistake can't build a transaction the network refuses.
     pub(crate) fn from_block(tip: &BlockRef, window: Duration) -> Result<Self, TronError> {
         let window_millis = i64::try_from(window.clamp(MIN_EXPIRATION, MAX_EXPIRATION).as_millis())
-            .map_err(|_| TronError::Overflow { what: "an expiration window" })?;
+            .expect("at most 24 hours");
         let expiration_millis = tip
             .timestamp_millis
             .checked_add(window_millis)
             .ok_or(TronError::Overflow { what: "an expiration time" })?;
         let [.., high, low] = tip.number.to_be_bytes();
-        let [_, _, _, _, _, _, _, _, b8, b9, b10, b11, b12, b13, b14, b15, ..] = tip.block_id;
         Ok(Self {
             ref_block_bytes: [high, low],
-            ref_block_hash: [b8, b9, b10, b11, b12, b13, b14, b15],
+            ref_block_hash: tip.block_id[8..16].try_into().expect("eight bytes"),
             timestamp_millis: tip.timestamp_millis,
             expiration_millis,
             fee_limit_sun: 0,
@@ -124,20 +123,20 @@ impl Header {
         maximum_sun: u64,
     ) -> Result<Self, TronError> {
         let ceiling_sun = maximum_sun.min(i64::MAX.unsigned_abs());
-        self.fee_limit_sun = i64::try_from(fee_limit_sun)
-            .ok()
-            .filter(|_| fee_limit_sun <= ceiling_sun)
-            .ok_or(TronError::FeeLimitAboveMaximum {
+        if fee_limit_sun > ceiling_sun {
+            return Err(TronError::FeeLimitAboveMaximum {
                 requested_sun: fee_limit_sun,
                 maximum_sun: ceiling_sun,
-            })?;
+            });
+        }
+        self.fee_limit_sun = i64::try_from(fee_limit_sun).expect("at most i64::MAX");
         Ok(self)
     }
 
     /// How long this transaction stays valid, in whole seconds.
     pub(crate) const fn window_secs(&self) -> i64 {
         match self.expiration_millis.checked_sub(self.timestamp_millis) {
-            Some(span) => span.saturating_div(1_000),
+            Some(span) => span / 1_000,
             None => 0,
         }
     }
@@ -216,10 +215,7 @@ pub(crate) fn bandwidth_points(raw_data: &[u8]) -> Result<u64, TronError> {
             maximum_bytes: MAX_TRANSACTION_BYTES,
         });
     }
-    u64::try_from(size)
-        .ok()
-        .and_then(|size| size.checked_add(RESULT_ALLOWANCE_BYTES))
-        .ok_or(TronError::Overflow { what: "a transaction size" })
+    Ok(size as u64 + RESULT_ALLOWANCE_BYTES)
 }
 
 /// The signed `Transaction` protobuf, with `raw_data` carried as the bytes that
@@ -532,22 +528,16 @@ mod tests {
     #[test]
     fn a_body_that_is_not_its_own_type_and_a_contract_this_build_never_writes_are_refused() {
         let mut parsed = recorded_raw();
-        if let Some(entry) = parsed.contract.first_mut()
-            && let Some(parameter) = entry.parameter.as_mut()
-        {
-            parameter.type_url = Contract::TriggerSmartContract.type_url();
-        }
+        parsed.contract[0].parameter.as_mut().unwrap().type_url =
+            Contract::TriggerSmartContract.type_url();
         let error = decode(&parsed.encode_to_vec()).expect_err("a mismatched envelope");
         assert!(matches!(error, TronError::Foreign { .. }), "{error:?}");
 
         let mut parsed = recorded_raw();
-        if let Some(entry) = parsed.contract.first_mut() {
-            entry.r#type = i32::from(ContractType::FreezeBalanceV2Contract);
-            if let Some(parameter) = entry.parameter.as_mut() {
-                parameter.type_url =
-                    String::from("type.googleapis.com/protocol.FreezeBalanceV2Contract");
-            }
-        }
+        let entry = &mut parsed.contract[0];
+        entry.r#type = i32::from(ContractType::FreezeBalanceV2Contract);
+        entry.parameter.as_mut().unwrap().type_url =
+            String::from("type.googleapis.com/protocol.FreezeBalanceV2Contract");
         let error = decode(&parsed.encode_to_vec()).expect_err("staking is not built here");
         assert!(matches!(error, TronError::Foreign { .. }), "{error:?}");
     }
@@ -575,7 +565,7 @@ mod tests {
         assert!(wire.contains(&hex::encode(signature)));
         // raw_data with its three-byte protobuf header, and a sixty-five byte
         // signature with its own two-byte header.
-        assert_eq!(signed.len(), raw.len().saturating_add(70));
+        assert_eq!(signed.len(), raw.len() + 70);
 
         // Reading it back gives the same bytes, so the txid the JSON broadcast
         // body states is the signed transaction's.

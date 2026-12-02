@@ -5,7 +5,6 @@ use bitcoin::{OutPoint, Txid};
 use jelly_core::{Amount, TxDirection};
 use jelly_electrum::{HistoryDigest, HistoryEntry};
 
-use crate::error::UtxoError;
 use crate::script::SpendableScript;
 use crate::utxo::{Origin, Utxo, to_u64, units};
 
@@ -150,11 +149,9 @@ impl SyncCursor {
         self.digest == digest
     }
 
-    /// A sum of `u64` values over any count a `Vec` can hold fits in a `u128`, so
-    /// the fallback is unreachable.
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn balance(&self) -> Amount {
-        Amount::checked_sum(self.coins.iter().map(|coin| coin.value)).unwrap_or(Amount::MAX)
+        crate::utxo::sum(self.coins.iter().map(|coin| coin.value))
     }
 
     pub(crate) fn restore(&self, script: &SpendableScript) -> Vec<Utxo> {
@@ -167,32 +164,26 @@ impl SyncCursor {
             .collect()
     }
 
-    pub(crate) fn encode(&self) -> Result<Vec<u8>, UtxoError> {
-        let count = u32::try_from(self.coins.len())
-            .map_err(|_| UtxoError::overflow("the cursor's coin count"))?;
-        let seen_count = u32::try_from(self.seen.len())
-            .map_err(|_| UtxoError::overflow("the cursor's history count"))?;
-        let pending_count = u32::try_from(self.pending.len())
-            .map_err(|_| UtxoError::overflow("the cursor's pending count"))?;
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let count = |entries: usize| {
+            u32::try_from(entries).expect("a cursor list holds under 2^32 entries")
+        };
         let digest_bytes = if self.digest.is_some() { HistoryDigest::LEN } else { 0 };
-        let pending_bytes = self.pending.iter().fold(0usize, |total, tx| {
-            total
-                .saturating_add(PENDING_BYTES)
-                .saturating_add(tx.spends.len().saturating_mul(OUTPOINT_BYTES))
-        });
+        let pending_bytes: usize =
+            self.pending.iter().map(|tx| PENDING_BYTES + tx.spends.len() * OUTPOINT_BYTES).sum();
         let mut encoded = Vec::with_capacity(
             HEADER_BYTES
-                .saturating_add(digest_bytes)
-                .saturating_add(self.coins.len().saturating_mul(COIN_BYTES))
-                .saturating_add(self.seen.len().saturating_mul(SEEN_BYTES))
-                .saturating_add(pending_bytes),
+                + digest_bytes
+                + self.coins.len() * COIN_BYTES
+                + self.seen.len() * SEEN_BYTES
+                + pending_bytes,
         );
         encoded.extend_from_slice(&CURSOR_VERSION.to_le_bytes());
         encoded.push(u8::from(self.digest.is_some()));
         if let Some(digest) = self.digest {
             encoded.extend_from_slice(digest.as_bytes());
         }
-        encoded.extend_from_slice(&count.to_le_bytes());
+        encoded.extend_from_slice(&count(self.coins.len()).to_le_bytes());
         for coin in &self.coins {
             let origin = match coin.origin {
                 Origin::Ordinary => 0,
@@ -205,31 +196,30 @@ impl SyncCursor {
             encoded.push(origin | confirmed_bit | tokens_bit);
             encoded.extend_from_slice(&coin.outpoint.txid.to_byte_array());
             encoded.extend_from_slice(&coin.outpoint.vout.to_le_bytes());
-            encoded.extend_from_slice(&to_u64(coin.value)?.to_le_bytes());
+            let value = to_u64(coin.value).expect("a coin holds one output's value");
+            encoded.extend_from_slice(&value.to_le_bytes());
             encoded.extend_from_slice(&coin.height.unwrap_or(0).to_le_bytes());
         }
-        encoded.extend_from_slice(&seen_count.to_le_bytes());
+        encoded.extend_from_slice(&count(self.seen.len()).to_le_bytes());
         for (txid, height) in &self.seen {
             encoded.extend_from_slice(&txid.to_byte_array());
             encoded.extend_from_slice(&height.unwrap_or(0).to_le_bytes());
         }
-        encoded.extend_from_slice(&pending_count.to_le_bytes());
+        encoded.extend_from_slice(&count(self.pending.len()).to_le_bytes());
         for tx in &self.pending {
-            let spend_count = u32::try_from(tx.spends.len())
-                .map_err(|_| UtxoError::overflow("a pending transaction's input count"))?;
             encoded.extend_from_slice(&tx.txid.to_byte_array());
             encoded.push(match tx.direction {
                 TxDirection::Incoming => INCOMING,
                 TxDirection::Outgoing => OUTGOING,
                 TxDirection::SelfTransfer => SELF_TRANSFER,
             });
-            encoded.extend_from_slice(&spend_count.to_le_bytes());
+            encoded.extend_from_slice(&count(tx.spends.len()).to_le_bytes());
             for outpoint in &tx.spends {
                 encoded.extend_from_slice(&outpoint.txid.to_byte_array());
                 encoded.extend_from_slice(&outpoint.vout.to_le_bytes());
             }
         }
-        Ok(encoded)
+        encoded
     }
 
     /// `None` means unreadable state, which callers must not treat as an absent
@@ -244,7 +234,7 @@ impl SyncCursor {
             [1] => Some(HistoryDigest::from_bytes(reader.take::<{ HistoryDigest::LEN }>()?)),
             _ => return None,
         };
-        let count = usize::try_from(u32::from_le_bytes(reader.take::<4>()?)).ok()?;
+        let count = u32::from_le_bytes(reader.take::<4>()?) as usize;
         // Checked before anything is allocated, so a corrupt count can't ask for
         // more memory than the bytes could describe.
         if reader.remaining() < count.checked_mul(COIN_BYTES)? {
@@ -272,7 +262,7 @@ impl SyncCursor {
                 has_tokens: flags & TOKENS != 0,
             });
         }
-        let seen_count = usize::try_from(u32::from_le_bytes(reader.take::<4>()?)).ok()?;
+        let seen_count = u32::from_le_bytes(reader.take::<4>()?) as usize;
         if reader.remaining() < seen_count.checked_mul(SEEN_BYTES)? {
             return None;
         }
@@ -284,7 +274,7 @@ impl SyncCursor {
                 return None;
             }
         }
-        let pending_count = usize::try_from(u32::from_le_bytes(reader.take::<4>()?)).ok()?;
+        let pending_count = u32::from_le_bytes(reader.take::<4>()?) as usize;
         if reader.remaining() < pending_count.checked_mul(PENDING_BYTES)? {
             return None;
         }
@@ -297,7 +287,7 @@ impl SyncCursor {
                 [SELF_TRANSFER] => TxDirection::SelfTransfer,
                 _ => return None,
             };
-            let spend_count = usize::try_from(u32::from_le_bytes(reader.take::<4>()?)).ok()?;
+            let spend_count = u32::from_le_bytes(reader.take::<4>()?) as usize;
             if reader.remaining() < spend_count.checked_mul(OUTPOINT_BYTES)? {
                 return None;
             }
@@ -347,7 +337,7 @@ mod tests {
 
     #[test]
     fn a_cursor_round_trips_and_an_unreadable_one_is_refused() {
-        let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1).unwrap();
+        let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
         let coins = vec![
             confirmed(&ours, 3, 123_456),
             unconfirmed(&ours, 4, 7_890),
@@ -368,7 +358,7 @@ mod tests {
         }];
         let cursor = SyncCursor::new(Some(digest), &coins, &history, pending.clone());
 
-        let bytes = cursor.encode().unwrap();
+        let bytes = cursor.encode();
         let back = SyncCursor::decode(&bytes).expect("it decodes");
         assert_eq!(back, cursor);
         assert_eq!(back.digest(), Some(digest));
@@ -389,15 +379,12 @@ mod tests {
 
         assert!(SyncCursor::decode(b"").is_none());
         assert!(SyncCursor::decode(b"not a cursor").is_none());
-        let truncated = bytes.get(..bytes.len() - 1).expect("a prefix").to_vec();
-        assert!(SyncCursor::decode(&truncated).is_none());
+        assert!(SyncCursor::decode(&bytes[..bytes.len() - 1]).is_none());
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(SyncCursor::decode(&trailing).is_none());
         let mut wrong_version = bytes;
-        if let Some(slot) = wrong_version.first_mut() {
-            *slot = CURSOR_VERSION.to_le_bytes().first().copied().unwrap_or(0).wrapping_add(1);
-        }
+        wrong_version[..4].copy_from_slice(&(CURSOR_VERSION + 1).to_le_bytes());
         assert!(SyncCursor::decode(&wrong_version).is_none());
     }
 
@@ -405,7 +392,7 @@ mod tests {
     /// session has only the cursor to say which coins those are.
     #[test]
     fn a_maturing_coin_keeps_its_origin_through_the_cursor() {
-        let ours = test_key(&LITECOIN, ScriptKind::P2wpkh, 1).unwrap();
+        let ours = test_key(&LITECOIN, ScriptKind::P2wpkh, 1);
         let coins: Vec<Utxo> = [Origin::Coinbase, Origin::Pegout]
             .into_iter()
             .zip(0u32..)
@@ -420,16 +407,14 @@ mod tests {
             })
             .collect();
         let cursor = SyncCursor::new(None, &coins, &[], Vec::new());
-        let back = SyncCursor::decode(&cursor.encode().unwrap()).expect("it decodes");
+        let back = SyncCursor::decode(&cursor.encode()).expect("it decodes");
         assert_eq!(back.restore(ours.script()), coins);
     }
 
     #[test]
     fn a_coin_count_larger_than_the_bytes_is_refused_before_anything_is_allocated() {
-        let mut bytes = SyncCursor::new(None, &[], &[], Vec::new()).encode().unwrap();
-        if let Some(count) = bytes.get_mut(4 + 1..4 + 1 + 4) {
-            count.copy_from_slice(&u32::MAX.to_le_bytes());
-        }
+        let mut bytes = SyncCursor::new(None, &[], &[], Vec::new()).encode();
+        bytes[4 + 1..4 + 1 + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(SyncCursor::decode(&bytes).is_none());
     }
 
@@ -440,18 +425,16 @@ mod tests {
             direction: TxDirection::Outgoing,
             spends: Vec::new(),
         }];
-        let mut bytes = SyncCursor::new(None, &[], &[], pending).encode().unwrap();
-        let spend_count = bytes.len().saturating_sub(4);
-        if let Some(count) = bytes.get_mut(spend_count..) {
-            count.copy_from_slice(&u32::MAX.to_le_bytes());
-        }
+        let mut bytes = SyncCursor::new(None, &[], &[], pending).encode();
+        let spend_count = bytes.len() - 4;
+        bytes[spend_count..].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(SyncCursor::decode(&bytes).is_none());
     }
 
     #[test]
     fn an_empty_history_has_a_cursor_with_no_digest() {
         let cursor = SyncCursor::new(None, &[], &[], Vec::new());
-        let bytes = cursor.encode().unwrap();
+        let bytes = cursor.encode();
         assert_eq!(bytes.len(), 4 + 1 + 4 + 4 + 4);
         assert_eq!(SyncCursor::decode(&bytes), Some(cursor.clone()));
         assert!(cursor.matches(None));

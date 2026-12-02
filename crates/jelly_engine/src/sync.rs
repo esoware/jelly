@@ -184,11 +184,10 @@ async fn announce_confirmations(
             return;
         }
     };
-    let settled = inner.table.spec(chain).settled_confirmations;
-    let ceiling = u64::from(settled).saturating_add(1);
+    let ceiling = inner.table.spec(chain).settled_confirmations + 1;
     let is_announceable = |height: Option<u64>, at: u64| {
         let depth = confirmations(height, at);
-        depth > 0 && u64::from(depth) <= ceiling
+        depth > 0 && depth <= ceiling
     };
     for row in page.rows {
         let is_announceable_before =
@@ -229,9 +228,7 @@ fn backoff(base: Duration, failures: u32) -> Duration {
     if failures == 0 {
         return base;
     }
-    let shift = failures.min(16);
-    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
-    full_jitter(base.saturating_mul(factor).min(SYNC_BACKOFF_MAX))
+    full_jitter((base * (1 << failures.min(16))).min(SYNC_BACKOFF_MAX))
 }
 
 /// A uniform draw from `0..=ceiling`. An entropy failure returns the full ceiling, the
@@ -240,12 +237,7 @@ fn full_jitter(ceiling: Duration) -> Duration {
     let Ok(bytes) = random_bytes::<8>() else {
         return ceiling;
     };
-    let millis = duration_millis(ceiling);
-    let Some(span) = millis.checked_add(1) else {
-        return ceiling;
-    };
-    let draw = u64::from_be_bytes(*bytes).checked_rem(span).unwrap_or(0);
-    Duration::from_millis(draw)
+    Duration::from_millis(u64::from_be_bytes(*bytes) % (duration_millis(ceiling) + 1))
 }
 
 #[cfg(test)]

@@ -11,19 +11,16 @@ use jelly_solana::{Method, SolanaAdapter};
 use serde_json::json;
 
 use crate::common::{
-    Answer, FakeNode, Fallible, Harness, OWNER, PEER, native, owner_key, request, statuses, watched,
+    Answer, FakeNode, Harness, OWNER, PEER, native, owner_key, request, statuses, watched,
 };
 
-async fn deliver(harness: &Harness) -> Fallible<Result<SignedTx, ChainError>> {
-    let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await?;
-    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()])?;
-    Ok(match harness.adapter.broadcast(&signed).await {
-        Ok(txid) => {
-            assert_eq!(txid, signed.txid, "an accepted broadcast reports its own signature");
-            Ok(signed)
-        }
-        Err(error) => Err(error),
-    })
+async fn deliver(harness: &Harness) -> Result<SignedTx, ChainError> {
+    let unsigned =
+        harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.expect("it builds");
+    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).expect("the owner signs");
+    let txid = harness.adapter.broadcast(&signed).await?;
+    assert_eq!(txid, signed.txid, "an accepted broadcast reports its own signature");
+    Ok(signed)
 }
 
 const fn rejection(error: &ChainError) -> Option<(RejectionKind, RetryPolicy)> {
@@ -33,7 +30,7 @@ const fn rejection(error: &ChainError) -> Option<(RejectionKind, RetryPolicy)> {
 
 #[tokio::test]
 async fn an_accepted_transaction_reports_the_signature_of_its_own_bytes() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
     harness.node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
@@ -45,23 +42,23 @@ async fn an_accepted_transaction_reports_the_signature_of_its_own_bytes() {
 
 #[tokio::test]
 async fn a_node_that_echoes_another_signature_is_not_believed() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness.node.always(
         Method::SendTransaction,
         Answer::ok(&json!("4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi")),
     );
-    let error = deliver(&harness).await.unwrap().expect_err("a foreign signature");
+    let error = deliver(&harness).await.expect_err("a foreign signature");
     assert!(matches!(error, ChainError::Rpc(_)), "{error}");
     assert_eq!(harness.adapter.in_flight(), 1, "the outcome is unknown, so it is still followed");
 }
 
 #[tokio::test]
 async fn a_transaction_the_network_already_has_counts_as_sent() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness
         .node
         .always(Method::SendTransaction, Answer::preflight(&json!("AlreadyProcessed"), &[]));
-    deliver(&harness).await.unwrap().expect("a transaction the network has is a success");
+    deliver(&harness).await.expect("a transaction the network has is a success");
     assert_eq!(harness.adapter.in_flight(), 1);
     let blob = harness
         .cursors
@@ -75,18 +72,18 @@ async fn a_transaction_the_network_already_has_counts_as_sent() {
 
 #[tokio::test]
 async fn an_expired_blockhash_is_reported_as_not_landed() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness
         .node
         .always(Method::SendTransaction, Answer::preflight(&json!("BlockhashNotFound"), &[]));
-    let error = deliver(&harness).await.unwrap().expect_err("a stale reference");
+    let error = deliver(&harness).await.expect_err("a stale reference");
     assert_eq!(rejection(&error), Some((RejectionKind::StaleReference, RetryPolicy::DidNotLand)));
     assert_eq!(harness.adapter.in_flight(), 0, "a refused transaction is not followed");
 }
 
 #[tokio::test]
 async fn a_failing_instruction_is_final_everywhere_and_keeps_its_log_line() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness.node.always(
         Method::SendTransaction,
         Answer::preflight(
@@ -94,49 +91,49 @@ async fn a_failing_instruction_is_final_everywhere_and_keeps_its_log_line() {
             &["Program log: Error: insufficient funds"],
         ),
     );
-    let error = deliver(&harness).await.unwrap().expect_err("a reverted instruction");
+    let error = deliver(&harness).await.expect_err("a reverted instruction");
     assert_eq!(rejection(&error), Some((RejectionKind::Reverted, RetryPolicy::FinalEverywhere)));
     assert!(error.to_string().contains("insufficient funds"), "{error}");
 }
 
 #[tokio::test]
 async fn a_rent_shortfall_is_reported_as_a_dust_refusal() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness.node.always(
         Method::SendTransaction,
         Answer::preflight(&json!({ "InsufficientFundsForRent": { "account_index": 1 } }), &[]),
     );
-    let error = deliver(&harness).await.unwrap().expect_err("below the minimum");
+    let error = deliver(&harness).await.expect_err("below the minimum");
     assert_eq!(rejection(&error), Some((RejectionKind::Dust, RetryPolicy::FinalEverywhere)));
 }
 
 #[tokio::test]
 async fn a_refusal_with_no_name_did_not_land() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness.node.always(
         Method::SendTransaction,
         Answer::preflight(&json!("SomethingTheRuntimeAddedLater"), &[]),
     );
-    let error = deliver(&harness).await.unwrap().expect_err("an unclassified refusal");
+    let error = deliver(&harness).await.expect_err("an unclassified refusal");
     assert_eq!(rejection(&error), Some((RejectionKind::Unclassified, RetryPolicy::DidNotLand)));
     assert_eq!(harness.adapter.in_flight(), 0);
 }
 
 #[tokio::test]
 async fn a_preflight_code_with_no_data_is_still_a_refusal() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness
         .node
         .always(Method::SendTransaction, Answer::refused(-32002, "Transaction simulation failed"));
-    let error = deliver(&harness).await.unwrap().expect_err("a refusal");
+    let error = deliver(&harness).await.expect_err("a refusal");
     assert!(matches!(error, ChainError::Rejected(_)), "{error}");
 }
 
 #[tokio::test]
 async fn an_endpoint_that_never_answered_leaves_the_outcome_unknown() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness.node.always(Method::SendTransaction, Answer::Unreachable);
-    let error = deliver(&harness).await.unwrap().expect_err("no answer");
+    let error = deliver(&harness).await.expect_err("no answer");
     assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error}");
     assert_eq!(harness.adapter.in_flight(), 1, "unknown is not failed");
     assert_eq!(harness.node.count(Method::SendTransaction), 1, "one attempt, one endpoint");
@@ -144,18 +141,18 @@ async fn an_endpoint_that_never_answered_leaves_the_outcome_unknown() {
 
 #[tokio::test]
 async fn a_node_that_is_behind_is_a_host_failure_rather_than_a_refusal() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness
         .node
         .always(Method::SendTransaction, Answer::refused(-32005, "Node is behind by 500 slots"));
-    let error = deliver(&harness).await.unwrap().expect_err("a host failure");
+    let error = deliver(&harness).await.expect_err("a host failure");
     assert!(rejection(&error).is_none(), "{error}");
     assert_eq!(harness.adapter.in_flight(), 1, "the outcome is unknown");
 }
 
 #[tokio::test]
 async fn a_signed_transaction_from_another_chain_never_reaches_an_endpoint() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let foreign = SignedTx {
         raw: RawTx::from_bytes(vec![1, 2, 3]),
         txid: TxId::new(ChainId::Ethereum, "0xabc"),
@@ -167,9 +164,9 @@ async fn a_signed_transaction_from_another_chain_never_reaches_an_endpoint() {
 
 #[tokio::test]
 async fn a_first_attempt_asks_the_node_to_simulate_it() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness.node.always(Method::SendTransaction, Answer::Unreachable);
-    let _ = deliver(&harness).await.unwrap();
+    deliver(&harness).await.expect_err("no endpoint answered");
     let call = harness.node.calls_to(Method::SendTransaction).into_iter().next().expect("a send");
     assert!(call.contains(r#""skipPreflight":false"#), "{}", call.params);
     assert!(call.contains(r#""encoding":"base64""#), "{}", call.params);
@@ -181,7 +178,7 @@ async fn a_first_attempt_asks_the_node_to_simulate_it() {
 #[tokio::test]
 async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
     let node = FakeNode::new();
-    node.priced().unwrap();
+    node.priced();
     let clock = Arc::new(FakeClock::default());
     let store = Arc::new(RefusingCursorStore::default());
     let adapter = SolanaAdapter::builder(
@@ -264,7 +261,7 @@ mod overlapping_pass {
     #[tokio::test]
     async fn a_refused_first_attempt_never_drops_a_send_an_overlapping_pass_forwarded() {
         let node = FakeNode::new();
-        node.priced().unwrap();
+        node.priced();
         let held = Arc::new(SlowRefusal {
             inner: Arc::clone(&node),
             is_armed: AtomicBool::new(true),
@@ -317,10 +314,10 @@ mod overlapping_pass {
 
 #[tokio::test]
 async fn a_send_is_persisted_as_sent_even_when_no_endpoint_answers() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness.node.always(Method::SendTransaction, Answer::Unreachable);
     let before = harness.cursors.reserve_count();
-    let _ = deliver(&harness).await.unwrap();
+    deliver(&harness).await.expect_err("no endpoint answered");
     assert!(harness.cursors.reserve_count() > before, "the send was reserved");
     let blob = harness
         .cursors

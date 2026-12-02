@@ -90,9 +90,10 @@ impl EvmAdapter {
         // A recipient's code can spend more gas on a payment than on nothing, so
         // a send-max estimates gas against the whole balance.
         let provisional = match draft.amount {
-            SendAmount::Max => {
-                token.map_or(read.native_balance_wei, |_| read.token_balance.unwrap_or(0))
+            SendAmount::Max if token.is_some() => {
+                read.token_balance.expect("a token send reads its token balance")
             }
+            SendAmount::Max => read.native_balance_wei,
             SendAmount::Exact { value } => value.base_units(),
         };
         let shape = Shape::of(token, to, provisional, calldata.as_ref());

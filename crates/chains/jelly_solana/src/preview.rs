@@ -29,7 +29,12 @@ pub(crate) fn lamports_text(lamports: u64) -> String {
     format!("{} ({lamports} lamports)", sol_text(lamports))
 }
 
-pub(crate) fn of(plan: &Plan, payload: &SolanaPayload) -> Result<TxPreview, SolanaError> {
+/// `remainder` is the lamports the transfer leaves the payer.
+pub(crate) fn of(
+    plan: &Plan,
+    payload: &SolanaPayload,
+    remainder: u64,
+) -> Result<TxPreview, SolanaError> {
     Ok(TxPreview {
         chain: CHAIN,
         asset: plan.route.leg.asset(),
@@ -40,7 +45,7 @@ pub(crate) fn of(plan: &Plan, payload: &SolanaPayload) -> Result<TxPreview, Sola
         fee: Amount::from(plan.fee()?),
         rent: plan.token_account_rent.map(|rent| Amount::from(rent.lamports())),
         details: details(plan, payload)?,
-        warnings: warnings(plan),
+        warnings: warnings(plan, remainder),
     })
 }
 
@@ -106,7 +111,7 @@ fn message_details(payload: &SolanaPayload, details: &mut Vec<TxDetail>) {
     ));
 }
 
-fn warnings(plan: &Plan) -> Vec<TxWarning> {
+fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
     let mut warnings = Vec::new();
     if let Some(rent) = plan.token_account_rent {
         warnings.push(TxWarning::new(
@@ -139,7 +144,7 @@ fn warnings(plan: &Plan) -> Vec<TxWarning> {
     if matches!(plan.route.leg, Leg::Native) {
         recipient_warnings(plan, &mut warnings);
     }
-    rent_warnings(plan, &mut warnings);
+    rent_warnings(plan, remainder, &mut warnings);
     warnings
 }
 
@@ -170,9 +175,8 @@ fn recipient_warnings(plan: &Plan, warnings: &mut Vec<TxWarning>) {
 
 /// Rent is no longer collected, but a transaction that would leave a nonzero balance
 /// below the rent-exempt minimum fails, and an emptied account is removed.
-fn rent_warnings(plan: &Plan, warnings: &mut Vec<TxWarning>) {
+fn rent_warnings(plan: &Plan, remainder: u64, warnings: &mut Vec<TxWarning>) {
     let is_native = matches!(plan.route.leg, Leg::Native);
-    let remainder = plan.remainder();
     if plan.should_send_max && is_native {
         warnings.push(TxWarning::new(
             TxWarningKind::RentExemption,

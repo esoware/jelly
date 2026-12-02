@@ -33,7 +33,7 @@ pub(crate) fn sign(
     }
 
     let digest = payload.txid();
-    let signature = signer.sign_prehash_recoverable(&digest)?;
+    let signature = signer.sign_prehash_recoverable(&digest);
     let signed = SignedTx {
         raw: RawTx::from_bytes(raw::signed_bytes(payload.raw_data(), &signature)),
         txid: TxId::new(CHAIN, hex::encode(digest)),
@@ -119,8 +119,9 @@ mod tests {
     fn the_recovery_id_is_raw_rather_than_ethereums_offset_v() {
         let tx = unsigned(OWNER, RECIPIENT, 1);
         let (_, signed) = sign(&tx, &material(OWNER_KEY)).expect("a signature");
-        let (_, signature) = raw::signed_parts(signed.raw.as_bytes()).expect("one signature");
-        assert!(signature.last().is_some_and(|byte| *byte <= 3), "a raw recovery id");
+        let (_, [.., recovery_id]) =
+            raw::signed_parts(signed.raw.as_bytes()).expect("one signature");
+        assert!(recovery_id <= 3, "a raw recovery id");
     }
 
     #[test]

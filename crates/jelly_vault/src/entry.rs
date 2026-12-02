@@ -178,14 +178,14 @@ mod tests {
     fn generated_ids_differ_and_round_trip_through_their_hex_form() {
         let id = EntryId::generate().unwrap();
         assert_ne!(id, EntryId::generate().unwrap());
-        assert_eq!(id.to_string().len(), EntryId::LEN.saturating_mul(2));
+        assert_eq!(id.to_string().len(), EntryId::LEN * 2);
         assert_eq!(EntryId::parse(&id.to_string()).unwrap(), id);
     }
 
     #[test]
     fn malformed_ids_are_refused() {
-        let short = "aa".repeat(EntryId::LEN.saturating_sub(1));
-        let long = "aa".repeat(EntryId::LEN.saturating_add(1));
+        let short = "aa".repeat(EntryId::LEN - 1);
+        let long = "aa".repeat(EntryId::LEN + 1);
         for text in ["", "zz", &short, &long] {
             assert!(matches!(EntryId::parse(text), Err(VaultError::InvalidEntryId)));
         }

@@ -6,7 +6,7 @@ use jelly_lib::test_util::{COMMAND_NAMES, EVENT_NAMES, export_bindings};
 use jelly_prices::Price;
 use serde_json::Value;
 
-use crate::common::{Fallible, manifest_dir, tauri_conf};
+use crate::common::{manifest_dir, tauri_conf};
 
 const BINDINGS_PATH: &str = "../src/ipc/bindings.gen.ts";
 
@@ -18,11 +18,11 @@ fn committed_path() -> PathBuf {
     manifest_dir().join(BINDINGS_PATH)
 }
 
-fn generated() -> Fallible<String> {
-    let directory = tempfile::tempdir()?;
+fn generated() -> String {
+    let directory = tempfile::tempdir().expect("a temporary directory");
     let path = directory.path().join("bindings.gen.ts");
-    export_bindings(&path)?;
-    Ok(fs::read_to_string(path)?)
+    export_bindings(&path).expect("the bindings export");
+    fs::read_to_string(path).expect("the exported bindings read")
 }
 
 fn mounted_commands(bindings: &str) -> Vec<String> {
@@ -37,13 +37,13 @@ fn mounted_commands(bindings: &str) -> Vec<String> {
 #[test]
 #[ignore = "writes the committed bindings; run with --ignored to refresh"]
 fn regenerate_bindings() {
-    fs::write(committed_path(), generated().unwrap()).unwrap();
+    fs::write(committed_path(), generated()).unwrap();
 }
 
 #[test]
 fn the_committed_bindings_match_the_builder() {
     assert_eq!(
-        generated().unwrap(),
+        generated(),
         fs::read_to_string(committed_path()).unwrap(),
         "bindings.gen.ts is stale; run `just bindings`"
     );
@@ -51,7 +51,7 @@ fn the_committed_bindings_match_the_builder() {
 
 #[test]
 fn the_bindings_are_ascii() {
-    let offender = generated().unwrap().lines().find(|line| !line.is_ascii()).map(str::to_owned);
+    let offender = generated().lines().find(|line| !line.is_ascii()).map(str::to_owned);
     assert!(offender.is_none(), "non-ascii in the generated bindings: {offender:?}");
 }
 
@@ -59,13 +59,13 @@ fn the_bindings_are_ascii() {
 /// to JS numbers.
 #[test]
 fn no_value_crosses_as_a_bigint() {
-    assert!(!generated().unwrap().contains("bigint"), "a bigint reached the bindings");
+    assert!(!generated().contains("bigint"), "a bigint reached the bindings");
 }
 
 /// Money crosses IPC as decimal strings and is parsed as bigint, never JS number.
 #[test]
 fn amounts_and_prices_cross_as_decimal_strings() {
-    let generated = generated().unwrap();
+    let generated = generated();
     for declaration in ["export type Amount = string", "export type Price = string"] {
         assert!(generated.contains(declaration), "missing: {declaration}");
     }
@@ -75,7 +75,7 @@ fn amounts_and_prices_cross_as_decimal_strings() {
 #[test]
 fn every_field_that_crosses_ipc_is_camel_case() {
     const RUNTIME: &str = "/* Tauri Specta runtime */";
-    let generated = generated().unwrap();
+    let generated = generated();
     let surface = generated.split(RUNTIME).next().unwrap_or(&generated);
     for name in field_names(surface) {
         assert!(!name.contains('_'), "`{name}` crosses IPC in snake case");
@@ -102,7 +102,7 @@ fn field_names(text: &str) -> Vec<String> {
         if let Some(from) = start.take()
             && is_field_end(&chars, at)
         {
-            names.push(chars.get(from..at).map(|word| word.iter().collect()).unwrap_or_default());
+            names.push(chars[from..at].iter().collect());
         }
         if !c.is_whitespace() || c == '\n' {
             previous = c;
@@ -116,9 +116,9 @@ const fn is_field_start(previous: char) -> bool {
 }
 
 fn is_field_end(chars: &[char], at: usize) -> bool {
-    match chars.get(at) {
-        Some(':') => true,
-        Some('?') => chars.get(at.saturating_add(1)) == Some(&':'),
+    match chars[at] {
+        ':' => true,
+        '?' => chars.get(at + 1) == Some(&':'),
         _ => false,
     }
 }
@@ -143,7 +143,7 @@ fn the_interface_is_built_by_name_rather_than_by_path() {
         .and_then(Value::as_str)
         .expect("the interface's manifest declares a package name");
 
-    let config = tauri_conf().unwrap();
+    let config = tauri_conf();
     for hook in ["beforeDevCommand", "beforeBuildCommand"] {
         let script = config
             .pointer(&format!("/build/{hook}"))
@@ -157,7 +157,7 @@ fn the_interface_is_built_by_name_rather_than_by_path() {
 fn the_mounted_commands_are_the_declared_ones_in_order() {
     let declared: Vec<String> = COMMAND_NAMES.iter().map(|name| (*name).to_owned()).collect();
     assert_eq!(
-        mounted_commands(&generated().unwrap()),
+        mounted_commands(&generated()),
         declared,
         "the shared command list and what the bindings invoke have drifted apart"
     );
@@ -177,7 +177,7 @@ fn every_command_name_is_distinct_snake_case() {
 
 #[test]
 fn every_event_has_its_own_kebab_case_wire_name() {
-    let bindings = generated().unwrap();
+    let bindings = generated();
     for name in EVENT_NAMES {
         let is_plain = name.chars().all(|c| c.is_ascii_lowercase() || c == '-');
         assert!(is_plain, "{name} is not a kebab-case event name");

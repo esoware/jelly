@@ -3,6 +3,7 @@ import { createContext, use } from "react"
 import type { ComponentProps, ReactNode } from "react"
 
 import { appendClassName } from "@/lib/class-name.ts"
+import { frost } from "@/ui/frost.ts"
 import {
   ItemDetails,
   POPUP_ITEM_CLASSES,
@@ -42,6 +43,7 @@ export function MenuPopup({
         sideOffset={POPUP_SIDE_OFFSET_PX}
       >
         <BaseMenu.Popup
+          ref={frost}
           className={appendClassName(
             `${POPUP_LIST_CLASSES} ${shouldMatchAnchor ? "w-(--anchor-width)" : ""}`,
             className,

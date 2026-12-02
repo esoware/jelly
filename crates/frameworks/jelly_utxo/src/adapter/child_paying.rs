@@ -43,7 +43,7 @@ impl ChildPaying {
             .filter(|&(index, _)| Some(index) != payment)
             .find_map(|(index, txout)| owner_of(&txout.script_pubkey).map(|owner| (index, owner)))
             .ok_or(UtxoError::NoChange { txid })?;
-        let vout = u32::try_from(index).map_err(|_| UtxoError::overflow("an output index"))?;
+        let vout = u32::try_from(index).expect("a decoded transaction has under 2^32 outputs");
         Ok(Self {
             package: Package::new(Unconfirmed::from(original), ancestors),
             sources: sources_led_by(Some(owner), spenders),
@@ -56,9 +56,8 @@ impl ChildPaying {
     }
 
     /// The cheapest rate that still raises what the package pays.
-    pub(super) fn min_rate(&self) -> Result<FeeRate, UtxoError> {
-        let current = self.package.rate()?;
-        Ok(FeeRate::from_sat_per_kwu(current.sat_per_kwu().saturating_add(1)))
+    pub(super) fn min_rate(&self) -> FeeRate {
+        FeeRate::from_sat_per_kwu(self.package.rate().sat_per_kwu().saturating_add(1))
     }
 
     /// `coins` are the spendable coins of the sources, the change among them unless

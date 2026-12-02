@@ -97,7 +97,7 @@ impl io::Write for ByteCount {
         reason = "the trait calls it `buf`, a name this workspace bans"
     )]
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(bytes.len());
+        self.0 += bytes.len();
         Ok(bytes.len())
     }
 

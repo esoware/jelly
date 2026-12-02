@@ -206,8 +206,8 @@ fn daily_requests(tickers: &BTreeSet<Ticker>) -> Vec<CandleRequest> {
 
 /// The close of every finished UTC day Kraken can answer for.
 fn daily_closes(candles: &[Candle], now_unix_secs: i64) -> Vec<DailyPrice> {
-    let today_unix_secs = now_unix_secs.div_euclid(DAY_SECS).saturating_mul(DAY_SECS);
-    let oldest_unix_secs = today_unix_secs.saturating_sub(HISTORY_SECS);
+    let today_unix_secs = now_unix_secs / DAY_SECS * DAY_SECS;
+    let oldest_unix_secs = today_unix_secs - HISTORY_SECS;
     candles
         .iter()
         .filter(|candle| (oldest_unix_secs..today_unix_secs).contains(&candle.open_unix_secs))
@@ -321,7 +321,7 @@ mod tests {
 
     /// Every market there is a daily request for.
     fn market_count() -> usize {
-        Ticker::all().count().saturating_add(FiatCurrency::COUNT - 1)
+        Ticker::all().count() + FiatCurrency::COUNT - 1
     }
 
     #[derive(Debug, Default)]
@@ -443,7 +443,7 @@ mod tests {
         enabled.send_replace(true);
         timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
 
-        sleep(RETRY_DELAY.saturating_mul(4)).await;
+        sleep(RETRY_DELAY * 4).await;
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count());
         drop(enabled);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
@@ -458,7 +458,7 @@ mod tests {
         let (enabled, receiver) = watch::channel(true);
         let task = tokio::spawn(loader.run(receiver));
 
-        let waited = RETRY_DELAY.saturating_mul(3);
+        let waited = RETRY_DELAY * 3;
         timeout(waited, changes.wait_for(is_complete)).await.unwrap().unwrap();
         assert_eq!(
             fetch.call_count.load(Ordering::SeqCst),

@@ -95,7 +95,7 @@ impl WalletEngine {
         let flavor = spec.resolve_script(None, script)?;
         let mut attempt: u32 = 0;
         loop {
-            attempt = attempt.saturating_add(1);
+            attempt += 1;
             let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
             let used_paths =
                 rows.iter().filter(|row| row.script_kind == flavor).filter_map(|row| {
@@ -154,9 +154,9 @@ impl WalletEngine {
         let major = session.account();
         let mut attempt: u32 = 0;
         loop {
-            attempt = attempt.saturating_add(1);
+            attempt += 1;
             let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
-            let minor = next_minor(&rows, major)?;
+            let minor = next_minor(&rows, major);
             let address = entry.subaddress(account, major, minor)?;
             let new = NewAddress {
                 wallet_id: session.wallet_id(),
@@ -512,12 +512,12 @@ fn import_key(
 /// during recovery. `resolve_script` refuses a type the chain doesn't support.
 fn family_for(spec: &ChainSpec, script: Option<ScriptKind>) -> Result<PathTemplate, CoreError> {
     let Some(script) = script else {
-        return Ok(PathTemplate::parse(spec.default_path)?);
+        return Ok(PathTemplate::parse(spec.default_path));
     };
     spec.resolve_script(None, Some(script))?;
     match script.purpose() {
         Some(purpose) => Ok(PathTemplate::bip44(purpose, spec.slip44)),
-        None => Ok(PathTemplate::parse(spec.default_path)?),
+        None => Ok(PathTemplate::parse(spec.default_path)),
     }
 }
 
@@ -539,7 +539,7 @@ fn require_confirmation(confirmation: &str) -> Result<(), CoreError> {
 
 /// The lowest minor index under `major` with no row, so a removed subaddress is the next
 /// one handed out again.
-fn next_minor(rows: &[AddressRow], major: u32) -> Result<u32, CoreError> {
+fn next_minor(rows: &[AddressRow], major: u32) -> u32 {
     let taken: BTreeSet<u32> = rows
         .iter()
         .filter_map(|row| match row.source {
@@ -551,7 +551,7 @@ fn next_minor(rows: &[AddressRow], major: u32) -> Result<u32, CoreError> {
         .collect();
     (0..=u32::MAX)
         .find(|minor| !taken.contains(minor))
-        .ok_or_else(|| CoreError::internal_without_source("the subaddress range is exhausted"))
+        .expect("a wallet holds fewer than 2^32 subaddresses")
 }
 
 #[cfg(test)]
@@ -573,20 +573,20 @@ mod tests {
 
     #[test]
     fn the_first_subaddress_is_the_primary_one() {
-        assert_eq!(next_minor(&[], 0).ok(), Some(0));
+        assert_eq!(next_minor(&[], 0), 0);
     }
 
     #[test]
     fn the_lowest_gap_is_filled_first() {
         let rows = [subaddress(0), subaddress(1), subaddress(3)];
-        assert_eq!(next_minor(&rows, 0).ok(), Some(2));
+        assert_eq!(next_minor(&rows, 0), 2);
     }
 
     #[test]
     fn a_subaddress_of_another_account_takes_no_index() {
         let mut row = subaddress(7);
         row.source = KeySource::Subaddress { major: 1, minor: 7 };
-        assert_eq!(next_minor(&[row], 0).ok(), Some(0));
+        assert_eq!(next_minor(&[row], 0), 0);
     }
 
     #[test]

@@ -54,7 +54,7 @@ pub(crate) const fn paid_fee(
             minimum_zat: conventional_zat,
         });
     }
-    let maximum_zat = conventional_zat.saturating_mul(MAX_FEE_MULTIPLE);
+    let maximum_zat = conventional_zat * MAX_FEE_MULTIPLE;
     if chosen_zat > maximum_zat {
         return Err(ZcashError::FeeAboveMaximum { maximum_zat });
     }
@@ -71,13 +71,13 @@ pub(crate) fn conventional_fee(
     inputs: &[Utxo],
     outputs: &[&Script],
 ) -> Result<u64, ZcashError> {
-    let mut spent = Vec::with_capacity(inputs.len());
-    for coin in inputs {
-        spent.push(Spent {
-            outpoint: coin.outpoint()?,
-            coin: TxOut::new(zatoshis(coin.value_zat)?, script(&coin.address)?),
-        });
-    }
+    let spent: Vec<Spent> = inputs
+        .iter()
+        .map(|coin| Spent {
+            outpoint: coin.outpoint(),
+            coin: TxOut::new(zatoshis(coin.value_zat), script(&coin.address)),
+        })
+        .collect();
     let sized: Vec<TxOut> =
         outputs.iter().map(|script| TxOut::new(Zatoshis::ZERO, (*script).clone())).collect();
     FeeRule::standard()
@@ -119,8 +119,8 @@ mod tests {
     /// 150-byte P2PKH inputs and the outputs counted in 34-byte P2PKH outputs.
     #[test]
     fn the_fee_is_zip_317s_for_the_inputs_and_outputs_it_is_given() {
-        let recipient = script(RECIPIENT).unwrap();
-        let change = script(OWNER).unwrap();
+        let recipient = script(RECIPIENT);
+        let change = script(OWNER);
         for (count, fee_zat) in [(1, 10_000), (2, 10_000), (3, 15_000), (7, 35_000)] {
             let inputs = coins(OWNER, count);
             assert_eq!(
@@ -130,7 +130,7 @@ mod tests {
             );
         }
         assert_eq!(conventional_fee(HEIGHT, &coins(OWNER, 1), &[&recipient; 3]).unwrap(), 15_000);
-        let p2sh = script(SCRIPT_HASH).unwrap();
+        let p2sh = script(SCRIPT_HASH);
         assert_eq!(conventional_fee(HEIGHT, &coins(OWNER, 1), &[&p2sh]).unwrap(), 10_000);
     }
 
@@ -156,7 +156,7 @@ mod tests {
     /// ZIP 317 can't size a script-hash coin without its redeem script.
     #[test]
     fn a_coin_zip_317_cannot_size_is_refused_rather_than_priced_as_a_key_hash() {
-        let recipient = script(RECIPIENT).unwrap();
+        let recipient = script(RECIPIENT);
         let error = conventional_fee(HEIGHT, &coins(SCRIPT_HASH, 1), &[&recipient]).unwrap_err();
         assert!(matches!(error, ZcashError::Invalid(_)), "{error:?}");
     }

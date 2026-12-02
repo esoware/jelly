@@ -65,12 +65,8 @@ impl SolanaPayload {
 
     pub(crate) fn encode(&self) -> TxPayload {
         let asset = self.asset.key();
-        let width = HEADER_BYTES
-            .saturating_add(1)
-            .saturating_add(asset.len())
-            .saturating_add(1)
-            .saturating_add(self.recipient.len())
-            .saturating_add(self.message_bytes.len());
+        let width =
+            HEADER_BYTES + 1 + asset.len() + 1 + self.recipient.len() + self.message_bytes.len();
         let mut encoded = Vec::with_capacity(width);
         encoded.extend_from_slice(&MAGIC);
         encoded.extend_from_slice(&self.expiry_height.to_le_bytes());
@@ -148,9 +144,8 @@ impl SolanaPayload {
 }
 
 fn push_text(bytes: &mut Vec<u8>, text: &str) {
-    // Asset keys and base58 addresses are at most 44 bytes, so the length always
-    // fits in one byte.
-    bytes.push(u8::try_from(text.len()).unwrap_or(u8::MAX));
+    let length = u8::try_from(text.len()).expect("an asset key or an address fits a byte length");
+    bytes.push(length);
     bytes.extend_from_slice(text.as_bytes());
 }
 
@@ -236,7 +231,7 @@ mod tests {
         assert_eq!(decoded.message_bytes(), original.message_bytes());
         assert!(matches!(*decoded.message(), VersionedMessage::V0(_)));
         // A v0 message carries the version prefix in its first byte.
-        assert_eq!(decoded.message_bytes().first().copied(), Some(0x80));
+        assert_eq!(decoded.message_bytes()[0], 0x80);
     }
 
     #[test]
@@ -266,15 +261,15 @@ mod tests {
         let good = payload().encode().as_bytes().to_vec();
 
         let mut wrong_magic = good.clone();
-        if let Some(byte) = wrong_magic.first_mut() {
-            *byte = b'X';
-        }
+        wrong_magic[0] = b'X';
         assert!(matches!(SolanaPayload::decode(&wrong_magic), Err(SolanaError::Payload { .. })));
 
-        for truncated in [0usize, 4, 12, 20, 21] {
-            let short = good.get(..truncated).unwrap_or_default();
+        for truncated in [0, 4, 12, 20, 21] {
             assert!(
-                matches!(SolanaPayload::decode(short), Err(SolanaError::Payload { .. })),
+                matches!(
+                    SolanaPayload::decode(&good[..truncated]),
+                    Err(SolanaError::Payload { .. })
+                ),
                 "{truncated}"
             );
         }
@@ -299,13 +294,7 @@ mod tests {
     #[test]
     fn a_payload_with_an_empty_message_or_no_payer_is_refused() {
         let mut bytes = payload().encode().as_bytes().to_vec();
-        bytes.truncate(
-            HEADER_BYTES
-                .saturating_add(1)
-                .saturating_add("native:solana".len())
-                .saturating_add(1)
-                .saturating_add(PEER.to_string().len()),
-        );
+        bytes.truncate(HEADER_BYTES + 1 + "native:solana".len() + 1 + PEER.to_string().len());
         assert!(
             matches!(SolanaPayload::decode(&bytes), Err(SolanaError::Payload { .. })),
             "an empty message is not a message"

@@ -7,7 +7,7 @@ use jelly_core::{
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 use tokio::sync::broadcast;
 
-use crate::common::{self, Fallible, harness, harness_with, record};
+use crate::common::{self, harness, harness_with, record};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 
@@ -17,8 +17,8 @@ const fn asset() -> AssetId {
 
 #[tokio::test]
 async fn balance_updates_coalesce_to_the_latest_in_the_window() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("coalescing").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("coalescing").await;
     let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
     let mut events = harness.engine.subscribe();
     let sink = test_util::event_sink(&harness.engine);
@@ -45,8 +45,8 @@ async fn balance_updates_coalesce_to_the_latest_in_the_window() {
 
 #[tokio::test]
 async fn every_detected_transaction_survives_its_window() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("lossless").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("lossless").await;
     let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
     let mut events = harness.engine.subscribe();
     let sink = test_util::event_sink(&harness.engine);
@@ -69,10 +69,10 @@ async fn every_detected_transaction_survives_its_window() {
 async fn next_sightings(
     events: &mut broadcast::Receiver<WalletEvent>,
     count: usize,
-) -> Fallible<Vec<(&'static str, String)>> {
+) -> Vec<(&'static str, String)> {
     let mut sightings = Vec::new();
     while sightings.len() < count {
-        match events.recv().await? {
+        match events.recv().await.expect("an event") {
             WalletEvent::TxDetected(record) => {
                 sightings.push(("detected", record.txid.value().to_owned()));
             }
@@ -84,15 +84,15 @@ async fn next_sightings(
             | WalletEvent::SyncProgress(_) => {}
         }
     }
-    Ok(sightings)
+    sightings
 }
 
 /// A sync pass reads history it has already reported, and only the first sighting of
 /// a transaction is news, whether the repeat shares its window or comes later.
 #[tokio::test]
 async fn only_the_first_sighting_of_a_transaction_is_announced_as_detected() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("sightings").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("sightings").await;
     let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
     let mut events = harness.engine.subscribe();
     let sink = test_util::event_sink(&harness.engine);
@@ -100,28 +100,28 @@ async fn only_the_first_sighting_of_a_transaction_is_announced_as_detected() {
     sink.emit(WalletEvent::TxDetected(record(added.id, "seen"))).await;
     sink.emit(WalletEvent::TxDetected(record(added.id, "seen"))).await;
     assert_eq!(
-        next_sightings(&mut events, 2).await.unwrap(),
+        next_sightings(&mut events, 2).await,
         vec![("detected", String::from("seen")), ("updated", String::from("seen"))]
     );
 
     sink.emit(WalletEvent::TxDetected(record(added.id, "seen"))).await;
     sink.emit(WalletEvent::TxDetected(record(added.id, "new"))).await;
     assert_eq!(
-        next_sightings(&mut events, 2).await.unwrap(),
+        next_sightings(&mut events, 2).await,
         vec![("updated", String::from("seen")), ("detected", String::from("new"))]
     );
 }
 
 #[tokio::test]
 async fn a_rebroadcast_event_is_already_readable() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("ordered").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("ordered").await;
     let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
     let mut events = harness.engine.subscribe();
     let sink = test_util::event_sink(&harness.engine);
 
     sink.emit(WalletEvent::TxDetected(record(added.id, "ordered-1"))).await;
-    let txid = common::next_detected(&mut events).await.unwrap();
+    let txid = common::next_detected(&mut events).await;
     assert_eq!(txid, "ordered-1");
 
     let query = TxQuery { txid: Some(txid), ..Default::default() };
@@ -130,8 +130,8 @@ async fn a_rebroadcast_event_is_already_readable() {
 
 #[tokio::test]
 async fn a_confirmation_is_forwarded_without_a_row() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("confirming").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("confirming").await;
     let mut events = harness.engine.subscribe();
     let sink = test_util::event_sink(&harness.engine);
 
@@ -150,8 +150,8 @@ async fn a_confirmation_is_forwarded_without_a_row() {
 
 #[tokio::test]
 async fn an_evm_reorg_confirmation_clears_the_mined_position_from_history() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("reorg").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("reorg").await;
     for chain in [ChainId::Ethereum, ChainId::Bsc] {
         let added = harness.engine.add_address(chain, None, None).await.unwrap();
         let mut events = harness.engine.subscribe();
@@ -172,7 +172,7 @@ async fn an_evm_reorg_confirmation_clears_the_mined_position_from_history() {
         .await;
         let first_stored = harness.clock.now_secs().unwrap();
         sink.emit(WalletEvent::TxDetected(mined)).await;
-        assert_eq!(common::next_detected(&mut events).await.unwrap(), txid);
+        assert_eq!(common::next_detected(&mut events).await, txid);
         let query = TxQuery { chain: Some(chain), txid: Some(txid.clone()), ..TxQuery::default() };
         let page = harness.engine.list_txs(query.clone()).await.unwrap();
         let before = page.rows.first().unwrap();
@@ -198,7 +198,7 @@ async fn an_evm_reorg_confirmation_clears_the_mined_position_from_history() {
 
         let page = harness.engine.list_txs(query).await.unwrap();
         assert_eq!(page.rows.len(), 1);
-        let after = page.rows.first().unwrap();
+        let after = &page.rows[0];
         assert_eq!(
             (after.height, after.timestamp_unix_secs, after.confirmations),
             (None, Some(first_stored), 0),
@@ -210,8 +210,8 @@ async fn an_evm_reorg_confirmation_clears_the_mined_position_from_history() {
 
 #[tokio::test]
 async fn a_zcash_reorg_clears_the_orphaned_mined_position_from_history() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("reorg").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("reorg").await;
     let chain = ChainId::Zcash;
     let added = harness.engine.add_address(chain, None, None).await.unwrap();
     let mut events = harness.engine.subscribe();
@@ -226,7 +226,7 @@ async fn a_zcash_reorg_clears_the_orphaned_mined_position_from_history() {
     );
     let mined = transfer.clone().confirmed_at(100, Some(1_700_000_000), 110).build();
     sink.emit(WalletEvent::TxDetected(mined)).await;
-    assert_eq!(common::next_detected(&mut events).await.unwrap(), txid);
+    assert_eq!(common::next_detected(&mut events).await, txid);
 
     sink.emit(WalletEvent::TxConfirmed(TxConfirmation {
         txid: TxId::new(chain, &txid),
@@ -263,8 +263,8 @@ async fn a_full_sink_drops_and_counts() {
         event_flush: Duration::from_secs(30),
         ..test_util::config()
     };
-    let harness = harness_with(tiny).await.unwrap();
-    harness.seed_wallet("full").await.unwrap();
+    let harness = harness_with(tiny).await;
+    harness.seed_wallet("full").await;
     let sink = test_util::event_sink(&harness.engine);
 
     assert_eq!(test_util::dropped_events(&harness.engine), 0);

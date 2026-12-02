@@ -52,7 +52,7 @@ pub(crate) fn parse_hex(field: &'static str, text: &str) -> Result<Vec<u8>, EvmE
 pub(crate) fn scale_pct(field: &'static str, value: u128, pct: u64) -> Result<u128, EvmError> {
     value
         .checked_mul(u128::from(pct))
-        .and_then(|scaled| scaled.checked_div(100))
+        .map(|scaled| scaled / 100)
         .ok_or(EvmError::FeeOverflow { field })
 }
 

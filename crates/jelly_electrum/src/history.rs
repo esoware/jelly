@@ -28,7 +28,9 @@ impl Confirmation {
     /// that spell unconfirmed differently still agree on the history digest.
     fn wire_height(self) -> i32 {
         match self {
-            Self::Confirmed { height } => i32::try_from(height).unwrap_or(i32::MAX),
+            Self::Confirmed { height } => {
+                i32::try_from(height).expect("a confirmed height arrives as a positive i32")
+            }
             Self::Mempool { has_unconfirmed_parents: false } => 0,
             Self::Mempool { has_unconfirmed_parents: true } => -1,
         }

@@ -131,13 +131,10 @@ impl AppState {
     pub(crate) async fn services(&self) -> Result<Arc<Services>, IpcError> {
         let mut phases = self.phases();
         let settle = async {
-            match phases.wait_for(Phase::is_terminal).await.as_deref() {
-                Ok(Phase::Ready(services)) => Ok(Arc::clone(services)),
-                Ok(Phase::Failed { error, .. }) => Err(error.clone()),
-                // Unreachable: `self` holds the sender, and only a terminal phase ends the wait.
-                Ok(Phase::Starting) | Err(_) => {
-                    Err(IpcError::internal("Jelly did not finish starting."))
-                }
+            match *phases.wait_for(Phase::is_terminal).await.expect("self holds the sender") {
+                Phase::Ready(ref services) => Ok(Arc::clone(services)),
+                Phase::Failed { ref error, .. } => Err(error.clone()),
+                Phase::Starting => unreachable!("only a terminal phase ends the wait"),
             }
         };
         timeout(READY_WAIT, settle).await.unwrap_or_else(|_| Err(IpcError::starting()))

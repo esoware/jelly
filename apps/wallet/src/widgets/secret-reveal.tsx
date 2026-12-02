@@ -80,7 +80,7 @@ export function SecretRevealDialog({
 
   useEffect(() => {
     if (secret === null) {
-      return undefined
+      return
     }
     const deadlineMs = Date.now() + AUTO_CLEAR_SECONDS * MS_PER_SECOND
     const handle = setInterval(() => {

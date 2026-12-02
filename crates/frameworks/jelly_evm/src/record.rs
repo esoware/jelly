@@ -174,10 +174,10 @@ impl Moved {
         let (direction, amount, counterparty) =
             match (self.received.cmp(&self.sent), self.sender, self.recipient) {
                 (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => {
-                    (TxDirection::Incoming, self.received.abs_diff(self.sent), sender)
+                    (TxDirection::Incoming, self.received - self.sent, sender)
                 }
                 (Ordering::Less, _, recipient) | (Ordering::Equal, None, recipient @ Some(_)) => {
-                    (TxDirection::Outgoing, self.received.abs_diff(self.sent), recipient)
+                    (TxDirection::Outgoing, self.sent - self.received, recipient)
                 }
                 (Ordering::Equal, None, None) if self.is_creation => {
                     (TxDirection::Outgoing, 0, None)
@@ -407,22 +407,22 @@ mod tests {
     use super::*;
     use crate::fixtures::{POLYGON, address, token_table, watched};
 
-    fn transfer_log(from: Address, to: Address, value: u128, index: u64) -> LogEntry {
+    fn transfer_log(from: Address, to: Address, value: u128, index: u8) -> LogEntry {
         LogEntry {
             address: token_table().contracts()[0],
             topics: vec![abi::TRANSFER_TOPIC, from.into_word(), to.into_word()],
             data: Bytes::from(U256::from(value).to_be_bytes::<32>().to_vec()),
             block_number: Some(100),
             block_timestamp: Some(1_700_000_000),
-            transaction_hash: Some(B256::repeat_byte(index.to_le_bytes()[0])),
-            log_index: Some(index),
+            transaction_hash: Some(B256::repeat_byte(index)),
+            log_index: Some(index.into()),
             removed: false,
         }
     }
 
     /// Bor's log of a native movement, with zeroed balance words, in the same
     /// transaction as [`transfer_log`] at the same `index`.
-    fn native_log(from: Address, to: Address, value: u128, index: u64) -> LogEntry {
+    fn native_log(from: Address, to: Address, value: u128, index: u8) -> LogEntry {
         let mut data = U256::from(value).to_be_bytes::<32>().to_vec();
         data.extend([0u8; 4 * 32]);
         LogEntry {
@@ -441,7 +441,7 @@ mod tests {
     const POL: AssetId = AssetId::Native(ChainId::Polygon);
 
     fn polygon_tokens() -> TokenTable {
-        TokenTable::for_params(&POLYGON).expect("the registry parses")
+        TokenTable::for_params(&POLYGON)
     }
 
     fn native_row(hash: u8, from: Address, to: Option<Address>, value: u128) -> NativeRow {
@@ -496,11 +496,11 @@ mod tests {
         let logs = vec![transfer_log(address(1), address(2), 500, 7)];
         let records = of_logs(&token_table(), None, &members, &logs, 100);
         assert_eq!(records.len(), 2);
-        let sender = records.first().expect("the sending row");
+        let sender = &records[0];
         assert_eq!(sender.address_id, 1);
         assert_eq!(sender.direction, TxDirection::Outgoing);
         assert_eq!(sender.counterparty.as_deref(), Some(address(2).to_string().as_str()));
-        let receiver = records.get(1).expect("the receiving row");
+        let receiver = &records[1];
         assert_eq!(receiver.address_id, 2);
         assert_eq!(receiver.direction, TxDirection::Incoming);
         assert_eq!(receiver.amount.base_units(), 500);
@@ -516,7 +516,7 @@ mod tests {
         let log = transfer_log(address(1), address(1), 5, 3);
         let records = of_logs(&token_table(), None, &members, &[log.clone(), log], 100);
         assert_eq!(records.len(), 1);
-        assert_eq!(records.first().map(|record| record.direction), Some(TxDirection::SelfTransfer));
+        assert_eq!(records[0].direction, TxDirection::SelfTransfer);
     }
 
     #[test]
@@ -547,7 +547,7 @@ mod tests {
         refunded.transaction_hash = paid.transaction_hash;
         let records = of_logs(&token_table(), None, &members, &[paid, refunded], 100);
         assert_eq!(records.len(), 1, "{records:?}");
-        let record = records.first().expect("the one record");
+        let record = &records[0];
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.amount.base_units(), 2_000_000);
         assert_eq!(record.counterparty.as_deref(), Some(address(3).to_string().as_str()));
@@ -570,7 +570,7 @@ mod tests {
         real.transaction_hash = paid.transaction_hash;
         let records = of_logs(&token_table(), None, &members, &[paid, real], 100);
         assert_eq!(records.len(), 1, "{records:?}");
-        let record = records.first().expect("the real transfer");
+        let record = &records[0];
         assert_eq!(record.amount.base_units(), 700);
         assert_eq!(
             record.counterparty.as_deref(),
@@ -598,7 +598,7 @@ mod tests {
 
         let natives = native_records(&[own], &[]);
         assert_eq!(
-            natives.first().and_then(|record| record.fee).map(Amount::base_units),
+            natives[0].fee.map(Amount::base_units),
             Some(210_000),
             "the owner's own call still records its fee on the native row"
         );
@@ -627,7 +627,7 @@ mod tests {
         let logs = [native_log(address(2), address(1), 7_000, 3)];
         let records = of_logs(&polygon_tokens(), Some(POL), &members, &logs, 100);
         assert_eq!(records.len(), 1, "{records:?}");
-        let record = records.first().expect("the record");
+        let record = &records[0];
         assert_eq!(record.asset, POL);
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.amount.base_units(), 7_000);
@@ -681,7 +681,7 @@ mod tests {
         let refund = internal_row(9, address(2), Some(address(1)), 300);
         let records = native_records(&[sent], &[refund]);
         assert_eq!(records.len(), 1, "one transaction is one stored row: {records:?}");
-        let record = records.first().expect("the record");
+        let record = &records[0];
         assert_eq!(record.direction, TxDirection::Outgoing);
         assert_eq!(record.amount.base_units(), 700);
         assert_eq!(record.fee.map(Amount::base_units), Some(210_000));
@@ -696,7 +696,7 @@ mod tests {
         let second = internal_row(4, address(3), Some(address(1)), 250);
         let records = native_records(&[], &[payout, second]);
         assert_eq!(records.len(), 1, "{records:?}");
-        let record = records.first().expect("the record");
+        let record = &records[0];
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.amount.base_units(), 750);
         assert_eq!(record.fee, None, "whoever called the contract paid for the gas");
@@ -718,7 +718,7 @@ mod tests {
         let inside = internal_row(5, address(2), Some(address(1)), 300);
         let records = native_records(&[reverted], &[inside]);
         assert_eq!(records.len(), 1, "{records:?}");
-        let record = records.first().expect("the failed send");
+        let record = &records[0];
         assert_eq!(record.outcome, TxOutcome::Failed);
         assert_eq!(record.amount.base_units(), 0, "a failed transaction moved nothing");
         assert_eq!(record.fee.map(Amount::base_units), Some(210_000), "and still paid its fee");
@@ -728,13 +728,13 @@ mod tests {
     #[test]
     fn a_contract_creation_is_outgoing_to_nobody_and_a_send_to_itself_is_a_self_transfer() {
         let created = native_records(&[native_row(6, address(1), None, 0)], &[]);
-        let record = created.first().expect("the creation");
+        let record = &created[0];
         assert_eq!(record.direction, TxDirection::Outgoing);
         assert_eq!(record.counterparty, None);
         assert_eq!(record.fee.map(Amount::base_units), Some(210_000));
 
         let itself = native_records(&[native_row(7, address(1), Some(address(1)), 40)], &[]);
-        let record = itself.first().expect("the self-transfer");
+        let record = &itself[0];
         assert_eq!(record.direction, TxDirection::SelfTransfer);
         assert_eq!(record.amount.base_units(), 40);
     }

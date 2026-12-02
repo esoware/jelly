@@ -13,7 +13,7 @@ use jelly_net::{Endpoint, EndpointOrigin, HealthClass, NetError};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
-use crate::common::{Fallible, deps, offline_config};
+use crate::common::{deps, offline_config};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 const TRANSPORT: Transport = Transport::ElectrumSsl;
@@ -30,14 +30,15 @@ fn manual_clock() -> Arc<FakeClock> {
 }
 
 /// The URLs a pool on `chain` and `transport` walks, in configured order.
-fn rotation(services: &Services, chain: ChainId, transport: Transport) -> Fallible<Vec<String>> {
-    Ok(services
+fn rotation(services: &Services, chain: ChainId, transport: Transport) -> Vec<String> {
+    services
         .network()
         .registry()
-        .enabled(chain, transport)?
+        .enabled(chain, transport)
+        .expect("the registry reads")
         .iter()
         .map(|endpoint| endpoint.url().to_owned())
-        .collect())
+        .collect()
 }
 
 #[tokio::test]
@@ -45,21 +46,21 @@ async fn a_reload_replaces_the_whole_rotation() {
     let directory = tempfile::tempdir().unwrap();
     let services = Services::start(offline_config(), deps(directory.path())).await.unwrap();
     let engine = services.engine().unwrap();
-    let shipped_urls = rotation(&services, CHAIN, TRANSPORT).unwrap();
+    let shipped_urls = rotation(&services, CHAIN, TRANSPORT);
     let curated = shipped_urls.first().cloned().unwrap();
 
     engine.add_endpoint(CHAIN, MY_NODE_URL.to_owned(), "my node".to_owned()).await.unwrap();
     engine.set_endpoint_enabled(CHAIN, curated.clone(), false).await.unwrap();
     services.endpoints_changed().await.unwrap();
 
-    let edited_urls = rotation(&services, CHAIN, TRANSPORT).unwrap();
+    let edited_urls = rotation(&services, CHAIN, TRANSPORT);
     assert!(edited_urls.iter().any(|url| url == MY_NODE_URL), "{edited_urls:?}");
     assert!(!edited_urls.contains(&curated), "{edited_urls:?}");
 
     engine.delete_endpoint(CHAIN, MY_NODE_URL.to_owned()).await.unwrap();
     engine.delete_endpoint(CHAIN, curated).await.unwrap();
     services.endpoints_changed().await.unwrap();
-    assert_eq!(rotation(&services, CHAIN, TRANSPORT).unwrap(), shipped_urls);
+    assert_eq!(rotation(&services, CHAIN, TRANSPORT), shipped_urls);
 
     drop(engine);
     services.shutdown().await;
@@ -83,7 +84,7 @@ async fn an_override_carries_its_whole_row_into_the_rotation() {
     assert_eq!(mine.endpoint.origin(), EndpointOrigin::Pinned);
     assert!(mine.is_enabled);
     assert_eq!(
-        rotation(&services, CHAIN, TRANSPORT).unwrap().first().map(String::as_str),
+        rotation(&services, CHAIN, TRANSPORT).first().map(String::as_str),
         Some(MY_NODE_URL)
     );
 
@@ -104,7 +105,7 @@ async fn a_stored_plaintext_override_joins_the_rotation() {
         .unwrap();
     services.endpoints_changed().await.unwrap();
 
-    let urls = rotation(&services, ChainId::Solana, Transport::HttpJsonrpc).unwrap();
+    let urls = rotation(&services, ChainId::Solana, Transport::HttpJsonrpc);
     assert!(urls.iter().any(|url| url == plaintext), "{urls:?}");
 
     services.shutdown().await;

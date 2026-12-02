@@ -6,8 +6,7 @@ use jelly_core::{
 use jelly_electrum::ElectrumError;
 use jelly_net::{NetError, Outcome};
 
-/// No arithmetic wraps: a checked step reports [`UtxoError::Overflow`], and any other
-/// saturates. No variant carries a secret.
+/// No variant carries a secret.
 ///
 /// Electrum and network failures are kept whole, not flattened into strings, so the
 /// pool's classifier and the domain error can match on them. Every endpoint inside is
@@ -117,10 +116,6 @@ pub enum UtxoError {
         #[source]
         source: Box<Self>,
     },
-    /// The server doesn't have the transaction. Unreachable while the Electrum
-    /// client refuses a short batch, but handled anyway.
-    #[error("the server does not have {txid}")]
-    UnknownTx { txid: Txid },
     /// An address form the chain's table refuses by name, such as a Litecoin MWEB
     /// address. It has no output script to pay and no scripthash to watch, so it's
     /// invalid input rather than a gap in this build, and the table's message reaches
@@ -238,7 +233,6 @@ impl UtxoError {
             | Self::Key(_)
             | Self::Cursor(_)
             | Self::UnreadableState
-            | Self::UnknownTx { .. }
             | Self::RefusedAddress { .. }
             | Self::ForeignAsset { .. }
             | Self::ForeignChain { .. }
@@ -261,9 +255,7 @@ impl UtxoError {
         match *self {
             Self::Electrum(ref inner) => inner.kind(),
             Self::Net(ref inner) => inner.kind(),
-            Self::Server { .. } | Self::UnknownTx { .. } | Self::OriginalOverspends { .. } => {
-                FailureKind::Protocol
-            }
+            Self::Server { .. } | Self::OriginalOverspends { .. } => FailureKind::Protocol,
             Self::InsufficientFunds { .. }
             | Self::Overflow { .. }
             | Self::AboveMaxMoney { .. }
@@ -313,10 +305,7 @@ impl UtxoError {
     const fn outcome(&self) -> Outcome {
         match *self {
             Self::Electrum(ref inner) => inner.outcome(),
-            Self::Net(_)
-            | Self::Server { .. }
-            | Self::UnknownTx { .. }
-            | Self::OriginalOverspends { .. } => Outcome::Rotate,
+            Self::Net(_) | Self::Server { .. } | Self::OriginalOverspends { .. } => Outcome::Rotate,
             Self::InsufficientFunds { .. }
             | Self::Overflow { .. }
             | Self::AboveMaxMoney { .. }
@@ -385,7 +374,6 @@ impl UtxoError {
             error @ Self::Overflow { .. } => ChainError::internal("utxo arithmetic", error),
             error @ (Self::InvalidTip { .. }
             | Self::Server { .. }
-            | Self::UnknownTx { .. }
             | Self::OriginalOverspends { .. }
             | Self::UnpricedDescendant { .. }) => ChainError::rpc(error),
             error @ (Self::NoBumpMethod { .. }

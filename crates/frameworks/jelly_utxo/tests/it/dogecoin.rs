@@ -37,10 +37,10 @@ fn rate(rate: FeeRate) -> String {
 
 #[tokio::test]
 async fn a_wallet_syncs_through_merge_mined_headers() {
-    let harness = Harness::new(Setup::on(&DOGECOIN)).unwrap();
-    let wallet = Wallet::new(&DOGECOIN, KIND, &[FUNDING_KOINU]).unwrap();
+    let harness = Harness::new(Setup::on(&DOGECOIN));
+    let wallet = Wallet::new(&DOGECOIN, KIND, &[FUNDING_KOINU]);
     wallet.ledger().serve(&harness);
-    let merge_mined = header_vector("dogecoin5000000").unwrap();
+    let merge_mined = header_vector("dogecoin5000000");
     harness
         .serve(Method::HeadersSubscribe, &format!(r#"{{"height":{TIP},"hex":"{merge_mined}"}}"#));
     harness.serve(Method::BlockHeader, &quoted(&merge_mined));
@@ -58,7 +58,7 @@ async fn a_wallet_syncs_through_merge_mined_headers() {
 /// estimators are never asked, because they swing by two orders of magnitude.
 #[tokio::test]
 async fn the_normal_level_pays_the_recommended_rate_without_asking_a_server() {
-    let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await.unwrap();
+    let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
     harness.serve(Method::EstimateFee, "1.63426479");
     harness.forget_calls();
     let request = TxRequestBuilder::new(
@@ -76,7 +76,7 @@ async fn the_normal_level_pays_the_recommended_rate_without_asking_a_server() {
     }
 
     let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-    let payload = payload(&unsigned).unwrap();
+    let payload = payload(&unsigned);
     assert_eq!(unsigned.preview.fee, payload.fee);
     assert_eq!(payload.fee, sats(FEE_KOINU));
     let detail = |label: &str| {
@@ -91,7 +91,7 @@ async fn the_normal_level_pays_the_recommended_rate_without_asking_a_server() {
 /// below is refused before it's built.
 #[tokio::test]
 async fn a_rate_below_the_recommendation_is_slow_and_below_the_relay_floor_is_refused() {
-    let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await.unwrap();
+    let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
     let slow = harness
         .adapter
         .build_tx(&harness.request(
@@ -121,7 +121,7 @@ async fn a_rate_below_the_recommendation_is_slow_and_below_the_relay_floor_is_re
 /// goes to the fee.
 #[tokio::test]
 async fn an_output_below_the_soft_dust_limit_is_never_written() {
-    let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await.unwrap();
+    let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
     let error = harness
         .adapter
         .build_tx(&harness.request(wallet.theirs.address(), DUST_KOINU - 1, "1000"))
@@ -135,14 +135,14 @@ async fn an_output_below_the_soft_dust_limit_is_never_written() {
         .expect("exactly the soft dust limit");
 
     // Leave half the dust limit as change, which no node would take for free.
-    let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await.unwrap();
-    let almost_all = FUNDING_KOINU - FEE_KOINU - DUST_KOINU.div_euclid(2);
+    let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
+    let almost_all = FUNDING_KOINU - FEE_KOINU - DUST_KOINU / 2;
     let unsigned = harness
         .adapter
         .build_tx(&harness.request(wallet.theirs.address(), almost_all, "1000"))
         .await
         .unwrap();
-    let payload = payload(&unsigned).unwrap();
+    let payload = payload(&unsigned);
     assert_eq!(payload.tx.output.len(), 1, "no change output");
     assert!(payload.donated > Amount::ZERO);
     assert!(
@@ -160,7 +160,7 @@ async fn an_output_below_the_soft_dust_limit_is_never_written() {
 /// bumped, and the replacement keeps paying the same recipient.
 #[tokio::test]
 async fn a_dogecoin_payment_can_be_replaced_at_a_higher_rate() {
-    let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await.unwrap();
+    let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
     let unsigned = harness
         .adapter
         .build_tx(&harness.request(
@@ -171,20 +171,20 @@ async fn a_dogecoin_payment_can_be_replaced_at_a_higher_rate() {
         .await
         .unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
-    let original = decode(signed.raw.as_bytes()).unwrap();
+    let original = decode(signed.raw.as_bytes());
     assert!(original.input.iter().all(|txin| txin.sequence.is_rbf()));
 
     harness.queue_transactions(from_ref(&original));
     harness.queue_transactions(from_ref(&wallet.payment));
     let bump = harness.adapter.fee_bump().expect("dogecoin replaces");
     let replacement = bump.build_bump(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
-    let after = payload(&replacement).unwrap();
-    let before = payload(&unsigned).unwrap();
+    let after = payload(&replacement);
+    let before = payload(&unsigned);
     assert_eq!(after.replaces.map(|txid| txid.to_string()).as_deref(), Some(signed.txid.value()));
     assert_eq!(after.to, wallet.theirs.address());
     assert_eq!(replacement.preview.amount, sats(PAYMENT_KOINU));
     assert!(after.fee > before.fee);
-    assert!(after.tx.output.get(usize::try_from(CHANGE_VOUT).unwrap()).is_some());
+    assert!(after.tx.output.get(CHANGE_VOUT as usize).is_some());
     // A replacement at the normal level pays the recommended rate, which miners include.
     assert!(after.fee >= sats(FEE_KOINU), "{}", after.fee);
 }
@@ -193,11 +193,11 @@ async fn a_dogecoin_payment_can_be_replaced_at_a_higher_rate() {
 #[tokio::test]
 async fn a_coinbase_output_waits_two_hundred_forty_blocks() {
     for (confirmations, is_spendable) in [(150u32, false), (239, false), (240, true)] {
-        let harness = Harness::new(Setup::on(&DOGECOIN)).unwrap();
-        let ours = harness.key(KIND, 1).unwrap();
-        let theirs = harness.key(KIND, 2).unwrap();
+        let harness = Harness::new(Setup::on(&DOGECOIN));
+        let ours = harness.key(KIND, 1);
+        let theirs = harness.key(KIND, 2);
         let coinbase = coinbase_paying(ours.script_pubkey(), FUNDING_KOINU, Version::ONE);
-        let mined = TIP.saturating_add(1).saturating_sub(confirmations);
+        let mined = TIP + 1 - confirmations;
         Ledger::new()
             .confirmed(&coinbase, mined)
             .unspent(&coinbase, 0, FUNDING_KOINU, mined)

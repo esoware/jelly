@@ -1,21 +1,69 @@
 @reference "@/styles/index.css";
 
+@property --stack-y {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --stack-scale {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+
+@property --stack-shift-x {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --stack-shift-y {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --stack-opacity {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+
+@property --toast-swipe-movement-x {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --toast-swipe-movement-y {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
 @layer components {
   .toast-root {
     --stack-gap: --spacing(2);
     --stack-peek: --spacing(2);
-    --stack-scale: max(0, 1 - var(--toast-index) * 0.05);
+    --stack-shrink: max(0, 1 - var(--toast-index) * 0.05);
+    --stack-scale: var(--stack-shrink);
     --stack-height: var(--toast-frontmost-height, var(--toast-height));
     --stack-y: calc(
-      var(--toast-index) * var(--stack-peek) * -1 - (1 - var(--stack-scale)) *
+      var(--toast-index) * var(--stack-peek) * -1 - (1 - var(--stack-shrink)) *
         var(--stack-height, 0px)
     );
     --stack-shift-x: 0px;
     --stack-shift-y: 0px;
+    --stack-opacity: 1;
 
+    opacity: var(--stack-opacity);
     transform: translateX(calc(var(--toast-swipe-movement-x) + var(--stack-shift-x)))
       translateY(calc(var(--stack-y) + var(--toast-swipe-movement-y) + var(--stack-shift-y)))
       scale(var(--stack-scale));
+    transition-property:
+      --stack-y, --stack-scale, --stack-shift-x, --stack-shift-y, --stack-opacity,
+      --toast-swipe-movement-x, --toast-swipe-movement-y, height;
 
     &[data-expanded] {
       --stack-scale: 1;
@@ -25,6 +73,12 @@
     &[data-starting-style],
     &[data-ending-style] {
       --stack-shift-y: 100%;
+    }
+
+    &[data-starting-style],
+    &[data-ending-style],
+    &[data-limited] {
+      --stack-opacity: 0;
     }
 
     &[data-ending-style][data-swipe-direction="right"] {

@@ -14,8 +14,7 @@
   --*: initial;
 
   --color-canvas: oklch(20.9% 0 0);
-  --color-overlay: oklch(29.7% 0 0 / 90%);
-  --color-scrim: oklch(0% 0 0 / 20%);
+  --color-scrim: oklch(0% 0 0 / 30%);
 
   --color-surface: oklch(100% 0 0 / 5%);
   --color-hover: oklch(100% 0 0 / 8%);
@@ -95,7 +94,6 @@
   --container-page: calc(var(--container-xl) - var(--spacing) * 8);
 
   --blur-sm: 8px;
-  --blur-lg: 24px;
 
   --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
   --ease-enter: cubic-bezier(0.19, 1, 0.22, 1);

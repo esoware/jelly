@@ -44,11 +44,6 @@ impl Amount {
     }
 
     #[must_use]
-    pub const fn saturating_add(self, other: Self) -> Self {
-        Self(self.0.saturating_add(other.0))
-    }
-
-    #[must_use]
     pub const fn saturating_sub(self, other: Self) -> Self {
         Self(self.0.saturating_sub(other.0))
     }
@@ -102,7 +97,7 @@ impl<'de> Deserialize<'de> for Amount {
 pub enum DecimalError {
     #[error("Enter a value.")]
     Empty,
-    #[error("Enter a digit at position {}.", position.saturating_add(1))]
+    #[error("Enter a digit at position {}.", position + 1)]
     InvalidDigit { position: usize },
     #[error("Use only one decimal point.")]
     MultipleDecimalPoints,
@@ -142,7 +137,7 @@ impl FeeRate {
     }
 
     pub fn format_sat_per_vb(self) -> String {
-        let milli_vb = u128::from(self.0).saturating_mul(Self::MILLI_VB_PER_KWU);
+        let milli_vb = u128::from(self.0) * Self::MILLI_VB_PER_KWU;
         decimal_text(milli_vb, Self::VBYTE_SCALE)
     }
 
@@ -158,9 +153,9 @@ impl FeeRate {
 /// Renders `units` as a decimal with `scale` fraction places, trailing fraction zeros
 /// removed.
 fn decimal_text(units: u128, scale: usize) -> String {
-    let width = scale.saturating_add(1);
+    let width = scale + 1;
     let digits = format!("{units:0>width$}");
-    let (integer_part, fraction_part) = digits.split_at(digits.len().saturating_sub(scale));
+    let (integer_part, fraction_part) = digits.split_at(digits.len() - scale);
     let fraction_part = fraction_part.trim_end_matches('0');
     if fraction_part.is_empty() {
         integer_part.to_owned()
@@ -195,9 +190,9 @@ fn scaled_units(text: &str, scale: usize) -> Result<u128, DecimalError> {
     if fraction_part.len() > scale {
         return Err(DecimalError::TooPrecise { max: scale, got: fraction_part.len() });
     }
-    let mut digits = String::with_capacity(integer_part.len().saturating_add(scale));
+    let mut digits = String::with_capacity(integer_part.len() + scale);
     digits.push_str(integer_part);
     digits.push_str(fraction_part);
-    digits.extend(repeat_n('0', scale.saturating_sub(fraction_part.len())));
+    digits.extend(repeat_n('0', scale - fraction_part.len()));
     digits.parse::<u128>().map_err(|_| DecimalError::Overflow)
 }

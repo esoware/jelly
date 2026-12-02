@@ -48,10 +48,8 @@ pub fn assert_redacted(what: &str, input: &str, error: &(impl fmt::Display + fmt
 
 #[track_caller]
 pub fn assert_rejected_without_leak<T>(what: &str, input: &str, result: Result<T, KeyError>) {
-    assert!(result.is_err(), "{what}: expected a rejection");
-    if let Err(error) = result {
-        assert_redacted(what, input, &error);
-    }
+    let Err(error) = result else { panic!("{what}: expected a rejection") };
+    assert_redacted(what, input, &error);
 }
 
 pub fn records(events: &[WalletEvent]) -> Vec<TxRecord> {
@@ -193,12 +191,12 @@ impl ControlledCursorStore {
         self.scan_reads.load(Ordering::SeqCst)
     }
 
-    pub async fn commit(&self) -> Result<(), CoreError> {
-        self.commit_prefix(usize::MAX).await
+    pub async fn commit(&self) {
+        self.commit_prefix(usize::MAX).await;
     }
 
     /// Commits the oldest `count` advances and leaves the rest queued.
-    pub async fn commit_prefix(&self, count: usize) -> Result<(), CoreError> {
+    pub async fn commit_prefix(&self, count: usize) {
         let queued: Vec<_> = {
             let mut queued = self.queued.lock();
             let count = count.min(queued.len());
@@ -206,10 +204,12 @@ impl ControlledCursorStore {
         };
         for (discards_at_read, row) in queued {
             if discards_at_read == self.discards.load(Ordering::SeqCst) {
-                self.committed.advance(row.scope, row.stream, row.cursor).await?;
+                self.committed
+                    .advance(row.scope, row.stream, row.cursor)
+                    .await
+                    .expect("the memory store takes every advance");
             }
         }
-        Ok(())
     }
 
     pub fn discard(&self) {
@@ -311,7 +311,7 @@ impl MemoryCursorStore {
     }
 
     pub fn len(&self) -> usize {
-        self.scans.lock().len().saturating_add(self.reservations.lock().len())
+        self.scans.lock().len() + self.reservations.lock().len()
     }
 
     pub fn is_empty(&self) -> bool {

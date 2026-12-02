@@ -13,7 +13,6 @@ use crate::window::{WINDOW_CONTROLS, WindowBackdrop, WindowControls};
 /// explorer templates use `{index}`, `{txid}`, and `{address}` placeholders.
 #[derive(Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
-#[expect(clippy::struct_excessive_bools, reason = "independent capability flags")]
 pub(crate) struct ChainMeta {
     chain: ChainId,
     name: &'static str,

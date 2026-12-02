@@ -149,10 +149,7 @@ async fn native_transfer(
         }
     };
 
-    let needed = built
-        .amount
-        .checked_add(u128::from(built.cost.burn_sun))
-        .ok_or(TronError::Overflow { what: "a transfer total" })?;
+    let needed = built.amount + u128::from(built.cost.burn_sun);
     if needed > u128::from(common.trx_balance_sun) {
         return Err(TronError::InsufficientFunds {
             asset: common.asset,
@@ -280,23 +277,18 @@ fn settle_send_max(common: &Common, header: &Header, charge: &Charge) -> Result<
         let priced = build(widest)?;
         let burn = priced.cost.burn_sun;
         // A varint carries seven bits a byte, and a zero amount is never sent.
-        let significant_bits = u64::BITS.saturating_sub(widest.leading_zeros());
-        let narrowest = significant_bits
-            .saturating_sub(1)
-            .checked_div(7)
-            .and_then(|extra_bytes| 1u64.checked_shl(extra_bytes.saturating_mul(7)))
-            .ok_or(TronError::Overflow { what: "a send-max amount" })?;
+        let narrowest = 1u64 << (widest.max(1).ilog2() / 7 * 7);
         if let Some(affordable) = balance.checked_sub(burn).filter(|amount| *amount >= narrowest) {
             return if affordable >= widest { Ok(priced) } else { build(affordable) };
         }
-        let Some(narrower) = narrowest.checked_sub(1).filter(|amount| *amount > 0) else {
+        if narrowest == 1 {
             return Err(TronError::InsufficientFunds {
                 asset: common.asset,
-                needed: Amount::from_base_units(u128::from(burn).saturating_add(1)),
+                needed: Amount::from_base_units(u128::from(burn) + 1),
                 available: Amount::from(balance),
             });
-        };
-        widest = narrower;
+        }
+        widest = narrowest - 1;
     }
 }
 
@@ -341,7 +333,7 @@ mod tests {
         let settled =
             settle_send_max(&common, &header(), &charge(&common, false)).expect("it settles");
         assert_eq!(settled.cost.bandwidth.source, BandwidthSource::Burned);
-        let spent = settled.amount.checked_add(u128::from(settled.cost.burn_sun)).expect("a total");
+        let spent = settled.amount + u128::from(settled.cost.burn_sun);
         assert_eq!(spent, 100_000_000, "the settled amount plus the burn is the whole balance");
         assert_eq!(
             raw::bandwidth_points(&settled.raw).expect("points"),
@@ -369,10 +361,9 @@ mod tests {
             let common = common(balance, resources(600, 0, 0));
             let settled =
                 settle_send_max(&common, &header(), &charge(&common, false)).expect("it settles");
-            let spent =
-                settled.amount.checked_add(u128::from(settled.cost.burn_sun)).expect("a total");
+            let spent = settled.amount + u128::from(settled.cost.burn_sun);
             assert!(spent <= u128::from(balance), "overspent at {balance}");
-            let left = u128::from(balance).saturating_sub(spent);
+            let left = u128::from(balance) - spent;
             assert!(left <= u128::from(price), "left {left} behind at {balance}");
         }
     }
@@ -396,22 +387,22 @@ mod tests {
                 .expect("a transfer builds");
             raw::bandwidth_points(&raw).expect("points")
         };
-        let short_points = points(BOUNDARY.saturating_sub(1));
+        let short_points = points(BOUNDARY - 1);
         assert!(points(BOUNDARY) > short_points, "the wider amount costs one more byte");
-        let balance = BOUNDARY.saturating_add(500);
-        let common = common(balance, resources(600u64.saturating_sub(short_points), 0, 0));
+        let balance = BOUNDARY + 500;
+        let common = common(balance, resources(600 - short_points, 0, 0));
 
         let settled =
             settle_send_max(&common, &header(), &charge(&common, false)).expect("it settles");
-        let spent = settled.amount.checked_add(u128::from(settled.cost.burn_sun)).expect("a total");
-        let left = u128::from(balance).saturating_sub(spent);
+        let spent = settled.amount + u128::from(settled.cost.burn_sun);
+        let left = u128::from(balance) - spent;
         let price = u128::from(ChainParams::FALLBACK.bandwidth_price_sun);
         assert!(
             left <= price,
             "expected send-max to leave at most one byte's bandwidth cost ({price} sun) behind, \
              because {} sun fits the free allowance and costs nothing, but it sent {} sun with a \
              {} sun burn and left {left} sun behind",
-            BOUNDARY.saturating_sub(1),
+            BOUNDARY - 1,
             settled.amount,
             settled.cost.burn_sun
         );

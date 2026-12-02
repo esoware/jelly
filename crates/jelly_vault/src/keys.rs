@@ -74,7 +74,7 @@ impl Derivation {
         wallet_id: &str,
     ) -> Result<PasswordKeys, VaultError> {
         let hash = hash_password(password, &self.kdf_salt, self.kdf_params)?;
-        combine_factors(master, &hash, &self.hkdf_salt, wallet_id)
+        Ok(combine_factors(master, &hash, &self.hkdf_salt, wallet_id))
     }
 }
 
@@ -145,7 +145,7 @@ impl SessionKeys {
             hkdf_salt: *random_bytes::<HKDF_SALT_LEN>()?,
         };
         let password_keys = derivation.password_keys(master, password, wallet_id)?;
-        let mac_key = header_mac_key(master, &derivation.hkdf_salt, wallet_id)?;
+        let mac_key = header_mac_key(master, &derivation.hkdf_salt, wallet_id);
         Ok(Self::new(&password_keys, mac_key, derivation))
     }
 }
@@ -156,10 +156,10 @@ pub(crate) fn header_mac_key(
     master: &MasterKey,
     hkdf_salt: &[u8; HKDF_SALT_LEN],
     wallet_id: &str,
-) -> Result<SecretBox<[u8; KEY_LEN]>, VaultError> {
+) -> SecretBox<[u8; KEY_LEN]> {
     let hkdf = master.with_bytes(|bytes| Hkdf::<Sha256>::new(Some(hkdf_salt), bytes));
-    let key = expand(&hkdf, HMAC_INFO, wallet_id)?;
-    Ok(SecretBox::init_with_mut(|slot: &mut [u8; KEY_LEN]| *slot = *key))
+    let key = expand(&hkdf, HMAC_INFO, wallet_id);
+    SecretBox::init_with_mut(|slot: &mut [u8; KEY_LEN]| *slot = *key)
 }
 
 fn combine_factors(
@@ -167,35 +167,31 @@ fn combine_factors(
     password_hash: &[u8; KEY_LEN],
     hkdf_salt: &[u8; HKDF_SALT_LEN],
     wallet_id: &str,
-) -> Result<PasswordKeys, VaultError> {
+) -> PasswordKeys {
     let mut extract = HkdfExtract::<Sha256>::new(Some(hkdf_salt));
     master.with_bytes(|bytes| extract.input_ikm(bytes));
     extract.input_ikm(password_hash);
     let (_, hkdf) = extract.finalize();
-    Ok(PasswordKeys {
-        aead_key: expand(&hkdf, AEAD_INFO, wallet_id)?,
-        commitment: *expand(&hkdf, COMMIT_INFO, wallet_id)?,
-    })
+    PasswordKeys {
+        aead_key: expand(&hkdf, AEAD_INFO, wallet_id),
+        commitment: *expand(&hkdf, COMMIT_INFO, wallet_id),
+    }
 }
 
 /// `length` as eight little-endian bytes, part of the on-disk format.
 ///
 /// Every variable-length field in a MAC message, an HKDF `info`, or the AEAD associated
 /// data carries this prefix, so two different field sets never serialize identically.
-pub(crate) fn length_prefix(length: usize) -> Result<[u8; 8], VaultError> {
-    u64::try_from(length).map(u64::to_le_bytes).map_err(|_| VaultError::internal("length prefix"))
+pub(crate) const fn length_prefix(length: usize) -> [u8; 8] {
+    (length as u64).to_le_bytes()
 }
 
-fn expand(
-    hkdf: &Hkdf<Sha256>,
-    info: &'static [u8],
-    wallet_id: &str,
-) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
-    let length = length_prefix(wallet_id.len())?;
+fn expand(hkdf: &Hkdf<Sha256>, info: &'static [u8], wallet_id: &str) -> Zeroizing<[u8; KEY_LEN]> {
+    let length = length_prefix(wallet_id.len());
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     hkdf.expand_multi_info(&[info, &length, wallet_id.as_bytes()], key.as_mut())
-        .map_err(|_| VaultError::internal("hkdf expand"))?;
-    Ok(key)
+        .expect("32 bytes is within HKDF-SHA-256's output limit");
+    key
 }
 
 /// HMAC-SHA-256 over the canonical header encoding, fed field by field so the ciphertext
@@ -203,8 +199,8 @@ fn expand(
 pub(crate) struct HeaderMac(Hmac<Sha256>);
 
 impl HeaderMac {
-    pub(crate) fn new(key: &[u8; KEY_LEN]) -> Result<Self, VaultError> {
-        Hmac::<Sha256>::new_from_slice(key).map(Self).map_err(|_| VaultError::internal("hmac key"))
+    pub(crate) fn new(key: &[u8; KEY_LEN]) -> Self {
+        Self(Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes a key of any length"))
     }
 
     pub(crate) fn update(&mut self, bytes: &[u8]) {
@@ -212,10 +208,9 @@ impl HeaderMac {
     }
 
     /// One [`length_prefix`]ed field.
-    pub(crate) fn update_field(&mut self, bytes: &[u8]) -> Result<(), VaultError> {
-        self.0.update(&length_prefix(bytes.len())?);
+    pub(crate) fn update_field(&mut self, bytes: &[u8]) {
+        self.0.update(&length_prefix(bytes.len()));
         self.0.update(bytes);
-        Ok(())
     }
 
     pub(crate) fn finish(self) -> [u8; MAC_LEN] {
@@ -244,7 +239,7 @@ impl SessionCipher {
         Self(XChaCha20Poly1305::new(key.into()))
     }
 
-    /// Seals in place. Refuses a `plaintext` without spare capacity for [`TAG_LEN`] more
+    /// Seals in place. Panics on a `plaintext` without spare capacity for [`TAG_LEN`] more
     /// bytes, since appending the tag would reallocate and strand an unwipeable copy of the
     /// plaintext in freed heap.
     pub(crate) fn seal(
@@ -252,14 +247,15 @@ impl SessionCipher {
         nonce: &[u8; NONCE_LEN],
         aad: &[u8],
         mut plaintext: Zeroizing<Vec<u8>>,
-    ) -> Result<Vec<u8>, VaultError> {
-        if plaintext.capacity().saturating_sub(plaintext.len()) < TAG_LEN {
-            return Err(VaultError::internal("aead seal capacity"));
-        }
+    ) -> Vec<u8> {
+        assert!(
+            plaintext.capacity() - plaintext.len() >= TAG_LEN,
+            "the plaintext has no room for the tag"
+        );
         self.0
             .encrypt_in_place(&XNonce::from(*nonce), aad, &mut *plaintext)
-            .map_err(|_| VaultError::internal("aead seal"))?;
-        Ok(mem::take(&mut *plaintext))
+            .expect("a vault payload is far below the AEAD's 256 GiB limit");
+        mem::take(&mut *plaintext)
     }
 
     /// `None` when the Poly1305 tag doesn't verify.
@@ -296,8 +292,7 @@ mod tests {
     }
 
     fn buffer(plaintext: &[u8]) -> Zeroizing<Vec<u8>> {
-        let mut buffered =
-            Zeroizing::new(Vec::with_capacity(plaintext.len().saturating_add(TAG_LEN)));
+        let mut buffered = Zeroizing::new(Vec::with_capacity(plaintext.len() + TAG_LEN));
         buffered.extend_from_slice(plaintext);
         buffered
     }
@@ -310,11 +305,10 @@ mod tests {
         let master_bytes = [0x11u8; MASTER_KEY_LEN];
         let password_hash = [0x22u8; KEY_LEN];
         let keys =
-            combine_factors(&MasterKey::from_bytes(master_bytes), &password_hash, &SALT, WALLET_ID)
-                .unwrap();
-        let mac = header_mac_key(&MasterKey::from_bytes(master_bytes), &SALT, WALLET_ID).unwrap();
+            combine_factors(&MasterKey::from_bytes(master_bytes), &password_hash, &SALT, WALLET_ID);
+        let mac = header_mac_key(&MasterKey::from_bytes(master_bytes), &SALT, WALLET_ID);
 
-        let length = u64::try_from(WALLET_ID.len()).unwrap().to_le_bytes();
+        let length = (WALLET_ID.len() as u64).to_le_bytes();
         let ikm = [master_bytes, password_hash].concat();
 
         let expect = |hkdf: &Hkdf<Sha256>, info: &[u8]| {
@@ -332,8 +326,8 @@ mod tests {
 
     #[test]
     fn the_three_outputs_are_independent() {
-        let keys = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID).unwrap();
-        let mac = header_mac_key(&master(1), &SALT, WALLET_ID).unwrap();
+        let keys = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID);
+        let mac = header_mac_key(&master(1), &SALT, WALLET_ID);
         assert_ne!(*keys.aead_key, keys.commitment);
         assert_ne!(*keys.aead_key, *mac.expose_secret());
         assert_ne!(keys.commitment, *mac.expose_secret());
@@ -341,35 +335,35 @@ mod tests {
 
     #[test]
     fn the_aead_key_and_the_commitment_depend_on_the_password() {
-        let first = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID).unwrap();
-        let second = combine_factors(&master(1), &[3u8; KEY_LEN], &SALT, WALLET_ID).unwrap();
+        let first = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID);
+        let second = combine_factors(&master(1), &[3u8; KEY_LEN], &SALT, WALLET_ID);
         assert_ne!(*first.aead_key, *second.aead_key);
         assert_ne!(first.commitment, second.commitment);
     }
 
     #[test]
     fn the_master_key_the_salt_and_the_wallet_id_all_bind() {
-        let base = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID).unwrap();
-        let other_master = combine_factors(&master(2), &[2u8; KEY_LEN], &SALT, WALLET_ID).unwrap();
+        let base = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID);
+        let other_master = combine_factors(&master(2), &[2u8; KEY_LEN], &SALT, WALLET_ID);
         let other_salt =
-            combine_factors(&master(1), &[2u8; KEY_LEN], &[8u8; HKDF_SALT_LEN], WALLET_ID).unwrap();
-        let other_wallet = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, "wallet-2").unwrap();
+            combine_factors(&master(1), &[2u8; KEY_LEN], &[8u8; HKDF_SALT_LEN], WALLET_ID);
+        let other_wallet = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, "wallet-2");
         for other in [&other_master, &other_salt, &other_wallet] {
             assert_ne!(*base.aead_key, *other.aead_key);
             assert_ne!(base.commitment, other.commitment);
         }
-        let base_mac = header_mac_key(&master(1), &SALT, WALLET_ID).unwrap();
+        let base_mac = header_mac_key(&master(1), &SALT, WALLET_ID);
         assert_ne!(
             base_mac.expose_secret(),
-            header_mac_key(&master(2), &SALT, WALLET_ID).unwrap().expose_secret()
+            header_mac_key(&master(2), &SALT, WALLET_ID).expose_secret()
         );
         assert_ne!(
             base_mac.expose_secret(),
-            header_mac_key(&master(1), &[8u8; HKDF_SALT_LEN], WALLET_ID).unwrap().expose_secret()
+            header_mac_key(&master(1), &[8u8; HKDF_SALT_LEN], WALLET_ID).expose_secret()
         );
         assert_ne!(
             base_mac.expose_secret(),
-            header_mac_key(&master(1), &SALT, "wallet-2").unwrap().expose_secret()
+            header_mac_key(&master(1), &SALT, "wallet-2").expose_secret()
         );
     }
 
@@ -378,9 +372,9 @@ mod tests {
     #[test]
     fn the_header_tag_is_plain_hmac_sha256() {
         let key = [0x5au8; KEY_LEN];
-        let mut mac = HeaderMac::new(&key).unwrap();
+        let mut mac = HeaderMac::new(&key);
         mac.update(b"domain");
-        mac.update_field(b"field").unwrap();
+        mac.update_field(b"field");
         let got = mac.finish();
 
         let mut reference = Hmac::<Sha256>::new_from_slice(&key).unwrap();
@@ -390,23 +384,23 @@ mod tests {
         let want: [u8; MAC_LEN] = reference.finalize().into_bytes().into();
         assert_eq!(got, want);
 
-        let mut mac = HeaderMac::new(&key).unwrap();
+        let mut mac = HeaderMac::new(&key);
         mac.update(b"domain");
-        mac.update_field(b"field").unwrap();
+        mac.update_field(b"field");
         assert!(mac.verify(&want));
 
-        let mut mac = HeaderMac::new(&[0x5b; KEY_LEN]).unwrap();
+        let mut mac = HeaderMac::new(&[0x5b; KEY_LEN]);
         mac.update(b"domain");
-        mac.update_field(b"field").unwrap();
+        mac.update_field(b"field");
         assert!(!mac.verify(&want));
     }
 
     #[test]
     fn adjacent_fields_cannot_be_confused() {
         let render = |left: &[u8], right: &[u8]| {
-            let mut mac = HeaderMac::new(&[0u8; KEY_LEN]).unwrap();
-            mac.update_field(left).unwrap();
-            mac.update_field(right).unwrap();
+            let mut mac = HeaderMac::new(&[0u8; KEY_LEN]);
+            mac.update_field(left);
+            mac.update_field(right);
             mac.finish()
         };
         assert_ne!(render(b"ab", b"c"), render(b"a", b"bc"));
@@ -416,8 +410,8 @@ mod tests {
     fn the_aead_binds_its_key_its_nonce_and_its_aad() {
         let cipher = SessionCipher::new(&[7u8; KEY_LEN]);
         let nonce = [4u8; NONCE_LEN];
-        let sealed = cipher.seal(&nonce, b"wallet-a", buffer(b"payload")).unwrap();
-        assert_eq!(sealed.len(), b"payload".len().saturating_add(TAG_LEN));
+        let sealed = cipher.seal(&nonce, b"wallet-a", buffer(b"payload"));
+        assert_eq!(sealed.len(), b"payload".len() + TAG_LEN);
         assert_eq!(cipher.open(&nonce, b"wallet-a", &sealed).unwrap().as_slice(), b"payload");
         assert!(cipher.open(&nonce, b"wallet-b", &sealed).is_none());
         assert!(cipher.open(&[5u8; NONCE_LEN], b"wallet-a", &sealed).is_none());
@@ -425,17 +419,15 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "the plaintext has no room for the tag")]
     fn a_plaintext_without_room_for_the_tag_is_refused() {
         let cipher = SessionCipher::new(&[7u8; KEY_LEN]);
-        assert!(matches!(
-            cipher.seal(&[4u8; NONCE_LEN], b"wallet-a", Zeroizing::new(Vec::new())),
-            Err(VaultError::Internal { .. })
-        ));
+        cipher.seal(&[4u8; NONCE_LEN], b"wallet-a", Zeroizing::new(Vec::new()));
     }
 
     #[test]
     fn a_differing_commitment_is_a_wrong_password() {
-        let keys = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID).unwrap();
+        let keys = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID);
         keys.check_commitment(&keys.commitment).unwrap();
         let mut other = keys.commitment;
         *other.last_mut().unwrap() ^= 1;
@@ -448,14 +440,11 @@ mod tests {
             format!("{:?}", SessionCipher::new(&[1u8; KEY_LEN])),
             "SessionCipher(<redacted>)"
         );
-        let keys = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID).unwrap();
+        let keys = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID);
         let rendered = format!("{keys:?}");
         assert_eq!(rendered, "PasswordKeys(<redacted>)");
         assert!(!rendered.contains(&hex::encode(*keys.aead_key)));
-        assert_eq!(
-            format!("{:?}", HeaderMac::new(&[1u8; KEY_LEN]).unwrap()),
-            "HeaderMac(<in progress>)"
-        );
+        assert_eq!(format!("{:?}", HeaderMac::new(&[1u8; KEY_LEN])), "HeaderMac(<in progress>)");
     }
 
     /// Editing any of these bricks every existing vault.

@@ -137,10 +137,6 @@ pub enum BroadcastReply {
 ///
 /// `reason` is free-form text kept only as the rejection's detail, and nothing
 /// branches on it unless every boolean is unset.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "monerod's wire format, one boolean per refusal class"
-)]
 #[derive(Debug, Deserialize)]
 pub(crate) struct SendRawAnswer {
     status: String,

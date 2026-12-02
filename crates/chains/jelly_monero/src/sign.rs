@@ -79,10 +79,8 @@ pub(crate) fn sign(
     })?;
 
     let txid = signed.hash();
-    // `build_tx` refuses an amount above what Monero can represent, so this
-    // narrowing can't lose anything. It saturates instead of carrying a second
-    // error path into the signature.
-    let amount_piconero = u64::try_from(tx.preview.amount.base_units()).unwrap_or(u64::MAX);
+    let amount_piconero = u64::try_from(tx.preview.amount.base_units())
+        .expect("the preview's amount is the u64 the build sent");
     Ok(Signed {
         tx: SignedTx {
             raw: RawTx::from_bytes(signed.serialize()),

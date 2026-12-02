@@ -4,7 +4,7 @@ use jelly_net::test_util::direct_network;
 
 #[tokio::test]
 async fn the_shipped_endpoints_build_an_adapter_with_the_specs_fee_bump() {
-    let network = direct_network(&[ENTRY]).unwrap();
+    let network = direct_network(&[ENTRY]);
     let adapter = build(&network, &build_request(&[ChainId::Dogecoin])).await.unwrap();
     assert_eq!(adapter.chain(), SPEC.chain);
     assert_eq!(adapter.fee_bump().is_some(), SPEC.can_bump_fee);
@@ -12,7 +12,7 @@ async fn the_shipped_endpoints_build_an_adapter_with_the_specs_fee_bump() {
 
 #[tokio::test]
 async fn a_chain_without_an_electrum_endpoint_returns_no_endpoints_for_its_transport() {
-    let network = direct_network(&[ENTRY]).unwrap();
+    let network = direct_network(&[ENTRY]);
     let registry = network.registry();
     let servers = registry.enabled(ChainId::Dogecoin, Transport::ElectrumSsl).unwrap();
     registry.load_overrides(servers.iter().map(|endpoint| {

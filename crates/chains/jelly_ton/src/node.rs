@@ -62,8 +62,7 @@ pub(crate) async fn request(
         .into_body()?;
     let mut response: Value = serde_json::from_str(&body)
         .map_err(|_| NetError::protocol(endpoint.label(), "invalid TON response"))?;
-    if response.get("ok").and_then(Value::as_bool) == Some(false) || response.get("error").is_some()
-    {
+    if response["ok"] == false || response.get("error").is_some() {
         return Err(NetError::protocol(endpoint.label(), "TON request refused"));
     }
     response

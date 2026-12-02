@@ -43,12 +43,9 @@ const fn classify(_: &NetError) -> Outcome {
 }
 
 pub(crate) fn covers_range(result: &Value, first_ledger: u64, last_ledger: u64) -> bool {
-    result.get("validated").and_then(Value::as_bool) == Some(true)
-        && result
-            .get("ledger_index_min")
-            .and_then(Value::as_u64)
-            .is_some_and(|first| first <= first_ledger)
-        && result.get("ledger_index_max").and_then(Value::as_u64) == Some(last_ledger)
+    result["validated"] == true
+        && result["ledger_index_min"].as_u64().is_some_and(|first| first <= first_ledger)
+        && result["ledger_index_max"] == last_ledger
 }
 
 pub(crate) async fn request(
@@ -73,7 +70,7 @@ fn answer(method: Method, params: &Value, mut response: Value) -> Result<Value, 
     if !result.is_object() {
         return Err("invalid XRP result");
     }
-    if let Some(error) = result.get("error").and_then(Value::as_str)
+    if let Some(error) = result["error"].as_str()
         && !matches!(error, "actNotFound" | "txnNotFound")
     {
         return Err("XRP request refused");
@@ -84,10 +81,7 @@ fn answer(method: Method, params: &Value, mut response: Value) -> Result<Value, 
     // account: rippled and Clio both list a deleted account's transactions, and an empty
     // list for one that never existed.
     if method == Method::AccountTx {
-        let wanted = params
-            .get("ledger_index_min")
-            .and_then(Value::as_u64)
-            .zip(params.get("ledger_index_max").and_then(Value::as_u64));
+        let wanted = params["ledger_index_min"].as_u64().zip(params["ledger_index_max"].as_u64());
         if wanted.is_none_or(|(first, last)| !covers_range(&result, first, last)) {
             return Err("incomplete XRP ledger history");
         }
@@ -139,7 +133,7 @@ mod tests {
             "error_message": "Account not found.", "ledger_index": 107_774_530,
             "validated": true, "status": "error"}});
         let read = answer(Method::AccountInfo, &json!({"account": DELETED}), info).unwrap();
-        assert_eq!(read.get("error").and_then(Value::as_str), Some("actNotFound"));
+        assert_eq!(read["error"], "actNotFound");
 
         let history = json!({"result": {"account": DELETED, "ledger_index_max": 107_774_530,
             "ledger_index_min": 32_570, "limit": 10, "transactions": [], "validated": true,

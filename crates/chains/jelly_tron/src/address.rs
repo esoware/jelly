@@ -49,9 +49,8 @@ impl Body {
     /// recipient fields come through here.
     pub(crate) fn parse(field: &'static str, value: &str) -> Result<Self, TronError> {
         let trimmed = value.trim();
-        let hex_chars = BODY_BYTES.saturating_mul(2);
         let stripped = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-        if stripped.len() == hex_chars
+        if stripped.len() == 2 * BODY_BYTES
             && let Ok(raw) = hex::decode(stripped)
         {
             return Self::from_bytes(field, &raw);
@@ -65,17 +64,19 @@ impl Body {
         let body: [u8; BODY_BYTES] = raw.try_into().map_err(|_| {
             TronError::invalid_address(field, format!("{} bytes, not 21", raw.len()))
         })?;
-        match body.first() {
-            Some(&PREFIX) => Ok(Self(body)),
-            _ => Err(TronError::invalid_address(field, "a prefix byte that is not tron mainnet")),
+        if body[0] != PREFIX {
+            return Err(TronError::invalid_address(
+                field,
+                "a prefix byte that is not tron mainnet",
+            ));
         }
+        Ok(Self(body))
     }
 
     /// Rebuilds the body from the 20-byte tail in an ABI word.
-    pub(crate) const fn from_tail(tail: &[u8; TAIL_BYTES]) -> Self {
+    pub(crate) fn from_tail(tail: &[u8; TAIL_BYTES]) -> Self {
         let mut body = [PREFIX; BODY_BYTES];
-        let (_, rest) = body.split_at_mut(1);
-        rest.copy_from_slice(tail);
+        body[1..].copy_from_slice(tail);
         Self(body)
     }
 
@@ -107,10 +108,10 @@ fn decode_base58(value: &str) -> Result<Body, AddressError> {
         .map_err(|_| AddressError::Checksum { chain: CHAIN })?;
     let body: [u8; BODY_BYTES] =
         raw.as_slice().try_into().map_err(|_| AddressError::WrongLength { chain: CHAIN })?;
-    match body.first() {
-        Some(&PREFIX) => Ok(Body(body)),
-        _ => Err(AddressError::WrongNetwork { chain: CHAIN }),
+    if body[0] != PREFIX {
+        return Err(AddressError::WrongNetwork { chain: CHAIN });
     }
+    Ok(Body(body))
 }
 
 /// The address of a secp256k1 public key in either SEC1 form.
@@ -178,9 +179,7 @@ mod tests {
         assert!(matches!(Body::parse("recipient", &broken), Err(TronError::InvalidAddress { .. })));
 
         let mut foreign = hex::decode(RECIPIENT_HEX).expect("hex");
-        if let Some(first) = foreign.first_mut() {
-            *first = 0x42;
-        }
+        foreign[0] = 0x42;
         assert!(matches!(
             Body::from_bytes("recipient", &foreign),
             Err(TronError::InvalidAddress { .. })

@@ -4,22 +4,21 @@ use jelly_core::{
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::UtxoParams;
 
-use crate::common::{
-    BITCOIN, CHAINS, Fallible, Harness, LITECOIN, Setup, Wallet, kind_of, quoted, synced,
-};
+use crate::common::{BITCOIN, CHAINS, Harness, LITECOIN, Setup, Wallet, kind_of, quoted, synced};
 
 const FUNDING_SAT: u64 = 500_000;
 const PAYMENT_SAT: u64 = 100_000;
 
 /// A built and signed transaction over a wallet with one confirmed coin.
-async fn signed(params: &UtxoParams) -> Fallible<(Harness, Wallet, SignedTx)> {
-    let (harness, wallet) = synced(Setup::on(params), kind_of(params), &[FUNDING_SAT]).await?;
+async fn signed(params: &UtxoParams) -> (Harness, Wallet, SignedTx) {
+    let (harness, wallet) = synced(Setup::on(params), kind_of(params), &[FUNDING_SAT]).await;
     let unsigned = harness
         .adapter
         .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "2"))
-        .await?;
-    let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()])?;
-    Ok((harness, wallet, signed))
+        .await
+        .expect("the payment builds");
+    let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).expect("ours signs");
+    (harness, wallet, signed)
 }
 
 fn refuse(harness: &Harness, message: &str) {
@@ -32,7 +31,7 @@ fn refuse(harness: &Harness, message: &str) {
 #[tokio::test]
 async fn a_transaction_the_server_accepts_comes_back_with_its_own_id() {
     for params in CHAINS {
-        let (harness, _wallet, tx) = signed(&params).await.unwrap();
+        let (harness, _wallet, tx) = signed(&params).await;
         harness.serve(Method::Broadcast, &quoted(tx.txid.value()));
 
         let txid = harness.adapter.broadcast(&tx).await.unwrap();
@@ -46,7 +45,7 @@ async fn a_transaction_the_server_accepts_comes_back_with_its_own_id() {
 async fn a_transaction_the_network_already_has_is_a_send_that_landed() {
     for params in CHAINS {
         for message in ["txn-already-known", "Transaction already in block chain"] {
-            let (harness, _wallet, tx) = signed(&params).await.unwrap();
+            let (harness, _wallet, tx) = signed(&params).await;
             refuse(&harness, message);
 
             let txid = harness.adapter.broadcast(&tx).await.unwrap();
@@ -72,7 +71,7 @@ async fn cores_reject_strings_are_classified_with_what_may_be_done_next() {
     ];
     for params in CHAINS {
         for (message, kind, retry) in cases {
-            let (harness, _wallet, tx) = signed(&params).await.unwrap();
+            let (harness, _wallet, tx) = signed(&params).await;
             refuse(&harness, message);
 
             let error = harness.adapter.broadcast(&tx).await.expect_err("the send is refused");
@@ -89,7 +88,7 @@ async fn cores_reject_strings_are_classified_with_what_may_be_done_next() {
 #[tokio::test]
 async fn an_unrecognized_refusal_is_not_guessed_at() {
     for params in CHAINS {
-        let (harness, _wallet, tx) = signed(&params).await.unwrap();
+        let (harness, _wallet, tx) = signed(&params).await;
         refuse(&harness, "the server is having a bad day");
 
         let error = harness.adapter.broadcast(&tx).await.expect_err("the transaction is refused");
@@ -104,7 +103,7 @@ async fn an_unrecognized_refusal_is_not_guessed_at() {
 #[tokio::test]
 async fn a_server_that_answers_with_a_different_transaction_id_is_refused() {
     for params in CHAINS {
-        let (harness, _wallet, tx) = signed(&params).await.unwrap();
+        let (harness, _wallet, tx) = signed(&params).await;
         harness.serve(Method::Broadcast, &quoted(&"ab".repeat(32)));
         let error =
             harness.adapter.broadcast(&tx).await.expect_err("the answer names another transaction");
@@ -115,7 +114,7 @@ async fn a_server_that_answers_with_a_different_transaction_id_is_refused() {
 #[tokio::test]
 async fn a_signed_transaction_from_another_chain_never_reaches_the_network() {
     for (params, other) in [(BITCOIN, LITECOIN), (LITECOIN, BITCOIN)] {
-        let (harness, _wallet, tx) = signed(&params).await.unwrap();
+        let (harness, _wallet, tx) = signed(&params).await;
         let foreign = SignedTx { txid: TxId::new(other.chain, tx.txid.value()), raw: tx.raw };
         harness.adapter.broadcast(&foreign).await.unwrap_err();
         assert_eq!(harness.calls(Method::Broadcast), 0);
@@ -125,7 +124,7 @@ async fn a_signed_transaction_from_another_chain_never_reaches_the_network() {
 #[tokio::test]
 async fn bytes_that_are_not_a_transaction_are_refused_as_a_signing_failure() {
     for params in CHAINS {
-        let (harness, _wallet, tx) = signed(&params).await.unwrap();
+        let (harness, _wallet, tx) = signed(&params).await;
         let broken =
             SignedTx { txid: tx.txid, raw: RawTx::from_bytes(b"not a transaction".to_vec()) };
         let error = harness.adapter.broadcast(&broken).await.expect_err("undecodable bytes");

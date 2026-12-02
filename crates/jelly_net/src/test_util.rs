@@ -36,8 +36,9 @@ const PIPE_CAPACITY_BYTES: usize = 65_536;
 const URL: &str = "wss://ws.invalid";
 
 /// A direct network serving `chains`, on a fake clock with no pins stored.
-pub fn direct_network(chains: ChainEntries) -> Result<Arc<Network>, NetError> {
+pub fn direct_network(chains: ChainEntries) -> Arc<Network> {
     Network::start(Arc::new(FakeClock::default()), Arc::new(MemoryPinStore::new()), None, chains)
+        .expect("a network with no proxy starts")
 }
 
 /// What the fake answers one request with.
@@ -196,24 +197,21 @@ impl FakeWs {
         Box::new(client)
     }
 
-    /// Turns one request into the frames to send back, if any.
+    /// Turns one request into its answer.
     fn respond(&self, text: &str) -> WsReply {
-        let Ok(value) = serde_json::from_str::<Value>(text) else {
-            return WsReply::Nothing;
-        };
-        let id = value.get("id").and_then(Value::as_u64).unwrap_or_default();
-        let method = value.get("method").and_then(Value::as_str).unwrap_or_default().to_owned();
-        let params = value.get("params").map(ToString::to_string).unwrap_or_default();
-        self.record(&method, &params);
+        let value: Value = serde_json::from_str(text).expect("the client sends json");
+        let id = value.get("id").and_then(Value::as_u64).expect("every request has an id");
+        let method = value.get("method").and_then(Value::as_str).expect("a method name");
+        let params = value.get("params").expect("every request has params").to_string();
+        self.record(method, &params);
 
-        match self.next_answer(&method) {
+        match self.next_answer(method) {
             WsAnswer::HangUp => WsReply::HangUp,
             WsAnswer::Result(json) => {
                 WsReply::Now(format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{json}}}"#))
             }
             WsAnswer::Error { code, message } => {
-                let quoted =
-                    serde_json::to_string(&message).unwrap_or_else(|_| String::from(r#""""#));
+                let quoted = serde_json::to_string(&message).expect("a string serializes");
                 WsReply::Now(format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":{quoted}}}}}"#
                 ))
@@ -225,7 +223,6 @@ impl FakeWs {
 enum WsReply {
     Now(String),
     HangUp,
-    Nothing,
 }
 
 async fn serve(state: Weak<State>, stream: DuplexStream) {
@@ -253,7 +250,6 @@ async fn serve(state: Weak<State>, stream: DuplexStream) {
                 let reply = fake.respond(&text);
                 drop(fake);
                 match reply {
-                    WsReply::Nothing => {}
                     WsReply::HangUp => return,
                     WsReply::Now(reply) => {
                         if socket.send(Message::text(reply)).await.is_err() {
@@ -345,7 +341,7 @@ pub struct ServedRequest {
 impl ServedRequest {
     /// The target of the request line, without its query.
     pub fn path(&self) -> &str {
-        let target = self.head.split(' ').nth(1).unwrap_or_default();
+        let target = self.head.split(' ').nth(1).expect("the request line names a target");
         target.split_once('?').map_or(target, |(path, _)| path)
     }
 
@@ -387,10 +383,9 @@ impl LoopbackHttp {
                 let read = async {
                     let mut request =
                         ServedRequest { head: read_head(&mut stream).await?, body: String::new() };
-                    let length = request
-                        .header("content-length")
-                        .and_then(|value| value.parse::<usize>().ok())
-                        .unwrap_or_default();
+                    let length = request.header("content-length").map_or(0, |value| {
+                        value.parse::<usize>().expect("a content length is a number")
+                    });
                     let mut body = vec![0u8; length];
                     stream.read_exact(&mut body).await?;
                     request.body = String::from_utf8_lossy(&body).into_owned();

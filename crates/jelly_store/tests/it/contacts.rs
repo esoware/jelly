@@ -9,8 +9,8 @@ fn contact(wallet_id: i64, chain: ChainId, address: &str, name: &str) -> NewCont
 
 #[tokio::test]
 async fn a_contact_survives_the_round_trip() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "book").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "book").await;
 
     let mut new = contact(wallet.id, ChainId::Ethereum, "0xabc", "Alice");
     new.note = Some(String::from("Rent"));
@@ -27,8 +27,8 @@ async fn a_contact_survives_the_round_trip() {
 
 #[tokio::test]
 async fn the_list_runs_in_chain_then_address_order() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "ordered").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "ordered").await;
     for (chain, address) in
         [(ChainId::Ethereum, "0xb"), (ChainId::Bitcoin, "bc1qz"), (ChainId::Ethereum, "0xa")]
     {
@@ -48,8 +48,8 @@ async fn the_list_runs_in_chain_then_address_order() {
 
 #[tokio::test]
 async fn the_same_address_twice_on_one_chain_already_exists() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "dupes").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "dupes").await;
     harness.store.insert_contact(contact(wallet.id, ChainId::Bsc, "0xsame", "One")).await.unwrap();
 
     let error = harness
@@ -74,8 +74,8 @@ async fn the_same_address_twice_on_one_chain_already_exists() {
 
 #[tokio::test]
 async fn an_edit_keeps_the_chain_and_refuses_a_duplicate() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "edits").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "edits").await;
     let first = harness
         .store
         .insert_contact(contact(wallet.id, ChainId::Tron, "TFirst", "First"))
@@ -107,7 +107,7 @@ async fn an_edit_keeps_the_chain_and_refuses_a_duplicate() {
 
 #[tokio::test]
 async fn a_contact_under_a_wallet_that_is_not_there_is_refused() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     let error = harness
         .store
         .insert_contact(contact(404, ChainId::Bitcoin, "bc1qorphan", "Orphan"))
@@ -118,8 +118,8 @@ async fn a_contact_under_a_wallet_that_is_not_there_is_refused() {
 
 #[tokio::test]
 async fn an_empty_name_is_rejected_by_the_schema() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "nameless").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "nameless").await;
 
     let error = harness
         .store
@@ -131,9 +131,9 @@ async fn an_empty_name_is_rejected_by_the_schema() {
 
 #[tokio::test]
 async fn one_wallet_can_neither_see_nor_touch_another_wallets_contacts() {
-    let harness = common::harness().await.unwrap();
-    let owner = common::wallet(&harness.store, "owner").await.unwrap();
-    let stranger = common::wallet(&harness.store, "stranger").await.unwrap();
+    let harness = common::harness().await;
+    let owner = common::wallet(&harness.store, "owner").await;
+    let stranger = common::wallet(&harness.store, "stranger").await;
     let kept = harness
         .store
         .insert_contact(contact(owner.id, ChainId::Solana, "So1", "Kept"))
@@ -155,8 +155,8 @@ async fn one_wallet_can_neither_see_nor_touch_another_wallets_contacts() {
 
 #[tokio::test]
 async fn deleting_a_contact_removes_it_and_reports_a_second_attempt_as_missing() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "deletes").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "deletes").await;
     let gone = harness
         .store
         .insert_contact(contact(wallet.id, ChainId::Litecoin, "ltc1qgone", "Gone"))
@@ -171,8 +171,8 @@ async fn deleting_a_contact_removes_it_and_reports_a_second_attempt_as_missing()
 
 #[tokio::test]
 async fn deleting_a_wallet_takes_its_contacts_with_it() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "doomed").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "doomed").await;
     harness
         .store
         .insert_contact(contact(wallet.id, ChainId::Monero, "4doomed", "Doomed"))

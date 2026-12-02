@@ -21,40 +21,40 @@ fn is_holding(cursor: Option<CursorBytes>, expected: &[u8]) -> bool {
 
 #[tokio::test]
 async fn a_secret_cursor_round_trips_through_the_vault() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[ChainId::Monero]);
-    let created = harness.seed_wallet("scanning").await.unwrap();
-    let cursors = harness.builder.cursors().expect("a build was recorded");
+    let created = harness.seed_wallet("scanning").await;
+    let cursors = harness.builder.cursors();
 
     assert_eq!(cursors.load_scan(WALLET, SECRET).await.unwrap(), None);
     cursors.advance(WALLET, SECRET, CursorBytes::copied(b"scan state")).await.unwrap();
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
     assert!(is_holding(cursors.load_scan(WALLET, SECRET).await.unwrap(), b"scan state"));
 
     // A second write replaces the first.
     cursors.advance(WALLET, SECRET, CursorBytes::copied(b"further along")).await.unwrap();
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
     assert!(is_holding(cursors.load_scan(WALLET, SECRET).await.unwrap(), b"further along"));
 
     harness.engine.lock_wallet().await;
     harness.engine.unlock_wallet(created.wallet.id, secret(PASSWORD), None).await.unwrap();
-    let after = harness.builder.cursors().expect("a build was recorded");
+    let after = harness.builder.cursors();
     assert!(is_holding(after.load_scan(WALLET, SECRET).await.unwrap(), b"further along"));
 }
 
 #[tokio::test]
 async fn a_secret_cursor_that_outlived_its_wallet_is_dropped() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[ChainId::Monero]);
-    let first = harness.seed_wallet("one").await.unwrap();
-    let cursors = harness.builder.cursors().expect("a build was recorded");
+    let first = harness.seed_wallet("one").await;
+    let cursors = harness.builder.cursors();
 
-    let second = harness.seed_wallet("two").await.unwrap();
+    let second = harness.seed_wallet("two").await;
     assert_ne!(first.wallet.id, second.wallet.id);
     cursors.advance(WALLET, SECRET, CursorBytes::copied(b"scan state")).await.unwrap();
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
 
-    let now = harness.builder.cursors().expect("a build was recorded");
+    let now = harness.builder.cursors();
     assert_eq!(
         now.load_scan(WALLET, SECRET).await.unwrap(),
         None,
@@ -63,19 +63,19 @@ async fn a_secret_cursor_that_outlived_its_wallet_is_dropped() {
 
     harness.engine.lock_wallet().await;
     harness.engine.unlock_wallet(first.wallet.id, secret(PASSWORD), None).await.unwrap();
-    let back = harness.builder.cursors().expect("a build was recorded");
+    let back = harness.builder.cursors();
     assert_eq!(back.load_scan(WALLET, SECRET).await.unwrap(), None, "it was dropped, not misfiled");
 }
 
 #[tokio::test]
 async fn nothing_of_the_scan_state_reaches_the_database() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[ChainId::Monero]);
-    harness.seed_wallet("scanning").await.unwrap();
-    let cursors = harness.builder.cursors().expect("a build was recorded");
+    harness.seed_wallet("scanning").await;
+    let cursors = harness.builder.cursors();
     cursors.advance(WALLET, SECRET, CursorBytes::copied(b"scan state")).await.unwrap();
     cursors.reserve(WALLET, SECRET_SLOT, CursorBytes::copied(b"key images")).await.unwrap();
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
     assert!(is_holding(cursors.load_scan(WALLET, SECRET).await.unwrap(), b"scan state"));
     assert!(is_holding(
         cursors.load_reservation(WALLET, SECRET_SLOT).await.unwrap(),
@@ -83,17 +83,15 @@ async fn nothing_of_the_scan_state_reaches_the_database() {
     ));
 
     let engine = &harness.engine;
-    assert!(test_util::stored_scans(engine, &[WALLET], &[SECRET]).await.unwrap().is_empty());
-    assert!(
-        test_util::stored_reservations(engine, &[WALLET], &[SECRET_SLOT]).await.unwrap().is_empty()
-    );
+    assert!(test_util::stored_scans(engine, &[WALLET], &[SECRET]).await.is_empty());
+    assert!(test_util::stored_reservations(engine, &[WALLET], &[SECRET_SLOT]).await.is_empty());
 }
 
 #[tokio::test]
 async fn a_scope_and_a_stream_are_both_part_of_the_key() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("scanning").await.unwrap();
-    let cursors = harness.builder.cursors().expect("a build was recorded");
+    let harness = harness().await;
+    harness.seed_wallet("scanning").await;
+    let cursors = harness.builder.cursors();
 
     cursors.reserve(WALLET, SECRET_SLOT, CursorBytes::copied(b"zero")).await.unwrap();
     cursors.reserve(SEVENTH, SECRET_SLOT, CursorBytes::copied(b"seven")).await.unwrap();
@@ -112,22 +110,22 @@ async fn a_scope_and_a_stream_are_both_part_of_the_key() {
 
 #[tokio::test]
 async fn one_read_answers_from_both_sides() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("scanning").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("scanning").await;
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     let id = added.id;
     let scope = CursorScope::Address(id);
-    let cursors = harness.builder.cursors().expect("a build was recorded");
+    let cursors = harness.builder.cursors();
 
     cursors.advance(scope, PLAIN, CursorBytes::copied(b"electrum")).await.unwrap();
     cursors.advance(scope, SECRET, CursorBytes::copied(b"scan state")).await.unwrap();
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
 
     let mut rows = cursors.load_scans(&[scope], &[PLAIN, SECRET]).await.unwrap();
     assert_eq!(rows.len(), 2);
     rows.sort_by_key(|row| row.stream);
-    assert_eq!(rows.first().map(|row| row.stream), Some(PLAIN));
-    assert_eq!(rows.get(1).map(|row| row.stream), Some(SECRET));
+    assert_eq!(rows[0].stream, PLAIN);
+    assert_eq!(rows[1].stream, SECRET);
 
     assert!(cursors.load_scans(&[], &[PLAIN]).await.unwrap().is_empty());
     assert!(cursors.load_scans(&[scope], &[]).await.unwrap().is_empty());
@@ -135,18 +133,17 @@ async fn one_read_answers_from_both_sides() {
 
 #[tokio::test]
 async fn a_reservation_is_durable_before_it_returns() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("scanning").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("scanning").await;
     let added = harness.engine.add_address(ChainId::Ethereum, None, None).await.unwrap();
     let id = added.id;
     let scope = CursorScope::Address(id);
-    let cursors = harness.builder.cursors().expect("a build was recorded");
+    let cursors = harness.builder.cursors();
 
     cursors.reserve(scope, PLAIN_SLOT, CursorBytes::copied(b"nonce 7")).await.unwrap();
-    let rows =
-        test_util::stored_reservations(&harness.engine, &[scope], &[PLAIN_SLOT]).await.unwrap();
+    let rows = test_util::stored_reservations(&harness.engine, &[scope], &[PLAIN_SLOT]).await;
     assert_eq!(rows.len(), 1, "a reservation is a row before the call returns");
-    assert!(rows.first().is_some_and(|row| row.payload.with_bytes(|read| read == b"nonce 7")));
+    assert!(rows[0].payload.with_bytes(|read| read == b"nonce 7"));
 
     // The caller sees a refused reservation as an error, which stops the send that was
     // about to go out.
@@ -157,18 +154,18 @@ async fn a_reservation_is_durable_before_it_returns() {
 
 #[tokio::test]
 async fn progress_commits_with_the_rows_that_justify_it() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("scanning").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("scanning").await;
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     let id = added.id;
     let scope = CursorScope::Address(id);
-    let cursors = harness.builder.cursors().expect("a build was recorded");
+    let cursors = harness.builder.cursors();
     let sink = test_util::event_sink(&harness.engine);
 
     sink.emit(WalletEvent::TxDetected(record(id, "detected"))).await;
     cursors.advance(scope, PLAIN, CursorBytes::copied(b"past detected")).await.unwrap();
 
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
     assert!(is_holding(cursors.load_scan(scope, PLAIN).await.unwrap(), b"past detected"));
     let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
     assert_eq!(page.rows.len(), 1, "the cursor is durable and so is the row it came with");
@@ -176,12 +173,12 @@ async fn progress_commits_with_the_rows_that_justify_it() {
 
 #[tokio::test]
 async fn a_refused_window_advances_no_cursor() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("scanning").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("scanning").await;
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     let id = added.id;
     let scope = CursorScope::Address(id);
-    let cursors = harness.builder.cursors().expect("a build was recorded");
+    let cursors = harness.builder.cursors();
     let sink = test_util::event_sink(&harness.engine);
     let mut events = harness.engine.subscribe();
 
@@ -214,22 +211,22 @@ async fn a_dropped_window_keeps_critical_checkpoints_and_reservations() {
         event_flush: Duration::from_millis(10),
         ..test_util::config()
     };
-    let harness = harness_with(config).await.unwrap();
-    harness.seed_wallet("scanning").await.unwrap();
+    let harness = harness_with(config).await;
+    harness.seed_wallet("scanning").await;
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     let id = added.id;
     let scope = CursorScope::Address(id);
-    let cursors = harness.builder.cursors().expect("a build was recorded");
+    let cursors = harness.builder.cursors();
     let sink = test_util::event_sink(&harness.engine);
 
     cursors.advance(scope, PLAIN, CursorBytes::copied(b"earlier")).await.unwrap();
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
     cursors.reserve(scope, PLAIN_SLOT, CursorBytes::copied(b"held")).await.unwrap();
     let disposable = ScanStream::SolanaSignatures;
     for stream in [disposable, ScanStream::EvmLogScan, ScanStream::ZcashTransactions] {
         cursors.advance(scope, stream, CursorBytes::copied(b"checkpoint")).await.unwrap();
     }
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
     assert!(is_holding(cursors.load_scan(scope, disposable).await.unwrap(), b"checkpoint"));
 
     sink.emit(WalletEvent::BalanceChanged(BalanceUpdate {
@@ -240,7 +237,7 @@ async fn a_dropped_window_keeps_critical_checkpoints_and_reservations() {
     .await;
     sink.emit(WalletEvent::TxDetected(record(id, "dropped"))).await;
 
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
     assert_eq!(cursors.load_scan(scope, disposable).await.unwrap(), None);
     assert!(is_holding(cursors.load_scan(scope, PLAIN).await.unwrap(), b"earlier"));
     for stream in [ScanStream::EvmLogScan, ScanStream::ZcashTransactions] {
@@ -257,8 +254,8 @@ async fn a_loss_on_another_chain_refuses_a_secret_cursor_until_its_scope_is_read
         retry_delay: Duration::from_millis(10),
         ..test_util::config()
     };
-    let harness = harness_with(config).await.unwrap();
-    let created = harness.seed_wallet("cross-chain replay").await.unwrap();
+    let harness = harness_with(config).await;
+    let created = harness.seed_wallet("cross-chain replay").await;
     let address = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     let bitcoin = CursorScope::Address(address.id);
     let cursors = test_util::cursors(&harness.engine, created.wallet.id);
@@ -268,7 +265,7 @@ async fn a_loss_on_another_chain_refuses_a_secret_cursor_until_its_scope_is_read
     cursors.load_scan(WALLET, SECRET).await.unwrap();
     cursors.advance(WALLET, SECRET, CursorBytes::copied(b"committed secret scan")).await.unwrap();
     cursors.advance(bitcoin, disposable, CursorBytes::copied(b"loss sentinel")).await.unwrap();
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
     assert!(is_holding(observer.load_scan(bitcoin, disposable).await.unwrap(), b"loss sentinel"));
     assert!(is_holding(
         observer.load_scan(WALLET, SECRET).await.unwrap(),
@@ -277,10 +274,10 @@ async fn a_loss_on_another_chain_refuses_a_secret_cursor_until_its_scope_is_read
 
     sink.emit(WalletEvent::TxDetected(record(987_654, "invalid bitcoin address"))).await;
     sink.emit(WalletEvent::TxDetected(record(address.id, "lost bitcoin row"))).await;
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
     assert_eq!(observer.load_scan(bitcoin, disposable).await.unwrap(), None);
     cursors.advance(WALLET, SECRET, CursorBytes::copied(b"stale secret scan")).await.unwrap();
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
     assert!(is_holding(
         observer.load_scan(WALLET, SECRET).await.unwrap(),
         b"committed secret scan"
@@ -289,19 +286,17 @@ async fn a_loss_on_another_chain_refuses_a_secret_cursor_until_its_scope_is_read
     assert!(is_holding(cursors.load_scan(WALLET, SECRET).await.unwrap(), b"committed secret scan"));
     sink.emit(WalletEvent::TxDetected(record(address.id, "replayed row"))).await;
     cursors.advance(WALLET, SECRET, CursorBytes::copied(b"replayed secret scan")).await.unwrap();
-    settled(&harness.engine).await.unwrap();
+    settled(&harness.engine).await;
     assert!(is_holding(observer.load_scan(WALLET, SECRET).await.unwrap(), b"replayed secret scan"));
     assert_eq!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.len(), 1);
-    assert!(
-        test_util::stored_scans(&harness.engine, &[WALLET], &[SECRET]).await.unwrap().is_empty()
-    );
+    assert!(test_util::stored_scans(&harness.engine, &[WALLET], &[SECRET]).await.is_empty());
 }
 
 #[tokio::test]
 async fn a_locked_wallet_has_no_secret_cursors() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("scanning").await.unwrap();
-    let cursors = harness.builder.cursors().expect("a build was recorded");
+    let harness = harness().await;
+    harness.seed_wallet("scanning").await;
+    let cursors = harness.builder.cursors();
     harness.engine.lock_wallet().await;
 
     assert!(matches!(cursors.load_scan(WALLET, SECRET).await, Err(CoreError::Locked)));
@@ -319,8 +314,8 @@ async fn a_locked_wallet_has_no_secret_cursors() {
 #[tokio::test]
 async fn a_cursor_store_holds_the_engine_weakly() {
     let cursors = {
-        let harness = harness().await.unwrap();
-        let created = harness.seed_wallet("scanning").await.unwrap();
+        let harness = harness().await;
+        let created = harness.seed_wallet("scanning").await;
         let cursors = test_util::cursors(&harness.engine, created.wallet.id);
         cursors.reserve(WALLET, SECRET_SLOT, CursorBytes::copied(b"state")).await.unwrap();
         cursors

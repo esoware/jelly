@@ -103,12 +103,10 @@ pub(super) async fn log_history(
                 is_clean = false;
                 break;
             }
-            let forward = (forward_left > 0)
-                .then(|| cursor.next_forward(tip, size.blocks(), overlap))
-                .flatten();
-            let Some(window) = forward.or_else(|| {
-                (backfill_left > 0).then(|| cursor.next_backfill(floor, size.blocks())).flatten()
-            }) else {
+            let forward =
+                cursor.next_forward(tip, size.blocks(), overlap).filter(|_| forward_left > 0);
+            let backfill = cursor.next_backfill(floor, size.blocks()).filter(|_| backfill_left > 0);
+            let Some(window) = forward.or(backfill) else {
                 break;
             };
 
@@ -131,9 +129,9 @@ pub(super) async fn log_history(
                     match window.frontier {
                         Frontier::Forward => {
                             overlap = 0;
-                            forward_left = forward_left.saturating_sub(1);
+                            forward_left -= 1;
                         }
-                        Frontier::Backfill => backfill_left = backfill_left.saturating_sub(1),
+                        Frontier::Backfill => backfill_left -= 1,
                     }
                 }
                 Err(error) if error.is_window_too_wide() => {
@@ -152,7 +150,7 @@ pub(super) async fn log_history(
                         break;
                     }
                     size = size.shrink();
-                    shrinks_left = shrinks_left.saturating_sub(1);
+                    shrinks_left -= 1;
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -208,9 +206,9 @@ mod tests {
         );
         assert_eq!(sending.topics.len(), 2, "the sender side needs no hole");
         assert_eq!(receiving.topics.len(), 3, "the recipient side skips the sender slot");
-        assert_eq!(receiving.topics.get(1), Some(&None));
+        assert_eq!(receiving.topics[1], None);
         assert_eq!(
-            sending.topics.get(1).and_then(Option::as_ref).map(Vec::len),
+            sending.topics[1].as_ref().map(Vec::len),
             Some(2),
             "every watched address rides in one topic array"
         );
@@ -223,7 +221,7 @@ mod tests {
     fn a_network_that_logs_native_transfers_asks_both_sides_of_those_too() {
         let members = vec![watched(1, 1), watched(2, 2)];
         let window = Window { from: 10, to: 20, frontier: Frontier::Forward };
-        let tokens = TokenTable::for_params(&POLYGON).expect("the registry parses");
+        let tokens = TokenTable::for_params(&POLYGON);
         let built = filters(&POLYGON, &tokens, &members, window);
         let [tokens_sent, tokens_received, coin_sent, coin_received] = built.as_slice() else {
             panic!("four filters: {built:?}")
@@ -262,6 +260,6 @@ mod tests {
             .find(|group| group.cursor.forward_to.is_none())
             .expect("the fresh group");
         assert_eq!(fresh.members.len(), 1);
-        assert_eq!(fresh.members.first().map(|entry| entry.address_id), Some(3));
+        assert_eq!(fresh.members[0].address_id, 3);
     }
 }

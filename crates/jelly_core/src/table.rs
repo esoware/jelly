@@ -37,13 +37,9 @@ impl ChainTable {
     }
 
     pub fn entry(&self, chain: ChainId) -> &'static dyn ChainEntry {
-        // `ALL` holds every chain, so the lookup can't miss, and the constructor checked
-        // that each slot holds its own chain.
-        let position =
-            ChainId::ALL.iter().position(|candidate| *candidate == chain).unwrap_or_default();
-        #[expect(clippy::indexing_slicing, reason = "the array is as long as ALL")]
-        let entry = self.entries[position];
-        entry
+        // A variant's discriminant is its index in `ALL`, and the constructor checked that
+        // each slot holds its own chain.
+        self.entries[chain as usize]
     }
 
     pub fn spec(&self, chain: ChainId) -> &'static ChainSpec {

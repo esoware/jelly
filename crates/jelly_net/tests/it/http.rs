@@ -23,7 +23,7 @@ type Lines = Arc<Mutex<Vec<String>>>;
 async fn serve(mut stream: TcpStream, lines: Lines) {
     loop {
         let Ok(head) = read_head(&mut stream).await else { return };
-        let line = head.lines().next().unwrap_or_default().to_owned();
+        let line = head.lines().next().expect("a request line").to_owned();
         let reply = if line.contains(REMOTE) {
             "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".to_owned()
         } else {
@@ -102,12 +102,11 @@ async fn a_response_body_that_streams_past_the_cap_is_refused() {
     let (address, server) = loopback_server(stream_body).await.expect("a loopback server");
     let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
     let http = HttpClient::new(None).expect("the client builds");
-    let whole = CHUNK_BYTES.saturating_mul(CHUNKS);
+    let whole = CHUNK_BYTES * CHUNKS;
     let budget = Duration::from_secs(5);
 
-    let refused = http
-        .send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(whole.saturating_sub(1)))
-        .await;
+    let refused =
+        http.send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(whole - 1)).await;
     let fitting = http.send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(whole)).await;
     server.abort();
 
@@ -177,13 +176,8 @@ async fn a_gzip_body_is_decoded_and_capped_at_its_decoded_size() {
     let http = HttpClient::new(None).expect("the client builds");
     let budget = Duration::from_secs(5);
 
-    let refused = http
-        .send(
-            &endpoint,
-            "",
-            HttpRequest::get(budget).with_max_bytes(DECODED_BYTES.saturating_sub(1)),
-        )
-        .await;
+    let refused =
+        http.send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(DECODED_BYTES - 1)).await;
     let fitting =
         http.send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(DECODED_BYTES)).await;
     server.abort();

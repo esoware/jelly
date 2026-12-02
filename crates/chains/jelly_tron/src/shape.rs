@@ -493,7 +493,7 @@ mod tests {
             .filter_map(|value| VendoredResult::try_from(value).ok())
             .collect();
         assert_eq!(
-            vendored.len().saturating_add(1),
+            vendored.len() + 1,
             ContractResult::COUNT,
             "every vendored outcome, and one for a word none of them spells"
         );

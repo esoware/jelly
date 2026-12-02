@@ -40,7 +40,7 @@ fn every_rejection_is_listed_once_and_has_its_own_sentence() {
     assert_eq!(positions, (0..UrlRejection::ALL.len()).collect::<Vec<_>>());
     for (index, reason) in UrlRejection::ALL.into_iter().enumerate() {
         assert!(!reason.message().is_empty());
-        for other in UrlRejection::ALL.into_iter().skip(index.saturating_add(1)) {
+        for other in UrlRejection::ALL.into_iter().skip(index + 1) {
             assert_ne!(reason.message(), other.message());
         }
     }

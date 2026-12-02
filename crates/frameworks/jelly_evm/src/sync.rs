@@ -205,7 +205,7 @@ async fn store_cursors(
             .advance(
                 CursorScope::Address(*address_id),
                 SCAN_STREAM,
-                CursorBytes::new(cursor.encode()?),
+                CursorBytes::new(cursor.encode()),
             )
             .await
             .map_err(EvmError::Cursor)?;

@@ -59,11 +59,7 @@ impl Recipient {
     pub(crate) fn parse(value: &str) -> Result<Self, MoneroError> {
         let validated = ENTRY.validate_address(value).map_err(MoneroError::Address)?;
         let canonical = validated.into_value();
-        // The canonical form came out of the same parser, so a failure here is a bug,
-        // not bad input.
-        let address = parse(&canonical).map_err(|_| MoneroError::Internal {
-            context: "a validated monero address did not re-parse",
-        })?;
+        let address = parse(&canonical).expect("the canonical form came out of the same parser");
         Ok(Self { address, canonical })
     }
 
@@ -128,7 +124,7 @@ mod tests {
     #[test]
     fn whitespace_is_trimmed_and_the_canonical_form_is_what_travels() {
         let account = account();
-        let wanted = account.address(0, 7).expect("an address");
+        let wanted = account.address(0, 7);
         let parsed = Recipient::parse(&format!("  {wanted}\n")).expect("a subaddress");
         assert_eq!(parsed.canonical(), wanted);
         assert_eq!(parsed.address().to_string(), wanted);

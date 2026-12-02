@@ -26,11 +26,11 @@ pub(crate) struct Slip10Node {
 impl Slip10Node {
     /// `I = HMAC-SHA512("ed25519 seed", seed)`. Every `IL` is a valid ed25519
     /// seed, so unlike BIP-32 there's no retry loop.
-    pub(crate) fn from_seed_bytes(seed: &[u8]) -> Result<Self, KeyError> {
-        let mut mac = HmacSha512::new_from_slice(ED25519_CURVE)
-            .map_err(|_| KeyError::internal("hmac key length"))?;
+    pub(crate) fn from_seed_bytes(seed: &[u8]) -> Self {
+        let mut mac =
+            HmacSha512::new_from_slice(ED25519_CURVE).expect("HMAC takes a key of any length");
         mac.update(seed);
-        Ok(Self::split(&Zeroizing::new(mac.finalize().into_bytes().into())))
+        Self::split(&Zeroizing::new(mac.finalize().into_bytes().into()))
     }
 
     fn split(raw: &Zeroizing<[u8; 64]>) -> Self {
@@ -43,13 +43,13 @@ impl Slip10Node {
     }
 
     /// One hardened child, `I = HMAC-SHA512(c, 0x00 || k || ser32(i'))`.
-    fn child(&self, child: ChildNumber) -> Result<Self, KeyError> {
+    fn child(&self, child: ChildNumber) -> Self {
         let mut mac = HmacSha512::new_from_slice(self.chain_code.as_ref())
-            .map_err(|_| KeyError::internal("hmac key length"))?;
+            .expect("HMAC takes a key of any length");
         mac.update(&[0u8]);
         mac.update(self.key.as_ref());
         mac.update(&u32::from(child).to_be_bytes());
-        Ok(Self::split(&Zeroizing::new(mac.finalize().into_bytes().into())))
+        Self::split(&Zeroizing::new(mac.finalize().into_bytes().into()))
     }
 
     pub(crate) fn derive(self, path: &bip32::DerivationPath) -> Result<Self, KeyError> {
@@ -58,7 +58,7 @@ impl Slip10Node {
             if !child.is_hardened() {
                 return Err(KeyError::PathNotHardened { component });
             }
-            node = node.child(*child)?;
+            node = node.child(*child);
         }
         Ok(node)
     }
@@ -108,7 +108,7 @@ mod tests {
 
     fn master(seed_hex: &str) -> Slip10Node {
         let seed = hex::decode(seed_hex).expect("the vector seed is hex");
-        Slip10Node::from_seed_bytes(&seed).expect("master node")
+        Slip10Node::from_seed_bytes(&seed)
     }
 
     #[test]

@@ -73,10 +73,7 @@ fn the_params_carry_the_eip_155_chain_id_and_bnb_smart_chains_figures() {
 #[test]
 fn the_indexer_lag_lasts_two_minutes_of_bsc_blocks() {
     const BSC_BLOCK_MILLIS: u64 = 450;
-    let seconds = |blocks: u64| {
-        blocks.saturating_mul(BSC_BLOCK_MILLIS).checked_div(1_000).unwrap_or_default()
-    };
-    let lag_secs = seconds(PARAMS.indexer_lag_blocks());
+    let lag_secs = PARAMS.indexer_lag_blocks() * BSC_BLOCK_MILLIS / 1_000;
     assert!(
         lag_secs >= 120,
         "an indexer is promised two minutes of lag on every network, but on BNB Smart Chain \

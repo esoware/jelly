@@ -126,7 +126,7 @@ impl ChainAdapter for XrpAdapter {
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let _guard = self.gate.lock().await;
         let Resolved { source_id, payment, .. } = self.resolve(request).await?;
-        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode()? };
+        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode() };
         self.states.hold(source_id, payment);
         Ok(tx)
     }

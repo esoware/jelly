@@ -55,14 +55,14 @@ struct SendsWire {
 }
 
 impl ScanWire {
-    fn encode(state: &AddressState) -> Result<Vec<u8>, TronError> {
+    fn encode(state: &AddressState) -> Vec<u8> {
         let wire = Self {
             version: SCAN_VERSION,
             native: state.native.clone(),
             token: state.token.clone(),
             internal: state.internal.clone(),
         };
-        serde_json::to_vec(&wire).map_err(|_| TronError::Encode { what: "the history cursors" })
+        serde_json::to_vec(&wire).expect("the history cursors always serialize")
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -75,7 +75,7 @@ impl SendsWire {
     /// Only sends handed to an endpoint are written, because a signed but
     /// unbroadcast build means nothing after a restart. `sending` is written as
     /// sent before its flag is set.
-    fn encode(pending: &[Tracked], sending: Option<&str>) -> Result<Vec<u8>, TronError> {
+    fn encode(pending: &[Tracked], sending: Option<&str>) -> Vec<u8> {
         let wire = Self {
             version: SENDS_VERSION,
             pending: pending
@@ -84,7 +84,7 @@ impl SendsWire {
                 .map(|entry| Tracked { is_sent: true, ..entry.clone() })
                 .collect(),
         };
-        serde_json::to_vec(&wire).map_err(|_| TronError::Encode { what: "the sends in flight" })
+        serde_json::to_vec(&wire).expect("the sends in flight always serialize")
     }
 
     fn decode(bytes: &[u8]) -> Option<Vec<Tracked>> {
@@ -255,15 +255,12 @@ impl States {
     pub(crate) async fn mark_sent(&self, txid: &str) -> Result<Option<i64>, TronError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
-        let found = {
-            let map = self.map.lock();
-            map.iter()
-                .find(|(_, state)| state.pending.iter().any(|held| held.txid == txid))
-                .map(|(id, state)| {
-                    SendsWire::encode(&state.pending, Some(txid)).map(|bytes| (*id, bytes))
-                })
-                .transpose()?
-        };
+        let found = self
+            .map
+            .lock()
+            .iter()
+            .find(|(_, state)| state.pending.iter().any(|held| held.txid == txid))
+            .map(|(id, state)| (*id, SendsWire::encode(&state.pending, Some(txid))));
         let Some((address_id, bytes)) = found else {
             return Ok(None);
         };
@@ -309,8 +306,7 @@ impl States {
     /// Durable once the transaction carrying this pass's rows commits, not when
     /// this returns. A lost write costs a rescan.
     pub(crate) async fn persist_scan(&self, address_id: i64) -> Result<(), TronError> {
-        let Some(bytes) = self.map.lock().get(&address_id).map(ScanWire::encode).transpose()?
-        else {
+        let Some(bytes) = self.map.lock().get(&address_id).map(ScanWire::encode) else {
             return Ok(());
         };
         self.cursors
@@ -324,12 +320,8 @@ impl States {
     pub(crate) async fn persist_sends(&self, address_id: i64) -> Result<(), TronError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
-        let Some(bytes) = self
-            .map
-            .lock()
-            .get(&address_id)
-            .map(|state| SendsWire::encode(&state.pending, None))
-            .transpose()?
+        let Some(bytes) =
+            self.map.lock().get(&address_id).map(|state| SendsWire::encode(&state.pending, None))
         else {
             return Ok(());
         };

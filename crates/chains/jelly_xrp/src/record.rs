@@ -14,8 +14,7 @@ enum Change {
 
 fn balance_delta(metadata: &Value, owner: &str) -> Result<Option<i128>, XrpError> {
     let mut delta_drops = None;
-    let nodes =
-        metadata.get("AffectedNodes").and_then(Value::as_array).ok_or(XrpError::Protocol)?;
+    let nodes = metadata["AffectedNodes"].as_array().ok_or(XrpError::Protocol)?;
     for node in nodes {
         let (entry, change) = if let Some(entry) = node.get("ModifiedNode") {
             (entry, Change::Modified)
@@ -26,7 +25,7 @@ fn balance_delta(metadata: &Value, owner: &str) -> Result<Option<i128>, XrpError
         } else {
             return Err(XrpError::Protocol);
         };
-        if entry.get("LedgerEntryType").and_then(Value::as_str) != Some("AccountRoot") {
+        if entry["LedgerEntryType"] != "AccountRoot" {
             continue;
         }
         let Some(fields) = entry.get(match change {
@@ -40,11 +39,10 @@ fn balance_delta(metadata: &Value, owner: &str) -> Result<Option<i128>, XrpError
             }
             return Err(XrpError::Protocol);
         };
-        if fields.get("Account").and_then(Value::as_str) != Some(owner) {
+        if fields["Account"] != owner {
             continue;
         }
-        let final_drops =
-            parse_drops(fields.get("Balance").and_then(Value::as_str).ok_or(XrpError::Protocol)?)?;
+        let final_drops = parse_drops(fields["Balance"].as_str().ok_or(XrpError::Protocol)?)?;
         let previous_drops = || {
             entry
                 .pointer("/PreviousFields/Balance")
@@ -58,22 +56,18 @@ fn balance_delta(metadata: &Value, owner: &str) -> Result<Option<i128>, XrpError
             Change::Modified => (previous_drops()?, final_drops),
             Change::Deleted => (previous_drops()?, 0),
         };
-        delta_drops = Some(
-            i128::from(after_drops)
-                .checked_sub(i128::from(before_drops))
-                .ok_or(XrpError::Protocol)?,
-        );
+        delta_drops = Some(i128::from(after_drops) - i128::from(before_drops));
     }
     Ok(delta_drops)
 }
 
 pub(crate) fn record(row: &Value, entry: &Watched, tip: u32) -> Result<Option<TxRecord>, XrpError> {
     let owner = entry.address.as_str();
-    if row.get("validated").and_then(Value::as_bool) != Some(true) {
+    if row["validated"] != true {
         return Err(XrpError::Protocol);
     }
     let tx = tx_fields(row);
-    let metadata = row.get("meta").ok_or(XrpError::Protocol)?;
+    let metadata = &row["meta"];
     let hash = row
         .get("hash")
         .or_else(|| tx.get("hash"))
@@ -82,14 +76,12 @@ pub(crate) fn record(row: &Value, entry: &Watched, tip: u32) -> Result<Option<Tx
     if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(XrpError::Protocol);
     }
-    let sender = tx.get("Account").and_then(Value::as_str).ok_or(XrpError::Protocol)?;
+    let sender = tx["Account"].as_str().ok_or(XrpError::Protocol)?;
     let is_sent_by_owner = sender == owner;
-    let destination = tx.get("Destination").and_then(Value::as_str);
-    let fee_drops = parse_drops(tx.get("Fee").and_then(Value::as_str).ok_or(XrpError::Protocol)?)?;
+    let destination = tx["Destination"].as_str();
+    let fee_drops = parse_drops(tx["Fee"].as_str().ok_or(XrpError::Protocol)?)?;
     let outcome =
-        if metadata.get("TransactionResult").and_then(Value::as_str).ok_or(XrpError::Protocol)?
-            == "tesSUCCESS"
-        {
+        if metadata["TransactionResult"].as_str().ok_or(XrpError::Protocol)? == "tesSUCCESS" {
             TxOutcome::Success
         } else {
             TxOutcome::Failed
@@ -98,7 +90,7 @@ pub(crate) fn record(row: &Value, entry: &Watched, tip: u32) -> Result<Option<Tx
     // payment can deliver less. A sender's fee is added back so the amount leaves it out.
     let Some(mut delta_drops) = balance_delta(metadata, owner)? else { return Ok(None) };
     if is_sent_by_owner {
-        delta_drops = delta_drops.checked_add(i128::from(fee_drops)).ok_or(XrpError::Protocol)?;
+        delta_drops += i128::from(fee_drops);
     }
     if delta_drops == 0 && !is_sent_by_owner {
         return Ok(None);
@@ -135,10 +127,8 @@ pub(crate) fn record(row: &Value, entry: &Watched, tip: u32) -> Result<Option<Tx
     if height > tip {
         return Err(XrpError::Protocol);
     }
-    let unix_secs = tx
-        .get("date")
-        .and_then(Value::as_i64)
-        .and_then(|time| time.checked_add(RIPPLE_EPOCH_UNIX_SECONDS));
+    let unix_secs =
+        tx["date"].as_i64().and_then(|time| time.checked_add(RIPPLE_EPOCH_UNIX_SECONDS));
     Ok(Some(record.confirmed_at(u64::from(height), unix_secs, u64::from(tip)).build()))
 }
 

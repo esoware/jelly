@@ -9,7 +9,7 @@ use jelly_core::Amount;
 use crate::error::UtxoError;
 use crate::script::SpendableScript;
 use crate::select::Strategy;
-use crate::utxo::{Utxo, to_u64, tx_out, units, value_of};
+use crate::utxo::{Utxo, sum, to_u64, tx_out, units, value_of};
 use crate::weight;
 
 /// The BIP-174 proprietary key prefix every Jelly field carries.
@@ -72,8 +72,9 @@ pub(crate) struct SpentOutput {
 }
 
 impl SpentOutput {
-    pub(crate) fn tx_out(&self) -> Result<TxOut, UtxoError> {
+    pub(crate) fn tx_out(&self) -> TxOut {
         tx_out(self.value, self.script.script_buf().clone())
+            .expect("a spent output holds one output's value")
     }
 }
 
@@ -110,10 +111,8 @@ impl UtxoPayload {
             .map_err(|_| UtxoError::payload("the transaction is already signed"))?;
         psbt.inputs = inputs
             .iter()
-            .map(|coin| {
-                Ok(PsbtInput { witness_utxo: Some(coin.tx_out()?), ..PsbtInput::default() })
-            })
-            .collect::<Result<_, UtxoError>>()?;
+            .map(|coin| PsbtInput { witness_utxo: Some(coin.tx_out()), ..PsbtInput::default() })
+            .collect();
         psbt.proprietary = stamp(intent)?;
         Self::from_psbt(psbt)
     }
@@ -153,7 +152,7 @@ impl UtxoPayload {
     }
 
     /// The outputs this payload spends, as the `TxOut`s a sighash cache takes.
-    pub(crate) fn prevouts(&self) -> Result<Vec<TxOut>, UtxoError> {
+    pub(crate) fn prevouts(&self) -> Vec<TxOut> {
         self.inputs.iter().map(SpentOutput::tx_out).collect()
     }
 
@@ -186,10 +185,8 @@ impl UtxoPayload {
             });
         }
 
-        let spent = Amount::checked_sum(inputs.iter().map(|input| input.value))
-            .ok_or_else(|| UtxoError::overflow("an input total"))?;
-        let paid = Amount::checked_sum(psbt.unsigned_tx.output.iter().map(value_of))
-            .ok_or_else(|| UtxoError::overflow("an output total"))?;
+        let spent = sum(inputs.iter().map(|input| input.value));
+        let paid = sum(psbt.unsigned_tx.output.iter().map(value_of));
         let fee = spent
             .checked_sub(paid)
             .ok_or_else(|| UtxoError::payload("it spends more than its inputs hold"))?;
@@ -349,7 +346,7 @@ mod tests {
 
     #[test]
     fn a_payload_round_trips_as_a_psbt() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
         let bytes = built.payload.encode();
 
@@ -381,7 +378,7 @@ mod tests {
 
     #[test]
     fn a_psbt_with_no_intent_is_not_a_payload() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
         let mut stripped = built.payload.psbt().clone();
         stripped.proprietary.clear();
@@ -393,7 +390,7 @@ mod tests {
 
     #[test]
     fn a_payload_missing_a_previous_output_is_refused() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
         let mut blinded = built.payload.psbt().clone();
         for input in &mut blinded.inputs {
@@ -407,7 +404,7 @@ mod tests {
 
     #[test]
     fn a_payload_that_spends_more_than_it_holds_is_refused() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
         let mut inflated = built.payload.psbt().clone();
         for output in &mut inflated.unsigned_tx.output {

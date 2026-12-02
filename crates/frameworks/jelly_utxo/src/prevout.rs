@@ -25,8 +25,7 @@ impl PrevoutMap {
 
     pub(crate) fn add(&mut self, tx: &Transaction) {
         let txid = tx.compute_txid();
-        for (index, txout) in tx.output.iter().enumerate() {
-            let vout = u32::try_from(index).unwrap_or(u32::MAX);
+        for (vout, txout) in (0..).zip(&tx.output) {
             self.known.insert(OutPoint { txid, vout }, txout.clone());
         }
     }

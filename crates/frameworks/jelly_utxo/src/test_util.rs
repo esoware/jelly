@@ -99,7 +99,7 @@ pub fn address_at(
     requested: Option<ScriptKind>,
 ) -> Result<String, KeyError> {
     let script = entry.spec().resolve_script(purpose_of(&parse_path(text)?), requested)?;
-    entry.address(&key_at(text)?, script)
+    entry.address(&key_at(text), script)
 }
 
 #[derive(Debug, Clone)]
@@ -139,17 +139,16 @@ impl TestKey {
     }
 }
 
-pub fn test_key(params: &UtxoParams, kind: ScriptKind, seed: u8) -> Result<TestKey, UtxoError> {
+/// Panics when the chain derives no key of `kind`.
+pub fn test_key(params: &UtxoParams, kind: ScriptKind, seed: u8) -> TestKey {
     let mut secret = [1u8; 32];
-    if let Some(slot) = secret.last_mut() {
-        *slot = seed;
-    }
+    secret[31] = seed;
     let pubkey = Secp256k1Key::from_secret_bytes(&secret)
-        .map_err(|_| UtxoError::signing("the fixture seed is not a scalar"))?
+        .expect("every fixture seed makes a scalar")
         .public_compressed();
-    let address = params.key_address(kind, &pubkey)?;
-    let script = params.spendable_script(&address)?;
-    Ok(TestKey { secret, pubkey, address, script })
+    let address = params.key_address(kind, &pubkey).expect("the chain derives the fixture's kind");
+    let script = params.spendable_script(&address).expect("a derived address is spendable");
+    TestKey { secret, pubkey, address, script }
 }
 
 /// A transaction paying `outputs`, with one dummy input so it has an identity.
@@ -187,12 +186,8 @@ pub fn tx_spending_each(spent: &[OutPoint], outputs: &[(ScriptBuf, u64)]) -> Tra
 
 pub(crate) fn fixture_txid(seed: usize) -> Txid {
     let mut bytes = [0u8; 32];
-    if let Some(slot) = bytes.first_mut() {
-        *slot = u8::try_from(seed.checked_rem(251).unwrap_or(0)).unwrap_or(0).max(1);
-    }
-    if let Some(slot) = bytes.get_mut(1) {
-        *slot = 0xab;
-    }
+    bytes[0] = u8::try_from(seed % 251).expect("a remainder of 251 fits in a byte").max(1);
+    bytes[1] = 0xab;
     Txid::from_byte_array(bytes)
 }
 
@@ -330,10 +325,10 @@ pub struct DecodedPayload {
     pub input_kinds: Vec<ScriptKind>,
 }
 
-pub fn decode_payload(bytes: &[u8]) -> Result<DecodedPayload, UtxoError> {
-    let payload = UtxoPayload::decode(bytes)?;
+pub fn decode_payload(bytes: &[u8]) -> DecodedPayload {
+    let payload = UtxoPayload::decode(bytes).expect("a payload this build made decodes");
     let intent = payload.intent();
-    Ok(DecodedPayload {
+    DecodedPayload {
         tx: payload.unsigned_tx().clone(),
         sources: intent.sources.clone(),
         to: intent.to.clone(),
@@ -343,7 +338,7 @@ pub fn decode_payload(bytes: &[u8]) -> Result<DecodedPayload, UtxoError> {
         replaces: intent.replaces.map(|replaced| replaced.txid),
         pays_for: intent.pays_for,
         input_kinds: payload.inputs().iter().map(|input| input.script.kind().into()).collect(),
-    })
+    }
 }
 
 /// Every outpoint `adapter` holds for a transaction awaiting broadcast, in a

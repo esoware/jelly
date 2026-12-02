@@ -142,11 +142,11 @@ mod tests {
     fn a_full_queue_still_records_the_pin_in_memory() {
         let (store, _incoming) = pins();
         let pin = SpkiPin::new([2u8; 32], 3);
-        for n in 0..QUEUE_DEPTH.saturating_add(4) {
+        for n in 0..QUEUE_DEPTH + 4 {
             let host = format!("host-{n}.example");
             store.put(ChainId::Ethereum, &host, pin).expect("a full queue is not a failure");
         }
-        let last = format!("host-{}.example", QUEUE_DEPTH.saturating_add(3));
+        let last = format!("host-{}.example", QUEUE_DEPTH + 3);
         assert_eq!(store.get(ChainId::Ethereum, &last).expect("a read"), Some(pin));
     }
 

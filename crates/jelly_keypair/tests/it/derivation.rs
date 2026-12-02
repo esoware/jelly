@@ -42,7 +42,7 @@ fn the_seed_derives_the_published_bip84_and_bip86_keys() {
 
 #[test]
 fn the_seed_derives_the_published_bip84_wif() {
-    let key = Secp256k1Key::from_key_material(&key_at("m/84'/0'/0'/0/0").unwrap()).unwrap();
+    let key = Secp256k1Key::from_key_material(&key_at("m/84'/0'/0'/0/0")).unwrap();
     let wif = key.with_secret_bytes(|secret| wif_encode(secret, 0x80));
     assert_eq!(wif.as_str(), BIP84_WIF);
 }

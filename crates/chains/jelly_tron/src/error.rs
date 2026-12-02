@@ -89,8 +89,6 @@ pub enum TronError {
     #[error("The transaction is {bytes} bytes. The maximum is {maximum_bytes} bytes.")]
     TransactionTooLarge { bytes: usize, maximum_bytes: usize },
 
-    #[error("{what} could not be encoded")]
-    Encode { what: &'static str },
     #[error("the unsigned transaction payload is not one this build produced: {detail}")]
     Payload { detail: &'static str },
     #[error("a tron transaction could not be decoded")]
@@ -158,7 +156,6 @@ impl From<TronError> for ChainError {
             | TronError::Signing(_)) => Self::signing(error),
 
             error @ TronError::Protobuf(_) => Self::internal("tron transaction decode", error),
-            error @ TronError::Encode { .. } => Self::internal("tron encoding", error),
             error @ TronError::Untracked => Self::internal("tron adapter", error),
         }
     }

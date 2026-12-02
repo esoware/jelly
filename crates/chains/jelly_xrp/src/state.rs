@@ -141,7 +141,7 @@ impl States {
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), XrpError> {
         let scope = CursorScope::Address(address_id);
-        self.cursors.advance(scope, ScanStream::XrpTransactions, cursor.encode()?).await?;
+        self.cursors.advance(scope, ScanStream::XrpTransactions, cursor.encode()).await?;
         Ok(())
     }
 
@@ -229,7 +229,7 @@ impl States {
     async fn persist(&self, address_id: i64, pending: Option<StoredSend>) -> Result<(), XrpError> {
         self.ensure_readable()?;
         let bytes = serde_json::to_vec(&Sends { version: SENDS_VERSION, pending })
-            .map_err(|_| XrpError::Internal("an XRP send did not serialize"))?;
+            .expect("a send serializes");
         self.cursors
             .reserve(
                 CursorScope::Address(address_id),

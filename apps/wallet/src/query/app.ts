@@ -11,6 +11,14 @@ import type {
 import { unwrap } from "@/ipc/client.ts"
 import { installCatalog } from "@/lib/chain.ts"
 
+export const appCommands = {
+  startupStatus: (): Promise<StartupStatus> => unwrap(commands.getStartupStatus()),
+  repairProxy: (proxy: ProxySetting | null): Promise<null> => unwrap(commands.repairProxy(proxy)),
+  platform: (): Promise<Platform> => unwrap(commands.getPlatform()),
+  windowBackdrop: (): Promise<WindowBackdrop> => unwrap(commands.getWindowBackdrop()),
+  windowControls: (): Promise<WindowControls> => unwrap(commands.getWindowControls()),
+}
+
 export const appQueries = {
   version: () =>
     queryOptions({
@@ -29,14 +37,6 @@ export const appQueries = {
       queryKey: ["app", "window-backdrop"] as const,
       queryFn: () => appCommands.windowBackdrop(),
     }),
-}
-
-export const appCommands = {
-  startupStatus: (): Promise<StartupStatus> => unwrap(commands.getStartupStatus()),
-  repairProxy: (proxy: ProxySetting | null): Promise<null> => unwrap(commands.repairProxy(proxy)),
-  platform: (): Promise<Platform> => unwrap(commands.getPlatform()),
-  windowBackdrop: (): Promise<WindowBackdrop> => unwrap(commands.getWindowBackdrop()),
-  windowControls: (): Promise<WindowControls> => unwrap(commands.getWindowControls()),
 }
 
 export async function loadCatalog(): Promise<void> {

@@ -39,10 +39,7 @@ impl PreviewDigest {
             field(&mut hasher, detail.label.as_bytes());
             field(&mut hasher, detail.value.as_bytes());
         }
-        count(
-            &mut hasher,
-            preview.warnings.len().saturating_add(usize::from(fee_warning.is_some())),
-        );
+        count(&mut hasher, preview.warnings.len() + usize::from(fee_warning.is_some()));
         for warning in preview.warnings.iter().chain(fee_warning) {
             field(&mut hasher, warning.kind.as_str().as_bytes());
             field(&mut hasher, warning.message.as_bytes());
@@ -102,7 +99,7 @@ fn field(hasher: &mut Sha256, bytes: &[u8]) {
 }
 
 fn count(hasher: &mut Sha256, value: usize) {
-    hasher.update(u64::try_from(value).unwrap_or(u64::MAX).to_be_bytes());
+    hasher.update((value as u64).to_be_bytes());
 }
 
 #[cfg(test)]

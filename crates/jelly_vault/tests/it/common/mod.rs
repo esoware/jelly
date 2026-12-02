@@ -1,5 +1,3 @@
-use std::error::Error;
-
 use jelly_core::KeyKind;
 use jelly_vault::{
     BlobContent, BlobKind, EntryId, SecretBlob, UnlockedVault, test_util::TempVault,
@@ -20,13 +18,13 @@ pub(crate) fn key() -> SecretBlob {
     blob(BlobContent::PrivateKey(KeyKind::Secp256k1), 0x22, 32)
 }
 
-pub(crate) fn filled() -> Result<TempVault, Box<dyn Error>> {
-    let fixture = TempVault::new(WALLET_ID)?;
-    let mut vault = fixture.create()?;
-    vault.insert(seed())?;
-    vault.insert(key())?;
+pub(crate) fn filled() -> TempVault {
+    let fixture = TempVault::new(WALLET_ID);
+    let mut vault = fixture.create().expect("create");
+    vault.insert(seed()).expect("insert the seed");
+    vault.insert(key()).expect("insert the key");
     vault.lock();
-    Ok(fixture)
+    fixture
 }
 
 /// Every entry of `kind`, in id order.

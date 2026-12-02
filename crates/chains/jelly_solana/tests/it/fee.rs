@@ -17,7 +17,7 @@ const NORMAL_PRIORITY_LAMPORTS: u64 = 162;
 
 #[tokio::test]
 async fn a_level_names_its_priority_fee_and_a_build_charges_the_same() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let quote = harness.adapter.quote_fee(&request(PEER, native(), 1_000_000)).await.unwrap();
     assert_eq!(
         quote.custom,
@@ -38,7 +38,7 @@ async fn a_level_names_its_priority_fee_and_a_build_charges_the_same() {
 /// pays the floor.
 #[tokio::test]
 async fn a_quote_prices_every_level_over_the_same_compute_units() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let quote = harness.adapter.quote_fee(&request(PEER, native(), 1_000_000)).await.unwrap();
     let levels: Vec<FeeLevel> = quote.levels.iter().map(|row| row.level).collect();
     assert_eq!(levels, FeeLevel::ALL);
@@ -58,7 +58,7 @@ async fn a_quote_prices_every_level_over_the_same_compute_units() {
     let fees: Vec<Amount> = quote.levels.iter().map(|row| row.fee).collect();
     assert_eq!(
         fees,
-        [540u64, 1_080, 1_620].map(|priority| Amount::from(common::BASE_FEE_LAMPORTS + priority))
+        [540, 1_080, 1_620].map(|priority| Amount::from(common::BASE_FEE_LAMPORTS + priority))
     );
     for row in &quote.levels {
         let mut at_level = request(PEER, native(), 1_000_000);
@@ -70,7 +70,7 @@ async fn a_quote_prices_every_level_over_the_same_compute_units() {
 
 #[tokio::test]
 async fn a_send_max_quote_names_what_the_build_moves() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let quote = harness.adapter.quote_fee(&send_max(PEER, native())).await.unwrap();
     let unsigned = harness.adapter.build_tx(&send_max(PEER, native())).await.unwrap();
     assert_eq!(quote.max_amount, Some(unsigned.preview.amount));
@@ -81,15 +81,15 @@ async fn a_send_max_quote_names_what_the_build_moves() {
 
 #[tokio::test]
 async fn a_token_send_max_quote_names_the_whole_spendable_balance() {
-    let harness = Harness::priced().await.unwrap();
-    stock_usdc(&harness.node, 50_000_000, false).unwrap();
+    let harness = Harness::priced().await;
+    stock_usdc(&harness.node, 50_000_000, false);
     let quote = harness.adapter.quote_fee(&send_max(PEER, usdc())).await.unwrap();
     assert_eq!(quote.max_amount, Some(Amount::from_base_units(50_000_000)));
 }
 
 #[tokio::test]
 async fn a_chosen_fee_charges_exactly_what_was_chosen() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let quote =
         harness.adapter.quote_fee(&with_chosen_fee(PEER, native(), 1_000, 7)).await.unwrap();
     assert_eq!(quote.fee, Amount::from(common::BASE_FEE_LAMPORTS + 7));
@@ -106,7 +106,7 @@ async fn a_chosen_fee_charges_exactly_what_was_chosen() {
 
 #[tokio::test]
 async fn a_sample_that_could_not_be_read_prices_at_the_floor() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness
         .node
         .always(Method::GetRecentPrioritizationFees, Answer::refused(-32602, "invalid params"));
@@ -119,7 +119,7 @@ async fn a_sample_above_the_ceiling_is_capped_and_the_preview_says_so() {
     let config =
         SolanaConfig { max_level_priority_fee_lamports: 10_000, ..SolanaConfig::default() };
     let harness = Harness::with(config);
-    harness.node.priced().unwrap();
+    harness.node.priced();
     harness.watch_owner().await.unwrap();
     harness.node.always(
         Method::GetRecentPrioritizationFees,
@@ -143,7 +143,7 @@ async fn a_sample_above_the_ceiling_is_capped_and_the_preview_says_so() {
 async fn a_chosen_fee_is_never_capped() {
     let config = SolanaConfig { max_level_priority_fee_lamports: 1, ..SolanaConfig::default() };
     let harness = Harness::with(config);
-    harness.node.priced().unwrap();
+    harness.node.priced();
     harness.watch_owner().await.unwrap();
     let quote =
         harness.adapter.quote_fee(&with_chosen_fee(PEER, native(), 1_000, 1_000)).await.unwrap();
@@ -164,7 +164,7 @@ async fn a_chosen_fee_is_never_capped() {
 
 #[tokio::test]
 async fn a_fee_selection_from_another_chain_is_refused() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let mut request = request(PEER, native(), 1_000);
     request.fee = FeeSelection::Rate { rate: String::from("3") };
     let error = harness.adapter.quote_fee(&request).await.expect_err("another chain's fee");
@@ -173,7 +173,7 @@ async fn a_fee_selection_from_another_chain_is_refused() {
 
 #[tokio::test]
 async fn a_priority_fee_that_is_not_whole_lamports_or_above_one_sol_is_refused() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     for (text, message) in [
         ("1.5", "Enter a whole number for the priority fee in lamports."),
         ("1000000001", "The priority fee can be at most 1 SOL."),
@@ -188,8 +188,8 @@ async fn a_priority_fee_that_is_not_whole_lamports_or_above_one_sol_is_refused()
 
 #[tokio::test]
 async fn a_token_quote_leaves_the_rent_deposit_out_of_the_fee() {
-    let harness = Harness::priced().await.unwrap();
-    stock_usdc(&harness.node, 50_000_000, true).unwrap();
+    let harness = Harness::priced().await;
+    stock_usdc(&harness.node, 50_000_000, true);
     let quote = harness.adapter.quote_fee(&request(PEER, usdc(), 1_000_000)).await.unwrap();
     assert!(quote.fee.base_units() < 2_039_280, "{}", quote.fee);
     let unsigned = harness.adapter.build_tx(&request(PEER, usdc(), 1_000_000)).await.unwrap();
@@ -201,31 +201,31 @@ async fn a_token_quote_leaves_the_rent_deposit_out_of_the_fee() {
 /// associated address the recipient would own.
 #[tokio::test]
 async fn a_token_account_named_as_the_recipient_is_the_one_the_fee_is_sampled_over() {
-    let harness = Harness::priced().await.unwrap();
-    stock_usdc(&harness.node, 50_000_000, true).unwrap();
+    let harness = Harness::priced().await;
+    stock_usdc(&harness.node, 50_000_000, true);
     harness.node.at(
         Method::GetAccountInfo,
         PEER,
-        Answer::ok(&common::token_account(common::RECORDED, common::USDC_MINT, 7).unwrap()),
+        Answer::ok(&common::token_account(common::RECORDED, common::USDC_MINT, 7)),
     );
     harness.node.forget_calls();
     harness.adapter.quote_fee(&request(PEER, usdc(), 1_000_000)).await.unwrap();
 
     let samples = harness.node.calls_to(Method::GetRecentPrioritizationFees);
     let last: Value = serde_json::from_str(&samples.last().unwrap().params).unwrap();
-    let source = token_account_address(common::OWNER, TokenId::UsdcSpl).unwrap();
+    let source = token_account_address(common::OWNER, TokenId::UsdcSpl);
     assert_eq!(last, json!([[common::OWNER, source, PEER]]));
 }
 
 #[tokio::test]
 async fn a_quote_and_a_build_agree_on_the_fee() {
-    let harness = Harness::priced().await.unwrap();
-    stock_usdc(&harness.node, 50_000_000, false).unwrap();
+    let harness = Harness::priced().await;
+    stock_usdc(&harness.node, 50_000_000, false);
     let quote = harness.adapter.quote_fee(&request(PEER, usdc(), 1_000_000)).await.unwrap();
     let unsigned = harness.adapter.build_tx(&request(PEER, usdc(), 1_000_000)).await.unwrap();
     assert_eq!(unsigned.preview.fee, quote.fee);
     assert_eq!(
         detail(&unsigned.preview.details, "Source token account"),
-        Some(token_account_address(common::OWNER, TokenId::UsdcSpl).unwrap())
+        Some(token_account_address(common::OWNER, TokenId::UsdcSpl))
     );
 }

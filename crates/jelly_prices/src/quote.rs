@@ -238,7 +238,7 @@ mod tests {
             let accepted = quotes.accepted.iter().filter(|quote| quote.ticker == ticker).count();
             let rejected = quotes.rejected.iter().filter(|quote| quote.ticker == ticker).count();
             assert_eq!(
-                accepted.saturating_add(rejected),
+                accepted + rejected,
                 1,
                 "{}: {ticker:?} was accounted for twice or not at all",
                 case.name
@@ -266,7 +266,7 @@ mod tests {
                 .map(|rate| rate.reason)
                 .collect();
             assert_eq!(
-                rates.saturating_add(declined.len()),
+                rates + declined.len(),
                 1,
                 "{}: {code} was accounted for twice or not at all",
                 case.name

@@ -72,12 +72,16 @@ impl FeePair {
     }
 
     /// Raises each half on its own, because a node compares them separately and a
-    /// cap that clears the floor may still carry a low tip.
-    pub(crate) fn raised_to(self, floor: Self) -> Result<Self, EvmError> {
-        Self::new(
-            self.max_fee_per_gas.max(floor.max_fee_per_gas),
-            self.max_priority_fee_per_gas.max(floor.max_priority_fee_per_gas),
-        )
+    /// cap that clears the floor may still carry a low tip. Neither tip is above
+    /// its own cap, so the higher tip is never above the higher cap.
+    #[must_use]
+    pub(crate) fn raised_to(self, floor: Self) -> Self {
+        Self {
+            max_fee_per_gas: self.max_fee_per_gas.max(floor.max_fee_per_gas),
+            max_priority_fee_per_gas: self
+                .max_priority_fee_per_gas
+                .max(floor.max_priority_fee_per_gas),
+        }
     }
 
     pub(crate) const fn clears(self, floor: Self) -> bool {
@@ -185,14 +189,12 @@ fn median(values: &[u128]) -> u128 {
     }
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
-    let middle = sorted.len().checked_div(2).unwrap_or(0);
-    if sorted.len().checked_rem(2) == Some(1) {
-        return sorted.get(middle).copied().unwrap_or(0);
+    let middle = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        return sorted[middle];
     }
-    let lower = middle.checked_sub(1).and_then(|index| sorted.get(index).copied()).unwrap_or(0);
-    let upper = sorted.get(middle).copied().unwrap_or(0);
-    let half_gap = upper.saturating_sub(lower).checked_div(2).unwrap_or(0);
-    lower.checked_add(half_gap).unwrap_or(upper)
+    let (lower, upper) = (sorted[middle - 1], sorted[middle]);
+    lower + (upper - lower) / 2
 }
 
 /// Shown in the preview, because a limit set by hand was never checked against the
@@ -234,13 +236,8 @@ impl GasLimit {
     pub(crate) fn estimated(estimate: u64, config: &EvmConfig) -> Result<Self, EvmError> {
         let gas = Self::new(estimate, GasSource::Estimated)?;
         let padding_pct = if estimate <= TRANSFER_GAS { 0 } else { config.gas_padding_pct };
-        let padded = units::scale_pct(
-            "gas limit",
-            u128::from(estimate),
-            100u64.saturating_add(padding_pct),
-        )?;
-        let limit = u64::try_from(padded.min(u128::from(MAX_TX_GAS))).unwrap_or(MAX_TX_GAS);
-        Ok(Self { limit, ..gas })
+        let padded = estimate * (100 + padding_pct) / 100;
+        Ok(Self { limit: padded.min(MAX_TX_GAS), ..gas })
     }
 
     pub(crate) const fn limit(self) -> u64 {
@@ -334,7 +331,7 @@ impl Overrides {
         floor: Option<FeePair>,
     ) -> Result<FeePair, EvmError> {
         let default = match floor {
-            Some(floor) => automatic.raised_to(floor)?,
+            Some(floor) => automatic.raised_to(floor),
             None => automatic,
         };
         FeePair::new(
@@ -412,13 +409,10 @@ mod tests {
     fn the_levels_follow_metamask_and_ask_for_their_percentiles_in_level_order() {
         assert_eq!(LEVELS.map(|tuning| tuning.level), FeeLevel::ALL);
         assert_eq!(REWARD_PERCENTILES, [10, 20, 30]);
-        assert!(LEVELS.windows(2).all(|pair| match pair {
-            [slower, faster] => {
-                slower.percentile < faster.percentile
-                    && slower.tip_pct <= faster.tip_pct
-                    && slower.base_fee_pct <= faster.base_fee_pct
-            }
-            _ => false,
+        assert!(LEVELS.array_windows().all(|[slower, faster]| {
+            slower.percentile < faster.percentile
+                && slower.tip_pct <= faster.tip_pct
+                && slower.base_fee_pct <= faster.base_fee_pct
         }));
     }
 
@@ -457,10 +451,7 @@ mod tests {
                 let market = FeeMarket::from_history(&history(body), &params).expect("a market");
                 let pairs: Vec<FeePair> = market.levels().map(|(_, pair)| pair).collect();
                 assert!(
-                    pairs.windows(2).all(|pair| match pair {
-                        [slower, faster] => faster.clears(*slower),
-                        _ => false,
-                    }),
+                    pairs.array_windows().all(|[slower, faster]| faster.clears(*slower)),
                     "{:?}: {pairs:?}",
                     params.chain
                 );
@@ -555,7 +546,7 @@ mod tests {
 
         GasLimit::new(MAX_TX_GAS, GasSource::UserOverride).unwrap();
         assert!(matches!(
-            GasLimit::new(MAX_TX_GAS.saturating_add(1), GasSource::UserOverride),
+            GasLimit::new(MAX_TX_GAS + 1, GasSource::UserOverride),
             Err(EvmError::GasAboveCap { cap_gas, .. }) if cap_gas == MAX_TX_GAS
         ));
         for estimate in [MAX_TX_GAS - 1, MAX_TX_GAS] {
@@ -564,7 +555,7 @@ mod tests {
             assert_eq!(capped.expected(), estimate);
         }
         assert!(matches!(
-            GasLimit::estimated(MAX_TX_GAS.saturating_add(1), &config),
+            GasLimit::estimated(MAX_TX_GAS + 1, &config),
             Err(EvmError::GasAboveCap { cap_gas, .. }) if cap_gas == MAX_TX_GAS
         ));
         assert!(matches!(
@@ -714,8 +705,7 @@ mod tests {
     #[test]
     fn a_raised_pair_clears_the_floor_on_both_halves() {
         let floor = FeePair::new(50 * GWEI, 5 * GWEI).expect("a pair");
-        let raised =
-            FeePair::new(60 * GWEI, GWEI).expect("a pair").raised_to(floor).expect("raised");
+        let raised = FeePair::new(60 * GWEI, GWEI).expect("a pair").raised_to(floor);
         assert!(raised.clears(floor));
         assert_eq!(raised.max_fee_per_gas(), 60 * GWEI, "a half above the floor is kept");
         assert_eq!(raised.max_priority_fee_per_gas(), 5 * GWEI);

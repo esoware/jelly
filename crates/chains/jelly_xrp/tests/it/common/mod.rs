@@ -106,7 +106,12 @@ impl Node {
     }
 
     /// An adapter over this node, its clock, and its store that watches the owner.
-    pub(crate) async fn adapter(self: &Arc<Self>) -> Result<XrpAdapter, ChainError> {
+    pub(crate) async fn adapter(self: &Arc<Self>) -> XrpAdapter {
+        self.try_adapter().await.expect("the owner is admitted")
+    }
+
+    /// [`Node::adapter`], or the error admitting the owner failed with.
+    pub(crate) async fn try_adapter(self: &Arc<Self>) -> Result<XrpAdapter, ChainError> {
         let adapter = self.adapter_over(Arc::<MemoryCursorStore>::clone(&self.cursors));
         adapter.set_watch_set(&[watched()]).await?;
         Ok(adapter)
@@ -135,38 +140,44 @@ impl XrpNode for Node {
                 Ok(json!({"state":{"validated_ledger":{
                     "seq":state.ledger, "hash":"AB".repeat(32), "reserve_base":state.reserve_base,
                     "reserve_inc":state.reserve_inc,
-                    "close_time":now_unix_secs.saturating_sub(RIPPLE_EPOCH_UNIX_SECONDS),
+                    "close_time":now_unix_secs - RIPPLE_EPOCH_UNIX_SECONDS,
                 }}}))
             }
             Method::AccountInfo => {
-                let is_sender = params.get("account").and_then(Value::as_str) == Some(OWNER);
-                if (!is_sender && !state.recipient.is_funded) || (is_sender && !state.sender.is_funded) {
+                let is_sender = params["account"] == OWNER;
+                if (!is_sender && !state.recipient.is_funded)
+                    || (is_sender && !state.sender.is_funded)
+                {
                     return Ok(json!({"error":"actNotFound","status":"error"}));
                 }
                 let sequence = if is_sender { state.sender.sequence } else { 7 };
                 Ok(
                     json!({"validated":state.is_validated,"ledger_index":state.ledger,"account_data":{
-                        "Account":params.get("account"),"Balance":state.balance_drops.to_string(),"Sequence":sequence,
+                        "Account":params["account"],"Balance":state.balance_drops.to_string(),"Sequence":sequence,
                         "OwnerCount":if is_sender {state.owner_count} else {0},
                         "Flags":if is_sender {state.sender.flags} else {state.recipient.flags},
                     }}),
                 )
             }
             Method::Fee => Ok(json!({"drops":{"minimum_fee":"10","open_ledger_fee":state.fee}})),
-            Method::DepositAuthorized => Ok(json!({"deposit_authorized":state.recipient.is_authorized})),
-            Method::AccountObjects => Ok(state.object_pages.pop_front().unwrap_or_else(|| {
-                json!({"account":params.get("account"),"account_objects":[],"validated":true})
-            })),
+            Method::DepositAuthorized => {
+                Ok(json!({"deposit_authorized":state.recipient.is_authorized}))
+            }
+            Method::AccountObjects => Ok(state.object_pages.pop_front().unwrap_or_else(
+                || json!({"account":params["account"],"account_objects":[],"validated":true}),
+            )),
             Method::Tx => Ok(state.tx.clone().unwrap_or_else(
                 || json!({"error":"txnNotFound","searched_all":state.has_searched_all}),
             )),
             Method::AccountTx => Ok(state.pages.pop_front().unwrap_or_else(|| {
                 json!({
-                    "account":OWNER,"validated":true,"ledger_index_min":params.get("ledger_index_min"),
-                    "ledger_index_max":params.get("ledger_index_max"),"transactions":[],
+                    "account":OWNER,"validated":true,"ledger_index_min":params["ledger_index_min"],
+                    "ledger_index_max":params["ledger_index_max"],"transactions":[],
                 })
             })),
-            Method::ServerInfo | Method::Submit => Err(XrpError::Protocol),
+            Method::ServerInfo | Method::Submit => {
+                panic!("the adapter sends no {} call", method.as_str())
+            }
         }
     }
 
@@ -175,11 +186,13 @@ impl XrpNode for Node {
         let saved = self
             .cursors
             .load_reservation(CursorScope::Address(1), ReservationSlot::XrpSends)
-            .await?
-            .ok_or(XrpError::Protocol)?;
-        if !saved.with_bytes(|bytes| String::from_utf8_lossy(bytes).contains(blob)) {
-            return Err(XrpError::Protocol);
-        }
+            .await
+            .expect("the store reads")
+            .expect("a send is reserved before it is submitted");
+        assert!(
+            saved.with_bytes(|bytes| String::from_utf8_lossy(bytes).contains(blob)),
+            "a send is reserved before it is submitted"
+        );
         let state = self.state.lock();
         if state.has_submission_error {
             return Err(XrpError::Protocol);
@@ -196,8 +209,8 @@ pub(crate) fn assert_refused(error: &ChainError, message: &str) {
     );
 }
 
-pub(crate) fn key() -> Result<KeyMaterial, hex::FromHexError> {
-    Ok(key_material_of(KeyKind::Secp256k1, hex::decode(SECRET)?))
+pub(crate) fn key() -> KeyMaterial {
+    key_material_of(KeyKind::Secp256k1, hex::decode(SECRET).expect("the secret is hex"))
 }
 
 pub(crate) fn watched() -> WatchedAddress {

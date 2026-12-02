@@ -128,7 +128,7 @@ impl Position {
     ///
     /// Pass only whole pages. A page the caller cut short still has rows below it.
     fn end_phase_if_short(&mut self, row_count: usize, limit: u32) -> bool {
-        if u32::try_from(row_count).unwrap_or(u32::MAX) >= limit {
+        if row_count >= limit as usize {
             return false;
         }
         match self.phase {
@@ -213,7 +213,7 @@ impl Walk {
         if self.position.phase == Phase::Done {
             return;
         }
-        self.pages = self.pages.saturating_add(1);
+        self.pages += 1;
         self.position.advance(&rows);
         if self.position.end_phase_if_short(rows.len(), self.limit) {
             self.pages = 0;
@@ -241,16 +241,15 @@ impl Walk {
         let mut rest = self.found.as_slice();
         let mut left = recorded;
         for length in self.page_lengths {
-            let Some((page, after)) = rest.split_at_checked(length) else { break };
-            if let Some(remaining) = left.checked_sub(length) {
-                position.advance(page);
-                position.end_phase_if_short(page.len(), self.limit);
-                left = remaining;
-                rest = after;
-            } else {
-                position.advance(page.get(..left).unwrap_or_default());
+            let (page, after) = rest.split_at(length);
+            if left < length {
+                position.advance(&page[..left]);
                 break;
             }
+            position.advance(page);
+            position.end_phase_if_short(length, self.limit);
+            left -= length;
+            rest = after;
         }
         position.into_cursor()
     }
@@ -283,25 +282,17 @@ mod tests {
         }
 
         fn page(&self, request: &PageRequest) -> Vec<SignatureRow> {
-            let start = match request.before.as_deref() {
-                None => 0,
-                Some(marker) => self
-                    .rows
-                    .iter()
-                    .position(|row| row.signature == marker)
-                    .map_or(0, |at| at.saturating_add(1)),
-            };
-            let mut rows = Vec::new();
-            for row in self.rows.iter().skip(start) {
-                if Some(row.signature.as_str()) == request.until.as_deref() {
-                    break;
-                }
-                if u32::try_from(rows.len()).unwrap_or(u32::MAX) >= request.limit {
-                    break;
-                }
-                rows.push(row.clone());
-            }
-            rows
+            let start = request.before.as_deref().map_or(0, |marker| {
+                let at = self.rows.iter().position(|row| row.signature == marker);
+                at.expect("the anchor is in the ledger") + 1
+            });
+            self.rows
+                .iter()
+                .skip(start)
+                .take_while(|row| Some(row.signature.as_str()) != request.until.as_deref())
+                .take(request.limit as usize)
+                .cloned()
+                .collect()
         }
     }
 
@@ -315,10 +306,10 @@ mod tests {
         config: &SolanaConfig,
     ) -> (SignatureCursor, Vec<String>, u32) {
         let mut walk = Walk::new(cursor, config);
-        let mut pages = 0u32;
+        let mut pages = 0;
         while let Some(request) = walk.next_page() {
             walk.accept(ledger.page(&request));
-            pages = pages.saturating_add(1);
+            pages += 1;
         }
         let found: Vec<String> = walk.rows().iter().map(|row| row.signature.clone()).collect();
         (walk.finish(found.len()), found, pages)
@@ -356,7 +347,7 @@ mod tests {
         let ledger = Ledger::new(30);
         let mut cursor = SignatureCursor::default();
         let mut seen: Vec<String> = Vec::new();
-        for _ in 0..40u8 {
+        for _ in 0..40 {
             let (next, found, _) = pass(&ledger, cursor, &config);
             seen.extend(found);
             cursor = next;
@@ -370,7 +361,7 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), 30, "every signature exactly once: {seen:?}");
-        for i in 0..30usize {
+        for i in 0..30 {
             assert!(unique.contains(&format!("sig{i:05}")), "{i}");
         }
     }
@@ -386,7 +377,7 @@ mod tests {
         ledger.prepend(20);
         let mut cursor = settled;
         let mut seen: Vec<String> = Vec::new();
-        for _ in 0..20u8 {
+        for _ in 0..20 {
             let (next, found, _) = pass(&ledger, cursor, &config);
             seen.extend(found);
             cursor = next;
@@ -452,11 +443,11 @@ mod tests {
             SolanaConfig { signature_page_size: 2, page_budget: 1, ..SolanaConfig::default() };
         let ledger = Ledger::new(10);
         let mut cursor = SignatureCursor::default();
-        let mut passes = 0u8;
-        for _ in 0..20u8 {
+        let mut passes = 0;
+        for _ in 0..20 {
             let (next, _, _) = pass(&ledger, cursor, &config);
             cursor = next;
-            passes = passes.saturating_add(1);
+            passes += 1;
             if cursor.is_complete() {
                 break;
             }
@@ -486,7 +477,7 @@ mod tests {
         ledger.prepend(10);
         let mut cursor = empty;
         let mut seen: Vec<String> = Vec::new();
-        for _ in 0..10u8 {
+        for _ in 0..10 {
             let (next, found, _) = pass(&ledger, cursor, &config);
             seen.extend(found);
             cursor = next;
@@ -511,7 +502,7 @@ mod tests {
         let ledger = Ledger::new(30);
         let mut cursor = SignatureCursor::default();
         let mut seen: Vec<String> = Vec::new();
-        for _ in 0..40u8 {
+        for _ in 0..40 {
             let (next, found) = cut_short(&ledger, cursor, &config, 3);
             seen.extend(found);
             cursor = next;

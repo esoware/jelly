@@ -12,8 +12,8 @@ const REQUESTED: LockState = LockState::Locked { reason: LockReason::Requested }
 
 #[tokio::test]
 async fn background_writes_do_not_hold_the_session_open() {
-    let harness = harness().await.unwrap();
-    let created = harness.seed_wallet("busy").await.unwrap();
+    let harness = harness().await;
+    let created = harness.seed_wallet("busy").await;
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     harness.engine.set_auto_lock_minutes(1).await.unwrap();
 
@@ -48,8 +48,8 @@ async fn background_writes_do_not_hold_the_session_open() {
 
 #[tokio::test]
 async fn the_timeout_can_be_retuned_including_from_off() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("tunable").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("tunable").await;
 
     harness.engine.set_auto_lock_minutes(0).await.unwrap();
     harness.clock.advance(Duration::from_secs(3600));
@@ -66,8 +66,8 @@ async fn the_timeout_can_be_retuned_including_from_off() {
 
 #[tokio::test]
 async fn user_activity_restarts_the_countdown() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("touched").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("touched").await;
     harness.engine.set_auto_lock_minutes(1).await.unwrap();
 
     for _ in 0..4 {
@@ -83,8 +83,8 @@ async fn user_activity_restarts_the_countdown() {
 
 #[tokio::test]
 async fn an_expired_session_is_refused_by_the_next_operation() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("expiring").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("expiring").await;
     harness.engine.set_auto_lock_minutes(1).await.unwrap();
     harness.clock.advance(Duration::from_secs(61));
 
@@ -95,8 +95,8 @@ async fn an_expired_session_is_refused_by_the_next_operation() {
 
 #[tokio::test]
 async fn an_explicit_lock_is_not_reported_as_a_timeout() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("explicit").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("explicit").await;
     harness.engine.set_auto_lock_minutes(1).await.unwrap();
     harness.engine.lock_wallet().await;
     assert_eq!(harness.engine.lock_state_now(), REQUESTED);
@@ -110,8 +110,8 @@ async fn an_explicit_lock_is_not_reported_as_a_timeout() {
 /// arrives. Neither of those is the user.
 #[tokio::test]
 async fn refreshing_after_a_background_event_does_not_hold_the_session_open() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("refreshing").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("refreshing").await;
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     harness.engine.set_auto_lock_minutes(1).await.unwrap();
     let mut events = harness.engine.subscribe();
@@ -136,11 +136,11 @@ async fn refreshing_after_a_background_event_does_not_hold_the_session_open() {
 
 #[tokio::test]
 async fn the_lock_state_channel_reports_every_transition() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     let mut states = harness.engine.lock_state();
     assert_eq!(states.borrow_and_update().clone(), REQUESTED);
 
-    let created = harness.seed_wallet("watched").await.unwrap();
+    let created = harness.seed_wallet("watched").await;
     states.changed().await.unwrap();
     assert_eq!(
         states.borrow_and_update().clone(),

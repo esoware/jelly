@@ -46,11 +46,11 @@ async fn signing_server(
     versions: &[&'static SupportedProtocolVersion],
 ) -> io::Result<(u16, JoinHandle<io::Result<()>>)> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec()));
-    let signing = ring::sign::any_supported_type(&key).map_err(io::Error::other)?;
+    let signing = ring::sign::any_supported_type(&key).expect("a p-256 key");
     let certified = CertifiedKey::new(vec![CertificateDer::from(V1_CERTIFICATE.to_vec())], signing);
     let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_protocol_versions(versions)
-        .map_err(io::Error::other)?
+        .expect("ring speaks every version")
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(OneCertificate(Arc::new(certified))));
     let acceptor = TlsAcceptor::from(Arc::new(config));
@@ -68,12 +68,14 @@ async fn signing_server(
 async fn first_use(port: u16) -> Result<(), NetError> {
     let pins: Arc<dyn PinStore> = Arc::new(MemoryPinStore::new());
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-    let dialer = Dialer::pinned(pins, clock, ChainId::Bitcoin, None, Duration::from_secs(5))?;
+    let dialer = Dialer::pinned(pins, clock, ChainId::Bitcoin, None, Duration::from_secs(5))
+        .expect("a pinned dialer");
     let endpoint = Endpoint::parse(
         ChainId::Bitcoin,
         Transport::ElectrumSsl,
         &format!("ssl://127.0.0.1:{port}"),
-    )?;
+    )
+    .expect("a loopback electrum endpoint");
     dialer.connect(&endpoint).await.map(drop)
 }
 

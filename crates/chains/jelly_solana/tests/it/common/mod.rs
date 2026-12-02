@@ -2,7 +2,6 @@
 //! same JSON-RPC documents, decoders, signature walk, and pending ledger a real node would.
 
 use std::collections::HashMap;
-use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,8 +29,6 @@ use serde_json::{Value, json};
 use solana_message::{VersionedMessage, v0};
 use solana_pubkey::Pubkey;
 use solana_transaction::versioned::VersionedTransaction;
-
-pub(crate) type Fallible<T> = Result<T, Box<dyn Error>>;
 
 /// The fixture wallet's address. Its key is a seed of repeated 0x07, so tests can sign
 /// for it.
@@ -83,7 +80,7 @@ pub(crate) const SOLANA_TOKEN_IDS: [TokenId; 12] = [
 ];
 
 /// The accounts one owner's balances are read from, its own and one per token.
-pub(crate) const ACCOUNTS_PER_OWNER: usize = SOLANA_TOKEN_IDS.len().saturating_add(1);
+pub(crate) const ACCOUNTS_PER_OWNER: usize = SOLANA_TOKEN_IDS.len() + 1;
 
 /// Recorded mainnet answers.
 pub(crate) const BALANCE_BODY: &str = include_str!("../../fixtures/get_balance.json");
@@ -113,7 +110,7 @@ pub(crate) enum Answer {
     /// The JSON `result` member, verbatim.
     Result(String),
     /// A JSON-RPC error object.
-    Error { code: i64, message: String, data: Option<String> },
+    Error { code: i64, message: String, data: Option<Value> },
     /// No endpoint answered at all.
     Unreachable,
 }
@@ -136,7 +133,7 @@ impl Answer {
         Self::Error {
             code: -32002,
             message: String::from("Transaction simulation failed"),
-            data: Some(json!({ "err": error, "logs": logs }).to_string()),
+            data: Some(json!({ "err": error, "logs": logs })),
         }
     }
 
@@ -145,15 +142,12 @@ impl Answer {
             Self::Result(ref json) => format!(r#"{{"jsonrpc":"2.0","id":1,"result":{json}}}"#),
             Self::Error { code, ref message, ref data } => {
                 let mut error = json!({ "code": code, "message": message });
-                if let Some(raw) = data.as_deref() {
-                    let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-                    if let Some(object) = error.as_object_mut() {
-                        object.insert(String::from("data"), parsed);
-                    }
+                if let Some(data) = data {
+                    error["data"] = data.clone();
                 }
                 json!({ "jsonrpc": "2.0", "id": 1, "error": error }).to_string()
             }
-            Self::Unreachable => String::new(),
+            Self::Unreachable => unreachable!("an endpoint no one reached sends no body"),
         }
     }
 }
@@ -166,9 +160,9 @@ pub(crate) struct Call {
 
 impl Call {
     /// The first positional parameter, as text.
-    pub(crate) fn first(&self) -> Option<String> {
-        let params: Value = serde_json::from_str(&self.params).ok()?;
-        params.get(0)?.as_str().map(str::to_owned)
+    pub(crate) fn first(&self) -> String {
+        let params: Value = serde_json::from_str(&self.params).expect("rpc parameters are json");
+        params[0].as_str().expect("the first parameter is text").to_owned()
     }
 
     pub(crate) fn contains(&self, needle: &str) -> bool {
@@ -186,24 +180,17 @@ impl Ledger {
     fn seed(&mut self, count: usize, prefix: &str) {
         let top = self.rows.first().map_or(0, |(_, slot)| *slot);
         let mut fresh: Vec<(String, u64)> = (0..count)
-            .map(|index| {
-                let step = u64::try_from(count.saturating_sub(index)).unwrap_or(1);
-                (format!("{prefix}{index:05}"), top.saturating_add(step))
-            })
+            .map(|index| (format!("{prefix}{index:05}"), top + (count - index) as u64))
             .collect();
         fresh.append(&mut self.rows);
         self.rows = fresh;
     }
 
     fn page(&self, params: &Value) -> Result<Value, SolanaError> {
-        let config = params.get(1);
-        let limit = config
-            .and_then(|entry| entry.get("limit"))
-            .and_then(Value::as_u64)
-            .and_then(|value| usize::try_from(value).ok())
-            .unwrap_or(1);
-        let before = config.and_then(|entry| entry.get("before")).and_then(Value::as_str);
-        let until = config.and_then(|entry| entry.get("until")).and_then(Value::as_str);
+        let config = &params[1];
+        let limit = config["limit"].as_u64().expect("a page names its limit");
+        let before = config["before"].as_str();
+        let until = config["until"].as_str();
         for signature in before.into_iter().chain(until) {
             if !self.rows.iter().any(|(known, _)| known == signature) {
                 return Err(SolanaError::Rpc {
@@ -214,22 +201,17 @@ impl Ledger {
                 });
             }
         }
-        let start = match before {
-            None => 0,
-            Some(marker) => self
-                .rows
-                .iter()
-                .position(|(signature, _)| signature == marker)
-                .map_or(0, |at| at.saturating_add(1)),
-        };
+        let start = before.map_or(0, |marker| {
+            let at = self.rows.iter().position(|(signature, _)| signature == marker);
+            at.expect("the anchor is in the ledger") + 1
+        });
         let mut entries = Vec::new();
         for (signature, slot) in self.rows.iter().skip(start) {
-            if Some(signature.as_str()) == until || entries.len() >= limit {
+            if Some(signature.as_str()) == until || entries.len() as u64 >= limit {
                 break;
             }
-            entries.push(
-                json!({ "signature": signature, "slot": slot, "blockTime": 1_700_000_000i64 }),
-            );
+            entries
+                .push(json!({ "signature": signature, "slot": slot, "blockTime": 1_700_000_000 }));
         }
         Ok(Value::Array(entries))
     }
@@ -257,23 +239,23 @@ impl FakeNode {
 
     /// The answers a pass over the fixture addresses needs when none has any history or
     /// token account yet.
-    pub(crate) fn quiet(&self) -> Fallible<&Self> {
+    pub(crate) fn quiet(&self) -> &Self {
         self.always(Method::GetSlot, Answer::ok(&json!(SLOT)));
         self.always(Method::GetBlockHeight, Answer::ok(&json!(BLOCK_HEIGHT)));
         self.always(Method::GetBalance, Answer::ok(&contextual(&json!(BALANCE_LAMPORTS))));
         self.always(Method::GetSignaturesForAddress, Answer::ok(&json!([])));
         for owner in [OWNER, RECORDED, PEER] {
             for token in SOLANA_TOKEN_IDS {
-                let account = token_account_address(owner, token)?;
+                let account = token_account_address(owner, token);
                 self.at(Method::GetAccountInfo, &account, Answer::ok(&missing_account()));
             }
         }
-        Ok(self)
+        self
     }
 
     /// Everything a build or a quote reads, on top of [`FakeNode::quiet`].
-    pub(crate) fn priced(&self) -> Fallible<&Self> {
-        self.quiet()?;
+    pub(crate) fn priced(&self) -> &Self {
+        self.quiet();
         self.always(
             Method::GetLatestBlockhash,
             Answer::ok(&contextual(&json!({
@@ -282,10 +264,10 @@ impl FakeNode {
             }))),
         );
         self.always(Method::GetAccountInfo, Answer::ok(&system_account()));
-        self.always(Method::GetMinimumBalanceForRentExemption, Answer::ok(&json!(890_880u64)));
+        self.always(Method::GetMinimumBalanceForRentExemption, Answer::ok(&json!(890_880)));
         self.always(Method::GetRecentPrioritizationFees, Answer::raw(RECENT_FEES));
         self.always(Method::SimulateTransaction, Answer::ok(&simulation(450)));
-        Ok(self)
+        self
     }
 
     /// A standing answer for `method`, used whenever nothing more specific fits.
@@ -335,7 +317,8 @@ impl FakeNode {
     }
 
     fn selector(call: &RpcCall) -> Option<String> {
-        let params: Value = serde_json::from_str(call.params().get()).ok()?;
+        let params: Value =
+            serde_json::from_str(call.params().get()).expect("rpc parameters are json");
         match params.get(0)? {
             Value::String(text) => Some(text.clone()),
             Value::Array(items) => Some(items.first()?.as_str()?.to_owned()),
@@ -353,9 +336,7 @@ impl FakeNode {
             }
         }
         let standing = self.standing.lock().get(&method).cloned();
-        standing.unwrap_or_else(|| {
-            Answer::refused(-32601, &format!("the scripted node has no answer for {method}"))
-        })
+        standing.unwrap_or_else(|| panic!("the scripted node has no answer for {method}"))
     }
 
     fn answer(&self, call: &RpcCall) -> Result<Box<RawValue>, SolanaError> {
@@ -367,7 +348,8 @@ impl FakeNode {
             && let Some(address) = Self::selector(call)
             && let Some(ledger) = self.ledgers.lock().get(&address).cloned()
         {
-            let params: Value = serde_json::from_str(call.params().get()).unwrap_or(Value::Null);
+            let params: Value =
+                serde_json::from_str(call.params().get()).expect("rpc parameters are json");
             return raw(call.method(), &ledger.page(&params)?.to_string());
         }
 
@@ -404,7 +386,8 @@ impl FakeNode {
             return None;
         }
         let version = serde_json::from_str::<Value>(json).ok()?.get("version")?.as_u64()?;
-        let params: Value = serde_json::from_str(call.params().get()).ok()?;
+        let params: Value =
+            serde_json::from_str(call.params().get()).expect("rpc parameters are json");
         let cap = params
             .get(1)
             .and_then(|config| config.get("maxSupportedTransactionVersion"))
@@ -493,11 +476,11 @@ impl Harness {
 
     /// A harness whose node answers everything a build needs, watching the fixture wallet
     /// as address 7.
-    pub(crate) async fn priced() -> Fallible<Self> {
+    pub(crate) async fn priced() -> Self {
         let harness = Self::new();
-        harness.node.priced()?;
-        harness.watch_owner().await?;
-        Ok(harness)
+        harness.node.priced();
+        harness.watch_owner().await.expect("the fixture wallet is watched");
+        harness
     }
 
     /// A deadline that never expires while the fake clock stands still.
@@ -543,18 +526,24 @@ impl Harness {
 
 /// The associated token account of `owner` for `token`, derived with the SDK rather
 /// than taken from the code under test.
-pub(crate) fn token_account_address(owner: &str, token: TokenId) -> Fallible<String> {
-    let owner: Pubkey = owner.parse()?;
-    let mint: Pubkey = token.contract().parse()?;
-    let program =
-        if is_token_2022(token) { spl_token_2022_interface::ID } else { TOKEN_PROGRAM.parse()? };
-    let associated: Pubkey = ASSOCIATED_TOKEN_PROGRAM.parse()?;
-    let (address, _bump) = Pubkey::try_find_program_address(
+pub(crate) fn token_account_address(owner: &str, token: TokenId) -> String {
+    let owner = pubkey(owner);
+    let mint = pubkey(token.contract());
+    let program = token_program(token);
+    let (address, _bump) = Pubkey::find_program_address(
         &[owner.as_ref(), program.as_ref(), mint.as_ref()],
-        &associated,
-    )
-    .ok_or("no bump seed derives the address")?;
-    Ok(address.to_string())
+        &pubkey(ASSOCIATED_TOKEN_PROGRAM),
+    );
+    address.to_string()
+}
+
+fn pubkey(address: &str) -> Pubkey {
+    address.parse().expect("a fixture address is base58")
+}
+
+/// The program that owns `token`'s mint.
+fn token_program(token: TokenId) -> Pubkey {
+    if is_token_2022(token) { spl_token_2022_interface::ID } else { pubkey(TOKEN_PROGRAM) }
 }
 
 /// True for the carried tokens whose mint the Token-2022 program owns.
@@ -631,7 +620,7 @@ pub(crate) fn system_account() -> Value {
 }
 
 /// An account owned by the token program, which is what a token account is.
-pub(crate) fn token_program_account() -> Fallible<Value> {
+pub(crate) fn token_program_account() -> Value {
     token_account(RECORDED, USDC_MINT, 0)
 }
 
@@ -645,7 +634,7 @@ pub(crate) fn simulation(units: u64) -> Value {
 
 /// A base64 `getAccountInfo` answer for an open token account that `owner`
 /// holds `amount` of `mint` in.
-pub(crate) fn token_account(owner: &str, mint: &str, amount: u64) -> Fallible<Value> {
+pub(crate) fn token_account(owner: &str, mint: &str, amount: u64) -> Value {
     token_account_in(owner, mint, amount, TokenState::default())
 }
 
@@ -653,46 +642,34 @@ pub(crate) fn token_account(owner: &str, mint: &str, amount: u64) -> Fallible<Va
 /// under test unpacks what a node would serve.
 ///
 /// A Token-2022 account carries the immutable owner every associated account has.
-pub(crate) fn token_account_in(
-    owner: &str,
-    mint: &str,
-    amount: u64,
-    state: TokenState,
-) -> Fallible<Value> {
-    let token = SOLANA_TOKEN_IDS.into_iter().find(|token| token.contract() == mint);
-    let program: Pubkey = if token.is_some_and(is_token_2022) {
-        spl_token_2022_interface::ID
-    } else {
-        TOKEN_PROGRAM.parse()?
-    };
-    let data = token_account_data(&program, &mint.parse()?, &owner.parse()?, amount, state)
-        .ok_or("the SDK refused to pack the token account")?;
-    Ok(contextual(&json!({
-        "lamports": 2_039_280u64,
+pub(crate) fn token_account_in(owner: &str, mint: &str, amount: u64, state: TokenState) -> Value {
+    let token = SOLANA_TOKEN_IDS
+        .into_iter()
+        .find(|token| token.contract() == mint)
+        .expect("a mint this build carries");
+    let program = token_program(token);
+    let data = token_account_data(&program, &pubkey(mint), &pubkey(owner), amount, state);
+    contextual(&json!({
+        "lamports": 2_039_280,
         "data": [BASE64.encode(&data), "base64"],
         "owner": program.to_string(),
         "executable": false,
         "space": data.len(),
-    })))
+    }))
 }
 
 /// Scripts the reads a USDC transfer from the fixture wallet needs.
-pub(crate) fn stock_usdc(node: &FakeNode, amount: u64, should_create: bool) -> Fallible<()> {
-    stock_token(node, TokenId::UsdcSpl, amount, should_create)
+pub(crate) fn stock_usdc(node: &FakeNode, amount: u64, should_create: bool) {
+    stock_token(node, TokenId::UsdcSpl, amount, should_create);
 }
 
-pub(crate) fn stock_token(
-    node: &FakeNode,
-    token: TokenId,
-    amount: u64,
-    should_create: bool,
-) -> Fallible<()> {
-    let source = token_account_address(OWNER, token)?;
-    let destination = token_account_address(PEER, token)?;
+pub(crate) fn stock_token(node: &FakeNode, token: TokenId, amount: u64, should_create: bool) {
+    let source = token_account_address(OWNER, token);
+    let destination = token_account_address(PEER, token);
     node.at(
         Method::GetAccountInfo,
         &source,
-        Answer::ok(&token_account(OWNER, token.contract(), amount)?),
+        Answer::ok(&token_account(OWNER, token.contract(), amount)),
     );
     node.at(
         Method::GetAccountInfo,
@@ -700,27 +677,23 @@ pub(crate) fn stock_token(
         if should_create {
             Answer::ok(&missing_account())
         } else {
-            Answer::ok(&token_account(PEER, token.contract(), 0)?)
+            Answer::ok(&token_account(PEER, token.contract(), 0))
         },
     );
     if is_token_2022(token) {
-        let recorded: Value = serde_json::from_str(include_str!("../../fixtures/mints.json"))?;
-        let name = token.coin().as_str();
-        node.at(
-            Method::GetAccountInfo,
-            token.contract(),
-            Answer::ok(&contextual(recorded.get(name).ok_or("no recorded mint for the token")?)),
-        );
+        let recorded: Value = serde_json::from_str(include_str!("../../fixtures/mints.json"))
+            .expect("the recorded mints are json");
+        let mint = recorded.get(token.coin().as_str()).expect("a recorded mint for the token");
+        node.at(Method::GetAccountInfo, token.contract(), Answer::ok(&contextual(mint)));
     }
     // Mainnet charges 6,960 lamports a byte, counting 128 bytes of account overhead.
-    let rent_lamports = account_bytes(token).saturating_add(128).saturating_mul(6_960);
+    let rent_lamports = (account_bytes(token) + 128) * 6_960;
     node.at(
         Method::GetMinimumBalanceForRentExemption,
         &account_bytes(token).to_string(),
         Answer::ok(&json!(rent_lamports)),
     );
-    node.at(Method::GetMinimumBalanceForRentExemption, "0", Answer::ok(&json!(890_880u64)));
-    Ok(())
+    node.at(Method::GetMinimumBalanceForRentExemption, "0", Answer::ok(&json!(890_880)));
 }
 
 /// One `getSignatureStatuses` answer, each status at a `confirmationStatus`
@@ -752,64 +725,57 @@ pub(crate) fn warns(warnings: &[TxWarning], kind: TxWarningKind) -> bool {
 
 /// Builds and signs a request, then parses the wire bytes with the ecosystem's
 /// own deserializer rather than the encoder under test.
-pub(crate) async fn signed(
-    harness: &Harness,
-    request: &TxRequest,
-) -> Fallible<VersionedTransaction> {
-    let unsigned = harness.adapter.build_tx(request).await?;
-    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()])?;
+pub(crate) async fn signed(harness: &Harness, request: &TxRequest) -> VersionedTransaction {
+    let unsigned = harness.adapter.build_tx(request).await.expect("the request builds");
+    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).expect("the owner signs");
     wire(&signed)
 }
 
-pub(crate) fn wire(signed: &SignedTx) -> Fallible<VersionedTransaction> {
-    Ok(wincode::deserialize_exact(signed.raw.as_bytes())?)
+pub(crate) fn wire(signed: &SignedTx) -> VersionedTransaction {
+    wincode::deserialize_exact(signed.raw.as_bytes()).expect("the wire bytes are a transaction")
 }
 
 /// Every instruction of a wire transaction as (program address, data hex).
 pub(crate) fn instructions(transaction: &VersionedTransaction) -> Vec<(String, String)> {
-    let VersionedMessage::V0(message) = &transaction.message else { return Vec::new() };
+    let message = v0_of(transaction);
     message
         .instructions
         .iter()
         .map(|instruction| {
-            let program = message
-                .account_keys
-                .get(usize::from(instruction.program_id_index))
-                .map_or_else(String::new, ToString::to_string);
-            (program, hex::encode(&instruction.data))
+            let program = message.account_keys[usize::from(instruction.program_id_index)];
+            (program.to_string(), hex::encode(&instruction.data))
         })
         .collect()
 }
 
 /// The accounts one instruction of a wire transaction names.
 pub(crate) fn accounts_of(transaction: &VersionedTransaction, index: usize) -> Vec<String> {
-    let VersionedMessage::V0(message) = &transaction.message else { return Vec::new() };
-    let Some(instruction) = message.instructions.get(index) else { return Vec::new() };
-    instruction
+    let message = v0_of(transaction);
+    message.instructions[index]
         .accounts
         .iter()
-        .map(|at| {
-            message.account_keys.get(usize::from(*at)).map_or_else(String::new, ToString::to_string)
-        })
+        .map(|at| message.account_keys[usize::from(*at)].to_string())
         .collect()
 }
 
-pub(crate) const fn v0_of(transaction: &VersionedTransaction) -> Option<&v0::Message> {
-    let VersionedMessage::V0(message) = &transaction.message else { return None };
-    Some(message)
+pub(crate) fn v0_of(transaction: &VersionedTransaction) -> &v0::Message {
+    let VersionedMessage::V0(message) = &transaction.message else {
+        panic!("the adapter builds v0 messages");
+    };
+    message
 }
 
 /// A pinned vector value, by path, as text.
-pub(crate) fn vector(path: &[&str]) -> Option<String> {
-    let root: Value = serde_json::from_str(VECTORS).ok()?;
+pub(crate) fn vector(path: &[&str]) -> String {
+    let root: Value = serde_json::from_str(VECTORS).expect("the vector file is json");
     let mut node = &root;
     for key in path {
-        node = node.get(key)?;
+        node = node.get(key).expect("the vector file has the path");
     }
-    Some(node.as_str().map_or_else(|| node.to_string(), str::to_owned))
+    node.as_str().map_or_else(|| node.to_string(), str::to_owned)
 }
 
 /// A pinned vector number, by path.
-pub(crate) fn vector_number(path: &[&str]) -> Option<u64> {
-    vector(path)?.parse().ok()
+pub(crate) fn vector_number(path: &[&str]) -> u64 {
+    vector(path).parse().expect("the vector is a number")
 }

@@ -110,7 +110,7 @@ impl ChainAdapter for TonAdapter {
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
         let (_, payment) = self.resolve(request).await?;
         Ok(FeeQuote {
-            fee: Amount::from(payment.cost_nanogram()?),
+            fee: Amount::from(payment.cost_nanogram()),
             custom: None,
             max_amount: payment.is_max.then(|| payment.amount()),
             levels: Vec::new(),
@@ -120,7 +120,7 @@ impl ChainAdapter for TonAdapter {
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let _guard = self.gate.lock().await;
         let (source_id, payment) = self.resolve(request).await?;
-        let tx = UnsignedTx { preview: preview::of(&payment)?, payload: payment.encode()? };
+        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode() };
         self.states.hold(source_id, payment);
         Ok(tx)
     }

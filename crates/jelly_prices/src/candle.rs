@@ -148,9 +148,7 @@ impl CandleRequest {
         let rows: Vec<Row> = serde_json::from_str(raw_rows.get())?;
         let mut candles = BTreeMap::new();
         for (open_unix_secs, open, high, low, close, _, _, _) in rows {
-            if open_unix_secs > now_unix_secs
-                || open_unix_secs.rem_euclid(self.interval.secs()) != 0
-            {
+            if open_unix_secs > now_unix_secs || open_unix_secs % self.interval.secs() != 0 {
                 continue;
             }
             let candle = quote_candle(open_unix_secs, [&open, &high, &low, &close])
@@ -225,7 +223,7 @@ mod tests {
                 request.url().starts_with("https://api.kraken.com/0/public/OHLC?pair=XXBTZUSD")
             );
             assert!(request.url().ends_with(parameter), "{}", request.url());
-            assert_eq!(interval.secs(), i64::from(interval.minutes()).saturating_mul(60));
+            assert_eq!(interval.secs(), i64::from(interval.minutes()) * 60);
         }
     }
 
@@ -282,8 +280,7 @@ mod tests {
     #[test]
     fn a_candle_that_makes_no_sense_is_dropped_without_its_neighbors() {
         let request = CandleRequest::asset(Ticker::of(Coin::Btc), CandleInterval::Hour);
-        let hours_ago =
-            |count: i64| OPEN_HOUR_UNIX_SECS.saturating_sub(count.saturating_mul(3_600));
+        let hours_ago = |count: i64| OPEN_HOUR_UNIX_SECS - count * 3_600;
         let rows = [
             (hours_ago(8), ["1", "1", "1", "1"]),
             (hours_ago(7), ["3", "4", "2", "3"]),

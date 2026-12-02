@@ -52,7 +52,7 @@ pub enum VaultError {
     #[error("invalid argon2id parameters")]
     KdfParams(#[from] argon2::Error),
 
-    #[error("a vault entry id is {} hex characters", EntryId::LEN.saturating_mul(2))]
+    #[error("a vault entry id is {} hex characters", EntryId::LEN * 2)]
     InvalidEntryId,
 
     #[error("no vault entry with id {0}")]

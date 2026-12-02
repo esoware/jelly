@@ -16,9 +16,7 @@ use crate::state::OwnedOutput;
 /// The spend key of HD account `index` of the all-abandon phrase, at the spec's
 /// default path.
 pub(crate) fn hd_account(index: u32) -> KeyMaterial {
-    let path = PathTemplate::parse(SPEC.default_path)
-        .and_then(|template| template.path_at(index))
-        .expect("a default path");
+    let path = PathTemplate::parse(SPEC.default_path).path_at(index).expect("a default path");
     let material =
         test_seed().key_material_at(KeyKind::MoneroSpend, &path).expect("an account key");
     assert_eq!(material.kind(), SPEC.key_kind);

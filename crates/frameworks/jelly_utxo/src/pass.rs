@@ -162,7 +162,7 @@ pub(crate) async fn run(
     events: &dyn EventSink,
 ) -> Result<PassOutcome, UtxoError> {
     let view = ServerView::fetch(client, watched).await?;
-    reconcile(params, watched, view, events)
+    Ok(reconcile(params, watched, view, events))
 }
 
 struct ServerView {
@@ -202,7 +202,7 @@ impl ServerView {
             .iter()
             .enumerate()
             .filter(|(index, entry)| {
-                let history = history_at(&histories, *index);
+                let history = &histories[*index];
                 let is_current = entry
                     .cursor
                     .as_ref()
@@ -218,11 +218,8 @@ impl ServerView {
 
         // The unspent sets are read before the transactions, so a coin funded after
         // the history read is still verified in this pass.
-        let changed_scripts: Vec<ScriptBuf> = changed
-            .iter()
-            .filter_map(|index| watched.get(*index))
-            .map(|entry| entry.script.script_buf().clone())
-            .collect();
+        let changed_scripts: Vec<ScriptBuf> =
+            changed.iter().map(|&index| watched[index].script.script_buf().clone()).collect();
         let listed = client.unspents(&changed_scripts).await?;
         let unspents: BTreeMap<usize, Vec<Unspent>> = changed.into_iter().zip(listed).collect();
 
@@ -256,12 +253,11 @@ fn reconcile(
     watched: &[WatchedScript<'_>],
     mut view: ServerView,
     events: &dyn EventSink,
-) -> Result<PassOutcome, UtxoError> {
-    let total = watched.len();
-    let mut addresses = Vec::with_capacity(total);
+) -> PassOutcome {
+    let mut addresses = Vec::with_capacity(watched.len());
     let replaced = replaced_pending(watched, &view.histories, &view.txs);
     let heights = heights_of(&view.histories);
-    let mut histories = mem::take(&mut view.histories).into_iter();
+    let histories = mem::take(&mut view.histories);
     let funding = Funding {
         params,
         txs: &view.txs,
@@ -275,20 +271,19 @@ fn reconcile(
             .with_heights(None, Some(u64::from(view.tip_height)));
         events.try_emit(WalletEvent::SyncProgress(progress));
     }
-    for (index, entry) in watched.iter().enumerate() {
-        let history = histories.next().unwrap_or_default();
+    for ((index, entry), history) in watched.iter().enumerate().zip(histories) {
         // An address without a cursor always counts as changed, so only one with a
         // cursor is ever restored.
         let address = match (view.unspents.get(&index), entry.cursor.as_ref()) {
             (None, Some(cursor)) => restored(entry, cursor, history),
             (listed, _) => {
-                refreshed(params, entry, history, listed.map_or(&[], Vec::as_slice), &read)?
+                refreshed(params, entry, history, listed.map_or(&[], Vec::as_slice), &read)
             }
         };
         addresses.push(address);
     }
 
-    Ok(PassOutcome { tip_height: view.tip_height, addresses })
+    PassOutcome { tip_height: view.tip_height, addresses }
 }
 
 /// An address whose history hasn't moved, carried over from its cursor with
@@ -356,7 +351,7 @@ fn refreshed(
     history: Vec<HistoryEntry>,
     listed: &[Unspent],
     read: &Read<'_>,
-) -> Result<AddressPass, UtxoError> {
+) -> AddressPass {
     let Read { view, funding, replaced, heights } = *read;
     let (coins, refused) = verified_unspents(listed, entry.script, entry.verified(), funding);
 
@@ -382,9 +377,9 @@ fn refreshed(
                 }
             }
             Step::Decode => {
-                let Some(tx) = view.txs.get(&item.txid) else { continue };
+                let tx = &view.txs[&item.txid];
                 let record =
-                    tx_record(params, &viewpoint, tx, &view.prevouts, confirmed, view.tip_height)?;
+                    tx_record(params, &viewpoint, tx, &view.prevouts, confirmed, view.tip_height);
                 if confirmed.is_none() {
                     pending.push(PendingTx {
                         txid: item.txid,
@@ -406,7 +401,7 @@ fn refreshed(
     }
 
     let cursor = SyncCursor::new(HistoryDigest::of(&history), &coins, &history, remembered);
-    Ok(AddressPass {
+    AddressPass {
         address_id: entry.address_id,
         coins,
         records,
@@ -415,7 +410,7 @@ fn refreshed(
         refused,
         history,
         pending,
-    })
+    }
 }
 
 /// What the last pass to report `entry` left pending, from both this session's
@@ -503,8 +498,8 @@ fn wanted(
 ) -> Vec<Txid> {
     let mut wanted: BTreeSet<Txid> = BTreeSet::new();
     for (&index, listed) in unspents {
-        let Some(entry) = watched.get(index) else { continue };
-        for item in history_at(histories, index) {
+        let entry = &watched[index];
+        for item in &histories[index] {
             if matches!(step(entry, item), Step::Decode) {
                 wanted.insert(item.txid);
             }
@@ -527,8 +522,8 @@ fn reported_heights(
 ) -> Vec<u32> {
     let mut heights: BTreeSet<u32> = BTreeSet::new();
     for &index in unspents.keys() {
-        let Some(entry) = watched.get(index) else { continue };
-        for item in history_at(histories, index) {
+        let entry = &watched[index];
+        for item in &histories[index] {
             match step(entry, item) {
                 Step::Decode | Step::Confirm(_) => heights.extend(item.confirmation.height()),
                 Step::Pending(_) | Step::Unchanged => {}
@@ -536,10 +531,6 @@ fn reported_heights(
         }
     }
     heights.into_iter().collect()
-}
-
-fn history_at(histories: &[Vec<HistoryEntry>], index: usize) -> &[HistoryEntry] {
-    histories.get(index).map_or(&[], Vec::as_slice)
 }
 
 #[cfg(test)]
@@ -551,7 +542,7 @@ mod tests {
     use jelly_electrum::{Confirmation, ElectrumError, Method, test_util::Answer};
 
     use super::*;
-    use crate::fixtures::{FUNDED_SAT, Fallible, MINED_AT, RECEIVED_SAT, Received, TIP, received};
+    use crate::fixtures::{FUNDED_SAT, MINED_AT, RECEIVED_SAT, Received, TIP, received};
     use crate::test_util::{BITCOIN, FakeChain, TestKey, test_key, tx_paying, tx_spending};
     use crate::utxo::units;
 
@@ -569,14 +560,14 @@ mod tests {
     }
 
     /// The payment [`received`] makes, mined and served by a fake server.
-    fn chain() -> Fallible<Chain> {
-        let Received { ours, theirs, funding, payment } = received()?;
+    fn chain() -> Chain {
+        let Received { ours, theirs, funding, payment } = received();
         let fake = FakeChain::new();
         fake.tip(TIP, BLOCK_UNIX_SECONDS);
         fake.header(BLOCK_UNIX_SECONDS);
-        fake.history(&[(payment.compute_txid(), i32::try_from(MINED_AT)?)]);
+        fake.history(&[(payment.compute_txid(), i32::try_from(MINED_AT).expect("a height fits"))]);
         fake.unspent(&[(payment.compute_txid(), 0, RECEIVED_SAT, MINED_AT)]);
-        Ok(Chain { ours, theirs, funding, payment, fake })
+        Chain { ours, theirs, funding, payment, fake }
     }
 
     impl Chain {
@@ -591,34 +582,34 @@ mod tests {
             vec![WatchedScript { address_id: 7, script: self.ours.script(), cursor, pending: &[] }]
         }
 
-        async fn client(&self) -> Fallible<ElectrumClient> {
+        async fn client(&self) -> ElectrumClient {
             self.fake.server.serves_bitcoin();
-            Ok(self.fake.server.client().await?)
+            self.fake.server.client().await.expect("the fake serves bitcoin")
         }
     }
 
     #[tokio::test]
     async fn one_pass_reads_the_balance_the_unspent_set_and_the_history() {
-        let chain = chain().unwrap();
+        let chain = chain();
         chain.serve_two_rounds();
-        let client = chain.client().await.unwrap();
+        let client = chain.client().await;
         let events = FakeEventSink::new();
         let outcome = run(&BITCOIN, &client, &chain.watched(None), &events).await.unwrap();
 
         assert_eq!(outcome.tip_height, TIP);
         assert_eq!(outcome.addresses.len(), 1);
-        let address = outcome.addresses.first().expect("one address");
+        let address = &outcome.addresses[0];
         assert_eq!(address.address_id, 7);
         assert!(!address.is_unchanged);
-        assert_eq!(Utxo::total(&address.coins).unwrap(), units(RECEIVED_SAT));
+        assert_eq!(Utxo::total(&address.coins), units(RECEIVED_SAT));
         assert_eq!(address.coins.len(), 1);
-        let coin = address.coins.first().expect("a coin");
+        let coin = &address.coins[0];
         assert_eq!(coin.value(), units(RECEIVED_SAT));
         assert_eq!(ScriptKind::from(coin.kind()), ScriptKind::P2wpkh);
         assert_eq!(coin.height(), Some(MINED_AT));
 
         assert_eq!(address.records.len(), 1);
-        let record = address.records.first().expect("a record");
+        let record = &address.records[0];
         assert_eq!(record.txid.value(), chain.payment.compute_txid().to_string());
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.amount, units(RECEIVED_SAT));
@@ -636,19 +627,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_pass_emits_progress_and_never_the_terminal_state() {
-        let chain = chain().unwrap();
-        let others = [
-            test_key(&BITCOIN, ScriptKind::P2wpkh, 3).unwrap(),
-            test_key(&BITCOIN, ScriptKind::P2wpkh, 4).unwrap(),
-        ];
+        let chain = chain();
+        let others =
+            [test_key(&BITCOIN, ScriptKind::P2wpkh, 3), test_key(&BITCOIN, ScriptKind::P2wpkh, 4)];
         chain.serve_two_rounds();
-        let client = chain.client().await.unwrap();
+        let client = chain.client().await;
         let events = FakeEventSink::new();
 
         let mut watched = chain.watched(None);
-        for (index, key) in others.iter().enumerate() {
+        for (address_id, key) in (20..).zip(&others) {
             watched.push(WatchedScript {
-                address_id: i64::try_from(index).unwrap() + 20,
+                address_id,
                 script: key.script(),
                 cursor: None,
                 pending: &[],
@@ -669,25 +658,25 @@ mod tests {
 
     #[tokio::test]
     async fn an_unchanged_history_restores_from_the_cursor_without_refetching() {
-        let chain = chain().unwrap();
+        let chain = chain();
         chain.serve_two_rounds();
         let cursor = {
-            let client = chain.client().await.unwrap();
+            let client = chain.client().await;
             let events = FakeEventSink::new();
             let outcome = run(&BITCOIN, &client, &chain.watched(None), &events).await.unwrap();
-            outcome.addresses.first().expect("one address").cursor.clone()
+            outcome.addresses[0].cursor.clone()
         };
 
-        let client = chain.client().await.unwrap();
+        let client = chain.client().await;
         let events = FakeEventSink::new();
         let before = chain.fake.server.calls().len();
         let outcome =
             run(&BITCOIN, &client, &chain.watched(Some(cursor.clone())), &events).await.unwrap();
 
-        let address = outcome.addresses.first().expect("one address");
+        let address = &outcome.addresses[0];
         assert!(address.is_unchanged);
         assert!(address.records.is_empty(), "nothing was refetched, so nothing was reclassified");
-        assert_eq!(Utxo::total(&address.coins).unwrap(), units(RECEIVED_SAT));
+        assert_eq!(Utxo::total(&address.coins), units(RECEIVED_SAT));
         assert_eq!(address.coins.len(), 1);
         assert_eq!(address.cursor, cursor);
 
@@ -705,15 +694,15 @@ mod tests {
     /// one decoded, and a replacement needs them, so it fetches the address again.
     #[tokio::test]
     async fn a_mempool_entry_this_session_has_not_decoded_is_fetched_though_the_digest_matches() {
-        let chain = chain().unwrap();
+        let chain = chain();
         let txid = chain.payment.compute_txid();
         chain.fake.history(&[(txid, 0)]);
         chain.fake.unspent(&[(txid, 0, RECEIVED_SAT, 0)]);
         chain.serve_two_rounds();
-        let client = chain.client().await.unwrap();
+        let client = chain.client().await;
         let events = FakeEventSink::new();
         let first = run(&BITCOIN, &client, &chain.watched(None), &events).await.unwrap();
-        let decoded = first.addresses.first().expect("one address").clone();
+        let decoded = first.addresses[0].clone();
         assert_eq!(decoded.pending.iter().map(|tx| tx.txid).collect::<Vec<Txid>>(), vec![txid]);
 
         let known: Vec<WatchedScript<'_>> = chain
@@ -722,14 +711,14 @@ mod tests {
             .map(|entry| WatchedScript { pending: &decoded.pending, ..entry })
             .collect();
         let quiet = run(&BITCOIN, &client, &known, &events).await.unwrap();
-        let address = quiet.addresses.first().expect("one address");
+        let address = &quiet.addresses[0];
         assert!(address.is_unchanged);
         assert_eq!(address.pending, decoded.pending, "the pending set carries over");
 
         chain.serve_two_rounds();
         let later = chain.watched(Some(decoded.cursor));
         let refetched = run(&BITCOIN, &client, &later, &events).await.unwrap();
-        let address = refetched.addresses.first().expect("one address");
+        let address = &refetched.addresses[0];
         assert!(!address.is_unchanged);
         assert_eq!(address.pending, decoded.pending);
     }
@@ -741,8 +730,8 @@ mod tests {
     /// later payment dies with it at both addresses.
     #[test]
     fn whatever_spends_a_replaced_transaction_can_never_confirm_at_any_address() {
-        let chain = chain().unwrap();
-        let other = test_key(&BITCOIN, ScriptKind::P2wpkh, 3).unwrap();
+        let chain = chain();
+        let other = test_key(&BITCOIN, ScriptKind::P2wpkh, 3);
         let original = tx_spending(
             &chain.payment,
             0,
@@ -803,21 +792,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_history_that_moved_is_refetched() {
-        let chain = chain().unwrap();
+        let chain = chain();
         let stale = SyncCursor::new(None, &[], &[], Vec::new());
         chain.serve_two_rounds();
-        let client = chain.client().await.unwrap();
+        let client = chain.client().await;
         let events = FakeEventSink::new();
         let outcome = run(&BITCOIN, &client, &chain.watched(Some(stale)), &events).await.unwrap();
-        let address = outcome.addresses.first().expect("one address");
+        let address = &outcome.addresses[0];
         assert!(!address.is_unchanged);
         assert_eq!(address.records.len(), 1);
     }
 
     #[tokio::test]
     async fn a_history_that_spends_as_well_as_receives_classifies_every_record() {
-        let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1).unwrap();
-        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2).unwrap();
+        let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
 
         // A stranger funds us, we pay them and keep change, then some blocks later we
         // consolidate the change back to ourselves. The fake answers every height with
@@ -838,9 +827,9 @@ mod tests {
         fake.history(&[
             (incoming.compute_txid(), height),
             (outgoing.compute_txid(), height),
-            (self_pay.compute_txid(), height.saturating_add(10)),
+            (self_pay.compute_txid(), height + 10),
         ]);
-        fake.unspent(&[(self_pay.compute_txid(), 0, RETURNED_SAT, MINED_AT.saturating_add(10))]);
+        fake.unspent(&[(self_pay.compute_txid(), 0, RETURNED_SAT, MINED_AT + 10)]);
         // The pass asks for the history's transactions in transaction-id order, then
         // for the one parent it still needs to price them.
         let mut history = vec![incoming.clone(), outgoing.clone(), self_pay.clone()];
@@ -859,8 +848,8 @@ mod tests {
         }];
         let outcome = run(&BITCOIN, &client, &watched, &events).await.unwrap();
 
-        let address = outcome.addresses.first().expect("one address");
-        assert_eq!(Utxo::total(&address.coins).unwrap(), units(RETURNED_SAT));
+        let address = &outcome.addresses[0];
+        assert_eq!(Utxo::total(&address.coins), units(RETURNED_SAT));
         let by_txid = |tx: &Transaction| {
             let wanted = tx.compute_txid().to_string();
             address.records.iter().find(|record| record.txid.value() == wanted).cloned()
@@ -889,8 +878,8 @@ mod tests {
     /// the mempool is a speed-up of that send, whatever it pays back.
     #[tokio::test]
     async fn a_child_of_a_pending_send_is_recorded_as_the_speed_up_it_is() {
-        let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1).unwrap();
-        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2).unwrap();
+        let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
         let root = tx_paying(&[(theirs.script_pubkey(), FUNDED_SAT)]);
         let incoming = tx_spending(&root, 0, &[(ours.script_pubkey(), RECEIVED_SAT)]);
         let outgoing = tx_spending(
@@ -923,7 +912,7 @@ mod tests {
             pending: &[],
         }];
         let outcome = run(&BITCOIN, &client, &watched, &FakeEventSink::new()).await.unwrap();
-        let address = outcome.addresses.first().expect("one address");
+        let address = &outcome.addresses[0];
         let wanted = child.compute_txid().to_string();
         let record = address.records.iter().find(|record| record.txid.value() == wanted).unwrap();
         assert_eq!(
@@ -943,7 +932,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_short_batch_fails_the_pass_instead_of_persisting_a_zero() {
-        let chain = chain().unwrap();
+        let chain = chain();
         // Two history entries make a batch of two, which the server answers with one.
         let mined = i32::try_from(MINED_AT).unwrap();
         chain.fake.history(&[
@@ -954,7 +943,7 @@ mod tests {
             Method::GetTransaction,
             Answer::Each(vec![format!("\"{}\"", hex::encode(serialize(&chain.payment)))]),
         );
-        let client = chain.client().await.unwrap();
+        let client = chain.client().await;
         let events = FakeEventSink::new();
         let outcome = run(&BITCOIN, &client, &chain.watched(None), &events).await;
         assert!(
@@ -972,14 +961,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_address_with_no_history_syncs_to_an_empty_set() {
-        let chain = chain().unwrap();
+        let chain = chain();
         chain.fake.history(&[]);
         chain.fake.unspent(&[]);
-        let client = chain.client().await.unwrap();
+        let client = chain.client().await;
         let events = FakeEventSink::new();
         let outcome = run(&BITCOIN, &client, &chain.watched(None), &events).await.unwrap();
 
-        let address = outcome.addresses.first().expect("one address");
+        let address = &outcome.addresses[0];
         assert!(address.coins.is_empty());
         assert!(address.records.is_empty());
         assert_eq!(address.cursor.digest(), None);
@@ -988,8 +977,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_pass_with_nothing_to_watch_still_reads_the_tip() {
-        let chain = chain().unwrap();
-        let client = chain.client().await.unwrap();
+        let chain = chain();
+        let client = chain.client().await;
         let events = FakeEventSink::new();
         let outcome = run(&BITCOIN, &client, &[], &events).await.unwrap();
         assert_eq!(outcome.tip_height, TIP);

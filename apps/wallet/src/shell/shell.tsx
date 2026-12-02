@@ -20,9 +20,9 @@ import { Button } from "@/ui/button.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import {
   Menu,
-  MenuPopup,
   MenuGroup,
   MenuItem,
+  MenuPopup,
   MenuRadioGroup,
   MenuRadioItem,
   MenuTrigger,
@@ -66,7 +66,7 @@ const TOUCH_THROTTLE_MS = 30_000
 function useSessionActivity(isUnlocked: boolean): void {
   useEffect(() => {
     if (!isUnlocked) {
-      return undefined
+      return
     }
 
     let lastTouchMs = 0

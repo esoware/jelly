@@ -5,7 +5,7 @@ use jelly_core::{AssetId, ChainId, TxDetection, TxDirection};
 use jelly_evm::Method;
 
 use crate::common::{
-    Answer, ETH, Fallible, Harness, OWNER, PEER, POLYGON, Setup, TIP, TIP_HEX, aggregate, quantity,
+    Answer, ETH, Harness, OWNER, PEER, POLYGON, Setup, TIP, TIP_HEX, aggregate, quantity,
     sheets_on, watched,
 };
 
@@ -36,16 +36,16 @@ fn native_log(from: &str, to: &str, value: u128, block: u64) -> String {
 }
 
 /// A Polygon wallet watching the owner, after one quiet pass at five coins.
-async fn quiet_wallet() -> Fallible<Harness> {
-    let harness = Harness::new(Setup::on(POLYGON).one_window())?;
-    harness.watch(&[watched(7, ChainId::Polygon, OWNER)]).await?;
+async fn quiet_wallet() -> Harness {
+    let harness = Harness::new(Setup::on(POLYGON).one_window());
+    harness.watch(&[watched(7, ChainId::Polygon, OWNER)]).await.expect("the owner is watched");
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheets_on(POLYGON, 1, 5 * ETH))));
-    harness.sync().await?;
+    harness.sync().await.expect("the quiet pass syncs");
     harness.drain();
     harness.node.forget_calls();
-    Ok(harness)
+    harness
 }
 
 /// The filters go out as tokens sent, tokens received, coin sent and coin
@@ -59,7 +59,7 @@ fn answer_payment(harness: &Harness, block: u64) {
 
 #[tokio::test]
 async fn a_native_payment_the_walk_finds_is_a_full_record_and_never_a_delta() {
-    let harness = quiet_wallet().await.unwrap();
+    let harness = quiet_wallet().await;
     harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 10))));
     answer_payment(&harness, TIP + 5);
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheets_on(POLYGON, 1, 7 * ETH))));
@@ -67,7 +67,7 @@ async fn a_native_payment_the_walk_finds_is_a_full_record_and_never_a_delta() {
 
     let records = harness.records();
     assert_eq!(records.len(), 1, "one transfer, and no delta beside it: {records:?}");
-    let record = records.first().expect("the payment");
+    let record = &records[0];
     assert_eq!(record.asset, POL);
     assert_eq!(record.detection, TxDetection::Full);
     assert_eq!(record.direction, TxDirection::Incoming);
@@ -89,7 +89,7 @@ async fn a_native_payment_the_walk_finds_is_a_full_record_and_never_a_delta() {
 /// delta now would record it twice.
 #[tokio::test]
 async fn a_change_the_walk_has_not_reached_yet_waits_for_the_walk_instead_of_becoming_a_delta() {
-    let harness = quiet_wallet().await.unwrap();
+    let harness = quiet_wallet().await;
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheets_on(POLYGON, 1, 7 * ETH))));
     harness.sync().await.unwrap();
     assert!(harness.records().is_empty(), "the tip has not moved, so nothing explains it yet");
@@ -101,7 +101,7 @@ async fn a_change_the_walk_has_not_reached_yet_waits_for_the_walk_instead_of_bec
 
     let records = harness.records();
     assert_eq!(records.len(), 1, "{records:?}");
-    let record = records.first().expect("the payment");
+    let record = &records[0];
     assert_eq!(record.detection, TxDetection::Full);
     assert_eq!(record.amount.base_units(), 2 * ETH);
 }

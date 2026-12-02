@@ -339,7 +339,7 @@ function FeeDialog({
 
   useEffect(() => {
     if (isSettled) {
-      return undefined
+      return
     }
     const handle = setTimeout(() => {
       setQuotedForm(editedForm)

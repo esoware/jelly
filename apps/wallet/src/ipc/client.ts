@@ -2,9 +2,9 @@ import { getCurrentWindow } from "@tauri-apps/api/window"
 import { writeText } from "@tauri-apps/plugin-clipboard-manager"
 
 import type {
-  IpcError as IpcErrorPayload,
   IpcErrorCode,
   IpcErrorDetail,
+  IpcError as IpcErrorPayload,
 } from "@/ipc/bindings.gen.ts"
 
 const IPC_ERROR_CODES: Readonly<Record<IpcErrorCode, true>> = {

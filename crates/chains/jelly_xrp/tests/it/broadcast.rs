@@ -16,7 +16,7 @@ async fn a_send_whose_record_could_not_be_written_never_goes_out() {
     let adapter = node.adapter_over(Arc::<RefusingCursorStore>::clone(&cursors));
     adapter.set_watch_set(&[watched()]).await.unwrap();
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap_err();
     assert!(node.state.lock().submissions.is_empty());
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
@@ -30,7 +30,7 @@ async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
     let adapter = node.adapter_over(Arc::<RefusingCursorStore>::clone(&cursors));
     adapter.set_watch_set(&[watched()]).await.unwrap();
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     cursors.reservation_refusal().store(true, Ordering::SeqCst);
     let refusal = adapter.broadcast(&signed).await.unwrap_err();
     cursors.reservation_refusal().store(false, Ordering::SeqCst);

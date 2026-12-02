@@ -9,10 +9,6 @@ use crate::transport::Transport;
 
 /// Templates use `{index}`, `{txid}`, and `{address}` placeholders.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent capabilities, not states of one thing"
-)]
 pub struct ChainSpec {
     pub chain: ChainId,
     /// SLIP-44 coin type of the chain's default derivation path.
@@ -106,7 +102,7 @@ impl ChainSpec {
         let script = requested
             .or(named_by_purpose)
             .or(self.default_script)
-            .ok_or(KeyError::internal("chain spec has no default script"))?;
+            .expect("a chain spec with script kinds names a default");
         if !self.script_kinds.contains(&script) {
             return Err(KeyError::ScriptUnsupported { chain: self.chain, script });
         }
@@ -130,15 +126,16 @@ impl ChainSpec {
     /// the adapter already warns about the fee: the adapter judges the fee against its
     /// market, and this judges its size.
     pub fn high_fee_warning(&self, fee: Amount) -> Option<TxWarning> {
-        (fee > self.high_fee).then(|| {
-            TxWarning::new(
-                TxWarningKind::HighFee,
-                format!(
-                    "The {} fee is more than {}. Make sure you mean to pay this much.",
-                    self.chain.format_amount(fee),
-                    self.chain.format_amount(self.high_fee)
-                ),
-            )
-        })
+        if fee <= self.high_fee {
+            return None;
+        }
+        Some(TxWarning::new(
+            TxWarningKind::HighFee,
+            format!(
+                "The {} fee is more than {}. Make sure you mean to pay this much.",
+                self.chain.format_amount(fee),
+                self.chain.format_amount(self.high_fee)
+            ),
+        ))
     }
 }

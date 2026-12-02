@@ -34,7 +34,7 @@ pub(crate) fn sign(
         return Err(EvmError::KeyNotOwner);
     }
 
-    let compact = signing.sign_prehash_recoverable(&digest.0).map_err(EvmError::Signing)?;
+    let compact = signing.sign_prehash_recoverable(&digest.0);
     let signature = signature_from_compact(&compact)?;
     let signed: Signed<_> = payload.tx().clone().into_signed(signature);
     Ok(SignedTx {

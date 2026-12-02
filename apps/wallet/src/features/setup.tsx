@@ -24,13 +24,12 @@ import { Input } from "@/ui/input.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
 import { Segmented } from "@/ui/segmented.tsx"
-import { Select, SelectPopup, SelectItem, SelectTrigger } from "@/ui/select.tsx"
+import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Textarea } from "@/ui/textarea.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
 import { DEFAULT_WALLET_COLOR, WalletAvatar } from "@/widgets/logos.tsx"
 import { WordGrid } from "@/widgets/secret-reveal.tsx"
 
-// oxlint-disable-next-line eslint/no-magic-numbers -- BIP-39 phrase lengths
 const PHRASE_LENGTHS: ReadonlySet<number> = new Set([12, 15, 18, 21, 24])
 
 type SetupFlow = "create" | "restore"

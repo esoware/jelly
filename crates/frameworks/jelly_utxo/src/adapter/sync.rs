@@ -56,7 +56,7 @@ impl UtxoAdapter {
                     "an unspent entry the server listed was dropped"
                 );
             }
-            publish(params, events, &pass).await?;
+            publish(params, events, &pass).await;
             if !pass.is_unchanged {
                 self.store_cursor(pass.address_id, &pass.cursor).await?;
             }
@@ -107,7 +107,7 @@ impl UtxoAdapter {
             .advance(
                 CursorScope::Address(address_id),
                 self.params.scan_stream,
-                CursorBytes::new(cursor.encode()?),
+                CursorBytes::new(cursor.encode()),
             )
             .await
             .map_err(UtxoError::Cursor)
@@ -118,12 +118,8 @@ impl UtxoAdapter {
 ///
 /// An unchanged address still reports its balance. `try_emit` drops a report when the
 /// queue is full, and an unchanged history would never send it again.
-async fn publish(
-    params: &UtxoParams,
-    events: &dyn EventSink,
-    pass: &AddressPass,
-) -> Result<(), UtxoError> {
-    let balance = Utxo::total(&pass.coins)?;
+async fn publish(params: &UtxoParams, events: &dyn EventSink, pass: &AddressPass) {
+    let balance = Utxo::total(&pass.coins);
     for record in &pass.records {
         events.emit(WalletEvent::TxDetected(record.clone())).await;
         if record.confirmations > 0 && record.confirmations <= params.confirmation_watch_depth {
@@ -140,5 +136,4 @@ async fn publish(
         asset: AssetId::Native(params.chain),
         balance,
     }));
-    Ok(())
 }

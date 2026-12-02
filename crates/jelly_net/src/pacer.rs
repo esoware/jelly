@@ -68,15 +68,15 @@ impl Lane {
 
     fn refill(&mut self, policy: &PacerPolicy, now_millis: u64) {
         let interval_millis = min_interval_millis(policy);
+        // A caller that read the clock before another took the lock can be behind the lane.
         let elapsed_millis = now_millis.saturating_sub(self.last_refill_millis);
-        let earned = elapsed_millis.checked_div(interval_millis).unwrap_or(0);
+        let earned = elapsed_millis / interval_millis;
         if earned == 0 {
             return;
         }
         let gained = u32::try_from(earned).unwrap_or(u32::MAX);
         self.tokens = self.tokens.saturating_add(gained).min(policy.burst.max(1));
-        self.last_refill_millis =
-            self.last_refill_millis.saturating_add(earned.saturating_mul(interval_millis));
+        self.last_refill_millis += earned * interval_millis;
     }
 
     /// The cooldown if there is one, otherwise the time until the bucket earns its next
@@ -91,8 +91,7 @@ impl Lane {
         }
         let interval_millis = min_interval_millis(policy);
         let since_millis = now_millis.saturating_sub(self.last_refill_millis);
-        let used_millis = since_millis.checked_rem(interval_millis).unwrap_or(0);
-        Duration::from_millis(interval_millis.saturating_sub(used_millis))
+        Duration::from_millis(interval_millis - since_millis % interval_millis)
     }
 }
 
@@ -144,7 +143,7 @@ impl Pacer {
         // Non-blocking, so the lane lock may be held across it.
         let slot =
             Arc::clone(&lane.slots).try_acquire_owned().map_err(|_| self.policy.min_interval)?;
-        lane.tokens = lane.tokens.saturating_sub(1);
+        lane.tokens -= 1;
         Ok(slot)
     }
 
@@ -165,13 +164,13 @@ impl Pacer {
         let jitter = self.next_jitter();
         let mut lanes = self.lanes.lock();
         let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
-        lane.consecutive_failures = lane.consecutive_failures.saturating_add(1);
+        lane.consecutive_failures += 1;
         let wait = retry_after.map_or_else(
             || backoff(&self.policy, lane.consecutive_failures, jitter),
             |value| value.resolve(now_unix_secs),
         );
-        let wait_millis = duration_millis(wait);
-        lane.cooldown_until_millis = now_millis.saturating_add(wait_millis);
+        // The server picks the wait, so it can be as long as it likes.
+        lane.cooldown_until_millis = now_millis.saturating_add(duration_millis(wait));
     }
 
     /// Drops every endpoint's state, for a proxy change.
@@ -184,9 +183,9 @@ impl Pacer {
     /// The step is one atomic update, so two failures at once draw different values.
     fn next_jitter(&self) -> u64 {
         let step = |mut value: u64| {
-            value ^= value.wrapping_shl(13);
-            value ^= value.wrapping_shr(7);
-            value ^= value.wrapping_shl(17);
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
             value.max(1)
         };
         step(self.jitter_state.update(Ordering::Relaxed, Ordering::Relaxed, step))
@@ -224,11 +223,8 @@ fn min_interval_millis(policy: &PacerPolicy) -> u64 {
 fn backoff(policy: &PacerPolicy, failures: u32, jitter: u64) -> Duration {
     let floor_millis = duration_millis(policy.backoff_floor).max(1);
     let ceiling_millis = duration_millis(policy.backoff_ceiling).max(floor_millis);
-    let shift = failures.saturating_sub(1).min(16);
-    let step = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
-    let window_millis = floor_millis.saturating_mul(step).min(ceiling_millis);
-    let picked_millis = jitter.checked_rem(window_millis.max(1)).unwrap_or(0);
-    Duration::from_millis(picked_millis.max(floor_millis.min(window_millis)))
+    let window_millis = (floor_millis * (1 << (failures - 1).min(16))).min(ceiling_millis);
+    Duration::from_millis((jitter % window_millis).max(floor_millis))
 }
 
 #[cfg(test)]

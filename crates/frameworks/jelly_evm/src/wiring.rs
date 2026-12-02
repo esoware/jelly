@@ -48,7 +48,7 @@ pub async fn build(
         }
         Ok::<_, BuildError>(builder)
     })?;
-    Ok(Arc::new(builder.build()?))
+    Ok(Arc::new(builder.build()))
 }
 
 /// Asks one endpoint which network it serves, through the same connector as its

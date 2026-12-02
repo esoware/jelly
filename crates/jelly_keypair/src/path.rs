@@ -85,8 +85,7 @@ pub const fn child_index(child: ChildNumber) -> u32 {
 pub fn account_prefix(path: &bip32::DerivationPath) -> Option<bip32::DerivationPath> {
     let components = path.as_ref();
     let last = components.iter().rposition(ChildNumber::is_hardened)?;
-    let keep = last.checked_add(1)?;
-    components.get(..keep).map(bip32::DerivationPath::from)
+    Some(bip32::DerivationPath::from(&components[..=last]))
 }
 
 /// A path family with one varying component, `prefix / index / suffix`.
@@ -104,30 +103,30 @@ impl PathTemplate {
     /// Reads a chain spec's default path, such as `m/44'/501'/{index}'/0'`, where the
     /// placeholder may carry a hardened marker.
     ///
-    /// A template without exactly one placeholder is a bug in the spec that wrote it, so
-    /// it's an internal error.
-    pub fn parse(template: &str) -> Result<Self, KeyError> {
+    /// Panics on a template that isn't a path with exactly one placeholder, which is a bug
+    /// in the spec that wrote it.
+    pub fn parse(template: &str) -> Self {
         let mut prefix = Vec::new();
         let mut suffix = Vec::new();
         let mut varying = None;
         for (component, part) in parts(template).enumerate() {
             if let Some(marker) = part.strip_prefix(INDEX_PLACEHOLDER) {
-                if varying.is_some() {
-                    return Err(KeyError::internal("a path template names two indices"));
-                }
+                assert!(varying.is_none(), "the path template {template} names two indices");
                 varying = Some(match marker {
                     "" => false,
                     "'" | "h" | "H" => true,
-                    _ => return Err(KeyError::InvalidPath { component }),
+                    _ => panic!("the path template {template} marks its index with {marker}"),
                 });
                 continue;
             }
-            let child = parse_component(part, component)?;
+            let child = parse_component(part, component).unwrap_or_else(|error| {
+                panic!("the path template {template} is malformed: {error}")
+            });
             if varying.is_some() { suffix.push(child) } else { prefix.push(child) }
         }
         let is_index_hardened =
-            varying.ok_or(KeyError::internal("a path template names no index"))?;
-        Ok(Self { prefix, is_index_hardened, suffix })
+            varying.unwrap_or_else(|| panic!("the path template {template} names no index"));
+        Self { prefix, is_index_hardened, suffix }
     }
 
     /// `m/purpose'/coin'/0'/0/i`, the receive chain of the first account.
@@ -162,10 +161,7 @@ impl PathTemplate {
 
     /// The varying index of `path`, when `path` is an instance of this family.
     pub fn index_of(&self, path: &bip32::DerivationPath) -> Option<u32> {
-        let (head, rest) = path.as_ref().split_at_checked(self.prefix.len())?;
-        if head != self.prefix.as_slice() {
-            return None;
-        }
+        let rest = path.as_ref().strip_prefix(self.prefix.as_slice())?;
         let (varying, tail) = rest.split_first()?;
         if varying.is_hardened() != self.is_index_hardened || tail != self.suffix.as_slice() {
             return None;
@@ -181,6 +177,8 @@ impl PathTemplate {
             .filter_map(|path| parse_path(path.as_str()).ok())
             .filter_map(|path| self.index_of(&path))
             .collect();
-        (0..=u32::MAX).find(|index| !taken_indices.contains(index)).unwrap_or(u32::MAX)
+        (0..=u32::MAX)
+            .find(|index| !taken_indices.contains(index))
+            .expect("a child index is below 2^31, so some index is free")
     }
 }

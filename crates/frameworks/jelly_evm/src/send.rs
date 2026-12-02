@@ -96,7 +96,7 @@ impl Plan {
         if let Some(market) = self.market {
             for (level, pair) in market.levels() {
                 let pair = match self.replaces {
-                    Some(floor) => pair.raised_to(floor)?,
+                    Some(floor) => pair.raised_to(floor),
                     None => pair,
                 };
                 let fee_wei = self.expected_fee_wei_at(pair)?;
@@ -124,7 +124,9 @@ pub(crate) fn send_max_amount(
     data_fee_wei: u128,
 ) -> Result<Amount, EvmError> {
     match asset {
-        AssetId::Token(_) => Ok(Amount::from_base_units(token_balance.unwrap_or(0))),
+        AssetId::Token(_) => Ok(Amount::from_base_units(
+            token_balance.expect("a token send reads its token balance"),
+        )),
         AssetId::Native(_) => {
             let reserved = reserved_wei(fee, gas_limit, data_fee_wei)?;
             native_balance_wei
@@ -156,14 +158,14 @@ pub(crate) fn build(plan: &Plan, tokens: &TokenTable) -> Result<UnsignedTx, EvmE
     let tx = payload::transaction(plan.params, plan.nonce, plan.gas.limit(), plan.fee, &shape);
     let built = EvmPayload::new(tx, plan.intent());
     let preview = preview::of(plan, &built, tokens, worst_case_fee_wei)?;
-    Ok(UnsignedTx { preview, payload: built.encode()? })
+    Ok(UnsignedTx { preview, payload: built.encode() })
 }
 
 /// Gas is owed in the native coin, so a token send the token balance covers can
 /// still fail on the fee. The refusal names the asset that is short.
 fn check_funding(plan: &Plan, worst_case_fee_wei: u128) -> Result<(), EvmError> {
     if plan.token.is_some() {
-        let held = plan.token_balance.unwrap_or(0);
+        let held = plan.token_balance.expect("a token send reads its token balance");
         let wanted = plan.amount.base_units();
         if wanted > held {
             return Err(insufficient(plan.asset, wanted, held));

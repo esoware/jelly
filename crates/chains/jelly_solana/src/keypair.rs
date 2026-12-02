@@ -40,7 +40,7 @@ struct Decoded {
 
 impl Decoded {
     fn bytes(&self) -> &[u8] {
-        self.raw.get(..self.count).unwrap_or_default()
+        &self.raw[..self.count]
     }
 
     /// Whether the bytes have the length of a bare secret or of a keypair.
@@ -76,13 +76,11 @@ fn decode(input: &str) -> Option<Decoded> {
     }
     if let Some(seed) = decode_secret_hex(trimmed) {
         let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
-        raw.get_mut(..SEED_BYTES)?.copy_from_slice(seed.as_slice());
+        raw[..SEED_BYTES].copy_from_slice(seed.as_slice());
         return Some(Decoded { format: KeyFormat::Hex32, raw, count: SEED_BYTES });
     }
     let body = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
-    if body.len() == KEYPAIR_BYTES.saturating_mul(2)
-        && body.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if body.len() == KEYPAIR_BYTES * 2 && body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
         hex::decode_to_slice(body, raw.as_mut_slice()).ok()?;
         return Some(Decoded { format: KeyFormat::KeypairHex, raw, count: KEYPAIR_BYTES });
@@ -97,14 +95,14 @@ fn decode(input: &str) -> Option<Decoded> {
 fn json(input: &str) -> Option<Decoded> {
     let inner = input.strip_prefix('[')?.strip_suffix(']')?;
     let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
-    let mut count: usize = 0;
+    let mut count = 0;
     for part in inner.split(',') {
         let number = part.trim();
         if number.is_empty() {
             continue;
         }
         *raw.get_mut(count)? = number.parse::<u8>().ok()?;
-        count = count.saturating_add(1);
+        count += 1;
     }
     Some(Decoded { format: KeyFormat::KeypairJson, raw, count })
 }
@@ -189,9 +187,7 @@ mod tests {
     #[test]
     fn a_keypair_with_the_wrong_public_half_is_rejected() {
         let mut bytes = Ed25519Key::from_seed_bytes(&SEED).to_keypair_bytes();
-        if let Some(last) = bytes.last_mut() {
-            *last ^= 0xff;
-        }
+        bytes[KEYPAIR_BYTES - 1] ^= 0xff;
         let json = keypair_json(bytes.as_slice());
         assert_eq!(recognize(&json), Some(KeyFormat::KeypairJson), "the shape alone is named");
         assert!(matches!(import(&json), Err(KeyError::InvalidSecretKey)));

@@ -218,8 +218,8 @@ mod tests {
         assert_eq!(decoded.from, address("0x950fcaf1914105544c05645a912a2003151352a0"));
         assert_eq!(decoded.to, address("0x377bc465c0d292d4547ddeef11eaa8ce695ae6fe"));
         assert_eq!(decoded.value, U256::from(34_680_299_707_963_260u128));
-        assert_eq!(topics.first(), Some(&NATIVE_TRANSFER_TOPIC));
-        assert_eq!(topics.get(1), Some(&BOR_NATIVE_TOKEN.into_word()));
+        assert_eq!(topics[0], NATIVE_TRANSFER_TOPIC);
+        assert_eq!(topics[1], BOR_NATIVE_TOKEN.into_word());
 
         assert!(decode_native_transfer(&topics[..3], &data).is_none(), "the recipient is missing");
         assert!(decode_native_transfer(&topics, &data[..32]).is_none(), "the balances are missing");

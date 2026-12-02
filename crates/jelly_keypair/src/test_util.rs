@@ -1,4 +1,4 @@
-use jelly_core::{KeyError, KeyKind, KeyMaterial};
+use jelly_core::{KeyKind, KeyMaterial};
 use zeroize::Zeroizing;
 
 use crate::path::parse_path;
@@ -26,8 +26,9 @@ pub fn test_seed() -> Seed {
 }
 
 /// The secp256k1 key of the all-abandon phrase at `path`.
-pub fn key_at(path: &str) -> Result<KeyMaterial, KeyError> {
-    test_seed().key_material_at(KeyKind::Secp256k1, &parse_path(path)?)
+pub fn key_at(path: &str) -> KeyMaterial {
+    let path = parse_path(path).expect("a test path parses");
+    test_seed().key_material_at(KeyKind::Secp256k1, &path).expect("a test key derives")
 }
 
 /// Base58check over `version || key` without the compression suffix, which a wallet

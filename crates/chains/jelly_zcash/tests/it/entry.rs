@@ -21,7 +21,7 @@ fn the_entry_serves_its_own_spec_codec_and_endpoints() {
     assert_eq!(SPEC.chain, CHAIN);
     assert_eq!(ENTRY.spec(), &SPEC);
     assert_eq!(ENTRY.codec().chain(), CHAIN);
-    assert_eq!(SPEC.transports.first(), Some(&SPEC.primary_transport));
+    assert_eq!(SPEC.transports[0], SPEC.primary_transport);
     assert_eq!(SPEC.resolve_script(None, None).unwrap(), P2PKH);
     assert!(ENTRY.default_endpoints().contains("\"chain\": \"zcash\""));
 }
@@ -46,7 +46,7 @@ fn trust_wallets_key_vector_pays_its_p2pkh_address_and_round_trips_through_a_wif
         ));
     }
     assert_eq!(
-        PathTemplate::parse(SPEC.default_path).unwrap().path_at(0).unwrap().to_string(),
+        PathTemplate::parse(SPEC.default_path).path_at(0).unwrap().to_string(),
         "44'/133'/0'/0/0"
     );
 }
@@ -137,7 +137,7 @@ fn an_uppercase_shielded_address_is_refused_as_unsupported_like_its_lowercase_sp
 #[test]
 fn exported_keys_reimport_to_the_same_address() {
     let seed = test_seed();
-    let template = PathTemplate::parse(SPEC.default_path).unwrap();
+    let template = PathTemplate::parse(SPEC.default_path);
     for index in [0, 1, 7] {
         let material = seed.key_material_at(SPEC.key_kind, &template.path_at(index).unwrap());
         let material = material.unwrap();

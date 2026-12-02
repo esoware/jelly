@@ -247,9 +247,6 @@ mod tests {
         let minimum = Argon2Params::MINIMUM;
         assert_eq!((minimum.m_cost_kib(), minimum.t_cost(), minimum.p_cost()), (19_456, 2, 1));
         assert!(recommended.m_cost_kib() >= 65_536, "RFC 9106 second recommended option");
-        assert!(
-            recommended.m_cost_kib() >= 8u32.saturating_mul(recommended.p_cost()),
-            "argon2 requires m >= 8p"
-        );
+        assert!(recommended.m_cost_kib() >= 8 * recommended.p_cost(), "argon2 requires m >= 8p");
     }
 }

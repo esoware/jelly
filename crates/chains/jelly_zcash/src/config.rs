@@ -28,5 +28,5 @@ pub(crate) fn expiry_at(target_height: u32) -> Result<u32, ZcashError> {
     let expiry = target_height.checked_add(DEFAULT_TX_EXPIRY_DELTA).ok_or(ZcashError::Protocol)?;
     // A transaction is only valid in the branch it was signed for, so expiry stops at the
     // last block before the next network upgrade, as zcashd does.
-    Ok(end.map_or(expiry, |end| expiry.min(u32::from(end).saturating_sub(1))))
+    Ok(end.map_or(expiry, |end| expiry.min(u32::from(end) - 1)))
 }

@@ -63,9 +63,8 @@ impl Gate {
             };
             if before != balance {
                 let unexplained = self.unexplained.entry(asset).or_default();
-                *unexplained = unexplained.saturating_add(
-                    to_i128_saturating(balance).saturating_sub(to_i128_saturating(before)),
-                );
+                *unexplained = unexplained
+                    .saturating_add(to_i128_saturating(balance) - to_i128_saturating(before));
                 self.news_until = Some(clock.deadline_in(NEWS_WINDOW));
             }
         }
@@ -138,7 +137,7 @@ impl Explained {
         let amount = to_i128_saturating(record.amount.base_units());
         let moved = match record.direction {
             TxDirection::Incoming => amount,
-            TxDirection::Outgoing => amount.saturating_neg(),
+            TxDirection::Outgoing => -amount,
             TxDirection::SelfTransfer => 0,
         };
         let is_counted = match record.asset {

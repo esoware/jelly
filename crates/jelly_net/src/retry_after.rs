@@ -52,7 +52,8 @@ fn imf_fixdate_unix_secs(value: &str) -> Option<i64> {
     if fields.next() != Some("GMT") {
         return None;
     }
-    let month = i64::try_from(MONTHS.iter().position(|name| *name == month_name)?).ok()?;
+    let month =
+        (1..).zip(MONTHS).find_map(|(number, name)| (name == month_name).then_some(number))?;
     let mut time_fields = time.split(':');
     let hour: i64 = time_fields.next()?.parse().ok()?;
     let minute: i64 = time_fields.next()?.parse().ok()?;
@@ -60,11 +61,9 @@ fn imf_fixdate_unix_secs(value: &str) -> Option<i64> {
     if time_fields.next().is_some() || !(0..24).contains(&hour) || !(0..60).contains(&minute) {
         return None;
     }
-    let days = days_from_civil(year, month.checked_add(1)?, day)?;
-    days.checked_mul(86_400)?
-        .checked_add(hour.checked_mul(3_600)?)?
-        .checked_add(minute.checked_mul(60)?)?
-        .checked_add(second)
+    // Only the year and the second are unbounded.
+    let days = days_from_civil(year, month, day)?;
+    days.checked_mul(86_400)?.checked_add(hour * 3_600 + minute * 60)?.checked_add(second)
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date, Howard Hinnant's
@@ -74,19 +73,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
         return None;
     }
     let year = if month <= 2 { year.checked_sub(1)? } else { year };
-    let era = if year >= 0 { year } else { year.checked_sub(399)? }.checked_div(400)?;
-    let year_of_era = year.checked_sub(era.checked_mul(400)?)?;
-    let month_shift = if month > 2 { month.checked_sub(3)? } else { month.checked_add(9)? };
-    let day_of_year = month_shift
-        .checked_mul(153)?
-        .checked_add(2)?
-        .checked_div(5)?
-        .checked_add(day)?
-        .checked_sub(1)?;
-    let day_of_era = year_of_era
-        .checked_mul(365)?
-        .checked_add(year_of_era.checked_div(4)?)?
-        .checked_sub(year_of_era.checked_div(100)?)?
-        .checked_add(day_of_year)?;
+    let era = (if year >= 0 { year } else { year.checked_sub(399)? }) / 400;
+    let year_of_era = year - era * 400;
+    let month_shift = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_shift + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era.checked_mul(146_097)?.checked_add(day_of_era)?.checked_sub(719_468)
 }

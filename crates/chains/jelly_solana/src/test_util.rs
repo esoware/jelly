@@ -25,7 +25,7 @@ pub struct TokenState {
 }
 
 /// The data of a token account of `mint` that `owner` holds `amount` in, packed
-/// with the SDK the way `program` stores it, or `None` when the SDK refuses.
+/// with the SDK the way `program` stores it.
 ///
 /// A Token-2022 account carries the immutable owner every associated account
 /// has, and the memo rule when `state` asks for it.
@@ -35,7 +35,8 @@ pub fn token_account_data(
     owner: &Pubkey,
     amount: u64,
     state: TokenState,
-) -> Option<Vec<u8>> {
+) -> Vec<u8> {
+    const PACKED: &str = "the SDK packs a token account";
     let is_token_2022 = *program == TOKEN_2022_PROGRAM;
     let mut extensions = Vec::new();
     if is_token_2022 {
@@ -44,14 +45,17 @@ pub fn token_account_data(
             extensions.push(ExtensionType::MemoTransfer);
         }
     }
-    let length = ExtensionType::try_calculate_account_len::<Account>(&extensions).ok()?;
+    let length = ExtensionType::try_calculate_account_len::<Account>(&extensions).expect(PACKED);
     let mut data = vec![0u8; length];
-    let mut packed = StateWithExtensionsMut::<Account>::unpack_uninitialized(&mut data).ok()?;
+    let mut packed =
+        StateWithExtensionsMut::<Account>::unpack_uninitialized(&mut data).expect(PACKED);
     if is_token_2022 {
-        packed.init_extension::<ImmutableOwner>(true).ok()?;
+        packed.init_extension::<ImmutableOwner>(true).expect(PACKED);
         if state.is_memo_required {
-            packed.init_extension::<MemoTransfer>(true).ok()?.require_incoming_transfer_memos =
-                true.into();
+            packed
+                .init_extension::<MemoTransfer>(true)
+                .expect(PACKED)
+                .require_incoming_transfer_memos = true.into();
         }
     }
     packed.base = Account {
@@ -63,7 +67,7 @@ pub fn token_account_data(
     };
     packed.pack_base();
     if is_token_2022 {
-        packed.init_account_type().ok()?;
+        packed.init_account_type().expect(PACKED);
     }
-    Some(data)
+    data
 }

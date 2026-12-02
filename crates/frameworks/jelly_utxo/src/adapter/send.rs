@@ -45,8 +45,7 @@ impl Plan {
         known_tip: Option<u32>,
         request: &TxRequest,
     ) -> Result<Self, UtxoError> {
-        let change_script =
-            sources.first().map(|source| source.script.clone()).ok_or(UtxoError::NoSource)?;
+        let change_script = sources[0].script.clone();
         let to = params.canonical(&request.to)?;
         let to_script = params.script_pubkey(&to)?;
         let tip_height = tip_height(client, known_tip).await?;

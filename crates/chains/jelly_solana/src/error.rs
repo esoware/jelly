@@ -3,7 +3,6 @@ use jelly_core::{
     KeyKind, Rejection, TokenId,
 };
 use jelly_net::{NetError, Outcome};
-use solana_message::CompileError;
 
 use crate::fee::MAX_CHOSEN_PRIORITY_FEE_LAMPORTS;
 use crate::method::Method;
@@ -128,20 +127,10 @@ pub enum SolanaError {
     NotAnInteger { field: &'static str },
     #[error("The value for {what} exceeds Solana's limit.")]
     Overflow { what: &'static str },
-    /// Guards the type, not an answer. No compiled limit is zero, and a simulation that
-    /// reports zero units is never taken as a measurement.
-    #[error("a compute unit limit of zero cannot run a transaction")]
-    ComputeUnitsZero,
     #[error("The priority fee can be at most {}.", sol_text(MAX_CHOSEN_PRIORITY_FEE_LAMPORTS))]
     PriorityFeeAboveMaximum,
     #[error("The signed transaction is {bytes} bytes. The maximum is {maximum_bytes} bytes.")]
     TransactionTooLarge { bytes: usize, maximum_bytes: usize },
-    #[error("the transaction message could not be compiled")]
-    Compile(#[source] CompileError),
-    #[error("the {what} could not be encoded")]
-    Encode { what: &'static str },
-    #[error("an empty batch was assembled")]
-    EmptyBatch,
 
     #[error("the unsigned transaction payload is not a solana transaction: {detail}")]
     Payload { detail: &'static str },
@@ -228,12 +217,8 @@ impl SolanaError {
             | Self::InsufficientFunds { .. }
             | Self::NotAnInteger { .. }
             | Self::Overflow { .. }
-            | Self::ComputeUnitsZero
             | Self::PriorityFeeAboveMaximum
             | Self::TransactionTooLarge { .. }
-            | Self::Compile(_)
-            | Self::Encode { .. }
-            | Self::EmptyBatch
             | Self::Payload { .. }
             | Self::WrongKeyKind { .. }
             | Self::WrongKeyLength { .. }
@@ -274,12 +259,8 @@ impl SolanaError {
             | Self::InsufficientFunds { .. }
             | Self::NotAnInteger { .. }
             | Self::Overflow { .. }
-            | Self::ComputeUnitsZero
             | Self::PriorityFeeAboveMaximum
             | Self::TransactionTooLarge { .. }
-            | Self::Compile(_)
-            | Self::Encode { .. }
-            | Self::EmptyBatch
             | Self::Payload { .. }
             | Self::WrongKeyKind { .. }
             | Self::WrongKeyLength { .. }
@@ -321,12 +302,8 @@ impl SolanaError {
             | Self::InsufficientFunds { .. }
             | Self::NotAnInteger { .. }
             | Self::Overflow { .. }
-            | Self::ComputeUnitsZero
             | Self::PriorityFeeAboveMaximum
             | Self::TransactionTooLarge { .. }
-            | Self::Compile(_)
-            | Self::Encode { .. }
-            | Self::EmptyBatch
             | Self::Payload { .. }
             | Self::WrongKeyKind { .. }
             | Self::WrongKeyLength { .. }
@@ -431,11 +408,7 @@ impl From<SolanaError> for ChainError {
             | SolanaError::KeyNotOwner
             | SolanaError::SignerCount { .. }) => Self::signing(error),
 
-            error @ (SolanaError::ComputeUnitsZero
-            | SolanaError::Compile(_)
-            | SolanaError::Encode { .. }
-            | SolanaError::EmptyBatch
-            | SolanaError::Untracked) => Self::internal("solana adapter", error),
+            error @ SolanaError::Untracked => Self::internal("solana adapter", error),
         }
     }
 }
@@ -504,11 +477,6 @@ mod tests {
             }),
             ChainError::InvalidAddress(_)
         ));
-        assert!(matches!(
-            ChainError::from(SolanaError::Encode { what: "scan cursor" }),
-            ChainError::Internal { .. }
-        ));
-        assert!(matches!(ChainError::from(SolanaError::EmptyBatch), ChainError::Internal { .. }));
         assert!(matches!(
             ChainError::from(SolanaError::Untracked),
             ChainError::Internal { context: "solana adapter", .. }

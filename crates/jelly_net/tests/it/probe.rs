@@ -14,7 +14,7 @@ use crate::common::{ENDPOINT_A, endpoint, harness};
 
 #[tokio::test(start_paused = true)]
 async fn a_confirmed_endpoint_is_verified_with_the_time_the_dial_and_the_check_took() {
-    let harness = harness(&[]).expect("a connector");
+    let harness = harness(&[]);
     *harness.connector.advance_on_connect.lock() = Duration::from_millis(40);
 
     let report = probe(
@@ -30,7 +30,7 @@ async fn a_confirmed_endpoint_is_verified_with_the_time_the_dial_and_the_check_t
 
 #[tokio::test(start_paused = true)]
 async fn a_host_on_another_network_is_reported_as_the_wrong_network() {
-    let harness = harness(&[]).expect("a connector");
+    let harness = harness(&[]);
     harness.connector.wrong_network_urls.lock().push(ENDPOINT_A.to_owned());
 
     let report = probe(
@@ -45,7 +45,7 @@ async fn a_host_on_another_network_is_reported_as_the_wrong_network() {
 
 #[tokio::test(start_paused = true)]
 async fn a_failed_dial_is_unreachable_and_asks_nothing() {
-    let harness = harness(&[]).expect("a connector");
+    let harness = harness(&[]);
     harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
 
     let report = probe(
@@ -61,7 +61,7 @@ async fn a_failed_dial_is_unreachable_and_asks_nothing() {
 
 #[tokio::test(start_paused = true)]
 async fn a_check_that_never_answers_runs_out_of_the_probe_budget() {
-    let harness = harness(&[]).expect("a connector");
+    let harness = harness(&[]);
     harness.connector.silent_identity_urls.lock().push(ENDPOINT_A.to_owned());
 
     let report = probe(

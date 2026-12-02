@@ -46,14 +46,13 @@ pub(crate) fn evm_address_bytes(chain: ChainId, value: &str) -> Result<[u8; 20],
         return Err(AddressError::WrongLength { chain });
     }
     if let Some(offset) = body.bytes().position(|byte| !byte.is_ascii_hexdigit()) {
-        let position = trimmed.len().saturating_sub(body.len()).saturating_add(offset);
+        let position = trimmed.len() - body.len() + offset;
         return Err(AddressError::Malformed { chain, position });
     }
-    let address: EvmAddress =
-        body.parse().map_err(|_| AddressError::Malformed { chain, position: 0 })?;
+    let address: EvmAddress = body.parse().expect("forty hex digits are an address");
     let is_mixed_case = body.bytes().any(|byte| byte.is_ascii_uppercase())
         && body.bytes().any(|byte| byte.is_ascii_lowercase());
-    if is_mixed_case && address.to_checksum_buffer(None).as_str().get(2..) != Some(body) {
+    if is_mixed_case && &address.to_checksum_buffer(None).as_str()[2..] != body {
         return Err(AddressError::Checksum { chain });
     }
     Ok(address.into_array())

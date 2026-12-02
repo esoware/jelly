@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::EvmConfig;
-use crate::error::EvmError;
 use crate::params::EvmParams;
 
 const VERSION: u8 = 1;
@@ -22,10 +21,7 @@ pub(crate) struct Window {
 
 impl Window {
     pub(crate) const fn blocks(self) -> u64 {
-        if self.to < self.from {
-            return 0;
-        }
-        self.to.saturating_sub(self.from).saturating_add(1)
+        self.to - self.from + 1
     }
 }
 
@@ -62,13 +58,13 @@ impl WindowSize {
 
     #[must_use]
     pub(crate) const fn shrink(self) -> Self {
-        let halved = self.blocks.saturating_div(2);
+        let halved = self.blocks / 2;
         Self { blocks: if halved < self.floor { self.floor } else { halved }, ..self }
     }
 
     #[must_use]
     pub(crate) const fn grow(self) -> Self {
-        let doubled = self.blocks.saturating_mul(2);
+        let doubled = self.blocks * 2;
         Self { blocks: if doubled > self.ceiling { self.ceiling } else { doubled }, ..self }
     }
 }
@@ -106,7 +102,7 @@ struct Wire {
 }
 
 impl ScanCursor {
-    pub(crate) fn encode(self) -> Result<Vec<u8>, EvmError> {
+    pub(crate) fn encode(self) -> Vec<u8> {
         let wire = Wire {
             version: VERSION,
             forward_to: self.forward_to,
@@ -115,7 +111,7 @@ impl ScanCursor {
             native_nonce: self.native_nonce,
             settled_through: self.settled_through,
         };
-        serde_json::to_vec(&wire).map_err(|source| EvmError::Encode { what: "scan cursor", source })
+        serde_json::to_vec(&wire).expect("a scan cursor is json")
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
@@ -138,13 +134,13 @@ impl ScanCursor {
         let window = window.max(1);
         match self.forward_to {
             None => Some(Window {
-                from: tip.saturating_sub(window.saturating_sub(1)),
+                from: tip.saturating_sub(window - 1),
                 to: tip,
                 frontier: Frontier::Forward,
             }),
             Some(done) if done >= tip => None,
             Some(done) => Some(Window {
-                from: done.saturating_add(1).saturating_sub(overlap),
+                from: (done + 1).saturating_sub(overlap),
                 to: tip.min(done.saturating_add(window)),
                 frontier: Frontier::Forward,
             }),
@@ -159,8 +155,8 @@ impl ScanCursor {
         if start <= floor {
             return None;
         }
-        let to = start.saturating_sub(1);
-        let from = to.saturating_sub(window.saturating_sub(1)).max(floor);
+        let to = start - 1;
+        let from = to.saturating_sub(window - 1).max(floor);
         Some(Window { from, to, frontier: Frontier::Backfill })
     }
 
@@ -296,7 +292,7 @@ mod tests {
         assert_eq!(cursor.history_from(FLOOR, 12), 18_000_010 - 12);
 
         let mut shallow = ScanCursor::default();
-        indexed(&mut shallow, FLOOR, FLOOR.saturating_add(3));
+        indexed(&mut shallow, FLOOR, FLOOR + 3);
         assert_eq!(shallow.history_from(FLOOR, 12), FLOOR, "the overlap stops at the floor");
     }
 
@@ -305,7 +301,7 @@ mod tests {
         let cursor = ScanCursor::default();
         let window = cursor.next_forward(10, 0, 0).expect("a window");
         assert_eq!((window.from, window.to), (10, 10), "a zero width is read as one block");
-        assert_eq!(Window { from: 10, to: 9, frontier: Frontier::Forward }.blocks(), 0);
+        assert_eq!(window.blocks(), 1);
     }
 
     #[test]
@@ -348,8 +344,7 @@ mod tests {
             native_nonce: Some(41),
             settled_through: 7,
         };
-        let bytes = cursor.encode().expect("it encodes");
-        assert_eq!(ScanCursor::decode(&bytes), Some(cursor));
+        assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
         assert_eq!(ScanCursor::decode(b"not json"), None);
         assert_eq!(ScanCursor::decode(br#"{"version":9}"#), None);
         assert_eq!(ScanCursor::decode(br#"{"version":0}"#), None, "an unstamped blob is refused");
@@ -359,8 +354,7 @@ mod tests {
     fn a_cursor_missing_its_judgment_or_checkpoint_is_refused_and_only_the_judgment_may_be_null() {
         let cursor =
             ScanCursor { native_balance: Some(5), native_nonce: Some(0), ..ScanCursor::default() };
-        let document: serde_json::Value =
-            serde_json::from_slice(&cursor.encode().unwrap()).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&cursor.encode()).unwrap();
         assert_eq!(ScanCursor::decode(&serde_json::to_vec(&document).unwrap()), Some(cursor));
         for field in ["nativeBalance", "nativeNonce", "settledThrough"] {
             let mut missing = document.clone();
@@ -384,7 +378,7 @@ mod tests {
         invalid["settledThrough"] = serde_json::Value::Null;
         assert!(ScanCursor::decode(&serde_json::to_vec(&invalid).unwrap()).is_none());
         assert_eq!(
-            ScanCursor::decode(&ScanCursor::default().encode().unwrap()),
+            ScanCursor::decode(&ScanCursor::default().encode()),
             Some(ScanCursor::default())
         );
     }
@@ -422,7 +416,7 @@ mod tests {
         assert_eq!(start.grow().blocks(), 1_000, "the ceiling holds");
 
         let mut narrow = start;
-        for _ in 0..10u8 {
+        for _ in 0..10 {
             narrow = narrow.shrink();
         }
         assert_eq!(narrow.blocks(), 32, "the floor holds");

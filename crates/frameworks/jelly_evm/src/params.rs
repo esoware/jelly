@@ -75,7 +75,7 @@ impl EvmParams {
     /// network. A complete indexed read claims no coverage closer to the tip than
     /// this, so the next read still asks for rows the service indexes late.
     pub const fn indexer_lag_blocks(&self) -> u64 {
-        INDEXER_LAG_SECS.saturating_mul(1_000).div_ceil(self.block_millis)
+        (INDEXER_LAG_SECS * 1_000).div_ceil(self.block_millis)
     }
 }
 
@@ -89,9 +89,7 @@ mod tests {
     #[test]
     fn the_indexer_lag_is_the_same_wall_clock_on_every_network() {
         for params in NETWORKS {
-            let seconds = |blocks: u64| {
-                blocks.saturating_mul(params.block_millis).checked_div(1_000).unwrap_or_default()
-            };
+            let seconds = |blocks: u64| blocks * params.block_millis / 1_000;
             assert!(seconds(params.indexer_lag_blocks()) >= INDEXER_LAG_SECS, "{:?}", params.chain);
         }
     }

@@ -161,12 +161,9 @@ async fn a_probe_of_a_server_on_another_chain_reports_the_wrong_network() {
 
 /// The recorded header at `index` as the checkpoint of a chain whose block zero is
 /// Bitcoin's, which is how Bitcoin and Bitcoin Cash tell their servers apart.
-fn checkpointed(index: usize) -> Option<ElectrumChain> {
-    let hash = header_hash(index).parse().ok()?;
-    Some(ElectrumChain {
-        checkpoint: Some(Checkpoint { height: 840_000, hash }),
-        ..bitcoin_chain()
-    })
+fn checkpointed(index: usize) -> ElectrumChain {
+    let hash = header_hash(index).parse().expect("a block hash");
+    ElectrumChain { checkpoint: Some(Checkpoint { height: 840_000, hash }), ..bitcoin_chain() }
 }
 
 #[tokio::test]
@@ -177,8 +174,7 @@ async fn a_server_proves_block_zero_and_the_checkpoint_in_one_batch() {
         Method::BlockHeader,
         Answer::Each(vec![quoted(&bitcoin_genesis_header()), quoted(&header_hex(1))]),
     );
-    let client =
-        fake.client_expecting(checkpointed(1).unwrap()).await.expect("the fake negotiates");
+    let client = fake.client_expecting(checkpointed(1)).await.expect("the fake negotiates");
     let identity = client.verify_identity().await.expect("the check runs");
     assert!(matches!(identity, Identity::Confirmed { .. }), "{identity:?}");
     let asked: Vec<String> =
@@ -196,8 +192,7 @@ async fn a_server_of_a_chain_that_shares_block_zero_is_refused_at_the_checkpoint
         Method::BlockHeader,
         Answer::Each(vec![quoted(&bitcoin_genesis_header()), quoted(&foreign_genesis_header())]),
     );
-    let client =
-        fake.client_expecting(checkpointed(1).unwrap()).await.expect("the fake negotiates");
+    let client = fake.client_expecting(checkpointed(1)).await.expect("the fake negotiates");
     assert_eq!(
         client.verify_identity().await.expect("the check runs"),
         Identity::Mismatch { expected: header_hash(1), found: foreign_genesis().to_string() }

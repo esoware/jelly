@@ -50,12 +50,12 @@ impl FrameReader {
 
     /// The next complete line, without its newline or a carriage return before it.
     pub(crate) fn take_line(&mut self) -> Option<Vec<u8>> {
-        let unscanned = self.buffer.get(self.scanned_bytes..).unwrap_or_default();
+        let unscanned = &self.buffer[self.scanned_bytes..];
         let Some(offset) = unscanned.iter().position(|byte| *byte == TERMINATOR) else {
             self.scanned_bytes = self.buffer.len();
             return None;
         };
-        let position = self.scanned_bytes.saturating_add(offset);
+        let position = self.scanned_bytes + offset;
         self.scanned_bytes = 0;
         let mut line: Vec<u8> = self.buffer.drain(..=position).collect();
         line.pop();
@@ -77,7 +77,7 @@ impl FrameReader {
 }
 
 pub(crate) fn encode_line(body: &str) -> Vec<u8> {
-    let mut line = Vec::with_capacity(body.len().saturating_add(1));
+    let mut line = Vec::with_capacity(body.len() + 1);
     line.extend_from_slice(body.as_bytes());
     line.push(TERMINATOR);
     line

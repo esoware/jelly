@@ -28,8 +28,7 @@ pub(crate) fn token_account(
     amount: u64,
     state: TokenState,
 ) -> RawAccount {
-    let data = token_account_data(&token.program(), &token.mint(), owner, amount, state)
-        .expect("a packed token account");
+    let data = token_account_data(&token.program(), &token.mint(), owner, amount, state);
     RawAccount { owner: token.program(), data: (BASE64.encode(data), Encoding::Base64) }
 }
 

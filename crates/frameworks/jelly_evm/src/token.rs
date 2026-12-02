@@ -16,6 +16,11 @@ pub(crate) struct TokenMeta {
 }
 
 impl TokenMeta {
+    fn of(id: TokenId) -> Self {
+        let address = id.contract().parse().expect("a unit test pins every registry address");
+        Self { id, address }
+    }
+
     pub(crate) const fn id(self) -> TokenId {
         self.id
     }
@@ -33,18 +38,11 @@ pub(crate) struct TokenTable {
 }
 
 impl TokenTable {
-    /// Parses compiled-in text. A unit test pins every row, so a failure means the
-    /// registry was edited wrongly.
-    pub(crate) fn for_params(params: &EvmParams) -> Result<Self, EvmError> {
-        Ok(Self {
+    pub(crate) fn for_params(params: &EvmParams) -> Self {
+        Self {
             chain: params.chain,
-            tokens: params
-                .tokens
-                .iter()
-                .copied()
-                .map(TokenMeta::try_from)
-                .collect::<Result<_, _>>()?,
-        })
+            tokens: params.tokens.iter().copied().map(TokenMeta::of).collect(),
+        }
     }
 
     pub(crate) fn all(&self) -> &[TokenMeta] {
@@ -78,18 +76,6 @@ impl TokenTable {
     }
 }
 
-impl TryFrom<TokenId> for TokenMeta {
-    type Error = EvmError;
-
-    fn try_from(id: TokenId) -> Result<Self, Self::Error> {
-        let address = id
-            .contract()
-            .parse::<Address>()
-            .map_err(|_| EvmError::BadConstant { what: "token contract" })?;
-        Ok(Self { id, address })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,7 +90,7 @@ mod tests {
             "the checksummed spelling"
         );
         for params in NETWORKS {
-            let table = TokenTable::for_params(&params).expect("the registry parses");
+            let table = TokenTable::for_params(&params);
             for &token in table.all() {
                 assert_eq!(token.address().to_string(), token.id().contract());
                 assert_eq!(table.at(token.address()), Some(token));
@@ -131,7 +117,7 @@ mod tests {
 
     #[test]
     fn an_asset_from_another_network_is_named_rather_than_looked_up() {
-        let table = TokenTable::for_params(&ETHEREUM).expect("the registry parses");
+        let table = TokenTable::for_params(&ETHEREUM);
         assert_eq!(table.of_asset(AssetId::Native(ChainId::Ethereum)).expect("native"), None);
         assert!(table.of_asset(AssetId::Token(TokenId::UsdtErc20)).expect("token").is_some());
         assert!(matches!(
@@ -207,7 +193,7 @@ mod tests {
             (TokenId::XautAvalanche, "0x2775d5105276781B4b85bA6eA6a6653bEeD1dd32", 6),
         ];
         for params in NETWORKS {
-            let table = TokenTable::for_params(&params).unwrap();
+            let table = TokenTable::for_params(&params);
             for &token in table.all() {
                 let row = expected
                     .iter()

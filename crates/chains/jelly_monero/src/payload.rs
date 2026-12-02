@@ -36,10 +36,8 @@ impl UnsignedPayload {
     /// copy behind.
     pub(crate) fn encode(&self) -> Result<TxPayload, MoneroError> {
         let mut counted = ByteCount::default();
-        self.signable.write(&mut counted).map_err(|_| unserializable())?;
-        let mut framed = Vec::with_capacity(
-            HEADER_BYTES.saturating_add(self.endpoint.len()).saturating_add(counted.total()),
-        );
+        self.signable.write(&mut counted).expect("counting bytes cannot fail");
+        let mut framed = Vec::with_capacity(HEADER_BYTES + self.endpoint.len() + counted.total());
         framed.extend_from_slice(MAGIC);
         framed.extend_from_slice(&self.public_spend);
         framed.extend_from_slice(&self.build_height.to_le_bytes());
@@ -52,7 +50,7 @@ impl UnsignedPayload {
                 context: "the ring endpoint does not fit in an unsigned transaction",
             },
         )?;
-        self.signable.write(&mut framed).map_err(|_| unserializable())?;
+        self.signable.write(&mut framed).expect("writing to a Vec cannot fail");
         Ok(TxPayload::from_bytes(framed))
     }
 
@@ -77,8 +75,4 @@ impl UnsignedPayload {
 
 const fn truncated() -> MoneroError {
     MoneroError::Payload { detail: "it is truncated" }
-}
-
-const fn unserializable() -> MoneroError {
-    MoneroError::Internal { context: "a signable transaction did not serialize" }
 }

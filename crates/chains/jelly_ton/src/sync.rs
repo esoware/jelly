@@ -128,10 +128,7 @@ impl Pass<'_> {
         index: usize,
         tip: u64,
     ) -> Result<bool, TonError> {
-        let jetton = cursor
-            .jettons
-            .get_mut(index)
-            .ok_or(TonError::Internal("a jetton cursor went missing"))?;
+        let jetton = &mut cursor.jettons[index];
         let wallet = jetton.address()?;
         let account = self.client.account(&wallet, tip).await?;
         let head_lt = account.last_transaction_id.lt;
@@ -168,25 +165,19 @@ impl Pass<'_> {
     ) -> Result<bool, TonError> {
         let held = match stream {
             Stream::Wallet => None,
-            Stream::Jetton(index) => Some(
-                cursor
-                    .jettons
-                    .get(index)
-                    .ok_or(TonError::Internal("a jetton cursor went missing"))?
-                    .held()?,
-            ),
+            Stream::Jetton(index) => Some(cursor.jettons[index].held()?),
         };
         let address = held.as_ref().map_or(&self.entry.address, |held| &held.wallet);
-        cursor.walk_mut(stream)?.begin(head, floor);
+        cursor.walk_mut(stream).begin(head, floor);
         for _ in 0..PAGES_PER_PASS {
             if self.deadline.is_expired(self.clock) {
                 break;
             }
-            let Some(position) = cursor.walk_mut(stream)?.take_next() else {
+            let Some(position) = cursor.walk_mut(stream).take_next() else {
                 break;
             };
             let rows = self.client.transactions(address, &position).await?;
-            let stop_lt = cursor.walk_mut(stream)?.stop_lt();
+            let stop_lt = cursor.walk_mut(stream).stop_lt();
             let mut expected = position;
             for row in rows {
                 if row.transaction_id != expected {
@@ -210,9 +201,9 @@ impl Pass<'_> {
                     break;
                 }
             }
-            cursor.walk_mut(stream)?.mark_read(expected);
+            cursor.walk_mut(stream).mark_read(expected);
             self.states.advance(self.entry.address_id, cursor).await?;
         }
-        Ok(cursor.walk_mut(stream)?.is_at(head.lt))
+        Ok(cursor.walk_mut(stream).is_at(head.lt))
     }
 }

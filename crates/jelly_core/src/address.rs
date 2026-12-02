@@ -73,7 +73,7 @@ pub enum AddressError {
     #[error(
         "The {} address has an invalid character at position {}.",
         chain.display_name(),
-        position.saturating_add(1)
+        position + 1
     )]
     Malformed { chain: ChainId, position: usize },
     /// The address decodes, but what it carries is unusable, so no character is at fault.

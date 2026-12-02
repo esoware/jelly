@@ -81,7 +81,7 @@ pub(super) async fn read_sheets(
     watched: &[Watched],
 ) -> Result<Vec<Sheet>, EvmError> {
     let table = inputs.tokens.all();
-    let mut reads = Vec::with_capacity(watched.len().saturating_mul(table.len().saturating_add(2)));
+    let mut reads = Vec::with_capacity(watched.len() * (table.len() + 2));
     for entry in watched {
         reads.push(BalanceRead::Native { owner: entry.owner });
         for token in table {
@@ -90,7 +90,7 @@ pub(super) async fn read_sheets(
         reads.push(BalanceRead::Nonce { owner: entry.owner });
     }
     let mut answers = inputs.client.balances(&reads).await?.into_iter();
-    let mut next = || answers.next().flatten();
+    let mut next = || answers.next().expect("the balance read answers every read");
     Ok(watched
         .iter()
         .map(|_| Sheet {

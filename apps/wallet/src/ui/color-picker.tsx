@@ -7,6 +7,7 @@ import { ColorPicker as AriaColorPicker, parseColor } from "react-aria-component
 import { ColorSlider, SliderTrack } from "react-aria-components/ColorSlider"
 
 import { FIELD_LABEL_CLASSES } from "@/ui/field.tsx"
+import { frost } from "@/ui/frost.ts"
 import { POPUP_SIDE_OFFSET_PX, POPUP_TRIGGER_CLASSES } from "@/ui/popup.tsx"
 import { TEXT_CONTROL_CLASSES } from "@/ui/textarea.tsx"
 
@@ -50,7 +51,10 @@ export function ColorPicker({ value, onValueChange, attachment }: ColorPickerPro
             sideOffset={POPUP_SIDE_OFFSET_PX}
             align="end"
           >
-            <Popover.Popup className="flex max-h-(--available-height) w-60 min-w-0 origin-(--transform-origin) motion-pop flex-col gap-3 overflow-x-hidden overflow-y-auto rounded-lg overlay-sm p-3 outline-none app-region-no-drag">
+            <Popover.Popup
+              ref={frost}
+              className="flex max-h-(--available-height) w-60 min-w-0 origin-(--transform-origin) motion-pop flex-col gap-3 overflow-x-hidden overflow-y-auto rounded-lg overlay-sm p-3 outline-none app-region-no-drag"
+            >
               <ColorArea
                 className="aspect-square w-full shrink-0 rounded-md"
                 colorSpace="hsb"

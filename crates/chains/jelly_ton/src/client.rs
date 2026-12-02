@@ -114,7 +114,7 @@ impl Account {
                     Version::V4r2 => "This TON account does not match a V4R2 wallet.",
                     Version::V3r2 => "This TON account does not match a V3R2 wallet.",
                 });
-                let wallet = ton_wallet(pubkey, version)?;
+                let wallet = ton_wallet(pubkey, version);
                 let code = Cell::from_boc(&base64_bytes(&self.code)?)?;
                 if code.cell_hash()
                     != VersionHelper::get_code(version.wallet_version())?.as_ref().cell_hash()
@@ -253,16 +253,14 @@ impl TonClient {
             "method": method,
             "stack": stack,
         });
-        if let Some(tip) = tip
-            && let Some(object) = params.as_object_mut()
-        {
-            object.insert(String::from("seqno"), json!(tip));
+        if let Some(tip) = tip {
+            params["seqno"] = json!(tip);
         }
         let mut result = self.node.call(Method::RunGet, params).await?;
         let is_at_tip = tip.is_none_or(|tip| {
             result.pointer("/block_id/seqno").and_then(Value::as_u64) == Some(tip)
         });
-        if !is_at_tip || result.get("exit_code").and_then(Value::as_i64) != Some(0) {
+        if !is_at_tip || result["exit_code"].as_i64() != Some(0) {
             return Err(TonError::Protocol);
         }
         match result.get_mut("stack").map(Value::take) {
@@ -307,7 +305,7 @@ impl TonClient {
     }
 
     pub(crate) async fn estimate_fee_nanogram(&self, payment: &Payment) -> Result<u64, TonError> {
-        let wallet = ton_wallet(&payment.pubkey, payment.version)?;
+        let wallet = ton_wallet(&payment.pubkey, payment.version);
         let version = payment.version.wallet_version();
         let signed = VersionHelper::sign_msg(version, &message::body(payment)?, &[0; 64])?;
         let (init_code, init_data) = if payment.is_deploy {
@@ -329,10 +327,9 @@ impl TonClient {
             "ignore_chksig": true,
         });
         let result = self.node.call(Method::EstimateFee, params).await?;
-        let fees = result.get("source_fees").ok_or(TonError::Protocol)?;
         let mut total_nanogram = 0u64;
         for field in ["in_fwd_fee", "storage_fee", "gas_fee", "fwd_fee"] {
-            let value = fees.get(field).ok_or(TonError::Protocol)?;
+            let value = &result["source_fees"][field];
             let fee_nanogram = match value.as_str() {
                 Some(text) => decimal_u64(text)?,
                 None => value.as_u64().ok_or(TonError::Protocol)?,
@@ -374,7 +371,7 @@ mod tests {
 
     fn fixture(text: &str) -> Vec<Value> {
         let result: Value = serde_json::from_str(text).unwrap();
-        result.get("stack").and_then(Value::as_array).unwrap().clone()
+        result["stack"].as_array().unwrap().clone()
     }
 
     #[test]

@@ -143,9 +143,7 @@ impl OwnedOutput {
         }
         match self.output.additional_timelock() {
             Timelock::None => true,
-            Timelock::Block(block) => {
-                u64::try_from(block).is_ok_and(|block| block <= tip.saturating_add(1))
-            }
+            Timelock::Block(block) => block as u64 <= tip.saturating_add(1),
             Timelock::Time(time) => time <= now_secs,
         }
     }
@@ -354,7 +352,7 @@ impl ScanState {
     /// The height already scanned, never below the wallet birthday.
     pub(crate) const fn synced_height(&self) -> u64 {
         if self.next_height > self.restore_height {
-            self.next_height.saturating_sub(1)
+            self.next_height - 1
         } else {
             self.restore_height
         }
@@ -384,7 +382,7 @@ impl ScanState {
         self.outputs.clear();
         self.recent_blocks.clear();
         self.reindex();
-        self.generation = self.generation.wrapping_add(1);
+        self.generation += 1;
     }
 
     /// Sets the birthday. A lower birthday uncovers blocks that were never scanned,
@@ -458,7 +456,7 @@ impl ScanState {
             self.recent_blocks.retain(|known| known.height < block.height);
         }
         self.recent_blocks.push_back(block);
-        while u64::try_from(self.recent_blocks.len()).unwrap_or(u64::MAX) > REORG_WINDOW {
+        while self.recent_blocks.len() as u64 > REORG_WINDOW {
             self.recent_blocks.pop_front();
         }
     }
@@ -485,7 +483,7 @@ impl ScanState {
         height: u64,
     ) -> Option<usize> {
         let index = *self.by_key_image.get(key_image)?;
-        let output = self.outputs.get_mut(index)?;
+        let output = &mut self.outputs[index];
         if output.spend.is_some() {
             return None;
         }
@@ -570,7 +568,7 @@ impl ScanState {
         let by_key_image = &self.by_key_image;
         let outputs = &self.outputs;
         self.rings.retain(|key_image, _| {
-            let spend = by_key_image.get(key_image).and_then(|index| outputs.get(*index)?.spend);
+            let spend = by_key_image.get(key_image).and_then(|&index| outputs[index].spend);
             spend.is_none_or(|spend| tip.saturating_sub(spend.height) < REORG_WINDOW)
         });
         self.rings.len() != before
@@ -594,7 +592,7 @@ impl ScanState {
     /// Where the output behind one key image was spent, when a scan has seen it.
     pub(crate) fn spend_of(&self, key_image: &[u8; 32]) -> Option<Spend> {
         let index = *self.by_key_image.get(key_image)?;
-        self.outputs.get(index).and_then(OwnedOutput::spend)
+        self.outputs[index].spend
     }
 
     /// Per-subaddress balances. Subaddresses with no outputs are absent.
@@ -630,16 +628,16 @@ impl ScanState {
         let mut spendable: u128 = 0;
         let mut reserved: u128 = 0;
         for position in positions {
-            let Some(output) = self.outputs.get(position) else { continue };
+            let output = &self.outputs[position];
             let amount = u128::from(output.amount());
             if output.spend.is_some() {
                 continue;
             }
-            total = total.saturating_add(amount);
+            total += amount;
             if reserved_images.contains(&output.key_image) {
-                reserved = reserved.saturating_add(amount);
+                reserved += amount;
             } else if output.is_unlocked(tip, now_secs) {
-                spendable = spendable.saturating_add(amount);
+                spendable += amount;
             }
         }
         MoneroBalance {
@@ -668,7 +666,7 @@ impl ScanState {
             .iter()
             .filter(|(index, _)| index.major == major)
             .flat_map(|(_, positions)| positions.iter().copied())
-            .filter_map(|position| self.outputs.get(position))
+            .map(|position| &self.outputs[position])
             .filter(|output| output.spend.is_none())
             .filter(|output| output.is_unlocked(tip, now_secs))
             .filter(|output| !reserved.contains(&output.key_image))
@@ -722,7 +720,7 @@ impl ScanState {
 
     /// Enters the output at `position` in every derived table.
     fn index_at(&mut self, position: usize) {
-        let Some(output) = self.outputs.get(position) else { return };
+        let output = &self.outputs[position];
         self.by_key_image.insert(output.key_image, position);
         self.by_subaddress.entry(output.subaddress()).or_default().push(position);
         self.by_id.insert(output.id(), position);
@@ -785,7 +783,7 @@ mod tests {
     fn a_send_reported_failed_is_marked_landed_once_the_scan_sees_its_own_spend() {
         let mut state = state();
         let outputs = recorded_outputs();
-        let image = outputs.first().map(OwnedOutput::key_image).expect("a key image");
+        let image = outputs[0].key_image();
         for owned in outputs {
             state.record_output(owned);
         }
@@ -818,7 +816,7 @@ mod tests {
     fn a_ring_outlives_a_rescan_and_goes_once_its_spend_is_past_any_reorganization() {
         let mut state = state();
         let outputs = recorded_outputs();
-        let image = outputs.first().map(OwnedOutput::key_image).expect("a key image");
+        let image = outputs[0].key_image();
         for owned in outputs {
             state.record_output(owned);
         }
@@ -885,7 +883,7 @@ mod tests {
     fn the_chain_check_finds_the_exact_fork_height() {
         let mut state = state();
         for height in 100..110 {
-            state.note_block(BlockRef { height, hash: [u8::try_from(height).unwrap_or(0); 32] });
+            state.note_block(BlockRef { height: height.into(), hash: [height; 32] });
         }
         let same = BlockLink { height: 105, hash: [105; 32], previous: [104; 32] };
         assert_eq!(state.fork_in(&[same]), None);
@@ -914,10 +912,10 @@ mod tests {
     #[test]
     fn the_recent_window_is_bounded_and_replaces_a_reorganized_height() {
         let mut state = state();
-        for height in 0..(REORG_WINDOW.saturating_mul(2)) {
+        for height in 0..2 * REORG_WINDOW {
             state.note_block(BlockRef { height, hash: [1; 32] });
         }
-        assert_eq!(u64::try_from(state.recent_blocks().count()).unwrap_or(0), REORG_WINDOW);
+        assert_eq!(state.recent_blocks().count() as u64, REORG_WINDOW);
 
         state.note_block(BlockRef { height: 200, hash: [9; 32] });
         assert_eq!(state.hash_at(200), Some([9; 32]));

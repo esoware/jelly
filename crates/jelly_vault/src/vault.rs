@@ -108,7 +108,7 @@ impl Vault {
 
         let master = self.master()?;
         let derivation = file.derivation();
-        let mac_key = header_mac_key(&master, &derivation.hkdf_salt, &self.wallet_id)?;
+        let mac_key = header_mac_key(&master, &derivation.hkdf_salt, &self.wallet_id);
         file.verify_integrity(mac_key.expose_secret())?;
 
         let password_keys = derivation.password_keys(&master, password, &self.wallet_id)?;
@@ -361,6 +361,6 @@ impl UnlockedVault {
 
     fn seal(&self) -> Result<Vec<u8>, VaultError> {
         let plaintext = payload::encode(&self.entries)?;
-        VaultFile::seal(&self.handle.wallet_id, &self.keys, plaintext)?.to_bytes()
+        Ok(VaultFile::seal(&self.handle.wallet_id, &self.keys, plaintext)?.to_bytes())
     }
 }

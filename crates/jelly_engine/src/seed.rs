@@ -44,7 +44,7 @@ impl SeedKeys {
             if !spec.needs_account_key {
                 continue;
             }
-            let path = PathTemplate::parse(spec.default_path)?.path_at(account)?;
+            let path = PathTemplate::parse(spec.default_path).path_at(account)?;
             let key = seed.key_material_at(spec.key_kind, &path)?;
             account_keys.insert(spec.chain, Arc::new(key));
         }
@@ -87,7 +87,7 @@ pub(crate) async fn derive_seed(
         );
         let seed = mnemonic.to_seed(&passphrase_text);
         drop(mnemonic);
-        let verifier = verifier_tag(&seed)?;
+        let verifier = verifier_tag(&seed);
         let keys = SeedKeys::derive(seed, account, table)?;
         let stored_passphrase = match passphrase.policy() {
             PassphrasePolicy::Stored => Some(passphrase_text),
@@ -173,23 +173,21 @@ pub(crate) fn passphrase_text(bytes: &[u8]) -> Result<Zeroizing<String>, CoreErr
 /// BIP-39 can't detect a wrong passphrase, since every passphrase yields a valid seed and
 /// a different wallet. The seed already carries the passphrase, so a tag that verifies
 /// proves the same passphrase was supplied.
-fn verifier_tag(seed: &Seed) -> Result<Zeroizing<Vec<u8>>, CoreError> {
-    let mut mac = seed.with_bytes(|bytes| Hmac::<Sha256>::new_from_slice(bytes)).map_err(|_| {
-        CoreError::internal_without_source("the passphrase verifier key is the wrong length")
-    })?;
+fn verifier_tag(seed: &Seed) -> Zeroizing<Vec<u8>> {
+    let mut mac = seed
+        .with_bytes(|bytes| Hmac::<Sha256>::new_from_slice(bytes))
+        .expect("HMAC takes a key of any length");
     mac.update(VERIFIER_LABEL);
-    Ok(Zeroizing::new(mac.finalize().into_bytes().to_vec()))
+    Zeroizing::new(mac.finalize().into_bytes().to_vec())
 }
 
 /// Constant-time verification, through the MAC's own comparison.
 pub(crate) fn is_verifier_match(seed: &Seed, tag: &[u8]) -> bool {
-    seed.with_bytes(|bytes| {
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(bytes) else {
-            return false;
-        };
-        mac.update(VERIFIER_LABEL);
-        mac.verify_slice(tag).is_ok()
-    })
+    let mut mac = seed
+        .with_bytes(|bytes| Hmac::<Sha256>::new_from_slice(bytes))
+        .expect("HMAC takes a key of any length");
+    mac.update(VERIFIER_LABEL);
+    mac.verify_slice(tag).is_ok()
 }
 
 #[cfg(test)]
@@ -201,7 +199,7 @@ mod tests {
     #[test]
     fn the_verifier_tag_is_frozen() {
         let seed = Seed::from_boxed(Box::new([7u8; Seed::LEN]));
-        let tag = verifier_tag(&seed).expect("the mac accepts a 64 byte key");
+        let tag = verifier_tag(&seed);
         assert_eq!(
             hex::encode(tag.as_slice()),
             "c9863bcb4ed9698c1086ca8f6db4cd8f7417acdba78f87299de61c9982b204d1"

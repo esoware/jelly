@@ -215,7 +215,7 @@ fn price(
             let change = plan.change_script();
             let predicted =
                 predict_weight([change.kind()], [plan.to_script(), change.script_pubkey()]);
-            Ok((fee_for(rate, predicted)?, None))
+            Ok((fee_for(rate, predicted), None))
         }
         Err(error) => Err(error),
     }

@@ -9,7 +9,6 @@ pub(crate) fn add(left_zat: u64, right_zat: u64) -> Result<u64, ZcashError> {
 }
 
 /// An amount already checked against the money supply, as the consensus libraries take it.
-pub(crate) fn zatoshis(value_zat: u64) -> Result<Zatoshis, ZcashError> {
-    Zatoshis::from_u64(value_zat)
-        .map_err(|_| ZcashError::Internal("a validated Zcash amount is out of range"))
+pub(crate) fn zatoshis(value_zat: u64) -> Zatoshis {
+    Zatoshis::from_u64(value_zat).expect("a validated Zcash amount is within the supply")
 }

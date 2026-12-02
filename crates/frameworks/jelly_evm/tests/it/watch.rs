@@ -12,17 +12,18 @@ use jelly_net::{
 };
 use tokio::time::timeout;
 
-use crate::common::{ETHEREUM, FakeNode, Fallible};
+use crate::common::{ETHEREUM, FakeNode};
 
-fn ws_pool(fake: &FakeWs, clock: &Arc<dyn Clock>) -> Fallible<Arc<Pool<WsClient>>> {
+fn ws_pool(fake: &FakeWs, clock: &Arc<dyn Clock>) -> Arc<Pool<WsClient>> {
     let runtime = NetRuntime::with_pacing(Arc::clone(clock), PacerPolicy::UNTHROTTLED);
-    let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, "wss://ws.invalid")?;
-    Ok(Arc::new(runtime.pool(
+    let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, "wss://ws.invalid")
+        .expect("a valid url");
+    Arc::new(runtime.pool(
         ChainId::Ethereum,
         Transport::WsJsonrpc,
         Arc::new(fake.connector(Arc::clone(clock), Arc::new(*ETHEREUM))),
         vec![endpoint],
-    )))
+    ))
 }
 
 fn subscribing_fake() -> FakeWs {
@@ -32,22 +33,22 @@ fn subscribing_fake() -> FakeWs {
     fake
 }
 
-fn adapter(fake: &FakeWs) -> Fallible<EvmAdapter> {
+fn adapter(fake: &FakeWs) -> EvmAdapter {
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-    Ok(EvmAdapter::builder(
+    EvmAdapter::builder(
         ETHEREUM,
         FakeNode::new(),
         Arc::new(MemoryCursorStore::new()),
         Arc::clone(&clock),
     )
-    .pushes(ws_pool(fake, &clock)?)
-    .build()?)
+    .pushes(ws_pool(fake, &clock))
+    .build()
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_new_head_push_resolves_the_activity_listener() {
     let fake = subscribing_fake();
-    let adapter = Arc::new(adapter(&fake).unwrap());
+    let adapter = Arc::new(adapter(&fake));
 
     // The first listen checks the endpoint's identity, registers the
     // subscription and resolves at once, so sync covers the gap.
@@ -58,10 +59,7 @@ async fn a_new_head_push_resolves_the_activity_listener() {
     );
     let registered = fake.calls_to("eth_subscribe");
     assert_eq!(registered.len(), 1);
-    assert!(
-        registered.first().is_some_and(|call| call.params.contains("newHeads")),
-        "the new-heads subscription was registered"
-    );
+    assert!(registered[0].params.contains("newHeads"), "the new-heads subscription was registered");
 
     // The second listen resolves only on a push.
     let waiter = tokio::spawn({
@@ -76,7 +74,7 @@ async fn a_new_head_push_resolves_the_activity_listener() {
 #[tokio::test(start_paused = true)]
 async fn a_dead_websocket_is_redialed_and_reregistered() {
     let fake = subscribing_fake();
-    let adapter = adapter(&fake).unwrap();
+    let adapter = adapter(&fake);
     timeout(Duration::from_secs(30), adapter.wait_activity()).await.unwrap();
     assert_eq!(fake.sockets_opened(), 1);
 

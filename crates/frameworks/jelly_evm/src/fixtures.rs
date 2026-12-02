@@ -68,13 +68,13 @@ pub(crate) fn watched(address_id: i64, byte: u8) -> Watched {
 }
 
 pub(crate) fn token_table() -> TokenTable {
-    TokenTable::for_params(&ETHEREUM).expect("the registry parses")
+    TokenTable::for_params(&ETHEREUM)
 }
 
 const NATIVE: AssetId = AssetId::Native(ChainId::Ethereum);
 
 pub(crate) fn pair(cap: u128) -> FeePair {
-    FeePair::new(cap, cap.saturating_div(10)).expect("a pair")
+    FeePair::new(cap, cap / 10).expect("a pair")
 }
 
 pub(crate) fn payment(from: Address, to: Address) -> Intent {

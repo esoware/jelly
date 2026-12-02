@@ -39,7 +39,7 @@ fn compact_size(bytes: &[u8]) -> Option<(u64, &[u8])> {
     };
     let (body, rest) = rest.split_at_checked(width)?;
     let mut value = [0u8; 8];
-    value.get_mut(..width)?.copy_from_slice(body);
+    value[..width].copy_from_slice(body);
     Some((u64::from_le_bytes(value), rest))
 }
 
@@ -89,7 +89,7 @@ mod tests {
         let file: Mainnet = serde_json::from_str(MAINNET).unwrap();
         let tx: Transaction = deserialize(&hex::decode(&file.tx).unwrap()).unwrap();
         let output = &tx.output[file.token_vout];
-        assert_eq!(output.script_pubkey.as_bytes().first(), Some(&PREFIX_TOKEN));
+        assert_eq!(output.script_pubkey.as_bytes()[0], PREFIX_TOKEN);
         assert_eq!(
             locking_script(output.script_pubkey.as_bytes()).map(hex::encode),
             Some(file.locking_script)

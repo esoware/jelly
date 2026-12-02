@@ -9,13 +9,8 @@ use crate::common::registry;
 const CHAIN: ChainId = ChainId::Ethereum;
 const MINE: &str = "https://my-node.example";
 
-fn curated_url(registry: &EndpointRegistry, chain: ChainId) -> Result<String, NetError> {
-    registry
-        .defaults(chain)?
-        .endpoints
-        .first()
-        .map(|entry| entry.url.clone())
-        .ok_or(NetError::NoEndpoints { chain })
+fn curated_url(registry: &EndpointRegistry, chain: ChainId) -> String {
+    registry.defaults(chain).expect("shipped defaults").endpoints[0].url.clone()
 }
 
 fn overrides(chain: ChainId, rows: Vec<EndpointOverride>) -> Vec<(ChainId, EndpointOverride)> {
@@ -40,7 +35,7 @@ fn with_no_overrides_the_curated_list_is_the_list() {
 #[test]
 fn a_websocket_address_resolves_to_its_own_transport_beside_the_http_row() {
     let registry = registry();
-    let curated = curated_url(&registry, CHAIN).unwrap();
+    let curated = curated_url(&registry, CHAIN);
     let ws_spelling = curated.replacen("https://", "wss://", 1);
 
     let resolved = registry.resolve(CHAIN, &ws_spelling, PlaintextPolicy::LoopbackOnly).unwrap();
@@ -60,7 +55,7 @@ fn a_websocket_address_resolves_to_its_own_transport_beside_the_http_row() {
 #[test]
 fn an_override_on_a_curated_url_adjusts_it_instead_of_duplicating_it() {
     let registry = registry();
-    let url = curated_url(&registry, CHAIN).unwrap();
+    let url = curated_url(&registry, CHAIN);
     let before = registry.configured(CHAIN).unwrap().len();
 
     registry.load_overrides(overrides(
@@ -121,7 +116,7 @@ fn a_pool_is_given_only_the_enabled_endpoints_of_its_own_transport() {
     assert!(history.iter().all(|endpoint| endpoint.transport() == Transport::HistoryApi));
     assert_eq!(
         registry.configured(CHAIN).unwrap().len(),
-        jsonrpc.len().saturating_add(sockets.len()).saturating_add(history.len())
+        jsonrpc.len() + sockets.len() + history.len()
     );
 
     // Configured order, which the pool falls back on to break ties in health.
@@ -136,7 +131,7 @@ fn a_pool_is_given_only_the_enabled_endpoints_of_its_own_transport() {
 #[test]
 fn a_spelling_of_a_configured_endpoint_resolves_to_that_endpoint() {
     let registry = registry();
-    let url = curated_url(&registry, ChainId::Bitcoin).unwrap();
+    let url = curated_url(&registry, ChainId::Bitcoin);
 
     let resolved = registry
         .resolve(ChainId::Bitcoin, &url.to_uppercase(), PlaintextPolicy::LoopbackOnly)
@@ -172,7 +167,7 @@ fn plaintext_outside_loopback_resolves_only_when_allowed() {
 #[test]
 fn find_names_only_configured_endpoints_disabled_ones_included() {
     let registry = registry();
-    let curated = curated_url(&registry, CHAIN).unwrap();
+    let curated = curated_url(&registry, CHAIN);
     registry.load_overrides(overrides(
         CHAIN,
         vec![EndpointOverride { is_enabled: false, ..EndpointOverride::new(MINE) }],
@@ -193,7 +188,7 @@ fn find_names_only_configured_endpoints_disabled_ones_included() {
 #[test]
 fn a_malformed_override_does_not_hide_valid_or_disabled_endpoints() {
     let registry = registry();
-    let curated = curated_url(&registry, CHAIN).unwrap();
+    let curated = curated_url(&registry, CHAIN);
     registry.load_overrides(overrides(
         CHAIN,
         vec![

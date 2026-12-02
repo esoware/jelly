@@ -252,7 +252,7 @@ fn settled_confirmations_match_each_chains_finality() {
 fn default_paths_match_their_parsed_templates() {
     for chain in ChainId::ALL {
         let default_path = chains().spec(chain).default_path;
-        let template = PathTemplate::parse(default_path).unwrap();
+        let template = PathTemplate::parse(default_path);
         for slot in [0u32, 1, 7] {
             let default = template.path_at(slot).unwrap();
             assert_eq!(

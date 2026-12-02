@@ -55,7 +55,7 @@ impl TronClient {
     /// The head block: the tip, and the TAPOS reference every transaction pins
     /// itself to.
     pub(crate) async fn now_block(&self) -> Result<BlockRef, TronError> {
-        let answer = self.node.call(&Request::now_block()?).await?;
+        let answer = self.node.call(&Request::now_block()).await?;
         let block: NowBlock = answer.decode()?;
         block.block_ref(&answer)
     }
@@ -63,18 +63,18 @@ impl TronClient {
     /// The governance parameters that set fee prices.
     pub(crate) async fn chain_parameters(&self) -> Result<ChainParams, TronError> {
         let reported: ChainParameters =
-            self.node.call(&Request::chain_parameters()?).await?.decode()?;
+            self.node.call(&Request::chain_parameters()).await?.decode()?;
         Ok(ChainParams::from(&reported))
     }
 
     /// The TRX balance and whether the account exists at all.
     pub(crate) async fn account(&self, address: &str) -> Result<Account, TronError> {
-        self.node.call(&Request::account(address)?).await?.decode()
+        self.node.call(&Request::account(address)).await?.decode()
     }
 
     /// One account's bandwidth and energy pools.
     pub(crate) async fn resources(&self, address: &str) -> Result<Resources, TronError> {
-        self.node.call(&Request::account_resource(address)?).await?.decode()
+        self.node.call(&Request::account_resource(address)).await?.decode()
     }
 
     /// A TRC-20 balance, from `balanceOf(owner)`.
@@ -83,7 +83,7 @@ impl TronClient {
         owner: &address::Body,
         token: TokenId,
     ) -> Result<u128, TronError> {
-        let request = Request::balance_of(owner, token.contract())?;
+        let request = Request::balance_of(owner, token.contract());
         let (answer, call) = self.constant_call(&request).await?;
         let word = call.first_word().ok_or_else(|| answer.unusable("return word"))?;
         abi::decode_balance(word).ok_or_else(|| answer.unusable("return word"))
@@ -101,7 +101,7 @@ impl TronClient {
         to: &address::Body,
         amount: u128,
     ) -> Result<EnergyReading, TronError> {
-        let request = Request::measure_transfer(owner, token.contract(), to, amount)?;
+        let request = Request::measure_transfer(owner, token.contract(), to, amount);
         let (_, call) = self.constant_call(&request).await?;
         Ok(EnergyReading { needed: call.energy_used(), penalty: call.energy_penalty() })
     }
@@ -148,7 +148,7 @@ impl TronClient {
             return Ok(contract);
         }
         let contract: SmartContract =
-            self.node.call(&Request::contract(token.contract())?).await?.decode()?;
+            self.node.call(&Request::contract(token.contract())).await?.decode()?;
         self.contracts.lock().insert(token, contract.clone());
         Ok(contract)
     }
@@ -156,14 +156,14 @@ impl TronClient {
     /// A mined transaction's receipt, with its block, its result, and the TRX it
     /// burned.
     pub(crate) async fn transaction_info(&self, txid: &str) -> Result<TransactionInfo, TronError> {
-        self.node.call(&Request::transaction_info_by_id(txid)?).await?.decode()
+        self.node.call(&Request::transaction_info_by_id(txid)).await?.decode()
     }
 
     /// Whether the network holds a transaction at all, pool included, which tells
     /// an unlanded send that's in flight from a dead one.
     pub(crate) async fn holds_transaction(&self, txid: &str) -> Result<bool, TronError> {
         let row: TransactionRow =
-            self.node.call(&Request::transaction_by_id(txid)?).await?.decode()?;
+            self.node.call(&Request::transaction_by_id(txid)).await?.decode()?;
         Ok(row.is_found())
     }
 
@@ -193,7 +193,7 @@ impl TronClient {
         deadline: Deadline,
         clock: &dyn Clock,
     ) -> Result<Option<NativeRow>, TronError> {
-        let answer = self.node.call(&Request::transaction_by_id(txid)?).await?;
+        let answer = self.node.call(&Request::transaction_by_id(txid)).await?;
         let held: NativeRow = answer.decode()?;
         let sender = held.sender().ok_or_else(|| answer.unusable("transaction sender"))?;
         let mut fingerprint = None;
@@ -202,7 +202,7 @@ impl TronClient {
             let request = Request::sent_at(&sender, timestamp_millis, fingerprint.as_deref());
             let answer = self.node.call(&request).await?;
             let page: Page<NativeRow> = answer.decode()?;
-            pages_read = pages_read.saturating_add(1);
+            pages_read += 1;
             let next = page.fingerprint().map(str::to_owned);
             let has_ended = page.data.is_empty() || next.is_none() || next == fingerprint;
             if let Some(row) = page.data.into_iter().find(|row| row.txid() == txid) {
@@ -224,7 +224,7 @@ impl TronClient {
         signed: &[u8],
         json_body: String,
     ) -> Result<Answered, TronError> {
-        let preferred = Request::broadcast_hex(signed)?;
+        let preferred = Request::broadcast_hex(signed);
         let fallback = Request::broadcast_json(json_body);
         self.node.broadcast(&preferred, &fallback).await
     }

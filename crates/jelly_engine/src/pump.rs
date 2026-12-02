@@ -309,7 +309,7 @@ fn rebroadcast(
     for event in lossless {
         let event = match event {
             WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) => {
-                announcement(record, writes.next())
+                announcement(record, writes.next().expect("the store answers once per record"))
             }
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxConfirmed(_)
@@ -421,7 +421,7 @@ pub(crate) async fn run(
         if carry.is_empty() {
             failures = 0;
         } else {
-            failures = failures.saturating_add(1);
+            failures += 1;
             if failures >= attempts {
                 take(&mut carry).abandon(&inner, failures).await;
                 failures = 0;
@@ -510,7 +510,7 @@ mod tests {
 
         let updates = flush.balance_updates();
         assert_eq!(updates.len(), 1);
-        assert_eq!(updates.first().map(|update| update.balance), Some(Amount::from_base_units(3)));
+        assert_eq!(updates[0].balance, Amount::from_base_units(3));
         let (dropped, txs) = flush.txs();
         assert!(dropped.is_empty(), "a confirmation that is not zero clears nothing");
         assert_eq!(txs.len(), 2);
@@ -621,7 +621,7 @@ mod tests {
         let advances = flush.advances();
         assert_eq!(advances.len(), 2);
         assert_eq!(flush.txs().1.len(), 1, "the rows the cursor is justified by are in the window");
-        let first = advances.first().expect("an advance");
+        let first = &advances[0];
         assert_eq!(first.scope, CursorScope::Address(1));
         assert!(first.cursor.with_bytes(|bytes| bytes == b"second"));
     }

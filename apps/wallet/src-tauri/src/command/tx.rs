@@ -142,7 +142,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_txid_that_could_change_the_explorer_destination_is_refused() {
-        let oversized = "a".repeat(MAX_TXID_BYTES.saturating_add(1));
+        let oversized = "a".repeat(MAX_TXID_BYTES + 1);
         for chain in ChainId::ALL {
             for value in [
                 "",

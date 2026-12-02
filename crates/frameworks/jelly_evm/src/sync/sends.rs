@@ -171,7 +171,7 @@ async fn recheck(
     owners.dedup();
     let txids: Vec<B256> = unresolved.iter().map(|entry| entry.txid).collect();
     let target = u64::from(inputs.params.confirmations_target.max(1));
-    let at_block = tip.saturating_add(1).saturating_sub(target);
+    let at_block = tip.saturating_sub(target - 1);
     match inputs.client.recheck(&owners, at_block, &txids).await {
         Ok(found) => Some(found),
         Err(error) => {

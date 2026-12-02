@@ -141,12 +141,12 @@ mod tests {
 
     #[test]
     fn an_outpoint_committed_to_a_pending_transaction_is_not_offered_again() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let coins = scene.coins(&[60_000, 60_000]);
         let owner = fixture_txid(7);
         let claims = OutpointClaims::default();
 
-        let first = coins.first().map(Utxo::outpoint).expect("a coin");
+        let first = coins[0].outpoint();
         claims.claim(owner, &[first]).unwrap();
         assert_eq!(claims.owner(first), Some(owner));
         assert_eq!(claims.len(), 1);
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn a_claim_that_conflicts_leaves_every_other_outpoint_untouched() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let coins = scene.coins(&[10_000, 20_000, 30_000]);
         let outpoints: Vec<_> = coins.iter().map(Utxo::outpoint).collect();
         let held = fixture_txid(1);
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn a_claim_whose_coins_are_no_longer_unspent_is_released() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let coins = scene.coins(&[10_000, 20_000]);
         let outpoints: Vec<_> = coins.iter().map(Utxo::outpoint).collect();
         let owner = fixture_txid(3);
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn a_replacement_takes_over_the_claim_the_transaction_it_replaces_holds() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let coins = scene.coins(&[10_000, 20_000]);
         let outpoints: Vec<_> = coins.iter().map(Utxo::outpoint).collect();
         let original = fixture_txid(4);
@@ -223,7 +223,7 @@ mod tests {
     /// which no pass lists as unspent.
     #[test]
     fn a_coin_already_spent_when_claimed_does_not_release_the_claim() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let coins = scene.coins(&[10_000, 20_000]);
         let outpoints: Vec<_> = coins.iter().map(Utxo::outpoint).collect();
         let (replaced, added) = outpoints.split_at(1);
@@ -244,7 +244,7 @@ mod tests {
     /// have replaced, which still spends them in the mempool.
     #[test]
     fn releasing_a_replacement_hands_back_the_coins_it_took_over() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let coins = scene.coins(&[10_000, 20_000]);
         let outpoints: Vec<_> = coins.iter().map(Utxo::outpoint).collect();
         let (replaced, added) = outpoints.split_at(1);

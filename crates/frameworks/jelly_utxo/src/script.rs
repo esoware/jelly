@@ -97,7 +97,7 @@ mod tests {
     #[test]
     fn every_script_a_fixture_address_produces_classifies_back_to_its_kind() {
         for kind in UtxoScript::ALL {
-            let script = test_key(&BITCOIN, kind.into(), 1).unwrap().script_pubkey();
+            let script = test_key(&BITCOIN, kind.into(), 1).script_pubkey();
             assert_eq!(script_kind_of(script.as_script()), Some(kind), "{kind:?}");
             assert_eq!(SpendableScript::new(script).unwrap().kind(), kind, "{kind:?}");
         }

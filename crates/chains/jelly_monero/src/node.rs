@@ -100,7 +100,7 @@ impl MoneroNode for PooledNode {
                 node.latest_block_number().await
             })
             .await?;
-        height_of_index(index)
+        Ok(index as u64)
     }
 
     async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError> {
@@ -213,12 +213,6 @@ fn answered(result: Result<BroadcastReply, NetError>) -> Result<BroadcastReply, 
 /// A height as the library counts it, in `usize`.
 pub(crate) fn height_index(height: u64) -> Result<usize, MoneroError> {
     usize::try_from(height).map_err(|_| MoneroError::HeightOutOfRange { height })
-}
-
-/// A height the library counted in `usize`.
-pub(crate) fn height_of_index(index: usize) -> Result<u64, MoneroError> {
-    u64::try_from(index)
-        .map_err(|_| MoneroError::Internal { context: "a block height does not fit in u64" })
 }
 
 /// The pool classifier for every Monero read.

@@ -19,8 +19,8 @@ use jelly_utxo::{
 };
 
 use crate::common::{
-    BITCOIN, BITCOIN_CASH, BLOCK_UNIX_SECONDS, FakeFeeApi, Fallible, Harness, Ledger, MINED_AT,
-    Setup, TIP, checkpoint_header, decode, drain, every_level_at, payload, sats, synced, watched,
+    BITCOIN, BITCOIN_CASH, BLOCK_UNIX_SECONDS, FakeFeeApi, Harness, Ledger, MINED_AT, Setup, TIP,
+    checkpoint_header, decode, drain, every_level_at, payload, sats, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -60,10 +60,10 @@ struct Holding {
     payment: Transaction,
 }
 
-async fn holding(cursors: Arc<MemoryCursorStore>) -> Fallible<Holding> {
-    let harness = Harness::over(Setup::on(&BITCOIN_CASH), cursors)?;
-    let ours = harness.key(ScriptKind::P2pkh, 1)?;
-    let theirs = harness.key(ScriptKind::P2pkh, 2)?;
+async fn holding(cursors: Arc<MemoryCursorStore>) -> Holding {
+    let harness = Harness::over(Setup::on(&BITCOIN_CASH), cursors);
+    let ours = harness.key(ScriptKind::P2pkh, 1);
+    let theirs = harness.key(ScriptKind::P2pkh, 2);
     let funding = tx_paying(&[(theirs.script_pubkey(), FUNDING_SAT + TOKEN_DUST_SAT + 1_000)]);
     let payment = tx_spending(
         &funding,
@@ -79,8 +79,8 @@ async fn holding(cursors: Arc<MemoryCursorStore>) -> Fallible<Holding> {
         .unspent(&payment, 0, FUNDING_SAT, MINED_AT)
         .unspent(&payment, 1, TOKEN_DUST_SAT, MINED_AT)
         .serve(&harness);
-    harness.watch(&[watched(&BITCOIN_CASH, 7, ours.address())]).await?;
-    Ok(Holding { harness, ours, theirs, payment })
+    harness.watch(&[watched(&BITCOIN_CASH, 7, ours.address())]).await.expect("ours is watchable");
+    Holding { harness, ours, theirs, payment }
 }
 
 /// Spending a coin that carries tokens into plain outputs burns the tokens, so it
@@ -89,7 +89,7 @@ async fn holding(cursors: Arc<MemoryCursorStore>) -> Fallible<Holding> {
 #[tokio::test]
 async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent() {
     let Holding { harness, theirs, payment, .. } =
-        holding(Arc::new(MemoryCursorStore::new())).await.unwrap();
+        holding(Arc::new(MemoryCursorStore::new())).await;
     harness.sync().await.unwrap();
     let emitted = harness.drain();
     assert_eq!(balances(&emitted), [sats(FUNDING_SAT + TOKEN_DUST_SAT)]);
@@ -111,13 +111,9 @@ async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent
         ))
         .await
         .unwrap();
-    let decoded = payload(&unsigned).unwrap();
+    let decoded = payload(&unsigned);
     assert_eq!(decoded.tx.input.len(), 1);
-    assert_eq!(
-        decoded.tx.input.first().map(|txin| txin.previous_output.vout),
-        Some(0),
-        "only the plain coin leaves"
-    );
+    assert_eq!(decoded.tx.input[0].previous_output.vout, 0, "only the plain coin leaves");
     assert_eq!(unsigned.preview.amount.checked_add(unsigned.preview.fee), Some(sats(FUNDING_SAT)));
 
     let error = harness
@@ -133,10 +129,10 @@ async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent
 #[tokio::test]
 async fn a_later_session_keeps_a_coin_with_tokens_out_of_a_build() {
     let cursors = Arc::new(MemoryCursorStore::new());
-    let first = holding(Arc::clone(&cursors)).await.unwrap();
+    let first = holding(Arc::clone(&cursors)).await;
     first.harness.sync().await.unwrap();
 
-    let later = Harness::over(Setup::on(&BITCOIN_CASH), cursors).unwrap();
+    let later = Harness::over(Setup::on(&BITCOIN_CASH), cursors);
     later.watch(&[watched(&BITCOIN_CASH, 7, first.ours.address())]).await.unwrap();
     later.chain.tip(TIP, BLOCK_UNIX_SECONDS);
     let unsigned = later
@@ -148,7 +144,7 @@ async fn a_later_session_keeps_a_coin_with_tokens_out_of_a_build() {
         ))
         .await
         .unwrap();
-    let decoded = payload(&unsigned).unwrap();
+    let decoded = payload(&unsigned);
     assert_eq!(
         decoded.tx.input.iter().map(|txin| txin.previous_output.vout).collect::<Vec<_>>(),
         [0]
@@ -159,9 +155,9 @@ async fn a_later_session_keeps_a_coin_with_tokens_out_of_a_build() {
 /// doesn't count even when a server lists it.
 #[tokio::test]
 async fn a_token_prefix_means_nothing_on_a_chain_without_tokens() {
-    let harness = Harness::new(Setup::on(&BITCOIN)).unwrap();
-    let ours = harness.key(ScriptKind::P2wpkh, 1).unwrap();
-    let theirs = harness.key(ScriptKind::P2wpkh, 2).unwrap();
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let ours = harness.key(ScriptKind::P2wpkh, 1);
+    let theirs = harness.key(ScriptKind::P2wpkh, 2);
     let funding = tx_paying(&[(theirs.script_pubkey(), FUNDING_SAT + TOKEN_DUST_SAT + 1_000)]);
     let payment = tx_spending(
         &funding,
@@ -184,24 +180,24 @@ async fn a_token_prefix_means_nothing_on_a_chain_without_tokens() {
 
 /// An SLP SEND of a made-up token to output 1, with `quantity` written in
 /// `quantity.len()` bytes, which a well-formed message writes in eight.
-fn slp_send(quantity: &[u8]) -> Fallible<ScriptBuf> {
+fn slp_send(quantity: &[u8]) -> ScriptBuf {
     let mut bytes = vec![0x6a, 0x04];
     bytes.extend_from_slice(b"SLP\x00");
     bytes.extend_from_slice(&[0x01, 0x01, 0x04]);
     bytes.extend_from_slice(b"SEND");
     bytes.push(0x20);
     bytes.extend_from_slice(&[0xbb; 32]);
-    bytes.push(u8::try_from(quantity.len())?);
+    bytes.push(u8::try_from(quantity.len()).expect("a quantity fits in one push"));
     bytes.extend_from_slice(quantity);
-    Ok(ScriptBuf::from(bytes))
+    ScriptBuf::from(bytes)
 }
 
 /// A payment whose first output is `message`, which pays ours a token dust output
 /// and then a plain coin, as an SLP wallet sends tokens with change.
-async fn slp_holding(params: &UtxoParams, message: ScriptBuf) -> Fallible<Holding> {
-    let harness = Harness::new(Setup::on(params))?;
-    let ours = harness.key(ScriptKind::P2pkh, 1)?;
-    let theirs = harness.key(ScriptKind::P2pkh, 2)?;
+async fn slp_holding(params: &UtxoParams, message: ScriptBuf) -> Holding {
+    let harness = Harness::new(Setup::on(params));
+    let ours = harness.key(ScriptKind::P2pkh, 1);
+    let theirs = harness.key(ScriptKind::P2pkh, 2);
     let funding = tx_paying(&[(theirs.script_pubkey(), FUNDING_SAT + TOKEN_DUST_SAT + 1_000)]);
     let payment = tx_spending(
         &funding,
@@ -218,28 +214,26 @@ async fn slp_holding(params: &UtxoParams, message: ScriptBuf) -> Fallible<Holdin
         .unspent(&payment, 1, TOKEN_DUST_SAT, MINED_AT)
         .unspent(&payment, 2, FUNDING_SAT, MINED_AT)
         .serve(&harness);
-    harness.watch(&[watched(params, 7, ours.address())]).await?;
-    Ok(Holding { harness, ours, theirs, payment })
+    harness.watch(&[watched(params, 7, ours.address())]).await.expect("ours is watchable");
+    Holding { harness, ours, theirs, payment }
 }
 
 /// The vouts a send-max from `holding` spends, in order.
-async fn drained_vouts(holding: &Holding, params: &UtxoParams) -> Fallible<Vec<u32>> {
+async fn drained_vouts(holding: &Holding, params: &UtxoParams) -> Vec<u32> {
     let request =
         drain(params, holding.theirs.address(), FeeSelection::Rate { rate: "1".to_owned() });
-    let unsigned = holding.harness.adapter.build_tx(&request).await?;
-    let decoded = payload(&unsigned)?;
+    let unsigned = holding.harness.adapter.build_tx(&request).await.expect("the send-max builds");
     let mut vouts: Vec<u32> =
-        decoded.tx.input.iter().map(|txin| txin.previous_output.vout).collect();
+        payload(&unsigned).tx.input.iter().map(|txin| txin.previous_output.vout).collect();
     vouts.sort_unstable();
-    Ok(vouts)
+    vouts
 }
 
 /// An SLP coin is a plain output whose tokens only its transaction's first output
 /// names. Like a `CashTokens` coin, it counts toward the balance and is never spent.
 #[tokio::test]
 async fn a_coin_an_slp_message_names_counts_toward_the_balance_and_is_never_spent() {
-    let holding =
-        slp_holding(&BITCOIN_CASH, slp_send(&100u64.to_be_bytes()).unwrap()).await.unwrap();
+    let holding = slp_holding(&BITCOIN_CASH, slp_send(&100u64.to_be_bytes())).await;
     holding.harness.sync().await.unwrap();
     let emitted = holding.harness.drain();
     assert_eq!(balances(&emitted), [sats(FUNDING_SAT + TOKEN_DUST_SAT)]);
@@ -250,11 +244,7 @@ async fn a_coin_an_slp_message_names_counts_toward_the_balance_and_is_never_spen
         sats(FUNDING_SAT + TOKEN_DUST_SAT),
         "the history adds up to the balance"
     );
-    assert_eq!(
-        drained_vouts(&holding, &BITCOIN_CASH).await.unwrap(),
-        [2],
-        "only the plain coin leaves"
-    );
+    assert_eq!(drained_vouts(&holding, &BITCOIN_CASH).await, [2], "only the plain coin leaves");
 
     let error = holding
         .harness
@@ -269,14 +259,13 @@ async fn a_coin_an_slp_message_names_counts_toward_the_balance_and_is_never_spen
 /// on a chain without SLP the same message is an ordinary data output.
 #[tokio::test]
 async fn a_malformed_slp_message_or_a_chain_without_slp_holds_nothing() {
-    let malformed =
-        slp_holding(&BITCOIN_CASH, slp_send(&[0, 0, 0, 0, 0, 0, 100]).unwrap()).await.unwrap();
+    let malformed = slp_holding(&BITCOIN_CASH, slp_send(&[0, 0, 0, 0, 0, 0, 100])).await;
     malformed.harness.sync().await.unwrap();
-    assert_eq!(drained_vouts(&malformed, &BITCOIN_CASH).await.unwrap(), [1, 2]);
+    assert_eq!(drained_vouts(&malformed, &BITCOIN_CASH).await, [1, 2]);
 
-    let bitcoin = slp_holding(&BITCOIN, slp_send(&100u64.to_be_bytes()).unwrap()).await.unwrap();
+    let bitcoin = slp_holding(&BITCOIN, slp_send(&100u64.to_be_bytes())).await;
     bitcoin.harness.sync().await.unwrap();
-    assert_eq!(drained_vouts(&bitcoin, &BITCOIN).await.unwrap(), [1, 2]);
+    assert_eq!(drained_vouts(&bitcoin, &BITCOIN).await, [1, 2]);
 }
 
 /// Bitcoin Cash kept Bitcoin's version bytes, so a legacy address can't say which
@@ -284,7 +273,7 @@ async fn a_malformed_slp_message_or_a_chain_without_slp_holds_nothing() {
 /// script.
 #[tokio::test]
 async fn a_legacy_recipient_is_paid_with_a_warning_and_cashaddr_without_one() {
-    let stranger = test_key(&BITCOIN, ScriptKind::P2pkh, 9).unwrap();
+    let stranger = test_key(&BITCOIN, ScriptKind::P2pkh, 9);
     let legacy = stranger.address().to_owned();
     assert!(legacy.starts_with('1'), "{legacy}");
     let script = BITCOIN_CASH.script_pubkey(&legacy).unwrap();
@@ -295,7 +284,7 @@ async fn a_legacy_recipient_is_paid_with_a_warning_and_cashaddr_without_one() {
         [(legacy.as_str(), true), (cashaddr.as_str(), false), (token_aware, false)]
     {
         let (harness, _wallet) =
-            synced(Setup::on(&BITCOIN_CASH), ScriptKind::P2pkh, &[FUNDING_SAT]).await.unwrap();
+            synced(Setup::on(&BITCOIN_CASH), ScriptKind::P2pkh, &[FUNDING_SAT]).await;
         let unsigned =
             harness.adapter.build_tx(&harness.request(recipient, PAYMENT_SAT, "1")).await.unwrap();
         assert_eq!(
@@ -309,7 +298,7 @@ async fn a_legacy_recipient_is_paid_with_a_warning_and_cashaddr_without_one() {
             unsigned.preview.warnings
         );
         let expected = BITCOIN_CASH.script_pubkey(recipient).unwrap();
-        let payload = payload(&unsigned).unwrap();
+        let payload = payload(&unsigned);
         assert!(payload.tx.output.iter().any(|txout| txout.script_pubkey == expected));
     }
 }
@@ -321,8 +310,8 @@ async fn bitcoins_and_bitcoin_cashs_servers_are_told_apart_at_the_checkpoint() {
     for (params, other) in [(BITCOIN, BITCOIN_CASH), (BITCOIN_CASH, BITCOIN)] {
         let setup = Setup { checkpoint_hex: checkpoint_header(&other), ..Setup::on(&params) };
         assert_eq!(setup.genesis_hex, Setup::on(&other).genesis_hex, "block zero agrees");
-        let harness = Harness::new(setup).unwrap();
-        let key = harness.key(ScriptKind::P2pkh, 1).unwrap();
+        let harness = Harness::new(setup);
+        let key = harness.key(ScriptKind::P2pkh, 1);
         Ledger::new().serve(&harness);
         harness.watch(&[watched(&params, 7, key.address())]).await.unwrap();
         let error = harness.sync().await.expect_err("a server on the other chain");
@@ -336,7 +325,7 @@ async fn bitcoins_and_bitcoin_cashs_servers_are_told_apart_at_the_checkpoint() {
 #[tokio::test]
 async fn a_bitcoin_cash_payment_is_replay_protected_and_final_to_replacement() {
     let (harness, wallet) =
-        synced(Setup::on(&BITCOIN_CASH), ScriptKind::P2pkh, &[FUNDING_SAT]).await.unwrap();
+        synced(Setup::on(&BITCOIN_CASH), ScriptKind::P2pkh, &[FUNDING_SAT]).await;
     assert!(harness.adapter.fee_bump().is_none());
     let unsigned = harness
         .adapter
@@ -344,7 +333,7 @@ async fn a_bitcoin_cash_payment_is_replay_protected_and_final_to_replacement() {
         .await
         .unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
-    let tx = decode(signed.raw.as_bytes()).unwrap();
+    let tx = decode(signed.raw.as_bytes());
     assert_eq!(tx.compute_txid().to_string(), signed.txid.value());
     for txin in &tx.input {
         assert!(!txin.sequence.is_rbf());
@@ -371,8 +360,7 @@ async fn the_normal_level_pays_the_floor_without_asking_anyone() {
         ScriptKind::P2pkh,
         &[FUNDING_SAT],
     )
-    .await
-    .unwrap();
+    .await;
     harness.serve(Method::EstimateFee, "0.001");
     harness.forget_calls();
     let quote = harness

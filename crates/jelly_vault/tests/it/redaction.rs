@@ -55,7 +55,7 @@ fn every_secret_bearing_type_redacts() {
 
 #[test]
 fn an_open_vault_and_its_handle_redact() {
-    let fixture = TempVault::new(WALLET_ID).expect("temp dir");
+    let fixture = TempVault::new(WALLET_ID);
     let mut vault = fixture.vault().create(&password(PASSWORD)).expect("create");
     let id = vault
         .insert(SecretBlob::new(BlobContent::SeedEntropy, Zeroizing::new(SECRET.to_vec())))
@@ -64,7 +64,7 @@ fn an_open_vault_and_its_handle_redact() {
     assert_no_secret("Vault", &format!("{:?}", fixture.vault()));
     assert_no_secret("EntryId", &format!("{id:?}"));
     assert_no_secret("read", &format!("{:?}", vault.read(id).expect("read")));
-    assert_no_secret("file", &String::from_utf8_lossy(&fixture.read_file().expect("read")));
+    assert_no_secret("file", &String::from_utf8_lossy(&fixture.read_file()));
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn no_error_carries_a_fragment_of_its_input() {
         text
     };
 
-    let fixture = TempVault::new(WALLET_ID).expect("temp dir");
+    let fixture = TempVault::new(WALLET_ID);
     let missing = fixture.vault().unlock(&password(PASSWORD)).expect_err("no file");
     assert_no_secret("unlock without a file", &rendered(missing));
 
@@ -111,15 +111,14 @@ fn no_error_carries_a_fragment_of_its_input() {
         assert_no_secret(label, &rendered(error));
     }
 
-    let bytes = fixture.read_file().expect("read");
-    let half = bytes.len().checked_div(2).unwrap_or_default();
-    fixture.install(bytes.get(..half).expect("prefix")).expect("write");
+    let bytes = fixture.read_file();
+    fixture.install(&bytes[..bytes.len() / 2]);
     assert_no_secret(
         "malformed file",
         &rendered(fixture.vault().unlock(&password(PASSWORD)).expect_err("malformed")),
     );
 
-    fixture.install(&bytes).expect("restore");
+    fixture.install(&bytes);
     fixture.store().put(WALLET_ID, &MasterKey::from_bytes([0u8; 32])).expect("swap");
     assert_no_secret(
         "corrupt file",

@@ -215,8 +215,6 @@ pub struct PageCursor {
 }
 
 impl PageCursor {
-    const TOKEN_BYTES: usize = 16;
-
     /// The position before the newest row. Binding it instead of branching on a missing
     /// cursor keeps the comparison an index range.
     const START: Self = Self { sort_time: i64::MAX, id: i64::MAX };
@@ -226,11 +224,10 @@ impl PageCursor {
     }
 
     pub fn parse(token: &str) -> Option<Self> {
-        let raw = <[u8; Self::TOKEN_BYTES]>::from_hex(token).ok()?;
-        let (sort_time, id) = raw.split_at(8);
+        let (sort_time, id) = token.split_at_checked(16)?;
         Some(Self::new(
-            i64::from_be_bytes(sort_time.try_into().ok()?),
-            i64::from_be_bytes(id.try_into().ok()?),
+            i64::from_be_bytes(<[u8; 8]>::from_hex(sort_time).ok()?),
+            i64::from_be_bytes(<[u8; 8]>::from_hex(id).ok()?),
         ))
     }
 
@@ -339,7 +336,7 @@ impl Reader<'_> {
         mut map: impl FnMut(&Row<'_>) -> Result<T, StoreError>,
     ) -> Result<(Vec<T>, Option<PageCursor>), StoreError> {
         let position = cursor.unwrap_or(PageCursor::START);
-        let probe = i64::from(TX_PAGE_SIZE).saturating_add(1);
+        let probe = i64::from(TX_PAGE_SIZE) + 1;
         let mut rows = sql::all(
             self.connection(),
             list,
@@ -347,7 +344,7 @@ impl Reader<'_> {
             |row| Ok((map(row)?, PageCursor::new(row.get("sort_time")?, row.get("id")?))),
         )?;
 
-        let wanted = usize::try_from(TX_PAGE_SIZE).unwrap_or(usize::MAX);
+        let wanted = TX_PAGE_SIZE as usize;
         let next_cursor = if rows.len() > wanted {
             rows.truncate(wanted);
             rows.last().map(|&(_, position)| position)
@@ -371,7 +368,7 @@ mod tests {
             PageCursor::new(i64::MIN, i64::MIN),
         ] {
             assert_eq!(PageCursor::parse(&cursor.token()), Some(cursor));
-            assert_eq!(cursor.token().len(), PageCursor::TOKEN_BYTES * 2);
+            assert_eq!(cursor.token().len(), 32);
         }
     }
 

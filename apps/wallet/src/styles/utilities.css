@@ -6,21 +6,11 @@
 }
 
 @utility overlay-sm {
-  @apply border border-edge bg-overlay shadow-sm;
-  backdrop-filter: blur(var(--blur-sm));
-
-  [data-backdrop="composed"] & {
-    backdrop-filter: url(#glass-sm);
-  }
+  @apply border border-edge bg-surface shadow-sm;
 }
 
 @utility overlay-lg {
-  @apply border border-edge bg-overlay shadow-lg;
-  backdrop-filter: blur(var(--blur-lg));
-
-  [data-backdrop="composed"] & {
-    backdrop-filter: url(#glass-lg);
-  }
+  @apply border border-edge bg-surface shadow-lg;
 }
 
 @utility app-region-drag {
@@ -31,16 +21,23 @@
   app-region: no-drag;
 }
 
+@property --pop-progress {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+
 @utility motion-pop {
-  will-change: scale;
-  transition-property: opacity, scale;
+  opacity: var(--pop-progress);
+  scale: calc(0.96 + 0.04 * var(--pop-progress));
+  transition-property: --pop-progress;
   transition-duration: var(--transition-duration-base);
   transition-timing-function: var(--ease-enter);
+  will-change: scale;
 
   &[data-starting-style],
   &[data-ending-style] {
-    opacity: 0;
-    scale: 0.96;
+    --pop-progress: 0;
   }
 
   &[data-ending-style] {

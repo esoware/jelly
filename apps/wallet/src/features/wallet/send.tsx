@@ -156,10 +156,11 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
   }
 
   function totalFor(wanted: AssetId): bigint | null {
-    return sources.reduce<bigint | null>(
-      (sum, row) => addAmounts(sum, balanceFor(row.id, wanted)),
-      ZERO_AMOUNT,
-    )
+    let total: bigint | null = ZERO_AMOUNT
+    for (const row of sources) {
+      total = addAmounts(total, balanceFor(row.id, wanted))
+    }
+    return total
   }
 
   const amount = amountInput.entry === entry ? amountInput.text : ""

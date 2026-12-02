@@ -58,16 +58,14 @@ impl FakeHistory {
 
     /// Loads pages from recorded Etherscan bodies through the crate's own reader,
     /// so the fixture drives the shipped decoder.
-    pub fn serve(&self, native_body: &str, token_body: &str) -> Result<(), EvmError> {
-        *self.native.lock() = etherscan::read_page(native_body)?.rows;
-        *self.tokens.lock() = etherscan::read_page(token_body)?.rows;
-        Ok(())
+    pub fn serve(&self, native_body: &str, token_body: &str) {
+        *self.native.lock() = etherscan::read_page(native_body).expect("a native page").rows;
+        *self.tokens.lock() = etherscan::read_page(token_body).expect("a token page").rows;
     }
 
     /// Loads the internal calls from a recorded body the same way.
-    pub fn serve_internal(&self, body: &str) -> Result<(), EvmError> {
-        *self.internal.lock() = etherscan::read_page(body)?.rows;
-        Ok(())
+    pub fn serve_internal(&self, body: &str) {
+        *self.internal.lock() = etherscan::read_page(body).expect("an internal page").rows;
     }
 
     pub fn truncate(&self) -> &Self {
@@ -107,7 +105,7 @@ impl FakeHistory {
             return Err(EvmError::Net(NetError::protocol(&endpoint(), "down")));
         }
         if let Some(body) = self.refusal.lock().as_deref() {
-            etherscan::read_page::<NativeRow>(body)?;
+            return Err(etherscan::read_page::<NativeRow>(body).expect_err("a refusal body"));
         }
         Ok(())
     }

@@ -191,108 +191,126 @@ windows-numerics              = "0.3.1"
 
 proptest = "1.11.0"
 
-# crates/jelly_win32/Cargo.toml repeats these tables, so keep it in step with them.
+# Every level here is a warning. `just lint` and `cargo doc` turn warnings into errors through
+# `build.warnings`, so a build or a test run mid-edit still goes through.
 [workspace.lints.rust]
-# Every lint rustc turns on by default fails the build. The allow-by-default lints have
-# no group, so the ones this workspace wants are named one by one.
-warnings         = { level = "deny", priority = -1 }
-rust_2018_idioms = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
 
-ambiguous_negative_literals   = "deny"
-closure_returning_async_block = "deny"
-deprecated_in_future          = "deny"
-impl_trait_redundant_captures = "deny"
-macro_use_extern_crate        = "deny"
-meta_variable_misuse          = "deny"
-missing_debug_implementations = "deny"
-non_ascii_idents              = "deny"
-raw_borrows_via_references    = "deny"
-redundant_imports             = "deny"
-redundant_lifetimes           = "deny"
-trivial_numeric_casts         = "deny"
-unit_bindings                 = "deny"
-unnameable_types              = "deny"
-unreachable_pub               = "deny"
-unsafe_code                   = "forbid"
-unused_import_braces          = "deny"
-unused_lifetimes              = "deny"
-unused_macro_rules            = "deny"
-unused_qualifications         = "deny"
+ambiguous_negative_literals   = "warn"
+closure_returning_async_block = "warn"
+deprecated_in_future          = "warn"
+ffi_unwind_calls              = "warn"
+impl_trait_redundant_captures = "warn"
+macro_use_extern_crate        = "warn"
+meta_variable_misuse          = "warn"
+missing_debug_implementations = "warn"
+non_ascii_idents              = "warn"
+raw_borrows_via_references    = "warn"
+redundant_imports             = "warn"
+redundant_lifetimes           = "warn"
+single_use_lifetimes          = "warn"
+trivial_numeric_casts         = "warn"
+unit_bindings                 = "warn"
+unnameable_types              = "warn"
+unreachable_pub               = "warn"
+unsafe_code                   = "warn"
+unused_import_braces          = "warn"
+unused_lifetimes              = "warn"
+unused_macro_rules            = "warn"
+unused_qualifications         = "warn"
 
 [workspace.lints.clippy]
-all         = { level = "deny", priority = -1 }
-cargo       = { level = "deny", priority = -1 }
-nursery     = { level = "deny", priority = -1 }
-pedantic    = { level = "deny", priority = -1 }
-restriction = { level = "deny", priority = -1 }
+cargo    = { level = "warn", priority = -1 }
+nursery  = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
 
-alloc_instead_of_core             = "allow"
-arbitrary_source_item_ordering    = "allow"
-# assert_is_empty rewrites `assert!(x.is_empty())` as `assert_eq!(x, [] as [T; 0])`, which
-# the denied as_conversions and absolute_paths lints then reject.
-assert_is_empty                   = "allow"
-big_endian_bytes                  = "allow"
-# The restriction group is on wholesale with exceptions below, which this lint forbids.
-blanket_clippy_restriction_lints  = "allow"
-cognitive_complexity              = "allow"
-create_dir                        = "allow"
-decimal_literal_representation    = "allow"
-default_numeric_fallback          = "allow"
-default_union_representation      = "allow"
-definition_in_module_root         = "allow"
-disallowed_script_idents          = "allow"
-else_if_without_else              = "allow"
-exhaustive_enums                  = "allow"
-exhaustive_structs                = "allow"
-field_scoped_visibility_modifiers = "allow"
-implicit_return                   = "allow"
-impl_trait_in_params              = "allow"
-inline_asm_x86_att_syntax         = "allow"
-inline_asm_x86_intel_syntax       = "allow"
-inline_modules                    = "allow"
-inline_trait_bounds               = "allow"
-integer_division_remainder_used   = "allow"
-let_underscore_must_use           = "allow"
-let_underscore_untyped            = "allow"
-little_endian_bytes               = "allow"
-map_err_ignore                    = "allow"
-min_ident_chars                   = "allow"
-missing_asserts_for_indexing      = "allow"
-missing_docs_in_private_items     = "allow"
-missing_errors_doc                = "allow"
-missing_inline_in_public_items    = "allow"
-missing_panics_doc                = "allow"
-missing_trait_methods             = "allow"
-module_name_repetitions           = "allow"
-multiple_crate_versions           = "allow"
-multiple_inherent_impl            = "allow"
-must_use_candidate                = "allow"
-mutex_atomic                      = "allow"
-mutex_integer                     = "allow"
-option_if_let_else                = "allow"
-pattern_type_mismatch             = "allow"
-pub_use                           = "allow"
-pub_with_shorthand                = "allow"
-question_mark_used                = "allow"
-rc_mutex                          = "allow"
-# redundant_pub_crate asks for `pub` on items in private modules, which the denied
-# unreachable_pub rejects. No spelling satisfies both, so the clippy side is off.
-redundant_pub_crate               = "allow"
-ref_patterns                      = "allow"
-rest_pattern_accessible_field     = "allow"
-self_named_module_files           = "allow"
-semicolon_outside_block           = "allow"
-shadow_reuse                      = "allow"
-shadow_same                       = "allow"
-shadow_unrelated                  = "allow"
-significant_drop_tightening       = "allow"
-similar_names                     = "allow"
-single_call_fn                    = "allow"
-single_char_lifetime_names        = "allow"
-std_instead_of_alloc              = "allow"
-std_instead_of_core               = "allow"
-tests_outside_test_module         = "allow"
-unseparated_literal_suffix        = "allow"
+# Third-party dependencies pull in more than one version of syn, windows-sys, and others.
+multiple_crate_versions = "allow"
+# `#[must_use]` goes where dropping the result is a bug, not on every pure fn.
+must_use_candidate = "allow"
+# Its fix spells the empty value as `[] as [T; 0]`.
+assert_is_empty = "allow"
+# It flags related names such as `scanner` and `scanned`.
+similar_names = "allow"
+# Doc comments are the exception here, not a section per fallible or panicking fn.
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# Every bool struct it flagged here was a set of independent flags.
+struct_excessive_bools = "allow"
+# Length alone isn't a reason to split a function into single-caller helpers.
+too_many_lines = "allow"
+# Clippy documents both fixes as sometimes worse.
+option_if_let_else          = "allow"
+significant_drop_tightening = "allow"
+# Asks for `pub` on items in private modules, which rustc's unreachable_pub rejects.
+redundant_pub_crate = "allow"
+
+# Restriction lints are opted into one at a time. Each one here flags a bug, a panic, a
+# leak, nondeterminism, a confusing construct, or a break from an AGENTS.md rule, and its
+# fix is never worse code. Lints that only pick one of two equally good spellings, or
+# that trade a clear panic or plain arithmetic for a workaround, stay off.
+allow_attributes                     = "warn"
+allow_attributes_without_reason      = "warn"
+as_pointer_underscore                = "warn"
+as_underscore                        = "warn"
+assertions_on_result_states          = "warn"
+cfg_not_test                         = "warn"
+clone_on_ref_ptr                     = "warn"
+dbg_macro                            = "warn"
+default_union_representation         = "warn"
+empty_drop                           = "warn"
+empty_enum_variants_with_brackets    = "warn"
+empty_structs_with_brackets          = "warn"
+error_impl_error                     = "warn"
+exit                                 = "warn"
+filetype_is_file                     = "warn"
+# Money never touches a float.
+float_arithmetic                     = "warn"
+float_cmp_const                      = "warn"
+fn_to_numeric_cast_any               = "warn"
+get_unwrap                           = "warn"
+host_endian_bytes                    = "warn"
+infinite_loop                        = "warn"
+iter_over_hash_type                  = "warn"
+large_include_file                   = "warn"
+lossy_float_literal                  = "warn"
+map_with_unused_argument_over_ranges = "warn"
+# Forgetting a secret skips its zeroize.
+mem_forget                           = "warn"
+missing_assert_message               = "warn"
+mixed_read_write_in_expression       = "warn"
+mod_module_files                     = "warn"
+multiple_unsafe_ops_per_block        = "warn"
+needless_raw_strings                 = "warn"
+non_ascii_literal                    = "warn"
+non_zero_suggestions                 = "warn"
+pathbuf_init_then_push               = "warn"
+pointer_format                       = "warn"
+precedence_bits                      = "warn"
+print_stderr                         = "warn"
+print_stdout                         = "warn"
+rc_buffer                            = "warn"
+redundant_test_prefix                = "warn"
+redundant_type_annotations           = "warn"
+renamed_function_params              = "warn"
+rest_pat_in_fully_bound_structs      = "warn"
+same_name_method                     = "warn"
+string_lit_chars_any                 = "warn"
+suspicious_xor_used_as_pow           = "warn"
+todo                                 = "warn"
+try_err                              = "warn"
+undocumented_unsafe_blocks           = "warn"
+unimplemented                        = "warn"
+unnecessary_rest_pattern             = "warn"
+unnecessary_safety_comment           = "warn"
+unnecessary_safety_doc               = "warn"
+unnecessary_self_imports             = "warn"
+unneeded_field_pattern               = "warn"
+unused_result_ok                     = "warn"
+unwrap_used                          = "warn"
+use_debug                            = "warn"
+verbose_file_reads                   = "warn"
+wildcard_enum_match_arm              = "warn"
 
 [profile.dev]
 opt-level = 0

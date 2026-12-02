@@ -24,7 +24,7 @@ const QUANTITY_BYTES: usize = 8;
 const MAX_DECIMALS: u64 = 9;
 const MAX_SEND_OUTPUTS: usize = 19;
 /// Outputs 0 and 1 are the message and the minted tokens, so a baton sits after them.
-const FIRST_BATON_VOUT: u64 = 2;
+const FIRST_BATON_VOUT: u8 = 2;
 
 /// Whether output `vout` of `tx` is one the SLP message in its first output assigns
 /// tokens or a mint baton to.
@@ -129,14 +129,11 @@ fn minted(quantity: u64, baton: Option<u32>) -> Vec<u32> {
 
 /// An empty field means there's no baton.
 fn baton_vout(field: &[u8]) -> Result<Option<u32>, Malformed> {
-    if field.is_empty() {
-        return Ok(None);
+    match *field {
+        [] => Ok(None),
+        [vout] if vout >= FIRST_BATON_VOUT => Ok(Some(u32::from(vout))),
+        _ => Err(Malformed),
     }
-    let vout = integer(field, 1, 1).ok_or(Malformed)?;
-    if vout < FIRST_BATON_VOUT {
-        return Err(Malformed);
-    }
-    u32::try_from(vout).map(Some).map_err(|_| Malformed)
 }
 
 /// An unsigned big-endian integer of `min_bytes` to `max_bytes` bytes.
@@ -145,8 +142,7 @@ fn integer(field: &[u8], min_bytes: usize, max_bytes: usize) -> Option<u64> {
         return None;
     }
     let mut bytes = [0u8; 8];
-    let start = bytes.len().checked_sub(field.len())?;
-    bytes.get_mut(start..)?.copy_from_slice(field);
+    bytes[8 - field.len()..].copy_from_slice(field);
     Some(u64::from_be_bytes(bytes))
 }
 
@@ -173,7 +169,7 @@ fn pushes(script: &[u8]) -> Option<Vec<&[u8]>> {
             }
             OP_PUSHDATA4 => {
                 let (length, after) = after.split_first_chunk::<4>()?;
-                (usize::try_from(u32::from_le_bytes(*length)).ok()?, after)
+                (u32::from_le_bytes(*length) as usize, after)
             }
             _ => return None,
         };

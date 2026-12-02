@@ -5,11 +5,6 @@
 //! `zeroize` types before use. Serializing a secret leaves copies we can't wipe, so the
 //! commands that return one sit in their own capability.
 
-#![expect(
-    clippy::unreachable,
-    reason = "tauri::command expands to a dispatch arm whose span is the wrapped function"
-)]
-
 pub(crate) mod address;
 pub(crate) mod app;
 pub(crate) mod chain;

@@ -39,10 +39,8 @@ impl Cursor {
         Ok(cursor)
     }
 
-    pub(crate) fn encode(&self) -> Result<CursorBytes, XrpError> {
-        let bytes = serde_json::to_vec(self)
-            .map_err(|_| XrpError::Internal("the XRP history cursor did not serialize"))?;
-        Ok(CursorBytes::new(bytes))
+    pub(crate) fn encode(&self) -> CursorBytes {
+        CursorBytes::new(serde_json::to_vec(self).expect("a cursor serializes"))
     }
 
     /// The first and last ledger of the range the next page reads. A walk that isn't in
@@ -114,10 +112,10 @@ mod tests {
 
     #[test]
     fn a_cursor_round_trips_and_one_of_another_or_no_version_is_refused() {
-        let bytes = Cursor::default().encode().unwrap().with_bytes(<[u8]>::to_vec);
+        let bytes = Cursor::default().encode().with_bytes(<[u8]>::to_vec);
         let mut wire: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(serde_json::to_vec(&Cursor::decode(&bytes).unwrap()).unwrap(), bytes);
-        wire["version"] = json!(SCAN_VERSION.saturating_add(1));
+        wire["version"] = json!(SCAN_VERSION + 1);
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
         wire.as_object_mut().unwrap().remove("version");
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
@@ -143,7 +141,7 @@ mod tests {
         assert_eq!(cursor.marker(), Some(&json!("next")));
         for (marker, reached_ledger) in [
             (Some(json!("next")), None),
-            (None, Some(FIRST_MAINNET_LEDGER.saturating_sub(1))),
+            (None, Some(FIRST_MAINNET_LEDGER - 1)),
             (None, Some(90_000_001)),
         ] {
             assert!(matches!(

@@ -70,7 +70,7 @@ export function Carousel({ activeKey, className, frame, children }: CarouselProp
     const track = trackRef.current
     const spacer = spacerRef.current
     if (scroller === null || viewport === null || track === null || spacer === null) {
-      return undefined
+      return
     }
     const observer = new ResizeObserver(() => {
       scroller.style.height = `${String(viewport.clientWidth)}px`

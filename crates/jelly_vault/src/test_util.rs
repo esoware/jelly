@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -129,17 +128,17 @@ pub struct TempVault {
 
 impl TempVault {
     /// A handle over an empty store.
-    pub fn new(wallet_id: &str) -> io::Result<Self> {
+    pub fn new(wallet_id: &str) -> Self {
         Self::build(wallet_id, Arc::new(MemoryKeyStore::new()))
     }
 
     /// A handle whose store already holds `key`, so a committed fixture opens.
-    pub fn with_master_key(wallet_id: &str, key: [u8; MASTER_KEY_LEN]) -> io::Result<Self> {
+    pub fn with_master_key(wallet_id: &str, key: [u8; MASTER_KEY_LEN]) -> Self {
         Self::build(wallet_id, Arc::new(MemoryKeyStore::with_key(wallet_id, key)))
     }
 
-    fn build(wallet_id: &str, store: Arc<MemoryKeyStore>) -> io::Result<Self> {
-        let directory = tempfile::tempdir()?;
+    fn build(wallet_id: &str, store: Arc<MemoryKeyStore>) -> Self {
+        let directory = tempfile::tempdir().expect("a temp dir");
         let path = directory.path().join("wallet.vault");
         let vault = Vault::new(
             path.clone(),
@@ -147,7 +146,7 @@ impl TempVault {
             Arc::<MemoryKeyStore>::clone(&store),
             Argon2Params::MINIMUM,
         );
-        Ok(Self { _directory: directory, path, wallet_id: wallet_id.to_owned(), store, vault })
+        Self { _directory: directory, path, wallet_id: wallet_id.to_owned(), store, vault }
     }
 
     pub fn path(&self) -> &Path {
@@ -184,22 +183,23 @@ impl TempVault {
     }
 
     /// Drop a prepared file into place.
-    pub fn install(&self, bytes: &[u8]) -> Result<(), VaultError> {
-        disk::write(&self.path, bytes)
+    pub fn install(&self, bytes: &[u8]) {
+        disk::write(&self.path, bytes).expect("the file is written");
     }
 
-    pub fn read_file(&self) -> Result<Vec<u8>, VaultError> {
-        fs::read(&self.path).map_err(|error| VaultError::io(&self.path, error))
+    pub fn read_file(&self) -> Vec<u8> {
+        fs::read(&self.path).expect("the vault file exists")
     }
 
     /// The file as a mutable JSON document.
-    pub fn forge(&self) -> Result<Forge, VaultError> {
-        let json = serde_json::from_slice(&self.read_file()?).map_err(VaultError::Malformed)?;
-        Ok(Forge { path: self.path.clone(), json })
+    pub fn forge(&self) -> Forge {
+        let json = serde_json::from_slice(&self.read_file()).expect("the vault file is JSON");
+        Forge { path: self.path.clone(), json }
     }
 
-    pub fn master_key(&self) -> Option<MasterKey> {
-        self.store.key_bytes(&self.wallet_id).map(MasterKey::from_bytes)
+    pub fn master_key(&self) -> MasterKey {
+        let bytes = self.store.key_bytes(&self.wallet_id).expect("the store holds the master key");
+        MasterKey::from_bytes(bytes)
     }
 }
 
@@ -213,56 +213,41 @@ pub struct Forge {
 
 impl Forge {
     /// A field by JSON pointer, such as `/kdf/salt`.
-    pub fn get(&self, pointer: &str) -> Option<&serde_json::Value> {
-        self.json.pointer(pointer)
+    pub fn get(&self, pointer: &str) -> &serde_json::Value {
+        self.json.pointer(pointer).unwrap_or_else(|| panic!("the file has no {pointer}"))
     }
 
-    pub fn string(&self, pointer: &str) -> Option<&str> {
-        self.get(pointer).and_then(serde_json::Value::as_str)
+    pub fn string(&self, pointer: &str) -> &str {
+        self.get(pointer).as_str().unwrap_or_else(|| panic!("{pointer} is not a string"))
     }
 
     /// Replaces an existing field by JSON pointer. It never adds one, since the point is to
     /// mutate what the writer wrote.
-    pub fn set(&mut self, pointer: &str, value: serde_json::Value) -> bool {
-        match self.json.pointer_mut(pointer) {
-            Some(slot) => {
-                *slot = value;
-                true
-            }
-            None => false,
-        }
+    pub fn set(&mut self, pointer: &str, value: serde_json::Value) {
+        *self.json.pointer_mut(pointer).unwrap_or_else(|| panic!("the file has no {pointer}")) =
+            value;
     }
 
     /// Flip the low bit of one byte of a hex-encoded field.
-    pub fn flip_hex_byte(&mut self, pointer: &str, index: usize) -> bool {
-        let Some(text) = self.string(pointer) else {
-            return false;
-        };
-        let Ok(mut bytes) = hex::decode(text) else {
-            return false;
-        };
-        let Some(byte) = bytes.get_mut(index) else {
-            return false;
-        };
-        *byte ^= 0x01;
-        self.set(pointer, serde_json::Value::String(hex::encode(bytes)))
+    pub fn flip_hex_byte(&mut self, pointer: &str, index: usize) {
+        let mut bytes = hex::decode(self.string(pointer))
+            .unwrap_or_else(|error| panic!("{pointer} is not hex: {error}"));
+        bytes[index] ^= 0x01;
+        self.set(pointer, serde_json::Value::String(hex::encode(bytes)));
     }
 
     /// Recompute the header tag, as an attacker holding the master key could.
-    /// Fails if the mutation left the header unparsable.
-    pub fn restamp(&mut self, master: &MasterKey) -> Result<(), VaultError> {
-        let mut file = VaultFile::deserialize(&self.json).map_err(VaultError::Malformed)?;
-        let key = header_mac_key(master, &file.derivation().hkdf_salt, &file.wallet_id)?;
-        file.stamp(key.expose_secret())?;
-        self.json =
-            serde_json::to_value(&file).map_err(|_| VaultError::internal("forge encoding"))?;
-        Ok(())
+    /// Panics if the mutation left the header unparsable.
+    pub fn restamp(&mut self, master: &MasterKey) {
+        let mut file = VaultFile::deserialize(&self.json).expect("the forged header parses");
+        let key = header_mac_key(master, &file.derivation().hkdf_salt, &file.wallet_id);
+        file.stamp(key.expose_secret());
+        self.json = serde_json::to_value(&file).expect("a vault file always serializes");
     }
 
-    pub fn write(&self) -> Result<(), VaultError> {
-        let bytes = serde_json::to_vec_pretty(&self.json)
-            .map_err(|_| VaultError::internal("forge encoding"))?;
-        disk::write(&self.path, &bytes)
+    pub fn write(&self) {
+        let bytes = serde_json::to_vec_pretty(&self.json).expect("a JSON value always serializes");
+        disk::write(&self.path, &bytes).expect("the file is written");
     }
 }
 

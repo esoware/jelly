@@ -10,7 +10,6 @@ use monero_interface::FeeRate;
 use crate::adapter::MoneroAdapter;
 use crate::balance::MoneroBalance;
 use crate::broadcast::BroadcastRefusal;
-use crate::error::MoneroError;
 use crate::fee;
 use crate::params::{SCAN_STREAM, SENDS_SLOT};
 use crate::sign::{key_images_of, parse_signed};
@@ -47,8 +46,8 @@ pub async fn replace_sends(cursors: &dyn CursorStore, blob: CursorBytes) -> Resu
 }
 
 /// The key images `signed` consumes, read back from its bytes.
-pub fn key_images(signed: &SignedTx) -> Result<Vec<[u8; 32]>, MoneroError> {
-    parse_signed(signed.raw.as_bytes()).map(|transaction| key_images_of(&transaction))
+pub fn key_images(signed: &SignedTx) -> Vec<[u8; 32]> {
+    key_images_of(&parse_signed(signed.raw.as_bytes()).expect("the signed bytes decode"))
 }
 
 /// The rejection the shipped node reports when monerod refuses with `reason`

@@ -69,34 +69,33 @@ impl Secp256k1Key {
     /// The nonce is RFC 6979 and `s` is low. The digest is signed as given, so the caller
     /// is responsible for its domain. EIP-155 and legacy Ethereum offset the id
     /// differently, and that's up to the chain crate.
-    pub fn sign_prehash_recoverable(&self, digest: &[u8; 32]) -> Result<[u8; 65], KeyError> {
+    pub fn sign_prehash_recoverable(&self, digest: &[u8; 32]) -> [u8; 65] {
         let signature = self.with_secret_key(|secret| {
             signing_context().sign_ecdsa_recoverable(&Message::from_digest(*digest), secret)
-        })?;
+        });
         let (recovery_id, compact) = signature.serialize_compact();
-        let recovery_id = u8::try_from(recovery_id.to_i32())
-            .map_err(|_| KeyError::internal("recovery id out of range"))?;
+        let recovery_id = u8::try_from(recovery_id.to_i32()).expect("a recovery id is 0 to 3");
         let mut recoverable = [0u8; 65];
         let [signature @ .., recovery] = &mut recoverable;
         *signature = compact;
         *recovery = recovery_id;
-        Ok(recoverable)
+        recoverable
     }
 
-    pub fn sign_prehash_der(&self, digest: &[u8; 32]) -> Result<Vec<u8>, KeyError> {
+    pub fn sign_prehash_der(&self, digest: &[u8; 32]) -> Vec<u8> {
         let signature = self.with_secret_key(|secret| {
             signing_context().sign_ecdsa(&Message::from_digest(*digest), secret)
-        })?;
-        Ok(signature.serialize_der().to_vec())
+        });
+        signature.serialize_der().to_vec()
     }
 
     /// Runs `run` on the library key rebuilt from the stored scalar, then erases it.
-    fn with_secret_key<R>(&self, run: impl FnOnce(&SecretKey) -> R) -> Result<R, KeyError> {
+    fn with_secret_key<R>(&self, run: impl FnOnce(&SecretKey) -> R) -> R {
         let mut secret = SecretKey::from_slice(self.secret.as_ref())
-            .map_err(|_| KeyError::internal("stored secp256k1 scalar"))?;
+            .expect("the scalar was checked when the key was built");
         let result = run(&secret);
         secret.non_secure_erase();
-        Ok(result)
+        result
     }
 }
 

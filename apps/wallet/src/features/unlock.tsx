@@ -14,7 +14,7 @@ import { useDialogPayload } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
-import { Select, SelectPopup, SelectItem, SelectTrigger } from "@/ui/select.tsx"
+import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { DeleteWalletDialog } from "@/widgets/dialogs.tsx"
 import { WalletAvatar, walletBadges } from "@/widgets/logos.tsx"
 

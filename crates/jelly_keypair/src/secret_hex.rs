@@ -17,7 +17,7 @@ pub fn decode_secret_hex(input: &str) -> Option<Zeroizing<[u8; 32]>> {
         return None;
     }
     let mut bytes = Zeroizing::new([0u8; 32]);
-    hex::decode_to_slice(hex_body(input), bytes.as_mut_slice()).ok()?;
+    hex::decode_to_slice(hex_body(input), bytes.as_mut_slice()).expect("the text is 64 hex digits");
     Some(bytes)
 }
 

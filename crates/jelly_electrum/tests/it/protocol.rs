@@ -31,9 +31,8 @@ const LITECOIN_HOGEX_TXID: &str =
 /// instead of the txid, when the client name parses as a version below 3.3.4.
 const FULCRUM_OLD_CLIENT_WARNING: &str = "<br/><br/>Your transaction was successfully broadcast.<br/><br/>However, you are using a VULNERABLE version of Electrum.<br/>Download the latest version from this web site ONLY:<br/>https://electrum.org/<br/><br/>";
 
-fn genesis_coinbase() -> Option<Transaction> {
-    let bytes = hex::decode(GENESIS_COINBASE).ok()?;
-    deserialize(&bytes).ok()
+fn genesis_coinbase() -> Transaction {
+    deserialize(&hex::decode(GENESIS_COINBASE).expect("hex")).expect("a transaction")
 }
 
 mod negotiation {
@@ -169,9 +168,7 @@ mod scripts {
 
         let first = client.histories(&[script()]).await.expect("a history");
         let second = client.histories(&[script()]).await.expect("a history");
-        let digest = |answered: &[Vec<HistoryEntry>]| {
-            HistoryDigest::of(answered.first().map(Vec::as_slice).unwrap_or_default())
-        };
+        let digest = |answered: &[Vec<HistoryEntry>]| HistoryDigest::of(&answered[0]);
         assert_eq!(digest(&first), digest(&second));
         assert!(digest(&first).is_some());
     }
@@ -187,10 +184,7 @@ mod scripts {
 
         let before = client.histories(&[script()]).await.expect("a history");
         let after = client.histories(&[script()]).await.expect("a history");
-        assert_ne!(
-            HistoryDigest::of(before.first().map(Vec::as_slice).unwrap_or_default()),
-            HistoryDigest::of(after.first().map(Vec::as_slice).unwrap_or_default())
-        );
+        assert_ne!(HistoryDigest::of(&before[0]), HistoryDigest::of(&after[0]));
     }
 
     #[tokio::test]
@@ -341,7 +335,7 @@ mod txs {
         let fake = FakeElectrum::new();
         fake.always(Method::Broadcast, Answer::Result(quoted(GENESIS_COINBASE_TXID)));
         let client = fake.client().await.expect("the fake negotiates");
-        let tx = genesis_coinbase().expect("a transaction");
+        let tx = genesis_coinbase();
         let txid = client.broadcast(&tx).await.expect("the broadcast lands");
         assert_eq!(txid.to_string(), GENESIS_COINBASE_TXID);
     }
@@ -356,10 +350,7 @@ mod txs {
             )),
         );
         let client = fake.client().await.expect("the fake negotiates");
-        let error = client
-            .broadcast(&genesis_coinbase().expect("a transaction"))
-            .await
-            .expect_err("the answer is refused");
+        let error = client.broadcast(&genesis_coinbase()).await.expect_err("the answer is refused");
         assert!(
             matches!(
                 error,
@@ -386,10 +377,7 @@ mod txs {
             },
         );
         let client = fake.client().await.expect("the fake negotiates");
-        let error = client
-            .broadcast(&genesis_coinbase().expect("a transaction"))
-            .await
-            .expect_err("a rejection");
+        let error = client.broadcast(&genesis_coinbase()).await.expect_err("a rejection");
         let rejection = error.rejection().expect("the failure carries a rejection");
         assert_eq!(rejection.kind, RejectionKind::BelowRelayFee);
         assert_eq!(rejection.retry, RetryPolicy::DidNotLand);
@@ -446,7 +434,7 @@ mod txs {
             Answer::Result(serde_json::to_string(answer).expect("a json string")),
         );
 
-        let tx = genesis_coinbase().expect("a transaction");
+        let tx = genesis_coinbase();
         let txid = client
             .broadcast(&tx)
             .await

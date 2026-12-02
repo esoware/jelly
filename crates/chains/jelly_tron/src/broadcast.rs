@@ -247,7 +247,7 @@ fn json_body(raw_data: &[u8], signature: &[u8; raw::SIGNATURE_BYTES]) -> Result<
         txid: hex::encode(raw::txid(raw_data)),
         signature: vec![hex::encode(signature)],
     };
-    serde_json::to_string(&body).map_err(|_| TronError::Encode { what: "the broadcast body" })
+    Ok(serde_json::to_string(&body).expect("strings and integers always serialize"))
 }
 
 #[derive(Debug, Serialize)]

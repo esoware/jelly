@@ -19,14 +19,14 @@ use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::common::{
-    self, AVALANCHE, Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, Fallible, GWEI, Harness,
-    L1_FEE_WEI, OWNER, PEER, SHEET_ENTRIES, Setup, TIP, TIP_HEX, aggregate, fixture, http_pool,
-    quantity, receipt_for, sheet, sheet_index, sheets_on, watched,
+    self, AVALANCHE, Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness, L1_FEE_WEI, OWNER,
+    PEER, SHEET_ENTRIES, Setup, TIP, TIP_HEX, aggregate, fixture, http_pool, quantity, receipt_for,
+    sheet, sheet_index, sheets_on, watched,
 };
 
 #[test]
 fn a_history_service_with_no_key_is_refused_at_construction() {
-    let pool = http_pool(ChainId::Ethereum, &["https://api.example/v2/api"]).unwrap();
+    let pool = http_pool(ChainId::Ethereum, &["https://api.example/v2/api"]);
     for blank in ["", "   "] {
         assert!(matches!(
             EtherscanHistory::new(Arc::clone(&pool), blank, ETHEREUM),
@@ -40,22 +40,21 @@ fn a_history_service_with_no_key_is_refused_at_construction() {
 }
 
 /// A harness whose history service serves the recorded pages.
-async fn indexed() -> Fallible<Harness> {
+async fn indexed() -> Harness {
     let history = FakeHistory::new();
-    history.serve(&fixture("etherscan.json", "txlist")?, &fixture("etherscan.json", "tokentx")?)?;
-    let harness = Harness::new(Setup::with_history(history))?;
-    harness.watch_owner().await?;
+    history.serve(&fixture("etherscan.json", "txlist"), &fixture("etherscan.json", "tokentx"));
+    let harness = Harness::new(Setup::with_history(history));
+    harness.watch_owner().await.expect("the owner is watched");
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     let mut balances = sheet(5 * ETH);
-    *balances.get_mut(sheet_index(ETHEREUM, TokenId::UsdtErc20)?).ok_or("a sheet entry")? =
-        Some(2_500_000);
+    balances[sheet_index(ETHEREUM, TokenId::UsdtErc20)] = Some(2_500_000);
     harness.node.always(Method::Call, Answer::ok(&aggregate(&balances)));
-    Ok(harness)
+    harness
 }
 
 #[tokio::test]
 async fn an_indexed_pass_records_native_and_token_history_and_asks_for_no_logs() {
-    let harness = indexed().await.unwrap();
+    let harness = indexed().await;
     harness.sync().await.unwrap();
 
     assert!(
@@ -99,9 +98,9 @@ async fn an_indexed_pass_records_native_and_token_history_and_asks_for_no_logs()
 
 #[tokio::test]
 async fn a_complete_indexed_read_closes_both_frontiers() {
-    let harness = indexed().await.unwrap();
+    let harness = indexed().await;
     harness.sync().await.unwrap();
-    let cursor = harness.stored_cursor().await.unwrap();
+    let cursor = harness.stored_cursor().await;
     assert_eq!(
         cursor.get("forwardTo").and_then(Value::as_u64),
         Some(TIP - ETHEREUM.indexer_lag_blocks()),
@@ -124,20 +123,15 @@ async fn a_complete_indexed_read_closes_both_frontiers() {
 #[tokio::test]
 async fn a_truncated_indexed_read_resumes_where_its_shortest_list_stopped() {
     let history = FakeHistory::new();
-    history
-        .serve(
-            &fixture("etherscan.json", "txlist").unwrap(),
-            &fixture("etherscan.json", "tokentx").unwrap(),
-        )
-        .unwrap();
+    history.serve(&fixture("etherscan.json", "txlist"), &fixture("etherscan.json", "tokentx"));
     history.truncate();
-    let harness = Harness::new(Setup::with_history(history)).unwrap();
+    let harness = Harness::new(Setup::with_history(history));
     harness.watch_owner().await.unwrap();
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
 
     harness.sync().await.unwrap();
-    let cursor = harness.stored_cursor().await.unwrap();
+    let cursor = harness.stored_cursor().await;
     // The internal list is untruncated and empty, so the native and token lists
     // decide. Native rows reach 18_000_005 and token rows only 18_000_002, and the
     // pass claims one block below the lower of the two, because that block may be
@@ -162,9 +156,9 @@ async fn a_truncated_indexed_read_resumes_where_its_shortest_list_stopped() {
 
 #[tokio::test]
 async fn an_indexed_pass_that_reported_a_native_row_makes_no_balance_delta() {
-    let harness = indexed().await.unwrap();
+    let harness = indexed().await;
     let mut balances = sheet(5 * ETH);
-    balances[sheet_index(ETHEREUM, TokenId::UsdtErc20).unwrap()] = Some(2_500_000);
+    balances[sheet_index(ETHEREUM, TokenId::UsdtErc20)] = Some(2_500_000);
     harness.node.on(Method::Call, Answer::ok(&aggregate(&balances)));
     harness.sync().await.unwrap();
     harness.drain();
@@ -181,7 +175,7 @@ async fn an_indexed_pass_that_reported_a_native_row_makes_no_balance_delta() {
 
 #[tokio::test]
 async fn a_history_service_that_fails_leaves_the_balances_standing() {
-    let harness = indexed().await.unwrap();
+    let harness = indexed().await;
     harness.history.as_ref().expect("a history service").fail();
     let progress = harness.sync().await.unwrap();
     let events = harness.drain();
@@ -194,7 +188,7 @@ async fn a_history_service_that_fails_leaves_the_balances_standing() {
 
 #[tokio::test]
 async fn a_second_indexed_pass_resumes_at_the_frontier_rather_than_the_floor() {
-    let harness = indexed().await.unwrap();
+    let harness = indexed().await;
     harness.sync().await.unwrap();
     let history = harness.history.as_ref().expect("a history service");
     let before = history.reads().len();
@@ -202,7 +196,7 @@ async fn a_second_indexed_pass_resumes_at_the_frontier_rather_than_the_floor() {
     harness.clock.advance(EvmConfig::default().history_sweep);
     harness.sync().await.unwrap();
     let after = history.reads();
-    assert_eq!(after.len(), before.saturating_add(2));
+    assert_eq!(after.len(), before + 2);
     // Coverage stops short of the tip by the service's allowed lag, and the next read
     // starts one reorg depth below that, since rows in those blocks can still change.
     let resume = TIP - ETHEREUM.indexer_lag_blocks() - ETHEREUM.rescan_overlap_blocks();
@@ -220,19 +214,18 @@ const EMPTY_PAGE: &str = r#"{"status":"0","message":"No transactions found","res
 
 /// A history service on a loopback port, which answers each request with the body
 /// for the `page` it names, or with an empty page.
-async fn history_service(pages: Vec<String>) -> Fallible<LoopbackHttp> {
-    Ok(LoopbackHttp::start(move |request| {
-        let body = page_of(request_line(request))
-            .checked_sub(1)
-            .and_then(|index| pages.get(usize::try_from(index).ok()?))
-            .map_or(EMPTY_PAGE, String::as_str);
+async fn history_service(pages: Vec<String>) -> LoopbackHttp {
+    LoopbackHttp::start(move |request| {
+        let page = page_of(request_line(request));
+        let body = pages.get(page - 1).map_or(EMPTY_PAGE, String::as_str);
         ("200 OK", body.to_owned())
     })
-    .await?)
+    .await
+    .expect("the loopback service starts")
 }
 
 fn request_line(request: &ServedRequest) -> &str {
-    request.head.lines().next().unwrap_or_default()
+    request.head.lines().next().expect("a request has a request line")
 }
 
 /// Every request line the service read, in order.
@@ -240,12 +233,12 @@ fn request_lines(service: &LoopbackHttp) -> Vec<String> {
     service.requests().iter().map(|request| request_line(request).to_owned()).collect()
 }
 
-/// The `page` a request line asks for, or zero when it names none.
-fn page_of(line: &str) -> u32 {
+/// The 1-based `page` a request line asks for.
+fn page_of(line: &str) -> usize {
     line.split(['?', '&', ' '])
         .find_map(|pair| pair.strip_prefix("page="))
-        .and_then(|text| text.parse::<u32>().ok())
-        .unwrap_or(0)
+        .and_then(|text| text.parse().ok())
+        .expect("every history request names its page")
 }
 
 /// One `tokentx` row of `value` at `block`.
@@ -291,13 +284,13 @@ async fn a_full_history_page_with_an_unreadable_row_does_not_end_the_walk() {
         .to_string(),
     ];
 
-    let service = history_service(pages).await.unwrap();
-    let pool = http_pool(ChainId::Ethereum, &[&format!("{}/api", service.url())]).unwrap();
+    let service = history_service(pages).await;
+    let pool = http_pool(ChainId::Ethereum, &[&format!("{}/api", service.url())]);
     let history = EtherscanHistory::new(pool, "a-key", ETHEREUM).unwrap();
     let owner: Address = OWNER.parse().unwrap();
 
     let read = timeout(Duration::from_secs(20), history.tokens(owner, 0)).await;
-    let asked: Vec<u32> = request_lines(&service).iter().map(|line| page_of(line)).collect();
+    let asked: Vec<usize> = request_lines(&service).iter().map(|line| page_of(line)).collect();
     let page = read.expect("the read finished inside its budget").expect("the service answered");
 
     let reaches_page_two = page.rows().iter().any(|row| row.hash == later);
@@ -311,8 +304,8 @@ async fn a_full_history_page_with_an_unreadable_row_does_not_end_the_walk() {
 
 #[tokio::test]
 async fn a_bsc_history_read_is_not_capped_below_the_current_height() {
-    let service = history_service(Vec::new()).await.unwrap();
-    let pool = http_pool(ChainId::Bsc, &[&format!("{}/api", service.url())]).unwrap();
+    let service = history_service(Vec::new()).await;
+    let pool = http_pool(ChainId::Bsc, &[&format!("{}/api", service.url())]);
     let history = EtherscanHistory::new(pool, "a-key", BSC).unwrap();
     let owner: Address = OWNER.parse().unwrap();
 
@@ -321,7 +314,7 @@ async fn a_bsc_history_read_is_not_capped_below_the_current_height() {
         .expect("the read finished inside its budget")
         .expect("the service answered");
     let lines = request_lines(&service);
-    let line = lines.first().expect("the service was asked");
+    let line = &lines[0];
 
     let end = line.split(['?', '&', ' ']).find_map(|pair| pair.strip_prefix("endblock="));
     let is_capped_below_the_tip = end
@@ -397,8 +390,7 @@ async fn an_indexer_a_few_seconds_behind_the_node_loses_no_rows() {
         as_clock,
     )
     .history(api)
-    .build()
-    .unwrap();
+    .build();
     let events = FakeEventSink::new();
     adapter.set_watch_set(&[watched(7, ChainId::Bsc, OWNER)]).await.unwrap();
     node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
@@ -424,13 +416,8 @@ async fn an_indexer_a_few_seconds_behind_the_node_loses_no_rows() {
 #[tokio::test]
 async fn each_watched_address_gets_its_own_native_and_token_reads() {
     let history = FakeHistory::new();
-    history
-        .serve(
-            &fixture("etherscan.json", "empty").unwrap(),
-            &fixture("etherscan.json", "empty").unwrap(),
-        )
-        .unwrap();
-    let harness = Harness::new(Setup::with_history(history)).unwrap();
+    history.serve(&fixture("etherscan.json", "empty"), &fixture("etherscan.json", "empty"));
+    let harness = Harness::new(Setup::with_history(history));
     harness
         .watch(&[
             watched(7, ChainId::Ethereum, OWNER),
@@ -448,28 +435,28 @@ async fn each_watched_address_gets_its_own_native_and_token_reads() {
 
 /// A harness on Ethereum whose history service has nothing to say yet, with the
 /// address holding `balance` wei.
-async fn quiet_indexer(balance: u128) -> Fallible<(Harness, Arc<FakeHistory>)> {
+async fn quiet_indexer(balance: u128) -> (Harness, Arc<FakeHistory>) {
     let history = FakeHistory::new();
-    let empty = fixture("etherscan.json", "empty")?;
-    history.serve(&empty, &empty)?;
-    let harness = Harness::new(Setup::with_history(Arc::clone(&history)))?;
-    harness.watch_owner().await?;
+    let empty = fixture("etherscan.json", "empty");
+    history.serve(&empty, &empty);
+    let harness = Harness::new(Setup::with_history(Arc::clone(&history)));
+    harness.watch_owner().await.expect("the owner is watched");
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(balance))));
-    Ok((harness, history))
+    (harness, history)
 }
 
 /// A fresh adapter over the harness's node, cursors, clock, and `history`, as the
 /// next session builds it.
-fn restart(harness: &Harness, history: &Arc<FakeHistory>) -> Fallible<EvmAdapter> {
-    Ok(EvmAdapter::builder(
+fn restart(harness: &Harness, history: &Arc<FakeHistory>) -> EvmAdapter {
+    EvmAdapter::builder(
         ETHEREUM,
         Arc::<FakeNode>::clone(&harness.node),
         Arc::<MemoryCursorStore>::clone(&harness.cursors),
         Arc::<FakeClock>::clone(&harness.clock),
     )
     .history(Arc::<FakeHistory>::clone(history))
-    .build()?)
+    .build()
 }
 
 /// A `txlist` page holding one coin paid to the owner in `block`.
@@ -495,14 +482,9 @@ fn payment_in(block: u64) -> String {
 #[tokio::test]
 async fn coin_a_contract_pays_back_or_pays_out_is_netted_into_one_record_per_transaction() {
     let history = FakeHistory::new();
-    history
-        .serve(
-            &fixture("etherscan.json", "txlist_refund").unwrap(),
-            &fixture("etherscan.json", "empty").unwrap(),
-        )
-        .unwrap();
-    history.serve_internal(&fixture("etherscan.json", "txlistinternal").unwrap()).unwrap();
-    let harness = Harness::new(Setup::with_history(history)).unwrap();
+    history.serve(&fixture("etherscan.json", "txlist_refund"), &fixture("etherscan.json", "empty"));
+    history.serve_internal(&fixture("etherscan.json", "txlistinternal"));
+    let harness = Harness::new(Setup::with_history(history));
     harness.watch_owner().await.unwrap();
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
@@ -552,12 +534,12 @@ async fn coin_a_contract_pays_back_or_pays_out_is_netted_into_one_record_per_tra
 
 #[tokio::test]
 async fn a_change_only_an_internal_call_explains_gets_no_delta_and_an_unexplained_one_does() {
-    let (harness, history) = quiet_indexer(5 * ETH).await.unwrap();
+    let (harness, history) = quiet_indexer(5 * ETH).await;
     harness.sync().await.unwrap();
     harness.drain();
 
     // Contracts pay the address, and only the internal list says so.
-    history.serve_internal(&fixture("etherscan.json", "txlistinternal").unwrap()).unwrap();
+    history.serve_internal(&fixture("etherscan.json", "txlistinternal"));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5_800_000_000_000_000_000))));
     harness.sync().await.unwrap();
     let explained = harness.records();
@@ -569,7 +551,7 @@ async fn a_change_only_an_internal_call_explains_gets_no_delta_and_an_unexplaine
 
     // Nothing the service reports explains the next change, which waits until
     // the service could have indexed the block that showed it.
-    history.serve_internal(&fixture("etherscan.json", "empty").unwrap()).unwrap();
+    history.serve_internal(&fixture("etherscan.json", "empty"));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6_800_000_000_000_000_000))));
     harness.sync().await.unwrap();
     assert!(harness.records().is_empty(), "the service may still report it");
@@ -579,7 +561,7 @@ async fn a_change_only_an_internal_call_explains_gets_no_delta_and_an_unexplaine
     harness.sync().await.unwrap();
     let guessed = harness.records();
     assert_eq!(guessed.len(), 1, "{guessed:?}");
-    let delta = guessed.first().expect("the delta");
+    let delta = &guessed[0];
     assert_eq!(delta.detection, TxDetection::BalanceDelta);
     assert_eq!(delta.direction, TxDirection::Incoming);
     assert_eq!(delta.amount.base_units(), ETH);
@@ -589,12 +571,12 @@ async fn a_change_only_an_internal_call_explains_gets_no_delta_and_an_unexplaine
 /// block, so a pass that sees no news leaves the service alone.
 #[tokio::test]
 async fn a_pass_that_sees_no_news_does_not_ask_the_history_service() {
-    let (harness, history) = quiet_indexer(5 * ETH).await.unwrap();
+    let (harness, history) = quiet_indexer(5 * ETH).await;
     harness.sync().await.unwrap();
     assert_eq!(history.reads().len(), 2, "the first pass reads the transactions and tokens");
     assert_eq!(history.internal_reads().len(), 1, "and the internal calls");
 
-    for _ in 0..3u8 {
+    for _ in 0..3 {
         harness.sync().await.unwrap();
     }
     assert_eq!(history.reads().len(), 2, "nothing moved, so nothing was asked");
@@ -606,14 +588,14 @@ async fn a_coin_or_token_balance_change_is_read_in_the_pass_that_sees_it() {
     let mut token_moved = sheet(5 * ETH);
     token_moved[1] = Some(2_500_000);
     for balances in [sheet(6 * ETH), token_moved] {
-        let (harness, history) = quiet_indexer(5 * ETH).await.unwrap();
+        let (harness, history) = quiet_indexer(5 * ETH).await;
         harness.sync().await.unwrap();
         harness.sync().await.unwrap();
         let before = history.reads().len();
 
         harness.node.always(Method::Call, Answer::ok(&aggregate(&balances)));
         harness.sync().await.unwrap();
-        assert_eq!(history.reads().len(), before.saturating_add(2), "{balances:?}");
+        assert_eq!(history.reads().len(), before + 2, "{balances:?}");
     }
 }
 
@@ -621,7 +603,7 @@ async fn a_coin_or_token_balance_change_is_read_in_the_pass_that_sees_it() {
 /// exactly offsets what the send cost.
 #[tokio::test]
 async fn a_nonce_change_is_read_even_when_no_balance_moved() {
-    let (harness, history) = quiet_indexer(5 * ETH).await.unwrap();
+    let (harness, history) = quiet_indexer(5 * ETH).await;
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(3)));
     harness.sync().await.unwrap();
     harness.sync().await.unwrap();
@@ -634,13 +616,13 @@ async fn a_nonce_change_is_read_even_when_no_balance_moved() {
 
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(4)));
     harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), before.saturating_add(2));
+    assert_eq!(history.reads().len(), before + 2);
 }
 
 #[tokio::test]
 async fn the_sweep_reads_a_quiet_address_once_its_interval_has_passed() {
     let sweep = EvmConfig::default().history_sweep;
-    let (harness, history) = quiet_indexer(5 * ETH).await.unwrap();
+    let (harness, history) = quiet_indexer(5 * ETH).await;
     harness.sync().await.unwrap();
     let first = history.reads().len();
 
@@ -650,7 +632,7 @@ async fn the_sweep_reads_a_quiet_address_once_its_interval_has_passed() {
 
     harness.clock.advance(Duration::from_secs(1));
     harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), first.saturating_add(2), "the sweep reads it");
+    assert_eq!(history.reads().len(), first + 2, "the sweep reads it");
     assert_eq!(
         history.reads().last().map(|read| read.1),
         Some(TIP - ETHEREUM.indexer_lag_blocks() - ETHEREUM.rescan_overlap_blocks()),
@@ -665,7 +647,7 @@ async fn the_sweep_reads_a_quiet_address_once_its_interval_has_passed() {
 async fn a_cold_address_is_read_on_its_first_pass() {
     let both =
         [watched(7, ChainId::Ethereum, OWNER), watched(8, ChainId::Ethereum, common::SECOND)];
-    let (harness, history) = quiet_indexer(0).await.unwrap();
+    let (harness, history) = quiet_indexer(0).await;
     harness.sync().await.unwrap();
 
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheets_on(ETHEREUM, 2, 0))));
@@ -676,7 +658,7 @@ async fn a_cold_address_is_read_on_its_first_pass() {
     assert_eq!(reads.iter().filter(|(owner, _)| *owner == second).count(), 2, "{reads:?}");
     assert_eq!(reads.len(), 4, "the address already read had no news");
 
-    let restarted = restart(&harness, &history).unwrap();
+    let restarted = restart(&harness, &history);
     restarted.set_watch_set(&both).await.unwrap();
     restarted.sync(harness.deadline(), &harness.events).await.unwrap();
     assert_eq!(history.reads().len(), 8, "a restart reads every address once");
@@ -686,19 +668,19 @@ async fn a_cold_address_is_read_on_its_first_pass() {
 /// balance it judged, so a payment made while the wallet was closed is still news.
 #[tokio::test]
 async fn a_change_made_while_the_wallet_was_closed_is_news_after_a_restart() {
-    let (harness, history) = quiet_indexer(5 * ETH).await.unwrap();
+    let (harness, history) = quiet_indexer(5 * ETH).await;
     harness.sync().await.unwrap();
     harness.drain();
 
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH))));
-    let restarted = restart(&harness, &history).unwrap();
+    let restarted = restart(&harness, &history);
     restarted.set_watch_set(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
     restarted.sync(harness.deadline(), &harness.events).await.unwrap();
     assert!(harness.records().is_empty(), "the service may not have the payment yet");
 
     let before = history.reads().len();
     restarted.sync(harness.deadline(), &harness.events).await.unwrap();
-    assert_eq!(history.reads().len(), before.saturating_add(2), "so it is asked again");
+    assert_eq!(history.reads().len(), before + 2, "so it is asked again");
 }
 
 /// The node shows a payment before the service has indexed it.
@@ -707,7 +689,7 @@ async fn a_change_made_while_the_wallet_was_closed_is_news_after_a_restart() {
 /// once the service reports the payment the address goes quiet.
 #[tokio::test]
 async fn a_change_the_service_reports_a_pass_late_is_read_again_and_then_left_alone() {
-    let (harness, history) = quiet_indexer(5 * ETH).await.unwrap();
+    let (harness, history) = quiet_indexer(5 * ETH).await;
     harness.sync().await.unwrap();
     harness.drain();
 
@@ -715,16 +697,16 @@ async fn a_change_the_service_reports_a_pass_late_is_read_again_and_then_left_al
     harness.sync().await.unwrap();
     assert!(harness.records().is_empty(), "the service has nothing yet, so nothing is guessed at");
 
-    history.serve(&payment_in(TIP), &fixture("etherscan.json", "empty").unwrap()).unwrap();
+    history.serve(&payment_in(TIP), &fixture("etherscan.json", "empty"));
     let before = history.reads().len();
     harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), before.saturating_add(2), "unreported news is read again");
+    assert_eq!(history.reads().len(), before + 2, "unreported news is read again");
     let records = harness.records();
     assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records.first().map(|record| record.detection), Some(TxDetection::Full));
+    assert_eq!(records[0].detection, TxDetection::Full);
 
     harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), before.saturating_add(2), "reported news is not read again");
+    assert_eq!(history.reads().len(), before + 2, "reported news is not read again");
     assert!(harness.records().is_empty());
 }
 
@@ -753,8 +735,8 @@ async fn a_token_transfer_someone_else_sent_is_recorded_without_their_fee() {
     })
     .to_string();
     let history = FakeHistory::new();
-    history.serve(&fixture("etherscan.json", "empty").unwrap(), &pulled).unwrap();
-    let harness = Harness::new(Setup::with_history(history)).unwrap();
+    history.serve(&fixture("etherscan.json", "empty"), &pulled);
+    let harness = Harness::new(Setup::with_history(history));
     harness.watch_owner().await.unwrap();
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&[Some(ETH); SHEET_ENTRIES])));
@@ -777,20 +759,17 @@ async fn a_token_transfer_someone_else_sent_is_recorded_without_their_fee() {
 /// same fee, and drops the call's.
 #[tokio::test]
 async fn a_token_transfer_the_owner_sent_carries_its_fee_and_explains_the_coin_it_took() {
-    let only_the_send = |key: &str| -> Fallible<String> {
-        let mut page: Value = serde_json::from_str(&fixture("etherscan.json", key)?)?;
-        page.get_mut("result").and_then(Value::as_array_mut).ok_or("a page of rows")?.retain(
-            |row| {
-                row.get("hash")
-                    .and_then(Value::as_str)
-                    .is_some_and(|hash| hash.starts_with("0x22e0"))
-            },
-        );
-        Ok(page.to_string())
+    let only_the_send = |key: &str| {
+        let mut page: Value = serde_json::from_str(&fixture("etherscan.json", key)).unwrap();
+        page["result"]
+            .as_array_mut()
+            .expect("a page of rows")
+            .retain(|row| row["hash"].as_str().expect("a row hash").starts_with("0x22e0"));
+        page.to_string()
     };
     let history = FakeHistory::new();
-    history.serve(&only_the_send("txlist").unwrap(), &only_the_send("tokentx").unwrap()).unwrap();
-    let harness = Harness::new(Setup::with_history(history)).unwrap();
+    history.serve(&only_the_send("txlist"), &only_the_send("tokentx"));
+    let harness = Harness::new(Setup::with_history(history));
     harness.watch_owner().await.unwrap();
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
@@ -867,8 +846,8 @@ async fn an_op_stack_send_is_priced_by_its_receipt_rather_than_its_gas() {
         }],
     });
     let history = FakeHistory::new();
-    history.serve(&txlist.to_string(), &tokentx.to_string()).unwrap();
-    let harness = Harness::new(Setup { history: Some(history), ..Setup::on(BASE) }).unwrap();
+    history.serve(&txlist.to_string(), &tokentx.to_string());
+    let harness = Harness::new(Setup { history: Some(history), ..Setup::on(BASE) });
     harness.watch_owner().await.unwrap();
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheets_on(BASE, 1, ETH))));
@@ -906,9 +885,8 @@ async fn an_op_stack_send_is_priced_by_its_receipt_rather_than_its_gas() {
 #[tokio::test]
 async fn a_free_key_on_bnb_smart_chain_falls_back_to_logs_and_stops_asking() {
     let history = FakeHistory::new();
-    history.refuse(&fixture("etherscan.json", "free_tier_chain").unwrap());
-    let harness =
-        Harness::new(Setup { history: Some(Arc::clone(&history)), ..Setup::on(BSC) }).unwrap();
+    history.refuse(&fixture("etherscan.json", "free_tier_chain"));
+    let harness = Harness::new(Setup { history: Some(Arc::clone(&history)), ..Setup::on(BSC) });
     harness.watch_owner().await.unwrap();
     harness.node.quiet(&sheets_on(BSC, 1, ETH));
 
@@ -934,15 +912,15 @@ async fn a_free_key_on_bnb_smart_chain_falls_back_to_logs_and_stops_asking() {
 #[tokio::test]
 async fn an_internal_read_names_the_chain_and_the_key_and_no_last_block() {
     let owner: Address = OWNER.parse().unwrap();
-    let service = history_service(Vec::new()).await.unwrap();
-    let pool = http_pool(ChainId::Bsc, &[&format!("{}/api", service.url())]).unwrap();
+    let service = history_service(Vec::new()).await;
+    let pool = http_pool(ChainId::Bsc, &[&format!("{}/api", service.url())]);
     let etherscan = EtherscanHistory::new(pool, "a-key", BSC).unwrap();
     timeout(Duration::from_secs(20), etherscan.internal(owner, 10))
         .await
         .expect("the read finished inside its budget")
         .expect("the service answered");
     let lines = request_lines(&service);
-    let line = lines.first().expect("the service was asked");
+    let line = &lines[0];
     assert!(line.contains("chainid=56&"), "{line}");
     assert!(line.contains("action=txlistinternal&"), "{line}");
     assert!(line.contains("&startblock=10&"), "{line}");
@@ -953,8 +931,8 @@ async fn an_internal_read_names_the_chain_and_the_key_and_no_last_block() {
 #[tokio::test]
 async fn a_keyless_service_is_sent_no_key() {
     let owner: Address = OWNER.parse().unwrap();
-    let service = history_service(Vec::new()).await.unwrap();
-    let pool = http_pool(ChainId::Avalanche, &[&format!("{}/api", service.url())]).unwrap();
+    let service = history_service(Vec::new()).await;
+    let pool = http_pool(ChainId::Avalanche, &[&format!("{}/api", service.url())]);
     let routescan = EtherscanHistory::keyless(pool, AVALANCHE);
     assert!(format!("{routescan:?}").contains("has_key: false"), "{routescan:?}");
     timeout(Duration::from_secs(20), routescan.native(owner, 10))
@@ -962,7 +940,7 @@ async fn a_keyless_service_is_sent_no_key() {
         .expect("the read finished inside its budget")
         .expect("the service answered");
     let lines = request_lines(&service);
-    let line = lines.first().expect("the service was asked");
+    let line = &lines[0];
     assert!(line.contains("action=txlist&"), "{line}");
     assert!(line.contains("&startblock=10&"), "{line}");
     assert!(!line.contains("apikey"), "{line}");

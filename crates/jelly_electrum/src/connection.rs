@@ -177,8 +177,7 @@ impl Connection {
         let served_hashes: Vec<BlockHash> =
             headers?.iter().map(block::Header::block_hash).collect();
         if let Some(claim) = advertised
-            && let Some(genesis) = served_hashes.first()
-            && !claim.trim().eq_ignore_ascii_case(&genesis.to_string())
+            && !claim.trim().eq_ignore_ascii_case(&served_hashes[0].to_string())
         {
             return Err(ElectrumError::protocol(
                 self.endpoint(),
@@ -354,10 +353,10 @@ impl Connection {
         heights: &[u32],
         headers: &[block::Header],
     ) -> Result<(), ElectrumError> {
-        for (adjacent_heights, adjacent_headers) in heights.windows(2).zip(headers.windows(2)) {
-            if let ([lower, height], [parent, header]) = (adjacent_heights, adjacent_headers)
-                && lower.checked_add(1) == Some(*height)
-                && header.prev_blockhash != parent.block_hash()
+        for ([lower, height], [parent, header]) in
+            heights.array_windows().zip(headers.array_windows())
+        {
+            if lower.checked_add(1) == Some(*height) && header.prev_blockhash != parent.block_hash()
             {
                 return Err(ElectrumError::protocol(
                     self.endpoint(),

@@ -20,18 +20,20 @@ use crate::common::{endpoint, loopback_server};
 const TARGET_HOST: &str = "node.example";
 const TARGET_PORT: u16 = 50002;
 
-fn target() -> Result<Endpoint, NetError> {
+fn target() -> Endpoint {
     Endpoint::parse(
         ChainId::Bitcoin,
         Transport::ElectrumSsl,
         &format!("ssl://{TARGET_HOST}:{TARGET_PORT}"),
     )
+    .expect("an electrum endpoint")
 }
 
-fn dialer(proxy: ProxySetting) -> Result<Dialer, NetError> {
+fn dialer(proxy: ProxySetting) -> Dialer {
     let pins: Arc<dyn PinStore> = Arc::new(MemoryPinStore::new());
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
     Dialer::pinned(pins, clock, ChainId::Bitcoin, Some(proxy), Duration::from_secs(5))
+        .expect("a pinned dialer")
 }
 
 /// Everything one fake proxy read from the dialer.
@@ -58,8 +60,7 @@ fn socks_proxy(listener: TcpListener, seen: Seen) -> JoinHandle<io::Result<()>> 
         stream.write_all(&[0x05, 0x00]).await?;
 
         let head = take(&mut stream, &seen, 5).await?;
-        let name_length = usize::from(head.get(4).copied().unwrap_or_default());
-        take(&mut stream, &seen, name_length.saturating_add(2)).await?;
+        take(&mut stream, &seen, usize::from(head[4]) + 2).await?;
         stream.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await
     })
 }
@@ -86,8 +87,7 @@ async fn a_socks_proxy_is_handed_the_target_as_a_name() {
 
     let proxy = ProxySetting::Socks5h { url: format!("socks5h://{address}") };
     let error = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
+        .connect(&target())
         .await
         .expect_err("the fake proxy drops the socket before any tls");
 
@@ -117,8 +117,7 @@ async fn a_socks_proxy_address_with_credentials_authenticates_with_them() {
 
     let proxy = ProxySetting::Socks5h { url: format!("socks5h://tor:circuit@{address}") };
     let _ = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
+        .connect(&target())
         .await
         .expect_err("the fake proxy drops the socket after authenticating");
 
@@ -140,8 +139,7 @@ async fn an_http_proxy_is_asked_to_tunnel_to_the_target_by_name() {
 
     let proxy = ProxySetting::Http { url: format!("http://{address}") };
     let _ = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
+        .connect(&target())
         .await
         .expect_err("the fake proxy drops the socket before any tls");
 
@@ -169,10 +167,7 @@ async fn a_silent_proxy_runs_out_of_the_connect_budget() {
         Dialer::pinned(pins, clock, ChainId::Bitcoin, Some(proxy), Duration::from_millis(150))
             .expect("a pinned dialer");
 
-    let error = dialer
-        .connect(&target().expect("an electrum endpoint"))
-        .await
-        .expect_err("the proxy never answered the greeting");
+    let error = dialer.connect(&target()).await.expect_err("the proxy never answered the greeting");
 
     assert!(matches!(error, NetError::Timeout { .. }), "{error}");
     proxy_task.abort();
@@ -185,11 +180,7 @@ async fn a_refused_tunnel_fails_rather_than_reaching_the_target_directly() {
     let proxy_task = http_proxy(listening, Arc::clone(&seen), "HTTP/1.1 403 Forbidden\r\n\r\n");
 
     let proxy = ProxySetting::Http { url: format!("http://{address}") };
-    let error = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
-        .await
-        .expect_err("the proxy refused the tunnel");
+    let error = dialer(proxy).connect(&target()).await.expect_err("the proxy refused the tunnel");
 
     assert!(matches!(error, NetError::Protocol { .. }), "{error}");
     proxy_task.await.expect("the proxy task ran").expect("the proxy read the whole request");
@@ -278,7 +269,6 @@ async fn an_http_proxy_is_asked_for_an_ipv6_target_in_brackets() {
             .expect("an ipv6 electrum endpoint");
     let proxy = ProxySetting::Http { url: format!("http://{address}") };
     let _ = dialer(proxy)
-        .expect("a pinned dialer")
         .connect(&target)
         .await
         .expect_err("the fake proxy drops the socket before any tls");
@@ -303,8 +293,7 @@ async fn a_socks_proxy_address_without_a_scheme_reaches_the_proxy_from_a_raw_soc
     let proxy = ProxySetting::Socks5h { url: address.to_string() };
     HttpClient::new(Some(&proxy)).expect("the shared http client takes the address");
     let error = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
+        .connect(&target())
         .await
         .expect_err("the fake proxy drops the socket before any tls");
     proxy_task.abort();
@@ -338,7 +327,7 @@ async fn the_raw_socket_dialer_never_sends_an_https_proxy_its_credentials_in_pla
             }
             let is_done = {
                 let mut recorded = recorder.lock();
-                recorded.extend_from_slice(chunk.get(..read).unwrap_or_default());
+                recorded.extend_from_slice(&chunk[..read]);
                 recorded.first() != Some(&b'C') || recorded.ends_with(b"\r\n\r\n")
             };
             if is_done {
@@ -349,11 +338,7 @@ async fn the_raw_socket_dialer_never_sends_an_https_proxy_its_credentials_in_pla
 
     let proxy = ProxySetting::Http { url: format!("https://user:secret@{address}") };
     HttpClient::new(Some(&proxy)).expect("the shared http client takes an https proxy");
-    let _ = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
-        .await
-        .expect_err("the fake proxy closes the socket");
+    let _ = dialer(proxy).connect(&target()).await.expect_err("the fake proxy closes the socket");
     proxy_task.abort();
 
     let sent = String::from_utf8_lossy(&seen.lock()).into_owned();
@@ -418,11 +403,7 @@ async fn an_http_proxy_address_with_credentials_authenticates_with_them() {
     );
 
     let proxy = ProxySetting::Http { url: format!("http://user:secret@{address}") };
-    let _ = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
-        .await
-        .expect_err("the fake proxy refuses the tunnel");
+    let _ = dialer(proxy).connect(&target()).await.expect_err("the fake proxy refuses the tunnel");
 
     let head = String::from_utf8(seen.lock().clone()).expect("an ascii request head");
     // Base64 of `user:secret`, the RFC 7617 basic credentials.

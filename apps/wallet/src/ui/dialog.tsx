@@ -2,7 +2,9 @@ import { Dialog as BaseDialog } from "@base-ui/react/dialog"
 import { createContext, use, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { ComponentProps, ReactElement, ReactNode, RefObject, TransitionEvent } from "react"
 
+import { keepCenteredOnDevicePixels } from "@/lib/pixels.ts"
 import { Button } from "@/ui/button.tsx"
+import { frost } from "@/ui/frost.ts"
 import { Icon } from "@/ui/icon.tsx"
 import { StepTransition } from "@/ui/step-transition.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
@@ -104,6 +106,15 @@ function RetainedChildren({ isOpen, children }: RetainedChildrenProps) {
 
 export const DialogClose = BaseDialog.Close
 
+function bindPopup(popup: HTMLDivElement): () => void {
+  const release = keepCenteredOnDevicePixels(popup)
+  const thaw = frost(popup)
+  return () => {
+    thaw()
+    release()
+  }
+}
+
 interface DialogPopupProps {
   size?: keyof typeof POPUP_SIZE_CLASSES | undefined
   hasCloseButton?: boolean | undefined
@@ -117,6 +128,7 @@ export function DialogPopup({ size = "md", hasCloseButton = true, children }: Di
       <BaseDialog.Backdrop className="fixed inset-0 bg-scrim transition-opacity duration-base ease-enter data-ending-style:opacity-0 data-ending-style:duration-fast data-ending-style:ease-exit data-starting-style:opacity-0" />
       <BaseDialog.Viewport className="fixed inset-0 flex items-center justify-center p-6">
         <BaseDialog.Popup
+          ref={bindPopup}
           inert={!isOpen}
           className={`relative flex max-h-full min-h-0 w-full motion-pop flex-col overflow-hidden rounded-xl overlay-lg outline-none app-region-no-drag ${POPUP_SIZE_CLASSES[size]}`}
         >
@@ -158,7 +170,7 @@ export function DialogTransition({ step, isLocked = false, children }: DialogTra
 
   useEffect(() => {
     if (isTransitionLockedRef === null) {
-      return undefined
+      return
     }
     isTransitionLockedRef.current = isLocked
     return () => {
@@ -169,7 +181,7 @@ export function DialogTransition({ step, isLocked = false, children }: DialogTra
   useEffect(() => {
     const node = rootRef.current
     if (node === null) {
-      return undefined
+      return
     }
     const observer = new ResizeObserver(() => {
       lastHeightRef.current = node.getBoundingClientRect().height

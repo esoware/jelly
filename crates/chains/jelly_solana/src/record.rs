@@ -95,8 +95,8 @@ impl Seen<'_> {
             return None;
         }
         let counterparty = token_counterparty(self.metadata, self.address, &mint, delta);
-        let rent_lamports =
-            self.opened_accounts(&mint).map(|(_, lamports)| lamports).fold(0, u64::saturating_add);
+        let rent_lamports: u128 =
+            self.opened_accounts(&mint).map(|(_, lamports)| u128::from(lamports)).sum();
         let record = self
             .record(Parts {
                 asset: token.asset(),
@@ -106,7 +106,7 @@ impl Seen<'_> {
                 is_decoded: has_token_transfer(self.tx),
                 outcome: TxOutcome::Success,
             })
-            .rent(Amount::from(rent_lamports))
+            .rent(Amount::from_base_units(rent_lamports))
             .build();
         Some(record)
     }
@@ -123,16 +123,15 @@ impl Seen<'_> {
         let index = keys.iter().position(|key| key.pubkey == self.address)?;
         let is_fee_payer = index == 0;
         let mut opened = Vec::new();
-        let mut rent_lamports = 0u64;
+        let mut rent_lamports = 0;
         for record in token_records {
             let AssetId::Token(token) = record.asset else { continue };
             for (account, lamports) in self.opened_accounts(token.contract()) {
                 opened.push(account);
-                rent_lamports = rent_lamports.saturating_add(lamports);
+                rent_lamports += i128::from(lamports);
             }
         }
-        let moved = native_delta(self.metadata, index, is_fee_payer)
-            .saturating_add(i128::from(rent_lamports));
+        let moved = native_delta(self.metadata, index, is_fee_payer) + rent_lamports;
         let self_transfer = native_self_transfer(self.tx, self.address);
         let is_fee_only = token_records.is_empty();
         if moved == 0 && self_transfer.is_none() && !(is_fee_payer && is_fee_only) {
@@ -190,10 +189,14 @@ impl Seen<'_> {
                         info.new_account.as_deref().or(info.destination.as_deref()) == Some(account)
                     })
                     .filter_map(|info| info.lamports)
-                    .fold(0, u64::saturating_add);
+                    .map(u128::from)
+                    .sum::<u128>();
+                // An account that lost lamports kept none of them.
                 let kept_lamports =
                     u64::try_from(lamport_delta(metadata, opened.account_index)).unwrap_or(0);
-                Some((account, paid_lamports.min(kept_lamports)))
+                let paid = u64::try_from(paid_lamports)
+                    .map_or(kept_lamports, |paid| paid.min(kept_lamports));
+                Some((account, paid))
             })
     }
 
@@ -234,14 +237,14 @@ struct Parts {
 /// was transferred.
 fn native_delta(metadata: &TransactionMeta, index: usize, is_fee_payer: bool) -> i128 {
     let fee = if is_fee_payer { i128::from(metadata.fee) } else { 0 };
-    lamport_delta(metadata, index).saturating_add(fee)
+    lamport_delta(metadata, index) + fee
 }
 
 /// How the lamports of the account at `index` moved, fee included.
 fn lamport_delta(metadata: &TransactionMeta, index: usize) -> i128 {
     let pre = i128::from(metadata.pre_balances.get(index).copied().unwrap_or(0));
     let post = i128::from(metadata.post_balances.get(index).copied().unwrap_or(0));
-    post.saturating_sub(pre)
+    post - pre
 }
 
 fn direction(delta: i128, counterparty: Option<&str>, address: &str) -> TxDirection {
@@ -256,15 +259,12 @@ fn sum_owned(balances: &[TokenBalance], owner: &str, mint: &str) -> i128 {
         .iter()
         .filter(|entry| entry.mint == mint && entry.owner.as_deref() == Some(owner))
         .map(|entry| i128::from(entry.ui_token_amount.amount))
-        .fold(0i128, i128::saturating_add)
+        .sum()
 }
 
 fn token_delta(metadata: &TransactionMeta, owner: &str, mint: &str) -> i128 {
-    sum_owned(&metadata.post_token_balances, owner, mint).saturating_sub(sum_owned(
-        &metadata.pre_token_balances,
-        owner,
-        mint,
-    ))
+    sum_owned(&metadata.post_token_balances, owner, mint)
+        - sum_owned(&metadata.pre_token_balances, owner, mint)
 }
 
 /// The owner whose delta for the same mint has the opposite sign and the largest
@@ -588,7 +588,7 @@ mod tests {
             );
             let records = of_transaction(&tx, "sig", "me", 7, 100);
             assert_eq!(records.len(), 1, "{records:?}");
-            let record = records.first().expect("the token record");
+            let record = &records[0];
             assert_eq!(record.asset, AssetId::Token(TokenId::UsdcSpl));
             assert_eq!(record.fee, Some(Amount::from_base_units(5_000)), "the network fee alone");
             assert_eq!(record.rent, Some(Amount::from_base_units(rent_lamports)));
@@ -701,7 +701,7 @@ mod tests {
         let tx = failed_transfer();
         let mine = of_transaction(&tx, "sig", "me", 7, 100);
         assert_eq!(mine.len(), 1);
-        let record = mine.first().expect("one record");
+        let record = &mine[0];
         assert_eq!(record.outcome, TxOutcome::Failed);
         assert_eq!(record.amount, Amount::ZERO);
         assert_eq!(record.fee, Some(Amount::from_base_units(5_000)));

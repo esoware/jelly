@@ -61,26 +61,28 @@ fn subscribing_fake() -> FakeWs {
     fake
 }
 
-async fn client(fake: &FakeWs) -> Result<WsClient, NetError> {
-    fake.client(clock()).await
+async fn client(fake: &FakeWs) -> WsClient {
+    fake.client(clock()).await.expect("the handshake completes over the pipe")
 }
 
 /// An Ethereum websocket pool of one endpoint over `fake`, guarded by the Ethereum check.
-fn ws_pool(fake: &FakeWs) -> Result<Pool<WsClient>, NetError> {
+fn ws_pool(fake: &FakeWs) -> Pool<WsClient> {
     let clock: Arc<dyn Clock> = clock();
     let runtime = NetRuntime::with_pacing(Arc::clone(&clock), PacerPolicy::UNTHROTTLED);
-    Ok(runtime.pool(
+    let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, "wss://ws.invalid")
+        .expect("a websocket endpoint");
+    runtime.pool(
         ChainId::Ethereum,
         Transport::WsJsonrpc,
         Arc::new(fake.connector(clock, ethereum_check())),
-        vec![Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, "wss://ws.invalid")?],
-    ))
+        vec![endpoint],
+    )
 }
 
 #[tokio::test]
 async fn a_call_round_trips_over_the_real_handshake() {
     let fake = subscribing_fake();
-    let client = client(&fake).await.expect("the handshake completes over the pipe");
+    let client = client(&fake).await;
     let answer: String = client.call("eth_chainId", &[(); 0]).await.expect("an answer");
     assert_eq!(answer, "0x1");
     assert_eq!(fake.sockets_opened(), 1);
@@ -90,7 +92,7 @@ async fn a_call_round_trips_over_the_real_handshake() {
 async fn an_rpc_error_reaches_the_caller_as_the_rpc_variant() {
     let fake = FakeWs::new();
     fake.always("eth_subscribe", WsAnswer::Error { code: -32601, message: "no subs".to_owned() });
-    let client = client(&fake).await.expect("the handshake completes over the pipe");
+    let client = client(&fake).await;
     let error = client.register(&[heads()]).await.expect_err("the refusal reaches the caller");
     assert!(matches!(error, NetError::Rpc { code: -32601, .. }), "{error}");
 }
@@ -98,7 +100,7 @@ async fn an_rpc_error_reaches_the_caller_as_the_rpc_variant() {
 #[tokio::test(start_paused = true)]
 async fn a_fresh_registration_wakes_once_and_a_push_wakes_the_next_wait() {
     let fake = subscribing_fake();
-    let client = Arc::new(client(&fake).await.expect("the handshake completes over the pipe"));
+    let client = Arc::new(client(&fake).await);
     client.register(&[heads()]).await.expect("the registration goes out");
     assert_eq!(fake.calls_to("eth_subscribe").len(), 1);
 
@@ -128,7 +130,7 @@ async fn a_fresh_registration_wakes_once_and_a_push_wakes_the_next_wait() {
 #[tokio::test]
 async fn a_grown_registration_set_sends_only_the_additions() {
     let fake = subscribing_fake();
-    let client = client(&fake).await.expect("the handshake completes over the pipe");
+    let client = client(&fake).await;
     let first = heads();
     let second =
         WsSubscription::new("eth_subscribe", serde_json::json!(["newPendingTransactions"]));
@@ -143,7 +145,7 @@ async fn a_grown_registration_set_sends_only_the_additions() {
 #[tokio::test(start_paused = true)]
 async fn a_notification_wait_does_not_block_new_registrations() {
     let fake = subscribing_fake();
-    let client = client(&fake).await.expect("the handshake completes over the pipe");
+    let client = client(&fake).await;
     client.register(&[heads()]).await.expect("the registration goes out");
     client.wait_notice(NO_FLOOR).await.expect("the gap cover");
     let waiting = client.wait_notice(NO_FLOOR);
@@ -170,7 +172,7 @@ async fn a_notification_wait_does_not_block_new_registrations() {
 #[tokio::test(start_paused = true)]
 async fn registration_during_the_wake_floor_does_not_consume_a_canceled_fresh_wake() {
     let fake = subscribing_fake();
-    let client = client(&fake).await.expect("the handshake completes over the pipe");
+    let client = client(&fake).await;
     client.register(&[heads()]).await.expect("the registration goes out");
     let floor = Duration::from_secs(5);
     {
@@ -197,7 +199,7 @@ async fn registration_during_the_wake_floor_does_not_consume_a_canceled_fresh_wa
 #[tokio::test(start_paused = true)]
 async fn a_dead_socket_fails_the_wait_and_reregistration_dials_afresh() {
     let fake = subscribing_fake();
-    let client = Arc::new(client(&fake).await.expect("the handshake completes over the pipe"));
+    let client = Arc::new(client(&fake).await);
     client.register(&[heads()]).await.expect("the registration goes out");
     client.wait_notice(NO_FLOOR).await.expect("the gap cover");
 
@@ -227,7 +229,7 @@ async fn a_dead_socket_fails_the_wait_and_reregistration_dials_afresh() {
 #[tokio::test(start_paused = true)]
 async fn pushes_inside_the_floor_collapse_into_one_wake() {
     let fake = subscribing_fake();
-    let client = Arc::new(client(&fake).await.expect("the handshake completes over the pipe"));
+    let client = Arc::new(client(&fake).await);
     let floor = Duration::from_secs(5);
     client.register(&[heads()]).await.expect("the registration goes out");
     client.wait_notice(floor).await.expect("the gap cover");
@@ -254,7 +256,7 @@ async fn pushes_inside_the_floor_collapse_into_one_wake() {
 async fn the_pool_refuses_a_websocket_on_the_wrong_network() {
     let fake = FakeWs::new();
     fake.always("eth_chainId", WsAnswer::Result(r#""0x38""#.to_owned()));
-    let pool = ws_pool(&fake).expect("a pool over the fake");
+    let pool = ws_pool(&fake);
 
     let error = pool
         .call("ws watch", rotate, async |client| {
@@ -281,14 +283,14 @@ async fn handshake_head(address: impl FnOnce(SocketAddr) -> String) -> io::Resul
         Ok::<String, io::Error>(head)
     });
 
-    let network = direct_network(&[]).map_err(io::Error::other)?;
-    let dialer = network.ws_dialer().map_err(io::Error::other)?;
+    let network = direct_network(&[]);
+    let dialer = network.ws_dialer().expect("a websocket dialer");
     let connector = WsConnector::new(dialer, Arc::clone(network.clock()), Arc::new(NoIdentity));
-    let endpoint =
-        Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, &url).map_err(io::Error::other)?;
+    let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, &url)
+        .expect("a loopback websocket endpoint");
 
     let _ = connector.connect(&endpoint).await;
-    server.await.map_err(io::Error::other)?
+    server.await.expect("the server task ran")
 }
 
 /// A websocket key in the query of the root path is asked for at `/?key`.
@@ -302,7 +304,7 @@ async fn a_websocket_url_with_a_query_on_its_root_asks_for_the_root_path() {
         .await
         .expect("the handshake was read");
 
-    let request_line = head.lines().next().unwrap_or_default();
+    let request_line = head.lines().next().expect("a request line");
     assert_eq!(
         request_line, "GET /?api-key=KEY HTTP/1.1",
         "the handshake should ask for the root path with the key in its query"
@@ -335,7 +337,7 @@ async fn the_websocket_handshake_presents_the_credentials_in_the_endpoint_url() 
 #[tokio::test]
 async fn the_pool_admits_a_websocket_that_answers_for_its_own_network() {
     let fake = subscribing_fake();
-    let pool = ws_pool(&fake).expect("a pool over the fake");
+    let pool = ws_pool(&fake);
 
     let client = pool
         .call("ws watch", rotate, async |client| {

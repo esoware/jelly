@@ -2,7 +2,6 @@
 //! store, and the adapters are fakes.
 
 use std::collections::BTreeMap;
-use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -25,11 +24,13 @@ use jelly_vault::{MasterKeyStore, test_util::MemoryKeyStore};
 use parking_lot::Mutex;
 use secrecy::SecretString;
 use tempfile::TempDir;
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{
+    Notify,
+    broadcast::{self, error::TryRecvError},
+    watch,
+};
 use tokio::time::sleep;
 use zeroize::Zeroizing;
-
-pub(crate) type Fallible<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 /// The password every wallet in this suite uses.
 pub(crate) const PASSWORD: &str = "correct horse battery staple";
@@ -57,20 +58,21 @@ impl<K> fmt::Debug for Harness<K> {
     }
 }
 
-pub(crate) async fn harness() -> Fallible<Harness> {
+pub(crate) async fn harness() -> Harness {
     harness_with(test_util::config()).await
 }
 
-pub(crate) async fn harness_with(config: EngineConfig) -> Fallible<Harness> {
-    harness_in(config, tempfile::tempdir()?, Arc::default()).await
+pub(crate) async fn harness_with(config: EngineConfig) -> Harness {
+    harness_in(config, tempfile::tempdir().expect("a scratch directory"), Arc::default()).await
 }
 
 /// An engine whose master keys go to `keystore`, for a test that needs a credential
 /// store that misbehaves.
 pub(crate) async fn harness_with_keystore<K: MasterKeyStore + 'static>(
     keystore: Arc<K>,
-) -> Fallible<Harness<K>> {
-    harness_in(test_util::config(), tempfile::tempdir()?, keystore).await
+) -> Harness<K> {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    harness_in(test_util::config(), scratch, keystore).await
 }
 
 /// An engine on a directory and credential store an earlier engine may have left
@@ -79,7 +81,7 @@ pub(crate) async fn harness_in<K: MasterKeyStore + 'static>(
     config: EngineConfig,
     scratch: TempDir,
     keystore: Arc<K>,
-) -> Fallible<Harness<K>> {
+) -> Harness<K> {
     let clock = Arc::new(BreakableClock::default());
     let builder = Arc::new(FakeBuilder::default());
     let deps = EngineDeps {
@@ -89,15 +91,14 @@ pub(crate) async fn harness_in<K: MasterKeyStore + 'static>(
         builder: Arc::<FakeBuilder>::clone(&builder),
         table: jelly_chains::chains(),
     };
-    let started = WalletEngine::start(config, deps).await.map_err(|failure| failure.error)?;
-    Ok(Harness { engine: started.engine, clock, builder, keystore, scratch })
+    let started = WalletEngine::start(config, deps).await.expect("the engine starts");
+    Harness { engine: started.engine, clock, builder, keystore, scratch }
 }
 
 impl<K: MasterKeyStore> Harness<K> {
     /// Creates a seed wallet with no passphrase and leaves it open.
-    pub(crate) async fn seed_wallet(&self, name: &str) -> Fallible<CreatedWallet> {
-        Ok(self
-            .engine
+    pub(crate) async fn seed_wallet(&self, name: &str) -> CreatedWallet {
+        self.engine
             .create_seed_wallet(
                 name,
                 WalletColor::default(),
@@ -105,15 +106,16 @@ impl<K: MasterKeyStore> Harness<K> {
                 PhraseLength::Twelve,
                 PassphraseInput::None,
             )
-            .await?)
+            .await
+            .expect("the wallet is created")
     }
 
     /// Shuts the engine down and hands back its directory, which nothing holds open
     /// once this returns.
-    pub(crate) async fn shut_down(self) -> Fallible<TempDir> {
+    pub(crate) async fn shut_down(self) -> TempDir {
         let Self { engine, scratch, .. } = self;
-        engine.shutdown().await?;
-        Ok(scratch)
+        engine.shutdown().await.expect("the engine shuts down");
+        scratch
     }
 }
 
@@ -228,8 +230,7 @@ impl FakeState {
     /// Returns once the adapter has been handed `count` watch sets.
     pub(crate) async fn watch_sets_reach(&self, count: u64) {
         let mut handed = self.watch_sets.subscribe();
-        // The state owns the sender, so the channel can't close during the wait.
-        let _ = handed.wait_for(|&so_far| so_far >= count).await;
+        handed.wait_for(|&so_far| so_far >= count).await.expect("the state owns the sender");
     }
 
     pub(crate) fn broadcast_count(&self) -> u64 {
@@ -291,7 +292,10 @@ impl FakeAdapter {
             .lock()
             .iter()
             .find(|watched| watched.id == address_id)
-            .map_or_else(String::new, |watched| watched.address.value().to_owned())
+            .expect("the address was handed to the adapter")
+            .address
+            .value()
+            .to_owned()
     }
 }
 
@@ -302,7 +306,7 @@ impl ChainAdapter for FakeAdapter {
     }
 
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
-        self.state.watch_sets.send_modify(|handed| *handed = handed.saturating_add(1));
+        self.state.watch_sets.send_modify(|handed| *handed += 1);
         if self.state.should_fail_watch_set.load(Ordering::SeqCst) {
             return Err(ChainError::rpc("the fake watch set was refused"));
         }
@@ -330,7 +334,7 @@ impl ChainAdapter for FakeAdapter {
                 .emit(WalletEvent::BalanceChanged(BalanceUpdate {
                     address_id,
                     asset: self.asset(),
-                    balance: Amount::from_base_units(u128::from(pass_number).saturating_add(1)),
+                    balance: Amount::from_base_units(u128::from(pass_number) + 1),
                 }))
                 .await;
             let record = TxRecord::builder(
@@ -471,7 +475,7 @@ impl TxCancel for FakeAdapter {
         _fee: &FeeSelection,
     ) -> Result<UnsignedTx, ChainError> {
         let from = self.state.last_from.lock().clone();
-        let to = from.first().cloned().unwrap_or_default();
+        let to = from.first().expect("a build came before the cancel").clone();
         Ok(UnsignedTx {
             preview: self.preview(&to, from, Amount::ZERO),
             payload: TxPayload::from_bytes(vec![7, 8, 9]),
@@ -588,7 +592,7 @@ impl FakeBuilder {
     }
 
     pub(crate) fn weak(&self, chain: ChainId) -> Weak<FakeAdapter> {
-        self.built.lock().get(&chain).cloned().unwrap_or_default()
+        self.built.lock().get(&chain).cloned().expect("the chain was built")
     }
 
     pub(crate) fn builds(&self) -> usize {
@@ -598,17 +602,19 @@ impl FakeBuilder {
     /// Returns once `count` builds have finished.
     pub(crate) async fn builds_reach(&self, count: usize) {
         let mut finished = self.requests.subscribe();
-        // The builder owns the sender, so the channel can't close during the wait.
-        let _ = finished.wait_for(|requests| requests.len() >= count).await;
+        finished
+            .wait_for(|requests| requests.len() >= count)
+            .await
+            .expect("the builder owns the sender");
     }
 
-    pub(crate) fn last_request(&self) -> Option<BuildRequest> {
-        self.requests.borrow().last().cloned()
+    pub(crate) fn last_request(&self) -> BuildRequest {
+        self.requests.borrow().last().cloned().expect("a build was recorded")
     }
 
     /// The cursor port the engine handed to the last build.
-    pub(crate) fn cursors(&self) -> Option<Arc<dyn CursorStore>> {
-        self.requests.borrow().last().map(|request| Arc::clone(&request.cursors))
+    pub(crate) fn cursors(&self) -> Arc<dyn CursorStore> {
+        Arc::clone(&self.requests.borrow().last().expect("a build was recorded").cursors)
     }
 }
 
@@ -643,25 +649,21 @@ impl AdapterBuilder for FakeBuilder {
 
 /// Waits for the pump to rebroadcast a detected transaction, which means the batch behind
 /// it has been written.
-pub(crate) async fn next_detected(
-    events: &mut broadcast::Receiver<WalletEvent>,
-) -> Fallible<String> {
+pub(crate) async fn next_detected(events: &mut broadcast::Receiver<WalletEvent>) -> String {
     loop {
-        if let WalletEvent::TxDetected(record) = events.recv().await? {
-            return Ok(record.txid.value().to_owned());
+        if let WalletEvent::TxDetected(record) = events.recv().await.expect("an event") {
+            return record.txid.value().to_owned();
         }
     }
 }
 
 /// The txid of the next transaction announced, whether new to the wallet or not.
-pub(crate) async fn next_announced(
-    events: &mut broadcast::Receiver<WalletEvent>,
-) -> Fallible<String> {
+pub(crate) async fn next_announced(events: &mut broadcast::Receiver<WalletEvent>) -> String {
     loop {
         if let WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) =
-            events.recv().await?
+            events.recv().await.expect("an event")
         {
-            return Ok(record.txid.value().to_owned());
+            return record.txid.value().to_owned();
         }
     }
 }
@@ -669,10 +671,13 @@ pub(crate) async fn next_announced(
 /// Everything already in the broadcast buffer. Callers wait for what they expect first.
 pub(crate) fn drain(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<WalletEvent> {
     let mut drained = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        drained.push(event);
+    loop {
+        match events.try_recv() {
+            Ok(event) => drained.push(event),
+            Err(TryRecvError::Empty) => return drained,
+            Err(error) => panic!("the event stream broke: {error}"),
+        }
     }
-    drained
 }
 
 /// The txids of every `TxDetected` event queued so far, draining everything else.
@@ -699,15 +704,14 @@ pub(crate) fn detected_so_far(events: &mut broadcast::Receiver<WalletEvent>) -> 
 /// A window publishes its progress after its vault cursors, whether or not its write
 /// landed, and the pump gives up on a refused window only after that. A second marker
 /// can't share the first one's window, so seeing it proves that window is done.
-pub(crate) async fn settled(engine: &WalletEngine) -> Fallible<()> {
+pub(crate) async fn settled(engine: &WalletEngine) {
     let sink = test_util::event_sink(engine);
     let mut events = engine.subscribe();
     for tip in [1, 2] {
         let marker = ChainSyncProgress::new(MARKER_CHAIN).with_heights(None, Some(tip));
         sink.emit(WalletEvent::SyncProgress(marker)).await;
-        while events.recv().await? != WalletEvent::SyncProgress(marker) {}
+        while events.recv().await.expect("an event") != WalletEvent::SyncProgress(marker) {}
     }
-    Ok(())
 }
 
 /// The chain the markers of [`settled`] report progress on, which no test syncs.

@@ -4,7 +4,7 @@ use crate::common::Harness;
 
 #[tokio::test]
 async fn the_chain_spec_declares_exactly_the_capabilities_this_adapter_implements() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let adapter = &harness.adapter;
     let spec = &jelly_monero::SPEC;
 

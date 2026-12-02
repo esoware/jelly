@@ -36,8 +36,7 @@ pub(crate) fn sign(payload: &SolanaPayload, key: &KeyMaterial) -> Result<SignedT
 
     let transaction =
         VersionedTransaction { signatures: vec![signature], message: payload.message().clone() };
-    let raw = wincode::serialize(&transaction)
-        .map_err(|_| SolanaError::Encode { what: "signed transaction" })?;
+    let raw = wincode::serialize(&transaction).expect("a transaction serializes into a vec");
     check_size(raw.len())?;
     Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: TxId::new(CHAIN, signature.to_string()) })
 }
@@ -53,7 +52,7 @@ pub(crate) const fn check_size(bytes: usize) -> Result<(), SolanaError> {
 }
 
 pub(crate) const fn signed_size(message_bytes: usize) -> usize {
-    message_bytes.saturating_add(SIGNATURE_OVERHEAD_BYTES)
+    message_bytes + SIGNATURE_OVERHEAD_BYTES
 }
 
 /// The kind is checked before the key is read, so a seed of the wrong length is
@@ -126,8 +125,8 @@ mod tests {
 
     #[test]
     fn a_seed_of_the_wrong_length_is_refused_by_its_length() {
-        for length in [0usize, 31, 33, 64] {
-            let key = seed_key(&vec![7u8; length]);
+        for length in [0, 31, 33, 64] {
+            let key = seed_key(&vec![7; length]);
             let error = Ed25519Key::from_key_material(&key).expect_err("wrong length");
             assert!(
                 matches!(key_failure(&error, &key), SolanaError::WrongKeyLength { got } if got == length),
@@ -140,7 +139,7 @@ mod tests {
     fn the_packet_limit_is_the_protocol_one_and_is_checked_by_size() {
         assert_eq!(MAX_TRANSACTION_BYTES, 1232);
         check_size(MAX_TRANSACTION_BYTES).unwrap();
-        let error = check_size(MAX_TRANSACTION_BYTES.saturating_add(1)).expect_err("too large");
+        let error = check_size(MAX_TRANSACTION_BYTES + 1).expect_err("too large");
         assert!(matches!(error, SolanaError::TransactionTooLarge { .. }), "{error:?}");
         assert_eq!(signed_size(100), 165);
     }

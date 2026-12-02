@@ -19,7 +19,9 @@ impl EndpointLabel {
     /// Strips path, query, and fragment before removing userinfo. Searching for `@` first
     /// could mistake an API key in the query for part of the host.
     pub fn new(scheme: &str, after_scheme: &str, port: Option<u16>) -> Self {
-        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or(after_scheme);
+        let authority = after_scheme
+            .split_once(['/', '?', '#'])
+            .map_or(after_scheme, |(authority, _)| authority);
         let bare = authority.rsplit_once('@').map_or(authority, |(_, rest)| rest);
         Self {
             scheme: scheme.trim().to_ascii_lowercase(),

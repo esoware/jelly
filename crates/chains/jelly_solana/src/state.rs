@@ -82,14 +82,14 @@ impl SendsWire {
     /// Only sends handed to an endpoint are written, because a signed but unbroadcast
     /// build means nothing after a restart. `sending` is written as sent before it's
     /// marked so.
-    fn encode(pending: &[Tracked], sending: Option<&str>) -> Result<Vec<u8>, SolanaError> {
+    fn encode(pending: &[Tracked], sending: Option<&str>) -> Vec<u8> {
         let pending = pending
             .iter()
             .filter(|entry| entry.is_sent || Some(entry.signature.as_str()) == sending)
             .map(|entry| Tracked { is_sent: true, ..entry.clone() })
             .collect();
         let wire = Self { version: SENDS_VERSION, pending };
-        serde_json::to_vec(&wire).map_err(|_| SolanaError::Encode { what: "sends in flight" })
+        serde_json::to_vec(&wire).expect("sends in flight are plain json")
     }
 
     fn decode(bytes: &[u8]) -> Option<Vec<Tracked>> {
@@ -280,7 +280,7 @@ impl States {
             .map(|(id, state)| (*id, SendsWire::encode(&state.pending, Some(signature))));
         let Some((address_id, bytes)) = composed else { return Ok(None) };
         self.cursors
-            .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes?))
+            .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes))
             .await
             .map_err(SolanaError::Cursor)?;
         if let Some(state) = self.map.lock().get_mut(&address_id) {
@@ -310,7 +310,7 @@ impl States {
                 let attempts = state.first_attempts.entry(signature.to_owned()).or_default();
                 let is_alone = !is_already_sent && attempts.outstanding == 0;
                 attempts.is_overlapped |= attempts.outstanding > 0;
-                attempts.outstanding = attempts.outstanding.saturating_add(1);
+                attempts.outstanding += 1;
                 (Some(address_id), is_alone)
             }
         };
@@ -393,8 +393,7 @@ impl States {
         }) else {
             return Ok(());
         };
-        let bytes = serde_json::to_vec(&snapshot)
-            .map_err(|_| SolanaError::Encode { what: "scan cursor" })?;
+        let bytes = serde_json::to_vec(&snapshot).expect("a scan cursor is plain json");
         self.cursors
             .advance(CursorScope::Address(address_id), SCAN_STREAM, CursorBytes::new(bytes))
             .await
@@ -417,7 +416,7 @@ impl States {
         else {
             return Ok(());
         };
-        let bytes = SendsWire::encode(&snapshot, None)?;
+        let bytes = SendsWire::encode(&snapshot, None);
         self.cursors
             .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes))
             .await
@@ -455,7 +454,7 @@ impl Drop for FirstAttempt<'_> {
         let mut map = self.states.map.lock();
         let Some(state) = map.get_mut(&address_id) else { return };
         let Some(attempts) = state.first_attempts.get_mut(&self.signature) else { return };
-        attempts.outstanding = attempts.outstanding.saturating_sub(1);
+        attempts.outstanding -= 1;
         if attempts.outstanding == 0 {
             state.first_attempts.remove(&self.signature);
         }

@@ -8,10 +8,9 @@ use crate::common::{self, record};
 
 #[tokio::test]
 async fn one_batch_commits_records_balances_and_progress_together() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "batch").await.unwrap();
-    let address =
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qbatch").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "batch").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qbatch").await;
     let stream = ScanStream::BitcoinElectrumStatus;
 
     let batch = SyncBatch {
@@ -33,14 +32,14 @@ async fn one_batch_commits_records_balances_and_progress_together() {
     assert_eq!(harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.len(), 1);
     assert_eq!(harness.store.list_balances(wallet.id).await.unwrap().len(), 1);
     assert_eq!(
-        common::scan(&harness.store, address.id, stream).await.unwrap(),
+        common::scan(&harness.store, address.id, stream).await,
         Some(b"height:800000".to_vec())
     );
 }
 
 #[tokio::test]
 async fn an_empty_batch_is_empty_and_applies() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     assert!(SyncBatch::default().is_empty());
     let writes = harness.store.apply_sync_batch(SyncBatch::default()).await.unwrap();
     assert!(writes.is_empty());
@@ -48,10 +47,9 @@ async fn an_empty_batch_is_empty_and_applies() {
 
 #[tokio::test]
 async fn a_batch_that_names_a_missing_address_writes_nothing_at_all() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "atomic").await.unwrap();
-    let address =
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qatomic").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "atomic").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qatomic").await;
     let stream = ScanStream::BitcoinElectrumStatus;
 
     let batch = SyncBatch {
@@ -67,19 +65,18 @@ async fn a_batch_that_names_a_missing_address_writes_nothing_at_all() {
     assert!(matches!(error, StoreError::NotFound { entity: "address", .. }), "{error:?}");
 
     assert!(harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.is_empty());
-    assert_eq!(common::scan(&harness.store, address.id, stream).await.unwrap(), None);
+    assert_eq!(common::scan(&harness.store, address.id, stream).await, None);
 }
 
 #[tokio::test]
 async fn a_late_batch_for_a_deleted_address_never_lands_on_a_later_address() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "reuse").await.unwrap();
-    common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xkept").await.unwrap();
-    let deleted =
-        common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xdeleted").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "reuse").await;
+    common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xkept").await;
+    let deleted = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xdeleted").await;
     harness.store.delete_address(deleted.id).await.unwrap();
     let successor =
-        common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xsuccessor").await.unwrap();
+        common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xsuccessor").await;
 
     // A sync pass that started before the delete reports this at its end.
     let stream = ScanStream::EvmLogScan;
@@ -123,7 +120,7 @@ async fn a_late_batch_for_a_deleted_address_never_lands_on_a_later_address() {
         id = deleted.id,
     );
     assert_eq!(
-        common::scan(&harness.store, successor.id, stream).await.unwrap(),
+        common::scan(&harness.store, successor.id, stream).await,
         None,
         "expected the new address to start its scan from the beginning, but it inherited the \
          deleted address's progress"
@@ -132,10 +129,9 @@ async fn a_late_batch_for_a_deleted_address_never_lands_on_a_later_address() {
 
 #[tokio::test]
 async fn a_failed_scope_rolls_back_a_batch_applied_inside_it() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "crash").await.unwrap();
-    let address =
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qcrash").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "crash").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qcrash").await;
     let stream = ScanStream::BitcoinElectrumStatus;
     let address_id = address.id;
 
@@ -160,5 +156,5 @@ async fn a_failed_scope_rolls_back_a_batch_applied_inside_it() {
     assert!(matches!(error, StoreError::Internal { .. }), "{error:?}");
 
     assert!(harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.is_empty());
-    assert_eq!(common::scan(&harness.store, address.id, stream).await.unwrap(), None);
+    assert_eq!(common::scan(&harness.store, address.id, stream).await, None);
 }

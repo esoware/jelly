@@ -3,6 +3,7 @@ import { createContext, use } from "react"
 import type { ReactNode } from "react"
 
 import { appendClassName } from "@/lib/class-name.ts"
+import { frost } from "@/ui/frost.ts"
 import { Icon } from "@/ui/icon.tsx"
 import {
   ItemDetails,
@@ -102,6 +103,7 @@ export function SelectPopup({ shouldMatchAnchor = false, children }: SelectPopup
         alignItemWithTrigger={false}
       >
         <BaseSelect.Popup
+          ref={frost}
           className={`${POPUP_LIST_CLASSES} ${shouldMatchAnchor ? "w-(--anchor-width)" : ""}`}
         >
           <BaseSelect.List>{children}</BaseSelect.List>

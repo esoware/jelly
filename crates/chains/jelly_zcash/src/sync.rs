@@ -106,7 +106,7 @@ impl Pass<'_> {
                 }
                 match self.record(txid, &entry.address, &mut cache).await {
                     Ok(Some(record)) => {
-                        fetched_count = fetched_count.saturating_add(1);
+                        fetched_count += 1;
                         record
                     }
                     Ok(None) => {
@@ -184,7 +184,7 @@ impl Pass<'_> {
                     let output = previous
                         .tx
                         .transparent_bundle()
-                        .and_then(|bundle| bundle.vout.get(usize::try_from(point.n()).ok()?))
+                        .and_then(|bundle| bundle.vout.get(point.n() as usize))
                         .ok_or(ZcashError::Protocol)?
                         .clone();
                     self.fetched_previous_outputs.insert(point.clone(), output.clone());

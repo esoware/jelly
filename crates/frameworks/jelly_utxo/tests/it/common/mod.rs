@@ -1,13 +1,10 @@
-//! Helpers return `Fallible` instead of panicking, so a broken fixture says what was
-//! wrong.
+//! The adapter suites drive the shipped adapter over an in-memory Electrum server.
 //!
-//! The adapter suites drive the shipped adapter over an in-memory Electrum server that
-//! speaks the real wire protocol, so framing, batching, failover, the chain guard, and
-//! cursor routing all run as they would over a socket. The guard checks each table's
-//! real block zero and checkpoint.
+//! The server speaks the real wire protocol, so framing, batching, failover, the chain
+//! guard, and cursor routing all run as they would over a socket. The guard checks each
+//! table's real block zero and checkpoint.
 
 use std::collections::BTreeMap;
-use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -39,8 +36,6 @@ use jelly_utxo::{
     },
 };
 use serde_json::Value;
-
-pub(crate) type Fallible<T> = Result<T, Box<dyn Error>>;
 
 /// A tip deep enough that no confirmation filter drops a fixture coin.
 pub(crate) const TIP: u32 = 800_000;
@@ -103,7 +98,7 @@ pub(crate) fn quoted(text: &str) -> String {
 }
 
 /// The chain's recorded addresses, from `tests/vectors/<chain>/addresses.json`.
-pub(crate) fn address_vectors(params: &UtxoParams) -> Fallible<Value> {
+pub(crate) fn address_vectors(params: &UtxoParams) -> Value {
     let text = match params.chain {
         ChainId::Bitcoin => include_str!("../../vectors/bitcoin/addresses.json"),
         ChainId::Litecoin => include_str!("../../vectors/litecoin/addresses.json"),
@@ -121,27 +116,27 @@ pub(crate) fn address_vectors(params: &UtxoParams) -> Fallible<Value> {
         | ChainId::Tron
         | ChainId::Xrp
         | ChainId::Ton
-        | ChainId::Monero) => return Err(format!("{other} has no utxo table").into()),
+        | ChainId::Monero) => panic!("{other} has no utxo table"),
     };
-    Ok(serde_json::from_str(text)?)
+    serde_json::from_str(text).expect("the address vectors parse")
 }
 
 /// The chain's recorded fee answers and the rates they produce, from
 /// `tests/vectors/<chain>/fee_rates.json`. Only an auctioned chain reads a market.
-pub(crate) fn fee_rate_vectors(params: &UtxoParams) -> Fallible<Value> {
+pub(crate) fn fee_rate_vectors(params: &UtxoParams) -> Value {
     let text = if params.chain == ChainId::Litecoin {
         include_str!("../../vectors/litecoin/fee_rates.json")
     } else {
         include_str!("../../vectors/bitcoin/fee_rates.json")
     };
-    Ok(serde_json::from_str(text)?)
+    serde_json::from_str(text).expect("the fee rate vectors parse")
 }
 
 /// The market an auctioned table prices from.
-pub(crate) fn auction(params: &UtxoParams) -> Fallible<Auction> {
+pub(crate) fn auction(params: &UtxoParams) -> Auction {
     match params.fee_market {
-        FeeMarket::Auction(auction) => Ok(auction),
-        FeeMarket::Flat => Err(format!("{} has a flat fee market", params.chain).into()),
+        FeeMarket::Auction(auction) => auction,
+        FeeMarket::Flat => panic!("{} has a flat fee market", params.chain),
     }
 }
 
@@ -155,30 +150,30 @@ pub(crate) fn kind_of(params: &UtxoParams) -> ScriptKind {
     }
 }
 
-pub(crate) fn header_vector(name: &str) -> Fallible<String> {
-    let file: Value = serde_json::from_str(HEADERS)?;
-    Ok(text(&file, name))
+pub(crate) fn header_vector(name: &str) -> String {
+    let file: Value = serde_json::from_str(HEADERS).expect("the header vectors parse");
+    text(&file, name)
 }
 
 pub(crate) fn rows(value: &Value, pointer: &str) -> Vec<Value> {
-    value.pointer(pointer).and_then(Value::as_array).cloned().unwrap_or_default()
+    value.pointer(pointer).and_then(Value::as_array).cloned().unwrap_or_else(|| panic!("{pointer}"))
 }
 
 pub(crate) fn text(value: &Value, key: &str) -> String {
-    value.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
+    value[key].as_str().unwrap_or_else(|| panic!("{key} is not text")).to_owned()
 }
 
 pub(crate) fn number(value: &Value, key: &str) -> u64 {
-    value.get(key).and_then(Value::as_u64).unwrap_or_default()
+    value[key].as_u64().unwrap_or_else(|| panic!("{key} is not a number"))
 }
 
 /// The spec of the chain crate `params` comes from.
-pub(crate) fn spec(params: &UtxoParams) -> Fallible<&'static ChainSpec> {
+pub(crate) fn spec(params: &UtxoParams) -> &'static ChainSpec {
     match params.chain {
-        ChainId::Bitcoin => Ok(&jelly_bitcoin::SPEC),
-        ChainId::Litecoin => Ok(&jelly_litecoin::SPEC),
-        ChainId::BitcoinCash => Ok(&jelly_bitcoin_cash::SPEC),
-        ChainId::Dogecoin => Ok(&jelly_dogecoin::SPEC),
+        ChainId::Bitcoin => &jelly_bitcoin::SPEC,
+        ChainId::Litecoin => &jelly_litecoin::SPEC,
+        ChainId::BitcoinCash => &jelly_bitcoin_cash::SPEC,
+        ChainId::Dogecoin => &jelly_dogecoin::SPEC,
         other @ (ChainId::Zcash
         | ChainId::Ethereum
         | ChainId::Arbitrum
@@ -191,7 +186,7 @@ pub(crate) fn spec(params: &UtxoParams) -> Fallible<&'static ChainSpec> {
         | ChainId::Tron
         | ChainId::Xrp
         | ChainId::Ton
-        | ChainId::Monero) => Err(format!("{other} has no utxo table").into()),
+        | ChainId::Monero) => panic!("{other} has no utxo table"),
     }
 }
 
@@ -200,7 +195,7 @@ pub(crate) fn genesis_header(params: &UtxoParams) -> String {
     if params.chain == ChainId::Litecoin {
         LITECOIN_BLOCK_ZERO_HEADER.to_owned()
     } else if params.chain == ChainId::Dogecoin {
-        header_vector("dogecoin0").unwrap_or_default()
+        header_vector("dogecoin0")
     } else {
         bitcoin_genesis_header()
     }
@@ -210,13 +205,14 @@ pub(crate) fn genesis_header(params: &UtxoParams) -> String {
 /// table that names one.
 pub(crate) fn checkpoint_header(params: &UtxoParams) -> Option<String> {
     params.checkpoint?;
-    if params.chain == ChainId::BitcoinCash {
-        header_vector("bitcoinCash840000").ok()
+    let name = if params.chain == ChainId::BitcoinCash {
+        "bitcoinCash840000"
     } else if params.chain == ChainId::Litecoin {
-        header_vector("litecoin2520000").ok()
+        "litecoin2520000"
     } else {
-        header_vector("bitcoin840000").ok()
-    }
+        "bitcoin840000"
+    };
+    Some(header_vector(name))
 }
 
 pub(crate) fn watched(params: &UtxoParams, id: i64, address: &str) -> WatchedAddress {
@@ -245,16 +241,16 @@ pub(crate) fn at(rate: FeeRate) -> FeeSelection {
 }
 
 /// What the build of `tx` decided, read back off its payload.
-pub(crate) fn payload(tx: &UnsignedTx) -> Fallible<DecodedPayload> {
-    Ok(decode_payload(tx.payload.as_bytes())?)
+pub(crate) fn payload(tx: &UnsignedTx) -> DecodedPayload {
+    decode_payload(tx.payload.as_bytes())
 }
 
 /// The rate a quote settled on, read back out of its custom fee.
-pub(crate) fn quoted_rate(quote: &FeeQuote) -> Fallible<FeeRate> {
+pub(crate) fn quoted_rate(quote: &FeeQuote) -> FeeRate {
     let Some(FeeSelection::Rate { rate: ref sat_per_vb }) = quote.custom else {
-        return Err(format!("{:?} is not a utxo fee", quote.custom).into());
+        panic!("{:?} is not a utxo fee", quote.custom);
     };
-    Ok(FeeRate::parse_sat_per_vb(sat_per_vb)?)
+    FeeRate::parse_sat_per_vb(sat_per_vb).expect("a quoted rate parses")
 }
 
 /// A fee service that names the same rate at every level.
@@ -356,13 +352,13 @@ pub(crate) struct Harness {
 }
 
 impl Harness {
-    pub(crate) fn new(setup: Setup) -> Fallible<Self> {
+    pub(crate) fn new(setup: Setup) -> Self {
         Self::over(setup, Arc::new(MemoryCursorStore::new()))
     }
 
     /// A harness over cursors an earlier one wrote, modeling a later session of the
     /// same wallet.
-    pub(crate) fn over(setup: Setup, cursors: Arc<MemoryCursorStore>) -> Fallible<Self> {
+    pub(crate) fn over(setup: Setup, cursors: Arc<MemoryCursorStore>) -> Self {
         Self::with_store(setup, Arc::<MemoryCursorStore>::clone(&cursors), cursors)
     }
 
@@ -370,7 +366,7 @@ impl Harness {
         setup: Setup,
         cursors: Arc<MemoryCursorStore>,
         store: Arc<dyn CursorStore>,
-    ) -> Fallible<Self> {
+    ) -> Self {
         let params = setup.params;
         let clock = Arc::new(FakeClock::default());
         let as_clock: Arc<dyn Clock> = Arc::<FakeClock>::clone(&clock);
@@ -386,7 +382,7 @@ impl Harness {
         chain.server.on(Method::BlockHeader, Answer::Each(proof));
         chain.server.always(
             Method::ServerFeatures,
-            Answer::Result(format!(r#"{{"genesis_hash":"{}"}}"#, header_hash(&setup.genesis_hex)?)),
+            Answer::Result(format!(r#"{{"genesis_hash":"{}"}}"#, header_hash(&setup.genesis_hex))),
         );
         // Standing answers, because a failed call would put the endpoint in a cooldown
         // the frozen clock never leaves. A test that wants a different reading
@@ -398,18 +394,20 @@ impl Harness {
         // the endpoint be refused.
         let connector = Arc::new(chain.server.connector(params.electrum_chain()));
         let runtime = NetRuntime::with_pacing(Arc::clone(&as_clock), PacerPolicy::UNTHROTTLED);
-        let endpoint = Endpoint::parse(params.chain, Transport::ElectrumSsl, ENDPOINT_URL)?;
+        let endpoint = Endpoint::parse(params.chain, Transport::ElectrumSsl, ENDPOINT_URL)
+            .expect("the fake endpoint parses");
         let pool: Arc<Pool<ElectrumClient>> =
             Arc::new(runtime.pool(params.chain, Transport::ElectrumSsl, connector, vec![endpoint]));
 
-        Ok(Self {
+        Self {
             params,
-            adapter: UtxoAdapter::new(&params, pool, store, as_clock, setup.fees)?,
+            adapter: UtxoAdapter::new(&params, pool, store, as_clock, setup.fees)
+                .expect("the pool serves the table's chain"),
             chain,
             cursors,
             clock,
             events: FakeEventSink::new(),
-        })
+        }
     }
 
     /// A deadline that never expires while the fake clock stands still.
@@ -439,8 +437,8 @@ impl Harness {
         request(&self.params, to, amount, sat_per_vb)
     }
 
-    pub(crate) fn key(&self, kind: ScriptKind, seed: u8) -> Fallible<TestKey> {
-        Ok(test_key(&self.params, kind, seed)?)
+    pub(crate) fn key(&self, kind: ScriptKind, seed: u8) -> TestKey {
+        test_key(&self.params, kind, seed)
     }
 
     /// A standing answer for `method`, for every call and every batch element.
@@ -466,10 +464,10 @@ impl Harness {
 }
 
 /// The hash of a consensus-encoded header, as a server advertises it.
-fn header_hash(hex_text: &str) -> Fallible<String> {
-    let bytes = hex::decode(hex_text)?;
-    let header: Header = deserialize(&bytes)?;
-    Ok(header.block_hash().to_string())
+fn header_hash(hex_text: &str) -> String {
+    let header: Header =
+        deserialize(&hex::decode(hex_text).expect("a header is hex")).expect("a header decodes");
+    header.block_hash().to_string()
 }
 
 /// One address of ours, one stranger, and the two transactions that put coins on
@@ -489,15 +487,15 @@ pub(crate) struct Wallet {
 
 impl Wallet {
     /// A wallet holding one coin per entry of `values`, all on one address.
-    pub(crate) fn new(params: &UtxoParams, kind: ScriptKind, values: &[u64]) -> Fallible<Self> {
-        let ours = test_key(params, kind, 1)?;
-        let theirs = test_key(params, kind_of(params), 2)?;
-        let total: u64 = values.iter().copied().sum();
-        let funding = tx_paying(&[(theirs.script_pubkey(), total.saturating_add(10_000))]);
+    pub(crate) fn new(params: &UtxoParams, kind: ScriptKind, values: &[u64]) -> Self {
+        let ours = test_key(params, kind, 1);
+        let theirs = test_key(params, kind_of(params), 2);
+        let total: u64 = values.iter().sum();
+        let funding = tx_paying(&[(theirs.script_pubkey(), total + 10_000)]);
         let outputs: Vec<(ScriptBuf, u64)> =
             values.iter().map(|value| (ours.script_pubkey(), *value)).collect();
         let payment = tx_spending(&funding, 0, &outputs);
-        Ok(Self { params: *params, ours, theirs, funding, payment, values: values.to_vec() })
+        Self { params: *params, ours, theirs, funding, payment, values: values.to_vec() }
     }
 
     pub(crate) fn address(&self) -> WatchedAddress {
@@ -505,14 +503,13 @@ impl Wallet {
     }
 
     pub(crate) fn total(&self) -> u64 {
-        self.values.iter().copied().sum()
+        self.values.iter().sum()
     }
 
     /// Every coin confirmed at [`MINED_AT`].
     pub(crate) fn ledger(&self) -> Ledger {
         let mut ledger = Ledger::new().known(&self.funding).confirmed(&self.payment, MINED_AT);
-        for (index, value) in self.values.iter().enumerate() {
-            let vout = u32::try_from(index).unwrap_or_default();
+        for (vout, value) in (0..).zip(&self.values) {
             ledger = ledger.unspent(&self.payment, vout, *value, MINED_AT);
         }
         ledger
@@ -545,7 +542,7 @@ impl Ledger {
 
     #[must_use]
     pub(crate) fn confirmed(mut self, tx: &Transaction, height: u32) -> Self {
-        self.history.push((tx.compute_txid(), i32::try_from(height).unwrap_or_default()));
+        self.history.push((tx.compute_txid(), history_height(height)));
         self.known.push(tx.clone());
         self
     }
@@ -554,7 +551,7 @@ impl Ledger {
     /// comes back shorter than the batch that asked for it.
     #[must_use]
     pub(crate) fn unfetchable(mut self, tx: &Transaction, height: u32) -> Self {
-        self.history.push((tx.compute_txid(), i32::try_from(height).unwrap_or_default()));
+        self.history.push((tx.compute_txid(), history_height(height)));
         self
     }
 
@@ -615,7 +612,7 @@ impl ScriptLedger {
             self.histories
                 .entry(key.script_pubkey())
                 .or_default()
-                .push((tx.compute_txid(), i32::try_from(height).unwrap_or_default()));
+                .push((tx.compute_txid(), history_height(height)));
         }
         self.known.push(tx.clone());
         self
@@ -624,9 +621,7 @@ impl ScriptLedger {
     /// Output `vout` of `tx`, unspent on the address it pays, mined at `height`.
     #[must_use]
     pub(crate) fn unspent(mut self, tx: &Transaction, vout: u32, height: u32) -> Self {
-        let Some(txout) = usize::try_from(vout).ok().and_then(|index| tx.output.get(index)) else {
-            return self;
-        };
+        let txout = &tx.output[vout as usize];
         self.unspents.entry(txout.script_pubkey.clone()).or_default().push((
             tx.compute_txid(),
             vout,
@@ -663,21 +658,22 @@ impl ScriptLedger {
 }
 
 /// An adapter that has run one pass over the standard ledger of `values`.
-pub(crate) async fn synced(
-    setup: Setup,
-    kind: ScriptKind,
-    values: &[u64],
-) -> Fallible<(Harness, Wallet)> {
+pub(crate) async fn synced(setup: Setup, kind: ScriptKind, values: &[u64]) -> (Harness, Wallet) {
     let params = setup.params;
-    let harness = Harness::new(setup)?;
-    let wallet = Wallet::new(&params, kind, values)?;
+    let harness = Harness::new(setup);
+    let wallet = Wallet::new(&params, kind, values);
     wallet.ledger().serve(&harness);
-    harness.watch(&[wallet.address()]).await?;
-    harness.sync().await?;
+    harness.watch(&[wallet.address()]).await.expect("the wallet's address is watchable");
+    harness.sync().await.expect("the first pass succeeds");
     harness.drain();
-    Ok((harness, wallet))
+    (harness, wallet)
 }
 
-pub(crate) fn decode(raw: &[u8]) -> Fallible<Transaction> {
-    Ok(deserialize(raw)?)
+pub(crate) fn decode(raw: &[u8]) -> Transaction {
+    deserialize(raw).expect("a signed transaction decodes")
+}
+
+/// The height a server's history names a mined transaction at.
+fn history_height(height: u32) -> i32 {
+    i32::try_from(height).expect("a block height fits in an i32")
 }

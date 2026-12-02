@@ -15,7 +15,7 @@ fn request(api_key: &str) -> BuildRequest {
 
 #[tokio::test]
 async fn the_shipped_endpoints_build_an_adapter_with_indexed_history_under_a_blank_key() {
-    let network = direct_network(&[ENTRY]).unwrap();
+    let network = direct_network(&[ENTRY]);
     let adapter = build(&network, &request("")).await.unwrap();
     assert_eq!(adapter.chain(), ChainId::Avalanche);
     assert!(adapter.fee_bump().is_some());
@@ -28,7 +28,7 @@ async fn the_shipped_endpoints_build_an_adapter_with_indexed_history_under_a_bla
 
 #[tokio::test]
 async fn an_etherscan_key_keeps_the_keyless_indexed_history() {
-    let network = direct_network(&[ENTRY]).unwrap();
+    let network = direct_network(&[ENTRY]);
     let adapter = build(&network, &request(" a-key ")).await.unwrap();
     let rendered = format!("{adapter:?}");
     assert!(rendered.contains("indexed_history: true"), "{rendered}");
@@ -37,7 +37,7 @@ async fn an_etherscan_key_keeps_the_keyless_indexed_history() {
 
 #[tokio::test]
 async fn a_probe_of_a_transport_the_chain_does_not_identify_asks_nothing() {
-    let network = direct_network(&[ENTRY]).unwrap();
+    let network = direct_network(&[ENTRY]);
     let endpoint = Endpoint::parse(
         ChainId::Avalanche,
         Transport::HistoryApi,

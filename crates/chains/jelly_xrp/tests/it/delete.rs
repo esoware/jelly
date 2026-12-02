@@ -15,7 +15,7 @@ const DELETED: &str = "rf2c74F1Z2BrvL1dV7WMHYo6Jyaw446Fre";
 #[tokio::test]
 async fn a_deletion_pays_out_everything_but_the_owner_reserve_it_burns_as_its_fee() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let quote = adapter.quote_fee(&deletion()).await.unwrap();
     assert_eq!(quote.fee.base_units(), 200_000, "the fee is the live owner reserve");
     assert_eq!(quote.max_amount.map(Amount::base_units), Some(9_800_000));
@@ -51,14 +51,10 @@ async fn a_deletion_pays_out_everything_but_the_owner_reserve_it_burns_as_its_fe
     assert_eq!(detail("Reserve to receive again").as_deref(), Some("1 XRP"));
     assert_eq!(detail("Account reserve"), None, "a deletion keeps no reserve back");
 
-    let signed = adapter.sign_tx(&tx, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     let blob = hex::encode_upper(signed.raw.as_bytes());
     assert!(blob.starts_with("12001522800000002400000007201B"), "an AccountDelete: {blob}");
-    assert_eq!(
-        blob.get(38..56),
-        Some("684000000000030D40"),
-        "no Amount, and the owner reserve as Fee"
-    );
+    assert_eq!(&blob[38..56], "684000000000030D40", "no Amount, and the owner reserve as Fee");
     adapter.broadcast(&signed).await.unwrap();
 }
 
@@ -66,7 +62,7 @@ async fn a_deletion_pays_out_everything_but_the_owner_reserve_it_burns_as_its_fe
 async fn the_deletion_fee_follows_the_server_and_an_absurd_or_unaffordable_one_is_refused() {
     let node = Node::new();
     node.state.lock().reserve_inc = 2_000_000;
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let quote = adapter.quote_fee(&deletion()).await.unwrap();
     assert_eq!(
         (quote.fee.base_units(), quote.max_amount.unwrap().base_units()),
@@ -87,7 +83,7 @@ async fn the_deletion_fee_follows_the_server_and_an_absurd_or_unaffordable_one_i
 
 #[tokio::test]
 async fn a_deletion_of_less_than_the_whole_balance_is_refused() {
-    let adapter = Node::new().adapter().await.unwrap();
+    let adapter = Node::new().adapter().await;
     let mut request = deletion();
     request.amount = SendAmount::Exact { value: Amount::from_base_units(1_000_000) };
     assert_refused(
@@ -100,7 +96,7 @@ async fn a_deletion_of_less_than_the_whole_balance_is_refused() {
 async fn a_deletion_pays_only_an_existing_recipient_that_accepts_it() {
     let node = Node::new();
     node.state.lock().recipient.is_funded = false;
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     assert_refused(
         &adapter.build_tx(&deletion()).await.unwrap_err(),
         "An account deletion can only pay an XRP account that already exists.",
@@ -126,7 +122,7 @@ async fn a_deletion_pays_only_an_existing_recipient_that_accepts_it() {
 async fn an_account_used_within_256_ledgers_is_too_new_to_delete() {
     let node = Node::new();
     node.state.lock().sender.sequence = 90_000_000 - 256;
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     assert_refused(
         &adapter.build_tx(&deletion()).await.unwrap_err(),
         "This XRP account is too new to delete. Try again in about 20 minutes.",
@@ -142,7 +138,7 @@ async fn an_account_that_owns_a_deletion_blocker_cannot_be_deleted() {
     node.state.lock().object_pages.push_back(json!({
         "account":OWNER,"validated":true,"account_objects":[line],
     }));
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let refusal = "This XRP account holds trust lines, escrows, payment channels, checks, or other objects that must be removed before it can be deleted.";
     assert_refused(&adapter.build_tx(&deletion()).await.unwrap_err(), refusal);
 
@@ -163,9 +159,9 @@ async fn an_account_that_owns_a_deletion_blocker_cannot_be_deleted() {
 #[tokio::test]
 async fn a_deletion_refused_with_a_tec_result_records_failed_with_the_fee_charged() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let tx = adapter.build_tx(&deletion()).await.unwrap();
-    let signed = adapter.sign_tx(&tx, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     node.state.lock().engine_result = String::from("tecHAS_OBLIGATIONS");
     adapter.broadcast(&signed).await.unwrap();
     let mut applied = transaction(signed.txid.value(), "tecHAS_OBLIGATIONS", 10_000_000, 9_800_000);
@@ -197,7 +193,7 @@ async fn a_deleted_account_reads_as_empty_and_its_history_is_still_read() {
         state.pages.push_back(json!({"account":DELETED,"validated":true,
             "ledger_index_min":32_570,"ledger_index_max":75_728_700,"transactions":[row]}));
     }
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let watched = WatchedAddressBuilder::new(2, ChainId::Xrp, DELETED).build();
     adapter.set_watch_set(&[watched]).await.unwrap();
     let sink = FakeEventSink::new();

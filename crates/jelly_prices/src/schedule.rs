@@ -36,39 +36,35 @@ impl Schedule {
 
     pub(crate) fn next_delay(&mut self, report: PassReport) -> Duration {
         if report.is_failure() {
-            self.failures = self.failures.saturating_add(1);
+            self.failures += 1;
             let span = self.backoff_span();
-            let jittered = BACKOFF_FLOOR.saturating_add(self.uniform(span));
+            let jittered = BACKOFF_FLOOR + self.uniform(span);
             return report.retry_after.map_or(jittered, |asked| asked.max(jittered));
         }
         self.failures = 0;
-        let span = POLL_INTERVAL.checked_div(4).unwrap_or(Duration::ZERO);
-        POLL_INTERVAL.saturating_add(self.uniform(span))
+        POLL_INTERVAL + self.uniform(POLL_INTERVAL / 4)
     }
 
     /// How far above the floor a backoff may be drawn, so that the longest wait
     /// is the ceiling exactly and the shortest is the floor exactly.
     fn backoff_span(&self) -> Duration {
-        let shift = self.failures.min(MAX_SHIFT);
-        let step = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
-        let top_millis = duration_millis(BACKOFF_FLOOR).saturating_mul(step);
-        Duration::from_millis(top_millis).min(BACKOFF_CEILING).saturating_sub(BACKOFF_FLOOR)
+        let top = BACKOFF_FLOOR * (1 << self.failures.min(MAX_SHIFT));
+        top.min(BACKOFF_CEILING).saturating_sub(BACKOFF_FLOOR)
     }
 
     /// Uniform in `[0, span]`. This generator only schedules requests and never
     /// draws key material.
     fn uniform(&mut self, span: Duration) -> Duration {
-        let bound_millis = duration_millis(span).saturating_add(1);
-        Duration::from_millis(self.next_u64().checked_rem(bound_millis).unwrap_or(0))
+        Duration::from_millis(self.next_u64() % (duration_millis(span) + 1))
     }
 
     /// `SplitMix64`.
     const fn next_u64(&mut self) -> u64 {
         self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.rng_state;
-        z = (z ^ z.wrapping_shr(30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ z.wrapping_shr(27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ z.wrapping_shr(31)
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 }
 
@@ -187,7 +183,6 @@ mod tests {
         let mut schedule = Schedule::new(17);
         let walk: Vec<Duration> =
             repeat_with(|| schedule.next_delay(answered())).take(16).collect();
-        let first = walk.first().copied().unwrap_or(Duration::ZERO);
-        assert!(walk.iter().any(|delay| *delay != first), "every pass was scheduled identically");
+        assert!(walk.iter().any(|delay| *delay != walk[0]), "every pass was scheduled identically");
     }
 }

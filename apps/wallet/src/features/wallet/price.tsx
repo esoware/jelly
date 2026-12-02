@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { Fragment, useId, useLayoutEffect, useRef, useState } from "react"
 import type { PointerEvent, ReactNode } from "react"
+import { createPortal } from "react-dom"
 
 import {
   AXIS_GAP_PX,
@@ -29,6 +30,7 @@ import { NONE, unixSecondsOf } from "@/lib/format.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { useFiatCurrency, useIsFiatStale, usePrice } from "@/store.ts"
 import { EmptyState } from "@/ui/empty-state.tsx"
+import { frost } from "@/ui/frost.ts"
 import { Panel, PanelHeader } from "@/ui/panel.tsx"
 import { Segmented } from "@/ui/segmented.tsx"
 import { Skeleton } from "@/ui/skeleton.tsx"
@@ -44,21 +46,30 @@ function riseColor(rise: number): string {
   return mixColors(FALLING_COLOR, RISING_COLOR, rise)
 }
 
+interface Hover {
+  x: number
+  left: number
+  top: number
+}
+
 interface ChartReadoutProps {
   x: number
   width: number
+  hover: Hover
   children: ReactNode
 }
 
-function ChartReadout({ x, width, children }: ChartReadoutProps) {
-  return (
+function ChartReadout({ x, width, hover, children }: ChartReadoutProps) {
+  return createPortal(
     <div
+      ref={frost}
       data-side={x > width / 2 ? "start" : "end"}
-      style={{ left: x }}
-      className="pointer-events-none absolute top-0 rounded-md overlay-sm px-2 py-1 text-caption whitespace-nowrap data-[side=end]:ml-3 data-[side=start]:-ml-3 data-[side=start]:-translate-x-full"
+      style={{ left: hover.left + x, top: hover.top }}
+      className="pointer-events-none fixed rounded-md overlay-sm px-2 py-1 text-caption whitespace-nowrap data-[side=end]:ml-3 data-[side=start]:-ml-3 data-[side=start]:-translate-x-full"
     >
       {children}
-    </div>
+    </div>,
+    document.body,
   )
 }
 
@@ -259,8 +270,9 @@ const OHLC_ROWS = [
   { label: "Close", pick: (candle: Candle) => candle.close },
 ] as const
 
-function pointerX(event: PointerEvent<SVGSVGElement>): number {
-  return event.clientX - event.currentTarget.getBoundingClientRect().left
+function hoverOf(event: PointerEvent<SVGSVGElement>): Hover {
+  const { left, top } = event.currentTarget.getBoundingClientRect()
+  return { x: event.clientX - left, left, top }
 }
 
 interface ChartPlotProps {
@@ -276,7 +288,7 @@ function ChartPlot({ asset, series, interval, width, height, isInteractive }: Ch
   const labelsRef = useRef<SVGGElement>(null)
   const clipId = useId()
   const [labelWidth, setLabelWidth] = useState(0)
-  const [hoveredX, setHoveredX] = useState<number | null>(null)
+  const [hover, setHover] = useState<Hover | null>(null)
 
   const plotSize = { width, height, labelWidth }
   const { target, shown: plot } = useMorph(
@@ -304,18 +316,18 @@ function ChartPlot({ asset, series, interval, width, height, isInteractive }: Ch
           y: shownYs.get(vertex.unixSecs) ?? vertex.y,
         }))
   const hoveredIndex =
-    !isInteractive || hoveredX === null || hoveredX < plot.bounds.left
+    !isInteractive || hover === null || hover.x < plot.bounds.left
       ? null
-      : nearestIndex(spots, hoveredX)
+      : nearestIndex(spots, hover.x)
   const hoveredSpot = hoveredIndex === null ? undefined : spots[hoveredIndex]
   const hoveredKey = hoveredIndex === null ? null : (target.candles[hoveredIndex]?.key ?? null)
   const clipPath = `url(#${clipId})`
 
-  function readout(spot: Spot, i: number): ReactNode {
+  function readout(spot: Spot, i: number, hovered: Hover): ReactNode {
     if (series.mode === "line") {
       const point = series.points[i]
       return point === undefined ? null : (
-        <ChartReadout x={spot.x} width={width}>
+        <ChartReadout x={spot.x} width={width} hover={hovered}>
           <p className="font-medium tabular-nums">
             {formatFiat(point.price, series.currency, { isPrice: true })}
           </p>
@@ -325,7 +337,7 @@ function ChartPlot({ asset, series, interval, width, height, isInteractive }: Ch
     }
     const candle = series.candles[i]
     return candle === undefined ? null : (
-      <ChartReadout x={spot.x} width={width}>
+      <ChartReadout x={spot.x} width={width} hover={hovered}>
         <p className="text-fg-muted">{formatChartTime(candle.openUnixSecs, interval)}</p>
         <dl className="grid grid-cols-[auto_auto] gap-x-3 tabular-nums">
           {OHLC_ROWS.map(({ label, pick }) => (
@@ -348,10 +360,13 @@ function ChartPlot({ asset, series, interval, width, height, isInteractive }: Ch
         height={height}
         className="block"
         onPointerMove={(event) => {
-          setHoveredX(pointerX(event))
+          setHover(hoverOf(event))
         }}
         onPointerLeave={() => {
-          setHoveredX(null)
+          setHover(null)
+        }}
+        onWheel={() => {
+          setHover(null)
         }}
       >
         <defs>
@@ -391,9 +406,9 @@ function ChartPlot({ asset, series, interval, width, height, isInteractive }: Ch
         </g>
       </svg>
 
-      {hoveredIndex === null || hoveredSpot === undefined
+      {hover === null || hoveredIndex === null || hoveredSpot === undefined
         ? null
-        : readout(hoveredSpot, hoveredIndex)}
+        : readout(hoveredSpot, hoveredIndex, hover)}
     </>
   )
 }
@@ -412,7 +427,7 @@ function PriceChart(props: PriceChartProps) {
   useLayoutEffect(() => {
     const frame = frameRef.current
     if (frame === null) {
-      return undefined
+      return
     }
     function measure(): void {
       if (frame !== null) {

@@ -8,7 +8,7 @@ import { patchSettings, settingCommands, settingKeys, settingQueries } from "@/q
 import { resetPrices } from "@/store.ts"
 import { Field } from "@/ui/field.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
-import { Select, SelectPopup, SelectItem, SelectTrigger } from "@/ui/select.tsx"
+import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Switch } from "@/ui/switch.tsx"
 import { CurrencyFlag } from "@/widgets/logos.tsx"
 

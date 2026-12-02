@@ -57,8 +57,7 @@ impl AddressCodec for UtxoCodec {
     fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
         let script = Script::from_bytes(script_pubkey);
         if let Some(version) = script.witness_version() {
-            let program = script_pubkey.get(2..)?;
-            return segwit::encode(self.hrp()?, Fe32::from(version), program).ok();
+            return segwit::encode(self.hrp()?, Fe32::from(version), &script_pubkey[2..]).ok();
         }
         Legacy::of(script).map(|legacy| self.base58.encode(legacy))
     }

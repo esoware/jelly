@@ -21,16 +21,10 @@ fn phrase_whitespace_and_case_are_normalized() {
 
 #[test]
 fn list_numbers_and_separators_are_not_words() {
-    let numbered: Vec<String> = TEST_PHRASE
-        .split(' ')
-        .enumerate()
-        .map(|(i, word)| format!("{}. {word}", i.saturating_add(1)))
-        .collect();
-    let glued: Vec<String> = TEST_PHRASE
-        .split(' ')
-        .enumerate()
-        .map(|(i, word)| format!("{}){word}", i.saturating_add(1)))
-        .collect();
+    let numbered: Vec<String> =
+        TEST_PHRASE.split(' ').enumerate().map(|(i, word)| format!("{}. {word}", i + 1)).collect();
+    let glued: Vec<String> =
+        TEST_PHRASE.split(' ').enumerate().map(|(i, word)| format!("{}){word}", i + 1)).collect();
     for phrase in [numbered.join("\n"), glued.join(" "), TEST_PHRASE.replace(' ', ", ")] {
         assert_eq!(
             Mnemonic::parse(&phrase).expect("the phrase parses").phrase().as_str(),
@@ -103,7 +97,7 @@ fn a_phrase_with_a_word_changed_decodes_to_different_entropy() {
     for position in 0..words.len() {
         for replacement in ["ability", "able", "zoo"] {
             let mut altered = words.clone();
-            let slot = altered.get_mut(position).expect("in range");
+            let slot = &mut altered[position];
             if *slot == replacement {
                 continue;
             }

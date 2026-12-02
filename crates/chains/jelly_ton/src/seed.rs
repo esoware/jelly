@@ -52,8 +52,8 @@ pub(crate) fn decode_ton_seed(
         return Err(KeyError::TonSeedWordCount { got: words.len() });
     }
     let phrase = Zeroizing::new(words.join(" "));
-    let mac = Hmac::<Sha512>::new_from_slice(phrase.as_bytes())
-        .map_err(|_| KeyError::internal("hmac key length"))?;
+    let mac =
+        Hmac::<Sha512>::new_from_slice(phrase.as_bytes()).expect("HMAC takes a key of any length");
     let passless = Zeroizing::new(<[u8; 64]>::from(mac.clone().finalize().into_bytes()));
     let is_basic = seed_version_byte(&passless, SEED_VERSION_SALT, SEED_VERSION_ROUNDS) == 0;
     let is_password_seed =
@@ -85,23 +85,24 @@ pub(crate) fn decode_ton_seed(
         }
         entropy
     };
-    let mut expanded = Zeroizing::new([0u8; 64]);
+    let mut expanded = Zeroizing::new([0; 64]);
     pbkdf2::pbkdf2_hmac::<Sha512>(
         entropy.as_slice(),
         DEFAULT_SEED_SALT,
         DEFAULT_SEED_ROUNDS,
         expanded.as_mut_slice(),
     );
-    Ok(Zeroizing::new(*expanded.first_chunk::<32>().ok_or(KeyError::internal("ton seed length"))?))
+    let mut seed = Zeroizing::new([0; 32]);
+    seed.copy_from_slice(&expanded[..32]);
+    Ok(seed)
 }
 
 /// The first byte of `PBKDF2-HMAC-SHA512(entropy, salt, rounds)`, which ton-crypto reads
 /// as the phrase's version.
 fn seed_version_byte(entropy: &[u8; 64], salt: &[u8], rounds: u32) -> u8 {
-    let mut version = Zeroizing::new([0u8; 64]);
+    let mut version = Zeroizing::new([0; 64]);
     pbkdf2::pbkdf2_hmac::<Sha512>(entropy, salt, rounds, version.as_mut_slice());
-    let [first, ..] = *version;
-    first
+    version[0]
 }
 
 #[cfg(test)]

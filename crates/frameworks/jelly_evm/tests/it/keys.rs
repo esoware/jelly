@@ -6,7 +6,7 @@ use jelly_evm::test_util::PAYEE;
 use jelly_keypair::test_util::{BIP84_WIF, TEST_PHRASE};
 use serde::Deserialize;
 
-use crate::common::{ENTRIES, Fallible};
+use crate::common::ENTRIES;
 
 const VECTORS_JSON: &str = include_str!("../vectors/addresses.json");
 const KEYSTORE_JSON: &str =
@@ -49,17 +49,17 @@ struct Keystore {
     scrypt: String,
 }
 
-fn vectors() -> Fallible<Vectors> {
-    Ok(serde_json::from_str(VECTORS_JSON)?)
+fn vectors() -> Vectors {
+    serde_json::from_str(VECTORS_JSON).expect("the address vectors are json")
 }
 
-fn keystore() -> Fallible<Keystore> {
-    Ok(serde_json::from_str(KEYSTORE_JSON)?)
+fn keystore() -> Keystore {
+    serde_json::from_str(KEYSTORE_JSON).expect("the keystore vectors are json")
 }
 
 #[test]
 fn a_raw_key_holds_its_published_address_and_exports_back_on_every_network() {
-    for row in &vectors().unwrap().raw {
+    for row in &vectors().raw {
         for entry in ENTRIES {
             let imported = entry.import_key(&row.secret, None).unwrap();
             assert_eq!(imported.named_script, None);
@@ -71,7 +71,7 @@ fn a_raw_key_holds_its_published_address_and_exports_back_on_every_network() {
 
 #[test]
 fn a_hex_key_reads_with_either_prefix_and_surrounding_space() {
-    for row in &vectors().unwrap().raw {
+    for row in &vectors().raw {
         for input in [
             format!("0x{}", row.secret),
             format!("0X{}", row.secret),
@@ -115,7 +115,7 @@ fn a_hex_key_outside_the_curve_order_is_refused() {
 
 #[test]
 fn a_script_type_or_another_curve_has_no_evm_address() {
-    let secret = &vectors().unwrap().raw[0].secret;
+    let secret = &vectors().raw[0].secret;
     let imported = BSC.import_key(secret, None).unwrap();
     let bsc = BSC.spec().chain;
     assert!(matches!(
@@ -136,7 +136,7 @@ fn a_script_type_or_another_curve_has_no_evm_address() {
 
 #[test]
 fn the_eip_55_examples_read_back_checksummed_on_every_network() {
-    for case in &vectors().unwrap().eip55 {
+    for case in &vectors().eip55 {
         let body = case.strip_prefix("0x").unwrap();
         for entry in ENTRIES {
             assert_eq!(entry.validate_address(case).unwrap().value(), case);
@@ -161,7 +161,7 @@ fn the_eip_55_examples_read_back_checksummed_on_every_network() {
 
 #[test]
 fn the_invalid_address_vectors_are_refused_on_every_network() {
-    let suite = vectors().unwrap();
+    let suite = vectors();
     for entry in ENTRIES {
         for case in &suite.invalid {
             assert!(
@@ -263,7 +263,7 @@ fn payment_uris_refuse_what_jelly_cannot_send() {
 
 #[test]
 fn a_keystore_imports_the_documented_key_and_address() {
-    let suite = keystore().unwrap();
+    let suite = keystore();
     let password = SecretText::new(suite.password.clone());
     let want = ETHEREUM.codec().validate(&suite.address).unwrap();
     for document in [&suite.pbkdf2, &suite.scrypt] {
@@ -293,7 +293,7 @@ fn a_keystore_is_named_and_asks_for_its_password_before_it_is_read() {
 
 #[test]
 fn a_keystore_asks_for_its_password_and_refuses_a_wrong_one() {
-    let suite = keystore().unwrap();
+    let suite = keystore();
     assert!(matches!(ETHEREUM.import_key(&suite.pbkdf2, None), Err(KeyError::PasswordRequired)));
     let wrong = SecretText::new(String::from("not the password"));
     assert!(matches!(

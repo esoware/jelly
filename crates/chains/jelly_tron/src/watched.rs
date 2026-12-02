@@ -38,7 +38,7 @@ mod tests {
         let watched =
             vec![WatchedAddressBuilder::new(7, CHAIN, format!(" {OWNER} ").as_str()).build()];
         let resolved = resolve(&watched).expect("it resolves");
-        let entry = resolved.first().expect("one entry");
+        let entry = &resolved[0];
         assert_eq!(entry.address_id, 7);
         assert_eq!(entry.address, OWNER);
         assert_eq!(entry.body.to_string(), OWNER);

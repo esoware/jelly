@@ -9,26 +9,26 @@ use jelly_solana::{Method, SolanaAdapter, SolanaConfig};
 use serde_json::json;
 
 use crate::common::{
-    self, Answer, FakeNode, Fallible, Harness, PEER, native, owner_key, request, statuses,
-    stock_usdc, usdc,
+    self, Answer, FakeNode, Harness, PEER, native, owner_key, request, statuses, stock_usdc, usdc,
 };
 
 /// Signs, sends, and leaves the outcome unknown, which is the state every case
 /// here starts from.
-async fn in_flight(harness: &Harness) -> Fallible<SignedTx> {
-    let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await?;
-    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()])?;
+async fn in_flight(harness: &Harness) -> SignedTx {
+    let unsigned =
+        harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.expect("it builds");
+    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).expect("the owner signs");
     harness.node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
-    harness.adapter.broadcast(&signed).await?;
+    harness.adapter.broadcast(&signed).await.expect("the node takes the bytes");
     harness.drain();
     harness.node.forget_calls();
-    Ok(signed)
+    signed
 }
 
 #[tokio::test]
 async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
     let node = FakeNode::new();
-    node.quiet().unwrap();
+    node.quiet();
     let cursors = Arc::new(ControlledCursorStore::default());
     let adapter = SolanaAdapter::builder(
         node,
@@ -56,8 +56,8 @@ async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
 
 #[tokio::test]
 async fn a_send_that_landed_is_reported_and_stops_being_followed() {
-    let harness = Harness::priced().await.unwrap();
-    let signed = in_flight(&harness).await.unwrap();
+    let harness = Harness::priced().await;
+    let signed = in_flight(&harness).await;
     harness.node.always(
         Method::GetSignatureStatuses,
         Answer::ok(&statuses(&[Some((common::SLOT - 5, "confirmed", false))])),
@@ -80,8 +80,8 @@ async fn a_send_that_landed_is_reported_and_stops_being_followed() {
 
 #[tokio::test]
 async fn a_send_that_landed_and_failed_is_reported_as_failed() {
-    let harness = Harness::priced().await.unwrap();
-    in_flight(&harness).await.unwrap();
+    let harness = Harness::priced().await;
+    in_flight(&harness).await;
     harness.node.always(
         Method::GetSignatureStatuses,
         Answer::ok(&statuses(&[Some((common::SLOT, "finalized", true))])),
@@ -97,8 +97,8 @@ async fn a_send_that_landed_and_failed_is_reported_as_failed() {
 
 #[tokio::test]
 async fn a_token_send_that_landed_and_failed_settles_its_own_row_and_reads_as_the_walk_does() {
-    let harness = Harness::priced().await.unwrap();
-    stock_usdc(&harness.node, 50_000_000, false).unwrap();
+    let harness = Harness::priced().await;
+    stock_usdc(&harness.node, 50_000_000, false);
     let unsigned = harness.adapter.build_tx(&request(PEER, usdc(), 1_000_000)).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
     harness.node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
@@ -132,8 +132,8 @@ async fn a_token_send_that_landed_and_failed_settles_its_own_row_and_reads_as_th
 
 #[tokio::test]
 async fn a_send_seen_only_as_processed_stays_pending_until_a_vote() {
-    let harness = Harness::priced().await.unwrap();
-    in_flight(&harness).await.unwrap();
+    let harness = Harness::priced().await;
+    in_flight(&harness).await;
     harness.node.always(
         Method::GetSignatureStatuses,
         Answer::ok(&statuses(&[Some((common::SLOT, "processed", false))])),
@@ -146,15 +146,15 @@ async fn a_send_seen_only_as_processed_stays_pending_until_a_vote() {
 
 #[tokio::test]
 async fn a_send_with_no_status_is_resent_while_its_window_is_open() {
-    let harness = Harness::priced().await.unwrap();
-    let signed = in_flight(&harness).await.unwrap();
+    let harness = Harness::priced().await;
+    let signed = in_flight(&harness).await;
     harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
     harness.node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
 
     harness.sync().await.unwrap();
     let sends = harness.node.calls_to(Method::SendTransaction);
     assert_eq!(sends.len(), 1, "one resend");
-    let call = sends.first().expect("a resend");
+    let call = &sends[0];
     assert!(call.contains(r#""skipPreflight":true"#), "{}", call.params);
     assert!(harness.records().is_empty(), "nothing has happened to report");
     assert_eq!(harness.adapter.in_flight(), 1);
@@ -162,8 +162,8 @@ async fn a_send_with_no_status_is_resent_while_its_window_is_open() {
 
 #[tokio::test]
 async fn a_send_whose_window_has_closed_is_reported_dead_with_no_fee() {
-    let harness = Harness::priced().await.unwrap();
-    in_flight(&harness).await.unwrap();
+    let harness = Harness::priced().await;
+    in_flight(&harness).await;
     harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
     harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT + 1)));
 
@@ -186,7 +186,7 @@ async fn a_send_whose_window_has_closed_is_reported_dead_with_no_fee() {
 #[tokio::test]
 async fn a_dead_send_is_left_untimed_when_the_clock_cannot_be_read() {
     let node = FakeNode::new();
-    node.priced().unwrap();
+    node.priced();
     let adapter = SolanaAdapter::builder(
         Arc::<FakeNode>::clone(&node),
         Arc::new(MemoryCursorStore::new()),
@@ -214,8 +214,8 @@ async fn a_dead_send_is_left_untimed_when_the_clock_cannot_be_read() {
 
 #[tokio::test]
 async fn the_window_is_judged_on_the_block_height_and_not_the_slot() {
-    let harness = Harness::priced().await.unwrap();
-    in_flight(&harness).await.unwrap();
+    let harness = Harness::priced().await;
+    in_flight(&harness).await;
     harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
     // The slot is far past the expiry height, but the block height is not.
     harness.node.always(Method::GetSlot, Answer::ok(&json!(common::EXPIRY_HEIGHT * 2)));
@@ -231,14 +231,14 @@ async fn a_send_is_followed_up_again_after_a_restart() {
     let cursors = Arc::new(MemoryCursorStore::new());
     let signature = {
         let harness = Harness::over(SolanaConfig::default(), Arc::clone(&cursors));
-        harness.node.priced().unwrap();
+        harness.node.priced();
         harness.watch_owner().await.unwrap();
-        let signed = in_flight(&harness).await.unwrap();
+        let signed = in_flight(&harness).await;
         signed.txid.value().to_owned()
     };
 
     let restarted = Harness::over(SolanaConfig::default(), cursors);
-    restarted.node.priced().unwrap();
+    restarted.node.priced();
     restarted.watch_owner().await.unwrap();
     assert_eq!(restarted.adapter.in_flight(), 1, "the send was read back in");
     restarted.node.always(
@@ -259,7 +259,7 @@ async fn a_build_that_was_never_sent_is_not_written_out() {
     let cursors = Arc::new(MemoryCursorStore::new());
     {
         let harness = Harness::over(SolanaConfig::default(), Arc::clone(&cursors));
-        harness.node.priced().unwrap();
+        harness.node.priced();
         harness.watch_owner().await.unwrap();
         let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
         harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
@@ -268,14 +268,14 @@ async fn a_build_that_was_never_sent_is_not_written_out() {
     }
 
     let restarted = Harness::over(SolanaConfig::default(), cursors);
-    restarted.node.priced().unwrap();
+    restarted.node.priced();
     restarted.watch_owner().await.unwrap();
     assert_eq!(restarted.adapter.in_flight(), 0);
 }
 
 #[tokio::test]
 async fn a_discarded_build_stops_being_followed() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
     assert_eq!(harness.adapter.in_flight(), 1);
@@ -290,7 +290,7 @@ async fn a_discarded_build_stops_being_followed() {
 
 #[tokio::test]
 async fn an_abandoned_build_ages_out_of_the_pending_set() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
     harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT + 1)));
@@ -355,9 +355,9 @@ mod endpoints {
     #[tokio::test]
     async fn an_endpoints_silence_is_judged_against_its_own_block_height() {
         let ahead = FakeNode::new();
-        ahead.priced().unwrap();
+        ahead.priced();
         let behind = FakeNode::new();
-        behind.priced().unwrap();
+        behind.priced();
         behind.always(Method::GetSlot, Answer::ok(&json!(BEHIND_SLOT)));
         behind.always(Method::GetBlockHeight, Answer::ok(&json!(BEHIND_HEIGHT)));
         behind.always(
@@ -399,8 +399,8 @@ mod endpoints {
 
 #[tokio::test]
 async fn an_address_that_leaves_the_watch_set_takes_its_sends_with_it() {
-    let harness = Harness::priced().await.unwrap();
-    in_flight(&harness).await.unwrap();
+    let harness = Harness::priced().await;
+    in_flight(&harness).await;
     assert_eq!(harness.adapter.in_flight(), 1);
     harness.watch(&[common::watched(8, common::RECORDED)]).await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 0);
@@ -408,8 +408,8 @@ async fn an_address_that_leaves_the_watch_set_takes_its_sends_with_it() {
 
 #[tokio::test]
 async fn unreadable_stored_sends_block_every_build_broadcast_and_pass() {
-    let original = Harness::priced().await.unwrap();
-    let signed = in_flight(&original).await.unwrap();
+    let original = Harness::priced().await;
+    let signed = in_flight(&original).await;
     for bytes in [
         b"not json".as_slice(),
         br#"{"version":99,"pending":[]}"#,
@@ -425,7 +425,7 @@ async fn unreadable_stored_sends_block_every_build_broadcast_and_pass() {
             .await
             .unwrap();
         let restarted = Harness::over(SolanaConfig::default(), Arc::clone(&cursors));
-        restarted.node.priced().unwrap();
+        restarted.node.priced();
         assert!(restarted.watch_owner().await.is_err());
         assert!(restarted.watch_owner().await.is_err());
         restarted.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap_err();

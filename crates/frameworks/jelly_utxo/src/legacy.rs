@@ -32,10 +32,10 @@ impl Legacy {
     pub fn of(script_pubkey: &Script) -> Option<Self> {
         let bytes = script_pubkey.as_bytes();
         if script_pubkey.is_p2pkh() {
-            let hash: [u8; 20] = bytes.get(3..23)?.try_into().ok()?;
+            let hash = bytes[3..23].try_into().expect("a P2PKH script holds a 20-byte hash");
             Some(Self::PubkeyHash(PubkeyHash::from_byte_array(hash)))
         } else if script_pubkey.is_p2sh() {
-            let hash: [u8; 20] = bytes.get(2..22)?.try_into().ok()?;
+            let hash = bytes[2..22].try_into().expect("a P2SH script holds a 20-byte hash");
             Some(Self::ScriptHash(ScriptHash::from_byte_array(hash)))
         } else {
             None
@@ -82,8 +82,7 @@ impl Base58Versions {
             Legacy::ScriptHash(hash) => (self.p2sh, hash.to_byte_array()),
         };
         let mut payload = [version; 21];
-        let [_, body @ ..] = &mut payload;
-        *body = hash;
+        payload[1..].copy_from_slice(&hash);
         base58::encode_check(&payload)
     }
 }

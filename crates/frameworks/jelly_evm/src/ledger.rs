@@ -212,7 +212,7 @@ impl Ledger {
             let candidate = entry.fee.replacement_floor()?;
             floor = Some(match floor {
                 None => candidate,
-                Some(current) => current.raised_to(candidate)?,
+                Some(current) => current.raised_to(candidate),
             });
         }
         Ok(floor)
@@ -676,7 +676,7 @@ mod tests {
     fn a_send_retired_without_a_receipt_leaves_its_nonce_spent() {
         let mut ledger = Ledger::new();
         let owner = address(1);
-        for (seed, nonce) in [(1u8, 5), (2, 6)] {
+        for (seed, nonce) in [(1, 5), (2, 6)] {
             ledger.record_signed(signed(owner, nonce, 1_000, seed));
             ledger.mark_sent(txid_of(seed));
         }

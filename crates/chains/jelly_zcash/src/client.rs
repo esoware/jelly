@@ -222,7 +222,7 @@ impl ZcashClient {
         if rows.len() > MAX_UNSPENT_ROWS {
             return Err(ZcashError::Protocol);
         }
-        let owned_script = script(address)?;
+        let owned_script = script(address);
         let mut cache = TxCache::new();
         let mut points = BTreeSet::new();
         let mut coins = Vec::with_capacity(rows.len());
@@ -232,10 +232,7 @@ impl ZcashClient {
             }
             let previous = self.tx(&row.txid, &mut cache).await?;
             let bundle = previous.tx.transparent_bundle().ok_or(ZcashError::Protocol)?;
-            let output = bundle
-                .vout
-                .get(usize::try_from(row.vout).map_err(|_| ZcashError::Protocol)?)
-                .ok_or(ZcashError::Protocol)?;
+            let output = bundle.vout.get(row.vout as usize).ok_or(ZcashError::Protocol)?;
             let value_zat = decimal_zat(&row.value)?;
             let is_key_hash = output.script_pubkey() == &owned_script;
             if (!is_key_hash && !is_pay_to_pubkey(output, address))
@@ -291,8 +288,7 @@ impl ZcashClient {
         let unique: BTreeSet<&str> = merged.txids.iter().map(String::as_str).collect();
         let expected =
             merged.txs.checked_add(merged.unconfirmed_txs).ok_or(ZcashError::Protocol)?;
-        if unique.len() != merged.txids.len() || u64::try_from(unique.len()).ok() != Some(expected)
-        {
+        if unique.len() != merged.txids.len() || unique.len() as u64 != expected {
             return Err(ZcashError::Protocol);
         }
         Ok(merged)

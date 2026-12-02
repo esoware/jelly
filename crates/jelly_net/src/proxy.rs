@@ -146,7 +146,7 @@ fn proxy_route(proxy: &ProxySetting) -> Result<Option<ProxyRoute>, NetError> {
     let Some(url) = named_url(proxy)? else {
         return Ok(system_proxy());
     };
-    route_of(&url).map(Some).ok_or_else(|| NetError::config(UNUSABLE, url::ParseError::EmptyHost))
+    Ok(Some(route_of(&url).expect("named_url passes only a host and a scheme route_of speaks")))
 }
 
 /// What [`ProxySetting::System`] resolves to for a raw socket. Only `ALL_PROXY` is read,
@@ -262,8 +262,7 @@ async fn socks5_connect(
         let too_long = |_| NetError::protocol(label, "the proxy credentials are too long");
         let username_length = u8::try_from(username.len()).map_err(too_long)?;
         let password_length = u8::try_from(password.len()).map_err(too_long)?;
-        let mut auth =
-            Vec::with_capacity(username.len().saturating_add(password.len()).saturating_add(3));
+        let mut auth = Vec::with_capacity(username.len() + password.len() + 3);
         auth.extend_from_slice(&[0x01, username_length]);
         auth.extend_from_slice(username);
         auth.push(password_length);
@@ -276,7 +275,7 @@ async fn socks5_connect(
         }
     }
 
-    let mut request = Vec::with_capacity(name.len().saturating_add(7));
+    let mut request = Vec::with_capacity(name.len() + 7);
     request.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, name_length]);
     request.extend_from_slice(name);
     request.extend_from_slice(&port.to_be_bytes());
@@ -289,13 +288,13 @@ async fn socks5_connect(
         return Err(NetError::protocol(label, "the proxy refused the connect request"));
     }
     let trailing = match address_type {
-        0x01 => 6usize,
-        0x04 => 18usize,
+        0x01 => 6,
+        0x04 => 18,
         0x03 => {
             let mut length_byte = [0u8; 1];
             read_exact(label, stream, &mut length_byte).await?;
             let [name_length] = length_byte;
-            usize::from(name_length).saturating_add(2)
+            usize::from(name_length) + 2
         }
         _ => {
             return Err(NetError::protocol(

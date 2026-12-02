@@ -104,11 +104,7 @@ export function formatFiat(
   return `${sign}${prefix}${formatAmount(magnitude, PRICE_DECIMALS, formatOptions)}`
 }
 
-const SECONDS_PER_MINUTE = 60
-
-const FRESH_MINUTES = 15
-
-const FRESH_SECONDS = FRESH_MINUTES * SECONDS_PER_MINUTE
+const FRESH_SECONDS = 15 * 60
 
 export const STALE_PRICE_NOTICE = "This value uses an outdated price."
 

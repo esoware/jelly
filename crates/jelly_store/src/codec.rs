@@ -127,7 +127,7 @@ mod tests {
             (0, "00000000000000000000000000000000"),
             (1, "00000000000000000000000000000001"),
             (u128::from(u64::MAX), "0000000000000000ffffffffffffffff"),
-            (u128::from(u64::MAX).saturating_add(1), "00000000000000010000000000000000"),
+            (u128::from(u64::MAX) + 1, "00000000000000010000000000000000"),
             (u128::MAX, "ffffffffffffffffffffffffffffffff"),
         ];
         for (value, expected) in cases {

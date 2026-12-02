@@ -21,13 +21,10 @@ pub fn keccak_address_bytes(pubkey: &[u8]) -> Result<[u8; 20], KeyError> {
 
 fn uncompressed_xy(pubkey: &[u8]) -> Result<[u8; 64], KeyError> {
     match pubkey.len() {
-        64 => pubkey.try_into().map_err(|_| KeyError::InvalidPublicKey),
+        64 => Ok(pubkey.try_into().expect("the length is 64")),
         // The prefix is checked here rather than by `PublicKey::from_slice`, which would
         // also accept the hybrid `0x06` and `0x07` encodings.
-        65 => match pubkey.split_first() {
-            Some((0x04, xy)) => xy.try_into().map_err(|_| KeyError::InvalidPublicKey),
-            _ => Err(KeyError::InvalidPublicKey),
-        },
+        65 if pubkey[0] == 0x04 => Ok(pubkey[1..].try_into().expect("64 bytes follow the prefix")),
         33 => {
             let [_, xy @ ..] = PublicKey::from_slice(pubkey)
                 .map_err(|_| KeyError::InvalidPublicKey)?

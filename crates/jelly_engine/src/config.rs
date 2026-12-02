@@ -49,7 +49,7 @@ impl EngineConfig {
     /// so an adapter that honors its deadline reports its own failure before the engine
     /// cuts it off, as long as `pass_grace` exceeds `Deadline::GRACE`.
     pub(crate) fn pass_watchdog(&self) -> Duration {
-        self.pass_budget.saturating_add(self.pass_grace.max(Duration::from_millis(1)))
+        self.pass_budget + self.pass_grace.max(Duration::from_millis(1))
     }
 
     /// Never zero, because a bounded channel of zero can't be built.

@@ -373,7 +373,7 @@ fn above_frontier<'page, T: Row>(rows: &'page [T], frontier: Option<&StreamCurso
             rows.iter().position(|row| cursor.is_caught_up(row.txid(), row.timestamp_millis()))
         })
         .unwrap_or(rows.len());
-    rows.get(..fresh_count).unwrap_or_default()
+    &rows[..fresh_count]
 }
 
 /// What a page whose first `fresh_count` rows were reported says about its
@@ -386,10 +386,10 @@ fn page_read<T: Row>(
 ) -> PageRead {
     let rows = page.data.as_slice();
     let is_unplaced = |row: &T| unplaced_txids.contains(row.txid());
-    let oldest_unplaced = rows.get(..fresh_count).unwrap_or_default().iter().rposition(is_unplaced);
+    let oldest_unplaced = rows[..fresh_count].iter().rposition(is_unplaced);
     let newest = match oldest_unplaced {
         None => rows.first(),
-        Some(index) => rows.iter().skip(index.saturating_add(1)).find(|row| !is_unplaced(row)),
+        Some(index) => rows[index + 1..].iter().find(|row| !is_unplaced(row)),
     };
     PageRead {
         row_count: rows.len(),

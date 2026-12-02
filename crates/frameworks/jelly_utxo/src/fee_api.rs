@@ -218,9 +218,9 @@ mod tests {
     fn the_recorded_litecoin_answers_read_as_their_recorded_rates() {
         let file: serde_json::Value =
             serde_json::from_str(include_str!("../tests/vectors/litecoin/fee_rates.json")).unwrap();
-        let row = |pointer: &str| file.pointer(pointer).cloned().unwrap_or_default();
+        let row = |pointer: &str| file.pointer(pointer).cloned().unwrap();
         let kwu = |value: &serde_json::Value, key: &str| {
-            FeeRate::from_sat_per_kwu(value.get(key).and_then(serde_json::Value::as_u64).unwrap())
+            FeeRate::from_sat_per_kwu(value[key].as_u64().unwrap())
         };
 
         let recommended = row("/recommended");

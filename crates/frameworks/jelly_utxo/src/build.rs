@@ -69,7 +69,7 @@ pub(crate) fn build_tx(
     request: &BuildRequest<'_>,
 ) -> Result<BuiltTx, UtxoError> {
     fee::check_relay_floor(params, request.fee_rate, request.relay_floor)?;
-    let change = request.sources.first().ok_or(UtxoError::payload("a build names no source"))?;
+    let change = &request.sources[0];
 
     if let SendAmount::Exact { value } = request.amount {
         let dust = params.dust_threshold(request.to_script);
@@ -170,12 +170,12 @@ mod tests {
     use crate::script::UtxoScript;
     use crate::select::Strategy;
     use crate::test_util::{BITCOIN, LITECOIN};
-    use crate::utxo::units;
+    use crate::utxo::{sum, units};
     use crate::weight::predict_weight;
 
     #[test]
     fn a_bitcoin_transaction_signals_replacement_and_carries_the_anti_fee_sniping_locktime() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
         let tx = built.payload.unsigned_tx();
 
@@ -189,7 +189,7 @@ mod tests {
     /// is still enforced.
     #[test]
     fn a_bitcoin_cash_transaction_signals_no_replacement_and_keeps_its_locktime() {
-        let scene = bitcoin_cash_scene().unwrap();
+        let scene = bitcoin_cash_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
         let tx = built.payload.unsigned_tx();
         assert_eq!(tx.lock_time.to_consensus_u32(), TIP);
@@ -200,11 +200,9 @@ mod tests {
     /// A coin that carries tokens is never an input, so a payment can't burn them.
     #[test]
     fn a_coin_that_carries_tokens_is_never_spent() {
-        let scene = bitcoin_cash_scene().unwrap();
+        let scene = bitcoin_cash_scene();
         let mut coins = scene.coins(&[200_000, 80_000]);
-        if let Some(first) = coins.first_mut() {
-            *first = first.clone().holding_tokens(true);
-        }
+        coins[0] = coins[0].clone().holding_tokens(true);
         let built = scene.build(Some(50_000), ONE_PER_VB, &coins).unwrap();
         assert_eq!(built.selection.inputs.len(), 1);
         assert!(built.selection.inputs.iter().all(|coin| !coin.has_tokens()));
@@ -218,13 +216,13 @@ mod tests {
 
     #[test]
     fn the_recipient_is_output_zero_and_the_change_comes_back_to_the_sender() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
         let outputs = &built.payload.unsigned_tx().output;
 
         assert_eq!(outputs.len(), 2);
-        let recipient = outputs.first().expect("a payment");
-        let change = outputs.get(1).expect("change");
+        let recipient = &outputs[0];
+        let change = &outputs[1];
         assert_eq!(recipient.script_pubkey, scene.theirs.script_pubkey());
         assert_eq!(recipient.value.to_sat(), 50_000);
         assert_eq!(change.script_pubkey, scene.ours.script_pubkey());
@@ -236,7 +234,7 @@ mod tests {
 
     #[test]
     fn every_input_of_the_payload_carries_the_output_it_spends() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let coins = scene.coins(&[80_000, 90_000]);
         let built = scene.build(Some(120_000), ONE_PER_VB, &coins).unwrap();
 
@@ -255,7 +253,7 @@ mod tests {
 
     #[test]
     fn building_is_deterministic() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let coins = scene.coins(&[70_000, 80_000, 90_000]);
         let first = scene.build(Some(100_000), ONE_PER_VB, &coins).unwrap();
         let second = scene.build(Some(100_000), ONE_PER_VB, &coins).unwrap();
@@ -266,10 +264,10 @@ mod tests {
     #[test]
     fn all_four_script_kinds_build_and_predict_their_own_weight() {
         for kind in UtxoScript::ALL {
-            let scene = scene(&BITCOIN, kind.into()).unwrap();
+            let scene = scene(&BITCOIN, kind.into());
             let coins = scene.coins(&[500_000]);
             let built = scene.build(Some(100_000), ONE_PER_VB, &coins).unwrap();
-            assert_eq!(built.payload.inputs().first().map(|input| input.script.kind()), Some(kind));
+            assert_eq!(built.payload.inputs()[0].script.kind(), kind);
             let expected = predict_weight(
                 [kind],
                 [scene.theirs.script().script_pubkey(), scene.ours.script().script_pubkey()],
@@ -281,7 +279,7 @@ mod tests {
 
     #[test]
     fn a_payment_below_the_dust_threshold_is_refused() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let coins = scene.coins(&[200_000]);
         assert!(matches!(scene.build(Some(293), ONE_PER_VB, &coins), Err(UtxoError::Dust { .. })));
         scene.build(Some(294), ONE_PER_VB, &coins).unwrap();
@@ -289,8 +287,8 @@ mod tests {
 
     #[test]
     fn litecoin_refuses_a_payment_bitcoin_would_have_allowed() {
-        let btc = bitcoin_scene().unwrap();
-        let ltc = litecoin_scene().unwrap();
+        let btc = bitcoin_scene();
+        let ltc = litecoin_scene();
         btc.build(Some(1_000), ONE_PER_VB, &btc.coins(&[200_000])).unwrap();
         assert!(matches!(
             ltc.build(Some(1_000), ONE_PER_VB, &ltc.coins(&[200_000])),
@@ -301,7 +299,7 @@ mod tests {
 
     #[test]
     fn a_rate_below_what_the_network_is_relaying_at_is_refused_before_anything_is_built() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let coins = scene.coins(&[200_000]);
         let mut request = scene.request(Some(50_000), ONE_PER_VB, &coins);
         request.relay_floor = TEN_PER_VB;
@@ -313,7 +311,7 @@ mod tests {
 
     #[test]
     fn a_fee_above_the_ceiling_is_refused_until_the_table_raises_it() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         // Every coin is worth spending at this rate, and the resulting fee is absurd.
         let coins: Vec<_> =
             (1..=40u8).map(|seed| confirmed(&scene.ours, seed, 10_000_000)).collect();
@@ -333,7 +331,7 @@ mod tests {
 
     #[test]
     fn a_send_max_spends_everything_and_makes_no_change() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let coins = scene.coins(&[70_000, 30_000]);
         let built = scene.build(None, ONE_PER_VB, &coins).unwrap();
 
@@ -341,15 +339,12 @@ mod tests {
         assert_eq!(built.selection.inputs.len(), 2);
         assert_eq!(built.payload.unsigned_tx().output.len(), 1);
         assert_eq!(built.selection.change, None);
-        assert_eq!(
-            built.selection.recipient_value.checked_add(built.payload.fee()),
-            Some(units(100_000))
-        );
+        assert_eq!(sum([built.selection.recipient_value, built.payload.fee()]), units(100_000));
     }
 
     #[test]
     fn a_tip_that_is_not_a_block_height_is_refused() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let coins = scene.coins(&[200_000]);
         let mut request = scene.request(Some(50_000), ONE_PER_VB, &coins);
         request.tip_height = 600_000_000;

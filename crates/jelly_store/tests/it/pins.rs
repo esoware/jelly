@@ -5,7 +5,7 @@ use crate::common;
 
 #[tokio::test]
 async fn a_host_keeps_one_pin_and_a_recorded_key_replaces_it() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     harness
         .store
         .put_pin(PinRow {
@@ -37,7 +37,7 @@ async fn a_host_keeps_one_pin_and_a_recorded_key_replaces_it() {
 
 #[tokio::test]
 async fn pins_on_every_chain_are_listed_together_in_chain_order() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     harness
         .store
         .put_pin(PinRow {

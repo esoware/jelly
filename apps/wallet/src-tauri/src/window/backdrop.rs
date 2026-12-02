@@ -5,9 +5,9 @@ use tauri::{App, AppHandle, Manager as _, WebviewWindow};
 
 use super::{CANVAS, TARGET, WindowBackdrop};
 
-// The canvas at 85% over the blur, no heavier than the page's veil over its own blurred
-// popups, since a whole window of blur reads fainter than a popup's. The layer applies it,
-// not the page, so the strip a resize uncovers before the page catches up is tinted too.
+// The canvas at 85% over the blur. The layer applies it, not the page, so the strip a resize
+// uncovers before the page catches up is tinted too, and so is what a popup shows through the
+// hole it cuts in the page.
 const BACKDROP_TINT: Tint = Tint { red: CANVAS.0, green: CANVAS.1, blue: CANVAS.2, alpha: 0xd9 };
 
 /// Blurs only while the setting asks for it and transparency effects are on, whether or

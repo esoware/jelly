@@ -79,7 +79,7 @@ impl Tracked {
 
 /// TRON timestamps are milliseconds, and a record's are seconds.
 pub(crate) const fn millis_to_secs(millis: i64) -> i64 {
-    millis.saturating_div(1_000)
+    millis / 1_000
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

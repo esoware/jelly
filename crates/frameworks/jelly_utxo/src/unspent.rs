@@ -120,8 +120,7 @@ pub(crate) fn verified_unspents(
             refuse(UnspentRefusal::NoFundingTransaction);
             continue;
         };
-        let index = usize::try_from(outpoint.vout).unwrap_or(usize::MAX);
-        let Some(txout) = tx.output.get(index) else {
+        let Some(txout) = tx.output.get(outpoint.vout as usize) else {
             refuse(UnspentRefusal::NoSuchOutput);
             continue;
         };
@@ -187,7 +186,7 @@ mod tests {
 
     #[test]
     fn a_server_that_lies_about_an_unspent_entry_is_caught() {
-        let received = received().unwrap();
+        let received = received();
         let txid = received.payment.compute_txid();
         let mut txs = BTreeMap::new();
         txs.insert(txid, received.payment.clone());
@@ -204,7 +203,7 @@ mod tests {
         let (kept, refused) =
             verified_unspents(from_ref(&honest), received.ours.script(), &[], &funding);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept.first().map(Utxo::value), Some(units(RECEIVED_SAT)));
+        assert_eq!(kept[0].value(), units(RECEIVED_SAT));
         assert!(refused.is_empty());
 
         let inflated = Unspent { value: bitcoin::Amount::from_sat(5_000_000), ..honest };
@@ -238,7 +237,7 @@ mod tests {
 
     #[test]
     fn an_outpoint_listed_twice_is_counted_once() {
-        let received = received().unwrap();
+        let received = received();
         let txid = received.payment.compute_txid();
         let mut txs = BTreeMap::new();
         txs.insert(txid, received.payment.clone());
@@ -257,7 +256,7 @@ mod tests {
         );
         assert_eq!(kept.len(), 1);
         assert_eq!(
-            Utxo::total(&kept).unwrap(),
+            Utxo::total(&kept),
             units(RECEIVED_SAT),
             "the balance is the coin, not two of it"
         );
@@ -269,11 +268,9 @@ mod tests {
 
     #[test]
     fn the_funding_transaction_says_which_coins_wait_to_mature() {
-        let received = received().unwrap();
+        let received = received();
         let mut coinbase = tx_paying(&[(received.ours.script_pubkey(), RECEIVED_SAT)]);
-        if let Some(txin) = coinbase.input.first_mut() {
-            txin.previous_output = OutPoint::null();
-        }
+        coinbase.input[0].previous_output = OutPoint::null();
         assert!(coinbase.is_coinbase());
         let hogex = tx_paying(&[
             (received.theirs.script_pubkey(), FUNDED_SAT),
@@ -350,13 +347,13 @@ mod tests {
         };
         let (kept, refused) = verified_unspents(from_ref(&listed), &script, &[], &on_bitcoin_cash);
         assert!(refused.is_empty(), "{refused:?}");
-        let coin = kept.first().expect("the coin");
+        let coin = &kept[0];
         assert!(coin.has_tokens());
         assert_eq!(coin.value(), units(file.value));
         assert!(!coin.is_selectable(&BITCOIN_CASH, 980_000), "tokens are never spent");
 
         let cursor = SyncCursor::new(None, &kept, &[], Vec::new());
-        let back = SyncCursor::decode(&cursor.encode().unwrap()).expect("it decodes");
+        let back = SyncCursor::decode(&cursor.encode()).expect("it decodes");
         assert_eq!(back.restore(&script), kept, "the flag survives a restart");
         let known = back.coins().to_vec();
         let (again, _) = verified_unspents(from_ref(&listed), &script, &known, &on_bitcoin_cash);
@@ -406,7 +403,7 @@ mod tests {
             .into_iter()
             .map(|vout| Unspent {
                 outpoint: OutPoint { txid, vout },
-                value: tx.output[usize::try_from(vout).unwrap()].value,
+                value: tx.output[vout as usize].value,
                 height: Some(600_000),
             })
             .collect();
@@ -425,13 +422,13 @@ mod tests {
         let held: Vec<(u32, bool)> =
             kept.iter().map(|coin| (coin.outpoint().vout, coin.has_tokens())).collect();
         assert_eq!(held, [(2, true), (3, false)]);
-        assert_eq!(Utxo::total(&kept).unwrap(), units(546 + 699_093), "both count");
+        assert_eq!(Utxo::total(&kept), units(546 + 699_093), "both count");
         assert!(
             kept.iter().all(|coin| coin.is_selectable(&BITCOIN_CASH, 700_000) != coin.has_tokens())
         );
 
         let cursor = SyncCursor::new(None, &kept, &[], Vec::new());
-        let back = SyncCursor::decode(&cursor.encode().unwrap()).expect("it decodes");
+        let back = SyncCursor::decode(&cursor.encode()).expect("it decodes");
         assert_eq!(back.restore(&script), kept, "the flag survives a restart");
 
         let without_slp = UtxoParams { has_slp_tokens: false, ..BITCOIN_CASH };
@@ -442,7 +439,7 @@ mod tests {
 
     #[test]
     fn a_mempool_output_is_unconfirmed_rather_than_at_height_zero() {
-        let received = received().unwrap();
+        let received = received();
         let txid = received.payment.compute_txid();
         let mut txs = BTreeMap::new();
         txs.insert(txid, received.payment.clone());
@@ -459,7 +456,7 @@ mod tests {
             &funding(&txs, &no_hogex, &prevouts, &received.ours),
         );
         assert!(refused.is_empty());
-        let coin = kept.first().expect("a coin");
+        let coin = &kept[0];
         assert_eq!(coin.height(), None);
         assert!(!coin.is_confirmed());
     }
@@ -469,7 +466,7 @@ mod tests {
     /// whose input the pass couldn't read, isn't.
     #[test]
     fn only_a_transaction_spending_the_wallets_own_coins_makes_trusted_change() {
-        let received = received().unwrap();
+        let received = received();
         let change = tx_spending(
             &received.payment,
             0,
@@ -512,6 +509,6 @@ mod tests {
             &[],
             &funding(&txs, &no_hogex, &unread, &received.ours),
         );
-        assert_eq!(kept.first().map(Utxo::origin), Some(Origin::Ordinary));
+        assert_eq!(kept[0].origin(), Origin::Ordinary);
     }
 }

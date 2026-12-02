@@ -6,30 +6,31 @@ use jelly_core::{
 };
 use jelly_engine::{TxEntry, TxQuery, test_util};
 
-use crate::common::{Fallible, Harness, PASSWORD, harness, secret};
+use crate::common::{Harness, PASSWORD, harness, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 const RECIPIENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 
 /// A wallet with `count` addresses on each of `chains`, every one handed to its
 /// adapter, and their ids by chain in the order they were added.
-async fn wallet(chains: &[ChainId], count: usize) -> Fallible<(Harness, Vec<Vec<i64>>)> {
-    let harness = harness().await?;
+async fn wallet(chains: &[ChainId], count: usize) -> (Harness, Vec<Vec<i64>>) {
+    let harness = harness().await;
     harness.builder.install(chains);
-    harness.seed_wallet("pooled").await?;
+    harness.seed_wallet("pooled").await;
     let mut ids = Vec::new();
     for &chain in chains {
         test_util::wait_for_pass(&harness.engine, chain, 0).await;
         let mut added = Vec::new();
         for _ in 0..count {
-            added.push(harness.engine.add_address(chain, None, None).await?.id);
+            let address = harness.engine.add_address(chain, None, None).await;
+            added.push(address.expect("the address is added").id);
         }
         let passes = test_util::sync_passes(&harness.engine, chain);
-        harness.engine.sync_now(Some(chain)).await?;
+        harness.engine.sync_now(Some(chain)).await.expect("the chain syncs");
         test_util::wait_for_pass(&harness.engine, chain, passes).await;
         ids.push(added);
     }
-    Ok((harness, ids))
+    (harness, ids)
 }
 
 fn send(chain: ChainId, sources: &[i64]) -> TxRequest {
@@ -51,7 +52,7 @@ fn send(chain: ChainId, sources: &[i64]) -> TxRequest {
 /// under the first.
 #[tokio::test]
 async fn a_send_from_several_addresses_is_signed_by_each_and_recorded_once() {
-    let (harness, ids) = wallet(&[CHAIN], 2).await.unwrap();
+    let (harness, ids) = wallet(&[CHAIN], 2).await;
     let sources = ids[0].clone();
     let prepared = harness.engine.prepare_tx(send(CHAIN, &sources)).await.unwrap();
     assert_eq!(prepared.preview.from.len(), 2);
@@ -64,7 +65,7 @@ async fn a_send_from_several_addresses_is_signed_by_each_and_recorded_once() {
 
     let query = TxQuery { txid: Some(sent.value().to_owned()), ..TxQuery::default() };
     let rows = harness.engine.list_txs(query).await.unwrap().rows;
-    let entry = only(&rows).unwrap();
+    let entry = only(&rows);
     assert_eq!(entry.direction, TxDirection::Outgoing);
     assert_eq!(entry.sender_ids, [sources[0]]);
     assert_eq!(entry.amount, Amount::from_base_units(10_000));
@@ -73,7 +74,7 @@ async fn a_send_from_several_addresses_is_signed_by_each_and_recorded_once() {
 
 #[tokio::test]
 async fn a_send_names_its_sources_once_each_on_one_chain() {
-    let (harness, ids) = wallet(&[CHAIN, ChainId::Litecoin], 2).await.unwrap();
+    let (harness, ids) = wallet(&[CHAIN, ChainId::Litecoin], 2).await;
     let (bitcoin, litecoin) = (&ids[0], &ids[1]);
     for (sources, wanted) in [
         (Vec::new(), "fromAddressIds"),
@@ -92,7 +93,7 @@ async fn a_send_names_its_sources_once_each_on_one_chain() {
 /// copy the interface shows.
 #[tokio::test]
 async fn an_account_chain_sends_from_exactly_one_address() {
-    let (harness, ids) = wallet(&[ChainId::Ethereum], 2).await.unwrap();
+    let (harness, ids) = wallet(&[ChainId::Ethereum], 2).await;
     let refused = harness.engine.prepare_tx(send(ChainId::Ethereum, &ids[0])).await;
     let Err(CoreError::InvalidInput { field, detail }) = refused else {
         panic!("expected an invalid input refusal, got {refused:?}");
@@ -123,11 +124,11 @@ fn share(
     .build()
 }
 
-fn only(rows: &[TxEntry]) -> Fallible<&TxEntry> {
-    match rows {
-        [entry] => Ok(entry),
-        _ => Err(format!("expected one entry, got {rows:?}").into()),
-    }
+fn only(rows: &[TxEntry]) -> &TxEntry {
+    let [entry] = rows else {
+        panic!("expected one entry, got {rows:?}");
+    };
+    entry
 }
 
 /// A pooled send, a transfer between two of the wallet's addresses, and a payment to two of
@@ -136,7 +137,7 @@ fn only(rows: &[TxEntry]) -> Fallible<&TxEntry> {
 /// Each is combined from every address's share, and each address still lists its own share.
 #[tokio::test]
 async fn the_history_lists_a_shared_transaction_once_and_each_address_its_share() {
-    let (harness, ids) = wallet(&[CHAIN], 2).await.unwrap();
+    let (harness, ids) = wallet(&[CHAIN], 2).await;
     let (first, second) = (ids[0][0], ids[0][1]);
     let addresses = harness.engine.list_addresses(Some(CHAIN)).await.unwrap();
     let address_of =
@@ -173,7 +174,7 @@ async fn the_history_lists_a_shared_transaction_once_and_each_address_its_share(
     let mut entries = Vec::new();
     for txid in ["pooled", "moved", "paid"] {
         let query = TxQuery { txid: Some(txid.to_owned()), ..TxQuery::default() };
-        entries.push(only(&harness.engine.list_txs(query).await.unwrap().rows).unwrap().clone());
+        entries.push(only(&harness.engine.list_txs(query).await.unwrap().rows).clone());
     }
     let [pooled, moved, paid] = entries.as_slice() else { panic!("three entries") };
     assert_eq!(

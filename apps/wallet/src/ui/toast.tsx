@@ -2,6 +2,7 @@ import { Toast } from "@base-ui/react/toast"
 import type { ToastManager } from "@base-ui/react/toast"
 import type { ReactNode } from "react"
 
+import { frost } from "@/ui/frost.ts"
 import { Icon } from "@/ui/icon.tsx"
 import type { IconName } from "@/ui/icon.tsx"
 
@@ -26,8 +27,9 @@ function ToastViewport() {
         {toasts.map((toast) => (
           <Toast.Root
             key={toast.id}
+            ref={frost}
             toast={toast}
-            className="toast-root absolute bottom-0 left-0 z-[calc(1000-var(--toast-index))] h-(--stack-height) w-full origin-bottom rounded-lg overlay-sm bg-clip-padding transition-[transform,opacity,height] duration-base ease-enter after:absolute after:inset-x-0 after:top-full after:h-[calc(var(--stack-gap)+1px)] data-ending-style:opacity-0 data-expanded:h-(--toast-height) data-limited:opacity-0 data-starting-style:opacity-0"
+            className="toast-root absolute bottom-0 left-0 z-[calc(1000-var(--toast-index))] h-(--stack-height) w-full origin-bottom rounded-lg overlay-sm bg-clip-padding duration-base ease-enter after:absolute after:inset-x-0 after:top-full after:h-[calc(var(--stack-gap)+1px)] data-expanded:h-(--toast-height)"
             onClick={(event) => {
               if (frontmost !== undefined && toast.transitionStatus !== "ending") {
                 close(

@@ -6,9 +6,6 @@ upper-case-acronyms-aggressive = true
 matches-for-let-else = "AllTypes"
 lint-commented-code = true
 allow-unwrap-in-tests = true
-allow-expect-in-tests = true
-allow-panic-in-tests = true
-allow-indexing-slicing-in-tests = true
 
 disallowed-names = [
   "..",

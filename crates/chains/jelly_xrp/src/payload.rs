@@ -62,17 +62,15 @@ impl Payment {
             || self.base_reserve_drops > MAX_DROPS
             || self.sequence == 0
             || self.first_ledger > self.last_ledger
-            || self.last_ledger.saturating_sub(self.first_ledger) >= VALIDITY_LEDGERS
+            || self.last_ledger - self.first_ledger >= VALIDITY_LEDGERS
         {
             return Err(XrpError::Invalid(INVALID_PAYMENT));
         }
         Ok(())
     }
 
-    pub(crate) fn encode(&self) -> Result<TxPayload, XrpError> {
-        let bytes = serde_json::to_vec(self)
-            .map_err(|_| XrpError::Internal("an XRP payment did not serialize"))?;
-        Ok(TxPayload::from_bytes(bytes))
+    pub(crate) fn encode(&self) -> TxPayload {
+        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payment serializes"))
     }
 
     pub(crate) fn decode(payload: &TxPayload) -> Result<Self, XrpError> {

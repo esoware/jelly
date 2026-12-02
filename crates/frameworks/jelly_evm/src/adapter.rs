@@ -146,8 +146,6 @@ fn txid_of(txid: &TxId) -> Result<B256, EvmError> {
     txid.value().parse::<B256>().map_err(|_| EvmError::NotATxid)
 }
 
-/// `build` can fail, so an unreadable token registry is reported up front
-/// instead of on the first balance read.
 #[derive(Debug)]
 pub struct EvmAdapterBuilder {
     params: &'static EvmParams,
@@ -183,15 +181,14 @@ impl EvmAdapterBuilder {
         self
     }
 
-    pub fn build(self) -> Result<EvmAdapter, ChainError> {
+    pub fn build(self) -> EvmAdapter {
         let params = self.params;
-        let tokens = TokenTable::for_params(params).map_err(ChainError::from)?;
         let carried = Carried::new(params, &self.config);
-        Ok(EvmAdapter {
+        EvmAdapter {
             params,
             config: self.config,
             client: EvmClient::new(self.node, params.chain),
-            tokens,
+            tokens: TokenTable::for_params(params),
             history: self.history,
             pushes: self.pushes,
             cursors: self.cursors,
@@ -202,7 +199,7 @@ impl EvmAdapterBuilder {
             building: AsyncMutex::new(()),
             writing: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
-        })
+        }
     }
 }
 

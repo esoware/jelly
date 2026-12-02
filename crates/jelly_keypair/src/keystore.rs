@@ -106,18 +106,17 @@ pub(crate) fn decrypt_keystore_v3(
     let mac = unhex(&crypto.mac)?;
 
     let derived = derive_key(&crypto.kdf, &crypto.kdfparams, password)?;
-    let mac_key = derived.get(16..32).ok_or(KeyError::KeystoreParams)?;
     let mut hasher = Keccak256::new();
-    hasher.update(mac_key);
+    hasher.update(&derived[16..32]);
     hasher.update(&ciphertext);
     let computed = hasher.finalize();
     if computed.as_slice().ct_eq(mac.as_slice()).unwrap_u8() != 1 {
         return Err(KeyError::WrongPassword);
     }
 
-    let aes_key = Zeroizing::new(*derived.first_chunk::<16>().ok_or(KeyError::KeystoreParams)?);
+    let aes_key = derived.first_chunk::<16>().expect("the derived key is at least 32 bytes");
     let mut plain = Zeroizing::new(ciphertext);
-    Aes128Ctr::new((&*aes_key).into(), (&iv).into()).apply_keystream(&mut plain);
+    Aes128Ctr::new(aes_key.into(), (&iv).into()).apply_keystream(&mut plain);
 
     let secret = <&[u8; 32]>::try_from(plain.as_slice())
         .map_err(|_| KeyError::InvalidKeyLength { got: plain.len() })?;
@@ -166,7 +165,8 @@ impl ScryptParams {
         if memory_bytes.saturating_mul(u64::from(self.p)) > MAX_SCRYPT_WORK_BYTES {
             return Err(KeyError::KeystoreParams);
         }
-        let log_n = u8::try_from(self.n.trailing_zeros()).map_err(|_| KeyError::KeystoreParams)?;
+        let log_n =
+            u8::try_from(self.n.trailing_zeros()).expect("a u64 has at most 64 trailing zeros");
         let params =
             scrypt::Params::new(log_n, self.r, self.p).map_err(|_| KeyError::KeystoreParams)?;
         let mut derived = Zeroizing::new(vec![0u8; self.dklen]);
@@ -186,9 +186,8 @@ impl Pbkdf2Params {
             Some(prf) if prf.eq_ignore_ascii_case("hmac-sha256") => {}
             Some(_) => return Err(KeyError::KeystoreUnsupported),
         }
-        let blocks = u64::try_from(self.dklen.div_ceil(PBKDF2_BLOCK_BYTES))
-            .map_err(|_| KeyError::KeystoreParams)?;
-        if self.c == 0 || u64::from(self.c).saturating_mul(blocks) > MAX_PBKDF2_ROUNDS {
+        let blocks = self.dklen.div_ceil(PBKDF2_BLOCK_BYTES) as u64;
+        if self.c == 0 || u64::from(self.c) * blocks > MAX_PBKDF2_ROUNDS {
             return Err(KeyError::KeystoreParams);
         }
         let mut derived = Zeroizing::new(vec![0u8; self.dklen]);

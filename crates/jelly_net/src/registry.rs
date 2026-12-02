@@ -110,16 +110,18 @@ impl EndpointRegistry {
         let curated_urls: HashSet<&str> = curated.iter().map(|entry| entry.url.as_str()).collect();
 
         let mut ordered: Vec<(EndpointOrigin, usize, EndpointStatus)> =
-            Vec::with_capacity(rows.len().saturating_add(curated.len()));
+            Vec::with_capacity(rows.len() + curated.len());
 
         for (index, row) in rows.iter().enumerate() {
             if curated_urls.contains(row.url.as_str()) {
                 continue;
             }
             let origin = if row.is_pinned { EndpointOrigin::Pinned } else { EndpointOrigin::User };
-            // Can't fail: `load_overrides` kept only rows this same call accepts.
-            let endpoint =
-                self.parse_stored(chain, &row.url)?.with_input(&row.display).with_origin(origin);
+            let endpoint = self
+                .parse_stored(chain, &row.url)
+                .expect("load_overrides kept only rows that parse")
+                .with_input(&row.display)
+                .with_origin(origin);
             ordered.push((origin, index, EndpointStatus { endpoint, is_enabled: row.is_enabled }));
         }
 
@@ -132,7 +134,7 @@ impl EndpointRegistry {
                 .with_note(entry.note.clone());
             ordered.push((
                 origin,
-                rows.len().saturating_add(index),
+                rows.len() + index,
                 EndpointStatus { endpoint, is_enabled: row.is_none_or(|row| row.is_enabled) },
             ));
         }

@@ -98,7 +98,7 @@ impl UtxoAdapter {
             Bumping::Replace(ref replacing) => {
                 (replacing.min_rate(&fee_context.params)?, replacing.sources())
             }
-            Bumping::Child(ref child) => (child.min_rate()?, child.sources()),
+            Bumping::Child(ref child) => (child.min_rate(), child.sources()),
         };
         let (coins, known_tip) = self.snapshot(sources).await?;
         let tip_height = send::tip_height(&self.client, known_tip).await?;
@@ -171,7 +171,7 @@ impl UtxoAdapter {
             if !seen.insert(txid) || !self.state.read().is_pending(&txid) {
                 continue;
             }
-            if found.len() >= MAX_PACKAGE.saturating_sub(1) {
+            if found.len() >= MAX_PACKAGE - 1 {
                 return Err(UtxoError::AncestorLimit { txid: original.txid() });
             }
             let ancestor = self.client.original(txid).await?;

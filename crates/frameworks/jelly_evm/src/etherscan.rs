@@ -18,7 +18,7 @@ use crate::params::EvmParams;
 const TARGET: &str = "jelly::evm::history";
 
 /// Rows per page. The free tier refuses `page * offset` above 10000.
-const PAGE_SIZE: u32 = 1_000;
+const PAGE_SIZE: usize = 1_000;
 
 /// Pages per read before the answer is declared truncated.
 const MAX_PAGES: u32 = 10;
@@ -68,7 +68,7 @@ pub(crate) fn read_page<T: DeserializeOwned>(body: &str) -> Result<Page<T>, EvmE
                 rows.push(row);
             }
         }
-        let skipped = served.saturating_sub(rows.len());
+        let skipped = served - rows.len();
         if skipped > 0 {
             tracing::warn!(
                 target: TARGET,
@@ -130,9 +130,8 @@ enum PageStep {
     Truncated,
 }
 
-fn page_step(rows: usize, page: u32) -> PageStep {
-    let is_full = u32::try_from(rows).map_or(true, |count| count >= PAGE_SIZE);
-    match (is_full, page >= MAX_PAGES) {
+const fn page_step(rows: usize, page: u32) -> PageStep {
+    match (rows >= PAGE_SIZE, page >= MAX_PAGES) {
         (false, _) => PageStep::Done,
         (true, true) => PageStep::Truncated,
         (true, false) => PageStep::More,
@@ -197,7 +196,7 @@ impl EtherscanHistory {
     ) -> Result<HistoryPage<T>, EvmError> {
         let mut rows: Vec<T> = Vec::new();
         let mut is_truncated = false;
-        let mut page = 1u32;
+        let mut page = 1;
         loop {
             let body = self.fetch(action, address, start_block, page).await?;
             let found: Page<T> = read_page(&body)?;
@@ -209,7 +208,7 @@ impl EtherscanHistory {
                     is_truncated = true;
                     break;
                 }
-                PageStep::More => page = page.saturating_add(1),
+                PageStep::More => page += 1,
             }
         }
         Ok(HistoryPage::of(rows, is_truncated))
@@ -337,18 +336,13 @@ mod tests {
         assert_eq!(page_step(1_000, 1), PageStep::More);
         assert_eq!(page_step(1_000, 10), PageStep::Truncated);
         assert_eq!(page_step(0, 1), PageStep::Done);
-        assert_eq!(
-            page_step(usize::MAX, 1),
-            PageStep::More,
-            "a count wider than the page size is a full page, not an empty one"
-        );
     }
 
     #[test]
     fn a_recorded_native_page_decodes_field_for_field() {
         let rows: Vec<NativeRow> = read_page(&body("txlist")).unwrap().rows;
         assert_eq!(rows.len(), 3);
-        let first = rows.first().expect("a first row");
+        let first = &rows[0];
         assert_eq!(first.block_number, 18_000_000);
         assert_eq!(first.timestamp, 1_692_000_000);
         assert_eq!(first.value, ETH);
@@ -358,11 +352,11 @@ mod tests {
         assert_eq!(first.from, address("0x5041ed759Dd4aFc3a72b8192C143F72f4724081A"));
         assert_eq!(first.to, Some(address(OWNER)));
 
-        let token_call = rows.get(1).expect("the token transfer's own row");
+        let token_call = &rows[1];
         assert_eq!(token_call.to, Some(address(USDT)));
         assert_eq!(token_call.value, 0, "a token transfer moves no coin");
 
-        let failed = rows.get(2).expect("the failed row");
+        let failed = &rows[2];
         assert!(failed.is_failed, "the service marks it with isError 1");
         assert_eq!(failed.block_number, 18_000_005);
 
@@ -376,7 +370,7 @@ mod tests {
     fn a_recorded_token_page_drops_only_what_it_cannot_read() {
         let rows: Vec<TokenRow> = read_page(&body("tokentx")).unwrap().rows;
         assert_eq!(rows.len(), 3, "the row whose value is not a number is dropped");
-        let first = rows.first().expect("a first row");
+        let first = &rows[0];
         assert_eq!(first.value, 2_500_000);
         assert_eq!(first.contract_address.to_string(), USDT);
         assert_eq!(first.gas_used, Some(63_000));
@@ -392,7 +386,7 @@ mod tests {
     #[test]
     fn a_contract_creation_has_no_recipient() {
         let rows: Vec<NativeRow> = read_page(&body("contract_creation")).unwrap().rows;
-        assert_eq!(rows.first().and_then(|row| row.to), None);
+        assert_eq!(rows[0].to, None);
     }
 
     #[test]
@@ -484,21 +478,14 @@ mod tests {
     fn a_recorded_internal_page_decodes_field_for_field() {
         let rows: Vec<InternalRow> = read_page(&body("txlistinternal")).unwrap().rows;
         assert_eq!(rows.len(), 4);
-        let refund = rows.first().expect("the refund");
-        let refunded: NativeRow = read_page(&body("txlist_refund"))
-            .unwrap()
-            .rows
-            .into_iter()
-            .next()
-            .expect("the transaction the refund ran in");
+        let refund = &rows[0];
+        let refunded: NativeRow = read_page(&body("txlist_refund")).unwrap().rows.remove(0);
         assert_eq!(refund.hash, refunded.hash, "a call shares its transaction's hash");
         assert_eq!(refund.to, Some(address(OWNER)));
         assert_eq!(refund.value, 300_000_000_000_000_000);
         assert!(!refund.is_context_call && !refund.is_failed);
-        let created = rows.get(2).expect("the creation");
-        assert_eq!(created.to, None, "a created contract is no named recipient");
-        let failed = rows.get(3).expect("the failed call");
-        assert!(failed.is_failed, "the service marks it with isError 1");
+        assert_eq!(rows[2].to, None, "a created contract is no named recipient");
+        assert!(rows[3].is_failed, "the service marks it with isError 1");
     }
 
     #[test]

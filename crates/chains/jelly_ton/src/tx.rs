@@ -259,7 +259,7 @@ mod tests {
         // its jetton wallet refused.
         let rows = rows(include_str!("../tests/fixtures/usdt_bounce_owner.json"));
         let owner = address("0:6B0D3FA7A07B0C116C947436FB46CB269C1E9FC4BA113001BF72C060404041A5");
-        let tx = rows.first().unwrap().read(&owner).unwrap();
+        let tx = rows[0].read(&owner).unwrap();
         let Inbound::Internal { from, value_nanogram, is_bounced, .. } = tx.inbound else {
             panic!("expected an internal message, got {:?}", tx.inbound);
         };

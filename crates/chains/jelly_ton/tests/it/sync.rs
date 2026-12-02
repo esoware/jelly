@@ -35,7 +35,7 @@ fn usdt_balances(events: &FakeEventSink) -> Vec<u128> {
 async fn an_account_without_history_syncs_its_balances_and_reads_no_history() {
     let node = Node::new();
     node.state.lock().account_status = String::from("uninitialized");
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let events = FakeEventSink::new();
     let progress =
         adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
@@ -56,9 +56,9 @@ async fn an_account_without_history_syncs_its_balances_and_reads_no_history() {
 #[tokio::test]
 async fn jetton_wallets_are_resolved_once_and_read_only_when_they_change() {
     let node = Node::new();
-    node.state.lock().jetton(TokenId::UsdtJetton).unwrap().wallet =
+    node.state.lock().jetton(TokenId::UsdtJetton).wallet =
         TonAddress::from_base64_url(USDT_WALLET).unwrap();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let events = FakeEventSink::new();
     adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     assert_eq!(node.count(Method::RunGet), 3, "one get_wallet_address per registry master");
@@ -66,7 +66,7 @@ async fn jetton_wallets_are_resolved_once_and_read_only_when_they_change() {
         serde_json::from_str(include_str!("../fixtures/usdt_wallet.json")).unwrap();
     {
         let mut state = node.state.lock();
-        let jetton = state.jetton(TokenId::UsdtJetton).unwrap();
+        let jetton = state.jetton(TokenId::UsdtJetton);
         jetton.status = String::from("active");
         jetton.balance = 42;
         jetton.position = rows[0]["transaction_id"].clone();
@@ -86,10 +86,10 @@ async fn a_failed_jetton_lookup_holds_back_only_its_addresss_history() {
     let node = Node::new();
     let xaut = node.state.lock().jettons.remove(1);
     assert_eq!(xaut.token, TokenId::XautJetton);
-    let adapter = node.adapter().await.unwrap();
-    let mut other = watched_as(USDT_SECRET, ScriptKind::TonV5r1).unwrap();
+    let adapter = node.adapter().await;
+    let mut other = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
     other.id = 2;
-    adapter.set_watch_set(&[watched().unwrap(), other]).await.unwrap();
+    adapter.set_watch_set(&[watched(), other]).await.unwrap();
     let events = FakeEventSink::new();
 
     let progress =
@@ -123,15 +123,15 @@ async fn a_frozen_jetton_wallet_keeps_its_verified_balance() {
     let node = Node::new();
     {
         let mut state = node.state.lock();
-        let jetton = state.jetton(TokenId::UsdtJetton).unwrap();
+        let jetton = state.jetton(TokenId::UsdtJetton);
         jetton.status = String::from("active");
         jetton.balance = 42;
     }
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let events = FakeEventSink::new();
     adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     events.drain();
-    node.state.lock().jetton(TokenId::UsdtJetton).unwrap().status = String::from("frozen");
+    node.state.lock().jetton(TokenId::UsdtJetton).status = String::from("frozen");
     adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     assert_eq!(usdt_balances(&events), [42]);
 }
@@ -139,12 +139,12 @@ async fn a_frozen_jetton_wallet_keeps_its_verified_balance() {
 #[tokio::test]
 async fn paginated_history_resumes_from_linked_cells_without_skipping_transactions() {
     let node = Node::new();
-    let adapter = node.adapter_watching(history_watched()).await.unwrap();
+    let adapter = node.adapter_watching(history_watched()).await;
     let rows: Vec<Value> = serde_json::from_str(include_str!("../fixtures/history.json")).unwrap();
     {
         let mut state = node.state.lock();
-        state.position = rows.first().unwrap().get("transaction_id").unwrap().clone();
-        state.pages.push_back(json!([rows.first().unwrap()]));
+        state.position = rows[0]["transaction_id"].clone();
+        state.pages.push_back(json!([&rows[0]]));
         state.pages.push_back(json!([&rows[1]]));
     }
     let cursor = json!({
@@ -174,7 +174,7 @@ async fn paginated_history_resumes_from_linked_cells_without_skipping_transactio
 /// real mainnet histories through the adapter.
 #[tokio::test]
 async fn a_wallets_jetton_activity_is_read_from_both_histories() {
-    let watched = watched_as(USDT_SECRET, ScriptKind::TonV5r1).unwrap();
+    let watched = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
     assert_eq!(watched.address.value(), USDT_OWNER);
     let node = Node::new();
     let wallet_rows: Vec<Value> =
@@ -185,13 +185,13 @@ async fn a_wallets_jetton_activity_is_read_from_both_histories() {
         let mut state = node.state.lock();
         state.position = wallet_rows[0]["transaction_id"].clone();
         state.pages.push_back(json!(wallet_rows));
-        let jetton = state.jetton(TokenId::UsdtJetton).unwrap();
+        let jetton = state.jetton(TokenId::UsdtJetton);
         jetton.wallet = TonAddress::from_base64_url(USDT_WALLET).unwrap();
         jetton.status = String::from("active");
         jetton.position = jetton_rows[0]["transaction_id"].clone();
         jetton.pages.push_back(json!(jetton_rows));
     }
-    let adapter = node.adapter_watching(watched).await.unwrap();
+    let adapter = node.adapter_watching(watched).await;
     let events = FakeEventSink::new();
     let progress =
         adapter.sync(node.clock.deadline_in(Duration::from_secs(60)), &events).await.unwrap();
@@ -221,8 +221,12 @@ async fn a_wallets_jetton_activity_is_read_from_both_histories() {
 #[tokio::test]
 async fn missing_history_pages_are_errors_not_completed_scans() {
     let node = Node::new();
-    node.state.lock().position = json!({"lt":"1000","hash":ZERO_HASH});
-    let adapter = node.adapter().await.unwrap();
+    {
+        let mut state = node.state.lock();
+        state.position = json!({"lt":"1000","hash":ZERO_HASH});
+        state.pages.push_back(json!([]));
+    }
+    let adapter = node.adapter().await;
     let events = FakeEventSink::new();
     let error =
         adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap_err();
@@ -232,14 +236,14 @@ async fn missing_history_pages_are_errors_not_completed_scans() {
 #[tokio::test]
 async fn watched_keys_must_derive_the_source_address() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
-    let mut address = watched().unwrap();
+    let adapter = node.adapter().await;
+    let mut address = watched();
     address.pubkey = Some([9; 32]);
     assert_refused(
         &adapter.set_watch_set(&[address]).await.unwrap_err(),
         "The TON source address does not match its wallet key.",
     );
     for script in [ScriptKind::TonV4r2, ScriptKind::TonV3r2] {
-        adapter.set_watch_set(&[watched_as(SECRET, script).unwrap()]).await.unwrap();
+        adapter.set_watch_set(&[watched_as(SECRET, script)]).await.unwrap();
     }
 }

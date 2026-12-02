@@ -167,7 +167,7 @@ impl States {
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), ZcashError> {
         let scope = CursorScope::Address(address_id);
-        self.cursors.advance(scope, ScanStream::ZcashTransactions, cursor.encode()?).await?;
+        self.cursors.advance(scope, ScanStream::ZcashTransactions, cursor.encode()).await?;
         Ok(())
     }
 
@@ -301,7 +301,7 @@ impl States {
 
     async fn persist(&self, address_id: i64, pending: Vec<StoredSend>) -> Result<(), ZcashError> {
         let bytes = serde_json::to_vec(&Sends { version: SENDS_VERSION, pending })
-            .map_err(|_| ZcashError::Internal("a Zcash send did not serialize"))?;
+            .expect("stored sends serialize");
         self.cursors
             .reserve(
                 CursorScope::Address(address_id),

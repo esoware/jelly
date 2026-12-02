@@ -60,7 +60,7 @@ impl ChainEntry for UtxoEntry {
         let resolved = self
             .spec
             .resolve_script(None, script)?
-            .ok_or(KeyError::internal("a utxo chain spec has no script kinds"))?;
+            .expect("a utxo chain spec names its script kinds");
         let pubkey = self.secp256k1_key(key)?.public_compressed();
         self.params.key_address(resolved, &pubkey)
     }

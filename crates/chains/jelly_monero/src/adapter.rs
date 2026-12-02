@@ -259,7 +259,7 @@ impl MoneroAdapter {
     ) -> Result<send::Plan, MoneroError> {
         let (priority, rate) = ladder.resolve(parsed.fee)?;
         let Subaddress { major, minor } = parsed.subaddress;
-        let from = self.account.address(major, minor)?;
+        let from = self.account.address(major, minor);
         let now = timelock_now_secs(self.clock.as_ref());
         let guard = self.state.lock();
         let spendable_outputs = guard.spendable_outputs(major, ring_height, now);

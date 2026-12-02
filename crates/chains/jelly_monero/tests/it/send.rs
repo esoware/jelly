@@ -16,7 +16,7 @@ use crate::common::{
 
 #[tokio::test]
 async fn a_build_previews_the_transaction_it_will_sign() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
 
     assert_eq!(unsigned.chain(), ChainId::Monero);
@@ -35,11 +35,11 @@ async fn a_build_previews_the_transaction_it_will_sign() {
 
 #[tokio::test]
 async fn the_preview_tells_a_primary_address_a_subaddress_and_an_integrated_address_apart() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let primary = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     assert_eq!(row(&primary.preview.details, "Address type"), Some("Standard address"));
 
-    let subaddress = payment(&harness.account.address(1, 4).unwrap(), 1_000);
+    let subaddress = payment(&harness.account.address(1, 4), 1_000);
     let paid = harness.adapter.build_tx(&subaddress).await.unwrap();
     assert_eq!(row(&paid.preview.details, "Address type"), Some("Subaddress"));
 
@@ -54,7 +54,7 @@ async fn the_preview_tells_a_primary_address_a_subaddress_and_an_integrated_addr
 
 #[tokio::test]
 async fn every_ring_in_one_transaction_comes_from_one_node() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     harness.adapter.build_tx(&harness.request(None)).await.unwrap();
     let endpoints = harness.node.ring_endpoints();
     assert!(!endpoints.is_empty(), "a ring was selected");
@@ -66,11 +66,10 @@ async fn every_ring_in_one_transaction_comes_from_one_node() {
 
 #[tokio::test]
 async fn a_sweep_spends_everything_it_selected_and_leaves_no_change() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let unsigned = harness.adapter.build_tx(&harness.request(None)).await.unwrap();
-    let held = u128::from(harness.recorded.output_amount.saturating_mul(2));
-    let spent =
-        unsigned.preview.amount.base_units().saturating_add(unsigned.preview.fee.base_units());
+    let held = u128::from(harness.recorded.output_amount * 2);
+    let spent = unsigned.preview.amount.base_units() + unsigned.preview.fee.base_units();
     assert_eq!(spent, held, "a sweep spends everything it selected");
     let change = row(&unsigned.preview.details, "Change").expect("a change row");
     assert!(change.starts_with("0 "), "{change}");
@@ -78,7 +77,7 @@ async fn a_sweep_spends_everything_it_selected_and_leaves_no_change() {
 
 #[tokio::test]
 async fn spending_more_than_the_wallet_holds_names_the_shortfall() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let error = harness
         .adapter
         .build_tx(&harness.request(Some(1_000_000_000)))
@@ -94,16 +93,15 @@ async fn spending_more_than_the_wallet_holds_names_the_shortfall() {
 
 #[tokio::test]
 async fn a_wallet_with_nothing_to_spend_says_so_rather_than_building() {
-    let recorded = recorded().unwrap();
+    let recorded = recorded();
     let adapter = fixture_adapter(
-        Arc::new(FakeNode::new(recorded_height(&recorded).unwrap())),
+        Arc::new(FakeNode::new(recorded_height(&recorded))),
         Arc::new(NullCursorStore),
         Arc::new(FakeClock::default()),
         config(),
     )
-    .await
-    .unwrap();
-    let primary = account(&recorded).unwrap().address(0, 0).unwrap();
+    .await;
+    let primary = account(&recorded).address(0, 0);
 
     let request = TxRequestBuilder::new(
         PRIMARY_ID,
@@ -118,12 +116,11 @@ async fn a_wallet_with_nothing_to_spend_says_so_rather_than_building() {
 
 #[tokio::test]
 async fn a_request_this_adapter_cannot_serve_is_refused_by_the_quote_and_the_build() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
 
     let mut too_large = harness.request(Some(1));
-    too_large.amount = SendAmount::Exact {
-        value: Amount::from_base_units(u128::from(u64::MAX).saturating_add(1)),
-    };
+    too_large.amount =
+        SendAmount::Exact { value: Amount::from_base_units(u128::from(u64::MAX) + 1) };
 
     let mut unwatched = harness.request(Some(1_000));
     unwatched.from_address_ids = vec![99];
@@ -155,27 +152,27 @@ async fn a_request_this_adapter_cannot_serve_is_refused_by_the_quote_and_the_bui
 
 #[tokio::test]
 async fn one_output_distribution_serves_every_build_inside_its_window() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let before = harness.node.distribution_calls();
     harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     harness.adapter.build_tx(&harness.request(Some(1_100))).await.unwrap();
     assert_eq!(
-        harness.node.distribution_calls().saturating_sub(before),
+        harness.node.distribution_calls() - before,
         1,
         "the distribution is tens of megabytes; it is fetched once per window"
     );
 
     harness.clock.advance(Duration::from_secs(601));
     harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
-    assert_eq!(harness.node.distribution_calls().saturating_sub(before), 2);
+    assert_eq!(harness.node.distribution_calls() - before, 2);
 }
 
 #[tokio::test]
 async fn a_build_with_every_coin_in_flight_reports_insufficient_funds() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     // One send puts both outputs in flight, so a second build has nothing left and
     // says why.
-    harness.send(None).await.unwrap();
+    harness.send(None).await;
     let error = harness
         .adapter
         .build_tx(&harness.request(Some(100)))
@@ -188,7 +185,7 @@ async fn a_build_with_every_coin_in_flight_reports_insufficient_funds() {
 
 #[tokio::test]
 async fn a_payment_only_the_input_cap_prevents_says_split_it_rather_than_short_of_funds() {
-    let harness = Harness::with(MoneroConfig { max_inputs: 1, ..config() }).await.unwrap();
+    let harness = Harness::with(MoneroConfig { max_inputs: 1, ..config() }).await;
     let held = account_balance(&harness.adapter, 0).spendable();
     assert_eq!(held, Amount::from_base_units(20_000), "two outputs of 10_000 each");
 
@@ -215,30 +212,24 @@ const EARLIER_OUTPUTS: u64 = 1_000;
 /// it could draw, which marks it as the real spend to anyone reading the chain.
 #[tokio::test]
 async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() {
-    let recorded = recorded().unwrap();
-    let height = recorded_height(&recorded).unwrap();
-    let mut paid = recorded_block(&recorded).unwrap();
+    let recorded = recorded();
+    let height = recorded_height(&recorded);
+    let mut paid = recorded_block(&recorded);
     paid.output_index_for_first_ringct_output = Some(EARLIER_OUTPUTS);
     let chain = |tip: u64| {
-        ChainBuilder::new([0; 32])
-            .recorded(paid.clone())
-            .run(height.saturating_add(1), tip.saturating_sub(height), 1)
-            .finish()
-            .unwrap()
+        ChainBuilder::new([0; 32]).recorded(paid.clone()).run(height + 1, tip - height, 1).finish()
     };
 
     // Two blocks short of the ten-block lock.
-    let locked_tip = height.saturating_add(7);
+    let locked_tip = height + 7;
     let fake = Arc::new(FakeNode::new(locked_tip));
     fake.serve(chain(locked_tip));
-    for output in owned_in(&recorded, paid.clone(), &[]).unwrap() {
+    for output in owned_in(&recorded, paid.clone(), &[]) {
         fake.register_real(&output);
     }
     // Every `RingCT` output before the paying block sits in block zero, and the two this
     // wallet owns are the only ones in the paying block.
-    fake.distribute(|block| {
-        if block < height { EARLIER_OUTPUTS } else { EARLIER_OUTPUTS.saturating_add(2) }
-    });
+    fake.distribute(|block| if block < height { EARLIER_OUTPUTS } else { EARLIER_OUTPUTS + 2 });
     let clock = Arc::new(FakeClock::default());
     let adapter = fixture_adapter(
         Arc::<FakeNode>::clone(&fake),
@@ -246,13 +237,12 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
         Arc::<FakeClock>::clone(&clock),
         config(),
     )
-    .await
-    .unwrap();
+    .await;
     let events = FakeEventSink::new();
     adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
 
     // The person tries to pay while the coins are still locked, which is refused.
-    let request = payment(&account(&recorded).unwrap().address(0, 0).unwrap(), 1_000);
+    let request = payment(&account(&recorded).address(0, 0), 1_000);
     let refused = adapter.build_tx(&request).await;
     assert!(
         matches!(refused, Err(ChainError::InsufficientFunds { .. })),
@@ -260,7 +250,7 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
     );
 
     // A few blocks later the coins have unlocked, and the person tries again.
-    let unlocked_tip = height.saturating_add(15);
+    let unlocked_tip = height + 15;
     fake.serve(chain(unlocked_tip));
     fake.set_tip(unlocked_tip);
     adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
@@ -271,7 +261,7 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
         .expect("the preview names the ring height")
         .parse()
         .expect("a height");
-    let spendable_from = height.saturating_add(9);
+    let spendable_from = height + 9;
     assert!(
         chosen_at >= spendable_from,
         "expected the ring to be chosen at height {spendable_from} or later, where its real \
@@ -283,7 +273,7 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
 /// retry fetches a fresh one instead of failing the same way until the window closes.
 #[tokio::test]
 async fn a_retry_after_the_ring_node_dropped_chooses_its_ring_from_a_node_that_answers() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     harness.node.time_out_rings_until_distribution(2);
     let request = harness.request(Some(1_000));
 

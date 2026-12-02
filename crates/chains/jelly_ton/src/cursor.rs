@@ -161,24 +161,18 @@ impl Cursor {
         Ok(cursor)
     }
 
-    pub(crate) fn encode(&self) -> Result<CursorBytes, TonError> {
-        let bytes = serde_json::to_vec(self)
-            .map_err(|_| TonError::Internal("the TON history cursor did not serialize"))?;
-        Ok(CursorBytes::new(bytes))
+    pub(crate) fn encode(&self) -> CursorBytes {
+        CursorBytes::new(serde_json::to_vec(self).expect("a cursor serializes"))
     }
 
     pub(crate) fn held(&self) -> Result<Vec<Held>, TonError> {
         self.jettons.iter().map(JettonCursor::held).collect()
     }
 
-    pub(crate) fn walk_mut(&mut self, stream: Stream) -> Result<&mut Walk, TonError> {
+    pub(crate) fn walk_mut(&mut self, stream: Stream) -> &mut Walk {
         match stream {
-            Stream::Wallet => Ok(&mut self.wallet),
-            Stream::Jetton(index) => self
-                .jettons
-                .get_mut(index)
-                .map(|jetton| &mut jetton.walk)
-                .ok_or(TonError::Internal("a jetton walk went missing")),
+            Stream::Wallet => &mut self.wallet,
+            Stream::Jetton(index) => &mut self.jettons[index].walk,
         }
     }
 }
@@ -191,10 +185,10 @@ mod tests {
 
     #[test]
     fn a_cursor_round_trips_and_one_of_another_or_no_version_is_refused() {
-        let bytes = Cursor::default().encode().unwrap().with_bytes(<[u8]>::to_vec);
+        let bytes = Cursor::default().encode().with_bytes(<[u8]>::to_vec);
         let mut wire: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(serde_json::to_vec(&Cursor::decode(&bytes).unwrap()).unwrap(), bytes);
-        wire["version"] = json!(SCAN_VERSION.saturating_add(1));
+        wire["version"] = json!(SCAN_VERSION + 1);
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
         wire.as_object_mut().unwrap().remove("version");
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();

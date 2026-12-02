@@ -50,10 +50,8 @@ impl EvmPayload {
         Self { tx, intent }
     }
 
-    pub(crate) fn encode(&self) -> Result<TxPayload, EvmError> {
-        serde_json::to_vec(self)
-            .map(TxPayload::from_bytes)
-            .map_err(|source| EvmError::Encode { what: "transaction payload", source })
+    pub(crate) fn encode(&self) -> TxPayload {
+        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payload is json"))
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, EvmError> {
@@ -207,8 +205,7 @@ mod tests {
             serde_json::to_string(&original.tx).unwrap(),
             serde_json::to_string(&original.intent).unwrap()
         );
-        let encoded = original.encode().unwrap();
-        assert_eq!(encoded.as_bytes(), expected.as_bytes());
+        assert_eq!(original.encode().as_bytes(), expected.as_bytes());
         let trailing = format!("{expected} {{}}");
         EvmPayload::decode(trailing.as_bytes()).unwrap_err();
         EvmPayload::decode(br#"{"tx":null}"#).unwrap_err();
@@ -217,8 +214,7 @@ mod tests {
     #[test]
     fn a_payload_round_trips_through_its_wire_form_exactly() {
         let original = payload();
-        let encoded = original.encode().expect("it encodes");
-        let decoded = EvmPayload::decode(encoded.as_bytes()).expect("it decodes");
+        let decoded = EvmPayload::decode(original.encode().as_bytes()).expect("it decodes");
         assert_eq!(decoded, original);
         assert_eq!(decoded.signature_hash(), original.signature_hash());
     }
@@ -244,8 +240,7 @@ mod tests {
         assert_eq!(payload.value(), U256::ZERO, "a token transfer attaches no coin");
         assert_eq!(payload.input().len(), 4 + 32 + 32);
 
-        let decoded =
-            EvmPayload::decode(payload.encode().expect("encodes").as_bytes()).expect("decodes");
+        let decoded = EvmPayload::decode(payload.encode().as_bytes()).expect("decodes");
         assert_eq!(decoded, payload);
     }
 

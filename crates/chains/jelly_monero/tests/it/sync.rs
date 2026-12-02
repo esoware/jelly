@@ -24,10 +24,10 @@ use crate::common::{
 
 #[tokio::test]
 async fn history_lost_with_a_discarded_checkpoint_is_reported_again_on_the_next_pass() {
-    let recorded = recorded().unwrap();
-    let height = recorded_height(&recorded).unwrap();
+    let recorded = recorded();
+    let height = recorded_height(&recorded);
     let node = Arc::new(FakeNode::new(height));
-    node.serve(vec![recorded_block(&recorded).unwrap()]);
+    node.serve(vec![recorded_block(&recorded)]);
     let cursors = Arc::new(ControlledCursorStore::default());
     let clock = Arc::new(FakeClock::default());
     let adapter = fixture_adapter(
@@ -36,8 +36,7 @@ async fn history_lost_with_a_discarded_checkpoint_is_reported_again_on_the_next_
         Arc::<FakeClock>::clone(&clock),
         config(),
     )
-    .await
-    .unwrap();
+    .await;
     let events = FakeEventSink::new();
     adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     assert_eq!(records(&events.drain()).len(), 1);
@@ -52,7 +51,7 @@ async fn history_lost_with_a_discarded_checkpoint_is_reported_again_on_the_next_
         "lost history must replay from the committed scan, not the live frontier"
     );
     assert!(balance_event_count(&replay) > 0, "the lost balance must replay with its history");
-    cursors.commit().await.unwrap();
+    cursors.commit().await;
     let committed = stored_scan(cursors.committed()).await.unwrap().unwrap();
 
     cursors
@@ -64,11 +63,11 @@ async fn history_lost_with_a_discarded_checkpoint_is_reported_again_on_the_next_
         .await
         .unwrap();
     cursors.discard();
-    node.set_tip(height.saturating_add(1));
-    node.serve(base_chain(height).unwrap().finish().unwrap());
+    node.set_tip(height + 1);
+    node.serve(base_chain(height).finish());
     adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     assert!(records(&events.drain()).is_empty());
-    cursors.commit().await.unwrap();
+    cursors.commit().await;
     assert_ne!(
         stored_scan(cursors.committed()).await.unwrap(),
         Some(committed),
@@ -78,10 +77,10 @@ async fn history_lost_with_a_discarded_checkpoint_is_reported_again_on_the_next_
 
 #[tokio::test]
 async fn a_checkpoint_discarded_on_another_chain_does_not_hold_back_monero_checkpoints() {
-    let recorded = recorded().unwrap();
-    let height = recorded_height(&recorded).unwrap();
+    let recorded = recorded();
+    let height = recorded_height(&recorded);
     let node = Arc::new(FakeNode::new(height));
-    node.serve(base_chain(height).unwrap().finish().unwrap());
+    node.serve(base_chain(height).finish());
     let cursors = Arc::new(ControlledCursorStore::default());
     let clock = Arc::new(FakeClock::default());
     let adapter = fixture_adapter(
@@ -90,11 +89,10 @@ async fn a_checkpoint_discarded_on_another_chain_does_not_hold_back_monero_check
         Arc::<FakeClock>::clone(&clock),
         config(),
     )
-    .await
-    .unwrap();
+    .await;
     let events = FakeEventSink::new();
     adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
-    cursors.commit().await.unwrap();
+    cursors.commit().await;
     let committed = stored_scan(cursors.committed()).await.unwrap().unwrap();
     events.drain();
     cursors
@@ -106,9 +104,9 @@ async fn a_checkpoint_discarded_on_another_chain_does_not_hold_back_monero_check
         .await
         .unwrap();
     cursors.discard();
-    node.set_tip(height.saturating_add(1));
+    node.set_tip(height + 1);
     adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
-    cursors.commit().await.unwrap();
+    cursors.commit().await;
     assert_ne!(
         stored_scan(cursors.committed()).await.unwrap(),
         Some(committed),
@@ -118,8 +116,8 @@ async fn a_checkpoint_discarded_on_another_chain_does_not_hold_back_monero_check
 
 #[tokio::test]
 async fn a_pass_finds_the_recorded_payment_and_persists_its_progress() {
-    let harness = Harness::unsynced(config()).await.unwrap();
-    let (progress, events) = harness.sync().await.unwrap();
+    let harness = Harness::unsynced(config()).await;
+    let (progress, events) = harness.sync().await;
 
     assert_eq!(progress.chain(), ChainId::Monero);
     assert_eq!(progress.synced_height(), Some(harness.tip));
@@ -128,13 +126,13 @@ async fn a_pass_finds_the_recorded_payment_and_persists_its_progress() {
 
     let detected = records(&events);
     assert_eq!(detected.len(), 1, "two outputs of one transaction are one payment");
-    let record = detected.first().expect("one record");
+    let record = &detected[0];
     assert_eq!(record.txid.value(), harness.recorded.tx_hash);
     assert_eq!(record.direction, TxDirection::Incoming);
     assert_eq!(record.outcome, TxOutcome::Success);
     assert_eq!(record.address_id, PRIMARY_ID);
     assert_eq!(record.fee, None, "a receipt pays no fee");
-    assert_eq!(record.amount, Amount::from(harness.recorded.output_amount.saturating_mul(2)));
+    assert_eq!(record.amount, Amount::from(harness.recorded.output_amount * 2));
     assert!(balance_event_count(&events) >= 1);
     assert!(progress_event_count(&events) >= 1);
 
@@ -144,8 +142,8 @@ async fn a_pass_finds_the_recorded_payment_and_persists_its_progress() {
 
 #[tokio::test]
 async fn a_second_pass_reports_nothing_new_and_keeps_its_frontier() {
-    let harness = Harness::new().await.unwrap();
-    let (progress, events) = harness.sync().await.unwrap();
+    let harness = Harness::new().await;
+    let (progress, events) = harness.sync().await;
     assert_eq!(progress.synced_height(), Some(harness.tip));
     assert!(records(&events).is_empty(), "nothing is reported twice");
     assert_eq!(balance_event_count(&events), 0, "an unchanged balance is not an event");
@@ -154,18 +152,17 @@ async fn a_second_pass_reports_nothing_new_and_keeps_its_frontier() {
 #[tokio::test]
 async fn the_recorded_payment_is_spendable_only_past_its_lock() {
     // Five confirmations don't clear the ten-block lock.
-    let harness = Harness::unsynced(config()).await.unwrap();
+    let harness = Harness::unsynced(config()).await;
     let height = harness.height;
-    let total = Amount::from(harness.recorded.output_amount.saturating_mul(2));
-    harness.node.set_tip(height.saturating_add(4));
+    let total = Amount::from(harness.recorded.output_amount * 2);
+    harness.node.set_tip(height + 4);
     harness.node.serve(
         ChainBuilder::new([0; 32])
-            .recorded(recorded_block(&harness.recorded).unwrap())
-            .run(height.saturating_add(1), 4, 1)
-            .finish()
-            .unwrap(),
+            .recorded(recorded_block(&harness.recorded))
+            .run(height + 1, 4, 1)
+            .finish(),
     );
-    harness.sync().await.unwrap();
+    harness.sync().await;
 
     let locked = account_balance(&harness.adapter, 0);
     assert_eq!(locked.total(), total);
@@ -174,8 +171,8 @@ async fn the_recorded_payment_is_spendable_only_past_its_lock() {
 
     // Past the lock, the same coins are spendable.
     harness.node.set_tip(harness.tip);
-    harness.node.serve(base_chain(height).unwrap().finish().unwrap());
-    harness.sync().await.unwrap();
+    harness.node.serve(base_chain(height).finish());
+    harness.sync().await;
     let unlocked = account_balance(&harness.adapter, 0);
     assert_eq!(unlocked.spendable(), total);
     assert_eq!(unlocked.locked(), Amount::ZERO);
@@ -183,12 +180,12 @@ async fn the_recorded_payment_is_spendable_only_past_its_lock() {
 
 #[tokio::test]
 async fn a_hardfork_above_the_ceiling_halts_the_scan_without_committing_progress() {
-    let recorded = recorded().unwrap();
-    let height = recorded_height(&recorded).unwrap();
-    let mut block = recorded_block(&recorded).unwrap();
+    let recorded = recorded();
+    let height = recorded_height(&recorded);
+    let mut block = recorded_block(&recorded);
     block.block.header.hardfork_version = 17;
 
-    let node = Arc::new(FakeNode::new(height.saturating_add(20)));
+    let node = Arc::new(FakeNode::new(height + 20));
     node.serve(vec![block]);
 
     let clock = Arc::new(FakeClock::default());
@@ -199,8 +196,7 @@ async fn a_hardfork_above_the_ceiling_halts_the_scan_without_committing_progress
         Arc::<FakeClock>::clone(&clock),
         config(),
     )
-    .await
-    .unwrap();
+    .await;
 
     let events = FakeEventSink::new();
     let deadline = clock.deadline_in(Duration::from_secs(30));
@@ -221,13 +217,13 @@ async fn a_hardfork_above_the_ceiling_halts_the_scan_without_committing_progress
 
 #[tokio::test]
 async fn a_wallet_born_above_the_tip_reports_a_finished_restore() {
-    let recorded = recorded().unwrap();
-    let height = recorded_height(&recorded).unwrap();
-    let node = Arc::new(FakeNode::new(height.saturating_sub(1)));
+    let recorded = recorded();
+    let height = recorded_height(&recorded);
+    let node = Arc::new(FakeNode::new(height - 1));
     let clock = Arc::new(FakeClock::default());
     let adapter = MoneroAdapter::builder(
         Arc::<FakeNode>::clone(&node),
-        account(&recorded).unwrap(),
+        account(&recorded),
         Arc::new(NullCursorStore),
         Arc::<FakeClock>::clone(&clock),
         height,
@@ -239,7 +235,7 @@ async fn a_wallet_born_above_the_tip_reports_a_finished_restore() {
 
     let events = FakeEventSink::new();
     let progress = adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
-    assert_eq!(progress.tip_height(), Some(height.saturating_sub(1)));
+    assert_eq!(progress.tip_height(), Some(height - 1));
     assert!(progress.is_complete());
     assert_eq!(node.block_calls(), 0, "there was nothing to fetch");
 }
@@ -247,36 +243,32 @@ async fn a_wallet_born_above_the_tip_reports_a_finished_restore() {
 #[tokio::test]
 async fn a_restore_wider_than_one_pass_returns_partial_progress_and_resumes_on_the_next() {
     let harness =
-        Harness::unsynced(MoneroConfig { blocks_per_pass: 6, batch_blocks: 3, ..config() })
-            .await
-            .unwrap();
+        Harness::unsynced(MoneroConfig { blocks_per_pass: 6, batch_blocks: 3, ..config() }).await;
 
-    let (first, _) = harness.sync().await.unwrap();
-    assert_eq!(first.synced_height(), Some(harness.height.saturating_add(5)));
+    let (first, _) = harness.sync().await;
+    assert_eq!(first.synced_height(), Some(harness.height + 5));
     assert!(!first.is_complete(), "a partial pass says so");
 
-    let (second, _) = harness.sync().await.unwrap();
-    assert_eq!(second.synced_height(), Some(harness.height.saturating_add(11)));
+    let (second, _) = harness.sync().await;
+    assert_eq!(second.synced_height(), Some(harness.height + 11));
     assert!(second.synced_height() > first.synced_height());
 }
 
 #[tokio::test]
 async fn a_subaddress_inside_the_window_costs_no_rescan_and_one_outside_forces_one() {
     let harness =
-        Harness::with(MoneroConfig { lookahead_major: 4, lookahead_minor: 4, ..config() })
-            .await
-            .unwrap();
-    let inside = harness.account.address(1, 3).unwrap();
+        Harness::with(MoneroConfig { lookahead_major: 4, lookahead_minor: 4, ..config() }).await;
+    let inside = harness.account.address(1, 3);
     harness
         .adapter
         .set_watch_set(&[watched(PRIMARY_ID, 0, 0, &harness.primary), watched(8, 1, 3, &inside)])
         .await
         .unwrap();
-    let (progress, events) = harness.sync().await.unwrap();
+    let (progress, events) = harness.sync().await;
     assert_eq!(progress.synced_height(), Some(harness.tip), "the frontier did not move backwards");
     assert!(records(&events).is_empty(), "a rescan would have re-reported the payment");
 
-    let outside = harness.account.address(9, 9).unwrap();
+    let outside = harness.account.address(9, 9);
     harness
         .adapter
         .set_watch_set(&[watched(PRIMARY_ID, 0, 0, &harness.primary), watched(9, 9, 9, &outside)])
@@ -286,7 +278,7 @@ async fn a_subaddress_inside_the_window_costs_no_rescan_and_one_outside_forces_o
     // Already wide enough now, so this is a no-op rather than a second rescan.
     subaddresses.register_window(9, 9).await.unwrap();
 
-    let (rescanned, events) = harness.sync().await.unwrap();
+    let (rescanned, events) = harness.sync().await;
     assert_eq!(rescanned.synced_height(), Some(harness.tip));
     assert_eq!(
         records(&events).len(),
@@ -297,10 +289,10 @@ async fn a_subaddress_inside_the_window_costs_no_rescan_and_one_outside_forces_o
 
 #[tokio::test]
 async fn a_batch_that_skips_a_block_is_refused_rather_than_scanned_past() {
-    let harness = Harness::unsynced(config()).await.unwrap();
-    let mut blocks = base_chain(harness.height).unwrap().finish().unwrap();
+    let harness = Harness::unsynced(config()).await;
+    let mut blocks = base_chain(harness.height).finish();
     let hole = blocks.remove(20);
-    let missing = u64::try_from(hole.block.number()).unwrap();
+    let missing = hole.block.number();
     harness.node.serve(blocks);
 
     let events = FakeEventSink::new();
@@ -321,20 +313,19 @@ async fn a_batch_that_skips_a_block_is_refused_rather_than_scanned_past() {
 
 #[tokio::test]
 async fn coins_that_unlock_between_passes_announce_their_new_balance() {
-    let recorded = recorded().unwrap();
-    let height = recorded_height(&recorded).unwrap();
-    let total = Amount::from(recorded.output_amount.saturating_mul(2));
+    let recorded = recorded();
+    let height = recorded_height(&recorded);
+    let total = Amount::from(recorded.output_amount * 2);
 
-    let harness = Harness::unsynced(config()).await.unwrap();
-    harness.node.set_tip(height.saturating_add(4));
+    let harness = Harness::unsynced(config()).await;
+    harness.node.set_tip(height + 4);
     harness.node.serve(
         ChainBuilder::new([0; 32])
-            .recorded(recorded_block(&recorded).unwrap())
-            .run(height.saturating_add(1), 4, 1)
-            .finish()
-            .unwrap(),
+            .recorded(recorded_block(&recorded))
+            .run(height + 1, 4, 1)
+            .finish(),
     );
-    let (_, events) = harness.sync().await.unwrap();
+    let (_, events) = harness.sync().await;
     assert_eq!(
         balances_announced(&events, PRIMARY_ID).last(),
         Some(&Amount::ZERO),
@@ -342,8 +333,8 @@ async fn coins_that_unlock_between_passes_announce_their_new_balance() {
     );
 
     harness.node.set_tip(harness.tip);
-    harness.node.serve(base_chain(height).unwrap().finish().unwrap());
-    let (_, events) = harness.sync().await.unwrap();
+    harness.node.serve(base_chain(height).finish());
+    let (_, events) = harness.sync().await;
     assert_eq!(account_balance(&harness.adapter, 0).spendable(), total);
     assert_eq!(
         balances_announced(&events, PRIMARY_ID).last(),
@@ -354,11 +345,11 @@ async fn coins_that_unlock_between_passes_announce_their_new_balance() {
 
 #[tokio::test(start_paused = true)]
 async fn a_pass_its_deadline_stops_returns_the_progress_it_made() {
-    let recorded = recorded().unwrap();
-    let height = recorded_height(&recorded).unwrap();
-    let tip = height.saturating_add(CHAIN_BLOCKS);
+    let recorded = recorded();
+    let height = recorded_height(&recorded);
+    let tip = height + CHAIN_BLOCKS;
     let fake = Arc::new(FakeNode::new(tip));
-    fake.serve(base_chain(height).unwrap().finish().unwrap());
+    fake.serve(base_chain(height).finish());
     // Each batch costs the same on the adapter's clock and on tokio's paused one,
     // so a timeout wrapped around the pass would also fire at the deadline.
     let clock = Arc::new(FakeClock::default());
@@ -375,8 +366,7 @@ async fn a_pass_its_deadline_stops_returns_the_progress_it_made() {
         Arc::<FakeClock>::clone(&clock),
         MoneroConfig { batch_blocks: 100, ..config() },
     )
-    .await
-    .unwrap();
+    .await;
 
     // Thirty-one batches at a tenth of a second each, against half a second.
     let events = FakeEventSink::new();
@@ -391,11 +381,11 @@ async fn a_pass_its_deadline_stops_returns_the_progress_it_made() {
 
 #[tokio::test]
 async fn a_window_widened_during_a_pass_loses_no_payment_below_the_frontier() {
-    let recorded = recorded().unwrap();
-    let height = recorded_height(&recorded).unwrap();
-    let tip = height.saturating_add(CHAIN_BLOCKS);
+    let recorded = recorded();
+    let height = recorded_height(&recorded);
+    let tip = height + CHAIN_BLOCKS;
     let fake = Arc::new(FakeNode::new(tip));
-    fake.serve(base_chain(height).unwrap().finish().unwrap());
+    fake.serve(base_chain(height).finish());
 
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -423,8 +413,7 @@ async fn a_window_widened_during_a_pass_loses_no_payment_below_the_frontier() {
         Arc::<FakeClock>::clone(&clock),
         config(),
     )
-    .await
-    .unwrap();
+    .await;
     let events = FakeEventSink::new();
     adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     let held = account_balance(&adapter, 0).total();
@@ -432,8 +421,8 @@ async fn a_window_widened_during_a_pass_loses_no_payment_below_the_frontier() {
 
     // The chain grows, and the next pass is held inside its block request while a new
     // subaddress outside the window is registered.
-    fake.serve(base_chain(height).unwrap().run(tip.saturating_add(1), 10, 1).finish().unwrap());
-    fake.set_tip(tip.saturating_add(10));
+    fake.serve(base_chain(height).run(tip + 1, 10, 1).finish());
+    fake.set_tip(tip + 10);
     is_armed.store(true, Ordering::SeqCst);
     let subaddresses = adapter.subaddresses().expect("monero mints subaddresses");
     let pass = adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events);
@@ -475,11 +464,11 @@ impl Drop for SetOnDrop {
 
 #[tokio::test]
 async fn a_pass_that_fails_leaves_no_block_fetch_running() {
-    let recorded = recorded().unwrap();
-    let height = recorded_height(&recorded).unwrap();
-    let mut block = recorded_block(&recorded).unwrap();
+    let recorded = recorded();
+    let height = recorded_height(&recorded);
+    let mut block = recorded_block(&recorded);
     block.block.header.hardfork_version = 17;
-    let fake = Arc::new(FakeNode::new(height.saturating_add(20)));
+    let fake = Arc::new(FakeNode::new(height + 20));
     fake.serve(vec![block]);
 
     let is_stalled = Arc::new(AtomicBool::new(false));
@@ -506,8 +495,7 @@ async fn a_pass_that_fails_leaves_no_block_fetch_running() {
         Arc::<FakeClock>::clone(&clock),
         config(),
     )
-    .await
-    .unwrap();
+    .await;
 
     let events = FakeEventSink::new();
     let error = timeout(

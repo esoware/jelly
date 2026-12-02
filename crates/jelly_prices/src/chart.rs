@@ -154,12 +154,8 @@ mod tests {
     fn opens(interval: CandleInterval) -> [i64; 3] {
         let step = interval.secs();
         let now_unix_secs = FakeClock::default().now_secs().unwrap();
-        let open_unix_secs = now_unix_secs.div_euclid(step).saturating_mul(step);
-        [
-            open_unix_secs.saturating_sub(step.saturating_mul(2)),
-            open_unix_secs.saturating_sub(step),
-            open_unix_secs,
-        ]
+        let open_unix_secs = now_unix_secs / step * step;
+        [open_unix_secs - 2 * step, open_unix_secs - step, open_unix_secs]
     }
 
     #[async_trait]

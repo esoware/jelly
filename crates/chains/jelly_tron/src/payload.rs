@@ -40,7 +40,7 @@ impl TronPayload {
     }
 
     pub(crate) fn encode(&self) -> TxPayload {
-        let mut encoded = Vec::with_capacity(MAGIC.len().saturating_add(self.raw_data.len()));
+        let mut encoded = Vec::with_capacity(MAGIC.len() + self.raw_data.len());
         encoded.extend_from_slice(&MAGIC);
         encoded.extend_from_slice(&self.raw_data);
         TxPayload::from_bytes(encoded)

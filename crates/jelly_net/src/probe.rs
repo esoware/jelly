@@ -121,7 +121,7 @@ where
         connector.identify(endpoint, &connection).await
     };
     let outcome = within(endpoint.label(), PROBE_TIMEOUT, run).await;
-    report(endpoint, outcome, clock.elapsed_millis().saturating_sub(started_millis))
+    report(endpoint, outcome, clock.elapsed_millis() - started_millis)
 }
 
 /// The probe for the REST helper services, which have no network to identify, so the only
@@ -143,7 +143,7 @@ pub async fn probe_reachable(
         }
         Err(error) => Err(error),
     };
-    report(endpoint, outcome, clock.elapsed_millis().saturating_sub(started_millis))
+    report(endpoint, outcome, clock.elapsed_millis() - started_millis)
 }
 
 fn report(

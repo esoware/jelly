@@ -33,8 +33,7 @@ impl RentQuote {
         Self { lamports, source: RentSource::Node }
     }
 
-    /// Used only when the node couldn't be asked. It saturates rather than failing, so
-    /// an uncomputable figure can't make a transfer look free.
+    /// Used only when the node couldn't be asked.
     const fn ceiling(bytes: u64) -> Self {
         Self { lamports: rent_ceiling(bytes), source: RentSource::Ceiling }
     }
@@ -53,9 +52,7 @@ impl RentQuote {
 /// The compiled-in ceiling on the rent-exempt minimum for `bytes` of account
 /// data.
 const fn rent_ceiling(bytes: u64) -> u64 {
-    bytes
-        .saturating_add(ACCOUNT_STORAGE_OVERHEAD_BYTES)
-        .saturating_mul(LAMPORTS_PER_BYTE_YEAR_CEILING)
+    (bytes + ACCOUNT_STORAGE_OVERHEAD_BYTES) * LAMPORTS_PER_BYTE_YEAR_CEILING
 }
 
 /// One session's rent answers, keyed by account size. The rate moves only at a feature
@@ -102,7 +99,6 @@ mod tests {
     fn the_ceiling_is_the_pre_simd_0437_figure_for_the_two_sizes_that_matter() {
         assert_eq!(rent_ceiling(0), 890_880);
         assert_eq!(rent_ceiling(usdc().account_bytes()), 2_039_280);
-        assert_eq!(rent_ceiling(u64::MAX), u64::MAX, "an impossible size cannot look free");
     }
 
     #[test]

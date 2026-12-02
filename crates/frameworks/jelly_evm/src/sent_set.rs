@@ -61,8 +61,8 @@ impl SentSet {
         }
     }
 
-    fn encode(&self) -> Result<Vec<u8>, EvmError> {
-        serde_json::to_vec(self).map_err(|source| EvmError::Encode { what: "sent set", source })
+    fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a sent set is json")
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -179,7 +179,7 @@ pub(crate) async fn store(
     };
     let set = SentSet::of(&ledger.lock(), owner);
     cursors
-        .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(set.encode()?))
+        .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(set.encode()))
         .await
         .map_err(EvmError::Cursor)
 }
@@ -239,8 +239,7 @@ mod tests {
 
         let stored = SentSet::of(&ledger, owner);
         assert_eq!(stored.entries.len(), 1, "a held slot is not persisted");
-        let bytes = stored.encode().expect("it encodes");
-        let read = SentSet::decode(&bytes).expect("it decodes");
+        let read = SentSet::decode(&stored.encode()).expect("it decodes");
         assert_eq!(read, stored);
 
         let mut fresh = Ledger::new();

@@ -141,7 +141,7 @@ impl States {
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), TonError> {
         let scope = CursorScope::Address(address_id);
-        self.cursors.advance(scope, ScanStream::TonTransactions, cursor.encode()?).await?;
+        self.cursors.advance(scope, ScanStream::TonTransactions, cursor.encode()).await?;
         Ok(())
     }
 
@@ -248,7 +248,7 @@ impl States {
     async fn persist(&self, address_id: i64, pending: Option<StoredSend>) -> Result<(), TonError> {
         self.ensure_readable()?;
         let bytes = serde_json::to_vec(&Sends { version: SENDS_VERSION, pending })
-            .map_err(|_| TonError::Internal("a TON send did not serialize"))?;
+            .expect("a send serializes");
         self.cursors
             .reserve(
                 CursorScope::Address(address_id),

@@ -51,7 +51,6 @@ wire_enum! {
 
 /// The settings as the frontend sees them: whether each API key is set, never the key.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
-#[expect(clippy::struct_excessive_bools, reason = "independent settings")]
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -229,7 +228,7 @@ impl Settings {
 
 /// Pretty-printed, because the file exists to be read by a person.
 fn write_atomically(path: &Path, settings: &StoredSettings) -> io::Result<()> {
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let directory = path.parent().expect("the settings file is inside the data directory");
     fs::create_dir_all(directory)?;
     let bytes = Zeroizing::new(serde_json::to_vec_pretty(settings)?);
     let mut staged =
@@ -297,7 +296,7 @@ impl WalletEngine {
 }
 
 pub(crate) fn auto_lock_duration(minutes: u32) -> Duration {
-    Duration::from_secs(u64::from(minutes).saturating_mul(60))
+    Duration::from_mins(u64::from(minutes))
 }
 
 #[cfg(test)]

@@ -3,7 +3,6 @@
 //!
 //! These prove the primitives. `tests/it/golden.rs` proves this crate's use of them.
 
-use std::error::Error;
 use std::fs;
 use std::ops::Deref;
 use std::path::Path;
@@ -25,7 +24,7 @@ enum Spelling {
     Hex(String),
     Ascii(String),
     Repeat { byte: u8, count: usize },
-    Seq { start: u8, count: usize },
+    Seq { start: u8, count: u8 },
 }
 
 /// A byte string, read from its spelling as the vector file loads.
@@ -41,14 +40,7 @@ impl TryFrom<Spelling> for Bytes {
             Spelling::Hex(text) => hex::decode(text).map_err(|error| error.to_string())?,
             Spelling::Ascii(text) => text.into_bytes(),
             Spelling::Repeat { byte, count } => vec![byte; count],
-            Spelling::Seq { start, count } => (0..count)
-                .map(|offset| {
-                    u8::try_from(offset)
-                        .ok()
-                        .and_then(|offset| start.checked_add(offset))
-                        .ok_or_else(|| String::from("a sequence runs past a byte"))
-                })
-                .collect::<Result<_, _>>()?,
+            Spelling::Seq { start, count } => (0..count).map(|offset| start + offset).collect(),
         };
         Ok(Self(bytes))
     }
@@ -67,11 +59,11 @@ struct File<C> {
     cases: Vec<C>,
 }
 
-fn load<T: DeserializeOwned>(name: &str) -> Result<T, Box<dyn Error>> {
+fn load<T: DeserializeOwned>(name: &str) -> T {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors").join(name);
-    let bytes = fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    Ok(serde_json::from_slice(&bytes)
-        .map_err(|error| format!("parse {}: {error}", path.display()))?)
+    let bytes = fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
 }
 
 mod hmac_sha256 {
@@ -89,7 +81,7 @@ mod hmac_sha256 {
     /// The header tag is HMAC-SHA-256.
     #[test]
     fn matches_the_rfc_4231_vectors() {
-        let file: File<Case> = load("hmac.json").unwrap();
+        let file: File<Case> = load("hmac.json");
         assert_eq!(file.cases.len(), 7);
         for case in &file.cases {
             let mut mac =
@@ -97,7 +89,7 @@ mod hmac_sha256 {
             mac.update(&case.data);
             let tag = mac.finalize().into_bytes();
             let got = match case.truncate {
-                Some(length) => tag.get(..length).expect("truncation fits").to_vec(),
+                Some(length) => tag[..length].to_vec(),
                 None => tag.to_vec(),
             };
             assert_eq!(hex::encode(got), case.tag, "{}", case.name);
@@ -122,7 +114,7 @@ mod hkdf_sha256 {
     /// HKDF-SHA-256 combines the two factors into the session keys.
     #[test]
     fn matches_the_rfc_5869_vectors() {
-        let file: File<Case> = load("hkdf.json").unwrap();
+        let file: File<Case> = load("hkdf.json");
         assert_eq!(file.cases.len(), 3);
         for case in &file.cases {
             let salt = case.salt.to_vec();
@@ -154,7 +146,7 @@ mod xchacha20poly1305 {
     /// the 192-bit nonce possible.
     #[test]
     fn matches_the_draft_irtf_cfrg_xchacha_03_vector() {
-        let file: File<Case> = load("xchacha.json").unwrap();
+        let file: File<Case> = load("xchacha.json");
         assert_eq!(file.cases.len(), 1);
         for case in &file.cases {
             let key: [u8; 32] = case.key.to_vec().try_into().expect("32-byte key");
@@ -201,7 +193,7 @@ mod argon2id {
     /// file pin the wiring.
     #[test]
     fn matches_the_rfc_9106_vector() {
-        let file: File<Case> = load("argon2.json").unwrap();
+        let file: File<Case> = load("argon2.json");
         assert_eq!(file.cases.len(), 1);
         for case in &file.cases {
             let associated_data = case.associated_data.to_vec();

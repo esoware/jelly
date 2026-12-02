@@ -119,8 +119,8 @@ fn decode_token(data: &[u8], accounts: &[String]) -> String {
 /// transfer reads as a classic instruction.
 fn decode_token_2022(data: &[u8], accounts: &[String]) -> String {
     if Token2022Instruction::unpack(data) == Ok(Token2022Instruction::TransferFeeExtension)
-        && let Some(TransferFeeInstruction::TransferCheckedWithFee { amount, decimals, fee }) =
-            data.get(1..).and_then(|rest| TransferFeeInstruction::unpack(rest).ok())
+        && let Ok(TransferFeeInstruction::TransferCheckedWithFee { amount, decimals, fee }) =
+            TransferFeeInstruction::unpack(&data[1..])
     {
         let shown = Amount::from(amount).format(decimals);
         let fee = Amount::from(fee).format(decimals);

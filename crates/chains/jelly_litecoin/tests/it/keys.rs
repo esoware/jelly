@@ -21,7 +21,7 @@ const NAME: &str = "Litecoin WIF key";
 #[test]
 fn the_litecoin_wif_round_trips() {
     let litecoin_path = "m/44'/2'/0'/0/0";
-    let exported = ENTRY.export_key(&key_at(litecoin_path).unwrap()).unwrap();
+    let exported = ENTRY.export_key(&key_at(litecoin_path)).unwrap();
     assert_eq!(exported.as_str(), LITECOIN_WIF);
 
     let imported = ENTRY.import_key(LITECOIN_WIF, None).unwrap();
@@ -34,8 +34,8 @@ fn the_litecoin_wif_round_trips() {
 
 #[test]
 fn an_exported_key_reimports_to_the_same_address() {
-    let first = PathTemplate::parse(SPEC.default_path).unwrap().path_at(0).unwrap().to_string();
-    let exported = ENTRY.export_key(&key_at(&first).unwrap()).unwrap();
+    let first = PathTemplate::parse(SPEC.default_path).path_at(0).unwrap().to_string();
+    let exported = ENTRY.export_key(&key_at(&first)).unwrap();
     let reimported = ENTRY.import_key(&exported, None).unwrap();
     assert_eq!(
         ENTRY.address(&reimported.material, reimported.named_script).unwrap(),

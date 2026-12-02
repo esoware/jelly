@@ -76,7 +76,7 @@ impl FeeLadder {
                     });
                 }
                 let rate = FeeRate::new(per_weight, self.mask)
-                    .ok_or(MoneroError::Internal { context: "a custom rate is zero" })?;
+                    .expect("a rate that clears the slow one is not zero, and neither is the mask");
                 Ok((None, rate))
             }
         }
@@ -171,17 +171,16 @@ pub(crate) fn automatic_priority(
     block_weights: &[u64],
     block_weight_limit: u64,
 ) -> MoneroPriority {
-    let full_reward_zone = u128::from(block_weight_limit.div_euclid(2));
+    let full_reward_zone = u128::from(block_weight_limit / 2);
     if block_weights.len() != usize::from(RECENT_BLOCKS)
         || full_reward_zone == 0
         || u128::from(pool_weight) >= full_reward_zone
     {
         return MoneroPriority::Normal;
     }
-    let filled =
-        block_weights.iter().fold(0u128, |sum, weight| sum.saturating_add(u128::from(*weight)));
-    let capacity = full_reward_zone.saturating_mul(u128::from(RECENT_BLOCKS));
-    let percent = filled.saturating_mul(100).checked_div(capacity).unwrap_or(u128::MAX);
+    let filled: u128 = block_weights.iter().map(|&weight| u128::from(weight)).sum();
+    let capacity = full_reward_zone * u128::from(RECENT_BLOCKS);
+    let percent = filled * 100 / capacity;
     if percent > FULL_PERCENT { MoneroPriority::Normal } else { MoneroPriority::Unimportant }
 }
 
@@ -195,35 +194,28 @@ pub(crate) fn automatic_priority(
 /// Only quotes and input counts use this. The fee a transaction commits to is always
 /// `SignableTransaction::necessary_fee`, from the real weight.
 pub(crate) fn estimate_weight(input_count: usize) -> u64 {
-    let inputs = u64::try_from(input_count).unwrap_or(u64::MAX);
+    let inputs = input_count as u64;
     let outputs = PAYMENT_AND_CHANGE;
     let ring = u64::from(RING_LEN);
     // Prefix with version and unlock time.
-    let mut size = 7u64;
+    let mut size = 7;
     // Inputs with amount, one varint per ring member, and key image.
-    size = size.saturating_add(
-        inputs.saturating_mul(7u64.saturating_add(ring.saturating_mul(2)).saturating_add(32)),
-    );
+    size += inputs * (7 + 2 * ring + 32);
     // Outputs with amount, key, and view tag.
-    size = size.saturating_add(outputs.saturating_mul(39));
-    size = size.saturating_add(EXTRA_SIZE);
+    size += outputs * 39;
+    size += EXTRA_SIZE;
     // RingCT type byte.
-    size = size.saturating_add(1);
+    size += 1;
     // Bulletproof+. Two outputs are already a power of two, so the padding
     // exponent is one.
-    size = size.saturating_add(
-        (2u64.saturating_mul(6u64.saturating_add(1)).saturating_add(6))
-            .saturating_mul(32)
-            .saturating_add(3),
-    );
+    size += (2 * (6 + 1) + 6) * 32 + 3;
     // CLSAG per input.
-    size =
-        size.saturating_add(inputs.saturating_mul(32u64.saturating_mul(ring).saturating_add(64)));
+    size += inputs * (32 * ring + 64);
     // Pseudo-outs, ecdhInfo, outPk and the fee.
-    size = size.saturating_add(inputs.saturating_mul(32));
-    size = size.saturating_add(outputs.saturating_mul(8));
-    size = size.saturating_add(outputs.saturating_mul(32));
-    size.saturating_add(4)
+    size += inputs * 32;
+    size += outputs * 8;
+    size += outputs * 32;
+    size + 4
 }
 
 /// The fee a payment spending `input_count` outputs would pay at this rate,
@@ -247,12 +239,12 @@ pub(crate) fn inputs_for(
         return amounts_piconero.into_iter().count().max(1);
     };
     let mut held_piconero: u128 = 0;
-    let mut count = 0usize;
+    let mut count = 0;
     for amount in amounts_piconero {
-        count = count.saturating_add(1);
-        held_piconero = held_piconero.saturating_add(u128::from(amount));
+        count += 1;
+        held_piconero += u128::from(amount);
         let projected = estimate_fee(rate, count);
-        if held_piconero >= u128::from(target_piconero).saturating_add(projected.base_units()) {
+        if held_piconero >= u128::from(target_piconero) + projected.base_units() {
             break;
         }
     }
@@ -279,10 +271,8 @@ pub(crate) fn quote(
     let fee_at = |rate: FeeRate| estimate_fee(rate, input_count(rate));
     let fee = fee_at(rate);
     let max_amount = if target_piconero.is_none() {
-        let held_piconero = amounts_piconero
-            .iter()
-            .take(input_count(rate))
-            .fold(0u128, |sum, &amount| sum.saturating_add(u128::from(amount)));
+        let held_piconero =
+            amounts_piconero.iter().take(input_count(rate)).map(|&amount| u128::from(amount)).sum();
         Amount::from_base_units(held_piconero).checked_sub(fee)
     } else {
         None
@@ -324,10 +314,9 @@ mod tests {
         let rate = FeeRate::new(20, 10_000).expect("a usable rate");
         let weight = estimate_weight(1);
         let fee = estimate_fee(rate, 1);
-        let expected =
-            (u128::from(weight).saturating_mul(20)).div_ceil(10_000).saturating_mul(10_000);
+        let expected = (u128::from(weight) * 20).div_ceil(10_000) * 10_000;
         assert_eq!(fee, Amount::from_base_units(expected));
-        assert_eq!(fee.base_units().checked_rem(10_000), Some(0));
+        assert_eq!(fee.base_units() % 10_000, 0);
     }
 
     #[test]
@@ -368,7 +357,7 @@ mod tests {
             Err(MoneroError::FeeRateBelowMinimum { rate: 19_999, minimum: 20_000 })
         ));
         assert!(matches!(
-            ladder.resolve(Chosen::Rate(MAX_PICONERO_PER_WEIGHT.saturating_add(1))),
+            ladder.resolve(Chosen::Rate(MAX_PICONERO_PER_WEIGHT + 1)),
             Err(MoneroError::FeeRateAboveMaximum { .. })
         ));
     }
@@ -395,10 +384,7 @@ mod tests {
         let levels: Vec<FeeLevel> = quote.levels.iter().map(|row| row.level).collect();
         assert_eq!(levels, FeeLevel::ALL);
         assert_eq!(quote.levels.last().map(|row| row.fee), Some(quote.fee));
-        assert!(quote.levels.windows(2).all(|pair| match pair {
-            [slower, faster] => slower.fee < faster.fee,
-            _ => false,
-        }));
+        assert!(quote.levels.windows(2).all(|pair| pair[0].fee < pair[1].fee));
     }
 
     /// wallet2 pays the lowest priority unless the pool holds a full reward zone,
@@ -407,7 +393,7 @@ mod tests {
     #[test]
     fn the_automatic_priority_is_unimportant_until_the_pool_or_recent_blocks_are_full() {
         // A 600000-byte limit is a 300000-byte zone, whose 80 percent is 240000.
-        let limit = 600_000u64;
+        let limit = 600_000;
         let recent = usize::from(RECENT_BLOCKS);
         let quiet = vec![20_000; recent];
         assert_eq!(
@@ -434,7 +420,7 @@ mod tests {
     fn the_input_count_stops_at_the_first_coin_that_covers_the_payment_and_its_fee() {
         let rate = FeeRate::new(1, 1).expect("a usable rate");
         let one_input = estimate_weight(1);
-        let coins = [one_input.saturating_add(500), 10_000, 10_000];
+        let coins = [one_input + 500, 10_000, 10_000];
 
         assert_eq!(
             inputs_for(coins, Some(400), rate),

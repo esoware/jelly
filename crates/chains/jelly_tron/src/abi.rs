@@ -24,13 +24,11 @@ pub(crate) const BALANCE_OF_SIGNATURE: &str = ITRC20::balanceOfCall::SIGNATURE;
 
 const SELECTOR_BYTES: usize = ITRC20::transferCall::SELECTOR.len();
 const WORD_BYTES: usize = 32;
-pub(crate) const TRANSFER_CALL_BYTES: usize =
-    SELECTOR_BYTES.saturating_add(WORD_BYTES.saturating_mul(2));
+pub(crate) const TRANSFER_CALL_BYTES: usize = SELECTOR_BYTES + 2 * WORD_BYTES;
 
 /// The pad byte just before the recipient's 20-byte tail, where older `TronWeb`
 /// leaves `0x41`.
-const LEGACY_PREFIX_AT: usize =
-    SELECTOR_BYTES.saturating_add(WORD_BYTES).saturating_sub(address::TAIL_BYTES).saturating_sub(1);
+const LEGACY_PREFIX_AT: usize = SELECTOR_BYTES + WORD_BYTES - address::TAIL_BYTES - 1;
 
 /// Refuses trailing bytes and nonzero padding.
 const STRICT: AbiDecoderConfig = AbiDecoderConfig::new().strict(true);

@@ -152,7 +152,7 @@ fn send_max_amount(
     units: ComputeUnits,
 ) -> Result<u64, SolanaError> {
     if let Leg::Token { .. } = leg {
-        return Ok(balances.token_spendable.unwrap_or(0));
+        return Ok(balances.token_spendable.expect("a token route reads its spendable balance"));
     }
     let fee = pricing.fee(units)?;
     balances.lamports.checked_sub(fee).ok_or_else(|| SolanaError::InsufficientFunds {
@@ -186,7 +186,7 @@ async fn compute_units(
     }
     let compiled = ComputeUnits::compiled(shape);
     // The simulation replaces the blockhash, so the probe carries none.
-    let message = route.compile(probe, compiled, 0, Hash::default())?;
+    let message = route.compile(probe, compiled, 0, Hash::default());
     match inputs
         .client
         .simulate(&message)
@@ -223,7 +223,7 @@ async fn compute_units(
 /// fails and loses the measurement.
 fn probe_amount(request: &TxRequest, balances: &Balances, token: Option<SolanaToken>) -> u64 {
     let held = match token {
-        Some(_) => balances.token_spendable.unwrap_or(0),
+        Some(_) => balances.token_spendable.expect("a token route reads its spendable balance"),
         None => balances.lamports,
     };
     let wanted = match request.amount {
@@ -311,35 +311,33 @@ impl Plan {
         Ok(total)
     }
 
-    pub(crate) fn remainder(&self) -> u64 {
-        self.balances.lamports.saturating_sub(self.lamports_out().unwrap_or(u64::MAX))
-    }
-
-    fn payload(&self) -> Result<SolanaPayload, SolanaError> {
+    fn payload(&self) -> SolanaPayload {
         let message = self.route.compile(
             self.amount,
             self.units,
             self.pricing.micro_lamports_per_unit,
             self.blockhash,
-        )?;
-        Ok(SolanaPayload::new(
+        );
+        SolanaPayload::new(
             message,
             self.route.payer,
             self.expiry_height,
             self.route.leg.asset(),
             self.amount,
             self.route.recipient.to_string(),
-        ))
+        )
     }
 }
 
-/// Refuses a transfer the balances can't cover, in the asset it falls short in.
-fn check_affordable(plan: &Plan) -> Result<(), SolanaError> {
+/// Refuses a transfer the balances can't cover, in the asset it falls short in, and
+/// returns the lamports it leaves.
+fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
     if plan.amount == 0 {
         return Err(SolanaError::AmountZero);
     }
     if let Leg::Token { token, .. } = plan.route.leg {
-        let held = plan.balances.token_spendable.unwrap_or(0);
+        let held =
+            plan.balances.token_spendable.expect("a token route reads its spendable balance");
         if plan.amount > held {
             return Err(SolanaError::InsufficientFunds {
                 asset: token.asset(),
@@ -349,21 +347,18 @@ fn check_affordable(plan: &Plan) -> Result<(), SolanaError> {
         }
     }
     let needed = plan.lamports_out()?;
-    if plan.balances.lamports < needed {
-        return Err(SolanaError::InsufficientFunds {
-            asset: NATIVE,
-            needed: Amount::from(needed),
-            available: Amount::from(plan.balances.lamports),
-        });
-    }
-    Ok(())
+    plan.balances.lamports.checked_sub(needed).ok_or_else(|| SolanaError::InsufficientFunds {
+        asset: NATIVE,
+        needed: Amount::from(needed),
+        available: Amount::from(plan.balances.lamports),
+    })
 }
 
 pub(crate) fn build(plan: &Plan) -> Result<UnsignedTx, SolanaError> {
-    check_affordable(plan)?;
-    let payload = plan.payload()?;
+    let remainder = check_affordable(plan)?;
+    let payload = plan.payload();
     sign::check_size(sign::signed_size(payload.message_bytes().len()))?;
-    Ok(UnsignedTx { preview: preview::of(plan, &payload)?, payload: payload.encode() })
+    Ok(UnsignedTx { preview: preview::of(plan, &payload, remainder)?, payload: payload.encode() })
 }
 
 #[cfg(test)]

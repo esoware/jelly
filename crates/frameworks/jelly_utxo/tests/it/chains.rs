@@ -12,8 +12,8 @@ use jelly_core::{Amount, ChainId, CustomFee, FeeRate, ScriptKind, TxWarningKind}
 use jelly_utxo::{BumpMethod, DustRule, FeeMarket, Replacement, UtxoError, UtxoParams};
 
 use crate::common::{
-    BITCOIN, BITCOIN_CASH, DOGECOIN, Fallible, LITECOIN, LITECOIN_BLOCK_ZERO_HEADER, TABLES,
-    auction, checkpoint_header, genesis_header, header_vector, kwu, spec,
+    BITCOIN, BITCOIN_CASH, DOGECOIN, LITECOIN, LITECOIN_BLOCK_ZERO_HEADER, TABLES, auction,
+    checkpoint_header, genesis_header, header_vector, kwu, spec,
 };
 
 const fn relay_dust(params: &UtxoParams) -> Option<FeeRate> {
@@ -96,10 +96,10 @@ fn each_table_carries_its_reference_wallets_fee_policy() {
     assert_eq!(LITECOIN.min_tx_fee, kwu(2_500));
     assert_eq!(BITCOIN_CASH.min_tx_fee, kwu(250), "one sat per byte");
     assert_eq!(DOGECOIN.min_tx_fee, kwu(250_000), "a thousand koinu per byte");
-    assert_eq!(auction(&BITCOIN).unwrap().target_blocks, [6, 3, 1]);
-    assert_eq!(auction(&LITECOIN).unwrap().target_blocks, [24, 6, 2]);
+    assert_eq!(auction(&BITCOIN).target_blocks, [6, 3, 1]);
+    assert_eq!(auction(&LITECOIN).target_blocks, [24, 6, 2]);
     for params in [BITCOIN, LITECOIN] {
-        let auction = auction(&params).unwrap();
+        let auction = auction(&params);
         assert_eq!(auction.block_vsize, 1_000_000, "the four million weight unit block");
         assert!(auction.api_route.starts_with("/v1/fees/"), "{}", params.chain);
         assert!(
@@ -129,12 +129,7 @@ fn each_table_signals_and_offers_replacement_as_its_nodes_honor_it() {
     ] {
         assert_eq!(params.replacement, replacement, "{}", params.chain);
         assert_eq!(params.bump_method, bump_method, "{}", params.chain);
-        assert_eq!(
-            params.bump_method.is_some(),
-            spec(&params).unwrap().can_bump_fee,
-            "{}",
-            params.chain
-        );
+        assert_eq!(params.bump_method.is_some(), spec(&params).can_bump_fee, "{}", params.chain);
         let sequence = params.replacement.input_sequence();
         assert!(
             sequence.enables_absolute_lock_time(),
@@ -151,7 +146,7 @@ fn each_table_signals_and_offers_replacement_as_its_nodes_honor_it() {
 #[test]
 fn each_table_has_segwit_exactly_when_its_metadata_says_so() {
     for params in TABLES {
-        let metadata = spec(&params).unwrap();
+        let metadata = spec(&params);
         assert_eq!(
             metadata.script_kinds.contains(&ScriptKind::P2wpkh),
             params.has_segwit,
@@ -175,7 +170,7 @@ fn each_table_has_segwit_exactly_when_its_metadata_says_so() {
 #[test]
 fn each_table_offers_the_fee_levels_its_market_prices() {
     for params in TABLES {
-        let metadata = spec(&params).unwrap();
+        let metadata = spec(&params);
         assert_eq!(params.fee_levels(), metadata.fee_levels, "{}", params.chain);
         assert_eq!(metadata.custom_fee, Some(CustomFee::Rate), "{}", params.chain);
     }
@@ -189,7 +184,7 @@ fn each_table_offers_the_fee_levels_its_market_prices() {
 #[test]
 fn no_flat_market_warns_about_the_fee_its_levels_pay() {
     for params in TABLES.into_iter().filter(|params| params.fee_market == FeeMarket::Flat) {
-        let high_fee = spec(&params).unwrap().high_fee;
+        let high_fee = spec(&params).high_fee;
         assert!(
             u128::from(params.min_tx_fee.sat_per_kwu())
                 * u128::from(params.max_standard_weight.to_wu())
@@ -227,7 +222,7 @@ fn each_chain_warns_about_its_own_ambiguous_address_forms() {
     );
     assert!(DOGECOIN.address_notes.is_empty(), "Dogecoin's version bytes are its own");
     assert_eq!(LITECOIN.address_notes.len(), 1);
-    let note = LITECOIN.address_notes.first().expect("the ambiguity note");
+    let note = &LITECOIN.address_notes[0];
     assert_eq!(note.prefix, "3");
     assert_eq!(note.kind, TxWarningKind::AmbiguousAddress);
     assert!(note.message.contains("Bitcoin"), "{}", note.message);
@@ -246,7 +241,7 @@ fn only_litecoin_refuses_an_address_form_by_name() {
         assert!(params.address_refusals.is_empty(), "{}", params.chain);
     }
     assert_eq!(LITECOIN.address_refusals.len(), 1);
-    let refusal = LITECOIN.address_refusals.first().expect("the MWEB refusal");
+    let refusal = &LITECOIN.address_refusals[0];
     assert_eq!(refusal.prefix, "ltcmweb");
     assert_eq!(refusal.prefix, refusal.prefix.to_ascii_lowercase());
     assert!(refusal.message.contains("MWEB"), "{}", refusal.message);
@@ -288,24 +283,26 @@ fn every_recorded_header_hashes_to_its_tables_block() {
             (recorded, named) => panic!("{}: {recorded:?} {named:?}", params.chain),
         }
     }
-    let dogecoin: Header =
-        deserialize(&hex::decode(header_vector("dogecoin0").unwrap()).unwrap()).unwrap();
+    let dogecoin: Header = deserialize(&hex::decode(header_vector("dogecoin0")).unwrap()).unwrap();
     assert_eq!(dogecoin.time, 1_386_325_540, "2013-12-06");
 }
 
 /// Block zero rebuilt from its published fields, so a table's constant is checked
 /// against the source and not against another copy of itself.
-fn published_header(merkle_root: &str, time: u32, nonce: u32) -> Fallible<Header> {
-    let mut merkle = <[u8; 32]>::try_from(hex::decode(merkle_root)?.as_slice())?;
+fn published_header(merkle_root: &str, time: u32, nonce: u32) -> Header {
+    let mut merkle: [u8; 32] = hex::decode(merkle_root)
+        .expect("a merkle root is hex")
+        .try_into()
+        .expect("a merkle root is 32 bytes");
     merkle.reverse();
-    Ok(Header {
+    Header {
         version: Version::ONE,
         prev_blockhash: BlockHash::all_zeros(),
         merkle_root: TxMerkleNode::from_byte_array(merkle),
         time,
         bits: CompactTarget::from_consensus(0x1e0f_fff0),
         nonce,
-    })
+    }
 }
 
 #[test]
@@ -325,8 +322,7 @@ fn the_litecoin_genesis_constant_is_the_hash_of_the_published_block_zero() {
         "97ddfbbae6be97fd6cdf3e7ca13232a3afff2353e29badfab7f73011edd4ced9",
         1_317_972_665,
         2_084_524_493,
-    )
-    .unwrap();
+    );
     let genesis = LITECOIN.electrum_chain().genesis;
     assert_eq!(genesis, header.block_hash());
     assert_eq!(
@@ -360,8 +356,7 @@ fn the_dogecoin_genesis_constant_is_the_hash_of_the_published_block_zero() {
         "5b2a3f53f605d62c53e62932dac6925e3d74afa5a4b459745c36d42d0ed26a69",
         1_386_325_540,
         99_943,
-    )
-    .unwrap();
+    );
     let genesis = DOGECOIN.electrum_chain().genesis;
     assert_eq!(genesis, header.block_hash());
     assert_eq!(
@@ -392,7 +387,7 @@ fn bitcoin_and_bitcoin_cash_share_block_zero_and_part_at_the_checkpoint() {
 #[test]
 fn every_table_proves_a_distinct_chain() {
     for (index, params) in TABLES.iter().enumerate() {
-        for other in TABLES.iter().skip(index.saturating_add(1)) {
+        for other in &TABLES[index + 1..] {
             assert_ne!(
                 params.electrum_chain(),
                 other.electrum_chain(),
@@ -416,8 +411,7 @@ fn the_superseded_litecoin_script_hash_form_is_read_but_never_written() {
     let written = LITECOIN.address_of(script_pubkey.as_script()).expect("a script hash address");
     assert!(written.starts_with('M'), "{written}");
     assert_eq!(LITECOIN.script_pubkey(&written).expect("a standard script"), script_pubkey);
-    let note = LITECOIN.address_notes.first().expect("the ambiguity note");
-    assert!(legacy.starts_with(note.prefix));
+    assert!(legacy.starts_with(LITECOIN.address_notes[0].prefix));
 }
 
 /// A legacy address pays the script its `CashAddr` form pays, and the script is

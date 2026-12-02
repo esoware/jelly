@@ -13,7 +13,7 @@ use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
 };
-use windows::core::{BOOL, Error as WindowsError, IInspectable, Interface as _, Ref};
+use windows::core::{BOOL, IInspectable, Interface as _, Ref};
 use windows_numerics::Vector2;
 
 use crate::error::Win32Error;
@@ -83,7 +83,7 @@ pub fn attach_backdrop(
 
     // The window manager samples the screen for a window only once it has opted in.
     let is_allowed = BOOL::from(true);
-    let attribute_bytes = u32::try_from(size_of::<BOOL>()).map_err(WindowsError::from)?;
+    let attribute_bytes = u32::try_from(size_of::<BOOL>()).expect("a BOOL is 4 bytes");
     // SAFETY: the pointer and size describe one BOOL that outlives the call, and
     // `window_handle` is held, so `hwnd` is a live window for this call.
     unsafe {
@@ -99,10 +99,9 @@ pub fn attach_backdrop(
     let queue_controller = if DispatcherQueue::GetForCurrentThread().is_ok() {
         None
     } else {
-        let options_bytes =
-            u32::try_from(size_of::<DispatcherQueueOptions>()).map_err(WindowsError::from)?;
         let options = DispatcherQueueOptions {
-            dwSize: options_bytes,
+            dwSize: u32::try_from(size_of::<DispatcherQueueOptions>())
+                .expect("the options are 12 bytes"),
             threadType: DQTYPE_THREAD_CURRENT,
             apartmentType: DQTAT_COM_NONE,
         };

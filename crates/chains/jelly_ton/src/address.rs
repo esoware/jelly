@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn friendly_flags_and_raw_addresses_preserve_the_account() {
-        let address = ton_wallet(&[1; 32], Version::V5r1).unwrap().address;
+        let address = ton_wallet(&[1; 32], Version::V5r1).address;
         for is_non_bounceable in [false, true] {
             let friendly = address.to_base64_url_flags(is_non_bounceable, false);
             assert_eq!(
@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn a_payment_request_keeps_its_comment_and_refuses_fields_it_cannot_honor() {
-        let address = wallet_address(&[1; 32], Version::V5r1).unwrap();
+        let address = wallet_address(&[1; 32], Version::V5r1);
         let request = format!("ton://transfer/{address}?amount=123&text=order%207");
         assert_eq!(TonDestination::parse(&request).unwrap().comment.as_deref(), Some("order 7"));
         for query in ["bin=AAAA", "init=AAAA", "text=one&text=two", "amount=-1"] {

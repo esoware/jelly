@@ -223,18 +223,18 @@ interface Domain {
   endUnixSecs: number
 }
 
-const NO_EXTENT: Extent = { low: 0n, high: 0n }
-
 function extentOf(prices: readonly bigint[]): Extent {
-  return (
-    prices.reduce<Extent | null>(
-      (extent, price) =>
-        extent === null
-          ? { low: price, high: price }
-          : { low: smaller(price, extent.low), high: larger(price, extent.high) },
-      null,
-    ) ?? NO_EXTENT
-  )
+  const [first, ...rest] = prices
+  if (first === undefined) {
+    return { low: 0n, high: 0n }
+  }
+  let low = first
+  let high = first
+  for (const price of rest) {
+    low = smaller(price, low)
+    high = larger(price, high)
+  }
+  return { low, high }
 }
 
 export function seriesExtent(series: ChartSeries): Extent {

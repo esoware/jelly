@@ -43,31 +43,32 @@ struct Invalid {
     address: String,
 }
 
-fn vectors() -> serde_json::Result<Vectors> {
-    serde_json::from_str(VECTORS_JSON)
+fn vectors() -> Vectors {
+    serde_json::from_str(VECTORS_JSON).expect("the vector file parses")
 }
 
-fn default_path(index: u32) -> Result<Bip32Path, KeyError> {
-    PathTemplate::parse(SPEC.default_path)?.path_at(index)
+fn default_path(index: u32) -> Bip32Path {
+    let template = PathTemplate::parse(SPEC.default_path);
+    template.path_at(index).expect("a path at the index")
 }
 
-fn derived(path: &Bip32Path) -> Result<KeyMaterial, KeyError> {
-    test_seed().key_material_at(SPEC.key_kind, path)
+fn derived(path: &Bip32Path) -> KeyMaterial {
+    test_seed().key_material_at(SPEC.key_kind, path).expect("the test seed derives the path")
 }
 
-fn address_of(material: &KeyMaterial) -> Result<String, KeyError> {
-    ENTRY.address(material, None)
+fn address_of(material: &KeyMaterial) -> String {
+    ENTRY.address(material, None).expect("a solana key has an address")
 }
 
-fn imported_address(input: &str) -> Result<String, KeyError> {
-    address_of(&ENTRY.import_key(input, None)?.material)
+fn imported_address(input: &str) -> String {
+    address_of(&ENTRY.import_key(input, None).expect("the key imports").material)
 }
 
 #[test]
 fn each_derived_vector_path_gives_its_recorded_address() {
-    for row in &vectors().unwrap().derived {
+    for row in &vectors().derived {
         assert_eq!(
-            address_of(&derived(&parse_path(&row.path).unwrap()).unwrap()).unwrap(),
+            address_of(&derived(&parse_path(&row.path).unwrap())),
             row.address,
             "{}",
             row.path
@@ -77,27 +78,27 @@ fn each_derived_vector_path_gives_its_recorded_address() {
 
 #[test]
 fn each_raw_vector_key_gives_and_imports_to_its_recorded_address() {
-    for row in &vectors().unwrap().raw {
+    for row in &vectors().raw {
         let bytes = hex::decode(&row.secret).expect("the vector secret is hex");
         let material = KeyMaterial::new(KeyKind::Ed25519Seed, Zeroizing::new(bytes));
-        assert_eq!(address_of(&material).unwrap(), row.address);
-        assert_eq!(imported_address(&row.secret).unwrap(), row.address);
+        assert_eq!(address_of(&material), row.address);
+        assert_eq!(imported_address(&row.secret), row.address);
     }
 }
 
 #[test]
 fn the_default_path_family_derives_the_documented_addresses() {
-    assert_eq!(default_path(0).unwrap(), parse_path("m/44'/501'/0'/0'").unwrap());
-    assert_eq!(address_of(&derived(&default_path(0).unwrap()).unwrap()).unwrap(), ADDRESS);
+    assert_eq!(default_path(0), parse_path("m/44'/501'/0'/0'").unwrap());
+    assert_eq!(address_of(&derived(&default_path(0))), ADDRESS);
     assert_eq!(
-        address_of(&derived(&default_path(1).unwrap()).unwrap()).unwrap(),
+        address_of(&derived(&default_path(1))),
         "Hh8QwFUA6MtVu1qAoq12ucvFHNwCcVTV7hpWjeY1Hztb"
     );
 }
 
 #[test]
 fn valid_addresses_canonicalise_to_themselves() {
-    for case in &vectors().unwrap().valid {
+    for case in &vectors().valid {
         let address = ENTRY.validate_address(case).expect("validate");
         assert_eq!(address.value(), case);
         assert_eq!(address.chain(), ChainId::Solana);
@@ -109,7 +110,7 @@ fn valid_addresses_canonicalise_to_themselves() {
 
 #[test]
 fn invalid_addresses_are_refused() {
-    for case in &vectors().unwrap().invalid {
+    for case in &vectors().invalid {
         assert!(ENTRY.validate_address(&case.address).is_err(), "{}", case.address);
     }
     for blank in ["", "   "] {
@@ -196,8 +197,8 @@ fn solana_addresses_have_no_script() {
 
 #[test]
 fn a_solana_address_is_its_public_key() {
-    let key = test_seed().ed25519_at(&default_path(0).unwrap()).expect("a key");
-    let address = address_of(&key.key_material()).unwrap();
+    let key = test_seed().ed25519_at(&default_path(0)).expect("a key");
+    let address = address_of(&key.key_material());
     let decoded = bs58::decode(&address).into_vec().expect("base58");
     assert_eq!(decoded, key.public_bytes());
 
@@ -218,13 +219,13 @@ fn a_solana_address_is_its_public_key() {
 fn a_generated_key_has_a_valid_address() {
     let material = generate_key(KeyKind::Ed25519Seed).expect("generate");
     assert_eq!(material.kind(), SPEC.key_kind);
-    let address = address_of(&material).unwrap();
+    let address = address_of(&material);
     assert_eq!(ENTRY.validate_address(&address).expect("validate").value(), address);
 }
 
 #[test]
 fn derived_key_material_is_the_spec_kind() {
-    let material = derived(&default_path(0).unwrap()).unwrap();
+    let material = derived(&default_path(0));
     assert_eq!(material.kind(), KeyKind::Ed25519Seed);
     assert_eq!(material.len(), 32);
     assert!(format!("{material:?}").contains("redacted"));
@@ -233,24 +234,24 @@ fn derived_key_material_is_the_spec_kind() {
 #[test]
 fn exported_keys_reimport_to_the_same_address() {
     for index in 0..3 {
-        let material = derived(&default_path(index).unwrap()).unwrap();
+        let material = derived(&default_path(index));
         let exported = ENTRY.export_key(&material).expect("export");
         assert_eq!(bs58::decode(exported.as_str()).into_vec().expect("base58").len(), 64);
-        assert_eq!(imported_address(&exported).unwrap(), address_of(&material).unwrap(), "{index}");
+        assert_eq!(imported_address(&exported), address_of(&material), "{index}");
     }
 }
 
 #[test]
 fn the_vault_bytes_reimport_as_hex() {
-    let material = derived(&default_path(0).unwrap()).unwrap();
+    let material = derived(&default_path(0));
     let hex_key = material.with_bytes(|bytes| hex::encode(bytes));
-    assert_eq!(imported_address(&hex_key).unwrap(), ADDRESS);
-    assert_eq!(imported_address(&format!("0x{hex_key}")).unwrap(), ADDRESS);
+    assert_eq!(imported_address(&hex_key), ADDRESS);
+    assert_eq!(imported_address(&format!("0x{hex_key}")), ADDRESS);
 }
 
 #[test]
 fn every_keypair_encoding_imports_the_documented_address() {
-    let key = test_seed().ed25519_at(&default_path(0).unwrap()).expect("a key");
+    let key = test_seed().ed25519_at(&default_path(0)).expect("a key");
     let keypair = key.to_keypair_bytes();
     let encoded = hex::encode(keypair.as_slice());
     let json = format!("[{}]", keypair.iter().map(u8::to_string).collect::<Vec<_>>().join(","));
@@ -265,16 +266,16 @@ fn every_keypair_encoding_imports_the_documented_address() {
         assert_eq!(ENTRY.recognize_key(&input), Some(format), "{input}");
         let imported = ENTRY.import_key(&input, None).expect("import");
         assert_eq!(imported.named_script, None);
-        assert_eq!(address_of(&imported.material).unwrap(), ADDRESS, "{input}");
+        assert_eq!(address_of(&imported.material), ADDRESS, "{input}");
     }
 }
 
 #[test]
 fn a_password_changes_nothing_about_a_plain_key() {
     let password = SecretText::new(String::from("unused"));
-    let exported = ENTRY.export_key(&derived(&default_path(0).unwrap()).unwrap()).expect("export");
+    let exported = ENTRY.export_key(&derived(&default_path(0))).expect("export");
     let imported = ENTRY.import_key(&exported, Some(&password)).expect("import");
-    assert_eq!(address_of(&imported.material).unwrap(), ADDRESS);
+    assert_eq!(address_of(&imported.material), ADDRESS);
 }
 
 /// Another chain's key or a phrase isn't a Solana key, and naming its chain is the chain
@@ -291,7 +292,7 @@ fn keys_in_other_encodings_are_not_recognized() {
 
 #[test]
 fn solana_has_no_subaddresses() {
-    let material = derived(&default_path(0).unwrap()).unwrap();
+    let material = derived(&default_path(0));
     assert!(matches!(
         ENTRY.subaddress(&material, 0, 1),
         Err(KeyError::NoSubaddresses { chain: ChainId::Solana })
@@ -306,7 +307,7 @@ fn solana_has_no_subaddresses() {
 fn the_spec_lists_its_primary_transport_first() {
     assert_eq!(ENTRY.spec(), &SPEC);
     assert_eq!(SPEC.chain, ChainId::Solana);
-    assert_eq!(SPEC.transports.first(), Some(&SPEC.primary_transport));
+    assert_eq!(SPEC.transports[0], SPEC.primary_transport);
     assert_eq!(SPEC.transport_for("https://rpc.invalid"), Transport::HttpJsonrpc);
     assert_eq!(SPEC.transport_for("wss://rpc.invalid"), Transport::WsJsonrpc);
 }
@@ -339,7 +340,7 @@ fn a_rejected_address_or_key_never_appears_in_its_error() {
 
 #[test]
 fn an_imported_key_redacts_its_debug() {
-    let material = derived(&default_path(0).unwrap()).unwrap();
+    let material = derived(&default_path(0));
     let hex_key = material.with_bytes(|bytes| hex::encode(bytes));
     let imported = ENTRY.import_key(&hex_key, None).expect("import");
     let debug = format!("{imported:?}");

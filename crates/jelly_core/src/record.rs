@@ -9,9 +9,7 @@ pub fn confirmations(height: Option<u64>, tip: u64) -> u32 {
     match height {
         None => 0,
         Some(mined) if mined > tip => 1,
-        Some(mined) => {
-            u32::try_from(tip.saturating_sub(mined).saturating_add(1)).unwrap_or(u32::MAX)
-        }
+        Some(mined) => u32::try_from((tip - mined).saturating_add(1)).unwrap_or(u32::MAX),
     }
 }
 

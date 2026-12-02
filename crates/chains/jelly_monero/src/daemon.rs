@@ -249,7 +249,7 @@ impl DaemonEndpoint {
         let Some(end) = info.height.checked_sub(1) else {
             return Ok(MoneroPriority::Normal);
         };
-        let start = end.saturating_sub(recent.saturating_sub(1));
+        let start = end.saturating_sub(recent - 1);
         let params = json!({ "start_height": start, "end_height": end });
         let answer: HeadersAnswer =
             self.json_rpc("get_block_headers_range", &params, HEADERS_ANSWER_BYTES).await?;
@@ -531,8 +531,8 @@ mod tests {
                 estimate(case).ladder(&label()).expect_err("every one of these is unusable")
             })
             .collect();
-        assert!(matches!(seen.first(), Some(MoneroError::FeeCeiling { .. })), "{seen:?}");
-        for rest in seen.iter().skip(1) {
+        assert!(matches!(seen[0], MoneroError::FeeCeiling { .. }), "{seen:?}");
+        for rest in &seen[1..] {
             assert!(matches!(rest, MoneroError::Answer { .. }), "{rest:?}");
         }
     }

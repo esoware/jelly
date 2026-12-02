@@ -56,8 +56,7 @@ impl XrpDestination {
 
 pub(crate) fn classic_address(account: &[u8; 20]) -> String {
     let mut bytes = [0; 21];
-    let [_, body @ ..] = &mut bytes;
-    *body = *account;
+    bytes[1..].copy_from_slice(account);
     bs58::encode(bytes).with_alphabet(Alphabet::RIPPLE).with_check().into_string()
 }
 

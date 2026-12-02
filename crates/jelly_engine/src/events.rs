@@ -135,12 +135,9 @@ impl EventSink for EngineSink {
 
 /// What a stored record is announced as. Only a row the store didn't hold before is
 /// news.
-///
-/// The store answers once per record, so `None` can't happen. It falls back to the
-/// quieter `TxUpdated`.
-pub(crate) const fn announcement(record: TxRecord, write: Option<TxWrite>) -> WalletEvent {
+pub(crate) const fn announcement(record: TxRecord, write: TxWrite) -> WalletEvent {
     match write {
-        Some(TxWrite::Inserted) => WalletEvent::TxDetected(record),
-        Some(TxWrite::Updated) | None => WalletEvent::TxUpdated(record),
+        TxWrite::Inserted => WalletEvent::TxDetected(record),
+        TxWrite::Updated => WalletEvent::TxUpdated(record),
     }
 }

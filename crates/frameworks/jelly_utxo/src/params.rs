@@ -16,10 +16,6 @@ use crate::token;
 /// The chains share every consensus rule this crate touches that a table doesn't
 /// name, so nothing matches on [`UtxoParams::chain`].
 #[derive(Debug, Clone, Copy)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is an independent fact about the chain"
-)]
 pub struct UtxoParams {
     pub chain: ChainId,
     /// The chain's validating codec, address to script and back.

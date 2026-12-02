@@ -18,26 +18,26 @@ use serde_json::Value;
 use tokio::time::sleep;
 
 use crate::common::{
-    Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, Fallible, GWEI, Harness, L1_FEE_WEI, OPTIMISM,
-    OWNER, PEER, SECOND, SHEET_ENTRIES, SIGNER, Setup, TIP, TIP_HEX, aggregate, evm_fee, fixture,
-    quantity, receipt, receipt_for, sheet, sheet_index, sheets_on, watched, word,
+    Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness, L1_FEE_WEI, OPTIMISM, OWNER, PEER,
+    SECOND, SHEET_ENTRIES, SIGNER, Setup, TIP, TIP_HEX, aggregate, evm_fee, fixture, quantity,
+    receipt, receipt_for, sheet, sheet_index, sheets_on, watched, word,
 };
 
-fn logs(key: &str) -> Fallible<String> {
+fn logs(key: &str) -> String {
     fixture("get_logs.json", key)
 }
 
 #[tokio::test]
 async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor() {
-    let harness = Harness::new(Setup::default().one_window()).unwrap();
+    let harness = Harness::new(Setup::default().one_window());
     harness.watch_owner().await.unwrap();
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     // The sender-side filter goes first and answers with the recorded window. The
     // recipient-side one answers with nothing.
-    harness.node.on(Method::GetLogs, Answer::ok(&logs("result").unwrap()));
+    harness.node.on(Method::GetLogs, Answer::ok(&logs("result")));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     let mut balances = sheet(5 * ETH);
-    balances[sheet_index(ETHEREUM, TokenId::UsdtErc20).unwrap()] = Some(2_500_000);
+    balances[sheet_index(ETHEREUM, TokenId::UsdtErc20)] = Some(2_500_000);
     harness.node.always(Method::Call, Answer::ok(&aggregate(&balances)));
 
     let progress = harness.sync().await.unwrap();
@@ -57,7 +57,7 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
         })
         .collect();
     assert_eq!(balances.len(), SHEET_ENTRIES, "one coin and every token");
-    assert_eq!(balances.first().map(|update| update.balance.base_units()), Some(5 * ETH));
+    assert_eq!(balances[0].balance.base_units(), 5 * ETH);
 
     let records = records(&drained);
     assert_eq!(
@@ -65,7 +65,7 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
         2,
         "the duplicate, the foreign contract, the removed log and the positionless one all go"
     );
-    let incoming = records.first().expect("the incoming transfer");
+    let incoming = &records[0];
     assert_eq!(incoming.direction, TxDirection::Incoming);
     assert_eq!(incoming.asset, AssetId::Token(TokenId::UsdtErc20));
     assert_eq!(incoming.amount.base_units(), 2_500_000);
@@ -77,11 +77,11 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
     assert_eq!(incoming.address_id, 7);
     assert_eq!(incoming.fee, None, "a log carries no fee");
 
-    let outgoing = records.get(1).expect("the outgoing transfer");
+    let outgoing = &records[1];
     assert_eq!(outgoing.direction, TxDirection::Outgoing);
     assert_eq!(outgoing.amount.base_units(), 1_000_000);
 
-    let cursor = harness.stored_cursor().await.unwrap();
+    let cursor = harness.stored_cursor().await;
     assert_eq!(cursor.get("version").and_then(Value::as_u64), Some(1));
     assert_eq!(cursor.get("forwardTo").and_then(Value::as_u64), Some(TIP));
     assert_eq!(
@@ -93,7 +93,7 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
 
 #[tokio::test]
 async fn a_window_covers_every_watched_address_in_two_requests() {
-    let harness = Harness::new(Setup::default().one_window()).unwrap();
+    let harness = Harness::new(Setup::default().one_window());
     harness
         .watch(&[
             watched(7, ChainId::Ethereum, OWNER),
@@ -113,7 +113,7 @@ async fn a_window_covers_every_watched_address_in_two_requests() {
         "three addresses, one window, two filters"
     );
     let filters = harness.node.calls_to(Method::GetLogs);
-    let sending = filters.first().expect("the sender-side filter");
+    let sending = &filters[0];
     assert_eq!(
         sending.params.matches("0x000000000000000000000000").count(),
         3,
@@ -129,13 +129,13 @@ async fn a_window_covers_every_watched_address_in_two_requests() {
 
 #[tokio::test]
 async fn a_transfer_between_two_watched_addresses_is_recorded_against_both() {
-    let harness = Harness::new(Setup::default().one_window()).unwrap();
+    let harness = Harness::new(Setup::default().one_window());
     harness
         .watch(&[watched(7, ChainId::Ethereum, OWNER), watched(8, ChainId::Ethereum, PEER)])
         .await
         .unwrap();
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
-    harness.node.on(Method::GetLogs, Answer::ok(&logs("result").unwrap()));
+    harness.node.on(Method::GetLogs, Answer::ok(&logs("result")));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheets_on(ETHEREUM, 2, 0))));
 
@@ -155,10 +155,10 @@ async fn a_transfer_between_two_watched_addresses_is_recorded_against_both() {
 
 #[tokio::test]
 async fn a_value_wider_than_the_wallets_base_units_is_dropped_not_truncated() {
-    let harness = Harness::new(Setup::default().one_window()).unwrap();
+    let harness = Harness::new(Setup::default().one_window());
     harness.watch_owner().await.unwrap();
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
-    harness.node.always(Method::GetLogs, Answer::ok(&logs("oversized_value").unwrap()));
+    harness.node.always(Method::GetLogs, Answer::ok(&logs("oversized_value")));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(0))));
 
     harness.sync().await.unwrap();
@@ -167,7 +167,7 @@ async fn a_value_wider_than_the_wallets_base_units_is_dropped_not_truncated() {
 
 #[tokio::test]
 async fn an_unexplained_native_change_becomes_a_balance_delta_record() {
-    let harness = Harness::new(Setup::default().one_window()).unwrap();
+    let harness = Harness::new(Setup::default().one_window());
     harness.watch_owner().await.unwrap();
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
@@ -181,7 +181,7 @@ async fn an_unexplained_native_change_becomes_a_balance_delta_record() {
     harness.sync().await.unwrap();
 
     let records = harness.records();
-    let delta = records.first().expect("a balance delta record");
+    let delta = &records[0];
     assert_eq!(delta.detection, TxDetection::BalanceDelta);
     assert_eq!(delta.outcome, TxOutcome::Unknown);
     assert_eq!(delta.direction, TxDirection::Incoming);
@@ -192,7 +192,7 @@ async fn an_unexplained_native_change_becomes_a_balance_delta_record() {
 
 #[tokio::test]
 async fn a_first_pass_reports_no_delta_because_there_is_nothing_to_compare_with() {
-    let harness = Harness::new(Setup::default().one_window()).unwrap();
+    let harness = Harness::new(Setup::default().one_window());
     harness.watch_owner().await.unwrap();
     harness.node.quiet(&sheet(5 * ETH));
     harness.sync().await.unwrap();
@@ -202,17 +202,18 @@ async fn a_first_pass_reports_no_delta_because_there_is_nothing_to_compare_with(
 #[tokio::test]
 async fn a_balance_change_a_receipt_explains_yields_no_delta_record() {
     const FEE_WEI: u128 = 65_000 * 20 * GWEI;
-    let harness = Harness::sent().await.unwrap();
+    let harness = Harness::sent().await;
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
     harness.sync().await.unwrap();
     harness.drain();
 
     // The one coin send lands at 65,000 gas and 20 gwei, which accounts for the
     // balance change the same pass sees.
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success").unwrap()));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success")));
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(4 * ETH - FEE_WEI))));
     harness.sync().await.unwrap();
@@ -229,7 +230,7 @@ async fn a_balance_change_a_receipt_explains_yields_no_delta_record() {
 #[tokio::test]
 async fn an_op_stack_send_explains_its_l1_data_fee_and_yields_no_delta_record() {
     const GAS_FEE_WEI: u128 = 21_000 * 20 * GWEI;
-    let harness = Harness::new(Setup::on(BASE).one_window()).unwrap();
+    let harness = Harness::new(Setup::on(BASE).one_window());
     harness.watch(&[watched(7, ChainId::Base, SIGNER)]).await.unwrap();
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
     harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
@@ -238,13 +239,14 @@ async fn an_op_stack_send_explains_its_l1_data_fee_and_yields_no_delta_record() 
         .fee(evm_fee(Some(21_000), Some(30 * GWEI), Some(GWEI)))
         .nonce(12)
         .build();
-    let signed = harness.send(&payment).await.unwrap();
+    let signed = harness.send(&payment).await;
     harness.node.forget_calls();
     harness.drain();
 
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheets_on(BASE, 1, 5 * ETH))));
     harness.sync().await.unwrap();
     harness.drain();
@@ -271,17 +273,18 @@ async fn an_op_stack_send_explains_its_l1_data_fee_and_yields_no_delta_record() 
 #[tokio::test]
 async fn an_incoming_payment_in_the_pass_a_send_lands_is_still_recorded() {
     const FEE_WEI: u128 = 65_000 * 20 * GWEI;
-    let harness = Harness::sent().await.unwrap();
+    let harness = Harness::sent().await;
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
     harness.sync().await.unwrap();
     harness.drain();
 
     // The one coin send lands at 65,000 gas and 20 gwei, and a peer pays the
     // address two coins in the same interval.
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success").unwrap()));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success")));
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH - FEE_WEI))));
     harness.sync().await.unwrap();
@@ -297,7 +300,7 @@ async fn an_incoming_payment_in_the_pass_a_send_lands_is_still_recorded() {
 
 #[tokio::test]
 async fn a_send_reported_in_an_earlier_pass_does_not_hide_a_later_native_change() {
-    let harness = Harness::sent().await.unwrap();
+    let harness = Harness::sent().await;
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     let inside_the_window = receipt_for(&format!("0x{}", "22".repeat(32)), TIP - 1);
@@ -328,10 +331,11 @@ async fn a_send_reported_in_an_earlier_pass_does_not_hide_a_later_native_change(
 #[tokio::test]
 async fn a_send_the_balance_shows_before_its_receipt_is_recorded_once() {
     const FEE_WEI: u128 = 65_000 * 20 * GWEI;
-    let harness = Harness::sent().await.unwrap();
+    let harness = Harness::sent().await;
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
     harness.sync().await.unwrap();
     harness.drain();
@@ -339,7 +343,7 @@ async fn a_send_the_balance_shows_before_its_receipt_is_recorded_once() {
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(4 * ETH - FEE_WEI))));
     harness.sync().await.unwrap();
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success").unwrap()));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success")));
     harness.sync().await.unwrap();
 
     let records = harness.records();
@@ -354,10 +358,11 @@ async fn a_send_the_balance_shows_before_its_receipt_is_recorded_once() {
 #[tokio::test]
 async fn a_receipt_read_ahead_of_the_balance_is_counted_once_the_balance_shows_the_send() {
     const FEE_WEI: u128 = 21_000 * 20 * GWEI;
-    let harness = Harness::sent().await.unwrap();
+    let harness = Harness::sent().await;
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
     harness.sync().await.unwrap();
     harness.drain();
@@ -386,11 +391,12 @@ async fn a_receipt_read_ahead_of_the_balance_is_counted_once_the_balance_shows_t
 #[tokio::test]
 async fn a_send_retired_before_the_balance_shows_it_is_not_recorded_again_as_a_delta() {
     const FEE_WEI: u128 = 21_000 * 20 * GWEI;
-    let harness = Harness::sent().await.unwrap();
-    let txid = harness.stored_txids().await.unwrap().remove(0);
+    let harness = Harness::sent().await;
+    let txid = harness.stored_txids().await.remove(0);
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
     let sheet = |native: u128| aggregate(&sheet(native));
     harness.node.always(Method::Call, Answer::ok(&sheet(5 * ETH)));
     harness.sync().await.unwrap();
@@ -421,7 +427,7 @@ async fn a_send_retired_before_the_balance_shows_it_is_not_recorded_again_as_a_d
 #[tokio::test]
 async fn a_token_balance_wider_than_128_bits_is_left_unknown_and_the_pass_goes_on() {
     const SENTINEL: u128 = 0x00ab_cdef_0123_4567_89ab_cdef;
-    let harness = Harness::new(Setup::default().one_window()).unwrap();
+    let harness = Harness::new(Setup::default().one_window());
     harness.watch_owner().await.unwrap();
     let mut balances = sheet(5 * ETH);
     balances[1] = Some(SENTINEL);
@@ -459,8 +465,7 @@ async fn a_delta_judged_again_after_a_failed_pass_keeps_its_txid() {
         Arc::<FakeClock>::clone(&clock),
     )
     .config(Setup::default().one_window().config)
-    .build()
-    .unwrap();
+    .build();
     adapter.set_watch_set(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
     let events = FakeEventSink::new();
     let sheet = |native: u128| aggregate(&sheet(native));
@@ -504,7 +509,7 @@ async fn the_synced_height_is_absent_while_one_address_has_never_been_scanned() 
     static NARROW_WINDOW: EvmParams = EvmParams { log_window_blocks: 32, ..*ETHEREUM };
     let mut setup = Setup::on(&NARROW_WINDOW).one_window();
     setup.config.min_log_window_blocks = 32;
-    let harness = Harness::new(setup).unwrap();
+    let harness = Harness::new(setup);
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     // One sheet for the pass over one address, then a standing one for the two.
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(0))));
@@ -534,7 +539,7 @@ async fn the_synced_height_is_absent_while_one_address_has_never_been_scanned() 
 
 #[tokio::test]
 async fn a_pass_that_moves_nothing_writes_no_cursor() {
-    let harness = Harness::new(Setup::default().one_window()).unwrap();
+    let harness = Harness::new(Setup::default().one_window());
     harness.watch_owner().await.unwrap();
     harness.node.quiet(&sheet(ETH));
 
@@ -558,7 +563,7 @@ async fn a_pass_that_moves_nothing_writes_no_cursor() {
 
 #[tokio::test]
 async fn a_pass_over_no_addresses_reports_no_heights_without_a_round_trip() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     let progress = harness.sync().await.unwrap();
     assert_eq!(progress.synced_height(), None);
     assert_eq!(progress.tip_height(), None);
@@ -570,7 +575,7 @@ async fn the_next_pass_re_reads_the_frontier_the_last_one_left() {
     let setup = Setup::default().one_window();
     let overlap = setup.params.rescan_overlap_blocks();
     assert!(overlap > 0, "a network with no overlap could not be reorganized");
-    let harness = Harness::new(setup).unwrap();
+    let harness = Harness::new(setup);
     harness.watch_owner().await.unwrap();
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(0))));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
@@ -585,13 +590,13 @@ async fn the_next_pass_re_reads_the_frontier_the_last_one_left() {
     harness.sync().await.unwrap();
 
     let windows = harness.node.calls_to(Method::GetLogs);
-    let next = windows.get(first_pass).expect("the second pass asked for a window");
+    let next = &windows[first_pass];
     let from = TIP + 1 - overlap;
     assert!(next.params.contains(&format!("{from:#x}")), "{}", next.params);
     assert!(next.params.contains(&format!("{moved:#x}")), "{}", next.params);
     assert_eq!(
         windows.len(),
-        first_pass.saturating_mul(2),
+        first_pass * 2,
         "the overlap widens the window that was going out, it does not add one"
     );
 }
@@ -601,7 +606,7 @@ async fn a_window_the_endpoint_refuses_is_halved_and_retried_inside_the_same_pas
     static WIDE_WINDOW: EvmParams = EvmParams { log_window_blocks: 1_000, ..*ETHEREUM };
     let mut setup = Setup::on(&WIDE_WINDOW).one_window();
     setup.config.min_log_window_blocks = 250;
-    let harness = Harness::new(setup).unwrap();
+    let harness = Harness::new(setup);
     harness.watch_owner().await.unwrap();
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(0))));
@@ -613,8 +618,8 @@ async fn a_window_the_endpoint_refuses_is_halved_and_retried_inside_the_same_pas
     harness.sync().await.unwrap();
     let windows = harness.node.calls_to(Method::GetLogs);
     assert_eq!(windows.len(), 3, "one refused, then two filters at the narrower width");
-    let refused = windows.first().expect("the refused filter");
-    let retried = windows.get(1).expect("the retried filter");
+    let refused = &windows[0];
+    let retried = &windows[1];
     // A 1000-block window up to the tip starts at 0x112a4fd, and a 500-block one
     // at 0x112a6f1.
     assert!(refused.params.contains("0x112a4fd"), "the first width: {}", refused.params);
@@ -626,7 +631,7 @@ async fn a_window_no_endpoint_will_serve_leaves_the_cursor_alone_and_the_balance
     static NARROW_WINDOW: EvmParams = EvmParams { log_window_blocks: 32, ..*ETHEREUM };
     let mut setup = Setup::on(&NARROW_WINDOW).one_window();
     setup.config.min_log_window_blocks = 32;
-    let harness = Harness::new(setup).unwrap();
+    let harness = Harness::new(setup);
     harness.watch_owner().await.unwrap();
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
@@ -641,7 +646,7 @@ async fn a_window_no_endpoint_will_serve_leaves_the_cursor_alone_and_the_balance
         .count();
     assert_eq!(balances, SHEET_ENTRIES, "the balance sheet is read whatever the log walk did");
 
-    let cursor = harness.stored_cursor().await.unwrap();
+    let cursor = harness.stored_cursor().await;
     assert_eq!(
         cursor.get("forwardTo").and_then(Value::as_u64),
         None,
@@ -651,7 +656,7 @@ async fn a_window_no_endpoint_will_serve_leaves_the_cursor_alone_and_the_balance
 
 #[tokio::test]
 async fn a_pass_whose_budget_has_run_out_walks_no_windows() {
-    let harness = Harness::new(Setup::default().one_window()).unwrap();
+    let harness = Harness::new(Setup::default().one_window());
     harness.watch_owner().await.unwrap();
     harness.node.quiet(&sheet(ETH));
 
@@ -660,13 +665,13 @@ async fn a_pass_whose_budget_has_run_out_walks_no_windows() {
     let progress = harness.sync_expired().await.unwrap();
     assert_eq!(progress.tip_height(), Some(TIP));
     assert!(harness.node.calls_to(Method::GetLogs).is_empty(), "no window was asked for");
-    let cursor = harness.stored_cursor().await.unwrap();
+    let cursor = harness.stored_cursor().await;
     assert_eq!(cursor.get("forwardTo").and_then(Value::as_u64), None, "nothing was scanned");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_pass_that_cannot_finish_inside_its_budget_is_reported_rather_than_waited_on() {
-    let harness = Harness::new(Setup::default().one_window()).unwrap();
+    let harness = Harness::new(Setup::default().one_window());
     harness.watch_owner().await.unwrap();
     harness.node.quiet(&sheet(ETH));
     harness.node.slow_by(Duration::from_secs(300));
@@ -728,8 +733,7 @@ async fn a_pass_whose_deadline_falls_during_a_log_query_returns_the_walk_it_made
         Arc::<FakeClock>::clone(&clock),
     )
     .config(config)
-    .build()
-    .unwrap();
+    .build();
     adapter.set_watch_set(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
     let events = FakeEventSink::new();
 
@@ -746,7 +750,7 @@ async fn a_pass_whose_deadline_falls_during_a_log_query_returns_the_walk_it_made
 
 #[tokio::test]
 async fn every_carried_token_is_in_the_log_filters_and_reports_its_balance() {
-    let harness = Harness::new(Setup::default().one_window()).unwrap();
+    let harness = Harness::new(Setup::default().one_window());
     let cursor = serde_json::json!({
         "version": 1, "forwardTo": null, "backfillFrom": null,
         "nativeBalance": ETH, "nativeNonce": 0, "settledThrough": 0,
@@ -775,7 +779,7 @@ async fn every_carried_token_is_in_the_log_filters_and_reports_its_balance() {
     ];
     let mut balances = sheet(ETH);
     for (token, units) in added {
-        balances[sheet_index(ETHEREUM, token).unwrap()] = Some(units);
+        balances[sheet_index(ETHEREUM, token)] = Some(units);
     }
     harness.node.quiet(&balances);
     harness.sync().await.unwrap();
@@ -809,7 +813,7 @@ async fn each_carried_token_reports_its_balance_and_its_logged_transfers() {
         (BASE, TokenId::WethBase),
         (OPTIMISM, TokenId::OpOptimism),
     ] {
-        let harness = Harness::new(Setup::on(network).one_window()).unwrap();
+        let harness = Harness::new(Setup::on(network).one_window());
         let cursor = serde_json::json!({
             "version": 1, "forwardTo": null, "backfillFrom": null,
             "nativeBalance": 0, "nativeNonce": 0, "settledThrough": 0,
@@ -826,10 +830,10 @@ async fn each_carried_token_reports_its_balance_and_its_logged_transfers() {
         harness.watch_owner().await.unwrap();
         let amount = Amount::parse("0.125", token.decimals()).unwrap();
         let mut balances = sheets_on(network, 1, 0);
-        balances[sheet_index(network, token).unwrap()] = Some(amount.base_units());
+        balances[sheet_index(network, token)] = Some(amount.base_units());
         harness.node.quiet(&balances);
-        let recorded: Vec<Value> = serde_json::from_str(&logs("result").unwrap()).unwrap();
-        let mut incoming = recorded.first().unwrap().clone();
+        let recorded: Vec<Value> = serde_json::from_str(&logs("result")).unwrap();
+        let mut incoming = recorded[0].clone();
         incoming["address"] = serde_json::json!(token.contract());
         incoming["data"] = serde_json::json!(format!("0x{:064x}", amount.base_units()));
         harness.node.on(Method::GetLogs, Answer::ok(&serde_json::json!([incoming]).to_string()));
@@ -847,7 +851,7 @@ async fn each_carried_token_reports_its_balance_and_its_logged_transfers() {
 
 #[tokio::test]
 async fn an_unreadable_scan_cursor_blocks_every_operation_and_is_never_overwritten() {
-    let harness = Harness::new(Setup::default().one_window()).unwrap();
+    let harness = Harness::new(Setup::default().one_window());
     harness
         .cursors
         .advance(CursorScope::Address(7), ScanStream::EvmLogScan, CursorBytes::copied(b"not json"))
@@ -881,7 +885,7 @@ async fn a_backfill_walks_down_over_successive_passes() {
     let mut setup = Setup::on(&SHORT_HISTORY);
     setup.config.max_forward_windows = 1;
     setup.config.max_backfill_windows = 1;
-    let harness = Harness::new(setup).unwrap();
+    let harness = Harness::new(setup);
     harness.watch_owner().await.unwrap();
     harness.node.quiet(&sheet(0));
     let lowest_from_block = || {

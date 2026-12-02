@@ -49,7 +49,7 @@ impl SolanaConfig {
     }
 
     pub(crate) fn batch_size(&self) -> usize {
-        usize::try_from(self.max_batch.max(1)).unwrap_or(1)
+        self.max_batch.max(1) as usize
     }
 }
 

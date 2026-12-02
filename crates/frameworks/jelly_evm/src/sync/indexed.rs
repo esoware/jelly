@@ -90,7 +90,9 @@ pub(super) async fn indexed_history(
         };
         let state = indexing_by_address.entry(address_id).or_default();
         state.sheet = sheet.clone();
-        state.news_at = has_news.then_some(tip).or(state.news_at);
+        if has_news {
+            state.news_at = Some(tip);
+        }
         if !state.is_due(inputs.clock) {
             continue;
         }

@@ -159,10 +159,10 @@ impl NativeRow {
     ///
     /// `ret[0].fee` wins when present, since it covers both bandwidth and energy.
     /// The flattened fields are the fallback for indexers that omit it.
-    fn fee_sun(&self) -> u64 {
+    fn fee_sun(&self) -> u128 {
         match self.ret.first() {
-            Some(entry) if entry.fee > 0 => entry.fee,
-            _ => self.net_fee.saturating_add(self.energy_fee),
+            Some(entry) if entry.fee > 0 => u128::from(entry.fee),
+            _ => u128::from(self.net_fee) + u128::from(self.energy_fee),
         }
     }
 
@@ -224,7 +224,7 @@ impl NativeRow {
         // Only the sender pays, so a fee on an incoming transfer would be wrong
         // even though the indexer reports one for the transaction.
         if direction != TxDirection::Incoming {
-            record = record.fee(Amount::from(self.fee_sun()));
+            record = record.fee(Amount::from_base_units(self.fee_sun()));
         }
         Some(record)
     }
@@ -282,7 +282,7 @@ impl NativeRow {
             record = record.counterparty(other);
         }
         if is_sender && self.token_transfer().is_none() {
-            record = record.fee(Amount::from(self.fee_sun()));
+            record = record.fee(Amount::from_base_units(self.fee_sun()));
         }
         Some(record)
     }
@@ -366,14 +366,12 @@ impl Moved {
             return None;
         }
         match (self.received.cmp(&self.sent), self.sender.as_ref(), self.recipient.as_ref()) {
-            (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => Some((
-                TxDirection::Incoming,
-                self.received.checked_sub(self.sent)?,
-                sender.cloned(),
-            )),
-            (Ordering::Less, _, recipient) | (Ordering::Equal, None, recipient @ Some(_)) => Some(
-                (TxDirection::Outgoing, self.sent.checked_sub(self.received)?, recipient.cloned()),
-            ),
+            (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => {
+                Some((TxDirection::Incoming, self.received - self.sent, sender.cloned()))
+            }
+            (Ordering::Less, _, recipient) | (Ordering::Equal, None, recipient @ Some(_)) => {
+                Some((TxDirection::Outgoing, self.sent - self.received, recipient.cloned()))
+            }
             (Ordering::Equal, _, _) => Some((
                 TxDirection::SelfTransfer,
                 self.sent.checked_add(self.to_self)?,
@@ -670,6 +668,15 @@ mod tests {
         assert_eq!(received.direction, TxDirection::Incoming);
         assert_eq!(received.fee, None, "a recipient never paid the fee");
         assert_eq!(received.counterparty.as_deref(), Some(TRX_OWNER));
+    }
+
+    #[test]
+    fn the_split_fee_fallback_adds_up_past_a_u64() {
+        let row = native(&format!(
+            r#"{{"txID":"aa","net_fee":{},"energy_fee":1,"ret":[{{"contractRet":"SUCCESS"}}]}}"#,
+            u64::MAX
+        ));
+        assert_eq!(row.fee_sun(), u128::from(u64::MAX) + 1);
     }
 
     #[test]

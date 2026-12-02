@@ -53,9 +53,8 @@ impl JsonRpcRequest {
 impl JsonRpcBatch {
     /// Joins pre-serialized requests into one batch document.
     pub fn new(requests: &[JsonRpcRequest]) -> Self {
-        let width =
-            requests.iter().map(|request| request.as_str().len().saturating_add(1)).sum::<usize>();
-        let mut text = String::with_capacity(width.saturating_add(2));
+        let width = requests.iter().map(|request| request.as_str().len() + 1).sum::<usize>();
+        let mut text = String::with_capacity(width + 2);
         text.push('[');
         for (index, request) in requests.iter().enumerate() {
             if index > 0 {
@@ -254,8 +253,8 @@ mod tests {
     fn a_batch_is_reordered_by_id() {
         let body = r#"[{"jsonrpc":"2.0","id":2,"result":22},{"jsonrpc":"2.0","id":1,"result":11}]"#;
         let answers = json_rpc_decode_batch(&label(), body, &[1, 2]).expect("two answers");
-        assert_eq!(answers.first().map(|raw| raw.get()), Some("11"));
-        assert_eq!(answers.get(1).map(|raw| raw.get()), Some("22"));
+        assert_eq!(answers[0].get(), "11");
+        assert_eq!(answers[1].get(), "22");
     }
 
     #[test]
@@ -288,7 +287,7 @@ mod tests {
 
         let batch = r#"[{"jsonrpc":"2.0","id":1,"result":null}]"#;
         let answers = json_rpc_decode_batch(&label(), batch, &[1]).expect("one answer");
-        assert_eq!(answers.first().map(|raw| raw.get()), Some("null"));
+        assert_eq!(answers[0].get(), "null");
     }
 
     #[test]

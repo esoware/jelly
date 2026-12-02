@@ -1,6 +1,7 @@
 import { Tooltip as BaseTooltip } from "@base-ui/react/tooltip"
 import type { ComponentProps, ReactElement, ReactNode } from "react"
 
+import { frost } from "@/ui/frost.ts"
 import { POPUP_SIDE_OFFSET_PX } from "@/ui/popup.tsx"
 
 const TOOLTIP_DELAY_MS = 300
@@ -26,7 +27,10 @@ function TooltipPopup({ side, children }: TooltipPopupProps) {
         side={side}
         sideOffset={POPUP_SIDE_OFFSET_PX}
       >
-        <BaseTooltip.Popup className="max-w-sm origin-(--transform-origin) motion-pop rounded-md overlay-sm px-2 py-1 text-caption wrap-anywhere data-instant:transition-none">
+        <BaseTooltip.Popup
+          ref={frost}
+          className="max-w-sm origin-(--transform-origin) motion-pop rounded-md overlay-sm px-2 py-1 text-caption wrap-anywhere data-instant:transition-none"
+        >
           {children}
         </BaseTooltip.Popup>
       </BaseTooltip.Positioner>

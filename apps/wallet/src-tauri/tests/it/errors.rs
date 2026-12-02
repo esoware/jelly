@@ -14,9 +14,9 @@ use jelly_lib::{IpcError, IpcErrorCode, IpcErrorDetail, ShellErrorCode};
 use jelly_vault::test_util::MemoryKeyStore;
 use tokio::task::spawn_blocking;
 
-use crate::common::{Fallible, PASSWORD, secret};
+use crate::common::{PASSWORD, secret};
 
-async fn engine_on(directory: &Path) -> Fallible<WalletEngine> {
+async fn engine_on(directory: &Path) -> WalletEngine {
     let deps = EngineDeps {
         data_dir: directory.to_path_buf(),
         clock: Arc::new(SystemClock),
@@ -24,9 +24,10 @@ async fn engine_on(directory: &Path) -> Fallible<WalletEngine> {
         builder: Arc::new(test_util::NullAdapterBuilder),
         table: jelly_chains::chains(),
     };
-    let started =
-        WalletEngine::start(test_util::config(), deps).await.map_err(|failure| failure.error)?;
-    Ok(started.engine)
+    let started = WalletEngine::start(test_util::config(), deps)
+        .await
+        .unwrap_or_else(|failure| panic!("the engine starts: {}", failure.error));
+    started.engine
 }
 
 #[test]
@@ -59,7 +60,7 @@ fn the_interface_code_is_the_domain_code_plus_the_three_shell_states() {
 #[tokio::test]
 async fn every_error_code_has_a_producer() {
     let directory = tempfile::tempdir().unwrap();
-    let engine = engine_on(directory.path()).await.unwrap();
+    let engine = engine_on(directory.path()).await;
     let locked = engine.list_addresses(None).await.expect_err("no wallet is open");
     let mut seen_codes = HashSet::from([IpcError::starting().code, IpcError::from(locked).code]);
 

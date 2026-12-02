@@ -16,7 +16,7 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, Fallible, Harness, TRX, key_material, ready, request, sender, watched,
+    Answer, FakeNode, Harness, TRX, key_material, ready, request, sender, watched,
 };
 
 /// A head block past the expiration every build in these tests is stamped with.
@@ -27,11 +27,13 @@ fn later_head_block() -> Answer {
     )
 }
 
-async fn sent(harness: &Harness) -> Fallible<SignedTx> {
-    let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await?;
-    let signed = harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)])?;
-    harness.adapter.broadcast(&signed).await?;
-    Ok(signed)
+async fn sent(harness: &Harness) -> SignedTx {
+    let unsigned =
+        harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.expect("a build");
+    let signed =
+        harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).expect("a signature");
+    harness.adapter.broadcast(&signed).await.expect("an accepted broadcast");
+    signed
 }
 
 #[tokio::test]
@@ -68,8 +70,8 @@ async fn a_landed_send_is_reported_with_the_fee_the_network_charged() {
             r#"{"id":"aa","blockNumber":85304890,"blockTimeStamp":1786585800000,"fee":265000}"#,
         ),
     );
-    let harness = ready(&fake).await.unwrap();
-    let signed = sent(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = sent(&harness).await;
 
     let sink = FakeEventSink::new();
     harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
@@ -99,8 +101,8 @@ async fn a_landed_send_that_is_not_deep_enough_is_still_followed() {
         Route::TransactionInfoById,
         Answer::body(r#"{"id":"aa","blockNumber":85304913,"fee":0}"#),
     );
-    let harness = ready(&fake).await.unwrap();
-    let _ = sent(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let _ = sent(&harness).await;
     let sink = FakeEventSink::new();
     harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
     assert_eq!(records(&sink.drain()).len(), 1, "it is reported at every depth");
@@ -119,8 +121,8 @@ async fn a_landed_failure_moves_nothing_and_still_records_what_it_burned() {
             r#"{"id":"aa","blockNumber":85304800,"fee":345000,"receipt":{"result":"OUT_OF_ENERGY"}}"#,
         ),
     );
-    let harness = ready(&fake).await.unwrap();
-    let _ = sent(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let _ = sent(&harness).await;
     let sink = FakeEventSink::new();
     harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
     let reported = records(&sink.drain());
@@ -135,8 +137,8 @@ async fn a_send_with_no_receipt_that_a_node_still_holds_is_resent_not_rebuilt() 
     let fake = sender()
         .on(Route::TransactionInfoById, Answer::body("{}"))
         .on(Route::TransactionById, Answer::body(r#"{"txID":"aa"}"#));
-    let harness = ready(&fake).await.unwrap();
-    let signed = sent(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = sent(&harness).await;
     harness.fake.forget_calls();
 
     let sink = FakeEventSink::new();
@@ -159,8 +161,8 @@ async fn a_send_whose_window_has_closed_and_that_no_node_holds_is_reported_dead(
         // The build reads the head block the shared fixtures script, and the pass
         // after it reads this later one.
         .on(Route::NowBlock, later_head_block());
-    let harness = ready(&fake).await.unwrap();
-    let signed = sent(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = sent(&harness).await;
     // An unusable wall clock reads as the epoch here. The record takes its time
     // from the head block that decided the expiry, so a wrong clock can't sink a
     // payment to the bottom of the history.
@@ -188,8 +190,8 @@ async fn a_send_inside_its_window_that_no_node_holds_yet_is_still_in_flight() {
     let fake = sender()
         .on(Route::TransactionInfoById, Answer::body("{}"))
         .on(Route::TransactionById, Answer::body("{}"));
-    let harness = ready(&fake).await.unwrap();
-    let _ = sent(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let _ = sent(&harness).await;
     let sink = FakeEventSink::new();
     harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
     assert!(records(&sink.drain()).is_empty());
@@ -203,8 +205,8 @@ async fn a_send_inside_its_window_that_no_node_holds_yet_is_still_in_flight() {
 #[tokio::test]
 async fn a_follow_up_that_will_not_answer_leaves_the_send_alone() {
     let fake = sender().on(Route::TransactionInfoById, Answer::Transport);
-    let harness = ready(&fake).await.unwrap();
-    let _ = sent(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let _ = sent(&harness).await;
     let sink = FakeEventSink::new();
     harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
     assert!(records(&sink.drain()).is_empty());
@@ -221,8 +223,8 @@ async fn a_send_survives_a_restart_because_it_was_written_before_the_bytes_left(
         Route::TransactionInfoById,
         Answer::body(r#"{"id":"aa","blockNumber":85304900,"fee":265000}"#),
     );
-    let harness = ready(&fake).await.unwrap();
-    let signed = sent(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let signed = sent(&harness).await;
     let stored = harness
         .cursors
         .load_reservation(CursorScope::Address(1), ReservationSlot::TronSends)
@@ -255,8 +257,8 @@ async fn a_follow_up_runs_before_the_history_walk() {
         Route::TransactionInfoById,
         Answer::body(r#"{"id":"aa","blockNumber":85304900,"fee":0}"#),
     );
-    let harness = ready(&fake).await.unwrap();
-    let _ = sent(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let _ = sent(&harness).await;
     harness.fake.forget_calls();
     let sink = FakeEventSink::new();
     harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
@@ -280,8 +282,8 @@ async fn a_follow_up_runs_before_the_history_walk() {
 #[tokio::test]
 async fn a_pass_whose_deadline_has_passed_leaves_the_send_alone() {
     let fake = sender().on(Route::TransactionInfoById, Answer::body("{}"));
-    let harness = ready(&fake).await.unwrap();
-    let _ = sent(&harness).await.unwrap();
+    let harness = ready(&fake).await;
+    let _ = sent(&harness).await;
     let sink = FakeEventSink::new();
     harness.adapter.sync(Deadline::EXPIRED, &sink).await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 1);
@@ -292,7 +294,7 @@ async fn a_pass_whose_deadline_has_passed_leaves_the_send_alone() {
 /// store is told to refuse them.
 async fn unwritable(
     fake: &Arc<FakeNode>,
-) -> Fallible<(TronAdapter, Arc<RefusingCursorStore>, Arc<FakeClock>)> {
+) -> (TronAdapter, Arc<RefusingCursorStore>, Arc<FakeClock>) {
     let store = Arc::new(RefusingCursorStore::default());
     let clock = Arc::new(FakeClock::default());
     let adapter = TronAdapter::new(
@@ -300,8 +302,8 @@ async fn unwritable(
         Arc::<RefusingCursorStore>::clone(&store),
         Arc::<FakeClock>::clone(&clock),
     );
-    adapter.set_watch_set(&[watched(1, OWNER)]).await?;
-    Ok((adapter, store, clock))
+    adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
+    (adapter, store, clock)
 }
 
 #[tokio::test]
@@ -309,7 +311,7 @@ async fn a_send_whose_record_could_not_be_written_never_goes_out() {
     let fake = sender()
         .on(Route::TransactionInfoById, Answer::body("{}"))
         .on(Route::TransactionById, Answer::body("{}"));
-    let (adapter, store, clock) = unwritable(&fake).await.unwrap();
+    let (adapter, store, clock) = unwritable(&fake).await;
     let unsigned = adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
 
@@ -333,7 +335,7 @@ async fn a_send_whose_record_could_not_be_written_leaves_no_record_when_its_wind
         .on(Route::TransactionInfoById, Answer::body("{}"))
         .on(Route::TransactionById, Answer::body("{}"))
         .on(Route::NowBlock, later_head_block());
-    let (adapter, store, clock) = unwritable(&fake).await.unwrap();
+    let (adapter, store, clock) = unwritable(&fake).await;
     let unsigned = adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
     store.reservation_refusal().store(true, Ordering::SeqCst);
@@ -359,8 +361,8 @@ async fn a_send_whose_record_could_not_be_written_leaves_no_record_when_its_wind
 #[tokio::test]
 async fn unreadable_stored_sends_block_every_build_broadcast_and_pass() {
     let fake = sender();
-    let original = ready(&fake).await.unwrap();
-    let signed = sent(&original).await.unwrap();
+    let original = ready(&fake).await;
+    let signed = sent(&original).await;
     for bytes in [
         b"not json".as_slice(),
         br#"{"version":99,"pending":[]}"#,

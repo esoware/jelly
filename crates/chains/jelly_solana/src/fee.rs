@@ -26,7 +26,7 @@ const MICRO_LAMPORTS_PER_LAMPORT: u128 = 1_000_000;
 
 /// Rounded up, as the runtime rounds it.
 pub(crate) fn priority_fee(micro_lamports_per_unit: u64, compute_unit_limit: u32) -> Option<u64> {
-    let total = u128::from(micro_lamports_per_unit).checked_mul(u128::from(compute_unit_limit))?;
+    let total = u128::from(micro_lamports_per_unit) * u128::from(compute_unit_limit);
     u64::try_from(total.div_ceil(MICRO_LAMPORTS_PER_LAMPORT)).ok()
 }
 
@@ -36,27 +36,21 @@ fn total_fee(micro_lamports_per_unit: u64, compute_unit_limit: u32) -> Option<u6
 }
 
 /// The highest price whose fee over `compute_unit_limit` stays at or below
-/// `ceiling_lamports`. `None` when the limit is zero or the price doesn't fit in a
-/// u64.
+/// `ceiling_lamports`. `None` when the price doesn't fit in a u64.
 fn price_within(ceiling_lamports: u64, compute_unit_limit: u32) -> Option<u64> {
-    let room = u128::from(ceiling_lamports)
-        .checked_mul(MICRO_LAMPORTS_PER_LAMPORT)?
-        .checked_div(u128::from(compute_unit_limit))?;
+    let room =
+        u128::from(ceiling_lamports) * MICRO_LAMPORTS_PER_LAMPORT / u128::from(compute_unit_limit);
     u64::try_from(room).ok()
 }
 
 /// Nearest-rank percentile over an ascending sample. An empty sample gives zero,
 /// which [`Pricing::sampled`] then raises to the level floor.
 fn percentile(sorted_ascending: &[u64], percent: u8) -> u64 {
-    let count = sorted_ascending.len();
-    if count == 0 {
+    if sorted_ascending.is_empty() {
         return 0;
     }
-    let count = u64::try_from(count).unwrap_or(u64::MAX);
-    let ratio = u64::from(percent.min(100));
-    let rank = ratio.saturating_mul(count).div_ceil(100).clamp(1, count);
-    let index = usize::try_from(rank.saturating_sub(1)).unwrap_or(0);
-    sorted_ascending.get(index).copied().unwrap_or(0)
+    let rank = (sorted_ascending.len() * usize::from(percent.min(100))).div_ceil(100).max(1);
+    sorted_ascending[rank - 1]
 }
 
 /// The percentile of the recent prioritization fees a level pays. The normal level
@@ -92,7 +86,8 @@ impl Pricing {
     /// `lamports` whenever the limit is at most a million units.
     pub(crate) fn chosen(lamports: u64, compute_unit_limit: u32) -> Self {
         Self {
-            micro_lamports_per_unit: price_within(lamports, compute_unit_limit).unwrap_or(0),
+            micro_lamports_per_unit: price_within(lamports, compute_unit_limit)
+                .expect("a chosen fee of at most one SOL prices within a u64"),
             is_capped: false,
         }
     }
@@ -143,27 +138,23 @@ pub(crate) struct ComputeUnits {
 }
 
 impl ComputeUnits {
-    /// Refuses a limit of zero, which no transaction can run under.
-    pub(crate) const fn new(limit: u32, source: UnitSource) -> Result<Self, SolanaError> {
-        if limit == 0 {
-            return Err(SolanaError::ComputeUnitsZero);
-        }
-        Ok(Self { limit, source })
+    pub(crate) const fn new(limit: u32, source: UnitSource) -> Self {
+        assert!(limit > 0, "no transaction runs under a compute unit limit of zero");
+        Self { limit, source }
     }
 
-    /// What a simulation consumed, plus the margin, capped.
+    /// What a simulation consumed, plus the margin, capped. `consumed` is above zero.
     ///
     /// The margin covers state that changes before inclusion. Running out of
     /// compute units still charges the fee and moves nothing.
     pub(crate) fn measured(consumed: u64) -> Result<Self, SolanaError> {
-        let scale_permille = COMPUTE_UNIT_MARGIN_PERMILLE.saturating_add(1_000);
         let widened = consumed
-            .checked_mul(scale_permille)
-            .map(|scaled| scaled.div_ceil(1_000))
-            .ok_or(SolanaError::Overflow { what: "a compute unit measurement" })?;
+            .checked_mul(1_000 + COMPUTE_UNIT_MARGIN_PERMILLE)
+            .ok_or(SolanaError::Overflow { what: "a compute unit measurement" })?
+            .div_ceil(1_000);
         let limit = u32::try_from(widened.min(u64::from(MAX_COMPUTE_UNIT_LIMIT)))
-            .unwrap_or(MAX_COMPUTE_UNIT_LIMIT);
-        Self::new(limit, UnitSource::Simulated)
+            .expect("the cap is a u32");
+        Ok(Self::new(limit, UnitSource::Simulated))
     }
 
     /// The compiled ceiling for `shape`, used when no simulation measured it.
@@ -181,10 +172,9 @@ impl ComputeUnits {
         Self { limit, source: UnitSource::Compiled }
     }
 
-    /// The limit already passed [`ComputeUnits::new`], so nothing is re-checked.
     #[must_use]
     const fn cached(self) -> Self {
-        Self { limit: self.limit, source: UnitSource::Cached }
+        Self { source: UnitSource::Cached, ..self }
     }
 
     pub(crate) const fn limit(self) -> u32 {
@@ -234,7 +224,7 @@ mod tests {
 
     #[test]
     fn nearest_rank_percentiles_are_exact_in_integers() {
-        let values = [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         assert_eq!(percentile(&values, 0), 1);
         assert_eq!(percentile(&values, 10), 1);
         assert_eq!(percentile(&values, 50), 5);
@@ -281,7 +271,7 @@ mod tests {
 
     #[test]
     fn a_chosen_fee_is_spread_over_the_limit_and_charges_exactly_what_was_chosen() {
-        for (lamports, limit) in [(45u64, 45_000u32), (162, 540), (1, 540), (999_999, 1_000_000)] {
+        for (lamports, limit) in [(45, 45_000), (162, 540), (1, 540), (999_999, 1_000_000)] {
             let pricing = Pricing::chosen(lamports, limit);
             assert!(!pricing.is_capped);
             assert_eq!(
@@ -323,17 +313,14 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "a compute unit limit of zero")]
     fn zero_compute_units_are_never_a_usable_limit() {
-        for source in [UnitSource::Compiled, UnitSource::Simulated] {
-            assert!(matches!(ComputeUnits::new(0, source), Err(SolanaError::ComputeUnitsZero)));
-            assert_eq!(ComputeUnits::new(1, source).unwrap().limit(), 1);
-        }
-        assert!(matches!(ComputeUnits::measured(0), Err(SolanaError::ComputeUnitsZero)));
+        ComputeUnits::new(0, UnitSource::Simulated);
     }
 
     #[test]
     fn a_cached_measurement_keeps_its_limit_and_says_where_it_came_from() {
-        let measured = ComputeUnits::new(1_150, UnitSource::Simulated).expect("a limit");
+        let measured = ComputeUnits::new(1_150, UnitSource::Simulated);
         let cached = measured.cached();
         assert_eq!(cached.limit(), measured.limit());
         assert_eq!(cached.source(), UnitSource::Cached);
@@ -347,8 +334,8 @@ mod tests {
         let token = Shape { kind: TransferKind::Token, is_account_creation: false };
         assert_eq!(cache.get(native), None);
 
-        cache.put(native, ComputeUnits::new(500, UnitSource::Simulated).expect("a limit"));
-        cache.put(native, ComputeUnits::new(900, UnitSource::Simulated).expect("a limit"));
+        cache.put(native, ComputeUnits::new(500, UnitSource::Simulated));
+        cache.put(native, ComputeUnits::new(900, UnitSource::Simulated));
         let cached = cache.get(native).expect("a measurement");
         assert_eq!(cached.limit(), 500, "the first measurement stands");
         assert_eq!(cached.source(), UnitSource::Cached);
@@ -359,7 +346,7 @@ mod tests {
     fn only_the_compiled_ceiling_is_a_fallback() {
         let native = Shape { kind: TransferKind::Native, is_account_creation: false };
         assert!(ComputeUnits::compiled(native).is_fallback());
-        let limit = |source| ComputeUnits::new(1_000, source).expect("a limit");
+        let limit = |source| ComputeUnits::new(1_000, source);
         assert!(limit(UnitSource::Compiled).is_fallback());
         assert!(!limit(UnitSource::Simulated).is_fallback());
         assert!(!limit(UnitSource::Cached).is_fallback());

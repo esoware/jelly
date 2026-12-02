@@ -122,8 +122,9 @@ impl Utxo {
     }
 
     /// The previous output an input spending this coin names.
-    pub(crate) fn tx_out(&self) -> Result<TxOut, UtxoError> {
+    pub(crate) fn tx_out(&self) -> TxOut {
         tx_out(self.value, self.script.script_buf().clone())
+            .expect("a coin holds one output's value")
     }
 
     /// Value net of what this input costs to spend, in thousandths of a base unit.
@@ -131,17 +132,12 @@ impl Utxo {
     /// An `i128`, since a scaled `u64` doesn't fit in `i64` and the result goes
     /// negative for a coin that costs more to spend than it's worth.
     pub(crate) fn effective_milli(&self, rate: FeeRate) -> i128 {
-        let value_milli = milli(self.value).unwrap_or(i128::MAX);
-        let cost_milli =
-            i128::from(rate.sat_per_kwu()).saturating_mul(i128::from(self.input_weight().to_wu()));
-        value_milli.saturating_sub(cost_milli)
+        let cost_milli = i128::from(rate.sat_per_kwu()) * i128::from(self.input_weight().to_wu());
+        milli(self.value) - cost_milli
     }
 
-    pub(crate) fn total<'a>(
-        coins: impl IntoIterator<Item = &'a Self>,
-    ) -> Result<Amount, UtxoError> {
-        Amount::checked_sum(coins.into_iter().map(Self::value))
-            .ok_or_else(|| UtxoError::overflow("an input total"))
+    pub(crate) fn total<'a>(coins: impl IntoIterator<Item = &'a Self>) -> Amount {
+        sum(coins.into_iter().map(Self::value))
     }
 }
 
@@ -149,27 +145,29 @@ pub(crate) fn units(value: u64) -> Amount {
     Amount::from(value)
 }
 
-/// Only for amounts built from `u64` output values, so a failure is a bug, but it's
-/// still reported instead of asserted away.
+/// Every term is an output value, a fee, or a total of them, so no sum comes near
+/// `u128::MAX`.
+pub(crate) fn sum(amounts: impl IntoIterator<Item = Amount>) -> Amount {
+    Amount::checked_sum(amounts).expect("a sum of output values and fees fits in a u128")
+}
+
+/// Fails for a total of server-reported coins past what one output can carry.
 pub(crate) fn to_u64(amount: Amount) -> Result<u64, UtxoError> {
     u64::try_from(amount.base_units())
         .map_err(|_| UtxoError::overflow("an amount past any output value"))
 }
 
-/// `amount` in thousandths of a base unit.
-pub(crate) fn milli(amount: Amount) -> Result<i128, UtxoError> {
-    i128::try_from(amount.base_units())
-        .ok()
-        .and_then(|units| units.checked_mul(MILLI))
-        .ok_or_else(|| UtxoError::overflow("an amount in thousandths of a base unit"))
+/// `amount` in thousandths of a base unit. Only output values, targets under the
+/// chain's supply, and fees come through here.
+pub(crate) fn milli(amount: Amount) -> i128 {
+    i128::try_from(amount.base_units()).expect("an amount far below i128::MAX") * MILLI
 }
 
 pub(crate) fn value_of(txout: &TxOut) -> Amount {
     units(txout.value.to_sat())
 }
 
-/// The one place a `TxOut` is built, so the conversion out of [`Amount`] is
-/// checked once.
+/// The one place a `TxOut` is built from an [`Amount`].
 pub(crate) fn tx_out(value: Amount, script_pubkey: ScriptBuf) -> Result<TxOut, UtxoError> {
     Ok(TxOut { value: bitcoin::Amount::from_sat(to_u64(value)?), script_pubkey })
 }
@@ -186,7 +184,7 @@ mod tests {
     /// own height plus the maturity, so the tip has to be one below that.
     #[test]
     fn a_maturing_coin_waits_for_its_chains_depth() {
-        let ours = test_key(&LITECOIN, ScriptKind::P2wpkh, 1).unwrap();
+        let ours = test_key(&LITECOIN, ScriptKind::P2wpkh, 1);
         let coin = |vout, origin| {
             Utxo::new(
                 OutPoint { txid: fixture_txid(5), vout },

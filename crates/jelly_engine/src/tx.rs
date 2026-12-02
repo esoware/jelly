@@ -250,7 +250,7 @@ impl WalletEngine {
         let fee_warning = self.inner.table.spec(chain).high_fee_warning(unsigned.preview.fee);
         let now_millis = self.inner.clock.elapsed_millis();
         let id = PendingTxId::from_bytes(*random_bytes::<{ PendingTxId::LEN }>()?);
-        let pending = PendingTx::new(signers, unsigned, fee_warning, adapter, now_millis)?;
+        let pending = PendingTx::new(signers, unsigned, fee_warning, adapter, now_millis);
         let view = pending.view(id);
         self.inner.pending.insert(id, pending);
         Ok(view)
@@ -279,7 +279,7 @@ impl WalletEngine {
         let weak = Arc::downgrade(&self.inner);
         let cancel = self.inner.cancel.clone();
         let delay = self.inner.config.retry_delay;
-        let attempts = self.inner.config.attempts().saturating_sub(1);
+        let attempts = self.inner.config.attempts() - 1;
         self.inner.tasks.spawn(async move {
             for _ in 0..attempts {
                 tokio::select! {
@@ -447,9 +447,10 @@ fn sent_record(pending: &PendingTx, txid: &TxId, seen_unix_secs: i64) -> TxRecor
 }
 
 /// Files a broadcast transaction's record and returns what the store did with it.
-async fn record_sent(inner: &Inner, record: TxRecord) -> Result<Option<TxWrite>, StoreError> {
+async fn record_sent(inner: &Inner, record: TxRecord) -> Result<TxWrite, StoreError> {
     let batch = SyncBatch { txs: vec![record], ..SyncBatch::default() };
-    Ok(inner.store.apply_sync_batch(batch).await?.into_iter().next())
+    let writes = inner.store.apply_sync_batch(batch).await?;
+    Ok(writes[0])
 }
 
 /// Only the adapter that built a transaction holds its reservations. Asking another

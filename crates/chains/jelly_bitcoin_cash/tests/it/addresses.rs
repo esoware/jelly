@@ -26,7 +26,7 @@ struct Translation {
 
 #[test]
 fn each_derived_vector_path_gives_its_recorded_address() {
-    let suite = vectors().unwrap();
+    let suite = vectors();
     assert_eq!(suite.derived.len(), 4);
     for row in &suite.derived {
         assert_eq!(address_at(ENTRY, &row.path, row.script).unwrap(), row.address, "{}", row.path);
@@ -35,7 +35,7 @@ fn each_derived_vector_path_gives_its_recorded_address() {
 
 #[test]
 fn each_raw_vector_key_gives_its_recorded_address() {
-    for row in &vectors().unwrap().raw {
+    for row in &vectors().raw {
         let key = key_material_of(KeyKind::Secp256k1, hex::decode(&row.secret).unwrap());
         assert_eq!(ENTRY.address(&key, row.script).unwrap(), row.address);
     }
@@ -43,7 +43,7 @@ fn each_raw_vector_key_gives_its_recorded_address() {
 
 #[test]
 fn each_script_vector_gives_its_recorded_script_and_kind() {
-    let suite = vectors().unwrap();
+    let suite = vectors();
     assert_eq!(suite.scripts.len(), 8);
     let codec = ENTRY.codec();
     assert_eq!(codec.chain(), ChainId::BitcoinCash);
@@ -61,7 +61,7 @@ fn each_script_vector_gives_its_recorded_script_and_kind() {
 
 #[test]
 fn valid_addresses_canonicalise_to_themselves() {
-    for case in &vectors().unwrap().valid {
+    for case in &vectors().valid {
         let address = ENTRY.validate_address(case).unwrap();
         assert_eq!(address.value(), case);
         assert_eq!(address.chain(), ChainId::BitcoinCash);
@@ -73,7 +73,7 @@ fn valid_addresses_canonicalise_to_themselves() {
 
 #[test]
 fn invalid_addresses_are_refused() {
-    for case in &vectors().unwrap().invalid {
+    for case in &vectors().invalid {
         assert!(ENTRY.validate_address(&case.address).is_err(), "{}: {}", case.address, case.why);
     }
     ENTRY.validate_address("").unwrap_err();
@@ -123,7 +123,7 @@ fn p2pkh_is_the_only_flavor() {
 
 #[test]
 fn payment_uris_yield_the_address_they_pay() {
-    for case in &vectors().unwrap().uris.accepted {
+    for case in &vectors().uris.accepted {
         assert_eq!(
             ENTRY.validate_address(&case.uri).unwrap().value(),
             case.address,
@@ -141,7 +141,7 @@ fn payment_uris_yield_the_address_they_pay() {
 
 #[test]
 fn payment_uris_refuse_what_jelly_cannot_send() {
-    for case in &vectors().unwrap().uris.unsupported {
+    for case in &vectors().uris.unsupported {
         assert_eq!(
             ENTRY.validate_address(&case.uri),
             Err(AddressError::UnsupportedRequest { chain: ChainId::BitcoinCash }),

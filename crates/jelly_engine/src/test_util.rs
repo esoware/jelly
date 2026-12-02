@@ -84,8 +84,8 @@ pub async fn stored_scans(
     engine: &WalletEngine,
     scopes: &[CursorScope],
     streams: &[ScanStream],
-) -> Result<Vec<ScanAdvance>, CoreError> {
-    Ok(engine.inner.store.load_scans(scopes.to_vec(), streams.to_vec()).await?)
+) -> Vec<ScanAdvance> {
+    engine.inner.store.load_scans(scopes.to_vec(), streams.to_vec()).await.expect("the scans load")
 }
 
 /// The reservations the wallet database holds, without the routing that sends secret
@@ -94,8 +94,9 @@ pub async fn stored_reservations(
     engine: &WalletEngine,
     scopes: &[CursorScope],
     slots: &[ReservationSlot],
-) -> Result<Vec<HeldReservation>, CoreError> {
-    Ok(engine.inner.store.load_reservations(scopes.to_vec(), slots.to_vec()).await?)
+) -> Vec<HeldReservation> {
+    let store = &engine.inner.store;
+    store.load_reservations(scopes.to_vec(), slots.to_vec()).await.expect("the reservations load")
 }
 
 /// Stores a derived address row as given, without deriving it, the way a tampered
@@ -107,7 +108,7 @@ pub async fn insert_underived_address(
     address: &str,
     path: DerivationPath,
     script_kind: ScriptKind,
-) -> Result<i64, CoreError> {
+) -> i64 {
     let new = NewAddress {
         wallet_id,
         chain,
@@ -117,7 +118,7 @@ pub async fn insert_underived_address(
         derivation_index: None,
         label: None,
     };
-    Ok(engine.inner.store.insert_address(new).await?.id)
+    engine.inner.store.insert_address(new).await.expect("the row is stored").id
 }
 
 /// A sink into the event pump, for callers that stand in for an adapter.

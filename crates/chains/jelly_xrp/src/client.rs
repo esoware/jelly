@@ -82,11 +82,10 @@ impl AccountRoot {
     /// That ledger comes after the validated `ledger`, so measuring from `ledger` errs
     /// toward refusing.
     pub(crate) fn is_too_new_to_delete(&self, ledger: &Ledger) -> bool {
-        let nft_sequence = self
-            .first_nftoken_sequence
-            .unwrap_or(0)
-            .saturating_add(self.minted_nftokens.unwrap_or(0));
-        self.sequence.max(nft_sequence).saturating_add(DELETION_SEQUENCE_GAP) >= ledger.seq
+        let nft_sequence = u64::from(self.first_nftoken_sequence.unwrap_or(0))
+            + u64::from(self.minted_nftokens.unwrap_or(0));
+        u64::from(self.sequence).max(nft_sequence) + u64::from(DELETION_SEQUENCE_GAP)
+            >= u64::from(ledger.seq)
     }
 
     pub(crate) fn balance_drops(&self) -> Result<u64, XrpError> {
@@ -196,16 +195,16 @@ impl XrpClient {
                 json!({"account": address, "ledger_hash": ledger.hash, "strict": true}),
             )
             .await?;
-        if result.get("error").and_then(Value::as_str) == Some("actNotFound") {
+        if result["error"] == "actNotFound" {
             return Ok(None);
         }
-        if result.get("validated").and_then(Value::as_bool) != Some(true) {
+        if result["validated"] != true {
             return Err(XrpError::Protocol);
         }
-        let account: AccountRoot = decode(result.get("account_data").ok_or(XrpError::Protocol)?)?;
+        let account: AccountRoot = decode(&result["account_data"])?;
         if account.account != address
             || account.sequence == 0
-            || result.get("ledger_index").and_then(Value::as_u64) != Some(u64::from(ledger.seq))
+            || result["ledger_index"] != u64::from(ledger.seq)
         {
             return Err(XrpError::Protocol);
         }
@@ -225,7 +224,7 @@ impl XrpClient {
             "ledger_hash": ledger.hash,
         });
         let authorization = self.node.call(Method::DepositAuthorized, params).await?;
-        Ok(authorization.get("deposit_authorized").and_then(Value::as_bool) == Some(true))
+        Ok(authorization["deposit_authorized"] == true)
     }
 
     /// Whether `address` owns any ledger object that blocks its deletion, such as a trust
@@ -241,21 +240,14 @@ impl XrpClient {
                 "account": address, "ledger_hash": ledger.hash,
                 "deletion_blockers_only": true, "limit": OBJECTS_PAGE_LIMIT,
             });
-            if let Some(marker) = marker.take()
-                && let Some(object) = params.as_object_mut()
-            {
-                object.insert(String::from("marker"), marker);
+            if let Some(marker) = marker.take() {
+                params["marker"] = marker;
             }
             let mut result = self.node.call(Method::AccountObjects, params).await?;
-            if result.get("validated").and_then(Value::as_bool) != Some(true)
-                || result.get("account").and_then(Value::as_str) != Some(address)
-            {
+            if result["validated"] != true || result["account"] != address {
                 return Err(XrpError::Protocol);
             }
-            let objects = result
-                .get("account_objects")
-                .and_then(Value::as_array)
-                .ok_or(XrpError::Protocol)?;
+            let objects = result["account_objects"].as_array().ok_or(XrpError::Protocol)?;
             if !objects.is_empty() {
                 return Ok(true);
             }
@@ -288,14 +280,12 @@ impl XrpClient {
             "ledger_index_max": last_ledger, "forward": true, "binary": false,
             "limit": HISTORY_PAGE_LIMIT,
         });
-        if let Some(marker) = marker
-            && let Some(object) = params.as_object_mut()
-        {
-            object.insert(String::from("marker"), marker.clone());
+        if let Some(marker) = marker {
+            params["marker"] = marker.clone();
         }
         let mut result = self.node.call(Method::AccountTx, params).await?;
         if !covers_range(&result, u64::from(first_ledger), u64::from(last_ledger))
-            || result.get("account").and_then(Value::as_str) != Some(address)
+            || result["account"] != address
         {
             return Err(XrpError::Protocol);
         }
@@ -321,20 +311,14 @@ impl XrpClient {
             "max_ledger": last_ledger,
         });
         let result = self.node.call(Method::Tx, params).await?;
-        if result.get("validated").and_then(Value::as_bool) == Some(true) {
-            if result
-                .get("hash")
-                .and_then(Value::as_str)
-                .is_none_or(|found| !found.eq_ignore_ascii_case(hash))
-            {
+        if result["validated"] == true {
+            if result["hash"].as_str().is_none_or(|found| !found.eq_ignore_ascii_case(hash)) {
                 return Err(XrpError::Protocol);
             }
             return Ok(TxLookup::Validated(result));
         }
-        if result.get("error").and_then(Value::as_str) == Some("txnNotFound") {
-            let has_searched_all =
-                result.get("searched_all").and_then(Value::as_bool) == Some(true);
-            return Ok(TxLookup::NotFound { has_searched_all });
+        if result["error"] == "txnNotFound" {
+            return Ok(TxLookup::NotFound { has_searched_all: result["searched_all"] == true });
         }
         Ok(TxLookup::Unvalidated)
     }
@@ -342,8 +326,7 @@ impl XrpClient {
     /// Submits the signed `blob` once.
     pub(crate) async fn submit(&self, blob: &str) -> Result<Submission, XrpError> {
         let result = self.node.broadcast(blob).await?;
-        let engine_result =
-            result.get("engine_result").and_then(Value::as_str).ok_or(XrpError::Protocol)?;
+        let engine_result = result["engine_result"].as_str().ok_or(XrpError::Protocol)?;
         Ok(Submission::classify(engine_result))
     }
 }
@@ -365,9 +348,7 @@ mod tests {
     fn account(fields: &Value) -> AccountRoot {
         let mut root = json!({"Account":"rfxdLwsZnoespnTDDb1Xhvbc8EFNdztaoq","Balance":"10000000",
             "Sequence":7,"OwnerCount":0,"Flags":0});
-        if let (Some(root), Some(fields)) = (root.as_object_mut(), fields.as_object()) {
-            root.extend(fields.clone());
-        }
+        root.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         decode(&root).unwrap()
     }
 

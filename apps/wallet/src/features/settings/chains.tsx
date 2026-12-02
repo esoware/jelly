@@ -118,13 +118,14 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
     invalidates: [walletKeys.root],
     optimistic: (client, variables) => {
       patchWallet(client, wallet?.id ?? null, (row) => {
-        const restoreHeights = { ...row.restoreHeights }
-        if (variables.height === null) {
-          delete restoreHeights[RESTORE_HEIGHT_CHAIN]
-        } else {
-          restoreHeights[RESTORE_HEIGHT_CHAIN] = variables.height
+        const { [RESTORE_HEIGHT_CHAIN]: _stored, ...restoreHeights } = row.restoreHeights
+        return {
+          ...row,
+          restoreHeights:
+            variables.height === null
+              ? restoreHeights
+              : { ...restoreHeights, [RESTORE_HEIGHT_CHAIN]: variables.height },
         }
-        return { ...row, restoreHeights }
       })
     },
     successToast: "Restore height saved",

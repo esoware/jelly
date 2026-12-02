@@ -366,7 +366,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
                 break;
             }
             sleep(wait).await;
-            sleep_left = sleep_left.saturating_sub(wait);
+            sleep_left -= wait;
             queue = paced;
         }
 
@@ -487,7 +487,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
     }
 
     fn credit(&self, endpoint: &Endpoint, started_millis: u64) {
-        let latency_millis = self.clock().elapsed_millis().saturating_sub(started_millis);
+        let latency_millis = self.clock().elapsed_millis() - started_millis;
         self.runtime.pacer().record_success(endpoint.url());
         self.runtime.health().record_success(endpoint, Duration::from_millis(latency_millis));
     }

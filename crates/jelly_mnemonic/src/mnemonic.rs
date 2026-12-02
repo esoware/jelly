@@ -54,7 +54,7 @@ impl Mnemonic {
     pub fn with_entropy<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
         let entropy = Zeroizing::new(self.0.to_entropy_array());
         let (bytes, length) = &*entropy;
-        read(bytes.get(..*length).unwrap_or_default())
+        read(&bytes[..*length])
     }
 
     /// PBKDF2-HMAC-SHA512 for 2048 rounds over the space-joined phrase, salted with
@@ -82,16 +82,15 @@ impl fmt::Debug for Mnemonic {
     }
 }
 
-const fn key_error(error: bip39::Error) -> KeyError {
+fn key_error(error: bip39::Error) -> KeyError {
     match error {
         bip39::Error::BadWordCount(got) => KeyError::InvalidWordCount { got },
         bip39::Error::UnknownWord(index) => KeyError::UnknownWord { index },
-        bip39::Error::BadEntropyBitCount(bits) => {
-            KeyError::InvalidEntropyLength { got: bits.div_euclid(8) }
-        }
+        bip39::Error::BadEntropyBitCount(bits) => KeyError::InvalidEntropyLength { got: bits / 8 },
         bip39::Error::InvalidChecksum => KeyError::PhraseChecksum,
-        // Only language detection reports this, and every parse here names English.
-        bip39::Error::AmbiguousLanguages(_) => KeyError::internal("ambiguous phrase language"),
+        bip39::Error::AmbiguousLanguages(_) => {
+            unreachable!("only language detection reports this, and every parse names English")
+        }
     }
 }
 

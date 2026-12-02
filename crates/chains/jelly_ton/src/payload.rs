@@ -71,13 +71,10 @@ impl Payment {
 
     /// The Gram the payment can take from the sender beyond the amount it pays: the
     /// network fee, plus the gas a jetton transfer attaches.
-    pub(crate) fn cost_nanogram(&self) -> Result<u64, TonError> {
+    pub(crate) const fn cost_nanogram(&self) -> u64 {
         match self.transfer {
-            Transfer::Native { .. } => Ok(self.fee_nanogram),
-            Transfer::Jetton { attached_nanogram, .. } => self
-                .fee_nanogram
-                .checked_add(attached_nanogram)
-                .ok_or(TonError::Internal("a jetton transfer's cost overflowed")),
+            Transfer::Native { .. } => self.fee_nanogram,
+            Transfer::Jetton { attached_nanogram, .. } => self.fee_nanogram + attached_nanogram,
         }
     }
 
@@ -99,7 +96,7 @@ impl Payment {
     }
 
     pub(crate) fn validate(&self) -> Result<(), TonError> {
-        let wallet = ton_wallet(&self.pubkey, self.version)?;
+        let wallet = ton_wallet(&self.pubkey, self.version);
         let from = TonDestination::parse(&self.from).map_err(|_| INVALID_PAYMENT)?;
         let to = TonDestination::parse(&self.to).map_err(|_| INVALID_PAYMENT)?;
         if wallet.address != from.address
@@ -132,10 +129,8 @@ impl Payment {
         Ok(())
     }
 
-    pub(crate) fn encode(&self) -> Result<TxPayload, TonError> {
-        let bytes = serde_json::to_vec(self)
-            .map_err(|_| TonError::Internal("a TON payment did not serialize"))?;
-        Ok(TxPayload::from_bytes(bytes))
+    pub(crate) fn encode(&self) -> TxPayload {
+        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payment serializes"))
     }
 
     pub(crate) fn decode(payload: &TxPayload) -> Result<Self, TonError> {

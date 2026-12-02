@@ -128,7 +128,7 @@ impl ChainAdapter for ZcashAdapter {
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
         let _guard = self.gate.lock().await;
         let Resolved { payment, normal_fee_zat } = self.resolve(request).await?;
-        let paid_zat = payment.fee_zat.saturating_sub(payment.dropped_change_zat);
+        let paid_zat = payment.fee_zat - payment.dropped_change_zat;
         Ok(FeeQuote {
             fee: Amount::from(payment.fee_zat),
             custom: Some(FeeSelection::Total { fee: Amount::from(paid_zat) }),
@@ -144,7 +144,7 @@ impl ChainAdapter for ZcashAdapter {
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let _guard = self.gate.lock().await;
         let Resolved { payment, .. } = self.resolve(request).await?;
-        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode()? };
+        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode() };
         self.states.hold(&payment);
         Ok(tx)
     }

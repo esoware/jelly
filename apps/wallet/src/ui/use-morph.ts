@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from "react"
 
 const MORPH_MS = 500
 const EASE_POWER = 3
-const PERCENT = 100
 const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)"
 
 interface Morph<S, P> {
@@ -51,7 +50,7 @@ export function mixColors(from: string, to: string, progress: number): string {
   if (progress <= 0) {
     return from
   }
-  return `color-mix(in oklab, ${to} ${String(Math.round(progress * PERCENT))}%, ${from})`
+  return `color-mix(in oklab, ${to} ${String(Math.round(progress * 100))}%, ${from})`
 }
 
 export function useMorph<S, P>(
@@ -69,7 +68,7 @@ export function useMorph<S, P>(
 
   useEffect(() => {
     if (!isMorphing) {
-      return undefined
+      return
     }
     const durationMs = matchMedia(REDUCED_MOTION_QUERY).matches ? 0 : MORPH_MS
     let frame = 0

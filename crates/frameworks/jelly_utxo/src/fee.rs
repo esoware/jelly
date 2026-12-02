@@ -5,6 +5,7 @@ use jelly_electrum::HistogramBucket;
 use crate::error::UtxoError;
 use crate::params::{Auction, UtxoParams};
 use crate::script::SpendableScript;
+use crate::utxo::sum;
 use crate::weight;
 
 const KILO: u128 = 1000;
@@ -14,30 +15,22 @@ const KILO: u128 = 1000;
 /// A node charges over the integer virtual size, so the weight is rounded up to a
 /// whole virtual byte and the division rounds up too. Charging over the raw
 /// weight can land one base unit below what the relay check demands.
-pub(crate) fn fee_for(rate: FeeRate, weight: Weight) -> Result<Amount, UtxoError> {
-    let per_kvb = u128::from(rate.sat_per_kwu())
-        .checked_mul(u128::from(Weight::WITNESS_SCALE_FACTOR))
-        .ok_or_else(|| UtxoError::overflow("a fee rate per kvb"))?;
-    let product = per_kvb
-        .checked_mul(u128::from(weight::vsize(weight)))
-        .ok_or_else(|| UtxoError::overflow("a fee"))?;
-    Ok(Amount::from_base_units(product.div_ceil(KILO)))
+pub(crate) fn fee_for(rate: FeeRate, weight: Weight) -> Amount {
+    // At most four times a `u64` times a quarter of one, which fits in a `u128`.
+    let per_kvb = u128::from(rate.sat_per_kwu()) * u128::from(Weight::WITNESS_SCALE_FACTOR);
+    Amount::from_base_units((per_kvb * u128::from(weight::vsize(weight))).div_ceil(KILO))
 }
 
 /// The rate a transaction of `weight` that paid `fee` actually achieved, rounded
 /// down so a preview never claims more than was paid.
-pub(crate) fn rate_for(fee: Amount, weight: Weight) -> Result<FeeRate, UtxoError> {
+pub(crate) fn rate_for(fee: Amount, weight: Weight) -> FeeRate {
     let vsize = u128::from(weight::vsize(weight));
     if vsize == 0 {
-        return Ok(FeeRate::ZERO);
+        return FeeRate::ZERO;
     }
-    let per_kvb = fee
-        .base_units()
-        .checked_mul(KILO)
-        .ok_or_else(|| UtxoError::overflow("a fee rate"))?
-        .div_euclid(vsize);
-    let per_kwu = per_kvb.div_euclid(u128::from(Weight::WITNESS_SCALE_FACTOR));
-    Ok(FeeRate::from_sat_per_kwu(u64::try_from(per_kwu).unwrap_or(u64::MAX)))
+    let per_kvb = fee.base_units() * KILO / vsize;
+    let per_kwu = per_kvb / u128::from(Weight::WITNESS_SCALE_FACTOR);
+    FeeRate::from_sat_per_kwu(u64::try_from(per_kwu).unwrap_or(u64::MAX))
 }
 
 /// The lowest rate whose [`fee_for`] over `weight` reaches `floor`.
@@ -46,21 +39,11 @@ pub(crate) fn rate_for(fee: Amount, weight: Weight) -> Result<FeeRate, UtxoError
 /// rounded-down division wouldn't pay the fee back. Since [`fee_for`] rounds up, the
 /// answer is one more than a floored division of `floor - 1`.
 pub(crate) fn rate_that_pays(floor: Amount, weight: Weight) -> Result<FeeRate, UtxoError> {
-    let charged_wu = u128::from(weight::vsize(weight))
-        .checked_mul(u128::from(Weight::WITNESS_SCALE_FACTOR))
-        .ok_or_else(|| UtxoError::overflow("a charged weight"))?;
+    let charged_wu = u128::from(weight::vsize(weight)) * u128::from(Weight::WITNESS_SCALE_FACTOR);
     if charged_wu == 0 || floor.is_zero() {
         return Ok(FeeRate::ZERO);
     }
-    let below = floor
-        .base_units()
-        .saturating_sub(1)
-        .checked_mul(KILO)
-        .ok_or_else(|| UtxoError::overflow("a replacement fee floor"))?;
-    let per_kwu = below
-        .div_euclid(charged_wu)
-        .checked_add(1)
-        .ok_or_else(|| UtxoError::overflow("a replacement fee rate"))?;
+    let per_kwu = (floor.base_units() - 1) * KILO / charged_wu + 1;
     u64::try_from(per_kwu)
         .map(FeeRate::from_sat_per_kwu)
         .map_err(|_| UtxoError::overflow("a replacement fee rate"))
@@ -74,7 +57,7 @@ pub(crate) fn rate_from_histogram(
     buckets: &[HistogramBucket],
 ) -> Option<FeeRate> {
     let lowest = buckets.last()?.fee_rate;
-    let target = u64::from(target_blocks).saturating_mul(auction.block_vsize);
+    let target = u64::from(target_blocks) * auction.block_vsize;
     let mut cumulative = 0u64;
     for bucket in buckets {
         cumulative = cumulative.saturating_add(bucket.vsize);
@@ -93,10 +76,10 @@ pub(crate) fn cost_of_change(
     rate: FeeRate,
     long_term_rate: FeeRate,
     change: &SpendableScript,
-) -> Result<Amount, UtxoError> {
-    let make = fee_for(rate, weight::output_weight(change.script_pubkey()))?;
-    let spend = fee_for(long_term_rate, weight::input_weight(change.kind()))?;
-    make.checked_add(spend).ok_or_else(|| UtxoError::overflow("the cost of change"))
+) -> Amount {
+    let make = fee_for(rate, weight::output_weight(change.script_pubkey()));
+    let spend = fee_for(long_term_rate, weight::input_weight(change.kind()));
+    sum([make, spend])
 }
 
 /// The smallest change output worth creating, the higher of the dust threshold
@@ -113,13 +96,10 @@ pub(crate) fn change_floor(
     params: &UtxoParams,
     long_term_rate: FeeRate,
     change: &SpendableScript,
-) -> Result<Amount, UtxoError> {
+) -> Amount {
     let dust = params.dust_threshold(change.script_pubkey());
-    let spend = fee_for(long_term_rate, weight::input_weight(change.kind()))?;
-    let viable = spend
-        .checked_add(Amount::from_base_units(1))
-        .ok_or_else(|| UtxoError::overflow("the change floor"))?;
-    Ok(viable.max(dust))
+    let spend = fee_for(long_term_rate, weight::input_weight(change.kind()));
+    sum([spend, Amount::from_base_units(1)]).max(dust)
 }
 
 /// The smallest absolute fee a replacement may pay under BIP-125 rules 3 and 4:
@@ -129,9 +109,8 @@ pub(crate) fn replacement_floor(
     params: &UtxoParams,
     evicted_fee: Amount,
     replacement_weight: Weight,
-) -> Result<Amount, UtxoError> {
-    let increment = fee_for(params.incremental_relay_fee, replacement_weight)?;
-    evicted_fee.checked_add(increment).ok_or_else(|| UtxoError::overflow("a replacement fee floor"))
+) -> Amount {
+    sum([evicted_fee, fee_for(params.incremental_relay_fee, replacement_weight)])
 }
 
 /// The ceiling turns a fee bug or an absurd estimate into an error instead of a
@@ -188,51 +167,48 @@ mod tests {
     }
 
     fn number(value: &Value, key: &str) -> u64 {
-        value.get(key).and_then(Value::as_u64).unwrap_or_default()
+        value[key].as_u64().unwrap()
     }
 
     const fn bucket(sat_per_vb: u64, vsize: u64) -> HistogramBucket {
-        HistogramBucket { fee_rate: kwu(sat_per_vb.saturating_mul(250)), vsize }
+        HistogramBucket { fee_rate: kwu(sat_per_vb * 250), vsize }
     }
 
     #[test]
     fn a_fee_rounds_up_so_any_nonzero_rate_pays_something() {
         // 141 vB at one per vB.
-        assert_eq!(fee_for(ONE_PER_VB, Weight::from_wu(561)).unwrap(), units(141));
-        assert_eq!(fee_for(ONE_PER_VB, Weight::from_wu(564)).unwrap(), units(141));
+        assert_eq!(fee_for(ONE_PER_VB, Weight::from_wu(561)), units(141));
+        assert_eq!(fee_for(ONE_PER_VB, Weight::from_wu(564)), units(141));
         assert_eq!(
-            fee_for(kwu(1), Weight::from_wu(4)).unwrap(),
+            fee_for(kwu(1), Weight::from_wu(4)),
             units(1),
             "any nonzero rate pays something"
         );
-        assert_eq!(fee_for(FeeRate::ZERO, Weight::from_wu(4_000)).unwrap(), Amount::ZERO);
+        assert_eq!(fee_for(FeeRate::ZERO, Weight::from_wu(4_000)), Amount::ZERO);
     }
 
     #[test]
     fn an_achieved_rate_rounds_down_so_a_preview_never_overstates_it() {
-        assert_eq!(rate_for(units(141), Weight::from_wu(564)).unwrap(), ONE_PER_VB);
+        assert_eq!(rate_for(units(141), Weight::from_wu(564)), ONE_PER_VB);
         // One unit short of two per vB rounds down to 1.992.
-        assert_eq!(
-            rate_for(units(281), Weight::from_wu(564)).unwrap().format_sat_per_vb(),
-            "1.992"
-        );
-        assert_eq!(rate_for(Amount::ZERO, Weight::ZERO).unwrap(), FeeRate::ZERO);
+        assert_eq!(rate_for(units(281), Weight::from_wu(564)).format_sat_per_vb(), "1.992");
+        assert_eq!(rate_for(Amount::ZERO, Weight::ZERO), FeeRate::ZERO);
     }
 
     #[test]
     fn the_rate_that_pays_a_floor_actually_pays_it() {
-        for wu in [230u64, 561, 564, 1_000, 40_000] {
-            for floor in [1u64, 141, 500, 12_345] {
+        for wu in [230, 561, 564, 1_000, 40_000] {
+            for floor in [1, 141, 500, 12_345] {
                 let weight = Weight::from_wu(wu);
                 let rate = rate_that_pays(units(floor), weight).unwrap();
                 assert!(
-                    fee_for(rate, weight).unwrap() >= units(floor),
+                    fee_for(rate, weight) >= units(floor),
                     "{wu} wu at a floor of {floor} produced {rate:?}"
                 );
                 if rate.sat_per_kwu() > 0 {
                     let lower = kwu(rate.sat_per_kwu() - 1);
                     assert!(
-                        fee_for(lower, weight).unwrap() < units(floor),
+                        fee_for(lower, weight) < units(floor),
                         "{wu} wu at a floor of {floor}: {lower:?} would also have done"
                     );
                 }
@@ -297,42 +273,40 @@ mod tests {
 
     #[test]
     fn the_change_floor_is_the_dust_threshold_or_what_spending_change_costs() {
-        let scene = bitcoin_scene().unwrap();
+        let scene = bitcoin_scene();
         let change = scene.ours.script();
         let dust = scene.params.dust_threshold(change.script_pubkey());
         assert_eq!(dust, units(294));
 
         // At one per vB the dust rule dominates.
-        let low = change_floor(&scene.params, ONE_PER_VB, change).unwrap();
+        let low = change_floor(&scene.params, ONE_PER_VB, change);
         assert_eq!(low, dust);
 
         // At a high long-term rate, spending the output later costs more than the
         // dust threshold. A P2WPKH input is 68 vB.
-        let high = change_floor(&scene.params, TEN_PER_VB, change).unwrap();
+        let high = change_floor(&scene.params, TEN_PER_VB, change);
         assert_eq!(high, units(681));
         assert!(high > dust, "{high} must exceed {dust}");
         assert_eq!(
             Some(high),
-            fee_for(TEN_PER_VB, input_weight(change.kind())).unwrap().checked_add(units(1)),
+            fee_for(TEN_PER_VB, input_weight(change.kind())).checked_add(units(1)),
             "the creation fee is already paid out of the change, so it is not counted again"
         );
 
         // The cost of change, which the waste metric reads, is the output now plus
         // the input later.
-        let cost = cost_of_change(TEN_PER_VB, TEN_PER_VB, change).unwrap();
+        let cost = cost_of_change(TEN_PER_VB, TEN_PER_VB, change);
         let expected = fee_for(TEN_PER_VB, output_weight(change.script_pubkey()))
-            .unwrap()
-            .checked_add(fee_for(TEN_PER_VB, input_weight(change.kind())).expect("a fee"))
-            .expect("a total");
-        assert_eq!(cost, expected);
+            .checked_add(fee_for(TEN_PER_VB, input_weight(change.kind())));
+        assert_eq!(Some(cost), expected);
     }
 
     #[test]
     fn litecoin_holds_change_to_a_ten_times_higher_floor() {
-        let btc = bitcoin_scene().unwrap();
-        let ltc = litecoin_scene().unwrap();
-        let btc_floor = change_floor(&btc.params, ONE_PER_VB, btc.ours.script()).unwrap();
-        let ltc_floor = change_floor(&ltc.params, ONE_PER_VB, ltc.ours.script()).unwrap();
+        let btc = bitcoin_scene();
+        let ltc = litecoin_scene();
+        let btc_floor = change_floor(&btc.params, ONE_PER_VB, btc.ours.script());
+        let ltc_floor = change_floor(&ltc.params, ONE_PER_VB, ltc.ours.script());
         assert_eq!(btc_floor, units(294));
         assert_eq!(ltc_floor, units(2_940));
     }
@@ -342,13 +316,13 @@ mod tests {
     #[test]
     fn the_replacement_floor_follows_rule_four() {
         let weight = Weight::from_wu(564);
-        let floor = replacement_floor(&BITCOIN, units(1_000), weight).unwrap();
+        let floor = replacement_floor(&BITCOIN, units(1_000), weight);
         // 141 virtual bytes at 0.1 sat/vB is 14.1, rounded up.
         assert_eq!(floor, units(1_000 + 15));
         assert!(floor > units(1_000), "rule 4 needs a strictly higher fee");
 
         let raised = BITCOIN.with_incremental_relay_fee(Some(kwu(2_500)));
-        assert_eq!(replacement_floor(&raised, units(1_000), weight).unwrap(), units(1_000 + 1_410));
+        assert_eq!(replacement_floor(&raised, units(1_000), weight), units(1_000 + 1_410));
     }
 
     #[test]
@@ -365,18 +339,16 @@ mod tests {
 
     #[test]
     fn a_fee_and_a_rate_round_trip_through_a_weight() {
-        let weight = predict_weight(
-            [UtxoScript::P2wpkh],
-            [bitcoin_scene().unwrap().theirs.script().script_pubkey()],
-        );
+        let weight =
+            predict_weight([UtxoScript::P2wpkh], [bitcoin_scene().theirs.script().script_pubkey()]);
         for rate in [ONE_PER_VB, TEN_PER_VB, kwu(1), kwu(37_500)] {
-            let fee = fee_for(rate, weight).unwrap();
-            let back = rate_for(fee, weight).unwrap();
+            let fee = fee_for(rate, weight);
+            let back = rate_for(fee, weight);
             // The fee rounds up, so the rate a transaction achieved is never below the
             // one that was asked for.
             assert!(back >= rate, "{back:?} must not fall below {rate:?}");
             // Re-pricing at the achieved rate never costs more than was paid.
-            let charged = fee_for(back, weight).unwrap();
+            let charged = fee_for(back, weight);
             assert!(charged <= fee, "{charged} must not exceed {fee}");
         }
         assert!(vsize(weight) > 0);
@@ -420,12 +392,11 @@ mod tests {
             for case in &file.fee {
                 let weight = Weight::from_wu(case.weight_wu);
                 assert_eq!(vsize(weight), case.vsize, "{}", case.weight_wu);
-                let fee = fee_for(FeeRate::from_sat_per_kwu(case.sat_per_kwu), weight).unwrap();
+                let fee = fee_for(FeeRate::from_sat_per_kwu(case.sat_per_kwu), weight);
                 assert_eq!(fee.base_units(), u128::from(case.expected), "{}", case.sat_per_kwu);
             }
             for case in &file.rate {
-                let rate =
-                    rate_for(Amount::from(case.fee), Weight::from_wu(case.weight_wu)).unwrap();
+                let rate = rate_for(Amount::from(case.fee), Weight::from_wu(case.weight_wu));
                 assert_eq!(rate.sat_per_kwu(), case.sat_per_kwu, "{}", case.fee);
                 assert_eq!(rate.format_sat_per_vb(), case.sat_per_vb, "{}", case.fee);
             }
@@ -437,7 +408,7 @@ mod tests {
         // 250 weight units round up to 63 virtual bytes, which pay 189 base units at
         // three per virtual byte. Charging the raw weight would pay 188.
         assert_eq!(
-            fee_for(FeeRate::from_sat_per_kwu(750), Weight::from_wu(250)).unwrap(),
+            fee_for(FeeRate::from_sat_per_kwu(750), Weight::from_wu(250)),
             Amount::from_base_units(189)
         );
     }
@@ -447,14 +418,13 @@ mod tests {
     #[test]
     fn the_litecoin_histogram_clears_at_its_target_and_differs_under_bitcoins() {
         let file: Value = serde_json::from_str(LITECOIN_FEE_RATES).unwrap();
-        let histogram = file.pointer("/histogram").cloned().unwrap_or_default();
+        let histogram = &file["histogram"];
         let buckets: Vec<HistogramBucket> =
-            serde_json::from_value(histogram.pointer("/buckets").cloned().unwrap_or_default())
-                .unwrap();
-        assert_eq!(normal_rate(&LITECOIN, &buckets), Some(kwu(number(&histogram, "rawKwu"))));
+            serde_json::from_value(histogram["buckets"].clone()).unwrap();
+        assert_eq!(normal_rate(&LITECOIN, &buckets), Some(kwu(number(histogram, "rawKwu"))));
         assert_eq!(
             normal_rate(&BITCOIN, &buckets),
-            Some(kwu(number(&histogram, "bitcoinRawKwu"))),
+            Some(kwu(number(histogram, "bitcoinRawKwu"))),
             "the same buckets against Bitcoin's three-block target"
         );
     }

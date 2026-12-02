@@ -14,10 +14,10 @@ use crate::common::{
 /// recorded limit and price.
 #[tokio::test]
 async fn a_native_transfer_carries_the_pinned_layouts() {
-    let harness = Harness::priced().await.unwrap();
-    let units = vector_number(&["setComputeUnitLimit", "units"]).unwrap();
-    let price = vector_number(&["setComputeUnitPrice", "microLamports"]).unwrap();
-    let lamports = vector_number(&["systemTransfer", "lamports"]).unwrap();
+    let harness = Harness::priced().await;
+    let units = vector_number(&["setComputeUnitLimit", "units"]);
+    let price = vector_number(&["setComputeUnitPrice", "microLamports"]);
+    let lamports = vector_number(&["systemTransfer", "lamports"]);
     // A twenty percent margin over the consumed units is the recorded limit.
     let consumed = 37_500;
     assert_eq!(consumed * 6, units * 5);
@@ -27,58 +27,45 @@ async fn a_native_transfer_carries_the_pinned_layouts() {
     assert_eq!(priority_lamports * 1_000_000, price * units);
     let transaction =
         signed(&harness, &with_chosen_fee(PEER, common::native(), lamports, priority_lamports))
-            .await
-            .unwrap();
+            .await;
 
     let rows = instructions(&transaction);
     assert_eq!(rows.len(), 3, "limit, price, transfer");
     assert_eq!(
-        rows.first().cloned(),
-        Some((
-            COMPUTE_BUDGET_PROGRAM.to_owned(),
-            vector(&["setComputeUnitLimit", "data"]).unwrap()
-        ))
+        rows[0],
+        (COMPUTE_BUDGET_PROGRAM.to_owned(), vector(&["setComputeUnitLimit", "data"]))
     );
     assert_eq!(
-        rows.get(1).cloned(),
-        Some((
-            COMPUTE_BUDGET_PROGRAM.to_owned(),
-            vector(&["setComputeUnitPrice", "data"]).unwrap()
-        ))
+        rows[1],
+        (COMPUTE_BUDGET_PROGRAM.to_owned(), vector(&["setComputeUnitPrice", "data"]))
     );
-    assert_eq!(
-        rows.get(2).cloned(),
-        Some((SYSTEM_PROGRAM.to_owned(), vector(&["systemTransfer", "data"]).unwrap()))
-    );
+    assert_eq!(rows[2], (SYSTEM_PROGRAM.to_owned(), vector(&["systemTransfer", "data"])));
     assert_eq!(accounts_of(&transaction, 2), vec![OWNER.to_owned(), PEER.to_owned()]);
 }
 
 #[tokio::test]
 async fn a_token_transfer_carries_the_pinned_layouts_and_account_order() {
-    let harness = Harness::priced().await.unwrap();
-    stock_usdc(&harness.node, 50_000_000, true).unwrap();
-    let amount = vector_number(&["transferChecked", "amount"]).unwrap();
-    let transaction = signed(&harness, &request(PEER, usdc(), amount)).await.unwrap();
+    let harness = Harness::priced().await;
+    stock_usdc(&harness.node, 50_000_000, true);
+    let amount = vector_number(&["transferChecked", "amount"]);
+    let transaction = signed(&harness, &request(PEER, usdc(), amount)).await;
 
     let rows = instructions(&transaction);
     assert_eq!(rows.len(), 4, "limit, price, create, transferChecked");
     assert_eq!(
-        rows.get(2).cloned(),
-        Some((ASSOCIATED_TOKEN_PROGRAM.to_owned(), vector(&["createIdempotent", "data"]).unwrap()))
+        rows[2],
+        (ASSOCIATED_TOKEN_PROGRAM.to_owned(), vector(&["createIdempotent", "data"]))
     );
-    let (_, create) = rows.get(2).cloned().unwrap_or_default();
+    let create = hex::decode(&rows[2].1).unwrap();
     assert_eq!(
-        hex::decode(&create).unwrap().first().copied().map(u64::from),
+        u64::from(create[0]),
         vector_number(&["createIdempotent", "tag"]),
         "CreateIdempotent"
     );
-    assert_eq!(
-        rows.get(3).cloned(),
-        Some((TOKEN_PROGRAM.to_owned(), vector(&["transferChecked", "data"]).unwrap()))
-    );
+    assert_eq!(rows[3], (TOKEN_PROGRAM.to_owned(), vector(&["transferChecked", "data"])));
 
-    let source = token_account_address(OWNER, TokenId::UsdcSpl).unwrap();
-    let destination = token_account_address(PEER, TokenId::UsdcSpl).unwrap();
+    let source = token_account_address(OWNER, TokenId::UsdcSpl);
+    let destination = token_account_address(PEER, TokenId::UsdcSpl);
     assert_eq!(
         accounts_of(&transaction, 3),
         vec![source, USDC_MINT.to_owned(), destination.clone(), OWNER.to_owned()],
@@ -101,19 +88,14 @@ async fn a_token_transfer_carries_the_pinned_layouts_and_account_order() {
 /// if the mint's scale differs.
 #[tokio::test]
 async fn the_checked_transfer_carries_the_compiled_scale() {
-    let harness = Harness::priced().await.unwrap();
-    stock_usdc(&harness.node, 50_000_000, false).unwrap();
-    let transaction = signed(&harness, &request(PEER, usdc(), 1_500_000)).await.unwrap();
+    let harness = Harness::priced().await;
+    stock_usdc(&harness.node, 50_000_000, false);
+    let transaction = signed(&harness, &request(PEER, usdc(), 1_500_000)).await;
     let rows = instructions(&transaction);
-    let (_, data) = rows.get(2).cloned().unwrap_or_default();
-    let bytes = hex::decode(&data).unwrap();
+    let bytes = hex::decode(&rows[2].1).unwrap();
+    assert_eq!(u64::from(bytes[0]), vector_number(&["transferChecked", "tag"]), "transferChecked");
     assert_eq!(
-        bytes.first().copied().map(u64::from),
-        vector_number(&["transferChecked", "tag"]),
-        "transferChecked"
-    );
-    assert_eq!(
-        bytes.last().copied().map(u64::from),
+        u64::from(bytes[bytes.len() - 1]),
         vector_number(&["transferChecked", "decimals"]),
         "usdc has six decimals"
     );
@@ -123,17 +105,14 @@ async fn the_checked_transfer_carries_the_compiled_scale() {
 /// is 7000 micro-lamports a unit.
 #[tokio::test]
 async fn a_chosen_priority_fee_reaches_the_message_over_the_measured_limit() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     harness.node.always(Method::SimulateTransaction, Answer::ok(&simulation(10_000)));
-    let transaction =
-        signed(&harness, &with_chosen_fee(PEER, common::native(), 1_000, 84)).await.unwrap();
+    let transaction = signed(&harness, &with_chosen_fee(PEER, common::native(), 1_000, 84)).await;
     let rows = instructions(&transaction);
-    let (_, limit) = rows.first().cloned().unwrap_or_default();
-    let bytes = hex::decode(&limit).unwrap();
-    assert_eq!(bytes.first().copied(), Some(2), "SetComputeUnitLimit");
-    assert_eq!(bytes.get(1..5).map(<[u8]>::to_vec), Some(12_000u32.to_le_bytes().to_vec()));
-    let (_, price) = rows.get(1).cloned().unwrap_or_default();
-    let bytes = hex::decode(&price).unwrap();
-    assert_eq!(bytes.first().copied(), Some(3), "SetComputeUnitPrice");
-    assert_eq!(bytes.get(1..9).map(<[u8]>::to_vec), Some(7_000u64.to_le_bytes().to_vec()));
+    let bytes = hex::decode(&rows[0].1).unwrap();
+    assert_eq!(bytes[0], 2, "SetComputeUnitLimit");
+    assert_eq!(bytes[1..5], 12_000u32.to_le_bytes());
+    let bytes = hex::decode(&rows[1].1).unwrap();
+    assert_eq!(bytes[0], 3, "SetComputeUnitPrice");
+    assert_eq!(bytes[1..9], 7_000u64.to_le_bytes());
 }

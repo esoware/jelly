@@ -112,22 +112,12 @@ pub enum EvmError {
         #[source]
         source: sol_types::Error,
     },
-    #[error("the compiled-in {what} address is not an address")]
-    BadConstant { what: &'static str },
 
     #[error("the unsigned transaction payload is not readable")]
     Payload {
         #[source]
         source: serde_json::Error,
     },
-    #[error("the {what} could not be serialized")]
-    Encode {
-        what: &'static str,
-        #[source]
-        source: serde_json::Error,
-    },
-    #[error("an empty batch was assembled")]
-    EmptyBatch,
 
     #[error("the history api has no key")]
     HistoryKeyMissing,
@@ -270,10 +260,7 @@ impl EvmError {
             | Self::WouldFail
             | Self::NoContract { .. }
             | Self::AbiDecode { .. }
-            | Self::BadConstant { .. }
             | Self::Payload { .. }
-            | Self::Encode { .. }
-            | Self::EmptyBatch
             | Self::HistoryKeyMissing
             | Self::HistoryShape { .. }
             | Self::WrongKeyKind { .. }
@@ -334,11 +321,9 @@ impl From<EvmError> for ChainError {
             | EvmError::Signing(_)
             | EvmError::UnencodableRecovery { .. }) => Self::signing(error),
 
-            error @ (EvmError::UnwatchedSigner
-            | EvmError::Payload { .. }
-            | EvmError::Encode { .. }
-            | EvmError::EmptyBatch
-            | EvmError::BadConstant { .. }) => Self::internal("evm adapter", error),
+            error @ (EvmError::UnwatchedSigner | EvmError::Payload { .. }) => {
+                Self::internal("evm adapter", error)
+            }
         }
     }
 }

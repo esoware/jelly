@@ -8,10 +8,8 @@
 //! answers hands them out in order, then repeats the last one.
 
 use std::collections::VecDeque;
-use std::error::Error;
 use std::fs;
 use std::io;
-use std::iter::once;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,8 +31,6 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::Value;
 
-pub(crate) type Fallible<T> = Result<T, Box<dyn Error>>;
-
 /// A recipient the tests script with no account row.
 pub(crate) const FRESH: &str = "TEpPGH6bFVgD7J4tnGfFqAstxTS3e6bPiF";
 /// The account `token_page1.json` was recorded for.
@@ -48,16 +44,17 @@ pub(crate) const BODY_BYTES: usize = 21;
 
 /// The canonical spelling of an address a fixture carries as hex, encoded by `bs58`,
 /// not by the code under test.
-pub(crate) fn canonical(value: &str) -> Fallible<String> {
+pub(crate) fn canonical(value: &str) -> String {
     let hex = value.strip_prefix("0x").unwrap_or(value);
-    let body = <[u8; BODY_BYTES]>::try_from(hex::decode(hex)?.as_slice())?;
-    Ok(bs58::encode(body).with_check().into_string())
+    let body: [u8; BODY_BYTES] =
+        hex::decode(hex).expect("a hex body").try_into().expect("a 21-byte body");
+    bs58::encode(body).with_check().into_string()
 }
 
 /// The body of a `T...` address, decoded by `bs58`, not by the code under test.
-pub(crate) fn body_of(address: &str) -> Fallible<[u8; BODY_BYTES]> {
-    let decoded = bs58::decode(address).with_check(None).into_vec()?;
-    Ok(<[u8; BODY_BYTES]>::try_from(decoded.as_slice())?)
+pub(crate) fn body_of(address: &str) -> [u8; BODY_BYTES] {
+    let decoded = bs58::decode(address).with_check(None).into_vec().expect("a T address");
+    decoded.try_into().expect("a 21-byte body")
 }
 
 /// The recipient body and amount of `transfer(address,uint256)` calldata.
@@ -65,14 +62,11 @@ pub(crate) fn body_of(address: &str) -> Fallible<[u8; BODY_BYTES]> {
 /// Both are read by hand because the crate's decoder is under test. The
 /// recipient word holds the twenty-byte tail, and the body puts TRON's prefix
 /// byte back in front.
-pub(crate) fn transfer_arguments(calldata: &[u8]) -> Fallible<([u8; BODY_BYTES], u128)> {
-    let tail = calldata.get(16..36).ok_or("the calldata has no recipient word")?;
-    let mut body = [0u8; BODY_BYTES];
-    for (slot, byte) in body.iter_mut().zip(once(0x41).chain(tail.iter().copied())) {
-        *slot = byte;
-    }
-    let low = calldata.get(52..68).ok_or("the calldata has no amount word")?;
-    Ok((body, u128::from_be_bytes(low.try_into()?)))
+pub(crate) fn transfer_arguments(calldata: &[u8]) -> ([u8; BODY_BYTES], u128) {
+    let mut body = [0x41; BODY_BYTES];
+    body[1..].copy_from_slice(&calldata[16..36]);
+    let amount = u128::from_be_bytes(calldata[52..68].try_into().expect("sixteen bytes"));
+    (body, amount)
 }
 
 pub(crate) const TRX: AssetId = AssetId::Native(ChainId::Tron);
@@ -89,10 +83,10 @@ macro_rules! fixture {
 }
 pub(crate) use fixture;
 
-pub(crate) fn vector(name: &str) -> Fallible<Value> {
+pub(crate) fn vector(name: &str) -> Value {
     let path = format!("{}/tests/vectors/{name}.json", env!("CARGO_MANIFEST_DIR"));
-    let text = fs::read_to_string(&path).map_err(|error| format!("reading {path}: {error}"))?;
-    Ok(serde_json::from_str(&text).map_err(|error| format!("parsing {path}: {error}"))?)
+    let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("reading {path}: {error}"));
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("parsing {path}: {error}"))
 }
 
 pub(crate) fn text(value: &Value, key: &str) -> Option<String> {
@@ -142,8 +136,8 @@ pub(crate) struct RecordedValue {
     pub(crate) data: Option<String>,
 }
 
-pub(crate) fn recorded(fixture: &str) -> serde_json::Result<Recorded> {
-    serde_json::from_str(fixture)
+pub(crate) fn recorded(fixture: &str) -> Recorded {
+    serde_json::from_str(fixture).expect("a recorded transaction")
 }
 
 impl Recorded {
@@ -154,9 +148,9 @@ impl Recorded {
 
     /// The window this transaction was stamped with, so a rebuild against the same
     /// head block reproduces its bytes exactly.
-    pub(crate) fn window(&self) -> Fallible<Duration> {
-        let millis = self.raw_data.expiration.saturating_sub(self.raw_data.timestamp);
-        Ok(Duration::from_millis(u64::try_from(millis)?))
+    pub(crate) fn window(&self) -> Duration {
+        let millis = self.raw_data.expiration - self.raw_data.timestamp;
+        Duration::from_millis(u64::try_from(millis).expect("an expiration after the timestamp"))
     }
 }
 
@@ -315,8 +309,7 @@ impl FakeNode {
     }
 
     /// Records the call and hands out the answer scripted for it. An unscripted
-    /// request panics, since the test is missing a script.
-    #[expect(clippy::panic, reason = "an error here could pass for the failure a test expects")]
+    /// request panics, because an error could pass for the failure a test expects.
     fn dispatch(&self, request: &Request) -> Answer {
         let route = request.route();
         let haystack = format!(
@@ -338,11 +331,12 @@ impl FakeNode {
             .filter(|script| script.route == route && haystack.contains(&script.needle))
             .max_by_key(|script| script.needle.len())
             .unwrap_or_else(|| panic!("no script for {route} at {}", request.path()));
-        if script.queue.len() > 1 {
-            script.queue.pop_front().unwrap_or(Answer::Transport)
+        let answer = if script.queue.len() > 1 {
+            script.queue.pop_front()
         } else {
-            script.queue.front().cloned().unwrap_or(Answer::Transport)
-        }
+            script.queue.front().cloned()
+        };
+        answer.expect("every script holds an answer")
     }
 }
 
@@ -399,17 +393,21 @@ impl Harness {
 }
 
 /// A harness whose watch set is [`OWNER`] as address 1.
-pub(crate) async fn ready(fake: &Arc<FakeNode>) -> Fallible<Harness> {
+pub(crate) async fn ready(fake: &Arc<FakeNode>) -> Harness {
     let harness = Harness::new(fake);
-    harness.adapter.set_watch_set(&[watched(1, OWNER)]).await?;
-    Ok(harness)
+    harness.adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
+    harness
 }
 
 /// A harness whose watch set is [`TRX_OWNER`] as address 4.
-pub(crate) async fn watching_owner(fake: &Arc<FakeNode>, config: TronConfig) -> Fallible<Harness> {
+pub(crate) async fn watching_owner(fake: &Arc<FakeNode>, config: TronConfig) -> Harness {
     let harness = Harness::with(fake, config);
-    harness.adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await?;
-    Ok(harness)
+    harness
+        .adapter
+        .set_watch_set(&[watched(4, TRX_OWNER)])
+        .await
+        .expect("the watch set is admitted");
+    harness
 }
 
 pub(crate) fn account(address: &str, balance_sun: u64) -> Answer {
@@ -488,8 +486,8 @@ pub(crate) fn balances_only(address: &str) -> Arc<FakeNode> {
         .on(Route::InternalHistory, Answer::body(fixture!("page_empty")))
 }
 
-pub(crate) async fn pass(harness: &Harness, sink: &FakeEventSink) -> Fallible<ChainSyncProgress> {
-    Ok(harness.adapter.sync(harness.deadline(), sink).await?)
+pub(crate) async fn pass(harness: &Harness, sink: &FakeEventSink) -> ChainSyncProgress {
+    harness.adapter.sync(harness.deadline(), sink).await.expect("the pass completes")
 }
 
 /// One `/v1` history page of the given rows, with a fingerprint when a further
@@ -538,8 +536,8 @@ pub(crate) fn detail<'a>(rows: &'a [TxDetail], label: &str) -> Option<&'a str> {
 
 /// The `raw_data` a build carries, as hex. The payload is the seven-byte
 /// `tronraw` tag in front of the bytes that are signed.
-pub(crate) fn raw_data_hex(unsigned: &UnsignedTx) -> Option<String> {
-    unsigned.payload.as_bytes().strip_prefix(b"tronraw").map(hex::encode)
+pub(crate) fn raw_data_hex(unsigned: &UnsignedTx) -> String {
+    hex::encode(unsigned.payload.as_bytes().strip_prefix(b"tronraw").expect("the tronraw tag"))
 }
 
 pub(crate) fn has_detail(rows: &[TxDetail], label: &str) -> bool {

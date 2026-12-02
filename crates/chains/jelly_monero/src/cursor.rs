@@ -74,19 +74,12 @@ const RING_FIXED_BYTES: usize = 33;
 /// The blob is sized before anything is written, so it never grows and leaves no
 /// copy of a key offset behind, and each output is written straight into it.
 fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
-    let mut size = SCAN_HEADER_BYTES
-        .saturating_add(4)
-        .saturating_add(state.recent_blocks().count().saturating_mul(BLOCK_REF_BYTES))
-        .saturating_add(4);
+    let mut size = SCAN_HEADER_BYTES + 4 + state.recent_blocks().count() * BLOCK_REF_BYTES + 4;
     for owned in state.outputs() {
         let mut counted = ByteCount::default();
-        owned.output().write(&mut counted).map_err(|_| unserializable())?;
+        owned.output().write(&mut counted).expect("counting bytes cannot fail");
         let spend = owned.spend().map_or(0, |_| 40);
-        size = size
-            .saturating_add(4)
-            .saturating_add(counted.total())
-            .saturating_add(OUTPUT_BOOKKEEPING_BYTES)
-            .saturating_add(spend);
+        size += 4 + counted.total() + OUTPUT_BOOKKEEPING_BYTES + spend;
     }
 
     let mut encoded = Vec::with_capacity(size);
@@ -113,15 +106,9 @@ fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
     for owned in state.outputs() {
         let length_at = encoded.len();
         encoded.extend_from_slice(&[0; 4]);
-        owned.output().write(&mut encoded).map_err(|_| unserializable())?;
-        let length = persisted_count(
-            encoded.len().saturating_sub(length_at).saturating_sub(4),
-            "an output is too large",
-        )?;
-        encoded
-            .get_mut(length_at..length_at.saturating_add(4))
-            .ok_or_else(unserializable)?
-            .copy_from_slice(&length.to_le_bytes());
+        owned.output().write(&mut encoded).expect("writing to a Vec cannot fail");
+        let length = persisted_count(encoded.len() - length_at - 4, "an output is too large")?;
+        encoded[length_at..length_at + 4].copy_from_slice(&length.to_le_bytes());
         encoded.extend_from_slice(&owned.height().to_le_bytes());
         encoded.extend_from_slice(&owned.timestamp_secs().to_le_bytes());
         encoded.extend_from_slice(&owned.key_image());
@@ -141,19 +128,21 @@ fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
 /// Serializes the sends in flight, the terminal sends, and the rings, sized up front like
 /// the scan blob.
 fn encode_sends(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
-    let size = state.in_flight_sends().fold(SENDS_HEADER_BYTES, |size, send| {
-        size.saturating_add(SEND_FIXED_BYTES)
-            .saturating_add(send.key_images.len().saturating_mul(32))
-            .saturating_add(send.recipient.len())
-            .saturating_add(send.endpoint.len())
-            .saturating_add(send.raw.len())
-    });
-    let size = state.terminal_sends().iter().fold(size.saturating_add(4), |size, send| {
-        size.saturating_add(TERMINAL_FIXED_BYTES).saturating_add(send.recipient.len())
-    });
-    let size = state.rings().values().fold(size.saturating_add(4), |size, positions| {
-        size.saturating_add(RING_FIXED_BYTES).saturating_add(positions.len().saturating_mul(8))
-    });
+    let in_flight_bytes: usize = state
+        .in_flight_sends()
+        .map(|send| {
+            SEND_FIXED_BYTES
+                + send.key_images.len() * 32
+                + send.recipient.len()
+                + send.endpoint.len()
+                + send.raw.len()
+        })
+        .sum();
+    let terminal_bytes: usize =
+        state.terminal_sends().iter().map(|send| TERMINAL_FIXED_BYTES + send.recipient.len()).sum();
+    let ring_bytes: usize =
+        state.rings().values().map(|positions| RING_FIXED_BYTES + positions.len() * 8).sum();
+    let size = SENDS_HEADER_BYTES + in_flight_bytes + 4 + terminal_bytes + 4 + ring_bytes;
     let mut encoded = Vec::with_capacity(size);
     encoded.extend_from_slice(SENDS_MAGIC);
     encoded.extend_from_slice(&SENDS_VERSION.to_le_bytes());
@@ -298,7 +287,8 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
         return Err(MoneroError::Blob { what: "it belongs to a different monero account" });
     }
     let send_count = read_length(&mut reader)?;
-    if send_count > blob.len().saturating_sub(SENDS_HEADER_BYTES).saturating_div(SEND_FIXED_BYTES) {
+    // The header has been read, so the blob holds at least that much.
+    if send_count > (blob.len() - SENDS_HEADER_BYTES) / SEND_FIXED_BYTES {
         return Err(ends_early());
     }
     let mut in_flight = Vec::with_capacity(send_count);
@@ -308,7 +298,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
         let amount_piconero = reader.u64()?;
         let subaddress = Subaddress::new(reader.u32()?, reader.u32()?);
         let image_count = read_length(&mut reader)?;
-        if image_count > blob.len().saturating_div(32) {
+        if image_count > blob.len() / 32 {
             return Err(ends_early());
         }
         let mut key_images = Vec::with_capacity(image_count);
@@ -331,7 +321,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
         });
     }
     let terminal_count = read_length(&mut reader)?;
-    if terminal_count > blob.len().saturating_div(TERMINAL_FIXED_BYTES) {
+    if terminal_count > blob.len() / TERMINAL_FIXED_BYTES {
         return Err(ends_early());
     }
     let mut terminal = Vec::with_capacity(terminal_count);
@@ -359,7 +349,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
         });
     }
     let ring_count = read_length(&mut reader)?;
-    if ring_count > blob.len().saturating_div(RING_FIXED_BYTES) {
+    if ring_count > blob.len() / RING_FIXED_BYTES {
         return Err(ends_early());
     }
     let mut rings = BTreeMap::new();
@@ -489,10 +479,6 @@ fn persisted_count(value: usize, what: &'static str) -> Result<u32, MoneroError>
     u32::try_from(value).map_err(|_| MoneroError::TooLargeToPersist { what })
 }
 
-const fn unserializable() -> MoneroError {
-    MoneroError::Internal { context: "an output did not serialize" }
-}
-
 const fn ends_early() -> MoneroError {
     MoneroError::Blob { what: "it ends early" }
 }
@@ -538,10 +524,7 @@ mod tests {
             endpoint: "https://node.invalid:18081".to_owned(),
         });
         state.remember_rings(BTreeMap::from([
-            (
-                [1; 32],
-                (0..16u64).map(|member| member.saturating_mul(1_000).saturating_add(7)).collect(),
-            ),
+            ([1; 32], (0..16).map(|member| member * 1_000 + 7).collect()),
             ([3; 32], vec![5, 6, 9]),
         ]));
         state
@@ -554,13 +537,9 @@ mod tests {
         magic_refusal: &'static str,
     ) -> Vec<(String, Vec<u8>, [u8; 32], &'static str)> {
         let mut wrong_magic = blob.to_vec();
-        if let Some(byte) = wrong_magic.first_mut() {
-            *byte = b'X';
-        }
+        wrong_magic[0] = b'X';
         let mut wrong_version = blob.to_vec();
-        if let Some(byte) = wrong_version.get_mut(8) {
-            *byte = 9;
-        }
+        wrong_version[8] = 9;
         let mut trailing = blob.to_vec();
         trailing.push(0);
         let mut cases = vec![
@@ -580,8 +559,8 @@ mod tests {
             ("trailing bytes".to_owned(), trailing, PUBLIC_SPEND, "it has trailing bytes"),
             ("empty".to_owned(), Vec::new(), PUBLIC_SPEND, "it ends early"),
         ];
-        for truncate_at in [8usize, 12, 40, 60, 90] {
-            let short = blob.get(..truncate_at.min(blob.len())).unwrap_or_default().to_vec();
+        for truncate_at in [8, 12, 40, 60, 90] {
+            let short = blob[..truncate_at.min(blob.len())].to_vec();
             cases.push((
                 format!("truncated at {truncate_at}"),
                 short,
@@ -692,9 +671,9 @@ mod tests {
     #[test]
     fn send_counts_cannot_allocate_more_than_the_frame_contains() {
         let blob = encode_sends(&state()).unwrap();
-        for count_at in [42usize, 102] {
+        for count_at in [42, 102] {
             let mut damaged = blob.clone();
-            damaged[count_at..count_at.saturating_add(4)].copy_from_slice(&u32::MAX.to_le_bytes());
+            damaged[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert_refused(
                 decode_sends(&damaged, PUBLIC_SPEND),
                 "it ends early",
@@ -735,7 +714,7 @@ mod tests {
         state.remember_rings(BTreeMap::from([([1; 32], vec![4, 9])]));
         let blob = encode_sends(&state).expect("it serializes");
         let mut swapped = blob;
-        let members = swapped.len().saturating_sub(16);
+        let members = swapped.len() - 16;
         swapped[members..].copy_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
         assert_refused(
             decode_sends(&swapped, PUBLIC_SPEND),
@@ -745,7 +724,7 @@ mod tests {
 
         state.remember_rings(BTreeMap::from([([2; 32], vec![4, 9])]));
         let mut twice = encode_sends(&state).expect("it serializes");
-        let second = twice.len().saturating_sub(16 + 1 + 32);
+        let second = twice.len() - (16 + 1 + 32);
         twice[second..second + 32].copy_from_slice(&[1; 32]);
         assert_refused(decode_sends(&twice, PUBLIC_SPEND), "it names one ring twice", "a twin");
     }

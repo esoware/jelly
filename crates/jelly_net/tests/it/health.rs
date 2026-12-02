@@ -30,10 +30,10 @@ impl Fixture {
     }
 }
 
-fn fixture() -> Result<Fixture, NetError> {
+fn fixture() -> Fixture {
     let clock = Arc::new(FakeClock::default());
     let tracker = HealthTracker::new(Arc::<FakeClock>::clone(&clock));
-    Ok(Fixture { clock, tracker, endpoint: endpoint(ENDPOINT_A)? })
+    Fixture { clock, tracker, endpoint: endpoint(ENDPOINT_A).expect("a canonical url") }
 }
 
 #[test]
@@ -45,13 +45,13 @@ fn declaration_order_is_preference_order_among_health_classes() {
 
 #[test]
 fn an_untried_endpoint_is_unknown() {
-    let fixture = fixture().expect("a health fixture");
+    let fixture = fixture();
     assert_eq!(fixture.entry().class, HealthClass::Unknown);
 }
 
 #[test]
 fn the_moving_average_follows_a_fixed_outcome_sequence() {
-    let fixture = fixture().expect("a health fixture");
+    let fixture = fixture();
 
     fixture.fail();
     assert_eq!(fixture.entry().health.score_permille, 525);
@@ -72,7 +72,7 @@ fn the_moving_average_follows_a_fixed_outcome_sequence() {
 
 #[test]
 fn three_consecutive_failures_quarantine_until_the_window_passes() {
-    let fixture = fixture().expect("a health fixture");
+    let fixture = fixture();
 
     for _ in 0..3u8 {
         fixture.fail();
@@ -92,7 +92,7 @@ fn three_consecutive_failures_quarantine_until_the_window_passes() {
 
 #[test]
 fn success_breaks_the_consecutive_failure_streak() {
-    let fixture = fixture().expect("a health fixture");
+    let fixture = fixture();
     for _ in 0..2 {
         fixture.fail();
         assert_ne!(fixture.entry().class, HealthClass::Quarantined);
@@ -108,13 +108,13 @@ fn success_breaks_the_consecutive_failure_streak() {
 
 #[test]
 fn a_stored_record_decays_toward_the_baseline_by_its_own_age() {
-    let fixture = fixture().expect("a health fixture");
+    let fixture = fixture();
     let now = fixture.clock.now_secs().expect("a fake clock");
     let stored = |age: i64| EndpointHealth {
         score_permille: 100,
         successes: 1,
         failures: 9,
-        last_failure_unix_secs: Some(now.saturating_sub(age)),
+        last_failure_unix_secs: Some(now - age),
         ..EndpointHealth::default()
     };
 
@@ -130,7 +130,7 @@ fn a_stored_record_decays_toward_the_baseline_by_its_own_age() {
 
 #[test]
 fn a_restored_record_is_never_quarantined() {
-    let fixture = fixture().expect("a health fixture");
+    let fixture = fixture();
     for _ in 0..3u8 {
         fixture.fail();
     }
@@ -142,7 +142,7 @@ fn a_restored_record_is_never_quarantined() {
 
 #[test]
 fn a_restored_record_is_touched_only_once_an_outcome_reaches_it() {
-    let fixture = fixture().expect("a health fixture");
+    let fixture = fixture();
     let stored = EndpointHealth { successes: 4, ..EndpointHealth::default() };
     fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored);
     assert!(!fixture.entry().is_touched);
@@ -153,7 +153,7 @@ fn a_restored_record_is_touched_only_once_an_outcome_reaches_it() {
 
 #[test]
 fn a_snapshot_reports_every_endpoint_of_one_chain() {
-    let fixture = fixture().expect("a health fixture");
+    let fixture = fixture();
     let second = endpoint(ENDPOINT_B).expect("a canonical url");
     fixture.answer(Duration::from_millis(10));
     fixture.tracker.record_failure(&second, &failure(&second));

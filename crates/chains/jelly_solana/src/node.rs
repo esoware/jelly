@@ -31,10 +31,9 @@ pub struct RpcCall {
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
-    pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Result<Self, SolanaError> {
-        let params =
-            to_raw_value(params).map_err(|_| SolanaError::Encode { what: "rpc parameters" })?;
-        Ok(Self { method, params })
+    pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
+        let params = to_raw_value(params).expect("rpc parameters are plain json values");
+        Self { method, params }
     }
 
     pub const fn method(&self) -> Method {
@@ -75,7 +74,7 @@ impl Answered {
         let raw = self.results.get(index).ok_or(SolanaError::BatchLength {
             endpoint: self.endpoint.clone(),
             method,
-            asked: index.saturating_add(1),
+            asked: index + 1,
             answered: self.results.len(),
         })?;
         serde_json::from_str(raw.get())
@@ -204,9 +203,7 @@ impl SolanaNode for PooledNode {
     }
 
     async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
-        let Some((first, rest)) = calls.split_first() else {
-            return Err(SolanaError::EmptyBatch);
-        };
+        let (first, rest) = calls.split_first().expect("a batch carries at least one call");
         if rest.is_empty() || !self.is_batching.load(Ordering::SeqCst) {
             return self.sequentially(first, rest).await;
         }
@@ -347,7 +344,6 @@ mod tests {
 
     fn slot_call() -> RpcCall {
         RpcCall::new(Method::GetSlot, &(CommitmentQuery { commitment: Commitment::Confirmed },))
-            .expect("it serializes")
     }
 
     #[test]
@@ -358,8 +354,7 @@ mod tests {
                 "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
                 CommitmentQuery { commitment: Commitment::Confirmed },
             ),
-        )
-        .expect("it serializes");
+        );
         assert_eq!(call.method(), Method::GetBalance);
         assert_eq!(
             call.params().get(),

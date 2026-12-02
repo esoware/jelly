@@ -48,9 +48,7 @@ fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
         ),
         TxDetail::new(
             "Total debited",
-            CHAIN.format_amount(Amount::from(
-                built.input_sum_piconero.saturating_sub(built.change_piconero),
-            )),
+            CHAIN.format_amount(Amount::from(built.input_sum_piconero - built.change_piconero)),
         ),
         TxDetail::new("Fee rate", format!("{} {FEE_RATE_UNIT}", plan.rate.per_weight())),
         TxDetail::new("Decoys chosen at height", ring_height.to_string()),

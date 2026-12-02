@@ -16,7 +16,6 @@
 //! cargo test -p jelly_vault --test it regenerate_golden -- --ignored
 //! ```
 
-use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 
@@ -48,29 +47,30 @@ fn golden(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(name)
 }
 
-fn read_golden(name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+fn read_golden(name: &str) -> Vec<u8> {
     let path = golden(name);
-    Ok(fs::read(&path).map_err(|error| {
-        format!("read {}: {error}; record one with regenerate_golden", path.display())
-    })?)
+    fs::read(&path).unwrap_or_else(|error| {
+        panic!("read {}: {error}; record one with regenerate_golden", path.display())
+    })
 }
 
-fn master_key() -> Result<[u8; 32], Box<dyn Error>> {
-    let text = String::from_utf8(read_golden("v3.master-key")?)?;
-    Ok(<[u8; 32]>::try_from(hex::decode(text.trim())?.as_slice())?)
+fn master_key() -> [u8; 32] {
+    let text = String::from_utf8(read_golden("v3.master-key")).expect("the key file is text");
+    let bytes = hex::decode(text.trim()).expect("the key file is hex");
+    <[u8; 32]>::try_from(bytes.as_slice()).expect("the key file holds 32 bytes")
 }
 
 /// Stages the fixture in a temp directory so no test writes to the committed file.
-fn staged(wallet_id: &str) -> Result<TempVault, Box<dyn Error>> {
-    let fixture = TempVault::with_master_key(wallet_id, master_key()?)?;
-    fixture.install(&read_golden("v3.vault")?)?;
-    Ok(fixture)
+fn staged(wallet_id: &str) -> TempVault {
+    let fixture = TempVault::with_master_key(wallet_id, master_key());
+    fixture.install(&read_golden("v3.vault"));
+    fixture
 }
 
 #[test]
 #[ignore = "records a new fixture; run with --ignored after a deliberate format change"]
 fn regenerate_golden() {
-    let fixture = TempVault::new(WALLET_ID).expect("temp dir");
+    let fixture = TempVault::new(WALLET_ID);
     let mut vault = fixture.vault().create(&password(PASSWORD)).expect("create");
     for (_, content, byte, length) in CONTENTS {
         vault.insert(blob(content, byte, length)).expect("insert");
@@ -80,13 +80,13 @@ fn regenerate_golden() {
     let key = fixture.store().key_bytes(WALLET_ID).expect("the store holds the master key");
     fs::create_dir_all(golden("v3.vault").parent().expect("parent"))
         .expect("create the golden directory");
-    fs::write(golden("v3.vault"), fixture.read_file().expect("read")).expect("write the fixture");
+    fs::write(golden("v3.vault"), fixture.read_file()).expect("write the fixture");
     fs::write(golden("v3.master-key"), hex::encode(key)).expect("write the master key");
 }
 
 #[test]
 fn the_committed_header_has_the_v3_shape() {
-    let json: Value = serde_json::from_slice(&read_golden("v3.vault").unwrap()).expect("json");
+    let json: Value = serde_json::from_slice(&read_golden("v3.vault")).expect("json");
     let get = |pointer: &str| json.pointer(pointer).unwrap_or_else(|| panic!("{pointer}"));
     let text = |pointer: &str| get(pointer).as_str().unwrap_or_else(|| panic!("{pointer}"));
 
@@ -110,7 +110,7 @@ fn the_committed_header_has_the_v3_shape() {
 
 #[test]
 fn the_committed_vault_still_opens_and_holds_what_it_held() {
-    let fixture = staged(WALLET_ID).unwrap();
+    let fixture = staged(WALLET_ID);
     let unlocked =
         fixture.vault().unlock(&password(PASSWORD)).expect("the golden vault still opens");
 
@@ -130,17 +130,17 @@ fn the_committed_vault_still_opens_and_holds_what_it_held() {
 
 #[test]
 fn the_committed_vault_needs_both_of_its_factors() {
-    let fixture = staged(WALLET_ID).unwrap();
+    let fixture = staged(WALLET_ID);
     assert!(matches!(
         fixture.vault().unlock(&password("not the password")),
         Err(VaultError::WrongPassword)
     ));
 
-    let fixture = staged(WALLET_ID).unwrap();
+    let fixture = staged(WALLET_ID);
     fixture.store().put(WALLET_ID, &MasterKey::from_bytes([0u8; 32])).expect("swap the master key");
     assert!(matches!(fixture.vault().unlock(&password(PASSWORD)), Err(VaultError::Corrupt { .. })));
 
-    let fixture = staged("another-wallet").unwrap();
+    let fixture = staged("another-wallet");
     assert!(matches!(fixture.vault().unlock(&password(PASSWORD)), Err(VaultError::Corrupt { .. })));
 }
 
@@ -148,17 +148,17 @@ fn the_committed_vault_needs_both_of_its_factors() {
 /// so today's writer and the recorded format agree.
 #[test]
 fn the_committed_vault_can_be_rewritten_and_reopened() {
-    let fixture = staged(WALLET_ID).unwrap();
-    let before = fixture.read_file().expect("read");
+    let fixture = staged(WALLET_ID);
+    let before = fixture.read_file();
 
     let mut unlocked = fixture.vault().unlock(&password(PASSWORD)).expect("unlock");
     let added = unlocked
         .insert(blob(BlobContent::PrivateKey(KeyKind::MoneroSpend), 0x66, 32))
         .expect("insert");
     unlocked.lock();
-    assert_ne!(fixture.read_file().expect("read"), before);
+    assert_ne!(fixture.read_file(), before);
 
     let reopened = fixture.vault().unlock(&password(PASSWORD)).expect("reopen");
-    assert_eq!(reopened.entry_count(), CONTENTS.len().saturating_add(1));
+    assert_eq!(reopened.entry_count(), CONTENTS.len() + 1);
     reopened.read(added).expect("read").with_bytes(|bytes| assert_eq!(bytes, vec![0x66; 32]));
 }

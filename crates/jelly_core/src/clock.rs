@@ -12,8 +12,8 @@ pub fn duration_millis(duration: Duration) -> u64 {
 pub trait Clock: Send + Sync + fmt::Debug {
     /// Wall-clock seconds since the Unix epoch.
     fn now_secs(&self) -> Result<i64, ClockError> {
-        i64::try_from(Duration::from_millis(self.now_millis()?).as_secs())
-            .map_err(|_| ClockError::OutOfRange)
+        let secs = self.now_millis()? / 1000;
+        Ok(i64::try_from(secs).expect("u64 milliseconds in seconds fit in i64"))
     }
 
     /// Wall-clock milliseconds since the Unix epoch.

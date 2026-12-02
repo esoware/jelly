@@ -11,8 +11,7 @@ const FUNDING_SAT: u64 = 190_000;
 #[tokio::test(start_paused = true)]
 async fn a_server_push_resolves_the_activity_listener() {
     for params in CHAINS {
-        let (harness, _wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, _wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         harness.serve(Method::ScripthashSubscribe, "null");
 
         // The first listen registers afresh and resolves at once, because anything

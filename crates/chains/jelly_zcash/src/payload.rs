@@ -37,8 +37,9 @@ pub(crate) struct Utxo {
 }
 
 impl Utxo {
-    pub(crate) fn outpoint(&self) -> Result<OutPoint, ZcashError> {
-        Ok(OutPoint::new(hash_bytes(&self.txid)?, self.index))
+    /// Every coin's txid is checked when the coin is read from a server or a payload.
+    pub(crate) fn outpoint(&self) -> OutPoint {
+        OutPoint::new(hash_bytes(&self.txid).expect("a coin's txid was checked"), self.index)
     }
 }
 
@@ -67,18 +68,18 @@ impl Payment {
         branch_at(self.target_height)
     }
 
-    /// The address change returns to, the first source.
-    pub(crate) fn change_address(&self) -> Result<&str, ZcashError> {
-        self.sources.first().map(|source| source.address.as_str()).ok_or(INVALID_PAYMENT)
+    /// The address change returns to, the first source. A valid payment has one.
+    pub(crate) fn change_address(&self) -> &str {
+        &self.sources[0].address
     }
 
-    /// The payment, then the change when there is any.
-    pub(crate) fn outputs(&self) -> Result<Vec<TxOut>, ZcashError> {
-        let mut outputs = vec![TxOut::new(zatoshis(self.amount_zat)?, script(&self.to)?)];
+    /// The payment, then the change when there is any. Only for a valid payment.
+    pub(crate) fn outputs(&self) -> Vec<TxOut> {
+        let mut outputs = vec![TxOut::new(zatoshis(self.amount_zat), script(&self.to))];
         if self.change_zat > 0 {
-            outputs.push(TxOut::new(zatoshis(self.change_zat)?, script(self.change_address()?)?));
+            outputs.push(TxOut::new(zatoshis(self.change_zat), script(self.change_address())));
         }
-        Ok(outputs)
+        outputs
     }
 
     pub(crate) fn validate(&self) -> Result<(), ZcashError> {
@@ -120,15 +121,15 @@ impl Payment {
             spenders.insert(coin.address.as_str());
             total_zat = add(total_zat, coin.value_zat).map_err(|_| INVALID_PAYMENT)?;
         }
-        let change_address = self.change_address()?;
+        let change_address = self.change_address();
         let is_moved = |address: &str| {
             spenders.contains(address) || (self.change_zat > 0 && address == change_address)
         };
         if !addresses.iter().all(|address| is_moved(address)) {
             return Err(INVALID_PAYMENT);
         }
-        let recipient = script(&self.to)?;
-        let change = script(change_address)?;
+        let recipient = script(&self.to);
+        let change = script(change_address);
         let plain_zat = conventional_fee(self.target_height, &self.inputs, &[&recipient])?;
         let with_change_zat =
             conventional_fee(self.target_height, &self.inputs, &[&recipient, &change])?;
@@ -136,7 +137,7 @@ impl Payment {
             .and_then(|sum_zat| add(sum_zat, self.fee_zat))
             .map_err(|_| INVALID_PAYMENT)?;
         let paid_zat = self.fee_zat.checked_sub(self.dropped_change_zat).ok_or(INVALID_PAYMENT)?;
-        let maximum_zat = with_change_zat.saturating_mul(MAX_FEE_MULTIPLE);
+        let maximum_zat = with_change_zat * MAX_FEE_MULTIPLE;
         let is_fee_valid = if self.change_zat > 0 {
             self.dropped_change_zat == 0 && paid_zat >= with_change_zat && paid_zat <= maximum_zat
         } else {
@@ -148,10 +149,8 @@ impl Payment {
         Ok(())
     }
 
-    pub(crate) fn encode(&self) -> Result<TxPayload, ZcashError> {
-        let bytes = serde_json::to_vec(self)
-            .map_err(|_| ZcashError::Internal("a Zcash payment did not serialize"))?;
-        Ok(TxPayload::from_bytes(bytes))
+    pub(crate) fn encode(&self) -> TxPayload {
+        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payment serializes"))
     }
 
     pub(crate) fn decode(payload: &TxPayload) -> Result<Self, ZcashError> {

@@ -164,8 +164,8 @@ fn select(
     {
         return Err(ZcashError::Dust { amount_zat: wanted_zat });
     }
-    let recipient = script(to)?;
-    let change = script(change_address)?;
+    let recipient = script(to);
+    let change = script(change_address);
     let with_change = [&recipient, &change];
     let mut inputs = Vec::new();
     let mut total_zat = 0;
@@ -185,9 +185,7 @@ fn select(
         inputs.push(coin);
         if let Some(wanted_zat) = wanted_zat {
             let fee_zat = conventional_fee(target_height, &inputs, &with_change)?;
-            if total_zat
-                >= add(wanted_zat, chosen_zat.map_or(fee_zat, |chosen| chosen.max(fee_zat)))?
-            {
+            if total_zat >= wanted_zat + chosen_zat.map_or(fee_zat, |chosen| chosen.max(fee_zat)) {
                 break;
             }
         }
@@ -195,27 +193,25 @@ fn select(
     let Some(wanted_zat) = wanted_zat else {
         let fee_zat =
             paid_fee(conventional_fee(target_height, &inputs, &[&recipient])?, chosen_zat)?;
-        let amount_zat = total_zat.saturating_sub(fee_zat);
-        let needed_zat = add(DUST_ZAT, fee_zat)?;
+        let needed_zat = DUST_ZAT + fee_zat;
         if total_zat < needed_zat {
             return Err(ZcashError::Funds { needed_zat, available_zat: total_zat });
         }
+        let amount_zat = total_zat - fee_zat;
         return Ok(Selection { inputs, amount_zat, change_zat: 0, fee_zat, dropped_change_zat: 0 });
     };
     let fee_zat = paid_fee(conventional_fee(target_height, &inputs, &with_change)?, chosen_zat)?;
-    let needed_zat = add(wanted_zat, fee_zat)?;
+    let needed_zat = wanted_zat + fee_zat;
     if total_zat < needed_zat {
         return Err(ZcashError::Funds { needed_zat, available_zat: total_zat });
     }
-    let change_zat = total_zat
-        .checked_sub(needed_zat)
-        .ok_or(ZcashError::Internal("the Zcash change is negative"))?;
+    let change_zat = total_zat - needed_zat;
     if change_zat < DUST_ZAT {
         return Ok(Selection {
             inputs,
             amount_zat: wanted_zat,
             change_zat: 0,
-            fee_zat: add(fee_zat, change_zat)?,
+            fee_zat: fee_zat + change_zat,
             dropped_change_zat: change_zat,
         });
     }

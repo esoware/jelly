@@ -95,7 +95,8 @@ pub(crate) fn of(
     }
 
     let native_cost_wei = plan.native_cost_wei()?;
-    let left_wei = plan.native_balance_wei.saturating_sub(native_cost_wei);
+    // The build refuses a plan the balance doesn't cover before it asks for a preview.
+    let left_wei = plan.native_balance_wei - native_cost_wei;
     details.push(TxDetail::new(
         "Maximum total cost",
         if plan.token.is_some() {

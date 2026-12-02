@@ -112,15 +112,12 @@ impl ProvidesUnvalidatedDecoys for RingSource<'_> {
         range: impl Send + RangeBounds<usize>,
     ) -> impl Send + Future<Output = Result<Vec<u64>, InterfaceError>> {
         async move {
-            let cumulative_outputs = &self.distribution.cumulative_outputs;
-            let end = match range.end_bound() {
-                Bound::Included(value) => Some(*value),
-                Bound::Excluded(value) => value.checked_sub(1),
-                Bound::Unbounded => None,
+            let block_count = match range.end_bound() {
+                Bound::Included(end) => end.saturating_add(1),
+                Bound::Excluded(end) => *end,
+                Bound::Unbounded => usize::MAX,
             };
-            let block_count =
-                end.and_then(|end| end.checked_add(1)).unwrap_or(cumulative_outputs.len());
-            Ok(cumulative_outputs.iter().take(block_count).copied().collect())
+            Ok(self.distribution.cumulative_outputs.iter().take(block_count).copied().collect())
         }
     }
 
@@ -226,30 +223,22 @@ async fn reuse(
     }
     let offsets = positions
         .iter()
-        .scan(0u64, |previous, position| {
-            let offset = position.saturating_sub(*previous);
-            *previous = *position;
+        .scan(0, |previous, &position| {
+            let offset = position - *previous;
+            *previous = position;
             Some(offset)
         })
         .collect();
-    let Some(decoys) =
-        u8::try_from(signer).ok().and_then(|signer| Decoys::new(offsets, signer, ring))
-    else {
-        return Ok(None);
-    };
-    let unassembled = || MoneroError::Internal { context: "a reused ring did not assemble" };
-    let mut bytes = Zeroizing::new(Vec::with_capacity(
-        OUTPUT_DATA_BYTES.saturating_add(decoys.serialize().len()),
-    ));
+    let signer = u8::try_from(signer).expect("a ring has sixteen members");
+    let decoys = Decoys::new(offsets, signer, ring).expect("the ring was checked for shape");
+    let mut bytes =
+        Zeroizing::new(Vec::with_capacity(OUTPUT_DATA_BYTES + decoys.serialize().len()));
     bytes.extend_from_slice(&output.key().compress().to_bytes());
-    output.key_offset().write(&mut *bytes).map_err(|_| unassembled())?;
-    output.commitment().write(&mut *bytes).map_err(|_| unassembled())?;
-    decoys.write(&mut *bytes).map_err(|_| unassembled())?;
-    let mut reader = bytes.as_slice();
-    let assembled = OutputWithDecoys::read(&mut reader).map_err(|_| unassembled())?;
-    if !reader.is_empty() {
-        return Err(unassembled());
-    }
+    output.key_offset().write(&mut *bytes).expect("writing to a Vec cannot fail");
+    output.commitment().write(&mut *bytes).expect("writing to a Vec cannot fail");
+    decoys.write(&mut *bytes).expect("writing to a Vec cannot fail");
+    let assembled = OutputWithDecoys::read(&mut bytes.as_slice())
+        .expect("an output and its decoys read back as they were written");
     Ok(Some(assembled))
 }
 

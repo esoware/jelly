@@ -21,11 +21,7 @@ pub(crate) async fn follow(
     let tip_height = cursor.tip_height;
     let mut finished = Vec::new();
     for send in states.held(entry.address_id) {
-        let is_reporter = send
-            .payment
-            .sources
-            .first()
-            .is_some_and(|source| source.address_id == entry.address_id);
+        let is_reporter = send.payment.sources[0].address_id == entry.address_id;
         if let Some(signed) = send.signed() {
             let listed = records.get(&signed.txid);
             let is_confirmed = listed.is_some_and(|record| record.height.is_some());

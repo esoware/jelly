@@ -39,7 +39,7 @@ export function CopyButton({ value, size = "icon-xs", isSensitive = false }: Cop
 
   useEffect(() => {
     if (feedback === null) {
-      return undefined
+      return
     }
     const handle = setTimeout(() => {
       setFeedback(null)

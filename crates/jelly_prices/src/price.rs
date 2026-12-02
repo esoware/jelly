@@ -48,13 +48,13 @@ impl Price {
     /// unit of this one buys. Truncates like `Price::quote`, and is `None` when the
     /// product overflows or truncates to zero.
     pub(crate) fn convert(self, rate: Self) -> Option<Self> {
-        self.0.checked_mul(rate.0)?.checked_div(SCALE).and_then(Self::nonzero)
+        Self::nonzero(self.0.checked_mul(rate.0)? / SCALE)
     }
 
     /// How many of the other unit one of this one buys, truncated, or `None` when that
     /// truncates to zero.
     pub(crate) fn inverse(self) -> Option<Self> {
-        SCALE.checked_mul(SCALE)?.checked_div(self.0).and_then(Self::nonzero)
+        Self::nonzero(SCALE * SCALE / self.0)
     }
 
     /// `None` for zero. No price is zero, because a zero price would show a balance as
@@ -95,7 +95,7 @@ fn truncated(raw: &str) -> Option<&str> {
     let Some((kept_bytes, _)) = fraction.char_indices().nth(usize::from(Price::DECIMALS)) else {
         return Some(trimmed);
     };
-    let tail = fraction.get(kept_bytes..)?;
+    let tail = &fraction[kept_bytes..];
     if !tail.chars().all(|character| character.is_ascii_digit()) {
         return None;
     }

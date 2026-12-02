@@ -102,9 +102,7 @@ pub(crate) async fn write_secret(
     label: &'static str,
     value: &CursorBytes,
 ) -> Result<(), CoreError> {
-    let framed = value.with_bytes(|bytes| encode(scope, label, bytes)).ok_or_else(|| {
-        CoreError::internal_without_source("a secret cursor does not fit its frame")
-    })?;
+    let framed = value.with_bytes(|bytes| encode(scope, label, bytes));
     let session = secret_session(inner, wallet_id)?;
     session
         .vault_write(move |vault| {
@@ -165,31 +163,24 @@ struct Frame<'a> {
     payload: &'a [u8],
 }
 
-/// `None` when the frame can't hold the cursor.
-///
-/// That's a label longer than its one length byte, a total that overflows a `usize`, or
-/// an address whose ID would read back as the wallet. None of these happen with this
-/// crate's labels and real address rows.
-fn encode(scope: CursorScope, label: &str, value: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+fn encode(scope: CursorScope, label: &str, value: &[u8]) -> Zeroizing<Vec<u8>> {
     let scope_id = match scope {
         CursorScope::Wallet => WALLET_SCOPE_ID,
-        CursorScope::Address(WALLET_SCOPE_ID) => return None,
-        CursorScope::Address(address_id) => address_id,
+        CursorScope::Address(address_id) => {
+            assert_ne!(address_id, WALLET_SCOPE_ID, "address row IDs start at 1");
+            address_id
+        }
     };
     let label = label.as_bytes();
-    let label_length = u8::try_from(label.len()).ok()?;
-    let total = 1usize
-        .checked_add(SCOPE_ID_BYTES)?
-        .checked_add(1)?
-        .checked_add(label.len())?
-        .checked_add(value.len())?;
-    let mut encoded = Zeroizing::new(Vec::with_capacity(total));
+    let label_length = u8::try_from(label.len()).expect("route labels are short");
+    let mut encoded =
+        Zeroizing::new(Vec::with_capacity(1 + SCOPE_ID_BYTES + 1 + label.len() + value.len()));
     encoded.push(VERSION);
     encoded.extend_from_slice(&scope_id.to_le_bytes());
     encoded.push(label_length);
     encoded.extend_from_slice(label);
     encoded.extend_from_slice(value);
-    Some(encoded)
+    encoded
 }
 
 fn decode(bytes: &[u8]) -> Option<Frame<'_>> {
@@ -197,8 +188,8 @@ fn decode(bytes: &[u8]) -> Option<Frame<'_>> {
     if version != VERSION {
         return None;
     }
-    let (id_bytes, rest) = rest.split_at_checked(SCOPE_ID_BYTES)?;
-    let scope = match i64::from_le_bytes(<[u8; SCOPE_ID_BYTES]>::try_from(id_bytes).ok()?) {
+    let (id_bytes, rest) = rest.split_first_chunk::<SCOPE_ID_BYTES>()?;
+    let scope = match i64::from_le_bytes(*id_bytes) {
         WALLET_SCOPE_ID => CursorScope::Wallet,
         address_id => CursorScope::Address(address_id),
     };
@@ -245,23 +236,27 @@ mod tests {
     #[test]
     fn a_frame_round_trips() {
         let scope = CursorScope::Address(42);
-        let framed = encode(scope, LABEL, b"scan state").expect("the label fits");
+        let framed = encode(scope, LABEL, b"scan state");
         assert_eq!(round_trip(&framed), Some((scope, LABEL.to_owned(), b"scan state".to_vec())));
     }
 
     #[test]
     fn an_empty_payload_round_trips() {
         let scope = CursorScope::Address(-1);
-        let framed = encode(scope, LABEL, &[]).expect("the label fits");
+        let framed = encode(scope, LABEL, &[]);
         assert_eq!(round_trip(&framed), Some((scope, LABEL.to_owned(), Vec::new())));
     }
 
-    /// The wallet is framed as scope zero, so no address can be framed as zero too.
     #[test]
-    fn the_wallet_is_scope_zero_and_no_address_can_claim_it() {
-        let framed = encode(CursorScope::Wallet, LABEL, b"x").expect("the label fits");
-        assert_eq!(framed.get(1..=SCOPE_ID_BYTES), Some(WALLET_SCOPE_ID.to_le_bytes().as_slice()));
-        assert!(encode(CursorScope::Address(WALLET_SCOPE_ID), LABEL, b"x").is_none());
+    fn the_wallet_is_scope_zero() {
+        let framed = encode(CursorScope::Wallet, LABEL, b"x");
+        assert_eq!(framed[1..=SCOPE_ID_BYTES], WALLET_SCOPE_ID.to_le_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "address row IDs start at 1")]
+    fn no_address_can_claim_the_wallets_scope() {
+        encode(CursorScope::Address(WALLET_SCOPE_ID), LABEL, b"x");
     }
 
     #[test]
@@ -269,13 +264,12 @@ mod tests {
         assert!(decode(&[]).is_none());
         assert!(decode(&[VERSION]).is_none());
         // A frame from a future format is refused rather than misread.
-        assert!(decode(&[VERSION.saturating_add(1)]).is_none());
+        assert!(decode(&[VERSION + 1]).is_none());
     }
 
     #[test]
     fn a_truncated_label_is_refused() {
-        let mut framed =
-            encode(CursorScope::Address(1), LABEL, b"x").expect("the label fits").to_vec();
+        let mut framed = encode(CursorScope::Address(1), LABEL, b"x").to_vec();
         framed.truncate(1 + SCOPE_ID_BYTES + 1 + 1);
         assert!(decode(&framed).is_none());
     }
@@ -285,7 +279,7 @@ mod tests {
     #[test]
     fn a_reservation_frames_the_same_way() {
         let label = ReservationSlot::MoneroSends.as_str();
-        let framed = encode(CursorScope::Wallet, label, b"key images").expect("the label fits");
+        let framed = encode(CursorScope::Wallet, label, b"key images");
         assert_eq!(
             round_trip(&framed),
             Some((CursorScope::Wallet, label.to_owned(), b"key images".to_vec()))
@@ -300,7 +294,7 @@ mod tests {
     async fn a_bad_secret_frame_refuses_every_secret_read_and_write_and_the_monero_build() {
         for bytes in [
             vec![99],
-            encode(CursorScope::Wallet, "unknown.route", b"reservation").unwrap().to_vec(),
+            encode(CursorScope::Wallet, "unknown.route", b"reservation").to_vec(),
             vec![VERSION],
         ] {
             let harness = harness().await;
@@ -308,7 +302,7 @@ mod tests {
             let session = harness.engine.inner.session.current().unwrap();
             let cursors = harness.engine.cursors(wallet.id);
             let factory = AdapterFactory::new();
-            factory.attach(direct_network(jelly_chains::chains().entries()).unwrap());
+            factory.attach(direct_network(jelly_chains::chains().entries()));
             let request = BuildRequest {
                 cursors: Arc::clone(&cursors),
                 account_keys: session.account_keys(),

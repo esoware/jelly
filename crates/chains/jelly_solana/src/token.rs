@@ -147,7 +147,7 @@ impl SolanaToken {
         let bytes =
             try_calculate_account_len_from_mint_data(&data, &[ExtensionType::ImmutableOwner])
                 .map_err(|_| invalid())?;
-        if u64::try_from(bytes).ok() != Some(self.account_bytes()) {
+        if bytes as u64 != self.account_bytes() {
             return Err(invalid());
         }
         Ok(())
@@ -751,16 +751,12 @@ mod tests {
     #[test]
     fn every_pinned_associated_address_derives_to_the_same_value() {
         let root: Value = serde_json::from_str(VECTORS).unwrap();
-        let rows = root
-            .get("associatedTokenAddresses")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let rows = root["associatedTokenAddresses"].as_array().unwrap();
         assert!(!rows.is_empty(), "the vector file lists derivations");
         for row in rows {
-            let owner = row.get("owner").and_then(Value::as_str).unwrap_or_default();
-            let mint = row.get("mint").and_then(Value::as_str).unwrap_or_default();
-            let expected = row.get("address").and_then(Value::as_str).unwrap_or_default();
+            let owner = row["owner"].as_str().unwrap();
+            let mint = row["mint"].as_str().unwrap();
+            let expected = row["address"].as_str().unwrap();
             let token = match mint {
                 USDC_MINT => TokenId::UsdcSpl,
                 USDT_MINT => TokenId::UsdtSpl,

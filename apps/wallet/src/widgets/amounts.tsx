@@ -1,5 +1,5 @@
 import type { Amount, AssetId, FiatCurrency, TxDirection } from "@/ipc/bindings.gen.ts"
-import { formatAmount, formatAmountCompact, amountToBigInt } from "@/lib/amount.ts"
+import { amountToBigInt, formatAmount, formatAmountCompact } from "@/lib/amount.ts"
 import { assetDecimals, assetSymbol } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
 import { STALE_PRICE_NOTICE, formatFiat } from "@/lib/fiat.ts"

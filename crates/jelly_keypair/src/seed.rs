@@ -51,7 +51,7 @@ impl Seed {
     }
 
     fn slip10_at(&self, path: &bip32::DerivationPath) -> Result<Slip10Node, KeyError> {
-        self.with_bytes(|bytes| Slip10Node::from_seed_bytes(bytes))?.derive(path)
+        self.with_bytes(|bytes| Slip10Node::from_seed_bytes(bytes)).derive(path)
     }
 
     /// The `xpub` at `path`, for watch-only export.

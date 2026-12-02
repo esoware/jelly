@@ -112,7 +112,7 @@ pub(crate) async fn build(
     }
     let available = total_of(&plan.candidates, plan.candidates.len());
     if let Some(target) = plan.target_piconero
-        && available < target
+        && available < u128::from(target)
     {
         if plan.is_truncated && plan.balance.spendable() >= Amount::from(target) {
             return Err(MoneroError::TooManyInputs { maximum: config.inputs() });
@@ -120,7 +120,7 @@ pub(crate) async fn build(
         return Err(MoneroError::InsufficientFunds {
             asset: ASSET,
             needed: Amount::from(target),
-            available: Amount::from(available),
+            available: Amount::from_base_units(available),
         });
     }
 
@@ -167,31 +167,26 @@ async fn assemble(
 
     for _ in 0..=max_inputs {
         if rings.len() < wanted {
-            let more = plan
-                .candidates
-                .get(rings.len()..wanted)
-                .ok_or(MoneroError::Internal { context: "input selection went out of range" })?;
+            let more = &plan.candidates[rings.len()..wanted];
             rings.extend(select_rings(node, distribution, more, chosen).await?);
         }
-        let selected = rings
-            .get(..wanted)
-            .ok_or(MoneroError::Internal { context: "input selection went out of range" })?;
-        let input_sum = total_of(&plan.candidates, wanted);
-        match resolve_sweep(selected, plan, input_sum, &change, &outgoing_view_key) {
+        let input_sum = u64::try_from(total_of(&plan.candidates, wanted))
+            .map_err(|_| MoneroError::AmountTooLarge)?;
+        match resolve_sweep(&rings[..wanted], plan, input_sum, &change, &outgoing_view_key) {
             Ok(signable) => {
                 let fee = signable.necessary_fee();
-                let sent = plan.target_piconero.unwrap_or_else(|| input_sum.saturating_sub(fee));
+                let sent = plan.target_piconero.unwrap_or(input_sum - fee);
                 return Ok(Built {
                     signable,
                     input_count: wanted,
                     input_sum_piconero: input_sum,
                     sent_piconero: sent,
                     fee_piconero: fee,
-                    change_piconero: input_sum.saturating_sub(sent).saturating_sub(fee),
+                    change_piconero: input_sum - sent - fee,
                 });
             }
             Err(SendError::NotEnoughFunds { .. }) if wanted < max_inputs => {
-                wanted = wanted.saturating_add(1);
+                wanted += 1;
             }
             Err(SendError::NotEnoughFunds { inputs, necessary_fee, .. }) => {
                 if plan.is_truncated {
@@ -199,8 +194,10 @@ async fn assemble(
                 }
                 return Err(MoneroError::InsufficientFunds {
                     asset: ASSET,
-                    needed: Amount::from(plan.target_piconero.unwrap_or_default())
-                        .saturating_add(Amount::from(necessary_fee.unwrap_or_default())),
+                    needed: Amount::from_base_units(
+                        u128::from(plan.target_piconero.unwrap_or_default())
+                            + u128::from(necessary_fee.unwrap_or_default()),
+                    ),
                     available: Amount::from(inputs),
                 });
             }
@@ -258,9 +255,10 @@ fn resolve_sweep(
     Ok(signable)
 }
 
-fn total_of(candidates: &[Candidate], count: usize) -> u64 {
+fn total_of(candidates: &[Candidate], count: usize) -> u128 {
     candidates
         .iter()
         .take(count)
-        .fold(0u64, |sum, candidate| sum.saturating_add(candidate.output.commitment().amount))
+        .map(|candidate| u128::from(candidate.output.commitment().amount))
+        .sum()
 }

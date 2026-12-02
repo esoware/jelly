@@ -70,7 +70,6 @@ wire_enums![
     SkipReason,
 ];
 
-#[expect(clippy::expect_used, reason = "test helper")]
 fn check<T: WireEnum>() {
     let all = T::all();
     assert!(!all.is_empty(), "{} has no variants", T::NAME);
@@ -205,10 +204,8 @@ mod coins {
     #[test]
     fn no_two_coins_share_a_symbol() {
         for (at, coin) in Coin::ALL.into_iter().enumerate() {
-            let twin = Coin::ALL
-                .into_iter()
-                .skip(at.saturating_add(1))
-                .find(|other| other.symbol() == coin.symbol());
+            let twin =
+                Coin::ALL.into_iter().skip(at + 1).find(|other| other.symbol() == coin.symbol());
             assert_eq!(twin, None, "{} appears twice", coin.symbol());
         }
     }

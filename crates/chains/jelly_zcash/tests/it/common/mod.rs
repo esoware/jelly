@@ -27,30 +27,27 @@ pub(crate) const OWNER: &str = "t1Wg9uPPAfwhBWeRjtDPa5ZHNzyBx9rJVKY";
 pub(crate) const RECIPIENT: &str = "t1VmmGiyjVNeCjxDZzg7vZmd99WyzVby9yC";
 pub(crate) const HEIGHT: u32 = 3_514_158;
 
-pub(crate) fn key() -> Result<KeyMaterial, ZcashError> {
-    Ok(ENTRY
-        .import_key("2d8f68944bdbfbc0769542fba8fc2d2a3de67393334471624364c7006da2aa54", None)?
-        .material)
+pub(crate) fn key() -> KeyMaterial {
+    ENTRY
+        .import_key("2d8f68944bdbfbc0769542fba8fc2d2a3de67393334471624364c7006da2aa54", None)
+        .expect("the fixture key imports")
+        .material
 }
 
 /// A v5 transaction spending `inputs` into one output of `value_zat` locked by `script`.
-fn spending(
-    inputs: Vec<OutPoint>,
-    script: Vec<u8>,
-    value_zat: u64,
-) -> Result<Transaction, ZcashError> {
+fn spending(inputs: Vec<OutPoint>, script: Vec<u8>, value_zat: u64) -> Transaction {
     TransactionData::<Authorized>::from_parts(
         TxVersion::V5,
         BranchId::for_height(&MAIN_NETWORK, BlockHeight::from_u32(HEIGHT)),
         0,
-        BlockHeight::from_u32(HEIGHT.saturating_add(40)),
+        BlockHeight::from_u32(HEIGHT + 40),
         Some(Bundle {
             vin: inputs
                 .into_iter()
                 .map(|input| TxIn::from_parts(input, Script(Code(vec![0, 0])), u32::MAX))
                 .collect(),
             vout: vec![TxOut::new(
-                Zatoshis::from_u64(value_zat).map_err(|_| ZcashError::Protocol)?,
+                Zatoshis::from_u64(value_zat).expect("a fixture value is within the supply"),
                 Script(Code(script)),
             )],
             authorization: bundle::Authorized,
@@ -60,44 +57,35 @@ fn spending(
         None,
     )
     .freeze()
-    .map_err(|_| ZcashError::Protocol)
+    .expect("a fixture transaction is valid")
 }
 
-pub(crate) fn transaction(
-    input: OutPoint,
-    address: &str,
-    value_zat: u64,
-) -> Result<Transaction, ZcashError> {
+pub(crate) fn transaction(input: OutPoint, address: &str, value_zat: u64) -> Transaction {
     consolidation(vec![input], address, value_zat)
 }
 
-pub(crate) fn consolidation(
-    inputs: Vec<OutPoint>,
-    address: &str,
-    value_zat: u64,
-) -> Result<Transaction, ZcashError> {
-    let script = ENTRY.codec().script_pubkey(address).map_err(|_| ZcashError::Protocol)?;
+pub(crate) fn consolidation(inputs: Vec<OutPoint>, address: &str, value_zat: u64) -> Transaction {
+    let script = ENTRY.codec().script_pubkey(address).expect("a fixture address has a script");
     spending(inputs, script, value_zat)
 }
 
 /// Pays `value_zat` to the owner's compressed public key with a bare pay-to-pubkey script,
 /// which Blockbook indexes under the owner's key-hash address.
-pub(crate) fn pay_to_owner_pubkey(
-    input: OutPoint,
-    value_zat: u64,
-) -> Result<Transaction, ZcashError> {
-    let pubkey = Secp256k1Key::from_key_material(&key()?)?.public_compressed();
+pub(crate) fn pay_to_owner_pubkey(input: OutPoint, value_zat: u64) -> Transaction {
+    let pubkey = Secp256k1Key::from_key_material(&key())
+        .expect("the fixture key is a secp256k1 key")
+        .public_compressed();
     let mut script = vec![33];
     script.extend_from_slice(&pubkey);
     script.push(0xac);
     spending(vec![input], script, value_zat)
 }
 
-pub(crate) fn document(tx: &Transaction, height: Option<u32>) -> Result<Value, ZcashError> {
+pub(crate) fn document(tx: &Transaction, height: Option<u32>) -> Value {
     let mut raw = Vec::new();
-    tx.write(&mut raw).map_err(|_| ZcashError::Protocol)?;
-    Ok(json!({"txid":tx.txid().to_string(),"hex":hex::encode(raw),"blockHeight":height,
-        "confirmations":u32::from(height.is_some()),"blockTime":1_791_729_061}))
+    tx.write(&mut raw).expect("a transaction writes to a vector");
+    json!({"txid":tx.txid().to_string(),"hex":hex::encode(raw),"blockHeight":height,
+        "confirmations":u32::from(height.is_some()),"blockTime":1_791_729_061})
 }
 
 #[derive(Debug)]
@@ -132,11 +120,11 @@ pub(crate) struct Node {
 }
 
 impl Node {
-    pub(crate) fn new() -> Result<Arc<Self>, ZcashError> {
-        let parent = transaction(OutPoint::NULL, RECIPIENT, 1_010_000)?;
-        let funding = transaction(OutPoint::new(*parent.txid().as_ref(), 0), OWNER, 1_000_000)?;
+    pub(crate) fn new() -> Arc<Self> {
+        let parent = transaction(OutPoint::NULL, RECIPIENT, 1_010_000);
+        let funding = transaction(OutPoint::new(*parent.txid().as_ref(), 0), OWNER, 1_000_000);
         let txid = funding.txid().to_string();
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             state: Mutex::new(State {
                 height: HEIGHT,
                 backend_lead_blocks: 0,
@@ -147,11 +135,8 @@ impl Node {
                 coins: json!([{"txid":txid,"vout":0,"value":"1000000"}]),
                 address_coins: BTreeMap::new(),
                 transactions: BTreeMap::from([
-                    (
-                        parent.txid().to_string(),
-                        document(&parent, Some(HEIGHT.saturating_sub(10)))?,
-                    ),
-                    (txid.clone(), document(&funding, Some(HEIGHT.saturating_sub(5)))?),
+                    (parent.txid().to_string(), document(&parent, Some(HEIGHT - 10))),
+                    (txid.clone(), document(&funding, Some(HEIGHT - 5))),
                 ]),
                 history: vec![txid],
                 balance: String::from("1000000"),
@@ -166,7 +151,7 @@ impl Node {
             clock: Arc::new(FakeClock::default()),
             cursors: Arc::new(MemoryCursorStore::new()),
             funding,
-        }))
+        })
     }
 
     /// An adapter over this node and its clock that keeps its state in `cursors` and
@@ -176,10 +161,10 @@ impl Node {
     }
 
     /// An adapter over this node, its clock, and its store that watches the owner.
-    pub(crate) async fn adapter(self: &Arc<Self>) -> Result<ZcashAdapter, ChainError> {
+    pub(crate) async fn adapter(self: &Arc<Self>) -> ZcashAdapter {
         let adapter = self.adapter_over(Arc::<MemoryCursorStore>::clone(&self.cursors));
-        adapter.set_watch_set(&[watched()]).await?;
-        Ok(adapter)
+        adapter.set_watch_set(&[watched()]).await.expect("the owner is watchable");
+        adapter
     }
 }
 
@@ -194,33 +179,34 @@ impl ZcashNode for Node {
                         "{:08x}",
                         u32::from(BranchId::for_height(
                             &MAIN_NETWORK,
-                            BlockHeight::from_u32(state.height.saturating_add(1))
+                            BlockHeight::from_u32(state.height + 1)
                         ))
                     )
                 });
                 Ok(
                     json!({"blockbook":{"coin":"Zcash","bestHeight":state.height,"inSync":state.is_synced,"initialSync":false,"inSyncMempool":true},
-                    "backend":{"chain":"main","blocks":state.height.saturating_add(state.backend_lead_blocks),"bestBlockHash":state.hash,"consensus":{"nextblock":branch}}}),
+                    "backend":{"chain":"main","blocks":state.height + state.backend_lead_blocks,"bestBlockHash":state.hash,"consensus":{"nextblock":branch}}}),
                 )
             }
             Route::BlockHash(_) => Ok(json!({"blockHash":state.hash})),
             Route::Block(_) => Ok(
-                json!({"hash":state.hash,"time":self.clock.now_secs().map_err(|_| ZcashError::Protocol)?.saturating_sub(state.block_age_secs)}),
+                json!({"hash":state.hash,"time":self.clock.now_secs().expect("the fake clock reads") - state.block_age_secs}),
             ),
-            Route::Unspent(address) => {
-                Ok(state.address_coins.get(address).cloned().unwrap_or_else(|| state.coins.clone()))
-            }
+            Route::Unspent(address) if address == OWNER => Ok(state.coins.clone()),
+            Route::Unspent(address) => Ok(state
+                .address_coins
+                .get(address)
+                .cloned()
+                .unwrap_or_else(|| panic!("no coins are scripted for {address}"))),
             Route::Tx(txid) => state.transactions.get(txid).cloned().ok_or(ZcashError::Protocol),
             Route::History { page, .. } => {
                 state.history_pages.push(page);
-                let start = usize::try_from(page.saturating_sub(1))
-                    .map_err(|_| ZcashError::Protocol)?
-                    .saturating_mul(state.page_size);
+                let start = (page as usize - 1) * state.page_size;
                 let ids: Vec<&String> =
                     state.history.iter().skip(start).take(state.page_size).collect();
                 Ok(
                     json!({"page":page,"totalPages":state.history.len().div_ceil(state.page_size).max(1),"address":OWNER,
-                    "balance":state.balance,"unconfirmedBalance":state.unconfirmed_balance,"txs":state.history.len().saturating_add(state.missing_history_count),
+                    "balance":state.balance,"unconfirmedBalance":state.unconfirmed_balance,"txs":state.history.len() + state.missing_history_count,
                     "unconfirmedTxs":0,"txids":ids}),
                 )
             }

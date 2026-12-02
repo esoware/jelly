@@ -158,7 +158,7 @@ pub(crate) fn versions(
     let stamp: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let found = u32::try_from(stamp)
         .map_err(|_| StoreError::Decode { entity: "pragma", column: "user_version" })?;
-    let supported = (1..).zip(migrations).last().map_or(0, |(version, _)| version);
+    let supported = u32::try_from(migrations.len()).expect("a handful of migrations");
     if found > supported {
         return Err(StoreError::SchemaTooNew { found, supported });
     }
@@ -181,7 +181,7 @@ pub(crate) fn migrate(
     let (found, supported) = versions(&transaction, migrations)?;
     if found < supported {
         tracing::info!(target: "jelly::store", found, supported, "migrating the wallet database");
-        for (_, migration) in (1..).zip(migrations).filter(|&(version, _)| version > found) {
+        for migration in &migrations[found as usize..] {
             migration(&transaction).map_err(failed)?;
         }
         let mut check = transaction.prepare("PRAGMA foreign_key_check").map_err(failed)?;
@@ -272,7 +272,7 @@ mod tests {
                  so append one, or if v{version} hasn't shipped, delete its file and regenerate"
             );
         }
-        let next = MIGRATIONS.len().saturating_add(1);
+        let next = MIGRATIONS.len() + 1;
         assert!(!golden(next).exists(), "v{next} has a recorded schema but no step");
     }
 

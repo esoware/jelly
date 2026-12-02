@@ -390,7 +390,7 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
   useEffect(() => {
     const node = sentinelRef.current
     if (node === null || !canLoadMore) {
-      return undefined
+      return
     }
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) {

@@ -27,7 +27,7 @@ const PAYMENT_SAT: u64 = 100_000;
 async fn every_spendable_script_kind_builds_a_transaction_with_change() {
     for params in CHAINS {
         for &kind in params.script_kinds {
-            let (harness, wallet) = synced(Setup::on(&params), kind, &[FUNDING_SAT]).await.unwrap();
+            let (harness, wallet) = synced(Setup::on(&params), kind, &[FUNDING_SAT]).await;
             let unsigned = harness
                 .adapter
                 .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "2"))
@@ -39,8 +39,8 @@ async fn every_spendable_script_kind_builds_a_transaction_with_change() {
             assert_eq!(unsigned.preview.from, [wallet.ours.address()]);
             assert_eq!(unsigned.preview.to, wallet.theirs.address());
 
-            let payload = payload(&unsigned).unwrap();
-            assert_eq!(payload.input_kinds.first().copied(), Some(kind));
+            let payload = payload(&unsigned);
+            assert_eq!(payload.input_kinds[0], kind);
             assert_eq!(payload.strategy, "lowest_waste");
 
             let tx = &payload.tx;
@@ -55,17 +55,9 @@ async fn every_spendable_script_kind_builds_a_transaction_with_change() {
             let recipient = params.script_pubkey(wallet.theirs.address()).unwrap();
             let own = params.script_pubkey(wallet.ours.address()).unwrap();
             let outputs = &tx.output;
+            assert_eq!(outputs[RECIPIENT_VOUT as usize].script_pubkey, recipient);
             assert_eq!(
-                outputs
-                    .get(usize::try_from(RECIPIENT_VOUT).unwrap())
-                    .map(|output| output.script_pubkey.clone()),
-                Some(recipient)
-            );
-            assert_eq!(
-                outputs
-                    .get(usize::try_from(CHANGE_VOUT).unwrap())
-                    .map(|output| output.script_pubkey.clone()),
-                Some(own),
+                outputs[CHANGE_VOUT as usize].script_pubkey, own,
                 "{}: {kind:?} pays its change back to the sending address",
                 params.chain
             );
@@ -77,12 +69,12 @@ async fn every_spendable_script_kind_builds_a_transaction_with_change() {
 async fn a_send_max_drains_the_address_and_leaves_no_change() {
     for params in CHAINS {
         let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[150_000, 90_000]).await.unwrap();
+            synced(Setup::on(&params), kind_of(&params), &[150_000, 90_000]).await;
         let everything =
             drain(&params, wallet.theirs.address(), FeeSelection::Rate { rate: "2".to_owned() });
 
         let unsigned = harness.adapter.build_tx(&everything).await.unwrap();
-        let payload = payload(&unsigned).unwrap();
+        let payload = payload(&unsigned);
         assert_eq!(payload.strategy, "drain");
         assert_eq!(payload.tx.output.len(), 1, "a drain has nothing to pay back");
         assert_eq!(payload.input_kinds.len(), 2, "everything spendable leaves the address");
@@ -97,12 +89,11 @@ async fn a_send_max_drains_the_address_and_leaves_no_change() {
 /// thousand base units of leftover is change on one chain and dust on the other.
 #[tokio::test]
 async fn change_below_the_chains_own_dust_threshold_goes_to_the_miner() {
-    let p2wpkh = test_key(&BITCOIN, ScriptKind::P2wpkh, 1).unwrap().script_pubkey();
+    let p2wpkh = test_key(&BITCOIN, ScriptKind::P2wpkh, 1).script_pubkey();
     assert!(BITCOIN.dust_threshold(&p2wpkh) < sats(1_000));
     assert!(LITECOIN.dust_threshold(&p2wpkh) > sats(1_000));
     for (params, leftover) in [(BITCOIN, 100), (LITECOIN, 1_000)] {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[200_000]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[200_000]).await;
         let dust = params.dust_threshold(&wallet.ours.script_pubkey());
         assert!(sats(leftover) < dust, "{}", params.chain);
 
@@ -113,13 +104,7 @@ async fn change_below_the_chains_own_dust_threshold_goes_to_the_miner() {
             .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "2"))
             .await
             .unwrap();
-        let change = payload(&probe)
-            .unwrap()
-            .tx
-            .output
-            .get(usize::try_from(CHANGE_VOUT).unwrap())
-            .map(|output| output.value.to_sat())
-            .expect("the probe has change");
+        let change = payload(&probe).tx.output[CHANGE_VOUT as usize].value.to_sat();
         assert!(sats(change) > dust);
         harness
             .adapter
@@ -129,13 +114,13 @@ async fn change_below_the_chains_own_dust_threshold_goes_to_the_miner() {
             .await
             .unwrap();
 
-        let target = PAYMENT_SAT.saturating_add(change).saturating_sub(leftover);
+        let target = PAYMENT_SAT + change - leftover;
         let unsigned = harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), target, "2"))
             .await
             .unwrap();
-        let payload = payload(&unsigned).unwrap();
+        let payload = payload(&unsigned);
         assert_eq!(payload.tx.output.len(), 1, "no change output survives");
         assert!(!payload.donated.is_zero(), "the leftover went to the miner");
         assert!(
@@ -164,11 +149,10 @@ async fn an_output_below_the_chains_own_dust_threshold_is_refused() {
             "The output of 0.000001 LTC is below the network minimum of 0.0000294 LTC.",
         ),
     ] {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         let dust = params.dust_threshold(&wallet.theirs.script_pubkey());
         assert_eq!(dust, sats(expected), "{}", params.chain);
-        for value in [100, expected.saturating_sub(1)] {
+        for value in [100, expected - 1] {
             let error = harness
                 .adapter
                 .build_tx(&harness.request(wallet.theirs.address(), value, "2"))
@@ -196,8 +180,7 @@ async fn an_output_below_the_chains_own_dust_threshold_is_refused() {
 #[tokio::test]
 async fn a_rate_below_the_relay_floor_is_refused_in_the_chains_own_unit() {
     for params in CHAINS {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         // The fixture server reports a floor of one base unit per virtual byte, so
         // half of one can't relay anywhere.
         let error = harness
@@ -223,8 +206,7 @@ async fn a_fee_rate_that_does_not_parse_is_refused_in_the_chains_own_unit() {
         (BITCOIN_CASH, "Enter a fee rate in sat/B."),
         (DOGECOIN, "Enter a fee rate in koinu/B."),
     ] {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         let error = harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "fast"))
@@ -238,8 +220,7 @@ async fn a_fee_rate_that_does_not_parse_is_refused_in_the_chains_own_unit() {
 #[tokio::test]
 async fn a_payment_the_address_cannot_cover_is_refused_with_the_shortfall() {
     for params in CHAINS {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[50_000]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[50_000]).await;
         let error = harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), 500_000, "2"))
@@ -256,8 +237,7 @@ async fn a_payment_the_address_cannot_cover_is_refused_with_the_shortfall() {
 #[tokio::test]
 async fn an_absurd_fee_is_refused_by_the_ceiling_unless_the_table_raises_it() {
     for params in CHAINS {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[20_000_000]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[20_000_000]).await;
         let error = harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "20000"))
@@ -268,8 +248,7 @@ async fn an_absurd_fee_is_refused_by_the_ceiling_unless_the_table_raises_it() {
         assert!(!error.to_string().contains("base units"), "{error}");
 
         let raised = UtxoParams { fee_ceiling: Amount::MAX, ..params };
-        let (harness, wallet) =
-            synced(Setup::on(&raised), kind_of(&params), &[20_000_000]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&raised), kind_of(&params), &[20_000_000]).await;
         harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "20000"))
@@ -286,7 +265,7 @@ async fn an_absurd_fee_is_refused_by_the_ceiling_unless_the_table_raises_it() {
 #[tokio::test]
 async fn only_the_wallets_own_unconfirmed_change_is_spent_before_it_confirms() {
     for params in [BITCOIN, LITECOIN] {
-        let wallet = Wallet::new(&params, kind_of(&params), &[200_000]).unwrap();
+        let wallet = Wallet::new(&params, kind_of(&params), &[200_000]);
         let incoming = Ledger::new().known(&wallet.funding).mempool(&wallet.payment).unconfirmed(
             &wallet.payment,
             0,
@@ -304,7 +283,7 @@ async fn only_the_wallets_own_unconfirmed_change_is_spent_before_it_confirms() {
             .mempool(&own)
             .unconfirmed(&own, 1, change);
         for (ledger, is_spent) in [(incoming, false), (sent, true)] {
-            let harness = Harness::new(Setup::on(&params)).unwrap();
+            let harness = Harness::new(Setup::on(&params));
             ledger.serve(&harness);
             harness.watch(&[wallet.address()]).await.unwrap();
             harness.sync().await.unwrap();
@@ -314,7 +293,7 @@ async fn only_the_wallets_own_unconfirmed_change_is_spent_before_it_confirms() {
                 .await;
             assert_eq!(built.is_ok(), is_spent, "{}: {built:?}", params.chain);
             if let Ok(unsigned) = built {
-                assert_eq!(payload(&unsigned).unwrap().input_kinds.len(), 1);
+                assert_eq!(payload(&unsigned).input_kinds.len(), 1);
             }
         }
     }
@@ -325,13 +304,13 @@ async fn only_the_wallets_own_unconfirmed_change_is_spent_before_it_confirms() {
 #[tokio::test]
 async fn an_immature_coinbase_output_is_never_selected() {
     for params in CHAINS {
-        let harness = Harness::new(Setup::on(&params)).unwrap();
-        let ours = harness.key(kind_of(&params), 1).unwrap();
-        let theirs = harness.key(kind_of(&params), 2).unwrap();
+        let harness = Harness::new(Setup::on(&params));
+        let ours = harness.key(kind_of(&params), 1);
+        let theirs = harness.key(kind_of(&params), 2);
         let coinbase = coinbase_paying(ours.script_pubkey(), FUNDING_SAT, Version::TWO);
         assert!(coinbase.is_coinbase());
         // Eleven confirmations, far short of the hundred a coinbase needs.
-        let mined = TIP.saturating_sub(10);
+        let mined = TIP - 10;
         Ledger::new()
             .confirmed(&coinbase, mined)
             .unspent(&coinbase, 0, FUNDING_SAT, mined)
@@ -365,9 +344,9 @@ async fn an_immature_coinbase_output_is_never_selected() {
 /// blocks, and Litecoin Core refuses a spend of one sooner.
 #[tokio::test]
 async fn an_immature_litecoin_pegout_output_is_never_selected() {
-    let harness = Harness::new(Setup::on(&LITECOIN)).unwrap();
-    let ours = harness.key(ScriptKind::P2wpkh, 1).unwrap();
-    let theirs = harness.key(ScriptKind::P2wpkh, 2).unwrap();
+    let harness = Harness::new(Setup::on(&LITECOIN));
+    let ours = harness.key(ScriptKind::P2wpkh, 1);
+    let theirs = harness.key(ScriptKind::P2wpkh, 2);
     let mut hog_bytes = vec![0x58, 0x20];
     hog_bytes.extend_from_slice(&[0x11; 32]);
     let hog_address = ScriptBuf::from(hog_bytes);
@@ -403,7 +382,7 @@ async fn an_immature_litecoin_pegout_output_is_never_selected() {
     served.extend_from_slice(lock_time);
 
     // Three confirmations, short of the six a pegout needs.
-    let mined = TIP.saturating_sub(2);
+    let mined = TIP - 2;
     harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
     harness.chain.header(BLOCK_UNIX_SECONDS);
     harness.chain.history(&[(hogex.compute_txid(), i32::try_from(mined).unwrap())]);
@@ -438,14 +417,13 @@ async fn an_immature_litecoin_pegout_output_is_never_selected() {
 #[tokio::test]
 async fn the_preview_describes_the_payload_in_the_chains_own_unit() {
     for params in CHAINS {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         let unsigned = harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "2"))
             .await
             .unwrap();
-        let payload = payload(&unsigned).unwrap();
+        let payload = payload(&unsigned);
 
         assert_eq!(unsigned.preview.chain, params.chain);
         assert_eq!(unsigned.preview.asset, AssetId::Native(params.chain));

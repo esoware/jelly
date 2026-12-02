@@ -139,9 +139,7 @@ fn read_rate(token: &str, scale: u32) -> Option<FeeReading> {
     if is_negative && value != 0 {
         return Some(FeeReading::Absent);
     }
-    let shift = i64::from(exponent)
-        .checked_sub(i64::from(fraction_digits))?
-        .checked_add(i64::from(scale))?;
+    let shift = i64::from(exponent) - i64::from(fraction_digits) + i64::from(scale);
     let scaled = shift_ceil(value, shift)?;
     let per_kwu = scaled.div_ceil(PER_KWU_IN_PER_KVB);
     u64::try_from(per_kwu).ok().map(|rate| FeeReading::Rate(FeeRate::from_sat_per_kwu(rate)))

@@ -124,7 +124,6 @@ impl TokenId {
         self.deployment().contract
     }
 
-    #[expect(clippy::too_many_lines, reason = "a data table with one row per token")]
     const fn deployment(self) -> Deployment {
         match self {
             Self::LinkErc20 => Deployment {

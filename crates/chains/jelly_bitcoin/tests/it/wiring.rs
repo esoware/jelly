@@ -4,7 +4,7 @@ use jelly_net::{Endpoint, ProbeFailure, ProbeReport, test_util::direct_network};
 
 #[tokio::test]
 async fn the_shipped_endpoints_build_an_adapter_with_the_specs_fee_bump() {
-    let network = direct_network(&[ENTRY]).unwrap();
+    let network = direct_network(&[ENTRY]);
     let adapter = build(&network, &build_request(&[ChainId::Bitcoin])).await.unwrap();
     assert_eq!(adapter.chain(), SPEC.chain);
     assert_eq!(adapter.fee_bump().is_some(), SPEC.can_bump_fee);
@@ -14,7 +14,7 @@ async fn the_shipped_endpoints_build_an_adapter_with_the_specs_fee_bump() {
 /// falls back to the Electrum estimator.
 #[tokio::test]
 async fn a_chain_without_a_fee_service_still_builds() {
-    let network = direct_network(&[ENTRY]).unwrap();
+    let network = direct_network(&[ENTRY]);
     let registry = network.registry();
     let fee_services = registry.enabled(ChainId::Bitcoin, Transport::FeeApi).unwrap();
     registry.load_overrides(fee_services.iter().map(|endpoint| {
@@ -30,7 +30,7 @@ async fn a_chain_without_a_fee_service_still_builds() {
 /// nothing and gives the registry's own refusal.
 #[tokio::test]
 async fn a_probe_of_a_transport_the_chain_does_not_identify_asks_nothing() {
-    let network = direct_network(&[ENTRY]).unwrap();
+    let network = direct_network(&[ENTRY]);
     let endpoint =
         Endpoint::parse(ChainId::Bitcoin, Transport::FeeApi, "https://fees.invalid").unwrap();
     assert_eq!(

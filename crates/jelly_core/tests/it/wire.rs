@@ -9,7 +9,6 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::common::json;
 
-#[expect(clippy::expect_used, reason = "test helper")]
 fn round_trip<T>(value: &T)
 where
     T: Serialize + DeserializeOwned + PartialEq + Debug,

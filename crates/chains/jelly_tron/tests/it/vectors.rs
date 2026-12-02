@@ -16,34 +16,32 @@ use crate::common::{
 
 #[tokio::test]
 async fn a_rebuild_reproduces_the_recorded_mainnet_trx_transfer() {
-    let tx = recorded(fixture!("tx_trx")).unwrap();
-    let owner = canonical(&tx.value().owner_address).unwrap();
-    let recipient = canonical(tx.value().to_address.as_deref().unwrap_or_default()).unwrap();
-    let amount = u128::from(tx.value().amount.unwrap_or_default());
+    let tx = recorded(fixture!("tx_trx"));
+    let owner = canonical(&tx.value().owner_address);
+    let recipient = canonical(tx.value().to_address.as_deref().unwrap());
+    let amount = u128::from(tx.value().amount.unwrap());
 
     let fake = FakeNode::new();
     let fake = base(&fake)
         .always(Route::NowBlock, Answer::body(fixture!("now_block_trx")))
         .on_matching(Route::Account, &owner, account(&owner, 100_000_000))
         .on_matching(Route::Account, &recipient, account(&recipient, 1));
-    let harness = Harness::with(
-        &fake,
-        TronConfig { expiration: tx.window().unwrap(), ..TronConfig::default() },
-    );
+    let harness =
+        Harness::with(&fake, TronConfig { expiration: tx.window(), ..TronConfig::default() });
     harness.adapter.set_watch_set(&[watched(1, &owner)]).await.unwrap();
 
     let unsigned = harness.adapter.build_tx(&request(TRX, &recipient, amount)).await.unwrap();
-    assert_eq!(raw_data_hex(&unsigned).unwrap(), tx.raw_data_hex);
+    assert_eq!(raw_data_hex(&unsigned), tx.raw_data_hex);
     assert_eq!(detail(&unsigned.preview.details, "Transaction id").unwrap(), tx.txid);
 }
 
 #[tokio::test]
 async fn a_rebuild_reproduces_the_recorded_mainnet_usdt_transfer() {
-    let tx = recorded(fixture!("tx_usdt")).unwrap();
-    let owner = canonical(&tx.value().owner_address).unwrap();
-    let calldata = hex::decode(tx.value().data.clone().unwrap_or_default()).unwrap();
-    let (recipient_body, amount) = transfer_arguments(&calldata).unwrap();
-    let recipient = canonical(&hex::encode(recipient_body)).unwrap();
+    let tx = recorded(fixture!("tx_usdt"));
+    let owner = canonical(&tx.value().owner_address);
+    let calldata = hex::decode(tx.value().data.as_deref().unwrap()).unwrap();
+    let (recipient_body, amount) = transfer_arguments(&calldata);
+    let recipient = canonical(&hex::encode(recipient_body));
     let fee_limit = u64::try_from(tx.raw_data.fee_limit).unwrap();
 
     let fake = FakeNode::new();
@@ -60,10 +58,8 @@ async fn a_rebuild_reproduces_the_recorded_mainnet_usdt_transfer() {
             "transfer(address,uint256)",
             Answer::body(fixture!("constant_transfer")),
         );
-    let harness = Harness::with(
-        &fake,
-        TronConfig { expiration: tx.window().unwrap(), ..TronConfig::default() },
-    );
+    let harness =
+        Harness::with(&fake, TronConfig { expiration: tx.window(), ..TronConfig::default() });
     harness.adapter.set_watch_set(&[watched(1, &owner)]).await.unwrap();
 
     // The recorded transaction carried a 100 TRX fee limit, which is also this
@@ -71,7 +67,7 @@ async fn a_rebuild_reproduces_the_recorded_mainnet_usdt_transfer() {
     assert_eq!(fee_limit, 100_000_000);
     let unsigned =
         harness.adapter.build_tx(&request(USDT_ASSET, &recipient, amount)).await.unwrap();
-    assert_eq!(raw_data_hex(&unsigned).unwrap(), tx.raw_data_hex);
+    assert_eq!(raw_data_hex(&unsigned), tx.raw_data_hex);
     assert_eq!(detail(&unsigned.preview.details, "Transaction id").unwrap(), tx.txid);
 
     // The receipt's transfer log is the chain's own reading of the calldata, so a

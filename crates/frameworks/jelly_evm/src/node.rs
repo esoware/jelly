@@ -23,13 +23,12 @@ pub struct RpcCall {
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
-    pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Result<Self, EvmError> {
-        let params = to_raw_value(params)
-            .map_err(|source| EvmError::Encode { what: method.as_str(), source })?;
-        Ok(Self { method, params })
+    pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
+        let params = to_raw_value(params).expect("every parameter list this crate sends is json");
+        Self { method, params }
     }
 
-    pub(crate) fn bare(method: Method) -> Result<Self, EvmError> {
+    pub(crate) fn bare(method: Method) -> Self {
         Self::new(method, &[(); 0])
     }
 
@@ -102,7 +101,8 @@ impl Answered {
 /// Node operations with distinct retry rules.
 ///
 /// - `call` tries endpoints until one answers.
-/// - `batch` sends one document, and results keep request order.
+/// - `batch` sends one document of at least one call, and results keep request
+///   order.
 /// - `broadcast` tries one endpoint only, so a transport failure leaves the
 ///   outcome unknown.
 ///
@@ -199,9 +199,6 @@ impl EvmNode for PooledNode {
     }
 
     async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
-        let Some(first) = calls.first() else {
-            return Err(EvmError::EmptyBatch);
-        };
         // Ids follow position, so each answer pairs with its own request.
         // `jelly_net` reorders the answers and checks the length.
         let mut items = Vec::with_capacity(calls.len());
@@ -212,7 +209,7 @@ impl EvmNode for PooledNode {
         let timeout = self.timeout;
         // A batch mixes methods and never holds a broadcast, so it fails over like
         // an ordinary read.
-        let method = first.method();
+        let method = calls[0].method();
         self.pool
             .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
                 let batch = batch.clone();
@@ -244,12 +241,11 @@ mod tests {
 
     #[test]
     fn a_call_serializes_its_parameter_list_once_and_keeps_its_method() {
-        let call = RpcCall::new(Method::GetTransactionCount, &("0xabc", BlockTag::Pending))
-            .expect("it serializes");
+        let call = RpcCall::new(Method::GetTransactionCount, &("0xabc", BlockTag::Pending));
         assert_eq!(call.method(), Method::GetTransactionCount);
         assert_eq!(call.params().get(), r#"["0xabc","pending"]"#);
 
-        let bare = RpcCall::bare(Method::BlockNumber).expect("it serializes");
+        let bare = RpcCall::bare(Method::BlockNumber);
         assert_eq!(bare.params().get(), "[]");
     }
 

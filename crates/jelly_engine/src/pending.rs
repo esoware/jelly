@@ -63,13 +63,10 @@ impl PendingTx {
         fee_warning: Option<TxWarning>,
         adapter: &Arc<dyn ChainAdapter>,
         created_elapsed_millis: u64,
-    ) -> Result<Self, CoreError> {
-        let record_address_id = signers
-            .first()
-            .map(|row| row.id)
-            .ok_or(CoreError::internal_without_source("a transaction has no source to sign it"))?;
+    ) -> Self {
+        let record_address_id = signers.first().expect("a preview names at least one source").id;
         let digest = PreviewDigest::of(&unsigned.preview, fee_warning.as_ref());
-        Ok(Self {
+        Self {
             signers,
             record_address_id,
             unsigned,
@@ -77,7 +74,7 @@ impl PendingTx {
             digest,
             adapter: Arc::downgrade(adapter),
             created_elapsed_millis,
-        })
+        }
     }
 
     fn is_held_by(&self, adapter: &Arc<dyn ChainAdapter>) -> bool {
@@ -152,7 +149,7 @@ impl PendingTxs {
         if tx.is_expired(now_millis) || !tx.is_held_by(adapter) {
             return Err(CoreError::RebuildRequired);
         }
-        entries.remove(&id).flatten().ok_or(CoreError::UnknownPendingTx(id))
+        Ok(entries.remove(&id).flatten().expect("read above under the same lock"))
     }
 
     /// Removes and returns every entry that has expired or whose reservations the
@@ -256,15 +253,14 @@ mod tests {
     }
 
     fn built(adapter: &Arc<dyn ChainAdapter>, created_elapsed_millis: u64) -> PendingTx {
-        PendingTx::new(vec![row()], unsigned(), None, adapter, created_elapsed_millis).unwrap()
+        PendingTx::new(vec![row()], unsigned(), None, adapter, created_elapsed_millis)
     }
 
     /// A signer that rebuilds the preview from the payload refuses any other preview.
     #[test]
     fn the_engines_fee_warning_is_approved_but_never_handed_to_the_signer() {
         let warning = TxWarning::new(TxWarningKind::HighFee, "The fee is high.");
-        let held =
-            PendingTx::new(vec![row()], unsigned(), Some(warning.clone()), &adapter(), 0).unwrap();
+        let held = PendingTx::new(vec![row()], unsigned(), Some(warning.clone()), &adapter(), 0);
         assert_eq!(held.unsigned, unsigned());
 
         let view = held.view(PendingTxId::from_bytes([1u8; PendingTxId::LEN]));
@@ -288,13 +284,15 @@ mod tests {
         let pending = PendingTxs::default();
         let ttl = duration_millis(PENDING_TTL);
         let adapter = adapter();
-        for (index, created) in [0, 5_000, ttl.saturating_sub(1)].into_iter().enumerate() {
-            let id = PendingTxId::from_bytes([u8::try_from(index).unwrap_or(0); PendingTxId::LEN]);
-            pending.insert(id, built(&adapter, created));
+        for (index, created) in (0u8..).zip([0, 5_000, ttl - 1]) {
+            pending.insert(
+                PendingTxId::from_bytes([index; PendingTxId::LEN]),
+                built(&adapter, created),
+            );
         }
         // Five seconds past the first one's window, the first two have been held for the
         // whole window or more and the third has nearly all of it to go.
-        assert_eq!(pending.stale(ttl.saturating_add(5_000), &published(&adapter)).len(), 2);
+        assert_eq!(pending.stale(ttl + 5_000, &published(&adapter)).len(), 2);
         assert_eq!(pending.views().len(), 1);
     }
 
@@ -317,7 +315,7 @@ mod tests {
         );
 
         pending.insert(id, built(&adapter, 0));
-        let last_moment = ttl.saturating_sub(1);
+        let last_moment = ttl - 1;
         pending.take_spendable(id, last_moment, &adapter).unwrap();
         assert!(matches!(
             pending.take_spendable(id, last_moment, &adapter),

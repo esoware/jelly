@@ -39,9 +39,8 @@ const PAYLOAD_VERSION: u8 = 1;
 pub(crate) fn encode(
     entries: &BTreeMap<EntryId, SecretBlob>,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let plaintext_length = encoded_len(entries)?;
-    let capacity = add(plaintext_length, TAG_LEN)?;
-    let mut encoded = Zeroizing::new(Vec::with_capacity(capacity));
+    let plaintext_length = encoded_len(entries);
+    let mut encoded = Zeroizing::new(Vec::with_capacity(plaintext_length + TAG_LEN));
 
     encoded.push(PAYLOAD_VERSION);
     let count =
@@ -49,19 +48,16 @@ pub(crate) fn encode(
     encoded.extend_from_slice(&count.to_le_bytes());
     for (id, blob) in entries {
         encoded.extend_from_slice(id.as_bytes());
-        push_label(&mut encoded, blob.kind().as_str())?;
-        push_label(&mut encoded, blob.key_kind().map_or("", KeyKind::as_str))?;
+        push_label(&mut encoded, blob.kind().as_str());
+        push_label(&mut encoded, blob.key_kind().map_or("", KeyKind::as_str));
         let length =
             u32::try_from(blob.len()).map_err(|_| VaultError::internal("vault secret length"))?;
         encoded.extend_from_slice(&length.to_le_bytes());
         blob.with_bytes(|bytes| encoded.extend_from_slice(bytes));
     }
 
-    if encoded.len() == plaintext_length {
-        Ok(encoded)
-    } else {
-        Err(VaultError::internal("vault payload length"))
-    }
+    assert_eq!(encoded.len(), plaintext_length, "encoded_len counts every byte encode writes");
+    Ok(encoded)
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<BTreeMap<EntryId, SecretBlob>, VaultError> {
@@ -90,7 +86,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<BTreeMap<EntryId, SecretBlob>, Vaul
             VaultError::corrupt("the payload pairs an entry kind with the wrong key kind")
         })?;
         let length = reader.u32()?;
-        let secret = reader.take(usize::try_from(length).unwrap_or(usize::MAX))?;
+        let secret = reader.take(length as usize)?;
         let Entry::Vacant(slot) = entries.entry(id) else {
             return Err(VaultError::corrupt("the payload holds a duplicate entry id"));
         };
@@ -103,33 +99,28 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<BTreeMap<EntryId, SecretBlob>, Vaul
     }
 }
 
-fn encoded_len(entries: &BTreeMap<EntryId, SecretBlob>) -> Result<usize, VaultError> {
-    let mut total = add(size_of::<u8>(), size_of::<u32>())?;
-    for blob in entries.values() {
-        total = add(total, EntryId::LEN)?;
-        total = add(total, add(size_of::<u8>(), blob.kind().as_str().len())?)?;
-        total = add(
-            total,
-            add(size_of::<u8>(), blob.key_kind().map_or(0, |kind| kind.as_str().len()))?,
-        )?;
-        total = add(total, add(size_of::<u32>(), blob.len())?)?;
-    }
-    Ok(total)
+fn encoded_len(entries: &BTreeMap<EntryId, SecretBlob>) -> usize {
+    let entries_len: usize = entries
+        .values()
+        .map(|blob| {
+            EntryId::LEN
+                + size_of::<u8>()
+                + blob.kind().as_str().len()
+                + size_of::<u8>()
+                + blob.key_kind().map_or("", KeyKind::as_str).len()
+                + size_of::<u32>()
+                + blob.len()
+        })
+        .sum();
+    size_of::<u8>() + size_of::<u32>() + entries_len
 }
 
-fn add(a: usize, b: usize) -> Result<usize, VaultError> {
-    a.checked_add(b).ok_or_else(|| VaultError::internal("vault payload size"))
-}
-
-fn push_label(bytes: &mut Vec<u8>, text: &str) -> Result<(), VaultError> {
-    let length =
-        u8::try_from(text.len()).map_err(|_| VaultError::internal("vault payload label length"))?;
-    bytes.push(length);
+fn push_label(bytes: &mut Vec<u8>, text: &str) {
+    bytes.push(u8::try_from(text.len()).expect("a label is a short wire spelling"));
     bytes.extend_from_slice(text.as_bytes());
-    Ok(())
 }
 
-/// A cursor that hands out sub-slices or fails, so the decoder never indexes.
+/// A cursor over the payload that refuses a read past its end.
 struct Reader<'a> {
     bytes: &'a [u8],
 }
@@ -218,29 +209,24 @@ mod tests {
     #[test]
     fn the_buffer_is_sized_once_with_room_for_the_tag() {
         let encoded = encode(&sample()).unwrap();
-        assert_eq!(encoded.capacity(), encoded.len().saturating_add(TAG_LEN));
+        assert_eq!(encoded.capacity(), encoded.len() + TAG_LEN);
     }
 
     #[test]
     fn entries_are_encoded_in_id_order() {
         let encoded = encode(&sample()).unwrap();
-        assert_eq!(encoded.get(5..21).unwrap(), &[1u8; 16]);
+        assert_eq!(&encoded[5..21], &[1u8; 16]);
         // The first entry's id is followed by its kind label, an empty key kind label, the
         // secret length, and the 32-byte secret.
-        let second_at = 21usize
-            .saturating_add(1)
-            .saturating_add(BlobKind::SeedEntropy.as_str().len())
-            .saturating_add(1)
-            .saturating_add(4)
-            .saturating_add(32);
-        assert_eq!(encoded.get(second_at..second_at.saturating_add(16)).unwrap(), &[2u8; 16]);
+        let second_at = 21 + 1 + BlobKind::SeedEntropy.as_str().len() + 1 + 4 + 32;
+        assert_eq!(&encoded[second_at..second_at + 16], &[2u8; 16]);
     }
 
     #[test]
     fn truncation_and_trailing_bytes_are_corruption() {
         let encoded = encode(&sample()).unwrap();
-        for cut in [0usize, 1, 4, 6, 20, encoded.len().saturating_sub(1)] {
-            assert!(matches!(decode(encoded.get(..cut).unwrap()), Err(VaultError::Corrupt { .. })));
+        for cut in [0, 1, 4, 6, 20, encoded.len() - 1] {
+            assert!(matches!(decode(&encoded[..cut]), Err(VaultError::Corrupt { .. })));
         }
         let mut longer = encoded.to_vec();
         longer.push(0);
@@ -250,7 +236,7 @@ mod tests {
     #[test]
     fn an_unsupported_payload_version_is_distinct_from_a_corrupt_label() {
         let mut encoded = encode(&sample()).unwrap().to_vec();
-        *encoded.first_mut().unwrap() = 9;
+        encoded[0] = 9;
         assert!(matches!(
             decode(&encoded),
             Err(VaultError::UnsupportedPayloadVersion { found: 9, supported: PAYLOAD_VERSION })
@@ -272,7 +258,7 @@ mod tests {
         let encoded = encode(&entries).unwrap();
         let mut doubled = encoded.to_vec();
         doubled[1] = 2;
-        doubled.extend_from_slice(encoded.get(5..).unwrap());
+        doubled.extend_from_slice(&encoded[5..]);
         assert!(matches!(decode(&doubled), Err(VaultError::Corrupt { .. })));
     }
 
@@ -293,7 +279,7 @@ mod tests {
         )]);
         for i in 0..1000u16 {
             let mut id = [0u8; 16];
-            id.get_mut(..2).unwrap().copy_from_slice(&i.to_le_bytes());
+            id[..2].copy_from_slice(&i.to_le_bytes());
             entries.insert(
                 EntryId::from_bytes(id),
                 blob(BlobContent::PrivateKey(KeyKind::Secp256k1), 0x11, 32),
@@ -315,9 +301,9 @@ mod tests {
         let mut encoded = encode(&entries).unwrap().to_vec();
         // Empty the key kind label, which follows the 16-byte id and the length-prefixed
         // kind label.
-        let key_kind_at = 22usize.saturating_add(BlobKind::PrivateKey.as_str().len());
+        let key_kind_at = 22 + BlobKind::PrivateKey.as_str().len();
         let tail = encoded.split_off(key_kind_at);
-        let secret = tail[1usize.saturating_add(KeyKind::Secp256k1.as_str().len())..].to_vec();
+        let secret = tail[1 + KeyKind::Secp256k1.as_str().len()..].to_vec();
         encoded.push(0);
         encoded.extend_from_slice(&secret);
         assert!(matches!(decode(&encoded), Err(VaultError::Corrupt { .. })));

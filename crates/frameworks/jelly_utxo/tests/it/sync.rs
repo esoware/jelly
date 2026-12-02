@@ -21,20 +21,20 @@ use jelly_utxo::test_util::{claimed, cursor_summary, tx_spending};
 use serde_json::Value;
 
 use crate::common::{
-    BITCOIN, BLOCK_UNIX_SECONDS, CHAINS, Fallible, Harness, LITECOIN, Ledger, MINED_AT,
-    MINED_LATER, Setup, TIP, Wallet, genesis_header, kind_of, payload, sats, synced, watched,
+    BITCOIN, BLOCK_UNIX_SECONDS, CHAINS, Harness, LITECOIN, Ledger, MINED_AT, MINED_LATER, Setup,
+    TIP, Wallet, genesis_header, kind_of, payload, sats, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 190_000;
 
 #[tokio::test]
 async fn a_replacement_a_discarded_pass_reported_is_reported_again_by_the_next_pass() {
-    replays_a_discarded_replacement(false).await.unwrap();
+    replays_a_discarded_replacement(false).await;
 }
 
 #[tokio::test]
 async fn a_replacement_a_discarded_pass_reported_is_reported_again_once_it_confirms() {
-    replays_a_discarded_replacement(true).await.unwrap();
+    replays_a_discarded_replacement(true).await;
 }
 
 /// A pass sees a replacement that leaves the wallet no change and settles the
@@ -42,14 +42,14 @@ async fn a_replacement_a_discarded_pass_reported_is_reported_again_once_it_confi
 ///
 /// The next pass has to report both again, the replacement at its height when
 /// `should_confirm` mines it first.
-async fn replays_a_discarded_replacement(should_confirm: bool) -> Fallible<()> {
+async fn replays_a_discarded_replacement(should_confirm: bool) {
     let cursors = Arc::new(ControlledCursorStore::default());
     let harness = Harness::with_store(
         Setup::on(&BITCOIN),
         Arc::new(MemoryCursorStore::new()),
         Arc::<ControlledCursorStore>::clone(&cursors),
-    )?;
-    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT])?;
+    );
+    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
     let original = tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 170_000)]);
     let replacement = tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 160_000)]);
     Ledger::new()
@@ -57,8 +57,8 @@ async fn replays_a_discarded_replacement(should_confirm: bool) -> Fallible<()> {
         .confirmed(&wallet.payment, MINED_AT)
         .mempool(&original)
         .serve(&harness);
-    harness.watch(&[wallet.address()]).await?;
-    harness.sync().await?;
+    harness.watch(&[wallet.address()]).await.expect("the address is watchable");
+    harness.sync().await.expect("the first pass succeeds");
     assert!(
         harness
             .events
@@ -67,15 +67,18 @@ async fn replays_a_discarded_replacement(should_confirm: bool) -> Fallible<()> {
             .any(|row| row.txid.value() == original.compute_txid().to_string()),
         "initial pending row is reported"
     );
-    cursors.commit().await?;
-    let baseline = cursors.load_scan(CursorScope::Address(7), BITCOIN.scan_stream).await?;
+    cursors.commit().await;
+    let baseline = cursors
+        .load_scan(CursorScope::Address(7), BITCOIN.scan_stream)
+        .await
+        .expect("the store reads");
 
     Ledger::new()
         .known(&wallet.funding)
         .confirmed(&wallet.payment, MINED_AT)
         .mempool(&replacement)
         .serve(&harness);
-    harness.sync().await?;
+    harness.sync().await.expect("the replacing pass succeeds");
     let lost = harness.drain();
     assert!(
         records(&lost).iter().any(|row| row.txid.value() == replacement.compute_txid().to_string()),
@@ -88,7 +91,10 @@ async fn replays_a_discarded_replacement(should_confirm: bool) -> Fallible<()> {
     );
     cursors.discard();
     assert_eq!(
-        cursors.load_scan(CursorScope::Address(7), BITCOIN.scan_stream).await?,
+        cursors
+            .load_scan(CursorScope::Address(7), BITCOIN.scan_stream)
+            .await
+            .expect("the store reads"),
         baseline,
         "discard leaves coverage unchanged"
     );
@@ -100,7 +106,7 @@ async fn replays_a_discarded_replacement(should_confirm: bool) -> Fallible<()> {
             .serve(&harness);
     }
 
-    harness.sync().await?;
+    harness.sync().await.expect("the replaying pass succeeds");
     let replay = harness.drain();
     let rows = records(&replay);
     assert!(
@@ -115,10 +121,9 @@ async fn replays_a_discarded_replacement(should_confirm: bool) -> Fallible<()> {
             && row.outcome == TxOutcome::Replaced),
         "lost conflict settlement must replay: {rows:?}"
     );
-    cursors.commit().await?;
-    harness.sync().await?;
+    cursors.commit().await;
+    harness.sync().await.expect("the committed pass succeeds");
     assert!(harness.events.records().is_empty(), "committed confirmation stays quiet");
-    Ok(())
 }
 
 #[tokio::test]
@@ -128,9 +133,8 @@ async fn a_watch_set_reads_the_cursors_of_only_the_addresses_it_admits() {
         Setup::on(&BITCOIN),
         Arc::new(MemoryCursorStore::new()),
         Arc::<ControlledCursorStore>::clone(&cursors),
-    )
-    .unwrap();
-    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]).unwrap();
+    );
+    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
     wallet.ledger().serve(&harness);
     let addresses = [wallet.address()];
     harness.watch(&addresses).await.unwrap();
@@ -146,7 +150,7 @@ async fn a_watch_set_reads_the_cursors_of_only_the_addresses_it_admits() {
     );
     harness.sync().await.unwrap();
     assert_eq!(cursors.scan_read_count(), 2, "sync reloads committed coverage");
-    cursors.commit().await.unwrap();
+    cursors.commit().await;
     harness.watch(&[]).await.unwrap();
     assert_eq!(cursors.scan_read_count(), 2);
     harness.watch(&addresses).await.unwrap();
@@ -162,9 +166,8 @@ async fn a_failed_cursor_read_admits_nothing_and_an_unreadable_cursor_blocks_the
         Setup::on(&BITCOIN),
         Arc::new(MemoryCursorStore::new()),
         Arc::<ControlledCursorStore>::clone(&cursors),
-    )
-    .unwrap();
-    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]).unwrap();
+    );
+    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
     wallet.ledger().serve(&harness);
     cursors.scan_failure().store(true, Ordering::SeqCst);
     harness.watch(&[wallet.address()]).await.unwrap_err();
@@ -172,7 +175,7 @@ async fn a_failed_cursor_read_admits_nothing_and_an_unreadable_cursor_blocks_the
     harness.watch(&[wallet.address()]).await.unwrap();
     assert_eq!(cursors.scan_read_count(), 2, "failed admission did not publish the watch");
     harness.sync().await.unwrap();
-    cursors.commit().await.unwrap();
+    cursors.commit().await;
     cursors
         .committed()
         .advance(CursorScope::Address(7), BITCOIN.scan_stream, CursorBytes::copied(b"malformed"))
@@ -194,8 +197,8 @@ async fn a_failed_cursor_read_admits_nothing_and_an_unreadable_cursor_blocks_the
 #[tokio::test]
 async fn one_pass_reports_the_balance_the_history_and_the_cursor() {
     for params in CHAINS {
-        let harness = Harness::new(Setup::on(&params)).unwrap();
-        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]).unwrap();
+        let harness = Harness::new(Setup::on(&params));
+        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]);
         wallet.ledger().serve(&harness);
         harness.watch(&[wallet.address()]).await.unwrap();
 
@@ -207,7 +210,7 @@ async fn one_pass_reports_the_balance_the_history_and_the_cursor() {
         let emitted = harness.drain();
         let records = records(&emitted);
         assert_eq!(records.len(), 1);
-        let record = records.first().expect("one detected record");
+        let record = &records[0];
         assert_eq!(record.txid.value(), wallet.payment.compute_txid().to_string());
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.asset, AssetId::Native(params.chain));
@@ -248,9 +251,9 @@ async fn one_pass_reports_the_balance_the_history_and_the_cursor() {
 #[tokio::test]
 async fn a_confirmation_is_announced_only_while_the_record_is_still_shallow() {
     for params in CHAINS {
-        let harness = Harness::new(Setup::on(&params)).unwrap();
-        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]).unwrap();
-        let shallow = TIP.saturating_sub(2);
+        let harness = Harness::new(Setup::on(&params));
+        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]);
+        let shallow = TIP - 2;
         Ledger::new()
             .known(&wallet.funding)
             .confirmed(&wallet.payment, shallow)
@@ -279,8 +282,7 @@ async fn a_confirmation_is_announced_only_while_the_record_is_still_shallow() {
 #[tokio::test]
 async fn an_unchanged_history_restores_the_unspent_set_without_refetching() {
     for params in CHAINS {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         harness.forget_calls();
 
         harness.sync().await.unwrap();
@@ -309,8 +311,9 @@ fn downloaded(harness: &Harness) -> Vec<String> {
         .server
         .calls_to(Method::GetTransaction)
         .iter()
-        .filter_map(|call| {
-            serde_json::from_str::<Value>(&call.params).ok()?.get(0)?.as_str().map(str::to_owned)
+        .map(|call| {
+            let params: Value = serde_json::from_str(&call.params).expect("a request's params");
+            params[0].as_str().expect("the requested txid").to_owned()
         })
         .collect()
 }
@@ -320,8 +323,7 @@ fn downloaded(harness: &Harness) -> Vec<String> {
 #[tokio::test]
 async fn a_moved_history_downloads_and_reports_only_what_is_new() {
     for params in CHAINS {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         let spend = tx_spending(
             &wallet.payment,
             0,
@@ -345,7 +347,7 @@ async fn a_moved_history_downloads_and_reports_only_what_is_new() {
         let emitted = harness.drain();
         let records = records(&emitted);
         assert_eq!(records.len(), 1, "{}: {records:?}", params.chain);
-        let record = records.first().expect("the spend");
+        let record = &records[0];
         assert_eq!(record.txid.value(), spend.compute_txid().to_string());
         assert_eq!(record.direction, TxDirection::Outgoing);
         assert_eq!(record.amount, sats(50_000));
@@ -358,8 +360,7 @@ async fn a_moved_history_downloads_and_reports_only_what_is_new() {
 #[tokio::test]
 async fn a_send_this_session_decoded_confirms_without_a_download() {
     for params in CHAINS {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         let spend = tx_spending(
             &wallet.payment,
             0,
@@ -387,7 +388,7 @@ async fn a_send_this_session_decoded_confirms_without_a_download() {
         let emitted = harness.drain();
         let records = records(&emitted);
         assert_eq!(records.len(), 1, "{}: {records:?}", params.chain);
-        let record = records.first().expect("the spend");
+        let record = &records[0];
         assert_eq!(record.txid.value(), spend.compute_txid().to_string());
         assert_eq!(record.height, Some(u64::from(MINED_LATER)));
         assert_eq!(record.timestamp, Some(i64::from(BLOCK_UNIX_SECONDS)));
@@ -404,8 +405,8 @@ async fn a_send_this_session_decoded_confirms_without_a_download() {
 #[tokio::test]
 async fn an_address_with_no_history_syncs_to_an_empty_set() {
     for params in CHAINS {
-        let harness = Harness::new(Setup::on(&params)).unwrap();
-        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]).unwrap();
+        let harness = Harness::new(Setup::on(&params));
+        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]);
         Ledger::new().serve(&harness);
         harness.watch(&[wallet.address()]).await.unwrap();
         harness.sync().await.unwrap();
@@ -429,8 +430,8 @@ async fn an_address_with_no_history_syncs_to_an_empty_set() {
 #[tokio::test]
 async fn a_short_transaction_batch_fails_the_pass_and_persists_nothing() {
     for params in CHAINS {
-        let harness = Harness::new(Setup::on(&params)).unwrap();
-        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]).unwrap();
+        let harness = Harness::new(Setup::on(&params));
+        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]);
         Ledger::new()
             .unfetchable(&wallet.payment, MINED_AT)
             .unspent(&wallet.payment, 0, FUNDING_SAT, MINED_AT)
@@ -463,8 +464,8 @@ async fn a_short_transaction_batch_fails_the_pass_and_persists_nothing() {
 async fn a_server_on_the_other_chain_is_refused_before_it_is_asked_anything_else() {
     for (params, other) in [(BITCOIN, LITECOIN), (LITECOIN, BITCOIN)] {
         let setup = Setup { genesis_hex: genesis_header(&other), ..Setup::on(&params) };
-        let harness = Harness::new(setup).unwrap();
-        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]).unwrap();
+        let harness = Harness::new(setup);
+        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]);
         wallet.ledger().serve(&harness);
         harness.watch(&[wallet.address()]).await.unwrap();
 
@@ -499,8 +500,8 @@ async fn a_server_on_a_chain_that_shares_litecoins_block_zero_is_refused_at_the_
     let setup =
         Setup { checkpoint_hex: Some(hex::encode(serialize(&elsewhere))), ..Setup::on(&LITECOIN) };
     assert_eq!(setup.genesis_hex, genesis_header(&LITECOIN), "block zero agrees");
-    let harness = Harness::new(setup).unwrap();
-    let wallet = Wallet::new(&LITECOIN, kind_of(&LITECOIN), &[FUNDING_SAT]).unwrap();
+    let harness = Harness::new(setup);
+    let wallet = Wallet::new(&LITECOIN, kind_of(&LITECOIN), &[FUNDING_SAT]);
     Ledger::new().serve(&harness);
     harness.watch(&[wallet.address()]).await.unwrap();
 
@@ -520,12 +521,12 @@ async fn a_server_on_a_chain_that_shares_litecoins_block_zero_is_refused_at_the_
 #[tokio::test]
 async fn an_unspent_entry_the_funding_transaction_does_not_bear_out_is_dropped() {
     for params in CHAINS {
-        let harness = Harness::new(Setup::on(&params)).unwrap();
-        let wallet = Wallet::new(&params, ScriptKind::P2pkh, &[FUNDING_SAT]).unwrap();
+        let harness = Harness::new(Setup::on(&params));
+        let wallet = Wallet::new(&params, ScriptKind::P2pkh, &[FUNDING_SAT]);
         Ledger::new()
             .known(&wallet.funding)
             .confirmed(&wallet.payment, MINED_AT)
-            .unspent(&wallet.payment, 0, FUNDING_SAT.saturating_mul(1000), MINED_AT)
+            .unspent(&wallet.payment, 0, FUNDING_SAT * 1000, MINED_AT)
             .serve(&harness);
         harness.watch(&[wallet.address()]).await.unwrap();
         harness.sync().await.unwrap();
@@ -543,8 +544,7 @@ async fn an_unspent_entry_the_funding_transaction_does_not_bear_out_is_dropped()
 #[tokio::test]
 async fn a_pass_releases_the_claims_whose_coins_have_been_spent() {
     for params in CHAINS {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), 50_000, "2"))
@@ -567,8 +567,7 @@ async fn a_pass_releases_the_claims_whose_coins_have_been_spent() {
 #[tokio::test]
 async fn a_built_transaction_keeps_its_claim_across_a_watch_set_replacement() {
     for params in CHAINS {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         let send = harness.request(wallet.theirs.address(), 50_000, "2");
         harness.adapter.build_tx(&send).await.unwrap();
         assert_eq!(claimed(&harness.adapter).len(), 1);
@@ -590,8 +589,7 @@ async fn a_built_transaction_keeps_its_claim_across_a_watch_set_replacement() {
 #[tokio::test]
 async fn an_address_the_watch_set_lost_can_no_longer_send() {
     for params in CHAINS {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), 50_000, "2"))
@@ -616,8 +614,7 @@ async fn an_address_the_watch_set_lost_can_no_longer_send() {
 #[tokio::test]
 async fn an_asset_from_another_chain_is_refused() {
     for (params, other) in [(BITCOIN, LITECOIN), (LITECOIN, BITCOIN)] {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         let mut foreign = harness.request(wallet.theirs.address(), 50_000, "2");
         foreign.asset = AssetId::Native(other.chain);
         let error = harness.adapter.quote_fee(&foreign).await.expect_err("another chain's coin");
@@ -654,9 +651,9 @@ impl EventSink for StallingSink {
 #[tokio::test(start_paused = true)]
 async fn a_pass_cut_after_one_cursor_advanced_never_leaves_a_build_on_spent_coins() {
     for params in CHAINS {
-        let harness = Harness::new(Setup::on(&params)).unwrap();
-        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]).unwrap();
-        let other = harness.key(kind_of(&params), 3).unwrap();
+        let harness = Harness::new(Setup::on(&params));
+        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]);
+        let other = harness.key(kind_of(&params), 3);
         let addresses = [wallet.address(), watched(&params, 8, other.address())];
         wallet.ledger().serve(&harness);
         harness.watch(&addresses).await.unwrap();
@@ -700,7 +697,7 @@ async fn a_pass_cut_after_one_cursor_advanced_never_leaves_a_build_on_spent_coin
             .await
             .unwrap();
         let spent: Vec<OutPoint> =
-            payload(&unsigned).unwrap().tx.input.iter().map(|txin| txin.previous_output).collect();
+            payload(&unsigned).tx.input.iter().map(|txin| txin.previous_output).collect();
         assert_eq!(
             spent,
             vec![OutPoint { txid: spend.compute_txid(), vout: 1 }],
@@ -713,8 +710,7 @@ async fn a_pass_cut_after_one_cursor_advanced_never_leaves_a_build_on_spent_coin
 #[tokio::test]
 async fn a_quiet_pass_keeps_the_depths_the_previous_one_established() {
     // Bitcoin stands in for every table that replaces.
-    let (harness, wallet) =
-        synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await.unwrap();
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
     let known = TxId::new(BITCOIN.chain, wallet.payment.compute_txid().to_string());
     let bump = harness.adapter.fee_bump().expect("the adapter plans replacements");
     let error = bump.quote_bump(&known, &FeeSelection::NORMAL).await.expect_err("it is in a block");
@@ -760,8 +756,8 @@ impl EventSink for FullSink {
 #[tokio::test]
 async fn a_balance_update_a_full_queue_dropped_is_sent_again_by_a_later_pass() {
     for params in CHAINS {
-        let harness = Harness::new(Setup::on(&params)).unwrap();
-        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]).unwrap();
+        let harness = Harness::new(Setup::on(&params));
+        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]);
         wallet.ledger().serve(&harness);
         harness.watch(&[wallet.address()]).await.unwrap();
 

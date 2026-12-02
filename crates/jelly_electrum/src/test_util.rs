@@ -253,10 +253,7 @@ impl FakeElectrum {
         self.state.calls.lock().push(Call { method, params: params.to_owned() });
     }
 
-    fn next_answer(&self, method: Option<Method>) -> Answer {
-        let Some(method) = method else {
-            return Answer::Error { code: -32601, message: "unknown method".to_owned() };
-        };
+    fn next_answer(&self, method: Method) -> Answer {
         let queued =
             self.state.queued_answers.lock().get_mut(&method).and_then(VecDeque::pop_front);
         if let Some(answer) = queued {
@@ -285,9 +282,7 @@ impl FakeElectrum {
 
     /// Turns one request line into the line to send back, if any.
     fn respond(&self, line: &[u8]) -> Reply {
-        let Ok(value) = serde_json::from_slice::<Value>(line) else {
-            return Reply::Nothing;
-        };
+        let value: Value = serde_json::from_slice(line).expect("the client sends json");
         let is_batch = value.is_array();
         let requests: Vec<&Value> = match value.as_array() {
             Some(items) => items.iter().collect(),
@@ -298,23 +293,16 @@ impl FakeElectrum {
         let mut keys = Vec::with_capacity(requests.len());
         let mut method: Option<Method> = None;
         for request in &requests {
-            ids.push(request.get("id").and_then(Value::as_u64).unwrap_or_default());
-            keys.push(
-                request
-                    .get("params")
-                    .and_then(|params| params.get(0))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            );
-            let name = request.get("method").and_then(Value::as_str).unwrap_or_default();
-            let params = request.get("params").map(ToString::to_string).unwrap_or_default();
-            if let Some(parsed) = Method::parse(name) {
-                self.record(parsed, &params);
-                method = method.or(Some(parsed));
-            }
+            ids.push(request.get("id").and_then(Value::as_u64).expect("every request has an id"));
+            let params = request.get("params").expect("every request has params");
+            keys.push(params.get(0).and_then(Value::as_str).map(str::to_owned));
+            let name = request.get("method").and_then(Value::as_str).expect("a method name");
+            let parsed = Method::parse(name).expect("the client sends only methods it knows");
+            self.record(parsed, &params.to_string());
+            method = method.or(Some(parsed));
         }
 
-        let answer = self.next_answer(method);
+        let answer = self.next_answer(method.expect("a line carries at least one request"));
         if answer == Answer::HangUp {
             return Reply::HangUp;
         }
@@ -409,11 +397,11 @@ fn elements(ids: &[u64], keys: &[Option<String>], answer: &Answer) -> Option<Vec
 }
 
 fn within_max_send(elements: Vec<(u64, String)>, max_send_bytes: usize) -> Vec<String> {
-    let mut sent_bytes = 0usize;
+    let mut sent_bytes = 0;
     elements
         .into_iter()
         .map(|(id, text)| {
-            sent_bytes = sent_bytes.saturating_add(text.len());
+            sent_bytes += text.len();
             if sent_bytes <= max_send_bytes {
                 return text;
             }
@@ -429,7 +417,7 @@ fn success(id: u64, json: &str) -> String {
 fn failure(id: u64, code: i64, message: &str) -> String {
     format!(
         r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":{}}}}}"#,
-        serde_json::to_string(message).unwrap_or_else(|_| String::from(r#""""#))
+        serde_json::to_string(message).expect("a string serializes")
     )
 }
 
@@ -443,8 +431,7 @@ async fn serve(state: Weak<State>, mut stream: DuplexStream) {
             Ok(0) | Err(_) => return,
             Ok(read_bytes) => read_bytes,
         };
-        let Some(slice) = chunk.get(..read_bytes) else { return };
-        lines.extend(slice);
+        lines.extend(&chunk[..read_bytes]);
 
         while let Some(line) = lines.take_line() {
             let Some(fake) = state.upgrade().map(|state| FakeElectrum { state }) else { return };

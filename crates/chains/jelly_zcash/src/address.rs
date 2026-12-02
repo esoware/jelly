@@ -13,7 +13,6 @@ use zcash_transparent::{
 };
 
 use crate::config::CHAIN;
-use crate::error::ZcashError;
 
 pub(crate) const CODEC: &dyn AddressCodec = &ZcashCodec;
 
@@ -83,10 +82,10 @@ pub(crate) fn pubkey_address(pubkey: &[u8]) -> Result<String, KeyError> {
     Ok(encode(TransparentAddress::PublicKeyHash(key.pubkey_hash().to_byte_array())))
 }
 
-pub(crate) fn script(address: &str) -> Result<Script, ZcashError> {
-    let transparent =
-        parse(address).map_err(|_| ZcashError::Internal("a Zcash address has no script"))?;
-    Ok(Script(Code(transparent.script().to_bytes())))
+/// The locking script of `address`, which has already been validated.
+pub(crate) fn script(address: &str) -> Script {
+    let transparent = parse(address).expect("a validated Zcash address parses");
+    Script(Code(transparent.script().to_bytes()))
 }
 
 pub(crate) fn is_key_address(address: &str) -> bool {
@@ -157,7 +156,7 @@ mod tests {
         assert!(is_pay_to_pubkey(&pay_to_pubkey(&owner.public_compressed()), &address));
         assert!(is_pay_to_pubkey(&pay_to_pubkey(&owner.public_uncompressed()), &address));
         assert!(!is_pay_to_pubkey(&pay_to_pubkey(&key(9).public_compressed()), &address));
-        let key_hash = TxOut::new(Zatoshis::from_u64(10_000).unwrap(), script(&address).unwrap());
+        let key_hash = TxOut::new(Zatoshis::from_u64(10_000).unwrap(), script(&address));
         assert!(!is_pay_to_pubkey(&key_hash, &address));
     }
 }

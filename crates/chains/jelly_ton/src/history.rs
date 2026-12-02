@@ -146,7 +146,7 @@ impl Sent {
         let part = awaits
             .iter_mut()
             .find(|part| orphan.is_return_of(part))
-            .ok_or(TonError::Internal("a return was absorbed by a send it does not claim"))?;
+            .expect("a send absorbs only a return it claims");
         part.returned_by = Some(orphan.txid.clone());
         // What came back, net of the fee the return itself cost the wallet.
         let refund_nanogram = orphan.value_nanogram.saturating_sub(orphan.fee_nanogram);
@@ -177,11 +177,7 @@ impl Sent {
             | (
                 Part::Bounce { .. },
                 Back::Excess { .. } | Back::JettonBounce { .. } | Back::RecipientBounce { .. },
-            ) => {
-                return Err(TonError::Internal(
-                    "a return was absorbed by a send it does not claim",
-                ));
-            }
+            ) => unreachable!("a return claims only a part of its own kind"),
         }
         let is_bounce = !matches!(orphan.back, Back::Excess { .. });
         if is_bounce && amount.is_zero() {
@@ -198,10 +194,6 @@ struct Movement {
     fee_nanogram: u64,
     targets: Vec<TonAddress>,
     awaits: Vec<Await>,
-}
-
-fn add_u128(left: u128, right: u128) -> Result<u128, TonError> {
-    left.checked_add(right).ok_or(TonError::Protocol)
 }
 
 fn add_u64(left: u64, right: u64) -> Result<u64, TonError> {
@@ -412,7 +404,7 @@ impl Reader<'_> {
                     let orphan = returns.orphans.remove(index);
                     sent.absorb(&orphan)?;
                 } else {
-                    index = index.saturating_add(1);
+                    index += 1;
                 }
             }
             records.push(self.sent_record(&sent));
@@ -447,11 +439,11 @@ impl Reader<'_> {
                 if !jettons.iter().any(|(held, _)| *held == token) {
                     jettons.push((token, Movement::default()));
                 }
-                let Some((_, movement)) = jettons.iter_mut().find(|(held, _)| *held == token)
-                else {
-                    return Err(TonError::Internal("a jetton movement went missing"));
-                };
-                movement.amount = add_u128(movement.amount, amount)?;
+                let (_, movement) = jettons
+                    .iter_mut()
+                    .find(|(held, _)| *held == token)
+                    .expect("the token has a movement");
+                movement.amount = movement.amount.checked_add(amount).ok_or(TonError::Protocol)?;
                 movement.fee_nanogram = add_u64(
                     movement.fee_nanogram,
                     add_u64(message.value_nanogram, message.fee_nanogram)?,
@@ -462,7 +454,7 @@ impl Reader<'_> {
                     returned_by: None,
                 });
             } else {
-                native.amount = add_u128(native.amount, u128::from(message.value_nanogram))?;
+                native.amount += u128::from(message.value_nanogram);
                 native.fee_nanogram = add_u64(native.fee_nanogram, message.fee_nanogram)?;
                 native.targets.push(message.to.clone());
                 if message.is_bounceable {
@@ -480,7 +472,8 @@ impl Reader<'_> {
         if !native.targets.is_empty() || jettons.is_empty() {
             native.fee_nanogram = add_u64(native.fee_nanogram, tx.fee_nanogram)?;
             movements.push((AssetId::Native(CHAIN), native));
-        } else if let Some((_, first)) = jettons.first_mut() {
+        } else {
+            let (_, first) = &mut jettons[0];
             first.fee_nanogram = add_u64(first.fee_nanogram, tx.fee_nanogram)?;
         }
         movements
@@ -531,7 +524,7 @@ impl Reader<'_> {
             }
             Inbound::External | Inbound::None => (0, None),
         };
-        let mut outgoing_nanogram = 0u64;
+        let mut outgoing_nanogram = 0;
         let mut fee_nanogram = tx.fee_nanogram;
         for message in &tx.outbound {
             outgoing_nanogram = add_u64(outgoing_nanogram, message.value_nanogram)?;
@@ -552,9 +545,9 @@ impl Reader<'_> {
                 add_u64(fee_nanogram, outgoing_nanogram)?.saturating_sub(incoming_nanogram);
             (TxDirection::Incoming, 0)
         } else if outgoing_nanogram > incoming_nanogram {
-            (TxDirection::Outgoing, outgoing_nanogram.saturating_sub(incoming_nanogram))
+            (TxDirection::Outgoing, outgoing_nanogram - incoming_nanogram)
         } else {
-            (TxDirection::Incoming, incoming_nanogram.saturating_sub(outgoing_nanogram))
+            (TxDirection::Incoming, incoming_nanogram - outgoing_nanogram)
         };
         if counterparty.as_ref() == Some(self.owner) {
             direction = TxDirection::SelfTransfer;
@@ -743,8 +736,8 @@ mod tests {
         let rows = rows(include_str!("../tests/fixtures/native_bounces.json"));
         let send = rows[4].read(&owner).unwrap();
         for (sync_utime, is_kept) in [
-            (send.utime.saturating_add(RETURN_WINDOW_SECONDS), true),
-            (send.utime.saturating_add(RETURN_WINDOW_SECONDS).saturating_add(1), false),
+            (send.utime + RETURN_WINDOW_SECONDS, true),
+            (send.utime + RETURN_WINDOW_SECONDS + 1, false),
         ] {
             let reader = Reader { sync_utime, ..reader(&owner, &[]) };
             let mut returns = Returns::default();
@@ -939,7 +932,7 @@ mod tests {
         let excess = rows[0].read(&owner).unwrap();
         assert!(reader.wallet_tx(&excess, &mut returns).unwrap().is_empty());
         let mut funding = rows[4].read(&owner).unwrap();
-        funding.utime = excess.utime.saturating_sub(RETURN_WINDOW_SECONDS.saturating_add(1));
+        funding.utime = excess.utime - RETURN_WINDOW_SECONDS - 1;
         let [receipt, _] = reader.wallet_tx(&funding, &mut returns).unwrap().try_into().unwrap();
         assert_eq!(
             (receipt.txid.value(), receipt.direction),

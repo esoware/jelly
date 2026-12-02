@@ -148,11 +148,8 @@ fn warnings(plan: &Plan, facts: &Facts) -> Vec<TxWarning> {
 /// minutes from there.
 fn expiry(header: &Header) -> String {
     let window_secs = header.window_secs();
-    let (count, unit) = if window_secs < 60 {
-        (window_secs, "second")
-    } else {
-        (window_secs.saturating_div(60), "minute")
-    };
+    let (count, unit) =
+        if window_secs < 60 { (window_secs, "second") } else { (window_secs / 60, "minute") };
     let plural = if count == 1 { "" } else { "s" };
     format!("{count} {unit}{plural} after building")
 }
@@ -200,7 +197,7 @@ fn energy_charge(energy: &EnergyCost, params: &ChainParams) -> String {
 
 /// What the limit is and what it caps, at the current energy price.
 fn fee_limit(fee_limit_sun: u64, params: &ChainParams) -> String {
-    let ceiling = fee_limit_sun.checked_div(params.energy_price_sun.max(1)).unwrap_or_default();
+    let ceiling = fee_limit_sun / params.energy_price_sun.max(1);
     format!(
         "The fee limit is {}. It caps this call at {ceiling} energy at the current price and is \
          a ceiling, not a charge.",

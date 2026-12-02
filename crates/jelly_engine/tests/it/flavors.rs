@@ -5,7 +5,7 @@ use jelly_core::{
 };
 use jelly_engine::{PassphraseInput, test_util};
 
-use crate::common::{Fallible, Harness, PASSWORD, harness, secret};
+use crate::common::{Harness, PASSWORD, harness, secret};
 
 /// wallet-core's TWTheOpenNetwork.Address phrase, and the V4R2 wallet Trust Wallet shows
 /// for it at TON's default path.
@@ -18,7 +18,7 @@ const TRUST_V4R2: &str = "UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx";
 const TON_SEED: &str = "fancy carpet hello mandate penalty trial consider property top vicious exit rebuild tragic profit urban major total month holiday sudden rib gather media vicious";
 const TON_SEED_V4R2: &str = "UQCDM_QGggZ3qMa_f3lRPk4_qLDnLTqdi6OkMAV2NB9r5Wxy";
 
-async fn ton_wallet(harness: &Harness) -> Fallible<()> {
+async fn ton_wallet(harness: &Harness) {
     harness.builder.install(&[ChainId::Ton]);
     harness
         .engine
@@ -29,14 +29,14 @@ async fn ton_wallet(harness: &Harness) -> Fallible<()> {
             SecretText::new(TRUST_PHRASE.to_owned()),
             PassphraseInput::None,
         )
-        .await?;
-    Ok(())
+        .await
+        .expect("the wallet imports");
 }
 
 #[tokio::test]
 async fn a_ton_address_brings_in_the_wallet_versions_its_key_was_used_under() {
-    let harness = harness().await.unwrap();
-    ton_wallet(&harness).await.unwrap();
+    let harness = harness().await;
+    ton_wallet(&harness).await;
     let state = harness.builder.state(ChainId::Ton);
     state.used_addresses.lock().push(TRUST_V4R2.to_owned());
 
@@ -63,8 +63,8 @@ async fn a_ton_address_brings_in_the_wallet_versions_its_key_was_used_under() {
 
 #[tokio::test]
 async fn a_version_added_by_hand_takes_its_own_first_index_and_a_present_one_is_not_asked_about() {
-    let harness = harness().await.unwrap();
-    ton_wallet(&harness).await.unwrap();
+    let harness = harness().await;
+    ton_wallet(&harness).await;
     let state = harness.builder.state(ChainId::Ton);
     harness.engine.add_address(ChainId::Ton, None, None).await.unwrap();
     let by_hand =
@@ -77,8 +77,8 @@ async fn a_version_added_by_hand_takes_its_own_first_index_and_a_present_one_is_
 
 #[tokio::test]
 async fn a_ledger_path_holds_a_v4r2_wallet_added_by_hand() {
-    let harness = harness().await.unwrap();
-    ton_wallet(&harness).await.unwrap();
+    let harness = harness().await;
+    ton_wallet(&harness).await;
     let path = DerivationPath::new("m/44'/607'/0'/0'/0'/0'");
     let added = harness
         .engine
@@ -94,8 +94,8 @@ async fn a_ledger_path_holds_a_v4r2_wallet_added_by_hand() {
 
 #[tokio::test]
 async fn a_failed_probe_still_adds_the_address() {
-    let harness = harness().await.unwrap();
-    ton_wallet(&harness).await.unwrap();
+    let harness = harness().await;
+    ton_wallet(&harness).await;
     let state = harness.builder.state(ChainId::Ton);
     state.used_addresses.lock().push(TRUST_V4R2.to_owned());
     state.should_fail_probe.store(true, Ordering::SeqCst);
@@ -105,16 +105,16 @@ async fn a_failed_probe_still_adds_the_address() {
 
 #[tokio::test]
 async fn a_chain_without_an_adapter_adds_only_the_address_asked_for() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("offline").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("offline").await;
     let added = harness.engine.add_address(ChainId::Ton, None, None).await.unwrap();
     assert_eq!(harness.engine.list_addresses(Some(ChainId::Ton)).await.unwrap(), vec![added]);
 }
 
 #[tokio::test]
 async fn an_imported_ton_seed_brings_in_its_used_versions_and_its_key_goes_with_all_of_them() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("keys").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("keys").await;
     harness.builder.install(&[ChainId::Ton]);
     test_util::rebuild_adapters(&harness.engine).await.unwrap();
     let state = harness.builder.state(ChainId::Ton);

@@ -122,15 +122,15 @@ impl VaultFile {
         plaintext: Zeroizing<Vec<u8>>,
     ) -> Result<Self, VaultError> {
         let nonce = *random_bytes::<NONCE_LEN>()?;
-        let ciphertext = keys.cipher.seal(&nonce, &associated_data(wallet_id)?, plaintext)?;
-        Self::build(
+        let ciphertext = keys.cipher.seal(&nonce, &associated_data(wallet_id), plaintext);
+        Ok(Self::build(
             wallet_id,
             &keys.derivation,
             nonce,
             keys.commitment,
             ciphertext,
             keys.mac_key.expose_secret(),
-        )
+        ))
     }
 
     fn build(
@@ -140,7 +140,7 @@ impl VaultFile {
         commitment: [u8; COMMITMENT_LEN],
         ciphertext: Vec<u8>,
         mac_key: &[u8; KEY_LEN],
-    ) -> Result<Self, VaultError> {
+    ) -> Self {
         let Derivation { kdf_params, kdf_salt, hkdf_salt } = *derivation;
         let mut file = Self {
             magic: MAGIC.to_owned(),
@@ -160,8 +160,8 @@ impl VaultFile {
             ciphertext,
             header_tag: [0u8; MAC_LEN],
         };
-        file.stamp(mac_key)?;
-        Ok(file)
+        file.stamp(mac_key);
+        file
     }
 
     pub(crate) const fn derivation(&self) -> Derivation {
@@ -175,18 +175,17 @@ impl VaultFile {
     /// Only after the commitment check, so a failure here means corruption.
     pub(crate) fn open(&self, cipher: &SessionCipher) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         cipher
-            .open(&self.aead.nonce, &associated_data(&self.wallet_id)?, &self.ciphertext)
+            .open(&self.aead.nonce, &associated_data(&self.wallet_id), &self.ciphertext)
             .ok_or_else(|| VaultError::corrupt("the ciphertext doesn't open under a proven key"))
     }
 
-    pub(crate) fn stamp(&mut self, mac_key: &[u8; KEY_LEN]) -> Result<(), VaultError> {
-        self.header_tag = self.mac(mac_key)?.finish();
-        Ok(())
+    pub(crate) fn stamp(&mut self, mac_key: &[u8; KEY_LEN]) {
+        self.header_tag = self.mac(mac_key).finish();
     }
 
     /// Password-independent, and always called before the commitment check.
     pub(crate) fn verify_integrity(&self, mac_key: &[u8; KEY_LEN]) -> Result<(), VaultError> {
-        if self.mac(mac_key)?.verify(&self.header_tag) {
+        if self.mac(mac_key).verify(&self.header_tag) {
             Ok(())
         } else {
             Err(VaultError::corrupt("the header integrity tag doesn't verify"))
@@ -194,25 +193,25 @@ impl VaultFile {
     }
 
     /// Covers every field except `header_tag` itself.
-    fn mac(&self, mac_key: &[u8; KEY_LEN]) -> Result<HeaderMac, VaultError> {
-        let mut mac = HeaderMac::new(mac_key)?;
+    fn mac(&self, mac_key: &[u8; KEY_LEN]) -> HeaderMac {
+        let mut mac = HeaderMac::new(mac_key);
         mac.update(MAC_DOMAIN);
-        mac.update_field(self.magic.as_bytes())?;
+        mac.update_field(self.magic.as_bytes());
         mac.update(&self.format_version.to_le_bytes());
-        mac.update_field(self.wallet_id.as_bytes())?;
-        mac.update_field(self.kdf.algorithm.as_bytes())?;
+        mac.update_field(self.wallet_id.as_bytes());
+        mac.update_field(self.kdf.algorithm.as_bytes());
         mac.update(&self.kdf.version.to_le_bytes());
         mac.update(&self.kdf.m_cost_kib.to_le_bytes());
         mac.update(&self.kdf.t_cost.to_le_bytes());
         mac.update(&self.kdf.p_cost.to_le_bytes());
-        mac.update_field(&self.kdf.salt)?;
-        mac.update_field(self.hkdf.hash.as_bytes())?;
-        mac.update_field(&self.hkdf.salt)?;
-        mac.update_field(self.aead.algorithm.as_bytes())?;
-        mac.update_field(&self.aead.nonce)?;
-        mac.update_field(&self.commitment)?;
-        mac.update_field(&self.ciphertext)?;
-        Ok(mac)
+        mac.update_field(&self.kdf.salt);
+        mac.update_field(self.hkdf.hash.as_bytes());
+        mac.update_field(&self.hkdf.salt);
+        mac.update_field(self.aead.algorithm.as_bytes());
+        mac.update_field(&self.aead.nonce);
+        mac.update_field(&self.commitment);
+        mac.update_field(&self.ciphertext);
+        mac
     }
 
     /// Structural validation only. Touches no key.
@@ -246,21 +245,20 @@ impl VaultFile {
 
     /// Pretty-printed so the header stays readable to someone doing forensics
     /// on a backup.
-    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>, VaultError> {
-        serde_json::to_vec_pretty(self).map_err(|_| VaultError::internal("header encoding"))
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec_pretty(self).expect("a vault file always serializes")
     }
 }
 
 /// Binds the format version and the length-prefixed wallet id into the AEAD, so a
 /// ciphertext transplanted from another wallet's file is refused.
-fn associated_data(wallet_id: &str) -> Result<Vec<u8>, VaultError> {
-    let length = length_prefix(wallet_id.len())?;
-    Ok(<[&[u8]]>::concat(&[
+fn associated_data(wallet_id: &str) -> Vec<u8> {
+    <[&[u8]]>::concat(&[
         AAD_DOMAIN,
         &FORMAT_VERSION.to_le_bytes(),
-        &length,
+        &length_prefix(wallet_id.len()),
         wallet_id.as_bytes(),
-    ]))
+    ])
 }
 
 #[cfg(test)]
@@ -286,13 +284,12 @@ mod tests {
             vec![0x5e; 64],
             &MAC_KEY,
         )
-        .unwrap()
     }
 
     #[test]
     fn a_file_round_trips_through_json_and_verifies() {
         let file = sample();
-        let parsed = VaultFile::parse(&file.to_bytes().unwrap()).unwrap();
+        let parsed = VaultFile::parse(&file.to_bytes()).unwrap();
         parsed.verify_integrity(&MAC_KEY).unwrap();
         assert_eq!(parsed.magic, MAGIC);
         assert_eq!(parsed.format_version, FORMAT_VERSION);
@@ -308,7 +305,7 @@ mod tests {
     fn the_tag_ignores_json_formatting() {
         let file = sample();
         let compact = serde_json::to_vec(&file).unwrap();
-        assert_ne!(compact, file.to_bytes().unwrap());
+        assert_ne!(compact, file.to_bytes());
         VaultFile::parse(&compact).unwrap().verify_integrity(&MAC_KEY).unwrap();
     }
 
@@ -322,9 +319,9 @@ mod tests {
             ("wallet_id", |file| file.wallet_id.push('x')),
             ("kdf.algorithm", |file| file.kdf.algorithm.push('x')),
             ("kdf.version", |file| file.kdf.version = 0x10),
-            ("kdf.m_cost_kib", |file| file.kdf.m_cost_kib = file.kdf.m_cost_kib.saturating_add(1)),
-            ("kdf.t_cost", |file| file.kdf.t_cost = file.kdf.t_cost.saturating_add(1)),
-            ("kdf.p_cost", |file| file.kdf.p_cost = file.kdf.p_cost.saturating_add(1)),
+            ("kdf.m_cost_kib", |file| file.kdf.m_cost_kib += 1),
+            ("kdf.t_cost", |file| file.kdf.t_cost += 1),
+            ("kdf.p_cost", |file| file.kdf.p_cost += 1),
             ("kdf.salt", |file| file.kdf.salt[0] ^= 0xff),
             ("hkdf.hash", |file| file.hkdf.hash.push('x')),
             ("hkdf.salt", |file| file.hkdf.salt[0] ^= 0xff),
@@ -340,7 +337,7 @@ mod tests {
                 matches!(file.verify_integrity(&MAC_KEY), Err(VaultError::Corrupt { .. })),
                 "mutating {name} must fail the integrity check"
             );
-            file.stamp(&MAC_KEY).unwrap();
+            file.stamp(&MAC_KEY);
             file.verify_integrity(&MAC_KEY).unwrap();
         }
     }
@@ -384,32 +381,26 @@ mod tests {
             let mut file = sample();
             mutate(&mut file);
             assert!(
-                matches!(
-                    VaultFile::parse(&file.to_bytes().unwrap()),
-                    Err(VaultError::Corrupt { .. })
-                ),
+                matches!(VaultFile::parse(&file.to_bytes()), Err(VaultError::Corrupt { .. })),
                 "{name} must be rejected"
             );
         }
 
         let mut file = sample();
         file.ciphertext.truncate(4);
-        assert!(matches!(
-            VaultFile::parse(&file.to_bytes().unwrap()),
-            Err(VaultError::Corrupt { .. })
-        ));
+        assert!(matches!(VaultFile::parse(&file.to_bytes()), Err(VaultError::Corrupt { .. })));
 
         let mut file = sample();
         file.format_version = 99;
         assert!(matches!(
-            VaultFile::parse(&file.to_bytes().unwrap()),
+            VaultFile::parse(&file.to_bytes()),
             Err(VaultError::UnsupportedVersion { found: 99, supported: FORMAT_VERSION })
         ));
     }
 
     #[test]
     fn parse_rejects_hex_fields_of_the_wrong_width() {
-        let bytes = sample().to_bytes().unwrap();
+        let bytes = sample().to_bytes();
         for (pointer, length) in [
             ("/kdf/salt", KDF_SALT_LEN),
             ("/hkdf/salt", HKDF_SALT_LEN),
@@ -431,8 +422,7 @@ mod tests {
 
     #[test]
     fn parse_rejects_unknown_fields() {
-        let mut json: serde_json::Value =
-            serde_json::from_slice(&sample().to_bytes().unwrap()).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&sample().to_bytes()).unwrap();
         json.as_object_mut().unwrap().insert(String::from("extra"), serde_json::Value::Null);
         assert!(matches!(
             VaultFile::parse(&serde_json::to_vec(&json).unwrap()),
@@ -451,7 +441,7 @@ mod tests {
             file.kdf.m_cost_kib = params.m_cost_kib();
             file.kdf.t_cost = params.t_cost();
             file.kdf.p_cost = params.p_cost();
-            match VaultFile::parse(&file.to_bytes().unwrap()) {
+            match VaultFile::parse(&file.to_bytes()) {
                 Err(VaultError::WeakKdfParams { field: got }) => assert_eq!(got, field),
                 other => panic!("expected weak parameters for {field}, got {other:?}"),
             }
@@ -460,9 +450,9 @@ mod tests {
 
     #[test]
     fn the_aad_opens_with_its_domain_and_binds_the_wallet_id() {
-        assert_ne!(associated_data("ab").unwrap(), associated_data("ba").unwrap());
-        assert_ne!(associated_data("abc").unwrap(), associated_data("ab").unwrap());
-        assert!(associated_data("").unwrap().starts_with(AAD_DOMAIN));
+        assert_ne!(associated_data("ab"), associated_data("ba"));
+        assert_ne!(associated_data("abc"), associated_data("ab"));
+        assert!(associated_data("").starts_with(AAD_DOMAIN));
     }
 
     /// Editing any of these bricks every existing vault.

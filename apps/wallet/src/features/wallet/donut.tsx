@@ -136,12 +136,12 @@ function blendSectors(
   for (const sector of to) {
     const at = fromIndex.get(sector.key)
     if (at !== undefined) {
-      const longest = runs
-        .filter((run) => run.at < at)
-        .reduce<readonly string[]>(
-          (best, run) => (run.keys.length > best.length ? run.keys : best),
-          [],
-        )
+      let longest: readonly string[] = []
+      for (const run of runs) {
+        if (run.at < at && run.keys.length > longest.length) {
+          longest = run.keys
+        }
+      }
       const keys = [...longest, sector.key]
       runs.push({ at, keys })
       if (keys.length > matched.length) {

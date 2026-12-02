@@ -2,8 +2,8 @@ use jelly_core::{Amount, DecimalError, FeeRate};
 use proptest::{prelude::*, test_runner::RngSeed};
 use serde::Deserialize;
 
-const U64_MAX: u128 = 18_446_744_073_709_551_615;
-const U64_MAX_PLUS_ONE: u128 = 18_446_744_073_709_551_616;
+const U64_MAX: u128 = u64::MAX as u128;
+const U64_MAX_PLUS_ONE: u128 = U64_MAX + 1;
 
 const PROPERTY_SEED: u64 = 20_261_021;
 
@@ -64,7 +64,6 @@ impl ExpectedError {
     }
 }
 
-#[expect(clippy::expect_used, reason = "test helper")]
 fn vectors() -> Vectors {
     serde_json::from_str(VECTORS_JSON).expect("the vector file parses")
 }
@@ -166,11 +165,6 @@ mod arithmetic {
         assert_eq!(two.checked_sub(three), None);
         assert_eq!(two.saturating_sub(three), Amount::ZERO);
         assert_eq!(three.checked_sub(two), Some(Amount::from_base_units(1)));
-    }
-
-    #[test]
-    fn saturating_add_stops_at_the_maximum() {
-        assert_eq!(Amount::MAX.saturating_add(Amount::from_base_units(1)), Amount::MAX);
     }
 
     #[test]

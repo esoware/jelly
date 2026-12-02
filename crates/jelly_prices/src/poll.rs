@@ -133,7 +133,7 @@ impl PricePoller {
             outcome,
             quoted: quotes.accepted.len(),
             rejected: quotes.rejected.len(),
-            missing: asked.saturating_sub(quotes.accepted.len()),
+            missing: asked - quotes.accepted.len(),
             rated: quotes.rates.len(),
             unrated: quotes.unrated.len(),
             moved: published.moved,
@@ -419,7 +419,7 @@ mod tests {
         );
         let book = harness.feed.subscribe().borrow().clone();
         let usd = book.usd_prices().get(&BTC).expect("a dollar price");
-        assert_eq!(usd.as_of_unix_secs, harness.started_unix_secs.saturating_add(60));
+        assert_eq!(usd.as_of_unix_secs, harness.started_unix_secs + 60);
     }
 
     #[tokio::test]
@@ -494,7 +494,7 @@ mod tests {
         assert!(watcher.has_changed().expect("the feed is alive"), "the age of a price is news");
         let refreshed =
             watcher.borrow_and_update().snapshot().get(BTC).map(|record| record.as_of_unix_secs);
-        assert_eq!(refreshed, Some(harness.started_unix_secs.saturating_add(60)));
+        assert_eq!(refreshed, Some(harness.started_unix_secs + 60));
 
         dial.set("2.0");
         harness.clock.advance(Duration::from_secs(60));
@@ -610,7 +610,7 @@ mod tests {
         let mut harness = harness(ScriptedFetch::new(dial.script()));
         harness.poller.poll_once().await;
 
-        let corrected_millis = FakeClock::DEFAULT_UNIX_MILLIS.saturating_sub(3_600_000);
+        let corrected_millis = FakeClock::DEFAULT_UNIX_MILLIS - 3_600_000;
         harness.clock.set_unix_millis(corrected_millis);
         dial.set("2.0");
         let report = harness.poller.poll_once().await;
@@ -649,7 +649,7 @@ mod tests {
         }
         assert_eq!(fetch.count(), 2, "the second pass was not sent");
 
-        let resting_for = DISCARD_AFTER.saturating_add(Duration::from_hours(1));
+        let resting_for = DISCARD_AFTER + Duration::from_hours(1);
         clock.advance(resting_for);
         advance(resting_for).await;
         for _ in 0..8u8 {
@@ -699,7 +699,7 @@ mod tests {
 
         switch.send_replace(true);
         watcher.wait_for(|book| !book.snapshot().is_empty()).await.expect("the feed is alive");
-        assert_eq!(fetch.count(), sent.saturating_add(1), "switching on polls at once");
+        assert_eq!(fetch.count(), sent + 1, "switching on polls at once");
 
         drop(switch);
         task.await.expect("the task ends when the switch is dropped");

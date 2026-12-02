@@ -145,11 +145,11 @@ impl OriginShare {
     pub(crate) const NONE: Self = Self { percent: 0, limit: 0, available: 0 };
 
     fn of(self, needed: u64) -> u64 {
-        let share = u128::from(needed)
-            .saturating_mul(u128::from(self.percent.min(100)))
-            .checked_div(100)
-            .unwrap_or_default();
-        u64::try_from(share).unwrap_or(u64::MAX).min(self.limit).min(self.available)
+        let share = u128::from(needed) * u128::from(self.percent.min(100)) / 100;
+        u64::try_from(share)
+            .expect("at most 100 percent of a u64")
+            .min(self.limit)
+            .min(self.available)
     }
 }
 
@@ -175,7 +175,7 @@ fn energy_cost(
 ) -> Result<EnergyCost, TronError> {
     let from_origin = origin.of(reading.needed);
     let available = resources.energy();
-    let shortfall = reading.needed.saturating_sub(from_origin).saturating_sub(available);
+    let shortfall = (reading.needed - from_origin).saturating_sub(available);
     Ok(EnergyCost {
         needed: reading.needed,
         penalty: reading.penalty,
@@ -255,19 +255,16 @@ pub(crate) fn suggested_fee_limit(
     energy_needed: u64,
     params: &ChainParams,
 ) -> Result<u64, TronError> {
-    let scaled = u128::from(energy_needed)
-        .checked_mul(u128::from(params.energy_price_sun))
-        .ok_or(TronError::Overflow { what: "a suggested fee limit" })
-        .and_then(with_margin)?;
+    let scaled = with_margin(u128::from(energy_needed) * u128::from(params.energy_price_sun))?;
     let floored = scaled.max(u128::from(MIN_FEE_LIMIT_SUN));
     let capped = floored.min(u128::from(params.max_fee_limit_sun));
-    Ok(u64::try_from(capped).unwrap_or(params.max_fee_limit_sun))
+    Ok(u64::try_from(capped).expect("capped at a u64"))
 }
 
 /// `value` and [`ENERGY_MARGIN_PERCENT`] more, rounded up.
 fn with_margin(value: u128) -> Result<u128, TronError> {
     value
-        .checked_mul(u128::from(100u64.saturating_add(ENERGY_MARGIN_PERCENT)))
+        .checked_mul(u128::from(100 + ENERGY_MARGIN_PERCENT))
         .map(|scaled| scaled.div_ceil(100))
         .ok_or(TronError::Overflow { what: "an energy margin" })
 }

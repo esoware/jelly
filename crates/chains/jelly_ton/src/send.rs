@@ -61,11 +61,8 @@ impl Sender<'_> {
             transfer,
         };
         let estimate_nanogram = client.estimate_fee_nanogram(&payment).await?;
-        payment.fee_nanogram = estimate_nanogram
-            .checked_mul(12)
-            .and_then(|fee| fee.checked_div(10))
-            .and_then(|fee| fee.checked_add(1_000))
-            .ok_or(TonError::Protocol)?;
+        payment.fee_nanogram =
+            estimate_nanogram.checked_mul(12).ok_or(TonError::Protocol)? / 10 + 1_000;
         if estimate_nanogram == 0 || payment.fee_nanogram > MAX_FEE_NANOGRAM {
             return Err(TonError::Invalid(
                 "The TON fee estimate is not reasonable. Try again later.",
@@ -119,8 +116,8 @@ pub(crate) async fn resolve(
     let account = client.account(&source.address, tip).await?;
     let now_unix_secs = clock.now_secs()?;
     let sync_unix_secs = i64::from(account.sync_utime);
-    if now_unix_secs.saturating_sub(sync_unix_secs) > MAX_NODE_LAG_SECONDS
-        || sync_unix_secs.saturating_sub(now_unix_secs) > MAX_NODE_LEAD_SECONDS
+    if now_unix_secs - sync_unix_secs > MAX_NODE_LAG_SECONDS
+        || sync_unix_secs - now_unix_secs > MAX_NODE_LEAD_SECONDS
     {
         return Err(TonError::Invalid("The TON node is not up to date. Try again shortly."));
     }
@@ -206,7 +203,7 @@ async fn native_payment(
         .checked_add(payment.fee_nanogram)
         .ok_or(TonError::Internal("a Gram payment total overflowed"))?;
     if amount_nanogram == 0 || needed_nanogram > balance_nanogram {
-        return Err(funds(needed_nanogram.max(payment.fee_nanogram.saturating_add(1))));
+        return Err(funds(needed_nanogram.max(payment.fee_nanogram + 1)));
     }
     Ok(payment)
 }
@@ -261,7 +258,7 @@ async fn jetton_payment(
             },
         )
         .await?;
-    let needed_nanogram = payment.cost_nanogram()?;
+    let needed_nanogram = payment.cost_nanogram();
     if needed_nanogram > sender.balance_nanogram {
         return Err(TonError::Funds {
             asset: AssetId::Native(CHAIN),

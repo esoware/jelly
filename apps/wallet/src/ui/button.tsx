@@ -52,6 +52,7 @@ export function Button({
   ...props
 }: ButtonProps) {
   const spinnerSize = SPINNER_SIZES[size]
+  // oxlint-disable-next-line react/no-react-children -- the spinner takes the icon child's place
   const nodes = Children.toArray(children)
   const iconIndex = nodes.findIndex((node) => isValidElement(node) && node.type === Icon)
   const loadingChildren =

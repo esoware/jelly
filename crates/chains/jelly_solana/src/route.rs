@@ -10,7 +10,6 @@ use spl_token_2022_interface::extension::transfer_fee::instruction::transfer_che
 use spl_token_interface::instruction::transfer_checked;
 
 use crate::config::NATIVE;
-use crate::error::SolanaError;
 use crate::fee::ComputeUnits;
 use crate::token::SolanaToken;
 
@@ -104,7 +103,7 @@ impl Route {
         amount: u64,
         units: ComputeUnits,
         micro_lamports_per_unit: u64,
-    ) -> Result<Vec<Instruction>, SolanaError> {
+    ) -> Vec<Instruction> {
         let mut instructions = Vec::with_capacity(4);
         instructions.push(ComputeBudgetInstruction::set_compute_unit_limit(units.limit()));
         instructions
@@ -151,11 +150,11 @@ impl Route {
                         token.decimals(),
                     )
                 }
-                .map_err(|_| SolanaError::Encode { what: "token transfer" })?;
+                .expect("a carried token names its own token program");
                 instructions.push(transfer);
             }
         }
-        Ok(instructions)
+        instructions
     }
 
     /// A v0 message even with no address lookup tables, because a legacy message
@@ -166,11 +165,11 @@ impl Route {
         units: ComputeUnits,
         micro_lamports_per_unit: u64,
         blockhash: Hash,
-    ) -> Result<VersionedMessage, SolanaError> {
-        let instructions = self.instructions(amount, units, micro_lamports_per_unit)?;
+    ) -> VersionedMessage {
+        let instructions = self.instructions(amount, units, micro_lamports_per_unit);
         let message = v0::Message::try_compile(&self.payer, &instructions, &[], blockhash)
-            .map_err(SolanaError::Compile)?;
-        Ok(VersionedMessage::V0(message))
+            .expect("a transfer names a handful of accounts and no lookup tables");
+        VersionedMessage::V0(message)
     }
 }
 
@@ -202,7 +201,7 @@ mod tests {
     use crate::program;
 
     fn units(limit: u32) -> ComputeUnits {
-        ComputeUnits::new(limit, UnitSource::Simulated).expect("a limit")
+        ComputeUnits::new(limit, UnitSource::Simulated)
     }
 
     #[test]
@@ -211,7 +210,7 @@ mod tests {
         assert!(!route.is_account_creation(), "a native transfer never creates a token account");
         assert_eq!(route.writable_accounts(), vec![OWNER.to_string(), PEER.to_string()]);
         assert_eq!(route.shape(), Shape { kind: TransferKind::Native, is_account_creation: false });
-        assert_eq!(route.instructions(1, units(500), 0).expect("instructions").len(), 3);
+        assert_eq!(route.instructions(1, units(500), 0).len(), 3);
     }
 
     /// A route assumes the destination is missing until told otherwise, because an
@@ -223,11 +222,11 @@ mod tests {
         assert_eq!(writable.len(), 3);
         assert!(!writable.contains(&PEER.to_string()), "{writable:?}");
         assert_eq!(route.shape(), Shape { kind: TransferKind::Token, is_account_creation: true });
-        let instructions = route.instructions(1, units(500), 0).expect("instructions");
+        let instructions = route.instructions(1, units(500), 0);
         assert_eq!(instructions.len(), 4, "creation is included");
 
         route.has_destination_account = true;
-        assert_eq!(route.instructions(1, units(500), 0).expect("instructions").len(), 3);
+        assert_eq!(route.instructions(1, units(500), 0).len(), 3);
         assert_eq!(route.shape(), Shape { kind: TransferKind::Token, is_account_creation: false });
     }
 
@@ -242,7 +241,7 @@ mod tests {
         assert_ne!(route.shape(), Route::token(OWNER, PEER, usdc()).shape());
         for has_destination in [false, true] {
             route.has_destination_account = has_destination;
-            let instructions = route.instructions(2_500_000, units(80_000), 0).unwrap();
+            let instructions = route.instructions(2_500_000, units(80_000), 0);
             let transfer = instructions.last().unwrap();
             assert_eq!(transfer.program_id, token.program());
             assert!(matches!(
@@ -260,7 +259,7 @@ mod tests {
             assert_eq!(transfer.accounts[0].pubkey, token.account_of(&OWNER));
             assert_eq!(transfer.accounts[2].pubkey, token.account_of(&PEER));
             assert_eq!(instructions.len(), if has_destination { 3 } else { 4 });
-            let message = route.compile(2_500_000, units(80_000), 0, Hash::default()).unwrap();
+            let message = route.compile(2_500_000, units(80_000), 0, Hash::default());
             let VersionedMessage::V0(message) = message else { panic!("a v0 message") };
             let decoded = program::decode_message(&message);
             let last = decoded.last().unwrap();
@@ -273,8 +272,8 @@ mod tests {
     #[test]
     fn the_compute_budget_instructions_are_there_at_any_price() {
         let route = Route::native(OWNER, PEER);
-        for price in [0u64, 1, u64::MAX] {
-            let instructions = route.instructions(1, units(500), price).expect("instructions");
+        for price in [0, 1, u64::MAX] {
+            let instructions = route.instructions(1, units(500), price);
             assert_eq!(instructions.len(), 3, "{price}");
             let programs: Vec<Pubkey> = instructions.iter().map(|entry| entry.program_id).collect();
             assert_eq!(

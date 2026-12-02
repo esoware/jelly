@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use jelly_core::{
     Amount, AssetId, ChainId, CoreError, TxDetection, TxDirection, TxOutcome, confirmations,
 };
-use jelly_store::{PageCursor, TxFilter, TxGroup, TxGroupFilter, TxMember, TxRow};
+use jelly_store::{PageCursor, StoreError, TxFilter, TxGroup, TxGroupFilter, TxMember, TxRow};
 use serde::{Deserialize, Serialize};
 
 use crate::WalletEngine;
@@ -118,7 +118,8 @@ impl WalletEngine {
         // The session is published before its adapters are built, and the board has
         // no heights until then, so a read in that gap counts from the stored ones.
         let is_mined_without_tip = entries.iter().any(|entry| {
-            entry.lead().is_some_and(|row| row.height.is_some() && !tips.contains_key(&row.chain))
+            let lead = entry.lead();
+            lead.height.is_some() && !tips.contains_key(&lead.chain)
         });
         if is_mined_without_tip {
             for state in self.inner.store.list_chain_states(wallet_id).await? {
@@ -128,7 +129,10 @@ impl WalletEngine {
             }
         }
         Ok(TxPage {
-            rows: entries.into_iter().filter_map(|entry| entry.into_entry(&tips)).collect(),
+            rows: entries
+                .into_iter()
+                .map(|entry| entry.into_entry(&tips))
+                .collect::<Result<_, _>>()?,
             next_cursor: next_cursor.map(PageCursor::token),
         })
     }
@@ -141,16 +145,16 @@ enum Entry {
 }
 
 impl Entry {
-    fn lead(&self) -> Option<&TxRow> {
+    fn lead(&self) -> &TxRow {
         match *self {
-            Self::Row(ref row) => Some(row),
-            Self::Group(ref group) => group.members.first().map(|member| &member.row),
+            Self::Row(ref row) => row,
+            Self::Group(ref group) => &group.members[0].row,
         }
     }
 
-    fn into_entry(self, tips: &BTreeMap<ChainId, u64>) -> Option<TxEntry> {
+    fn into_entry(self, tips: &BTreeMap<ChainId, u64>) -> Result<TxEntry, StoreError> {
         match self {
-            Self::Row(row) => Some(entry_of_row(row, tips)),
+            Self::Row(row) => Ok(entry_of_row(row, tips)),
             Self::Group(group) => entry_of_group(group, tips),
         }
     }
@@ -186,21 +190,25 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
 ///
 /// Every row that spent records what it sent away and every row that only received
 /// records what arrived, so what reached others is the first total less the second.
-fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Option<TxEntry> {
+fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEntry, StoreError> {
     let TxGroup { direction, members } = group;
-    let lead = &members.first()?.row;
+    let lead = &members[0].row;
+    let overflow = || StoreError::Overflow { entity: "transaction", column: "amount" };
     let is = |member: &&TxMember, wanted: TxDirection| member.row.direction == wanted;
     let total = |wanted: TxDirection| {
-        members
-            .iter()
-            .filter(|member| is(member, wanted))
-            .fold(Amount::ZERO, |sum, member| sum.saturating_add(member.row.amount))
+        Amount::checked_sum(
+            members.iter().filter(|member| is(member, wanted)).map(|member| member.row.amount),
+        )
+        .ok_or_else(overflow)
     };
-    let sent = total(TxDirection::Outgoing);
-    let arrived = total(TxDirection::Incoming);
-    let returned = total(TxDirection::SelfTransfer);
+    let sent = total(TxDirection::Outgoing)?;
+    let arrived = total(TxDirection::Incoming)?;
+    let returned = total(TxDirection::SelfTransfer)?;
     let amount = match direction {
-        TxDirection::SelfTransfer if arrived.is_zero() => sent.saturating_add(returned),
+        TxDirection::SelfTransfer if arrived.is_zero() => {
+            sent.checked_add(returned).ok_or_else(overflow)?
+        }
+        // A contract can pay another of the wallet's addresses more than was sent.
         TxDirection::Outgoing => sent.saturating_sub(arrived),
         TxDirection::Incoming | TxDirection::SelfTransfer => arrived,
     };
@@ -243,13 +251,11 @@ fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Option<TxEnt
         members.iter().filter_map(|member| member.row.timestamp_unix_secs).min();
     let fee = members.iter().filter_map(|member| member.row.fee).max();
     // Each row's rent is what its own address paid, so they add up.
-    let rent = members
-        .iter()
-        .filter_map(|member| member.row.rent)
-        .reduce(Amount::saturating_add)
-        .filter(|rent| !rent.is_zero());
+    let rent = Amount::checked_sum(members.iter().filter_map(|member| member.row.rent))
+        .ok_or_else(overflow)?;
+    let rent = (!rent.is_zero()).then_some(rent);
     let pays_for = members.iter().find_map(|member| member.row.pays_for.clone());
-    Some(TxEntry {
+    Ok(TxEntry {
         txid: lead.txid.clone(),
         asset: lead.asset,
         sender_ids: ids(|direction| {
@@ -320,10 +326,25 @@ mod tests {
                 })
                 .collect();
             let group = TxGroup { direction: TxDirection::Outgoing, members };
-            entry_of_group(group, &tips)?.rent
+            entry_of_group(group, &tips).unwrap().rent
         };
         assert_eq!(rent_of_group([Some(0), None]), None);
         assert_eq!(rent_of_group([Some(3), Some(4)]), Some(Amount::from_base_units(7)));
+    }
+
+    #[test]
+    fn a_group_whose_amounts_overflow_is_an_error() {
+        let members = [1, 2]
+            .map(|address_id| TxMember {
+                row: TxRow { amount: Amount::MAX, ..row(address_id, None) },
+                is_counterparty_own: false,
+            })
+            .into();
+        let group = TxGroup { direction: TxDirection::Outgoing, members };
+        assert!(matches!(
+            entry_of_group(group, &BTreeMap::new()),
+            Err(StoreError::Overflow { .. })
+        ));
     }
 
     fn entry() -> TxEntry {

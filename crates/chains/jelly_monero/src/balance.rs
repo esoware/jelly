@@ -20,7 +20,10 @@ impl MoneroBalance {
         self.reserved
     }
 
+    /// Every unspent output counts toward the total and toward at most one of the others.
     pub const fn locked(self) -> Amount {
-        self.total.saturating_sub(self.spendable).saturating_sub(self.reserved)
+        Amount::from_base_units(
+            self.total.base_units() - self.spendable.base_units() - self.reserved.base_units(),
+        )
     }
 }

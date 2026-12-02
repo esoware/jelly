@@ -99,8 +99,7 @@ impl PriceBook {
             .chain(self.rates.values())
             .map(|dated| dated.as_of_unix_secs)
             .min()?;
-        let wait_secs =
-            oldest_unix_secs.saturating_sub(cutoff_unix_secs(now_unix_secs)).saturating_add(1);
+        let wait_secs = oldest_unix_secs - cutoff_unix_secs(now_unix_secs) + 1;
         Some(Duration::from_secs(u64::try_from(wait_secs).unwrap_or(0)))
     }
 
@@ -136,7 +135,7 @@ impl PriceBook {
         }
         let cutoff_unix_secs = cutoff_unix_secs(now_unix_secs);
         published.discarded = retain_since(&mut self.usd_prices, cutoff_unix_secs)
-            .saturating_add(retain_since(&mut self.rates, cutoff_unix_secs));
+            + retain_since(&mut self.rates, cutoff_unix_secs);
         published
     }
 }
@@ -162,8 +161,7 @@ impl PriceSnapshot {
         self.prices
             .binary_search_by_key(&asset, |record| record.asset)
             .ok()
-            .and_then(|at| self.prices.get(at))
-            .copied()
+            .map(|at| self.prices[at])
     }
 
     #[cfg(test)]
@@ -187,8 +185,8 @@ pub(crate) struct Published {
 impl Published {
     const fn tally(&mut self, applied: Applied) {
         match applied {
-            Applied::Moved => self.moved = self.moved.saturating_add(1),
-            Applied::Refreshed => self.refreshed = self.refreshed.saturating_add(1),
+            Applied::Moved => self.moved += 1,
+            Applied::Refreshed => self.refreshed += 1,
             Applied::Ignored => {}
         }
     }
@@ -226,12 +224,11 @@ fn apply<K: Ord>(entries: &mut BTreeMap<K, Dated>, key: K, dated: Dated) -> Appl
 
 /// A record quoted before this is too old to show.
 fn cutoff_unix_secs(now_unix_secs: i64) -> i64 {
-    let discard_after_secs = i64::try_from(DISCARD_AFTER.as_secs()).unwrap_or(i64::MAX);
-    now_unix_secs.saturating_sub(discard_after_secs)
+    now_unix_secs - i64::try_from(DISCARD_AFTER.as_secs()).expect("a day fits in an i64")
 }
 
 fn retain_since<K: Ord>(entries: &mut BTreeMap<K, Dated>, cutoff_unix_secs: i64) -> usize {
     let before = entries.len();
     entries.retain(|_, dated| dated.as_of_unix_secs >= cutoff_unix_secs);
-    before.saturating_sub(entries.len())
+    before - entries.len()
 }

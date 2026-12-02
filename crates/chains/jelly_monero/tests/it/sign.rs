@@ -11,7 +11,7 @@ use crate::common::{Harness, PRIMARY_ID, bytes32, config, watched};
 
 #[tokio::test]
 async fn a_signed_transaction_is_the_transaction_that_was_previewed() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
 
@@ -24,7 +24,7 @@ async fn a_signed_transaction_is_the_transaction_that_was_previewed() {
     let prefix = parsed.prefix();
     assert_eq!(prefix.inputs.len(), 1, "one input covers this amount");
     assert_eq!(prefix.outputs.len(), 2, "one payment and one change");
-    let Some(Input::ToKey { key_offsets, .. }) = prefix.inputs.first() else {
+    let Input::ToKey { key_offsets, .. } = &prefix.inputs[0] else {
         panic!("the input spends a ring");
     };
     assert_eq!(key_offsets.len(), 16, "a full ring at hardfork 16");
@@ -41,11 +41,11 @@ async fn a_signed_transaction_is_the_transaction_that_was_previewed() {
 
 #[tokio::test]
 async fn this_builds_key_image_derivation_agrees_with_upstreams_signing_path() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let unsigned = harness.adapter.build_tx(&harness.request(None)).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
 
-    let mut from_transaction = key_images(&signed).unwrap();
+    let mut from_transaction = key_images(&signed);
     from_transaction.sort_unstable();
     assert_eq!(from_transaction.len(), 2, "a sweep spends every unlocked output");
 
@@ -65,13 +65,11 @@ fn assert_refused_for(error: &ChainError, reason: &str) {
 
 #[tokio::test]
 async fn a_key_from_another_wallet_or_of_another_kind_cannot_sign() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
 
-    let mut other = bytes32(&harness.recorded.spend_key).unwrap();
-    if let Some(byte) = other.first_mut() {
-        *byte ^= 1;
-    }
+    let mut other = bytes32(&harness.recorded.spend_key);
+    other[0] ^= 1;
     let wrong_wallet = key_material_of(KeyKind::MoneroSpend, other.to_vec());
     assert_refused_for(
         &harness.adapter.sign_tx(&unsigned, from_ref(&wrong_wallet)).expect_err("wrong wallet"),
@@ -93,7 +91,7 @@ async fn a_key_from_another_wallet_or_of_another_kind_cannot_sign() {
 
 #[tokio::test]
 async fn a_payload_from_elsewhere_is_refused() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
 
     let foreign = UnsignedTx {
@@ -125,12 +123,11 @@ async fn a_payload_from_elsewhere_is_refused() {
 
 #[tokio::test]
 async fn a_ring_chosen_too_long_ago_is_refused_rather_than_signed() {
-    let harness =
-        Harness::with(MoneroConfig { max_payload_age_blocks: 2, ..config() }).await.unwrap();
+    let harness = Harness::with(MoneroConfig { max_payload_age_blocks: 2, ..config() }).await;
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     // The chain moves on, so the ring this payload carries is stale.
-    harness.node.set_tip(harness.tip.saturating_add(50));
-    harness.sync().await.unwrap();
+    harness.node.set_tip(harness.tip + 50);
+    harness.sync().await;
 
     let error = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).expect_err("stale");
     assert_eq!(error.code(), ErrorCode::Signing, "{error}");
@@ -145,8 +142,8 @@ async fn a_ring_chosen_too_long_ago_is_refused_rather_than_signed() {
 #[tokio::test]
 async fn a_send_from_a_subaddress_is_signed_with_the_key_the_wallet_holds_for_it() {
     const SUBADDRESS_ID: i64 = 8;
-    let harness = Harness::new().await.unwrap();
-    let subaddress = harness.account.address(0, 1).unwrap();
+    let harness = Harness::new().await;
+    let subaddress = harness.account.address(0, 1);
     harness
         .adapter
         .set_watch_set(&[
@@ -159,7 +156,7 @@ async fn a_send_from_a_subaddress_is_signed_with_the_key_the_wallet_holds_for_it
     request.from_address_ids = vec![SUBADDRESS_ID];
     let unsigned = harness.adapter.build_tx(&request).await.unwrap();
 
-    let keys = MoneroKeys::from_spend_bytes(&bytes32(&harness.recorded.spend_key).unwrap());
+    let keys = MoneroKeys::from_spend_bytes(&bytes32(&harness.recorded.spend_key));
     let row_key = keys.key_material_at(0, 1);
     let signed = harness.adapter.sign_tx(&unsigned, from_ref(&row_key));
     assert!(

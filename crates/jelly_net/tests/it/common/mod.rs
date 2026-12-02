@@ -139,20 +139,20 @@ pub(crate) fn endpoint(url: &str) -> Result<Endpoint, NetError> {
 
 /// A pool over `urls`, on a clock only a test moves and with pacing switched
 /// off so the walk is the only thing under test.
-pub(crate) fn harness(urls: &[&str]) -> Result<Harness, NetError> {
+pub(crate) fn harness(urls: &[&str]) -> Harness {
     harness_with(urls, PacerPolicy::UNTHROTTLED)
 }
 
-pub(crate) fn harness_with(urls: &[&str], pacing: PacerPolicy) -> Result<Harness, NetError> {
+pub(crate) fn harness_with(urls: &[&str], pacing: PacerPolicy) -> Harness {
     let clock = Arc::new(FakeClock::default());
     let runtime = NetRuntime::with_pacing(Arc::<FakeClock>::clone(&clock), pacing);
     let connector = Arc::new(FakeConnector::new(clock));
-    let endpoints: Result<Vec<Endpoint>, NetError> = urls.iter().map(|url| endpoint(url)).collect();
+    let endpoints = urls.iter().map(|url| endpoint(url).expect("a canonical url")).collect();
     let pool = runtime.pool(
         ChainId::Ethereum,
         Transport::HttpJsonrpc,
         Arc::<FakeConnector>::clone(&connector),
-        endpoints?,
+        endpoints,
     );
-    Ok(Harness { runtime, connector, pool })
+    Harness { runtime, connector, pool }
 }
