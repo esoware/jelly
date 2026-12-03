@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use jelly_core::duration_millis;
 
-use crate::poll::PassReport;
+use crate::feed::PassReport;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -58,7 +58,7 @@ mod tests {
     use std::iter::repeat_with;
 
     use super::*;
-    use crate::poll::PassOutcome;
+    use crate::feed::PassOutcome;
 
     fn answered() -> PassReport {
         PassReport { outcome: PassOutcome::Answered, quoted: 9, moved: 15, ..PassReport::default() }

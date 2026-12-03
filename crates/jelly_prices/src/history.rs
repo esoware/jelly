@@ -125,12 +125,12 @@ impl PriceHistoryLoader {
     }
 
     async fn load(&self, missing: &mut Vec<CandleRequest>) -> Option<Duration> {
-        let mut requests = JoinSet::new();
+        let mut in_flight = JoinSet::new();
         for request in &*missing {
             let request = request.clone();
             let fetch = Arc::clone(&self.fetch);
             let clock = Arc::clone(&self.clock);
-            requests.spawn(async move {
+            in_flight.spawn(async move {
                 let body = fetch.fetch_candles(&request).await?;
                 let now_unix_secs = clock.now_secs()?;
                 let candles = request.decode(&body, now_unix_secs)?;
@@ -140,7 +140,7 @@ impl PriceHistoryLoader {
 
         let mut loaded = Vec::new();
         let mut retry_after = None;
-        while let Some(answered) = requests.join_next().await {
+        while let Some(answered) = in_flight.join_next().await {
             match answered {
                 Ok(Ok(series)) => loaded.push(series),
                 Ok(Err(error)) => {
@@ -410,20 +410,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn history_waits_until_prices_are_enabled_and_loads_only_once() {
+    async fn history_waits_until_switched_on_and_loads_only_once() {
         let fetch = Arc::new(HistoryFetch::default());
         let (feed, loader) = loader_on(&fetch);
         let mut changes = feed.subscribe();
-        let (enabled, receiver) = watch::channel(false);
-        let task = tokio::spawn(loader.run(receiver));
+        let (switch, enabled) = watch::channel(false);
+        let task = tokio::spawn(loader.run(enabled));
         yield_now().await;
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), 0);
-        enabled.send_replace(true);
+        switch.send_replace(true);
         timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
 
         sleep(RETRY_DELAY * 4).await;
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count());
-        drop(enabled);
+        drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
     }
 
@@ -433,8 +433,8 @@ mod tests {
             Arc::new(HistoryFetch { btc_refusals: AtomicUsize::new(2), ..HistoryFetch::default() });
         let (feed, loader) = loader_on(&fetch);
         let mut changes = feed.subscribe();
-        let (enabled, receiver) = watch::channel(true);
-        let task = tokio::spawn(loader.run(receiver));
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(loader.run(enabled));
 
         let waited = RETRY_DELAY * 3;
         timeout(waited, changes.wait_for(is_complete)).await.unwrap().unwrap();
@@ -443,41 +443,41 @@ mod tests {
             market_count() + 2,
             "only the series that failed was asked for again"
         );
-        drop(enabled);
+        drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
-    async fn turning_prices_off_withdraws_the_history_and_turning_them_on_loads_it_again() {
+    async fn switching_off_withdraws_the_history_and_switching_on_loads_it_again() {
         let fetch = Arc::new(HistoryFetch::default());
         let (feed, loader) = loader_on(&fetch);
         let mut changes = feed.subscribe();
-        let (enabled, receiver) = watch::channel(true);
-        let task = tokio::spawn(loader.run(receiver));
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(loader.run(enabled));
         timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
 
-        enabled.send_replace(false);
+        switch.send_replace(false);
         let is_withdrawn = |history: &PriceHistory| *history == PriceHistory::default();
         timeout(Duration::from_secs(2), changes.wait_for(is_withdrawn)).await.unwrap().unwrap();
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count());
 
-        enabled.send_replace(true);
+        switch.send_replace(true);
         timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count() * 2);
-        drop(enabled);
+        drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
-    async fn disabling_prices_cancels_inflight_history_without_publishing_it() {
+    async fn switching_off_cancels_an_inflight_load_without_publishing_it() {
         let count = market_count();
         let fetch = Arc::new(HistoryFetch {
             barrier: Some(Barrier::new(count + 1)),
             ..HistoryFetch::default()
         });
         let (feed, loader) = loader_on(&fetch);
-        let (enabled, receiver) = watch::channel(true);
-        let task = tokio::spawn(loader.run(receiver));
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(loader.run(enabled));
         timeout(Duration::from_secs(2), async {
             while fetch.call_count.load(Ordering::SeqCst) < count {
                 yield_now().await;
@@ -485,9 +485,9 @@ mod tests {
         })
         .await
         .unwrap();
-        enabled.send_replace(false);
+        switch.send_replace(false);
         yield_now().await;
-        drop(enabled);
+        drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
         assert_eq!(feed.snapshot(), PriceHistory::default());
     }

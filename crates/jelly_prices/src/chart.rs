@@ -54,10 +54,9 @@ impl PriceCharts {
             return Err(PriceError::Absent);
         }
         let dollar_candles = self.candles(CandleRequest::asset(ticker, interval));
-        if currency == FiatCurrency::Usd {
+        let Some(rate) = RatePair::of(currency) else {
             return Ok(PriceChart { currency, candles: dollar_candles.await?.to_vec() });
-        }
-        let rate = RatePair::of(currency).ok_or(PriceError::Absent)?;
+        };
         let (prices, rates) =
             tokio::try_join!(dollar_candles, self.candles(CandleRequest::rate(rate, interval)))?;
         Ok(PriceChart { currency, candles: convert(&prices, &rates) })
@@ -70,7 +69,7 @@ impl PriceCharts {
         );
         let mut held = slot.lock().await;
         if let Some(fresh) =
-            held.as_ref().filter(|held| !held.fresh_until.is_expired(self.clock.as_ref()))
+            held.as_ref().filter(|cached| !cached.fresh_until.is_expired(self.clock.as_ref()))
         {
             return Ok(Arc::clone(&fresh.candles));
         }

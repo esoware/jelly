@@ -111,10 +111,14 @@ impl PriceBook {
             let per_dollar = Dated { value: rate.per_dollar, as_of_unix_secs: now_unix_secs };
             published.tally(apply(&mut self.rates, rate.currency, per_dollar));
         }
-        let cutoff_unix_secs = cutoff_unix_secs(now_unix_secs);
-        published.discarded = retain_since(&mut self.usd_prices, cutoff_unix_secs)
-            + retain_since(&mut self.rates, cutoff_unix_secs);
+        published.discarded = self.expire(now_unix_secs);
         published
+    }
+
+    pub(crate) fn expire(&mut self, now_unix_secs: i64) -> usize {
+        let cutoff_unix_secs = cutoff_unix_secs(now_unix_secs);
+        retain_since(&mut self.usd_prices, cutoff_unix_secs)
+            + retain_since(&mut self.rates, cutoff_unix_secs)
     }
 }
 
