@@ -154,17 +154,19 @@ jobs:
               run: |
                   arch=$(uname -m)
                   tools="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
-                  mkdir -p "$tools"
+                  linuxdeploy="linuxdeploy-07333c6-$arch/linuxdeploy-07333c6-$arch.AppImage"
+                  plugin="linuxdeploy-plugin-appimage-$arch/linuxdeploy-plugin-appimage.AppImage"
+                  mkdir -p "$tools/linuxdeploy-07333c6-$arch" "$tools/linuxdeploy-plugin-appimage-$arch"
                   cd "$tools"
                   curl -fsSL -o "AppRun-$arch" "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$arch"
-                  curl -fsSL -o "linuxdeploy-07333c6-$arch.AppImage" "https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy-07333c6/linuxdeploy-$arch.AppImage"
-                  curl -fsSL -o linuxdeploy-plugin-appimage.AppImage "$APPIMAGE_PLUGIN_URL"
+                  curl -fsSL -o "$linuxdeploy" "https://github.com/tauri-apps/binary-releases/releases/download/linuxdeploy-07333c6/linuxdeploy-$arch.AppImage"
+                  curl -fsSL -o "$plugin" "$APPIMAGE_PLUGIN_URL"
                   sha256sum --check --strict <<EOF
                   $APPRUN_SHA256  AppRun-$arch
-                  $LINUXDEPLOY_SHA256  linuxdeploy-07333c6-$arch.AppImage
-                  $APPIMAGE_PLUGIN_SHA256  linuxdeploy-plugin-appimage.AppImage
+                  $LINUXDEPLOY_SHA256  $linuxdeploy
+                  $APPIMAGE_PLUGIN_SHA256  $plugin
                   EOF
-                  chmod +x "AppRun-$arch" "linuxdeploy-07333c6-$arch.AppImage" linuxdeploy-plugin-appimage.AppImage
+                  chmod +x "AppRun-$arch" "$linuxdeploy" "$plugin"
 
             - name: Build
               shell: bash
@@ -174,12 +176,14 @@ jobs:
                   rustup target add "$TARGET"
                   just build --target "$TARGET" -- --locked
 
-            - name: Fail if Tauri fetched an AppImage tool that isn't pinned
+            # The deb and rpm bundles carry Tauri's GStreamer plugin, which Tauri checks against a hash it
+            # pins itself.
+            - name: Fail if Tauri fetched a tool that isn't pinned
               if: runner.os == 'Linux'
               run: |
                   arch=$(uname -m)
-                  expected="AppRun-$arch linuxdeploy-07333c6-$arch.AppImage linuxdeploy-plugin-appimage.AppImage linuxdeploy-plugin-gstreamer.sh linuxdeploy-plugin-gtk.sh"
-                  actual=$(LC_ALL=C ls "${XDG_CACHE_HOME:-$HOME/.cache}/tauri" | xargs)
+                  expected="AppRun-$arch gstreamer-1.0/$arch/libgsttauriasset.so linuxdeploy-07333c6-$arch/linuxdeploy-07333c6-$arch.AppImage linuxdeploy-plugin-appimage-$arch/linuxdeploy-plugin-appimage.AppImage"
+                  actual=$(cd "${XDG_CACHE_HOME:-$HOME/.cache}/tauri" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | xargs)
                   if [ "$actual" != "$expected" ]; then
                     echo "::error::Tauri's tool cache holds $actual. Pin the tools this Tauri version downloads."
                     exit 1
