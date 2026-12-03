@@ -30,7 +30,7 @@ async fn an_unusable_clock_stops_the_open() {
 }
 
 #[tokio::test]
-async fn a_fresh_file_is_stamped_and_journalled() {
+async fn a_fresh_file_is_stamped_and_journaled() {
     let harness = common::harness().await;
     assert_eq!(harness.recovered, Recovered::No);
     let closed = harness.close().await;

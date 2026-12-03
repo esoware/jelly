@@ -29,12 +29,6 @@ pub struct AssetTotal {
     pub amount: Amount,
 }
 
-impl From<jelly_store::AssetTotal> for AssetTotal {
-    fn from(total: jelly_store::AssetTotal) -> Self {
-        Self { asset: total.asset, amount: total.amount }
-    }
-}
-
 impl WalletEngine {
     pub async fn list_balances(&self) -> Result<Vec<BalanceRecord>, CoreError> {
         let session = self.require_session().await?;
@@ -45,6 +39,6 @@ impl WalletEngine {
     pub async fn list_balance_totals(&self) -> Result<Vec<AssetTotal>, CoreError> {
         let session = self.require_session().await?;
         let totals = self.inner.store.balance_totals(session.wallet_id()).await?;
-        Ok(totals.into_iter().map(AssetTotal::from).collect())
+        Ok(totals.into_iter().map(|(asset, amount)| AssetTotal { asset, amount }).collect())
     }
 }

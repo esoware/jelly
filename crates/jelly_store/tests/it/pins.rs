@@ -4,7 +4,7 @@ use jelly_store::PinRow;
 use crate::common;
 
 #[tokio::test]
-async fn a_host_keeps_one_pin_and_a_recorded_key_replaces_it() {
+async fn a_host_keeps_one_pin_in_lowercase_and_a_recorded_key_replaces_it() {
     let harness = common::harness().await;
     harness
         .store

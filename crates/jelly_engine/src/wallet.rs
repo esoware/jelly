@@ -227,7 +227,7 @@ impl WalletEngine {
     async fn allocate_wallet(&self, new: &NewWallet) -> Result<WalletRow, CoreError> {
         let mut skipped: Vec<i64> = Vec::new();
         let outcome = loop {
-            let row = match self.inner.store.create_wallet(new.clone()).await {
+            let row = match self.inner.store.insert_wallet(new.clone()).await {
                 Ok(row) => row,
                 Err(error) => break Err(CoreError::from(error)),
             };

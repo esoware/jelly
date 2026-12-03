@@ -42,7 +42,7 @@ fn map(row: &Row<'_>) -> Result<PinRow, StoreError> {
 
 impl Reader<'_> {
     pub(crate) fn list_pins(&self) -> Result<Vec<PinRow>, StoreError> {
-        sql::all(self.connection(), LIST, [], map)
+        sql::all(self.connection, LIST, [], map)
     }
 }
 
@@ -50,7 +50,7 @@ impl Writer<'_> {
     pub(crate) fn put_pin(&self, row: &PinRow) -> Result<(), StoreError> {
         let PinRow { chain, host, pin } = row;
         sql::run(
-            self.connection(),
+            self.connection,
             UPSERT,
             params![
                 chain.as_str(),

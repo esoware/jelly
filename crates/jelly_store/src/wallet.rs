@@ -126,19 +126,19 @@ fn map_state(row: &Row<'_>) -> Result<ChainStateRow, StoreError> {
 
 impl Reader<'_> {
     pub(crate) fn get_wallet(&self, wallet_id: i64) -> Result<WalletRow, StoreError> {
-        sql::optional(self.connection(), GET, params![wallet_id], map)?
+        sql::optional(self.connection, GET, params![wallet_id], map)?
             .ok_or_else(|| StoreError::not_found(WALLET, wallet_id))
     }
 
     pub(crate) fn list_wallets(&self) -> Result<Vec<WalletRow>, StoreError> {
-        sql::all(self.connection(), LIST, [], map)
+        sql::all(self.connection, LIST, [], map)
     }
 
     pub(crate) fn get_wallet_settings(
         &self,
         wallet_id: i64,
     ) -> Result<WalletSettingsRow, StoreError> {
-        sql::optional(self.connection(), GET_SETTINGS, params![wallet_id], map_settings)?
+        sql::optional(self.connection, GET_SETTINGS, params![wallet_id], map_settings)?
             .ok_or_else(|| StoreError::not_found(WALLET_SETTINGS, wallet_id))
     }
 
@@ -146,23 +146,23 @@ impl Reader<'_> {
         &self,
         wallet_id: i64,
     ) -> Result<Vec<ChainStateRow>, StoreError> {
-        sql::all(self.connection(), LIST_CHAIN_STATE, params![wallet_id], map_state)
+        sql::all(self.connection, LIST_CHAIN_STATE, params![wallet_id], map_state)
     }
 }
 
 impl Writer<'_> {
-    pub(crate) fn create_wallet(&self, new: &NewWallet) -> Result<WalletRow, StoreError> {
+    pub(crate) fn insert_wallet(&self, new: &NewWallet) -> Result<WalletRow, StoreError> {
         let NewWallet { name, color, passphrase_policy, account_index } = new;
         let wallet = sql::required(
-            self.connection(),
+            self.connection,
             INSERT,
-            params![name, color.as_str(), self.now_unix_secs()],
+            params![name, color.as_str(), self.now_unix_secs],
             map,
             "an insert returned no wallet",
         )
         .constrained(WALLET, "id")?;
         sql::run(
-            self.connection(),
+            self.connection,
             INSERT_SETTINGS,
             params![wallet.id, passphrase_policy.as_str(), i64::from(*account_index)],
         )
@@ -177,16 +177,16 @@ impl Writer<'_> {
         color: &WalletColor,
     ) -> Result<WalletRow, StoreError> {
         sql::optional(
-            self.connection(),
+            self.connection,
             UPDATE,
-            params![wallet_id, name, color.as_str(), self.now_unix_secs()],
+            params![wallet_id, name, color.as_str(), self.now_unix_secs],
             map,
         )?
         .ok_or_else(|| StoreError::not_found(WALLET, wallet_id))
     }
 
     pub(crate) fn delete_wallet(&self, wallet_id: i64) -> Result<(), StoreError> {
-        let removed = sql::run(self.connection(), DELETE, params![wallet_id])?;
+        let removed = sql::run(self.connection, DELETE, params![wallet_id])?;
         if removed == 0 {
             return Err(StoreError::not_found(WALLET, wallet_id));
         }
@@ -203,7 +203,7 @@ impl Writer<'_> {
             codec::optional_u64_to_db(patch.restore_height.value(), RESTORE_HEIGHT)?;
         let synced_height = codec::optional_u64_to_db(patch.synced_height.value(), SYNCED_HEIGHT)?;
         sql::run(
-            self.connection(),
+            self.connection,
             UPSERT_CHAIN_STATE,
             params![
                 wallet_id,

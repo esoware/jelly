@@ -91,12 +91,12 @@ impl Reader<'_> {
         wallet_id: i64,
         contact_id: i64,
     ) -> Result<ContactRow, StoreError> {
-        sql::optional(self.connection(), GET, params![wallet_id, contact_id], map)?
+        sql::optional(self.connection, GET, params![wallet_id, contact_id], map)?
             .ok_or_else(|| StoreError::not_found(CONTACT, contact_id))
     }
 
     pub(crate) fn list_contacts(&self, wallet_id: i64) -> Result<Vec<ContactRow>, StoreError> {
-        sql::all(self.connection(), LIST, params![wallet_id], map)
+        sql::all(self.connection, LIST, params![wallet_id], map)
     }
 }
 
@@ -104,9 +104,9 @@ impl Writer<'_> {
     pub(crate) fn insert_contact(&self, new: &NewContact) -> Result<ContactRow, StoreError> {
         let NewContact { wallet_id, chain, address, name, note } = new;
         sql::required(
-            self.connection(),
+            self.connection,
             INSERT,
-            params![wallet_id, chain.as_str(), address, name, note, self.now_unix_secs()],
+            params![wallet_id, chain.as_str(), address, name, note, self.now_unix_secs],
             map,
             "an insert returned no contact",
         )
@@ -122,7 +122,7 @@ impl Writer<'_> {
     ) -> Result<ContactRow, StoreError> {
         let ContactEdit { address, name, note } = edit;
         sql::optional(
-            self.connection(),
+            self.connection,
             UPDATE,
             params![wallet_id, contact_id, address, name, note],
             map,
@@ -132,7 +132,7 @@ impl Writer<'_> {
     }
 
     pub(crate) fn delete_contact(&self, wallet_id: i64, contact_id: i64) -> Result<(), StoreError> {
-        let removed = sql::run(self.connection(), DELETE, params![wallet_id, contact_id])?;
+        let removed = sql::run(self.connection, DELETE, params![wallet_id, contact_id])?;
         if removed == 0 {
             return Err(StoreError::not_found(CONTACT, contact_id));
         }

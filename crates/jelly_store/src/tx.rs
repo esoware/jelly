@@ -86,14 +86,14 @@ impl Writer<'_> {
             && record.detection == TxDetection::Full;
         let asset = record.asset.key();
         let is_known: bool = sql::required(
-            self.connection(),
+            self.connection,
             EXISTS,
             params![owner.chain.as_str(), record.txid.value(), owner.wallet_id, asset],
             |row| row.get(0).map_err(StoreError::from),
             "an existence check returned no row",
         )?;
         sql::run(
-            self.connection(),
+            self.connection,
             UPSERT,
             params![
                 owner.wallet_id,
@@ -111,7 +111,7 @@ impl Writer<'_> {
                 record.pays_for.as_ref().map(TxId::value),
                 height,
                 record.timestamp,
-                self.now_unix_secs(),
+                self.now_unix_secs,
                 is_mempool_sighting,
             ],
         )
@@ -125,7 +125,7 @@ impl Writer<'_> {
         };
         let dropped = match called {
             Some(token) => sql::run(
-                self.connection(),
+                self.connection,
                 DROP_REDUNDANT_NATIVE,
                 params![
                     record.txid.value(),
@@ -144,7 +144,7 @@ impl Writer<'_> {
 
     /// A reorg is chain-wide, so this clears every wallet's rows of `txid`.
     pub fn clear_tx_inclusion(&self, txid: &TxId) -> Result<(), StoreError> {
-        sql::run(self.connection(), CLEAR_INCLUSION, params![txid.chain().as_str(), txid.value()])?;
+        sql::run(self.connection, CLEAR_INCLUSION, params![txid.chain().as_str(), txid.value()])?;
         Ok(())
     }
 }

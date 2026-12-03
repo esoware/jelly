@@ -77,7 +77,7 @@ impl Reader<'_> {
     ) -> Result<Vec<T>, StoreError> {
         let address_ids = scopes.iter().filter_map(|scope| scope.address_id());
         let lists = params![json_array(address_ids), json_array(names)];
-        sql::all(self.connection(), LIST, lists, map)
+        sql::all(self.connection, LIST, lists, map)
     }
 }
 
@@ -107,9 +107,9 @@ impl Writer<'_> {
             scope.address_id().ok_or(StoreError::MissingReference { entity: SCAN_CURSOR })?;
         cursor.with_bytes(|bytes| {
             sql::run(
-                self.connection(),
+                self.connection,
                 UPSERT,
-                params![address_id, namespace, bytes, self.now_unix_secs()],
+                params![address_id, namespace, bytes, self.now_unix_secs],
             )
             .referring_to(ADDRESS, address_id)
         })?;
@@ -128,7 +128,7 @@ impl Writer<'_> {
             .filter(|stream| stream.is_reconstructible())
             .map(ScanStream::as_str);
         sql::run(
-            self.connection(),
+            self.connection,
             FORGET_SCANS,
             params![json_array(address_ids.iter().copied()), json_array(names)],
         )?;
