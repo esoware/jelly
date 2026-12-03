@@ -34,7 +34,6 @@ pub(crate) fn normalized_hash(address: &TonAddress, body: &ArcCell) -> Result<St
     Ok(hex::encode(builder.build()?.cell_hash().as_slice()))
 }
 
-/// Signs `payment`, refusing unless `approved` is its preview and `key` holds its wallet.
 pub(crate) fn sign(
     payment: &Payment,
     approved: &TxPreview,
@@ -42,7 +41,7 @@ pub(crate) fn sign(
 ) -> Result<SignedTx, TonError> {
     let mismatch =
         || TonError::Invalid("The TON payment does not match the approved preview or signing key.");
-    if *approved != preview::of(payment)? {
+    if *approved != preview::of(payment) {
         return Err(mismatch());
     }
     let signer = Ed25519Key::from_key_material(key)?;
@@ -51,18 +50,17 @@ pub(crate) fn sign(
     }
     let body = message::body(payment)?;
     let signature = signer.sign(body.cell_hash().as_slice());
-    let wallet = ton_wallet(&payment.pubkey, payment.version)?;
+    let wallet = ton_wallet(&payment.pubkey, payment.version);
     let signed = VersionHelper::sign_msg(wallet.version, &body, &signature)?.to_arc();
     let txid = normalized_hash(&wallet.address, &signed)?;
     let external = wallet.wrap_signed_body(Arc::unwrap_or_clone(signed), payment.is_deploy)?;
     Ok(SignedTx { txid: TxId::new(CHAIN, txid), raw: RawTx::from_bytes(external.to_boc(true)?) })
 }
 
-/// Checks that `signed.boc` is the signed external message of `payment`, which the caller
-/// has already validated, and that `signed.hash` is its normalized hash.
+/// Expects a validated `payment`.
 pub(crate) fn verify(payment: &Payment, signed: &SignedBoc) -> Result<(), TonError> {
     let cell = Cell::from_boc(&STANDARD.decode(&signed.boc).map_err(|_| MISMATCH)?)?;
-    let wallet = ton_wallet(&payment.pubkey, payment.version)?;
+    let wallet = ton_wallet(&payment.pubkey, payment.version);
     let external = Message::from_cell(&cell)?;
     let body = &external.body.value;
     let signature = signature_of(payment.version, body).ok_or(MISMATCH)?;
@@ -76,8 +74,6 @@ pub(crate) fn verify(payment: &Payment, signed: &SignedBoc) -> Result<(), TonErr
     Ok(())
 }
 
-/// The signature a signed body carries. V5R1 appends its 512 bits after the signed
-/// fields, and V3R2 and V4R2 put them first.
 fn signature_of(version: Version, signed: &Cell) -> Option<Vec<u8>> {
     let mut parser = signed.parser();
     match version {
@@ -130,8 +126,8 @@ mod tests {
         serde_json::from_str(include_str!("../tests/vectors/signing.json")).unwrap()
     }
 
-    /// The payment a vector signs. It attaches the vector's Gram even where Jelly would
-    /// attach another amount, so another wallet's reference vector still pins the layout.
+    /// Attaches the vector's Gram even where Jelly would attach another amount, so another
+    /// wallet's vector still pins the layout.
     fn payment(vector: &Vector, pubkey: [u8; 32]) -> Payment {
         let (to, transfer) = match vector.jetton {
             None => (
@@ -169,7 +165,6 @@ mod tests {
         }
     }
 
-    /// The vectors whose payment Jelly itself could build.
     fn own(key: &KeyMaterial, vector: &Vector) -> Option<Payment> {
         let payment = payment(vector, Ed25519Key::from_key_material(key).unwrap().public_bytes());
         payment.validate().is_ok().then_some(payment)
@@ -191,7 +186,7 @@ mod tests {
             let payment = payment(&vector, pubkey);
             let body = message::body(&payment).unwrap();
             let signature = signer.sign(body.cell_hash().as_slice());
-            let wallet = ton_wallet(&pubkey, payment.version).unwrap();
+            let wallet = ton_wallet(&pubkey, payment.version);
             let signed = VersionHelper::sign_msg(wallet.version, &body, &signature).unwrap();
             assert_eq!(signature_of(payment.version, &signed).unwrap(), signature);
             let external = wallet.wrap_signed_body(signed.clone(), payment.is_deploy).unwrap();
@@ -224,7 +219,7 @@ mod tests {
             let Some(payment) = own(&key, &vector) else {
                 continue;
             };
-            let signed = sign(&payment, &preview::of(&payment).unwrap(), &key).unwrap();
+            let signed = sign(&payment, &preview::of(&payment), &key).unwrap();
             assert_eq!(signed.txid.value(), vector.normalized_hash, "{}", vector.name);
             signed_count += 1;
         }
@@ -238,10 +233,9 @@ mod tests {
             let Some(payment) = own(&key, &vector) else {
                 continue;
             };
-            let signed =
-                SignedBoc::from(&sign(&payment, &preview::of(&payment).unwrap(), &key).unwrap());
+            let signed = SignedBoc::from(&sign(&payment, &preview::of(&payment), &key).unwrap());
             verify(&payment, &signed).unwrap();
-            let next = Payment { seqno: payment.seqno.checked_add(1).unwrap(), ..payment.clone() };
+            let next = Payment { seqno: payment.seqno + 1, ..payment.clone() };
             let rehashed = SignedBoc { hash: String::from("00"), boc: signed.boc.clone() };
             for (payment, signed) in [(&next, &signed), (&payment, &rehashed)] {
                 assert!(
@@ -260,7 +254,7 @@ mod tests {
             let Some(payment) = own(&key, &vector) else {
                 continue;
             };
-            let mut changed = preview::of(&payment).unwrap();
+            let mut changed = preview::of(&payment);
             changed.amount = Amount::from_base_units(42);
             let error = sign(&payment, &changed, &key).unwrap_err();
             assert!(

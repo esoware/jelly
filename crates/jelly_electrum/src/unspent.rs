@@ -3,15 +3,12 @@ use serde::{Deserialize, Deserializer};
 
 use crate::history::Confirmation;
 
-/// One entry of `blockchain.scripthash.listunspent`.
-///
-/// The value is only the server's claim. A caller about to spend must take the
-/// value and script from the funding transaction.
+/// `value` is only the server's claim. A spend takes the value and script from the
+/// funding transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unspent {
     pub outpoint: OutPoint,
     pub value: Amount,
-    /// `None` for an output that is still in the mempool.
     pub height: Option<u32>,
 }
 

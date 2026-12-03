@@ -5,7 +5,6 @@ use jelly_keypair::{
 };
 use zeroize::Zeroizing;
 
-/// The script types Electrum writes before a WIF, with a colon after them.
 const ELECTRUM_PREFIXES: [(&str, ScriptKind); 4] = [
     ("p2pkh", ScriptKind::P2pkh),
     ("p2wpkh", ScriptKind::P2wpkh),
@@ -13,20 +12,17 @@ const ELECTRUM_PREFIXES: [(&str, ScriptKind); 4] = [
     ("p2tr", ScriptKind::P2tr),
 ];
 
-/// How a chain writes a private key in wallet import format.
 #[derive(Debug, Clone, Copy)]
 pub struct WifFormat {
     pub version: u8,
-    /// Whether Electrum 3.0 wrote a segwit script type into this version byte, one above
-    /// it for P2WPKH and two above it for P2SH-P2WPKH. Electrum still reads those keys.
+    /// Electrum 3.0 wrote the script type into the version byte, one above it for P2WPKH
+    /// and two above it for P2SH-P2WPKH.
     pub has_script_offsets: bool,
-    /// The format's display name, as an error names it, such as `Bitcoin WIF key`.
+    /// Shown in errors, such as `Bitcoin WIF key`.
     pub name: &'static str,
 }
 
 impl WifFormat {
-    /// The format `input` is written in, read from its shape and version byte without
-    /// checking the secret it holds.
     pub(crate) fn recognize(self, input: &str) -> Option<&'static str> {
         let trimmed = input.trim();
         if is_secret_hex(trimmed) {
@@ -37,8 +33,6 @@ impl WifFormat {
         (prefix.is_none() || named.is_none()).then_some(self.name)
     }
 
-    /// Reads 32 bytes of hex, a WIF of this format, or a WIF behind one of Electrum's
-    /// script type prefixes, such as `p2wpkh:`.
     pub(crate) fn import(self, input: &str) -> Result<ImportedKey, KeyError> {
         let trimmed = input.trim();
         if let Some(secret) = decode_secret_hex(trimmed) {
@@ -61,13 +55,10 @@ impl WifFormat {
         Ok(ImportedKey { material: decoded.key.key_material(), named_script: prefix.or(named) })
     }
 
-    /// The key as a compressed WIF of this format.
     pub(crate) fn export(self, key: &Secp256k1Key) -> Zeroizing<String> {
         key.with_secret_bytes(|bytes| wif_encode(bytes, self.version))
     }
 
-    /// The script type `version` carries, or [`KeyError::UnknownFormat`] when the byte
-    /// isn't this format's.
     const fn script_of(self, version: u8) -> Result<Option<ScriptKind>, KeyError> {
         match version.checked_sub(self.version) {
             Some(0) => Ok(None),
@@ -78,9 +69,8 @@ impl WifFormat {
     }
 }
 
-/// The WIF after an Electrum script type prefix, and the type it names. A colon after
-/// anything else, such as the list number in `1: abandon`, isn't that form, and the
-/// text comes back whole.
+/// A colon after anything else, such as the list number in `1: abandon`, leaves the
+/// text whole.
 fn split_electrum_prefix(text: &str) -> (&str, Option<ScriptKind>) {
     let Some((prefix, wif)) = text.split_once(':') else {
         return (text, None);

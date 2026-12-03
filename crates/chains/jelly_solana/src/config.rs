@@ -4,24 +4,14 @@ pub(crate) const CHAIN: ChainId = ChainId::Solana;
 
 pub(crate) const NATIVE: AssetId = AssetId::Native(CHAIN);
 
-/// Tuning for one [`crate::SolanaAdapter`]. The defaults suit public mainnet
-/// endpoints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolanaConfig {
-    /// Signatures per page. The protocol caps it at 1000.
     pub signature_page_size: u32,
-    /// Signature pages one pass may pull for each walked account, for its forward walk
-    /// and its backfill separately.
-    ///
-    /// A pass fetches each walked signature's transaction, one request apiece, before
-    /// the cursor moves past it, so this bounds the work a pass takes on.
     pub page_budget: u32,
-    /// Calls per variable-size batch, kept modest because providers have undocumented
-    /// limits. A balance batch never splits one owner's reads, and fixed-size batches
-    /// such as the tip and the build reads use at most six calls.
+    /// Kept modest because providers have undocumented limits. Fixed-size batches ignore it
+    /// and use at most six calls.
     pub max_batch: u32,
-    /// The most a fee level's priority fee may cost for one transaction. A custom fee
-    /// isn't held to this, because the user chose it.
+    /// A custom fee isn't held to this, because the user chose it.
     pub max_level_priority_fee_lamports: u64,
 }
 
@@ -37,7 +27,6 @@ impl Default for SolanaConfig {
 }
 
 impl SolanaConfig {
-    /// The protocol's own ceiling on a signature page.
     const MAX_SIGNATURE_PAGE: u32 = 1_000;
 
     pub(crate) fn page_size(&self) -> u32 {
@@ -49,7 +38,7 @@ impl SolanaConfig {
     }
 
     pub(crate) fn batch_size(&self) -> usize {
-        usize::try_from(self.max_batch.max(1)).unwrap_or(1)
+        self.max_batch.max(1) as usize
     }
 }
 

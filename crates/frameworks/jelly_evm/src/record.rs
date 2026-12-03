@@ -13,8 +13,6 @@ use crate::token::TokenTable;
 use crate::units;
 use crate::watched::Watched;
 
-/// A reverted transaction is recorded as a failed spend with a real fee and no
-/// movement, because it still consumed its nonce and paid for gas.
 pub(crate) fn of_receipt(
     tracked: &Tracked,
     address_id: i64,
@@ -45,10 +43,8 @@ pub(crate) fn of_receipt(
     record.build()
 }
 
-/// A send whose nonce another transaction took never ran.
-///
-/// It moved nothing and cost nothing. The zero fee is written out, because a
-/// stored row keeps its old fee when a record names none.
+/// The zero fee is written out, because a stored row keeps its old fee when a record
+/// names none.
 pub(crate) fn of_replaced(tracked: &Tracked, address_id: i64, txid: B256) -> TxRecord {
     TxRecord::builder(
         tracked.asset,
@@ -67,8 +63,6 @@ fn sent_direction(tracked: &Tracked) -> TxDirection {
     if tracked.to == tracked.from { TxDirection::SelfTransfer } else { TxDirection::Outgoing }
 }
 
-/// Keyed by address and the height the change was first seen at, because there
-/// is no txid.
 pub(crate) fn of_balance_delta(
     entry: &Watched,
     asset: AssetId,
@@ -91,31 +85,23 @@ pub(crate) fn of_balance_delta(
     .build()
 }
 
-/// What one transaction moved for one watched address in one asset.
-///
-/// The store keeps one row per address, asset and txid, so every transfer a
-/// transaction makes is summed into one record instead of each overwriting the
-/// last.
+/// The store keeps one row per address, asset and txid, so every transfer in a
+/// transaction sums into one record.
 #[derive(Debug)]
 struct Moved {
     owner: Address,
     received: u128,
     sent: u128,
     to_self: u128,
-    /// The first other party that paid the owner.
     sender: Option<Address>,
-    /// The first other party the owner paid.
     recipient: Option<Address>,
     confirmed: Option<(u64, Option<i64>)>,
     fee: Option<u128>,
     is_too_wide: bool,
-    /// The owner created a contract, which pays no named recipient.
     is_creation: bool,
-    /// The transaction failed, so it moved nothing and still paid its fee.
     is_failed: bool,
 }
 
-/// Keyed by address id, asset and txid, the identity of a stored record.
 type Moves = BTreeMap<(i64, AssetId, B256), Moved>;
 
 impl Moved {
@@ -135,8 +121,7 @@ impl Moved {
         }
     }
 
-    /// Takes a transfer that names the owner on at least one side. No recipient
-    /// means the owner created a contract.
+    /// The transfer must name the owner on at least one side.
     fn add(&mut self, from: Address, to: Option<Address>, value: u128) {
         let total = if from != self.owner {
             self.sender.get_or_insert(from);
@@ -158,11 +143,6 @@ impl Moved {
         }
     }
 
-    /// The net movement: incoming when more came in than went out, outgoing when
-    /// more went out, each by the difference. A zero net with only a sender is
-    /// incoming, and one with only a recipient or a contract creation is outgoing.
-    /// Anything else that nets to zero is a self-transfer. `None` when a sum doesn't
-    /// fit in 128 bits.
     fn record(
         &self,
         (address_id, asset, txid): (i64, AssetId, B256),
@@ -174,10 +154,10 @@ impl Moved {
         let (direction, amount, counterparty) =
             match (self.received.cmp(&self.sent), self.sender, self.recipient) {
                 (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => {
-                    (TxDirection::Incoming, self.received.abs_diff(self.sent), sender)
+                    (TxDirection::Incoming, self.received - self.sent, sender)
                 }
                 (Ordering::Less, _, recipient) | (Ordering::Equal, None, recipient @ Some(_)) => {
-                    (TxDirection::Outgoing, self.received.abs_diff(self.sent), recipient)
+                    (TxDirection::Outgoing, self.sent - self.received, recipient)
                 }
                 (Ordering::Equal, None, None) if self.is_creation => {
                     (TxDirection::Outgoing, 0, None)
@@ -227,13 +207,8 @@ fn of_moves(moves: Moves, tip: u64) -> Vec<TxRecord> {
     records
 }
 
-/// A log counts toward every watched address it names, so a transfer between
-/// two of this wallet's addresses produces a record for each.
-///
-/// A log from Bor's native token contract counts as the coin only when `native`
-/// is set. Logs from an unknown contract, removed by a reorg, with no position, or
-/// moving nothing are dropped. Anyone can make a contract log a transfer of nothing
-/// from any address, which is how a lookalike address gets into a history.
+/// Drops zero transfers. Anyone can make a contract log one from any address, which is
+/// how a lookalike address gets into a history.
 pub(crate) fn of_logs(
     tokens: &TokenTable,
     native: Option<AssetId>,
@@ -298,16 +273,9 @@ pub(crate) fn of_logs(
     of_moves(moves, tip)
 }
 
-/// Every native movement of one address, netted per transaction.
-///
-/// A transaction's own row and the internal calls that ran in it share its hash,
-/// so they're summed into one record. The fee is on the transaction's own row, and
-/// only its sender paid it. A failed transaction is recorded like a reverted
-/// receipt, with no movement, a real fee and a failed outcome, and its internal
-/// calls moved nothing either.
-///
-/// A fee in `receipt_fee_wei` replaces the one from the row's gas, which leaves out
-/// the OP Stack's L1 data fee.
+/// A transaction's own row and its internal calls share its hash, so they sum into one
+/// record. A fee in `receipt_fee_wei` replaces the one from the row's gas, which leaves
+/// out the OP Stack's L1 data fee.
 pub(crate) fn of_native(
     asset: AssetId,
     entry: &Watched,
@@ -350,15 +318,9 @@ pub(crate) fn of_native(
     of_moves(moves, tip)
 }
 
-/// A token row carries a fee only when the owner sent its transaction.
-///
-/// The row names who the tokens left, not who sent the transaction, and an
-/// approved spender or a solver can move them in a transaction of its own. Only
-/// `native`, the owner's transactions over the same blocks, says who sent it.
-///
-/// A row moving nothing is dropped, as [`of_logs`] drops its log. The fee of an
-/// owner's transaction that moved no tokens is on its native row. A fee in
-/// `receipt_fee_wei` replaces the one from the row's gas, as in [`of_native`].
+/// A token row names who the tokens left, not who sent the transaction, because an
+/// approved spender or a solver can move them. Only `native` says who sent it, so only
+/// then does the row carry a fee.
 pub(crate) fn of_tokens(
     tokens: &TokenTable,
     entry: &Watched,
@@ -380,7 +342,6 @@ pub(crate) fn of_tokens(
             .or_insert_with(|| Moved::new(entry.owner));
         moved.add(row.from, Some(row.to), row.value);
         moved.confirmed = Some((row.block_number, Some(row.timestamp)));
-        // Only the sender paid for the gas, and only once per transaction.
         if sent_by_owner.contains(&row.hash) && moved.fee.is_none() {
             moved.fee = sender_fee(receipt_fee_wei, row.hash, row.gas_price, row.gas_used);
         }
@@ -407,22 +368,20 @@ mod tests {
     use super::*;
     use crate::fixtures::{POLYGON, address, token_table, watched};
 
-    fn transfer_log(from: Address, to: Address, value: u128, index: u64) -> LogEntry {
+    fn transfer_log(from: Address, to: Address, value: u128, index: u8) -> LogEntry {
         LogEntry {
             address: token_table().contracts()[0],
             topics: vec![abi::TRANSFER_TOPIC, from.into_word(), to.into_word()],
             data: Bytes::from(U256::from(value).to_be_bytes::<32>().to_vec()),
             block_number: Some(100),
             block_timestamp: Some(1_700_000_000),
-            transaction_hash: Some(B256::repeat_byte(index.to_le_bytes()[0])),
-            log_index: Some(index),
+            transaction_hash: Some(B256::repeat_byte(index)),
+            log_index: Some(index.into()),
             removed: false,
         }
     }
 
-    /// Bor's log of a native movement, with zeroed balance words, in the same
-    /// transaction as [`transfer_log`] at the same `index`.
-    fn native_log(from: Address, to: Address, value: u128, index: u64) -> LogEntry {
+    fn native_log(from: Address, to: Address, value: u128, index: u8) -> LogEntry {
         let mut data = U256::from(value).to_be_bytes::<32>().to_vec();
         data.extend([0u8; 4 * 32]);
         LogEntry {
@@ -441,7 +400,7 @@ mod tests {
     const POL: AssetId = AssetId::Native(ChainId::Polygon);
 
     fn polygon_tokens() -> TokenTable {
-        TokenTable::for_params(&POLYGON).expect("the registry parses")
+        TokenTable::for_params(&POLYGON)
     }
 
     fn native_row(hash: u8, from: Address, to: Option<Address>, value: u128) -> NativeRow {
@@ -496,11 +455,11 @@ mod tests {
         let logs = vec![transfer_log(address(1), address(2), 500, 7)];
         let records = of_logs(&token_table(), None, &members, &logs, 100);
         assert_eq!(records.len(), 2);
-        let sender = records.first().expect("the sending row");
+        let sender = &records[0];
         assert_eq!(sender.address_id, 1);
         assert_eq!(sender.direction, TxDirection::Outgoing);
         assert_eq!(sender.counterparty.as_deref(), Some(address(2).to_string().as_str()));
-        let receiver = records.get(1).expect("the receiving row");
+        let receiver = &records[1];
         assert_eq!(receiver.address_id, 2);
         assert_eq!(receiver.direction, TxDirection::Incoming);
         assert_eq!(receiver.amount.base_units(), 500);
@@ -516,7 +475,7 @@ mod tests {
         let log = transfer_log(address(1), address(1), 5, 3);
         let records = of_logs(&token_table(), None, &members, &[log.clone(), log], 100);
         assert_eq!(records.len(), 1);
-        assert_eq!(records.first().map(|record| record.direction), Some(TxDirection::SelfTransfer));
+        assert_eq!(records[0].direction, TxDirection::SelfTransfer);
     }
 
     #[test]
@@ -547,14 +506,12 @@ mod tests {
         refunded.transaction_hash = paid.transaction_hash;
         let records = of_logs(&token_table(), None, &members, &[paid, refunded], 100);
         assert_eq!(records.len(), 1, "{records:?}");
-        let record = records.first().expect("the one record");
+        let record = &records[0];
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.amount.base_units(), 2_000_000);
         assert_eq!(record.counterparty.as_deref(), Some(address(3).to_string().as_str()));
     }
 
-    /// A third party's `transferFrom(owner, lookalike, 0)` logs a transfer of
-    /// nothing out of the owner, as a stranger's transfer of nothing logs one in.
     #[test]
     fn a_transfer_of_nothing_either_way_is_never_recorded() {
         let members = vec![watched(1, 1)];
@@ -570,7 +527,7 @@ mod tests {
         real.transaction_hash = paid.transaction_hash;
         let records = of_logs(&token_table(), None, &members, &[paid, real], 100);
         assert_eq!(records.len(), 1, "{records:?}");
-        let record = records.first().expect("the real transfer");
+        let record = &records[0];
         assert_eq!(record.amount.base_units(), 700);
         assert_eq!(
             record.counterparty.as_deref(),
@@ -598,7 +555,7 @@ mod tests {
 
         let natives = native_records(&[own], &[]);
         assert_eq!(
-            natives.first().and_then(|record| record.fee).map(Amount::base_units),
+            natives[0].fee.map(Amount::base_units),
             Some(210_000),
             "the owner's own call still records its fee on the native row"
         );
@@ -627,7 +584,7 @@ mod tests {
         let logs = [native_log(address(2), address(1), 7_000, 3)];
         let records = of_logs(&polygon_tokens(), Some(POL), &members, &logs, 100);
         assert_eq!(records.len(), 1, "{records:?}");
-        let record = records.first().expect("the record");
+        let record = &records[0];
         assert_eq!(record.asset, POL);
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.amount.base_units(), 7_000);
@@ -643,8 +600,6 @@ mod tests {
         );
     }
 
-    /// A swap that pays tokens in and coin out leaves one record per asset under
-    /// the same txid, which the store keeps apart.
     #[test]
     fn a_transaction_moving_coin_and_tokens_yields_a_record_for_each_asset() {
         let members = vec![watched(1, 1)];
@@ -681,7 +636,7 @@ mod tests {
         let refund = internal_row(9, address(2), Some(address(1)), 300);
         let records = native_records(&[sent], &[refund]);
         assert_eq!(records.len(), 1, "one transaction is one stored row: {records:?}");
-        let record = records.first().expect("the record");
+        let record = &records[0];
         assert_eq!(record.direction, TxDirection::Outgoing);
         assert_eq!(record.amount.base_units(), 700);
         assert_eq!(record.fee.map(Amount::base_units), Some(210_000));
@@ -696,7 +651,7 @@ mod tests {
         let second = internal_row(4, address(3), Some(address(1)), 250);
         let records = native_records(&[], &[payout, second]);
         assert_eq!(records.len(), 1, "{records:?}");
-        let record = records.first().expect("the record");
+        let record = &records[0];
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.amount.base_units(), 750);
         assert_eq!(record.fee, None, "whoever called the contract paid for the gas");
@@ -718,7 +673,7 @@ mod tests {
         let inside = internal_row(5, address(2), Some(address(1)), 300);
         let records = native_records(&[reverted], &[inside]);
         assert_eq!(records.len(), 1, "{records:?}");
-        let record = records.first().expect("the failed send");
+        let record = &records[0];
         assert_eq!(record.outcome, TxOutcome::Failed);
         assert_eq!(record.amount.base_units(), 0, "a failed transaction moved nothing");
         assert_eq!(record.fee.map(Amount::base_units), Some(210_000), "and still paid its fee");
@@ -728,13 +683,13 @@ mod tests {
     #[test]
     fn a_contract_creation_is_outgoing_to_nobody_and_a_send_to_itself_is_a_self_transfer() {
         let created = native_records(&[native_row(6, address(1), None, 0)], &[]);
-        let record = created.first().expect("the creation");
+        let record = &created[0];
         assert_eq!(record.direction, TxDirection::Outgoing);
         assert_eq!(record.counterparty, None);
         assert_eq!(record.fee.map(Amount::base_units), Some(210_000));
 
         let itself = native_records(&[native_row(7, address(1), Some(address(1)), 40)], &[]);
-        let record = itself.first().expect("the self-transfer");
+        let record = &itself[0];
         assert_eq!(record.direction, TxDirection::SelfTransfer);
         assert_eq!(record.amount.base_units(), 40);
     }

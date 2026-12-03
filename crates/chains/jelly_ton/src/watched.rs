@@ -11,12 +11,9 @@ pub(crate) struct Watched {
     pub(crate) address_id: i64,
     pub(crate) address: TonAddress,
     pub(crate) pubkey: [u8; 32],
-    /// The wallet version whose wallet for `pubkey` sits at `address`.
     pub(crate) version: Version,
 }
 
-/// All or nothing: one foreign, keyless, or unreadable address, or one that isn't a wallet
-/// of its key, fails the whole set.
 pub(crate) fn resolve(addresses: &[WatchedAddress]) -> Result<Vec<Watched>, TonError> {
     let mut watched = Vec::with_capacity(addresses.len());
     for entry in addresses {
@@ -28,7 +25,7 @@ pub(crate) fn resolve(addresses: &[WatchedAddress]) -> Result<Vec<Watched>, TonE
             entry.pubkey.ok_or(TonError::Invalid("The TON wallet public key is missing."))?;
         let TonDestination { address, comment, .. } = TonDestination::parse(entry.address.value())
             .map_err(|_| TonError::Invalid("The TON source address is not valid."))?;
-        let (None, Some(version)) = (comment, version_at(&pubkey, &address)?) else {
+        let (None, Some(version)) = (comment, version_at(&pubkey, &address)) else {
             return Err(mismatch);
         };
         watched.push(Watched { address_id: entry.id, address, pubkey, version });
@@ -63,7 +60,7 @@ mod tests {
     #[test]
     fn each_wallet_version_of_a_key_resolves_to_its_own_version() {
         for version in Version::ALL {
-            let address = wallet_address(&PUBKEY, version).unwrap();
+            let address = wallet_address(&PUBKEY, version);
             let resolved = resolve(&[keyed(7, CHAIN, &format!(" {address} "))]).unwrap();
             let [entry] = resolved.as_slice() else { panic!("expected one entry: {resolved:?}") };
             assert_eq!((entry.address_id, entry.version), (7, version));
@@ -72,7 +69,7 @@ mod tests {
 
     #[test]
     fn one_foreign_keyless_unreadable_or_requesting_row_refuses_the_whole_watch_set() {
-        let address = wallet_address(&PUBKEY, Version::V5r1).unwrap();
+        let address = wallet_address(&PUBKEY, Version::V5r1);
         let owner = keyed(7, CHAIN, &address);
         let mismatch = "The TON source address does not match its wallet key.";
         assert_refused(&[owner.clone(), keyed(8, ChainId::Tron, &address)], mismatch);

@@ -18,17 +18,13 @@ pub(crate) struct AccountTx {
     pub(crate) transaction_id: Position,
 }
 
-/// One transaction of one account, read from its cell rather than from the provider's
-/// summary of it.
 #[derive(Debug)]
 pub(crate) struct Tx {
     pub(crate) lt: u64,
     pub(crate) previous: Position,
     pub(crate) utime: u32,
-    /// The transaction's hash, except that an external-in transaction is keyed by its
-    /// normalized message hash, so a send keeps the txid that signing returned.
+    /// An external-in transaction uses its normalized message hash, the txid signing returned.
     pub(crate) txid: String,
-    /// `total_fees`, the share of the fees collected in this transaction.
     pub(crate) fee_nanogram: u64,
     pub(crate) inbound: Inbound,
     pub(crate) outbound: Vec<Outbound>,
@@ -163,8 +159,7 @@ fn grams_nanogram(grams: &Grams) -> Result<u64, TonError> {
     u64::try_from(&grams.amount).map_err(|_| TonError::Protocol)
 }
 
-/// Reads an ordinary `trans_ord$0000` description from block.tlb through its bounce phase.
-/// Other description kinds count as neither aborted, skipped, nor bounced.
+/// Reads block.tlb's `trans_ord$0000` description through its bounce phase.
 fn phases(parser: &mut CellParser<'_>) -> Result<Phases, TonError> {
     if parser.load_u8(4)? != 0 {
         return Ok(Phases::default());
@@ -214,15 +209,15 @@ fn phases(parser: &mut CellParser<'_>) -> Result<Phases, TonError> {
             }
             action.load_u16(16)?;
             action.load_u16(16)?;
-            // With mode 2, a message that fails is skipped instead of aborting the
-            // transaction, so a send that skipped an action and created no message failed.
+            // Mode 2 skips a failing message instead of aborting, so skipped actions and no
+            // created message mean the send failed.
             action.load_u16(16)? > 0 && action.load_u16(16)? == 0
         }
         None => false,
     };
     let is_aborted = parser.load_bit()?;
-    // Only `tr_phase_bounce_ok` starts with a set bit, and only it sends the inbound
-    // value back. A bounce that can't pay for its message leaves the value credited.
+    // Only `tr_phase_bounce_ok` starts with a set bit and returns the inbound value. A
+    // bounce that can't pay for its message leaves the value credited.
     let is_bounced = parser.load_bit()? && parser.load_bit()?;
     Ok(Phases { is_aborted, is_skipped, is_bounced })
 }
@@ -255,11 +250,10 @@ mod tests {
 
     #[test]
     fn a_bounced_return_reads_its_flag_and_its_sender() {
-        // A real mainnet transaction of a V4R2 wallet, the return of a USDT transfer
-        // its jetton wallet refused.
+        // The mainnet return of a V4R2 wallet's USDT transfer that its jetton wallet refused.
         let rows = rows(include_str!("../tests/fixtures/usdt_bounce_owner.json"));
         let owner = address("0:6B0D3FA7A07B0C116C947436FB46CB269C1E9FC4BA113001BF72C060404041A5");
-        let tx = rows.first().unwrap().read(&owner).unwrap();
+        let tx = rows[0].read(&owner).unwrap();
         let Inbound::Internal { from, value_nanogram, is_bounced, .. } = tx.inbound else {
             panic!("expected an internal message, got {:?}", tx.inbound);
         };

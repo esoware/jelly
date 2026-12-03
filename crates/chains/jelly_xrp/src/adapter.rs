@@ -22,16 +22,12 @@ use crate::state::States;
 use crate::sync;
 use crate::watched::{self, Watched};
 
-/// Native XRP payments and account deletions over one rotating pool of rippled
-/// JSON-RPC endpoints.
 #[derive(Debug)]
 pub struct XrpAdapter {
     client: XrpClient,
     states: States,
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
-    /// Serializes watch set changes, passes, builds, broadcasts, and discards, so `sync`
-    /// is single-flight.
     gate: Mutex<()>,
 }
 
@@ -106,7 +102,6 @@ impl ChainAdapter for XrpAdapter {
             .map_err(ChainError::from)
     }
 
-    /// A deletion pays the owner reserve, so it names no custom fee to start from.
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
         let Resolved { payment, normal_fee_drops, .. } = self.resolve(request).await?;
         let fee = Amount::from(payment.fee_drops);
@@ -126,7 +121,7 @@ impl ChainAdapter for XrpAdapter {
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let _guard = self.gate.lock().await;
         let Resolved { source_id, payment, .. } = self.resolve(request).await?;
-        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode()? };
+        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode() };
         self.states.hold(source_id, payment);
         Ok(tx)
     }

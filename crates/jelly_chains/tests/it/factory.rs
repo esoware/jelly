@@ -9,10 +9,10 @@ use jelly_core::{
     Transport,
     test_util::{FakeEventSink, MemoryCursorStore, build_request, key_material},
 };
-use jelly_net::{NetError, Network};
+use jelly_net::Network;
 use tokio::time::timeout;
 
-use crate::common::{Fallible, direct_network, serve};
+use crate::common::{direct_network, serve};
 
 const SPEND_KEY_FILL: u8 = 0x11;
 const RESTORE_HEIGHT: u64 = 3_000_000;
@@ -25,19 +25,18 @@ struct Harness {
 }
 
 impl Harness {
-    fn new() -> Result<Self, NetError> {
-        let network = direct_network()?;
+    fn new() -> Self {
+        let network = direct_network();
         let factory = AdapterFactory::new();
         factory.attach(Arc::clone(&network));
-        Ok(Self {
+        Self {
             network,
             factory,
             account_key: Arc::new(key_material(KeyKind::MoneroSpend, SPEND_KEY_FILL)),
             cursors: Arc::new(MemoryCursorStore::new()),
-        })
+        }
     }
 
-    /// A request from a wallet that holds the Monero account key.
     fn request(&self, chains: &[ChainId]) -> BuildRequest {
         BuildRequest {
             account_keys: BTreeMap::from([(ChainId::Monero, Arc::clone(&self.account_key))]),
@@ -56,17 +55,12 @@ impl Harness {
         self.factory.build(&self.request(chains)).await
     }
 
-    /// Switches off every curated endpoint of `chains` that `should_disable` selects.
-    /// Loading replaces every chain's overrides, so all of them go in one load.
-    fn disable(
-        &self,
-        chains: &[ChainId],
-        should_disable: impl Fn(Transport) -> bool,
-    ) -> Result<(), NetError> {
+    /// `load_overrides` replaces every chain's overrides, so all rows go in one call.
+    fn disable(&self, chains: &[ChainId], should_disable: impl Fn(Transport) -> bool) {
         let registry = self.network.registry();
         let mut rows = Vec::new();
         for &chain in chains {
-            for entry in &registry.defaults(chain)?.endpoints {
+            for entry in &registry.defaults(chain).expect("shipped defaults").endpoints {
                 if should_disable(entry.transport) {
                     let row = EndpointOverride {
                         is_enabled: false,
@@ -77,11 +71,9 @@ impl Harness {
             }
         }
         registry.load_overrides(rows);
-        Ok(())
     }
 }
 
-/// The API keys a wallet's settings hand the build.
 fn api_keys(etherscan: &str, trongrid: &str) -> BTreeMap<KeyService, SecretText> {
     BTreeMap::from([
         (KeyService::Etherscan, SecretText::new(etherscan.to_owned())),
@@ -89,18 +81,15 @@ fn api_keys(etherscan: &str, trongrid: &str) -> BTreeMap<KeyService, SecretText>
     ])
 }
 
-/// The optional services an adapter was built with are observable only through
-/// its `Debug`.
-fn rendered(set: &AdapterSet, chain: ChainId) -> Fallible<String> {
-    let adapter = adapter(set, chain)?;
-    Ok(format!("{adapter:?}"))
+/// An adapter shows its optional services only through `Debug`.
+fn rendered(set: &AdapterSet, chain: ChainId) -> String {
+    format!("{:?}", adapter(set, chain))
 }
 
-fn adapter(set: &AdapterSet, chain: ChainId) -> Fallible<&Arc<dyn ChainAdapter>> {
-    set.adapter(chain).ok_or_else(|| format!("{chain} has no adapter").into())
+fn adapter(set: &AdapterSet, chain: ChainId) -> &Arc<dyn ChainAdapter> {
+    set.adapter(chain).unwrap_or_else(|| panic!("{chain} has no adapter"))
 }
 
-/// Every chain the set has a reason for instead of an adapter, in chain order.
 fn skipped(set: &AdapterSet) -> Vec<(ChainId, SkipReason)> {
     ChainId::ALL
         .into_iter()
@@ -117,19 +106,19 @@ fn every_chain_skipped_for(reason: SkipReason) -> Vec<(ChainId, SkipReason)> {
 
 #[tokio::test]
 async fn every_chain_builds_from_the_curated_defaults() {
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
     let set = harness.build(&ChainId::ALL).await;
 
     assert_eq!(set.built(), ChainId::ALL.to_vec());
     assert!(skipped(&set).is_empty(), "{:?}", skipped(&set));
     for chain in ChainId::ALL {
-        assert_eq!(adapter(&set, chain).unwrap().chain(), chain);
+        assert_eq!(adapter(&set, chain).chain(), chain);
     }
 }
 
 #[tokio::test]
 async fn only_the_chains_that_were_asked_for_appear() {
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
     let asked_chains = [ChainId::Bitcoin, ChainId::Solana];
     let set = harness.build(&asked_chains).await;
 
@@ -148,7 +137,7 @@ async fn a_factory_with_nothing_attached_skips_every_chain_as_a_failed_build() {
 
 #[tokio::test]
 async fn monero_is_the_only_chain_that_cannot_be_built_without_account_keys() {
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
     let set = harness.factory.build(&harness.keyless(&ChainId::ALL)).await;
 
     assert_eq!(skipped(&set), vec![(ChainId::Monero, SkipReason::NoKeys)]);
@@ -157,8 +146,8 @@ async fn monero_is_the_only_chain_that_cannot_be_built_without_account_keys() {
 
 #[tokio::test]
 async fn a_chain_with_every_endpoint_disabled_is_skipped_for_having_no_endpoints() {
-    let harness = Harness::new().unwrap();
-    harness.disable(&ChainId::ALL, |_| true).unwrap();
+    let harness = Harness::new();
+    harness.disable(&ChainId::ALL, |_| true);
     let set = harness.build(&ChainId::ALL).await;
 
     assert!(set.built().is_empty());
@@ -167,30 +156,26 @@ async fn a_chain_with_every_endpoint_disabled_is_skipped_for_having_no_endpoints
 
 #[tokio::test]
 async fn a_chain_keeps_its_adapter_when_only_its_optional_service_is_gone() {
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
     let chains = [ChainId::Bitcoin, ChainId::Litecoin, ChainId::Ethereum, ChainId::Bsc];
-    harness
-        .disable(&chains, |transport| {
-            matches!(transport, Transport::FeeApi | Transport::HistoryApi)
-        })
-        .unwrap();
+    harness.disable(&chains, |transport| {
+        matches!(transport, Transport::FeeApi | Transport::HistoryApi)
+    });
     let request =
         BuildRequest { api_keys: api_keys("test-key", ""), ..harness.request(&ChainId::ALL) };
 
     let set = harness.factory.build(&request).await;
     assert_eq!(set.built(), ChainId::ALL.to_vec());
-    // With no history endpoint the key can't be used, so the pass falls back to walking
-    // logs.
-    assert!(rendered(&set, ChainId::Ethereum).unwrap().contains("indexed_history: false"));
+    assert!(rendered(&set, ChainId::Ethereum).contains("indexed_history: false"));
 }
 
 #[tokio::test]
 async fn an_etherscan_key_turns_on_indexed_evm_history_and_no_adapter_prints_a_key() {
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
 
     let unkeyed = harness.build(&ChainId::ALL).await;
     for chain in [ChainId::Polygon, ChainId::Bsc] {
-        assert!(rendered(&unkeyed, chain).unwrap().contains("indexed_history: false"), "{chain}");
+        assert!(rendered(&unkeyed, chain).contains("indexed_history: false"), "{chain}");
     }
 
     let request = BuildRequest {
@@ -200,10 +185,10 @@ async fn an_etherscan_key_turns_on_indexed_evm_history_and_no_adapter_prints_a_k
     let keyed = harness.factory.build(&request).await;
     assert_eq!(keyed.built(), ChainId::ALL.to_vec());
     for chain in [ChainId::Polygon, ChainId::Bsc] {
-        assert!(rendered(&keyed, chain).unwrap().contains("indexed_history: true"), "{chain}");
+        assert!(rendered(&keyed, chain).contains("indexed_history: true"), "{chain}");
     }
     for chain in ChainId::ALL {
-        let printed = rendered(&keyed, chain).unwrap();
+        let printed = rendered(&keyed, chain);
         assert!(!printed.contains("test-key"), "{chain}: {printed}");
         assert!(!printed.contains("tron-key"), "{chain}: {printed}");
     }
@@ -211,17 +196,17 @@ async fn an_etherscan_key_turns_on_indexed_evm_history_and_no_adapter_prints_a_k
 
 #[tokio::test]
 async fn a_blank_api_key_is_not_a_reason_to_lose_a_chain() {
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
     let request = BuildRequest { api_keys: api_keys("   ", ""), ..harness.request(&ChainId::ALL) };
 
     let set = harness.factory.build(&request).await;
     assert_eq!(set.built(), ChainId::ALL.to_vec());
-    assert!(rendered(&set, ChainId::Polygon).unwrap().contains("indexed_history: false"));
+    assert!(rendered(&set, ChainId::Polygon).contains("indexed_history: false"));
 }
 
 #[tokio::test]
 async fn a_build_with_its_own_proxy_leaves_process_egress_alone() {
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
     assert_eq!(harness.network.proxy(), None);
 
     let request = BuildRequest {
@@ -245,7 +230,7 @@ async fn a_build_with_its_own_proxy_leaves_process_egress_alone() {
 
 #[tokio::test]
 async fn an_egress_route_the_client_refuses_costs_every_chain() {
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
     let request = BuildRequest {
         proxy: Some(ProxySetting::Socks5h { url: String::new() }),
         ..harness.request(&ChainId::ALL)
@@ -257,10 +242,9 @@ async fn an_egress_route_the_client_refuses_costs_every_chain() {
     assert_eq!(harness.network.proxy(), None, "the refused route was not installed");
 }
 
-/// The registry skips a row it can't read, so the row reaches no pool.
 #[tokio::test]
 async fn an_unreadable_endpoint_row_costs_no_chain() {
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
     harness
         .network
         .registry()
@@ -273,9 +257,9 @@ async fn an_unreadable_endpoint_row_costs_no_chain() {
 
 #[tokio::test]
 async fn the_monero_adapter_starts_at_the_requested_restore_height() {
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
     let fresh = harness.build(&[ChainId::Monero]).await;
-    assert!(rendered(&fresh, ChainId::Monero).unwrap().contains("synced_height: 0"));
+    assert!(rendered(&fresh, ChainId::Monero).contains("synced_height: 0"));
 
     let request = BuildRequest {
         restore_heights: BTreeMap::from([(ChainId::Monero, RESTORE_HEIGHT)]),
@@ -283,15 +267,13 @@ async fn the_monero_adapter_starts_at_the_requested_restore_height() {
     };
     let seeded = harness.factory.build(&request).await;
     assert!(
-        rendered(&seeded, ChainId::Monero)
-            .unwrap()
-            .contains(&format!("synced_height: {RESTORE_HEIGHT}"))
+        rendered(&seeded, ChainId::Monero).contains(&format!("synced_height: {RESTORE_HEIGHT}"))
     );
 }
 
 #[tokio::test]
 async fn every_adapter_holds_the_requests_cursor_store_until_it_is_dropped() {
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
     let before = Arc::strong_count(&harness.cursors);
     for chain in ChainId::ALL {
         let set = harness.build(&[chain]).await;
@@ -306,12 +288,10 @@ async fn every_adapter_holds_the_requests_cursor_store_until_it_is_dropped() {
 #[test]
 fn the_factory_prints_nothing_but_whether_it_is_attached() {
     assert_eq!(format!("{:?}", AdapterFactory::new()), "AdapterFactory { is_attached: false, .. }");
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
     assert_eq!(format!("{:?}", harness.factory), "AdapterFactory { is_attached: true, .. }");
 }
 
-/// The setting is a `TronGrid` credential, so a TRON node anyone else runs, curated or
-/// added by the user, never receives it.
 #[tokio::test]
 async fn the_trongrid_key_reaches_no_other_tron_node() {
     const TRONGRID_KEY: &str = "trongrid-secret";
@@ -319,9 +299,9 @@ async fn the_trongrid_key_reaches_no_other_tron_node() {
         r#"{"blockID":"00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc"}"#;
     const NOW_BLOCK: &str = r#"{"blockID":"000000000515a651af7c721ebc0c55d84f973b989508d8f40ba10affa980fd3e","block_header":{"raw_data":{"number":85304913,"timestamp":1786585806000}}}"#;
 
-    let server = serve(vec![("200 OK", MAINNET_BLOCK_ZERO), ("200 OK", NOW_BLOCK)]).await.unwrap();
+    let server = serve(vec![("200 OK", MAINNET_BLOCK_ZERO), ("200 OK", NOW_BLOCK)]).await;
 
-    let harness = Harness::new().unwrap();
+    let harness = Harness::new();
     let registry = harness.network.registry();
     let mut rows: Vec<(ChainId, EndpointOverride)> = registry
         .defaults(ChainId::Tron)
@@ -344,7 +324,7 @@ async fn the_trongrid_key_reaches_no_other_tron_node() {
         ..harness.request(&[ChainId::Tron])
     };
     let set = harness.factory.build(&request).await;
-    let tron = adapter(&set, ChainId::Tron).unwrap();
+    let tron = adapter(&set, ChainId::Tron);
     let deadline = harness.network.clock().deadline_in(Duration::from_secs(20));
     let events = FakeEventSink::new();
     let pass = timeout(Duration::from_secs(30), tron.sync(deadline, &events)).await;

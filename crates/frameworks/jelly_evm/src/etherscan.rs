@@ -17,21 +17,16 @@ use crate::params::EvmParams;
 
 const TARGET: &str = "jelly::evm::history";
 
-/// Rows per page. The free tier refuses `page * offset` above 10000.
-const PAGE_SIZE: u32 = 1_000;
+/// The free tier refuses `page * offset` above 10000.
+const PAGE_SIZE: usize = 1_000;
 
-/// Pages per read before the answer is declared truncated.
 const MAX_PAGES: u32 = 10;
 
-/// A thousand rows are around 600 KB. The cap stops a hostile or broken service
-/// from forcing unbounded allocation.
+/// A thousand rows are around 600 KB.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
-/// The Etherscan-family response body.
-///
-/// A `status` of `0` isn't always a failure. An empty history comes back as an
-/// empty array or as a string result with a no-transactions message, and a
-/// refused key comes back as a string result.
+/// A `status` of `0` isn't always a failure. An empty history comes back as an empty
+/// array or as a string result saying there are no transactions.
 #[derive(Debug, Deserialize)]
 struct Response<'a> {
     #[serde(default)]
@@ -44,15 +39,12 @@ struct Response<'a> {
 
 #[derive(Debug)]
 pub(crate) struct Page<T> {
-    /// The rows this build could read.
     pub(crate) rows: Vec<T>,
-    /// Every row the service sent, readable or not. This, not `rows`, decides
-    /// whether another page follows.
+    /// Every row the service sent, readable or not. This decides whether another page
+    /// follows.
     pub(crate) served: usize,
 }
 
-/// Rows are decoded one at a time, so an unreadable row costs that row and a
-/// warning, not the page.
 pub(crate) fn read_page<T: DeserializeOwned>(body: &str) -> Result<Page<T>, EvmError> {
     let response: Response<'_> = serde_json::from_str(body).map_err(|source| {
         EvmError::HistoryShape { line: source.line(), column: source.column() }
@@ -68,7 +60,7 @@ pub(crate) fn read_page<T: DeserializeOwned>(body: &str) -> Result<Page<T>, EvmE
                 rows.push(row);
             }
         }
-        let skipped = served.saturating_sub(rows.len());
+        let skipped = served - rows.len();
         if skipped > 0 {
             tracing::warn!(
                 target: TARGET,
@@ -78,7 +70,6 @@ pub(crate) fn read_page<T: DeserializeOwned>(body: &str) -> Result<Page<T>, EvmE
         }
         return Ok(Page { rows, served });
     }
-    // A string result with an empty-history message is an answer, not a refusal.
     let detail: String = serde_json::from_str(result.get()).map_err(|source| {
         EvmError::HistoryShape { line: source.line(), column: source.column() }
     })?;
@@ -92,11 +83,8 @@ pub(crate) fn read_page<T: DeserializeOwned>(body: &str) -> Result<Page<T>, EvmE
 }
 
 impl HistoryRefusal {
-    /// Classifies the Etherscan-family `NOTOK` result text, which is read only
-    /// here and never kept.
-    ///
-    /// Key checks come first, because a message that names the key is about the
-    /// key even when it also mentions a rate.
+    /// Key checks come first, because a message naming the key is about the key even
+    /// when it mentions a rate.
     fn classify(detail: &str) -> Self {
         let text = detail.to_ascii_lowercase();
         if text.contains("invalid api key") || text.contains("missing api key") {
@@ -123,30 +111,24 @@ wire_enum! {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageStep {
-    /// A short page is the end of the history.
     Done,
     More,
-    /// A full page at the page ceiling, so the service has more than it'll give.
     Truncated,
 }
 
-fn page_step(rows: usize, page: u32) -> PageStep {
-    let is_full = u32::try_from(rows).map_or(true, |count| count >= PAGE_SIZE);
-    match (is_full, page >= MAX_PAGES) {
+const fn page_step(rows: usize, page: u32) -> PageStep {
+    match (rows >= PAGE_SIZE, page >= MAX_PAGES) {
         (false, _) => PageStep::Done,
         (true, true) => PageStep::Truncated,
         (true, false) => PageStep::More,
     }
 }
 
-/// An Etherscan-compatible history service.
+/// Etherscan v2 serves every chain from one host, selected by `chainid`. A keyless
+/// service such as Routescan's serves one network per URL and ignores `chainid`.
 ///
-/// The Etherscan v2 multichain service takes a key and serves every chain from one
-/// host, selected by `chainid`. A keyless one, such as Routescan's, serves one
-/// network per URL and ignores `chainid`.
-///
-/// The key rides in the query string, so the URL is built here and only the
-/// redacted label reaches an error, log or event.
+/// The key rides in the query string, so only the redacted label may reach an error,
+/// log or event.
 pub struct EtherscanHistory {
     pool: Arc<Pool<HttpEndpoint>>,
     api_key: Option<SecretText>,
@@ -165,8 +147,7 @@ impl fmt::Debug for EtherscanHistory {
 }
 
 impl EtherscanHistory {
-    /// The v2 API refuses every request without a key, so a blank key fails here
-    /// as a configuration mistake.
+    /// The v2 API refuses every request without a key.
     pub fn new(
         pool: Arc<Pool<HttpEndpoint>>,
         api_key: &str,
@@ -184,7 +165,6 @@ impl EtherscanHistory {
         })
     }
 
-    /// For a service that answers without a key. It's never sent one.
     pub const fn keyless(pool: Arc<Pool<HttpEndpoint>>, params: &EvmParams) -> Self {
         Self { pool, api_key: None, chain_id: params.chain_id, timeout: params.request_timeout }
     }
@@ -197,7 +177,7 @@ impl EtherscanHistory {
     ) -> Result<HistoryPage<T>, EvmError> {
         let mut rows: Vec<T> = Vec::new();
         let mut is_truncated = false;
-        let mut page = 1u32;
+        let mut page = 1;
         loop {
             let body = self.fetch(action, address, start_block, page).await?;
             let found: Page<T> = read_page(&body)?;
@@ -209,7 +189,7 @@ impl EtherscanHistory {
                     is_truncated = true;
                     break;
                 }
-                PageStep::More => page = page.saturating_add(1),
+                PageStep::More => page += 1,
             }
         }
         Ok(HistoryPage::of(rows, is_truncated))
@@ -222,8 +202,7 @@ impl EtherscanHistory {
         start_block: u64,
         page: u32,
     ) -> Result<String, EvmError> {
-        // No `endblock`: it's optional, and any fixed ceiling is one a fast chain
-        // eventually passes.
+        // No `endblock`, because any fixed ceiling is one a fast chain eventually passes.
         let mut query = Zeroizing::new(format!(
             "chainid={}&module=account&action={action}&address={address}&startblock={start_block}\
              &page={page}&offset={PAGE_SIZE}&sort=asc",
@@ -280,8 +259,6 @@ impl HistoryApi for EtherscanHistory {
     }
 }
 
-/// A refused key or a malformed query gets the same answer from every host, so it
-/// fails at once. Anything else rotates.
 const fn classify(error: &NetError) -> Outcome {
     match *error {
         NetError::Status { status: 400 | 401 | 403 | 404, .. } => Outcome::Fail,
@@ -337,18 +314,13 @@ mod tests {
         assert_eq!(page_step(1_000, 1), PageStep::More);
         assert_eq!(page_step(1_000, 10), PageStep::Truncated);
         assert_eq!(page_step(0, 1), PageStep::Done);
-        assert_eq!(
-            page_step(usize::MAX, 1),
-            PageStep::More,
-            "a count wider than the page size is a full page, not an empty one"
-        );
     }
 
     #[test]
     fn a_recorded_native_page_decodes_field_for_field() {
         let rows: Vec<NativeRow> = read_page(&body("txlist")).unwrap().rows;
         assert_eq!(rows.len(), 3);
-        let first = rows.first().expect("a first row");
+        let first = &rows[0];
         assert_eq!(first.block_number, 18_000_000);
         assert_eq!(first.timestamp, 1_692_000_000);
         assert_eq!(first.value, ETH);
@@ -358,11 +330,11 @@ mod tests {
         assert_eq!(first.from, address("0x5041ed759Dd4aFc3a72b8192C143F72f4724081A"));
         assert_eq!(first.to, Some(address(OWNER)));
 
-        let token_call = rows.get(1).expect("the token transfer's own row");
+        let token_call = &rows[1];
         assert_eq!(token_call.to, Some(address(USDT)));
         assert_eq!(token_call.value, 0, "a token transfer moves no coin");
 
-        let failed = rows.get(2).expect("the failed row");
+        let failed = &rows[2];
         assert!(failed.is_failed, "the service marks it with isError 1");
         assert_eq!(failed.block_number, 18_000_005);
 
@@ -376,7 +348,7 @@ mod tests {
     fn a_recorded_token_page_drops_only_what_it_cannot_read() {
         let rows: Vec<TokenRow> = read_page(&body("tokentx")).unwrap().rows;
         assert_eq!(rows.len(), 3, "the row whose value is not a number is dropped");
-        let first = rows.first().expect("a first row");
+        let first = &rows[0];
         assert_eq!(first.value, 2_500_000);
         assert_eq!(first.contract_address.to_string(), USDT);
         assert_eq!(first.gas_used, Some(63_000));
@@ -392,7 +364,7 @@ mod tests {
     #[test]
     fn a_contract_creation_has_no_recipient() {
         let rows: Vec<NativeRow> = read_page(&body("contract_creation")).unwrap().rows;
-        assert_eq!(rows.first().and_then(|row| row.to), None);
+        assert_eq!(rows[0].to, None);
     }
 
     #[test]
@@ -427,7 +399,6 @@ mod tests {
         let recorded = [
             ("Invalid API Key", HistoryRefusal::InvalidKey),
             ("Missing API Key", HistoryRefusal::InvalidKey),
-            // Names both the key and the attempts, and the key is what to fix.
             (
                 "Too many invalid api key attempts, please try again later",
                 HistoryRefusal::InvalidKey,
@@ -457,8 +428,7 @@ mod tests {
         }
     }
 
-    /// The free plan stopped covering BNB Smart Chain, and that answer is about the
-    /// plan and the chain, not a broken key or a busy service.
+    /// The free plan stopped covering BNB Smart Chain.
     #[test]
     fn a_free_key_asked_about_a_paid_chain_is_told_the_plan_does_not_cover_it() {
         let refused =
@@ -484,21 +454,14 @@ mod tests {
     fn a_recorded_internal_page_decodes_field_for_field() {
         let rows: Vec<InternalRow> = read_page(&body("txlistinternal")).unwrap().rows;
         assert_eq!(rows.len(), 4);
-        let refund = rows.first().expect("the refund");
-        let refunded: NativeRow = read_page(&body("txlist_refund"))
-            .unwrap()
-            .rows
-            .into_iter()
-            .next()
-            .expect("the transaction the refund ran in");
+        let refund = &rows[0];
+        let refunded: NativeRow = read_page(&body("txlist_refund")).unwrap().rows.remove(0);
         assert_eq!(refund.hash, refunded.hash, "a call shares its transaction's hash");
         assert_eq!(refund.to, Some(address(OWNER)));
         assert_eq!(refund.value, 300_000_000_000_000_000);
         assert!(!refund.is_context_call && !refund.is_failed);
-        let created = rows.get(2).expect("the creation");
-        assert_eq!(created.to, None, "a created contract is no named recipient");
-        let failed = rows.get(3).expect("the failed call");
-        assert!(failed.is_failed, "the service marks it with isError 1");
+        assert_eq!(rows[2].to, None, "a created contract is no named recipient");
+        assert!(rows[3].is_failed, "the service marks it with isError 1");
     }
 
     #[test]

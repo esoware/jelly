@@ -1,5 +1,3 @@
-//! The published BIP-39 English vectors and word list.
-
 use bip39::Language;
 use bitcoin::bip32::{Xpriv, Xpub};
 use bitcoin::secp256k1::Secp256k1;

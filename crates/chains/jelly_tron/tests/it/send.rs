@@ -15,7 +15,7 @@ use crate::common::{
 
 #[tokio::test]
 async fn a_trx_preview_describes_the_bytes_that_were_built() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
 
     assert_eq!(unsigned.chain(), ChainId::Tron);
@@ -23,7 +23,6 @@ async fn a_trx_preview_describes_the_bytes_that_were_built() {
     assert_eq!(unsigned.preview.from, [OWNER]);
     assert_eq!(unsigned.preview.to, RECIPIENT);
     assert_eq!(unsigned.preview.amount, Amount::from_base_units(1_000_000));
-    // 600 free bandwidth points cover the transfer, so nothing burns.
     assert_eq!(unsigned.preview.fee, Amount::ZERO);
 
     let rows = &unsigned.preview.details;
@@ -41,13 +40,12 @@ async fn a_trx_preview_describes_the_bytes_that_were_built() {
 
 #[tokio::test]
 async fn a_token_preview_shows_the_call_data_the_fee_limit_and_the_energy() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     let unsigned =
         harness.adapter.build_tx(&request(USDT_ASSET, RECIPIENT, 5_000_000)).await.unwrap();
 
     assert_eq!(unsigned.preview.asset, USDT_ASSET);
     assert_eq!(unsigned.preview.amount, Amount::from_base_units(5_000_000));
-    // The call needs 130285 energy at 100 sun each, and the account holds 19.
     assert_eq!(unsigned.preview.fee, Amount::from_base_units(13_026_600));
 
     let rows = &unsigned.preview.details;
@@ -68,21 +66,18 @@ async fn a_token_preview_shows_the_call_data_the_fee_limit_and_the_energy() {
 #[tokio::test]
 async fn a_fresh_recipient_raises_the_activation_warning_and_its_charge() {
     let fake = funded(100_000_000).on_matching(Route::Account, FRESH, Answer::body("{}"));
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let unsigned = harness.adapter.build_tx(&request(TRX, FRESH, 1_000_000)).await.unwrap();
 
     assert!(warned(&unsigned.preview, TxWarningKind::AccountActivation));
-    // One TRX creation fee plus the flat 0.1 TRX bandwidth charge. The free daily
-    // allowance can't pay for an activation, and the sender has no stake.
     assert_eq!(unsigned.preview.fee, Amount::from_base_units(1_100_000));
 }
 
 #[tokio::test]
 async fn send_max_leaves_exactly_the_estimated_burn_behind() {
-    // No free allowance and no stake, so every point is burned and the amount has to
-    // settle against a fee that depends on its own size.
+    // No free allowance and no stake.
     let fake = funded(100_000_000).always(Route::AccountResource, resources(600, 0, 0));
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let unsigned = harness.adapter.build_tx(&send_max(TRX, RECIPIENT)).await.unwrap();
 
     let spent = unsigned.preview.amount.checked_add(unsigned.preview.fee).expect("a total");
@@ -92,7 +87,7 @@ async fn send_max_leaves_exactly_the_estimated_burn_behind() {
 
 #[tokio::test]
 async fn send_max_for_a_token_sends_the_whole_token_balance() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     let unsigned = harness.adapter.build_tx(&send_max(USDT_ASSET, RECIPIENT)).await.unwrap();
     // constant_balance_of.json reports 0x71e934ebe base units.
     assert_eq!(unsigned.preview.amount, Amount::from_base_units(30_577_741_502));
@@ -100,7 +95,7 @@ async fn send_max_for_a_token_sends_the_whole_token_balance() {
 
 #[tokio::test]
 async fn a_balance_below_the_request_is_refused() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     let error = harness
         .adapter
         .build_tx(&request(TRX, RECIPIENT, 200_000_000))
@@ -111,7 +106,7 @@ async fn a_balance_below_the_request_is_refused() {
 
 #[tokio::test]
 async fn a_token_transfer_with_no_trx_to_burn_is_refused() {
-    let harness = ready(&funded(0)).await.unwrap();
+    let harness = ready(&funded(0)).await;
     let error = harness
         .adapter
         .build_tx(&request(USDT_ASSET, RECIPIENT, 1_000_000))
@@ -123,12 +118,9 @@ async fn a_token_transfer_with_no_trx_to_burn_is_refused() {
     assert_eq!(asset, TRX, "the shortfall is in TRX, not in the token");
 }
 
-/// The call needs 130285 energy and the account holds 19, so the point burn is
-/// 13.0266 TRX. The fee limit allows a fifth more for the surcharge, 156342
-/// energy, so the balance has to hold 15.6323 TRX.
 #[tokio::test]
 async fn a_token_transfer_needs_the_trx_its_padded_energy_burns_not_just_the_point_burn() {
-    let harness = ready(&funded(14_000_000)).await.unwrap();
+    let harness = ready(&funded(14_000_000)).await;
     let error = harness
         .adapter
         .build_tx(&request(USDT_ASSET, RECIPIENT, 1_000_000))
@@ -141,7 +133,7 @@ async fn a_token_transfer_needs_the_trx_its_padded_energy_burns_not_just_the_poi
     assert_eq!(needed, Amount::from_base_units(15_632_300));
     assert_eq!(available, Amount::from_base_units(14_000_000));
 
-    let harness = ready(&funded(15_632_300)).await.unwrap();
+    let harness = ready(&funded(15_632_300)).await;
     let unsigned =
         harness.adapter.build_tx(&request(USDT_ASSET, RECIPIENT, 1_000_000)).await.unwrap();
     assert_eq!(
@@ -153,7 +145,7 @@ async fn a_token_transfer_needs_the_trx_its_padded_energy_burns_not_just_the_poi
 
 #[tokio::test]
 async fn a_token_transfer_above_the_token_balance_is_refused_in_the_token() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     let error = harness
         .adapter
         .build_tx(&request(USDT_ASSET, RECIPIENT, 99_999_999_999))
@@ -168,7 +160,7 @@ async fn a_token_transfer_above_the_token_balance_is_refused_in_the_token() {
 
 #[tokio::test]
 async fn an_amount_of_zero_is_refused_whichever_asset_it_is() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     for asset in [TRX, USDT_ASSET] {
         let error =
             harness.adapter.build_tx(&request(asset, RECIPIENT, 0)).await.expect_err("zero");
@@ -178,7 +170,7 @@ async fn an_amount_of_zero_is_refused_whichever_asset_it_is() {
 
 #[tokio::test]
 async fn a_fee_selection_from_another_chain_is_refused() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     let mut elsewhere = request(TRX, RECIPIENT, 1_000_000);
     elsewhere.fee = FeeSelection::Rate { rate: String::from("5") };
     let error = harness.adapter.build_tx(&elsewhere).await.expect_err("not a tron selection");
@@ -187,7 +179,7 @@ async fn a_fee_selection_from_another_chain_is_refused() {
 
 #[tokio::test]
 async fn an_asset_from_another_chain_is_refused() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     for asset in [AssetId::Token(TokenId::UsdtErc20), AssetId::Native(ChainId::Ethereum)] {
         let error = harness
             .adapter
@@ -211,9 +203,8 @@ async fn an_address_the_engine_has_not_pushed_cannot_spend() {
 
 #[tokio::test]
 async fn a_recipient_that_is_not_a_tron_address_is_refused_before_any_read() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     harness.fake.forget_calls();
-    // Twenty bytes of hex is exactly an Ethereum address.
     let error = harness
         .adapter
         .build_tx(&request(TRX, "0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f", 1))
@@ -225,7 +216,7 @@ async fn a_recipient_that_is_not_a_tron_address_is_refused_before_any_read() {
 
 #[tokio::test]
 async fn the_governance_parameters_are_read_once_per_reuse_window() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     for _ in 0..3u8 {
         harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
     }
@@ -238,7 +229,7 @@ async fn the_governance_parameters_are_read_once_per_reuse_window() {
 
 #[tokio::test]
 async fn a_token_contracts_terms_are_read_once_and_its_deployers_energy_every_time() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     for _ in 0..3u8 {
         harness.adapter.build_tx(&request(USDT_ASSET, RECIPIENT, 5_000_000)).await.unwrap();
     }
@@ -259,7 +250,7 @@ async fn a_token_contracts_terms_are_read_once_and_its_deployers_energy_every_ti
 async fn a_quote_says_when_it_is_running_on_the_compiled_figures() {
     let fake = funded(100_000_000)
         .always(Route::ChainParameters, Answer::body(r#"{"chainParameter":[]}"#));
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
     assert!(detail(&unsigned.preview.details, "Prices").unwrap().contains("Jelly's defaults"));
     assert!(warned(&unsigned.preview, TxWarningKind::Estimated));
@@ -268,7 +259,7 @@ async fn a_quote_says_when_it_is_running_on_the_compiled_figures() {
 #[tokio::test]
 async fn a_node_that_will_not_report_the_parameters_still_quotes_from_the_compiled_ones() {
     let fake = funded(100_000_000).always(Route::ChainParameters, Answer::Transport);
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
     assert!(detail(&unsigned.preview.details, "Prices").unwrap().contains("Jelly's defaults"));
 }
@@ -283,12 +274,9 @@ async fn an_expiration_window_a_configuration_got_wrong_is_clamped_not_signed() 
     assert_eq!(detail(&unsigned.preview.details, "Expires").unwrap(), "15 seconds after building");
 }
 
-/// java-tron's `TransferActuator.validate` refuses every `TransferContract` whose
-/// `to_address` equals its `owner_address` with "Cannot transfer TRX to yourself.",
-/// so such bytes can never land.
 #[tokio::test]
 async fn a_trx_transfer_to_the_sending_address_is_refused_before_anything_is_signed() {
-    let harness = ready(&funded(100_000_000)).await.unwrap();
+    let harness = ready(&funded(100_000_000)).await;
     let built = harness
         .adapter
         .build_tx(&request(TRX, OWNER, 1_000_000))
@@ -316,7 +304,7 @@ async fn a_contract_call_whose_measurement_reverts_is_refused_with_the_nodes_rea
             "transfer(address,uint256)",
             Answer::body(fixture!("constant_reverted")),
         );
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let error = harness
         .adapter
         .build_tx(&request(USDT_ASSET, RECIPIENT, 5_000_000))

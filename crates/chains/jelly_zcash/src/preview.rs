@@ -20,15 +20,13 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
             "Change below the minimum output amount is added to the network fee.",
         ));
     }
-    let mut details = vec![
+    let details = vec![
         TxDetail::new("Payment type", "Transparent"),
         TxDetail::new("Inputs", payment.inputs.len().to_string()),
+        TxDetail::new("ZIP 317 fee", zec(conventional_zat(payment))),
+        TxDetail::new("Expires after block", payment.expiry_height.to_string()),
+        TxDetail::new("Change", zec(payment.change_zat)),
     ];
-    if let Some(conventional_zat) = conventional_zat(payment) {
-        details.push(TxDetail::new("ZIP 317 fee", zec(conventional_zat)));
-    }
-    details.push(TxDetail::new("Expires after block", payment.expiry_height.to_string()));
-    details.push(TxDetail::new("Change", zec(payment.change_zat)));
     TxPreview {
         chain: CHAIN,
         asset: AssetId::Native(CHAIN),
@@ -43,10 +41,9 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     }
 }
 
-/// The ZIP 317 fee of the outputs the payment actually has, which is what a custom fee
-/// is measured against.
-fn conventional_zat(payment: &Payment) -> Option<u64> {
-    let outputs = payment.outputs().ok()?;
+fn conventional_zat(payment: &Payment) -> u64 {
+    let outputs = payment.outputs();
     let scripts: Vec<&Script> = outputs.iter().map(TxOut::script_pubkey).collect();
-    conventional_fee(payment.target_height, &payment.inputs, &scripts).ok()
+    conventional_fee(payment.target_height, &payment.inputs, &scripts)
+        .expect("a valid payment's coins are all key hashes")
 }

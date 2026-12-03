@@ -13,9 +13,9 @@ use super::common::{BUSY, Node, assert_refused, key, request, transaction, watch
 #[tokio::test]
 async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap();
     let saved = node
         .cursors
@@ -100,15 +100,15 @@ async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
 #[tokio::test]
 async fn ambiguous_submission_survives_restart_and_retries_identical_bytes() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     node.state.lock().has_submission_error = true;
     adapter.broadcast(&signed).await.unwrap_err();
     adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
     drop(adapter);
-    let restored = node.adapter().await.unwrap();
+    let restored = node.adapter().await;
     assert_refused(&restored.build_tx(&request()).await.unwrap_err(), BUSY);
     restored.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
     assert_eq!(node.state.lock().submissions, vec![hex::encode_upper(signed.raw.as_bytes()); 2]);
@@ -117,9 +117,9 @@ async fn ambiguous_submission_survives_restart_and_retries_identical_bytes() {
 #[tokio::test]
 async fn expiry_needs_a_complete_history_proof() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap();
     node.state.lock().ledger = 90_000_021;
     let sink = FakeEventSink::new();
@@ -135,9 +135,9 @@ async fn expiry_needs_a_complete_history_proof() {
 #[tokio::test]
 async fn a_tec_result_settles_as_failed_with_its_fee_only_once_validated() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     node.state.lock().engine_result = String::from("tecDST_TAG_NEEDED");
     adapter.broadcast(&signed).await.unwrap();
     let mut tx = transaction(signed.txid.value(), "tecDST_TAG_NEEDED", 10_000_000, 9_999_990);
@@ -164,9 +164,9 @@ async fn a_tec_result_settles_as_failed_with_its_fee_only_once_validated() {
 #[tokio::test]
 async fn a_validated_success_is_recorded_and_releases_the_sequence() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap();
     node.state.lock().ledger = 90_000_001;
     node.state.lock().tx =
@@ -180,9 +180,9 @@ async fn a_validated_success_is_recorded_and_releases_the_sequence() {
 #[tokio::test]
 async fn an_expired_send_reports_that_it_was_charged_no_fee() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap();
     node.state.lock().ledger = 90_000_021;
     node.state.lock().has_searched_all = true;
@@ -190,8 +190,7 @@ async fn an_expired_send_reports_that_it_was_charged_no_fee() {
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
     let expired = sink.records().into_iter().find(|record| record.txid == signed.txid).unwrap();
     assert_eq!(expired.outcome, TxOutcome::Failed);
-    // The engine stored the broadcast row with the preview's fee, and the store keeps a
-    // stored fee whenever a later record carries none.
+    // The store keeps the preview's fee when a later record carries none.
     assert_eq!(
         expired.fee,
         Some(Amount::ZERO),
@@ -209,9 +208,9 @@ async fn unreadable_stored_state_blocks_every_build_broadcast_and_pass_and_is_le
             if is_scan { br#"{"version":1,"next_ledger":"invalid"}"# } else { br#"{"version":1}"# };
         for bytes in [b"not json".as_slice(), br#"{"version":99,"pending":null}"#, malformed] {
             let node = Node::new();
-            let adapter = node.adapter().await.unwrap();
+            let adapter = node.adapter().await;
             let unsigned = adapter.build_tx(&request()).await.unwrap();
-            let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+            let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
             adapter.broadcast(&signed).await.unwrap();
             let saved = node
                 .cursors
@@ -248,7 +247,7 @@ async fn unreadable_stored_state_blocks_every_build_broadcast_and_pass_and_is_le
                 adapter.build_tx(&request()).await.unwrap_err();
                 adapter.broadcast(&signed).await.unwrap_err();
                 adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
-                node.adapter().await.unwrap_err();
+                node.try_adapter().await.unwrap_err();
             }
             let stored = if is_scan {
                 assert_eq!(

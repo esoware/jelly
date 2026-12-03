@@ -13,15 +13,16 @@ const SECRET: &str = "SECRET";
 const KEYED: &str = "https://rpc.example/v1?api_key=SECRET";
 const AUTHED: &str = "https://user:SECRET@rpc.example/v1";
 
-fn keyed(url: &str) -> Result<Endpoint, NetError> {
+fn keyed(url: &str) -> Endpoint {
     Endpoint::parse(ChainId::Ethereum, Transport::HttpJsonrpc, url)
-        .map(|endpoint| endpoint.with_origin(EndpointOrigin::User))
+        .expect("a canonical url")
+        .with_origin(EndpointOrigin::User)
 }
 
 #[test]
 fn a_label_keeps_the_host_and_drops_everything_else() {
     for url in [KEYED, AUTHED] {
-        let endpoint = keyed(url).expect("a canonical url");
+        let endpoint = keyed(url);
         assert!(endpoint.url().contains(SECRET), "the canonical url is the identity");
         assert_eq!(endpoint.label().to_string(), "https://rpc.example");
         assert!(!endpoint.label().to_string().contains(SECRET));
@@ -31,7 +32,6 @@ fn a_label_keeps_the_host_and_drops_everything_else() {
     }
 }
 
-/// TRON sends its API key as a header, so a request printed in a log must not carry it.
 #[test]
 fn a_request_names_its_headers_and_never_their_values() {
     let headers = [("TRON-PRO-API-KEY", SECRET)];
@@ -47,7 +47,7 @@ fn a_request_names_its_headers_and_never_their_values() {
 fn a_recorded_failure_carries_no_key() {
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
     let tracker = HealthTracker::new(clock);
-    let endpoint = keyed(KEYED).expect("a canonical url");
+    let endpoint = keyed(KEYED);
 
     for _ in 0..3u8 {
         tracker.record_failure(
@@ -67,7 +67,7 @@ fn a_recorded_failure_carries_no_key() {
 
 #[test]
 fn every_failure_shape_renders_without_the_key() {
-    let endpoint = keyed(KEYED).expect("a canonical url");
+    let endpoint = keyed(KEYED);
     let label = endpoint.label().clone();
     let failures = [
         NetError::endpoint(&label, FailureKind::Tls, io::Error::other("handshake failed")),
@@ -97,9 +97,9 @@ fn every_failure_shape_renders_without_the_key() {
 
 #[tokio::test(start_paused = true)]
 async fn the_all_endpoints_failed_path_carries_no_key() {
-    let harness = harness(&[]).expect("an empty pool");
-    let with_key = keyed(KEYED).expect("a canonical url");
-    let with_auth = keyed(AUTHED).expect("a canonical url");
+    let harness = harness(&[]);
+    let with_key = keyed(KEYED);
+    let with_auth = keyed(AUTHED);
     harness
         .connector
         .refused_urls

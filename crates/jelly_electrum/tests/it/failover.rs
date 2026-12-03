@@ -20,19 +20,18 @@ fn runtime() -> (Arc<NetRuntime>, Arc<FakeClock>) {
     (runtime, clock)
 }
 
-/// A pool of one endpoint over the in-memory server, built on `runtime` the way a chain
-/// crate builds one and running the real chain guard.
-fn pool_on(fake: &FakeElectrum, runtime: &Arc<NetRuntime>) -> Option<Arc<Pool<ElectrumClient>>> {
-    let endpoint = Endpoint::parse(ChainId::Bitcoin, Transport::ElectrumSsl, ENDPOINT_URL).ok()?;
-    Some(Arc::new(runtime.pool(
+fn pool_on(fake: &FakeElectrum, runtime: &Arc<NetRuntime>) -> Arc<Pool<ElectrumClient>> {
+    let endpoint = Endpoint::parse(ChainId::Bitcoin, Transport::ElectrumSsl, ENDPOINT_URL)
+        .expect("a canonical url");
+    Arc::new(runtime.pool(
         ChainId::Bitcoin,
         Transport::ElectrumSsl,
         Arc::new(fake.connector(bitcoin_chain())),
         vec![endpoint],
-    )))
+    ))
 }
 
-fn pool_over(fake: &FakeElectrum) -> Option<Arc<Pool<ElectrumClient>>> {
+fn pool_over(fake: &FakeElectrum) -> Arc<Pool<ElectrumClient>> {
     pool_on(fake, &runtime().0)
 }
 
@@ -126,7 +125,7 @@ mod walking {
         let fake = FakeElectrum::new();
         fake.serves_bitcoin();
         fake.always(Method::FeeHistogram, Answer::Result(raw(FEE_HISTOGRAM, "/result")));
-        let pool = pool_over(&fake).expect("a pool over one endpoint");
+        let pool = pool_over(&fake);
         assert_eq!(bucket_count(&pool).await.expect("the endpoint answers"), histogram_buckets());
         assert_eq!(pool.endpoints().len(), 1);
     }
@@ -139,20 +138,18 @@ mod walking {
             Method::FeeHistogram,
             Answer::Error { code: -32601, message: "unknown method".to_owned() },
         );
-        let pool = pool_over(&fake).expect("a pool over one endpoint");
+        let pool = pool_over(&fake);
         let error = bucket_count(&pool).await.expect_err("the only endpoint refuses");
         assert!(matches!(error, ElectrumError::Net(NetError::AllFailed { .. })), "{error}");
     }
 
-    /// Most public servers negotiate below 1.6, so blaming each one for lacking
-    /// `mempool.get_info` would back off the whole pool at once.
     #[tokio::test(start_paused = true)]
     async fn a_server_below_the_protocol_a_method_needs_keeps_its_health() {
         let fake = FakeElectrum::new();
         fake.serves_bitcoin();
         fake.always(Method::ServerVersion, old_server_version());
         let (runtime, _) = runtime();
-        let pool = pool_on(&fake, &runtime).expect("a pool over one endpoint");
+        let pool = pool_on(&fake, &runtime);
         let error = pool
             .call("mempool_info", classify, async |client: Arc<ElectrumClient>| {
                 client.mempool_info().await.map_err(NetError::from)
@@ -162,8 +159,7 @@ mod walking {
             .expect_err("the server negotiated 1.4");
         assert!(matches!(error, ElectrumError::MethodUnavailable { .. }), "{error}");
 
-        let url = pool.endpoints().first().map(|endpoint| endpoint.url().to_owned());
-        let health = runtime.health().entry(ChainId::Bitcoin, &url.unwrap_or_default());
+        let health = runtime.health().entry(ChainId::Bitcoin, pool.endpoints()[0].url());
         assert_eq!(health.health.failures, 0, "{health:?}");
         assert_ne!(health.class, HealthClass::Quarantined, "{health:?}");
     }
@@ -173,12 +169,11 @@ mod walking {
         let fake = FakeElectrum::new();
         fake.always(Method::BlockHeader, Answer::Result(quoted(&foreign_genesis_header())));
         let (runtime, clock) = runtime();
-        let pool = pool_on(&fake, &runtime).expect("a pool over one endpoint");
+        let pool = pool_on(&fake, &runtime);
         let first = bucket_count(&pool).await.expect_err("the endpoint is on another chain");
         assert!(matches!(first, ElectrumError::Net(NetError::AllFailed { .. })), "{first}");
 
-        // Past the pacer's backoff, so only the disqualification can keep the
-        // endpoint out of rotation.
+        // Past the pacer's backoff, so only the disqualification keeps the endpoint out.
         clock.advance(Duration::from_secs(1));
         let sockets = fake.sockets_opened();
         let second = bucket_count(&pool).await.expect_err("and stays disqualified");
@@ -203,7 +198,7 @@ mod walking {
                 Method::Broadcast,
                 Answer::Error { code: -26, message: message.to_owned() },
             );
-            let pool = pool_over(&fake).expect("a pool over one endpoint");
+            let pool = pool_over(&fake);
             let tx = Arc::new(tx());
             let error = pool
                 .broadcast_once("broadcast", classify_broadcast, |client: Arc<ElectrumClient>| {
@@ -219,18 +214,15 @@ mod walking {
         }
     }
 
-    /// The pool never identifies a client it rebuilds for an endpoint.
-    ///
-    /// It proves an endpoint once per session and drops its cached client on any
-    /// rotating failure, so only the rebuilt client's own proof keeps a foreign
-    /// chain out.
+    /// The pool identifies an endpoint once per session, so only the rebuilt client's own
+    /// proof keeps a foreign chain out.
     #[tokio::test(start_paused = true)]
     async fn a_client_rebuilt_after_a_failure_proves_its_chain_before_serving() {
         let fake = FakeElectrum::new();
         fake.serves_bitcoin();
         fake.always(Method::FeeHistogram, Answer::Result(raw(FEE_HISTOGRAM, "/result")));
         let (runtime, clock) = runtime();
-        let pool = pool_on(&fake, &runtime).expect("a pool over one endpoint");
+        let pool = pool_on(&fake, &runtime);
         assert_eq!(
             bucket_count(&pool).await.expect("the proved endpoint answers"),
             histogram_buckets()
@@ -239,7 +231,6 @@ mod walking {
         fake.on(Method::FeeHistogram, Answer::Error { code: 1, message: "busy".to_owned() });
         bucket_count(&pool).await.expect_err("one failure that rotates");
 
-        // The host now serves another chain.
         fake.always(Method::ServerFeatures, Answer::Result("{}".to_owned()));
         fake.always(Method::BlockHeader, Answer::Result(quoted(&foreign_genesis_header())));
         clock.advance(Duration::from_secs(1));
@@ -262,7 +253,7 @@ mod walking {
         let fake = FakeElectrum::new();
         fake.on(Method::BlockHeader, Answer::Result(quoted(&bitcoin_genesis_header())));
         fake.always(Method::FeeHistogram, Answer::Result(raw(FEE_HISTOGRAM, "/result")));
-        let pool = pool_over(&fake).expect("a pool over one endpoint");
+        let pool = pool_over(&fake);
         bucket_count(&pool).await.expect("the endpoint answers");
 
         let calls = fake.calls();

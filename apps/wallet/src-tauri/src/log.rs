@@ -18,17 +18,14 @@ const LOG_DIR: &str = "logs";
 const LOG_PREFIX: &str = "jelly.log";
 const FILTER_ENV: &str = "JELLY_LOG";
 
-/// Jelly's own targets at info and everything else at warn. Every target in the workspace
-/// starts with `jelly`, so one directive covers them all.
+/// Every workspace target starts with `jelly`.
 const DEFAULT_FILTER: &str = "warn,jelly=info";
 
 const KEEP_DAYS: usize = 14;
 
-/// Kept for the life of the process. The non-blocking writer's worker stops when its guard
-/// drops, and any buffered lines are lost.
+/// The writer's worker stops and loses buffered lines when its guard drops.
 static GUARD: OnceLock<WorkerGuard> = OnceLock::new();
 
-/// Logs panics from every thread, background ones included.
 pub(crate) fn install_panic_hook() {
     let previous = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
@@ -45,11 +42,9 @@ pub(crate) fn install_panic_hook() {
     }));
 }
 
-/// Installs the process-wide subscriber.
-///
-/// Infallible on purpose, because a wallet that can't write a log file still has to open
-/// and report the unwritable data directory in its window. Without a log directory, lines
-/// go to stderr in a debug build and nowhere in a release build.
+/// Infallible on purpose, so a wallet that can't write logs still opens and reports the
+/// unwritable data directory. Without a log directory, a debug build logs to stderr and a
+/// release build nowhere.
 pub(crate) fn install(data_dir: &Path) {
     let directory = data_dir.join(LOG_DIR);
     let (writer, failure) = match fs::create_dir_all(&directory) {
@@ -72,7 +67,6 @@ pub(crate) fn install(data_dir: &Path) {
         .try_init()
         .is_ok();
     if !is_installed {
-        // Another subscriber is already installed, and it stays.
         return;
     }
 
@@ -86,8 +80,6 @@ pub(crate) fn install(data_dir: &Path) {
     }
 }
 
-/// A daily rolling file, or nowhere if the file can't be opened or the appender's guard
-/// can't be parked.
 fn file_writer(directory: &Path) -> BoxMakeWriter {
     let Ok(appender) = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)

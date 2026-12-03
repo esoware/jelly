@@ -7,29 +7,28 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FRESH, FakeNode, Fallible, TRX, USDT_ASSET, USDT_ORIGIN, contract, detail, funded,
-    ready, request, resources, send_max,
+    Answer, FRESH, FakeNode, TRX, USDT_ASSET, USDT_ORIGIN, contract, detail, funded, ready,
+    request, resources, send_max,
 };
 
-async fn quote(fake: &Arc<FakeNode>, request: &TxRequest) -> Fallible<FeeQuote> {
-    let harness = ready(fake).await?;
-    Ok(harness.adapter.quote_fee(request).await?)
+async fn quote(fake: &Arc<FakeNode>, request: &TxRequest) -> FeeQuote {
+    let harness = ready(fake).await;
+    harness.adapter.quote_fee(request).await.expect("a quote")
 }
 
-/// The review rows, which explain the charge a quote states.
-async fn preview_details(fake: &Arc<FakeNode>, request: &TxRequest) -> Fallible<Vec<TxDetail>> {
-    let harness = ready(fake).await?;
-    Ok(harness.adapter.build_tx(request).await?.preview.details)
+async fn preview_details(fake: &Arc<FakeNode>, request: &TxRequest) -> Vec<TxDetail> {
+    let harness = ready(fake).await;
+    harness.adapter.build_tx(request).await.expect("a build").preview.details
 }
 
 #[tokio::test]
 async fn tron_offers_no_fee_choice_because_it_has_no_fee_market() {
     let fake = funded(100_000_000);
-    let quote = quote(&fake, &request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+    let quote = quote(&fake, &request(TRX, RECIPIENT, 1_000_000)).await;
     assert_eq!(quote.fee, Amount::ZERO, "the daily allowance covers this transfer");
     assert_eq!(quote.custom, None);
     assert!(quote.levels.is_empty());
-    let rows = preview_details(&fake, &request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+    let rows = preview_details(&fake, &request(TRX, RECIPIENT, 1_000_000)).await;
     assert!(detail(&rows, "Bandwidth charge").unwrap().contains("No TRX is burned."));
     assert_eq!(detail(&rows, "Estimated burn").unwrap(), "0 TRX");
 }
@@ -38,10 +37,10 @@ async fn tron_offers_no_fee_choice_because_it_has_no_fee_market() {
 async fn a_token_transfer_spells_out_bandwidth_energy_and_the_burn() {
     let fake = funded(100_000_000);
     let ask = request(USDT_ASSET, RECIPIENT, 5_000_000);
-    let quote = quote(&fake, &ask).await.unwrap();
+    let quote = quote(&fake, &ask).await;
     assert_eq!(quote.fee, Amount::from_base_units(13_026_600));
 
-    let rows = preview_details(&fake, &ask).await.unwrap();
+    let rows = preview_details(&fake, &ask).await;
     assert_eq!(detail(&rows, "Energy").unwrap(), "130285 needed, 19 available");
     assert!(detail(&rows, "Energy charge").unwrap().contains("130266 energy short"));
     assert!(detail(&rows, "Bandwidth charge").unwrap().contains("free daily bandwidth"));
@@ -54,11 +53,9 @@ async fn a_token_transfer_spells_out_bandwidth_energy_and_the_burn() {
     assert_eq!(detail(&rows, "Estimated burn").unwrap(), "13.0266 TRX");
 }
 
-/// A token whose deployer has staked energy pays its share of each call, and only the
-/// rest is the caller's to cover.
 #[tokio::test]
 async fn a_token_contracts_deployer_pays_its_share_of_the_energy() {
-    // A longer needle than the one `funded` scripts the spent deployer under.
+    // Longer than the needle `funded` uses, so this script wins.
     let origin = format!(r#""address":"{USDT_ORIGIN}""#);
     let fake = funded(100_000_000).always(Route::Contract, contract(USDT_ORIGIN, 0)).on_matching(
         Route::AccountResource,
@@ -66,10 +63,10 @@ async fn a_token_contracts_deployer_pays_its_share_of_the_energy() {
         resources(0, 0, 100_000),
     );
     let ask = request(USDT_ASSET, RECIPIENT, 5_000_000);
-    let quote = quote(&fake, &ask).await.unwrap();
+    let quote = quote(&fake, &ask).await;
     assert_eq!(quote.fee, Amount::from_base_units(3_026_600), "30285 energy burned at 100 sun");
 
-    let rows = preview_details(&fake, &ask).await.unwrap();
+    let rows = preview_details(&fake, &ask).await;
     assert_eq!(
         detail(&rows, "Energy").unwrap(),
         "130285 needed, 100000 paid by the token contract, 19 available"
@@ -85,7 +82,7 @@ async fn a_deployer_share_that_cannot_be_read_leaves_the_caller_paying_all_of_it
         .always(Route::Contract, contract(USDT_ORIGIN, 0))
         .on_matching(Route::AccountResource, &origin, Answer::Transport);
     for fake in [unread_terms, unread_energy] {
-        let quote = quote(&fake, &request(USDT_ASSET, RECIPIENT, 5_000_000)).await.unwrap();
+        let quote = quote(&fake, &request(USDT_ASSET, RECIPIENT, 5_000_000)).await;
         assert_eq!(quote.fee, Amount::from_base_units(13_026_600));
     }
 }
@@ -93,16 +90,16 @@ async fn a_deployer_share_that_cannot_be_read_leaves_the_caller_paying_all_of_it
 #[tokio::test]
 async fn a_caller_that_deployed_the_token_pays_all_of_its_energy() {
     let fake = funded(100_000_000).always(Route::Contract, contract(OWNER, 0));
-    let quote = quote(&fake, &request(USDT_ASSET, RECIPIENT, 5_000_000)).await.unwrap();
+    let quote = quote(&fake, &request(USDT_ASSET, RECIPIENT, 5_000_000)).await;
     assert_eq!(quote.fee, Amount::from_base_units(13_026_600));
 }
 
 #[tokio::test]
 async fn a_transfer_to_a_fresh_address_quotes_the_activation_fee() {
     let fake = funded(100_000_000).on_matching(Route::Account, FRESH, Answer::body("{}"));
-    let quote = quote(&fake, &request(TRX, FRESH, 1_000_000)).await.unwrap();
+    let quote = quote(&fake, &request(TRX, FRESH, 1_000_000)).await;
     assert_eq!(quote.fee, Amount::from_base_units(1_100_000));
-    let rows = preview_details(&fake, &request(TRX, FRESH, 1_000_000)).await.unwrap();
+    let rows = preview_details(&fake, &request(TRX, FRESH, 1_000_000)).await;
     assert!(
         detail(&rows, "Bandwidth charge").unwrap().contains("account-creation fee"),
         "the charge line names the rule that applied"
@@ -111,12 +108,10 @@ async fn a_transfer_to_a_fresh_address_quotes_the_activation_fee() {
 
 #[tokio::test]
 async fn a_transfer_that_burns_says_the_pools_fell_short() {
-    // Each pool holds fewer points than the transfer needs, and TRON doesn't
-    // combine them, so the whole cost burns.
     let fake = funded(100_000_000).always(Route::AccountResource, resources(400, 200, 0));
-    let quote = quote(&fake, &request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+    let quote = quote(&fake, &request(TRX, RECIPIENT, 1_000_000)).await;
     assert!(quote.fee > Amount::ZERO);
-    let rows = preview_details(&fake, &request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+    let rows = preview_details(&fake, &request(TRX, RECIPIENT, 1_000_000)).await;
     let charge = detail(&rows, "Bandwidth charge").unwrap();
     assert!(charge.contains("Neither pool covers"), "{charge}");
     assert!(charge.contains("1000 sun"), "{charge}");
@@ -126,9 +121,9 @@ async fn a_transfer_that_burns_says_the_pools_fell_short() {
 async fn staked_energy_that_covers_a_call_costs_nothing() {
     let fake = funded(100_000_000).always(Route::AccountResource, resources(0, 100_000, 200_000));
     let ask = request(USDT_ASSET, RECIPIENT, 5_000_000);
-    let quote = quote(&fake, &ask).await.unwrap();
+    let quote = quote(&fake, &ask).await;
     assert_eq!(quote.fee, Amount::ZERO);
-    let rows = preview_details(&fake, &ask).await.unwrap();
+    let rows = preview_details(&fake, &ask).await;
     assert!(detail(&rows, "Energy charge").unwrap().contains("No TRX is burned."));
     assert!(detail(&rows, "Bandwidth charge").unwrap().contains("staked bandwidth"));
 }
@@ -136,7 +131,7 @@ async fn staked_energy_that_covers_a_call_costs_nothing() {
 #[tokio::test]
 async fn a_quote_and_the_build_after_it_agree_on_the_fee() {
     let fake = funded(100_000_000).always(Route::AccountResource, resources(600, 0, 0));
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let ask = request(TRX, RECIPIENT, 1_000_000);
     let quote = harness.adapter.quote_fee(&ask).await.unwrap();
     let unsigned = harness.adapter.build_tx(&ask).await.unwrap();
@@ -146,7 +141,7 @@ async fn a_quote_and_the_build_after_it_agree_on_the_fee() {
 #[tokio::test]
 async fn a_send_max_quote_names_the_amount_the_build_after_it_sends() {
     let fake = funded(100_000_000).always(Route::AccountResource, resources(600, 0, 0));
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let ask = send_max(TRX, RECIPIENT);
     let quote = harness.adapter.quote_fee(&ask).await.unwrap();
     let unsigned = harness.adapter.build_tx(&ask).await.unwrap();

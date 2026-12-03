@@ -16,13 +16,8 @@ use crate::error::{self, INVALID_REQUEST, PARSE_ERROR, SolanaError};
 use crate::method::Method;
 
 const TARGET: &str = "jelly::solana::node";
-
-/// Budget for one request against one endpoint. The pool bounds the whole
-/// rotation separately.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// A method and its parameter list, serialized once at construction so a
-/// rotation posts identical bytes to every endpoint.
 #[derive(Debug)]
 pub struct RpcCall {
     method: Method,
@@ -31,10 +26,9 @@ pub struct RpcCall {
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
-    pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Result<Self, SolanaError> {
-        let params =
-            to_raw_value(params).map_err(|_| SolanaError::Encode { what: "rpc parameters" })?;
-        Ok(Self { method, params })
+    pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
+        let params = to_raw_value(params).expect("rpc parameters are plain json values");
+        Self { method, params }
     }
 
     pub const fn method(&self) -> Method {
@@ -46,8 +40,6 @@ impl RpcCall {
     }
 }
 
-/// Unparsed results that carry their endpoint, so an unreadable shape is
-/// reported against the host that produced it.
 #[derive(Debug, Clone)]
 pub struct Answered {
     endpoint: EndpointLabel,
@@ -75,15 +67,13 @@ impl Answered {
         let raw = self.results.get(index).ok_or(SolanaError::BatchLength {
             endpoint: self.endpoint.clone(),
             method,
-            asked: index.saturating_add(1),
+            asked: index + 1,
             answered: self.results.len(),
         })?;
         serde_json::from_str(raw.get())
             .map_err(|source| SolanaError::unreadable(&self.endpoint, method, &source))
     }
 
-    /// Answers are read by position, so a set of the wrong length is refused
-    /// whole.
     pub(crate) fn check_count(&self, method: Method, asked: usize) -> Result<(), SolanaError> {
         if self.results.len() == asked {
             return Ok(());
@@ -97,16 +87,8 @@ impl Answered {
     }
 }
 
-/// Node operations with distinct retry rules.
-///
-/// - `call` tries endpoints until one answers.
-/// - `batch` keeps call order and uses as few round trips as the endpoint
-///   allows.
-/// - `broadcast` tries one endpoint only, so a transport failure leaves the
-///   outcome unknown.
-///
-/// Answers from `call` and `batch` are unparsed. A response that fails decoding
-/// is reported against its endpoint rather than retried through the pool.
+/// `call` tries endpoints until one answers, `batch` keeps call order, and `broadcast` tries
+/// one endpoint only, so a transport failure leaves the outcome unknown.
 #[async_trait]
 pub trait SolanaNode: Send + Sync + fmt::Debug {
     async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError>;
@@ -116,16 +98,9 @@ pub trait SolanaNode: Send + Sync + fmt::Debug {
     async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError>;
 }
 
-/// JSON-RPC over the shared HTTP client and failover pool.
-///
-/// The pool's connector runs [`crate::SolanaIdentity`]'s `getGenesisHash` check
-/// once per endpoint per session, so a host serving a test cluster is
-/// disqualified before it can answer a balance.
 pub struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
     next_id: AtomicU64,
-    /// Cleared for the session once an endpoint refuses or silently drops batch
-    /// documents. After that every batch is sent one call at a time.
     is_batching: AtomicBool,
 }
 
@@ -140,8 +115,6 @@ impl fmt::Debug for PooledNode {
 }
 
 impl PooledNode {
-    /// A pool for another chain or with no endpoints fails here as a
-    /// configuration mistake.
     pub fn new(pool: Arc<Pool<HttpEndpoint>>) -> Result<Self, SolanaError> {
         let chain = pool.chain();
         if chain != CHAIN {
@@ -153,7 +126,6 @@ impl PooledNode {
         Ok(Self { pool, next_id: AtomicU64::new(1), is_batching: AtomicBool::new(true) })
     }
 
-    /// True until an endpoint refuses or drops a batch document this session.
     #[cfg(feature = "test-util")]
     pub fn is_batching(&self) -> bool {
         self.is_batching.load(Ordering::SeqCst)
@@ -183,7 +155,6 @@ impl PooledNode {
             .map_err(|error| SolanaError::from_net(method, error))
     }
 
-    /// Every call, one at a time, for an endpoint that won't take a batch document.
     async fn sequentially(
         &self,
         first: &RpcCall,
@@ -204,18 +175,14 @@ impl SolanaNode for PooledNode {
     }
 
     async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
-        let Some((first, rest)) = calls.split_first() else {
-            return Err(SolanaError::EmptyBatch);
-        };
+        let (first, rest) = calls.split_first().expect("a batch carries at least one call");
         if rest.is_empty() || !self.is_batching.load(Ordering::SeqCst) {
             return self.sequentially(first, rest).await;
         }
 
-        // `jelly_net` matches answers to these ids, reorders them and checks the
-        // length before any is read.
+        // `jelly_net` matches answers to ids, reorders them, and checks the count.
         let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
         let batch = JsonRpcBatch::new(&items);
-        // A document mixes methods, so the pool reports it under the first call's method.
         let method = first.method();
         let walked = self
             .pool
@@ -241,10 +208,8 @@ impl SolanaNode for PooledNode {
                     self.is_batching.store(false, Ordering::SeqCst);
                 }
                 let singly = self.sequentially(first, rest).await;
-                // Single calls answering where the document didn't is the only sign
-                // of a host that hangs on batch documents instead of refusing them.
-                // Without this, every operation would burn a full timeout on that
-                // host for the rest of the session.
+                // A host that hangs on batch documents shows only as single calls answering where
+                // the document didn't.
                 if singly.is_ok() && self.is_batching.load(Ordering::SeqCst) {
                     tracing::info!(
                         target: TARGET,
@@ -283,11 +248,7 @@ impl SolanaNode for PooledNode {
     }
 }
 
-/// True when the batch document itself was refused, by a non-batch answer, a
-/// wrong answer count, an oversized payload or an unparseable body.
-///
-/// A per-call error such as `-32601` or `-32602` doesn't count, because the same call
-/// sent alone would fail too.
+/// Not a per-call error such as `-32601`, which the call alone would hit too.
 const fn is_document_refusal(error: &SolanaError) -> bool {
     matches!(
         *error,
@@ -297,9 +258,7 @@ const fn is_document_refusal(error: &SolanaError) -> bool {
     )
 }
 
-/// Batch refusals and timeouts earn one retry as single calls, because some gateways
-/// ignore batches but answer single calls. Connection failures don't, because single
-/// calls would fail too.
+/// Some gateways ignore batches but answer single calls, which looks like a timeout.
 fn should_retry_singly(error: &SolanaError) -> bool {
     if is_document_refusal(error) {
         return true;
@@ -347,7 +306,6 @@ mod tests {
 
     fn slot_call() -> RpcCall {
         RpcCall::new(Method::GetSlot, &(CommitmentQuery { commitment: Commitment::Confirmed },))
-            .expect("it serializes")
     }
 
     #[test]
@@ -358,8 +316,7 @@ mod tests {
                 "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
                 CommitmentQuery { commitment: Commitment::Confirmed },
             ),
-        )
-        .expect("it serializes");
+        );
         assert_eq!(call.method(), Method::GetBalance);
         assert_eq!(
             call.params().get(),
@@ -405,8 +362,6 @@ mod tests {
         for code in [-32700, -32600] {
             assert!(is_document_refusal(&rpc(code)), "{code}");
         }
-        // An answer that is not a batch at all is how a host that does not take
-        // documents usually says so.
         assert!(is_document_refusal(&SolanaError::Net(NetError::protocol(
             &endpoint(),
             "invalid type: map, expected a sequence"
@@ -422,8 +377,6 @@ mod tests {
             answered: 2,
         }));
 
-        // One call inside a document naming a method or arguments this host will
-        // not serve says nothing about documents.
         for code in [-32601, -32602, -32005] {
             assert!(!is_document_refusal(&rpc(code)), "{code}");
         }
@@ -451,9 +404,6 @@ mod tests {
         })));
     }
 
-    /// A host that silently drops batch documents looks like a timeout, so a
-    /// timeout earns one retry as single calls. A failure single calls would hit
-    /// too does not.
     #[test]
     fn a_timeout_shaped_failure_earns_a_single_call_retry() {
         assert!(should_retry_singly(&SolanaError::Net(NetError::Timeout {

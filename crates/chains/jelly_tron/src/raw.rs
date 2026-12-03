@@ -1,10 +1,8 @@
-//! Transactions are built and hashed here, never by a node, because
-//! `/wallet/createtransaction` would let a public endpoint choose the bytes a
-//! person signs.
+//! Transactions are built here, never by a node, since `/wallet/createtransaction` would let a
+//! public endpoint choose the bytes a person signs.
 //!
-//! Protobuf serialization isn't canonical across implementations, so the signed
-//! bytes are the transaction. The payload carries them verbatim, the signed form
-//! wraps them as opaque bytes, and the broadcast prefers `/wallet/broadcasthex`.
+//! Protobuf encoding isn't canonical across implementations, so the signed bytes are the
+//! transaction and nothing re-encodes them.
 
 use std::time::Duration;
 
@@ -17,32 +15,23 @@ use crate::error::TronError;
 use crate::proto::protocol;
 use crate::shape::BlockRef;
 
-/// `r || s || recovery_id`, with a raw `0..=3` recovery id. java-tron also accepts
-/// one offset by 27.
+/// `r || s || recovery_id`, with a raw `0..=3` recovery id.
 pub(crate) const SIGNATURE_BYTES: usize = 65;
 
-/// java-tron reserves this many bytes per transaction for the `ret` field when it
-/// charges bandwidth (`Constant.MAX_RESULT_SIZE_IN_TX`).
+/// java-tron's `Constant.MAX_RESULT_SIZE_IN_TX`, charged as bandwidth for the `ret` it writes.
 const RESULT_ALLOWANCE_BYTES: u64 = 64;
 
-/// The protocol refuses an expiration more than 24 hours past the head block
-/// (`Constant.MAXIMUM_TIME_UNTIL_EXPIRATION`).
+/// java-tron's `Constant.MAXIMUM_TIME_UNTIL_EXPIRATION`.
 pub(crate) const MAX_EXPIRATION: Duration = Duration::from_hours(24);
 
-/// A shorter window isn't worth signing, because the transaction has to reach a
-/// super representative and blocks are three seconds apart.
+/// The transaction has to reach a super representative, and blocks are three seconds apart.
 pub(crate) const MIN_EXPIRATION: Duration = Duration::from_secs(15);
 
-/// The largest transaction java-tron accepts (`Constant.TRANSACTION_MAX_BYTE_SIZE`).
+/// java-tron's `Constant.TRANSACTION_MAX_BYTE_SIZE`.
 const MAX_TRANSACTION_BYTES: usize = 512_000;
 
 wire_enum! {
-    /// The only two contract bodies we build.
-    ///
-    /// Each spelling is the protobuf message name, which java-tron matches exactly
-    /// inside a `type_url`. A test pins this table against the generated enum, so
-    /// a re-vendor that renumbers or renames either fails there instead of in a
-    /// broadcast.
+    /// Each spelling is the protobuf message name, which java-tron matches exactly in a `type_url`.
     pub(crate) enum Contract {
         Transfer => "TransferContract",
         TriggerSmartContract => "TriggerSmartContract",
@@ -50,8 +39,6 @@ wire_enum! {
 }
 
 impl Contract {
-    /// The `Transaction.Contract.ContractType` discriminant, which is wire
-    /// format.
     const fn discriminant(self) -> i32 {
         match self {
             Self::Transfer => 1,
@@ -59,8 +46,6 @@ impl Contract {
         }
     }
 
-    /// `type.googleapis.com/protocol.<MessageName>`, the string java-tron
-    /// matches character for character.
     pub(crate) fn type_url(self) -> String {
         format!("type.googleapis.com/protocol.{}", self.as_str())
     }
@@ -74,10 +59,6 @@ impl Contract {
     }
 }
 
-/// TAPOS reference and timing fields in their protocol types.
-///
-/// The reference is the low 16 bits of the height and bytes 8..16 of the block id.
-/// `with_fee_limit` does the checked conversion to the protocol's signed `int64`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Header {
     pub(crate) ref_block_bytes: [u8; 2],
@@ -88,56 +69,43 @@ pub(crate) struct Header {
 }
 
 impl Header {
-    /// Pins a transaction to the head block a node just reported.
-    ///
-    /// The timestamp and the expiration come from the head block's time, not the
-    /// local clock, because that's what the network judges expiry against.
-    ///
-    /// The window is clamped between [`MIN_EXPIRATION`] and [`MAX_EXPIRATION`], so
-    /// a configuration mistake can't build a transaction the network refuses.
+    /// Uses the head block's time, not the local clock, since the network judges expiry by it.
     pub(crate) fn from_block(tip: &BlockRef, window: Duration) -> Result<Self, TronError> {
         let window_millis = i64::try_from(window.clamp(MIN_EXPIRATION, MAX_EXPIRATION).as_millis())
-            .map_err(|_| TronError::Overflow { what: "an expiration window" })?;
+            .expect("at most 24 hours");
         let expiration_millis = tip
             .timestamp_millis
             .checked_add(window_millis)
             .ok_or(TronError::Overflow { what: "an expiration time" })?;
         let [.., high, low] = tip.number.to_be_bytes();
-        let [_, _, _, _, _, _, _, _, b8, b9, b10, b11, b12, b13, b14, b15, ..] = tip.block_id;
         Ok(Self {
             ref_block_bytes: [high, low],
-            ref_block_hash: [b8, b9, b10, b11, b12, b13, b14, b15],
+            ref_block_hash: tip.block_id[8..16].try_into().expect("eight bytes"),
             timestamp_millis: tip.timestamp_millis,
             expiration_millis,
             fee_limit_sun: 0,
         })
     }
 
-    /// Stamps `fee_limit`, the most TRX a contract call may burn for energy.
-    ///
-    /// The protocol carries it as an `int64` and refuses anything above
-    /// `getMaxFeeLimit`, so the lower of the two bounds is checked here instead of
-    /// discovered after the user has signed.
     pub(crate) fn with_fee_limit(
         mut self,
         fee_limit_sun: u64,
         maximum_sun: u64,
     ) -> Result<Self, TronError> {
         let ceiling_sun = maximum_sun.min(i64::MAX.unsigned_abs());
-        self.fee_limit_sun = i64::try_from(fee_limit_sun)
-            .ok()
-            .filter(|_| fee_limit_sun <= ceiling_sun)
-            .ok_or(TronError::FeeLimitAboveMaximum {
+        if fee_limit_sun > ceiling_sun {
+            return Err(TronError::FeeLimitAboveMaximum {
                 requested_sun: fee_limit_sun,
                 maximum_sun: ceiling_sun,
-            })?;
+            });
+        }
+        self.fee_limit_sun = i64::try_from(fee_limit_sun).expect("at most i64::MAX");
         Ok(self)
     }
 
-    /// How long this transaction stays valid, in whole seconds.
     pub(crate) const fn window_secs(&self) -> i64 {
         match self.expiration_millis.checked_sub(self.timestamp_millis) {
-            Some(span) => span.saturating_div(1_000),
+            Some(span) => span / 1_000,
             None => 0,
         }
     }
@@ -157,7 +125,6 @@ pub(crate) fn transfer(
     Ok(encode(header, Contract::Transfer, &body))
 }
 
-/// A contract call. We only use it for `transfer(address,uint256)`.
 pub(crate) fn trigger(
     header: &Header,
     from: &address::Body,
@@ -173,7 +140,6 @@ pub(crate) fn trigger(
     encode(header, Contract::TriggerSmartContract, &body)
 }
 
-/// The serialized `raw_data`, which is what gets hashed and signed.
 fn encode(header: &Header, kind: Contract, body: &impl Message) -> Vec<u8> {
     let contract = protocol::transaction::Contract {
         r#type: kind.discriminant(),
@@ -195,17 +161,13 @@ fn encode(header: &Header, kind: Contract, body: &impl Message) -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// `txID = sha256(raw_data)`.
 pub(crate) fn txid(raw_data: &[u8]) -> [u8; 32] {
     Sha256::digest(raw_data).into()
 }
 
-/// Bandwidth points the signed transaction will consume.
+/// java-tron charges the serialized `Transaction` without `ret`, plus [`RESULT_ALLOWANCE_BYTES`].
 ///
-/// java-tron charges the serialized size of the whole `Transaction`, with one
-/// 65-byte signature and without `ret`, plus a flat 64-byte allowance for the
-/// result it writes back. A placeholder signature sizes it exactly, since a TRON
-/// signature is always the same length.
+/// A placeholder signature sizes it exactly, since every signature is 65 bytes.
 pub(crate) fn bandwidth_points(raw_data: &[u8]) -> Result<u64, TronError> {
     let size =
         SignedWire { raw_data: raw_data.to_vec(), signature: vec![vec![0u8; SIGNATURE_BYTES]] }
@@ -216,22 +178,14 @@ pub(crate) fn bandwidth_points(raw_data: &[u8]) -> Result<u64, TronError> {
             maximum_bytes: MAX_TRANSACTION_BYTES,
         });
     }
-    u64::try_from(size)
-        .ok()
-        .and_then(|size| size.checked_add(RESULT_ALLOWANCE_BYTES))
-        .ok_or(TronError::Overflow { what: "a transaction size" })
+    Ok(size as u64 + RESULT_ALLOWANCE_BYTES)
 }
 
-/// The signed `Transaction` protobuf, with `raw_data` carried as the bytes that
-/// were hashed.
 pub(crate) fn signed_bytes(raw_data: &[u8], signature: &[u8; SIGNATURE_BYTES]) -> Vec<u8> {
     SignedWire { raw_data: raw_data.to_vec(), signature: vec![signature.to_vec()] }.encode_to_vec()
 }
 
-/// `protocol.Transaction` with `raw_data` held as opaque bytes, so wrapping,
-/// unwrapping, and sizing the signed form never re-encodes the hashed bytes.
-///
-/// The tags match `Transaction`'s, and we never write `ret`.
+/// `protocol.Transaction` with `raw_data` as opaque bytes, so the hashed bytes never re-encode.
 #[derive(Clone, PartialEq, Message)]
 struct SignedWire {
     #[prost(bytes = "vec", tag = "1")]
@@ -240,7 +194,6 @@ struct SignedWire {
     signature: Vec<Vec<u8>>,
 }
 
-/// A `raw_data` read back into the facts it states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Decoded {
     pub(crate) owner: address::Body,
@@ -248,18 +201,10 @@ pub(crate) struct Decoded {
     pub(crate) header: Header,
 }
 
-/// The two contract bodies we build, each with only the fields we set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DecodedBody {
-    Transfer {
-        to: address::Body,
-        amount_sun: u64,
-    },
-    /// `calldata` is the whole call, selector included.
-    Trigger {
-        contract: address::Body,
-        calldata: Vec<u8>,
-    },
+    Transfer { to: address::Body, amount_sun: u64 },
+    Trigger { contract: address::Body, calldata: Vec<u8> },
 }
 
 impl DecodedBody {
@@ -271,10 +216,6 @@ impl DecodedBody {
     }
 }
 
-/// Reads a `raw_data` back into the facts it states.
-///
-/// A payload only ever comes from us, so a body whose `type_url` disagrees with
-/// its discriminant, or any contract we don't build, is refused.
 pub(crate) fn decode(raw_data: &[u8]) -> Result<Decoded, TronError> {
     let raw = protocol::transaction::Raw::decode(raw_data)?;
     let entry = raw.contract.first().ok_or(TronError::Foreign { detail: "no contract at all" })?;
@@ -331,9 +272,6 @@ pub(crate) fn decode(raw_data: &[u8]) -> Result<Decoded, TronError> {
     }
 }
 
-/// Splits a signed wire form into its `raw_data` and its one signature.
-///
-/// We sign exactly once, so any other signature count means we didn't produce it.
 pub(crate) fn signed_parts(signed: &[u8]) -> Result<(Vec<u8>, [u8; SIGNATURE_BYTES]), TronError> {
     let parsed = SignedWire::decode(signed)?;
     if parsed.raw_data.is_empty() {
@@ -360,12 +298,9 @@ mod tests {
     use crate::proto::protocol::transaction::contract::ContractType;
     use crate::test_util::{TRX_OWNER_HEX, TRX_RECIPIENT_HEX};
 
-    /// Mainnet transaction a46244ab, as an endpoint reported it.
     const RECORDED_TX: &str = include_str!("../tests/fixtures/tx_trx.json");
-    /// The receipt the network wrote for that transaction.
     const RECORDED_RECEIPT: &str = include_str!("../tests/fixtures/tx_trx_info.json");
 
-    /// The bytes and the id of the recorded transaction.
     #[derive(Deserialize)]
     struct Recorded {
         raw_data_hex: String,
@@ -387,7 +322,6 @@ mod tests {
         }
     }
 
-    /// The recorded `raw_data`, decoded by the generated code.
     fn recorded_raw() -> protocol::transaction::Raw {
         let raw = hex::decode(recorded().raw_data_hex).expect("hex");
         protocol::transaction::Raw::decode(raw.as_slice()).expect("it decodes")
@@ -489,9 +423,6 @@ mod tests {
             40_000_000
         );
 
-        // The field is an int64, so that bound holds even if governance publishes
-        // a wider one. A saturating conversion would sign a ceiling nobody asked
-        // for.
         let error =
             header.with_fee_limit(u64::MAX, u64::MAX).expect_err("the field itself is a ceiling");
         assert!(
@@ -532,22 +463,16 @@ mod tests {
     #[test]
     fn a_body_that_is_not_its_own_type_and_a_contract_this_build_never_writes_are_refused() {
         let mut parsed = recorded_raw();
-        if let Some(entry) = parsed.contract.first_mut()
-            && let Some(parameter) = entry.parameter.as_mut()
-        {
-            parameter.type_url = Contract::TriggerSmartContract.type_url();
-        }
+        parsed.contract[0].parameter.as_mut().unwrap().type_url =
+            Contract::TriggerSmartContract.type_url();
         let error = decode(&parsed.encode_to_vec()).expect_err("a mismatched envelope");
         assert!(matches!(error, TronError::Foreign { .. }), "{error:?}");
 
         let mut parsed = recorded_raw();
-        if let Some(entry) = parsed.contract.first_mut() {
-            entry.r#type = i32::from(ContractType::FreezeBalanceV2Contract);
-            if let Some(parameter) = entry.parameter.as_mut() {
-                parameter.type_url =
-                    String::from("type.googleapis.com/protocol.FreezeBalanceV2Contract");
-            }
-        }
+        let entry = &mut parsed.contract[0];
+        entry.r#type = i32::from(ContractType::FreezeBalanceV2Contract);
+        entry.parameter.as_mut().unwrap().type_url =
+            String::from("type.googleapis.com/protocol.FreezeBalanceV2Contract");
         let error = decode(&parsed.encode_to_vec()).expect_err("staking is not built here");
         assert!(matches!(error, TronError::Foreign { .. }), "{error:?}");
     }
@@ -573,12 +498,9 @@ mod tests {
         let wire = hex::encode(&signed);
         assert!(wire.contains(&hex::encode(&raw)), "raw_data travels verbatim");
         assert!(wire.contains(&hex::encode(signature)));
-        // raw_data with its three-byte protobuf header, and a sixty-five byte
-        // signature with its own two-byte header.
-        assert_eq!(signed.len(), raw.len().saturating_add(70));
+        // Field headers take three bytes for `raw_data` and two for the signature.
+        assert_eq!(signed.len(), raw.len() + 70);
 
-        // Reading it back gives the same bytes, so the txid the JSON broadcast
-        // body states is the signed transaction's.
         let (read_back, only) = signed_parts(&signed).expect("it reads back");
         assert_eq!(hex::encode(&read_back), recorded.raw_data_hex);
         assert_eq!(hex::encode(txid(&read_back)), recorded.txid);

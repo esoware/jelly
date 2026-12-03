@@ -20,21 +20,13 @@ use crate::services::{Services, ShellDeps, proxy_refused};
 
 const TARGET: &str = "jelly::app::state";
 
-/// How long a command waits for startup, so a stalled startup can't leave IPC promises
-/// unsettled.
 const READY_WAIT: Duration = Duration::from_secs(20);
 
-/// The ready state owns services, so readiness can't disagree with their availability.
 #[derive(Debug)]
 pub(crate) enum Phase {
     Starting,
     Ready(Arc<Services>),
-    /// Commands waiting for services return this startup error.
-    Failed {
-        error: IpcError,
-        can_repair_proxy: bool,
-        rebuilt: Option<DatabaseRebuilt>,
-    },
+    Failed { error: IpcError, can_repair_proxy: bool, rebuilt: Option<DatabaseRebuilt> },
 }
 
 impl Phase {
@@ -57,8 +49,7 @@ impl Phase {
     }
 }
 
-/// Engine commands wait a bounded time for `Ready` or `Failed`. Both also report whether
-/// this start replaced the database, since a start can replace it and then fail.
+/// `Failed` also reports `rebuilt`, since a start can replace the database and then fail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StartupStatus {
@@ -75,13 +66,9 @@ pub enum StartupStatus {
     },
 }
 
-/// One lifecycle channel shared by command waits, status queries, and startup events.
 pub struct AppState {
-    /// What startup hands to [`Services::start`], kept so a proxy repair opens the same
-    /// data directory through the same credential store.
     deps: ShellDeps,
     phase: watch::Sender<Phase>,
-    /// Owns startup and proxy repair, including the repair engine's shutdown.
     startup: TaskTracker,
     cancel_startup: CancellationToken,
     proxy_repair: Arc<AsyncMutex<()>>,
@@ -119,7 +106,6 @@ impl AppState {
         self.phase.subscribe()
     }
 
-    /// Doesn't wait, for callers such as exit that can't block on startup.
     pub(crate) fn services_now(&self) -> Option<Arc<Services>> {
         match *self.phase.borrow() {
             Phase::Ready(ref services) => Some(Arc::clone(services)),
@@ -127,17 +113,13 @@ impl AppState {
         }
     }
 
-    /// Waits up to `READY_WAIT` and returns the startup error on failure.
     pub(crate) async fn services(&self) -> Result<Arc<Services>, IpcError> {
         let mut phases = self.phases();
         let settle = async {
-            match phases.wait_for(Phase::is_terminal).await.as_deref() {
-                Ok(Phase::Ready(services)) => Ok(Arc::clone(services)),
-                Ok(Phase::Failed { error, .. }) => Err(error.clone()),
-                // Unreachable: `self` holds the sender, and only a terminal phase ends the wait.
-                Ok(Phase::Starting) | Err(_) => {
-                    Err(IpcError::internal("Jelly did not finish starting."))
-                }
+            match *phases.wait_for(Phase::is_terminal).await.expect("self holds the sender") {
+                Phase::Ready(ref services) => Ok(Arc::clone(services)),
+                Phase::Failed { ref error, .. } => Err(error.clone()),
+                Phase::Starting => unreachable!("only a terminal phase ends the wait"),
             }
         };
         timeout(READY_WAIT, settle).await.unwrap_or_else(|_| Err(IpcError::starting()))
@@ -147,8 +129,7 @@ impl AppState {
         self.services().await?.engine()
     }
 
-    /// Startup remains failed until the app is reopened. No network or price
-    /// service exists during this repair, and the wallet stays locked.
+    /// Startup stays failed until the app is reopened.
     pub async fn repair_proxy(&self, proxy: Option<ProxySetting>) -> Result<(), IpcError> {
         let repairing = Arc::clone(&self.proxy_repair).lock_owned().await;
         if self.cancel_startup.is_cancelled() {
@@ -191,7 +172,7 @@ impl AppState {
         async_runtime::spawn(self.startup.track_future(cancel.run_until_cancelled_owned(task)));
     }
 
-    /// Stops startup and drains admitted repairs before services or the runtime can exit.
+    /// The repair lock waits out a repair already admitted.
     pub(crate) async fn stop_startup(&self) {
         self.cancel_startup.cancel();
         let _repairing = self.proxy_repair.lock().await;
@@ -199,7 +180,6 @@ impl AppState {
         self.startup.wait().await;
     }
 
-    /// Publishes startup's outcome and wakes waiting commands.
     pub fn finish(&self, outcome: Result<Arc<Services>, StartFailure>) {
         let phase = match outcome {
             Ok(services) => Phase::Ready(services),

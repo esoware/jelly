@@ -18,11 +18,7 @@ use crate::utxo::Utxo;
 const TARGET: &str = "jelly::utxo::sync";
 
 impl UtxoAdapter {
-    /// Never advances a cursor past records that haven't been emitted. Each cursor is
-    /// written after its address's records, and none is written unless the Electrum pass
-    /// succeeds.
-    ///
-    /// `pending` holds the mempool transactions the last pass decoded, by address.
+    /// Never advances a cursor past records that haven't been emitted.
     pub(super) async fn run_pass(
         &self,
         watched: &[Watched],
@@ -56,22 +52,18 @@ impl UtxoAdapter {
                     "an unspent entry the server listed was dropped"
                 );
             }
-            publish(params, events, &pass).await?;
+            publish(params, events, &pass).await;
             if !pass.is_unchanged {
                 self.store_cursor(pass.address_id, &pass.cursor).await?;
             }
             state.record(pass.address_id, pass.coins, &pass.history, pass.pending);
         }
 
-        // A claim lasts only while the coins it found unspent stay unspent. Once one
-        // is gone, the transaction confirmed or was replaced.
         self.claims.retain_live(&live);
         *self.state.write() = state;
         Ok(progress)
     }
 
-    /// The stored cursors of `watched`, by address, in one read.
-    ///
     /// A cursor that doesn't decode is [`UtxoError::UnreadableState`], not a missing one,
     /// since its pending bookkeeping can't be rebuilt from history.
     pub(super) async fn load_cursors<'a>(
@@ -107,23 +99,19 @@ impl UtxoAdapter {
             .advance(
                 CursorScope::Address(address_id),
                 self.params.scan_stream,
-                CursorBytes::new(cursor.encode()?),
+                CursorBytes::new(cursor.encode()),
             )
             .await
             .map_err(UtxoError::Cursor)
     }
 }
 
-/// Emits the records first and the balance last, the order the pump expects.
+/// Records go before the balance, the order the pump expects.
 ///
-/// An unchanged address still reports its balance. `try_emit` drops a report when the
-/// queue is full, and an unchanged history would never send it again.
-async fn publish(
-    params: &UtxoParams,
-    events: &dyn EventSink,
-    pass: &AddressPass,
-) -> Result<(), UtxoError> {
-    let balance = Utxo::total(&pass.coins)?;
+/// An unchanged address still reports its balance, since `try_emit` may have dropped
+/// the last one.
+async fn publish(params: &UtxoParams, events: &dyn EventSink, pass: &AddressPass) {
+    let balance = Utxo::total(&pass.coins);
     for record in &pass.records {
         events.emit(WalletEvent::TxDetected(record.clone())).await;
         if record.confirmations > 0 && record.confirmations <= params.confirmation_watch_depth {
@@ -140,5 +128,4 @@ async fn publish(
         asset: AssetId::Native(params.chain),
         balance,
     }));
-    Ok(())
 }

@@ -8,19 +8,14 @@ use zeroize::Zeroizing;
 use crate::engine::Inner;
 use crate::session::Session;
 
-/// Frame version of a stored cursor. It's persisted in the vault, so later builds have
-/// to read it.
+/// Persisted in the vault, so later builds must still read this version.
 const VERSION: u8 = 1;
 
-/// Length of the little-endian scope id inside a frame.
 const SCOPE_ID_BYTES: usize = 8;
 
-/// The scope id a frame gives the wallet. Address row IDs start at 1, so it names no
-/// address.
+/// Address row IDs start at 1, so 0 names no address.
 const WALLET_SCOPE_ID: i64 = 0;
 
-/// Whether a scan stream lives in the vault instead of the wallet database.
-///
 /// The Monero scan blob is derived from the view key and carries every owned output's key
 /// offset, which is what spends it, so no byte of it may reach `SQLite`.
 pub(crate) const fn is_secret_scan(stream: ScanStream) -> bool {
@@ -39,8 +34,7 @@ pub(crate) const fn is_secret_scan(stream: ScanStream) -> bool {
     }
 }
 
-/// The same decision for reservation slots. Monero's holds key images and the signed
-/// bytes of sends still in flight.
+/// Monero's slot holds key images and the signed bytes of sends still in flight.
 pub(crate) const fn is_secret_slot(slot: ReservationSlot) -> bool {
     match slot {
         ReservationSlot::MoneroSends => true,
@@ -53,20 +47,15 @@ pub(crate) const fn is_secret_slot(slot: ReservationSlot) -> bool {
     }
 }
 
-/// The open session of `wallet_id`. It doesn't mark activity, because persistence is
-/// background work and mustn't hold a session open.
+/// Doesn't mark activity, because background persistence mustn't hold a session open.
 ///
-/// Any other session is refused, so a stale adapter can't write one wallet's output keys
-/// into another wallet's vault.
+/// Any other wallet's session is refused, so a stale adapter can't write one wallet's
+/// output keys into another wallet's vault.
 fn secret_session(inner: &Inner, wallet_id: i64) -> Result<Arc<Session>, CoreError> {
     let session = inner.session.current().ok_or(CoreError::Locked)?;
     if session.wallet_id() == wallet_id { Ok(session) } else { Err(CoreError::Locked) }
 }
 
-/// Every stored entry inside `scopes` whose label is the `label` of one of `wanted`.
-///
-/// A match returns the caller's own value, so nothing has to parse a label back into the
-/// enum it came from.
 pub(crate) fn read_secrets<T: Copy>(
     inner: &Inner,
     wallet_id: i64,
@@ -94,7 +83,6 @@ pub(crate) fn read_secrets<T: Copy>(
     })
 }
 
-/// Replaces or inserts the vault entry for `(scope, label)`.
 pub(crate) async fn write_secret(
     inner: &Inner,
     wallet_id: i64,
@@ -102,9 +90,7 @@ pub(crate) async fn write_secret(
     label: &'static str,
     value: &CursorBytes,
 ) -> Result<(), CoreError> {
-    let framed = value.with_bytes(|bytes| encode(scope, label, bytes)).ok_or_else(|| {
-        CoreError::internal_without_source("a secret cursor does not fit its frame")
-    })?;
+    let framed = value.with_bytes(|bytes| encode(scope, label, bytes));
     let session = secret_session(inner, wallet_id)?;
     session
         .vault_write(move |vault| {
@@ -143,7 +129,6 @@ fn check_frames(vault: &UnlockedVault) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// The entry holding `(scope, label)`, if there is one.
 fn entry_for(vault: &UnlockedVault, scope: CursorScope, label: &str) -> Option<EntryId> {
     vault.entries_of_kind(BlobKind::MoneroScanState).find_map(|(id, blob)| {
         blob.with_bytes(|bytes| {
@@ -153,43 +138,35 @@ fn entry_for(vault: &UnlockedVault, scope: CursorScope, label: &str) -> Option<E
     })
 }
 
-/// One secret cursor, borrowed from the vault blob it was read from.
+/// Each `(scope, label)` is one `BlobKind::MoneroScanState` entry, framed as `version:u8 |
+/// scope_id:i64 le | label_length:u8 | label | payload`.
 ///
-/// Each `(scope, label)` is one `BlobKind::MoneroScanState` entry, framed as
-/// `version:u8 | scope_id:i64 le | label_length:u8 | label | payload`, where the scope id is
-/// an address row ID or [`WALLET_SCOPE_ID`]. Vault entry IDs are random, so the lookup key
-/// has to live in the frame. Stream and reservation labels never overlap.
+/// Vault entry IDs are random, so the lookup key lives in the frame. Stream and reservation labels
+/// never overlap.
 struct Frame<'a> {
     scope: CursorScope,
     label: &'a str,
     payload: &'a [u8],
 }
 
-/// `None` when the frame can't hold the cursor.
-///
-/// That's a label longer than its one length byte, a total that overflows a `usize`, or
-/// an address whose ID would read back as the wallet. None of these happen with this
-/// crate's labels and real address rows.
-fn encode(scope: CursorScope, label: &str, value: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+fn encode(scope: CursorScope, label: &str, value: &[u8]) -> Zeroizing<Vec<u8>> {
     let scope_id = match scope {
         CursorScope::Wallet => WALLET_SCOPE_ID,
-        CursorScope::Address(WALLET_SCOPE_ID) => return None,
-        CursorScope::Address(address_id) => address_id,
+        CursorScope::Address(address_id) => {
+            assert_ne!(address_id, WALLET_SCOPE_ID, "address row IDs start at 1");
+            address_id
+        }
     };
     let label = label.as_bytes();
-    let label_length = u8::try_from(label.len()).ok()?;
-    let total = 1usize
-        .checked_add(SCOPE_ID_BYTES)?
-        .checked_add(1)?
-        .checked_add(label.len())?
-        .checked_add(value.len())?;
-    let mut encoded = Zeroizing::new(Vec::with_capacity(total));
+    let label_length = u8::try_from(label.len()).expect("route labels are short");
+    let mut encoded =
+        Zeroizing::new(Vec::with_capacity(1 + SCOPE_ID_BYTES + 1 + label.len() + value.len()));
     encoded.push(VERSION);
     encoded.extend_from_slice(&scope_id.to_le_bytes());
     encoded.push(label_length);
     encoded.extend_from_slice(label);
     encoded.extend_from_slice(value);
-    Some(encoded)
+    encoded
 }
 
 fn decode(bytes: &[u8]) -> Option<Frame<'_>> {
@@ -197,8 +174,8 @@ fn decode(bytes: &[u8]) -> Option<Frame<'_>> {
     if version != VERSION {
         return None;
     }
-    let (id_bytes, rest) = rest.split_at_checked(SCOPE_ID_BYTES)?;
-    let scope = match i64::from_le_bytes(<[u8; SCOPE_ID_BYTES]>::try_from(id_bytes).ok()?) {
+    let (id_bytes, rest) = rest.split_first_chunk::<SCOPE_ID_BYTES>()?;
+    let scope = match i64::from_le_bytes(*id_bytes) {
         WALLET_SCOPE_ID => CursorScope::Wallet,
         address_id => CursorScope::Address(address_id),
     };
@@ -221,7 +198,6 @@ mod tests {
 
     const LABEL: &str = ScanStream::MoneroScan.as_str();
 
-    /// The routing decision, in one place and exhaustive over both vocabularies.
     #[test]
     fn only_monero_is_secret() {
         let secret: Vec<&str> = ScanStream::ALL
@@ -245,62 +221,59 @@ mod tests {
     #[test]
     fn a_frame_round_trips() {
         let scope = CursorScope::Address(42);
-        let framed = encode(scope, LABEL, b"scan state").expect("the label fits");
+        let framed = encode(scope, LABEL, b"scan state");
         assert_eq!(round_trip(&framed), Some((scope, LABEL.to_owned(), b"scan state".to_vec())));
     }
 
     #[test]
     fn an_empty_payload_round_trips() {
         let scope = CursorScope::Address(-1);
-        let framed = encode(scope, LABEL, &[]).expect("the label fits");
+        let framed = encode(scope, LABEL, &[]);
         assert_eq!(round_trip(&framed), Some((scope, LABEL.to_owned(), Vec::new())));
     }
 
-    /// The wallet is framed as scope zero, so no address can be framed as zero too.
     #[test]
-    fn the_wallet_is_scope_zero_and_no_address_can_claim_it() {
-        let framed = encode(CursorScope::Wallet, LABEL, b"x").expect("the label fits");
-        assert_eq!(framed.get(1..=SCOPE_ID_BYTES), Some(WALLET_SCOPE_ID.to_le_bytes().as_slice()));
-        assert!(encode(CursorScope::Address(WALLET_SCOPE_ID), LABEL, b"x").is_none());
+    fn the_wallet_is_scope_zero() {
+        let framed = encode(CursorScope::Wallet, LABEL, b"x");
+        assert_eq!(framed[1..=SCOPE_ID_BYTES], WALLET_SCOPE_ID.to_le_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "address row IDs start at 1")]
+    fn no_address_can_claim_the_wallets_scope() {
+        encode(CursorScope::Address(WALLET_SCOPE_ID), LABEL, b"x");
     }
 
     #[test]
     fn unreadable_frames_are_refused() {
         assert!(decode(&[]).is_none());
         assert!(decode(&[VERSION]).is_none());
-        // A frame from a future format is refused rather than misread.
-        assert!(decode(&[VERSION.saturating_add(1)]).is_none());
+        assert!(decode(&[VERSION + 1]).is_none());
     }
 
     #[test]
     fn a_truncated_label_is_refused() {
-        let mut framed =
-            encode(CursorScope::Address(1), LABEL, b"x").expect("the label fits").to_vec();
+        let mut framed = encode(CursorScope::Address(1), LABEL, b"x").to_vec();
         framed.truncate(1 + SCOPE_ID_BYTES + 1 + 1);
         assert!(decode(&framed).is_none());
     }
 
-    /// Streams and reservations share the frame, so both kinds of label have to come back
-    /// as themselves.
     #[test]
     fn a_reservation_frames_the_same_way() {
         let label = ReservationSlot::MoneroSends.as_str();
-        let framed = encode(CursorScope::Wallet, label, b"key images").expect("the label fits");
+        let framed = encode(CursorScope::Wallet, label, b"key images");
         assert_eq!(
             round_trip(&framed),
             Some((CursorScope::Wallet, label.to_owned(), b"key images".to_vec()))
         );
     }
 
-    /// One frame the vault cannot route leaves no secret cursor trustworthy.
-    ///
-    /// Every secret read and write fails, the chain that needs them is not built, and the
-    /// frame itself stays as it was.
+    /// One frame the vault can't route leaves no secret cursor trustworthy.
     #[tokio::test]
     async fn a_bad_secret_frame_refuses_every_secret_read_and_write_and_the_monero_build() {
         for bytes in [
             vec![99],
-            encode(CursorScope::Wallet, "unknown.route", b"reservation").unwrap().to_vec(),
+            encode(CursorScope::Wallet, "unknown.route", b"reservation").to_vec(),
             vec![VERSION],
         ] {
             let harness = harness().await;
@@ -308,7 +281,7 @@ mod tests {
             let session = harness.engine.inner.session.current().unwrap();
             let cursors = harness.engine.cursors(wallet.id);
             let factory = AdapterFactory::new();
-            factory.attach(direct_network(jelly_chains::chains().entries()).unwrap());
+            factory.attach(direct_network(jelly_chains::chains().entries()));
             let request = BuildRequest {
                 cursors: Arc::clone(&cursors),
                 account_keys: session.account_keys(),

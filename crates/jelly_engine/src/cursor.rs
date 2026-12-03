@@ -12,28 +12,22 @@ use crate::engine::{Inner, WalletEngine};
 use crate::events::Inbound;
 use crate::secret_cursor::{is_secret_scan, is_secret_slot, read_secrets, write_secret};
 
-/// Routes secret cursors to the vault and the rest to `SQLite`.
+/// `advance` queues progress behind the emitted rows, so `SQLite` progress commits with
+/// them and vault progress right after. `reserve` must be durable before the broadcast,
+/// so it's never buffered.
 ///
-/// `advance` queues progress behind the emitted rows. `SQLite` progress commits with
-/// those rows and vault progress right after. `reserve` has to be durable before the
-/// broadcast, so it's never buffered.
-///
-/// The engine reference is weak so a retired session isn't kept alive, and the port
-/// keeps its wallet ID so it can't write into a different session.
-///
-/// An advance carries the pump's loss count from the last read of its scope, or from the
-/// port's creation if it never read that scope, so the pump can refuse one that may have
-/// moved past dropped rows.
+/// An advance carries the pump's loss count from the last read of its scope, so the pump
+/// can refuse one that may have moved past dropped rows.
 #[derive(Debug)]
 struct CursorRouter {
     wallet_id: i64,
+    /// Weak, so the port doesn't keep a retired session alive.
     engine: Weak<Inner>,
     losses_at_creation: u64,
     losses_at_read: Mutex<BTreeMap<(CursorScope, ScanStream), u64>>,
 }
 
 impl CursorRouter {
-    /// The engine, for as long as one call needs it.
     fn engine(&self) -> Result<Arc<Inner>, CoreError> {
         self.engine.upgrade().ok_or(CoreError::Locked)
     }
@@ -141,8 +135,8 @@ impl CursorStore for CursorRouter {
 }
 
 impl WalletEngine {
-    /// The adapter cursor port for one wallet. It resolves the session on every call, so a
-    /// stale port refuses a different open wallet instead of writing into its vault.
+    /// Resolves the session on every call, so a stale port refuses a different open wallet
+    /// instead of writing into its vault.
     pub(crate) fn cursors(&self, wallet_id: i64) -> Arc<dyn CursorStore> {
         Arc::new(CursorRouter {
             wallet_id,

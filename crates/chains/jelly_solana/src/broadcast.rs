@@ -6,32 +6,17 @@ use crate::method::Method;
 use crate::rpc::{Envelope, Preflight, TransactionFailure};
 
 wire_enum! {
-    /// Why the cluster refused a transaction.
-    ///
-    /// The runtime's `TransactionError` gains variants with every release, so its
-    /// variant name is classified once here. An unknown name is
-    /// [`BroadcastRefusal::Unclassified`] and counts as not landed, which is safe
-    /// because a refused preflight doesn't forward the transaction.
+    /// An unknown `TransactionError` name counts as not landed, which is safe because a
+    /// refused preflight doesn't forward the transaction.
     pub(crate) enum BroadcastRefusal {
-        /// The network already has this transaction, which is a success.
         AlreadyProcessed => "already_processed",
-        /// The blockhash expired or the node is behind. Either way this attempt
-        /// didn't land.
         BlockhashNotFound => "blockhash_not_found",
-        /// An account the transaction names doesn't exist.
         AccountMissing => "account_missing",
-        /// The fee payer can't cover the fee.
         InsufficientFunds => "insufficient_funds",
-        /// An account would be left below the rent-exempt minimum.
         BelowRentMinimum => "below_rent_minimum",
-        /// An instruction failed during execution.
         ProgramFailed => "program_failed",
-        /// Another transaction holds a lock this one needs, or the runtime turned it
-        /// away for now. The same bytes may land later.
         Contended => "contended",
-        /// The transaction as written can never be accepted.
         Malformed => "malformed",
-        /// A refusal this build has no name for.
         Unclassified => "unclassified",
     }
 }
@@ -63,7 +48,6 @@ impl BroadcastRefusal {
         }
     }
 
-    /// A `TransactionError` variant name this build doesn't know is `Unclassified`.
     fn classify(name: &str) -> Self {
         match name {
             "AlreadyProcessed" | "AlreadyProcessedInBlock" => Self::AlreadyProcessed,
@@ -108,7 +92,6 @@ impl BroadcastRefusal {
         }
     }
 
-    /// Fallback text for a cluster that refused without a readable message.
     const fn explain(self) -> &'static str {
         match self {
             Self::AlreadyProcessed => "the network already has this transaction",
@@ -127,8 +110,6 @@ impl BroadcastRefusal {
         }
     }
 
-    /// The full rejection, with the node's own wording kept for diagnostics and
-    /// [`Self::explain`] standing in when the node said nothing.
     fn into_rejection(self, detail: &str) -> Rejection {
         let trimmed = detail.trim();
         let detail =
@@ -143,8 +124,6 @@ fn classify_preflight(message: &str, preflight: Option<&Preflight>) -> Rejection
     refusal.into_rejection(&detail_line(message, logs))
 }
 
-/// The program log usually says more than the code does, so the last line that
-/// mentions a failure is appended when there is one.
 fn detail_line(message: &str, logs: &[String]) -> String {
     let tail = logs.iter().rev().find(|line| {
         line.contains("Error") || line.contains("failed") || line.contains("insufficient")
@@ -159,23 +138,17 @@ pub(crate) fn refusal_of(failure: Option<&TransactionFailure>) -> BroadcastRefus
     failure.map_or(BroadcastRefusal::Unclassified, |error| BroadcastRefusal::classify(error.name()))
 }
 
-/// A refusal is a value, not an error, so the pool doesn't try it on another endpoint.
-/// The node simulated the transaction, and every node would say the same.
+/// A refusal is a value, not an error, so the pool doesn't try another endpoint that would
+/// say the same.
 #[derive(Debug, Clone)]
 pub enum BroadcastReply {
-    /// The node accepted the bytes and echoed this signature.
     Accepted { endpoint: EndpointLabel, signature: String },
-    /// The cluster refused, already classified.
     Refused(Rejection),
 }
 
 impl BroadcastReply {
-    /// Public so a scripted [`crate::SolanaNode`] classifies a refusal exactly as
-    /// the shipped one does.
-    ///
-    /// A refusal is recognized by a structured `err` in the error `data` or by
-    /// Solana's preflight codes, because some gateways strip `data` and leave
-    /// only the code and wording.
+    /// Public for a scripted [`crate::SolanaNode`]. Some gateways strip `data`, so the
+    /// preflight codes also mark a refusal.
     pub fn read(endpoint: &EndpointLabel, body: &str) -> Result<Self, SolanaError> {
         const METHOD: Method = Method::SendTransaction;
         let envelope: Envelope<'_> = serde_json::from_str(body)
@@ -214,13 +187,10 @@ pub(crate) enum Attempt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Delivery {
-    /// The endpoint took the bytes.
     Accepted,
-    /// The network already had this transaction, which is a success.
     AlreadyLanded,
 }
 
-/// One attempt against one endpoint.
 pub(crate) async fn deliver(
     client: &SolanaClient,
     raw: &[u8],
@@ -229,8 +199,6 @@ pub(crate) async fn deliver(
 ) -> Result<Delivery, SolanaError> {
     match client.send_transaction(raw, attempt).await? {
         BroadcastReply::Accepted { endpoint, signature: echoed } => {
-            // The signature is derived from the bytes, so a node echoing another one
-            // isn't answering about this transaction.
             if echoed == signature {
                 Ok(Delivery::Accepted)
             } else {
@@ -344,7 +312,6 @@ mod tests {
         };
         assert_eq!(rejection.retry, RetryPolicy::AlreadyLanded);
 
-        // A gateway that strips `data` still leaves the preflight code.
         let stripped = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"failed"}}"#;
         assert!(matches!(
             BroadcastReply::read(&endpoint(), stripped).expect("an answer"),

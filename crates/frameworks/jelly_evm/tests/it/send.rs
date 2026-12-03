@@ -11,7 +11,6 @@ use crate::common::{
     SECOND, USDC, USDT, detail, evm_fee, pinned, quantity, request, usdt, watched, word,
 };
 
-/// Scripts the nonce and the balances a build reads.
 fn ready(harness: &Harness, nonce: u64, native_wei: u128, token_units: Option<u128>) {
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(nonce))));
     harness.node.always(Method::GetBalance, Answer::ok(&quantity(native_wei)));
@@ -26,7 +25,7 @@ async fn build(harness: &Harness, request: &TxRequest) -> Result<UnsignedTx, Cha
 
 #[tokio::test]
 async fn a_native_build_previews_the_transaction_fields_and_costs() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 7, 5 * ETH, None);
 
@@ -65,7 +64,7 @@ async fn a_native_build_previews_the_transaction_fields_and_costs() {
 
 #[tokio::test]
 async fn a_level_build_shows_the_expected_cost_beside_the_worst_case() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 0, 5 * ETH, None);
     harness.node.always(
@@ -80,8 +79,7 @@ async fn a_level_build_shows_the_expected_cost_beside_the_worst_case() {
     let unsigned = build(&harness, &request(PEER, ETHEREUM.native(), ETH)).await.unwrap();
     let details = &unsigned.preview.details;
     assert_eq!(detail(details, "Base fee"), "10 gwei");
-    // The normal level's cap is 120 percent of the base fee plus 97 percent of the
-    // sampled tip, and a transaction that lands next block pays base plus tip.
+    // Normal is 120 percent of the base fee plus 97 percent of the sampled tip.
     assert_eq!(detail(details, "Max fee per gas"), "12.97 gwei (12970000000 wei)");
     assert_eq!(detail(details, "Max priority fee per gas"), "0.97 gwei (970000000 wei)");
     assert!(
@@ -89,15 +87,13 @@ async fn a_level_build_shows_the_expected_cost_beside_the_worst_case() {
         "{}",
         detail(details, "Estimated fee")
     );
-    // The preview's fee is the one to expect, so it matches the quote, and the
-    // worst case stays a detail row.
     assert_eq!(unsigned.preview.fee.base_units(), 10_970_000_000 * 21_000);
     assert!(detail(details, "Max total fee").starts_with("0.00027237 ETH"));
 }
 
 #[tokio::test]
 async fn a_token_build_calls_the_contract_and_previews_the_human_recipient() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 12, 5 * ETH, Some(10_000_000));
 
@@ -145,7 +141,7 @@ async fn tokens_build_and_sign_at_their_own_scale() {
             .into_iter()
             .find(|network| network.chain == token.chain())
             .expect("a shipped network carries the token");
-        let harness = Harness::new(common::Setup::on(network)).unwrap();
+        let harness = Harness::new(common::Setup::on(network));
         harness.watch(&[watched(7, token.chain(), common::SIGNER)]).await.unwrap();
         let balance = Amount::parse("10", token.decimals()).unwrap().base_units();
         let amount = Amount::parse("2.5", token.decimals()).unwrap().base_units();
@@ -166,10 +162,7 @@ async fn tokens_build_and_sign_at_their_own_scale() {
             format!("2.5 {}", token.coin().symbol())
         );
         assert!(detail(&unsigned.preview.details, "Calldata").starts_with("0xa9059cbb"));
-        harness
-            .adapter
-            .sign_tx(&unsigned, &[common::key_material(common::TEST_KEY).unwrap()])
-            .unwrap();
+        harness.adapter.sign_tx(&unsigned, &[common::key_material(common::TEST_KEY)]).unwrap();
     }
 }
 
@@ -181,7 +174,7 @@ async fn gold_send_max_keeps_token_precision_and_pays_gas_in_the_native_coin() {
         (TokenId::XautBep20, BSC, "1.234567"),
         (TokenId::XautPolygon, POLYGON, "1.234567"),
     ] {
-        let harness = Harness::new(common::Setup::on(network)).unwrap();
+        let harness = Harness::new(common::Setup::on(network));
         harness.watch(&[watched(7, token.chain(), common::SIGNER)]).await.unwrap();
         let balance = Amount::parse(text, token.decimals()).unwrap();
         ready(&harness, 0, ETH, Some(balance.base_units()));
@@ -197,16 +190,13 @@ async fn gold_send_max_keeps_token_precision_and_pays_gas_in_the_native_coin() {
             format!("{text} {}", token.coin().symbol())
         );
         assert!(detail(&unsigned.preview.details, "Max total fee").contains(network.symbol()));
-        harness
-            .adapter
-            .sign_tx(&unsigned, &[common::key_material(common::TEST_KEY).unwrap()])
-            .unwrap();
+        harness.adapter.sign_tx(&unsigned, &[common::key_material(common::TEST_KEY)]).unwrap();
     }
 }
 
 #[tokio::test]
 async fn a_bsc_token_build_says_bep_20_and_uses_eighteen_decimals() {
-    let harness = Harness::new(common::Setup::on(BSC)).unwrap();
+    let harness = Harness::new(common::Setup::on(BSC));
     harness.watch(&[watched(7, ChainId::Bsc, OWNER)]).await.unwrap();
     ready(&harness, 0, 5 * ETH, Some(10 * ETH));
 
@@ -219,11 +209,9 @@ async fn a_bsc_token_build_says_bep_20_and_uses_eighteen_decimals() {
     assert_eq!(detail(&unsigned.preview.details, "Token decimals"), "18");
 }
 
-/// USDT0 and other issuers' own deployments read as plain ERC-20 tokens, and the
-/// chain id row says which network they're on.
 #[tokio::test]
 async fn a_polygon_token_build_names_the_chain_id_and_pays_gas_in_pol() {
-    let harness = Harness::new(common::Setup::on(POLYGON)).unwrap();
+    let harness = Harness::new(common::Setup::on(POLYGON));
     harness.watch(&[watched(7, ChainId::Polygon, OWNER)]).await.unwrap();
     ready(&harness, 0, 5 * ETH, Some(10_000_000));
 
@@ -247,7 +235,7 @@ async fn a_polygon_token_build_names_the_chain_id_and_pays_gas_in_pol() {
 
 #[tokio::test]
 async fn a_send_max_native_spends_the_balance_exactly() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 0, ETH, None);
 
@@ -275,7 +263,7 @@ async fn a_send_max_native_spends_the_balance_exactly() {
 
 #[tokio::test]
 async fn a_send_max_the_fee_alone_exceeds_is_refused_with_both_amounts() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 0, 1_000, None);
 
@@ -292,7 +280,7 @@ async fn a_send_max_the_fee_alone_exceeds_is_refused_with_both_amounts() {
 
 #[tokio::test]
 async fn a_send_max_token_takes_the_whole_token_balance_and_still_costs_gas() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 0, ETH, Some(1_234_567));
 
@@ -312,18 +300,16 @@ async fn a_send_max_token_takes_the_whole_token_balance_and_still_costs_gas() {
 
 #[tokio::test]
 async fn a_short_balance_names_the_asset_that_is_short() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
 
-    // Not enough coin for the transfer plus its fee.
     ready(&harness, 0, 1_000, None);
     let error = build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000))
         .await
         .expect_err("not enough coin");
     assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error:?}");
 
-    // Enough coin for the gas, not enough token for the transfer.
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 0, ETH, Some(10));
     match build(&harness, &pinned(PEER, usdt(), 11, 40 * GWEI, 2 * GWEI, 65_000)).await {
@@ -334,8 +320,7 @@ async fn a_short_balance_names_the_asset_that_is_short() {
         other => panic!("unexpected {other:?}"),
     }
 
-    // Enough token for the transfer, not enough coin for the gas.
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 0, 1, Some(10));
     match build(&harness, &pinned(PEER, usdt(), 5, 40 * GWEI, 2 * GWEI, 65_000)).await {
@@ -349,11 +334,10 @@ async fn a_short_balance_names_the_asset_that_is_short() {
 
 #[tokio::test]
 async fn the_hazards_a_build_can_see_become_typed_warnings() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 0, 5 * ETH, None);
 
-    // A zero amount, and a recipient that is the sender.
     let preview = build(&harness, &pinned(OWNER, ETHEREUM.native(), 0, 30 * GWEI, GWEI, 21_000))
         .await
         .unwrap()
@@ -366,7 +350,6 @@ async fn the_hazards_a_build_can_see_become_typed_warnings() {
             .any(|warning| warning.message.contains("sending to the same address"))
     );
 
-    // A recipient that is a token contract of ours.
     let preview = build(&harness, &pinned(USDC, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000))
         .await
         .unwrap()
@@ -383,7 +366,7 @@ async fn the_hazards_a_build_can_see_become_typed_warnings() {
 
 #[tokio::test]
 async fn a_calldata_override_replaces_the_transfer_and_says_so() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 0, 5 * ETH, None);
 
@@ -402,7 +385,7 @@ async fn a_calldata_override_replaces_the_transfer_and_says_so() {
 
 #[tokio::test]
 async fn a_malformed_custom_value_is_refused_before_the_node_is_asked_anything() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 0, 5 * ETH, None);
     harness.node.forget_calls();
@@ -432,10 +415,8 @@ async fn a_malformed_custom_value_is_refused_before_the_node_is_asked_anything()
 
 #[tokio::test]
 async fn two_builds_in_a_row_take_two_nonces() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
-    // The node keeps answering with the same pending count, because neither build
-    // has been sent.
     ready(&harness, 5, 5 * ETH, None);
 
     let first = build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000))
@@ -457,7 +438,7 @@ async fn two_builds_in_a_row_take_two_nonces() {
 
 #[tokio::test]
 async fn discarding_a_build_releases_its_nonce_slot() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 5, 5 * ETH, None);
 
@@ -476,18 +457,13 @@ async fn discarding_a_build_releases_its_nonce_slot() {
     assert_eq!(detail(&again.preview.details, "Nonce"), "5", "the slot came back");
 }
 
-/// The send form prepared again before an earlier prepare returned.
-///
-/// The earlier build is discarded after the later one took the next nonce, and the later one
-/// is sent. A node queues a transaction above a nonce gap and answers with its hash, and its
-/// pending count stays below the gap.
 #[tokio::test]
 async fn a_build_discarded_below_a_sent_one_leaves_a_gap_the_next_build_fills() {
-    let harness = Harness::signer(common::Setup::default(), 5).await.unwrap();
+    let harness = Harness::signer(common::Setup::default(), 5).await;
     let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
     let superseded = build(&harness, &request).await.unwrap();
     assert_eq!(detail(&superseded.preview.details, "Nonce"), "5");
-    let sent = harness.send(&request).await.unwrap();
+    let sent = harness.send(&request).await;
     let tracker = harness.adapter.pending_tracker().expect("the adapter tracks its sends");
     tracker.discard(&superseded).await.unwrap();
 
@@ -505,7 +481,7 @@ async fn a_build_discarded_below_a_sent_one_leaves_a_gap_the_next_build_fills() 
 async fn a_held_slot_the_interface_abandoned_is_released_by_its_own_timeout() {
     let mut setup = common::Setup::default();
     setup.config.reservation_ttl = Duration::from_secs(60);
-    let harness = Harness::new(setup).unwrap();
+    let harness = Harness::new(setup);
     harness.watch_owner().await.unwrap();
     ready(&harness, 5, 5 * ETH, None);
 
@@ -526,13 +502,12 @@ async fn a_held_slot_the_interface_abandoned_is_released_by_its_own_timeout() {
 
 #[tokio::test]
 async fn reusing_a_nonce_is_a_replacement_and_has_to_outbid_what_it_replaces() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 5, 5 * ETH, None);
 
     build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000)).await.unwrap();
 
-    // The same nonce at the same price cannot replace it.
     let mut same = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
     same.nonce = Some(5);
     let error = build(&harness, &same).await.expect_err("a replacement has to pay more");
@@ -542,10 +517,8 @@ async fn reusing_a_nonce_is_a_replacement_and_has_to_outbid_what_it_replaces() {
     assert!(text.contains("nonce 5"), "{text}");
     assert!(text.contains("33000000000"), "a tenth above thirty gwei: {text}");
 
-    // Ten percent higher on both halves is accepted and flagged as a replacement.
     let mut higher = pinned(PEER, ETHEREUM.native(), ETH, 33 * GWEI, GWEI, 21_000);
-    higher.fee =
-        evm_fee(Some(21_000), Some(33 * GWEI), Some(GWEI.saturating_mul(11).saturating_div(10)));
+    higher.fee = evm_fee(Some(21_000), Some(33 * GWEI), Some(GWEI * 11 / 10));
     higher.nonce = Some(5);
     let preview = build(&harness, &higher).await.unwrap().preview;
     let replacement = preview
@@ -559,7 +532,7 @@ async fn reusing_a_nonce_is_a_replacement_and_has_to_outbid_what_it_replaces() {
 
 #[tokio::test]
 async fn a_replacement_that_raises_only_one_half_is_refused() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 5, 5 * ETH, None);
     build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000)).await.unwrap();
@@ -572,7 +545,7 @@ async fn a_replacement_that_raises_only_one_half_is_refused() {
 
 #[tokio::test]
 async fn each_watched_address_has_its_own_nonce_slots() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness
         .watch(&[watched(7, ChainId::Ethereum, OWNER), watched(8, ChainId::Ethereum, SECOND)])
         .await
@@ -597,7 +570,7 @@ async fn each_watched_address_has_its_own_nonce_slots() {
 
 #[tokio::test]
 async fn a_build_for_an_asset_from_another_network_is_refused_without_a_read() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     let asset = AssetId::Token(TokenId::UsdtBep20);
     let error = build(&harness, &pinned(PEER, asset, 1, 30 * GWEI, GWEI, 21_000))
@@ -609,7 +582,7 @@ async fn a_build_for_an_asset_from_another_network_is_refused_without_a_read() {
 
 #[tokio::test(start_paused = true)]
 async fn two_builds_at_once_take_different_nonces() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 5, 5 * ETH, None);
     harness.node.always(Method::EstimateGas, Answer::ok(&quantity(21_000)));
@@ -631,7 +604,7 @@ async fn two_builds_at_once_take_different_nonces() {
 
 #[tokio::test]
 async fn a_native_send_with_calldata_previews_only_the_coin_it_carries() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     ready(&harness, 0, 5 * ETH, None);
 
@@ -651,7 +624,7 @@ async fn a_native_send_with_calldata_previews_only_the_coin_it_carries() {
 
 #[tokio::test]
 async fn a_recipient_that_is_not_an_address_is_refused_without_a_read() {
-    let harness = Harness::ethereum().unwrap();
+    let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
     for bad in ["", "0x1234", "not an address", &OWNER.replacen("d8dA", "D8dA", 1)] {
         let error = build(&harness, &pinned(bad, ETHEREUM.native(), 1, GWEI, 1, 21_000))
@@ -664,7 +637,7 @@ async fn a_recipient_that_is_not_an_address_is_refused_without_a_read() {
 
 #[tokio::test]
 async fn an_op_stack_preview_names_the_l1_data_fee_and_counts_it_in_both_fees() {
-    let harness = Harness::new(common::Setup::on(BASE)).unwrap();
+    let harness = Harness::new(common::Setup::on(BASE));
     harness.watch(&[watched(7, ChainId::Base, OWNER)]).await.unwrap();
     ready(&harness, 7, 5 * ETH, None);
     harness.node.always(Method::Call, Answer::ok(&word(L1_FEE_WEI)));
@@ -681,11 +654,15 @@ async fn an_op_stack_preview_names_the_l1_data_fee_and_counts_it_in_both_fees() 
         "the gas cap and twice the data fee's bound"
     );
 
-    let ethereum = Harness::ethereum().unwrap();
+    let ethereum = Harness::ethereum();
     ethereum.watch_owner().await.unwrap();
     ready(&ethereum, 7, 5 * ETH, None);
     let unsigned = build(&ethereum, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000))
         .await
         .unwrap();
-    assert_eq!(detail(&unsigned.preview.details, "L1 data fee"), "(no detail row L1 data fee)");
+    assert!(
+        unsigned.preview.details.iter().all(|row| row.label != "L1 data fee"),
+        "{:?}",
+        unsigned.preview.details
+    );
 }

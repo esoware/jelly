@@ -19,26 +19,18 @@ use crate::proxy;
 use crate::retry_after::RetryAfter;
 use crate::tls;
 
-/// reqwest's dial bound for the HTTP transports, and the pool's connect budget for every
-/// transport.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const USER_AGENT: &str = "jelly";
 
-/// The cap on a response body when the request sets none.
-///
-/// reqwest decodes gzip, so without one a few compressed megabytes could unpack into
-/// gigabytes. A request that expects more, such as a Monero block batch, sets its own.
 const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
 
-/// Cloning shares the connection pool, HTTP/2 sessions, and TLS session cache, so the
-/// process needs only one per proxy setting.
 #[derive(Clone)]
 pub struct HttpClient {
     inner: reqwest::Client,
 }
 
-/// reqwest's own `Debug` would print the proxy host.
+/// reqwest's own `Debug` prints the proxy host.
 impl fmt::Debug for HttpClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpClient").finish_non_exhaustive()
@@ -52,8 +44,7 @@ impl HttpClient {
     )]
     pub fn new(proxy: Option<&ProxySetting>) -> Result<Self, NetError> {
         let config = tls::ca_validated_client_config()?;
-        // The plaintext policy and the pools vetted only the configured origin, so a
-        // redirect may stay on it but never move to another scheme, host, or port.
+        // Only the configured origin was vetted, so a redirect may not leave it.
         let hop_limit = RedirectPolicy::default();
         let redirect = RedirectPolicy::custom(move |attempt| {
             let is_same_origin = attempt
@@ -83,8 +74,8 @@ impl HttpClient {
         self.send_to(endpoint.label(), &url, request).await
     }
 
-    /// The same exchange against a whole URL, for the price feed, which has no
-    /// [`Endpoint`], and for [`HttpEndpoint::send_query`], which has already built its URL.
+    /// Takes a finished URL. A caller with an [`Endpoint`] uses [`HttpClient::send`],
+    /// which keeps an API key in the endpoint's query.
     pub async fn send_to(
         &self,
         label: &EndpointLabel,
@@ -118,8 +109,6 @@ impl HttpClient {
     }
 }
 
-/// Reads the whole body, checking `max_bytes` as each chunk arrives so a hostile or
-/// broken endpoint can't make the process allocate more.
 async fn read_body(
     label: &EndpointLabel,
     mut response: reqwest::Response,
@@ -130,7 +119,7 @@ async fn read_body(
     while let Some(chunk) =
         response.chunk().await.map_err(|source| transport_error(label, timeout, source))?
     {
-        if body.len().saturating_add(chunk.len()) > max_bytes {
+        if body.len() + chunk.len() > max_bytes {
             return Err(NetError::TooLarge { endpoint: label.clone(), max_bytes });
         }
         body.extend_from_slice(&chunk);
@@ -150,10 +139,6 @@ struct HttpBody<'a> {
     bytes: &'a [u8],
 }
 
-/// One request, with no address of its own.
-///
-/// A caller holding an [`Endpoint`] sends through [`HttpClient::send`], not
-/// [`HttpClient::send_to`], so an API key in the endpoint's query string is never dropped.
 #[derive(Clone)]
 pub struct HttpRequest<'a> {
     method: HttpMethod,
@@ -163,7 +148,6 @@ pub struct HttpRequest<'a> {
     max_bytes: usize,
 }
 
-/// Header values and the body can carry an API key, so only their names and size show.
 impl fmt::Debug for HttpRequest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let header_names: Vec<&str> = self.headers.iter().map(|&(name, _)| name).collect();
@@ -192,8 +176,6 @@ impl<'a> HttpRequest<'a> {
         Self::post_bytes("application/json", body.as_bytes(), timeout)
     }
 
-    /// A body with its own content type, such as the Monero daemon's epee routes or the raw
-    /// transaction hex that Blockbook takes as plain text.
     pub const fn post_bytes(content_type: &'static str, body: &'a [u8], timeout: Duration) -> Self {
         Self {
             method: HttpMethod::Post,
@@ -210,7 +192,6 @@ impl<'a> HttpRequest<'a> {
         self
     }
 
-    /// Refuses a response body larger than `max_bytes` in place of the default cap.
     #[must_use]
     pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
         self.max_bytes = max_bytes;
@@ -218,10 +199,6 @@ impl<'a> HttpRequest<'a> {
     }
 }
 
-/// One HTTP exchange that completed, whatever its status.
-///
-/// The caller decides what a status means. Only [`HttpResponse::into_bytes`] and
-/// [`HttpResponse::into_body`] treat a non-success status as a failure.
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     label: EndpointLabel,
@@ -235,8 +212,6 @@ impl HttpResponse {
         self.status
     }
 
-    /// The body, or the failure the status implies. 429 and 503 carry the
-    /// server's `Retry-After` through to the pacer.
     pub fn into_bytes(self) -> Result<Vec<u8>, NetError> {
         if matches!(self.status, 200..300) {
             return Ok(self.body);
@@ -250,8 +225,6 @@ impl HttpResponse {
         Err(NetError::Status { endpoint: self.label, status: self.status })
     }
 
-    /// The body as text. A body that isn't UTF-8 is a protocol failure, because every text
-    /// API this crate speaks to is JSON.
     pub fn into_body(self) -> Result<String, NetError> {
         let label = self.label.clone();
         let bytes = self.into_bytes()?;
@@ -260,8 +233,6 @@ impl HttpResponse {
     }
 }
 
-/// One endpoint bound to the shared client. An HTTP chain's [`crate::Pool`] caches one
-/// per endpoint.
 #[derive(Debug, Clone)]
 pub struct HttpEndpoint {
     client: HttpClient,
@@ -285,8 +256,6 @@ impl HttpEndpoint {
         self.client.send(&self.endpoint, path, request).await
     }
 
-    /// One request to a REST service that takes its arguments in the query string.
-    /// `query` is merged into the endpoint's own query, so a key there survives.
     pub async fn send_query(
         &self,
         path: &str,
@@ -297,7 +266,6 @@ impl HttpEndpoint {
         self.client.send_to(self.label(), &url, request).await
     }
 
-    /// One JSON-RPC call to the endpoint's own address, decoded straight into `T`.
     pub async fn rpc<T: DeserializeOwned>(
         &self,
         request: &JsonRpcRequest,
@@ -308,8 +276,6 @@ impl HttpEndpoint {
         json_rpc_decode(self.label(), &body)
     }
 
-    /// One JSON-RPC batch to the endpoint's own address, with the answers checked and
-    /// reordered against the batch's request ids.
     pub async fn rpc_batch(
         &self,
         batch: &JsonRpcBatch,
@@ -322,8 +288,6 @@ impl HttpEndpoint {
     }
 }
 
-/// Binds every endpoint of an HTTP transport to the shared client, and runs the chain's
-/// identity check as its [`Connect::identify`].
 #[derive(Debug, Clone)]
 pub struct HttpConnector {
     client: HttpClient,
@@ -351,8 +315,6 @@ impl Connect<HttpEndpoint> for HttpConnector {
     }
 }
 
-/// Classifies a reqwest failure and strips its URL, which reqwest's `Display` prints in
-/// full, query string included.
 fn transport_error(label: &EndpointLabel, timeout: Duration, source: reqwest::Error) -> NetError {
     if source.is_timeout() {
         return NetError::timed_out(label, timeout);
@@ -367,11 +329,10 @@ fn transport_error(label: &EndpointLabel, timeout: Duration, source: reqwest::Er
     NetError::endpoint(label, kind, source.without_url())
 }
 
-/// Whether a failed connection failed in its TLS handshake, which reqwest reports as a
-/// connect failure like any other.
+/// reqwest reports a failed TLS handshake as a connect failure.
 ///
-/// The rustls error sits inside `io::Error` wrappers, whose `source` skips the error they
-/// wrap, so each one is opened with `get_ref` instead.
+/// The rustls error sits inside `io::Error` wrappers whose `source` skips it, so each is
+/// opened with `get_ref`.
 fn is_tls_failure(error: &reqwest::Error) -> bool {
     let mut cause: Option<&(dyn StdError + 'static)> = Some(error);
     while let Some(current) = cause {

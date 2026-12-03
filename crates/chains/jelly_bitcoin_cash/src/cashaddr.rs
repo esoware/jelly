@@ -1,8 +1,3 @@
-//! `CashAddr`: a base32 version byte and hash under a 40-bit BCH-code checksum.
-//!
-//! The checksum also covers the network prefix. The prefix is optional in text, so text
-//! without one is checked against the prefix the caller expects.
-
 use std::iter;
 
 use bitcoin::bech32::{ByteIterExt as _, Fe32, Fe32IterExt as _};
@@ -11,22 +6,17 @@ const SEPARATOR: char = ':';
 
 const CHECKSUM_GROUPS: usize = 8;
 
-/// The version byte's top bit is reserved and must be clear.
 const RESERVED_BIT: u8 = 0x80;
 
-/// Hash lengths in bytes, indexed by the version byte's low three bits.
 const HASH_LENGTHS: [usize; 8] = [20, 24, 28, 32, 40, 48, 56, 64];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CashAddr {
-    /// Lowercase.
     pub(crate) prefix: String,
-    /// The type in bits 3 to 6 and the hash size in bits 0 to 2.
     version: u8,
     pub(crate) hash: Vec<u8>,
 }
 
-/// Positions are byte offsets into the text as given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
     InvalidCharacter { position: usize },
@@ -37,20 +27,17 @@ pub(crate) enum Error {
 }
 
 impl CashAddr {
-    /// `prefix` is lowercase and `address_type` is the four type bits. `None` for a hash
-    /// length the format can't encode.
+    /// `prefix` must be lowercase.
     pub(crate) fn new(prefix: &str, address_type: u8, hash: &[u8]) -> Option<Self> {
         let size = HASH_LENGTHS.iter().position(|&length| length == hash.len())?;
-        let version = (address_type << 3) | u8::try_from(size).ok()?;
+        let version = (address_type << 3) | u8::try_from(size).expect("eight hash lengths");
         Some(Self { prefix: prefix.to_owned(), version, hash: hash.to_vec() })
     }
 
-    /// The type bits, such as 0 for P2PKH and 1 for P2SH.
     pub(crate) const fn address_type(&self) -> u8 {
         (self.version >> 3) & 0x0f
     }
 
-    /// Lowercase, with the prefix.
     pub(crate) fn encode(&self) -> String {
         let data: Vec<Fe32> =
             iter::once(self.version).chain(self.hash.iter().copied()).bytes_to_fes().collect();
@@ -67,41 +54,36 @@ impl CashAddr {
         text
     }
 
-    /// When `text` has no prefix, the checksum is verified against `default_prefix`.
     pub(crate) fn decode(text: &str, default_prefix: &str) -> Result<Self, Error> {
         check_case(text)?;
         let (prefix, payload, offset) = match text.split_once(SEPARATOR) {
-            Some((prefix, payload)) => {
-                (prefix.to_ascii_lowercase(), payload, prefix.len().saturating_add(1))
-            }
+            Some((prefix, payload)) => (prefix.to_ascii_lowercase(), payload, prefix.len() + 1),
             None => (default_prefix.to_owned(), text, 0),
         };
         let values = payload
             .char_indices()
             .map(|(index, character)| {
                 Fe32::from_char(character)
-                    .map_err(|_| Error::InvalidCharacter { position: offset.saturating_add(index) })
+                    .map_err(|_| Error::InvalidCharacter { position: offset + index })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let data_groups = values.len().checked_sub(CHECKSUM_GROUPS).ok_or(Error::Length)?;
         if polymod(prefix_values(&prefix).chain(values.iter().map(|value| value.to_u8()))) != 0 {
             return Err(Error::Checksum);
         }
-        let bytes = from_five_bits(values.get(..data_groups).ok_or(Error::Length)?)?;
+        let bytes = from_five_bits(&values[..data_groups])?;
         let (&version, hash) = bytes.split_first().ok_or(Error::Length)?;
         if version & RESERVED_BIT != 0 {
             return Err(Error::ReservedBit);
         }
-        let expected = HASH_LENGTHS.get(usize::from(version & 0x07)).copied();
-        if expected != Some(hash.len()) {
+        if hash.len() != HASH_LENGTHS[usize::from(version & 0x07)] {
             return Err(Error::Length);
         }
         Ok(Self { prefix, version, hash: hash.to_vec() })
     }
 }
 
-/// Upper case is accepted so a QR code can use its alphanumeric mode, but a mix of
-/// the two is refused, as the specification requires.
+/// The spec allows upper case for QR alphanumeric mode but refuses mixed case.
 fn check_case(text: &str) -> Result<(), Error> {
     let mut letters = text.bytes().enumerate().filter(|(_, byte)| byte.is_ascii_alphabetic());
     let Some((_, first)) = letters.next() else {
@@ -113,7 +95,6 @@ fn check_case(text: &str) -> Result<(), Error> {
     }
 }
 
-/// The low five bits of each prefix character, then a zero for the separator.
 fn prefix_values(prefix: &str) -> impl Iterator<Item = u8> + '_ {
     prefix.bytes().map(|byte| byte & 0x1f).chain([0])
 }
@@ -134,17 +115,13 @@ fn polymod(values: impl Iterator<Item = u8>) -> u64 {
     checksum ^ 1
 }
 
-/// Regroups five-bit values into bytes.
-///
-/// `fes_to_bytes` silently drops leftover bits, so they're checked here. An encoder
-/// leaves fewer than five, all zero.
+/// `fes_to_bytes` silently drops leftover bits. An encoder leaves fewer than five, all
+/// zero.
 fn from_five_bits(values: &[Fe32]) -> Result<Vec<u8>, Error> {
     let bytes: Vec<u8> = values.iter().copied().fes_to_bytes().collect();
-    let leftover_bits =
-        values.len().saturating_mul(5).saturating_sub(bytes.len().saturating_mul(8));
-    let is_padding_zero = values.last().is_none_or(|last| {
-        u32::try_from(leftover_bits).is_ok_and(|bits| last.to_u8().trailing_zeros() >= bits)
-    });
+    let leftover_bits = values.len() * 5 - bytes.len() * 8;
+    let is_padding_zero =
+        values.last().is_none_or(|last| last.to_u8().trailing_zeros() as usize >= leftover_bits);
     if leftover_bits >= 5 || !is_padding_zero {
         return Err(Error::Length);
     }
@@ -234,8 +211,7 @@ mod tests {
         assert_eq!(CashAddr::decode("", "bitcoincash"), Err(Error::Length));
     }
 
-    /// The specification's checksum vectors, whose payloads are deliberately not
-    /// addresses.
+    /// The spec's checksum vectors. Their payloads aren't addresses.
     #[test]
     fn the_published_checksum_vectors_verify() {
         for text in [
@@ -255,9 +231,8 @@ mod tests {
 
     #[test]
     fn regrouping_round_trips() {
-        for length in 0..70usize {
-            let bytes: Vec<u8> =
-                (0..length).map(|index| u8::try_from(index).unwrap().wrapping_mul(37)).collect();
+        for length in 0..70u8 {
+            let bytes: Vec<u8> = (0..length).map(|index| index.wrapping_mul(37)).collect();
             let groups: Vec<Fe32> = bytes.iter().copied().bytes_to_fes().collect();
             assert_eq!(from_five_bits(&groups).unwrap(), bytes, "{length}");
         }
@@ -268,9 +243,7 @@ mod tests {
         // Twenty-one bytes take thirty-four groups with two bits of padding.
         let mut groups: Vec<Fe32> = [0u8; 21].into_iter().bytes_to_fes().collect();
         assert_eq!(groups.len(), 34);
-        if let Some(last) = groups.last_mut() {
-            *last = Fe32::P;
-        }
+        *groups.last_mut().unwrap() = Fe32::P;
         assert_eq!(from_five_bits(&groups), Err(Error::Length));
     }
 

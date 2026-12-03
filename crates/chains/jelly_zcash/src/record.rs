@@ -12,7 +12,7 @@ use crate::error::ZcashError;
 use crate::payload::Payment;
 use crate::zat::add;
 
-/// Stored in the `zcash.transactions` scan cursor, so its field names are a stored format.
+/// Stored in the `zcash.transactions` scan cursor, so field names are a disk format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
@@ -26,14 +26,13 @@ pub(crate) struct Record {
 }
 
 impl Record {
-    /// What the first source shows for `payment` until its history has it.
     pub(crate) fn from_payment(payment: &Payment, txid: &str) -> Self {
         let is_self = payment.sources.iter().any(|source| source.address == payment.to);
         Self {
             txid: txid.to_owned(),
             direction: if is_self { TxDirection::SelfTransfer } else { TxDirection::Outgoing },
             amount_zat: if is_self {
-                payment.amount_zat.saturating_add(payment.change_zat)
+                payment.amount_zat + payment.change_zat
             } else {
                 payment.amount_zat
             },
@@ -74,11 +73,9 @@ impl Record {
     }
 }
 
-/// The record of `info` for `address`, one of the wallet's `own` addresses.
-///
-/// When several of the wallet's addresses pay into the transaction, each record is what its
-/// address lost or gained, and the fee is charged to the owner of the first input the
-/// wallet owns, so one transaction's records add up to what left the wallet.
+/// With several wallet addresses paying in, each record is what its address lost or
+/// gained, and the fee goes to the owner of the first wallet input, so the records add up
+/// to what left the wallet.
 pub(crate) fn summarize(
     info: &TxInfo,
     address: &str,
@@ -87,8 +84,7 @@ pub(crate) fn summarize(
 ) -> Result<Record, ZcashError> {
     let owner_of = |output: &TxOut| -> Result<Option<&str>, ZcashError> {
         for &candidate in own {
-            if output.script_pubkey() == &script(candidate)? || is_pay_to_pubkey(output, candidate)
-            {
+            if output.script_pubkey() == &script(candidate) || is_pay_to_pubkey(output, candidate) {
                 return Ok(Some(candidate));
             }
         }
@@ -155,16 +151,15 @@ pub(crate) fn summarize(
         match ours_in_zat.checked_sub(cost_zat) {
             Some(0) => (TxDirection::SelfTransfer, ours_out_zat, None),
             Some(lost_zat) => (TxDirection::Outgoing, lost_zat, paid),
-            None => (TxDirection::Incoming, cost_zat.saturating_sub(ours_in_zat), sender),
+            None => (TxDirection::Incoming, cost_zat - ours_in_zat, sender),
         }
     } else {
         let spent_zat =
             ours_in_zat.saturating_sub(ours_out_zat).saturating_sub(fee_zat.unwrap_or_default());
-        // A transaction that pays no one else transparently is a self transfer, unless it
-        // has shielded parts and cost more than its fee. Then the rest went to a shielded
-        // recipient we can't see.
+        // Paying no one else transparently is a self transfer, unless shielded parts took
+        // more than the fee. The rest then went to a shielded recipient we can't see.
         if ours_out_zat > ours_in_zat {
-            (TxDirection::Incoming, ours_out_zat.saturating_sub(ours_in_zat), sender)
+            (TxDirection::Incoming, ours_out_zat - ours_in_zat, sender)
         } else if others_out_zat == 0 && (!is_shielded || spent_zat == 0) {
             (TxDirection::SelfTransfer, ours_out_zat, None)
         } else {
@@ -201,10 +196,9 @@ mod tests {
     const HEIGHT: u32 = 3_514_158;
 
     fn output(address: &str, value_zat: u64) -> TxOut {
-        TxOut::new(Zatoshis::from_u64(value_zat).unwrap(), script(address).unwrap())
+        TxOut::new(Zatoshis::from_u64(value_zat).unwrap(), script(address))
     }
 
-    /// A mined transaction spending one coin of each address in `funded` into `outputs`.
     fn pooled(funded: &[(&str, u64)], outputs: Vec<TxOut>) -> (TxInfo, BTreeMap<OutPoint, TxOut>) {
         let mut previous = BTreeMap::new();
         let mut vin = Vec::new();
@@ -217,7 +211,7 @@ mod tests {
             TxVersion::V5,
             BranchId::for_height(&MAIN_NETWORK, BlockHeight::from_u32(HEIGHT)),
             0,
-            BlockHeight::from_u32(HEIGHT.saturating_add(40)),
+            BlockHeight::from_u32(HEIGHT + 40),
             Some(Bundle { vin, vout: outputs, authorization: bundle::Authorized }),
             None,
             None,
@@ -228,9 +222,6 @@ mod tests {
         (TxInfo { tx, height: Some(HEIGHT), timestamp: None }, previous)
     }
 
-    /// Two of the wallet's addresses pay a stranger, with change to the first. Each record
-    /// is what its address lost, with the fee charged to the first input's owner, so
-    /// together they're the payment.
     #[test]
     fn the_records_of_a_pooled_payment_add_up_to_the_payment() {
         let (first, second, theirs) = (key_address(7), key_address(8), key_address(9));
@@ -244,14 +235,12 @@ mod tests {
         assert_eq!((paid.direction, paid.amount_zat), (TxDirection::Outgoing, 50_000));
         assert_eq!(paid.fee_zat, Some(10_000));
         assert_eq!((joined.direction, joined.amount_zat), (TxDirection::Outgoing, 70_000));
-        assert_eq!(paid.amount_zat.saturating_add(joined.amount_zat), 120_000);
+        assert_eq!(paid.amount_zat + joined.amount_zat, 120_000);
         for record in [&paid, &joined] {
             assert_eq!(record.counterparty.as_deref(), Some(theirs.as_str()));
         }
     }
 
-    /// The spender's record less the change is the payment, and it names the stranger
-    /// ahead of the wallet's own change address.
     #[test]
     fn change_to_another_of_the_wallets_addresses_is_its_income() {
         let (change, spender, theirs) = (key_address(7), key_address(8), key_address(9));
@@ -263,6 +252,6 @@ mod tests {
         assert_eq!(sent.counterparty.as_deref(), Some(theirs.as_str()));
         let received = summarize(&info, &change, &own, &previous).unwrap();
         assert_eq!((received.direction, received.amount_zat), (TxDirection::Incoming, 10_000));
-        assert_eq!(sent.amount_zat.saturating_sub(received.amount_zat), 120_000);
+        assert_eq!(sent.amount_zat - received.amount_zat, 120_000);
     }
 }

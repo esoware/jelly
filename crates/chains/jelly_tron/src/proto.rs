@@ -1,11 +1,3 @@
-//! `package protocol;` as prost generates it from the vendored `.proto` files.
-//! See `build.rs` for provenance.
-//!
-//! The generated types stay crate-private. The contract discriminants, message
-//! names and result words that are wire format are restated as
-//! [`crate::raw::Contract`] and [`crate::shape::ContractResult`], and pinned
-//! against this module by a test beside each.
-
 #[allow(
     clippy::all,
     clippy::pedantic,
@@ -19,7 +11,7 @@
     rust_2018_idioms,
     non_snake_case,
     non_camel_case_types,
-    reason = "generated code, not written to this workspace's standards"
+    reason = "prost-generated code"
 )]
 pub(crate) mod protocol {
     include!(concat!(env!("OUT_DIR"), "/protocol.rs"));

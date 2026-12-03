@@ -1,6 +1,3 @@
-//! Kraken's public REST API: the host and headers, the pair tables, and the answer
-//! envelope that its Ticker and OHLC endpoints share.
-
 use std::collections::BTreeMap;
 
 use jelly_core::{Coin, EndpointLabel, FiatCurrency};
@@ -12,43 +9,34 @@ use serde::{
 use crate::error::PriceError;
 use crate::ticker::Ticker;
 
-/// The only host the feed reaches, over TLS. Request URLs and the log label are both
-/// built from this, so they can't disagree.
 pub(crate) const HOST: &str = "api.kraken.com";
 
 pub(crate) const HEADERS: &[(&str, &str)] = &[("accept", "application/json")];
 
-/// The only form of the provider's address allowed in an error or a log.
 pub(crate) fn label() -> EndpointLabel {
     EndpointLabel::new("https", HOST, None)
 }
 
-/// Which way round Kraken lists a pair, against the number the book holds.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Listed {
-    /// Already the number the book holds: `XXBTZUSD` is the dollar price of one
-    /// bitcoin, and `USDJPY` how many yen one dollar buys.
+    /// `XXBTZUSD` is dollars per bitcoin and `USDJPY` yen per dollar, as the book holds
+    /// them.
     AsQuoted,
-    /// The other way round: `EURUSD` is the dollar price of one euro, which is
-    /// inverted into how many euros one dollar buys.
+    /// `EURUSD` is dollars per euro, so it's inverted to euros per dollar.
     Inverted,
 }
 
-/// One market Kraken lists against the dollar, and how to read it.
-///
-/// Kraken refuses a whole request that names any pair it doesn't list, so the pair tables
-/// must name only listed pairs.
+/// Kraken refuses a whole request that names any unlisted pair, so the tables name only
+/// listed pairs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Pair {
-    /// Kraken's own name for the pair, which a request asks for.
     pub(crate) canonical: &'static str,
-    /// The other name Kraken may key its answer by.
+    /// Kraken may key its answer by this name instead.
     alternative: &'static str,
     pub(crate) listed: Listed,
 }
 
 impl Pair {
-    /// The dollar market of `ticker`, which Kraken lists as the price of one unit.
     pub(crate) const fn asset(ticker: Ticker) -> Self {
         let (canonical, alternative) = match ticker.coin() {
             Coin::Btc => ("XXBTZUSD", "XBTUSD"),
@@ -91,16 +79,12 @@ impl Pair {
         Self { canonical, alternative, listed: Listed::AsQuoted }
     }
 
-    /// The entry an answer keys under either name.
-    ///
-    /// Both are compared exactly, never by prefix or suffix, so an entry for
-    /// `XBTUSDT` can never be filed as a dollar price.
+    /// Exact matches only, so `XBTUSDT` can't pass as a dollar price.
     pub(crate) fn find<'a, T>(&self, result: &'a BTreeMap<String, T>) -> Option<&'a T> {
         result.get(self.canonical).or_else(|| result.get(self.alternative))
     }
 }
 
-/// A currency Kraken trades against the dollar, with its pair.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RatePair {
     pub(crate) currency: FiatCurrency,
@@ -108,7 +92,6 @@ pub(crate) struct RatePair {
 }
 
 impl RatePair {
-    /// `None` for the dollar itself.
     pub(crate) const fn of(currency: FiatCurrency) -> Option<Self> {
         let (canonical, alternative, listed) = match currency {
             FiatCurrency::Usd => return None,
@@ -122,29 +105,23 @@ impl RatePair {
         Some(Self { currency, pair: Pair { canonical, alternative, listed } })
     }
 
-    /// Every currency whose rate a request asks for, which is every one with a
-    /// pair.
     pub(crate) fn all() -> impl Iterator<Item = Self> {
         FiatCurrency::ALL.into_iter().filter_map(Self::of)
     }
 }
 
-/// What every endpoint answers, with its result keyed by pair name.
 #[derive(Debug, Deserialize)]
 #[serde(bound(deserialize = "T: Deserialize<'de>"))]
 struct Envelope<T> {
-    /// Only its emptiness is read, so a provider's error text never reaches a log
-    /// or an error.
+    /// Only its emptiness is read, so provider text never reaches a log or an error.
     #[serde(default)]
     error: Vec<IgnoredAny>,
     #[serde(default)]
     result: BTreeMap<String, T>,
 }
 
-/// The result of one answer, keyed by pair name.
-///
-/// An empty result beside a reported error is a refusal, and beside no error it's an
-/// answer that priced nothing.
+/// Kraken can report an error beside a usable result, so only an empty result with an
+/// error is a refusal.
 pub(crate) fn result<T: DeserializeOwned>(body: &str) -> Result<BTreeMap<String, T>, PriceError> {
     let Envelope { error, result } = serde_json::from_str::<Envelope<T>>(body)?;
     if result.is_empty() && !error.is_empty() {

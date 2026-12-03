@@ -2,8 +2,7 @@ use crate::wire_enum;
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// A currency the wallet can show values in. Every one but the dollar has a Kraken pair
-    /// against the dollar, and stored settings use these wire strings.
+    /// Every one but the dollar needs a Kraken pair against the dollar.
     pub enum FiatCurrency {
         Usd => "usd",
         Eur => "eur",

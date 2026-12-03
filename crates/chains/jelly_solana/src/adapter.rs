@@ -32,11 +32,8 @@ use crate::sync::{self, PassInputs};
 use crate::watched::{self, Watched};
 
 const TARGET: &str = "jelly::solana::adapter";
-
-/// The least time between push-driven wakes, so a burst of pushes becomes one pass.
 const WATCH_FLOOR: Duration = Duration::from_secs(2);
 
-/// Solana mainnet-beta over one rotating pool of JSON-RPC endpoints.
 pub struct SolanaAdapter {
     config: SolanaConfig,
     client: SolanaClient,
@@ -46,7 +43,6 @@ pub struct SolanaAdapter {
     watch: RwLock<Arc<[Watched]>>,
     rent: RentCache,
     units: UnitCache,
-    /// Makes `sync` and `set_watch_set` single-flight.
     pass: AsyncMutex<()>,
 }
 
@@ -68,7 +64,6 @@ impl SolanaAdapter {
         SolanaAdapterBuilder { node, cursors, clock, config: SolanaConfig::default(), pushes: None }
     }
 
-    /// How many sends this adapter is still following.
     #[cfg(feature = "test-util")]
     pub fn in_flight(&self) -> usize {
         self.states.pending_count()
@@ -109,7 +104,6 @@ impl SolanaAdapterBuilder {
         self
     }
 
-    /// Without a push pool the chain relies on its poll timer.
     #[must_use]
     pub fn pushes(mut self, pushes: Arc<Pool<WsClient>>) -> Self {
         self.pushes = Some(pushes);
@@ -157,11 +151,6 @@ impl ChainAdapter for SolanaAdapter {
         Ok(())
     }
 
-    /// A second call waits for the running pass.
-    ///
-    /// The tip and balances are always read. Follow-up and the history walk are skipped
-    /// or cut short once the deadline passes, and a pass still running
-    /// [`Deadline::GRACE`] past the deadline is abandoned and reported as a failure.
     async fn sync(
         &self,
         deadline: Deadline,
@@ -189,12 +178,8 @@ impl ChainAdapter for SolanaAdapter {
         Ok(progress?)
     }
 
-    /// Wakes sync on any push without reading what it says, and never resolves without
-    /// a push pool.
-    ///
-    /// `accountSubscribe` on the owner and on each associated token account covers every
-    /// lamport and token balance change. Public endpoints never answer `logsSubscribe`,
-    /// so registering it would time out everywhere.
+    /// Public endpoints never answer `logsSubscribe`, so this subscribes to each account
+    /// instead.
     async fn wait_activity(&self) {
         let Some(pushes) = self.pushes.as_ref() else {
             future::pending::<()>().await;
@@ -221,11 +206,7 @@ impl ChainAdapter for SolanaAdapter {
         Ok(send::build(&plan)?)
     }
 
-    /// Makes no network call. Following starts here, the last point where the signature
-    /// and the payload are both in hand.
-    ///
-    /// Nothing is persisted until broadcast, and an entry that's never broadcast ages
-    /// out with its blockhash.
+    /// Tracking starts here, the last point with both the signature and the payload in hand.
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         let key = sole_key(keys)?;
         let payload = SolanaPayload::decode(tx.payload.as_bytes())?;
@@ -252,12 +233,6 @@ impl ChainAdapter for SolanaAdapter {
         Ok(signed)
     }
 
-    /// One attempt against one endpoint.
-    ///
-    /// The send is persisted before the bytes leave, so a crash mid-send still leaves a
-    /// transaction to ask about, and a failed write stops the send. Sync passes leave it
-    /// alone until this attempt answers. A refusal drops the send only if no other
-    /// attempt could have forwarded the bytes.
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let chain = tx.chain();
         if chain != CHAIN {
@@ -295,8 +270,7 @@ impl ChainAdapter for SolanaAdapter {
 
 #[async_trait]
 impl PendingTracker for SolanaAdapter {
-    /// Solana has no nonce or output to release, so this only stops following an unsent
-    /// build. It's matched by message, because the caller has no signature.
+    /// Matched by message, because the caller has no signature.
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
         let payload = SolanaPayload::decode(tx.payload.as_bytes())?;
         self.states.forget_unsent(|held| held.is_signed_message(payload.message_bytes()));

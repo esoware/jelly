@@ -31,8 +31,7 @@ pub(crate) struct TonClient {
     node: Arc<dyn TonNode>,
 }
 
-/// A transaction's id. The sync cursor stores it in the node's own shape, `lt` as a
-/// decimal string and `hash` as padded base64.
+/// In the node's shape, which the sync cursor also stores.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Position {
     #[serde(serialize_with = "serialize_lt", deserialize_with = "deserialize_lt")]
@@ -86,7 +85,6 @@ pub(crate) struct Account {
     pub(crate) last_transaction_id: Position,
 }
 
-/// The fields of an account that tell whether anything ever used it.
 #[derive(Debug, Deserialize)]
 struct Usage {
     balance: String,
@@ -99,8 +97,7 @@ impl Account {
         decimal_u64(&self.balance)
     }
 
-    /// The next seqno of the wallet of `version` that `pubkey` controls, and whether the
-    /// payment deploys it. A deployed account must hold that very contract.
+    /// The next seqno, and whether the payment deploys the wallet.
     pub(crate) fn sequence(
         &self,
         pubkey: &[u8; 32],
@@ -114,7 +111,7 @@ impl Account {
                     Version::V4r2 => "This TON account does not match a V4R2 wallet.",
                     Version::V3r2 => "This TON account does not match a V3R2 wallet.",
                 });
-                let wallet = ton_wallet(pubkey, version)?;
+                let wallet = ton_wallet(pubkey, version);
                 let code = Cell::from_boc(&base64_bytes(&self.code)?)?;
                 if code.cell_hash()
                     != VersionHelper::get_code(version.wallet_version())?.as_ref().cell_hash()
@@ -161,14 +158,12 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, TonError> {
     serde_json::from_value(value).map_err(|_| TonError::Protocol)
 }
 
-/// A slice holding one address, the argument `get_wallet_address` takes.
 fn address_slice(address: &TonAddress) -> Result<String, TonError> {
     let mut builder = CellBuilder::new();
     builder.store_address(address)?;
     Ok(STANDARD.encode(builder.build()?.to_boc(false)?))
 }
 
-/// The cell a get method returned in one stack entry.
 fn stack_cell(entry: Option<&Value>) -> Result<Cell, TonError> {
     let entry = entry.and_then(Value::as_array).ok_or(TonError::Protocol)?;
     if !matches!(entry.first().and_then(Value::as_str), Some("cell" | "slice")) {
@@ -186,7 +181,6 @@ fn stack_address(entry: Option<&Value>) -> Result<TonAddress, TonError> {
     Ok(stack_cell(entry)?.parser().load_address()?)
 }
 
-/// A non-negative number a get method returned in one stack entry, written as hex.
 fn stack_number(entry: Option<&Value>) -> Result<u128, TonError> {
     let entry = entry.and_then(Value::as_array).ok_or(TonError::Protocol)?;
     if entry.first().and_then(Value::as_str) != Some("num") {
@@ -230,8 +224,6 @@ impl TonClient {
         decode(result)
     }
 
-    /// Whether the account at `address` holds Gram, is anything but uninitialized, or
-    /// has any history. One call, at the node's latest block.
     pub(crate) async fn is_used(&self, address: &TonAddress) -> Result<bool, TonError> {
         let params = json!({"address": non_bounceable(address)});
         let usage: Usage = decode(self.node.call(Method::GetAddressInformation, params).await?)?;
@@ -240,7 +232,6 @@ impl TonClient {
             || usage.last_transaction_id.lt > 0)
     }
 
-    /// Runs a get method at block `tip`, or at the node's latest block for `None`.
     async fn run(
         &self,
         address: &TonAddress,
@@ -253,16 +244,14 @@ impl TonClient {
             "method": method,
             "stack": stack,
         });
-        if let Some(tip) = tip
-            && let Some(object) = params.as_object_mut()
-        {
-            object.insert(String::from("seqno"), json!(tip));
+        if let Some(tip) = tip {
+            params["seqno"] = json!(tip);
         }
         let mut result = self.node.call(Method::RunGet, params).await?;
         let is_at_tip = tip.is_none_or(|tip| {
             result.pointer("/block_id/seqno").and_then(Value::as_u64) == Some(tip)
         });
-        if !is_at_tip || result.get("exit_code").and_then(Value::as_i64) != Some(0) {
+        if !is_at_tip || result["exit_code"].as_i64() != Some(0) {
             return Err(TonError::Protocol);
         }
         match result.get_mut("stack").map(Value::take) {
@@ -271,8 +260,6 @@ impl TonClient {
         }
     }
 
-    /// The jetton wallet `owner` holds under the master of `token`, as the master computes
-    /// it at block `tip`, or at the node's latest block for `None`.
     pub(crate) async fn jetton_wallet(
         &self,
         token: TokenId,
@@ -285,9 +272,6 @@ impl TonClient {
         stack_address(result.first())
     }
 
-    /// The balance of the jetton wallet at `wallet`, as its `get_wallet_data` reports it
-    /// at block `tip`. A wallet that doesn't name `owner` and the master of `token` in
-    /// TEP-74's order is refused.
     pub(crate) async fn jetton_balance(
         &self,
         wallet: &TonAddress,
@@ -307,7 +291,7 @@ impl TonClient {
     }
 
     pub(crate) async fn estimate_fee_nanogram(&self, payment: &Payment) -> Result<u64, TonError> {
-        let wallet = ton_wallet(&payment.pubkey, payment.version)?;
+        let wallet = ton_wallet(&payment.pubkey, payment.version);
         let version = payment.version.wallet_version();
         let signed = VersionHelper::sign_msg(version, &message::body(payment)?, &[0; 64])?;
         let (init_code, init_data) = if payment.is_deploy {
@@ -329,10 +313,9 @@ impl TonClient {
             "ignore_chksig": true,
         });
         let result = self.node.call(Method::EstimateFee, params).await?;
-        let fees = result.get("source_fees").ok_or(TonError::Protocol)?;
         let mut total_nanogram = 0u64;
         for field in ["in_fwd_fee", "storage_fee", "gas_fee", "fwd_fee"] {
-            let value = fees.get(field).ok_or(TonError::Protocol)?;
+            let value = &result["source_fees"][field];
             let fee_nanogram = match value.as_str() {
                 Some(text) => decimal_u64(text)?,
                 None => value.as_u64().ok_or(TonError::Protocol)?,
@@ -342,8 +325,8 @@ impl TonClient {
         Ok(total_nanogram)
     }
 
-    /// A page of `address`'s history, newest first, from the transaction at `position`
-    /// down. A node always holds the transaction it named, so an empty page is refused.
+    /// Newest first, from `position` down. The node named `position`, so an empty page is
+    /// refused.
     pub(crate) async fn transactions(
         &self,
         address: &TonAddress,
@@ -374,13 +357,13 @@ mod tests {
 
     fn fixture(text: &str) -> Vec<Value> {
         let result: Value = serde_json::from_str(text).unwrap();
-        result.get("stack").and_then(Value::as_array).unwrap().clone()
+        result["stack"].as_array().unwrap().clone()
     }
 
     #[test]
     fn real_get_method_results_read_as_the_wallet_and_its_data() {
-        // toncenter's runGetMethod answers for Tether's USDT master and the jetton
-        // wallet it names for UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_.
+        // toncenter's runGetMethod answers for the USDT master and the jetton wallet it names for
+        // this owner.
         let owner = TonAddress::from_base64_url("UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_")
             .unwrap();
         let master =

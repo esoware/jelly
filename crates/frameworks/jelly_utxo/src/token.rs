@@ -1,9 +1,3 @@
-//! The `CashTokens` prefix Bitcoin Cash puts at the start of an output's script field,
-//! before the locking script.
-//!
-//! The wallet doesn't manage tokens, so it only steps over the prefix to find the
-//! locking script.
-
 const PREFIX_TOKEN: u8 = 0xef;
 
 const CATEGORY_BYTES: usize = 32;
@@ -11,8 +5,6 @@ const CATEGORY_BYTES: usize = 32;
 const HAS_COMMITMENT_LENGTH: u8 = 0x40;
 const HAS_AMOUNT: u8 = 0x10;
 
-/// The locking script behind a token prefix, or `None` when `script` does not open
-/// with one that parses.
 pub(crate) fn locking_script(script: &[u8]) -> Option<&[u8]> {
     let (&PREFIX_TOKEN, rest) = script.split_first()? else {
         return None;
@@ -28,7 +20,6 @@ pub(crate) fn locking_script(script: &[u8]) -> Option<&[u8]> {
     Some(rest)
 }
 
-/// A `CompactSize` integer and the bytes after it.
 fn compact_size(bytes: &[u8]) -> Option<(u64, &[u8])> {
     let (&first, rest) = bytes.split_first()?;
     let width = match first {
@@ -39,7 +30,7 @@ fn compact_size(bytes: &[u8]) -> Option<(u64, &[u8])> {
     };
     let (body, rest) = rest.split_at_checked(width)?;
     let mut value = [0u8; 8];
-    value.get_mut(..width)?.copy_from_slice(body);
+    value[..width].copy_from_slice(body);
     Some((u64::from_le_bytes(value), rest))
 }
 
@@ -58,8 +49,6 @@ mod tests {
         valid: Vec<String>,
     }
 
-    /// The `CashTokens` spec's valid prefix encodings, each followed by a P2PKH
-    /// locking script that it must step over exactly.
     #[test]
     fn every_published_prefix_is_stepped_over_to_the_script_behind_it() {
         let file: File = serde_json::from_str(VECTORS).unwrap();
@@ -82,14 +71,12 @@ mod tests {
         locking_script: String,
     }
 
-    /// A token output from a mined Bitcoin Cash transaction, decoded the way a sync
-    /// pass decodes transactions.
     #[test]
     fn a_mainnet_token_output_steps_over_to_its_p2pkh_script() {
         let file: Mainnet = serde_json::from_str(MAINNET).unwrap();
         let tx: Transaction = deserialize(&hex::decode(&file.tx).unwrap()).unwrap();
         let output = &tx.output[file.token_vout];
-        assert_eq!(output.script_pubkey.as_bytes().first(), Some(&PREFIX_TOKEN));
+        assert_eq!(output.script_pubkey.as_bytes()[0], PREFIX_TOKEN);
         assert_eq!(
             locking_script(output.script_pubkey.as_bytes()).map(hex::encode),
             Some(file.locking_script)

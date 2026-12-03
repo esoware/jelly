@@ -11,19 +11,10 @@ use crate::history::{HistoryApi, HistoryPage, HistoryRow, InternalRow, NativeRow
 use crate::record;
 use crate::watched::Watched;
 
-/// What decides when the indexer next reads one address.
-///
-/// An address is due while it has news no read has reported, once its sweep comes
-/// round, and on the first pass that sees it, which after a restart is every
-/// address.
 #[derive(Debug, Default)]
 pub(super) struct Indexing {
-    /// The sheet the last pass read, which the next pass compares its own against.
     sheet: Sheet,
-    /// Unset until a read completes, and again while the history is truncated.
     sweep_at: Option<Deadline>,
-    /// The tip at which the sheet last showed a change that no read has reported
-    /// yet.
     news_at: Option<u64>,
 }
 
@@ -33,8 +24,6 @@ impl Indexing {
     }
 }
 
-/// What the indexed step leaves for the balance step, and whether the service
-/// turned this network away.
 #[derive(Debug, Default)]
 pub(super) struct Indexed {
     pub(super) explanations: BTreeMap<i64, Explained>,
@@ -44,24 +33,14 @@ pub(super) struct Indexed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IndexedReadState {
     Active,
-    /// Later addresses are deferred.
     StoppedDeferring,
-    /// Later addresses are judged on what is known.
     StoppedJudging,
 }
 
-/// Reads all three lists of each due address, starting from the same block.
+/// An address with unreported news or a truncated or skipped read is deferred, because the service
+/// may still report the transfer behind its change.
 ///
-/// The service is per address, so this is the only step whose cost grows with the
-/// wallet. An address's news ends once a read returns rows past the frontier it
-/// started from, or covers the blocks up to the tip that first showed the news.
-///
-/// An address whose read emitted a native record is explained wholly, because a
-/// token transfer moves no native balance. One whose news is still unreported, whose
-/// read was truncated, or that was skipped for the deadline or a busy or unreachable
-/// service is deferred, because the service may still report the transfer behind
-/// its change. The first failure stops the reads, because the next address would ask
-/// the same service.
+/// The first failure stops the reads, because the next address would ask the same service.
 pub(super) async fn indexed_history(
     inputs: &PassInputs<'_>,
     api: &dyn HistoryApi,
@@ -90,7 +69,9 @@ pub(super) async fn indexed_history(
         };
         let state = indexing_by_address.entry(address_id).or_default();
         state.sheet = sheet.clone();
-        state.news_at = has_news.then_some(tip).or(state.news_at);
+        if has_news {
+            state.news_at = Some(tip);
+        }
         if !state.is_due(inputs.clock) {
             continue;
         }
@@ -144,7 +125,6 @@ pub(super) async fn indexed_history(
             inputs.events.emit(WalletEvent::TxDetected(record)).await;
         }
 
-        // The read covers only as far as the shortest of the three lists.
         let before = cursor.forward_to;
         let covered = covered_to(&native, start, indexed)
             .min(covered_to(&internal, start, indexed))
@@ -174,16 +154,11 @@ pub(super) async fn indexed_history(
     outcome
 }
 
-/// Receipts per batch, so a long history doesn't become one request a public node
-/// refuses.
+/// Public nodes refuse a long history's receipts in one batch.
 const RECEIPT_BATCH: usize = 20;
 
-/// One address's read as records.
-///
-/// On the OP Stack the service's rows price only gas, not the L1 data fee, so each
-/// transaction the owner sent is priced by its receipt instead. That matches the
-/// send's own record, so the stored fee stands. One whose receipt states no fee
-/// keeps its row's gas.
+/// On the OP Stack the service's rows leave out the L1 data fee, so the owner's
+/// transactions are priced by their receipts, as the send's own record is.
 async fn records_of(
     inputs: &PassInputs<'_>,
     entry: &Watched,
@@ -218,12 +193,9 @@ async fn records_of(
     Ok(records)
 }
 
-/// The service answers oldest first.
-///
-/// A complete read covers what the service has indexed, which is assumed to reach
-/// `indexed` and is known to reach its highest row. A truncated one stops a block
-/// below its highest row, because that block may be only partly returned and a
-/// duplicate row is cheaper than a hole.
+/// The service answers oldest first. A truncated read stops a block below its highest
+/// row, because that block may be only partly returned and a duplicate row is cheaper
+/// than a hole.
 fn covered_to<T: HistoryRow>(page: &HistoryPage<T>, start: u64, indexed: u64) -> u64 {
     let highest = page.highest_block();
     if page.is_truncated() {

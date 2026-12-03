@@ -6,14 +6,8 @@ use crate::fee::{MoneroPriority, PAYMENT_AND_CHANGE};
 use crate::params::{ASSET, CHAIN, FEE_RATE_UNIT, RING_LEN};
 use crate::send::{Built, Plan};
 
-/// A scan gap wider than this warns that the view of the chain is stale.
 const STALE_SCAN_WARN_BLOCKS: u64 = 720;
 
-/// What a person is shown before they sign.
-///
-/// Every figure comes off the assembled transaction, not an estimate, so the fee
-/// is the one it commits to and the change is what the inputs leave.
-/// `ring_height` is the block its rings were chosen against.
 pub(crate) fn of(config: &MoneroConfig, plan: &Plan, built: &Built, ring_height: u64) -> TxPreview {
     TxPreview {
         chain: CHAIN,
@@ -30,7 +24,6 @@ pub(crate) fn of(config: &MoneroConfig, plan: &Plan, built: &Built, ring_height:
 }
 
 fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
-    // So a person can see they're paying an integrated address.
     let address_type = match plan.recipient.address().kind() {
         AddressType::Legacy => "Standard address",
         AddressType::Subaddress => "Subaddress",
@@ -48,16 +41,14 @@ fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
         ),
         TxDetail::new(
             "Total debited",
-            CHAIN.format_amount(Amount::from(
-                built.input_sum_piconero.saturating_sub(built.change_piconero),
-            )),
+            CHAIN.format_amount(Amount::from(built.input_sum_piconero - built.change_piconero)),
         ),
         TxDetail::new("Fee rate", format!("{} {FEE_RATE_UNIT}", plan.rate.per_weight())),
         TxDetail::new("Decoys chosen at height", ring_height.to_string()),
         TxDetail::new("Address type", address_type),
     ];
-    // wallet2's own names. A level names a speed and this names the rate it paid, so
-    // the two differ when the normal level finds the chain quiet.
+    // wallet2's names. This can differ from the level, as when the normal level finds
+    // the chain quiet.
     if let Some(priority) = plan.priority {
         let priority = match priority {
             MoneroPriority::Unimportant => "Unimportant",

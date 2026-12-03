@@ -1,7 +1,6 @@
 use tauri::Wry;
 use tauri_specta::{Builder, collect_commands, collect_events};
 
-/// Registers the same command list that `build.rs` uses to generate permissions.
 macro_rules! jelly_commands {
     ( $( $area:ident : [ $( $name:ident ),+ $(,)? ] ),+ $(,)? ) => {
         #[cfg(feature = "test-util")]
@@ -17,7 +16,6 @@ macro_rules! jelly_commands {
 
 include!("../commands.rs");
 
-/// Registers events and records their wire names in `EVENT_NAMES`.
 macro_rules! jelly_events {
     ( $( $name:ident ),+ $(,)? ) => {
         #[cfg(feature = "test-util")]
@@ -43,10 +41,9 @@ jelly_events! {
     PriceHistoryChanged,
 }
 
-/// Shares command and event registration between the app and binding generation.
 pub(crate) fn builder() -> Builder<Wry> {
     events(commands(Builder::new()))
-        // Every type has the same shape in both directions, so one export each is enough.
+        // Every type has one shape in both directions.
         .disable_serde_phases()
         // `Amount` and `Price` cross as decimal strings that the frontend parses as bigint,
         // so every other IPC integer must stay below 2^53.

@@ -23,15 +23,13 @@ pub const SPEC: ChainSpec = ChainSpec {
     default_path: "m/44'/133'/0'/0/{index}",
     script_kinds: &[ScriptKind::P2pkh],
     default_script: Some(ScriptKind::P2pkh),
-    // ZIP 315 has a wallet wait ten blocks, about twelve minutes, before it trusts
-    // funds that someone else sent.
+    // ZIP 315 waits ten blocks before trusting funds someone else sent.
     settled_confirmations: 10,
     poll_secs: 30,
     fee_rate_unit: None,
     fee_levels: &[FeeLevel::Normal],
     custom_fee: Some(CustomFee::Total),
-    // About $2. A payment with up to two inputs and two outputs pays the ZIP 317 minimum of
-    // 0.0001 ZEC, and each input past that adds 0.00005.
+    // About $2.
     high_fee: Amount::from_base_units(160_000),
     can_pin_nonce: false,
     can_carry_data: false,
@@ -67,9 +65,7 @@ impl ChainEntry for ZcashEntry {
         include_str!("../endpoints.json")
     }
 
-    /// ZIP 321 lets a URI leave the address out and name its payee in a single `address`
-    /// parameter instead. Any parameter beyond the payee, amount, label, and message,
-    /// such as a memo, is one Jelly can't send, so the URI is refused.
+    /// ZIP 321 lets a URI name its payee in an `address` parameter instead of the path.
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
         let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
             return CODEC.validate(value.trim());
@@ -130,8 +126,8 @@ impl ChainEntry for ZcashEntry {
             if wif.version != WIF_VERSION {
                 return Err(KeyError::UnknownFormat);
             }
-            // Addresses here come from the compressed public key, but an uncompressed WIF's
-            // funds sit at the uncompressed key's address.
+            // Addresses derive from the compressed key, but an uncompressed WIF's funds sit
+            // at the uncompressed key's address.
             if !wif.is_compressed {
                 return Err(KeyError::UncompressedKey);
             }

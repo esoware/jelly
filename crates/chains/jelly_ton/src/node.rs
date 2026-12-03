@@ -14,23 +14,20 @@ use crate::method::Method;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE_BYTES: usize = 4_000_000;
-// TON Center allows one request per second without a key, and every TON endpoint is paced
-// as if it were TON Center. The spacing holds only because `PooledNode::gate` serializes
-// calls, and an identity check runs outside that gate.
+// TON Center allows one request per second without a key, and every endpoint is paced
+// like it. `PooledNode::gate` makes the spacing hold, except for identity checks.
 const REQUEST_SPACING: Duration = Duration::from_millis(1_100);
 
 #[async_trait]
 pub trait TonNode: Send + Sync + fmt::Debug {
-    /// Returns the bare `result` of a JSON-RPC call.
     async fn call(&self, method: Method, params: Value) -> Result<Value, TonError>;
-    /// Sends a signed BOC with `sendBoc` in a single attempt.
+    /// Submits once.
     async fn broadcast(&self, boc: &str) -> Result<(), TonError>;
 }
 
 #[derive(Debug)]
 pub(crate) struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
-    // Serializes calls, so the pause in `request` spaces them a second apart.
     gate: Mutex<()>,
 }
 
@@ -62,8 +59,7 @@ pub(crate) async fn request(
         .into_body()?;
     let mut response: Value = serde_json::from_str(&body)
         .map_err(|_| NetError::protocol(endpoint.label(), "invalid TON response"))?;
-    if response.get("ok").and_then(Value::as_bool) == Some(false) || response.get("error").is_some()
-    {
+    if response["ok"] == false || response.get("error").is_some() {
         return Err(NetError::protocol(endpoint.label(), "TON request refused"));
     }
     response

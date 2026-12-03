@@ -10,29 +10,24 @@ use crate::common::vectors;
 
 #[test]
 fn each_derived_vector_path_gives_its_recorded_address() {
-    let suite = vectors().unwrap();
+    let suite = vectors();
     assert_eq!(suite.phrase, TEST_PHRASE, "the vector phrase is the shared fixture");
     for row in &suite.derived {
-        assert_eq!(
-            ENTRY.address(&key_at(&row.path).unwrap(), None).unwrap(),
-            row.address,
-            "{}",
-            row.path
-        );
+        assert_eq!(ENTRY.address(&key_at(&row.path), None).unwrap(), row.address, "{}", row.path);
     }
 }
 
 #[test]
 fn the_default_path_at_index_zero_derives_its_vector_address() {
-    let first = stored_path(&PathTemplate::parse(SPEC.default_path).unwrap().path_at(0).unwrap());
-    let suite = vectors().unwrap();
+    let first = stored_path(&PathTemplate::parse(SPEC.default_path).path_at(0).unwrap());
+    let suite = vectors();
     let row = suite.derived.iter().find(|row| row.path == first.as_str()).unwrap();
-    assert_eq!(ENTRY.address(&key_at(first.as_str()).unwrap(), None).unwrap(), row.address);
+    assert_eq!(ENTRY.address(&key_at(first.as_str()), None).unwrap(), row.address);
 }
 
 #[test]
 fn an_address_has_no_script_type() {
-    let key = key_at(&vectors().unwrap().secret_path).unwrap();
+    let key = key_at(&vectors().secret_path);
     assert!(matches!(
         ENTRY.address(&key, Some(ScriptKind::P2wpkh)),
         Err(KeyError::ScriptNotApplicable { chain: ChainId::Avalanche })
@@ -68,8 +63,6 @@ fn a_payment_request_pays_its_address_only_on_the_c_chain() {
     );
 }
 
-/// The X-Chain and P-Chain hold their own coin under bech32 addresses that this
-/// network cannot pay.
 #[test]
 fn an_x_chain_or_p_chain_address_is_refused() {
     let bech32 = "avax1npvwllfr9dqr8erajqqr6s0vxnk2ak55ujlzx8";

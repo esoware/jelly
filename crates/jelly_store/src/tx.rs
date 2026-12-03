@@ -11,13 +11,8 @@ pub(crate) const TX: &str = "transaction";
 const UNIQUE_COLUMNS: &str = "address_id, asset, txid";
 
 statements! {
-    /// `sort_time` is generated from `timestamp` and `created_at`.
-    ///
-    /// A balance-delta sighting fills gaps but never replaces a decoded transfer, and an
-    /// unknown outcome never replaces a known one. A UTXO mempool sighting clears an
-    /// earlier mined position and its block time, but never the first-seen time of a row
-    /// that wasn't mined. An optimistic local send clears neither. A sighting that can't
-    /// tell which transaction a speed-up pays for keeps the one an earlier sighting named.
+    /// `?17` marks a UTXO mempool sighting, which clears a stale mined position and block
+    /// time but keeps an unmined row's first-seen time.
     UPSERT =
         "INSERT INTO txs \
            (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
@@ -40,14 +35,11 @@ statements! {
            timestamp = CASE WHEN ?17 AND height IS NOT NULL THEN excluded.timestamp \
              ELSE COALESCE(excluded.timestamp, timestamp) END";
 
-    /// Deletes the zero-value native row that names `?6`, token `?5`'s contract, once the
-    /// same address's token row of the transaction carries a fee.
+    /// EVM indexers list the owner's call to a token contract as its own native transaction,
+    /// even when the call reverted. The token row already says all the native row does.
     ///
-    /// A history source can list the owner's call to a token contract as a native
-    /// transaction of its own, even when the call reverted, as EVM indexers do. Whichever
-    /// arrived first, the token row already says everything the native row does. The fees
-    /// needn't match: on the OP Stack, an indexed row that got no fee from its receipt
-    /// prices only the gas, without the L1 data fee.
+    /// The fees needn't match. On the OP Stack, an indexed row with no receipt fee prices
+    /// only the gas, not the L1 data fee.
     DROP_REDUNDANT_NATIVE =
         "DELETE FROM txs \
          WHERE txid = ?1 AND address_id = ?2 AND asset = ?3 AND amount = ?4 \
@@ -55,8 +47,6 @@ statements! {
            AND EXISTS (SELECT 1 FROM txs k \
              WHERE k.txid = ?1 AND k.address_id = ?2 AND k.asset = ?5 AND k.fee IS NOT NULL)";
 
-    /// Whether the wallet already holds a row of the transaction for the asset, at any of
-    /// its addresses.
     EXISTS =
         "SELECT EXISTS (SELECT 1 FROM txs \
            WHERE chain = ?1 AND txid = ?2 AND wallet_id = ?3 AND asset = ?4)";
@@ -65,22 +55,17 @@ statements! {
         "UPDATE txs SET height = NULL, timestamp = NULL WHERE chain = ?1 AND txid = ?2";
 }
 
-/// What writing one record did to the history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxWrite {
-    /// The wallet had no row of the transaction for the asset before, so it's news.
+    /// New to the wallet, not just to this address.
     Inserted,
-    /// The wallet already had a row of it, at this address or another, so the record is a
-    /// later sighting or another address's share of a known transaction. A native call
-    /// row that a token row makes redundant counts here too.
+    /// Includes a native call row that a token row made redundant.
     Updated,
 }
 
 pub(crate) const HEIGHT: Column = Column::new(TX, "height");
 
 impl Writer<'_> {
-    /// The wallet and chain come from the address row, so a record can't be filed under a
-    /// wallet that doesn't own its address.
     pub(crate) fn put_tx(
         &self,
         record: &TxRecord,
@@ -93,8 +78,8 @@ impl Writer<'_> {
             });
         }
         let height = codec::optional_u64_to_db(record.height, HEIGHT)?;
-        // UTXO sync reports decoded mempool transactions as successful. A local
-        // broadcast reports an unknown outcome and can't undo a mined position.
+        // UTXO sync reports a decoded mempool transaction as successful. A local broadcast
+        // reports an unknown outcome, so it can't undo a mined position.
         let is_mempool_sighting = owner.chain.is_utxo()
             && record.height.is_none()
             && record.outcome == TxOutcome::Success
@@ -157,8 +142,7 @@ impl Writer<'_> {
         Ok(if is_known || is_redundant { TxWrite::Updated } else { TxWrite::Inserted })
     }
 
-    /// A reorg is chain-wide, so this clears the height and timestamp of every row, in
-    /// every wallet, that records `txid` on its chain.
+    /// A reorg is chain-wide, so this clears every wallet's rows of `txid`.
     pub fn clear_tx_inclusion(&self, txid: &TxId) -> Result<(), StoreError> {
         sql::run(self.connection(), CLEAR_INCLUSION, params![txid.chain().as_str(), txid.value()])?;
         Ok(())

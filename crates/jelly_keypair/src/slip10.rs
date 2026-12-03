@@ -8,29 +8,25 @@ use zeroize::Zeroizing;
 
 use crate::ed25519::Ed25519Key;
 
-/// SLIP-10's HMAC key for the ed25519 master node.
 const ED25519_CURVE: &[u8] = b"ed25519 seed";
 
 type HmacSha512 = Hmac<Sha512>;
 
-/// A SLIP-10 node, a 32-byte key and a 32-byte chain code, both secret.
-///
-/// SLIP-10 defines only hardened children for ed25519. A normal component is an error,
-/// not silently hardened, because wallets disagree on what that would mean and the
-/// wrong guess restores the wrong addresses.
+/// SLIP-10 defines only hardened ed25519 children. A normal component is an error, not
+/// silently hardened, because wallets disagree on its meaning and a wrong guess restores
+/// the wrong addresses.
 pub(crate) struct Slip10Node {
     key: Zeroizing<[u8; 32]>,
     chain_code: Zeroizing<[u8; 32]>,
 }
 
 impl Slip10Node {
-    /// `I = HMAC-SHA512("ed25519 seed", seed)`. Every `IL` is a valid ed25519
-    /// seed, so unlike BIP-32 there's no retry loop.
-    pub(crate) fn from_seed_bytes(seed: &[u8]) -> Result<Self, KeyError> {
-        let mut mac = HmacSha512::new_from_slice(ED25519_CURVE)
-            .map_err(|_| KeyError::internal("hmac key length"))?;
+    /// Every `IL` is a valid ed25519 seed, so unlike BIP-32 there's no retry loop.
+    pub(crate) fn from_seed_bytes(seed: &[u8]) -> Self {
+        let mut mac =
+            HmacSha512::new_from_slice(ED25519_CURVE).expect("HMAC takes a key of any length");
         mac.update(seed);
-        Ok(Self::split(&Zeroizing::new(mac.finalize().into_bytes().into())))
+        Self::split(&Zeroizing::new(mac.finalize().into_bytes().into()))
     }
 
     fn split(raw: &Zeroizing<[u8; 64]>) -> Self {
@@ -42,14 +38,13 @@ impl Slip10Node {
         Self { key, chain_code }
     }
 
-    /// One hardened child, `I = HMAC-SHA512(c, 0x00 || k || ser32(i'))`.
-    fn child(&self, child: ChildNumber) -> Result<Self, KeyError> {
+    fn child(&self, child: ChildNumber) -> Self {
         let mut mac = HmacSha512::new_from_slice(self.chain_code.as_ref())
-            .map_err(|_| KeyError::internal("hmac key length"))?;
+            .expect("HMAC takes a key of any length");
         mac.update(&[0u8]);
         mac.update(self.key.as_ref());
         mac.update(&u32::from(child).to_be_bytes());
-        Ok(Self::split(&Zeroizing::new(mac.finalize().into_bytes().into())))
+        Self::split(&Zeroizing::new(mac.finalize().into_bytes().into()))
     }
 
     pub(crate) fn derive(self, path: &bip32::DerivationPath) -> Result<Self, KeyError> {
@@ -58,13 +53,12 @@ impl Slip10Node {
             if !child.is_hardened() {
                 return Err(KeyError::PathNotHardened { component });
             }
-            node = node.child(*child)?;
+            node = node.child(*child);
         }
         Ok(node)
     }
 
-    /// An ed25519 seed for the RFC 8032 expansion, or a Monero spend pre-image. It isn't a
-    /// scalar, so don't clamp or reduce it here.
+    /// Not a scalar, so don't clamp or reduce it here.
     pub(crate) fn with_key_bytes<R>(&self, read: impl FnOnce(&[u8; 32]) -> R) -> R {
         read(&self.key)
     }
@@ -87,7 +81,7 @@ mod tests {
     use super::*;
     use crate::fixtures::path;
 
-    /// The ed25519 test vectors, verbatim from slip-0010.md.
+    /// Verbatim from slip-0010.md.
     const SLIP10_JSON: &str = include_str!("../tests/vectors/slip10_ed25519.json");
 
     const VECTOR_1_SEED: &str = "000102030405060708090a0b0c0d0e0f";
@@ -108,7 +102,7 @@ mod tests {
 
     fn master(seed_hex: &str) -> Slip10Node {
         let seed = hex::decode(seed_hex).expect("the vector seed is hex");
-        Slip10Node::from_seed_bytes(&seed).expect("master node")
+        Slip10Node::from_seed_bytes(&seed)
     }
 
     #[test]

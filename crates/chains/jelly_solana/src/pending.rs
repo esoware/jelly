@@ -1,9 +1,3 @@
-//! Pending Solana sends, persisted before broadcast and followed by signature.
-//!
-//! A transport failure leaves the result unknown, so the same bytes are resent while
-//! the blockhash is valid. A rebuild with a fresh blockhash could pay twice, so it's
-//! safe only once the block height passes the last valid height with no status.
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
@@ -18,27 +12,20 @@ use crate::sign;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tracked {
-    /// The base58 signature, which is the transaction id.
     pub(crate) signature: String,
-    /// The row of the watched address that paid for it.
     pub(crate) address_id: i64,
-    /// The fee payer, so a send to itself is reported as one.
     pub(crate) payer: String,
     pub(crate) asset: AssetId,
-    /// Base units of `asset`.
     pub(crate) amount: u64,
     pub(crate) recipient: String,
-    /// The last block height at which this transaction can land.
     pub(crate) expiry_height: u64,
-    /// The signed bytes, base64, for a resend. A signed transaction is public.
+    /// Base64. A signed transaction is public, so storing it is safe.
     pub(crate) raw: String,
-    /// False while the bytes have been signed but not yet handed to an endpoint.
     #[serde(rename = "sent")]
     pub(crate) is_sent: bool,
 }
 
 impl Tracked {
-    /// The signed bytes, or `None` when the stored text isn't base64.
     pub(crate) fn raw_bytes(&self) -> Option<Vec<u8>> {
         BASE64.decode(&self.raw).ok()
     }
@@ -51,20 +38,13 @@ impl Tracked {
         if self.recipient == self.payer { TxDirection::SelfTransfer } else { TxDirection::Outgoing }
     }
 
-    /// True when `raw` is `message` signed. A signed single-signer transaction is
-    /// one shortvec length byte, a 64-byte signature, then exactly the message, so
-    /// the comparison is exact.
     pub(crate) fn is_signed_message(&self, message: &[u8]) -> bool {
         self.raw_bytes()
             .is_some_and(|bytes| bytes.get(sign::SIGNATURE_OVERHEAD_BYTES..) == Some(message))
     }
 
-    /// Carries no fee, so the store keeps the one it already holds until the signature
-    /// walk replaces it with the charged figure.
-    ///
-    /// A failed transaction moved nothing but still cost its fee payer the fee, so it's
-    /// recorded the way the walk reads it: native, outgoing, and zero, whatever the send
-    /// meant to move.
+    /// Carries no fee, so the store keeps its figure until the signature walk writes the
+    /// charged one. A failure is recorded as the walk reads it, a native outgoing zero.
     pub(crate) fn landed_record(&self, slot: u64, tip_slot: u64, is_failed: bool) -> TxRecord {
         let (asset, direction, moved, outcome) = if is_failed {
             (NATIVE, TxDirection::Outgoing, Amount::ZERO, TxOutcome::Failed)
@@ -74,10 +54,8 @@ impl Tracked {
         self.record(asset, direction, moved, outcome).confirmed_at(slot, None, tip_slot).build()
     }
 
-    /// For a token send that landed and failed, settles the row the submission wrote
-    /// under the token, since the failure itself is recorded as native. Fee and rent are
-    /// zero, because the native record carries the fee and a failed transaction opens
-    /// no account.
+    /// Settles the token row the submission wrote, since a failure is recorded as native. The
+    /// native record carries the fee.
     pub(crate) fn failed_token_record(&self, slot: u64, tip_slot: u64) -> Option<TxRecord> {
         let AssetId::Token(_) = self.asset else { return None };
         let record = self
@@ -89,8 +67,8 @@ impl Tracked {
         Some(record)
     }
 
-    /// Zero fee and rent, because the transaction never landed. Without `seen_at_secs`,
-    /// the store supplies the timestamp, so the record never carries the Unix epoch.
+    /// Without `seen_at_secs` the store stamps the time, so the record never carries the Unix
+    /// epoch.
     pub(crate) fn expired_record(&self, seen_at_secs: Option<i64>) -> TxRecord {
         let mut builder = self
             .record(self.asset, self.direction(), self.amount(), TxOutcome::Failed)
@@ -102,8 +80,6 @@ impl Tracked {
         builder.build()
     }
 
-    /// This wallet built the send, so its record is fully decoded and names the
-    /// recipient.
     fn record(
         &self,
         asset: AssetId,
@@ -126,28 +102,16 @@ impl Tracked {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// The transaction is in a block.
     Landed {
         slot: u64,
-        /// True when the transaction ran and failed. It still paid its fee.
         is_failed: bool,
-        /// True once a supermajority has voted for the block, which is when the
-        /// wallet stops following it.
         is_settled: bool,
     },
-    /// No status yet and the blockhash is still inside its window, so the same
-    /// bytes are worth sending again.
     InFlight,
-    /// No status and the block height has passed the blockhash's last valid
-    /// height. The transaction is dead and a rebuild is safe.
+    /// No status past the last valid block height, so a rebuild is safe.
     Expired,
 }
 
-/// `block_height` is a block height, not a slot, because a blockhash's window is counted in
-/// blocks and skipped slots don't advance it.
-///
-/// It must come from the endpoint that answered `status`, since an endpoint has no status for
-/// blocks it hasn't reached.
 pub(crate) fn verdict(
     status: Option<&SignatureStatus>,
     block_height: u64,
@@ -235,9 +199,6 @@ mod tests {
         assert_eq!(dead.timestamp, Some(1_700_000_000));
     }
 
-    /// The store timestamps a record that carries none when it writes the row.
-    /// Stamping the epoch instead would sort this transaction to the bottom of the
-    /// history for good.
     #[test]
     fn a_dead_record_with_no_clock_reading_carries_no_timestamp() {
         let dead = tracked().expired_record(None);

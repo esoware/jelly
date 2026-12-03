@@ -10,26 +10,17 @@ use crate::cashaddr::{self, CashAddr};
 
 const CHAIN: ChainId = SPEC.chain;
 
-/// The mainnet `CashAddr` prefix, which is also the payment request scheme. Text
-/// without a prefix is read against it.
 const PREFIX: &str = SPEC.uri_scheme;
 
-/// Bitcoin's version bytes, kept at the split. A legacy address is accepted as written
-/// and never produced.
 const LEGACY: Base58Versions = Base58Versions { p2pkh: 0x00, p2sh: 0x05, superseded_p2sh: None };
 
-/// `CashAddr` type bits. A token-aware type pays the same script as its plain twin and
-/// only tells a token wallet that the recipient accepts `CashTokens`.
+/// A token-aware type pays the same script as its plain twin. It only tells a token
+/// wallet that the recipient accepts `CashTokens`.
 const P2PKH: u8 = 0;
 const P2SH: u8 = 1;
 const TOKEN_AWARE_P2PKH: u8 = 2;
 const TOKEN_AWARE_P2SH: u8 = 3;
 
-/// Reads `CashAddr`, with or without its prefix and in either case, and the legacy
-/// base58 forms. Writes `CashAddr`.
-///
-/// Every known `CashAddr` type maps to a standard script, the 32-byte P2SH form
-/// included, so Jelly can pay forms it doesn't derive.
 #[derive(Debug)]
 pub(crate) struct CashAddrCodec;
 
@@ -60,15 +51,12 @@ impl AddressCodec for CashAddrCodec {
     }
 }
 
-/// `kind` is set only for P2PKH, the one single-key script here.
 struct Parsed {
     canonical: String,
     script: ScriptBuf,
     kind: Option<ScriptKind>,
 }
 
-/// Anything that isn't a legacy address is read as `CashAddr` if it has a prefix or is
-/// all base32, and as a broken legacy address otherwise.
 fn parse(value: &str) -> Result<Parsed, AddressError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -126,7 +114,7 @@ fn parse_legacy(value: &str) -> Result<Parsed, AddressError> {
     Ok(Parsed { canonical: value.to_owned(), script: legacy.script_pubkey(), kind })
 }
 
-/// `OP_HASH256 <32 bytes> OP_EQUAL`, the P2SH form Bitcoin Cash added in May 2023.
+/// P2SH32, which Bitcoin Cash added in May 2023.
 fn p2sh32_script(hash: [u8; 32]) -> ScriptBuf {
     ScriptBuf::builder()
         .push_opcode(OP_HASH256)

@@ -5,23 +5,14 @@ use crate::error::MoneroError;
 use crate::frame::{ByteCount, Reader, write_text};
 use crate::subaddress::Subaddress;
 
-/// Identifies this adapter's signing payload.
 const MAGIC: &[u8; 8] = b"JLYXMRTX";
 
-// The layout is little endian. Magic (8), the account's public
-// spend key (32), the height the ring was chosen against (8), the sending
-// subaddress major (4) and minor (4), the endpoint length (2) and its utf-8
-// bytes, then `SignableTransaction::write` for the rest.
+// Little endian. Magic (8), the account's public spend key (32), the height the ring
+// was chosen against (8), the sending subaddress major (4) and minor (4), the endpoint
+// length (2) and its utf-8 bytes, then `SignableTransaction::write` for the rest.
 
-/// The frame up to the endpoint's bytes.
 const HEADER_BYTES: usize = 58;
 
-/// A signable transaction, which holds the inputs, rings, outputs, and fee, and the
-/// context signing and broadcast need beside it.
-///
-/// The public spend key lets signing refuse another account's payload, and the build
-/// height a stale ring. The endpoint is the ring node the transaction goes to, and the
-/// subaddress picks the signing key and files the pending send.
 pub(crate) struct UnsignedPayload {
     pub signable: SignableTransaction,
     pub public_spend: [u8; 32],
@@ -31,15 +22,12 @@ pub(crate) struct UnsignedPayload {
 }
 
 impl UnsignedPayload {
-    /// The signable transaction carries the outgoing view key, so it's written
-    /// straight into a frame sized up front, which never grows and so leaves no
-    /// copy behind.
+    /// The signable transaction carries the outgoing view key, so the frame is sized up
+    /// front.
     pub(crate) fn encode(&self) -> Result<TxPayload, MoneroError> {
         let mut counted = ByteCount::default();
-        self.signable.write(&mut counted).map_err(|_| unserializable())?;
-        let mut framed = Vec::with_capacity(
-            HEADER_BYTES.saturating_add(self.endpoint.len()).saturating_add(counted.total()),
-        );
+        self.signable.write(&mut counted).expect("counting bytes cannot fail");
+        let mut framed = Vec::with_capacity(HEADER_BYTES + self.endpoint.len() + counted.total());
         framed.extend_from_slice(MAGIC);
         framed.extend_from_slice(&self.public_spend);
         framed.extend_from_slice(&self.build_height.to_le_bytes());
@@ -52,7 +40,7 @@ impl UnsignedPayload {
                 context: "the ring endpoint does not fit in an unsigned transaction",
             },
         )?;
-        self.signable.write(&mut framed).map_err(|_| unserializable())?;
+        self.signable.write(&mut framed).expect("writing to a Vec cannot fail");
         Ok(TxPayload::from_bytes(framed))
     }
 
@@ -77,8 +65,4 @@ impl UnsignedPayload {
 
 const fn truncated() -> MoneroError {
     MoneroError::Payload { detail: "it is truncated" }
-}
-
-const fn unserializable() -> MoneroError {
-    MoneroError::Internal { context: "a signable transaction did not serialize" }
 }

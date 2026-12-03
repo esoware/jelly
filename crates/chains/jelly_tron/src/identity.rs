@@ -7,14 +7,9 @@ use serde::Deserialize;
 
 const TARGET: &str = "jelly::tron::identity";
 
-/// The `blockID` of block zero on TRON mainnet. Its last four bytes are what TRON's
-/// `eth_chainId` answers.
 const GENESIS_BLOCK_ID: &str = "00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc";
 
-/// Checks that a node reports mainnet's block zero.
-///
-/// TRON's HTTP API has no chain-id call, and Nile and Shasta each have their own
-/// genesis.
+/// TRON's HTTP API has no chain-id call, so this checks mainnet's block zero.
 #[derive(Debug, Clone, Copy)]
 pub struct TronIdentity;
 
@@ -39,7 +34,7 @@ struct BlockZero {
 
 fn verdict(endpoint: &EndpointLabel, body: &str) -> Result<Identity, NetError> {
     let block: BlockZero = serde_json::from_str(body).map_err(|source| {
-        // By position, because serde's message quotes the answer back.
+        // serde's message quotes the answer back.
         tracing::debug!(
             target: TARGET,
             endpoint = %endpoint,

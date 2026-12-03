@@ -36,8 +36,7 @@ pub(crate) async fn run(
             asset: AssetId::Native(CHAIN),
             balance: Amount::from(balance_drops),
         }));
-        // Read the cursor before following the held send, so an unreadable one blocks
-        // spending before anything is resubmitted.
+        // Read first, so an unreadable cursor blocks spending before anything is resubmitted.
         let mut cursor = states.cursor(entry.address_id).await?;
         pending::follow(client, states, entry, ledger.seq, events).await?;
         for _ in 0..PAGES_PER_PASS {

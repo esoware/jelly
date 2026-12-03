@@ -13,8 +13,7 @@ Each file is attested to the workflow that built it. Verify a download with `gh 
 """
 
 [git]
-# Breaking commits of any type lead the notes, since existing installs have to migrate for them.
-# Renovate ends the title of a PR that fixes a vulnerability with [SECURITY].
+# Renovate ends the title of a vulnerability fix's PR with [SECURITY].
 commit_parsers = [
   { message = "^[a-z]+(\\([^)]*\\))?!:", group = "<!-- 0 -->Breaking changes" },
   { message = "^[^\\n]*\\[SECURITY\\]", group = "<!-- 1 -->Security fixes" },

@@ -20,12 +20,6 @@ use crate::version::ProtocolVersion;
 
 const TARGET: &str = "jelly::electrum::client";
 
-/// One Electrum endpoint that reconnects after socket loss.
-///
-/// Every socket negotiates a protocol version and proves its chain before it serves a
-/// request. The first socket waits for its first use to prove it, so the pool's identity
-/// check can report another chain as a mismatch. Reads retry once on a socket that died
-/// without answering. A broadcast never retries.
 pub struct ElectrumClient {
     sockets: Box<dyn SocketSource>,
     chain: ElectrumChain,
@@ -33,7 +27,6 @@ pub struct ElectrumClient {
     sockets_opened: AtomicU64,
 }
 
-/// The socket every call goes to. Only the first one is cached before its proof.
 struct Cached {
     connection: Arc<Connection>,
     is_proved: bool,
@@ -49,7 +42,8 @@ impl fmt::Debug for ElectrumClient {
 }
 
 impl ElectrumClient {
-    /// Negotiates on the first socket, so a client that exists has reached its server.
+    /// Defers the chain proof to first use, so [`Self::verify_identity`] reports a wrong
+    /// chain as a mismatch instead of a failed connect.
     pub(crate) async fn open(
         sockets: Box<dyn SocketSource>,
         chain: ElectrumChain,
@@ -67,22 +61,16 @@ impl ElectrumClient {
         self.sockets.endpoint()
     }
 
-    /// What the cached socket negotiated, or `None` while no socket is cached.
     #[cfg(feature = "test-util")]
     pub async fn protocol(&self) -> Option<ProtocolVersion> {
         self.cached.lock().await.as_ref().map(|cached| cached.connection.protocol())
     }
 
-    /// The software string the server gave in the cached socket's handshake, or `None`
-    /// while no socket is cached.
     #[cfg(feature = "test-util")]
     pub async fn software(&self) -> Option<String> {
         self.cached.lock().await.as_ref().map(|cached| cached.connection.software().to_owned())
     }
 
-    /// Opening a client doesn't prove its chain, and a wrong block here is an
-    /// [`Identity::Mismatch`] rather than an error, so a probe reports a server on another
-    /// chain as the wrong network instead of unreachable.
     pub async fn verify_identity(&self) -> Result<Identity, ElectrumError> {
         match self.connection().await {
             Ok(connection) => Ok(Identity::confirmed(format!(
@@ -97,8 +85,6 @@ impl ElectrumClient {
         }
     }
 
-    /// The tip height from `blockchain.headers.subscribe`. A malformed header fails the
-    /// call.
     pub async fn tip_height(&self) -> Result<u32, ElectrumError> {
         self.read(async |connection| connection.tip_height().await).await
     }
@@ -128,7 +114,6 @@ impl ElectrumClient {
         self.read(async |connection| connection.txs(txids).await).await
     }
 
-    /// Sends the mode only to servers on protocol 1.6 or later.
     pub async fn estimate_fee(
         &self,
         target_blocks: u16,
@@ -145,27 +130,19 @@ impl ElectrumClient {
         self.read(async |connection| connection.mempool_info().await).await
     }
 
-    /// Registers tip and script subscriptions, then waits for a push. A fresh registration
-    /// returns at once, so a sync covers the time spent disconnected.
-    ///
-    /// Socket errors go back to the caller for backoff. If the server refuses the script
-    /// subscription, this falls back to tip notifications. Canceling the wait keeps the
-    /// registrations and any unread pushes for the next call.
+    /// Returns at once on a fresh registration, so the caller also syncs after a
+    /// reconnect. Canceling the wait loses no push.
     pub async fn watch(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
         self.connection().await?.watch(scripts).await
     }
 
-    /// Sends a signed transaction to this server at most once.
-    ///
-    /// A dead socket is replaced before the send, but nothing after it is retried. A
-    /// transport failure leaves the outcome unknown, so the caller checks by txid before
-    /// re-sending the same bytes.
+    /// Never retries, since a transport failure leaves the outcome unknown. Look the txid
+    /// up before resending.
     pub async fn broadcast(&self, tx: &Transaction) -> Result<Txid, ElectrumError> {
         self.connection().await?.broadcast(tx).await
     }
 
-    /// Holds the lock across the dial and the proof, so concurrent callers share one
-    /// reconnect.
+    /// Holds the lock across the dial so concurrent callers share one reconnect.
     async fn connection(&self) -> Result<Arc<Connection>, ElectrumError> {
         let mut guard = self.cached.lock().await;
         if let Some(cached) = guard.as_mut()
@@ -186,7 +163,6 @@ impl ElectrumClient {
         Ok(fresh)
     }
 
-    /// A fresh negotiated socket, proved before it is cached.
     async fn dial(&self) -> Result<Connection, ElectrumError> {
         let connection = Connection::open(self.sockets.as_ref(), self.chain).await?;
         self.sockets_opened.fetch_add(1, Ordering::Relaxed);
@@ -203,10 +179,6 @@ impl ElectrumClient {
         Ok(connection)
     }
 
-    /// Runs an idempotent call, retrying once on a fresh socket if this one was dead.
-    ///
-    /// [`ElectrumError::Closed`] means nothing was answered, so the retry is safe. A
-    /// timeout, server error, or malformed line is returned as is.
     async fn read<T, F, Fut>(&self, call: F) -> Result<T, ElectrumError>
     where
         F: Fn(Arc<Connection>) -> Fut + Send,
@@ -222,7 +194,6 @@ impl ElectrumClient {
         outcome
     }
 
-    /// Drops `stale` from the cache, unless a reconnect has already replaced it.
     async fn discard(&self, stale: &Arc<Connection>) {
         let mut guard = self.cached.lock().await;
         if guard.as_ref().is_some_and(|cached| Arc::ptr_eq(&cached.connection, stale)) {
@@ -231,7 +202,5 @@ impl ElectrumClient {
     }
 }
 
-/// The pool shares each client across tasks, so losing `Send + Sync` should fail here,
-/// not at a distant spawn site.
 const fn assert_send_sync<T: Send + Sync>() {}
 const _: () = assert_send_sync::<ElectrumClient>();

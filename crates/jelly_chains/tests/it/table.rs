@@ -2,32 +2,28 @@ use jelly_chains::chains;
 use jelly_core::{AddressError, ChainId, KeyError, KeyKind, test_util::key_material};
 use jelly_keypair::test_util::BIP84_WIF;
 
-/// The Ethereum key the all-abandon BIP-39 test phrase derives at `m/44'/60'/0'/0/0`,
-/// and its address.
+/// The all-abandon BIP-39 test phrase at `m/44'/60'/0'/0/0`.
 const HEX_KEY: &str = "1ab42cc412b618bdea3a599e3c9bae199ebf030895b039e9db1e30dafb12b727";
 const ETHEREUM_ADDRESS: &str = "0x9858EfFD232B4033E47d90003D41EC34EcaEda94";
 
-/// The same phrase's keys at `m/44'/145'/0'/0/0`, `m/44'/2'/0'/0/0`, and
-/// `m/44'/3'/0'/0/0`.
+// The same phrase at `m/44'/145'/0'/0/0`, `m/44'/2'/0'/0/0`, and `m/44'/3'/0'/0/0`.
 const BITCOIN_CASH_WIF: &str = "KxbEv3FeYig2afQp7QEA9R3gwqdTBFwAJJ6Ma7j1SkmZoxC9bAXZ";
 const LITECOIN_WIF: &str = "T5b4RiWRs7XG8xZ2bCHBoJcn4JrpMTbGRFYXgoZHd7nD8izwqhMK";
 const DOGECOIN_WIF: &str = "QPkeC1ZfHx3c9g7WTj9cQ8gnvk2iSAfAcbq1aVAWjNTwDAKfZUzx";
 
-/// A published Monero seed, from knaccc/subaddress-js.
+/// From knaccc/subaddress-js.
 const MONERO_SEED: &str = "vary ambush western rafts session laboratory jerseys napkin muffin exult tolerant efficient ensign fewest sulking wonders pledge alerts acquire tubes rogue outbreak lifestyle lopped pledge";
 
 /// The PBKDF2 test vector of the Web3 Secret Storage Definition.
 const KEYSTORE: &str = r#"{"crypto":{"cipher":"aes-128-ctr","cipherparams":{"iv":"6087dab2f9fdbbfaddc31a909735c1e6"},"ciphertext":"5318b4d5bcd28de64ee5559e671353e16f075ecae9f99c7a79a38af5f869aa46","kdf":"pbkdf2","kdfparams":{"c":262144,"dklen":32,"prf":"hmac-sha256","salt":"ae3cd4e7013836a3df6bd7241b12db061dbe2c6785853cce422d148a624ce0bd"},"mac":"517ead924a9d0dc3124507e3393d175ce3ff7c1e96529c6c555ce9e51205e9b2"},"id":"3198bc9c-6672-5ab3-d995-4942343ae5b6","version":3}"#;
 
-/// The address [`HEX_KEY`] has on `chain`, in the chain's default script flavor.
 fn hex_address(chain: ChainId) -> Result<String, KeyError> {
     let imported = chains().import_key(chain, HEX_KEY, None)?;
     let script = chains().spec(chain).resolve_script(None, imported.named_script)?;
     chains().entry(chain).address(&imported.material, script)
 }
 
-/// An address on `chain` in its default script flavor, made without an import, which a
-/// chain that holds no standalone keys refuses.
+/// Skips the import, which a chain without standalone keys refuses.
 fn default_address(chain: ChainId) -> Result<String, KeyError> {
     let spec = chains().spec(chain);
     let script = spec.resolve_script(None, None)?;
@@ -43,8 +39,6 @@ fn every_entry_sits_at_its_own_chains_position() {
     }
 }
 
-/// Ethereum and BNB Smart Chain share the `ethereum` scheme, so neither refuses the
-/// other's.
 #[test]
 fn a_payment_uri_of_another_chain_is_the_wrong_network() {
     let addresses: Vec<(ChainId, String)> =
@@ -91,8 +85,7 @@ fn a_key_of_another_chain_names_the_format_it_is_in() {
     }
 }
 
-/// Monero holds no standalone keys, so naming its seed would send the user to a chain that
-/// can't take it.
+/// Naming Monero would send the user to a chain that takes no standalone keys.
 #[test]
 fn a_monero_seed_is_named_as_no_chains_key() {
     for chain in [ChainId::Bitcoin, ChainId::Solana, ChainId::Monero] {
@@ -126,7 +119,7 @@ fn bare_hex_imports_to_a_valid_address_on_every_chain_that_holds_standalone_keys
     assert_eq!(hex_address(ChainId::Ethereum).unwrap(), ETHEREUM_ADDRESS);
 }
 
-/// TRON shares Ethereum's curve and key, so its addresses encode the same public key.
+/// TRON shares Ethereum's curve and key encoding.
 #[test]
 fn ethereum_hex_imports_on_bsc_and_tron_as_the_same_key() {
     for input in [HEX_KEY.to_owned(), format!("0x{HEX_KEY}")] {
@@ -141,8 +134,6 @@ fn ethereum_hex_imports_on_bsc_and_tron_as_the_same_key() {
     }
 }
 
-/// TON's adapter reads the comment out of the request, so a send keeps the request. Every
-/// other chain's send carries the canonical address alone.
 #[test]
 fn a_send_keeps_the_payment_request_only_where_the_adapter_reads_it() {
     const TON_ADDRESS: &str = "UQDv2YSmlrlLH3hLNOVxC8FcQf4F9eGNs4vb2zKma4txo6i3";

@@ -15,30 +15,26 @@ use crate::route::Route;
 
 const READ: &str = "Zcash read";
 const BROADCAST: &str = "Zcash broadcast";
-// The pool cuts a Blockbook attempt off at 15 seconds anyway.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-// Room for a transaction document, which holds the hex of a transaction up to
-// `sign::MAX_TX_BYTES`.
+// Fits a transaction document holding the hex of a `sign::MAX_TX_BYTES` transaction.
 const MAX_RESPONSE_BYTES: usize = 4_500_000;
-// Public Blockbook servers limit how fast one client reads. Zelcore's refuses with HTTP 429
-// after about forty reads half a second apart, and keeps up with about thirty a minute.
+// Zelcore's public Blockbook returns HTTP 429 after about forty reads half a second apart,
+// and keeps up with about thirty a minute.
 const READ_SPACING: Duration = Duration::from_secs(2);
 
 #[async_trait]
 pub trait ZcashNode: Send + Sync + fmt::Debug {
-    /// Reads `route`, and fails when the response holds an `error` key.
+    /// Fails when the response holds an `error` key.
     async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError>;
-    /// Submits the transaction in one attempt that is never repeated, and returns the txid
-    /// Blockbook reports for it.
+    /// One attempt, never repeated.
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError>;
 }
 
 #[derive(Debug)]
 pub(crate) struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
-    // Serializes calls, so the pause in `get` spaces reads for the rate limits of public
-    // Blockbook servers. A broadcast takes the gate without the pause, and an identity check
-    // runs outside it.
+    // Serializes calls so the pause in `get` spaces reads. A broadcast takes it without the
+    // pause, and identity checks run outside it.
     gate: Mutex<()>,
 }
 

@@ -15,12 +15,10 @@ const MAX_RESPONSE_BYTES: usize = 4_000_000;
 
 #[async_trait]
 pub trait XrpNode: Send + Sync + fmt::Debug {
-    /// Returns the bare `result` object of a JSON-RPC call. An `actNotFound` from
-    /// `account_info` or a `txnNotFound` from `tx` comes back as `Ok`, since callers read it
-    /// as an answer. `account_tx` must always answer with a history.
+    /// Returns the JSON-RPC `result`, with `actNotFound` and `txnNotFound` as `Ok`. An
+    /// `account_tx` result always holds a history.
     async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError>;
-    /// Submits a signed blob in a single attempt and returns the submit result, which
-    /// carries `engine_result`.
+    /// Submits once.
     async fn broadcast(&self, blob: &str) -> Result<Value, XrpError>;
 }
 
@@ -43,12 +41,9 @@ const fn classify(_: &NetError) -> Outcome {
 }
 
 pub(crate) fn covers_range(result: &Value, first_ledger: u64, last_ledger: u64) -> bool {
-    result.get("validated").and_then(Value::as_bool) == Some(true)
-        && result
-            .get("ledger_index_min")
-            .and_then(Value::as_u64)
-            .is_some_and(|first| first <= first_ledger)
-        && result.get("ledger_index_max").and_then(Value::as_u64) == Some(last_ledger)
+    result["validated"] == true
+        && result["ledger_index_min"].as_u64().is_some_and(|first| first <= first_ledger)
+        && result["ledger_index_max"] == last_ledger
 }
 
 pub(crate) async fn request(
@@ -67,27 +62,21 @@ pub(crate) async fn request(
     answer(method, params, response).map_err(|detail| NetError::protocol(endpoint.label(), detail))
 }
 
-/// The `result` of a response, or why the server failed to give one.
 fn answer(method: Method, params: &Value, mut response: Value) -> Result<Value, &'static str> {
     let result = response.get_mut("result").ok_or("missing XRP result")?.take();
     if !result.is_object() {
         return Err("invalid XRP result");
     }
-    if let Some(error) = result.get("error").and_then(Value::as_str)
+    if let Some(error) = result["error"].as_str()
         && !matches!(error, "actNotFound" | "txnNotFound")
     {
         return Err("XRP request refused");
     }
-    // `XrpClient::history` checks the range too, for any `XrpNode`. Checking it here as well
-    // makes a server without the full history a transport failure, so the pool rotates
-    // past it. That includes one answering `actNotFound`, since history outlives an
-    // account: rippled and Clio both list a deleted account's transactions, and an empty
-    // list for one that never existed.
+    // Failing here rotates the pool past a server without the full history. That includes an
+    // `actNotFound` answer, since rippled and Clio list a deleted account's history and an
+    // empty one for an account that never existed.
     if method == Method::AccountTx {
-        let wanted = params
-            .get("ledger_index_min")
-            .and_then(Value::as_u64)
-            .zip(params.get("ledger_index_max").and_then(Value::as_u64));
+        let wanted = params["ledger_index_min"].as_u64().zip(params["ledger_index_max"].as_u64());
         if wanted.is_none_or(|(first, last)| !covers_range(&result, first, last)) {
             return Err("incomplete XRP ledger history");
         }
@@ -139,7 +128,7 @@ mod tests {
             "error_message": "Account not found.", "ledger_index": 107_774_530,
             "validated": true, "status": "error"}});
         let read = answer(Method::AccountInfo, &json!({"account": DELETED}), info).unwrap();
-        assert_eq!(read.get("error").and_then(Value::as_str), Some("actNotFound"));
+        assert_eq!(read["error"], "actNotFound");
 
         let history = json!({"result": {"account": DELETED, "ledger_index_max": 107_774_530,
             "ledger_index_min": 32_570, "limit": 10, "transactions": [], "validated": true,

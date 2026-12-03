@@ -11,45 +11,39 @@ use jelly_core::{
 use jelly_engine::{PreviewDigest, TxQuery, test_util};
 
 use crate::common::{
-    Fallible, Harness, OTHER_PASSWORD, PASSWORD, detected_so_far, harness, next_announced, secret,
+    Harness, OTHER_PASSWORD, PASSWORD, detected_so_far, harness, next_announced, secret,
 };
 
 const RECIPIENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 const CHAIN: ChainId = ChainId::Bitcoin;
 
-/// Just past the time an authorization stays submittable.
 const PAST_EXPIRY: Duration = test_util::PENDING_TTL.saturating_add(Duration::from_secs(1));
 
-/// A wallet with one address on a chain that has an adapter, and the address's id.
-///
-/// The address is added only once the unlock's first pass has finished. A pass still
-/// running could otherwise hand the fake the watch set between two builds and change
-/// the sender its previews name.
-async fn ready() -> Fallible<(Harness, i64)> {
-    let harness = harness().await?;
+/// Adds the address only after the unlock's first pass finishes. A pass still running
+/// could hand the fake a new watch set between two builds and change the sender its
+/// previews name.
+async fn ready() -> (Harness, i64) {
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("spender").await?;
+    harness.seed_wallet("spender").await;
     test_util::wait_for_pass(&harness.engine, CHAIN, 0).await;
-    let added = harness.engine.add_address(CHAIN, None, None).await?;
-    watched(&harness).await?;
-    Ok((harness, added.id))
+    let added = harness.engine.add_address(CHAIN, None, None).await.expect("the address is added");
+    watched(&harness).await;
+    (harness, added.id)
 }
 
-/// Runs a pass, which hands the adapter every address the wallet now holds, so a
-/// preview names them.
-async fn watched(harness: &Harness) -> Fallible<()> {
+/// The fake resolves sources from the last watch set, so a pass must hand it new
+/// addresses.
+async fn watched(harness: &Harness) {
     let passes = test_util::sync_passes(&harness.engine, CHAIN);
-    harness.engine.sync_now(Some(CHAIN)).await?;
+    harness.engine.sync_now(Some(CHAIN)).await.expect("the chain syncs");
     test_util::wait_for_pass(&harness.engine, CHAIN, passes).await;
-    Ok(())
 }
 
-/// A digest the engine never issued, `byte` repeated, as the interface's echo arrives.
-fn forged(byte: &str) -> Fallible<PreviewDigest> {
-    Ok(serde_json::from_value(byte.repeat(PreviewDigest::LEN).into())?)
+fn forged(byte: &str) -> PreviewDigest {
+    serde_json::from_value(byte.repeat(PreviewDigest::LEN).into()).expect("a lowercase hex digest")
 }
 
-/// A UTXO fee rate in sat/vB, which the fake adapter accepts.
 fn rate(sat_per_vb: &str) -> FeeSelection {
     FeeSelection::Rate { rate: String::from(sat_per_vb) }
 }
@@ -71,7 +65,7 @@ fn request(from: i64) -> TxRequest {
 
 #[tokio::test]
 async fn a_prepared_transaction_is_signed_broadcast_and_recorded() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let quote = harness.engine.quote_fees(request(from)).await.unwrap();
     assert_eq!(quote.fee, Amount::from_base_units(1_000));
 
@@ -97,16 +91,13 @@ async fn a_prepared_transaction_is_signed_broadcast_and_recorded() {
 
     let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
     assert_eq!(page.rows.len(), 1);
-    assert_eq!(page.rows.first().map(|row| row.txid.clone()), Some(txid.value().to_owned()));
-    assert_eq!(
-        page.rows.first().and_then(|row| row.counterparty.clone()).as_deref(),
-        Some(RECIPIENT)
-    );
+    assert_eq!(page.rows[0].txid, txid.value());
+    assert_eq!(page.rows[0].counterparty.as_deref(), Some(RECIPIENT));
 }
 
 #[tokio::test]
 async fn a_sent_transaction_is_recorded_with_the_rent_its_review_showed() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     harness.builder.state(CHAIN).charge_rent(Amount::from_base_units(2_039_280));
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     assert_eq!(prepared.preview.rent, Some(Amount::from_base_units(2_039_280)));
@@ -120,7 +111,7 @@ async fn a_sent_transaction_is_recorded_with_the_rent_its_review_showed() {
 
 #[tokio::test]
 async fn unsupported_payment_fields_are_not_silently_ignored_on_other_chains() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     for (request, wanted) in [
         (TxRequest { destination_tag: Some(0), ..request(from) }, "destinationTag"),
         (TxRequest { comment: Some(String::from("order 123")), ..request(from) }, "comment"),
@@ -141,7 +132,7 @@ async fn unsupported_payment_fields_are_not_silently_ignored_on_other_chains() {
 
 #[tokio::test]
 async fn an_account_deletion_is_refused_on_a_chain_without_one() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let mut request = request(from);
     request.should_delete_account = true;
     assert!(matches!(
@@ -156,7 +147,7 @@ async fn an_account_deletion_is_refused_on_a_chain_without_one() {
 
 #[tokio::test]
 async fn a_payment_uri_reaches_the_adapter_as_its_bare_address() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let to = format!("bitcoin:{}?amount=0.0001&label=Shop", RECIPIENT.to_uppercase());
     let prepared = harness.engine.prepare_tx(TxRequest { to, ..request(from) }).await.unwrap();
     assert_eq!(prepared.preview.to, RECIPIENT);
@@ -164,9 +155,9 @@ async fn a_payment_uri_reaches_the_adapter_as_its_bare_address() {
 
 #[tokio::test]
 async fn a_guessed_or_spent_token_is_refused() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let guessed = PendingTxId::from_bytes([0u8; PendingTxId::LEN]);
-    let refused = harness.engine.submit_tx(guessed, secret(PASSWORD), forged("00").unwrap()).await;
+    let refused = harness.engine.submit_tx(guessed, secret(PASSWORD), forged("00")).await;
     assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
 
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
@@ -179,7 +170,7 @@ async fn a_guessed_or_spent_token_is_refused() {
 
 #[tokio::test]
 async fn a_wrong_password_leaves_the_token_unspent() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let digest = prepared.preview_digest;
 
@@ -193,11 +184,11 @@ async fn a_wrong_password_leaves_the_token_unspent() {
 
 #[tokio::test]
 async fn a_preview_the_user_did_not_see_needs_a_rebuild() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
 
     for byte in ["00", "ff"] {
-        let wrong = forged(byte).unwrap();
+        let wrong = forged(byte);
         let refused = harness.engine.submit_tx(prepared.id, secret(PASSWORD), wrong).await;
         assert!(matches!(refused, Err(CoreError::RebuildRequired)), "{wrong}: {refused:?}");
     }
@@ -207,7 +198,7 @@ async fn a_preview_the_user_did_not_see_needs_a_rebuild() {
 
 #[tokio::test]
 async fn the_same_request_previews_to_the_same_digest() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let first = harness.engine.prepare_tx(request(from)).await.unwrap();
     let second = harness.engine.prepare_tx(request(from)).await.unwrap();
     assert_eq!(first.preview_digest, second.preview_digest);
@@ -219,11 +210,9 @@ async fn the_same_request_previews_to_the_same_digest() {
     assert_ne!(first.preview_digest, third.preview_digest);
 }
 
-/// The fake's signer refuses any preview but the one it built, so the warning the engine
-/// adds can't reach it.
 #[tokio::test]
 async fn a_fee_above_the_chains_limit_is_warned_about_and_still_signs() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let limit = jelly_chains::chains().spec(CHAIN).high_fee;
     harness.builder.state(CHAIN).charge(limit.checked_add(Amount::from_base_units(1)).unwrap());
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
@@ -235,11 +224,11 @@ async fn a_fee_above_the_chains_limit_is_warned_about_and_still_signs() {
 
 #[tokio::test]
 async fn locking_clears_every_authorization() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    let created = harness.seed_wallet("spender").await.unwrap();
+    let created = harness.seed_wallet("spender").await;
     let from = harness.engine.add_address(CHAIN, None, None).await.unwrap().id;
-    watched(&harness).await.unwrap();
+    watched(&harness).await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let digest = prepared.preview_digest;
     harness.engine.lock_wallet().await;
@@ -256,7 +245,7 @@ async fn locking_clears_every_authorization() {
 
 #[tokio::test]
 async fn discarding_an_authorization_releases_its_reservation() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     harness.engine.delete_pending_tx(prepared.id).await.unwrap();
     assert!(test_util::list_pending_txs(&harness.engine).await.unwrap().is_empty());
@@ -268,7 +257,7 @@ async fn discarding_an_authorization_releases_its_reservation() {
 
 #[tokio::test]
 async fn an_expired_authorization_releases_its_reservation() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     harness.clock.advance(PAST_EXPIRY);
     assert!(
@@ -284,7 +273,7 @@ async fn an_expired_authorization_releases_its_reservation() {
 
 #[tokio::test]
 async fn an_expired_authorization_is_refused_before_anything_evicts_it() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     harness.clock.advance(PAST_EXPIRY);
     let refused =
@@ -297,7 +286,7 @@ async fn an_expired_authorization_is_refused_before_anything_evicts_it() {
 
 #[tokio::test]
 async fn an_authorization_that_expires_while_signing_is_never_broadcast() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let state = harness.builder.state(CHAIN);
     state.sign_slowly(Arc::clone(&harness.clock), PAST_EXPIRY);
 
@@ -312,7 +301,7 @@ async fn an_authorization_that_expires_while_signing_is_never_broadcast() {
 
 #[tokio::test]
 async fn a_definitive_refusal_releases_and_an_ambiguous_one_does_not() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let state = harness.builder.state(CHAIN);
 
     state.refuse(RejectionKind::BelowRelayFee, RetryPolicy::DidNotLand);
@@ -332,23 +321,21 @@ async fn a_definitive_refusal_releases_and_an_ambiguous_one_does_not() {
 
 #[tokio::test]
 async fn a_store_failure_after_a_broadcast_is_not_an_error() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     harness.builder.state(CHAIN).break_record_after_broadcast(harness.engine.clone(), from);
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let mut events = harness.engine.subscribe();
 
     harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await.unwrap();
     assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 1);
-    // Any announcement is published before `submit_tx` returns, so an empty drain
-    // here is the whole assertion.
+    // Any announcement is published before `submit_tx` returns, so an empty drain is
+    // enough.
     assert!(detected_so_far(&mut events).is_empty(), "a row that was never written was announced");
 }
 
-/// The engine reads the clock for the sent record before it broadcasts, since nothing
-/// after the broadcast may fail the send.
 #[tokio::test]
 async fn a_clock_failure_after_a_broadcast_still_reports_the_payment_as_sent() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     harness.builder.state(CHAIN).break_clock_on_broadcast(Arc::clone(&harness.clock));
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let mut events = harness.engine.subscribe();
@@ -365,7 +352,7 @@ async fn a_clock_failure_after_a_broadcast_still_reports_the_payment_as_sent() {
 
 #[tokio::test]
 async fn a_build_that_previews_another_chain_is_refused() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let sent = harness
         .engine
@@ -388,7 +375,7 @@ async fn a_build_that_previews_another_chain_is_refused() {
 
 #[tokio::test]
 async fn an_asset_from_another_chain_is_refused() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let mut wrong = request(from);
     wrong.asset = AssetId::Native(ChainId::Solana);
     let refused = harness.engine.prepare_tx(wrong).await;
@@ -397,7 +384,7 @@ async fn an_asset_from_another_chain_is_refused() {
 
 #[tokio::test]
 async fn a_send_from_a_chain_with_no_adapter_is_refused() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     harness.engine.set_chain_enabled(CHAIN, false).await.unwrap();
     let refused = harness.engine.prepare_tx(request(from)).await;
     assert!(matches!(refused, Err(CoreError::NoAdapter { reason: None, .. })), "{refused:?}");
@@ -405,7 +392,7 @@ async fn a_send_from_a_chain_with_no_adapter_is_refused() {
 
 #[tokio::test]
 async fn a_bump_below_the_minimum_is_refused_and_the_normal_quote_is_the_minimum() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let txid = harness
         .engine
@@ -432,7 +419,7 @@ async fn a_bump_below_the_minimum_is_refused_and_the_normal_quote_is_the_minimum
 
 #[tokio::test]
 async fn a_bump_of_an_unknown_transaction_is_not_found() {
-    let (harness, _from) = ready().await.unwrap();
+    let (harness, _from) = ready().await;
     let unknown = TxId::new(CHAIN, "deadbeef");
     let refused = harness.engine.bump_fee(&unknown, &rate("20")).await;
     assert!(matches!(refused, Err(CoreError::NotFound { .. })), "{refused:?}");
@@ -447,7 +434,7 @@ async fn a_bump_of_an_unknown_transaction_is_not_found() {
 
 #[tokio::test]
 async fn a_cancel_is_quoted_planned_and_signed_like_a_bump() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let sent = harness
         .engine
@@ -482,7 +469,7 @@ async fn a_cancel_is_quoted_planned_and_signed_like_a_bump() {
 
 #[tokio::test]
 async fn a_cancel_of_an_unknown_transaction_is_not_found() {
-    let (harness, _from) = ready().await.unwrap();
+    let (harness, _from) = ready().await;
     let unknown = TxId::new(CHAIN, "deadbeef");
     let refused = harness.engine.cancel_tx(&unknown, &FeeSelection::NORMAL).await;
     assert!(matches!(refused, Err(CoreError::NotFound { .. })), "{refused:?}");
@@ -495,11 +482,9 @@ async fn a_cancel_of_an_unknown_transaction_is_not_found() {
     );
 }
 
-/// A replaced send never ran, so it moved nothing and paid nothing, and the
-/// history says it was replaced rather than that it failed.
 #[tokio::test]
 async fn a_send_another_transaction_replaced_is_listed_as_replaced_with_nothing_paid() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let sent = harness
         .engine
@@ -519,7 +504,7 @@ async fn a_send_another_transaction_replaced_is_listed_as_replaced_with_nothing_
     .fee(Amount::ZERO)
     .build();
     test_util::event_sink(&harness.engine).emit(WalletEvent::TxDetected(replaced)).await;
-    assert_eq!(next_announced(&mut events).await.unwrap(), sent.value());
+    assert_eq!(next_announced(&mut events).await, sent.value());
 
     for query in [
         TxQuery { txid: Some(sent.value().to_owned()), ..Default::default() },
@@ -539,7 +524,7 @@ async fn a_send_another_transaction_replaced_is_listed_as_replaced_with_nothing_
 
 #[tokio::test]
 async fn a_query_lists_every_row_that_fits_the_shipped_page() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     for _ in 0..3 {
         let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
         harness
@@ -554,7 +539,7 @@ async fn a_query_lists_every_row_that_fits_the_shipped_page() {
 
 #[tokio::test]
 async fn a_page_token_this_build_did_not_issue_is_refused() {
-    let (harness, _from) = ready().await.unwrap();
+    let (harness, _from) = ready().await;
     let query = TxQuery { cursor: Some(String::from("not-a-token")), ..Default::default() };
     let refused = harness.engine.list_txs(query).await;
     assert!(matches!(refused, Err(CoreError::InvalidInput { field: "cursor", .. })), "{refused:?}");
@@ -562,7 +547,7 @@ async fn a_page_token_this_build_did_not_issue_is_refused() {
 
 #[tokio::test]
 async fn a_rebuild_evicts_the_authorizations_of_the_adapter_it_replaces() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     assert!(harness.builder.weak(CHAIN).upgrade().is_some(), "the fixture never built an adapter");
 
@@ -579,9 +564,9 @@ async fn a_rebuild_evicts_the_authorizations_of_the_adapter_it_replaces() {
 
 #[tokio::test]
 async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
-    let (harness, from) = ready().await.unwrap();
+    let (harness, from) = ready().await;
     let own = harness.engine.add_address(CHAIN, None, None).await.unwrap();
-    watched(&harness).await.unwrap();
+    watched(&harness).await;
     let to_own = TxRequest { to: own.address.clone(), ..request(from) };
     let prepared = harness.engine.prepare_tx(to_own).await.unwrap();
     let sent = harness
@@ -590,7 +575,6 @@ async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
         .await
         .unwrap();
 
-    // The next pass finds the same transaction arriving at the receiving address.
     let mut events = harness.engine.subscribe();
     let arrival = TxRecord::builder(
         AssetId::Native(CHAIN),
@@ -602,7 +586,7 @@ async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
     .seen_at(harness.clock.now_secs().unwrap())
     .build();
     test_util::event_sink(&harness.engine).emit(WalletEvent::TxDetected(arrival)).await;
-    assert_eq!(next_announced(&mut events).await.unwrap(), sent.value());
+    assert_eq!(next_announced(&mut events).await, sent.value());
 
     let bump = harness.engine.bump_fee(&sent, &rate("20")).await.unwrap();
     let replaced =

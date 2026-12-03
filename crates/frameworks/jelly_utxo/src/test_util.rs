@@ -1,14 +1,8 @@
-//! Deterministic fixtures for the UTXO framework. Only `[dev-dependencies]` enable
-//! the `test-util` feature.
+//! The four tables copy the chain crates' own, since this crate's unit tests can't name
+//! a chain crate.
 //!
-//! Every key comes from one seed byte, so a test names a seed and gets the same
-//! address, script, and outpoint on every run. Tests outside this crate read
-//! payloads, outpoint claims, and stored cursors through the functions here.
-//!
-//! The four tables are copies of the chain crates' own, since this crate's unit tests
-//! can't name a chain crate. Each chain crate's tests check that its table matches its
-//! copy. Bitcoin Cash's copy reads only legacy addresses, because `CashAddr` lives in
-//! its chain crate.
+//! Each chain crate's tests check its copy. Bitcoin Cash's copy reads only legacy
+//! addresses, because `CashAddr` lives in its chain crate.
 
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::serialize;
@@ -99,7 +93,7 @@ pub fn address_at(
     requested: Option<ScriptKind>,
 ) -> Result<String, KeyError> {
     let script = entry.spec().resolve_script(purpose_of(&parse_path(text)?), requested)?;
-    entry.address(&key_at(text)?, script)
+    entry.address(&key_at(text), script)
 }
 
 #[derive(Debug, Clone)]
@@ -139,20 +133,17 @@ impl TestKey {
     }
 }
 
-pub fn test_key(params: &UtxoParams, kind: ScriptKind, seed: u8) -> Result<TestKey, UtxoError> {
+pub fn test_key(params: &UtxoParams, kind: ScriptKind, seed: u8) -> TestKey {
     let mut secret = [1u8; 32];
-    if let Some(slot) = secret.last_mut() {
-        *slot = seed;
-    }
+    secret[31] = seed;
     let pubkey = Secp256k1Key::from_secret_bytes(&secret)
-        .map_err(|_| UtxoError::signing("the fixture seed is not a scalar"))?
+        .expect("every fixture seed makes a scalar")
         .public_compressed();
-    let address = params.key_address(kind, &pubkey)?;
-    let script = params.spendable_script(&address)?;
-    Ok(TestKey { secret, pubkey, address, script })
+    let address = params.key_address(kind, &pubkey).expect("the chain derives the fixture's kind");
+    let script = params.spendable_script(&address).expect("a derived address is spendable");
+    TestKey { secret, pubkey, address, script }
 }
 
-/// A transaction paying `outputs`, with one dummy input so it has an identity.
 pub fn tx_paying(outputs: &[(ScriptBuf, u64)]) -> Transaction {
     tx_spending_each(&[OutPoint { txid: fixture_txid(outputs.len()), vout: 0 }], outputs)
 }
@@ -161,7 +152,6 @@ pub fn tx_spending(funding: &Transaction, vout: u32, outputs: &[(ScriptBuf, u64)
     tx_spending_each(&[OutPoint { txid: funding.compute_txid(), vout }], outputs)
 }
 
-/// A transaction spending every outpoint of `spent`, in order, into `outputs`.
 pub fn tx_spending_each(spent: &[OutPoint], outputs: &[(ScriptBuf, u64)]) -> Transaction {
     Transaction {
         version: Version::TWO,
@@ -187,21 +177,14 @@ pub fn tx_spending_each(spent: &[OutPoint], outputs: &[(ScriptBuf, u64)]) -> Tra
 
 pub(crate) fn fixture_txid(seed: usize) -> Txid {
     let mut bytes = [0u8; 32];
-    if let Some(slot) = bytes.first_mut() {
-        *slot = u8::try_from(seed.checked_rem(251).unwrap_or(0)).unwrap_or(0).max(1);
-    }
-    if let Some(slot) = bytes.get_mut(1) {
-        *slot = 0xab;
-    }
+    bytes[0] = u8::try_from(seed % 251).expect("a remainder of 251 fits in a byte").max(1);
+    bytes[1] = 0xab;
     Txid::from_byte_array(bytes)
 }
 
-/// One `blockchain.scripthash.listunspent` entry: the funding txid, the output index,
-/// the value, and the height, zero while the funding transaction is unconfirmed.
+/// Funding txid, output index, value, and height, which is zero while unconfirmed.
 pub type ListedUnspent = (Txid, u32, u64, u32);
 
-/// A fake Electrum server scripted with the answers one sync pass needs, as raw
-/// JSON so a test pins exactly what a server said.
 #[derive(Debug, Default)]
 pub struct FakeChain {
     pub server: FakeElectrum,
@@ -222,8 +205,8 @@ impl FakeChain {
         );
     }
 
-    /// Every height gets the same header, so a test must not ask for adjacent
-    /// heights or the client's linkage check trips.
+    /// Every height gets the same header, so a test must not ask for adjacent heights
+    /// or the client's linkage check trips.
     pub fn header(&self, unix_seconds: u32) {
         self.server.always(
             Method::BlockHeader,
@@ -231,13 +214,10 @@ impl FakeChain {
         );
     }
 
-    /// One history, the answer for every script a request names.
     pub fn history(&self, entries: &[(Txid, i32)]) {
         self.server.always(Method::GetHistory, Answer::Result(history_json(entries)));
     }
 
-    /// Each script's history, looked up by the script hash a request names, so an
-    /// answer doesn't depend on what else its batch asked for.
     pub fn histories(&self, by_script: &[(ScriptBuf, Vec<(Txid, i32)>)]) {
         let answers = by_script
             .iter()
@@ -246,12 +226,10 @@ impl FakeChain {
         self.server.always(Method::GetHistory, Answer::Keyed(answers));
     }
 
-    /// One unspent set, the answer for every script a request names.
     pub fn unspent(&self, entries: &[ListedUnspent]) {
         self.server.always(Method::ListUnspent, Answer::Result(unspent_json(entries)));
     }
 
-    /// Each script's unspent set, looked up by the script hash a request names.
     pub fn unspents(&self, by_script: &[(ScriptBuf, Vec<ListedUnspent>)]) {
         let answers = by_script
             .iter()
@@ -260,18 +238,12 @@ impl FakeChain {
         self.server.always(Method::ListUnspent, Answer::Keyed(answers));
     }
 
-    /// Answers every `blockchain.transaction.get` for one of `txs` by its txid, in
-    /// any batch, the way a real server serves them.
     pub fn transactions(&self, txs: &[Transaction]) {
         let by_txid = txs.iter().map(|tx| (tx.compute_txid().to_string(), tx_json(tx))).collect();
         self.server.always(Method::GetTransaction, Answer::Keyed(by_txid));
     }
 
-    /// Answers only the next `blockchain.transaction.get` batch, one transaction
-    /// per element in request order.
-    ///
-    /// A sync pass fetches the history's transactions and then their parents, and
-    /// a test scripts each round.
+    /// Answers only the next batch, one transaction per element in request order.
     pub fn queue_transactions(&self, txs: &[Transaction]) {
         self.server.on(Method::GetTransaction, Answer::Each(txs.iter().map(tx_json).collect()));
     }
@@ -295,13 +267,10 @@ fn unspent_json(entries: &[ListedUnspent]) -> String {
     format!("[{}]", items.join(","))
 }
 
-/// `tx` as the JSON string a server returns it in.
 fn tx_json(tx: &Transaction) -> String {
     format!(r#""{}""#, hex::encode(serialize(tx)))
 }
 
-/// An 80-byte header whose only meaningful field is `time`, the one a sync pass
-/// reads.
 fn header_bytes(unix_seconds: u32) -> Vec<u8> {
     let mut header = Vec::with_capacity(80);
     header.extend_from_slice(&2u32.to_le_bytes());
@@ -313,27 +282,23 @@ fn header_bytes(unix_seconds: u32) -> Vec<u8> {
     header
 }
 
-/// What a build decided, read back off the payload of the unsigned transaction
-/// it returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedPayload {
     pub tx: Transaction,
     pub sources: Vec<String>,
     pub to: String,
     pub fee: Amount,
-    /// The coin selection strategy's wire spelling, such as `drain`.
     pub strategy: &'static str,
-    /// Leftover handed to the miner rather than paid back as change.
     pub donated: Amount,
     pub replaces: Option<Txid>,
     pub pays_for: Option<Txid>,
     pub input_kinds: Vec<ScriptKind>,
 }
 
-pub fn decode_payload(bytes: &[u8]) -> Result<DecodedPayload, UtxoError> {
-    let payload = UtxoPayload::decode(bytes)?;
+pub fn decode_payload(bytes: &[u8]) -> DecodedPayload {
+    let payload = UtxoPayload::decode(bytes).expect("a payload this build made decodes");
     let intent = payload.intent();
-    Ok(DecodedPayload {
+    DecodedPayload {
         tx: payload.unsigned_tx().clone(),
         sources: intent.sources.clone(),
         to: intent.to.clone(),
@@ -343,28 +308,21 @@ pub fn decode_payload(bytes: &[u8]) -> Result<DecodedPayload, UtxoError> {
         replaces: intent.replaces.map(|replaced| replaced.txid),
         pays_for: intent.pays_for,
         input_kinds: payload.inputs().iter().map(|input| input.script.kind().into()).collect(),
-    })
+    }
 }
 
-/// Every outpoint `adapter` holds for a transaction awaiting broadcast, in a
-/// stable order.
 pub fn claimed(adapter: &UtxoAdapter) -> Vec<OutPoint> {
     adapter.claims().claimed()
 }
 
-/// The transaction `adapter` holds `outpoint` for.
 pub fn claim_owner(adapter: &UtxoAdapter, outpoint: OutPoint) -> Option<Txid> {
     adapter.claims().owner(outpoint)
 }
 
-/// The script kind this build spends `address` with, or the refusal of a form it
-/// can't spend.
 pub fn spendable_kind(params: &UtxoParams, address: &str) -> Result<ScriptKind, UtxoError> {
     Ok(params.spendable_script(address)?.kind().into())
 }
 
-/// The balance and coin count a stored sync cursor records, or `None` for bytes
-/// this build refuses as unreadable.
 pub fn cursor_summary(bytes: &[u8]) -> Option<(Amount, usize)> {
     let cursor = SyncCursor::decode(bytes)?;
     Some((cursor.balance(), cursor.coins().len()))

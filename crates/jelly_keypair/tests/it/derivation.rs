@@ -42,7 +42,7 @@ fn the_seed_derives_the_published_bip84_and_bip86_keys() {
 
 #[test]
 fn the_seed_derives_the_published_bip84_wif() {
-    let key = Secp256k1Key::from_key_material(&key_at("m/84'/0'/0'/0/0").unwrap()).unwrap();
+    let key = Secp256k1Key::from_key_material(&key_at("m/84'/0'/0'/0/0")).unwrap();
     let wif = key.with_secret_bytes(|secret| wif_encode(secret, 0x80));
     assert_eq!(wif.as_str(), BIP84_WIF);
 }
@@ -65,7 +65,6 @@ fn each_kind_derives_thirty_two_bytes_of_its_own_scheme() {
         assert_eq!(material.kind(), kind);
         assert_eq!(material.len(), 32);
     }
-    // The spend key is already a scalar, so reducing it again changes nothing.
     monero.with_bytes(|bytes| {
         let again = Scalar::from_bytes_mod_order(bytes.try_into().unwrap());
         assert_eq!(again.as_bytes().as_slice(), bytes);

@@ -70,7 +70,6 @@ wire_enums![
     SkipReason,
 ];
 
-#[expect(clippy::expect_used, reason = "test helper")]
 fn check<T: WireEnum>() {
     let all = T::all();
     assert!(!all.is_empty(), "{} has no variants", T::NAME);
@@ -141,8 +140,7 @@ mod declaration {
 mod chains {
     use super::ChainId;
 
-    /// The table lists every chain in declaration order, so a new chain fails to compile
-    /// here until it has a row.
+    /// A new chain fails to compile here until it has a row.
     #[test]
     fn native_decimals_match_each_chains_smallest_unit() {
         let expected = [
@@ -205,10 +203,8 @@ mod coins {
     #[test]
     fn no_two_coins_share_a_symbol() {
         for (at, coin) in Coin::ALL.into_iter().enumerate() {
-            let twin = Coin::ALL
-                .into_iter()
-                .skip(at.saturating_add(1))
-                .find(|other| other.symbol() == coin.symbol());
+            let twin =
+                Coin::ALL.into_iter().skip(at + 1).find(|other| other.symbol() == coin.symbol());
             assert_eq!(twin, None, "{} appears twice", coin.symbol());
         }
     }
@@ -232,8 +228,6 @@ mod coins {
         );
     }
 
-    /// A coin takes its network's name unless it has its own, and a rollup's coin is ether,
-    /// named as it is on Ethereum. The table lists every chain in declaration order.
     #[test]
     fn every_chain_names_its_own_coin() {
         let expected = [

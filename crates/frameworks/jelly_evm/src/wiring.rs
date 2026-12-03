@@ -10,10 +10,7 @@ use crate::etherscan::EtherscanHistory;
 use crate::node::PooledNode;
 use crate::params::EvmParams;
 
-/// Builds the adapter without opening any sockets.
-///
-/// History comes from `eth_getLogs` unless there's a history endpoint and either an
-/// Etherscan key or a keyless service.
+/// Opens no sockets.
 pub async fn build(
     spec: &ChainSpec,
     params: &'static EvmParams,
@@ -48,11 +45,10 @@ pub async fn build(
         }
         Ok::<_, BuildError>(builder)
     })?;
-    Ok(Arc::new(builder.build()?))
+    Ok(Arc::new(builder.build()))
 }
 
-/// Asks one endpoint which network it serves, through the same connector as its
-/// pool, so the endpoint editor and the pool can't disagree.
+/// Uses the pool's own connector, so the endpoint editor and the pool can't disagree.
 pub async fn probe(params: &EvmParams, network: &Network, endpoint: &Endpoint) -> ProbeReport {
     let clock = network.clock().as_ref();
     match endpoint.transport() {

@@ -14,29 +14,21 @@ use crate::weight::predict_weight;
 
 const TARGET: &str = "jelly::utxo::fee";
 
-/// Estimates update per block, so send-form keystrokes reuse a reading.
 const FEE_CACHE_TTL_MILLIS: u64 = 30_000;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct FeeContext {
-    /// The rate each fee level pays, in [`FeeLevel::ALL`] order, never below the relay
-    /// floor or the table's wallet floor, and never below a slower level's.
     levels: [FeeRate; 3],
-    /// The slow reading floored only at the relay floor, so a custom rate is judged
-    /// slow against what the network takes, not what this wallet pays.
+    /// Floored only at the relay floor, so a custom rate is judged slow against what
+    /// the network takes, not what this wallet pays.
     pub(super) slow_market: FeeRate,
-    /// The compiled minimum relay fee, or the network's reported floor when it's
-    /// higher.
     pub(super) relay_floor: FeeRate,
-    /// The table the reading was taken for, with any higher incremental relay fee a
-    /// node reported folded in, since a replacement has to clear what the node
-    /// charges.
+    /// Includes any higher incremental relay fee the node reported, since a replacement
+    /// has to clear what the node charges.
     pub(super) params: UtxoParams,
 }
 
 impl FeeContext {
-    /// `market` is each level's reading in [`FeeLevel::ALL`] order. A reading that ranks
-    /// a faster level below a slower one is raised, so a faster level never pays less.
     fn settle(market: [FeeRate; 3], relay_floor: FeeRate, params: &UtxoParams) -> Self {
         let [slow_market, normal_market, fast_market] = market.map(|rate| rate.max(relay_floor));
         let slow = slow_market.max(params.min_tx_fee);
@@ -55,19 +47,13 @@ impl FeeContext {
     }
 }
 
-/// The table's own rate at every level, with no server asked. That rate is also the
-/// market, so a custom rate is judged slow against what the reference wallet pays.
+/// The table's rate is the market too, so a custom rate is judged slow against what
+/// the reference wallet pays.
 fn flat(params: &UtxoParams) -> FeeContext {
     let relay_floor = params.min_relay_fee;
     FeeContext::settle([params.min_tx_fee; 3], relay_floor, params)
 }
 
-/// Tries the fee API, then the Electrum estimator, then the mempool histogram,
-/// and falls back to the relay floor.
-///
-/// Protocol 1.6 servers report the relay and incremental fees through
-/// `mempool.get_info`. For older servers the relay floor comes from the fee
-/// service.
 async fn bid(
     params: &UtxoParams,
     auction: &Auction,
@@ -93,8 +79,8 @@ async fn bid(
         },
     };
 
-    // A send is broadcast to this server, so if it answered without a floor, the
-    // compiled minimum beats the fee service's view of some other node.
+    // A send goes to this server, so when it answers without a floor, the compiled
+    // minimum beats the fee service's view of another node.
     let floor = observed
         .map(|info| info.relay_floor().unwrap_or(FeeRate::ZERO))
         .or_else(|| recommended?.minimum);
@@ -107,10 +93,8 @@ async fn bid(
         return settle([fees.hour, fees.half_hour, fees.fastest]);
     }
 
-    // Economical estimates follow the mempool down, and only a replaceable send can
-    // recover from a low guess. Bitcoin Core's wallet estimates economically only
-    // when it signals replaceability, and Litecoin Core's, which doesn't signal,
-    // estimates conservatively.
+    // Only a replaceable send recovers from a low economical estimate. Bitcoin Core's
+    // wallet picks the mode the same way.
     let mode = if params.bump_method == Some(BumpMethod::Replace) {
         EstimationMode::Economical
     } else {
@@ -152,7 +136,6 @@ async fn bid(
     settle([relay_floor; 3])
 }
 
-/// The last reading, and the fee service a fresh one on an auctioned chain asks first.
 #[derive(Debug)]
 pub(super) struct FeeCache {
     fee_api: Option<Arc<dyn FeeApi>>,
@@ -195,11 +178,6 @@ impl FeeCache {
     }
 }
 
-/// The fee at `rate`, and what a send-max would move.
-///
-/// Builds the real transaction, so the fee is the one that would be paid. When the
-/// balance can't cover a fixed amount, it prices a one-input, two-output transaction
-/// from the change address instead, so a fee still shows while the amount is too high.
 fn price(
     plan: &Plan,
     fee_context: &FeeContext,
@@ -215,13 +193,12 @@ fn price(
             let change = plan.change_script();
             let predicted =
                 predict_weight([change.kind()], [plan.to_script(), change.script_pubkey()]);
-            Ok((fee_for(rate, predicted)?, None))
+            Ok((fee_for(rate, predicted), None))
         }
         Err(error) => Err(error),
     }
 }
 
-/// The fee at `rate` and at each of the table's levels.
 pub(super) fn quote(
     plan: &Plan,
     fee_context: &FeeContext,
@@ -234,10 +211,6 @@ pub(super) fn quote(
     Ok(FeeQuote { fee, custom: Some(custom(rate)), max_amount, levels })
 }
 
-/// What `fee_at` charges at each of the table's levels.
-///
-/// A level that can't be built, such as one a send-max can't cover, is left out
-/// instead of failing the whole quote.
 pub(super) fn level_fees(
     fee_context: &FeeContext,
     fee_at: impl Fn(FeeRate) -> Result<Amount, UtxoError>,
@@ -256,7 +229,6 @@ pub(super) fn custom(rate: FeeRate) -> FeeSelection {
     FeeSelection::Rate { rate: rate.format_sat_per_vb() }
 }
 
-/// The rate a level pays, or the user's own rate.
 pub(super) fn rate_of(
     selection: &FeeSelection,
     fee_context: &FeeContext,
@@ -272,10 +244,6 @@ pub(super) fn rate_of(
     }
 }
 
-/// The rate a bump at `selection` pays.
-///
-/// A level pays its rate or the bump's floor, whichever is higher, as Bitcoin Core
-/// prices a bump. A custom rate is never raised.
 pub(super) fn bump_rate_of(
     selection: &FeeSelection,
     fee_context: &FeeContext,

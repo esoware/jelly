@@ -1,8 +1,5 @@
-//! The TEP-74 jettons Jelly carries, and the message bodies their history is read from.
-//!
-//! The body layouts follow
+//! Body layouts follow
 //! <https://github.com/ton-blockchain/TEPs/blob/master/text/0074-jettons-standard.md>.
-//! Symbols and decimals come from the compiled [`TokenId`] table, never from the chain.
 
 use jelly_core::{AssetId, TokenId};
 use tonlib_core::cell::{Cell, CellParser};
@@ -15,20 +12,18 @@ pub(crate) const TRANSFER: u32 = 0x0f8a_7ea5;
 pub(crate) const INTERNAL_TRANSFER: u32 = 0x178d_4519;
 const TRANSFER_NOTIFICATION: u32 = 0x7362_d09c;
 const EXCESSES: u32 = 0xd532_76db;
-/// The prefix of every bounced body, which carries the first 256 bits of the body that
-/// bounced after it.
+/// Prefixes a bounced body, followed by the first 256 bits of the original.
 const BOUNCED: u32 = 0xffff_ffff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Jetton {
     pub(crate) token: TokenId,
-    /// The Gram a transfer attaches for the jetton wallets' gas, matching `MyTonWallet`'s
-    /// `getToncoinAmountForTransfer`. What they don't spend comes back as an excess.
+    /// `MyTonWallet`'s `TINY_TOKEN_TRANSFER_AMOUNT` for USDT and `TOKEN_TRANSFER_AMOUNT` otherwise.
     pub(crate) attached_nanogram: u64,
 }
 
-/// USDT comes first because most wallets hold it, and the probe stops at the first
-/// jetton wallet it finds deployed.
+/// USDT first, since most wallets hold it and the probe stops at the first deployed jetton
+/// wallet.
 pub(crate) const JETTONS: [Jetton; 3] = [
     Jetton { token: TokenId::UsdtJetton, attached_nanogram: 18_000_000 },
     Jetton { token: TokenId::XautJetton, attached_nanogram: 50_000_000 },
@@ -39,7 +34,6 @@ pub(crate) fn jetton(token: TokenId) -> Option<Jetton> {
     JETTONS.into_iter().find(|jetton| jetton.token == token)
 }
 
-/// The jetton an asset names, or `None` for native Gram.
 pub(crate) fn asset_jetton(asset: AssetId) -> Result<Option<Jetton>, TonError> {
     match asset {
         AssetId::Native(CHAIN) => Ok(None),
@@ -55,7 +49,6 @@ pub(crate) fn master(token: TokenId) -> Result<TonAddress, TonError> {
         .map_err(|_| TonError::Internal("a jetton master address does not parse"))
 }
 
-/// What a message body says, as far as jetton history reads it.
 #[derive(Debug)]
 pub(crate) enum Body {
     Transfer { query_id: u64, amount: u128, destination: TonAddress },
@@ -66,8 +59,7 @@ pub(crate) enum Body {
     Other,
 }
 
-/// Reads only the fields history needs, so a body that carries more than the standard
-/// lays out still reads.
+/// Leaves trailing fields unread, so a body that extends the standard layout still reads.
 pub(crate) fn read_body(body: &Cell) -> Body {
     let mut parser = body.parser();
     read(&mut parser).unwrap_or(Body::Other)
@@ -124,8 +116,6 @@ mod tests {
 
     #[test]
     fn each_jetton_attaches_what_mytonwallet_attaches() {
-        // MyTonWallet's TINY_TOKEN_TRANSFER_AMOUNT for USDT and TOKEN_TRANSFER_AMOUNT for
-        // every other jetton, in src/api/chains/ton/constants.ts.
         assert_eq!(jetton(TokenId::UsdtJetton).unwrap().attached_nanogram, 18_000_000);
         assert_eq!(jetton(TokenId::XautJetton).unwrap().attached_nanogram, 50_000_000);
         assert_eq!(jetton(TokenId::EnaJetton).unwrap().attached_nanogram, 50_000_000);

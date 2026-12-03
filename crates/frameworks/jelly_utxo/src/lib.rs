@@ -1,9 +1,4 @@
-//! The UTXO framework behind the Bitcoin, Litecoin, Bitcoin Cash, and Dogecoin crates. It
-//! syncs over Electrum, selects coins, builds and signs, and bumps fees by replacement or
-//! child-pays-for-parent. Each chain plugs in with its `UtxoParams` and `UtxoEntry`.
-//!
-//! Money stays in checked integer base units, coin selection included, and every fee
-//! comes from `fee::fee_for`.
+//! Every fee comes from `fee::fee_for`.
 
 #![deny(clippy::float_arithmetic)]
 mod adapter;

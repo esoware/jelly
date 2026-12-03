@@ -9,9 +9,8 @@ use crate::store::{Reader, Writer};
 const PIN: &str = "tls pin";
 
 statements! {
-    /// The certificate verifier in `jelly_net` decides whether a changed key may be
-    /// recorded. A second rule here would let the stored pin drift from the one the
-    /// running session compares against.
+    /// The verifier in `jelly_net` decides whether a changed key may be recorded. A second
+    /// rule here would let the stored pin drift from the session's.
     UPSERT =
         "INSERT INTO tls_pins (chain, host, spki_sha256, first_seen) VALUES (?1, ?2, ?3, ?4) \
          ON CONFLICT (chain, host) DO UPDATE SET \
@@ -20,7 +19,6 @@ statements! {
     LIST = "SELECT chain, host, spki_sha256, first_seen FROM tls_pins ORDER BY chain ASC, host ASC";
 }
 
-/// Host names are case insensitive, so they're stored trimmed and lowercased.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinRow {
     pub chain: ChainId,

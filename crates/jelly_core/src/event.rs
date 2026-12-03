@@ -8,8 +8,6 @@ use crate::chain::ChainId;
 use crate::record::TxRecord;
 use crate::txid::TxId;
 
-/// How far a chain has synced: the height its scan has covered and the chain's tip, each
-/// absent when the adapter doesn't know it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainSyncProgress {
     chain: ChainId,
@@ -47,7 +45,6 @@ impl ChainSyncProgress {
     }
 }
 
-/// One address's balance in one asset, as of the pass that observed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BalanceUpdate {
     pub address_id: i64,
@@ -61,38 +58,26 @@ pub struct TxConfirmation {
     pub confirmations: u32,
 }
 
-/// Adapter and engine events. The engine pump coalesces some kinds and delivers the rest
-/// in order.
-///
-/// This enum doesn't cross IPC. The shell forwards a detected transaction as its id and
-/// asset, and a balance change, an update, or a confirmation as a bare signal. Progress
-/// stays in Rust.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalletEvent {
     /// Coalesced by `(address_id, asset)`.
     BalanceChanged(BalanceUpdate),
-    /// Lossless and delivered in arrival order.
-    ///
-    /// An adapter emits every transaction it reads this way. The engine passes one on as
-    /// detected only when the store had never held it, so a rescan announces nothing new.
+    /// Lossless and in order. Adapters emit every transaction they read, and the engine
+    /// passes on only those the store never held.
     TxDetected(TxRecord),
-    /// A transaction the store already held, seen again. Only the engine publishes it.
+    /// Only the engine publishes it.
     TxUpdated(TxRecord),
-    /// Lossless and delivered in arrival order.
+    /// Lossless and in order.
     TxConfirmed(TxConfirmation),
     /// Coalesced by chain.
     SyncProgress(ChainSyncProgress),
 }
 
-/// Where events go. The implementation owns the channel, so no chain crate needs an async
-/// runtime dependency to emit.
 #[async_trait]
 pub trait EventSink: Send + Sync + fmt::Debug {
-    /// Delivers `event`, waiting for room when the sink applies backpressure. For events
-    /// that must not be dropped.
+    /// Waits for room. For events that must not be dropped.
     async fn emit(&self, event: WalletEvent);
 
-    /// Delivers `event` without waiting and drops it when the sink is full. For events the
-    /// pump coalesces anyway.
+    /// Drops the event when the sink is full. For events the pump coalesces anyway.
     fn try_emit(&self, event: WalletEvent);
 }

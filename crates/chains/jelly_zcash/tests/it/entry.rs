@@ -21,7 +21,7 @@ fn the_entry_serves_its_own_spec_codec_and_endpoints() {
     assert_eq!(SPEC.chain, CHAIN);
     assert_eq!(ENTRY.spec(), &SPEC);
     assert_eq!(ENTRY.codec().chain(), CHAIN);
-    assert_eq!(SPEC.transports.first(), Some(&SPEC.primary_transport));
+    assert_eq!(SPEC.transports[0], SPEC.primary_transport);
     assert_eq!(SPEC.resolve_script(None, None).unwrap(), P2PKH);
     assert!(ENTRY.default_endpoints().contains("\"chain\": \"zcash\""));
 }
@@ -46,7 +46,7 @@ fn trust_wallets_key_vector_pays_its_p2pkh_address_and_round_trips_through_a_wif
         ));
     }
     assert_eq!(
-        PathTemplate::parse(SPEC.default_path).unwrap().path_at(0).unwrap().to_string(),
+        PathTemplate::parse(SPEC.default_path).path_at(0).unwrap().to_string(),
         "44'/133'/0'/0/0"
     );
 }
@@ -137,7 +137,7 @@ fn an_uppercase_shielded_address_is_refused_as_unsupported_like_its_lowercase_sp
 #[test]
 fn exported_keys_reimport_to_the_same_address() {
     let seed = test_seed();
-    let template = PathTemplate::parse(SPEC.default_path).unwrap();
+    let template = PathTemplate::parse(SPEC.default_path);
     for index in [0, 1, 7] {
         let material = seed.key_material_at(SPEC.key_kind, &template.path_at(index).unwrap());
         let material = material.unwrap();
@@ -159,7 +159,6 @@ fn a_generated_key_produces_a_p2pkh_address_the_codec_accepts() {
     assert_eq!(ENTRY.codec().script_kind(&address), P2PKH);
 }
 
-/// Zcash kept Bitcoin's version byte, so the BIP-84 WIF is a Zcash key too.
 #[test]
 fn a_bitcoin_wif_and_bare_hex_import_and_name_their_formats() {
     let from_wif = ENTRY.import_key(BIP84_WIF, None).unwrap();
@@ -180,8 +179,8 @@ fn an_uncompressed_wif_is_refused_and_another_networks_wif_is_not_read() {
     let uncompressed = uncompressed_wif(&secret, 0x80);
     assert!(matches!(ENTRY.import_key(&uncompressed, None), Err(KeyError::UncompressedKey)));
     assert_eq!(ENTRY.recognize_key(&uncompressed), Some("Bitcoin WIF key"));
-    // Litecoin's, Dogecoin's, and Electrum 3.0's segwit version bytes mark another chain's
-    // key, so Zcash leaves it for that chain to recognize.
+    // Litecoin's, Dogecoin's, and Electrum 3.0's segwit version bytes belong to other
+    // chains.
     for version in [0xb0, 0x9e, 0x81, 0x82] {
         let wif = wif_encode(&secret, version);
         assert!(

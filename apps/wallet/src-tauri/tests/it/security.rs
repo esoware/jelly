@@ -1,14 +1,11 @@
-//! Checks the shipped capability and network restrictions, not test copies.
-
 use std::collections::BTreeSet;
 use std::fs;
 
 use jelly_lib::test_util::COMMAND_NAMES;
 use serde_json::{Value, json};
 
-use crate::common::{Fallible, manifest_dir, tauri_conf};
+use crate::common::{manifest_dir, tauri_conf};
 
-/// Secret exports and capture protection require a separate capability grant.
 const SECRET_COMMANDS: [&str; 6] = [
     "export_seed_phrase",
     "export_seed_passphrase",
@@ -18,8 +15,8 @@ const SECRET_COMMANDS: [&str; 6] = [
     "set_secret_screen",
 ];
 
-/// Window chrome and event listening. Anything else from `core:` needs a reason and a
-/// line here, and a plugin permission needs both in `PLUGIN_PERMISSIONS`.
+/// Anything else from `core:` needs a reason and a line here, and a plugin permission needs
+/// both in `PLUGIN_PERMISSIONS`.
 const CORE_PERMISSIONS: [&str; 10] = [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
@@ -42,41 +39,42 @@ const SECRET_CAPABILITY: &str = "secret-exports.json";
 
 const CONNECT_SRC: &str = "connect-src ipc: http://ipc.localhost";
 
-fn capability(file: &str) -> Fallible<Value> {
-    let text = fs::read_to_string(manifest_dir().join("capabilities").join(file))?;
-    Ok(serde_json::from_str(&text)?)
+fn capability(file: &str) -> Value {
+    let text = fs::read_to_string(manifest_dir().join("capabilities").join(file))
+        .expect("the capability file reads");
+    serde_json::from_str(&text).expect("the capability is json")
 }
 
 /// A scoped permission is an object, and its identifier is what it grants.
-fn permissions(file: &str) -> Fallible<Vec<String>> {
-    let capability = capability(file)?;
+fn permissions(file: &str) -> Vec<String> {
+    let capability = capability(file);
     let entries =
-        capability.get("permissions").and_then(Value::as_array).ok_or("no permissions list")?;
+        capability.get("permissions").and_then(Value::as_array).expect("a permissions list");
     entries
         .iter()
         .map(|entry| {
             entry
                 .as_str()
                 .or_else(|| entry.get("identifier").and_then(Value::as_str))
-                .map(str::to_owned)
-                .ok_or_else(|| "a permission with no identifier".into())
+                .expect("every permission has an identifier")
+                .to_owned()
         })
         .collect()
 }
 
-fn granted(file: &str) -> Fallible<BTreeSet<String>> {
-    Ok(permissions(file)?
+fn granted(file: &str) -> BTreeSet<String> {
+    permissions(file)
         .iter()
         .filter_map(|permission| permission.strip_prefix("allow-"))
         .map(|command| command.replace('-', "_"))
-        .collect())
+        .collect()
 }
 
 #[test]
 fn the_capabilities_grant_exactly_the_mounted_commands() {
     let mounted: BTreeSet<String> = COMMAND_NAMES.iter().map(|name| (*name).to_owned()).collect();
-    let main_commands = granted(MAIN_CAPABILITY).unwrap();
-    let secrets = granted(SECRET_CAPABILITY).unwrap();
+    let main_commands = granted(MAIN_CAPABILITY);
+    let secrets = granted(SECRET_CAPABILITY);
 
     let overlapping: Vec<&String> = main_commands.intersection(&secrets).collect();
     assert!(overlapping.is_empty(), "a command is granted by both capabilities: {overlapping:?}");
@@ -92,10 +90,9 @@ fn the_capabilities_grant_exactly_the_mounted_commands() {
 fn only_the_secret_commands_are_granted_by_the_secret_capability() {
     let expected: BTreeSet<String> =
         SECRET_COMMANDS.iter().map(|command| (*command).to_owned()).collect();
-    assert_eq!(granted(SECRET_CAPABILITY).unwrap(), expected);
+    assert_eq!(granted(SECRET_CAPABILITY), expected);
 }
 
-/// Catches a new export granted by the main capability, as long as it's named `export_*`.
 #[test]
 fn no_command_outside_the_secret_capability_is_named_like_an_export() {
     let stray: Vec<&&str> = COMMAND_NAMES
@@ -107,7 +104,7 @@ fn no_command_outside_the_secret_capability_is_named_like_an_export() {
 
 #[test]
 fn the_page_can_neither_forge_events_nor_take_the_core_defaults() {
-    let main = permissions(MAIN_CAPABILITY).unwrap();
+    let main = permissions(MAIN_CAPABILITY);
     assert!(
         !main.iter().any(|permission| permission == "core:default"),
         "core:default grants far more than this app needs"
@@ -118,13 +115,10 @@ fn the_page_can_neither_forge_events_nor_take_the_core_defaults() {
     );
 }
 
-/// A plugin permission such as `http:allow-fetch` or `opener:allow-open-url` would let the
-/// page reach the network through Rust, and a webview the page creates would carry none
-/// of the navigation guards.
 #[test]
 fn the_capabilities_grant_only_commands_and_the_listed_core_and_plugin_permissions() {
     for file in [MAIN_CAPABILITY, SECRET_CAPABILITY] {
-        let permissions = permissions(file).unwrap();
+        let permissions = permissions(file);
         assert!(!permissions.is_empty(), "{file} grants nothing, so the parser is wrong");
         let stray: Vec<String> = permissions
             .into_iter()
@@ -142,23 +136,21 @@ fn the_capabilities_grant_only_commands_and_the_listed_core_and_plugin_permissio
 fn native_clipboard_access_is_write_only() {
     let is_clipboard = |permission: &String| permission.starts_with("clipboard-manager:");
     let clipboard_permissions: Vec<String> =
-        permissions(MAIN_CAPABILITY).unwrap().into_iter().filter(is_clipboard).collect();
+        permissions(MAIN_CAPABILITY).into_iter().filter(is_clipboard).collect();
     assert_eq!(clipboard_permissions, ["clipboard-manager:allow-write-text"]);
-    assert!(!permissions(SECRET_CAPABILITY).unwrap().iter().any(is_clipboard));
+    assert!(!permissions(SECRET_CAPABILITY).iter().any(is_clipboard));
 }
 
 #[test]
 fn sensitive_browser_copies_keep_incognito_clipboard_protection() {
-    let config = tauri_conf().unwrap();
+    let config = tauri_conf();
     assert_eq!(config.pointer("/app/windows/0/incognito"), Some(&Value::Bool(true)));
 }
 
-/// Both capabilities are scoped to the wallet window, so a future window doesn't inherit
-/// them.
 #[test]
 fn every_capability_is_scoped_to_the_wallet_window() {
     for file in [MAIN_CAPABILITY, SECRET_CAPABILITY] {
-        let capability = capability(file).unwrap();
+        let capability = capability(file);
         assert_eq!(
             capability.get("windows"),
             Some(&json!(["main"])),
@@ -167,10 +159,9 @@ fn every_capability_is_scoped_to_the_wallet_window() {
     }
 }
 
-/// With no network egress, an injected script can't send secrets anywhere.
 #[test]
 fn the_page_has_no_network_egress() {
-    let config = tauri_conf().unwrap();
+    let config = tauri_conf();
     let csp = config
         .pointer("/app/security/csp")
         .and_then(Value::as_str)
@@ -196,11 +187,9 @@ fn the_page_has_no_network_egress() {
     );
 }
 
-/// The policy can't stop a top-level navigation, so the window is built in code with a
-/// handler that can. A window Tauri creates from the configuration would have none.
 #[test]
 fn the_wallet_window_is_built_in_code() {
-    let config = tauri_conf().unwrap();
+    let config = tauri_conf();
     assert_eq!(
         config.pointer("/app/windows/0/create"),
         Some(&Value::Bool(false)),
@@ -218,11 +207,9 @@ fn the_page_references_no_remote_resource() {
     }
 }
 
-/// The page gets no global bridge for an injected script to find, and no asset protocol
-/// that serves files off disk.
 #[test]
 fn the_application_ships_one_window_with_no_global_bridge_or_asset_protocol() {
-    let config = tauri_conf().unwrap();
+    let config = tauri_conf();
     let windows = config.pointer("/app/windows").and_then(Value::as_array);
     assert_eq!(windows.map(Vec::len), Some(1), "more than one window is configured");
     assert_eq!(

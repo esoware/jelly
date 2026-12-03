@@ -5,8 +5,8 @@ use crate::common::{OTHER_PASSWORD, PASSWORD, harness, prompt, secret, stored};
 
 #[tokio::test]
 async fn every_secret_export_re_authenticates() {
-    let harness = harness().await.unwrap();
-    let created = harness.seed_wallet("exports").await.unwrap();
+    let harness = harness().await;
+    let created = harness.seed_wallet("exports").await;
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     let id = added.id;
 
@@ -38,8 +38,8 @@ async fn every_secret_export_re_authenticates() {
 
 #[tokio::test]
 async fn an_export_needs_an_open_wallet() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("locked").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("locked").await;
     harness.engine.lock_wallet().await;
 
     let refused = harness.engine.export_seed_phrase(secret(PASSWORD)).await;
@@ -52,7 +52,7 @@ async fn an_export_needs_an_open_wallet() {
 async fn a_stored_passphrase_exports_unchanged_after_reopening_and_password_rotation() {
     const PASSPHRASE: &str = "  eleven\t marmots\n\u{e9}\u{301}  ";
 
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     let created = harness
         .engine
         .create_seed_wallet(
@@ -79,7 +79,7 @@ async fn a_stored_passphrase_exports_unchanged_after_reopening_and_password_rota
 
 #[tokio::test]
 async fn a_passphrase_that_is_not_stored_cannot_be_exported() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     for (name, passphrase) in
         [("no passphrase", PassphraseInput::None), ("prompted", prompt("eleven marmots"))]
     {
@@ -103,8 +103,8 @@ async fn a_passphrase_that_is_not_stored_cannot_be_exported() {
 
 #[tokio::test]
 async fn an_imported_key_exports_in_the_chain_encoding() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("keys").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("keys").await;
     let evm = harness.engine.create_imported_address(ChainId::Ethereum, None, None).await.unwrap();
     let solana = harness.engine.create_imported_address(ChainId::Solana, None, None).await.unwrap();
     let litecoin = harness
@@ -127,8 +127,8 @@ async fn an_imported_key_exports_in_the_chain_encoding() {
 
 #[tokio::test]
 async fn a_monero_subaddress_exports_its_spend_key() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("monero").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("monero").await;
     let primary = harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
     let second = harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
 

@@ -70,7 +70,6 @@ fn a_cursor_payload_is_read_through_its_closure_and_wiped_on_demand() {
     assert!(CursorBytes::default().is_empty());
 }
 
-/// Monero cursor payloads contain secrets.
 #[test]
 fn a_cursor_payload_never_prints_itself() {
     let cursor = CursorBytes::copied(MARKER.as_bytes());
@@ -161,7 +160,6 @@ fn an_endpoint_override_prints_neither_its_url_nor_what_was_typed() {
 
 #[test]
 fn an_endpoint_health_record_prints_its_url_only_as_its_label() {
-    // A URL with credentials in each of the places one can hide.
     let url = "https://user:secret-key@node.example:8443/v1/secret-path?apikey=secret-query";
     let health = EndpointHealthRecord {
         chain: ChainId::Bitcoin,

@@ -1,11 +1,7 @@
-//! The little-endian framing shared by the two persisted blobs and the signing payload.
-
 use std::io;
 
 use crate::error::MoneroError;
 
-/// Little-endian fields read off the front of a byte slice. Running out of bytes
-/// raises the format's own `truncated` error.
 pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     truncated: fn() -> MoneroError,
@@ -50,8 +46,6 @@ impl<'a> Reader<'a> {
         self.fixed()
     }
 
-    /// A `u16` length and that many bytes of utf-8, as [`write_text`] writes them,
-    /// refused with `not_text` when they aren't utf-8.
     pub(crate) fn text(&mut self, not_text: MoneroError) -> Result<String, MoneroError> {
         let length = usize::from(self.u16()?);
         String::from_utf8(self.take(length)?.to_vec()).map_err(|_| not_text)
@@ -64,8 +58,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Writes `text` behind its `u16` length, refused with `too_long` when the length
-/// doesn't fit.
 pub(crate) fn write_text(
     encoded: &mut Vec<u8>,
     text: &str,
@@ -77,11 +69,8 @@ pub(crate) fn write_text(
     Ok(())
 }
 
-/// An `io::Write` that keeps nothing and only counts.
-///
-/// A buffer that will hold secret bytes is measured with this first and
-/// allocated at its final size, because a buffer that grows leaves a copy of
-/// what it held in the allocation it moved out of.
+/// Sizes a buffer for secret bytes before it's allocated, because a buffer that grows
+/// leaves a copy in the allocation it moved out of.
 #[derive(Debug, Default)]
 pub(crate) struct ByteCount(usize);
 
@@ -97,7 +86,7 @@ impl io::Write for ByteCount {
         reason = "the trait calls it `buf`, a name this workspace bans"
     )]
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(bytes.len());
+        self.0 += bytes.len();
         Ok(bytes.len())
     }
 

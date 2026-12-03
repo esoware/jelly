@@ -11,21 +11,18 @@ use crate::wallet::{Version, ton_wallet};
 pub(crate) const INVALID_PAYMENT: TonError =
     TonError::Invalid("The TON payment is not valid. Build it again.");
 
-/// Serialized into the `UnsignedTx` payload and into the `ton.sends` reservation, so its
-/// field names are a stored format.
+/// Stored in the `ton.sends` reservation, so the field names are a disk format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Payment {
     pub(crate) from: String,
-    /// The Gram recipient with the bounce flag the payment carries, or the owner a
-    /// jetton transfer pays, as the user wrote it.
+    /// As the user wrote it, so its form carries the bounce flag. A jetton transfer names the
+    /// owner.
     pub(crate) to: String,
     pub(crate) pubkey: [u8; 32],
     pub(crate) version: Version,
     pub(crate) fee_nanogram: u64,
     pub(crate) seqno: u32,
-    /// The sender's last transaction lt when the payment was built. While the send is
-    /// pending, sync walks the history back to it so the settlement is seen.
     pub(crate) before_lt: u64,
     pub(crate) valid_until: u32,
     pub(crate) is_deploy: bool,
@@ -41,9 +38,7 @@ pub(crate) enum Transfer {
         is_bounceable: bool,
         comment: Option<String>,
     },
-    /// A TEP-74 `transfer` to the sender's own jetton wallet, which moves `amount` to
-    /// the owner `to` names and returns what `attached_nanogram` doesn't spend. The
-    /// comment rides in the forward payload the owner is notified with.
+    /// `wallet` is the sender's own jetton wallet.
     Jetton {
         token: TokenId,
         wallet: String,
@@ -69,15 +64,10 @@ impl Payment {
         }
     }
 
-    /// The Gram the payment can take from the sender beyond the amount it pays: the
-    /// network fee, plus the gas a jetton transfer attaches.
-    pub(crate) fn cost_nanogram(&self) -> Result<u64, TonError> {
+    pub(crate) const fn cost_nanogram(&self) -> u64 {
         match self.transfer {
-            Transfer::Native { .. } => Ok(self.fee_nanogram),
-            Transfer::Jetton { attached_nanogram, .. } => self
-                .fee_nanogram
-                .checked_add(attached_nanogram)
-                .ok_or(TonError::Internal("a jetton transfer's cost overflowed")),
+            Transfer::Native { .. } => self.fee_nanogram,
+            Transfer::Jetton { attached_nanogram, .. } => self.fee_nanogram + attached_nanogram,
         }
     }
 
@@ -89,8 +79,6 @@ impl Payment {
         }
     }
 
-    /// Refuses a payment once its `valid_until` is reached, since the wallet would no
-    /// longer accept it.
     pub(crate) fn ensure_unexpired(&self, clock: &dyn Clock) -> Result<(), TonError> {
         if clock.now_secs()? >= i64::from(self.valid_until) {
             return Err(TonError::Invalid("This TON payment has expired. Build it again."));
@@ -99,7 +87,7 @@ impl Payment {
     }
 
     pub(crate) fn validate(&self) -> Result<(), TonError> {
-        let wallet = ton_wallet(&self.pubkey, self.version)?;
+        let wallet = ton_wallet(&self.pubkey, self.version);
         let from = TonDestination::parse(&self.from).map_err(|_| INVALID_PAYMENT)?;
         let to = TonDestination::parse(&self.to).map_err(|_| INVALID_PAYMENT)?;
         if wallet.address != from.address
@@ -132,10 +120,8 @@ impl Payment {
         Ok(())
     }
 
-    pub(crate) fn encode(&self) -> Result<TxPayload, TonError> {
-        let bytes = serde_json::to_vec(self)
-            .map_err(|_| TonError::Internal("a TON payment did not serialize"))?;
-        Ok(TxPayload::from_bytes(bytes))
+    pub(crate) fn encode(&self) -> TxPayload {
+        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payment serializes"))
     }
 
     pub(crate) fn decode(payload: &TxPayload) -> Result<Self, TonError> {

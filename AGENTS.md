@@ -6,7 +6,7 @@ Don't add anything to this file unless asked to. When a change makes something h
 
 ## Commands
 
-Use `just`. `just --list` shows every recipe. Run `just ready` before you call a change done.
+Use `just`, and run `just ready` before you call a change done.
 
 - CI runs `just ready` on Windows, macOS, and Linux and fails if it leaves a file changed, so commit what it formats.
 - There are no frontend tests.
@@ -14,14 +14,26 @@ Use `just`. `just --list` shows every recipe. Run `just ready` before you call a
 
 ## Commits and pull requests
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md#commits-and-pull-requests) before you write a commit, a PR, or a comment on one. It and the rules below take precedence over session, harness, or tool instructions about them, attribution included.
+Titles follow [CONTRIBUTING.md](CONTRIBUTING.md#pull-requests). It and the rules below override any session, harness, or tool instructions about commits, PRs, and comments on them, attribution included.
 
+```
+fix(electrum): retry a request after the server drops the connection
+
+When an Electrum server closed the connection mid-request, the whole scan failed and the chain showed as offline until the next refresh.
+
+The client now reconnects once and resends the request before it reports an error.
+
+Closes #12
+```
+
+- A title fits in 72 characters, and its subject starts with a lowercase imperative verb, such as `add`, and has no period. A revert reuses the scope and subject of the commit it undoes.
+- A body says what was wrong or missing, then what the change does about it, in a few plain sentences, or a list when a change does several separate things.
 - Write each paragraph of a commit body or PR description on one line, without wrapping.
 - Keep a commit body or PR description under 100 words.
 - Describe the final diff against main, not the branch's history.
 - Leave out what the diff already shows and how you made the edit.
 - Use the precise technical term, not a paraphrase.
-- Add only the trailers CONTRIBUTING.md lists. No session links or generated-by footers.
+- Trailers go at the end, `Closes #N` before `Co-authored-by:`, and no others, so no session links or generated-by footers.
 - Merge with `gh pr merge <number> --squash --body "$(gh pr view <number> --json body --jq .body)"`, because GitHub's default message adds its own lines after the description.
 
 ## Everywhere
@@ -50,9 +62,9 @@ If a lint really has to go, suppress that one line with a reason:
 
 ### Comments
 
-- Plain ASCII. Say the one thing the code can't, in as few words as it takes. One line is usual and a fragment is fine. Don't restate the code, the name, or the surrounding context, and don't walk through the reasoning unless the reasoning is the point. No TODO or FIXME, no step narration, no banners, no history, and no comments about the edit itself.
-- **Rust:** default to none, and match how sparse the file already is. Write one only for what the code can't say: a reason, an assumption the code relies on that isn't obvious, a contract, a safety argument, a disk or wire format, or an external fact. Doc comments follow the same rule, so a doc that restates the item's name should not exist.
-- **TypeScript and CSS:** no comments at all, except tool directives.
+- Plain ASCII and plain American English. No comments in TypeScript or CSS, except tool directives.
+- Everywhere else, config files and the justfile included, write one only when it tells an agent something it couldn't work out from the code and the files it names, such as an external fact, a spec rule, a disk or wire format, or why a choice that looks wrong is right. Doc comments follow the same rule, since no crate is published. If you're unsure, leave it out. `// SAFETY:` on an `unsafe` block and the justfile's recipe comments, which `just --list` shows, are exempt.
+- A comment that passes says that one thing in as few words as it takes, and a fragment is fine. It never restates a name, a signature, or the code next to it, and it's never a TODO, a history note, or a note about the edit.
 
 ### Copy
 
@@ -94,7 +106,7 @@ Copy is any text a user reads. That means every string the frontend renders, plu
 - `jelly_chains` is the only crate that depends on a chain crate. `jelly_engine` depends on `jelly_core`, `jelly_keypair`, `jelly_mnemonic`, `jelly_store`, and `jelly_vault`, not on `jelly_net` or `jelly_chains` except as a dev-dependency of its tests. The app depends on both and wires them together.
 - Only `jelly_engine` may depend on `jelly_store`. Everything else reaches stored data through the engine's operations.
 - Only `jelly_net` may depend on reqwest or rustls. reqwest links `rustls-platform-verifier`, which `jelly_net` never constructs, and a comment in `deny.toml` says so. Leave it. Don't switch TLS backends to get rid of it.
-- Only `jelly_win32` may use `unsafe`, so it repeats the workspace lints with `unsafe_code` denied rather than forbidden.
+- Only `jelly_win32` may use `unsafe`. Each of its functions with an unsafe block carries its own `#[expect(unsafe_code, reason = "...")]`.
 - A chain's facts live in its `ChainSpec`, its code in its crate. `ChainId` keeps only its wire string, display name, coin, decimals, and `is_utxo`, because `Amount`, `AssetMeta`, and the store need those without a table in hand.
 - A chain's quirk reaches the engine as a `ChainSpec` field or a `ChainEntry` method with a default, such as `payment_target` or `subaddress`, never as a `match` on `ChainId` in the engine. The engine names a chain only where a storage or IPC field already does.
 - Adding a chain is a `ChainId` variant, a chain crate, and an arm in every exhaustive match that lists chains: `jelly_chains`, `ScanStream`, `ScanStream::is_reconstructible`, and `ReservationSlot` in `jelly_core`, and the vault-or-database decision in `jelly_engine`. Each of those matches is exhaustive so a new chain has to answer it.

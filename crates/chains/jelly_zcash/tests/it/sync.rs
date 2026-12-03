@@ -17,7 +17,7 @@ use super::common::{
     watched,
 };
 
-/// Matches the pause `PooledNode` takes before every read.
+/// Matches `PooledNode`'s pause before each read.
 const READ_PACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
@@ -40,31 +40,31 @@ impl ZcashNode for PacedNode {
 
 #[tokio::test]
 async fn balances_history_confirmations_and_restart_are_consistent() {
-    let node = Node::new().unwrap();
-    let adapter = node.adapter().await.unwrap();
+    let node = Node::new();
+    let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
     assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
     let events = sink.drain();
     assert!(events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(balance) if balance.balance.base_units() == 1_000_000)));
     assert!(events.iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.direction == TxDirection::Incoming && record.amount.base_units() == 1_000_000 && record.fee.unwrap().base_units() == 10_000 && record.confirmations == 6)));
     drop(adapter);
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
     assert_eq!(node.cursors.advance_count(), 2);
 }
 
 #[tokio::test]
 async fn pagination_is_complete_and_reorgs_clear_inclusions() {
-    let node = Node::new().unwrap();
-    let reward = transaction(OutPoint::NULL, OWNER, 50_000).unwrap();
+    let node = Node::new();
+    let reward = transaction(OutPoint::NULL, OWNER, 50_000);
     let txid = reward.txid().to_string();
     {
         let mut state = node.state.lock();
-        state.transactions.insert(txid.clone(), document(&reward, Some(HEIGHT)).unwrap());
+        state.transactions.insert(txid.clone(), document(&reward, Some(HEIGHT)));
         state.history.push(txid.clone());
         state.page_size = 1;
     }
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
     assert!(node.state.lock().history_pages.contains(&2));
@@ -74,7 +74,7 @@ async fn pagination_is_complete_and_reorgs_clear_inclusions() {
         state.hash = "cd".repeat(32);
         state.history.retain(|id| id != &txid);
         let funding_id = node.funding.txid().to_string();
-        state.transactions.insert(funding_id, document(&node.funding, None).unwrap());
+        state.transactions.insert(funding_id, document(&node.funding, None));
         state.balance = String::from("0");
         state.unconfirmed_balance = String::from("1000000");
     }
@@ -86,39 +86,35 @@ async fn pagination_is_complete_and_reorgs_clear_inclusions() {
 
 #[tokio::test]
 async fn large_histories_resume_after_a_partial_pass_and_restart() {
-    let node = Node::new().unwrap();
+    let node = Node::new();
     for value_zat in 10_000..10_102 {
-        let reward = transaction(OutPoint::NULL, OWNER, value_zat).unwrap();
+        let reward = transaction(OutPoint::NULL, OWNER, value_zat);
         let txid = reward.txid().to_string();
         let mut state = node.state.lock();
-        state
-            .transactions
-            .insert(txid.clone(), document(&reward, Some(HEIGHT.saturating_sub(100))).unwrap());
+        state.transactions.insert(txid.clone(), document(&reward, Some(HEIGHT - 100)));
         state.history.push(txid);
     }
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
     assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
     assert_eq!(node.cursors.advance_count(), 1);
     drop(adapter);
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
     assert_eq!(node.cursors.advance_count(), 2);
 }
 
 #[tokio::test]
 async fn a_partial_pass_after_a_reorg_reports_no_unvisited_history_as_dropped() {
-    let node = Node::new().unwrap();
+    let node = Node::new();
     for value_zat in 10_000..10_102 {
-        let reward = transaction(OutPoint::NULL, OWNER, value_zat).unwrap();
+        let reward = transaction(OutPoint::NULL, OWNER, value_zat);
         let txid = reward.txid().to_string();
         let mut state = node.state.lock();
-        state
-            .transactions
-            .insert(txid.clone(), document(&reward, Some(HEIGHT.saturating_sub(100))).unwrap());
+        state.transactions.insert(txid.clone(), document(&reward, Some(HEIGHT - 100)));
         state.history.push(txid);
     }
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
     assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
     assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
@@ -144,7 +140,7 @@ async fn a_partial_pass_after_a_reorg_reports_no_unvisited_history_as_dropped() 
         dropped.is_empty(),
         "expected no dropped inclusion for a transaction the pass never revisited and that is \
          still confirmed at height {}, but {} were reported dropped, such as {:?}",
-        HEIGHT.saturating_sub(100),
+        HEIGHT - 100,
         dropped.len(),
         dropped.first()
     );
@@ -152,18 +148,18 @@ async fn a_partial_pass_after_a_reorg_reports_no_unvisited_history_as_dropped() 
 
 #[tokio::test]
 async fn a_pay_to_pubkey_payment_in_the_address_history_syncs() {
-    let node = Node::new().unwrap();
-    let parent = transaction(OutPoint::NULL, RECIPIENT, 20_000).unwrap();
-    let gift = pay_to_owner_pubkey(OutPoint::new(*parent.txid().as_ref(), 0), 10_000).unwrap();
+    let node = Node::new();
+    let parent = transaction(OutPoint::NULL, RECIPIENT, 20_000);
+    let gift = pay_to_owner_pubkey(OutPoint::new(*parent.txid().as_ref(), 0), 10_000);
     let txid = gift.txid().to_string();
     {
         let mut state = node.state.lock();
-        state.transactions.insert(parent.txid().to_string(), document(&parent, Some(1)).unwrap());
-        state.transactions.insert(txid.clone(), document(&gift, Some(HEIGHT)).unwrap());
+        state.transactions.insert(parent.txid().to_string(), document(&parent, Some(1)));
+        state.transactions.insert(txid.clone(), document(&gift, Some(HEIGHT)));
         state.history.insert(0, txid);
         state.balance = String::from("1010000");
     }
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
     let progress = adapter.sync(Deadline::NEVER, &sink).await;
     assert!(
@@ -175,24 +171,21 @@ async fn a_pay_to_pubkey_payment_in_the_address_history_syncs() {
 
 #[tokio::test(start_paused = true)]
 async fn a_transaction_with_more_inputs_than_one_pass_can_fetch_is_finished_by_later_passes() {
-    let node = Node::new().unwrap();
+    let node = Node::new();
     let mut inputs = Vec::new();
     {
         let mut state = node.state.lock();
         for index in 0..300 {
-            let value_zat = u64::from(index).saturating_add(10_000);
-            let parent = transaction(OutPoint::new([1; 32], index), OWNER, value_zat).unwrap();
+            let value_zat = u64::from(index) + 10_000;
+            let parent = transaction(OutPoint::new([1; 32], index), OWNER, value_zat);
             inputs.push(OutPoint::new(*parent.txid().as_ref(), 0));
-            state.transactions.insert(
-                parent.txid().to_string(),
-                document(&parent, Some(HEIGHT.saturating_sub(20))).unwrap(),
-            );
+            state
+                .transactions
+                .insert(parent.txid().to_string(), document(&parent, Some(HEIGHT - 20)));
         }
-        let merged = consolidation(inputs, OWNER, 100_000).unwrap();
+        let merged = consolidation(inputs, OWNER, 100_000);
         let txid = merged.txid().to_string();
-        state
-            .transactions
-            .insert(txid.clone(), document(&merged, Some(HEIGHT.saturating_sub(10))).unwrap());
+        state.transactions.insert(txid.clone(), document(&merged, Some(HEIGHT - 10)));
         state.history.insert(0, txid);
     }
     let adapter = ZcashAdapter::new(
@@ -221,8 +214,8 @@ async fn a_transaction_with_more_inputs_than_one_pass_can_fetch_is_finished_by_l
 
 #[tokio::test]
 async fn truncated_or_forged_history_never_advances_the_cursor() {
-    let node = Node::new().unwrap();
-    let adapter = node.adapter().await.unwrap();
+    let node = Node::new();
+    let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
     node.state.lock().missing_history_count = 1;
     adapter.sync(Deadline::NEVER, &sink).await.unwrap_err();

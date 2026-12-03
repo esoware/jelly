@@ -13,32 +13,18 @@ const TXID_PREFIX: [u8; 4] = *b"TXN\0";
 
 fn sha512_half(prefix: [u8; 4], bytes: &[u8]) -> [u8; 32] {
     let digest = Sha512::new().chain_update(prefix).chain_update(bytes).finalize();
-    let mut half = [0; 32];
-    for (output, input) in half.iter_mut().zip(digest) {
-        *output = input;
-    }
-    half
+    digest[..32].try_into().expect("a SHA-512 digest is 64 bytes")
 }
 
 pub(crate) fn txid(bytes: &[u8]) -> String {
     hex::encode_upper(sha512_half(TXID_PREFIX, bytes))
 }
 
-/// Expects a validated `payment`, whose addresses always decode.
-fn serialize(
-    payment: &Payment,
-    pubkey: &[u8; 33],
-    signature: Option<&[u8]>,
-) -> Result<Vec<u8>, XrpError> {
-    let account = classic_account(&payment.from)
-        .ok_or(XrpError::Internal("a validated XRP payment has an unreadable sender"))?;
-    let destination = classic_account(&payment.to)
-        .ok_or(XrpError::Internal("a validated XRP payment has an unreadable recipient"))?;
-    // The XRP Ledger's canonical binary format: each field behind its header byte, sorted by
-    // type code and then field code. That puts TransactionType (Payment 0 or AccountDelete
-    // 21), Flags (tfFullyCanonicalSig), Sequence, DestinationTag, LastLedgerSequence, a
-    // Payment's Amount, Fee, SigningPubKey, TxnSignature, Account, and Destination in that
-    // order. A native amount has bit 63 clear (XRP, not a token) and bit 62 set (positive).
+fn serialize(payment: &Payment, pubkey: &[u8; 33], signature: Option<&[u8]>) -> Vec<u8> {
+    let account = classic_account(&payment.from).expect("a validated sender decodes");
+    let destination = classic_account(&payment.to).expect("a validated recipient decodes");
+    // Canonical binary format, with fields sorted by type code and then field code. Flags is
+    // tfFullyCanonicalSig. A native amount clears bit 63 for XRP and sets bit 62 for positive.
     let (transaction_type, amount_drops) = match payment.kind {
         SendKind::Payment => (0u16, Some(payment.amount_drops)),
         SendKind::AccountDelete => (21, None),
@@ -65,11 +51,7 @@ fn serialize(
     bytes.extend_from_slice(&[0x73, 33]);
     bytes.extend_from_slice(pubkey);
     if let Some(signature) = signature {
-        // A DER secp256k1 signature is 8 to 72 bytes, so a one-byte length prefix holds it.
-        let length = u8::try_from(signature.len())
-            .ok()
-            .filter(|length| (8..=72).contains(length))
-            .ok_or(XrpError::Internal("an XRP signature has an unexpected length"))?;
+        let length = u8::try_from(signature.len()).expect("a DER signature is at most 72 bytes");
         bytes.extend_from_slice(&[0x74, length]);
         bytes.extend_from_slice(signature);
     }
@@ -77,10 +59,9 @@ fn serialize(
     bytes.extend_from_slice(&account);
     bytes.extend_from_slice(&[0x83, 20]);
     bytes.extend_from_slice(&destination);
-    Ok(bytes)
+    bytes
 }
 
-/// Signs the payment `tx` carries, and returns that payment beside the signed bytes.
 pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, SignedTx), XrpError> {
     let payment = Payment::decode(&tx.payload)?;
     if tx.preview != preview::of(&payment) {
@@ -95,10 +76,10 @@ pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, Signe
     if pubkey_address(&pubkey) != payment.from {
         return Err(not_owner);
     }
-    let unsigned = serialize(&payment, &pubkey, None)?;
+    let unsigned = serialize(&payment, &pubkey, None);
     let digest = sha512_half(SIGNING_PREFIX, &unsigned);
-    let signature = key.sign_prehash_der(&digest)?;
-    let bytes = serialize(&payment, &pubkey, Some(&signature))?;
+    let signature = key.sign_prehash_der(&digest);
+    let bytes = serialize(&payment, &pubkey, Some(&signature));
     let txid = TxId::new(CHAIN, txid(&bytes));
     Ok((payment, SignedTx { raw: RawTx::from_bytes(bytes), txid }))
 }
@@ -147,7 +128,7 @@ mod tests {
             amount_drops: vector.amount_drops,
             fee_drops: vector.fee_drops,
             sequence: vector.sequence,
-            first_ledger: vector.last_ledger.saturating_sub(19),
+            first_ledger: vector.last_ledger - 19,
             last_ledger: vector.last_ledger,
             reserve_drops: match vector.kind {
                 SendKind::Payment => 1_000_000,
@@ -156,7 +137,7 @@ mod tests {
             base_reserve_drops: 1_000_000,
             is_activation: false,
         };
-        UnsignedTx { preview: preview::of(&payment), payload: payment.encode().unwrap() }
+        UnsignedTx { preview: preview::of(&payment), payload: payment.encode() }
     }
 
     fn key(vector: &Vector, kind: KeyKind) -> KeyMaterial {

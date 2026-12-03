@@ -12,21 +12,14 @@ use crate::subaddress::Subaddress;
 const VIEW_NOT_REDUCED: &str = "the view key is not a reduced ed25519 scalar";
 const SPEND_NOT_REDUCED: &str = "the spend key is not a reduced ed25519 scalar";
 
-/// The account's keys, held only while the wallet is unlocked. Scanning needs the view
-/// scalar, and key images need the spend scalar too.
-///
-/// Construction checks that both scalars are reduced and the public spend key is
-/// torsion-free.
 #[cfg_attr(feature = "test-util", derive(Clone))]
 pub struct MoneroAccount {
-    /// Derives the addresses and each subaddress's spend-key offset.
     keys: MoneroKeys,
     view_pair: ViewPair,
     spend: Zeroizing<Scalar>,
 }
 
 impl fmt::Debug for MoneroAccount {
-    /// Only public metadata and redacted secrets.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MoneroAccount")
             .field("public_spend", &hex::encode(self.public_spend()))
@@ -46,7 +39,6 @@ impl TryFrom<MoneroKeys> for MoneroAccount {
     }
 }
 
-/// The scanning pair and the spend scalar in monero-wallet's own types.
 fn wallet_keys(
     public_spend: [u8; 32],
     view: &[u8; 32],
@@ -63,8 +55,6 @@ fn wallet_keys(
 }
 
 impl MoneroAccount {
-    /// The account's identity. Both persisted blobs are bound to it, so another
-    /// account's blob is refused instead of misfiled.
     pub fn public_spend(&self) -> [u8; 32] {
         self.view_pair.spend().compress().to_bytes()
     }
@@ -73,21 +63,10 @@ impl MoneroAccount {
         &self.view_pair
     }
 
-    /// `(major, minor)` as a mainnet address, as [`MoneroKeys::address`] derives it.
-    pub fn address(&self, major: u32, minor: u32) -> Result<String, MoneroError> {
-        self.keys.address(major, minor).map_err(|_| MoneroError::Internal {
-            context: "an address of this account does not encode",
-        })
+    pub fn address(&self, major: u32, minor: u32) -> String {
+        self.keys.address(major, minor)
     }
 
-    /// Recovers the account's spend scalar from `key`, the spend key behind `subaddress`.
-    /// That's `ks` at the primary address and `ks + m` anywhere else, so the offset comes
-    /// off first, and the result has to match this account's public spend key. Only the
-    /// key the caller supplied is ever signed with.
-    ///
-    /// `monero-ed25519` has no public basepoint multiplication, so `k G` comes from a
-    /// Pedersen commitment to zero with mask `k`, which is `k G + 0 H`.
-    #[expect(clippy::arithmetic_side_effects, reason = "ed25519 scalar arithmetic is total")]
     pub(crate) fn signing_key(
         &self,
         key: &Zeroizing<[u8; 32]>,
@@ -97,10 +76,12 @@ impl MoneroAccount {
         let scalar = match subaddress.index() {
             None => held,
             Some(index) => {
-                let offset = self.subaddress_offset(index)?;
+                let offset = self.subaddress_offset(index);
                 Zeroizing::new(Scalar::from(Scalar::into(*held) - Scalar::into(*offset)))
             }
         };
+        // monero-ed25519 has no public basepoint multiplication, and a commitment to zero
+        // with mask k is k G.
         let public = Commitment::new(*scalar, 0).commit().compress().to_bytes();
         if public != self.public_spend() {
             return Err(MoneroError::KeyNotOwner);
@@ -108,26 +89,19 @@ impl MoneroAccount {
         Ok(scalar)
     }
 
-    /// What a subaddress's spend key adds to the account's, as [`subaddress_secret`]
-    /// derives it.
-    fn subaddress_offset(&self, index: SubaddressIndex) -> Result<Zeroizing<Scalar>, MoneroError> {
+    fn subaddress_offset(&self, index: SubaddressIndex) -> Zeroizing<Scalar> {
         let offset = self
             .keys
             .with_view_bytes(|view| subaddress_secret(view, index.account(), index.address()));
-        Scalar::read(&mut offset.as_bytes().as_slice()).map(Zeroizing::new).map_err(|_| {
-            MoneroError::Internal { context: "a subaddress offset is not a reduced scalar" }
-        })
+        Zeroizing::new(
+            Scalar::read(&mut offset.as_bytes().as_slice())
+                .expect("the offset is a reduced scalar"),
+        )
     }
 
-    /// Computes an owned output's key image as `(ks + key_offset) Hp(P)`.
-    ///
-    /// Uses the hidden `monero-ed25519` conversions, since the crate has no public
-    /// arbitrary-point multiplication. Its version is pinned, and vectors check the
-    /// result against the library's signing path.
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "ed25519 scalar and point arithmetic is total"
-    )]
+    /// Uses `monero-ed25519`'s hidden conversions because it has no public point
+    /// multiplication. Its version is pinned, and vectors check this against its signing
+    /// path.
     pub fn key_image(&self, output: &WalletOutput) -> [u8; 32] {
         let input_key =
             Zeroizing::new(Scalar::into(*self.spend) + Scalar::into(output.key_offset()));
@@ -136,9 +110,6 @@ impl MoneroAccount {
     }
 }
 
-/// Every key [`MoneroKeys`] produces is already reduced, so a failure means the caller
-/// supplied something that isn't a Monero key. `what` is always a literal, so no
-/// fragment of a key can reach the message.
 fn read_scalar(bytes: &[u8; 32], what: &'static str) -> Result<Scalar, MoneroError> {
     Scalar::read(&mut bytes.as_slice()).map_err(|_| MoneroError::Key { what })
 }
@@ -177,15 +148,12 @@ mod tests {
     #[test]
     fn zero_zero_is_the_primary_address_and_everything_else_is_a_subaddress() {
         let account = account();
-        let address = |major, minor| account.address(major, minor).expect("an address");
-        assert!(address(0, 0).starts_with('4'));
-        assert!(address(0, 1).starts_with('8'));
-        assert!(address(1, 0).starts_with('8'));
-        assert_ne!(address(1, 0), address(0, 1));
+        assert!(account.address(0, 0).starts_with('4'));
+        assert!(account.address(0, 1).starts_with('8'));
+        assert!(account.address(1, 0).starts_with('8'));
+        assert_ne!(account.address(1, 0), account.address(0, 1));
     }
 
-    /// The scanner finds outputs through its own view pair, so it must watch exactly the
-    /// addresses the account hands out, wallet2's published ones included.
     #[test]
     fn the_scanner_watches_the_addresses_the_account_hands_out() {
         let vectors: AddressVectors =
@@ -197,12 +165,12 @@ mod tests {
             MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&spend)).expect("usable keys");
         let primary = account.view_pair().legacy_address(Network::Mainnet).to_string();
         assert_eq!(primary, vectors.primary);
-        assert_eq!(account.address(0, 0).expect("an address"), primary);
+        assert_eq!(account.address(0, 0), primary);
         for row in &vectors.rows {
             let index = SubaddressIndex::new(row.major, row.minor).expect("a subaddress index");
             let scanned = account.view_pair().subaddress(Network::Mainnet, index).to_string();
             assert_eq!(scanned, row.address, "({}, {})", row.major, row.minor);
-            assert_eq!(account.address(row.major, row.minor).expect("an address"), scanned);
+            assert_eq!(account.address(row.major, row.minor), scanned);
         }
     }
 
@@ -243,7 +211,7 @@ mod tests {
         let account = account();
         let keys = MoneroKeys::from_spend_bytes(&SPEND_KEY);
         let own = read_scalar(&SPEND_KEY, SPEND_NOT_REDUCED).expect("a reduced key");
-        for (major, minor) in [(0u32, 1u32), (1, 0), (2, 7)] {
+        for (major, minor) in [(0, 1), (1, 0), (2, 7)] {
             let held = keys.key_material_at(major, minor).with_bytes(|bytes| {
                 Zeroizing::new(<[u8; 32]>::try_from(bytes).expect("a 32-byte key"))
             });
@@ -259,7 +227,7 @@ mod tests {
             );
             assert!(
                 matches!(
-                    account.signing_key(&held, Subaddress::new(major, minor.saturating_add(1))),
+                    account.signing_key(&held, Subaddress::new(major, minor + 1)),
                     Err(MoneroError::KeyNotOwner)
                 ),
                 "({major}, {minor})'s key is not its neighbor's"

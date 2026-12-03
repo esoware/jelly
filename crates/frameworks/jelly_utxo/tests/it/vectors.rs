@@ -1,6 +1,5 @@
-//! Known-answer tests. Every expectation here comes from a published
-//! specification, from a chain's own constants, or from two independent
-//! implementations agreeing.
+//! Every expectation here comes from a published specification, a chain's own
+//! constants, or two independent implementations agreeing.
 
 use bitcoin::consensus::{Encodable as _, deserialize};
 use bitcoin::hashes::{Hash as _, HashEngine as _, sha256};
@@ -12,17 +11,17 @@ use jelly_utxo::{DustRule, UtxoParams, test_util::test_key};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::common::{BITCOIN, BITCOIN_CASH, DOGECOIN, Fallible, LITECOIN};
+use crate::common::{BITCOIN, BITCOIN_CASH, DOGECOIN, LITECOIN};
 
 const BIP341: &str = include_str!("../vectors/bip341.json");
 const DUST: &str = include_str!("../vectors/dust.json");
 
-fn load<T: DeserializeOwned>(text: &str) -> Fallible<T> {
-    Ok(serde_json::from_str(text)?)
+fn load<T: DeserializeOwned>(text: &str) -> T {
+    serde_json::from_str(text).expect("the vector file parses")
 }
 
-fn bytes(text: &str) -> Fallible<Vec<u8>> {
-    Ok(hex::decode(text)?)
+fn bytes(text: &str) -> Vec<u8> {
+    hex::decode(text).expect("a vector field is hex")
 }
 
 fn params_of(name: &str) -> Option<UtxoParams> {
@@ -35,23 +34,20 @@ fn params_of(name: &str) -> Option<UtxoParams> {
     }
 }
 
-/// One script of each standard form, from the Bitcoin fixture key where a key
-/// produces one. A script's bytes are the same on every chain.
-fn scripts() -> Fallible<Vec<(&'static str, ScriptBuf)>> {
+fn scripts() -> Vec<(&'static str, ScriptBuf)> {
     let mut scripts = Vec::new();
     for (name, kind) in [
         ("p2pkh", ScriptKind::P2pkh),
         ("p2sh", ScriptKind::P2shP2wpkh),
         ("p2wpkh", ScriptKind::P2wpkh),
     ] {
-        scripts.push((name, test_key(&BITCOIN, kind, 1)?.script_pubkey()));
+        scripts.push((name, test_key(&BITCOIN, kind, 1).script_pubkey()));
     }
     scripts.push(("p2wsh", ScriptBuf::new_p2wsh(&WScriptHash::hash(&[0x51]))));
-    scripts.push(("p2tr", test_key(&BITCOIN, ScriptKind::P2tr, 1)?.script_pubkey()));
-    Ok(scripts)
+    scripts.push(("p2tr", test_key(&BITCOIN, ScriptKind::P2tr, 1).script_pubkey()));
+    scripts
 }
 
-/// Bitcoin Cash's 32-byte script hash form, which no other chain has.
 fn p2sh32() -> ScriptBuf {
     ScriptBuf::builder()
         .push_opcode(OP_HASH256)
@@ -85,34 +81,34 @@ mod bip341 {
         script_pubkey: String,
     }
 
-    fn prevouts(case: &Case) -> Fallible<Vec<TxOut>> {
+    fn prevouts(case: &Case) -> Vec<TxOut> {
         case.prevouts
             .iter()
-            .map(|prevout| {
-                Ok(TxOut {
-                    value: BtcAmount::from_sat(prevout.value),
-                    script_pubkey: ScriptBuf::from(bytes(&prevout.script_pubkey)?),
-                })
+            .map(|prevout| TxOut {
+                value: BtcAmount::from_sat(prevout.value),
+                script_pubkey: ScriptBuf::from(bytes(&prevout.script_pubkey)),
             })
             .collect()
     }
 
-    /// The BIP-341 signature message written from the specification, so the
-    /// pinned digest is two independent implementations agreeing.
+    const WRITES: &str = "a hash engine never fails to write";
+
+    /// Written from the BIP-341 specification, so the pinned digest is two independent
+    /// implementations agreeing.
     fn sig_msg(tx: &Transaction, prevouts: &[TxOut], index: usize) -> [u8; 32] {
         let mut sha_prevouts = sha256::Hash::engine();
         let mut sha_amounts = sha256::Hash::engine();
         let mut sha_scripts = sha256::Hash::engine();
         let mut sha_sequences = sha256::Hash::engine();
         for (txin, previous) in tx.input.iter().zip(prevouts) {
-            let _ = txin.previous_output.consensus_encode(&mut sha_prevouts);
-            let _ = previous.value.consensus_encode(&mut sha_amounts);
-            let _ = previous.script_pubkey.consensus_encode(&mut sha_scripts);
-            let _ = txin.sequence.consensus_encode(&mut sha_sequences);
+            txin.previous_output.consensus_encode(&mut sha_prevouts).expect(WRITES);
+            previous.value.consensus_encode(&mut sha_amounts).expect(WRITES);
+            previous.script_pubkey.consensus_encode(&mut sha_scripts).expect(WRITES);
+            txin.sequence.consensus_encode(&mut sha_sequences).expect(WRITES);
         }
         let mut sha_outputs = sha256::Hash::engine();
         for txout in &tx.output {
-            let _ = txout.consensus_encode(&mut sha_outputs);
+            txout.consensus_encode(&mut sha_outputs).expect(WRITES);
         }
 
         let mut message: Vec<u8> = Vec::new();
@@ -126,7 +122,9 @@ mod bip341 {
         message.extend_from_slice(&sha256::Hash::from_engine(sha_sequences).to_byte_array());
         message.extend_from_slice(&sha256::Hash::from_engine(sha_outputs).to_byte_array());
         message.push(0x00);
-        message.extend_from_slice(&u32::try_from(index).unwrap_or_default().to_le_bytes());
+        message.extend_from_slice(
+            &u32::try_from(index).expect("an input index fits in a u32").to_le_bytes(),
+        );
 
         let tag = sha256::Hash::hash(b"TapSighash").to_byte_array();
         let mut engine = sha256::Hash::engine();
@@ -138,11 +136,11 @@ mod bip341 {
 
     #[test]
     fn the_key_path_sighash_agrees_with_an_independent_implementation() {
-        let file: File = load(BIP341).unwrap();
+        let file: File = load(BIP341);
         assert_eq!(file.cases.len(), 1);
         for case in &file.cases {
-            let tx: Transaction = deserialize(&bytes(&case.unsigned_tx).unwrap()).unwrap();
-            let prevouts = prevouts(case).unwrap();
+            let tx: Transaction = deserialize(&bytes(&case.unsigned_tx)).unwrap();
+            let prevouts = prevouts(case);
             let mut cache = SighashCache::new(&tx);
             let sighash = cache
                 .taproot_key_spend_signature_hash(
@@ -186,13 +184,13 @@ mod dust {
         value: u64,
     }
 
-    /// Litecoin's thresholds are ten times Bitcoin's, and `Script::minimal_non_dust`
-    /// would give Bitcoin's on both, so the rule has to come from the table.
+    /// `Script::minimal_non_dust` gives Bitcoin's threshold on both chains, so the rule
+    /// has to come from the table.
     #[test]
     fn the_dust_table_matches_every_chain() {
-        let file: File = load(DUST).unwrap();
+        let file: File = load(DUST);
         assert_eq!(file.chains.len(), 4);
-        let mut scripts = scripts().unwrap();
+        let mut scripts = scripts();
         scripts.push(("p2sh32", p2sh32()));
         for chain in &file.chains {
             let params = params_of(&chain.id).expect("a chain the fixtures know");
@@ -230,11 +228,9 @@ mod dust {
         }
     }
 
-    /// The recorded figures checked against each other and against the bitcoin
-    /// crate's own default rate, rather than against the tables.
     #[test]
     fn the_dust_thresholds_are_each_cores_own_and_litecoins_are_ten_times_bitcoins() {
-        let file: File = load(DUST).unwrap();
+        let file: File = load(DUST);
         let chain = |id: &str| file.chains.iter().find(|chain| chain.id == id);
         let bitcoin = chain("bitcoin").expect("the bitcoin row");
         let litecoin = chain("litecoin").expect("the litecoin row");
@@ -243,7 +239,7 @@ mod dust {
             bitcoin.dust_relay_sat_per_kwu.map(|rate| rate * 10)
         );
 
-        let scripts = scripts().unwrap();
+        let scripts = scripts();
         assert_eq!(bitcoin.thresholds.len(), 5);
         assert_eq!(litecoin.thresholds.len(), bitcoin.thresholds.len());
         for (on_bitcoin, on_litecoin) in bitcoin.thresholds.iter().zip(&litecoin.thresholds) {
@@ -267,11 +263,9 @@ mod dust {
 mod addresses {
     use super::*;
 
-    /// On Bitcoin, script to address is checked against `bitcoin::Address`, a
-    /// separate implementation of BIP-173, BIP-350, and `Base58Check`.
     #[test]
     fn bitcoin_renders_every_standard_script_the_way_the_bitcoin_crate_does() {
-        for (name, script) in scripts().unwrap() {
+        for (name, script) in scripts() {
             let expected =
                 bitcoin::Address::from_script(script.as_script(), Network::Bitcoin).unwrap();
             assert_eq!(
@@ -282,11 +276,9 @@ mod addresses {
         }
     }
 
-    /// On Litecoin the cross-check is the codec, so a rendered address has to
-    /// decode back to its script.
     #[test]
     fn litecoin_renders_every_script_its_own_codec_can_read_back() {
-        for (name, script) in scripts().unwrap() {
+        for (name, script) in scripts() {
             let rendered = LITECOIN.address_of(script.as_script()).ok_or(name).unwrap();
             assert_eq!(LITECOIN.script_pubkey(&rendered).unwrap(), script, "{name}: {rendered}");
         }
@@ -308,7 +300,6 @@ mod addresses {
         ];
         for (params, name, prefix) in cases {
             let script = scripts()
-                .unwrap()
                 .into_iter()
                 .find(|(entry, _)| *entry == name)
                 .map(|(_, script)| script)
@@ -319,12 +310,9 @@ mod addresses {
         }
     }
 
-    /// Neither chain has segregated witness, so a witness program is no address of
-    /// theirs, and each writes its own legacy forms. Only Bitcoin Cash has the
-    /// 32-byte script hash.
     #[test]
     fn the_chains_without_segwit_render_their_own_forms_and_no_witness_program() {
-        let scripts = scripts().unwrap();
+        let scripts = scripts();
         let script = |name: &str| {
             scripts.iter().find(|(entry, _)| *entry == name).map(|(_, script)| script.clone())
         };

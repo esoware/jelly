@@ -24,6 +24,5 @@ fn the_passphrase_is_nfkd_normalized() {
         "af8bbd2566df7b69d926f2b09dfdbd75db6c994a3399b2cc65f928d63e3fd4e6\
          1218ee0d15f8c810be4d45e66d47b43c15a5cc753976b1666912377ff7ae9818"
     );
-    // A compatibility character decomposes to its ASCII expansion.
     assert_eq!(seed_hex(&mnemonic, "\u{ff21}"), seed_hex(&mnemonic, "A"));
 }

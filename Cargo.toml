@@ -20,9 +20,8 @@ members = [
 [workspace.package]
 version      = "0.1.0"
 edition      = "2024"
-rust-version = "1.99.0"
+rust-version = "1.100.1"
 license      = "MIT"
-publish      = false
 
 [workspace.dependencies]
 jelly_core             = { path = "crates/jelly_core" }
@@ -94,8 +93,7 @@ percent-encoding = "2.3.2"
 
 unicode-normalization = { version = "0.1.25", default-features = false, features = ["std"] }
 
-# No std or alloc, which compiles out the normalizers that don't wipe and the Vec-returning
-# to_entropy. No rand either, since entropy comes from jelly_core::random_fill.
+# Without std or alloc, the normalizers that don't wipe and the Vec-returning to_entropy compile out.
 bip39     = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 bitcoin   = { version = "0.32.102", default-features = false, features = ["std", "serde"] }
 secp256k1 = { version = "0.29.1", default-features = false, features = ["std", "recovery"] }
@@ -104,8 +102,7 @@ reqwest       = { version = "0.13.5", default-features = false, features = ["htt
 rustls        = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls  = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 webpki-roots  = "1.0.9"
-# Protocol only, with no TLS or connector. jelly_net dials the socket itself, so websockets
-# go through its TLS stack and egress policy.
+# No TLS or connector. jelly_net dials the socket, so websockets use its TLS stack and egress policy.
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 futures-util      = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 
@@ -113,13 +110,10 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 tempfile = "3.27.0"
 keyring  = { version = "4.2.0", default-features = false, features = ["v1"] }
 
-# Consensus types, the ABI codec, and primitives only. jelly_net makes the HTTP calls and
-# jelly_keypair signs, so alloy's transport, provider, and signer stacks stay off.
 alloy = { version = "2.5.0", default-features = false, features = [
     "std", "serde", "rlp", "consensus", "eips", "sol-types",
 ] }
-# For jelly_tron and jelly_keypair's tests, which need no consensus types. Keep them on the
-# alloy-core release the umbrella resolves so the tree holds one copy of each.
+# Keep on the alloy-core release that alloy resolves, so the tree holds one copy.
 alloy-primitives = { version = "1.7.3", default-features = false, features = ["std"] }
 alloy-sol-types  = { version = "1.7.3", default-features = false, features = ["std"] }
 
@@ -154,9 +148,7 @@ prost-types = "0.14.4"
 prost-build = "0.14.4"
 protox      = "0.9.1"
 
-# monero-daemon-rpc is generic over HttpTransport, so jelly_monero reaches monerod through
-# jelly_net's shared client. monero-simple-request-rpc stays out because its HTTPS client
-# trusts the platform root store.
+# monero-simple-request-rpc stays out because its HTTPS client trusts the platform root store.
 monero-wallet     = "=0.2.0"
 monero-interface  = "=0.2.0"
 monero-address    = "=0.1.0"
@@ -164,23 +156,22 @@ monero-daemon-rpc = "=0.2.0"
 rand_core_06      = { package = "rand_core", version = "0.6.4", features = ["getrandom"] }
 curve25519-dalek  = { version = "5.0.0", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
 monero-ed25519    = { version = "=0.1.0", default-features = false, features = ["std"] }
-# monero-oxide publishes monero-seed only from its wallet utilities repository, and the
-# crates.io name is an empty placeholder. This rev shares curve25519-dalek 4, zeroize, and
-# rand_core 0.6 with monero-wallet.
+# The crates.io monero-seed is an empty placeholder. This rev matches monero-wallet's
+# curve25519-dalek 4 and rand_core 0.6.
 monero-seed       = { git = "https://github.com/monero-oxide/monero-wallet-util", rev = "011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1" }
 
-tauri                         = "2.12.1"
-tauri-build                   = "2.7.1"
+tauri                         = "2.13.0"
+tauri-build                   = "2.8.0"
 tauri-plugin-clipboard-manager = "2.5.0"
-tauri-plugin-opener            = "2.7.0"
+tauri-plugin-opener            = "2.7.3"
 tauri-plugin-prevent-default  = "6.0.1"
-tauri-plugin-single-instance  = "2.5.2"
+tauri-plugin-single-instance  = "2.5.5"
 specta                        = { version = "=2.0.0-rc.25", features = ["derive"] }
 specta-typescript             = "=0.0.12"
 tauri-specta                  = { version = "=2.0.0-rc.25", features = ["derive", "typescript"] }
 windows-version               = "0.1.7"
 raw-window-handle             = { version = "0.6.2", features = ["std"] }
-# Same version as tauri's, so the webview controller tauri hands out has the same type.
+# Must match tauri's, or the webview controller tauri hands out is a different type.
 webview2-com                  = "0.39.1"
 windows                       = { version = "0.62.2", features = [
     "Foundation", "System", "UI_Composition", "UI_Composition_Desktop", "UI_ViewManagement",
@@ -191,108 +182,118 @@ windows-numerics              = "0.3.1"
 
 proptest = "1.11.0"
 
-# crates/jelly_win32/Cargo.toml repeats these tables, so keep it in step with them.
+# Warn, not deny. `just lint` and `cargo doc` deny warnings through `build.warnings`, so a
+# mid-edit build still runs.
 [workspace.lints.rust]
-# Every lint rustc turns on by default fails the build. The allow-by-default lints have
-# no group, so the ones this workspace wants are named one by one.
-warnings         = { level = "deny", priority = -1 }
-rust_2018_idioms = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
 
-ambiguous_negative_literals   = "deny"
-closure_returning_async_block = "deny"
-deprecated_in_future          = "deny"
-impl_trait_redundant_captures = "deny"
-macro_use_extern_crate        = "deny"
-meta_variable_misuse          = "deny"
-missing_debug_implementations = "deny"
-non_ascii_idents              = "deny"
-raw_borrows_via_references    = "deny"
-redundant_imports             = "deny"
-redundant_lifetimes           = "deny"
-trivial_numeric_casts         = "deny"
-unit_bindings                 = "deny"
-unnameable_types              = "deny"
-unreachable_pub               = "deny"
-unsafe_code                   = "forbid"
-unused_import_braces          = "deny"
-unused_lifetimes              = "deny"
-unused_macro_rules            = "deny"
-unused_qualifications         = "deny"
+ambiguous_negative_literals   = "warn"
+closure_returning_async_block = "warn"
+deprecated_in_future          = "warn"
+ffi_unwind_calls              = "warn"
+impl_trait_redundant_captures = "warn"
+macro_use_extern_crate        = "warn"
+meta_variable_misuse          = "warn"
+missing_debug_implementations = "warn"
+non_ascii_idents              = "warn"
+raw_borrows_via_references    = "warn"
+redundant_imports             = "warn"
+redundant_lifetimes           = "warn"
+single_use_lifetimes          = "warn"
+trivial_numeric_casts         = "warn"
+unit_bindings                 = "warn"
+unnameable_types              = "warn"
+unreachable_pub               = "warn"
+unsafe_code                   = "warn"
+unused_import_braces          = "warn"
+unused_lifetimes              = "warn"
+unused_macro_rules            = "warn"
+unused_qualifications         = "warn"
 
 [workspace.lints.clippy]
-all         = { level = "deny", priority = -1 }
-cargo       = { level = "deny", priority = -1 }
-nursery     = { level = "deny", priority = -1 }
-pedantic    = { level = "deny", priority = -1 }
-restriction = { level = "deny", priority = -1 }
+cargo    = { level = "warn", priority = -1 }
+nursery  = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
 
-alloc_instead_of_core             = "allow"
-arbitrary_source_item_ordering    = "allow"
-# assert_is_empty rewrites `assert!(x.is_empty())` as `assert_eq!(x, [] as [T; 0])`, which
-# the denied as_conversions and absolute_paths lints then reject.
-assert_is_empty                   = "allow"
-big_endian_bytes                  = "allow"
-# The restriction group is on wholesale with exceptions below, which this lint forbids.
-blanket_clippy_restriction_lints  = "allow"
-cognitive_complexity              = "allow"
-create_dir                        = "allow"
-decimal_literal_representation    = "allow"
-default_numeric_fallback          = "allow"
-default_union_representation      = "allow"
-definition_in_module_root         = "allow"
-disallowed_script_idents          = "allow"
-else_if_without_else              = "allow"
-exhaustive_enums                  = "allow"
-exhaustive_structs                = "allow"
-field_scoped_visibility_modifiers = "allow"
-implicit_return                   = "allow"
-impl_trait_in_params              = "allow"
-inline_asm_x86_att_syntax         = "allow"
-inline_asm_x86_intel_syntax       = "allow"
-inline_modules                    = "allow"
-inline_trait_bounds               = "allow"
-integer_division_remainder_used   = "allow"
-let_underscore_must_use           = "allow"
-let_underscore_untyped            = "allow"
-little_endian_bytes               = "allow"
-map_err_ignore                    = "allow"
-min_ident_chars                   = "allow"
-missing_asserts_for_indexing      = "allow"
-missing_docs_in_private_items     = "allow"
-missing_errors_doc                = "allow"
-missing_inline_in_public_items    = "allow"
-missing_panics_doc                = "allow"
-missing_trait_methods             = "allow"
-module_name_repetitions           = "allow"
-multiple_crate_versions           = "allow"
-multiple_inherent_impl            = "allow"
-must_use_candidate                = "allow"
-mutex_atomic                      = "allow"
-mutex_integer                     = "allow"
-option_if_let_else                = "allow"
-pattern_type_mismatch             = "allow"
-pub_use                           = "allow"
-pub_with_shorthand                = "allow"
-question_mark_used                = "allow"
-rc_mutex                          = "allow"
-# redundant_pub_crate asks for `pub` on items in private modules, which the denied
-# unreachable_pub rejects. No spelling satisfies both, so the clippy side is off.
-redundant_pub_crate               = "allow"
-ref_patterns                      = "allow"
-rest_pattern_accessible_field     = "allow"
-self_named_module_files           = "allow"
-semicolon_outside_block           = "allow"
-shadow_reuse                      = "allow"
-shadow_same                       = "allow"
-shadow_unrelated                  = "allow"
-significant_drop_tightening       = "allow"
-similar_names                     = "allow"
-single_call_fn                    = "allow"
-single_char_lifetime_names        = "allow"
-std_instead_of_alloc              = "allow"
-std_instead_of_core               = "allow"
-tests_outside_test_module         = "allow"
-unseparated_literal_suffix        = "allow"
+multiple_crate_versions = "allow"
+# `#[must_use]` goes only where dropping the result is a bug.
+must_use_candidate = "allow"
+# Its fix spells the empty value as `[] as [T; 0]`.
+assert_is_empty = "allow"
+similar_names = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+struct_excessive_bools = "allow"
+too_many_lines = "allow"
+# Clippy documents both fixes as sometimes worse.
+option_if_let_else          = "allow"
+significant_drop_tightening = "allow"
+# Asks for `pub` in private modules, which unreachable_pub rejects.
+redundant_pub_crate = "allow"
+
+# Restriction lints, added one at a time. Each flags a real problem and its fix is never worse
+# code. Lints that pick between equal spellings, or swap a clear panic or plain arithmetic for a
+# workaround, stay off.
+allow_attributes                     = "warn"
+allow_attributes_without_reason      = "warn"
+as_pointer_underscore                = "warn"
+as_underscore                        = "warn"
+assertions_on_result_states          = "warn"
+cfg_not_test                         = "warn"
+clone_on_ref_ptr                     = "warn"
+dbg_macro                            = "warn"
+default_union_representation         = "warn"
+empty_drop                           = "warn"
+empty_enum_variants_with_brackets    = "warn"
+empty_structs_with_brackets          = "warn"
+error_impl_error                     = "warn"
+exit                                 = "warn"
+filetype_is_file                     = "warn"
+float_arithmetic                     = "warn"
+float_cmp_const                      = "warn"
+fn_to_numeric_cast_any               = "warn"
+get_unwrap                           = "warn"
+host_endian_bytes                    = "warn"
+infinite_loop                        = "warn"
+iter_over_hash_type                  = "warn"
+large_include_file                   = "warn"
+lossy_float_literal                  = "warn"
+map_with_unused_argument_over_ranges = "warn"
+mem_forget                           = "warn"
+missing_assert_message               = "warn"
+mixed_read_write_in_expression       = "warn"
+mod_module_files                     = "warn"
+multiple_unsafe_ops_per_block        = "warn"
+needless_raw_strings                 = "warn"
+non_ascii_literal                    = "warn"
+non_zero_suggestions                 = "warn"
+pathbuf_init_then_push               = "warn"
+pointer_format                       = "warn"
+precedence_bits                      = "warn"
+print_stderr                         = "warn"
+print_stdout                         = "warn"
+rc_buffer                            = "warn"
+redundant_test_prefix                = "warn"
+redundant_type_annotations           = "warn"
+renamed_function_params              = "warn"
+rest_pat_in_fully_bound_structs      = "warn"
+same_name_method                     = "warn"
+string_lit_chars_any                 = "warn"
+suspicious_xor_used_as_pow           = "warn"
+todo                                 = "warn"
+try_err                              = "warn"
+undocumented_unsafe_blocks           = "warn"
+unimplemented                        = "warn"
+unnecessary_rest_pattern             = "warn"
+unnecessary_safety_comment           = "warn"
+unnecessary_safety_doc               = "warn"
+unnecessary_self_imports             = "warn"
+unneeded_field_pattern               = "warn"
+unused_result_ok                     = "warn"
+unwrap_used                          = "warn"
+use_debug                            = "warn"
+verbose_file_reads                   = "warn"
+wildcard_enum_match_arm              = "warn"
 
 [profile.dev]
 opt-level = 0

@@ -1,4 +1,3 @@
-use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,9 +10,7 @@ use tempfile::TempDir;
 
 pub(crate) const DB_FILE: &str = "jelly.sqlite";
 
-pub(crate) type Fallible<T> = Result<T, Box<dyn Error + Send + Sync>>;
-
-/// A real temp-dir file, so every test exercises the shipped pragmas.
+/// A real file, so tests run the shipped pragmas.
 #[derive(Debug)]
 pub(crate) struct Harness {
     pub(crate) store: Store,
@@ -24,16 +21,14 @@ pub(crate) struct Harness {
     scratch: TempDir,
 }
 
-pub(crate) async fn harness() -> Fallible<Harness> {
-    let scratch = tempfile::tempdir()?;
+pub(crate) async fn harness() -> Harness {
+    let scratch = tempfile::tempdir().expect("a temp dir");
     let directory = scratch.path().to_path_buf();
     let clock = Arc::new(FakeClock::default());
-    let (store, recovered) = open_in(&directory, &clock).await?;
-    Ok(Harness { store, clock, recovered, directory, scratch })
+    let (store, recovered) = open_in(&directory, &clock).await.expect("a fresh store opens");
+    Harness { store, clock, recovered, directory, scratch }
 }
 
-/// The store is closed but the temp directory stays alive, so a test can inspect or
-/// damage the file before reopening it.
 #[derive(Debug)]
 pub(crate) struct Closed {
     pub(crate) clock: Arc<FakeClock>,
@@ -42,18 +37,18 @@ pub(crate) struct Closed {
 }
 
 impl Harness {
-    pub(crate) async fn close(self) -> Fallible<Closed> {
+    pub(crate) async fn close(self) -> Closed {
         let Self { store, clock, directory, scratch, .. } = self;
-        store.close().await?;
-        Ok(Closed { clock, directory, scratch })
+        store.close().await.expect("the store closes");
+        Closed { clock, directory, scratch }
     }
 }
 
 impl Closed {
-    pub(crate) async fn open(self) -> Fallible<Harness> {
+    pub(crate) async fn open(self) -> Harness {
         let Self { clock, directory, scratch } = self;
-        let (store, recovered) = open_in(&directory, &clock).await?;
-        Ok(Harness { store, clock, recovered, directory, scratch })
+        let (store, recovered) = open_in(&directory, &clock).await.expect("the store reopens");
+        Harness { store, clock, recovered, directory, scratch }
     }
 }
 
@@ -89,8 +84,8 @@ pub(crate) fn new_address(wallet_id: i64, chain: ChainId, address: &str) -> NewA
     }
 }
 
-pub(crate) async fn wallet(store: &Store, name: &str) -> Fallible<WalletRow> {
-    Ok(store.create_wallet(new_wallet(name)).await?)
+pub(crate) async fn wallet(store: &Store, name: &str) -> WalletRow {
+    store.create_wallet(new_wallet(name)).await.expect("the wallet is created")
 }
 
 pub(crate) async fn address(
@@ -98,12 +93,13 @@ pub(crate) async fn address(
     wallet_id: i64,
     chain: ChainId,
     address: &str,
-) -> Fallible<AddressRow> {
-    Ok(store.insert_address(new_address(wallet_id, chain, address)).await?)
+) -> AddressRow {
+    store
+        .insert_address(new_address(wallet_id, chain, address))
+        .await
+        .expect("the address is added")
 }
 
-/// A timestamp makes the record mined. Without one it's pending, and the file orders it by
-/// when it was first stored.
 pub(crate) fn record(address_id: i64, txid: &str, timestamp: Option<i64>) -> TxRecord {
     let builder = TxRecord::builder(
         AssetId::Native(ChainId::Bitcoin),
@@ -118,11 +114,10 @@ pub(crate) fn record(address_id: i64, txid: &str, timestamp: Option<i64>) -> TxR
     }
 }
 
-pub(crate) async fn scan(
-    store: &Store,
-    address_id: i64,
-    stream: ScanStream,
-) -> Fallible<Option<Vec<u8>>> {
-    let rows = store.load_scans(vec![CursorScope::Address(address_id)], vec![stream]).await?;
-    Ok(rows.first().map(|row| row.cursor.with_bytes(<[u8]>::to_vec)))
+pub(crate) async fn scan(store: &Store, address_id: i64, stream: ScanStream) -> Option<Vec<u8>> {
+    let rows = store
+        .load_scans(vec![CursorScope::Address(address_id)], vec![stream])
+        .await
+        .expect("the scans load");
+    rows.first().map(|row| row.cursor.with_bytes(<[u8]>::to_vec))
 }

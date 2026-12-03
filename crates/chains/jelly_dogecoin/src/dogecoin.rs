@@ -11,12 +11,8 @@ use jelly_utxo::{
     WifFormat,
 };
 
-/// A hundred-millionth of a dogecoin is a koinu, and without segwit a rate per virtual
-/// byte is a rate per byte.
 const FEE_RATE_UNIT: &str = "koinu/B";
 
-/// Without segwit, P2PKH is the only single-key script. The one fee level pays a fixed
-/// rate, so there's no fee service to read.
 pub const SPEC: ChainSpec = ChainSpec {
     chain: ChainId::Dogecoin,
     slip44: 3,
@@ -47,7 +43,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     needs_account_key: false,
 };
 
-/// P2PKH renders as `D`, and P2SH as `9` or `A`.
 const CODEC: UtxoCodec = UtxoCodec {
     chain: SPEC.chain,
     segwit_hrp: None,
@@ -56,9 +51,8 @@ const CODEC: UtxoCodec = UtxoCodec {
 
 /// Rates are per kwu, from Dogecoin Core 1.14.6's fee recommendation.
 ///
-/// The recommended 0.01 DOGE/kB, which the reference wallet pays and miners include at by
-/// default, is 1000 koinu per byte, or 250000 per kwu. Nodes relay down to a tenth of that,
-/// and a replacement has to add a tenth of the relay floor.
+/// The reference wallet pays 0.01 DOGE/kB and miners include at it by default. Nodes relay down to
+/// a tenth of that, and a replacement must add a tenth of the relay floor.
 pub const PARAMS: UtxoParams = UtxoParams {
     chain: SPEC.chain,
     codec: &CODEC,
@@ -70,18 +64,15 @@ pub const PARAMS: UtxoParams = UtxoParams {
         0x56, 0x91,
     ],
     checkpoint: None,
-    // Merge-mined with Litecoin since block 371337.
     is_merge_mined: true,
     has_segwit: false,
     scan_stream: ScanStream::DogecoinElectrumStatus,
     // Dogecoin Core's 0.01 DOGE soft dust limit. An output below it costs that much
-    // again in fee, and one below 0.001 DOGE isn't relayed at all, so the reference
-    // wallet never writes one.
+    // again in fee, so the reference wallet never writes one.
     dust: DustRule::Fixed(Amount::from_base_units(1_000_000)),
     min_relay_fee: FeeRate::from_sat_per_kwu(25_000),
     incremental_relay_fee: FeeRate::from_sat_per_kwu(2_500),
-    // `MAX_MONEY`, ten billion DOGE, bounds one transaction's outputs. Dogecoin has
-    // no supply cap.
+    // `MAX_MONEY` bounds one transaction's outputs. Dogecoin has no supply cap.
     max_money: Amount::from_base_units(10_000_000_000 * 100_000_000),
     max_standard_weight: Weight::from_wu(400_000),
     min_tx_fee: FeeRate::from_sat_per_kwu(250_000),
@@ -98,20 +89,17 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // `COINBASE_MATURITY` has been 240 since block 145000.
     coinbase_maturity: 240,
     pegout_maturity: 0,
-    // Dogecoin's version bytes are its own, so every address form is unambiguous.
     address_notes: &[],
     address_refusals: &[],
     // Dogecoin Core's `-maxtxfee` default of 100 DOGE.
     fee_ceiling: Amount::from_base_units(10_000_000_000),
-    // The one fee level pays the recommended rate, so that's what spending change
-    // later costs.
     long_term_fee_rate: FeeRate::from_sat_per_kwu(250_000),
 };
 
 pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     spec: &SPEC,
     params: &PARAMS,
-    // No segwit, so Electrum never wrote a script type into this version byte.
+    // Without segwit, Electrum never wrote a script type into this byte.
     wif: WifFormat { version: 0x9e, has_script_offsets: false, name: "Dogecoin WIF key" },
     is_scheme_prefix: false,
     default_endpoints: include_str!("../endpoints.json"),

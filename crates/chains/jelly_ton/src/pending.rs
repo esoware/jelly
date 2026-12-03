@@ -6,8 +6,6 @@ use crate::error::TonError;
 use crate::state::{Stage, States};
 use crate::watched::Watched;
 
-/// Resends the payment `entry` holds, if it was sent, until the node's time passes its
-/// expiry. After that the hold is released, and a sent payment is reported as failed.
 pub(crate) async fn follow(
     client: &TonClient,
     states: &States,
@@ -20,7 +18,7 @@ pub(crate) async fn follow(
     };
     if sync_utime > pending.payment.valid_until {
         if let Stage::Sent(signed) = &pending.stage {
-            // A message that expired was never executed, so it charged no fee.
+            // An expired external message never executed, so it charged no fee.
             let record = TxRecord::builder(
                 pending.payment.asset(),
                 entry.address_id,
@@ -37,8 +35,6 @@ pub(crate) async fn follow(
         states.settle(entry.address_id).await?;
     } else if let Stage::Sent(signed) = &pending.stage {
         states.persist_sent(entry.address_id, &pending.payment, signed).await?;
-        // A rebroadcast is best effort, because the send stays tracked until it settles or
-        // expires.
         let _ = client.broadcast(&signed.boc).await;
     }
     Ok(())

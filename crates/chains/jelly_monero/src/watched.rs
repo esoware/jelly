@@ -4,8 +4,6 @@ use jelly_core::{KeySource, WatchedAddress};
 
 use crate::subaddress::Subaddress;
 
-/// The watch set indexed both ways, because a pass walks it by subaddress and a
-/// send looks it up by address id.
 #[derive(Debug, Default)]
 pub(crate) struct Watched {
     by_subaddress: BTreeMap<Subaddress, i64>,
@@ -31,7 +29,7 @@ impl Watched {
         self.by_subaddress.len()
     }
 
-    /// Every watched address with its subaddress, lowest subaddress first.
+    /// Lowest subaddress first.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (Subaddress, i64)> {
         self.by_subaddress.iter().map(|(&subaddress, &address_id)| (subaddress, address_id))
     }
@@ -48,11 +46,8 @@ impl Watched {
         self.by_subaddress.get(&subaddress).copied()
     }
 
-    /// Which watched address an outgoing transaction is filed under.
-    ///
-    /// Monero spends within an account and returns change to it, so the account is
-    /// the unit. The subaddress the send was made from wins when watched, then the
-    /// account's primary address, then the lowest watched address in that account.
+    /// Monero spends within an account and returns change to it, so the account is the
+    /// unit.
     pub(crate) fn attribute(&self, subaddress: Subaddress) -> Option<i64> {
         self.address_id_of(subaddress)
             .or_else(|| self.address_id_of(subaddress.account_primary()))

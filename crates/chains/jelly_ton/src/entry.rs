@@ -63,12 +63,11 @@ impl ChainEntry for TonEntry {
     }
 
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        // The codec accepts a `ton://transfer/` request too, because its comment is often how
-        // the recipient identifies the payment.
+        // The codec reads the whole `ton://transfer/` request, whose comment often identifies
+        // the payment.
         CODEC.validate(value)
     }
 
-    /// Keeps the whole request, because the adapter reads its comment.
     fn payment_target(&self, value: &str) -> Result<String, AddressError> {
         CODEC.validate(value)?;
         Ok(value.trim().to_owned())
@@ -77,7 +76,7 @@ impl ChainEntry for TonEntry {
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
         let script = script.ok_or(KeyError::internal("script kind unresolved"))?;
         let pubkey = Ed25519Key::from_key_material(key)?.public_bytes();
-        wallet_address(&pubkey, Version::try_from(script)?)
+        Ok(wallet_address(&pubkey, Version::try_from(script)?))
     }
 
     fn recognize_key(&self, input: &str) -> Option<&'static str> {
@@ -88,7 +87,6 @@ impl ChainEntry for TonEntry {
         }
     }
 
-    /// A phrase is read as a TON mnemonic, with `password` as the mnemonic's password.
     fn import_key(
         &self,
         input: &str,

@@ -1,6 +1,3 @@
-//! Deterministic test helpers behind `test-util`. Enable this feature only in dev
-//! dependencies.
-
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::mem::take;
@@ -48,10 +45,8 @@ pub fn assert_redacted(what: &str, input: &str, error: &(impl fmt::Display + fmt
 
 #[track_caller]
 pub fn assert_rejected_without_leak<T>(what: &str, input: &str, result: Result<T, KeyError>) {
-    assert!(result.is_err(), "{what}: expected a rejection");
-    if let Err(error) = result {
-        assert_redacted(what, input, &error);
-    }
+    let Err(error) = result else { panic!("{what}: expected a rejection") };
+    assert_redacted(what, input, &error);
 }
 
 pub fn records(events: &[WalletEvent]) -> Vec<TxRecord> {
@@ -63,7 +58,6 @@ pub fn records(events: &[WalletEvent]) -> Vec<TxRecord> {
         .collect()
 }
 
-/// A clock that only moves when a test moves it.
 #[derive(Debug)]
 pub struct FakeClock {
     unix_millis: AtomicU64,
@@ -78,14 +72,12 @@ impl FakeClock {
         Self { unix_millis: AtomicU64::new(unix_millis), elapsed_millis: AtomicU64::new(0) }
     }
 
-    /// Moves both the wall clock and the monotonic reading forward.
     pub fn advance(&self, by: Duration) {
         let millis = duration_millis(by);
         self.unix_millis.fetch_add(millis, Ordering::SeqCst);
         self.elapsed_millis.fetch_add(millis, Ordering::SeqCst);
     }
 
-    /// Moves the wall clock alone, as a clock adjustment would.
     pub fn set_unix_millis(&self, unix_millis: u64) {
         self.unix_millis.store(unix_millis, Ordering::SeqCst);
     }
@@ -107,7 +99,6 @@ impl Clock for FakeClock {
     }
 }
 
-/// A clock set before the epoch, so every wall-clock reading fails.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FailingClock;
 
@@ -121,7 +112,6 @@ impl Clock for FailingClock {
     }
 }
 
-/// An event sink that records instead of delivering.
 #[derive(Debug, Default)]
 pub struct FakeEventSink {
     events: Mutex<Vec<WalletEvent>>,
@@ -160,11 +150,8 @@ impl EventSink for FakeEventSink {
     }
 }
 
-/// Scan advances queue until an explicit commit; reservations are durable immediately.
-///
-/// A [`ControlledCursorStore::discard`] drops the queue like a failed commit, and a later
-/// commit skips any advance whose pair was last read before the discard, so progress from
-/// a pass that read rolled-back state never lands.
+/// Advances queue until `commit`. A commit skips any advance whose pair was last read before
+/// a `discard`, so progress from a pass that read rolled-back state never lands.
 #[derive(Debug, Default)]
 pub struct ControlledCursorStore {
     committed: MemoryCursorStore,
@@ -193,12 +180,11 @@ impl ControlledCursorStore {
         self.scan_reads.load(Ordering::SeqCst)
     }
 
-    pub async fn commit(&self) -> Result<(), CoreError> {
-        self.commit_prefix(usize::MAX).await
+    pub async fn commit(&self) {
+        self.commit_prefix(usize::MAX).await;
     }
 
-    /// Commits the oldest `count` advances and leaves the rest queued.
-    pub async fn commit_prefix(&self, count: usize) -> Result<(), CoreError> {
+    pub async fn commit_prefix(&self, count: usize) {
         let queued: Vec<_> = {
             let mut queued = self.queued.lock();
             let count = count.min(queued.len());
@@ -206,10 +192,12 @@ impl ControlledCursorStore {
         };
         for (discards_at_read, row) in queued {
             if discards_at_read == self.discards.load(Ordering::SeqCst) {
-                self.committed.advance(row.scope, row.stream, row.cursor).await?;
+                self.committed
+                    .advance(row.scope, row.stream, row.cursor)
+                    .await
+                    .expect("the memory store takes every advance");
             }
         }
-        Ok(())
     }
 
     pub fn discard(&self) {
@@ -295,8 +283,6 @@ impl PinStore for MemoryPinStore {
     }
 }
 
-/// Writes apply immediately. Counters track accepted writes so tests can detect
-/// needless persistence.
 #[derive(Debug, Default)]
 pub struct MemoryCursorStore {
     scans: Mutex<HashMap<(CursorScope, ScanStream), CursorBytes>>,
@@ -311,7 +297,7 @@ impl MemoryCursorStore {
     }
 
     pub fn len(&self) -> usize {
-        self.scans.lock().len().saturating_add(self.reservations.lock().len())
+        self.scans.lock().len() + self.reservations.lock().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -386,8 +372,6 @@ impl CursorStore for MemoryCursorStore {
     }
 }
 
-/// A [`MemoryCursorStore`] whose writes fail while a test says so, the way a full disk
-/// would. A refused write stores nothing and isn't counted.
 #[derive(Debug, Default)]
 pub struct RefusingCursorStore {
     stored: MemoryCursorStore,
@@ -451,18 +435,14 @@ impl CursorStore for RefusingCursorStore {
     }
 }
 
-/// 32 bytes of `fill`, the right length for every `KeyKind`.
 pub fn key_material(kind: KeyKind, fill: u8) -> KeyMaterial {
     key_material_of(kind, vec![fill; 32])
 }
 
-/// For test vectors and deliberately invalid lengths.
 pub fn key_material_of(kind: KeyKind, bytes: Vec<u8>) -> KeyMaterial {
     KeyMaterial::new(kind, Zeroizing::new(bytes))
 }
 
-/// A build of `chains` over a fresh [`MemoryCursorStore`], with no proxy, API key, restore
-/// height or account key.
 pub fn build_request(chains: &[ChainId]) -> BuildRequest {
     BuildRequest {
         chains: chains.to_vec(),
@@ -474,7 +454,6 @@ pub fn build_request(chains: &[ChainId]) -> BuildRequest {
     }
 }
 
-/// Builds a [`WatchedAddress`] without a store behind it.
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct WatchedAddressBuilder {
@@ -537,7 +516,6 @@ impl TxRequestBuilder {
         self
     }
 
-    /// Replaces the one source `new` named with `source_ids`, in that order.
     pub fn sources(mut self, source_ids: &[i64]) -> Self {
         self.request.from_address_ids = source_ids.to_vec();
         self

@@ -1,7 +1,7 @@
 use jelly_core::{ChainId, CursorBytes, CursorScope, ReservationSlot, ScanAdvance, ScanStream};
 use jelly_store::{Store, StoreError, SyncBatch};
 
-use crate::common::{self, Fallible, scan};
+use crate::common::{self, scan};
 
 async fn advance(
     store: &Store,
@@ -22,32 +22,33 @@ async fn advance(
         .map(drop)
 }
 
-async fn held(store: &Store, address_id: i64, slot: ReservationSlot) -> Fallible<Option<Vec<u8>>> {
-    let rows = store.load_reservations(vec![CursorScope::Address(address_id)], vec![slot]).await?;
-    Ok(rows.first().map(|row| row.payload.with_bytes(<[u8]>::to_vec)))
+async fn held(store: &Store, address_id: i64, slot: ReservationSlot) -> Option<Vec<u8>> {
+    let rows = store
+        .load_reservations(vec![CursorScope::Address(address_id)], vec![slot])
+        .await
+        .expect("the reservations load");
+    rows.first().map(|row| row.payload.with_bytes(<[u8]>::to_vec))
 }
 
 #[tokio::test]
 async fn a_cursor_round_trips_and_is_replaced_in_place() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "cursors").await.unwrap();
-    let address =
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qcursor").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "cursors").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qcursor").await;
     let stream = ScanStream::BitcoinElectrumStatus;
 
     advance(&harness.store, address.id, stream, b"first").await.unwrap();
-    assert_eq!(scan(&harness.store, address.id, stream).await.unwrap(), Some(b"first".to_vec()));
+    assert_eq!(scan(&harness.store, address.id, stream).await, Some(b"first".to_vec()));
 
     advance(&harness.store, address.id, stream, b"second").await.unwrap();
-    assert_eq!(scan(&harness.store, address.id, stream).await.unwrap(), Some(b"second".to_vec()));
+    assert_eq!(scan(&harness.store, address.id, stream).await, Some(b"second".to_vec()));
 }
 
 #[tokio::test]
 async fn progress_and_a_reservation_do_not_share_a_slot() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "namespaces").await.unwrap();
-    let address =
-        common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xcursor").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "namespaces").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xcursor").await;
 
     harness
         .store
@@ -61,27 +62,24 @@ async fn progress_and_a_reservation_do_not_share_a_slot() {
     advance(&harness.store, address.id, ScanStream::EvmLogScan, b"logs").await.unwrap();
 
     assert_eq!(
-        scan(&harness.store, address.id, ScanStream::EvmLogScan).await.unwrap(),
+        scan(&harness.store, address.id, ScanStream::EvmLogScan).await,
         Some(b"logs".to_vec())
     );
     assert_eq!(
-        held(&harness.store, address.id, ReservationSlot::EvmNonces).await.unwrap(),
+        held(&harness.store, address.id, ReservationSlot::EvmNonces).await,
         Some(b"nonces".to_vec())
     );
-    assert_eq!(scan(&harness.store, address.id, ScanStream::MoneroScan).await.unwrap(), None);
-    assert_eq!(held(&harness.store, address.id, ReservationSlot::TronSends).await.unwrap(), None);
+    assert_eq!(scan(&harness.store, address.id, ScanStream::MoneroScan).await, None);
+    assert_eq!(held(&harness.store, address.id, ReservationSlot::TronSends).await, None);
 }
 
 #[tokio::test]
 async fn a_load_reads_the_named_streams_of_many_addresses_at_once() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "load").await.unwrap();
-    let first =
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qfirst").await.unwrap();
-    let second =
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qsecond").await.unwrap();
-    let third =
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qthird").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "load").await;
+    let first = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qfirst").await;
+    let second = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qsecond").await;
+    let third = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qthird").await;
     let status = ScanStream::BitcoinElectrumStatus;
 
     advance(&harness.store, first.id, status, b"a").await.unwrap();
@@ -106,11 +104,10 @@ async fn a_load_reads_the_named_streams_of_many_addresses_at_once() {
 
 #[tokio::test]
 async fn forgetting_reconstructible_scans_keeps_other_streams_addresses_and_reservations() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "forget").await.unwrap();
-    let address =
-        common::address(&harness.store, wallet.id, ChainId::Tron, "TCursor").await.unwrap();
-    let other = common::address(&harness.store, wallet.id, ChainId::Tron, "TOther").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "forget").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Tron, "TCursor").await;
+    let other = common::address(&harness.store, wallet.id, ChainId::Tron, "TOther").await;
 
     advance(&harness.store, address.id, ScanStream::TronTransfers, b"walked").await.unwrap();
     advance(&harness.store, other.id, ScanStream::TronTransfers, b"kept").await.unwrap();
@@ -140,26 +137,26 @@ async fn forgetting_reconstructible_scans_keeps_other_streams_addresses_and_rese
     harness.store.forget_reconstructible_scans(vec![address.id]).await.unwrap();
     for stream in protected {
         assert_eq!(
-            scan(&harness.store, address.id, stream).await.unwrap(),
+            scan(&harness.store, address.id, stream).await,
             Some(b"reconciliation".to_vec())
         );
     }
     harness.store.forget_reconstructible_scans(Vec::new()).await.unwrap();
 
-    assert_eq!(scan(&harness.store, address.id, ScanStream::TronTransfers).await.unwrap(), None);
+    assert_eq!(scan(&harness.store, address.id, ScanStream::TronTransfers).await, None);
     assert_eq!(
-        scan(&harness.store, other.id, ScanStream::TronTransfers).await.unwrap(),
+        scan(&harness.store, other.id, ScanStream::TronTransfers).await,
         Some(b"kept".to_vec())
     );
     assert_eq!(
-        held(&harness.store, address.id, ReservationSlot::TronSends).await.unwrap(),
+        held(&harness.store, address.id, ReservationSlot::TronSends).await,
         Some(b"sent".to_vec())
     );
 }
 
 #[tokio::test]
 async fn a_cursor_for_an_address_that_is_not_there_is_refused() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     let error = advance(&harness.store, 404, ScanStream::MoneroScan, b"nope")
         .await
         .expect_err("no such address");
@@ -179,9 +176,9 @@ async fn a_cursor_for_an_address_that_is_not_there_is_refused() {
 
 #[tokio::test]
 async fn a_wallet_scoped_cursor_has_no_address_row_to_live_under() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "wallet scope").await.unwrap();
-    common::address(&harness.store, wallet.id, ChainId::Monero, "4Wallet").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "wallet scope").await;
+    common::address(&harness.store, wallet.id, ChainId::Monero, "4Wallet").await;
 
     let error = harness
         .store
@@ -224,14 +221,13 @@ async fn a_wallet_scoped_cursor_has_no_address_row_to_live_under() {
 
 #[tokio::test]
 async fn deleting_an_address_takes_its_cursors_with_it() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "cascade").await.unwrap();
-    let address =
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qcascade").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "cascade").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qcascade").await;
     let stream = ScanStream::BitcoinElectrumStatus;
     advance(&harness.store, address.id, stream, b"gone").await.unwrap();
 
     harness.store.delete_address(address.id).await.unwrap();
 
-    assert_eq!(scan(&harness.store, address.id, stream).await.unwrap(), None);
+    assert_eq!(scan(&harness.store, address.id, stream).await, None);
 }

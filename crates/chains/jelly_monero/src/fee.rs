@@ -5,7 +5,6 @@ use crate::config::MoneroConfig;
 use crate::error::MoneroError;
 use crate::params::RING_LEN;
 
-/// The wallet2 priorities a fee level pays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MoneroPriority {
     Unimportant,
@@ -13,23 +12,17 @@ pub(crate) enum MoneroPriority {
     Elevated,
 }
 
-/// The most a fee may pay per unit of weight, whether a node quotes it or the user
-/// chooses it.
-///
-/// It must be at least the elevated tier, up to 25 times the base rate, or an honest
-/// node's quote would be refused.
+/// Must stay at or above the elevated tier, up to 25 times the base rate, or an honest
+/// node's quote is refused.
 pub(crate) const MAX_PICONERO_PER_WEIGHT: u64 = 100_000_000;
 
-/// What a request asks its fee to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Chosen {
     Level(FeeLevel),
-    /// A custom rate in piconero per unit of weight.
+    /// Piconero per unit of weight.
     Rate(u64),
 }
 
-/// One node's fee tiers from a single `get_fee_estimate` call, and the priority the
-/// normal level pays.
 #[derive(Debug, Clone)]
 pub struct FeeLadder {
     rates: [FeeRate; 3],
@@ -38,12 +31,6 @@ pub struct FeeLadder {
 }
 
 impl FeeLadder {
-    /// The unimportant, normal, and elevated piconero-per-weight rates, with the
-    /// quantization mask monerod rounds fees up to. `None` for a zero rate or a zero
-    /// mask, neither of which is a usable fee.
-    ///
-    /// The normal level pays the normal priority until `FeeLadder::with_normal`
-    /// says how full the chain is.
     pub fn new(piconero_per_weight: [u64; 3], mask: u64) -> Option<Self> {
         let [unimportant, normal, elevated] = piconero_per_weight;
         let rates = [
@@ -54,8 +41,7 @@ impl FeeLadder {
         Some(Self { rates, mask, normal: MoneroPriority::Normal })
     }
 
-    /// The priority and rate `chosen` pays. A custom rate pays no priority, and has to
-    /// clear the slow level's rate, which is the least monerod relays.
+    /// A custom rate must clear the slow rate, the least monerod relays.
     pub(crate) fn resolve(
         &self,
         chosen: Chosen,
@@ -76,7 +62,7 @@ impl FeeLadder {
                     });
                 }
                 let rate = FeeRate::new(per_weight, self.mask)
-                    .ok_or(MoneroError::Internal { context: "a custom rate is zero" })?;
+                    .expect("a rate that clears the slow one is not zero, and neither is the mask");
                 Ok((None, rate))
             }
         }
@@ -88,9 +74,6 @@ impl FeeLadder {
         self
     }
 
-    /// The slow level pays the unimportant rate and the fast level the elevated one.
-    /// The normal level pays what wallet2's default priority would, which on a quiet
-    /// chain is also the unimportant rate.
     pub(crate) const fn priority(&self, level: FeeLevel) -> MoneroPriority {
         match level {
             FeeLevel::Slow => MoneroPriority::Unimportant,
@@ -113,31 +96,22 @@ impl FeeLadder {
     }
 }
 
-/// Blocks wallet2 reads to judge how full the chain is.
 pub(crate) const RECENT_BLOCKS: u8 = 10;
-
-/// Percent of the full reward zone above which recent blocks count as full.
 const FULL_PERCENT: u128 = 80;
 
-/// Every transaction this adapter builds pays one recipient and returns change.
 pub(crate) const PAYMENT_AND_CHANGE: u64 = 2;
 const _: () =
     assert!(PAYMENT_AND_CHANGE == 2, "The weight estimate is wallet2's for exactly two outputs.");
 
-/// The size of the `extra` field of every transaction this adapter builds.
-///
-/// That's one transaction public key, 1 + 32 for its tag and the key, and an encrypted
-/// payment id, 1 + 1 + 1 + 8 for the nonce tag, its length, the payment id tag, and the id.
+/// A transaction public key, 1 + 32 for its tag and the key, and an encrypted payment
+/// id, 1 + 1 + 1 + 8 for the nonce tag, its length, the payment id tag, and the id.
 ///
 /// monero-wallet adds no additional keys to a two-output transaction whose change it
-/// can view, so paying a subaddress makes the one key `rB` and leaves the extra the
-/// same size.
+/// can view. Paying a subaddress makes the one key `rB` and leaves the size alone.
 const EXTRA_SIZE: u64 = 44;
 
-/// The level or custom rate a request asked for.
-///
-/// Another chain's fee selection is refused instead of defaulted, because it means the
-/// interface and the adapter disagree about which chain is being paid.
+/// Another chain's selection is refused, not defaulted, because it means the frontend
+/// and the adapter disagree about which chain is being paid.
 impl TryFrom<&FeeSelection> for Chosen {
     type Error = MoneroError;
 
@@ -156,88 +130,71 @@ impl TryFrom<&FeeSelection> for Chosen {
     }
 }
 
-/// wallet2's `adjust_priority`, which its default priority runs and the normal level
-/// follows.
+/// wallet2's `adjust_priority`, which the normal level follows.
 ///
-/// Normal when the pool holds a full reward zone (half the block weight limit) of
-/// transactions, or when the last ten blocks fill more than 80 percent of it, and
-/// unimportant otherwise. wallet2 counts only pool transactions paying at least the
-/// unimportant rate, which monerod answers as a binary blob even over JSON, so
-/// `pool_weight` is the whole pool's weight. That only overcounts the rare transaction
-/// paying less. Unlike wallet2, which falls back to unimportant, anything this can't
-/// judge is normal, because a Monero fee can't be bumped.
+/// wallet2 counts only pool transactions paying at least the unimportant rate, which
+/// monerod returns as a binary blob even over JSON, so `pool_weight` is the whole pool.
+/// That overcounts only the rare transaction paying less.
+///
+/// wallet2 falls back to unimportant, but anything this can't judge is normal, because
+/// a Monero fee can't be bumped.
 pub(crate) fn automatic_priority(
     pool_weight: u64,
     block_weights: &[u64],
     block_weight_limit: u64,
 ) -> MoneroPriority {
-    let full_reward_zone = u128::from(block_weight_limit.div_euclid(2));
+    let full_reward_zone = u128::from(block_weight_limit / 2);
     if block_weights.len() != usize::from(RECENT_BLOCKS)
         || full_reward_zone == 0
         || u128::from(pool_weight) >= full_reward_zone
     {
         return MoneroPriority::Normal;
     }
-    let filled =
-        block_weights.iter().fold(0u128, |sum, weight| sum.saturating_add(u128::from(*weight)));
-    let capacity = full_reward_zone.saturating_mul(u128::from(RECENT_BLOCKS));
-    let percent = filled.saturating_mul(100).checked_div(capacity).unwrap_or(u128::MAX);
+    let filled: u128 = block_weights.iter().map(|&weight| u128::from(weight)).sum();
+    let capacity = full_reward_zone * u128::from(RECENT_BLOCKS);
+    let percent = filled * 100 / capacity;
     if percent > FULL_PERCENT { MoneroPriority::Normal } else { MoneroPriority::Unimportant }
 }
 
-/// wallet2's `estimate_rct_tx_size`, from `src/wallet/wallet2.cpp`, for the one shape
-/// this adapter builds.
+/// wallet2's `estimate_rct_tx_size` for the one shape this adapter builds.
 ///
-/// That shape is CLSAG with Bulletproofs+ and view tags, a ring of [`RING_LEN`], one payment
-/// and its change, and an [`EXTRA_SIZE`] extra field. wallet2's `estimate_tx_weight` adds a
-/// Bulletproof clawback only past two outputs, so for this shape the weight is the size.
+/// That's CLSAG with Bulletproofs+ and view tags, a ring of [`RING_LEN`], two outputs,
+/// and an [`EXTRA_SIZE`] extra. wallet2's `estimate_tx_weight` adds a Bulletproof
+/// clawback only past two outputs, so here the weight is the size.
 ///
-/// Only quotes and input counts use this. The fee a transaction commits to is always
-/// `SignableTransaction::necessary_fee`, from the real weight.
+/// Only quotes and input counts use this. A transaction's fee always comes from
+/// `SignableTransaction::necessary_fee` on the real weight.
 pub(crate) fn estimate_weight(input_count: usize) -> u64 {
-    let inputs = u64::try_from(input_count).unwrap_or(u64::MAX);
+    let inputs = input_count as u64;
     let outputs = PAYMENT_AND_CHANGE;
     let ring = u64::from(RING_LEN);
     // Prefix with version and unlock time.
-    let mut size = 7u64;
+    let mut size = 7;
     // Inputs with amount, one varint per ring member, and key image.
-    size = size.saturating_add(
-        inputs.saturating_mul(7u64.saturating_add(ring.saturating_mul(2)).saturating_add(32)),
-    );
+    size += inputs * (7 + 2 * ring + 32);
     // Outputs with amount, key, and view tag.
-    size = size.saturating_add(outputs.saturating_mul(39));
-    size = size.saturating_add(EXTRA_SIZE);
+    size += outputs * 39;
+    size += EXTRA_SIZE;
     // RingCT type byte.
-    size = size.saturating_add(1);
+    size += 1;
     // Bulletproof+. Two outputs are already a power of two, so the padding
     // exponent is one.
-    size = size.saturating_add(
-        (2u64.saturating_mul(6u64.saturating_add(1)).saturating_add(6))
-            .saturating_mul(32)
-            .saturating_add(3),
-    );
+    size += (2 * (6 + 1) + 6) * 32 + 3;
     // CLSAG per input.
-    size =
-        size.saturating_add(inputs.saturating_mul(32u64.saturating_mul(ring).saturating_add(64)));
+    size += inputs * (32 * ring + 64);
     // Pseudo-outs, ecdhInfo, outPk and the fee.
-    size = size.saturating_add(inputs.saturating_mul(32));
-    size = size.saturating_add(outputs.saturating_mul(8));
-    size = size.saturating_add(outputs.saturating_mul(32));
-    size.saturating_add(4)
+    size += inputs * 32;
+    size += outputs * 8;
+    size += outputs * 32;
+    size + 4
 }
 
-/// The fee a payment spending `input_count` outputs would pay at this rate,
-/// quantized the way the network quantizes it.
 pub(crate) fn estimate_fee(rate: FeeRate, input_count: usize) -> Amount {
     Amount::from_base_units(rate.calculate_fee_from_weight(estimate_weight(input_count)))
 }
 
-/// The fewest leading outputs whose total covers the payment and the fee for
-/// spending exactly them, or all of them for a sweep.
-///
-/// The caller sorts the amounts largest first. The build starts from this count
-/// and grows it only if the exact fee disagrees, so a quote and the build that
-/// follows count the same inputs.
+/// Expects amounts largest first. The build starts from this count too, so a quote and
+/// its build agree on inputs.
 pub(crate) fn inputs_for(
     amounts_piconero: impl IntoIterator<Item = u64>,
     target_piconero: Option<u64>,
@@ -247,24 +204,19 @@ pub(crate) fn inputs_for(
         return amounts_piconero.into_iter().count().max(1);
     };
     let mut held_piconero: u128 = 0;
-    let mut count = 0usize;
+    let mut count = 0;
     for amount in amounts_piconero {
-        count = count.saturating_add(1);
-        held_piconero = held_piconero.saturating_add(u128::from(amount));
+        count += 1;
+        held_piconero += u128::from(amount);
         let projected = estimate_fee(rate, count);
-        if held_piconero >= u128::from(target_piconero).saturating_add(projected.base_units()) {
+        if held_piconero >= u128::from(target_piconero) + projected.base_units() {
             break;
         }
     }
     count.max(1)
 }
 
-/// The fee this request's transaction would pay at `rate`, and at every level.
-///
-/// Monero prices per byte of weight, so the exact fee is fixed only once the
-/// transaction is built. The input count is the one estimated dimension, because a
-/// dearer rate can need one more input to pay for itself, and a sweep's amount
-/// inherits the estimate.
+/// Each level recounts inputs, since a dearer rate can need one more.
 pub(crate) fn quote(
     config: &MoneroConfig,
     ladder: &FeeLadder,
@@ -279,10 +231,8 @@ pub(crate) fn quote(
     let fee_at = |rate: FeeRate| estimate_fee(rate, input_count(rate));
     let fee = fee_at(rate);
     let max_amount = if target_piconero.is_none() {
-        let held_piconero = amounts_piconero
-            .iter()
-            .take(input_count(rate))
-            .fold(0u128, |sum, &amount| sum.saturating_add(u128::from(amount)));
+        let held_piconero =
+            amounts_piconero.iter().take(input_count(rate)).map(|&amount| u128::from(amount)).sum();
         Amount::from_base_units(held_piconero).checked_sub(fee)
     } else {
         None
@@ -324,10 +274,9 @@ mod tests {
         let rate = FeeRate::new(20, 10_000).expect("a usable rate");
         let weight = estimate_weight(1);
         let fee = estimate_fee(rate, 1);
-        let expected =
-            (u128::from(weight).saturating_mul(20)).div_ceil(10_000).saturating_mul(10_000);
+        let expected = (u128::from(weight) * 20).div_ceil(10_000) * 10_000;
         assert_eq!(fee, Amount::from_base_units(expected));
-        assert_eq!(fee.base_units().checked_rem(10_000), Some(0));
+        assert_eq!(fee.base_units() % 10_000, 0);
     }
 
     #[test]
@@ -368,7 +317,7 @@ mod tests {
             Err(MoneroError::FeeRateBelowMinimum { rate: 19_999, minimum: 20_000 })
         ));
         assert!(matches!(
-            ladder.resolve(Chosen::Rate(MAX_PICONERO_PER_WEIGHT.saturating_add(1))),
+            ladder.resolve(Chosen::Rate(MAX_PICONERO_PER_WEIGHT + 1)),
             Err(MoneroError::FeeRateAboveMaximum { .. })
         ));
     }
@@ -395,19 +344,12 @@ mod tests {
         let levels: Vec<FeeLevel> = quote.levels.iter().map(|row| row.level).collect();
         assert_eq!(levels, FeeLevel::ALL);
         assert_eq!(quote.levels.last().map(|row| row.fee), Some(quote.fee));
-        assert!(quote.levels.windows(2).all(|pair| match pair {
-            [slower, faster] => slower.fee < faster.fee,
-            _ => false,
-        }));
+        assert!(quote.levels.windows(2).all(|pair| pair[0].fee < pair[1].fee));
     }
 
-    /// wallet2 pays the lowest priority unless the pool holds a full reward zone,
-    /// which is half the weight limit, or recent blocks fill more than 80 percent
-    /// of it.
     #[test]
     fn the_automatic_priority_is_unimportant_until_the_pool_or_recent_blocks_are_full() {
-        // A 600000-byte limit is a 300000-byte zone, whose 80 percent is 240000.
-        let limit = 600_000u64;
+        let limit = 600_000;
         let recent = usize::from(RECENT_BLOCKS);
         let quiet = vec![20_000; recent];
         assert_eq!(
@@ -434,7 +376,7 @@ mod tests {
     fn the_input_count_stops_at_the_first_coin_that_covers_the_payment_and_its_fee() {
         let rate = FeeRate::new(1, 1).expect("a usable rate");
         let one_input = estimate_weight(1);
-        let coins = [one_input.saturating_add(500), 10_000, 10_000];
+        let coins = [one_input + 500, 10_000, 10_000];
 
         assert_eq!(
             inputs_for(coins, Some(400), rate),

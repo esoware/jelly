@@ -6,8 +6,8 @@ use crate::common::vectors;
 
 #[test]
 fn a_key_exports_as_bare_hex_and_imports_back_with_or_without_its_prefix() {
-    let suite = vectors().unwrap();
-    let exported = ENTRY.export_key(&key_at(&suite.secret_path).unwrap()).unwrap();
+    let suite = vectors();
+    let exported = ENTRY.export_key(&key_at(&suite.secret_path)).unwrap();
     assert_eq!(exported.as_str(), suite.secret);
 
     let prefixed = format!("0x{}", suite.secret);
@@ -21,8 +21,8 @@ fn a_key_exports_as_bare_hex_and_imports_back_with_or_without_its_prefix() {
 
 #[test]
 fn each_derived_vector_key_reimports_to_its_recorded_address() {
-    for row in &vectors().unwrap().derived {
-        let key = key_at(&row.path).unwrap();
+    for row in &vectors().derived {
+        let key = key_at(&row.path);
         let reimported = ENTRY.import_key(&ENTRY.export_key(&key).unwrap(), None).unwrap();
         assert_eq!(ENTRY.address(&reimported.material, None).unwrap(), row.address, "{}", row.path);
     }

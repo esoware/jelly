@@ -11,8 +11,6 @@ workspace = true
 
 [features]
 default = []
-# An in-memory Electrum server and the client's test-only accessors. Enable only from
-# [dev-dependencies].
 test-util = []
 
 [dependencies]

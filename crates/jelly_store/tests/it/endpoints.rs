@@ -1,18 +1,20 @@
 use jelly_core::{ChainId, EndpointHealth, EndpointHealthRecord, EndpointOverride};
 use jelly_store::{Store, StoreError};
 
-use crate::common::{self, Fallible};
+use crate::common;
 
-async fn add(store: &Store, url: &str) -> Result<(), StoreError> {
-    store.add_endpoint(ChainId::Bitcoin, url.to_owned(), url.to_owned()).await
+async fn add(store: &Store, url: &str) {
+    store
+        .add_endpoint(ChainId::Bitcoin, url.to_owned(), url.to_owned())
+        .await
+        .expect("the endpoint is added");
 }
 
-/// The one row the store lists.
-async fn only_endpoint(store: &Store) -> Fallible<(ChainId, EndpointOverride)> {
-    let rows = store.list_endpoints().await?;
+async fn only_endpoint(store: &Store) -> (ChainId, EndpointOverride) {
+    let rows = store.list_endpoints().await.expect("the endpoints load");
     let [row] = <[(ChainId, EndpointOverride); 1]>::try_from(rows)
-        .map_err(|rows| format!("expected one endpoint, got {rows:?}"))?;
-    Ok(row)
+        .unwrap_or_else(|rows| panic!("expected one endpoint, got {rows:?}"));
+    row
 }
 
 async fn put_health(store: &Store, record: EndpointHealthRecord) -> Result<(), StoreError> {
@@ -38,14 +40,14 @@ fn health(url: &str, score: u16) -> EndpointHealthRecord {
 
 #[tokio::test]
 async fn the_url_is_stored_and_returned_verbatim() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     let urls = [
         "https://node.example.com/rpc?key=one",
         "https://node.example.com/rpc?key=two",
         "ssl://node.example.com:50002",
     ];
     for url in urls {
-        add(&harness.store, url).await.unwrap();
+        add(&harness.store, url).await;
     }
 
     let rows = harness.store.list_endpoints().await.unwrap();
@@ -55,7 +57,7 @@ async fn the_url_is_stored_and_returned_verbatim() {
 
 #[tokio::test]
 async fn a_display_name_can_differ_from_the_key() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     harness
         .store
         .add_endpoint(
@@ -65,34 +67,34 @@ async fn a_display_name_can_differ_from_the_key() {
         )
         .await
         .unwrap();
-    let (_, row) = only_endpoint(&harness.store).await.unwrap();
+    let (_, row) = only_endpoint(&harness.store).await;
     assert_eq!(row.url, "https://node.example.com");
     assert_eq!(row.display, "my node");
 }
 
 #[tokio::test]
 async fn setting_a_flag_creates_the_row_when_it_is_not_there_yet() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     let url = String::from("https://fresh.example.com");
 
     harness.store.set_endpoint_enabled(ChainId::Bitcoin, url.clone(), false).await.unwrap();
-    let (_, row) = only_endpoint(&harness.store).await.unwrap();
+    let (_, row) = only_endpoint(&harness.store).await;
     assert_eq!(row.url, url);
     assert_eq!(row.display, url);
     assert!(!row.is_enabled);
     assert!(!row.is_pinned);
 
     harness.store.set_endpoint_pinned(ChainId::Bitcoin, url, true).await.unwrap();
-    let (_, row) = only_endpoint(&harness.store).await.unwrap();
+    let (_, row) = only_endpoint(&harness.store).await;
     assert!(row.is_pinned);
     assert!(!row.is_enabled, "pinning must not re-enable a disabled endpoint");
 }
 
 #[tokio::test]
 async fn adding_a_listed_endpoint_re_enables_it_and_keeps_its_pin() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     let url = String::from("https://a.example.com");
-    add(&harness.store, &url).await.unwrap();
+    add(&harness.store, &url).await;
     harness.store.set_endpoint_pinned(ChainId::Bitcoin, url.clone(), true).await.unwrap();
     harness.store.set_endpoint_enabled(ChainId::Bitcoin, url.clone(), false).await.unwrap();
 
@@ -101,21 +103,20 @@ async fn adding_a_listed_endpoint_re_enables_it_and_keeps_its_pin() {
         .add_endpoint(ChainId::Bitcoin, url.clone(), String::from("renamed"))
         .await
         .unwrap();
-    let (_, again) = only_endpoint(&harness.store).await.unwrap();
+    let (_, again) = only_endpoint(&harness.store).await;
     assert_eq!(again.display, "renamed");
     assert!(again.is_enabled, "adding an endpoint again is how a disabled one comes back");
     assert!(again.is_pinned, "adding an endpoint again must not unpin it");
 
-    // The key is the pair, so the same endpoint under another chain is its own row.
     harness.store.add_endpoint(ChainId::Solana, url.clone(), url).await.unwrap();
     assert_eq!(harness.store.list_endpoints().await.unwrap().len(), 2);
 }
 
 #[tokio::test]
 async fn deleting_an_absent_endpoint_reports_it_as_missing() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     let url = String::from("https://gone.example.com");
-    add(&harness.store, &url).await.unwrap();
+    add(&harness.store, &url).await;
     harness.store.delete_endpoint(ChainId::Bitcoin, url.clone()).await.unwrap();
 
     let error =
@@ -125,7 +126,7 @@ async fn deleting_an_absent_endpoint_reports_it_as_missing() {
 
 #[tokio::test]
 async fn a_missing_endpoint_is_named_without_its_path_or_query() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     let url = String::from("https://rpc.example.com/v3/SUPER-SECRET-KEY?token=ALSO-SECRET");
 
     let error =
@@ -138,7 +139,7 @@ async fn a_missing_endpoint_is_named_without_its_path_or_query() {
 
 #[tokio::test]
 async fn health_survives_a_round_trip_and_is_keyed_by_chain_and_url() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     put_health(&harness.store, health("https://rpc.example.com", 900)).await.unwrap();
     put_health(&harness.store, health("https://rpc.example.com", 750)).await.unwrap();
     let elsewhere =
@@ -164,7 +165,7 @@ async fn health_survives_a_round_trip_and_is_keyed_by_chain_and_url() {
 
 #[tokio::test]
 async fn a_score_the_schema_does_not_allow_is_refused() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     let error = put_health(&harness.store, health("https://rpc.example.com", 1_001))
         .await
         .expect_err("out of range");

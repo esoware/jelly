@@ -6,11 +6,6 @@ use sha2::{Digest as _, Sha256};
 
 const HASH_BYTES: usize = 32;
 
-/// Electrum's name for an output script, the `SHA-256` of the script bytes
-/// reversed.
-///
-/// The hex form goes on the wire, so `Display` and `Serialize` produce the same 64
-/// characters.
 pub(crate) struct ElectrumScriptHash([u8; HASH_BYTES]);
 
 impl ElectrumScriptHash {
@@ -39,7 +34,7 @@ mod tests {
 
     use super::*;
 
-    /// Both vectors are published in the Electrum protocol basics document.
+    /// From the Electrum protocol basics document.
     #[test]
     fn the_published_scripthash_vectors_match() {
         let p2pkh = ScriptBuf::from_hex("76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac")
@@ -60,8 +55,6 @@ mod tests {
         );
     }
 
-    /// What a request carries and what a log line shows have to be the same hex
-    /// string.
     #[test]
     fn a_scripthash_serializes_as_the_hex_it_displays() {
         let script = ScriptBuf::from_hex("0014000102030405060708090a0b0c0d0e0f1011121314")

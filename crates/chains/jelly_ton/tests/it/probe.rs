@@ -1,17 +1,16 @@
-use jelly_core::{Address, ChainAdapter as _, ChainId, KeyError, ScriptKind, TokenId};
+use jelly_core::{Address, ChainAdapter as _, ChainId, ScriptKind, TokenId};
 use jelly_ton::{ENTRY, Method};
 use tonlib_core::types::TonAddress;
 
 use super::common::{Node, jetton_wallet_of, key};
 
-/// The default key's V4R2 and V3R2 wallets, the versions a probe asks about beside the
-/// V5R1 wallet it was found under.
-fn other_versions() -> Result<Vec<Address>, KeyError> {
-    let key = key()?;
+fn other_versions() -> Vec<Address> {
+    let key = key();
     [ScriptKind::TonV4r2, ScriptKind::TonV3r2]
         .into_iter()
         .map(|script| {
-            Ok(Address::assume_canonical(ChainId::Ton, ENTRY.address(&key, Some(script))?))
+            let address = ENTRY.address(&key, Some(script)).expect("every version has an address");
+            Address::assume_canonical(ChainId::Ton, address)
         })
         .collect()
 }
@@ -19,8 +18,8 @@ fn other_versions() -> Result<Vec<Address>, KeyError> {
 #[tokio::test]
 async fn the_probe_stops_asking_about_an_address_at_its_first_sign_of_use() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
-    let candidates = other_versions().unwrap();
+    let adapter = node.adapter().await;
+    let candidates = other_versions();
     node.state.lock().used = vec![TonAddress::from_base64_url(candidates[0].value()).unwrap()];
     let before = node.state.lock().calls.len();
     let used = adapter.script_probe().unwrap().used(&candidates).await.unwrap();
@@ -50,10 +49,10 @@ async fn the_probe_stops_asking_about_an_address_at_its_first_sign_of_use() {
 #[tokio::test]
 async fn a_wallet_that_only_ever_received_usdt_is_found_at_the_first_jetton_asked_about() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
-    let candidates = other_versions().unwrap();
+    let adapter = node.adapter().await;
+    let candidates = other_versions();
     let owner = TonAddress::from_base64_url(candidates[0].value()).unwrap();
-    node.state.lock().used = vec![jetton_wallet_of(TokenId::UsdtJetton, &owner).unwrap()];
+    node.state.lock().used = vec![jetton_wallet_of(TokenId::UsdtJetton, &owner)];
     let before = node.state.lock().calls.len();
     let used = adapter.script_probe().unwrap().used(&candidates[..1]).await.unwrap();
     assert_eq!(used, [candidates[0].clone()]);
@@ -69,10 +68,10 @@ async fn a_wallet_that_only_ever_received_usdt_is_found_at_the_first_jetton_aske
 #[tokio::test]
 async fn a_wallet_that_only_ever_received_jettons_is_found_in_use() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
-    let candidates = other_versions().unwrap();
+    let adapter = node.adapter().await;
+    let candidates = other_versions();
     let owner = TonAddress::from_base64_url(candidates[1].value()).unwrap();
-    node.state.lock().used = vec![jetton_wallet_of(TokenId::XautJetton, &owner).unwrap()];
+    node.state.lock().used = vec![jetton_wallet_of(TokenId::XautJetton, &owner)];
     let used = adapter.script_probe().unwrap().used(&candidates).await.unwrap();
     assert_eq!(used, [candidates[1].clone()], "the deployed XAUT wallet shows the V3R2 key used");
 }
@@ -80,10 +79,10 @@ async fn a_wallet_that_only_ever_received_jettons_is_found_in_use() {
 #[tokio::test]
 async fn a_failed_jetton_lookup_fails_the_probe_only_when_nothing_else_shows_use() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
-    let candidates = other_versions().unwrap();
+    let adapter = node.adapter().await;
+    let candidates = other_versions();
     let owner = TonAddress::from_base64_url(candidates[0].value()).unwrap();
-    node.state.lock().used = vec![jetton_wallet_of(TokenId::EnaJetton, &owner).unwrap()];
+    node.state.lock().used = vec![jetton_wallet_of(TokenId::EnaJetton, &owner)];
     let xaut = node.state.lock().jettons.remove(1);
     assert_eq!(xaut.token, TokenId::XautJetton);
 

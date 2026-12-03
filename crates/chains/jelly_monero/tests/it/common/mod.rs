@@ -1,11 +1,4 @@
-//! No test here opens a socket.
-//!
-//! The tests fake [`MoneroNode`] and run the shipped [`MoneroAdapter`] on top of it, so
-//! scanning, reorganization handling, ring selection, signing, and in-flight follow-up are
-//! all the real code.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::error::Error;
 use std::fmt;
 use std::io;
 use std::ops::RangeInclusive;
@@ -43,34 +36,21 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-pub(crate) type Fallible<T> = Result<T, Box<dyn Error>>;
-
-/// The endpoint the fake serves its distribution from, so a test can check that a
-/// transaction's whole ring came from that one node.
 pub(crate) const ENDPOINT: &str = "https://node.invalid:18081";
 
-/// How [`ENDPOINT`] appears in a failure.
 fn endpoint_label() -> EndpointLabel {
     EndpointLabel::new("https", "node.invalid", Some(18_081))
 }
 
-/// Blocks in the fake's `RingCT` output distribution, and outputs per block.
 const DISTRIBUTION_BLOCKS: u64 = 8_000;
 const OUTPUTS_PER_BLOCK: u64 = 4;
 
-/// Empty blocks the harness serves after the recorded one.
-///
 /// Decoy selection draws output ages with a median of about a day and a half and
-/// rejects any older than the chain, so a shorter chain runs out of tries before it
-/// fills a ring. The recorded block is near its chain's genesis, so everything above
-/// it is synthetic.
+/// rejects any older than the chain, so a shorter chain can't fill a ring.
 pub(crate) const CHAIN_BLOCKS: u64 = 3_000;
 
-/// Per-weight rates for the unimportant, normal, and elevated tiers, in mainnet's
-/// 1:4:16 ratio.
 pub(crate) const RATES: [u64; 3] = [1, 4, 16];
 
-/// Ring size for CLSAG with Bulletproofs+, fixed by consensus since hardfork 15.
 const RING_LEN: u8 = 16;
 
 #[derive(Debug, Deserialize)]
@@ -85,109 +65,93 @@ pub(crate) struct Recorded {
     pub(crate) output_amount: u64,
 }
 
-pub(crate) fn recorded() -> serde_json::Result<Recorded> {
+pub(crate) fn recorded() -> Recorded {
     serde_json::from_str(include_str!("../../fixtures/test_chain_block.json"))
+        .expect("the fixture parses")
 }
 
-/// The spend key of HD account `index` of the all-abandon phrase, at the spec's
-/// default path.
-pub(crate) fn hd_account(index: u32) -> Fallible<KeyMaterial> {
-    let path = PathTemplate::parse(SPEC.default_path)?.path_at(index)?;
-    Ok(test_seed().key_material_at(SPEC.key_kind, &path)?)
+pub(crate) fn hd_account(index: u32) -> KeyMaterial {
+    let path = PathTemplate::parse(SPEC.default_path).path_at(index).expect("the default path");
+    test_seed().key_material_at(SPEC.key_kind, &path).expect("an account key")
 }
 
-pub(crate) fn bytes32(value: &str) -> Fallible<[u8; 32]> {
-    Ok(<[u8; 32]>::try_from(hex::decode(value)?.as_slice())?)
+pub(crate) fn bytes32(value: &str) -> [u8; 32] {
+    hex::decode(value).expect("hex").try_into().expect("32 bytes")
 }
 
-/// The account the fixture's outputs were paid to.
-pub(crate) fn account(recorded: &Recorded) -> Fallible<MoneroAccount> {
-    Ok(MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&bytes32(&recorded.spend_key)?))?)
+pub(crate) fn account(recorded: &Recorded) -> MoneroAccount {
+    MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&bytes32(&recorded.spend_key)))
+        .expect("the fixture's keys are usable")
 }
 
-/// An account no test wallet holds, to pay or to unlock as.
-pub(crate) fn stranger() -> Result<MoneroAccount, MoneroError> {
-    MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&[0x42; 32]))
+pub(crate) fn stranger() -> MoneroAccount {
+    MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&[0x42; 32])).expect("usable keys")
 }
 
-pub(crate) fn recorded_block(recorded: &Recorded) -> Fallible<ScannableBlock> {
-    let block = Block::read(&mut hex::decode(&recorded.block)?.as_slice())?;
+pub(crate) fn recorded_block(recorded: &Recorded) -> ScannableBlock {
+    let block = Block::read(&mut hex::decode(&recorded.block).expect("hex").as_slice())
+        .expect("the block decodes");
     let transactions = recorded
         .pruned_transactions
         .iter()
         .map(|raw| {
-            Transaction::<Pruned>::read(&mut hex::decode(raw)?.as_slice()).map_err(Into::into)
+            Transaction::<Pruned>::read(&mut hex::decode(raw).expect("hex").as_slice())
+                .expect("the transaction decodes")
         })
-        .collect::<Fallible<_>>()?;
-    Ok(ScannableBlock {
+        .collect();
+    ScannableBlock {
         block,
         transactions,
         output_index_for_first_ringct_output: recorded.output_index_for_first_ringct_output,
-    })
+    }
 }
 
-pub(crate) fn recorded_height(recorded: &Recorded) -> Fallible<u64> {
-    Ok(u64::try_from(recorded_block(recorded)?.block.number())?)
+pub(crate) fn recorded_height(recorded: &Recorded) -> u64 {
+    recorded_block(recorded).block.number() as u64
 }
 
-/// The outputs the fixture's account owns in the fixture's block, found by the
-/// library's own scanner.
-pub(crate) fn scanned(recorded: &Recorded) -> Fallible<Vec<WalletOutput>> {
-    owned_in(recorded, recorded_block(recorded)?, &[])
+pub(crate) fn scanned(recorded: &Recorded) -> Vec<WalletOutput> {
+    owned_in(recorded, recorded_block(recorded), &[])
 }
 
-/// The outputs of `block` the fixture's account owns at its primary address and at
-/// `subaddresses`, found by the library's own scanner.
 pub(crate) fn owned_in(
     recorded: &Recorded,
     block: ScannableBlock,
     subaddresses: &[SubaddressIndex],
-) -> Fallible<Vec<WalletOutput>> {
-    let spend = CompressedPoint::from(account(recorded)?.public_spend())
+) -> Vec<WalletOutput> {
+    let spend = CompressedPoint::from(account(recorded).public_spend())
         .decompress()
-        .ok_or("the fixture's public spend key is not a curve point")?;
-    let view = Zeroizing::new(Scalar::read(&mut bytes32(&recorded.view_key)?.as_slice())?);
-    let view_pair =
-        ViewPair::new(spend, view).map_err(|_| "the fixture's keys are not a usable view pair")?;
+        .expect("the fixture's public spend key is a curve point");
+    let view = Zeroizing::new(
+        Scalar::read(&mut bytes32(&recorded.view_key).as_slice()).expect("a reduced view key"),
+    );
+    let view_pair = ViewPair::new(spend, view).expect("the fixture's keys are a usable view pair");
     let mut scanner = Scanner::new(view_pair);
     for &index in subaddresses {
         scanner.register_subaddress(index);
     }
-    let scanned = scanner.scan(block).map_err(|_| "the block does not scan")?;
-    Ok(scanned.ignore_additional_timelock())
+    scanner.scan(block).expect("the block scans").ignore_additional_timelock()
 }
 
-/// A point nobody holds the key to, for a decoy or a key image the fake serves.
-///
-/// `biased_hash` clears the cofactor, so the result is torsion free and not the
-/// identity, as the library requires of a ring member.
+/// `biased_hash` clears the cofactor, so the point is torsion free and not the
+/// identity, as a ring member must be.
 pub(crate) fn unowned_point(tag: u8, index: u64) -> Point {
     let mut seed = [tag; 32];
-    for (slot, byte) in seed.iter_mut().zip(index.to_le_bytes()) {
-        *slot = byte;
-    }
+    seed[..8].copy_from_slice(&index.to_le_bytes());
     Point::biased_hash(seed)
 }
 
-/// Builds blocks that link to each other, so the adapter's reorganization check has
-/// real hashes to compare.
-///
-/// A block that can't be built fails [`ChainBuilder::finish`], so the steps chain
-/// without a check after each one.
 #[derive(Debug)]
 pub(crate) struct ChainBuilder {
     previous: [u8; 32],
     blocks: Vec<ScannableBlock>,
-    unbuilt: Option<&'static str>,
 }
 
 impl ChainBuilder {
     pub(crate) const fn new(previous: [u8; 32]) -> Self {
-        Self { previous, blocks: Vec::new(), unbuilt: None }
+        Self { previous, blocks: Vec::new() }
     }
 
-    /// Appends a block from a fixture as it stands, adopting its hash as the
-    /// parent of whatever follows.
     #[must_use]
     pub(crate) fn recorded(mut self, block: ScannableBlock) -> Self {
         self.previous = block.block.hash();
@@ -195,17 +159,15 @@ impl ChainBuilder {
         self
     }
 
-    /// Appends `count` blocks with no transactions. `salt` makes two chains at the
-    /// same heights differ.
+    /// `salt` makes two chains at the same heights differ.
     #[must_use]
     pub(crate) fn run(mut self, from: u64, count: u64, salt: u8) -> Self {
         for offset in 0..count {
-            self = self.block(from.saturating_add(offset), salt, Vec::new());
+            self = self.block(from + offset, salt, Vec::new());
         }
         self
     }
 
-    /// Appends a block carrying one transaction that spends `key_images`.
     #[must_use]
     pub(crate) fn spending(
         self,
@@ -243,14 +205,10 @@ impl ChainBuilder {
         self.block(height, salt, vec![(txid, transaction)])
     }
 
-    /// Appends a block that mined `signed` as it was broadcast, outputs and all.
     #[must_use]
-    pub(crate) fn landed(mut self, height: u64, salt: u8, signed: &SignedTx) -> Self {
-        let mut bytes = signed.raw.as_bytes();
-        let Ok(transaction) = Transaction::<NotPruned>::read(&mut bytes) else {
-            self.unbuilt = Some("the library does not read its own bytes");
-            return self;
-        };
+    pub(crate) fn landed(self, height: u64, salt: u8, signed: &SignedTx) -> Self {
+        let transaction = Transaction::<NotPruned>::read(&mut signed.raw.as_bytes())
+            .expect("the library reads its own bytes");
         let txid = transaction.hash();
         self.block(height, salt, vec![(txid, Transaction::<Pruned>::from(transaction))])
     }
@@ -265,18 +223,16 @@ impl ChainBuilder {
         let header = BlockHeader {
             hardfork_version: 16,
             hardfork_signal: 16,
-            timestamp: 1_700_000_000u64.saturating_add(height.saturating_mul(120)),
+            timestamp: 1_700_000_000 + height * 120,
             previous: self.previous,
             nonce: u32::from(salt),
-        };
-        let Ok(number) = usize::try_from(height) else {
-            self.unbuilt = Some("a block height does not fit a usize");
-            return self;
         };
         let miner = Transaction::V2 {
             prefix: TransactionPrefix {
                 additional_timelock: Timelock::None,
-                inputs: vec![Input::Gen(number)],
+                inputs: vec![Input::Gen(
+                    usize::try_from(height).expect("a test height fits a usize"),
+                )],
                 outputs: Vec::new(),
                 extra: Vec::new(),
             },
@@ -285,10 +241,7 @@ impl ChainBuilder {
         let hashes: Vec<[u8; 32]> = transactions.iter().map(|(txid, _)| *txid).collect();
         let bodies: Vec<Transaction<Pruned>> =
             transactions.into_iter().map(|(_, body)| body).collect();
-        let Some(block) = Block::new(header, miner, hashes) else {
-            self.unbuilt = Some("a block is not well formed");
-            return self;
-        };
+        let block = Block::new(header, miner, hashes).expect("a well-formed block");
         self.previous = block.hash();
         self.blocks.push(ScannableBlock {
             block,
@@ -298,15 +251,11 @@ impl ChainBuilder {
         self
     }
 
-    pub(crate) fn finish(self) -> Fallible<Vec<ScannableBlock>> {
-        match self.unbuilt {
-            Some(reason) => Err(reason.into()),
-            None => Ok(self.blocks),
-        }
+    pub(crate) fn finish(self) -> Vec<ScannableBlock> {
+        self.blocks
     }
 }
 
-/// An in-memory monerod.
 #[derive(Debug)]
 pub(crate) struct FakeNode {
     tip: Mutex<u64>,
@@ -319,13 +268,8 @@ pub(crate) struct FakeNode {
     ring_endpoints: Mutex<Vec<String>>,
     broadcast_endpoints: Mutex<Vec<Option<String>>>,
     known_endpoints: Mutex<Vec<Option<String>>>,
-    /// Whether a request naming an endpoint fails to connect, as a node that went down
-    /// does.
     is_named_unreachable: Mutex<bool>,
-    /// Positions the node returns no ring member for, as if a reorganization removed
-    /// those outputs.
     missing_members: Mutex<HashSet<u64>>,
-    /// Ring requests time out until the node has served this many distributions.
     rings_time_out_until: AtomicUsize,
     fee_calls: AtomicUsize,
     distribution_calls: AtomicUsize,
@@ -336,9 +280,8 @@ pub(crate) struct FakeNode {
 
 impl FakeNode {
     pub(crate) fn new(tip: u64) -> Self {
-        let distribution = (0..DISTRIBUTION_BLOCKS)
-            .map(|index| index.saturating_add(1).saturating_mul(OUTPUTS_PER_BLOCK))
-            .collect();
+        let distribution =
+            (0..DISTRIBUTION_BLOCKS).map(|index| (index + 1) * OUTPUTS_PER_BLOCK).collect();
         Self {
             tip: Mutex::new(tip),
             blocks: Mutex::new(BTreeMap::new()),
@@ -361,13 +304,11 @@ impl FakeNode {
         }
     }
 
-    /// Replaces the chain the node serves. A height it doesn't hold comes back with no
-    /// block, as a height past the tip does.
     pub(crate) fn serve(&self, blocks: Vec<ScannableBlock>) {
         let mut guard = self.blocks.lock();
         guard.clear();
         for block in blocks {
-            guard.insert(u64::try_from(block.block.number()).unwrap_or(u64::MAX), block);
+            guard.insert(block.block.number() as u64, block);
         }
     }
 
@@ -375,8 +316,7 @@ impl FakeNode {
         *self.tip.lock() = tip;
     }
 
-    /// Registers an output the wallet owns, so a ring request returns its real key and
-    /// commitment, which the library checks byte for byte.
+    /// The library checks a ring's real member byte for byte.
     pub(crate) fn register_real(&self, output: &WalletOutput) {
         self.real_outputs
             .lock()
@@ -387,7 +327,6 @@ impl FakeNode {
         self.published.lock().clone()
     }
 
-    /// Simulates every mempool forgetting a transaction.
     pub(crate) fn forget(&self, txid: &[u8; 32]) {
         self.known_txids.lock().remove(txid);
     }
@@ -416,18 +355,14 @@ impl FakeNode {
         self.missing_members.lock().insert(position);
     }
 
-    /// Replaces the cumulative `RingCT` output count the node reports at each block.
     pub(crate) fn distribute(&self, outputs_through: impl Fn(u64) -> u64) {
         *self.distribution.lock() = (0..DISTRIBUTION_BLOCKS).map(outputs_through).collect();
     }
 
-    /// Ring requests time out until the node has served `count` distributions, as if
-    /// the node behind each earlier distribution went down.
     pub(crate) fn time_out_rings_until_distribution(&self, count: usize) {
         self.rings_time_out_until.store(count, Ordering::SeqCst);
     }
 
-    /// The failure a request naming an endpoint meets while that node is down.
     fn refuse_named(&self, endpoint: Option<&str>) -> Result<(), MoneroError> {
         if endpoint.is_some() && *self.is_named_unreachable.lock() {
             return Err(MoneroError::Net(NetError::endpoint(
@@ -447,7 +382,6 @@ impl FakeNode {
         self.distribution_calls.load(Ordering::SeqCst)
     }
 
-    /// Blocks sent across all requests, counting a block again each time it's resent.
     pub(crate) fn blocks_served(&self) -> usize {
         self.blocks_served.load(Ordering::SeqCst)
     }
@@ -478,8 +412,7 @@ impl MoneroNode for FakeNode {
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
         self.fee_calls.fetch_add(1, Ordering::SeqCst);
-        FeeLadder::new(RATES, 1)
-            .ok_or(MoneroError::Internal { context: "the fake quoted a zero rate" })
+        Ok(FeeLadder::new(RATES, 1).expect("the fake's rates are not zero"))
     }
 
     async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError> {
@@ -538,8 +471,6 @@ impl MoneroNode for FakeNode {
     }
 }
 
-/// The adapter under test, watching the fixture account's primary address, and
-/// synced unless built with [`Harness::unsynced`].
 #[derive(Debug)]
 pub(crate) struct Harness {
     pub(crate) node: Arc<FakeNode>,
@@ -555,7 +486,6 @@ pub(crate) struct Harness {
     pub(crate) outputs: Vec<WalletOutput>,
 }
 
-/// The address id the harness watches the primary address under.
 pub(crate) const PRIMARY_ID: i64 = 7;
 
 pub(crate) fn config() -> MoneroConfig {
@@ -570,14 +500,14 @@ pub(crate) fn config() -> MoneroConfig {
     }
 }
 
-/// The recorded block with empty blocks on top. A test adds its own blocks by
-/// continuing the builder.
-pub(crate) fn base_chain(height: u64) -> Fallible<ChainBuilder> {
-    let builder = ChainBuilder::new([0; 32]).recorded(recorded_block(&recorded()?)?);
-    Ok(builder.run(height.saturating_add(1), CHAIN_BLOCKS, 1))
+pub(crate) fn base_chain(height: u64) -> ChainBuilder {
+    ChainBuilder::new([0; 32]).recorded(recorded_block(&recorded())).run(
+        height + 1,
+        CHAIN_BLOCKS,
+        1,
+    )
 }
 
-/// A payment of `amount` from the primary address the harness watches to `to`.
 pub(crate) fn payment(to: &str, amount: u64) -> TxRequest {
     TxRequestBuilder::new(PRIMARY_ID, to, AssetId::Native(ChainId::Monero), Amount::from(amount))
         .fee(FeeSelection::NORMAL)
@@ -589,29 +519,26 @@ pub(crate) fn watched(id: i64, major: u32, minor: u32, address: &str) -> Watched
 }
 
 impl Harness {
-    /// The recorded block followed by [`CHAIN_BLOCKS`] empty ones, synced.
-    pub(crate) async fn new() -> Fallible<Self> {
+    pub(crate) async fn new() -> Self {
         Self::with(config()).await
     }
 
-    pub(crate) async fn with(config: MoneroConfig) -> Fallible<Self> {
-        let harness = Self::unsynced(config).await?;
-        harness.sync().await?;
-        Ok(harness)
+    pub(crate) async fn with(config: MoneroConfig) -> Self {
+        let harness = Self::unsynced(config).await;
+        harness.sync().await;
+        harness
     }
 
-    /// The recorded block followed by [`CHAIN_BLOCKS`] empty ones, with no pass run
-    /// yet.
-    pub(crate) async fn unsynced(config: MoneroConfig) -> Fallible<Self> {
-        let recorded = recorded()?;
-        let height = recorded_height(&recorded)?;
-        let tip = height.saturating_add(CHAIN_BLOCKS);
-        let account = account(&recorded)?;
-        let spend = bytes32(&recorded.spend_key)?;
-        let outputs = scanned(&recorded)?;
+    pub(crate) async fn unsynced(config: MoneroConfig) -> Self {
+        let recorded = recorded();
+        let height = recorded_height(&recorded);
+        let tip = height + CHAIN_BLOCKS;
+        let account = account(&recorded);
+        let spend = bytes32(&recorded.spend_key);
+        let outputs = scanned(&recorded);
 
         let node = Arc::new(FakeNode::new(tip));
-        node.serve(base_chain(height)?.finish()?);
+        node.serve(base_chain(height).finish());
         for output in &outputs {
             node.register_real(output);
         }
@@ -627,11 +554,15 @@ impl Harness {
         )
         .config(config)
         .build()
-        .await?;
-        let primary = account.address(0, 0)?;
-        adapter.set_watch_set(&[watched(PRIMARY_ID, 0, 0, &primary)]).await?;
+        .await
+        .expect("the adapter builds");
+        let primary = account.address(0, 0);
+        adapter
+            .set_watch_set(&[watched(PRIMARY_ID, 0, 0, &primary)])
+            .await
+            .expect("the watch set is taken");
 
-        Ok(Self {
+        Self {
             node,
             adapter,
             clock,
@@ -643,18 +574,16 @@ impl Harness {
             height,
             tip,
             outputs,
-        })
+        }
     }
 
-    /// One pass, with the events it emitted.
-    pub(crate) async fn sync(&self) -> Fallible<(ChainSyncProgress, Vec<WalletEvent>)> {
+    pub(crate) async fn sync(&self) -> (ChainSyncProgress, Vec<WalletEvent>) {
         let events = FakeEventSink::new();
         let deadline = self.clock.deadline_in(Duration::from_secs(30));
-        let progress = self.adapter.sync(deadline, &events).await?;
-        Ok((progress, events.drain()))
+        let progress = self.adapter.sync(deadline, &events).await.expect("the pass succeeds");
+        (progress, events.drain())
     }
 
-    /// A payment of `amount` from the primary address to itself, or a sweep.
     pub(crate) fn request(&self, amount: Option<u64>) -> TxRequest {
         let builder = TxRequestBuilder::new(
             PRIMARY_ID,
@@ -670,28 +599,24 @@ impl Harness {
         KeyMaterial::new(KeyKind::MoneroSpend, Zeroizing::new(self.spend.to_vec()))
     }
 
-    /// Builds, signs and broadcasts one payment, answering with what it sent.
-    pub(crate) async fn send(&self, amount: Option<u64>) -> Fallible<(UnsignedTx, SignedTx)> {
-        let unsigned = self.adapter.build_tx(&self.request(amount)).await?;
-        let signed = self.adapter.sign_tx(&unsigned, &[self.spend_key()])?;
-        self.adapter.broadcast(&signed).await?;
-        Ok((unsigned, signed))
+    pub(crate) async fn send(&self, amount: Option<u64>) -> (UnsignedTx, SignedTx) {
+        let unsigned = self.adapter.build_tx(&self.request(amount)).await.expect("it builds");
+        let signed = self.adapter.sign_tx(&unsigned, &[self.spend_key()]).expect("it signs");
+        self.adapter.broadcast(&signed).await.expect("it broadcasts");
+        (unsigned, signed)
     }
 
-    /// The key images this wallet's own outputs derive to.
     pub(crate) fn own_key_images(&self) -> Vec<[u8; 32]> {
         self.outputs.iter().map(|output| self.account.key_image(output)).collect()
     }
 }
 
-/// A second adapter over the harness's node, clock, and cursor store, watching the
-/// primary address of `account`, as an unlock after a lock would build.
 pub(crate) async fn reopen(
     harness: &Harness,
     account: MoneroAccount,
     restore_height: u64,
     config: MoneroConfig,
-) -> Fallible<MoneroAdapter> {
+) -> MoneroAdapter {
     let adapter = MoneroAdapter::builder(
         Arc::<FakeNode>::clone(&harness.node),
         account.clone(),
@@ -701,17 +626,19 @@ pub(crate) async fn reopen(
     )
     .config(config)
     .build()
-    .await?;
-    adapter.set_watch_set(&[watched(PRIMARY_ID, 0, 0, &account.address(0, 0)?)]).await?;
-    Ok(adapter)
+    .await
+    .expect("the adapter builds");
+    adapter
+        .set_watch_set(&[watched(PRIMARY_ID, 0, 0, &account.address(0, 0))])
+        .await
+        .expect("the watch set is taken");
+    adapter
 }
 
-/// The value of one detail row, whichever list it came from.
 pub(crate) fn row<'a>(details: &'a [TxDetail], label: &str) -> Option<&'a str> {
     details.iter().find(|detail| detail.label == label).map(|detail| detail.value.as_str())
 }
 
-/// Every balance announced for `address_id`, in the order the events went out.
 pub(crate) fn balances_announced(events: &[WalletEvent], address_id: i64) -> Vec<Amount> {
     events
         .iter()
@@ -728,13 +655,9 @@ pub(crate) fn balances_announced(events: &[WalletEvent], address_id: i64) -> Vec
         .collect()
 }
 
-/// What runs before each block request a [`HookedNode`] serves, given the range asked
-/// for.
 pub(crate) type BlocksHook =
     Box<dyn Fn(&RangeInclusive<u64>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
-/// A [`FakeNode`] whose block requests run a hook first, so a test can slow, hold or
-/// stall one.
 pub(crate) struct HookedNode {
     inner: Arc<FakeNode>,
     before_blocks: BlocksHook,
@@ -798,26 +721,27 @@ impl MoneroNode for HookedNode {
     }
 }
 
-/// An adapter for the fixture account over `node`, restoring from the recorded block
-/// and watching the primary address.
 pub(crate) async fn fixture_adapter(
     node: Arc<dyn MoneroNode>,
     cursors: Arc<dyn CursorStore>,
     clock: Arc<dyn Clock>,
     config: MoneroConfig,
-) -> Fallible<MoneroAdapter> {
-    let recorded = recorded()?;
-    let account = account(&recorded)?;
-    let height = recorded_height(&recorded)?;
+) -> MoneroAdapter {
+    let recorded = recorded();
+    let account = account(&recorded);
+    let height = recorded_height(&recorded);
     let adapter = MoneroAdapter::builder(node, account.clone(), cursors, clock, height)
         .config(config)
         .build()
-        .await?;
-    adapter.set_watch_set(&[watched(PRIMARY_ID, 0, 0, &account.address(0, 0)?)]).await?;
-    Ok(adapter)
+        .await
+        .expect("the adapter builds");
+    adapter
+        .set_watch_set(&[watched(PRIMARY_ID, 0, 0, &account.address(0, 0))])
+        .await
+        .expect("the watch set is taken");
+    adapter
 }
 
-/// A cursor store that forgets every write.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct NullCursorStore;
 
@@ -866,12 +790,10 @@ pub(crate) fn balance_event_count(events: &[WalletEvent]) -> usize {
     events.iter().filter(|event| matches!(event, WalletEvent::BalanceChanged(_))).count()
 }
 
-/// The positions on the blockchain of every ring member each input of `signed` names,
-/// in input order.
-pub(crate) fn rings_in(signed: &SignedTx) -> io::Result<Vec<Vec<u64>>> {
-    let mut bytes = signed.raw.as_bytes();
-    let transaction = Transaction::<NotPruned>::read(&mut bytes)?;
-    Ok(transaction
+pub(crate) fn rings_in(signed: &SignedTx) -> Vec<Vec<u64>> {
+    let transaction = Transaction::<NotPruned>::read(&mut signed.raw.as_bytes())
+        .expect("the signed bytes decode");
+    transaction
         .prefix()
         .inputs
         .iter()
@@ -879,13 +801,13 @@ pub(crate) fn rings_in(signed: &SignedTx) -> io::Result<Vec<Vec<u64>>> {
             Input::ToKey { key_offsets, .. } => Some(
                 key_offsets
                     .iter()
-                    .scan(0u64, |position, offset| {
-                        *position = position.saturating_add(*offset);
+                    .scan(0, |position, offset| {
+                        *position += offset;
                         Some(*position)
                     })
                     .collect(),
             ),
             Input::Gen(_) => None,
         })
-        .collect())
+        .collect()
 }

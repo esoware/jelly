@@ -11,9 +11,7 @@ use crate::command::{TARGET, with_services};
 use crate::error::IpcError;
 use crate::state::AppState;
 
-/// `url` is the canonical key the other endpoint commands take, and a pinned endpoint's
-/// `origin` is `Pinned`. Health stays in Rust, and `probe_endpoint` checks an endpoint on
-/// request.
+/// `url` is the canonical key the other endpoint commands take.
 #[derive(Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EndpointRecord {
@@ -50,8 +48,7 @@ pub(crate) async fn list_endpoints(
     .await
 }
 
-/// Adds or re-enables an endpoint without changing its pin. A URL that's already listed
-/// isn't added twice.
+/// Re-enables a listed URL instead of adding it twice, and leaves its pin alone.
 ///
 /// Plaintext outside loopback needs `should_allow_insecure`. Electrum refuses plaintext even
 /// then.
@@ -69,7 +66,6 @@ pub(crate) async fn add_endpoint(
         PlaintextPolicy::LoopbackOnly
     };
     with_services(&state, async move |services| {
-        // The canonical URL is the key the registry, pools, and database share.
         let endpoint =
             services.network().registry().resolve(chain, &url, plaintext).map_err(url_failure)?;
         let canonical_url = endpoint.url().to_owned();
@@ -80,8 +76,7 @@ pub(crate) async fn add_endpoint(
     .await
 }
 
-/// Deletes the endpoint's override, which removes a custom endpoint and restores a shipped
-/// one's defaults.
+/// Removes a custom endpoint, or restores a shipped one's defaults.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn delete_endpoint_override(
@@ -130,7 +125,7 @@ pub(crate) async fn set_endpoint_pinned(
     .await
 }
 
-/// Checks which network the endpoint serves. A REST service is only checked for an answer.
+/// Checks which network the endpoint serves, or only that a REST service answers.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn probe_endpoint(
@@ -139,7 +134,8 @@ pub(crate) async fn probe_endpoint(
     url: String,
 ) -> Result<ProbeReport, IpcError> {
     with_services(&state, async move |services| {
-        // The network outlives shutdown, so only the engine handle says we're shutting down.
+        // The network outlives shutdown, so only the engine handle tells whether Jelly is
+        // shutting down.
         services.engine()?;
         let endpoint = find_listed(services.network(), chain, &url)?;
         Ok(probe(services.network(), &endpoint).await)
@@ -147,9 +143,8 @@ pub(crate) async fn probe_endpoint(
     .await
 }
 
-/// Refuses a URL that isn't already listed. Otherwise a script in the page could probe any
-/// host, or add one through the upsert behind the enable and pin commands and skip the
-/// checks in `add_endpoint`.
+/// Refuses an unlisted URL, so a script in the page can't probe any host, or add one through
+/// the enable and pin upserts and skip the checks in `add_endpoint`.
 fn find_listed(network: &Network, chain: ChainId, url: &str) -> Result<Endpoint, IpcError> {
     network.registry().find(chain, url).map_err(unreadable)?.ok_or_else(|| {
         IpcError::new(ErrorCode::NotFound.into(), "That endpoint is not in the list.")
@@ -164,7 +159,6 @@ fn url_failure(error: NetError) -> IpcError {
     }
 }
 
-/// Logs the redacted error. The code and copy come from the `NetError` conversion.
 fn unreadable(error: NetError) -> IpcError {
     tracing::error!(target: TARGET, %error, "the endpoint registry couldn't be read");
     IpcError::from(ChainError::from(error))

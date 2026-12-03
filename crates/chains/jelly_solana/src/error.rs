@@ -3,7 +3,6 @@ use jelly_core::{
     KeyKind, Rejection, TokenId,
 };
 use jelly_net::{NetError, Outcome};
-use solana_message::CompileError;
 
 use crate::fee::MAX_CHOSEN_PRIORITY_FEE_LAMPORTS;
 use crate::method::Method;
@@ -12,39 +11,29 @@ use crate::preview::sol_text;
 pub(crate) const PARSE_ERROR: i64 = -32700;
 pub(crate) const INVALID_REQUEST: i64 = -32600;
 const INVALID_PARAMS: i64 = -32602;
-/// `sendTransaction` reports a failed preflight simulation with this code.
 pub(crate) const PREFLIGHT_FAILED: i64 = -32002;
-/// A transaction whose signature doesn't verify.
 pub(crate) const SIGNATURE_VERIFY_FAILED: i64 = -32003;
 const SIGNATURE_LENGTH_MISMATCH: i64 = -32013;
 const UNSUPPORTED_TRANSACTION_VERSION: i64 = -32015;
 
-/// A node's own wording appears only in a classified [`Rejection`] and in
-/// [`SolanaError::Rpc`].
-///
-/// Endpoints are always an [`EndpointLabel`], and no variant interpolates key
-/// material, a URL or a query string, so `Debug` output is safe to log.
+/// No variant may carry key material, a URL, or a query string, so `Debug` output is safe
+/// to log.
 #[derive(Debug, thiserror::Error)]
 pub enum SolanaError {
     #[error(transparent)]
     Net(NetError),
-    /// The cluster refused a broadcast.
     #[error("{0}")]
     Rejected(Rejection),
-    /// A JSON-RPC error with no more specific variant.
     #[error("{endpoint}: {method} failed with rpc error {code}: {message}")]
     Rpc { endpoint: EndpointLabel, method: Method, code: i64, message: String },
-    /// An answer this build can't read, reported by position because serde's message
-    /// quotes the answer back.
+    /// Reported by position, because serde's message quotes the answer back.
     #[error("{endpoint}: the {method} answer is unreadable at line {line} column {column}")]
     Answer { endpoint: EndpointLabel, method: Method, line: usize, column: usize },
     #[error("{endpoint}: the {method} answer carries neither a result nor an error")]
     EmptyAnswer { endpoint: EndpointLabel, method: Method },
-    /// A wrong answer count makes every position in the batch meaningless.
     #[error("{endpoint}: a batch of {asked} {method} calls answered with {answered}")]
     BatchLength { endpoint: EndpointLabel, method: Method, asked: usize, answered: usize },
-    /// Mapped explicitly rather than with `#[from]`, so no other [`CoreError`] is
-    /// reported as a storage failure.
+    /// No `#[from]`, so no other [`CoreError`] passes as a storage failure.
     #[error("the cursor store failed")]
     Cursor(#[source] CoreError),
 
@@ -58,12 +47,9 @@ pub enum SolanaError {
     NotWatched { address_id: i64 },
     #[error("Choose one address to send from.")]
     NotOneSource,
-    /// The payer left the watch set between build and signature, so there is no
-    /// row to record the send against.
     #[error("The sending address is no longer available in this wallet.")]
     PayerNotWatched,
-    /// The reason is the address codec's, whose messages never carry a fragment
-    /// of their input.
+    /// Safe to show, since the codec's messages never quote their input.
     #[error("Enter a valid Solana address for {field}. {reason}")]
     InvalidAddress { field: &'static str, reason: AddressError },
 
@@ -71,8 +57,6 @@ pub enum SolanaError {
     AmountZero,
     #[error("The amount exceeds Solana's limit.")]
     AmountTooLarge,
-    /// Carried as typed amounts rather than as text, so the interface formats
-    /// them with the asset's own decimals.
     #[error(
         "{} needed and only {} available in {}",
         needed.format(asset.decimals()),
@@ -82,8 +66,6 @@ pub enum SolanaError {
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
     #[error("This token has transfer settings that Jelly does not support.")]
     TokenConfiguration,
-    /// Something other than a token account of the mint sits at one of its
-    /// associated addresses, which the associated-token program never makes.
     #[error("the account at a {} token address is not a {} token account", token.coin().symbol(), token.coin().symbol())]
     UnreadableTokenAccount { token: TokenId },
     #[error(
@@ -101,23 +83,15 @@ pub enum SolanaError {
         token.coin().symbol()
     )]
     MemoRequired { token: TokenId },
-    /// The recipient is a token account of another mint or another program, so this
-    /// token can't land there.
     #[error("This address is a token account for a different token, not {}.", token.coin().symbol())]
     ForeignMint { token: TokenId },
-    /// Tokens sent to an address with no private key land in an account only the
-    /// program behind it could move, which most programs never do.
     #[error(
         "This address belongs to a program, not a wallet. Paste the recipient's {} token account address instead.",
         token.coin().symbol()
     )]
     OffCurveRecipient { token: TokenId },
-    /// A token program owns the recipient, but it isn't a token account. It could be a
-    /// mint, for example.
     #[error("This address is a token record such as a mint, not a wallet or a token account.")]
     NotARecipient,
-    /// The account at the recipient's associated token address was reassigned,
-    /// so a transfer into it would credit whoever holds it now.
     #[error(
         "The recipient's {} token account belongs to another address. Tokens sent to it would not reach the recipient.",
         token.coin().symbol()
@@ -128,20 +102,10 @@ pub enum SolanaError {
     NotAnInteger { field: &'static str },
     #[error("The value for {what} exceeds Solana's limit.")]
     Overflow { what: &'static str },
-    /// Guards the type, not an answer. No compiled limit is zero, and a simulation that
-    /// reports zero units is never taken as a measurement.
-    #[error("a compute unit limit of zero cannot run a transaction")]
-    ComputeUnitsZero,
     #[error("The priority fee can be at most {}.", sol_text(MAX_CHOSEN_PRIORITY_FEE_LAMPORTS))]
     PriorityFeeAboveMaximum,
     #[error("The signed transaction is {bytes} bytes. The maximum is {maximum_bytes} bytes.")]
     TransactionTooLarge { bytes: usize, maximum_bytes: usize },
-    #[error("the transaction message could not be compiled")]
-    Compile(#[source] CompileError),
-    #[error("the {what} could not be encoded")]
-    Encode { what: &'static str },
-    #[error("an empty batch was assembled")]
-    EmptyBatch,
 
     #[error("the unsigned transaction payload is not a solana transaction: {detail}")]
     Payload { detail: &'static str },
@@ -152,16 +116,10 @@ pub enum SolanaError {
     WrongKeyLength { got: usize },
     #[error("the signing key does not own the account this transaction pays from")]
     KeyNotOwner,
-    /// This adapter builds single-signer transfers, so a message wanting any other
-    /// count wasn't built here and mustn't be signed here.
     #[error("this build signs exactly one signature and this message requires {required}")]
     SignerCount { required: u8 },
-    /// Bytes this adapter isn't following, either never signed here or no longer
-    /// followed. They aren't sent, since no record of the send could be written first.
     #[error("the signed transaction has no reservation")]
     Untracked,
-    /// The node echoed a signature other than the one in the bytes it was given, so
-    /// its answer isn't about this transaction.
     #[error("{endpoint}: the node echoed a signature that is not the one it was sent")]
     SignatureEcho { endpoint: EndpointLabel },
 }
@@ -180,8 +138,8 @@ impl SolanaError {
         }
     }
 
-    /// Public so a scripted [`crate::SolanaNode`] classifies failures exactly as
-    /// the shipped one does.
+    /// Public for a scripted [`crate::SolanaNode`], so it classifies failures like the shipped
+    /// one.
     pub fn from_net(method: Method, error: NetError) -> Self {
         match error {
             NetError::Rpc { endpoint, code, message } => {
@@ -228,12 +186,8 @@ impl SolanaError {
             | Self::InsufficientFunds { .. }
             | Self::NotAnInteger { .. }
             | Self::Overflow { .. }
-            | Self::ComputeUnitsZero
             | Self::PriorityFeeAboveMaximum
             | Self::TransactionTooLarge { .. }
-            | Self::Compile(_)
-            | Self::Encode { .. }
-            | Self::EmptyBatch
             | Self::Payload { .. }
             | Self::WrongKeyKind { .. }
             | Self::WrongKeyLength { .. }
@@ -274,12 +228,8 @@ impl SolanaError {
             | Self::InsufficientFunds { .. }
             | Self::NotAnInteger { .. }
             | Self::Overflow { .. }
-            | Self::ComputeUnitsZero
             | Self::PriorityFeeAboveMaximum
             | Self::TransactionTooLarge { .. }
-            | Self::Compile(_)
-            | Self::Encode { .. }
-            | Self::EmptyBatch
             | Self::Payload { .. }
             | Self::WrongKeyKind { .. }
             | Self::WrongKeyLength { .. }
@@ -305,8 +255,6 @@ impl SolanaError {
             | Self::EmptyAnswer { .. }
             | Self::BatchLength { .. } => Outcome::Rotate,
             Self::Rpc { code, .. } => code_outcome(code),
-            // These are about the request itself, so every endpoint would answer the
-            // same way.
             Self::Rejected(_)
             | Self::Cursor(_)
             | Self::ForeignChain { .. }
@@ -321,12 +269,8 @@ impl SolanaError {
             | Self::InsufficientFunds { .. }
             | Self::NotAnInteger { .. }
             | Self::Overflow { .. }
-            | Self::ComputeUnitsZero
             | Self::PriorityFeeAboveMaximum
             | Self::TransactionTooLarge { .. }
-            | Self::Compile(_)
-            | Self::Encode { .. }
-            | Self::EmptyBatch
             | Self::Payload { .. }
             | Self::WrongKeyKind { .. }
             | Self::WrongKeyLength { .. }
@@ -347,8 +291,6 @@ impl SolanaError {
     }
 }
 
-/// A malformed request fails without rotating, because another endpoint would reject
-/// it too. Method-not-found and Solana's availability errors rotate.
 const fn code_outcome(code: i64) -> Outcome {
     match code {
         PARSE_ERROR
@@ -361,8 +303,8 @@ const fn code_outcome(code: i64) -> Outcome {
     }
 }
 
-/// Classifies pool failures for every call, broadcasts included. A broadcast refusal
-/// never gets here, because [`crate::BroadcastReply::read`] returns it as a value.
+/// A broadcast refusal never reaches this, since [`crate::BroadcastReply::read`] returns
+/// it as a value.
 pub(crate) fn classify(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { code, .. } => code_outcome(code),
@@ -431,17 +373,11 @@ impl From<SolanaError> for ChainError {
             | SolanaError::KeyNotOwner
             | SolanaError::SignerCount { .. }) => Self::signing(error),
 
-            error @ (SolanaError::ComputeUnitsZero
-            | SolanaError::Compile(_)
-            | SolanaError::Encode { .. }
-            | SolanaError::EmptyBatch
-            | SolanaError::Untracked) => Self::internal("solana adapter", error),
+            error @ SolanaError::Untracked => Self::internal("solana adapter", error),
         }
     }
 }
 
-/// Keeps the original as the source, so the typed value survives the round trip
-/// through the pool.
 impl From<SolanaError> for NetError {
     fn from(error: SolanaError) -> Self {
         if let SolanaError::Net(net) = error {
@@ -479,8 +415,6 @@ mod tests {
         assert_eq!(classify(&NetError::NoEndpoints { chain: ChainId::Solana }), Outcome::Rotate);
     }
 
-    /// The engine and the interface both branch on these classes. The conversion
-    /// has no wildcard arm, so this pins what each class is for.
     #[test]
     fn a_failure_reaches_the_engine_in_the_class_that_describes_it() {
         assert!(matches!(
@@ -505,16 +439,9 @@ mod tests {
             ChainError::InvalidAddress(_)
         ));
         assert!(matches!(
-            ChainError::from(SolanaError::Encode { what: "scan cursor" }),
-            ChainError::Internal { .. }
-        ));
-        assert!(matches!(ChainError::from(SolanaError::EmptyBatch), ChainError::Internal { .. }));
-        assert!(matches!(
             ChainError::from(SolanaError::Untracked),
             ChainError::Internal { context: "solana adapter", .. }
         ));
-        // A transport failure keeps `jelly_net`'s own error rather than becoming an
-        // internal one, so the engine can still see it was the network.
         let net = SolanaError::Net(NetError::Status { endpoint: endpoint(), status: 500 });
         assert!(!matches!(ChainError::from(net), ChainError::Internal { .. }));
     }

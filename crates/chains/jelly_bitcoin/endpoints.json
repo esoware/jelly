@@ -1,96 +1,96 @@
 {
-  "chain": "bitcoin",
-  "note": "Public Fulcrum, ElectrumX, and electrs servers from the Electrum client's default list and community lists, each checked over TLS with server.version and a blockchain.headers.subscribe tip read. Most present a self-signed certificate, which works because Electrum connections pin the server's key on first use. Servers that didn't answer, refused the connection, or had a stale tip were left out, and newer server software is listed ahead of older builds. The fee API rows are mempool.space and two independently run instances of the same software, each checked to serve both /v1/fees/precise and /v1/fees/recommended.",
-  "endpoints": [
-    {
-      "url": "ssl://electrum.jhoenicke.de:50002",
-      "transport": "electrum_ssl",
-      "note": "Fulcrum, CA-valid certificate"
-    },
-    {
-      "url": "ssl://btc.electroncash.dk:60002",
-      "transport": "electrum_ssl",
-      "note": "Fulcrum, self-signed certificate"
-    },
-    {
-      "url": "ssl://fulcrum.sethforprivacy.com:50002",
-      "transport": "electrum_ssl",
-      "note": "Fulcrum, self-signed certificate"
-    },
-    {
-      "url": "ssl://electrum.emzy.de:50002",
-      "transport": "electrum_ssl",
-      "note": "ElectrumX, self-signed certificate, long-running community server"
-    },
-    {
-      "url": "ssl://electrum.bitaroo.net:50002",
-      "transport": "electrum_ssl",
-      "note": "Fulcrum 2.0, self-signed certificate"
-    },
-    {
-      "url": "ssl://bitcoin.aranguren.org:50002",
-      "transport": "electrum_ssl",
-      "note": "Fulcrum, self-signed certificate"
-    },
-    {
-      "url": "ssl://electrum1.bluewallet.io:443",
-      "transport": "electrum_ssl",
-      "note": "ElectrumX on 443, BlueWallet infrastructure"
-    },
-    {
-      "url": "ssl://electrum.qtornado.com:50002",
-      "transport": "electrum_ssl",
-      "note": "ElectrumX, self-signed certificate"
-    },
-    {
-      "url": "ssl://electrum.acinq.co:50002",
-      "transport": "electrum_ssl",
-      "note": "ElectrumX, ACINQ infrastructure"
-    },
-    {
-      "url": "ssl://b.1209k.com:50002",
-      "transport": "electrum_ssl",
-      "note": "Fulcrum, self-signed certificate"
-    },
-    {
-      "url": "ssl://smmalis37.ddns.net:50002",
-      "transport": "electrum_ssl",
-      "note": "Fulcrum, self-signed certificate"
-    },
-    {
-      "url": "ssl://electrum.blockstream.info:50002",
-      "transport": "electrum_ssl",
-      "note": "Blockstream electrs, CA-valid certificate"
-    },
-    {
-      "url": "ssl://blockstream.info:700",
-      "transport": "electrum_ssl",
-      "note": "Blockstream alternate host and port, CA-valid certificate"
-    },
-    {
-      "url": "ssl://ecdsa.net:110",
-      "transport": "electrum_ssl",
-      "note": "ElectrumX 1.10, older build"
-    },
-    {
-      "url": "ssl://electrum.hodlister.co:50002",
-      "transport": "electrum_ssl",
-      "note": "ElectrumX 1.10, older build"
-    },
-    {
-      "url": "https://mempool.space/api",
-      "transport": "fee_api",
-      "note": "mempool.space fee and mempool REST API"
-    },
-    {
-      "url": "https://mempool.cakewallet.com/api",
-      "transport": "fee_api",
-      "note": "Cake Wallet's mempool instance"
-    },
-    {
-      "url": "https://mempool.sethforprivacy.com/api",
-      "transport": "fee_api",
-      "note": "Seth for Privacy's mempool instance"
-    }
-  ]
+    "chain": "bitcoin",
+    "note": "Public Fulcrum, ElectrumX, and electrs servers from the Electrum client's default list and community lists, each checked over TLS with server.version and a blockchain.headers.subscribe tip read. Most present a self-signed certificate, which works because Electrum connections pin the server's key on first use. Servers that didn't answer, refused the connection, or had a stale tip were left out, and newer server software is listed ahead of older builds. The fee API rows are mempool.space and two independently run instances of the same software, each checked to serve both /v1/fees/precise and /v1/fees/recommended.",
+    "endpoints": [
+        {
+            "url": "ssl://electrum.jhoenicke.de:50002",
+            "transport": "electrum_ssl",
+            "note": "Fulcrum, CA-valid certificate"
+        },
+        {
+            "url": "ssl://btc.electroncash.dk:60002",
+            "transport": "electrum_ssl",
+            "note": "Fulcrum, self-signed certificate"
+        },
+        {
+            "url": "ssl://fulcrum.sethforprivacy.com:50002",
+            "transport": "electrum_ssl",
+            "note": "Fulcrum, self-signed certificate"
+        },
+        {
+            "url": "ssl://electrum.emzy.de:50002",
+            "transport": "electrum_ssl",
+            "note": "ElectrumX, self-signed certificate, long-running community server"
+        },
+        {
+            "url": "ssl://electrum.bitaroo.net:50002",
+            "transport": "electrum_ssl",
+            "note": "Fulcrum 2.0, self-signed certificate"
+        },
+        {
+            "url": "ssl://bitcoin.aranguren.org:50002",
+            "transport": "electrum_ssl",
+            "note": "Fulcrum, self-signed certificate"
+        },
+        {
+            "url": "ssl://electrum1.bluewallet.io:443",
+            "transport": "electrum_ssl",
+            "note": "ElectrumX on 443, BlueWallet infrastructure"
+        },
+        {
+            "url": "ssl://electrum.qtornado.com:50002",
+            "transport": "electrum_ssl",
+            "note": "ElectrumX, self-signed certificate"
+        },
+        {
+            "url": "ssl://electrum.acinq.co:50002",
+            "transport": "electrum_ssl",
+            "note": "ElectrumX, ACINQ infrastructure"
+        },
+        {
+            "url": "ssl://b.1209k.com:50002",
+            "transport": "electrum_ssl",
+            "note": "Fulcrum, self-signed certificate"
+        },
+        {
+            "url": "ssl://smmalis37.ddns.net:50002",
+            "transport": "electrum_ssl",
+            "note": "Fulcrum, self-signed certificate"
+        },
+        {
+            "url": "ssl://electrum.blockstream.info:50002",
+            "transport": "electrum_ssl",
+            "note": "Blockstream electrs, CA-valid certificate"
+        },
+        {
+            "url": "ssl://blockstream.info:700",
+            "transport": "electrum_ssl",
+            "note": "Blockstream alternate host and port, CA-valid certificate"
+        },
+        {
+            "url": "ssl://ecdsa.net:110",
+            "transport": "electrum_ssl",
+            "note": "ElectrumX 1.10, older build"
+        },
+        {
+            "url": "ssl://electrum.hodlister.co:50002",
+            "transport": "electrum_ssl",
+            "note": "ElectrumX 1.10, older build"
+        },
+        {
+            "url": "https://mempool.space/api",
+            "transport": "fee_api",
+            "note": "mempool.space fee and mempool REST API"
+        },
+        {
+            "url": "https://mempool.cakewallet.com/api",
+            "transport": "fee_api",
+            "note": "Cake Wallet's mempool instance"
+        },
+        {
+            "url": "https://mempool.sethforprivacy.com/api",
+            "transport": "fee_api",
+            "note": "Seth for Privacy's mempool instance"
+        }
+    ]
 }

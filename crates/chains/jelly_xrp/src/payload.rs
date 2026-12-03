@@ -8,17 +8,13 @@ use crate::error::XrpError;
 const INVALID_PAYMENT: &str = "The XRP payment is not valid. Build it again.";
 
 jelly_core::wire_enum! {
-    /// The transaction type a send is signed as.
     pub(crate) enum SendKind {
         Payment => "payment",
-        /// An `AccountDelete`, which removes the sender's account and pays the
-        /// recipient everything it holds less the fee.
         AccountDelete => "account_delete",
     }
 }
 
-/// Serialized into the `UnsignedTx` payload and into the `xrp.sends` reservation, so its
-/// field names are a stored format.
+/// Stored in the `xrp.sends` reservation, so the field names are a disk format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Payment {
@@ -26,17 +22,13 @@ pub(crate) struct Payment {
     pub(crate) from: String,
     pub(crate) to: String,
     pub(crate) destination_tag: Option<u32>,
-    /// What the recipient receives. A deletion pays whatever the account holds when it's
-    /// applied, so this is what it held when the send was built, less the fee.
+    /// A deletion pays whatever the account holds when applied, so this is a build-time estimate.
     pub(crate) amount_drops: u64,
     pub(crate) fee_drops: u64,
     pub(crate) sequence: u32,
     pub(crate) first_ledger: u32,
     pub(crate) last_ledger: u32,
-    /// The base and owner reserve the sender must keep. A deletion sends it too, so it's zero
-    /// there.
     pub(crate) reserve_drops: u64,
-    /// The ledger's base reserve, the least a payment must bring to create an account.
     pub(crate) base_reserve_drops: u64,
     pub(crate) is_activation: bool,
 }
@@ -62,17 +54,15 @@ impl Payment {
             || self.base_reserve_drops > MAX_DROPS
             || self.sequence == 0
             || self.first_ledger > self.last_ledger
-            || self.last_ledger.saturating_sub(self.first_ledger) >= VALIDITY_LEDGERS
+            || self.last_ledger - self.first_ledger >= VALIDITY_LEDGERS
         {
             return Err(XrpError::Invalid(INVALID_PAYMENT));
         }
         Ok(())
     }
 
-    pub(crate) fn encode(&self) -> Result<TxPayload, XrpError> {
-        let bytes = serde_json::to_vec(self)
-            .map_err(|_| XrpError::Internal("an XRP payment did not serialize"))?;
-        Ok(TxPayload::from_bytes(bytes))
+    pub(crate) fn encode(&self) -> TxPayload {
+        TxPayload::from_bytes(serde_json::to_vec(self).expect("a payment serializes"))
     }
 
     pub(crate) fn decode(payload: &TxPayload) -> Result<Self, XrpError> {

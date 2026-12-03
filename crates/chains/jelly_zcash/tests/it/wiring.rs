@@ -6,7 +6,7 @@ use crate::common::CHAIN;
 
 #[tokio::test]
 async fn build_pools_the_shipped_endpoints_without_opening_a_socket() {
-    let network = direct_network(&[ENTRY]).unwrap();
+    let network = direct_network(&[ENTRY]);
     let adapter = build(&network, &build_request(&[CHAIN])).await.unwrap();
     assert_eq!(adapter.chain(), CHAIN);
 }
@@ -15,7 +15,7 @@ async fn build_pools_the_shipped_endpoints_without_opening_a_socket() {
 async fn a_probe_on_a_transport_this_chain_never_uses_asks_nothing() {
     let endpoint = Endpoint::parse(CHAIN, Transport::HttpJsonrpc, "https://node.invalid").unwrap();
     assert_eq!(
-        probe(&direct_network(&[ENTRY]).unwrap(), &endpoint).await,
+        probe(&direct_network(&[ENTRY]), &endpoint).await,
         ProbeReport::Unreachable { failure: ProbeFailure::NotProbed }
     );
 }

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
     ReservationSlot, RetryPolicy, ScanStream, SendAmount, TxOutcome, WalletEvent,
-    test_util::{ControlledCursorStore, FakeEventSink},
+    test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore},
 };
 use zcash_protocol::consensus::{MAIN_NETWORK, NetworkUpgrade, Parameters as _};
 
@@ -20,10 +20,10 @@ fn assert_held(error: &ChainError) {
 
 #[tokio::test]
 async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
-    let node = Node::new().unwrap();
-    let adapter = node.adapter().await.unwrap();
+    let node = Node::new();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap();
     let saved = node
         .cursors
@@ -33,7 +33,7 @@ async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
         .unwrap();
     {
         let mut state = node.state.lock();
-        state.height = state.height.saturating_add(42);
+        state.height += 42;
     }
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
     node.cursors
@@ -50,7 +50,7 @@ async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
 
 #[tokio::test]
 async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
-    let node = Node::new().unwrap();
+    let node = Node::new();
     let cursors = Arc::new(ControlledCursorStore::default());
     let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
     let watched = [watched()];
@@ -75,7 +75,7 @@ async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
 async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
     for is_scan in [false, true] {
         for is_initial in [true, false] {
-            let node = Node::new().unwrap();
+            let node = Node::new();
             let cursors = Arc::new(ControlledCursorStore::default());
             let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
             let watched = watched();
@@ -109,8 +109,8 @@ async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
 
 #[tokio::test]
 async fn a_discarded_build_releases_its_coins() {
-    let node = Node::new().unwrap();
-    let adapter = node.adapter().await.unwrap();
+    let node = Node::new();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     assert_held(&adapter.build_tx(&request()).await.unwrap_err());
     adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
@@ -119,21 +119,21 @@ async fn a_discarded_build_releases_its_coins() {
 
 #[tokio::test]
 async fn ambiguous_broadcasts_survive_discard_and_restart_until_expiry() {
-    let node = Node::new().unwrap();
+    let node = Node::new();
     node.state.lock().has_submission_error = true;
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let error = adapter.broadcast(&signed).await.unwrap_err();
     assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
     adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     assert_held(&adapter.build_tx(&request()).await.unwrap_err());
     drop(adapter);
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     assert_held(&adapter.build_tx(&request()).await.unwrap_err());
     {
         let mut state = node.state.lock();
-        state.height = state.height.saturating_add(42);
+        state.height += 42;
     }
     let sink = FakeEventSink::new();
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
@@ -148,15 +148,15 @@ async fn ambiguous_broadcasts_survive_discard_and_restart_until_expiry() {
 
 #[tokio::test]
 async fn an_expired_send_reports_no_amount_or_fee() {
-    let node = Node::new().unwrap();
-    let adapter = node.adapter().await.unwrap();
+    let node = Node::new();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     assert!(!unsigned.preview.fee.is_zero());
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap();
     {
         let mut state = node.state.lock();
-        state.height = state.height.saturating_add(42);
+        state.height += 42;
     }
     let events = FakeEventSink::new();
     adapter.sync(Deadline::NEVER, &events).await.unwrap();
@@ -180,25 +180,25 @@ async fn an_expired_send_reports_no_amount_or_fee() {
 
 #[tokio::test]
 async fn a_broadcast_answered_with_another_txid_stays_reserved_after_restart() {
-    let node = Node::new().unwrap();
+    let node = Node::new();
     node.state.lock().has_wrong_txid = true;
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let error = adapter.broadcast(&signed).await.unwrap_err();
     assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     assert_held(&adapter.quote_fee(&request()).await.unwrap_err());
 }
 
 #[tokio::test]
 async fn a_stored_send_whose_txid_was_changed_is_refused_on_restart() {
-    let node = Node::new().unwrap();
-    let adapter = node.adapter().await.unwrap();
+    let node = Node::new();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap();
-    node.adapter().await.unwrap();
+    node.adapter().await;
     let scope = CursorScope::Address(1);
     let saved =
         node.cursors.load_reservation(scope, ReservationSlot::ZcashSends).await.unwrap().unwrap();
@@ -207,15 +207,18 @@ async fn a_stored_send_whose_txid_was_changed_is_refused_on_restart() {
     sends["pending"][0]["txid"] = "00".repeat(32).into();
     let tampered = CursorBytes::new(serde_json::to_vec(&sends).unwrap());
     node.cursors.reserve(scope, ReservationSlot::ZcashSends, tampered).await.unwrap();
-    node.adapter().await.unwrap_err();
+    node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors))
+        .set_watch_set(&[watched()])
+        .await
+        .unwrap_err();
 }
 
 #[tokio::test]
 async fn a_broadcast_refused_before_submission_releases_its_coins() {
-    let node = Node::new().unwrap();
-    let adapter = node.adapter().await.unwrap();
+    let node = Node::new();
+    let adapter = node.adapter().await;
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     node.state.lock().block_age_secs = 3_601;
     let error = adapter.broadcast(&signed).await.unwrap_err();
     assert!(node.state.lock().submissions.is_empty());
@@ -239,15 +242,15 @@ async fn a_broadcast_refused_before_submission_releases_its_coins() {
 #[tokio::test]
 async fn expiry_is_capped_at_network_upgrades_and_rechecked_before_broadcast() {
     let activation = u32::from(MAIN_NETWORK.activation_height(NetworkUpgrade::Nu6_3).unwrap());
-    let node = Node::new().unwrap();
-    node.state.lock().height = activation.saturating_sub(3);
-    let adapter = node.adapter().await.unwrap();
+    let node = Node::new();
+    node.state.lock().height = activation - 3;
+    let adapter = node.adapter().await;
     let mut request = request();
     request.amount = SendAmount::Max;
     let unsigned = adapter.build_tx(&request).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let payload: serde_json::Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
-    assert_eq!(payload["expiry_height"], activation.saturating_sub(1));
+    assert_eq!(payload["expiry_height"], activation - 1);
     node.state.lock().height = activation;
     assert_refused(
         &adapter.broadcast(&signed).await.unwrap_err(),
@@ -260,10 +263,10 @@ async fn expiry_is_capped_at_network_upgrades_and_rechecked_before_broadcast() {
 async fn unreadable_stored_state_blocks_every_build_broadcast_and_pass_and_is_left_as_it_was() {
     for is_scan in [false, true] {
         for bytes in [b"not json".as_slice(), br#"{"version":99,"pending":[]}"#] {
-            let node = Node::new().unwrap();
-            let adapter = node.adapter().await.unwrap();
+            let node = Node::new();
+            let adapter = node.adapter().await;
             let unsigned = adapter.build_tx(&request()).await.unwrap();
-            let signed = adapter.sign_tx(&unsigned, &[key().unwrap()]).unwrap();
+            let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
             adapter.broadcast(&signed).await.unwrap();
             let saved = node
                 .cursors
@@ -300,7 +303,10 @@ async fn unreadable_stored_state_blocks_every_build_broadcast_and_pass_and_is_le
                 adapter.build_tx(&request()).await.unwrap_err();
                 adapter.broadcast(&signed).await.unwrap_err();
                 adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
-                node.adapter().await.unwrap_err();
+                node.adapter_over(Arc::<MemoryCursorStore>::clone(&node.cursors))
+                    .set_watch_set(&[watched()])
+                    .await
+                    .unwrap_err();
             }
             let stored = if is_scan {
                 assert_eq!(

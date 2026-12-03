@@ -5,99 +5,80 @@ use jelly_core::{
 use jelly_evm::Method;
 
 use crate::common::{
-    ARBITRUM, Answer, DEEP_ETHEREUM, ETH, Fallible, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY,
-    custom_fee, detail, evm_fee, gwei_text, key_material, payment, quantity, receipt_for, sheet,
-    watched,
+    ARBITRUM, Answer, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY, custom_fee,
+    detail, evm_fee, gwei_text, key_material, payment, quantity, receipt_for, sheet, watched,
 };
 
 const NONCE: u64 = 7;
-/// The original [`payment`] pays 30 gwei with a 1 gwei tip, so a replacement has
-/// to clear 33 gwei and 1.1 gwei.
 const CAP_WEI: u128 = 30 * GWEI;
 const TIP_WEI: u128 = GWEI;
 
-/// A wallet whose one address has built, signed and sent a payment.
 struct Sent {
     harness: Harness,
     signed: SignedTx,
 }
 
-async fn sent() -> Fallible<Sent> {
+async fn sent() -> Sent {
     sent_with(Setup::default()).await
 }
 
-async fn sent_with(setup: Setup) -> Fallible<Sent> {
-    let harness = Harness::signer(setup, NONCE).await?;
+async fn sent_with(setup: Setup) -> Sent {
+    let harness = Harness::signer(setup, NONCE).await;
     harness.node.always(Method::EstimateGas, Answer::ok(&quantity(21_000)));
-    let signed = harness.send(&payment(PEER, NONCE)).await?;
-    Ok(Sent { harness, signed })
+    let signed = harness.send(&payment(PEER, NONCE)).await;
+    Sent { harness, signed }
 }
 
 impl Sent {
     async fn quote(&self, fee: &FeeSelection) -> Result<FeeQuote, ChainError> {
-        let bump = self
-            .harness
-            .adapter
-            .fee_bump()
-            .ok_or(ChainError::internal_without_source("no fee bump"))?;
+        let bump = self.harness.adapter.fee_bump().expect("ethereum can replace a transaction");
         bump.quote_bump(&self.signed.txid, fee).await
     }
 
     async fn bump(&self, fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
-        let bump = self
-            .harness
-            .adapter
-            .fee_bump()
-            .ok_or(ChainError::internal_without_source("no fee bump"))?;
+        let bump = self.harness.adapter.fee_bump().expect("ethereum can replace a transaction");
         bump.build_bump(&self.signed.txid, fee).await
     }
 
     async fn quote_cancel(&self, fee: &FeeSelection) -> Result<FeeQuote, ChainError> {
-        let cancel = self
-            .harness
-            .adapter
-            .tx_cancel()
-            .ok_or(ChainError::internal_without_source("no cancel"))?;
+        let cancel = self.harness.adapter.tx_cancel().expect("ethereum can cancel");
         cancel.quote_cancel(&self.signed.txid, fee).await
     }
 
     async fn cancel(&self, fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
-        let cancel = self
-            .harness
-            .adapter
-            .tx_cancel()
-            .ok_or(ChainError::internal_without_source("no cancel"))?;
+        let cancel = self.harness.adapter.tx_cancel().expect("ethereum can cancel");
         cancel.build_cancel(&self.signed.txid, fee).await
     }
 
-    /// Signs `unsigned` with the test key and broadcasts it to a node that echoes
-    /// its txid.
-    async fn send(&self, unsigned: &UnsignedTx) -> Fallible<SignedTx> {
-        let signed = self.harness.adapter.sign_tx(unsigned, &[key_material(TEST_KEY)?])?;
+    async fn send(&self, unsigned: &UnsignedTx) -> SignedTx {
+        let signed = self
+            .harness
+            .adapter
+            .sign_tx(unsigned, &[key_material(TEST_KEY)])
+            .expect("the replacement signs");
         self.harness
             .node
             .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
-        self.harness.adapter.broadcast(&signed).await?;
-        Ok(signed)
+        self.harness.adapter.broadcast(&signed).await.expect("the replacement goes out");
+        signed
     }
 }
 
 #[tokio::test]
 async fn a_normal_quote_clears_what_the_node_charges_to_replace() {
-    let sent = sent().await.unwrap();
+    let sent = sent().await;
     let quote = sent.quote(&FeeSelection::NORMAL).await.unwrap();
 
-    // Geth and its forks need both halves at least 10 percent higher.
-    let min_cap = CAP_WEI.saturating_mul(110).saturating_div(100);
-    let min_tip = TIP_WEI.saturating_mul(110).saturating_div(100);
-    let (_, cap, tip) = custom_fee(&quote).unwrap();
+    let min_cap = CAP_WEI * 110 / 100;
+    let min_tip = TIP_WEI * 110 / 100;
+    let (_, cap, tip) = custom_fee(&quote);
     assert!(cap >= min_cap, "{cap} is below {min_cap}");
     assert!(tip >= min_tip, "{tip} is below {min_tip}");
 }
 
 #[tokio::test]
 async fn a_quoted_custom_fee_sent_straight_back_builds_at_its_price() {
-    let sent = sent().await.unwrap();
+    let sent = sent().await;
     let quote = sent.quote(&FeeSelection::NORMAL).await.unwrap();
 
     let custom = quote.custom.expect("an evm quote names its custom fee");
@@ -109,11 +90,11 @@ async fn a_quoted_custom_fee_sent_straight_back_builds_at_its_price() {
     assert_eq!(replacement.chain(), ChainId::Ethereum);
 }
 
-/// The recorded market's normal level tips 1.94 gwei under a 16.34 gwei cap, so
-/// the floor raises the cap and the market raises the tip.
+/// The recorded normal level tips 1.94 gwei under a 16.34 gwei cap, so only the cap
+/// rises to the floor.
 #[tokio::test]
 async fn a_normal_replacement_pays_the_normal_level_raised_to_the_floor() {
-    let sent = sent().await.unwrap();
+    let sent = sent().await;
     let replacement = sent.bump(&FeeSelection::NORMAL).await.unwrap();
     let details = &replacement.preview.details;
     assert_eq!(detail(details, "Nonce"), NONCE.to_string(), "the slot is reused");
@@ -131,9 +112,9 @@ async fn a_normal_replacement_pays_the_normal_level_raised_to_the_floor() {
 
 #[tokio::test]
 async fn a_replacement_at_a_level_takes_that_levels_tip_and_quotes_every_level_raised() {
-    let sent = sent().await.unwrap();
+    let sent = sent().await;
     let quote = sent.quote(&FeeSelection::Level { level: FeeLevel::Slow }).await.unwrap();
-    let (_, cap, tip) = custom_fee(&quote).unwrap();
+    let (_, cap, tip) = custom_fee(&quote);
     assert_eq!(
         (cap, tip),
         (33 * GWEI, 1_100_000_000),
@@ -141,8 +122,7 @@ async fn a_replacement_at_a_level_takes_that_levels_tip_and_quotes_every_level_r
     );
     let levels: Vec<FeeLevel> = quote.levels.iter().map(|row| row.level).collect();
     assert_eq!(levels, FeeLevel::ALL);
-    let slow = quote.levels.first().map(|row| row.fee);
-    assert_eq!(slow, Some(quote.fee), "the slow row is what the slow replacement pays");
+    assert_eq!(quote.levels[0].fee, quote.fee, "the slow row is what the slow replacement pays");
 
     let fast = sent.bump(&FeeSelection::Level { level: FeeLevel::Fast }).await.unwrap();
     assert_eq!(
@@ -153,7 +133,7 @@ async fn a_replacement_at_a_level_takes_that_levels_tip_and_quotes_every_level_r
 
 #[tokio::test]
 async fn a_quote_resolves_the_replacement_once() {
-    let sent = sent().await.unwrap();
+    let sent = sent().await;
     sent.harness.node.forget_calls();
     sent.quote(&FeeSelection::NORMAL).await.unwrap();
     assert_eq!(sent.harness.node.calls_to(Method::GetTransactionCount).len(), 1);
@@ -163,7 +143,7 @@ async fn a_quote_resolves_the_replacement_once() {
 
 #[tokio::test]
 async fn a_replacement_that_does_not_outbid_the_original_is_refused() {
-    let sent = sent().await.unwrap();
+    let sent = sent().await;
     let underpriced = evm_fee(Some(21_000), Some(20 * GWEI), Some(TIP_WEI));
     let error = sent.quote(&underpriced).await.expect_err("a replacement has to pay more");
     assert!(
@@ -179,7 +159,7 @@ async fn a_replacement_that_does_not_outbid_the_original_is_refused() {
 
 #[tokio::test]
 async fn a_replacement_at_a_custom_fee_keeps_the_originals_slot_and_call() {
-    let sent = sent().await.unwrap();
+    let sent = sent().await;
     let custom = evm_fee(Some(21_000), Some(100 * GWEI), Some(10 * GWEI));
     let replacement = sent.bump(&custom).await.unwrap();
     let details = &replacement.preview.details;
@@ -195,7 +175,7 @@ async fn a_replacement_at_a_custom_fee_keeps_the_originals_slot_and_call() {
 
 #[tokio::test]
 async fn a_transaction_this_adapter_is_not_following_cannot_be_replaced() {
-    let sent = sent().await.unwrap();
+    let sent = sent().await;
     let stranger = TxId::new(ChainId::Ethereum, format!("0x{}", "ab".repeat(32)));
     sent.bump(&FeeSelection::NORMAL).await.expect("the wallet's own send is replaceable");
 
@@ -214,7 +194,7 @@ async fn a_transaction_this_adapter_is_not_following_cannot_be_replaced() {
 
 #[tokio::test]
 async fn a_transaction_a_pass_has_seen_in_a_block_cannot_be_replaced() {
-    let sent = sent_with(Setup::on(&DEEP_ETHEREUM).one_window()).await.unwrap();
+    let sent = sent_with(Setup::on(&DEEP_ETHEREUM).one_window()).await;
     let harness = &sent.harness;
 
     harness.node.quiet(&sheet(4 * ETH));
@@ -239,10 +219,10 @@ async fn a_transaction_a_pass_has_seen_in_a_block_cannot_be_replaced() {
 
 #[tokio::test]
 async fn a_replaced_send_is_settled_as_replaced_once_its_replacement_is_final() {
-    let sent = sent_with(Setup::default().one_window()).await.unwrap();
+    let sent = sent_with(Setup::default().one_window()).await;
     let harness = &sent.harness;
     let replacement = sent.bump(&FeeSelection::NORMAL).await.unwrap();
-    let signed = harness.adapter.sign_tx(&replacement, &[key_material(TEST_KEY).unwrap()]).unwrap();
+    let signed = harness.adapter.sign_tx(&replacement, &[key_material(TEST_KEY)]).unwrap();
     harness
         .node
         .always(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
@@ -250,7 +230,8 @@ async fn a_replaced_send_is_settled_as_replaced_once_its_replacement_is_final() 
     harness.drain();
 
     harness.node.quiet(&sheet(4 * ETH));
-    // The original has no receipt, and the replacement is mined far below the tip.
+    harness.node.always(Method::GetTransactionReceipt, Answer::Unreachable);
+    // The original has no receipt, and the replacement is mined deep.
     harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
     harness.node.on(
         Method::GetTransactionReceipt,
@@ -271,7 +252,7 @@ async fn a_replaced_send_is_settled_as_replaced_once_its_replacement_is_final() 
 
 #[tokio::test]
 async fn a_cancel_sends_nothing_to_its_own_sender_in_the_originals_slot() {
-    let sent = sent().await.unwrap();
+    let sent = sent().await;
     sent.harness.node.forget_calls();
     let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap();
     let preview = &cancel.preview;
@@ -310,13 +291,13 @@ async fn a_cancel_sends_nothing_to_its_own_sender_in_the_originals_slot() {
 
 #[tokio::test]
 async fn a_cancel_of_a_call_drops_its_calldata() {
-    let harness = Harness::signer(Setup::default(), NONCE).await.unwrap();
+    let harness = Harness::signer(Setup::default(), NONCE).await;
     harness.node.always(Method::EstimateGas, Answer::ok(&quantity(50_000)));
     let mut call = payment(PEER, NONCE);
     call.fee = evm_fee(Some(50_000), Some(CAP_WEI), Some(TIP_WEI));
     call.nonce = None;
     call.data = Some(String::from("0xd0e30db0"));
-    let signed = harness.send(&call).await.unwrap();
+    let signed = harness.send(&call).await;
     harness.node.always(Method::EstimateGas, Answer::ok(&quantity(21_000)));
 
     let cancel = harness.adapter.tx_cancel().expect("ethereum can cancel");
@@ -326,11 +307,9 @@ async fn a_cancel_of_a_call_drops_its_calldata() {
     assert_eq!(detail(&unsigned.preview.details, "Gas limit"), "21000");
 }
 
-/// Arbitrum charges an empty transfer its L1 cost in gas, so a cancel there takes
-/// whatever the node estimates rather than the intrinsic 21,000.
 #[tokio::test]
 async fn an_arbitrum_cancel_pays_the_gas_its_estimate_names() {
-    let harness = Harness::new(Setup::on(ARBITRUM)).unwrap();
+    let harness = Harness::new(Setup::on(ARBITRUM));
     harness.watch(&[watched(7, ChainId::Arbitrum, SIGNER)]).await.unwrap();
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(NONCE))));
     harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
@@ -344,17 +323,17 @@ async fn an_arbitrum_cancel_pays_the_gas_its_estimate_names() {
     .fee(evm_fee(Some(21_000), Some(CAP_WEI), Some(TIP_WEI)))
     .nonce(NONCE)
     .build();
-    let signed = harness.send(&original).await.unwrap();
+    let signed = harness.send(&original).await;
     harness.node.always(Method::EstimateGas, Answer::ok(&quantity(120_000)));
 
     let cancel = harness.adapter.tx_cancel().expect("arbitrum can cancel");
     let quote = cancel.quote_cancel(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
-    assert_eq!(custom_fee(&quote).unwrap().0, 144_000, "the estimate and a fifth again");
+    assert_eq!(custom_fee(&quote).0, 144_000, "the estimate and a fifth again");
 }
 
 #[tokio::test]
 async fn a_cancel_that_does_not_outbid_the_original_is_refused() {
-    let sent = sent().await.unwrap();
+    let sent = sent().await;
     let error = sent
         .quote_cancel(&evm_fee(None, Some(CAP_WEI), Some(TIP_WEI)))
         .await
@@ -366,7 +345,7 @@ async fn a_cancel_that_does_not_outbid_the_original_is_refused() {
 
 #[tokio::test]
 async fn a_cancel_of_a_send_this_adapter_is_not_following_is_refused() {
-    let sent = sent().await.unwrap();
+    let sent = sent().await;
     let stranger = TxId::new(ChainId::Ethereum, format!("0x{}", "ab".repeat(32)));
     let cancel = sent.harness.adapter.tx_cancel().expect("ethereum can cancel");
     let refused =
@@ -374,17 +353,16 @@ async fn a_cancel_of_a_send_this_adapter_is_not_following_is_refused() {
     assert!(refused.to_string().contains("not pending in this wallet"), "{refused}");
 }
 
-/// Once the cancel lands at depth, the original never can, so it's recorded as
-/// replaced and the cancel as a self-transfer that paid the fee.
 #[tokio::test]
 async fn a_cancel_that_lands_replaces_the_original_and_is_recorded_as_a_paid_self_transfer() {
-    let sent = sent_with(Setup::default().one_window()).await.unwrap();
+    let sent = sent_with(Setup::default().one_window()).await;
     let harness = &sent.harness;
     let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap();
-    let signed = sent.send(&cancel).await.unwrap();
+    let signed = sent.send(&cancel).await;
     harness.drain();
 
     harness.node.quiet(&sheet(5 * ETH - 21_000 * 20 * GWEI));
+    harness.node.always(Method::GetTransactionReceipt, Answer::Unreachable);
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(NONCE) + 1)));
     harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
     harness.node.on(
@@ -412,12 +390,10 @@ async fn a_cancel_that_lands_replaces_the_original_and_is_recorded_as_a_paid_sel
     assert_eq!(harness.adapter.in_flight(), 0);
 }
 
-/// A contract call the wallet sent with calldata, such as a WETH deposit, then sped
-/// up.
 #[tokio::test]
 async fn a_fee_bump_of_a_calldata_send_keeps_the_calldata() {
     const DEPOSIT: &str = "0xd0e30db0";
-    let harness = Harness::signer(Setup::default(), NONCE).await.unwrap();
+    let harness = Harness::signer(Setup::default(), NONCE).await;
     harness.node.always(Method::EstimateGas, Answer::ok(&quantity(50_000)));
     let mut call = payment(PEER, NONCE);
     call.fee = evm_fee(Some(50_000), Some(CAP_WEI), Some(TIP_WEI));
@@ -425,7 +401,7 @@ async fn a_fee_bump_of_a_calldata_send_keeps_the_calldata() {
     call.data = Some(String::from(DEPOSIT));
     let original = harness.adapter.build_tx(&call).await.unwrap();
     assert_eq!(detail(&original.preview.details, "Calldata"), DEPOSIT, "the call that was sent");
-    let signed = harness.adapter.sign_tx(&original, &[key_material(TEST_KEY).unwrap()]).unwrap();
+    let signed = harness.adapter.sign_tx(&original, &[key_material(TEST_KEY)]).unwrap();
     harness
         .node
         .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
@@ -447,7 +423,7 @@ async fn a_fee_bump_of_a_calldata_send_keeps_the_calldata() {
 
 #[tokio::test]
 async fn a_transaction_id_that_is_not_one_is_refused_before_anything_is_fetched() {
-    let sent = sent().await.unwrap();
+    let sent = sent().await;
     let bump = sent.harness.adapter.fee_bump().expect("ethereum can replace a transaction");
     let broken = TxId::new(ChainId::Ethereum, "not a transaction id");
     sent.harness.node.forget_calls();

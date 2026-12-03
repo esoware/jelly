@@ -7,19 +7,17 @@ use zeroize::Zeroizing;
 
 use crate::secp256k1::{Secp256k1Key, signing_context};
 
-// BIP-32 fixes the master seed at 128 to 512 bits.
+// BIP-32 fixes the master seed at 128 to 512 bits, and the library doesn't check.
 const MIN_SEED_BYTES: usize = 16;
 const MAX_SEED_BYTES: usize = 64;
 
-/// The wrapped secret is erased on drop, and [`Bip32Node::derive`] walks one component
-/// at a time so every intermediate node is erased as soon as its child exists.
+/// [`Bip32Node::derive`] walks one step at a time so each intermediate node is erased
+/// once its child exists.
 pub(crate) struct Bip32Node {
     inner: Xpriv,
 }
 
 impl Bip32Node {
-    /// Accepts the 16 to 64 byte range BIP-32 fixes. We check the length, since the
-    /// library doesn't.
     pub(crate) fn from_seed_bytes(bytes: &[u8]) -> Result<Self, KeyError> {
         if !(MIN_SEED_BYTES..=MAX_SEED_BYTES).contains(&bytes.len()) {
             return Err(KeyError::InvalidSeedLength { got: bytes.len() });
@@ -44,8 +42,6 @@ impl Bip32Node {
         Secp256k1Key::from_secret_bytes(&secret)
     }
 
-    /// Base58 `xpub`, for watch-only export.
-    ///
     /// An xpub plus any non-hardened child private key recovers the parent xprv, which is
     /// why account levels and above are hardened.
     pub(crate) fn to_xpub_string(&self) -> String {
@@ -57,8 +53,6 @@ impl Bip32Node {
         Zeroizing::new(self.inner.to_string())
     }
 
-    /// Secret-adjacent. With the public key, a chain code plus one non-hardened child
-    /// private key recovers the parent private key.
     #[cfg(test)]
     fn chain_code(&self) -> [u8; 32] {
         self.inner.chain_code.to_bytes()
@@ -84,7 +78,7 @@ mod tests {
     use super::*;
     use crate::fixtures::path;
 
-    /// BIP-32 test vectors 1 to 4, verbatim from bip-0032.mediawiki.
+    /// Vectors 1 to 4, verbatim from bip-0032.mediawiki.
     const BIP32_JSON: &str = include_str!("../tests/vectors/bip32.json");
 
     const VECTOR_1_SEED: &str = "000102030405060708090a0b0c0d0e0f";

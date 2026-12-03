@@ -21,14 +21,13 @@ use crate::preview;
 use crate::subaddress::Subaddress;
 use crate::watched::Watched;
 
-/// What a quote and a build both read off a request, so the two refuse exactly the
-/// same requests and a bad one fails at the quote.
+/// A quote and a build share this parse, so a bad request fails at the quote.
 #[derive(Debug)]
 pub(crate) struct Request {
     pub recipient: Recipient,
     pub subaddress: Subaddress,
     pub fee: Chosen,
-    /// The amount to pay, or `None` for a sweep.
+    /// `None` for a sweep.
     pub target_piconero: Option<u64>,
 }
 
@@ -52,34 +51,23 @@ impl Request {
     }
 }
 
-/// What one build needs, gathered by the adapter under its state lock so nothing
-/// here locks or reads a clock.
-///
 /// No `Debug`, because the candidates carry their key offsets.
 pub(crate) struct Plan {
     pub recipient: Recipient,
-    /// The address the payment is made from, for the preview.
     pub from: String,
     pub subaddress: Subaddress,
-    /// The amount to pay, or `None` for a sweep, which can't name its amount up
-    /// front because it's everything minus a fee that depends on the weight.
+    /// `None` for a sweep.
     pub target_piconero: Option<u64>,
-    /// `None` for a custom rate, which pays no priority.
+    /// `None` for a custom rate.
     pub priority: Option<MoneroPriority>,
     pub rate: FeeRate,
-    /// Unspent, unlocked, unreserved outputs of the account, largest first.
+    /// Largest first.
     pub candidates: Vec<Candidate>,
-    /// True when the account holds more spendable outputs than one transaction
-    /// may carry, so running out of candidates means the send must be split, not
-    /// that funds are short.
     pub is_truncated: bool,
     pub balance: MoneroBalance,
-    /// How far behind the chain tip this wallet's scan is.
     pub scan_gap: u64,
 }
 
-/// What the assembler produced, and the figures the preview reads off it.
-///
 /// No `Debug`, because the signable transaction carries the outgoing view key.
 pub(crate) struct Built {
     pub signable: SignableTransaction,
@@ -90,11 +78,8 @@ pub(crate) struct Built {
     pub change_piconero: u64,
 }
 
-/// Rings from one node, an exact fee, a preview of the transaction that will be
-/// signed, and the framed payload.
-///
-/// Every ring goes into `chosen` by its output's key image as soon as it's settled,
-/// whether or not the build then succeeds, because the node has seen it either way.
+/// `chosen` keeps every ring even when the build fails, because the node has seen it
+/// either way.
 pub(crate) async fn build(
     node: &dyn MoneroNode,
     config: &MoneroConfig,
@@ -112,7 +97,7 @@ pub(crate) async fn build(
     }
     let available = total_of(&plan.candidates, plan.candidates.len());
     if let Some(target) = plan.target_piconero
-        && available < target
+        && available < u128::from(target)
     {
         if plan.is_truncated && plan.balance.spendable() >= Amount::from(target) {
             return Err(MoneroError::TooManyInputs { maximum: config.inputs() });
@@ -120,7 +105,7 @@ pub(crate) async fn build(
         return Err(MoneroError::InsufficientFunds {
             asset: ASSET,
             needed: Amount::from(target),
-            available: Amount::from(available),
+            available: Amount::from_base_units(available),
         });
     }
 
@@ -137,8 +122,6 @@ pub(crate) async fn build(
     Ok(UnsignedTx { preview, payload })
 }
 
-/// Grows the input set until the exact fee is payable, fetching each new ring
-/// from the one endpoint that served the output distribution.
 async fn assemble(
     node: &dyn MoneroNode,
     config: &MoneroConfig,
@@ -149,10 +132,9 @@ async fn assemble(
 ) -> Result<Built, MoneroError> {
     let change =
         Change::new(account.view_pair().clone(), plan.subaddress.account_primary().index());
-    // The outgoing view key seeds this transaction's ephemeral secrets. Anyone
-    // holding it can identify the transaction and read its data, so it's drawn
-    // once per build and never reused. The loop below only re-prices the same
-    // build, and at most one attempt becomes a transaction.
+    // The outgoing view key seeds the ephemeral secrets, and anyone holding it can
+    // identify the transaction. The loop below only re-prices one build, and at most
+    // one attempt becomes a transaction.
     let outgoing_view_key =
         random_bytes::<32>().map_err(|source| MoneroError::Entropy { source })?;
     let max_inputs = plan.candidates.len();
@@ -167,31 +149,26 @@ async fn assemble(
 
     for _ in 0..=max_inputs {
         if rings.len() < wanted {
-            let more = plan
-                .candidates
-                .get(rings.len()..wanted)
-                .ok_or(MoneroError::Internal { context: "input selection went out of range" })?;
+            let more = &plan.candidates[rings.len()..wanted];
             rings.extend(select_rings(node, distribution, more, chosen).await?);
         }
-        let selected = rings
-            .get(..wanted)
-            .ok_or(MoneroError::Internal { context: "input selection went out of range" })?;
-        let input_sum = total_of(&plan.candidates, wanted);
-        match resolve_sweep(selected, plan, input_sum, &change, &outgoing_view_key) {
+        let input_sum = u64::try_from(total_of(&plan.candidates, wanted))
+            .map_err(|_| MoneroError::AmountTooLarge)?;
+        match resolve_sweep(&rings[..wanted], plan, input_sum, &change, &outgoing_view_key) {
             Ok(signable) => {
                 let fee = signable.necessary_fee();
-                let sent = plan.target_piconero.unwrap_or_else(|| input_sum.saturating_sub(fee));
+                let sent = plan.target_piconero.unwrap_or(input_sum - fee);
                 return Ok(Built {
                     signable,
                     input_count: wanted,
                     input_sum_piconero: input_sum,
                     sent_piconero: sent,
                     fee_piconero: fee,
-                    change_piconero: input_sum.saturating_sub(sent).saturating_sub(fee),
+                    change_piconero: input_sum - sent - fee,
                 });
             }
             Err(SendError::NotEnoughFunds { .. }) if wanted < max_inputs => {
-                wanted = wanted.saturating_add(1);
+                wanted += 1;
             }
             Err(SendError::NotEnoughFunds { inputs, necessary_fee, .. }) => {
                 if plan.is_truncated {
@@ -199,8 +176,10 @@ async fn assemble(
                 }
                 return Err(MoneroError::InsufficientFunds {
                     asset: ASSET,
-                    needed: Amount::from(plan.target_piconero.unwrap_or_default())
-                        .saturating_add(Amount::from(necessary_fee.unwrap_or_default())),
+                    needed: Amount::from_base_units(
+                        u128::from(plan.target_piconero.unwrap_or_default())
+                            + u128::from(necessary_fee.unwrap_or_default()),
+                    ),
                     available: Amount::from(inputs),
                 });
             }
@@ -210,11 +189,8 @@ async fn assemble(
     Err(MoneroError::TooManyInputs { maximum: config.inputs() })
 }
 
-/// Assembles the signable transaction, resolving a sweep against the exact fee.
-///
-/// A sweep's amount is everything minus a fee that depends on the weight, and the
-/// weight doesn't depend on the amounts, which are encrypted and fixed size. So one
-/// correction resolves it, and the loop is only a bound.
+/// The weight doesn't depend on the amounts, which are encrypted and fixed size, so one
+/// correction settles a sweep. The loop is only a bound.
 fn resolve_sweep(
     inputs: &[OutputWithDecoys],
     plan: &Plan,
@@ -238,8 +214,8 @@ fn resolve_sweep(
         return build_signable(value);
     }
 
-    // One piconero is a valid placeholder exactly when the inputs can pay any fee
-    // at all, which is exactly when a sweep is possible.
+    // One piconero is a valid placeholder exactly when the inputs can pay a fee, which
+    // is when a sweep is possible.
     let mut value = 1u64;
     let mut signable = build_signable(value)?;
     for _ in 0..4 {
@@ -258,9 +234,10 @@ fn resolve_sweep(
     Ok(signable)
 }
 
-fn total_of(candidates: &[Candidate], count: usize) -> u64 {
+fn total_of(candidates: &[Candidate], count: usize) -> u128 {
     candidates
         .iter()
         .take(count)
-        .fold(0u64, |sum, candidate| sum.saturating_add(candidate.output.commitment().amount))
+        .map(|candidate| u128::from(candidate.output.commitment().amount))
+        .sum()
 }

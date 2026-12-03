@@ -3,16 +3,13 @@ use sha2::{Digest as _, Sha256};
 const SEQUENCE: u8 = 0x30;
 const BIT_STRING: u8 = 0x03;
 
-/// SHA-256 over the DER encoding of a certificate's `SubjectPublicKeyInfo`, header
-/// included, the same element HPKP, `OkHttp`, and `curl --pinnedpubkey` hash.
+/// Hashes the whole SPKI element, header included, as HPKP and `curl --pinnedpubkey` do.
 pub(crate) fn spki_sha256(certificate: &[u8]) -> Option<[u8; 32]> {
     subject_public_key_info(certificate).map(|spki| Sha256::digest(spki).into())
 }
 
-/// The DER `SubjectPublicKeyInfo` element of a certificate, header included.
-///
-/// webpki's parser refuses version 1 certificates and some other self-signed ones that
-/// public Electrum servers present, so this walks the DER itself, version tag or not.
+/// webpki refuses version 1 certificates and some other self-signed ones Electrum servers
+/// present, so this walks the DER itself.
 ///
 /// ```text
 /// Certificate     ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signature }
@@ -20,25 +17,16 @@ pub(crate) fn spki_sha256(certificate: &[u8]) -> Option<[u8; 32]> {
 ///                                issuer, validity, subject, subjectPublicKeyInfo, ... }
 /// ```
 pub(crate) fn subject_public_key_info(certificate: &[u8]) -> Option<&[u8]> {
-    // The outermost SEQUENCE's first child is the `TBSCertificate`.
     let mut rest = content(content(certificate)?)?;
-    // The optional explicit [0] version tag, then five fields before the key.
     if rest.first() == Some(&0xA0) {
         rest = skip(rest)?;
     }
-    for _ in 0..5u8 {
+    for _ in 0..5 {
         rest = skip(rest)?;
     }
     element(rest)
 }
 
-/// The content of a `SubjectPublicKeyInfo`'s algorithm identifier and its key bits, the
-/// two halves a signature algorithm reads.
-///
-/// ```text
-/// SubjectPublicKeyInfo ::= SEQUENCE { algorithm AlgorithmIdentifier,
-///                                     subjectPublicKey BIT STRING }
-/// ```
 pub(crate) fn public_key_parts(spki: &[u8]) -> Option<(&[u8], &[u8])> {
     if spki.first() != Some(&SEQUENCE) {
         return None;
@@ -52,56 +40,43 @@ pub(crate) fn public_key_parts(spki: &[u8]) -> Option<(&[u8], &[u8])> {
     if bits.first() != Some(&BIT_STRING) || !skip(bits)?.is_empty() {
         return None;
     }
-    // A key is a whole number of bytes, so its leading unused-bit count is zero.
     let (&unused_bits, key) = content(bits)?.split_first()?;
     (unused_bits == 0).then_some((algorithm, key))
 }
 
-/// The full element at the head of `input`, tag and length bytes included.
 fn element(input: &[u8]) -> Option<&[u8]> {
     let (header, length) = header(input)?;
     input.get(..header.checked_add(length)?)
 }
 
-/// The value bytes of the element at the head of `input`.
 fn content(input: &[u8]) -> Option<&[u8]> {
     let (header, length) = header(input)?;
     input.get(header..header.checked_add(length)?)
 }
 
-/// `input` with its leading element removed.
 fn skip(input: &[u8]) -> Option<&[u8]> {
     let (header, length) = header(input)?;
     input.get(header.checked_add(length)?..)
 }
 
-/// The header length in bytes and the content length it declares. Definite
-/// form only, at most four length bytes, which covers any real certificate.
 fn header(input: &[u8]) -> Option<(usize, usize)> {
     let first_length_byte = *input.get(1)?;
     if first_length_byte < 0x80 {
         return Some((2, usize::from(first_length_byte)));
     }
-    let count = usize::from(first_length_byte.checked_sub(0x80)?);
+    let count = usize::from(first_length_byte - 0x80);
     if count == 0 || count > 4 {
         return None;
     }
-    let bytes = input.get(2..2usize.checked_add(count)?)?;
-    let mut length = 0usize;
-    for byte in bytes {
-        length = length.checked_mul(256)?.checked_add(usize::from(*byte))?;
-    }
-    Some((2usize.checked_add(count)?, length))
+    let bytes = input.get(2..2 + count)?;
+    let length = bytes.iter().fold(0, |length, byte| length * 256 + usize::from(*byte));
+    Some((2 + count, length))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A minimal DER certificate whose every field but the key is a two-byte NULL.
-    ///
-    /// The shape is `SEQUENCE { SEQUENCE { serial, signature, issuer, validity, subject,
-    /// spki }, alg, sig }`, so the walk is the only thing under test.
     fn certificate(spki: &[u8], has_version_tag: bool) -> Vec<u8> {
         let mut tbs = Vec::new();
         if has_version_tag {
@@ -161,7 +136,7 @@ mod tests {
             vec![0x30],
             vec![0x30, 0x82, 0x01],
             vec![0x30, 0x02, 0x30, 0x7f],
-            // A length claiming five bytes of length, which no certificate uses.
+            // Five length bytes.
             vec![0x30, 0x85, 0x01, 0x02, 0x03, 0x04, 0x05],
         ] {
             assert_eq!(spki_sha256(&input), None, "{input:?}");

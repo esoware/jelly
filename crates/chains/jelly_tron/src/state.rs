@@ -1,9 +1,4 @@
-//! Per-address history cursors and pending sends, held in one map but persisted as
-//! separate blobs, so a scan write can't overwrite a concurrent send.
-//!
-//! `persist_scan` commits with the history rows, and `mark_sent` is durable
-//! before a broadcast. An async mutex serializes send writes, and scan writes are
-//! already single-flight.
+//! Cursors and sends persist as separate blobs, so a scan write can't overwrite a concurrent send.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -21,10 +16,8 @@ use crate::pending::Tracked;
 
 const TARGET: &str = "jelly::tron::state";
 
-/// Where the history cursors live, all three streams in one blob.
 const SCAN_STREAM: ScanStream = ScanStream::TronTransfers;
 
-/// Where sends that haven't settled yet are recorded.
 const SENDS_SLOT: ReservationSlot = ReservationSlot::TronSends;
 
 const SCAN_VERSION: u8 = 1;
@@ -55,14 +48,14 @@ struct SendsWire {
 }
 
 impl ScanWire {
-    fn encode(state: &AddressState) -> Result<Vec<u8>, TronError> {
+    fn encode(state: &AddressState) -> Vec<u8> {
         let wire = Self {
             version: SCAN_VERSION,
             native: state.native.clone(),
             token: state.token.clone(),
             internal: state.internal.clone(),
         };
-        serde_json::to_vec(&wire).map_err(|_| TronError::Encode { what: "the history cursors" })
+        serde_json::to_vec(&wire).expect("the history cursors always serialize")
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -72,10 +65,8 @@ impl ScanWire {
 }
 
 impl SendsWire {
-    /// Only sends handed to an endpoint are written, because a signed but
-    /// unbroadcast build means nothing after a restart. `sending` is written as
-    /// sent before its flag is set.
-    fn encode(pending: &[Tracked], sending: Option<&str>) -> Result<Vec<u8>, TronError> {
+    /// Writes `sending` as sent before its in-memory flag is set.
+    fn encode(pending: &[Tracked], sending: Option<&str>) -> Vec<u8> {
         let wire = Self {
             version: SENDS_VERSION,
             pending: pending
@@ -84,7 +75,7 @@ impl SendsWire {
                 .map(|entry| Tracked { is_sent: true, ..entry.clone() })
                 .collect(),
         };
-        serde_json::to_vec(&wire).map_err(|_| TronError::Encode { what: "the sends in flight" })
+        serde_json::to_vec(&wire).expect("the sends in flight always serialize")
     }
 
     fn decode(bytes: &[u8]) -> Option<Vec<Tracked>> {
@@ -119,8 +110,7 @@ impl AddressState {
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     map: Mutex<BTreeMap<i64, AddressState>>,
-    /// Held across composing the send blob and writing it, so two writers can't
-    /// land out of order.
+    /// Held from composing a send blob through writing it, so writes land in order.
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
 }
@@ -142,9 +132,7 @@ impl States {
         Ok(())
     }
 
-    /// Reloads the stored cursors of every address given, so history whose events
-    /// were dropped before they committed is walked again. Sends are loaded only
-    /// for addresses not already held, so the ones in memory are kept.
+    /// Reloads every cursor, so history whose events were dropped before commit is walked again.
     pub(crate) async fn load(&self, address_ids: &[i64]) -> Result<(), TronError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
@@ -213,14 +201,9 @@ impl States {
     }
 
     pub(crate) fn cursor(&self, address_id: i64, stream: Stream) -> StreamCursor {
-        self.map
-            .lock()
-            .get(&address_id)
-            .map(|state| state.cursor(stream).clone())
-            .unwrap_or_default()
+        self.map.lock().get(&address_id).map_or_default(|state| state.cursor(stream).clone())
     }
 
-    /// True once every stream of the address has been walked all the way back.
     pub(crate) fn is_complete(&self, address_id: i64) -> bool {
         self.map.lock().get(&address_id).is_some_and(AddressState::is_complete)
     }
@@ -229,7 +212,6 @@ impl States {
         *self.map.lock().entry(address_id).or_default().cursor_mut(stream) = cursor;
     }
 
-    /// Every tracked send, in address order for determinism.
     pub(crate) fn pending(&self) -> Vec<Tracked> {
         self.map.lock().values().flat_map(|state| state.pending.iter().cloned()).collect()
     }
@@ -238,7 +220,6 @@ impl States {
         self.map.lock().values().map(|state| state.pending.len()).sum()
     }
 
-    /// Records a send, replacing any earlier entry for the same txid.
     pub(crate) fn track(&self, entry: Tracked) {
         let mut map = self.map.lock();
         let state = map.entry(entry.address_id).or_default();
@@ -246,24 +227,15 @@ impl States {
         state.pending.push(entry);
     }
 
-    /// Durably records a send as handed to an endpoint, and returns the address
-    /// it belongs to.
-    ///
-    /// The flag is set only once the write lands. If the write fails, the send
-    /// stays unsent, so nothing later treats bytes the broadcast never sent as
-    /// sent.
     pub(crate) async fn mark_sent(&self, txid: &str) -> Result<Option<i64>, TronError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
-        let found = {
-            let map = self.map.lock();
-            map.iter()
-                .find(|(_, state)| state.pending.iter().any(|held| held.txid == txid))
-                .map(|(id, state)| {
-                    SendsWire::encode(&state.pending, Some(txid)).map(|bytes| (*id, bytes))
-                })
-                .transpose()?
-        };
+        let found = self
+            .map
+            .lock()
+            .iter()
+            .find(|(_, state)| state.pending.iter().any(|held| held.txid == txid))
+            .map(|(id, state)| (*id, SendsWire::encode(&state.pending, Some(txid))));
         let Some((address_id, bytes)) = found else {
             return Ok(None);
         };
@@ -279,7 +251,6 @@ impl States {
         Ok(Some(address_id))
     }
 
-    /// Stops tracking a send, and returns the address it belonged to.
     pub(crate) fn forget(&self, txid: &str) -> Option<i64> {
         let mut map = self.map.lock();
         for (id, state) in map.iter_mut() {
@@ -292,10 +263,6 @@ impl States {
         None
     }
 
-    /// Stops tracking an unsent transaction. Its txid is `sha256(raw_data)`, which
-    /// the unsigned payload already fixes, so an abandoned build is named exactly.
-    ///
-    /// Nothing is written back, because an unsent build was never persisted.
     pub(crate) fn forget_unsent(&self, txid: &str) {
         for state in self.map.lock().values_mut() {
             state.pending.retain(|held| held.is_sent || held.txid != txid);
@@ -306,11 +273,9 @@ impl States {
         self.map.lock().retain(|id, _| address_ids.contains(id));
     }
 
-    /// Durable once the transaction carrying this pass's rows commits, not when
-    /// this returns. A lost write costs a rescan.
+    /// Durable once the transaction carrying this pass's rows commits, not when this returns.
     pub(crate) async fn persist_scan(&self, address_id: i64) -> Result<(), TronError> {
-        let Some(bytes) = self.map.lock().get(&address_id).map(ScanWire::encode).transpose()?
-        else {
+        let Some(bytes) = self.map.lock().get(&address_id).map(ScanWire::encode) else {
             return Ok(());
         };
         self.cursors
@@ -319,17 +284,12 @@ impl States {
             .map_err(TronError::Cursor)
     }
 
-    /// Rewrites the address's sends after one stops being tracked. Durable when
-    /// this returns.
+    /// Durable when this returns.
     pub(crate) async fn persist_sends(&self, address_id: i64) -> Result<(), TronError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
-        let Some(bytes) = self
-            .map
-            .lock()
-            .get(&address_id)
-            .map(|state| SendsWire::encode(&state.pending, None))
-            .transpose()?
+        let Some(bytes) =
+            self.map.lock().get(&address_id).map(|state| SendsWire::encode(&state.pending, None))
         else {
             return Ok(());
         };
@@ -508,8 +468,6 @@ mod tests {
         assert!(store.is_empty());
     }
 
-    /// A send recorded before a broadcast can't be undone by a pass writing its
-    /// cursors, because the two are separate rows.
     #[tokio::test]
     async fn progress_and_sends_are_separate_rows() {
         let (states, store) = states();

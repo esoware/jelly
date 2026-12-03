@@ -5,7 +5,6 @@ use jelly_net::{
 };
 use serde::Deserialize;
 
-/// The network type monerod names when it runs on mainnet.
 const MAINNET: &str = "mainnet";
 
 #[derive(Debug, Deserialize)]
@@ -15,8 +14,6 @@ struct Info {
     height: Option<u64>,
 }
 
-/// Asks monerod which network it runs, under the identity budget instead of the
-/// slower one the negotiated daemon's requests get.
 pub(crate) async fn identify(
     client: &HttpClient,
     endpoint: &Endpoint,
@@ -30,8 +27,7 @@ pub(crate) async fn identify(
     verdict(endpoint.label(), &info)
 }
 
-/// Only an explicit mainnet confirms. monerod has reported `nettype` since 2018, so a
-/// daemon that leaves it out proves nothing about its network.
+/// monerod has reported `nettype` since 2018, so a daemon that omits it proves nothing.
 fn verdict(endpoint: &EndpointLabel, info: &Info) -> Result<Identity, NetError> {
     if info.status != "OK" {
         return Err(NetError::protocol(endpoint, "get_info did not report OK"));

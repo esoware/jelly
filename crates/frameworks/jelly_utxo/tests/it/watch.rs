@@ -11,8 +11,7 @@ const FUNDING_SAT: u64 = 190_000;
 #[tokio::test(start_paused = true)]
 async fn a_server_push_resolves_the_activity_listener() {
     for params in CHAINS {
-        let (harness, _wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, _wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         harness.serve(Method::ScripthashSubscribe, "null");
 
         // The first listen registers afresh and resolves at once, because anything
@@ -23,8 +22,8 @@ async fn a_server_push_resolves_the_activity_listener() {
             "the scripts registered"
         );
 
-        // The second listen waits for a real push. The fake delivers queued pushes
-        // with the next answer, so a concurrent pass flushes it.
+        // The fake delivers queued pushes with the next answer, so a concurrent pass
+        // flushes this one.
         let woken = harness.adapter.wait_activity();
         let trigger = async {
             harness.chain.server.push_notification(Method::HeadersSubscribe, r#"[{"height":101}]"#);

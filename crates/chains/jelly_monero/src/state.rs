@@ -12,30 +12,23 @@ use crate::params::{LOCK_WINDOW, REORG_WINDOW};
 use crate::pending::{InFlight, TerminalSend};
 use crate::subaddress::Subaddress;
 
-/// Wall-clock seconds, which a time-based timelock is measured in.
-///
-/// Fails closed: a clock that can't be read reads as the epoch, so a time-locked
-/// output stays locked. Every other lock on this chain counts blocks.
+/// An unreadable clock reads as the epoch, so a time-locked output stays locked.
 pub(crate) fn timelock_now_secs(clock: &dyn Clock) -> u64 {
     clock.now_secs().ok().and_then(|secs| u64::try_from(secs).ok()).unwrap_or_default()
 }
 
-/// Where one of our outputs was consumed, as observed on chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Spend {
     pub txid: [u8; 32],
     pub height: u64,
 }
 
-/// A block this wallet has scanned, kept so a reorganization can be located
-/// exactly instead of guessed at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockRef {
     pub height: u64,
     pub hash: [u8; 32],
 }
 
-/// One block as the chain check sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockLink {
     pub height: u64,
@@ -43,22 +36,15 @@ pub(crate) struct BlockLink {
     pub previous: [u8; 32],
 }
 
-/// What recording a scanned output did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Recorded {
-    /// An output this wallet had not seen. It counts as a receipt.
     Fresh,
-    /// The same output again, from a block that was re-scanned. Re-scanning is
-    /// idempotent, so this is silent.
     Again,
-    /// A different output with an output key already seen, which is the burning
-    /// bug. Only one of them is spendable, so the later one is refused instead of
-    /// inflating the balance.
+    /// A second output under a key already seen, the burning bug. Only one of them is
+    /// spendable.
     Burnt,
 }
 
-/// An output belonging to this account, plus the bookkeeping the wallet keeps on
-/// top of what the scanner recovers.
 pub(crate) struct OwnedOutput {
     output: WalletOutput,
     height: u64,
@@ -68,8 +54,6 @@ pub(crate) struct OwnedOutput {
 }
 
 impl fmt::Debug for OwnedOutput {
-    /// Where the output came from and whether it is spent, but neither its key
-    /// offset nor its key image.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OwnedOutput")
             .field("transaction", &hex::encode(self.output.transaction()))
@@ -115,8 +99,6 @@ impl OwnedOutput {
         self.output.commitment().amount
     }
 
-    /// The transaction that made the output and its index there. Two scans of the
-    /// same block yield the same identity, which makes re-scanning idempotent.
     fn id(&self) -> ([u8; 32], u64) {
         (self.output.transaction(), self.output.index_in_transaction())
     }
@@ -132,44 +114,32 @@ impl OwnedOutput {
             .map_or(Subaddress::PRIMARY, |index| Subaddress::new(index.account(), index.address()))
     }
 
-    /// wallet2 spends an output once it has [`LOCK_WINDOW`] confirmations, plus
-    /// any additional timelock the transaction carried. A miner's output carries
-    /// its sixty-block lock as exactly such a timelock, so this covers it.
-    ///
-    /// Doesn't check whether the output is spent.
+    /// A coinbase output's sixty-block lock is an additional timelock, so this covers
+    /// it.
     fn is_unlocked(&self, tip: u64, now_secs: u64) -> bool {
         if !is_unlocked_at(self.height, tip) {
             return false;
         }
         match self.output.additional_timelock() {
             Timelock::None => true,
-            Timelock::Block(block) => {
-                u64::try_from(block).is_ok_and(|block| block <= tip.saturating_add(1))
-            }
+            Timelock::Block(block) => block as u64 <= tip.saturating_add(1),
             Timelock::Time(time) => time <= now_secs,
         }
     }
 }
 
-/// The ten-block lock alone, without any timelock.
 const fn is_unlocked_at(output_height: u64, tip: u64) -> bool {
     tip.saturating_add(1) >= output_height.saturating_add(LOCK_WINDOW)
 }
 
-/// A window wide enough to cover `wanted`, and at least `step` wider than it was.
 const fn widened(current: u32, wanted: u32, step: u32) -> u32 {
     let needed = wanted.saturating_add(1);
     let stepped = current.saturating_add(step);
     if needed > stepped { needed } else { stepped }
 }
 
-/// The scanned outputs and chain position, plus the sends and rings that outlive a
-/// rescan.
-///
-/// Two derived indexes and two dedup tables sit beside the output vector, so a
-/// spend lookup and a balance both touch only what they need. [`ScanState::reindex`]
-/// rebuilds every table from the vector, so a restore only has to trust the vector,
-/// and [`ScanState::with_scanned`] checks that it holds no output twice.
+/// The `by_*` tables derive from `outputs`, and [`ScanState::reindex`] rebuilds them,
+/// so a restore trusts only the vector.
 pub(crate) struct ScanState {
     public_spend: [u8; 32],
     restore_height: u64,
@@ -178,39 +148,24 @@ pub(crate) struct ScanState {
     lookahead_major: u32,
     lookahead_minor: u32,
     outputs: Vec<OwnedOutput>,
-    /// Key image to a position in `outputs`, so spend detection is a lookup.
     by_key_image: HashMap<[u8; 32], usize>,
-    /// Subaddress to the positions it owns, so a balance touches only those.
     by_subaddress: BTreeMap<Subaddress, Vec<usize>>,
-    /// Output identity to a position, which is what makes a re-scan idempotent.
     by_id: HashMap<([u8; 32], u64), usize>,
-    /// Output key to a position. A second output under a key already seen is the
-    /// burning bug.
     by_key: HashMap<[u8; 32], usize>,
-    /// The most recent block ids, oldest first, at most [`REORG_WINDOW`] of them.
+    /// Oldest first, at most [`REORG_WINDOW`].
     recent_blocks: VecDeque<BlockRef>,
-    /// Broadcast transactions whose fate is unknown, by transaction id.
     in_flight_sends: BTreeMap<[u8; 32], InFlight>,
     terminal_sends: Vec<TerminalSend>,
-    /// The ring each output was offered with, as the positions of its members on the
-    /// blockchain in ascending order, by the output's key image.
-    ///
-    /// Input selection is deterministic, so a rebuild after a refusal or an abandoned
-    /// build spends the same outputs, and two different rings around one output give
-    /// the real member away to anyone who sees both. Like the sends in flight, these
-    /// outlive a rescan.
+    /// Member positions in ascending order, by the spent output's key image.
     rings: BTreeMap<[u8; 32], Vec<u64>>,
-    /// The newest terminal checkpoint a pass has reported, which the scan blob carries
-    /// so a committed scan can acknowledge the terminal sends up to it.
+    /// The scan blob carries this, so a committed scan acknowledges the terminal sends
+    /// up to it.
     settled_through: u64,
-    /// Bumped by every reset and never persisted, so a pass can tell that the batch
-    /// it scanned predates a reset.
+    /// Never persisted. A pass compares it to tell that its batch predates a reset.
     generation: u64,
 }
 
 impl fmt::Debug for ScanState {
-    /// Heights and counts, and the sends in flight by transaction id, but no
-    /// output, key image, or signed byte.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScanState")
             .field("restore_height", &self.restore_height)
@@ -260,8 +215,6 @@ impl ScanState {
         self.next_height
     }
 
-    /// Moves the frontier forward only. A batch that re-scanned blocks below the
-    /// frontier must not drag it backwards.
     pub(crate) const fn advance_to(&mut self, height: u64) {
         if height > self.next_height {
             self.next_height = height;
@@ -308,14 +261,12 @@ impl ScanState {
         self.settled_through
     }
 
-    /// Moves the settlement checkpoint forward only.
     pub(crate) const fn settle_through(&mut self, checkpoint: u64) {
         if checkpoint > self.settled_through {
             self.settled_through = checkpoint;
         }
     }
 
-    /// Puts back what the sends blob held, into a state a restore just built.
     pub(crate) fn restore_sends(
         &mut self,
         in_flight: Vec<InFlight>,
@@ -329,9 +280,7 @@ impl ScanState {
         self.rings = rings;
     }
 
-    /// Takes `committed` as this state's scan, keeping the sends and rings, and says
-    /// whether it acknowledged a terminal send. That takes a settlement checkpoint at
-    /// or past the send's and, for a send that landed, the spend itself.
+    /// Returns whether it acknowledged a terminal send.
     pub(crate) fn replace_scan(&mut self, mut committed: Self) -> bool {
         let before = self.terminal_sends.len();
         self.terminal_sends.retain(|send| {
@@ -351,20 +300,16 @@ impl ScanState {
         self.generation
     }
 
-    /// The height already scanned, never below the wallet birthday.
     pub(crate) const fn synced_height(&self) -> u64 {
         if self.next_height > self.restore_height {
-            self.next_height.saturating_sub(1)
+            self.next_height - 1
         } else {
             self.restore_height
         }
     }
 
-    /// Widens the registered window to cover `wanted`, by at least `step`.
-    ///
-    /// Returns true when the window grew, which is the only thing that forces a
-    /// rescan, because an index already inside the window was visible to every
-    /// block already scanned.
+    /// Only growth forces a rescan, because an index inside the window was visible to
+    /// every block already scanned.
     pub(crate) const fn widen(&mut self, wanted: Subaddress, step: u32) -> bool {
         let has_major_grown = wanted.major >= self.lookahead_major;
         if has_major_grown {
@@ -377,20 +322,17 @@ impl ScanState {
         has_major_grown || has_minor_grown
     }
 
-    /// Discards scan progress but keeps the birthday, the window, and anything in
-    /// flight, because a rescan doesn't undo a broadcast transaction.
+    /// Keeps the sends and rings, because a rescan doesn't undo a broadcast.
     pub(crate) fn reset_scan(&mut self) {
         self.next_height = self.restore_height;
         self.outputs.clear();
         self.recent_blocks.clear();
         self.reindex();
-        self.generation = self.generation.wrapping_add(1);
+        self.generation += 1;
     }
 
-    /// Sets the birthday. A lower birthday uncovers blocks that were never scanned,
-    /// and an output found there may be spent in a block already scanned, so the
-    /// scan starts again from it. A higher one keeps everything already scanned and
-    /// only moves a frontier that is still below it.
+    /// An output below the old birthday may be spent in a block already scanned, so a
+    /// lower birthday restarts the scan.
     pub(crate) fn set_restore_height(&mut self, height: u64) {
         if height < self.restore_height {
             self.restore_height = height;
@@ -401,8 +343,6 @@ impl ScanState {
         }
     }
 
-    /// The fork point: the first height at which these blocks disagree with what
-    /// was scanned, if any.
     pub(crate) fn fork_in(&self, links: &[BlockLink]) -> Option<u64> {
         for link in links {
             if let Some(known) = self.hash_at(link.height) {
@@ -425,19 +365,13 @@ impl ScanState {
         self.recent_blocks.iter().find(|block| block.height == height).map(|block| block.hash)
     }
 
-    /// Whether a block below `height` is remembered. A fork found at `height`
-    /// with nothing remembered under it may reach any depth, so it can't be
-    /// located.
+    /// A fork with nothing remembered under it may reach any depth.
     pub(crate) fn has_block_below(&self, height: u64) -> bool {
         self.recent_blocks.front().is_some_and(|oldest| oldest.height < height)
     }
 
-    /// Drops everything at or above `height` and resumes the scan there.
-    ///
-    /// In-flight sends survive, because their transactions are still valid and
-    /// their inputs must stay reserved until a spend is observed. The frontier
-    /// never moves forward here, so a reset that landed between locating a fork
-    /// and rewinding to it is kept.
+    /// Never moves the frontier forward, so a reset between locating a fork and
+    /// rewinding to it stands.
     pub(crate) fn rewind_to(&mut self, height: u64) {
         let floor = height.max(self.restore_height);
         self.outputs.retain(|output| output.height < floor);
@@ -451,14 +385,12 @@ impl ScanState {
         self.reindex();
     }
 
-    /// Records a scanned block id, keeping only the window a reorganization can
-    /// be located within.
     pub(crate) fn note_block(&mut self, block: BlockRef) {
         if self.recent_blocks.back().is_some_and(|last| last.height >= block.height) {
             self.recent_blocks.retain(|known| known.height < block.height);
         }
         self.recent_blocks.push_back(block);
-        while u64::try_from(self.recent_blocks.len()).unwrap_or(u64::MAX) > REORG_WINDOW {
+        while self.recent_blocks.len() as u64 > REORG_WINDOW {
             self.recent_blocks.pop_front();
         }
     }
@@ -476,8 +408,6 @@ impl ScanState {
         Recorded::Fresh
     }
 
-    /// Marks the output with this key image spent and returns its position, or
-    /// `None` when this wallet doesn't own it or has already seen the spend.
     pub(crate) fn mark_spent(
         &mut self,
         key_image: &[u8; 32],
@@ -485,7 +415,7 @@ impl ScanState {
         height: u64,
     ) -> Option<usize> {
         let index = *self.by_key_image.get(key_image)?;
-        let output = self.outputs.get_mut(index)?;
+        let output = &mut self.outputs[index];
         if output.spend.is_some() {
             return None;
         }
@@ -493,8 +423,6 @@ impl ScanState {
         Some(index)
     }
 
-    /// Records a broadcast transaction. Its inputs are reserved from here until
-    /// its fate is known.
     pub(crate) fn track(&mut self, send: InFlight) {
         self.in_flight_sends.insert(send.txid, send);
     }
@@ -511,8 +439,6 @@ impl ScanState {
         self.retire(txid, true)
     }
 
-    /// Moves a send out of flight into the terminal sends, which replay its record
-    /// until a committed scan covers its checkpoint.
     fn retire(&mut self, txid: &[u8; 32], is_failed: bool) -> Result<(), MoneroError> {
         let checkpoint = self
             .terminal_sends
@@ -534,8 +460,7 @@ impl ScanState {
         Ok(())
     }
 
-    /// Marks landed every terminal send reported failed whose own spend the scan has
-    /// since seen, as when a send abandoned for its budget lands after all.
+    /// A send abandoned for its budget can still land.
     pub(crate) fn mark_landed_terminal_sends(&mut self) {
         let landed: Vec<[u8; 32]> = self
             .terminal_sends
@@ -550,7 +475,6 @@ impl ScanState {
         }
     }
 
-    /// Keeps the ring each of `chosen` was offered with, and says whether any is new.
     pub(crate) fn remember_rings(&mut self, chosen: BTreeMap<[u8; 32], Vec<u64>>) -> bool {
         let mut has_changed = false;
         for (key_image, positions) in chosen {
@@ -562,15 +486,14 @@ impl ScanState {
         has_changed
     }
 
-    /// Forgets the ring of every output spent at least [`REORG_WINDOW`] blocks deep,
-    /// which nothing can spend again, and says whether any went.
+    /// An output spent [`REORG_WINDOW`] blocks deep can't be spent again.
     pub(crate) fn prune_rings(&mut self) -> bool {
         let before = self.rings.len();
         let tip = self.tip_height;
         let by_key_image = &self.by_key_image;
         let outputs = &self.outputs;
         self.rings.retain(|key_image, _| {
-            let spend = by_key_image.get(key_image).and_then(|index| outputs.get(*index)?.spend);
+            let spend = by_key_image.get(key_image).and_then(|&index| outputs[index].spend);
             spend.is_none_or(|spend| tip.saturating_sub(spend.height) < REORG_WINDOW)
         });
         self.rings.len() != before
@@ -586,18 +509,15 @@ impl ScanState {
         })
     }
 
-    /// Key images committed to a transaction in flight.
     fn reserved_key_images(&self) -> HashSet<[u8; 32]> {
         self.in_flight_sends.values().flat_map(|send| send.key_images.iter().copied()).collect()
     }
 
-    /// Where the output behind one key image was spent, when a scan has seen it.
     pub(crate) fn spend_of(&self, key_image: &[u8; 32]) -> Option<Spend> {
         let index = *self.by_key_image.get(key_image)?;
-        self.outputs.get(index).and_then(OwnedOutput::spend)
+        self.outputs[index].spend
     }
 
-    /// Per-subaddress balances. Subaddresses with no outputs are absent.
     pub(crate) fn balances(&self, tip: u64, now_secs: u64) -> BTreeMap<Subaddress, MoneroBalance> {
         let reserved = self.reserved_key_images();
         self.by_subaddress
@@ -608,8 +528,6 @@ impl ScanState {
             .collect()
     }
 
-    /// The balance of every subaddress in one account. Monero spends within an
-    /// account and returns change to it.
     pub(crate) fn account_balance(&self, major: u32, tip: u64, now_secs: u64) -> MoneroBalance {
         let positions = self
             .by_subaddress
@@ -630,16 +548,16 @@ impl ScanState {
         let mut spendable: u128 = 0;
         let mut reserved: u128 = 0;
         for position in positions {
-            let Some(output) = self.outputs.get(position) else { continue };
+            let output = &self.outputs[position];
             let amount = u128::from(output.amount());
             if output.spend.is_some() {
                 continue;
             }
-            total = total.saturating_add(amount);
+            total += amount;
             if reserved_images.contains(&output.key_image) {
-                reserved = reserved.saturating_add(amount);
+                reserved += amount;
             } else if output.is_unlocked(tip, now_secs) {
-                spendable = spendable.saturating_add(amount);
+                spendable += amount;
             }
         }
         MoneroBalance {
@@ -649,13 +567,10 @@ impl ScanState {
         }
     }
 
-    /// Unspent, unlocked, unreserved outputs of one account, largest first.
-    ///
-    /// Largest first minimizes the input count, and with it the weight and the fee.
-    /// It's a weaker privacy heuristic than wallet2's randomized selection, traded
-    /// deliberately for predictable fees. The tie-break on the output's index makes
-    /// it deterministic, so a rebuild selects the same inputs and conflicts with the
-    /// transaction it replaces instead of adding to it.
+    /// Largest first minimizes inputs and so the fee, at some privacy cost against
+    /// wallet2's randomized selection. The index tie-break makes it deterministic, so a
+    /// rebuild picks the same inputs and conflicts with the transaction it replaces
+    /// instead of adding to it.
     pub(crate) fn spendable_outputs(
         &self,
         major: u32,
@@ -668,7 +583,7 @@ impl ScanState {
             .iter()
             .filter(|(index, _)| index.major == major)
             .flat_map(|(_, positions)| positions.iter().copied())
-            .filter_map(|position| self.outputs.get(position))
+            .map(|position| &self.outputs[position])
             .filter(|output| output.spend.is_none())
             .filter(|output| output.is_unlocked(tip, now_secs))
             .filter(|output| !reserved.contains(&output.key_image))
@@ -681,8 +596,6 @@ impl ScanState {
         chosen
     }
 
-    /// Whether an output of account `major` that a send may draw on at the scan's
-    /// tip was still locked at `height`.
     pub(crate) fn has_unlocked_since(&self, major: u32, height: u64, now_secs: u64) -> bool {
         height < self.tip_height
             && self
@@ -691,11 +604,8 @@ impl ScanState {
                 .any(|output| !output.is_unlocked(height, now_secs))
     }
 
-    /// This state holding the blocks and outputs a restore read back, indexed once,
-    /// or `None` when two of the outputs share an identity or an output key.
-    ///
-    /// [`ScanState::record_output`] refuses both while scanning, so only a restore
-    /// can meet them, and a blob naming one output twice would count it twice.
+    /// `None` for duplicate outputs, which [`ScanState::record_output`] refuses while
+    /// scanning but a blob could still hold.
     pub(crate) fn with_scanned(
         mut self,
         recent_blocks: VecDeque<BlockRef>,
@@ -709,7 +619,6 @@ impl ScanState {
         is_distinct.then_some(self)
     }
 
-    /// Rebuilds every derived table from the output vector.
     fn reindex(&mut self) {
         self.by_key_image.clear();
         self.by_subaddress.clear();
@@ -720,9 +629,8 @@ impl ScanState {
         }
     }
 
-    /// Enters the output at `position` in every derived table.
     fn index_at(&mut self, position: usize) {
-        let Some(output) = self.outputs.get(position) else { return };
+        let output = &self.outputs[position];
         self.by_key_image.insert(output.key_image, position);
         self.by_subaddress.entry(output.subaddress()).or_default().push(position);
         self.by_id.insert(output.id(), position);
@@ -785,7 +693,7 @@ mod tests {
     fn a_send_reported_failed_is_marked_landed_once_the_scan_sees_its_own_spend() {
         let mut state = state();
         let outputs = recorded_outputs();
-        let image = outputs.first().map(OwnedOutput::key_image).expect("a key image");
+        let image = outputs[0].key_image();
         for owned in outputs {
             state.record_output(owned);
         }
@@ -818,7 +726,7 @@ mod tests {
     fn a_ring_outlives_a_rescan_and_goes_once_its_spend_is_past_any_reorganization() {
         let mut state = state();
         let outputs = recorded_outputs();
-        let image = outputs.first().map(OwnedOutput::key_image).expect("a key image");
+        let image = outputs[0].key_image();
         for owned in outputs {
             state.record_output(owned);
         }
@@ -885,7 +793,7 @@ mod tests {
     fn the_chain_check_finds_the_exact_fork_height() {
         let mut state = state();
         for height in 100..110 {
-            state.note_block(BlockRef { height, hash: [u8::try_from(height).unwrap_or(0); 32] });
+            state.note_block(BlockRef { height: height.into(), hash: [height; 32] });
         }
         let same = BlockLink { height: 105, hash: [105; 32], previous: [104; 32] };
         assert_eq!(state.fork_in(&[same]), None);
@@ -914,10 +822,10 @@ mod tests {
     #[test]
     fn the_recent_window_is_bounded_and_replaces_a_reorganized_height() {
         let mut state = state();
-        for height in 0..(REORG_WINDOW.saturating_mul(2)) {
+        for height in 0..2 * REORG_WINDOW {
             state.note_block(BlockRef { height, hash: [1; 32] });
         }
-        assert_eq!(u64::try_from(state.recent_blocks().count()).unwrap_or(0), REORG_WINDOW);
+        assert_eq!(state.recent_blocks().count() as u64, REORG_WINDOW);
 
         state.note_block(BlockRef { height: 200, hash: [9; 32] });
         assert_eq!(state.hash_at(200), Some([9; 32]));

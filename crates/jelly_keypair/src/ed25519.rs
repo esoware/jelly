@@ -4,10 +4,8 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use jelly_core::{KeyError, KeyKind, KeyMaterial};
 use zeroize::Zeroizing;
 
-/// `seed` is the 32-byte private seed, the first half of a Solana keypair file.
-///
-/// The public key is always recomputed from it, never accepted from a caller, because
-/// signing with a mismatched pair can leak the private scalar across two signatures.
+/// The public key is always recomputed from the seed, never taken from a caller, because
+/// signing with a mismatched pair can leak the private scalar.
 pub struct Ed25519Key {
     seed: Zeroizing<[u8; 32]>,
     public: [u8; 32],
@@ -20,7 +18,6 @@ impl Ed25519Key {
         Self { seed: Zeroizing::new(*seed), public }
     }
 
-    /// The key `material` holds, refusing material of another kind or length.
     pub fn from_key_material(material: &KeyMaterial) -> Result<Self, KeyError> {
         if material.kind() != KeyKind::Ed25519Seed {
             return Err(KeyError::InvalidSecretKey);
@@ -40,7 +37,7 @@ impl Ed25519Key {
         self.public
     }
 
-    /// The 64-byte `secret || public` layout of a Solana keypair file.
+    /// A Solana keypair file's 64-byte `secret || public` layout.
     pub fn to_keypair_bytes(&self) -> Zeroizing<[u8; 64]> {
         let mut keypair = Zeroizing::new([0u8; 64]);
         let (secret, public) = keypair.split_at_mut(32);
@@ -53,7 +50,6 @@ impl Ed25519Key {
         KeyMaterial::new(KeyKind::Ed25519Seed, Zeroizing::new(self.seed.to_vec()))
     }
 
-    /// RFC 8032 signing is deterministic, so a message always gets the same signature.
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         SigningKey::from_bytes(&self.seed).sign(message).to_bytes()
     }

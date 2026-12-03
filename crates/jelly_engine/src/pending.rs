@@ -13,13 +13,9 @@ use serde::Serialize;
 
 use crate::digest::PreviewDigest;
 
-/// How long a built transaction stays submittable.
-///
-/// An expired transaction's reservations are released the next time one is prepared or
-/// submitted, not by a timer.
+/// Expired reservations are released at the next prepare or submit, not by a timer.
 pub(crate) const PENDING_TTL: Duration = Duration::from_secs(300);
 
-/// A built and authorized transaction awaiting submit, as the interface sees it.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,29 +25,22 @@ pub struct PreparedTx {
     pub preview_digest: PreviewDigest,
 }
 
-/// A built transaction and everything submit needs to finish it.
-///
-/// The preview is the only copy of the chain, the asset, and the amounts, because it's
-/// what the digest covers and what the user approved. A second copy could disagree with
-/// what was signed.
+/// The preview is the only copy of the chain, asset, and amounts, because the digest
+/// covers it and the user approved it.
 ///
 /// `unsigned` stays exactly as the adapter built it, because a signer may rebuild the
-/// preview from the payload and refuse one that differs. The engine's own fee warning is
-/// kept beside it and only joins the preview the user sees and the digest covers.
-///
-/// `adapter` built it and holds its outpoint locks or nonce slot. A replacement adapter,
-/// such as one a rebuild publishes, never saw those reservations, so the transaction is
-/// only spendable while `adapter` is the published one. The handle is weak so it never
-/// keeps a retired adapter alive.
+/// preview from the payload and refuse one that differs. The engine's fee warning joins
+/// only the preview the user sees and the digest.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingTx {
-    /// The rows of the preview's sources, in its order, whose keys sign it.
+    /// In the preview's source order.
     pub(crate) signers: Vec<AddressRow>,
-    /// The first of them, whose address the transaction's sent record is filed under.
     pub(crate) record_address_id: i64,
     pub(crate) unsigned: UnsignedTx,
     fee_warning: Option<TxWarning>,
     pub(crate) digest: PreviewDigest,
+    /// Holds the outpoint locks or nonce slot, so the transaction is spendable only while
+    /// this adapter is the published one. Weak, so it never keeps a retired adapter alive.
     pub(crate) adapter: Weak<dyn ChainAdapter>,
     created_elapsed_millis: u64,
 }
@@ -63,13 +52,10 @@ impl PendingTx {
         fee_warning: Option<TxWarning>,
         adapter: &Arc<dyn ChainAdapter>,
         created_elapsed_millis: u64,
-    ) -> Result<Self, CoreError> {
-        let record_address_id = signers
-            .first()
-            .map(|row| row.id)
-            .ok_or(CoreError::internal_without_source("a transaction has no source to sign it"))?;
+    ) -> Self {
+        let record_address_id = signers.first().expect("a preview names at least one source").id;
         let digest = PreviewDigest::of(&unsigned.preview, fee_warning.as_ref());
-        Ok(Self {
+        Self {
             signers,
             record_address_id,
             unsigned,
@@ -77,7 +63,7 @@ impl PendingTx {
             digest,
             adapter: Arc::downgrade(adapter),
             created_elapsed_millis,
-        })
+        }
     }
 
     fn is_held_by(&self, adapter: &Arc<dyn ChainAdapter>) -> bool {
@@ -103,14 +89,12 @@ impl PendingTx {
     }
 }
 
-/// The authorized-but-unsent transactions of the open session.
-///
-/// A token is single use. It's removed at the point of no return and never put back, so
-/// the same preview can't reach the network twice.
+/// A token is removed at the point of no return and never put back, so the same preview
+/// can't reach the network twice.
 #[derive(Debug, Default)]
 pub(crate) struct PendingTxs {
-    /// `None` proves that expiry or an adapter rebuild kept this ID from being sent.
-    /// Consumed and discarded IDs are absent, and never authorize an automatic retry.
+    /// `None` proves expiry or a rebuild kept this ID from being sent. A consumed or
+    /// discarded ID is absent and never authorizes an automatic retry.
     entries: Mutex<HashMap<PendingTxId, Option<PendingTx>>>,
 }
 
@@ -119,7 +103,6 @@ impl PendingTxs {
         self.entries.lock().insert(id, Some(tx));
     }
 
-    /// A copy of the entry, for work that must happen before the token is spent.
     pub(crate) fn get(&self, id: PendingTxId) -> Result<PendingTx, CoreError> {
         self.entries
             .lock()
@@ -129,14 +112,12 @@ impl PendingTxs {
             .ok_or(CoreError::RebuildRequired)
     }
 
-    /// Spends the token. The entry is gone whatever happens next.
     pub(crate) fn take(&self, id: PendingTxId) -> Result<PendingTx, CoreError> {
         self.entries.lock().remove(&id).flatten().ok_or(CoreError::UnknownPendingTx(id))
     }
 
-    /// Spends the token unless it has expired or `adapter`, the one about to broadcast it,
-    /// doesn't hold its reservations. Both are checked under the same lock as the spend. A
-    /// refused entry stays for [`PendingTxs::stale`] to hand out for release.
+    /// Checks expiry and the adapter under the same lock as the spend. A refused entry
+    /// stays for [`PendingTxs::stale`] to hand out for release.
     pub(crate) fn take_spendable(
         &self,
         id: PendingTxId,
@@ -152,11 +133,9 @@ impl PendingTxs {
         if tx.is_expired(now_millis) || !tx.is_held_by(adapter) {
             return Err(CoreError::RebuildRequired);
         }
-        entries.remove(&id).flatten().ok_or(CoreError::UnknownPendingTx(id))
+        Ok(entries.remove(&id).flatten().expect("read above under the same lock"))
     }
 
-    /// Removes and returns every entry that has expired or whose reservations the
-    /// published adapter for its chain doesn't hold.
     pub(crate) fn stale(&self, now_millis: u64, adapters: &AdapterSet) -> Vec<PendingTx> {
         self.entries
             .lock()
@@ -174,8 +153,8 @@ impl PendingTxs {
             .collect()
     }
 
-    /// Called on lock, where the adapters holding the reservations drop with the session,
-    /// so there's nothing to release.
+    /// On lock the adapters holding the reservations drop with the session, so nothing
+    /// needs releasing.
     pub(crate) fn clear(&self) {
         self.entries.lock().clear();
     }
@@ -204,7 +183,6 @@ mod tests {
     use super::*;
     use crate::fixtures::preview;
 
-    /// Stands in for the adapter that built a transaction. Only its identity is read.
     #[derive(Debug)]
     struct StandIn;
 
@@ -256,15 +234,13 @@ mod tests {
     }
 
     fn built(adapter: &Arc<dyn ChainAdapter>, created_elapsed_millis: u64) -> PendingTx {
-        PendingTx::new(vec![row()], unsigned(), None, adapter, created_elapsed_millis).unwrap()
+        PendingTx::new(vec![row()], unsigned(), None, adapter, created_elapsed_millis)
     }
 
-    /// A signer that rebuilds the preview from the payload refuses any other preview.
     #[test]
     fn the_engines_fee_warning_is_approved_but_never_handed_to_the_signer() {
         let warning = TxWarning::new(TxWarningKind::HighFee, "The fee is high.");
-        let held =
-            PendingTx::new(vec![row()], unsigned(), Some(warning.clone()), &adapter(), 0).unwrap();
+        let held = PendingTx::new(vec![row()], unsigned(), Some(warning.clone()), &adapter(), 0);
         assert_eq!(held.unsigned, unsigned());
 
         let view = held.view(PendingTxId::from_bytes([1u8; PendingTxId::LEN]));
@@ -288,13 +264,13 @@ mod tests {
         let pending = PendingTxs::default();
         let ttl = duration_millis(PENDING_TTL);
         let adapter = adapter();
-        for (index, created) in [0, 5_000, ttl.saturating_sub(1)].into_iter().enumerate() {
-            let id = PendingTxId::from_bytes([u8::try_from(index).unwrap_or(0); PendingTxId::LEN]);
-            pending.insert(id, built(&adapter, created));
+        for (index, created) in (0u8..).zip([0, 5_000, ttl - 1]) {
+            pending.insert(
+                PendingTxId::from_bytes([index; PendingTxId::LEN]),
+                built(&adapter, created),
+            );
         }
-        // Five seconds past the first one's window, the first two have been held for the
-        // whole window or more and the third has nearly all of it to go.
-        assert_eq!(pending.stale(ttl.saturating_add(5_000), &published(&adapter)).len(), 2);
+        assert_eq!(pending.stale(ttl + 5_000, &published(&adapter)).len(), 2);
         assert_eq!(pending.views().len(), 1);
     }
 
@@ -317,7 +293,7 @@ mod tests {
         );
 
         pending.insert(id, built(&adapter, 0));
-        let last_moment = ttl.saturating_sub(1);
+        let last_moment = ttl - 1;
         pending.take_spendable(id, last_moment, &adapter).unwrap();
         assert!(matches!(
             pending.take_spendable(id, last_moment, &adapter),
@@ -325,7 +301,6 @@ mod tests {
         ));
     }
 
-    /// A rebuild publishes a fresh adapter that never saw the reservation.
     #[test]
     fn only_the_adapter_that_built_a_token_can_spend_it() {
         let pending = PendingTxs::default();

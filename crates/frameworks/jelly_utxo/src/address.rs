@@ -7,28 +7,20 @@ use jelly_keypair::verification_context;
 use crate::legacy::{Base58Versions, Legacy};
 use crate::script::UtxoScript;
 
-/// More base58 characters than a 21-byte payload and its checksum can take, so longer
-/// text is refused by length before any character is read.
+/// Above the longest base58 encoding of a 21-byte payload and its checksum.
 const MAX_LEGACY_CHARS: usize = 50;
 
-/// The codec for chains that use Bitcoin's address forms: bech32 and bech32m segwit
-/// addresses under the chain's human-readable part, and base58 P2PKH and P2SH under
-/// its version bytes.
-///
 /// The wallet can pay forms it derives no key for, so P2WSH and unknown witness
-/// versions produce an output script but answer `None` to
-/// [`AddressCodec::script_kind`].
+/// versions get an output script but no [`AddressCodec::script_kind`].
 #[derive(Debug)]
 pub struct UtxoCodec {
     pub chain: ChainId,
-    /// The human-readable part of the chain's segwit addresses, such as `bc`, or `None`
-    /// for a chain without segregated witness, which reads every segwit address as
-    /// another network's.
+    /// `None` on a chain without segwit, which reads every segwit address as another
+    /// network's.
     pub segwit_hrp: Option<&'static str>,
     pub base58: Base58Versions,
 }
 
-/// `kind` is the single-key flavor the output matches, if any.
 struct Parsed {
     canonical: String,
     script: ScriptBuf,
@@ -52,13 +44,12 @@ impl AddressCodec for UtxoCodec {
         self.parse(value).ok()?.kind
     }
 
-    /// Every witness version renders, so a preview never hides a recipient it can
+    /// Renders every witness version, so a preview never hides a recipient it can
     /// spell.
     fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
         let script = Script::from_bytes(script_pubkey);
         if let Some(version) = script.witness_version() {
-            let program = script_pubkey.get(2..)?;
-            return segwit::encode(self.hrp()?, Fe32::from(version), program).ok();
+            return segwit::encode(self.hrp()?, Fe32::from(version), &script_pubkey[2..]).ok();
         }
         Legacy::of(script).map(|legacy| self.base58.encode(legacy))
     }
@@ -70,7 +61,7 @@ impl UtxoCodec {
     }
 
     /// Tries bech32 first because it names the network, so another network's address
-    /// is reported as one instead of as a bad base58 checksum.
+    /// reports as one instead of as a bad base58 checksum.
     fn parse(&self, value: &str) -> Result<Parsed, AddressError> {
         let chain = self.chain;
         let trimmed = value.trim();
@@ -91,11 +82,7 @@ impl UtxoCodec {
         self.parse_base58(trimmed)
     }
 
-    /// Relies on the decoder having already applied every segwit rule.
-    ///
-    /// Those rules include bech32 for version zero and bech32m above it, one case
-    /// throughout, a version of at most 16, and a program of 2 to 40 bytes that is 20 or
-    /// 32 at version zero.
+    /// Relies on the decoder having applied every BIP-173 and BIP-350 rule.
     fn parse_segwit(
         &self,
         value: &str,
@@ -123,8 +110,8 @@ impl UtxoCodec {
         })
     }
 
-    /// A P2SH address reads as wrapped segwit on a chain with segwit, because the hash
-    /// hides the redeem script, and as no single-key flavor on a chain without it.
+    /// The hash hides the redeem script, so P2SH reads as wrapped segwit on a segwit
+    /// chain.
     fn parse_base58(&self, value: &str) -> Result<Parsed, AddressError> {
         let legacy = self.base58.decode(self.chain, value)?;
         let kind = match legacy {
@@ -135,13 +122,8 @@ impl UtxoCodec {
     }
 }
 
-/// Why `value`, spelled as a segwit address of `chain`, doesn't decode as one. `None`
-/// when it decodes, or when it isn't spelled as one and may be base58.
-///
-/// A string the segwit decoder recognizes as bech32 is judged by that decoder alone, and
-/// so is one that starts with the chain's own `hrp` and separator, which no base58
-/// address on a segwit chain does. Otherwise a mistyped segwit address would get a
-/// base58 error.
+/// No base58 address on a segwit chain starts with the chain's `hrp` and separator, so
+/// such a string gets a segwit error instead of a base58 one.
 fn segwit_error(chain: ChainId, hrp: &str, value: &str) -> Option<AddressError> {
     let error = segwit::decode(value).err()?;
     Some(match error.0 {
@@ -150,8 +132,8 @@ fn segwit_error(chain: ChainId, hrp: &str, value: &str) -> Option<AddressError> 
             if !prefix.eq_ignore_ascii_case(hrp) || !rest.starts_with('1') {
                 return None;
             }
-            // The decoder stops before the checksum at a character outside the alphabet
-            // or one that changes case, or when nothing follows the separator.
+            // The decoder fails unchecked on a character outside the alphabet, a case
+            // change, or nothing after the separator.
             let mut is_first_letter_upper = None;
             let broken = value.char_indices().find_map(|(position, character)| {
                 let is_upper = character.is_ascii_uppercase();
@@ -176,11 +158,7 @@ fn segwit_error(chain: ChainId, hrp: &str, value: &str) -> Option<AddressError> 
     })
 }
 
-/// The output script that pays `pubkey` in the `script` flavor.
-///
-/// P2TR is the BIP-86 key-path-only output. The internal key is tweaked by
-/// `tagged_hash("TapTweak", ser_x(P))` with no script tree, as an `m/86'` path
-/// requires.
+/// P2TR is the BIP-86 key-path-only output, tweaked with no script tree.
 pub(crate) fn key_script(script: UtxoScript, pubkey: &CompressedPublicKey) -> ScriptBuf {
     match script {
         UtxoScript::P2tr => ScriptBuf::new_p2tr(verification_context(), (*pubkey).into(), None),

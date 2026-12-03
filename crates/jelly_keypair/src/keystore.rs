@@ -12,24 +12,17 @@ use crate::keccak::keccak_address_bytes;
 use crate::secp256k1::Secp256k1Key;
 use crate::secret_hex::hex_body;
 
-/// Caps the memory a hostile file can demand. geth's default needs 256 MiB, so 1 GiB
-/// leaves room for any real document.
+/// geth's default needs 256 MiB, so 1 GiB fits any real document.
 const MAX_SCRYPT_MEMORY_BYTES: u64 = 1 << 30;
 
-/// Caps the time a hostile file can demand, counted as `128 * n * r * p`, the bytes the
-/// mixing passes touch.
-///
-/// The memory cap alone allows `n = 2, r = p = 65536`, hours of work that the scrypt
-/// crate's own check can't refuse, because its `r * p` overflows first.
+/// The memory cap alone allows `n = 2, r = p = 65536`, hours of work the scrypt crate
+/// can't refuse because its `r * p` overflows first.
 const MAX_SCRYPT_WORK_BYTES: u64 = 1 << 30;
 
-/// The same cap for PBKDF2, whose work is its round count once per 32-byte output block.
 const MAX_PBKDF2_ROUNDS: u64 = 10_000_000;
 
 const PBKDF2_BLOCK_BYTES: usize = 32;
 
-/// Real documents ask for 32 bytes, so the ceiling only bounds the buffer and the PBKDF2
-/// blocks a hostile file can demand.
 const MAX_DERIVED_KEY_BYTES: usize = 1024;
 
 type Aes128Ctr = Ctr128BE<Aes128>;
@@ -74,17 +67,13 @@ struct Pbkdf2Params {
     salt: String,
 }
 
-/// Tells a Web3 Secret Storage v3 document from other key text by its shape, without
-/// validating it.
 pub(crate) fn is_keystore_v3(input: &str) -> bool {
     let trimmed = input.trim_start();
     trimmed.starts_with('{') && (trimmed.contains("\"crypto\"") || trimmed.contains("\"Crypto\""))
 }
 
-/// Decrypts a Web3 Secret Storage v3 document into the secp256k1 key it holds.
-///
-/// A MAC mismatch is [`KeyError::WrongPassword`] whether the password was wrong or the
-/// file was altered, since the MAC can't tell the two apart.
+/// A MAC mismatch is [`KeyError::WrongPassword`] even for a tampered file, since the MAC
+/// can't tell the two apart.
 pub(crate) fn decrypt_keystore_v3(
     json: &str,
     password: &SecretText,
@@ -106,24 +95,23 @@ pub(crate) fn decrypt_keystore_v3(
     let mac = unhex(&crypto.mac)?;
 
     let derived = derive_key(&crypto.kdf, &crypto.kdfparams, password)?;
-    let mac_key = derived.get(16..32).ok_or(KeyError::KeystoreParams)?;
     let mut hasher = Keccak256::new();
-    hasher.update(mac_key);
+    hasher.update(&derived[16..32]);
     hasher.update(&ciphertext);
     let computed = hasher.finalize();
     if computed.as_slice().ct_eq(mac.as_slice()).unwrap_u8() != 1 {
         return Err(KeyError::WrongPassword);
     }
 
-    let aes_key = Zeroizing::new(*derived.first_chunk::<16>().ok_or(KeyError::KeystoreParams)?);
+    let aes_key = derived.first_chunk::<16>().expect("the derived key is at least 32 bytes");
     let mut plain = Zeroizing::new(ciphertext);
-    Aes128Ctr::new((&*aes_key).into(), (&iv).into()).apply_keystream(&mut plain);
+    Aes128Ctr::new(aes_key.into(), (&iv).into()).apply_keystream(&mut plain);
 
     let secret = <&[u8; 32]>::try_from(plain.as_slice())
         .map_err(|_| KeyError::InvalidKeyLength { got: plain.len() })?;
     let key = Secp256k1Key::from_secret_bytes(secret)?;
 
-    // The address field is optional, but a well-formed one must match the key.
+    // Optional, but a well-formed one must match the key.
     if let Some(claimed) = document.address.as_deref().map(hex_body)
         && claimed.len() == 40
     {
@@ -166,7 +154,8 @@ impl ScryptParams {
         if memory_bytes.saturating_mul(u64::from(self.p)) > MAX_SCRYPT_WORK_BYTES {
             return Err(KeyError::KeystoreParams);
         }
-        let log_n = u8::try_from(self.n.trailing_zeros()).map_err(|_| KeyError::KeystoreParams)?;
+        let log_n =
+            u8::try_from(self.n.trailing_zeros()).expect("a u64 has at most 64 trailing zeros");
         let params =
             scrypt::Params::new(log_n, self.r, self.p).map_err(|_| KeyError::KeystoreParams)?;
         let mut derived = Zeroizing::new(vec![0u8; self.dklen]);
@@ -186,9 +175,8 @@ impl Pbkdf2Params {
             Some(prf) if prf.eq_ignore_ascii_case("hmac-sha256") => {}
             Some(_) => return Err(KeyError::KeystoreUnsupported),
         }
-        let blocks = u64::try_from(self.dklen.div_ceil(PBKDF2_BLOCK_BYTES))
-            .map_err(|_| KeyError::KeystoreParams)?;
-        if self.c == 0 || u64::from(self.c).saturating_mul(blocks) > MAX_PBKDF2_ROUNDS {
+        let blocks = self.dklen.div_ceil(PBKDF2_BLOCK_BYTES) as u64;
+        if self.c == 0 || u64::from(self.c) * blocks > MAX_PBKDF2_ROUNDS {
             return Err(KeyError::KeystoreParams);
         }
         let mut derived = Zeroizing::new(vec![0u8; self.dklen]);
@@ -319,14 +307,13 @@ mod tests {
             suite.pbkdf2.replace(r#""c":262144"#, r#""c":4000000000"#),
             suite.scrypt.replace(r#""n":262144"#, r#""n":1099511627776"#),
             suite.scrypt.replace(r#""n":262144"#, r#""n":262143"#),
-            // Little memory and an enormous repeat count, about a terabyte of work that the
-            // memory ceiling alone lets through and the scrypt crate's own check overflows on.
+            // Within the memory cap but about a terabyte of work.
             suite
                 .scrypt
                 .replace(r#""n":262144"#, r#""n":2"#)
                 .replace(r#""r":1"#, r#""r":65536"#)
                 .replace(r#""p":8"#, r#""p":65536"#),
-            // A long derived key multiplies the rounds counted against the ceiling.
+            // A long derived key multiplies the rounds.
             suite
                 .pbkdf2
                 .replace(r#""c":262144"#, r#""c":9000000"#)

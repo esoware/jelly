@@ -1,19 +1,3 @@
-//! Shared HTTP, TLS, websocket, and proxy code.
-//!
-//! TLS runs on `ring` and trusts the compiled-in Mozilla roots, never the platform store.
-//! Electrum alone pins each server's key on first use, since most public servers are
-//! self-signed.
-//!
-//! Every transport follows the one proxy setting, and direct mode ignores system proxies.
-//! Each chain's crate supplies the check for which network an endpoint serves, so this
-//! crate knows nothing about any network. Logs and errors name an endpoint only by its
-//! redacted label, because a URL can carry credentials.
-//!
-//! `Pool` tries endpoints in health order under per-endpoint pacing, and the caller's
-//! classifier decides what each failure means. A broadcast gets one attempt, because a
-//! timeout doesn't prove the node rejected it. Websocket pushes only wake sync, which
-//! re-fetches before acting.
-
 #![deny(clippy::float_arithmetic)]
 mod connect;
 mod credentials;

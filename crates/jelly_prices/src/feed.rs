@@ -10,17 +10,12 @@ use crate::fetch::Fetch;
 use crate::poll::PricePoller;
 use crate::quote::Quotes;
 
-/// The published side of the price feed: what the wallet currently thinks things are worth.
-///
-/// Cheap to clone and read from anywhere. Nothing here waits on the network, so a price
-/// never delays a wallet operation.
 #[derive(Debug, Clone)]
 pub struct PriceFeed {
     book: watch::Sender<PriceBook>,
 }
 
 impl PriceFeed {
-    /// Can't fail, because the provider is compiled in.
     pub fn new(
         config: &PriceFeedConfig,
         currency: FiatCurrency,
@@ -32,13 +27,10 @@ impl PriceFeed {
         (feed, poller)
     }
 
-    /// Every price known now, in the currency the wallet shows, as one consistent value.
     pub fn snapshot(&self) -> PriceSnapshot {
         self.book.borrow().snapshot()
     }
 
-    /// Wakes whenever a price or rate moves, a quote is refreshed, a record ages
-    /// out, or the currency changes.
     pub fn subscribe(&self) -> watch::Receiver<PriceBook> {
         self.book.subscribe()
     }
@@ -47,7 +39,6 @@ impl PriceFeed {
         self.book.borrow().currency()
     }
 
-    /// Reprices everything from the rates already held, without a request.
     pub fn set_currency(&self, currency: FiatCurrency) {
         self.book.send_if_modified(|book| book.set_currency(currency));
     }
@@ -60,8 +51,6 @@ impl PriceFeed {
         self.book.borrow().until_expiry(now_unix_secs)
     }
 
-    /// Applies one pass's quotes and drops what grew too old as a single edit, so a
-    /// reader never sees half a pass.
     pub(crate) fn publish(&self, quotes: &Quotes, now_unix_secs: i64) -> Published {
         let mut published = Published::default();
         self.book.send_if_modified(|book| {

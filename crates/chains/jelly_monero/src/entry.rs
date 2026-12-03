@@ -56,8 +56,8 @@ impl ChainEntry for MoneroEntry {
         include_str!("../endpoints.json")
     }
 
-    /// Refuses a payment URI with a `tx_payment_id`, which the recipient needs to match
-    /// the payment and Jelly can't send.
+    /// The recipient needs a URI's `tx_payment_id` to match the payment, and Jelly can't
+    /// send one.
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
         let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
             return CODEC.validate(value.trim());
@@ -68,12 +68,11 @@ impl ChainEntry for MoneroEntry {
         CODEC.validate(uri.target)
     }
 
-    /// The primary address of the account whose spend scalar `key` holds.
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
         if script.is_some() {
             return Err(KeyError::ScriptNotApplicable { chain: CHAIN });
         }
-        MoneroKeys::from_key_material(key)?.address(0, 0)
+        Ok(MoneroKeys::from_key_material(key)?.address(0, 0))
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
@@ -86,7 +85,7 @@ impl ChainEntry for MoneroEntry {
         major: u32,
         minor: u32,
     ) -> Result<String, KeyError> {
-        MoneroKeys::from_key_material(account)?.address(major, minor)
+        Ok(MoneroKeys::from_key_material(account)?.address(major, minor))
     }
 
     fn subaddress_key(
@@ -98,8 +97,7 @@ impl ChainEntry for MoneroEntry {
         Ok(MoneroKeys::from_key_material(account)?.key_material_at(major, minor))
     }
 
-    /// Monero's own 25-word seed, which carries only the spend key.
     fn account_seed_words(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        MoneroKeys::from_key_material(account)?.to_seed_words()
+        Ok(MoneroKeys::from_key_material(account)?.to_seed_words())
     }
 }

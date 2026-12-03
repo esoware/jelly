@@ -10,7 +10,6 @@ const TARGET: &str = "jelly::app";
 /// Bounds concurrent password derivations, each of which can allocate 256 MiB.
 const BLOCKING_THREADS: usize = 16;
 
-/// Runs the desktop event loop and shuts down the wallet before its runtime exits.
 pub fn run() -> Result<(), AppError> {
     log::install_panic_hook();
     let runtime = RuntimeBuilder::new_multi_thread()

@@ -5,8 +5,8 @@ use super::common::Node;
 
 #[tokio::test]
 async fn the_chain_spec_declares_exactly_the_capabilities_this_adapter_implements() {
-    let node = Node::new().unwrap();
-    let adapter = node.adapter().await.unwrap();
+    let node = Node::new();
+    let adapter = node.adapter().await;
 
     assert_eq!(adapter.chain(), ChainId::Zcash);
     assert_eq!(SPEC.chain, ChainId::Zcash);

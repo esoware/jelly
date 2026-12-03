@@ -22,22 +22,18 @@ impl AddressCodec for SolanaCodec {
     }
 }
 
-/// Base58 of the 32-byte ed25519 public key.
-///
 /// Program-derived addresses are off the curve by design, so neither this nor
 /// [`address_bytes`] checks the curve.
 pub(crate) fn encode(pubkey: &[u8; 32]) -> String {
     bs58::encode(pubkey).into_string()
 }
 
-/// Trims surrounding whitespace, then refuses anything that isn't 32 bytes of base58.
 fn address_bytes(value: &str) -> Result<[u8; 32], AddressError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
     }
     let raw = bs58::decode(trimmed).into_vec().map_err(|error| {
-        // The decoder stops at the first invalid character, so its index is the position.
         let position = if let Base58Error::InvalidCharacter { index, .. }
         | Base58Error::NonAsciiCharacter { index } = error
         {

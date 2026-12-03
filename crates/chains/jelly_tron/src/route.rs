@@ -1,17 +1,11 @@
-//! TRON HTTP routes and request bodies. `TronNode` returns an unparsed `Answered`
-//! body, so real and scripted nodes exercise the same decoders.
-
 use jelly_core::wire_enum;
 use serde::Serialize;
 
 use crate::abi;
 use crate::address;
 use crate::cursor::Stream;
-use crate::error::TronError;
 
 wire_enum! {
-    /// The operations we perform, spelled as the pool records them and as logs
-    /// and errors name them.
     pub enum Route {
         NowBlock => "getblock",
         Account => "getaccount",
@@ -30,16 +24,11 @@ wire_enum! {
 }
 
 impl Route {
-    /// True for the `/v1` routes, which only an indexer serves. A plain full node
-    /// answers 404 for them.
     pub const fn is_indexer(self) -> bool {
         matches!(self, Self::NativeHistory | Self::TokenHistory | Self::InternalHistory)
     }
 
-    /// A history page or a transaction read by id carries whole transactions and
-    /// may be large. The largest java-tron accepts, 512,000 bytes, comes back twice
-    /// in hex, near 2 MB. Everything else is a handful of fields, and a hostile or
-    /// broken endpoint shouldn't force a bigger allocation.
+    /// The largest transaction java-tron accepts, 512,000 bytes, comes back twice in hex.
     pub(crate) const fn max_response_bytes(self) -> usize {
         if self.is_indexer() || matches!(self, Self::TransactionById) { 4_194_304 } else { 262_144 }
     }
@@ -48,14 +37,9 @@ impl Route {
 /// The most rows a `/v1` history page holds.
 const MAX_PAGE_ROWS: u32 = 200;
 
-/// The rows a history walk asks for per page.
 const HISTORY_PAGE_ROWS: u32 = 50;
 
-/// One request against one endpoint.
-///
-/// Path and query stay separate because an endpoint's URL may carry a query
-/// holding an API key. `jelly_net` merges the two, whereas folding the arguments
-/// into the path would overwrite that key or produce two query strings.
+/// Path and query stay separate, since an endpoint's URL may carry a query holding an API key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     route: Route,
@@ -69,18 +53,14 @@ impl Request {
         self.route
     }
 
-    /// The path to append to an endpoint's own address. Never a whole URL.
     pub fn path(&self) -> &str {
         &self.path
     }
 
-    /// The query to merge into whatever the endpoint carries. Empty for the
-    /// `/wallet` routes, which take their arguments in the body.
     pub fn query(&self) -> &str {
         &self.query
     }
 
-    /// The JSON body, or `None` for a GET.
     pub fn body(&self) -> Option<&str> {
         self.body.as_deref()
     }
@@ -89,20 +69,13 @@ impl Request {
         Self { route, path: path.to_owned(), query: String::new(), body: Some(body) }
     }
 
-    fn post_json(
-        route: Route,
-        path: &'static str,
-        body: &impl Serialize,
-    ) -> Result<Self, TronError> {
-        let body = serde_json::to_string(body)
-            .map_err(|_| TronError::Encode { what: "a request body" })?;
-        Ok(Self::post(route, path, body))
+    fn post_json(route: Route, path: &'static str, body: &impl Serialize) -> Self {
+        let body =
+            serde_json::to_string(body).expect("a body of strings and bools always serializes");
+        Self::post(route, path, body)
     }
 
-    /// One page of an address's `/v1` list for `stream`.
-    ///
-    /// The fingerprint is `TronGrid`'s opaque cursor, sent back verbatim since it's
-    /// already URL-safe.
+    /// The fingerprint goes back verbatim, since `TronGrid` makes it URL-safe.
     fn indexer(
         stream: Stream,
         address: &str,
@@ -126,14 +99,13 @@ impl Request {
         }
     }
 
-    /// `getnowblock` carries every transaction in the block, about half a
-    /// megabyte on mainnet, so the header is asked for alone. With no
+    /// `getnowblock` returns every transaction, about half a megabyte on mainnet. Without
     /// `id_or_num`, `getblock` answers the head block.
-    pub(crate) fn now_block() -> Result<Self, TronError> {
+    pub(crate) fn now_block() -> Self {
         Self::post_json(Route::NowBlock, "/wallet/getblock", &HeaderOnly { detail: false })
     }
 
-    pub(crate) fn chain_parameters() -> Result<Self, TronError> {
+    pub(crate) fn chain_parameters() -> Self {
         Self::post_json(
             Route::ChainParameters,
             "/wallet/getchainparameters",
@@ -141,11 +113,11 @@ impl Request {
         )
     }
 
-    pub(crate) fn account(address: &str) -> Result<Self, TronError> {
+    pub(crate) fn account(address: &str) -> Self {
         Self::post_json(Route::Account, "/wallet/getaccount", &ByAddress { address, visible: true })
     }
 
-    pub(crate) fn account_resource(address: &str) -> Result<Self, TronError> {
+    pub(crate) fn account_resource(address: &str) -> Self {
         Self::post_json(
             Route::AccountResource,
             "/wallet/getaccountresource",
@@ -153,14 +125,12 @@ impl Request {
         )
     }
 
-    /// A read-only call. `parameter` is the argument blob with no selector,
-    /// because TRON takes the signature separately.
     fn constant_call(
         owner: &address::Body,
         contract: &str,
         signature: &'static str,
         parameter: String,
-    ) -> Result<Self, TronError> {
+    ) -> Self {
         Self::post_json(
             Route::ConstantContract,
             "/wallet/triggerconstantcontract",
@@ -174,7 +144,7 @@ impl Request {
         )
     }
 
-    pub(crate) fn balance_of(owner: &address::Body, contract: &str) -> Result<Self, TronError> {
+    pub(crate) fn balance_of(owner: &address::Body, contract: &str) -> Self {
         Self::constant_call(owner, contract, abi::BALANCE_OF_SIGNATURE, abi::balance_of_args(owner))
     }
 
@@ -183,7 +153,7 @@ impl Request {
         contract: &str,
         to: &address::Body,
         amount: u128,
-    ) -> Result<Self, TronError> {
+    ) -> Self {
         Self::constant_call(
             owner,
             contract,
@@ -192,7 +162,7 @@ impl Request {
         )
     }
 
-    pub(crate) fn contract(address: &str) -> Result<Self, TronError> {
+    pub(crate) fn contract(address: &str) -> Self {
         Self::post_json(
             Route::Contract,
             "/wallet/getcontract",
@@ -200,11 +170,11 @@ impl Request {
         )
     }
 
-    pub(crate) fn transaction_by_id(txid: &str) -> Result<Self, TronError> {
+    pub(crate) fn transaction_by_id(txid: &str) -> Self {
         Self::post_json(Route::TransactionById, "/wallet/gettransactionbyid", &ById { value: txid })
     }
 
-    pub(crate) fn transaction_info_by_id(txid: &str) -> Result<Self, TronError> {
+    pub(crate) fn transaction_info_by_id(txid: &str) -> Self {
         Self::post_json(
             Route::TransactionInfoById,
             "/wallet/gettransactioninfobyid",
@@ -212,8 +182,7 @@ impl Request {
         )
     }
 
-    /// Transmits exactly the signed bytes, which is why this route is preferred.
-    pub(crate) fn broadcast_hex(signed: &[u8]) -> Result<Self, TronError> {
+    pub(crate) fn broadcast_hex(signed: &[u8]) -> Self {
         Self::post_json(
             Route::BroadcastHex,
             "/wallet/broadcasthex",
@@ -221,22 +190,17 @@ impl Request {
         )
     }
 
-    /// The JSON broadcast, whose body [`crate::broadcast`] builds from the same
-    /// signed bytes.
     pub(crate) fn broadcast_json(body: String) -> Self {
         Self::post(Route::BroadcastTransaction, "/wallet/broadcasttransaction", body)
     }
 
-    /// One page of an indexer history stream, newest first.
     pub(crate) fn history(stream: Stream, address: &str, fingerprint: Option<&str>) -> Self {
         let query = format!("limit={HISTORY_PAGE_ROWS}&order_by=block_timestamp,desc");
         Self::indexer(stream, address, query, fingerprint)
     }
 
-    /// One page of the transactions `address` sent in the block mined at `timestamp_millis`.
-    ///
-    /// Blocks are three seconds apart, so a millisecond either side holds that
-    /// block alone whether the indexer reads its bounds as inclusive or not.
+    /// Blocks are three seconds apart, so a millisecond either side holds only this block
+    /// whether the indexer's bounds are inclusive or not.
     pub(crate) fn sent_at(address: &str, timestamp_millis: i64, fingerprint: Option<&str>) -> Self {
         let query = format!(
             "only_from=true&min_timestamp={}&max_timestamp={}&limit={MAX_PAGE_ROWS}",
@@ -308,14 +272,13 @@ mod tests {
 
     #[test]
     fn a_transaction_read_by_id_fits_at_the_largest_size_java_tron_accepts() {
-        // Its 512,000 bytes come back twice in hex, as `raw_data_hex` and in `raw_data`.
-        let answer_bytes = 512_000usize.saturating_mul(4);
+        let answer_bytes = 512_000 * 4;
         assert!(Route::TransactionById.max_response_bytes() > answer_bytes);
     }
 
     #[test]
     fn a_wallet_request_carries_the_visible_flag_so_addresses_stay_base58() {
-        let request = Request::account("TQLCsShbQNXMTVCjprY64qZmEA4rBarpQp").expect("it builds");
+        let request = Request::account("TQLCsShbQNXMTVCjprY64qZmEA4rBarpQp");
         assert_eq!(request.route(), Route::Account);
         assert_eq!(request.path(), "/wallet/getaccount");
         assert_eq!(request.query(), "", "a /wallet route takes its arguments in the body");
@@ -327,8 +290,7 @@ mod tests {
 
     #[test]
     fn a_constant_call_names_its_owner_in_base58_and_carries_the_bare_arguments() {
-        let request =
-            Request::balance_of(&body(OWNER), TokenId::UsdtTrc20.contract()).expect("it builds");
+        let request = Request::balance_of(&body(OWNER), TokenId::UsdtTrc20.contract());
         assert_eq!(request.route(), Route::ConstantContract);
         assert_eq!(request.path(), "/wallet/triggerconstantcontract");
         assert_eq!(
@@ -341,15 +303,13 @@ mod tests {
 
     #[test]
     fn the_parameter_read_posts_an_empty_object() {
-        let request = Request::chain_parameters().expect("it builds");
+        let request = Request::chain_parameters();
         assert_eq!(request.path(), "/wallet/getchainparameters");
         assert_eq!(request.body(), Some("{}"));
     }
 
     #[test]
     fn a_history_request_keeps_its_arguments_out_of_the_path() {
-        // Path and query stay apart, so an endpoint whose own address carries an
-        // API key in its query keeps it.
         let first = Request::history(Stream::Native, "TQLC", None);
         assert_eq!(first.body(), None, "a history page is a GET");
         assert_eq!(first.path(), "/v1/accounts/TQLC/transactions");
@@ -380,10 +340,7 @@ mod tests {
 
     #[test]
     fn the_head_block_is_read_without_its_transactions() {
-        // A head block read with its transactions, as getnowblock answers it, is
-        // larger than the cap on this route. Five reads from api.trongrid.io on
-        // 2026-10-05 measured 435,286 to 537,643 bytes.
-        let request = Request::now_block().expect("it builds");
+        let request = Request::now_block();
         assert_eq!(request.route(), Route::NowBlock);
         assert_eq!(request.path(), "/wallet/getblock");
         assert_eq!(request.body(), Some(r#"{"detail":false}"#));

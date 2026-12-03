@@ -18,7 +18,6 @@ pub(crate) async fn list_addresses(
     with_engine(&state, async move |engine| engine.list_addresses(Some(chain)).await).await
 }
 
-/// Opens the chain's built-in address explorer, and only for a valid address.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn open_address_explorer(chain: ChainId, address: String) -> Result<(), IpcError> {
@@ -31,8 +30,7 @@ pub(crate) async fn open_address_explorer(chain: ChainId, address: String) -> Re
     open_explorer(template.replace(ADDRESS_PLACEHOLDER, address.value())).await
 }
 
-/// Derives the lowest free index on the requested script's path, or on the chain's default
-/// path.
+/// Derives the lowest free index on the script's path.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn add_address(
@@ -62,7 +60,7 @@ pub(crate) async fn add_address_at(
     .await
 }
 
-/// Creates a standalone key in the vault. The seed phrase can't restore it.
+/// The seed phrase can't restore the new key.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn create_imported_address(
@@ -109,8 +107,7 @@ pub(crate) async fn set_address_label(
     .await
 }
 
-/// Removes an address with its balances and history. Refused for the last address on a
-/// standalone key, which only `delete_key` removes.
+/// Refused for the last address on a standalone key, which only `delete_key` removes.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn delete_address(
@@ -120,7 +117,6 @@ pub(crate) async fn delete_address(
     with_engine(&state, async move |engine| engine.delete_address(address_id).await).await
 }
 
-/// Permanently deletes a standalone key and every address it holds.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn delete_key(
@@ -136,7 +132,6 @@ pub(crate) async fn delete_key(
     .await
 }
 
-/// Returns the canonical spelling without touching keys or the network.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn validate_address(chain: ChainId, value: String) -> Result<String, IpcError> {

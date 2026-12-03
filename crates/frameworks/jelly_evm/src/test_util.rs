@@ -1,6 +1,3 @@
-//! Scripted EVM services and the chain crates' address vectors for tests. Only
-//! `[dev-dependencies]` enable the `test-util` feature.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,11 +12,9 @@ use crate::error::EvmError;
 use crate::etherscan;
 use crate::history::{HistoryApi, HistoryPage, InternalRow, NativeRow, TokenRow};
 
-/// The address the all-abandon test phrase derives at `m/44'/60'/0'/0/0`. Every EVM
-/// network shares that path, so each chain crate's vector secret holds this address.
+/// The address the all-abandon test phrase derives at `m/44'/60'/0'/0/0`.
 pub const PAYEE: &str = "0x9858EfFD232B4033E47d90003D41EC34EcaEda94";
 
-/// A chain crate's `tests/vectors/addresses.json`.
 #[derive(Debug, Deserialize)]
 pub struct Vectors {
     pub phrase: String,
@@ -34,7 +29,6 @@ pub struct Derived {
     pub address: String,
 }
 
-/// The endpoint every scripted service answers as.
 pub fn endpoint() -> EndpointLabel {
     EndpointLabel::new("https", "node.invalid", None)
 }
@@ -56,18 +50,13 @@ impl FakeHistory {
         Arc::new(Self::default())
     }
 
-    /// Loads pages from recorded Etherscan bodies through the crate's own reader,
-    /// so the fixture drives the shipped decoder.
-    pub fn serve(&self, native_body: &str, token_body: &str) -> Result<(), EvmError> {
-        *self.native.lock() = etherscan::read_page(native_body)?.rows;
-        *self.tokens.lock() = etherscan::read_page(token_body)?.rows;
-        Ok(())
+    pub fn serve(&self, native_body: &str, token_body: &str) {
+        *self.native.lock() = etherscan::read_page(native_body).expect("a native page").rows;
+        *self.tokens.lock() = etherscan::read_page(token_body).expect("a token page").rows;
     }
 
-    /// Loads the internal calls from a recorded body the same way.
-    pub fn serve_internal(&self, body: &str) -> Result<(), EvmError> {
-        *self.internal.lock() = etherscan::read_page(body)?.rows;
-        Ok(())
+    pub fn serve_internal(&self, body: &str) {
+        *self.internal.lock() = etherscan::read_page(body).expect("an internal page").rows;
     }
 
     pub fn truncate(&self) -> &Self {
@@ -80,19 +69,15 @@ impl FakeHistory {
         self
     }
 
-    /// Answers every read with the refusal a recorded body carries.
     pub fn refuse(&self, body: &str) -> &Self {
         *self.refusal.lock() = Some(body.to_owned());
         self
     }
 
-    /// The `(address, start block)` pairs the adapter asked for native and token
-    /// transfers.
     pub fn reads(&self) -> Vec<(Address, u64)> {
         self.reads.lock().clone()
     }
 
-    /// The `(address, start block)` pairs the adapter asked for internal calls.
     pub fn internal_reads(&self) -> Vec<(Address, u64)> {
         self.internal_reads.lock().clone()
     }
@@ -107,7 +92,7 @@ impl FakeHistory {
             return Err(EvmError::Net(NetError::protocol(&endpoint(), "down")));
         }
         if let Some(body) = self.refusal.lock().as_deref() {
-            etherscan::read_page::<NativeRow>(body)?;
+            return Err(etherscan::read_page::<NativeRow>(body).expect_err("a refusal body"));
         }
         Ok(())
     }
@@ -133,8 +118,6 @@ impl HistoryApi for FakeHistory {
         Ok(HistoryPage::of(self.tokens.lock().clone(), self.is_truncated.load(Ordering::SeqCst)))
     }
 
-    /// Never truncated, so the other two lists alone decide how far a truncated
-    /// read reaches.
     async fn internal(
         &self,
         address: Address,

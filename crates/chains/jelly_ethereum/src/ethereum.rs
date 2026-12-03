@@ -64,17 +64,15 @@ pub const PARAMS: EvmParams = EvmParams {
     ],
     token_standard: "ERC-20",
     block_millis: 12_000,
-    // Under half the slot time, so every block still wakes a pass.
     watch_floor: Duration::from_secs(5),
     fee_history_blocks: 20,
     // Builders skip a transaction tipping under about 0.1 gwei.
     min_priority_fee_wei: 100_000_000,
     max_priority_fee_wei: None,
-    // About two and a half minutes, to cover a short reorg and a public node behind the
-    // one that reported the tip.
+    // Covers a short reorg and a public node lagging the one that reported the tip.
     confirmations_target: 12,
     log_window_blocks: 1_000,
-    // The LINK deployment, the oldest supported contract.
+    // LINK's deployment, the oldest supported contract.
     backfill_floor: 4_281_611,
     has_native_transfer_logs: false,
     has_l1_data_fee: false,

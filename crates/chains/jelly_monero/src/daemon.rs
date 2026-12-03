@@ -1,9 +1,3 @@
-//! One monerod endpoint over the shared HTTP client, and every call this crate
-//! makes to it.
-//!
-//! `monero-daemon-rpc` reports a failure as an `InterfaceError`, which can't carry
-//! a [`NetError`], so the transport stashes the real one for the caller to recover.
-
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -32,34 +26,24 @@ use crate::identity;
 
 const TARGET: &str = "jelly::monero::daemon";
 
-/// The `grace_blocks` wallet2 asks `get_fee_estimate` for.
+/// What wallet2 passes.
 const FEE_GRACE_BLOCKS: u32 = 10;
 
-/// A response budget in bytes of data, which the library scales for JSON and
-/// HTTP overhead.
+/// The library scales this for JSON and HTTP overhead.
 const SMALL_ANSWER_BYTES: usize = 4096;
 
-/// The budget for the recent block headers the automatic priority reads, each a
-/// few hundred bytes.
 const HEADERS_ANSWER_BYTES: usize = 16_384;
 
-/// The multipliers wallet2 applies to the unimportant, normal, and elevated
-/// priorities when a daemon is too old to quote a rate per priority, from
-/// `get_fee_multiplier` in `src/wallet/wallet2.cpp`.
+/// From wallet2's `get_fee_multiplier`.
 const LEGACY_MULTIPLIERS: [u64; 3] = [1, 5, 25];
 
-/// A monerod HTTP transport over the shared `jelly_net` client.
-///
-/// The daemon takes epee binary bodies on the `.bin` routes and JSON everywhere
-/// else, and can answer a block request with megabytes, so the library's size
-/// limit is enforced as the body arrives.
 #[derive(Debug, Clone)]
 struct JellyTransport {
     client: HttpClient,
     endpoint: Endpoint,
     timeout: Duration,
-    /// The last transport failure, shared by every clone, so the caller can recover
-    /// its real class for the pool's health record.
+    /// `monero-daemon-rpc` reports failures as an `InterfaceError`, which can't carry a
+    /// [`NetError`], so the transport stashes the real one here.
     last_failure: Arc<Mutex<Option<NetError>>>,
 }
 
@@ -70,9 +54,6 @@ impl JellyTransport {
         InterfaceError::InterfaceError(text)
     }
 
-    /// The transport's own classification when there is one. Otherwise the
-    /// `InterfaceError` came from the protocol layer, which means the node
-    /// answered badly.
     fn recover(&self, error: &InterfaceError) -> NetError {
         self.last_failure.lock().take().unwrap_or_else(|| {
             let label = self.endpoint.label();
@@ -116,8 +97,7 @@ impl HttpTransport for JellyTransport {
     }
 }
 
-/// A negotiated monerod endpoint, as the failover pool caches it. The URL can carry
-/// credentials, so `Debug` shows the label.
+/// The URL can carry credentials, so `Debug` shows only the label.
 pub(crate) struct DaemonEndpoint {
     daemon: MoneroDaemon<JellyTransport>,
     transport: JellyTransport,
@@ -185,8 +165,6 @@ impl DaemonEndpoint {
             .map_err(|error| self.recover_transactions_error(error))
     }
 
-    /// Asks for the pruned form, which answers the same question in a smaller
-    /// response.
     pub(crate) async fn is_known(&self, txid: [u8; 32]) -> Result<bool, NetError> {
         match ProvidesTransactions::pruned_transactions(&self.daemon, &[txid]).await {
             Ok(found) => Ok(!found.is_empty()),
@@ -195,16 +173,13 @@ impl DaemonEndpoint {
         }
     }
 
-    /// This node's fee tiers, none above [`MAX_PICONERO_PER_WEIGHT`], and the
-    /// priority wallet2's default would pay, which the normal level pays.
     pub(crate) async fn fee_ladder(&self) -> Result<FeeLadder, NetError> {
         let params = json!({ "grace_blocks": FEE_GRACE_BLOCKS });
         let estimate: FeeEstimate =
             self.json_rpc("get_fee_estimate", &params, SMALL_ANSWER_BYTES).await?;
         let ladder = estimate.ladder(self.label())?;
-        // wallet2 falls back to the slow priority when it can't judge congestion,
-        // but a Monero fee can't be bumped later, so fall back to normal as Feather
-        // does.
+        // wallet2 falls back to the slow priority. A Monero fee can't be bumped, so this
+        // falls back to normal, as Feather does.
         let normal = match self.automatic_priority().await {
             Ok(priority) => priority,
             Err(error) => {
@@ -220,11 +195,6 @@ impl DaemonEndpoint {
         Ok(ladder.with_normal(normal))
     }
 
-    /// wallet2's automatic priority, from the pool backlog and the last ten blocks'
-    /// weights.
-    ///
-    /// The chain info and the pool statistics are read together, and only the header
-    /// range waits for the height.
     async fn automatic_priority(&self) -> Result<MoneroPriority, NetError> {
         let no_params = json!({});
         let (info, pool) = join!(
@@ -249,7 +219,7 @@ impl DaemonEndpoint {
         let Some(end) = info.height.checked_sub(1) else {
             return Ok(MoneroPriority::Normal);
         };
-        let start = end.saturating_sub(recent.saturating_sub(1));
+        let start = end.saturating_sub(recent - 1);
         let params = json!({ "start_height": start, "end_height": end });
         let answer: HeadersAnswer =
             self.json_rpc("get_block_headers_range", &params, HEADERS_ANSWER_BYTES).await?;
@@ -266,9 +236,8 @@ impl DaemonEndpoint {
         &self,
         transaction: &Transaction,
     ) -> Result<BroadcastReply, NetError> {
-        // monerod's sanity check is an RPC-only heuristic on how a ring is spread, not
-        // a relay rule. A sound ring can fail it, and monero-wallet's own client turns
-        // it off too.
+        // monerod's sanity check is an RPC-only heuristic on ring spread, not a relay
+        // rule. A sound ring can fail it, and monero-wallet's client disables it too.
         let params = json!({
             "tx_as_hex": hex::encode(transaction.serialize()),
             "do_sanity_checks": false,
@@ -294,7 +263,6 @@ impl DaemonEndpoint {
         }
     }
 
-    /// One bespoke JSON-RPC call, deserialized into a shape this crate owns.
     async fn json_rpc<T: DeserializeOwned>(
         &self,
         method: &str,
@@ -309,7 +277,6 @@ impl DaemonEndpoint {
         serde_json::from_str(&body).map_err(|source| self.unparsed(method, &source))
     }
 
-    /// One bespoke non-JSON-RPC call, deserialized into a shape this crate owns.
     async fn rpc<T: DeserializeOwned>(
         &self,
         route: &str,
@@ -324,7 +291,7 @@ impl DaemonEndpoint {
         serde_json::from_str(&body).map_err(|source| self.unparsed(route, &source))
     }
 
-    /// Logged by position, because serde's message quotes the answer back.
+    /// Logs only the position, because serde's message quotes the answer back.
     fn unparsed(&self, call: &str, source: &serde_json::Error) -> NetError {
         tracing::debug!(
             target: TARGET,
@@ -338,13 +305,9 @@ impl DaemonEndpoint {
     }
 }
 
-/// Opens a [`DaemonEndpoint`] per endpoint and runs this crate's `get_info`
-/// mainnet check once per endpoint per session.
 #[derive(Debug, Clone)]
 pub(crate) struct MoneroConnector {
     client: HttpClient,
-    /// The budget for each request through an opened endpoint. The pool bounds the
-    /// dial.
     request_timeout: Duration,
 }
 
@@ -371,11 +334,8 @@ impl Connect<DaemonEndpoint> for MoneroConnector {
     }
 }
 
-/// monerod's `get_fee_estimate`.
-///
-/// `fees` is the per-priority table modern daemons answer with, and `fee` is the
-/// one base rate older ones answer with. `quantization_mask` defaults to one, since
-/// a daemon that omits it quantizes by one and a zero mask isn't usable.
+/// Older daemons send only the base rate `fee`, with no `fees` table. A daemon that
+/// omits `quantization_mask` quantizes by one.
 #[derive(Debug, Deserialize)]
 struct FeeEstimate {
     status: String,
@@ -391,13 +351,11 @@ const fn one() -> u64 {
 }
 
 impl FeeEstimate {
-    /// The ladder this answer quotes, refused whole when any rate is above
-    /// [`MAX_PICONERO_PER_WEIGHT`].
     fn ladder(&self, endpoint: &EndpointLabel) -> Result<FeeLadder, MoneroError> {
         if self.status != "OK" {
             return Err(MoneroError::answer(endpoint, "the node reported no fee estimate"));
         }
-        // monerod answers a fourth tier, wallet2's priority tier, which no level pays.
+        // The fourth tier is wallet2's priority tier, which no level pays.
         let per_weight = match self.fees.as_deref() {
             Some([unimportant, normal, elevated, ..]) => [*unimportant, *normal, *elevated],
             Some(_) => {
@@ -406,8 +364,6 @@ impl FeeEstimate {
                     "the node quoted fewer than three fee tiers",
                 ));
             }
-            // A daemon too old for per-priority rates. Scale its base rate the way
-            // wallet2 does.
             None => {
                 let [unimportant, normal, elevated] = LEGACY_MULTIPLIERS;
                 let scale = |multiplier: u64| {
@@ -433,7 +389,6 @@ impl FeeEstimate {
     }
 }
 
-/// What the automatic priority reads off `get_info`.
 #[derive(Debug, Deserialize)]
 struct InfoAnswer {
     status: String,
@@ -441,20 +396,18 @@ struct InfoAnswer {
     block_weight_limit: u64,
 }
 
-/// monerod's `get_transaction_pool_stats`, of which only the pool's weight is read.
 #[derive(Debug, Deserialize)]
 struct PoolStatsAnswer {
     status: String,
     pool_stats: PoolStats,
 }
 
-/// `bytes_total` mirrors monerod's name but sums transaction weights.
 #[derive(Debug, Deserialize)]
 struct PoolStats {
+    /// monerod sums transaction weights here, not bytes.
     bytes_total: u64,
 }
 
-/// monerod's `get_block_headers_range`, of which only the weights are read.
 #[derive(Debug, Deserialize)]
 struct HeadersAnswer {
     status: String,
@@ -502,7 +455,6 @@ mod tests {
         assert_eq!(seen, vec![300, 1_500, 7_500]);
     }
 
-    /// A restricted node's answer, trimmed to the fields monerod always sends.
     #[test]
     fn the_pool_weight_is_read_off_the_pool_statistics() {
         let answer: PoolStatsAnswer = serde_json::from_str(
@@ -531,8 +483,8 @@ mod tests {
                 estimate(case).ladder(&label()).expect_err("every one of these is unusable")
             })
             .collect();
-        assert!(matches!(seen.first(), Some(MoneroError::FeeCeiling { .. })), "{seen:?}");
-        for rest in seen.iter().skip(1) {
+        assert!(matches!(seen[0], MoneroError::FeeCeiling { .. }), "{seen:?}");
+        for rest in &seen[1..] {
             assert!(matches!(rest, MoneroError::Answer { .. }), "{rest:?}");
         }
     }

@@ -4,8 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::endpoint::EndpointLabel;
 
-/// How the process reaches the network, as stored in the settings document and sent over
-/// IPC.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -21,7 +19,6 @@ pub enum ProxySetting {
     },
 }
 
-/// Proxy userinfo is a credential, so `Debug` shows a URL only as its label.
 impl fmt::Debug for ProxySetting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -13,10 +13,9 @@ const fn update(address_id: i64, asset: AssetId, amount: u128) -> BalanceUpdate 
 
 #[tokio::test]
 async fn a_balance_comes_back_with_its_address() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "balances").await.unwrap();
-    let address =
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qone").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "balances").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qone").await;
 
     write(&harness.store, vec![update(address.id, AssetId::Native(ChainId::Bitcoin), 123_456)])
         .await
@@ -31,10 +30,9 @@ async fn a_balance_comes_back_with_its_address() {
 
 #[tokio::test]
 async fn writing_the_same_pair_twice_replaces_the_amount() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "replace").await.unwrap();
-    let address =
-        common::address(&harness.store, wallet.id, ChainId::Tron, "TAddress").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "replace").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Tron, "TAddress").await;
     let asset = AssetId::Native(ChainId::Tron);
 
     write(&harness.store, vec![update(address.id, asset, 1)]).await.unwrap();
@@ -47,7 +45,7 @@ async fn writing_the_same_pair_twice_replaces_the_amount() {
 
 #[tokio::test]
 async fn a_balance_for_an_address_that_is_not_there_is_refused() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     let error = write(&harness.store, vec![update(404, AssetId::Native(ChainId::Bitcoin), 1)])
         .await
         .expect_err("no such address");
@@ -56,12 +54,10 @@ async fn a_balance_for_an_address_that_is_not_there_is_refused() {
 
 #[tokio::test]
 async fn totals_add_across_addresses_and_stay_per_asset() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "totals").await.unwrap();
-    let first =
-        common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xone").await.unwrap();
-    let second =
-        common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xtwo").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "totals").await;
+    let first = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xone").await;
+    let second = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xtwo").await;
     let native = AssetId::Native(ChainId::Ethereum);
     let token = AssetId::Token(TokenId::UsdtErc20);
 
@@ -79,22 +75,17 @@ async fn totals_add_across_addresses_and_stay_per_asset() {
     let totals = harness.store.balance_totals(wallet.id).await.unwrap();
     assert_eq!(totals.len(), 2);
     let native_total = totals.iter().find(|total| total.asset == native).expect("native");
-    assert_eq!(
-        native_total.amount,
-        Amount::from_base_units(u128::from(u64::MAX).saturating_add(1))
-    );
+    assert_eq!(native_total.amount, Amount::from_base_units(u128::from(u64::MAX) + 1));
     let token_total = totals.iter().find(|total| total.asset == token).expect("token");
     assert_eq!(token_total.amount, Amount::from_base_units(9));
 }
 
 #[tokio::test]
 async fn a_total_that_cannot_be_represented_is_refused() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "overflow").await.unwrap();
-    let first =
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qmax").await.unwrap();
-    let second =
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qmore").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "overflow").await;
+    let first = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qmax").await;
+    let second = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qmore").await;
     let asset = AssetId::Native(ChainId::Bitcoin);
 
     write(&harness.store, vec![update(first.id, asset, u128::MAX), update(second.id, asset, 1)])

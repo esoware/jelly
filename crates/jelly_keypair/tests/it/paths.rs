@@ -6,7 +6,7 @@ use proptest::prelude::*;
 /// The path Phantom and Solflare use.
 const SOLANA_TEMPLATE: &str = "m/44'/501'/{index}'/0'";
 
-fn solana() -> Result<PathTemplate, KeyError> {
+fn solana() -> PathTemplate {
     PathTemplate::parse(SOLANA_TEMPLATE)
 }
 
@@ -45,7 +45,7 @@ fn the_account_prefix_ends_at_the_last_hardened_component() {
 
 #[test]
 fn a_family_recognizes_only_its_own_instances() {
-    let template = solana().unwrap();
+    let template = solana();
     assert_eq!(template.index_of(&parse_path("m/44'/501'/7'/0'").unwrap()), Some(7));
     assert_eq!(template.index_of(&parse_path("m/44'/501'/7'/0").unwrap()), None);
     assert_eq!(template.index_of(&parse_path("m/44'/501'/7'").unwrap()), None);
@@ -134,33 +134,37 @@ fn a_path_error_names_its_component_from_one() {
 
 #[test]
 fn a_template_parses_its_placeholder_in_either_hardness() {
-    let soft = PathTemplate::parse("m/86'/0'/0'/0/{index}").expect("a template");
+    let soft = PathTemplate::parse("m/86'/0'/0'/0/{index}");
     assert_eq!(soft, PathTemplate::bip44(86, 0));
     assert_eq!(rendered(&soft.path_at(7).expect("a path")), "m/86'/0'/0'/0/7");
 
-    let hard = PathTemplate::parse("m/44'/501'/{index}'/0'").expect("a template");
+    let hard = PathTemplate::parse("m/44'/501'/{index}'/0'");
     assert_eq!(rendered(&hard.path_at(3).expect("a path")), "m/44'/501'/3'/0'");
     assert_eq!(hard.index_of(&hard.path_at(3).expect("a path")), Some(3));
     assert_eq!(hard.index_of(&soft.path_at(3).expect("a path")), None);
 }
 
 #[test]
-fn a_template_without_exactly_one_placeholder_is_internal() {
-    assert!(matches!(PathTemplate::parse("m/44'/0'/0'"), Err(KeyError::Internal { .. })));
-    assert!(matches!(PathTemplate::parse("m/{index}/{index}"), Err(KeyError::Internal { .. })));
+#[should_panic(expected = "names no index")]
+fn a_template_without_a_placeholder_is_a_spec_bug() {
+    PathTemplate::parse("m/44'/0'/0'");
 }
 
 #[test]
-fn a_placeholder_with_an_unknown_marker_is_an_invalid_component() {
-    assert!(matches!(
-        PathTemplate::parse("m/{index}x"),
-        Err(KeyError::InvalidPath { component: 0 })
-    ));
+#[should_panic(expected = "names two indices")]
+fn a_template_with_two_placeholders_is_a_spec_bug() {
+    PathTemplate::parse("m/{index}/{index}");
+}
+
+#[test]
+#[should_panic(expected = "marks its index with x")]
+fn a_placeholder_with_an_unknown_marker_is_a_spec_bug() {
+    PathTemplate::parse("m/{index}x");
 }
 
 #[test]
 fn an_index_past_the_bip32_limit_is_refused() {
-    for template in [PathTemplate::bip44(86, 0), solana().unwrap()] {
+    for template in [PathTemplate::bip44(86, 0), solana()] {
         template.path_at(0x7fff_ffff).expect("the largest index");
         assert!(matches!(
             template.path_at(0x8000_0000),
@@ -180,7 +184,7 @@ fn a_bip44_family_renders_its_purpose_and_coin() {
         rendered(&PathTemplate::bip44(84, 2).path_at(9).expect("a path")),
         "m/84'/2'/0'/0/9"
     );
-    let solana = solana().unwrap().path_at(3).expect("a path");
+    let solana = solana().path_at(3).expect("a path");
     assert_eq!(rendered(&solana), "m/44'/501'/3'/0'");
     assert!(solana.into_iter().all(ChildNumber::is_hardened));
 }
@@ -195,7 +199,6 @@ fn the_next_index_fills_the_first_gap() {
     assert_eq!(next_default(&bitcoin, &used), "m/86'/0'/0'/0/2");
     assert_eq!(next_default(&bitcoin, &[]), "m/86'/0'/0'/0/0");
 
-    // Duplicates, other families and unparsable strings are all ignored.
     let noise = stored(&[
         "m/86'/0'/0'/0/0",
         "m/86'/0'/0'/0/0",
@@ -208,7 +211,7 @@ fn the_next_index_fills_the_first_gap() {
     assert_eq!(next_default(&PathTemplate::bip44(44, 60), &noise), "m/44'/60'/0'/0/0");
 
     let used = stored(&["m/44'/501'/0'/0'", "m/44'/501'/1'/0'"]);
-    assert_eq!(next_default(&solana().unwrap(), &used), "m/44'/501'/2'/0'");
+    assert_eq!(next_default(&solana(), &used), "m/44'/501'/2'/0'");
 }
 
 proptest! {

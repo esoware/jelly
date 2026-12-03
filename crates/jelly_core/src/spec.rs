@@ -9,85 +9,54 @@ use crate::transport::Transport;
 
 /// Templates use `{index}`, `{txid}`, and `{address}` placeholders.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent capabilities, not states of one thing"
-)]
 pub struct ChainSpec {
     pub chain: ChainId,
-    /// SLIP-44 coin type of the chain's default derivation path.
     pub slip44: u32,
     pub key_kind: KeyKind,
-    /// The path family new addresses derive under, with `{index}` where the address
-    /// index goes, such as `m/84'/0'/0'/0/{index}`.
     pub default_path: &'static str,
-    /// The script flavors the chain supports, if it has any.
     pub script_kinds: &'static [ScriptKind],
     pub default_script: Option<ScriptKind>,
-    /// The depth at which a reversal stops being a practical concern, short of the deeper
-    /// finality an exchange waits for. The interface shows progress up to it, so a chain
-    /// that settles in its first block shows none.
+    /// Where a reversal stops being a practical concern, short of exchange finality. The
+    /// interface shows progress up to it.
     pub settled_confirmations: u32,
-    /// The sync loop's poll interval. On a chain that listens for pushes it's a safety net
-    /// and can stay wide; on one that doesn't, it's the update latency.
+    /// A safety net on a chain with push notifications, and the update latency on one
+    /// without.
     pub poll_secs: u32,
-    /// The unit a fee rate is quoted in, such as `sat/vB`, or `None` when the chain
-    /// doesn't price fees by size.
+    /// `None` when the chain doesn't price fees by size.
     pub fee_rate_unit: Option<&'static str>,
-    /// The fee levels a send can pick from, slowest first. Empty when the protocol fixes
-    /// the fee.
+    /// Slowest first. Empty when the protocol fixes the fee.
     pub fee_levels: &'static [FeeLevel],
-    /// What a custom fee names, or `None` when the chain takes only its levels.
     pub custom_fee: Option<CustomFee>,
-    /// The fee in the chain's coin above which a preview warns that it's more than an
-    /// everyday user would pay: about $2 when it was set, or more on a chain where an
-    /// ordinary send costs that much. It's a fixed amount because a fiat price can be
-    /// switched off or stale.
+    /// About $2 when set, or an ordinary send's cost where that's more. Fixed because a fiat
+    /// price can be off or stale.
     pub high_fee: Amount,
-    /// Whether a send can set its own nonce instead of the account's next one.
     pub can_pin_nonce: bool,
-    /// Whether a send can carry calldata in place of the generated transfer.
     pub can_carry_data: bool,
-    /// The payment URI scheme, such as `bitcoin` in `bitcoin:bc1...`.
     pub uri_scheme: &'static str,
     pub explorer_tx_url: Option<&'static str>,
     pub explorer_address_url: Option<&'static str>,
-    /// Every transport the chain builds a pool for, with [`ChainSpec::primary_transport`]
-    /// first. The endpoint registry refuses an address on any other.
+    /// [`ChainSpec::primary_transport`] first. The endpoint registry refuses an endpoint on
+    /// any other.
     pub transports: &'static [Transport],
-    /// What a user-typed endpoint defaults to, since the endpoint editor asks only for a
-    /// URL.
     pub primary_transport: Transport,
     pub can_bump_fee: bool,
-    /// Whether a pending send can be canceled by a replacement that moves nothing.
     pub can_cancel: bool,
-    /// Whether a send can delete its sending account from the ledger, paying out
-    /// everything the account holds and recovering its reserve.
     pub can_delete_account: bool,
-    /// Whether a payment can carry a destination tag, the number a shared receiving
-    /// account files it under.
     pub has_destination_tags: bool,
     pub has_comments: bool,
     pub has_subaddresses: bool,
-    /// Whether the adapter needs the wallet's account key to scan, as on a chain where
-    /// only a view key reveals incoming funds.
     pub needs_account_key: bool,
 }
 
 impl ChainSpec {
-    /// A chain whose scanner watches only the wallet's own account would never see the
-    /// funds of a standalone key.
+    /// A scanner that watches only the wallet's own account never sees a standalone key's
+    /// funds.
     pub const fn can_hold_standalone_keys(&self) -> bool {
         !self.needs_account_key
     }
 
-    /// The script flavor an address takes: `requested`, else the flavor `purpose` names
-    /// when the chain's flavors derive under BIP-44 purposes, else the chain default.
-    ///
-    /// A chain with no script flavors answers `None` and refuses a request for one. A
-    /// flavor the chain doesn't support is an error, never a silent downgrade, so `m/86'`
-    /// on Litecoin fails instead of producing a P2WPKH address the user's other wallet
-    /// would never show.
+    /// An unsupported flavor is an error, never a silent downgrade, so `m/86'` on Litecoin
+    /// fails instead of yielding a P2WPKH address other wallets wouldn't show.
     pub fn resolve_script(
         &self,
         purpose: Option<u32>,
@@ -106,18 +75,13 @@ impl ChainSpec {
         let script = requested
             .or(named_by_purpose)
             .or(self.default_script)
-            .ok_or(KeyError::internal("chain spec has no default script"))?;
+            .expect("a chain spec with script kinds names a default");
         if !self.script_kinds.contains(&script) {
             return Err(KeyError::ScriptUnsupported { chain: self.chain, script });
         }
         Ok(Some(script))
     }
 
-    /// The transport a user-typed endpoint means on this chain: the websocket transport for
-    /// a `ws://` or `wss://` URL, and the primary transport for anything else.
-    ///
-    /// That way `wss://` typed into the endpoint editor becomes a subscription endpoint
-    /// instead of being folded into HTTPS.
     pub fn transport_for(&self, input: &str) -> Transport {
         let is_websocket = input.trim().split_once("://").is_some_and(|(scheme, _)| {
             let scheme = scheme.trim();
@@ -126,19 +90,19 @@ impl ChainSpec {
         if is_websocket { Transport::WsJsonrpc } else { self.primary_transport }
     }
 
-    /// The warning a preview needs when its `fee` is above [`ChainSpec::high_fee`], even if
-    /// the adapter already warns about the fee: the adapter judges the fee against its
+    /// Applies even when the adapter already warns. The adapter judges the fee against its
     /// market, and this judges its size.
     pub fn high_fee_warning(&self, fee: Amount) -> Option<TxWarning> {
-        (fee > self.high_fee).then(|| {
-            TxWarning::new(
-                TxWarningKind::HighFee,
-                format!(
-                    "The {} fee is more than {}. Make sure you mean to pay this much.",
-                    self.chain.format_amount(fee),
-                    self.chain.format_amount(self.high_fee)
-                ),
-            )
-        })
+        if fee <= self.high_fee {
+            return None;
+        }
+        Some(TxWarning::new(
+            TxWarningKind::HighFee,
+            format!(
+                "The {} fee is more than {}. Make sure you mean to pay this much.",
+                self.chain.format_amount(fee),
+                self.chain.format_amount(self.high_fee)
+            ),
+        ))
     }
 }

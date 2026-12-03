@@ -12,19 +12,10 @@ use crate::error::{NetError, within};
 use crate::proxy;
 use crate::tls;
 
-/// A duplex byte stream a socket transport runs over.
-///
-/// Direct TCP, a proxy tunnel (inside TLS to an `https` proxy), TLS over either, or an
-/// in-memory pipe in a test.
 pub trait Socket: AsyncRead + AsyncWrite + Send + Unpin + fmt::Debug + 'static {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + fmt::Debug + 'static> Socket for T {}
 
-/// Dials Electrum and websocket byte streams through the same proxy setting as the HTTP
-/// client.
-///
-/// The constructor picks the TLS policy: first-use pinning for Electrum, CA validation
-/// for websockets.
 #[derive(Clone)]
 pub struct Dialer {
     connector: TlsConnector,
@@ -32,7 +23,6 @@ pub struct Dialer {
     connect_timeout: Duration,
 }
 
-/// Shows only whether there's a proxy, so its address stays out of logs.
 impl fmt::Debug for Dialer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dialer")
@@ -43,9 +33,6 @@ impl fmt::Debug for Dialer {
 }
 
 impl Dialer {
-    /// Trusts a server's key on first use, since most public Electrum servers are
-    /// self-signed. Only a certificate that chains to the compiled-in roots may replace a
-    /// recorded key.
     pub fn pinned(
         pins: Arc<dyn PinStore>,
         clock: Arc<dyn Clock>,
@@ -57,7 +44,6 @@ impl Dialer {
         Ok(Self { connector: TlsConnector::from(config), proxy, connect_timeout })
     }
 
-    /// Full CA validation against the compiled-in roots, for the websocket transport.
     pub(crate) fn ca_validated(
         proxy: Option<ProxySetting>,
         connect_timeout: Duration,
@@ -66,12 +52,6 @@ impl Dialer {
         Ok(Self { connector: TlsConnector::from(config), proxy, connect_timeout })
     }
 
-    /// A socket to `endpoint`, inside TLS unless the address was admitted as plaintext
-    /// (loopback or the user's explicit choice, and never Electrum).
-    ///
-    /// Even a loopback address goes through the proxy. `connect_timeout` covers the tunnel
-    /// and the TLS handshake as well as the dial, since a host can accept a connection and
-    /// then go silent.
     pub async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Socket>, NetError> {
         within(endpoint.label(), self.connect_timeout, self.open(endpoint)).await
     }

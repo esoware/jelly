@@ -10,8 +10,8 @@ use jelly_core::{
 use jelly_evm::{EvmAdapter, Method};
 
 use crate::common::{
-    Answer, ETH, ETHEREUM, FakeNode, Fallible, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY, TIP,
-    detail, fixture, key_material, payment, pinned, quantity, receipt_for, sheet, watched,
+    Answer, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY, TIP, detail,
+    fixture, key_material, payment, pinned, quantity, receipt_for, sheet, watched,
 };
 
 #[tokio::test]
@@ -20,17 +20,16 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
     let node = FakeNode::new();
     let as_store: Arc<dyn CursorStore> = Arc::<RefusingCursorStore>::clone(&store);
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-    let adapter = EvmAdapter::builder(ETHEREUM, Arc::<FakeNode>::clone(&node), as_store, clock)
-        .build()
-        .unwrap();
+    let adapter =
+        EvmAdapter::builder(ETHEREUM, Arc::<FakeNode>::clone(&node), as_store, clock).build();
     adapter.set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
     node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
     node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
-    node.always(Method::FeeHistory, Answer::ok(&fixture("fee_history.json", "result").unwrap()));
+    node.always(Method::FeeHistory, Answer::ok(&fixture("fee_history.json", "result")));
     let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
 
     let unsigned = adapter.build_tx(&request).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY).unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
     store.reservation_refusal().store(true, Ordering::SeqCst);
     assert!(adapter.broadcast(&signed).await.is_err(), "the write before sending failed");
     assert!(node.calls_to(Method::SendRawTransaction).is_empty(), "so the bytes never left");
@@ -44,22 +43,22 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
     );
 }
 
-/// A wallet holding a signed payment at nonce 7 that it has not broadcast.
-async fn signed() -> Fallible<(Harness, SignedTx)> {
-    let harness = Harness::signer(Setup::default(), 7).await?;
-    let unsigned = harness.adapter.build_tx(&payment(PEER, 7)).await?;
-    let signed = harness.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)?])?;
-    Ok((harness, signed))
+async fn signed() -> (Harness, SignedTx) {
+    let harness = Harness::signer(Setup::default(), 7).await;
+    let unsigned = harness.adapter.build_tx(&payment(PEER, 7)).await.expect("the payment builds");
+    let signed =
+        harness.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).expect("the payment signs");
+    (harness, signed)
 }
 
 #[tokio::test]
 async fn delayed_signed_bytes_keep_their_nonce_through_later_quotes_and_builds() {
     let mut setup = Setup::default();
     setup.config.reservation_ttl = Duration::from_secs(1);
-    let harness = Harness::signer(setup, 7).await.unwrap();
+    let harness = Harness::signer(setup, 7).await;
     let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
     let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-    let signed = harness.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY).unwrap()]).unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
 
     harness.clock.advance(Duration::from_secs(2));
     harness.adapter.quote_fee(&request).await.unwrap();
@@ -70,16 +69,16 @@ async fn delayed_signed_bytes_keep_their_nonce_through_later_quotes_and_builds()
         .node
         .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
     assert_eq!(harness.adapter.broadcast(&signed).await.unwrap(), signed.txid);
-    let stored = harness.stored_sent_set().await.unwrap();
+    let stored = harness.stored_sent_set().await;
     assert!(stored.is_some(), "the delayed send is durably tracked before broadcast");
 }
 
 #[tokio::test]
 async fn discarded_signed_bytes_cannot_be_sent_after_the_nonce_is_reused() {
-    let harness = Harness::signer(Setup::default(), 7).await.unwrap();
+    let harness = Harness::signer(Setup::default(), 7).await;
     let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
     let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-    let signed = harness.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY).unwrap()]).unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
     harness.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     let next = harness.adapter.build_tx(&request).await.unwrap();
     assert_eq!(detail(&next.preview.details, "Nonce"), "7");
@@ -91,7 +90,7 @@ async fn discarded_signed_bytes_cannot_be_sent_after_the_nonce_is_reused() {
 
 #[tokio::test]
 async fn a_send_the_network_accepts_answers_with_the_id_of_the_bytes_that_were_signed() {
-    let (harness, signed) = signed().await.unwrap();
+    let (harness, signed) = signed().await;
     harness
         .node
         .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
@@ -104,7 +103,7 @@ async fn a_send_the_network_accepts_answers_with_the_id_of_the_bytes_that_were_s
 
 #[tokio::test]
 async fn an_endpoint_that_echoes_another_hash_does_not_get_to_name_the_transaction() {
-    let (harness, signed) = signed().await.unwrap();
+    let (harness, signed) = signed().await;
     let invented = format!("0x{}", "ab".repeat(32));
     assert_ne!(invented, signed.txid.value());
     harness.node.on(Method::SendRawTransaction, Answer::ok(&format!("\"{invented}\"")));
@@ -113,7 +112,7 @@ async fn an_endpoint_that_echoes_another_hash_does_not_get_to_name_the_transacti
     assert_eq!(id.value(), signed.txid.value(), "the id is the one this build computed");
     assert_eq!(harness.adapter.in_flight(), 1, "the send is still followed under its own id");
 
-    let stored = harness.stored_sent_set().await.unwrap().expect("a stored set");
+    let stored = harness.stored_sent_set().await.expect("a stored set");
     let text = stored.with_bytes(|bytes| String::from_utf8(bytes.to_vec())).unwrap();
     assert!(text.contains(&signed.txid.value().to_ascii_lowercase()), "{text}");
     assert!(!text.contains(&invented), "{text}");
@@ -121,9 +120,9 @@ async fn an_endpoint_that_echoes_another_hash_does_not_get_to_name_the_transacti
 
 #[tokio::test]
 async fn the_sent_set_is_written_before_the_bytes_go_out() {
-    let (harness, signed) = signed().await.unwrap();
+    let (harness, signed) = signed().await;
     assert_eq!(
-        harness.stored_sent_set().await.unwrap(),
+        harness.stored_sent_set().await,
         None,
         "a build that has not been sent is not persisted"
     );
@@ -133,7 +132,7 @@ async fn the_sent_set_is_written_before_the_bytes_go_out() {
         .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
     harness.adapter.broadcast(&signed).await.unwrap();
 
-    let stored = harness.stored_sent_set().await.unwrap().expect("a stored set");
+    let stored = harness.stored_sent_set().await.expect("a stored set");
     let text = stored.with_bytes(|bytes| String::from_utf8(bytes.to_vec())).unwrap();
     assert!(text.contains(&signed.txid.value().to_ascii_lowercase()), "{text}");
     assert!(text.contains("\"nonce\":7"), "{text}");
@@ -141,7 +140,7 @@ async fn the_sent_set_is_written_before_the_bytes_go_out() {
 
 #[tokio::test]
 async fn a_transaction_the_network_already_has_is_a_send_that_landed() {
-    let (harness, signed) = signed().await.unwrap();
+    let (harness, signed) = signed().await;
     harness.node.on(Method::SendRawTransaction, Answer::refused("already known"));
 
     let id = harness.adapter.broadcast(&signed).await.unwrap();
@@ -161,7 +160,7 @@ async fn a_refusal_the_node_is_sure_of_releases_the_nonce_slot() {
         "intrinsic gas too low",
         "transaction underpriced",
     ] {
-        let (harness, signed) = signed().await.unwrap();
+        let (harness, signed) = signed().await;
         harness.node.on(Method::SendRawTransaction, Answer::refused(message));
 
         let error = harness.adapter.broadcast(&signed).await.expect_err("a refusal");
@@ -180,7 +179,7 @@ async fn a_refusal_the_node_is_sure_of_releases_the_nonce_slot() {
 
 #[tokio::test]
 async fn a_nonce_gap_refusal_releases_the_nonce_slot() {
-    let (harness, signed) = signed().await.unwrap();
+    let (harness, signed) = signed().await;
     harness.node.on(Method::SendRawTransaction, Answer::refused("nonce too high"));
 
     let error = harness.adapter.broadcast(&signed).await.expect_err("a gap");
@@ -198,13 +197,13 @@ async fn a_nonce_gap_refusal_releases_the_nonce_slot() {
 
 #[tokio::test]
 async fn a_rebuild_after_a_nonce_gap_refusal_does_not_skip_ahead() {
-    let harness = Harness::signer(Setup::default(), 7).await.unwrap();
+    let harness = Harness::signer(Setup::default(), 7).await;
     let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
-    harness.send(&request).await.unwrap();
+    harness.send(&request).await;
 
     let second = harness.adapter.build_tx(&request).await.unwrap();
     assert_eq!(detail(&second.preview.details, "Nonce"), "8", "the first send holds 7");
-    let second = harness.adapter.sign_tx(&second, &[key_material(TEST_KEY).unwrap()]).unwrap();
+    let second = harness.adapter.sign_tx(&second, &[key_material(TEST_KEY)]).unwrap();
     harness.node.on(Method::SendRawTransaction, Answer::refused("nonce too high"));
     harness.adapter.broadcast(&second).await.expect_err("a gap");
 
@@ -218,7 +217,7 @@ async fn a_rebuild_after_a_nonce_gap_refusal_does_not_skip_ahead() {
 
 #[tokio::test]
 async fn an_ambiguous_failure_keeps_the_slot_because_the_outcome_is_unknown() {
-    let (harness, signed) = signed().await.unwrap();
+    let (harness, signed) = signed().await;
     harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
 
     let error = harness.adapter.broadcast(&signed).await.expect_err("nothing answered");
@@ -228,7 +227,7 @@ async fn an_ambiguous_failure_keeps_the_slot_because_the_outcome_is_unknown() {
 
 #[tokio::test]
 async fn an_ambiguous_send_remains_retryable_after_its_reservation_is_restored() {
-    let (harness, signed) = signed().await.unwrap();
+    let (harness, signed) = signed().await;
     harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
     harness.adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
     harness
@@ -236,13 +235,10 @@ async fn an_ambiguous_send_remains_retryable_after_its_reservation_is_restored()
         .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
     assert_eq!(harness.adapter.broadcast(&signed).await.unwrap(), signed.txid);
 
-    let stored = harness
-        .stored_sent_set()
-        .await
-        .unwrap()
-        .expect("the reservation survived the ambiguous send");
-    let restored = Harness::new(Setup::default()).unwrap();
-    restored.seed_sent_set(stored).await.unwrap();
+    let stored =
+        harness.stored_sent_set().await.expect("the reservation survived the ambiguous send");
+    let restored = Harness::new(Setup::default());
+    restored.seed_sent_set(stored).await;
     restored.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
     restored
         .node
@@ -251,14 +247,14 @@ async fn an_ambiguous_send_remains_retryable_after_its_reservation_is_restored()
     assert_eq!(restored.adapter.in_flight(), 1);
 }
 
-/// The first attempt timed out after the node took the bytes, and the transaction
-/// was mined before the retry. Geth only checks its pool for a known hash, so it
-/// answers the resend with nonce too low.
+/// The first attempt timed out after the node took the bytes and was mined before the
+/// retry. Geth checks only its pool for a known hash, so it answers the resend with nonce
+/// too low.
 #[tokio::test]
 async fn a_retried_send_refused_as_nonce_too_low_is_followed_to_its_receipt() {
-    let harness = Harness::signer(Setup::default().one_window(), 7).await.unwrap();
+    let harness = Harness::signer(Setup::default().one_window(), 7).await;
     let unsigned = harness.adapter.build_tx(&payment(PEER, 7)).await.unwrap();
-    let signed = harness.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY).unwrap()]).unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
     harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
     harness.adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
 
@@ -288,7 +284,7 @@ async fn a_retried_send_refused_as_nonce_too_low_is_followed_to_its_receipt() {
 
 #[tokio::test]
 async fn wording_no_table_row_matches_reaches_the_caller_and_keeps_the_slot() {
-    let (harness, signed) = signed().await.unwrap();
+    let (harness, signed) = signed().await;
     harness.node.on(Method::SendRawTransaction, Answer::refused("some brand new client wording"));
 
     let error = harness.adapter.broadcast(&signed).await.expect_err("unclassified");
@@ -302,7 +298,7 @@ async fn wording_no_table_row_matches_reaches_the_caller_and_keeps_the_slot() {
 
 #[tokio::test]
 async fn a_signed_transaction_for_another_chain_never_reaches_the_network() {
-    let harness = Harness::signer(Setup::default(), 7).await.unwrap();
+    let harness = Harness::signer(Setup::default(), 7).await;
     let foreign = SignedTx {
         raw: RawTx::from_bytes(vec![0x02]),
         txid: TxId::new(ChainId::Bsc, format!("0x{}", "11".repeat(32))),
@@ -314,7 +310,7 @@ async fn a_signed_transaction_for_another_chain_never_reaches_the_network() {
 
 #[tokio::test]
 async fn a_transaction_id_that_is_not_thirty_two_bytes_is_refused() {
-    let harness = Harness::signer(Setup::default(), 7).await.unwrap();
+    let harness = Harness::signer(Setup::default(), 7).await;
     let malformed =
         SignedTx { raw: RawTx::from_bytes(vec![0x02]), txid: TxId::new(ChainId::Ethereum, "0xab") };
     let error = harness.adapter.broadcast(&malformed).await.expect_err("not an id");

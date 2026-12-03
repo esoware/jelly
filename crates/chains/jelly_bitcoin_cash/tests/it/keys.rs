@@ -12,15 +12,14 @@ use jelly_keypair::{
 };
 use jelly_utxo::test_util::address_at;
 
-/// The WIF of `m/44'/145'/0'/0/0`, reproduced by `bip_utils`, an independent
-/// implementation. It carries Bitcoin's version byte, as Electron Cash writes it.
+/// `m/44'/145'/0'/0/0`, reproduced by `bip_utils`.
 const BITCOIN_CASH_WIF: &str = "KxbEv3FeYig2afQp7QEA9R3gwqdTBFwAJJ6Ma7j1SkmZoxC9bAXZ";
 
 const NAME: &str = "Bitcoin WIF key";
 
 #[test]
 fn the_bitcoin_cash_wif_round_trips() {
-    let exported = ENTRY.export_key(&key_at("m/44'/145'/0'/0/0").unwrap()).unwrap();
+    let exported = ENTRY.export_key(&key_at("m/44'/145'/0'/0/0")).unwrap();
     assert_eq!(exported.as_str(), BITCOIN_CASH_WIF);
     let imported = ENTRY.import_key(BITCOIN_CASH_WIF, None).unwrap();
     assert_eq!(imported.named_script, None);
@@ -33,8 +32,8 @@ fn the_bitcoin_cash_wif_round_trips() {
 
 #[test]
 fn an_exported_key_reimports_to_the_same_address() {
-    let first = PathTemplate::parse(SPEC.default_path).unwrap().path_at(0).unwrap().to_string();
-    let exported = ENTRY.export_key(&key_at(&first).unwrap()).unwrap();
+    let first = PathTemplate::parse(SPEC.default_path).path_at(0).unwrap().to_string();
+    let exported = ENTRY.export_key(&key_at(&first)).unwrap();
     let reimported = ENTRY.import_key(&exported, None).unwrap();
     assert_eq!(
         ENTRY.address(&reimported.material, reimported.named_script).unwrap(),
@@ -42,8 +41,6 @@ fn an_exported_key_reimports_to_the_same_address() {
     );
 }
 
-/// Bitcoin Cash kept Bitcoin's version byte, so a Bitcoin WIF is also a Bitcoin Cash
-/// key.
 #[test]
 fn a_bitcoin_wif_imports() {
     let imported = ENTRY.import_key(BIP84_WIF, None).unwrap();
@@ -64,8 +61,6 @@ fn the_compressed_flag_decides_whether_a_wif_imports() {
     assert_eq!(ENTRY.recognize_key(&uncompressed), Some(NAME));
 }
 
-/// An Electrum 3.0 segwit WIF imports with its P2WPKH type, which this chain then
-/// refuses.
 #[test]
 fn a_segwit_wif_names_a_flavor_the_chain_refuses() {
     let wif = wif_encode(&[7u8; 32], 0x81);

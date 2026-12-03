@@ -8,22 +8,18 @@ use std::sync::Arc;
 
 use jelly_core::KeyMaterial;
 use parking_lot::Mutex;
-use secrecy::ExposeSecret as _;
+use secrecy::{ExposeSecret as _, SecretBox};
 
 use crate::disk;
 use crate::entry::{BlobKind, EntryId, SecretBlob};
 use crate::error::VaultError;
 use crate::kdf::{Argon2Params, VaultPassword};
 use crate::keychain::{MasterKey, MasterKeyStore};
-use crate::keys::{SessionKeys, header_mac_key};
+use crate::keys::{KEY_LEN, SessionKeys, header_mac_key};
 use crate::payload;
 use crate::vault_file::VaultFile;
 
-/// A locked vault. Holds no key material and does no I/O until a method is called.
-///
-/// Methods that touch the file block, because the KDF takes hundreds of milliseconds by
-/// design and each write seals and renames the whole file. Async callers run them in
-/// `spawn_blocking`.
+/// Methods that touch the file block. Async callers run them in `spawn_blocking`.
 #[derive(Debug, Clone)]
 pub struct Vault {
     path: PathBuf,
@@ -33,8 +29,8 @@ pub struct Vault {
 }
 
 impl Vault {
-    /// `kdf_params` are what this handle writes and upgrades to. The
-    /// [`Argon2Params::MINIMUM`] floor still applies.
+    /// `kdf_params` are what this handle writes and upgrades to, never below
+    /// [`Argon2Params::MINIMUM`].
     pub fn new(
         path: impl Into<PathBuf>,
         wallet_id: impl Into<String>,
@@ -44,23 +40,20 @@ impl Vault {
         Self { path: path.into(), wallet_id: wallet_id.into(), store, kdf_params }
     }
 
-    /// Whether the file or its staged copy exists, not whether either opens.
     fn has_file(&self) -> bool {
         self.path.is_file() || self.staged_path().is_file()
     }
 
-    /// Whether [`Vault::create`] would refuse, because the file, its staged copy, or the
-    /// keychain master key is already there.
+    /// Whether [`Vault::create`] would refuse.
     pub fn is_claimed(&self) -> Result<bool, VaultError> {
         Ok(self.has_file() || self.store.get(&self.wallet_id)?.is_some())
     }
 
-    /// Refuses to overwrite an existing file, its staged copy, or the keychain master
-    /// key. A key with no file at this path may still be the only key for a copy that was
-    /// moved or backed up elsewhere.
+    /// Refuses an existing master key even with no file here, since it may be the only key
+    /// for a moved or backed-up copy.
     ///
-    /// The platform keychain has no create-if-absent, so provisioning is serialized within
-    /// this process and the app runs as a single instance.
+    /// The platform keychain has no create-if-absent, so provisioning is serialized in this
+    /// process and the app runs as a single instance.
     pub fn create(&self, password: &VaultPassword) -> Result<UnlockedVault, VaultError> {
         static PROVISIONING: Mutex<()> = Mutex::new(());
         let _provisioning = PROVISIONING.lock();
@@ -74,7 +67,7 @@ impl Vault {
         let master = MasterKey::generate()?;
         self.store.put(&self.wallet_id, &master)?;
         let unlocked = self.provision(&master, password).inspect_err(|_| {
-            // No file was sealed under the key just put, so nothing needs it.
+            // No file was sealed under this key, so nothing needs it.
             if let Err(cleanup_error) = self.store.delete(&self.wallet_id) {
                 tracing::warn!(error = %cleanup_error, "couldn't remove the orphaned master key");
             }
@@ -83,34 +76,13 @@ impl Vault {
         Ok(unlocked)
     }
 
-    /// Opens the vault with both factors. The checks run in this order.
+    /// A header MAC failure means corruption, a commitment mismatch means a wrong password,
+    /// and an AEAD failure after that means corruption.
     ///
-    /// 1. Parse the file and verify its wallet id.
-    /// 2. Load the keychain master key.
-    /// 3. Verify the password-independent header MAC. Failure means corruption.
-    /// 4. Compare the password commitment. Failure means a wrong password.
-    /// 5. Decrypt with AEAD. Failure now means corruption.
-    ///
-    /// Any KDF parameter below the handle's is raised to it, and none is ever lowered. A
-    /// failed upgrade doesn't fail an otherwise valid unlock.
+    /// Raises weaker KDF parameters to the handle's. A failed upgrade doesn't fail the unlock.
     pub fn unlock(&self, password: &VaultPassword) -> Result<UnlockedVault, VaultError> {
-        let bytes = fs::read(&self.path).map_err(|error| {
-            if error.kind() == ErrorKind::NotFound {
-                VaultError::FileNotFound(self.path.clone())
-            } else {
-                VaultError::io(&self.path, error)
-            }
-        })?;
-        let file = VaultFile::parse(&bytes)?;
-        if file.wallet_id != self.wallet_id {
-            return Err(VaultError::corrupt("the file belongs to a different wallet"));
-        }
-
-        let master = self.master()?;
+        let (file, master, mac_key) = self.read_authentic()?;
         let derivation = file.derivation();
-        let mac_key = header_mac_key(&master, &derivation.hkdf_salt, &self.wallet_id)?;
-        file.verify_integrity(mac_key.expose_secret())?;
-
         let password_keys = derivation.password_keys(&master, password, &self.wallet_id)?;
         drop(master);
         password_keys.check_commitment(&file.commitment)?;
@@ -131,26 +103,38 @@ impl Vault {
         Ok(session)
     }
 
-    /// Checks `password` before [`Vault::destroy`]. If an interrupted destroy already
-    /// removed the file, the staged copy checks it instead, and once the master key is
-    /// gone too, only cleanup remains. A missing file alone never authorizes deleting a key
-    /// that could belong to a moved vault.
-    pub fn authorize_destruction(&self, password: &VaultPassword) -> Result<(), VaultError> {
-        let refusal = match self.unlock(password) {
-            Ok(vault) => {
-                vault.lock();
-                return Ok(());
+    fn read_authentic(
+        &self,
+    ) -> Result<(VaultFile, MasterKey, SecretBox<[u8; KEY_LEN]>), VaultError> {
+        let bytes = fs::read(&self.path).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                VaultError::FileNotFound(self.path.clone())
+            } else {
+                VaultError::io(&self.path, error)
             }
+        })?;
+        let file = VaultFile::parse(&bytes)?;
+        if file.wallet_id != self.wallet_id {
+            return Err(VaultError::corrupt("the file belongs to a different wallet"));
+        }
+
+        let master = self.master()?;
+        let mac_key = header_mac_key(&master, &file.derivation().hkdf_salt, &self.wallet_id);
+        file.verify_integrity(mac_key.expose_secret())?;
+        Ok((file, master, mac_key))
+    }
+
+    /// Falls back to the staged copy after an interrupted destroy. A missing or foreign file
+    /// never authorizes deleting a key that could belong to a moved vault.
+    pub fn authorize_destruction(&self) -> Result<(), VaultError> {
+        let refusal = match self.read_authentic() {
+            Ok(_) => return Ok(()),
             Err(error @ (VaultError::FileNotFound(_) | VaultError::KeychainMissing)) => error,
             Err(error) => return Err(error),
         };
         let staged = Self { path: self.staged_path(), ..self.clone() };
-        match staged.unlock(password) {
-            Ok(vault) => {
-                vault.lock();
-                Ok(())
-            }
-            Err(VaultError::KeychainMissing) => Ok(()),
+        match staged.read_authentic() {
+            Ok(_) | Err(VaultError::KeychainMissing) => Ok(()),
             Err(VaultError::FileNotFound(_)) => {
                 if self.is_claimed()? {
                     Err(refusal)
@@ -162,10 +146,9 @@ impl Vault {
         }
     }
 
-    /// Removes the vault file and its keychain master key. The caller must first pass
-    /// [`Vault::authorize_destruction`] or [`UnlockedVault::verify_password`], unless it's
-    /// rolling back an unfinished creation. A synced staged copy outlives both removals, so
-    /// a failure partway through leaves something to authorize the retry.
+    /// Call [`Vault::authorize_destruction`] first, unless rolling back an unfinished creation.
+    /// The staged copy outlives both removals, so a failure partway leaves something to
+    /// authorize the retry.
     pub fn destroy(&self) -> Result<(), VaultError> {
         let staged = self.staged_path();
         match fs::read(&self.path) {
@@ -200,11 +183,8 @@ impl Vault {
     }
 }
 
-/// An open session. The session AEAD and the decrypted entries are wiped when this
-/// value drops.
-///
-/// Every mutation rewrites the whole file under a fresh nonce before it returns, and
-/// rolls memory back if the write fails, so memory and disk never diverge.
+/// Every mutation rewrites the file before it returns and rolls memory back if the write
+/// fails.
 pub struct UnlockedVault {
     handle: Vault,
     keys: SessionKeys,
@@ -221,8 +201,6 @@ impl fmt::Debug for UnlockedVault {
 }
 
 impl UnlockedVault {
-    /// The parameters the file on disk carries. After an upgrade they meet the handle's
-    /// on every axis.
     #[cfg(feature = "test-util")]
     pub const fn kdf_params(&self) -> Argon2Params {
         self.keys.derivation.kdf_params
@@ -238,14 +216,10 @@ impl UnlockedVault {
         self.entries.get(&id).map(SecretBlob::duplicate).ok_or(VaultError::EntryNotFound(id))
     }
 
-    /// Consuming `self` drops every key and decrypted secret, so no handle can read one
-    /// afterward.
     pub fn lock(self) {
         drop(self);
     }
 
-    /// Every entry of `kind`, in id order. A borrowed blob is readable only through
-    /// [`SecretBlob::with_bytes`], so looking at one copies nothing.
     pub fn entries_of_kind(&self, kind: BlobKind) -> impl Iterator<Item = (EntryId, &SecretBlob)> {
         self.entries
             .iter()
@@ -253,8 +227,7 @@ impl UnlockedVault {
             .map(|(id, blob)| (*id, blob))
     }
 
-    /// The lowest-id entry of `kind`. A wallet holds at most one seed, one
-    /// stored passphrase and one verifier, so this is how they are found.
+    /// A wallet holds at most one seed, stored passphrase, and verifier.
     fn find(&self, kind: BlobKind) -> Option<(EntryId, &SecretBlob)> {
         self.entries_of_kind(kind).next()
     }
@@ -263,11 +236,8 @@ impl UnlockedVault {
         self.find(kind).map(|(_, blob)| blob.duplicate())
     }
 
-    /// For a secret that leaves the application. The password is re-derived and checked
-    /// here, so no caller can skip re-authentication.
-    ///
-    /// Addressed by kind, so it serves the kinds a wallet holds at most one of, such as
-    /// the seed entropy.
+    /// For a secret that leaves the application. Checks the password here, so no caller can
+    /// skip re-authentication.
     pub fn export(
         &self,
         password: &VaultPassword,
@@ -279,16 +249,14 @@ impl UnlockedVault {
         Ok(blob.duplicate())
     }
 
-    /// For keys the session is already authorized for. A caller that hands a secret out
-    /// re-authenticates first, through [`UnlockedVault::export`] or
+    /// No password check. A caller that hands a secret out re-authenticates first through
     /// [`UnlockedVault::verify_password`].
     pub fn key_material(&self, id: EntryId) -> Result<KeyMaterial, VaultError> {
         let blob = self.entries.get(&id).ok_or(VaultError::EntryNotFound(id))?;
         blob.duplicate().into_key_material().ok_or(VaultError::NotKeyMaterial(id))
     }
 
-    /// Compares a re-derived commitment in constant time with the one this session
-    /// opened under. Costs a full KDF pass, which is the point.
+    /// Costs a full KDF pass on purpose.
     pub fn verify_password(&self, password: &VaultPassword) -> Result<(), VaultError> {
         let master = self.handle.master()?;
         let password_keys =
@@ -297,7 +265,6 @@ impl UnlockedVault {
         password_keys.check_commitment(&self.keys.commitment)
     }
 
-    /// Takes ownership, so the secret isn't copied on its way in.
     pub fn insert(&mut self, blob: SecretBlob) -> Result<EntryId, VaultError> {
         let id = EntryId::generate()?;
         self.entries.insert(id, blob);
@@ -307,7 +274,6 @@ impl UnlockedVault {
         Ok(id)
     }
 
-    /// Fails on a missing id instead of inserting.
     pub fn replace(&mut self, id: EntryId, blob: SecretBlob) -> Result<(), VaultError> {
         let slot = self.entries.get_mut(&id).ok_or(VaultError::EntryNotFound(id))?;
         let previous = mem::replace(slot, blob);
@@ -316,8 +282,7 @@ impl UnlockedVault {
         })
     }
 
-    /// Removed from the current file, which is re-encrypted under a fresh nonce. Earlier
-    /// copies of the file still hold it.
+    /// Earlier copies of the file still hold the entry.
     pub fn remove(&mut self, id: EntryId) -> Result<(), VaultError> {
         let removed = self.entries.remove(&id).ok_or(VaultError::EntryNotFound(id))?;
         self.persist().inspect_err(|_| {
@@ -327,11 +292,7 @@ impl UnlockedVault {
         Ok(())
     }
 
-    /// Rotates the password factor with fresh salts, commitment, and nonce, and rewrites
-    /// the whole file. The keychain master key stays the same.
-    ///
-    /// Parameters are raised as in [`Vault::unlock`], so a rotation never weakens a
-    /// vault.
+    /// Keeps the keychain master key. Raises KDF parameters as [`Vault::unlock`] does.
     pub fn change_password(
         &mut self,
         current: &VaultPassword,
@@ -361,6 +322,6 @@ impl UnlockedVault {
 
     fn seal(&self) -> Result<Vec<u8>, VaultError> {
         let plaintext = payload::encode(&self.entries)?;
-        VaultFile::seal(&self.handle.wallet_id, &self.keys, plaintext)?.to_bytes()
+        Ok(VaultFile::seal(&self.handle.wallet_id, &self.keys, plaintext)?.to_bytes())
     }
 }

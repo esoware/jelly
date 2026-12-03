@@ -20,21 +20,22 @@ use crate::common::{endpoint, loopback_server};
 const TARGET_HOST: &str = "node.example";
 const TARGET_PORT: u16 = 50002;
 
-fn target() -> Result<Endpoint, NetError> {
+fn target() -> Endpoint {
     Endpoint::parse(
         ChainId::Bitcoin,
         Transport::ElectrumSsl,
         &format!("ssl://{TARGET_HOST}:{TARGET_PORT}"),
     )
+    .expect("an electrum endpoint")
 }
 
-fn dialer(proxy: ProxySetting) -> Result<Dialer, NetError> {
+fn dialer(proxy: ProxySetting) -> Dialer {
     let pins: Arc<dyn PinStore> = Arc::new(MemoryPinStore::new());
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
     Dialer::pinned(pins, clock, ChainId::Bitcoin, Some(proxy), Duration::from_secs(5))
+        .expect("a pinned dialer")
 }
 
-/// Everything one fake proxy read from the dialer.
 type Seen = Arc<Mutex<Vec<u8>>>;
 
 async fn listener() -> io::Result<(SocketAddr, TcpListener)> {
@@ -50,7 +51,6 @@ async fn take(stream: &mut TcpStream, seen: &Seen, count: usize) -> io::Result<V
     Ok(buffer)
 }
 
-/// A SOCKS5 proxy that accepts an unauthenticated CONNECT and records it.
 fn socks_proxy(listener: TcpListener, seen: Seen) -> JoinHandle<io::Result<()>> {
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await?;
@@ -58,13 +58,11 @@ fn socks_proxy(listener: TcpListener, seen: Seen) -> JoinHandle<io::Result<()>> 
         stream.write_all(&[0x05, 0x00]).await?;
 
         let head = take(&mut stream, &seen, 5).await?;
-        let name_length = usize::from(head.get(4).copied().unwrap_or_default());
-        take(&mut stream, &seen, name_length.saturating_add(2)).await?;
+        take(&mut stream, &seen, usize::from(head[4]) + 2).await?;
         stream.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await
     })
 }
 
-/// An HTTP proxy that answers one CONNECT with `status` and records the request head.
 fn http_proxy(
     listener: TcpListener,
     seen: Seen,
@@ -86,18 +84,16 @@ async fn a_socks_proxy_is_handed_the_target_as_a_name() {
 
     let proxy = ProxySetting::Socks5h { url: format!("socks5h://{address}") };
     let error = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
+        .connect(&target())
         .await
         .expect_err("the fake proxy drops the socket before any tls");
 
     let bytes = seen.lock().clone();
     assert_eq!(bytes.get(..3), Some([0x05, 0x01, 0x00].as_slice()), "an unauthenticated greeting");
-    // 0x01 CONNECT, 0x03 domain name, then the name and the port big-endian.
+    // Version, CONNECT, reserved, domain name, name length.
     assert_eq!(bytes.get(3..8), Some([0x05, 0x01, 0x00, 0x03, 12].as_slice()));
     assert_eq!(bytes.get(8..20), Some(TARGET_HOST.as_bytes()));
     assert_eq!(bytes.get(20..22), Some(TARGET_PORT.to_be_bytes().as_slice()));
-    // The tunnel opened, and what failed is the handshake inside it.
     assert!(matches!(error, NetError::Endpoint { .. }), "{error}");
     proxy_task.await.expect("the proxy task ran").expect("the proxy read the whole request");
 }
@@ -117,8 +113,7 @@ async fn a_socks_proxy_address_with_credentials_authenticates_with_them() {
 
     let proxy = ProxySetting::Socks5h { url: format!("socks5h://tor:circuit@{address}") };
     let _ = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
+        .connect(&target())
         .await
         .expect_err("the fake proxy drops the socket after authenticating");
 
@@ -140,8 +135,7 @@ async fn an_http_proxy_is_asked_to_tunnel_to_the_target_by_name() {
 
     let proxy = ProxySetting::Http { url: format!("http://{address}") };
     let _ = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
+        .connect(&target())
         .await
         .expect_err("the fake proxy drops the socket before any tls");
 
@@ -155,7 +149,6 @@ async fn an_http_proxy_is_asked_to_tunnel_to_the_target_by_name() {
 #[tokio::test]
 async fn a_silent_proxy_runs_out_of_the_connect_budget() {
     let (address, listening) = listener().await.expect("a loopback port");
-    // Accept and never answer.
     let proxy_task = tokio::spawn(async move {
         let held = listening.accept().await;
         sleep(Duration::from_secs(30)).await;
@@ -169,10 +162,7 @@ async fn a_silent_proxy_runs_out_of_the_connect_budget() {
         Dialer::pinned(pins, clock, ChainId::Bitcoin, Some(proxy), Duration::from_millis(150))
             .expect("a pinned dialer");
 
-    let error = dialer
-        .connect(&target().expect("an electrum endpoint"))
-        .await
-        .expect_err("the proxy never answered the greeting");
+    let error = dialer.connect(&target()).await.expect_err("the proxy never answered the greeting");
 
     assert!(matches!(error, NetError::Timeout { .. }), "{error}");
     proxy_task.abort();
@@ -185,18 +175,12 @@ async fn a_refused_tunnel_fails_rather_than_reaching_the_target_directly() {
     let proxy_task = http_proxy(listening, Arc::clone(&seen), "HTTP/1.1 403 Forbidden\r\n\r\n");
 
     let proxy = ProxySetting::Http { url: format!("http://{address}") };
-    let error = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
-        .await
-        .expect_err("the proxy refused the tunnel");
+    let error = dialer(proxy).connect(&target()).await.expect_err("the proxy refused the tunnel");
 
     assert!(matches!(error, NetError::Protocol { .. }), "{error}");
     proxy_task.await.expect("the proxy task ran").expect("the proxy read the whole request");
 }
 
-/// A SOCKS5 proxy that reads one CONNECT request of any address type, hands back the
-/// address type and the address bytes it named, and drops the socket unanswered.
 fn socks_target_recorder(listener: TcpListener) -> JoinHandle<io::Result<(u8, Vec<u8>)>> {
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await?;
@@ -226,11 +210,6 @@ fn socks_target_recorder(listener: TcpListener) -> JoinHandle<io::Result<(u8, Ve
     })
 }
 
-/// `ProxySetting::Socks5h` promises that the proxy resolves every name.
-///
-/// A user who types the common `socks5://` spelling into that route must not have the
-/// HTTP client resolve hostnames locally, which the raw-socket dialer already refuses to
-/// do.
 #[tokio::test]
 async fn a_socks5h_route_spelled_socks5_leaves_name_resolution_to_the_proxy() {
     let (address, listening) = listener().await.expect("a loopback port");
@@ -264,8 +243,6 @@ async fn a_socks5h_route_spelled_socks5_leaves_name_resolution_to_the_proxy() {
     );
 }
 
-/// RFC 9110 authority-form puts an IPv6 literal in brackets, so a proxy can tell the
-/// address from the port.
 #[tokio::test]
 async fn an_http_proxy_is_asked_for_an_ipv6_target_in_brackets() {
     let (address, listening) = listener().await.expect("a loopback port");
@@ -278,7 +255,6 @@ async fn an_http_proxy_is_asked_for_an_ipv6_target_in_brackets() {
             .expect("an ipv6 electrum endpoint");
     let proxy = ProxySetting::Http { url: format!("http://{address}") };
     let _ = dialer(proxy)
-        .expect("a pinned dialer")
         .connect(&target)
         .await
         .expect_err("the fake proxy drops the socket before any tls");
@@ -289,11 +265,6 @@ async fn an_http_proxy_is_asked_for_an_ipv6_target_in_brackets() {
     proxy_task.await.expect("the proxy task ran").expect("the proxy read the whole request");
 }
 
-/// A SOCKS5 address typed without a scheme reaches the proxy from a raw socket too.
-///
-/// The settings page suggests `127.0.0.1:9050` for a local Tor proxy, and the shared HTTP
-/// client reads that address as a SOCKS5 proxy. The raw sockets behind Electrum and
-/// websockets follow the same setting, so they must reach the same proxy.
 #[tokio::test]
 async fn a_socks_proxy_address_without_a_scheme_reaches_the_proxy_from_a_raw_socket() {
     let (address, listening) = listener().await.expect("a loopback port");
@@ -303,8 +274,7 @@ async fn a_socks_proxy_address_without_a_scheme_reaches_the_proxy_from_a_raw_soc
     let proxy = ProxySetting::Socks5h { url: address.to_string() };
     HttpClient::new(Some(&proxy)).expect("the shared http client takes the address");
     let error = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
+        .connect(&target())
         .await
         .expect_err("the fake proxy drops the socket before any tls");
     proxy_task.abort();
@@ -318,11 +288,6 @@ async fn a_socks_proxy_address_without_a_scheme_reaches_the_proxy_from_a_raw_soc
     );
 }
 
-/// An `https://` proxy never sees its credentials in the clear.
-///
-/// That address asks for TLS to the proxy, which is how the shared HTTP client reaches
-/// it. The raw-socket dialer follows the same setting, so it must not send the tunnel
-/// request, with the proxy credentials in it, to that proxy in plaintext.
 #[tokio::test]
 async fn the_raw_socket_dialer_never_sends_an_https_proxy_its_credentials_in_plaintext() {
     let (address, listening) = listener().await.expect("a loopback port");
@@ -338,7 +303,7 @@ async fn the_raw_socket_dialer_never_sends_an_https_proxy_its_credentials_in_pla
             }
             let is_done = {
                 let mut recorded = recorder.lock();
-                recorded.extend_from_slice(chunk.get(..read).unwrap_or_default());
+                recorded.extend_from_slice(&chunk[..read]);
                 recorded.first() != Some(&b'C') || recorded.ends_with(b"\r\n\r\n")
             };
             if is_done {
@@ -349,15 +314,10 @@ async fn the_raw_socket_dialer_never_sends_an_https_proxy_its_credentials_in_pla
 
     let proxy = ProxySetting::Http { url: format!("https://user:secret@{address}") };
     HttpClient::new(Some(&proxy)).expect("the shared http client takes an https proxy");
-    let _ = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
-        .await
-        .expect_err("the fake proxy closes the socket");
+    let _ = dialer(proxy).connect(&target()).await.expect_err("the fake proxy closes the socket");
     proxy_task.abort();
 
     let sent = String::from_utf8_lossy(&seen.lock()).into_owned();
-    // Base64 of `user:secret`, the RFC 7617 basic credentials.
     assert!(
         !sent.contains("dXNlcjpzZWNyZXQ=") && !sent.starts_with("CONNECT "),
         "an https proxy should only ever see a tls handshake, but the tunnel request and \
@@ -365,11 +325,6 @@ async fn the_raw_socket_dialer_never_sends_an_https_proxy_its_credentials_in_pla
     );
 }
 
-/// A route the user chose is never silently dropped.
-///
-/// An HTTP proxy address whose scheme the shared client can't speak, here a mistyped
-/// `http`, must fail the request rather than send it straight to the endpoint from the
-/// user's own address.
 #[tokio::test]
 async fn an_http_proxy_with_an_unusable_scheme_is_never_bypassed_by_the_http_client() {
     let (target_address, target) = listener().await.expect("a loopback port");
@@ -403,10 +358,6 @@ async fn an_http_proxy_with_an_unusable_scheme_is_never_bypassed_by_the_http_cli
     );
 }
 
-/// The shared HTTP client authenticates to a proxy whose address carries credentials.
-///
-/// The raw sockets behind Electrum and websockets must present them too, or the one proxy
-/// setting works for some chains and refuses the rest.
 #[tokio::test]
 async fn an_http_proxy_address_with_credentials_authenticates_with_them() {
     let (address, listening) = listener().await.expect("a loopback port");
@@ -418,14 +369,9 @@ async fn an_http_proxy_address_with_credentials_authenticates_with_them() {
     );
 
     let proxy = ProxySetting::Http { url: format!("http://user:secret@{address}") };
-    let _ = dialer(proxy)
-        .expect("a pinned dialer")
-        .connect(&target().expect("an electrum endpoint"))
-        .await
-        .expect_err("the fake proxy refuses the tunnel");
+    let _ = dialer(proxy).connect(&target()).await.expect_err("the fake proxy refuses the tunnel");
 
     let head = String::from_utf8(seen.lock().clone()).expect("an ascii request head");
-    // Base64 of `user:secret`, the RFC 7617 basic credentials.
     let has_credentials =
         head.lines().filter_map(|line| line.split_once(':')).any(|(name, value)| {
             name.eq_ignore_ascii_case("proxy-authorization")

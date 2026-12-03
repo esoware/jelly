@@ -1,9 +1,3 @@
-//! The `raw_data` protobuf passed from build to signing, kept verbatim because
-//! re-encoding it can change the txid and break the signature.
-//!
-//! Preview and tracking decode the owner, recipient, amount, asset, expiration,
-//! fee limit, and block reference from it.
-
 use jelly_core::{Amount, AssetId, TxPayload};
 
 use crate::abi;
@@ -24,13 +18,10 @@ impl TronPayload {
         Self { raw_data }
     }
 
-    /// The bytes that are hashed, signed, and broadcast.
     pub(crate) fn raw_data(&self) -> &[u8] {
         &self.raw_data
     }
 
-    /// `txID = sha256(raw_data)`. It's known before signing, which is what lets us
-    /// look the transaction up after an ambiguous send.
     pub(crate) fn txid(&self) -> [u8; 32] {
         raw::txid(&self.raw_data)
     }
@@ -40,7 +31,7 @@ impl TronPayload {
     }
 
     pub(crate) fn encode(&self) -> TxPayload {
-        let mut encoded = Vec::with_capacity(MAGIC.len().saturating_add(self.raw_data.len()));
+        let mut encoded = Vec::with_capacity(MAGIC.len() + self.raw_data.len());
         encoded.extend_from_slice(&MAGIC);
         encoded.extend_from_slice(&self.raw_data);
         TxPayload::from_bytes(encoded)
@@ -65,11 +56,6 @@ impl TronPayload {
     }
 }
 
-/// A built transaction read back from its own bytes.
-///
-/// The asset is derived, not stored: a `TransferContract` is TRX, and a call is
-/// the token whose contract it names. A call to any other contract didn't come
-/// from us and is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub(crate) asset: AssetId,

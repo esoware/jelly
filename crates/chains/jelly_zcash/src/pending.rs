@@ -7,10 +7,8 @@ use crate::record::Record;
 use crate::state::States;
 use crate::watched::Watched;
 
-/// Settles the sends `entry` holds against the history `cursor` read.
-///
-/// A send from several sources is reported only by its first, which is the address the
-/// engine recorded it under, and each source releases its own copy.
+/// A multi-source send is reported only by its first source, which the engine recorded it
+/// under. Each source releases its own copy.
 pub(crate) async fn follow(
     states: &States,
     entry: &Watched,
@@ -21,11 +19,7 @@ pub(crate) async fn follow(
     let tip_height = cursor.tip_height;
     let mut finished = Vec::new();
     for send in states.held(entry.address_id) {
-        let is_reporter = send
-            .payment
-            .sources
-            .first()
-            .is_some_and(|source| source.address_id == entry.address_id);
+        let is_reporter = send.payment.sources[0].address_id == entry.address_id;
         if let Some(signed) = send.signed() {
             let listed = records.get(&signed.txid);
             let is_confirmed = listed.is_some_and(|record| record.height.is_some());

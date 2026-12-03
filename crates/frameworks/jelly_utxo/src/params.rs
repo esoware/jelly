@@ -11,115 +11,71 @@ use crate::error::UtxoError;
 use crate::script::{SpendableScript, UtxoScript};
 use crate::token;
 
-/// The facts the UTXO chains differ by. Each chain crate holds its own table.
-///
-/// The chains share every consensus rule this crate touches that a table doesn't
-/// name, so nothing matches on [`UtxoParams::chain`].
 #[derive(Debug, Clone, Copy)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is an independent fact about the chain"
-)]
 pub struct UtxoParams {
     pub chain: ChainId,
-    /// The chain's validating codec, address to script and back.
     pub codec: &'static dyn AddressCodec,
-    /// The script kinds this build derives keys for and spends on the chain, as its
-    /// spec declares them.
     pub script_kinds: &'static [ScriptKind],
-    /// The unit a fee rate is quoted in, as the chain's spec declares it.
     pub fee_rate_unit: &'static str,
-    /// The genesis block's hash, in the display byte order that `server.features`
-    /// and block explorers use.
+    /// Display byte order, as `server.features` and block explorers show it.
     pub genesis: [u8; 32],
-    /// A block after the last split from a chain with the same genesis. Both chains'
-    /// Electrum servers speak the same protocol on the same ports, so this is what
-    /// tells them apart.
+    /// A block after the last split from a chain with the same genesis, whose Electrum
+    /// servers are otherwise indistinguishable.
     pub checkpoint: Option<KnownBlock>,
-    /// Whether a header carries its parent chain's proof of work after its eighty
-    /// bytes.
+    /// Headers carry the parent chain's proof of work after their 80 bytes.
     pub is_merge_mined: bool,
-    /// Without segwit a transaction's weight is four times its size, so a virtual
-    /// byte is a byte and the network limits a transaction by its size.
     pub has_segwit: bool,
-    /// The stream every sync cursor of this chain is stored under. The cursor
-    /// encoding is the same on every chain.
     pub scan_stream: ScanStream,
     pub dust: DustRule,
     pub min_relay_fee: FeeRate,
     pub incremental_relay_fee: FeeRate,
-    /// Core's `MAX_MONEY`, the most one transaction's outputs may add up to.
+    /// Core's `MAX_MONEY`.
     pub max_money: Amount,
     pub max_standard_weight: Weight,
-    /// Core's `-mintxfee`, the lowest rate the reference wallet pays even when the
-    /// network relays less. No fee level goes below it.
+    /// Core's `-mintxfee`. No fee level goes below it.
     pub min_tx_fee: FeeRate,
     pub fee_market: FeeMarket,
     pub replacement: Replacement,
-    /// How a pending send is sped up, or `None` when it can't be.
     pub bump_method: Option<BumpMethod>,
-    /// Bitcoin Cash's replay protection, which signs every input with
-    /// `SIGHASH_FORKID` over the BIP-143 digest and puts this fork id in the upper
-    /// bits of the sighash type.
+    /// Bitcoin Cash replay protection. Every input signs with `SIGHASH_FORKID` over the
+    /// BIP-143 digest, with this id in the upper bits of the sighash type.
     pub sighash_fork_id: Option<u32>,
-    /// Whether an output may carry a `CashTokens` prefix in front of its locking
-    /// script.
     pub has_cash_tokens: bool,
-    /// Whether a transaction's first output may hold an SLP message, which assigns
-    /// tokens to the outputs after it that a plain spend of them would burn.
+    /// An SLP message in output 0 assigns tokens to later outputs.
     pub has_slp_tokens: bool,
-    /// The deepest confirmation count a pass still emits a confirmation event for. A
-    /// depth, not a duration, because a reorg is counted in blocks and a faster chain
-    /// reaches the same depth sooner.
     pub confirmation_watch_depth: u32,
-    /// Core's `COINBASE_MATURITY`. A node refuses a spend of a coinbase output
-    /// while the spending block's height minus the coin's is below it.
+    /// Core's `COINBASE_MATURITY`.
     pub coinbase_maturity: u32,
-    /// Litecoin Core's `PEGOUT_MATURITY`, the same rule for an output a `HogEx`
-    /// pays out of MWEB.
+    /// Litecoin Core's `PEGOUT_MATURITY`, for an output a `HogEx` pays out of MWEB.
     pub pegout_maturity: u32,
-    /// Chain-specific preview warnings, matched on the recipient address's prefix.
     pub address_notes: &'static [AddressNote],
-    /// Address forms this build refuses by name, on every external address.
     pub address_refusals: &'static [AddressRefusal],
-    /// Absolute fee a build refuses to exceed, which turns an absurd rate into an
-    /// error instead of a loss.
     pub fee_ceiling: Amount,
-    /// The rate a change output is assumed to cost to spend later.
     pub long_term_fee_rate: FeeRate,
 }
 
-/// A block's height and its hash in display byte order.
+/// `hash` is in display byte order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KnownBlock {
     pub height: u32,
     pub hash: [u8; 32],
 }
 
-/// How the chain's nodes treat a BIP-125 replacement, which decides what sequence
-/// every input of a built transaction carries.
-///
-/// No sequence is final, so the anti-fee-sniping locktime is always enforced.
+/// No sequence is final, so the anti-fee-sniping locktime always applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Replacement {
-    /// The reference node relays a replacement by default.
     ByDefault,
-    /// The reference node relays one only when configured to, but inputs still
-    /// signal so a node that does relay one can unstick the payment.
+    /// Inputs still signal, so a node configured to relay replacements can unstick the
+    /// payment.
     WhenConfigured,
-    /// No node relays one. Inputs don't signal, since a signal buys nothing and a
-    /// merchant taking a payment before it confirms can read one as a risk.
+    /// Inputs don't signal, since it buys nothing and a merchant accepting an
+    /// unconfirmed payment can read it as a risk.
     Never,
 }
 
-/// How a pending send is sped up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BumpMethod {
-    /// A BIP-125 replacement pays more for the same payment, which needs nodes that
-    /// relay one by default.
     Replace,
-    /// A second transaction spends the send's change and pays enough for the whole
-    /// unconfirmed package to reach the chosen rate, which every node relays.
     ChildPaysForParent,
 }
 
@@ -132,64 +88,45 @@ impl Replacement {
     }
 }
 
-/// How the smallest output a node relays is decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DustRule {
-    /// Bitcoin Core's rule: an output is dust when it's worth less than spending it
-    /// would cost at the chain's `DUST_RELAY_TX_FEE`.
+    /// Bitcoin Core's rule at the chain's `DUST_RELAY_TX_FEE`.
     RelayFee(FeeRate),
-    /// Dogecoin Core's rule, one value for every spendable output.
+    /// Dogecoin Core's rule.
     Fixed(Amount),
 }
 
-/// How the fee levels are priced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeeMarket {
-    /// Transactions bid for scarce block space, so each level follows the market.
     Auction(Auction),
-    /// Blocks have room to spare, so the single level pays the reference wallet's
-    /// fixed rate, [`UtxoParams::min_tx_fee`], without asking a server.
     Flat,
 }
 
-/// Where an auctioned chain's rates come from. The fee service is tried first, then
-/// the Electrum server's estimates, then its mempool histogram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Auction {
-    /// The confirmation target each fee level is estimated for when the fee service is
-    /// unavailable, in [`FeeLevel::ALL`] order.
+    /// In [`FeeLevel::ALL`] order.
     pub target_blocks: [u16; 3],
-    /// Virtual bytes of mempool one block clears, for reading a target off the
-    /// histogram.
     pub block_vsize: u64,
-    /// The route of the mempool.space-family fee service that prices the levels, whose
-    /// `hourFee`, `halfHourFee`, and `fastestFee` are the slow, normal, and fast rates.
     pub api_route: &'static str,
-    /// The route read from a deployment that answers `api_route` with 404.
     pub api_fallback_route: Option<&'static str>,
 }
 
-/// A warning a chain wants on any preview whose recipient starts with `prefix`.
 #[derive(Debug, Clone, Copy)]
 pub struct AddressNote {
     pub prefix: &'static str,
     pub kind: TxWarningKind,
-    /// Copy the interface renders verbatim. See [`jelly_core::TxWarning`].
+    /// Copy the interface renders verbatim.
     pub message: &'static str,
 }
 
-/// An address form a chain refuses outright, before any checksum is read.
 #[derive(Debug, Clone, Copy)]
 pub struct AddressRefusal {
-    /// Lowercase, and matched against the trimmed address in any letter case,
-    /// because bech32 permits an all-uppercase spelling.
+    /// Lowercase. Matching ignores case, since bech32 permits an all-uppercase spelling.
     pub prefix: &'static str,
     /// Copy the interface renders verbatim.
     pub message: &'static str,
 }
 
-/// The locking script an output pays, with whether a token prefix rides in front
-/// of it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Locking<'a> {
     pub(crate) script: &'a Script,
@@ -197,8 +134,6 @@ pub(crate) struct Locking<'a> {
 }
 
 impl UtxoParams {
-    /// Adopts the network's incremental relay fee when it's above the compiled floor,
-    /// because a replacement has to clear whatever the server charges.
     #[must_use]
     pub(crate) const fn with_incremental_relay_fee(mut self, observed: Option<FeeRate>) -> Self {
         if let Some(rate) = observed
@@ -209,8 +144,6 @@ impl UtxoParams {
         self
     }
 
-    /// The fee levels a send can pick from. A flat market would price every level
-    /// the same, so it offers only the normal one.
     pub const fn fee_levels(&self) -> &'static [FeeLevel] {
         match self.fee_market {
             FeeMarket::Auction(_) => &FeeLevel::ALL,
@@ -218,7 +151,6 @@ impl UtxoParams {
         }
     }
 
-    /// What every Electrum server of this chain proves before it serves.
     pub fn electrum_chain(&self) -> ElectrumChain {
         ElectrumChain {
             genesis: display_hash(self.genesis),
@@ -234,9 +166,8 @@ impl UtxoParams {
         Ok(ScriptBuf::from(self.codec.script_pubkey(checked.value())?))
     }
 
-    /// The output script of `address`, refused unless it's a kind the chain derives
-    /// keys for. A P2SH output reads as wrapped segwit, which a chain without segwit
-    /// never derives.
+    /// A P2SH output reads as wrapped segwit, which a chain without segwit never
+    /// derives.
     pub(crate) fn spendable_script(&self, address: &str) -> Result<SpendableScript, UtxoError> {
         let script = SpendableScript::new(self.script_pubkey(address)?)?;
         if !self.script_kinds.contains(&ScriptKind::from(script.kind())) {
@@ -245,10 +176,7 @@ impl UtxoParams {
         Ok(script)
     }
 
-    /// Every external address, watch rows and recipients alike, passes through
-    /// here, so a refused form is named before the codec reads it.
-    ///
-    /// Other valid output scripts stay payable even when Jelly can't derive them.
+    /// Every external address, watch rows and recipients alike, passes through here.
     pub fn canonical(&self, address: &str) -> Result<String, UtxoError> {
         if !self.address_refusals.is_empty() {
             let lowered = address.trim().to_ascii_lowercase();
@@ -261,9 +189,6 @@ impl UtxoParams {
         Ok(self.codec.validate(address)?.into_value())
     }
 
-    /// The locking script `script_pubkey` pays. On a chain with `CashTokens`, a
-    /// token prefix is skipped, and one that doesn't parse leaves the bytes as they
-    /// are, which then pay no address.
     pub(crate) fn locking<'a>(&self, script_pubkey: &'a Script) -> Locking<'a> {
         if self.has_cash_tokens
             && let Some(script) = token::locking_script(script_pubkey.as_bytes())
@@ -273,9 +198,6 @@ impl UtxoParams {
         Locking { script: script_pubkey, has_tokens: false }
     }
 
-    /// The address `pubkey` takes in the `script` kind, refused when the chain derives
-    /// no key of that kind, so a taproot request on Litecoin fails instead of falling
-    /// back to segwit v0.
     pub fn key_address(&self, script: ScriptKind, pubkey: &[u8]) -> Result<String, KeyError> {
         let output = UtxoScript::of(script)
             .filter(|_| self.script_kinds.contains(&script))
@@ -287,13 +209,11 @@ impl UtxoParams {
             .ok_or(KeyError::internal("a derived script has no address"))
     }
 
-    /// The address an output pays, read through any token prefix in front of it.
     pub fn address_of(&self, script_pubkey: &Script) -> Option<String> {
         self.codec.address_of(self.locking(script_pubkey).script.as_bytes())
     }
 
-    /// The smallest value an output paying `script_pubkey` may carry. Neither Core
-    /// counts an unspendable output as dust.
+    /// Neither Bitcoin Core nor Dogecoin Core counts an unspendable output as dust.
     pub fn dust_threshold(&self, script_pubkey: &Script) -> Amount {
         if script_pubkey.is_op_return() {
             return Amount::ZERO;
@@ -307,13 +227,10 @@ impl UtxoParams {
         }
     }
 
-    /// The compiled minimum relay fee, or the network's reported floor when it
-    /// is higher.
     pub(crate) fn relay_floor(&self, observed: Option<FeeRate>) -> FeeRate {
         observed.map_or(self.min_relay_fee, |rate| rate.max(self.min_relay_fee))
     }
 
-    /// A rate as the interface shows it, in this chain's own unit.
     pub fn format_rate(&self, rate: FeeRate) -> String {
         format!("{} {}", rate.format_sat_per_vb(), self.fee_rate_unit)
     }
@@ -322,7 +239,6 @@ impl UtxoParams {
         TxId::new(self.chain, txid.to_string())
     }
 
-    /// Refuses a pool, watch row, or transaction of another chain.
     pub(crate) fn check_chain(&self, found: ChainId) -> Result<(), UtxoError> {
         if found != self.chain {
             return Err(UtxoError::ForeignChain { expected: self.chain, found });
@@ -372,8 +288,6 @@ mod tests {
         }
     }
 
-    /// Dogecoin Core's `IsDust` exempts an unspendable output, as Bitcoin Core's
-    /// rule does.
     #[test]
     fn an_unspendable_output_is_never_dust() {
         let op_return = bitcoin::ScriptBuf::new_op_return([1u8, 2, 3]);

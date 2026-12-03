@@ -12,8 +12,7 @@ workspace = true
 [features]
 default = []
 ipc = ["dep:specta", "jelly_core/ipc"]
-# Fixtures, fakes, and test seams into stored state, sessions, sync loops, and the event
-# pump. Enable only from [dev-dependencies].
+# Test seams. Enable only from [dev-dependencies].
 test-util = ["jelly_core/test-util"]
 
 [dependencies]

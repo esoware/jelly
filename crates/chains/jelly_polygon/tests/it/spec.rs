@@ -55,8 +55,6 @@ fn the_params_carry_the_eip_155_chain_id_and_polygons_figures() {
     assert_eq!(PARAMS.log_window_blocks, 10_000);
 }
 
-/// Only each issuer's own deployment of a real world asset, never a bridged copy,
-/// and only coins the wallet already carries on another network.
 #[test]
 fn the_tokens_are_coins_carried_elsewhere_with_no_bridged_real_world_asset() {
     assert_eq!(

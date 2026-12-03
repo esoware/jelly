@@ -1,10 +1,9 @@
 use jelly_core::{Amount, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
 use crate::config::CHAIN;
-use crate::error::TonError;
 use crate::payload::{Payment, Transfer};
 
-pub(crate) fn of(payment: &Payment) -> Result<TxPreview, TonError> {
+pub(crate) fn of(payment: &Payment) -> TxPreview {
     let mut details = vec![
         TxDetail::new("Wallet contract", payment.version.name()),
         TxDetail::new("Sequence", payment.seqno.to_string()),
@@ -53,16 +52,16 @@ pub(crate) fn of(payment: &Payment) -> Result<TxPreview, TonError> {
             "No comment is included. Some exchanges require a comment to credit your deposit.",
         ));
     }
-    Ok(TxPreview {
+    TxPreview {
         chain: CHAIN,
         asset: payment.asset(),
         from: vec![payment.from.clone()],
         to: payment.to.clone(),
         destination_tag: None,
         amount: payment.amount(),
-        fee: Amount::from(payment.cost_nanogram()?),
+        fee: Amount::from(payment.cost_nanogram()),
         rent: None,
         details,
         warnings,
-    })
+    }
 }

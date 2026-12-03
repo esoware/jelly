@@ -5,7 +5,7 @@ use crate::common::Harness;
 
 #[test]
 fn the_chain_spec_declares_exactly_the_capabilities_this_adapter_implements() {
-    let adapter = Harness::ethereum().unwrap();
+    let adapter = Harness::ethereum();
     let adapter = &adapter.adapter;
 
     assert_eq!(adapter.chain(), ChainId::Ethereum);

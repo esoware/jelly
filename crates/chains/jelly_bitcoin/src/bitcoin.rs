@@ -54,13 +54,11 @@ const CODEC: UtxoCodec = UtxoCodec {
     base58: Base58Versions { p2pkh: 0x00, p2sh: 0x05, superseded_p2sh: None },
 };
 
-/// Rates are per kwu, a quarter of Core's per-kvB figures: the 3000 sat/kvB dust relay
-/// fee is 750, and the 100 sat/kvB minimum and incremental relay fees (since Core 29.1)
-/// are 25.
+/// Rates are per kwu, a quarter of Core's per-kvB figures.
 ///
-/// Those two are only floors. The server's reported relay floor raises the minimum and
-/// its incremental relay fee raises the replacement floor, so a node still on the old
-/// 1000 sat/kvB defaults is never offered less than it takes.
+/// Core's 3000 sat/kvB dust relay fee is 750, and its 100 sat/kvB minimum and incremental relay
+/// fees since 29.1 are 25. The server's reported floors raise both, so a node on the old 1000
+/// sat/kvB defaults is never offered less than it takes.
 pub const PARAMS: UtxoParams = UtxoParams {
     chain: SPEC.chain,
     codec: &CODEC,
@@ -71,9 +69,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
         0x93, 0x4f, 0xf7, 0x63, 0xae, 0x46, 0xa2, 0xa6, 0xc1, 0x72, 0xb3, 0xf1, 0xb6, 0x0a, 0x8c,
         0xe2, 0x6f,
     ],
-    // The fourth halving (2024-04-20), after every split that still runs servers:
-    // Bitcoin Cash at 478559, Bitcoin Gold at 491407, and every later split from
-    // Bitcoin Cash.
+    // The fourth halving. It follows every fork that still runs servers, including
+    // Bitcoin Cash at 478559 and Bitcoin Gold at 491407.
     checkpoint: Some(KnownBlock {
         height: 840_000,
         hash: [
@@ -93,18 +90,16 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // Core's `DEFAULT_TRANSACTION_MINFEE` of 1000 sat/kvB.
     min_tx_fee: FeeRate::from_sat_per_kwu(250),
     fee_market: FeeMarket::Auction(Auction {
-        // An hour, half an hour, and the next block, matching `hourFee`, `halfHourFee`,
-        // and `fastestFee`. Core answers a one-block target with its two-block
-        // estimate.
+        // Match `hourFee`, `halfHourFee`, and `fastestFee`. Core answers a one-block
+        // target with its two-block estimate.
         target_blocks: [6, 3, 1],
         block_vsize: 1_000_000,
-        // Rates to a thousandth of a sat/vB, so a level between two whole numbers
-        // isn't rounded. Older deployments serve only the whole-number route.
+        // Thousandths of a sat/vB. Older deployments serve only the whole-number fallback.
         api_route: "/v1/fees/precise",
         api_fallback_route: Some("/v1/fees/recommended"),
     }),
-    // Core 28 replaces a payment whether or not it signals, so signaling costs
-    // nothing and lets older nodes take the user's own bump.
+    // Core 28 replaces a payment whether or not it signals. Signaling lets older nodes
+    // take the user's own bump.
     replacement: Replacement::ByDefault,
     bump_method: Some(BumpMethod::Replace),
     sighash_fork_id: None,
@@ -113,8 +108,6 @@ pub const PARAMS: UtxoParams = UtxoParams {
     confirmation_watch_depth: 6,
     coinbase_maturity: 100,
     pegout_maturity: 0,
-    // Bitcoin Cash and Litecoin warn about the legacy forms they share with Bitcoin,
-    // which are native here.
     address_notes: &[],
     address_refusals: &[],
     fee_ceiling: Amount::from_base_units(2_000_000),
@@ -125,8 +118,6 @@ pub const PARAMS: UtxoParams = UtxoParams {
 pub const ENTRY: &dyn ChainEntry = &UtxoEntry {
     spec: &SPEC,
     params: &PARAMS,
-    // Bitcoin Cash and Zcash use the same version byte, so a Bitcoin WIF imports into
-    // both.
     wif: WifFormat { version: 0x80, has_script_offsets: true, name: "Bitcoin WIF key" },
     is_scheme_prefix: false,
     default_endpoints: include_str!("../endpoints.json"),

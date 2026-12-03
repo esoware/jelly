@@ -9,14 +9,16 @@ use jelly_core::{
 use jelly_store::{Recovered, Store, StoreError};
 use rusqlite::{Connection, ffi};
 
-use crate::common::{self, Fallible};
+use crate::common;
 
-fn table_sql(connection: &Connection, table: &str) -> Fallible<String> {
-    Ok(connection.query_row(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        rusqlite::params![table],
-        |row| row.get(0),
-    )?)
+fn table_sql(connection: &Connection, table: &str) -> String {
+    connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            rusqlite::params![table],
+            |row| row.get(0),
+        )
+        .expect("the table exists")
 }
 
 #[tokio::test]
@@ -29,9 +31,9 @@ async fn an_unusable_clock_stops_the_open() {
 
 #[tokio::test]
 async fn a_fresh_file_is_stamped_and_journalled() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     assert_eq!(harness.recovered, Recovered::No);
-    let closed = harness.close().await.unwrap();
+    let closed = harness.close().await;
     let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
 
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
@@ -47,23 +49,21 @@ async fn a_fresh_file_is_stamped_and_journalled() {
 
 #[tokio::test]
 async fn closing_leaves_no_write_ahead_log_to_replay() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "journal").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "journal").await;
     for n in 0..32 {
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, &format!("bc1qwal{n}"))
-            .await
-            .unwrap();
+        common::address(&harness.store, wallet.id, ChainId::Bitcoin, &format!("bc1qwal{n}")).await;
     }
 
     let log = harness.directory.join(format!("{}-wal", common::DB_FILE));
     let filled = fs::metadata(&log).unwrap().len();
     assert!(filled > 0, "the fixture wrote nothing to the log");
 
-    let closed = harness.close().await.unwrap();
+    let closed = harness.close().await;
     let left = fs::metadata(&log).map_or(0, |metadata| metadata.len());
     assert_eq!(left, 0, "the log was not truncated");
 
-    let reopened = closed.open().await.unwrap();
+    let reopened = closed.open().await;
     assert_eq!(reopened.recovered, Recovered::No);
     assert_eq!(reopened.store.list_wallets().await.unwrap().len(), 1);
     assert_eq!(reopened.store.list_addresses(wallet.id, None).await.unwrap().len(), 32);
@@ -71,17 +71,17 @@ async fn closing_leaves_no_write_ahead_log_to_replay() {
 
 #[tokio::test]
 async fn every_vocabulary_the_schema_pins_is_complete() {
-    let harness = common::harness().await.unwrap();
-    let closed = harness.close().await.unwrap();
+    let harness = common::harness().await;
+    let closed = harness.close().await;
     let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
 
-    let settings = table_sql(&connection, "wallet_settings").unwrap();
+    let settings = table_sql(&connection, "wallet_settings");
     for policy in PassphrasePolicy::ALL {
         let quoted = format!("'{}'", policy.as_str());
         assert!(settings.contains(&quoted), "wallet_settings.passphrase_policy: {policy:?}");
     }
 
-    let addresses = table_sql(&connection, "addresses").unwrap();
+    let addresses = table_sql(&connection, "addresses");
     for script in ScriptKind::ALL {
         let quoted = format!("'{}'", script.as_str());
         assert!(addresses.contains(&quoted), "addresses.script_kind: {script:?}");
@@ -90,7 +90,7 @@ async fn every_vocabulary_the_schema_pins_is_complete() {
         assert!(addresses.contains(&format!("'{discriminant}'")), "{discriminant}");
     }
 
-    let txs = table_sql(&connection, "txs").unwrap();
+    let txs = table_sql(&connection, "txs");
     for direction in TxDirection::ALL {
         assert!(txs.contains(&format!("'{}'", direction.as_str())), "{direction:?}");
     }
@@ -104,8 +104,8 @@ async fn every_vocabulary_the_schema_pins_is_complete() {
 
 #[tokio::test]
 async fn the_vocabularies_that_grow_are_not_pinned_by_the_schema() {
-    let harness = common::harness().await.unwrap();
-    let closed = harness.close().await.unwrap();
+    let harness = common::harness().await;
+    let closed = harness.close().await;
     let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
 
     for table in [
@@ -119,7 +119,7 @@ async fn the_vocabularies_that_grow_are_not_pinned_by_the_schema() {
         "endpoint_health",
         "tls_pins",
     ] {
-        let sql = table_sql(&connection, table).unwrap();
+        let sql = table_sql(&connection, table);
         assert!(!sql.contains("'bitcoin'"), "{table} pins the chain list");
         assert!(!sql.contains("native:"), "{table} pins the asset list");
     }
@@ -127,8 +127,8 @@ async fn the_vocabularies_that_grow_are_not_pinned_by_the_schema() {
 
 #[tokio::test]
 async fn the_shipped_schema_enforces_its_checks() {
-    let harness = common::harness().await.unwrap();
-    let closed = harness.close().await.unwrap();
+    let harness = common::harness().await;
+    let closed = harness.close().await;
     let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
 
     connection
@@ -197,12 +197,10 @@ async fn the_shipped_schema_enforces_its_checks() {
     );
 }
 
-/// The newer schema uses syntax this build's `SQLite` can't parse, which reads as a damaged
-/// file to anything that parses it.
 #[tokio::test]
 async fn a_database_from_a_newer_build_is_refused_and_left_in_place() {
-    let harness = common::harness().await.unwrap();
-    let closed = harness.close().await.unwrap();
+    let harness = common::harness().await;
+    let closed = harness.close().await;
     {
         let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
         connection.pragma_update(None, "user_version", 99i64).unwrap();
@@ -223,14 +221,12 @@ async fn a_database_from_a_newer_build_is_refused_and_left_in_place() {
 
 #[tokio::test]
 async fn a_damaged_file_is_moved_aside_and_replaced() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "before").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "before").await;
     for n in 0..64 {
-        common::address(&harness.store, wallet.id, ChainId::Bitcoin, &format!("bc1q{n}"))
-            .await
-            .unwrap();
+        common::address(&harness.store, wallet.id, ChainId::Bitcoin, &format!("bc1q{n}")).await;
     }
-    let closed = harness.close().await.unwrap();
+    let closed = harness.close().await;
     let path = common::db_path(&closed.directory);
 
     let page_size: i64 = {
@@ -253,15 +249,15 @@ async fn a_damaged_file_is_moved_aside_and_replaced() {
     assert!(moved_name.starts_with("jelly.damaged."), "{moved_name}");
     assert!(store.list_wallets().await.unwrap().is_empty());
 
-    let fresh = common::wallet(&store, "after").await.unwrap();
+    let fresh = common::wallet(&store, "after").await;
     assert!(store.list_addresses(fresh.id, None).await.unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn the_color_column_accepts_only_canonical_opaque_hex() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "color check").await.unwrap();
-    let closed = harness.close().await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "color check").await;
+    let closed = harness.close().await;
     let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
     for color in ["", "red", "#fff", "#12345678", "123456", "#gggggg", "#ABCDEF", "#123456 "] {
         let error = connection

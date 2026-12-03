@@ -1,7 +1,5 @@
-//! One writer and a separate read pool, so reads don't queue behind batch writes.
-//!
-//! Each read runs in a deferred transaction, so a history page and the members of its
-//! groups see the same snapshot.
+//! Each read runs in a deferred transaction, so a history page and its group members see
+//! one snapshot.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -20,14 +18,10 @@ const DB_FILE: &str = "jelly.sqlite";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
 const IDLE_READERS: usize = 2;
-/// At least the number of statements this crate ships, so the cache never evicts one.
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 
-/// Whether the open had to replace an unusable file.
-///
-/// The old file is moved to `moved_to`, not deleted, and the replacement starts empty.
-/// Balances and history re-sync from the chains, but wallets, their settings and chain
-/// state, addresses, contacts, endpoints, and pins exist only in the old file.
+/// The replacement starts empty. Balances and history re-sync, but everything else exists
+/// only in the file at `moved_to`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recovered {
     No,
@@ -50,7 +44,7 @@ impl ReadPool {
             Some(connection) => connection,
             None => open_reader(&self.path)?,
         };
-        // Read scopes never write, so letting the drop roll the transaction back is fine.
+        // Read scopes never write, so the rollback on drop is fine.
         let outcome = connection
             .unchecked_transaction()
             .map_err(StoreError::from)
@@ -63,8 +57,8 @@ impl ReadPool {
     }
 }
 
-/// Takes the write lock up front, so a scope that reads before it writes waits out
-/// `BUSY_TIMEOUT` instead of failing when it can't upgrade its read lock.
+/// Takes the write lock up front, so a scope that reads first waits out `BUSY_TIMEOUT`
+/// instead of failing to upgrade its read lock.
 pub(crate) fn write<T>(
     writer: &mut Connection,
     work: impl FnOnce(&Connection) -> Result<T, StoreError>,
@@ -75,11 +69,8 @@ pub(crate) fn write<T>(
     Ok(outcome)
 }
 
-/// Lets `SQLite` refresh its statistics, then truncates the write-ahead log.
-///
-/// Idle readers go first, since a live reader can hold the log open. Another process
-/// reading the file can still block the checkpoint. That only logs a warning, since the
-/// file is consistent either way and the next open replays the log.
+/// Idle readers close first because a live reader can hold the log open. Another process
+/// can still block the checkpoint, which only warns because the next open replays the log.
 pub(crate) fn close(writer: &Connection, readers: &ReadPool) -> Result<(), StoreError> {
     readers.idle.lock().clear();
     writer.execute_batch("PRAGMA optimize;")?;
@@ -94,8 +85,6 @@ pub(crate) fn close(writer: &Connection, readers: &ReadPool) -> Result<(), Store
     Ok(())
 }
 
-/// Opens, creates, or upgrades `jelly.sqlite` in `directory`, moving an unusable file
-/// aside first.
 pub(crate) fn open(
     directory: &Path,
     clock: &dyn Clock,
@@ -111,7 +100,7 @@ pub(crate) fn open(
         Err(StoreError::Corrupt) => rebuild(&path, now_unix_secs)?,
         Err(other) => return Err(other),
     };
-    // After the match, so a failed step is reported rather than taken for a damaged file.
+    // Outside the match, so a failed migration isn't taken for a damaged file.
     schema::migrate(&mut writer, schema::MIGRATIONS)?;
     let mut idle = Vec::with_capacity(IDLE_READERS);
     for _ in 0..IDLE_READERS {
@@ -120,8 +109,7 @@ pub(crate) fn open(
     Ok((writer, ReadPool { idle: Mutex::new(idle), path }, recovered))
 }
 
-/// A file that fails `quick_check` is `Corrupt`, just like one `SQLite` can't read. Every
-/// error path drops the connection, so the caller can move the file aside.
+/// Every error path drops the connection so the caller can move the file aside.
 fn open_checked(path: &Path) -> Result<Connection, StoreError> {
     let connection = open_writer(path)?;
     let check: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
@@ -131,7 +119,6 @@ fn open_checked(path: &Path) -> Result<Connection, StoreError> {
     Ok(connection)
 }
 
-/// The file and its sidecars move aside under one timestamp so they stay together.
 fn rebuild(path: &Path, now_unix_secs: i64) -> Result<(Connection, Recovered), StoreError> {
     let moved_to = path.with_file_name(format!("jelly.damaged.{now_unix_secs}.sqlite"));
     move_aside(path, &moved_to)?;
@@ -139,8 +126,7 @@ fn rebuild(path: &Path, now_unix_secs: i64) -> Result<(Connection, Recovered), S
         move_aside(&sidecar(path, suffix), &sidecar(&moved_to, suffix))?;
     }
     tracing::warn!(target: "jelly::store", "the wallet database was unusable and was replaced");
-    // If a fresh file fails too, the directory is the problem and another rebuild won't
-    // help.
+    // If a fresh file fails too, the directory is at fault and another rebuild won't help.
     let connection = open_checked(path)?;
     Ok((connection, Recovered::Rebuilt { moved_to }))
 }
@@ -159,15 +145,15 @@ fn move_aside(from: &Path, to: &Path) -> Result<(), StoreError> {
     }
 }
 
-/// `synchronous = FULL`, not the usual WAL choice of NORMAL, since a lost commit can mean
-/// a forgotten broadcast or a rewound cursor. A sync pass writes only a handful of rows.
+/// `synchronous = FULL` instead of WAL's usual NORMAL, because a lost commit can forget a
+/// broadcast or rewind a cursor.
 fn open_writer(path: &Path) -> Result<Connection, StoreError> {
     let connection = Connection::open(path)
         .map_err(|error| StoreError::sqlite("opening the database", error))?;
     connection.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     connection.busy_timeout(BUSY_TIMEOUT)?;
-    // The pragmas below parse the schema, and a newer build's may not parse here, so its file
-    // is refused first rather than read as damaged.
+    // The pragmas below parse the schema, and a newer build's may not parse. Refusing it
+    // here keeps it from being taken for a damaged file.
     schema::versions(&connection, schema::MIGRATIONS)?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
@@ -175,8 +161,7 @@ fn open_writer(path: &Path) -> Result<Connection, StoreError> {
     Ok(connection)
 }
 
-/// `query_only` instead of a read-only handle, so the connection can still recover the
-/// write-ahead log but a bug can't write through the pool.
+/// `query_only` instead of a read-only handle, which can't recover the write-ahead log.
 fn open_reader(path: &Path) -> Result<Connection, StoreError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = Connection::open_with_flags(path, flags)

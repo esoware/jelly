@@ -3,16 +3,13 @@ use std::collections::BTreeMap;
 use jelly_core::{
     Amount, AssetId, ChainId, CoreError, TxDetection, TxDirection, TxOutcome, confirmations,
 };
-use jelly_store::{PageCursor, TxFilter, TxGroup, TxGroupFilter, TxMember, TxRow};
+use jelly_store::{PageCursor, StoreError, TxFilter, TxGroup, TxGroupFilter, TxMember, TxRow};
 use serde::{Deserialize, Serialize};
 
 use crate::WalletEngine;
 
-/// One page request against the wallet's history.
-///
-/// A request that names an address lists that address's own share of each transaction
-/// it took part in. One that names none lists each transaction once, as the wallet's
-/// addresses together saw it.
+/// Naming an address lists its own share of each transaction. Naming none lists each
+/// transaction once, as the wallet's addresses together saw it.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,44 +23,36 @@ pub struct TxQuery {
     pub cursor: Option<String>,
 }
 
-/// One transaction of one asset in the history.
-///
-/// An outgoing amount is what reached others, without the fee. An incoming one is what
-/// reached the wallet's addresses, and a self-transfer's is what moved between them, or
-/// what came back when it all returned to one address.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TxEntry {
     pub txid: String,
     pub asset: AssetId,
-    /// The wallet's addresses whose own share of the transaction is outgoing or a
-    /// self-transfer.
+    /// Addresses whose own share is outgoing or a self-transfer.
     pub sender_ids: Vec<i64>,
-    /// The wallet's addresses whose own share of it is incoming.
     pub receiver_ids: Vec<i64>,
     pub direction: TxDirection,
     pub outcome: TxOutcome,
+    /// Outgoing is what reached others, without the fee. Incoming is what reached the
+    /// wallet's addresses. A self-transfer is what moved between them, or what came back
+    /// when it all returned to one address.
     pub amount: Amount,
     pub fee: Option<Amount>,
-    /// What the wallet's addresses paid besides the fee to open token accounts the
-    /// transfer needed, such as the recipient's, in the native asset. `None` when they
-    /// paid none.
+    /// Paid besides the fee, in the native asset, to open token accounts the transfer
+    /// needed. `None` when zero.
     pub rent: Option<Amount>,
-    /// The other side, or for a self-transfer the address it went to, when known.
+    /// For a self-transfer, the address it went to.
     pub counterparty: Option<String>,
-    /// The unconfirmed transaction this one pays the fee of, for a speed-up that
-    /// spends that transaction's change and moves nothing else.
+    /// The parent txid of a child-pays-for-parent bump.
     pub pays_for: Option<String>,
     pub height: Option<u64>,
     /// The block's time, or the first sighting's while unmined.
     pub timestamp_unix_secs: Option<i64>,
-    /// Derived from the current tip.
     pub confirmations: u32,
     pub detection: TxDetection,
 }
 
-/// One page of history.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -115,10 +104,11 @@ impl WalletEngine {
             (entries, page.next_cursor)
         };
         let mut tips = self.inner.chains.status.tips();
-        // The session is published before its adapters are built, and the board has
-        // no heights until then, so a read in that gap counts from the stored ones.
+        // The board has no heights until the adapters are built, so a read before then
+        // counts from the stored ones.
         let is_mined_without_tip = entries.iter().any(|entry| {
-            entry.lead().is_some_and(|row| row.height.is_some() && !tips.contains_key(&row.chain))
+            let lead = entry.lead();
+            lead.height.is_some() && !tips.contains_key(&lead.chain)
         });
         if is_mined_without_tip {
             for state in self.inner.store.list_chain_states(wallet_id).await? {
@@ -128,35 +118,36 @@ impl WalletEngine {
             }
         }
         Ok(TxPage {
-            rows: entries.into_iter().filter_map(|entry| entry.into_entry(&tips)).collect(),
+            rows: entries
+                .into_iter()
+                .map(|entry| entry.into_entry(&tips))
+                .collect::<Result<_, _>>()?,
             next_cursor: next_cursor.map(PageCursor::token),
         })
     }
 }
 
-/// A page item before the tip is applied.
 enum Entry {
     Row(TxRow),
     Group(TxGroup),
 }
 
 impl Entry {
-    fn lead(&self) -> Option<&TxRow> {
+    fn lead(&self) -> &TxRow {
         match *self {
-            Self::Row(ref row) => Some(row),
-            Self::Group(ref group) => group.members.first().map(|member| &member.row),
+            Self::Row(ref row) => row,
+            Self::Group(ref group) => &group.members[0].row,
         }
     }
 
-    fn into_entry(self, tips: &BTreeMap<ChainId, u64>) -> Option<TxEntry> {
+    fn into_entry(self, tips: &BTreeMap<ChainId, u64>) -> Result<TxEntry, StoreError> {
         match self {
-            Self::Row(row) => Some(entry_of_row(row, tips)),
+            Self::Row(row) => Ok(entry_of_row(row, tips)),
             Self::Group(group) => entry_of_group(group, tips),
         }
     }
 }
 
-/// One address's own row as an entry.
 fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
     let (sender_ids, receiver_ids) = match row.direction {
         TxDirection::Incoming => (Vec::new(), vec![row.address_id]),
@@ -182,25 +173,27 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
     }
 }
 
-/// Adds up the wallet's rows of one transaction into one entry.
-///
-/// Every row that spent records what it sent away and every row that only received
-/// records what arrived, so what reached others is the first total less the second.
-fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Option<TxEntry> {
+/// A spending row records what it sent away and a receiving row what arrived, so what
+/// reached others is the first total less the second.
+fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEntry, StoreError> {
     let TxGroup { direction, members } = group;
-    let lead = &members.first()?.row;
+    let lead = &members[0].row;
+    let overflow = || StoreError::Overflow { entity: "transaction", column: "amount" };
     let is = |member: &&TxMember, wanted: TxDirection| member.row.direction == wanted;
     let total = |wanted: TxDirection| {
-        members
-            .iter()
-            .filter(|member| is(member, wanted))
-            .fold(Amount::ZERO, |sum, member| sum.saturating_add(member.row.amount))
+        Amount::checked_sum(
+            members.iter().filter(|member| is(member, wanted)).map(|member| member.row.amount),
+        )
+        .ok_or_else(overflow)
     };
-    let sent = total(TxDirection::Outgoing);
-    let arrived = total(TxDirection::Incoming);
-    let returned = total(TxDirection::SelfTransfer);
+    let sent = total(TxDirection::Outgoing)?;
+    let arrived = total(TxDirection::Incoming)?;
+    let returned = total(TxDirection::SelfTransfer)?;
     let amount = match direction {
-        TxDirection::SelfTransfer if arrived.is_zero() => sent.saturating_add(returned),
+        TxDirection::SelfTransfer if arrived.is_zero() => {
+            sent.checked_add(returned).ok_or_else(overflow)?
+        }
+        // A contract can pay another of the wallet's addresses more than was sent.
         TxDirection::Outgoing => sent.saturating_sub(arrived),
         TxDirection::Incoming | TxDirection::SelfTransfer => arrived,
     };
@@ -243,13 +236,11 @@ fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Option<TxEnt
         members.iter().filter_map(|member| member.row.timestamp_unix_secs).min();
     let fee = members.iter().filter_map(|member| member.row.fee).max();
     // Each row's rent is what its own address paid, so they add up.
-    let rent = members
-        .iter()
-        .filter_map(|member| member.row.rent)
-        .reduce(Amount::saturating_add)
-        .filter(|rent| !rent.is_zero());
+    let rent = Amount::checked_sum(members.iter().filter_map(|member| member.row.rent))
+        .ok_or_else(overflow)?;
+    let rent = (!rent.is_zero()).then_some(rent);
     let pays_for = members.iter().find_map(|member| member.row.pays_for.clone());
-    Some(TxEntry {
+    Ok(TxEntry {
         txid: lead.txid.clone(),
         asset: lead.asset,
         sender_ids: ids(|direction| {
@@ -270,7 +261,6 @@ fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Option<TxEnt
     })
 }
 
-/// The confirmation count the cached tip implies for a row mined at `height`.
 fn depth(chain: ChainId, height: Option<u64>, tips: &BTreeMap<ChainId, u64>) -> u32 {
     let tip = height.map(|height| tips.get(&chain).copied().unwrap_or(height));
     tip.map_or(0, |tip| confirmations(height, tip))
@@ -320,10 +310,25 @@ mod tests {
                 })
                 .collect();
             let group = TxGroup { direction: TxDirection::Outgoing, members };
-            entry_of_group(group, &tips)?.rent
+            entry_of_group(group, &tips).unwrap().rent
         };
         assert_eq!(rent_of_group([Some(0), None]), None);
         assert_eq!(rent_of_group([Some(3), Some(4)]), Some(Amount::from_base_units(7)));
+    }
+
+    #[test]
+    fn a_group_whose_amounts_overflow_is_an_error() {
+        let members = [1, 2]
+            .map(|address_id| TxMember {
+                row: TxRow { amount: Amount::MAX, ..row(address_id, None) },
+                is_counterparty_own: false,
+            })
+            .into();
+        let group = TxGroup { direction: TxDirection::Outgoing, members };
+        assert!(matches!(
+            entry_of_group(group, &BTreeMap::new()),
+            Err(StoreError::Overflow { .. })
+        ));
     }
 
     fn entry() -> TxEntry {

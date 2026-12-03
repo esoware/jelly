@@ -12,15 +12,14 @@ use jelly_keypair::{
 };
 use jelly_utxo::test_util::address_at;
 
-/// The Dogecoin WIF of `m/44'/3'/0'/0/0`, reproduced by `bip_utils`, an independent
-/// implementation.
+/// `m/44'/3'/0'/0/0`, reproduced by `bip_utils`.
 const DOGECOIN_WIF: &str = "QPkeC1ZfHx3c9g7WTj9cQ8gnvk2iSAfAcbq1aVAWjNTwDAKfZUzx";
 
 const NAME: &str = "Dogecoin WIF key";
 
 #[test]
 fn the_dogecoin_wif_round_trips() {
-    let exported = ENTRY.export_key(&key_at("m/44'/3'/0'/0/0").unwrap()).unwrap();
+    let exported = ENTRY.export_key(&key_at("m/44'/3'/0'/0/0")).unwrap();
     assert_eq!(exported.as_str(), DOGECOIN_WIF);
     let imported = ENTRY.import_key(DOGECOIN_WIF, None).unwrap();
     assert_eq!(imported.named_script, None);
@@ -33,8 +32,8 @@ fn the_dogecoin_wif_round_trips() {
 
 #[test]
 fn an_exported_key_reimports_to_the_same_address() {
-    let first = PathTemplate::parse(SPEC.default_path).unwrap().path_at(0).unwrap().to_string();
-    let exported = ENTRY.export_key(&key_at(&first).unwrap()).unwrap();
+    let first = PathTemplate::parse(SPEC.default_path).path_at(0).unwrap().to_string();
+    let exported = ENTRY.export_key(&key_at(&first)).unwrap();
     let reimported = ENTRY.import_key(&exported, None).unwrap();
     assert_eq!(
         ENTRY.address(&reimported.material, reimported.named_script).unwrap(),
@@ -55,7 +54,6 @@ fn the_compressed_flag_decides_whether_a_wif_imports() {
     assert_eq!(ENTRY.recognize_key(&uncompressed), Some(NAME));
 }
 
-/// Without segwit, the bytes just above Dogecoin's WIF version name no script type.
 #[test]
 fn dogecoins_version_byte_carries_no_script_offset() {
     let key = [7u8; 32];
@@ -83,8 +81,7 @@ fn an_electrum_prefix_names_a_flavor_the_chain_then_resolves() {
     ));
 }
 
-/// Another chain's WIF isn't recognized here, so the chain table can name the chain it
-/// belongs to.
+/// Refusing another chain's WIF lets the chain table name the chain it belongs to.
 #[test]
 fn a_version_byte_names_only_its_own_network() {
     let key = [7u8; 32];

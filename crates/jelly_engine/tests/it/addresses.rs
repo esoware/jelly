@@ -4,19 +4,19 @@ use std::sync::atomic::Ordering;
 use jelly_core::{ChainId, CoreError, DerivationPath, KeySource, ScriptKind, SecretText};
 use jelly_engine::{AddressRecord, test_util};
 
-use crate::common::{Fallible, OTHER_PASSWORD, PASSWORD, harness, secret};
+use crate::common::{OTHER_PASSWORD, PASSWORD, harness, secret};
 
-fn path_of(record: &AddressRecord) -> Fallible<String> {
+fn path_of(record: &AddressRecord) -> String {
     let KeySource::Derived { ref path } = record.source else {
-        return Err("the address is not a derived one".into());
+        panic!("the address is not a derived one");
     };
-    Ok(path.as_str().to_owned())
+    path.as_str().to_owned()
 }
 
 #[tokio::test]
 async fn addresses_take_the_next_index_and_keep_their_script() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("indexed").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("indexed").await;
 
     let first = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     let second = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
@@ -25,20 +25,18 @@ async fn addresses_take_the_next_index_and_keep_their_script() {
     assert_eq!(second.derivation_index, Some(1));
     assert_eq!(first.script_kind, Some(ScriptKind::P2wpkh));
     assert!(first.address.starts_with("bc1q"), "{}", first.address);
-    assert_eq!(path_of(&first).unwrap(), "m/84'/0'/0'/0/0");
+    assert_eq!(path_of(&first), "m/84'/0'/0'/0/0");
 
     let litecoin = harness.engine.add_address(ChainId::Litecoin, None, None).await.unwrap();
     assert_eq!(litecoin.script_kind, Some(ScriptKind::P2wpkh));
     assert!(litecoin.address.starts_with("ltc1"), "{}", litecoin.address);
-    assert_eq!(path_of(&litecoin).unwrap(), "m/84'/2'/0'/0/0");
+    assert_eq!(path_of(&litecoin), "m/84'/2'/0'/0/0");
 }
 
-/// Neither chain has segwit, so each derives P2PKH under BIP-44 and refuses a segwit
-/// flavor.
 #[tokio::test]
 async fn the_chains_without_segwit_derive_bip44_pay_to_public_key_hash() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("legacy").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("legacy").await;
 
     for (chain, path, leading) in [
         (ChainId::BitcoinCash, "m/44'/145'/0'/0/0", "bitcoincash:q"),
@@ -46,7 +44,7 @@ async fn the_chains_without_segwit_derive_bip44_pay_to_public_key_hash() {
     ] {
         let added = harness.engine.add_address(chain, None, None).await.unwrap();
         assert_eq!(added.script_kind, Some(ScriptKind::P2pkh), "{chain:?}");
-        assert_eq!(path_of(&added).unwrap(), path, "{chain:?}");
+        assert_eq!(path_of(&added), path, "{chain:?}");
         assert!(added.address.starts_with(leading), "{}", added.address);
 
         let refused = harness.engine.add_address(chain, Some(ScriptKind::P2wpkh), None).await;
@@ -57,13 +55,10 @@ async fn the_chains_without_segwit_derive_bip44_pay_to_public_key_hash() {
     }
 }
 
-/// Each script flavor counts its own indices under its own purpose. An address derived
-/// under another flavor's purpose would be invisible to other wallets restoring the
-/// same phrase.
 #[tokio::test]
 async fn a_script_flavor_allocates_from_its_own_family() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("flavored").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("flavored").await;
     harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
 
     let wanted = [
@@ -74,21 +69,20 @@ async fn a_script_flavor_allocates_from_its_own_family() {
     for (script, path, leading) in wanted {
         let added = harness.engine.add_address(ChainId::Bitcoin, Some(script), None).await.unwrap();
         assert_eq!(added.script_kind, Some(script));
-        assert_eq!(path_of(&added).unwrap(), path, "{script:?}");
+        assert_eq!(path_of(&added), path, "{script:?}");
         assert!(added.address.starts_with(leading), "{}", added.address);
         assert_eq!(added.derivation_index, Some(0), "{script:?} starts its own count");
     }
 
-    // The default native segwit family kept counting on its own the whole time.
     let native =
         harness.engine.add_address(ChainId::Bitcoin, Some(ScriptKind::P2wpkh), None).await.unwrap();
-    assert_eq!(path_of(&native).unwrap(), "m/84'/0'/0'/0/1");
+    assert_eq!(path_of(&native), "m/84'/0'/0'/0/1");
 }
 
 #[tokio::test]
 async fn a_flavor_the_chain_does_not_have_is_refused() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("flavored").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("flavored").await;
 
     let refused = harness.engine.add_address(ChainId::Litecoin, Some(ScriptKind::P2tr), None).await;
     assert!(
@@ -112,22 +106,21 @@ async fn a_flavor_the_chain_does_not_have_is_refused() {
     harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
 }
 
-/// Solana's family varies its third component, `m/44'/501'/i'/0'`, so the last
-/// component is the same constant for every address.
+/// Solana's family is `m/44'/501'/i'/0'`, so the last component never changes.
 #[tokio::test]
 async fn each_solana_address_reports_the_index_its_family_varies() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("solana").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("solana").await;
     let first = harness.engine.add_address(ChainId::Solana, None, None).await.unwrap();
     let second = harness.engine.add_address(ChainId::Solana, None, None).await.unwrap();
-    assert_eq!(path_of(&second).unwrap(), "m/44'/501'/1'/0'");
+    assert_eq!(path_of(&second), "m/44'/501'/1'/0'");
     assert_eq!((first.derivation_index, second.derivation_index), (Some(0), Some(1)));
 }
 
 #[tokio::test]
 async fn a_named_path_is_derived_as_asked() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("named").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("named").await;
     let path = DerivationPath::new("m/84'/0'/0'/0/7");
     let added = harness.engine.add_address_at(ChainId::Bitcoin, &path, None, None).await.unwrap();
     assert_eq!(added.source, KeySource::Derived { path });
@@ -137,13 +130,13 @@ async fn a_named_path_is_derived_as_asked() {
 
 #[tokio::test]
 async fn a_removed_address_is_the_next_one_handed_out_again() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("removed").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("removed").await;
     let mut added = Vec::new();
     for _ in 0..3 {
         added.push(harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap());
     }
-    let removed = added.get(1).expect("three addresses").clone();
+    let removed = added[1].clone();
     harness.engine.delete_address(removed.id).await.unwrap();
     assert_eq!(harness.engine.list_addresses(Some(ChainId::Bitcoin)).await.unwrap().len(), 2);
 
@@ -153,15 +146,15 @@ async fn a_removed_address_is_the_next_one_handed_out_again() {
     assert_ne!(again.id, removed.id, "a re-derived address is a new row");
 
     harness.engine.delete_address(again.id).await.unwrap();
-    let path = DerivationPath::new(path_of(&removed).unwrap());
+    let path = DerivationPath::new(path_of(&removed));
     let at_path = harness.engine.add_address_at(ChainId::Bitcoin, &path, None, None).await.unwrap();
     assert_eq!(at_path.address, removed.address);
 }
 
 #[tokio::test]
 async fn adding_an_address_twice_is_a_conflict() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("dupes").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("dupes").await;
     let path = DerivationPath::new("m/86'/0'/0'/0/3");
     harness.engine.add_address_at(ChainId::Bitcoin, &path, None, None).await.unwrap();
     let again = harness.engine.add_address_at(ChainId::Bitcoin, &path, None, None).await;
@@ -170,8 +163,8 @@ async fn adding_an_address_twice_is_a_conflict() {
 
 #[tokio::test]
 async fn monero_hands_out_the_account_address_then_subaddresses() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("monero").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("monero").await;
 
     let primary = harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
     assert_eq!(primary.source, KeySource::Subaddress { major: 0, minor: 0 });
@@ -198,9 +191,9 @@ async fn monero_hands_out_the_account_address_then_subaddresses() {
 
 #[tokio::test]
 async fn a_new_subaddress_widens_the_scanner_window() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[ChainId::Monero]);
-    harness.seed_wallet("scanning").await.unwrap();
+    harness.seed_wallet("scanning").await;
 
     harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
     harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
@@ -210,13 +203,13 @@ async fn a_new_subaddress_widens_the_scanner_window() {
 
 #[tokio::test]
 async fn a_removed_subaddress_is_the_next_one_handed_out_again() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("monero").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("monero").await;
     let mut added = Vec::new();
     for _ in 0..3 {
         added.push(harness.engine.add_address(ChainId::Monero, None, None).await.unwrap());
     }
-    let removed = added.get(1).expect("three subaddresses").clone();
+    let removed = added[1].clone();
     harness.engine.delete_address(removed.id).await.unwrap();
 
     let again = harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
@@ -228,8 +221,8 @@ async fn a_removed_subaddress_is_the_next_one_handed_out_again() {
 
 #[tokio::test]
 async fn a_standalone_key_round_trips_and_can_be_deleted() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("keys").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("keys").await;
 
     let added = harness
         .engine
@@ -270,8 +263,8 @@ async fn a_standalone_key_round_trips_and_can_be_deleted() {
 
 #[tokio::test]
 async fn a_failed_address_delete_preserves_the_standalone_key() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("keys").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("keys").await;
     let added =
         harness.engine.create_imported_address(ChainId::Ethereum, None, None).await.unwrap();
     harness.clock.set_broken(true);
@@ -288,8 +281,8 @@ async fn a_failed_address_delete_preserves_the_standalone_key() {
 
 #[tokio::test]
 async fn a_failed_vault_write_still_removes_the_standalone_address() {
-    let harness = harness().await.unwrap();
-    let wallet = harness.seed_wallet("keys").await.unwrap().wallet;
+    let harness = harness().await;
+    let wallet = harness.seed_wallet("keys").await.wallet;
     let added =
         harness.engine.create_imported_address(ChainId::Ethereum, None, None).await.unwrap();
     let path = test_util::vault_path(harness.scratch.path(), wallet.id);
@@ -310,8 +303,8 @@ async fn a_failed_vault_write_still_removes_the_standalone_address() {
 
 #[tokio::test]
 async fn a_re_import_is_refused_without_touching_the_vault() {
-    let harness = harness().await.unwrap();
-    let wallet = harness.seed_wallet("keys").await.unwrap().wallet;
+    let harness = harness().await;
+    let wallet = harness.seed_wallet("keys").await.wallet;
     let added = harness.engine.create_imported_address(ChainId::Bitcoin, None, None).await.unwrap();
     let exported = harness.engine.export_private_key(added.id, secret(PASSWORD)).await.unwrap();
     let path = test_util::vault_path(harness.scratch.path(), wallet.id);
@@ -333,8 +326,8 @@ async fn a_re_import_is_refused_without_touching_the_vault() {
 
 #[tokio::test]
 async fn a_standalone_key_is_only_removed_with_its_key() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("keys").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("keys").await;
     let added =
         harness.engine.create_imported_address(ChainId::Litecoin, None, None).await.unwrap();
 
@@ -345,8 +338,8 @@ async fn a_standalone_key_is_only_removed_with_its_key() {
 
 #[tokio::test]
 async fn only_a_standalone_key_can_be_deleted() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("derived").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("derived").await;
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     let refused = harness.engine.delete_key(added.id, secret(PASSWORD), "DELETE").await;
     assert!(matches!(refused, Err(CoreError::Unsupported(_))), "{refused:?}");
@@ -354,8 +347,8 @@ async fn only_a_standalone_key_can_be_deleted() {
 
 #[tokio::test]
 async fn a_row_whose_address_is_not_its_key_is_refused() {
-    let harness = harness().await.unwrap();
-    let created = harness.seed_wallet("tampered").await.unwrap();
+    let harness = harness().await;
+    let created = harness.seed_wallet("tampered").await;
     let id = test_util::insert_underived_address(
         &harness.engine,
         created.wallet.id,
@@ -364,8 +357,7 @@ async fn a_row_whose_address_is_not_its_key_is_refused() {
         DerivationPath::new("m/86'/0'/0'/0/0"),
         ScriptKind::P2tr,
     )
-    .await
-    .unwrap();
+    .await;
 
     let refused = harness.engine.list_addresses(Some(ChainId::Bitcoin)).await;
     assert!(
@@ -376,11 +368,11 @@ async fn a_row_whose_address_is_not_its_key_is_refused() {
 
 #[tokio::test]
 async fn an_address_of_another_wallet_is_not_found() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("first").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("first").await;
     let theirs = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     harness.engine.lock_wallet().await;
-    harness.seed_wallet("second").await.unwrap();
+    harness.seed_wallet("second").await;
 
     let refused = harness.engine.get_xpub_for_address(theirs.id).await;
     assert!(matches!(refused, Err(CoreError::NotFound { .. })), "{refused:?}");
@@ -388,8 +380,8 @@ async fn an_address_of_another_wallet_is_not_found() {
 
 #[tokio::test]
 async fn a_derived_address_reports_the_xpub_of_its_account() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("keys").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("keys").await;
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
 
     let xpub = harness.engine.get_xpub(&DerivationPath::new("m/84'/0'/0'")).await.unwrap();
@@ -400,16 +392,16 @@ async fn a_derived_address_reports_the_xpub_of_its_account() {
 
 #[tokio::test]
 async fn a_standalone_address_has_no_xpub() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("keys").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("keys").await;
     let added = harness.engine.create_imported_address(ChainId::Bitcoin, None, None).await.unwrap();
     assert_eq!(harness.engine.get_xpub_for_address(added.id).await.unwrap(), None);
 }
 
 #[tokio::test]
 async fn labels_are_set_and_cleared() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("labeled").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("labeled").await;
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     let id = added.id;
 

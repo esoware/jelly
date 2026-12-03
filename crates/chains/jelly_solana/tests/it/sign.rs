@@ -13,10 +13,10 @@ use crate::common::{
 
 #[tokio::test]
 async fn a_signature_matches_the_reference_signer_over_the_message_it_covers() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-    let transaction = wire(&signed).unwrap();
+    let transaction = wire(&signed);
 
     let reference = solana_keypair::Keypair::new_from_array([OWNER_SEED; 32]);
     let expected = reference.sign_message(&transaction.message.serialize());
@@ -28,7 +28,7 @@ async fn a_signature_matches_the_reference_signer_over_the_message_it_covers() {
 
 #[tokio::test]
 async fn signing_the_same_payload_twice_is_the_same_transaction() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     let first = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
     let second = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
@@ -39,7 +39,7 @@ async fn signing_the_same_payload_twice_is_the_same_transaction() {
 
 #[tokio::test]
 async fn a_key_that_does_not_own_the_fee_payer_is_refused() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     let error = harness.adapter.sign_tx(&unsigned, &[other_key()]).expect_err("the wrong key");
     assert!(matches!(error, ChainError::Signing(_)), "{error}");
@@ -48,7 +48,7 @@ async fn a_key_that_does_not_own_the_fee_payer_is_refused() {
 
 #[tokio::test]
 async fn a_key_on_the_wrong_curve_is_refused() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     let secp = key_material(KeyKind::Secp256k1, OWNER_SEED);
     let error = harness.adapter.sign_tx(&unsigned, from_ref(&secp)).expect_err("the wrong curve");
@@ -57,7 +57,7 @@ async fn a_key_on_the_wrong_curve_is_refused() {
 
 #[tokio::test]
 async fn a_seed_of_the_wrong_length_is_refused() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     let short = key_material_of(KeyKind::Ed25519Seed, vec![OWNER_SEED; 16]);
     let error = harness.adapter.sign_tx(&unsigned, from_ref(&short)).expect_err("a short seed");
@@ -75,14 +75,10 @@ mod payloads {
 
     #[tokio::test]
     async fn a_payload_this_build_did_not_write_is_refused() {
-        let harness = Harness::priced().await.unwrap();
+        let harness = Harness::priced().await;
         let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
 
-        let wrong_magic = tampered(&unsigned, |bytes| {
-            if let Some(byte) = bytes.first_mut() {
-                *byte = b'X';
-            }
-        });
+        let wrong_magic = tampered(&unsigned, |bytes| bytes[0] = b'X');
         let error =
             harness.adapter.sign_tx(&wrong_magic, &[owner_key()]).expect_err("another magic");
         assert!(matches!(error, ChainError::Signing(_)), "{error}");
@@ -99,35 +95,28 @@ mod payloads {
 
     #[tokio::test]
     async fn a_payload_carries_the_facts_a_record_needs() {
-        let harness = Harness::priced().await.unwrap();
+        let harness = Harness::priced().await;
         let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_234)).await.unwrap();
         let bytes = unsigned.payload.as_bytes();
-        assert_eq!(bytes.get(..4), Some(b"JSOL".as_slice()));
-        assert_eq!(
-            bytes.get(4..12).map(<[u8]>::to_vec),
-            Some(common::EXPIRY_HEIGHT.to_le_bytes().to_vec())
-        );
-        assert_eq!(bytes.get(12..20).map(<[u8]>::to_vec), Some(1_234u64.to_le_bytes().to_vec()));
+        assert_eq!(&bytes[..4], b"JSOL");
+        assert_eq!(bytes[4..12], common::EXPIRY_HEIGHT.to_le_bytes());
+        assert_eq!(bytes[12..20], 1_234u64.to_le_bytes());
         let key = "native:solana";
-        assert_eq!(bytes.get(20).copied(), Some(u8::try_from(key.len()).unwrap()));
-        assert_eq!(bytes.get(21..21 + key.len()), Some(key.as_bytes()));
+        assert_eq!(usize::from(bytes[20]), key.len());
+        assert_eq!(&bytes[21..21 + key.len()], key.as_bytes());
     }
 
     #[tokio::test]
     async fn a_message_wanting_more_than_one_signature_is_refused() {
-        let harness = Harness::priced().await.unwrap();
+        let harness = Harness::priced().await;
         let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
         // The message follows the 20-byte fixed header and the two length-prefixed
         // texts. The number of required signatures is the message header's first
         // byte, right after the version prefix of a v0 message.
         let message = 20 + 1 + "native:solana".len() + 1 + PEER.len();
         let required_signatures = message + 1;
-        assert_eq!(unsigned.payload.as_bytes().get(message).copied(), Some(0x80));
-        let forged = tampered(&unsigned, |bytes| {
-            if let Some(byte) = bytes.get_mut(required_signatures) {
-                *byte = 2;
-            }
-        });
+        assert_eq!(unsigned.payload.as_bytes()[message], 0x80);
+        let forged = tampered(&unsigned, |bytes| bytes[required_signatures] = 2);
         let error = harness.adapter.sign_tx(&forged, &[owner_key()]).expect_err("two signers");
         assert!(matches!(error, ChainError::Signing(_)), "{error}");
     }
@@ -135,12 +124,12 @@ mod payloads {
 
 #[tokio::test]
 async fn the_fee_payer_is_the_watched_sender() {
-    let harness = Harness::priced().await.unwrap();
+    let harness = Harness::priced().await;
     let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
     assert_eq!(unsigned.preview.from, [OWNER]);
     let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
-    let transaction = wire(&signed).unwrap();
-    let message = common::v0_of(&transaction).expect("a v0 message");
-    assert_eq!(message.account_keys.first().map(ToString::to_string), Some(OWNER.to_owned()));
+    let transaction = wire(&signed);
+    let message = common::v0_of(&transaction);
+    assert_eq!(message.account_keys[0].to_string(), OWNER);
     assert_eq!(message.header.num_required_signatures, 1);
 }

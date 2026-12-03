@@ -9,11 +9,7 @@ use crate::command::{RevealedSecret, with_engine};
 use crate::error::IpcError;
 use crate::state::AppState;
 
-/// A new seed wallet and the phrase generated for it.
-///
-/// This is the only time the phrase leaves Rust without an export, because the user has to
-/// see it before the wallet is usable. Crossing IPC leaves copies we can't wipe, so the
-/// frontend must not cache this, and every later read is a password-checked export.
+/// Never cache this. It's the phrase's only trip out of Rust without an export.
 #[derive(Debug, Serialize, Type)]
 pub(crate) struct CreatedWallet {
     wallet: WalletRecord,
@@ -126,20 +122,16 @@ pub(crate) async fn update_wallet(
         .await
 }
 
-/// Irreversible. `confirmation` is the wallet's own name.
+/// `confirmation` is the wallet's own name.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn delete_wallet(
     state: State<'_, AppState>,
     wallet_id: i64,
-    password: String,
     confirmation: String,
 ) -> Result<(), IpcError> {
-    let password = SecretString::from(password);
-    with_engine(&state, async move |engine| {
-        engine.delete_wallet(wallet_id, password, &confirmation).await
-    })
-    .await
+    with_engine(&state, async move |engine| engine.delete_wallet(wallet_id, &confirmation).await)
+        .await
 }
 
 /// Advisory only. Anything irreversible checks the real state itself.

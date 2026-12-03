@@ -10,19 +10,19 @@ use crate::common::{
 
 #[test]
 fn a_node_over_another_chains_pool_is_refused_at_construction() {
-    let solana = http_pool(ChainId::Solana, &["https://one.example"]).unwrap();
+    let solana = http_pool(ChainId::Solana, &["https://one.example"]);
     assert!(matches!(
         PooledNode::new(ETHEREUM, solana),
         Err(EvmError::ForeignChain { chain: ChainId::Solana })
     ));
 
-    let bsc = http_pool(ChainId::Bsc, &["https://one.example"]).unwrap();
+    let bsc = http_pool(ChainId::Bsc, &["https://one.example"]);
     assert!(matches!(
         PooledNode::new(ETHEREUM, Arc::clone(&bsc)),
         Err(EvmError::ForeignChain { chain: ChainId::Bsc })
     ));
 
-    let empty = http_pool(ChainId::Ethereum, &[]).unwrap();
+    let empty = http_pool(ChainId::Ethereum, &[]);
     assert!(
         PooledNode::new(ETHEREUM, empty).is_err(),
         "a pool with no endpoint cannot reach anything"
@@ -34,7 +34,7 @@ fn a_node_over_another_chains_pool_is_refused_at_construction() {
 #[tokio::test]
 async fn an_adapter_reports_the_chain_of_the_network_it_was_built_for() {
     for network in NETWORKS {
-        let harness = Harness::new(Setup::on(network)).unwrap();
+        let harness = Harness::new(Setup::on(network));
         assert_eq!(harness.adapter.chain(), network.chain);
         assert_eq!(harness.adapter.in_flight(), 0);
         let rendered = format!("{:?}", harness.adapter);
@@ -44,7 +44,7 @@ async fn an_adapter_reports_the_chain_of_the_network_it_was_built_for() {
 
 #[tokio::test]
 async fn a_watch_set_from_the_other_evm_network_is_refused() {
-    let harness = Harness::new(Setup::on(ETHEREUM)).unwrap();
+    let harness = Harness::new(Setup::on(ETHEREUM));
     let foreign = watched(1, ChainId::Bsc, OWNER);
     let error = harness.watch(&[foreign]).await.expect_err("the other network");
     assert!(matches!(error, ChainError::Unsupported(_)), "{error:?}");
@@ -53,7 +53,7 @@ async fn a_watch_set_from_the_other_evm_network_is_refused() {
 #[tokio::test]
 async fn one_address_is_valid_on_both_networks_and_the_asset_is_not() {
     for (network, other) in [(ETHEREUM, BSC), (BSC, ETHEREUM)] {
-        let harness = Harness::new(Setup::on(network)).unwrap();
+        let harness = Harness::new(Setup::on(network));
         let row = watched(7, network.chain, OWNER);
         harness.watch(from_ref(&row)).await.unwrap();
 

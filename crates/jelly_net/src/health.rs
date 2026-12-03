@@ -10,33 +10,24 @@ use crate::error::NetError;
 
 const TARGET: &str = "jelly::net::health";
 
-/// How an endpoint is behaving. The declaration order is preference order, so `Ord`
-/// ranks endpoints directly and a never-tried endpoint can't outrank a proven one.
+/// Declaration order is preference order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HealthClass {
     Healthy,
-    /// No samples yet.
     Unknown,
     Degraded,
     Quarantined,
 }
 
-const FULL_PERMILLE: i64 = 1000;
+const FULL_PERMILLE: u16 = 1000;
 
 const ALPHA_PERMILLE: u16 = 300;
 const HEALTHY_MIN_PERMILLE: u16 = 600;
 const QUARANTINE_AFTER_FAILURES: u32 = 3;
 const QUARANTINE_FOR: Duration = Duration::from_secs(20);
 const DECAY_HALF_LIFE_SECS: i64 = 3600;
-const MAX_HALVINGS: u32 = 16;
+const MAX_HALVINGS: i64 = 16;
 
-/// How many outcomes `health` is built from. Zero means never tried.
-const fn samples(health: &EndpointHealth) -> u64 {
-    health.successes.saturating_add(health.failures)
-}
-
-/// Coarse on purpose, so ordering doesn't flap because one call was 30 ms slower than
-/// the last.
 const fn latency_tier(health: &EndpointHealth) -> u8 {
     match health.latency_ms {
         None => 1,
@@ -47,7 +38,6 @@ const fn latency_tier(health: &EndpointHealth) -> u8 {
     }
 }
 
-/// The most recent moment the endpoint was heard from, either way.
 const fn last_seen_unix_secs(health: &EndpointHealth) -> Option<i64> {
     match (health.last_success_unix_secs, health.last_failure_unix_secs) {
         (Some(success), Some(failure)) if failure > success => Some(failure),
@@ -56,32 +46,25 @@ const fn last_seen_unix_secs(health: &EndpointHealth) -> Option<i64> {
     }
 }
 
-/// Pulls a stored score back toward the untried baseline, one halving per half life.
 fn decayed(mut health: EndpointHealth, age_secs: i64) -> EndpointHealth {
     if age_secs <= 0 {
         return health;
     }
-    let halvings = u32::try_from(age_secs.checked_div(DECAY_HALF_LIFE_SECS).unwrap_or(0))
-        .unwrap_or(u32::MAX)
-        .min(MAX_HALVINGS);
+    let halvings = (age_secs / DECAY_HALF_LIFE_SECS).min(MAX_HALVINGS);
     let baseline = i64::from(EndpointHealth::BASELINE_PERMILLE);
-    let distance = i64::from(health.score_permille).saturating_sub(baseline);
-    let distance =
-        1i64.checked_shl(halvings).and_then(|divisor| distance.checked_div(divisor)).unwrap_or(0);
-    health.score_permille = clamp_permille(baseline.saturating_add(distance));
+    let distance = (i64::from(health.score_permille) - baseline) / (1 << halvings);
+    let score =
+        u64::try_from(baseline + distance).expect("lies between the score and the baseline");
+    health.score_permille = clamp_permille(score);
     health
 }
 
-/// One endpoint's health as a reader sees it, the stored record plus the facts that
-/// depend on the current time and on this run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthEntry {
-    /// The canonical URL this record is keyed on.
     pub url: String,
     pub class: HealthClass,
-    /// Whether an outcome reached this endpoint in this run. An untouched restored record
-    /// is already aged but keeps its old timestamps, so writing it back would have the
-    /// next restore age it twice.
+    /// A restored record is aged but keeps its timestamps, so writing it back untouched
+    /// would age it twice.
     pub is_touched: bool,
     pub health: EndpointHealth,
 }
@@ -89,15 +72,10 @@ pub struct HealthEntry {
 #[derive(Debug, Default)]
 struct Record {
     health: EndpointHealth,
-    /// On the clock's monotonic scale, so it means nothing outside this run and is never
-    /// written out.
     quarantine_until_millis: Option<u64>,
-    /// Set by an outcome and never by a restore.
     is_touched: bool,
 }
 
-/// Records endpoint outcomes. Pools rank on it, and the shell persists and restores it
-/// across runs.
 #[derive(Debug)]
 pub struct HealthTracker {
     clock: Arc<dyn Clock>,
@@ -113,20 +91,18 @@ impl HealthTracker {
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let observed_millis = duration_millis(latency);
         self.update(endpoint, |record| {
-            let score = i64::from(record.health.score_permille);
-            record.health.score_permille = clamp_permille(ewma(score, FULL_PERMILLE));
-            record.health.successes = record.health.successes.saturating_add(1);
+            let score = u64::from(record.health.score_permille);
+            record.health.score_permille = clamp_permille(ewma(score, u64::from(FULL_PERMILLE)));
+            record.health.successes += 1;
             record.health.consecutive_failures = 0;
             record.health.last_success_unix_secs = Some(now_unix_secs);
             record.health.last_error = None;
-            record.health.latency_ms = Some(match record.health.latency_ms {
-                None => observed_millis,
-                Some(previous_millis) => {
-                    let previous = i64::try_from(previous_millis).unwrap_or(i64::MAX);
-                    let observed = i64::try_from(observed_millis).unwrap_or(i64::MAX);
-                    u64::try_from(ewma(previous, observed).max(0)).unwrap_or(0)
-                }
-            });
+            record.health.latency_ms = Some(
+                record
+                    .health
+                    .latency_ms
+                    .map_or(observed_millis, |previous| ewma(previous, observed_millis)),
+            );
             record.quarantine_until_millis = None;
         });
     }
@@ -143,21 +119,20 @@ impl HealthTracker {
             "endpoint failure"
         );
         self.update(endpoint, |record| {
-            let score = i64::from(record.health.score_permille);
+            let score = u64::from(record.health.score_permille);
             record.health.score_permille = clamp_permille(ewma(score, 0));
-            record.health.failures = record.health.failures.saturating_add(1);
+            record.health.failures += 1;
+            // A restored count can already be at the maximum.
             record.health.consecutive_failures =
                 record.health.consecutive_failures.saturating_add(1);
             record.health.last_failure_unix_secs = Some(now_unix_secs);
             record.health.last_error = Some(message);
             if record.health.consecutive_failures >= QUARANTINE_AFTER_FAILURES {
-                let window_millis = duration_millis(QUARANTINE_FOR);
-                record.quarantine_until_millis = Some(now_millis.saturating_add(window_millis));
+                record.quarantine_until_millis = Some(now_millis + duration_millis(QUARANTINE_FOR));
             }
         });
     }
 
-    /// Applies one outcome and logs the endpoint's class if it changed.
     fn update(&self, endpoint: &Endpoint, change: impl FnOnce(&mut Record)) {
         let (before, after) = {
             let mut records = self.records.lock();
@@ -182,14 +157,12 @@ impl HealthTracker {
         }
     }
 
-    /// One endpoint's health as of now.
     #[cfg(any(test, feature = "test-util"))]
     pub fn entry(&self, chain: ChainId, url: &str) -> HealthEntry {
         let records = self.records.lock();
         self.entry_of(url, records.get(&chain).and_then(|urls| urls.get(url)))
     }
 
-    /// The key pools sort on, class first and then latency tier.
     pub(crate) fn rank(&self, chain: ChainId, url: &str) -> (HealthClass, u8) {
         let records = self.records.lock();
         records.get(&chain).and_then(|urls| urls.get(url)).map_or_else(
@@ -198,7 +171,6 @@ impl HealthTracker {
         )
     }
 
-    /// Every recorded endpoint of one chain, ordered by canonical URL.
     pub fn snapshot(&self, chain: ChainId) -> Vec<HealthEntry> {
         let mut rows: Vec<HealthEntry> = self
             .records
@@ -212,9 +184,6 @@ impl HealthTracker {
         rows
     }
 
-    /// Seeds a record read back from the database, aged by how long ago the endpoint was
-    /// last heard from. A quarantine is never restored, because it's a judgment about one
-    /// run.
     pub fn restore(&self, chain: ChainId, url: impl Into<String>, health: EndpointHealth) {
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let age_secs =
@@ -231,7 +200,7 @@ impl HealthTracker {
             url: url.to_owned(),
             class: record.map_or(HealthClass::Unknown, |record| self.class_of(record)),
             is_touched: record.is_some_and(|record| record.is_touched),
-            health: record.map(|record| record.health.clone()).unwrap_or_default(),
+            health: record.map_or_default(|record| record.health.clone()),
         }
     }
 
@@ -239,7 +208,7 @@ impl HealthTracker {
         if record.quarantine_until_millis.is_some_and(|until| self.clock.elapsed_millis() < until) {
             return HealthClass::Quarantined;
         }
-        if samples(&record.health) == 0 {
+        if record.health.successes == 0 && record.health.failures == 0 {
             return HealthClass::Unknown;
         }
         if record.health.score_permille >= HEALTHY_MIN_PERMILLE {
@@ -250,17 +219,14 @@ impl HealthTracker {
     }
 }
 
-fn ewma(current: i64, target: i64) -> i64 {
-    let step = target
-        .saturating_sub(current)
-        .saturating_mul(i64::from(ALPHA_PERMILLE))
-        .checked_div(FULL_PERMILLE)
-        .unwrap_or(0);
-    current.saturating_add(step)
+fn ewma(current: u64, target: u64) -> u64 {
+    let (current, target) = (i128::from(current), i128::from(target));
+    let step = (target - current) * i128::from(ALPHA_PERMILLE) / i128::from(FULL_PERMILLE);
+    u64::try_from(current + step).expect("lies between current and target")
 }
 
-fn clamp_permille(value: i64) -> u16 {
-    u16::try_from(value.clamp(0, FULL_PERMILLE)).unwrap_or(0)
+fn clamp_permille(value: u64) -> u16 {
+    u16::try_from(value.min(u64::from(FULL_PERMILLE))).expect("a full score fits")
 }
 
 #[cfg(test)]

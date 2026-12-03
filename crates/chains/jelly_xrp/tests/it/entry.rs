@@ -20,13 +20,13 @@ struct Derived {
     address: String,
 }
 
-fn vectors() -> Result<Vectors, serde_json::Error> {
-    serde_json::from_str(include_str!("../vectors/addresses.json"))
+fn vectors() -> Vectors {
+    serde_json::from_str(include_str!("../vectors/addresses.json")).expect("the vectors parse")
 }
 
 #[test]
 fn derived_keys_match_the_published_addresses_and_secrets_at_the_default_path() {
-    let suite = vectors().unwrap();
+    let suite = vectors();
     let seed = Seed::from_bytes(&hex::decode(&suite.seed).unwrap()).unwrap();
     for row in &suite.derived {
         let material =
@@ -37,13 +37,12 @@ fn derived_keys_match_the_published_addresses_and_secrets_at_the_default_path() 
         assert_eq!(ENTRY.address(&material, None).unwrap(), row.address, "{}", row.path);
         assert_eq!(ENTRY.export_key(&material).unwrap().as_str(), row.secret, "{}", row.path);
     }
-    let first = suite.derived.first().unwrap();
-    assert_eq!(SPEC.default_path.replace("{index}", "0"), first.path);
+    assert_eq!(SPEC.default_path.replace("{index}", "0"), suite.derived[0].path);
 }
 
 #[test]
 fn an_exported_key_imports_to_the_same_address_with_or_without_a_prefix() {
-    for row in vectors().unwrap().derived {
+    for row in vectors().derived {
         for input in [row.secret.clone(), format!(" 0x{} ", row.secret.to_uppercase())] {
             assert_eq!(ENTRY.recognize_key(&input), Some("32-byte hex key"));
             let imported = ENTRY.import_key(&input, None).unwrap();
@@ -110,5 +109,5 @@ fn the_shipped_endpoints_belong_to_this_chain_and_its_transports() {
         let transport = endpoint["transport"].as_str().unwrap();
         assert!(SPEC.transports.iter().any(|known| known.as_str() == transport), "{transport}");
     }
-    assert_eq!(SPEC.transports.first(), Some(&SPEC.primary_transport));
+    assert_eq!(SPEC.transports[0], SPEC.primary_transport);
 }

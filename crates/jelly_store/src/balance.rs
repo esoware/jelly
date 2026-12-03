@@ -17,8 +17,7 @@ statements! {
          ON CONFLICT (address_id, asset) DO UPDATE SET \
            amount = excluded.amount, updated_at = excluded.updated_at";
 
-    /// Driven from the address side, so the unique address index supplies the order and
-    /// each address's balances are one seek.
+    /// Driving from `addresses` lets the unique address index supply the order.
     LIST =
         "SELECT a.id AS address_id, b.asset AS asset, b.amount AS amount \
          FROM addresses a JOIN balances b ON b.address_id = a.id \
@@ -31,7 +30,6 @@ statements! {
          WHERE a.wallet_id = ?1";
 }
 
-/// One address's balance in one asset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BalanceRow {
     pub address_id: i64,
@@ -61,8 +59,7 @@ impl Reader<'_> {
         sql::all(self.connection(), LIST, params![wallet_id], map)
     }
 
-    /// Sums in Rust because `SQLite` has no integer wide enough for these amounts. An
-    /// overflow is an error, not a wrapped value.
+    /// Sums in Rust because `SQLite` has no integer wide enough for these amounts.
     pub(crate) fn balance_totals(&self, wallet_id: i64) -> Result<Vec<AssetTotal>, StoreError> {
         let rows = sql::all(self.connection(), TOTALS, params![wallet_id], |row| {
             Ok((codec::wire(row, ASSET, AssetId::parse_key)?, codec::amount(row, AMOUNT)?))

@@ -10,14 +10,12 @@ use jelly_net::{Endpoint, Network, ProbeReport};
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: ChainId::Arbitrum,
-    // Ethereum's coin type, as in MetaMask and Trust Wallet, so a seed has the same
-    // address on both networks.
     slip44: 60,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/60'/0'/0/{index}",
     script_kinds: &[],
     default_script: None,
-    // The sequencer's blocks stand unless it fails to post a batch to Ethereum.
+    // A sequencer block stands unless its batch fails to post to Ethereum.
     settled_confirmations: 1,
     poll_secs: 8,
     fee_rate_unit: None,
@@ -45,9 +43,7 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 42_161,
     request_timeout: Duration::from_secs(10),
-    // Each issuer's own deployment: Ethena's ENA, Tether's USDT0 and XAUt0, Circle's
-    // USDC, Paxos's PYUSD and USDG, and Sky's USDS. The bridged USDC.e is left out.
-    // LINK and WETH are the canonical bridge's, and ARB is issued here.
+    // Issuer deployments, not the bridged USDC.e. LINK and WETH are the canonical bridge's.
     tokens: &[
         TokenId::LinkArbitrum,
         TokenId::WethArbitrum,
@@ -62,18 +58,16 @@ pub const PARAMS: EvmParams = EvmParams {
     ],
     token_standard: "ERC-20",
     block_millis: 250,
-    // A pass per block would be wasteful at this pace.
     watch_floor: Duration::from_secs(6),
-    // The sequencer ignores tips, so the history is only read for the next base fee.
     fee_history_blocks: 20,
+    // The sequencer ignores tips.
     min_priority_fee_wei: 0,
     max_priority_fee_wei: None,
-    // Five seconds, to cover a public node behind the one that reported the tip.
+    // Covers a public node lagging the one that reported the tip.
     confirmations_target: 20,
-    // Under four hours. The shipped endpoints that serve old logs accept it, and the
-    // window shrinks for a gateway that routes to a node with a narrower cap.
+    // The shipped endpoints that serve old logs accept this width.
     log_window_blocks: 50_000,
-    // WETH logged its first transfers in block 56, so the backfill runs back to genesis.
+    // WETH's first transfers are in block 56.
     backfill_floor: 0,
     has_native_transfer_logs: false,
     has_l1_data_fee: false,

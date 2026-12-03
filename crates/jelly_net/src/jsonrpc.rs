@@ -11,15 +11,12 @@ use crate::pool::Outcome;
 
 const TARGET: &str = "jelly::net::jsonrpc";
 
-/// A JSON-RPC 2.0 request, serialized once and reused for every attempt of a walk.
 #[derive(Debug, Clone)]
 pub struct JsonRpcRequest {
     id: u64,
     text: Arc<str>,
 }
 
-/// Requests joined into one batch document. It keeps their ids, so the answers are
-/// matched against the requests that were actually sent.
 #[derive(Debug, Clone)]
 pub struct JsonRpcBatch {
     ids: Arc<[u64]>,
@@ -35,8 +32,6 @@ struct RequestBody<'a, P> {
 }
 
 impl JsonRpcRequest {
-    /// `params` is any serializable value, so a call site never builds a
-    /// `serde_json::Value`.
     pub fn new<P: Serialize>(id: u64, method: &str, params: &P) -> Result<Self, NetError> {
         let text = serde_json::to_string(&RequestBody { jsonrpc: "2.0", id, method, params })
             .map_err(|source| {
@@ -51,11 +46,9 @@ impl JsonRpcRequest {
 }
 
 impl JsonRpcBatch {
-    /// Joins pre-serialized requests into one batch document.
     pub fn new(requests: &[JsonRpcRequest]) -> Self {
-        let width =
-            requests.iter().map(|request| request.as_str().len().saturating_add(1)).sum::<usize>();
-        let mut text = String::with_capacity(width.saturating_add(2));
+        let width = requests.iter().map(|request| request.as_str().len() + 1).sum::<usize>();
+        let mut text = String::with_capacity(width + 2);
         text.push('[');
         for (index, request) in requests.iter().enumerate() {
             if index > 0 {
@@ -76,8 +69,7 @@ impl JsonRpcBatch {
     }
 }
 
-/// One error member as the server sent it, an object from most providers and a bare
-/// string from some.
+/// Some providers send a bare string.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum JsonRpcError {
@@ -86,7 +78,6 @@ pub enum JsonRpcError {
 }
 
 impl JsonRpcError {
-    /// A bare string carries no code, so it reads as 0.
     pub const fn code(&self) -> i64 {
         match *self {
             Self::Object { code, .. } => code,
@@ -110,10 +101,6 @@ impl JsonRpcError {
     }
 }
 
-/// Responses and server pushes share this shape, and a push carries no `id`.
-///
-/// `R` is a `&RawValue` borrowed from an HTTP body, or a `Box<RawValue>` for a message
-/// read off a socket, which doesn't outlive the read.
 #[derive(Debug, Deserialize)]
 #[serde(bound(deserialize = "R: Deserialize<'de>"))]
 pub struct JsonRpcResponse<R> {
@@ -123,11 +110,8 @@ pub struct JsonRpcResponse<R> {
     pub error: Option<JsonRpcError>,
 }
 
-/// Keeps a `result` of `null` distinct from an absent one.
-///
-/// A null result is an answer, as when `eth_getTransactionReceipt` reports a transaction
-/// not yet mined. `Option`'s own deserializer would fold it into the same `None` as a
-/// missing member, so the raw token is kept for the caller to decode into its own `Option`.
+/// serde's `Option` folds `null` into `None`, but a null result is an answer, as from
+/// `eth_getTransactionReceipt` for a pending transaction.
 fn present_result<'de, D, R>(deserializer: D) -> Result<Option<R>, D::Error>
 where
     D: Deserializer<'de>,
@@ -136,8 +120,7 @@ where
     R::deserialize(deserializer).map(Some)
 }
 
-/// An answer that doesn't parse. It's logged by position, because serde's message
-/// quotes the answer back.
+/// Logs by position, because serde's message quotes the answer.
 fn unparsed(label: &EndpointLabel, source: &serde_json::Error, detail: &'static str) -> NetError {
     tracing::debug!(
         target: TARGET,
@@ -151,7 +134,6 @@ fn unparsed(label: &EndpointLabel, source: &serde_json::Error, detail: &'static 
     NetError::protocol(label, detail)
 }
 
-/// Decodes a single response straight into `T`.
 pub fn json_rpc_decode<T: DeserializeOwned>(
     label: &EndpointLabel,
     body: &str,
@@ -161,7 +143,6 @@ pub fn json_rpc_decode<T: DeserializeOwned>(
     decode_result(label, envelope_result(label, envelope)?)
 }
 
-/// Decodes a `result` member, still unparsed, into the caller's own type.
 pub(crate) fn decode_result<T: DeserializeOwned>(
     label: &EndpointLabel,
     raw: &RawValue,
@@ -171,10 +152,6 @@ pub(crate) fn decode_result<T: DeserializeOwned>(
     })
 }
 
-/// The `result` members of a batch response, reordered to match `request_ids`.
-///
-/// Every element is placed by its id, so a server that reorders, repeats, or drops
-/// answers can't have one read against the wrong request.
 pub(crate) fn json_rpc_decode_batch<'a>(
     label: &EndpointLabel,
     body: &'a str,
@@ -212,7 +189,6 @@ pub(crate) fn json_rpc_decode_batch<'a>(
         .ok_or_else(|| NetError::protocol(label, "batch is missing an element"))
 }
 
-/// The answer one response carries, its `result` or its error.
 pub(crate) fn envelope_result<R>(
     label: &EndpointLabel,
     envelope: JsonRpcResponse<R>,
@@ -225,11 +201,6 @@ pub(crate) fn envelope_result<R>(
         .ok_or_else(|| NetError::protocol(label, "response has neither result nor error"))
 }
 
-/// What a failover walk does with a JSON-RPC error code.
-///
-/// Every endpoint refuses a malformed or unsupported request alike, so rotating would
-/// only hide the cause. This reads only the codes JSON-RPC 2.0 defines, and a chain adds
-/// its own nodes' final codes.
 pub const fn json_rpc_outcome(code: i64) -> Outcome {
     match code {
         -32700 | -32600 | -32601 | -32602 => Outcome::Fail,
@@ -254,8 +225,8 @@ mod tests {
     fn a_batch_is_reordered_by_id() {
         let body = r#"[{"jsonrpc":"2.0","id":2,"result":22},{"jsonrpc":"2.0","id":1,"result":11}]"#;
         let answers = json_rpc_decode_batch(&label(), body, &[1, 2]).expect("two answers");
-        assert_eq!(answers.first().map(|raw| raw.get()), Some("11"));
-        assert_eq!(answers.get(1).map(|raw| raw.get()), Some("22"));
+        assert_eq!(answers[0].get(), "11");
+        assert_eq!(answers[1].get(), "22");
     }
 
     #[test]
@@ -281,14 +252,12 @@ mod tests {
 
     #[test]
     fn a_null_result_is_an_answer_and_not_a_missing_member() {
-        // `eth_getTransactionReceipt` answers null for a transaction not yet mined, so a
-        // caller must be able to read one into its own `Option`.
         let body = r#"{"jsonrpc":"2.0","id":1,"result":null}"#;
         assert_eq!(json_rpc_decode::<Option<Tip>>(&label(), body).expect("a decoded null"), None);
 
         let batch = r#"[{"jsonrpc":"2.0","id":1,"result":null}]"#;
         let answers = json_rpc_decode_batch(&label(), batch, &[1]).expect("one answer");
-        assert_eq!(answers.first().map(|raw| raw.get()), Some("null"));
+        assert_eq!(answers[0].get(), "null");
     }
 
     #[test]

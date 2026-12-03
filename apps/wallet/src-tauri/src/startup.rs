@@ -11,12 +11,10 @@ use crate::{event, log, window};
 
 const TARGET: &str = "jelly::app::startup";
 
-/// Under the platform's local, non-roaming application data directory. The database and
-/// its write-ahead log must stay off a roaming profile.
+/// Under the local, non-roaming app data directory, since the database and its WAL must
+/// stay off a roaming profile.
 const DATA_DIR: &str = "Jelly";
 
-/// Starts services in the background so the window can open first. Engine commands wait for
-/// startup.
 pub(crate) fn install(app: &App) -> Result<(), AppError> {
     let data_dir = app
         .path()
@@ -53,8 +51,8 @@ pub(crate) fn install(app: &App) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Stops services on the exit event while the runtime still exists. A startup still
-/// running is stopped first, so it can't leave services running after exit.
+/// Runs on the exit event while the runtime still exists. Stops startup first, so it can't
+/// leave services running.
 pub(crate) fn shutdown(handle: &AppHandle) {
     let state = handle.state::<AppState>();
     async_runtime::block_on(async {

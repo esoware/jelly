@@ -18,15 +18,14 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
-/// A self-signed X.509 version 1 certificate and its P-256 key in PKCS #8.
+/// A self-signed X.509 version 1 certificate and its P-256 PKCS #8 key.
 ///
-/// Version 1 has no version field and no extensions. `openssl x509 -req` made
-/// certificates of this version before OpenSSL 3.0, and that is the command the
-/// `ElectrumX` setup guide gives for a server's own certificate.
+/// The `ElectrumX` setup guide uses `openssl x509 -req`, which made version 1 certificates
+/// before OpenSSL 3.0.
 const V1_CERTIFICATE: &[u8] = include_bytes!("../fixtures/v1_self_signed.der");
 const V1_KEY: &[u8] = include_bytes!("../fixtures/v1_self_signed.key.der");
 
-/// A P-256 key in PKCS #8 that the version 1 certificate doesn't hold.
+/// A P-256 PKCS #8 key the certificate doesn't hold.
 const OTHER_KEY: &[u8] = include_bytes!("../fixtures/other_p256.key.der");
 
 #[derive(Debug)]
@@ -38,19 +37,16 @@ impl ResolvesServerCert for OneCertificate {
     }
 }
 
-/// A loopback TLS server that presents the version 1 certificate to one client, signs its
-/// handshake with `key`, speaks only `versions`, and writes a line once the handshake
-/// completes.
 async fn signing_server(
     key: &[u8],
     versions: &[&'static SupportedProtocolVersion],
 ) -> io::Result<(u16, JoinHandle<io::Result<()>>)> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec()));
-    let signing = ring::sign::any_supported_type(&key).map_err(io::Error::other)?;
+    let signing = ring::sign::any_supported_type(&key).expect("a p-256 key");
     let certified = CertifiedKey::new(vec![CertificateDer::from(V1_CERTIFICATE.to_vec())], signing);
     let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_protocol_versions(versions)
-        .map_err(io::Error::other)?
+        .expect("ring speaks every version")
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(OneCertificate(Arc::new(certified))));
     let acceptor = TlsAcceptor::from(Arc::new(config));
@@ -64,23 +60,20 @@ async fn signing_server(
     Ok((port, server))
 }
 
-/// Connects a pinned dialer with an empty pin store to the loopback `port`.
 async fn first_use(port: u16) -> Result<(), NetError> {
     let pins: Arc<dyn PinStore> = Arc::new(MemoryPinStore::new());
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-    let dialer = Dialer::pinned(pins, clock, ChainId::Bitcoin, None, Duration::from_secs(5))?;
+    let dialer = Dialer::pinned(pins, clock, ChainId::Bitcoin, None, Duration::from_secs(5))
+        .expect("a pinned dialer");
     let endpoint = Endpoint::parse(
         ChainId::Bitcoin,
         Transport::ElectrumSsl,
         &format!("ssl://127.0.0.1:{port}"),
-    )?;
+    )
+    .expect("a loopback electrum endpoint");
     dialer.connect(&endpoint).await.map(drop)
 }
 
-/// A self-signed version 1 certificate is trusted on first use like any other.
-///
-/// The pin is taken from the key whether or not the certificate carries a version field,
-/// so a server whose self-signed certificate is version 1 must be reachable as well.
 #[tokio::test]
 async fn a_self_signed_version_1_certificate_is_trusted_on_first_use() {
     let (port, server) =
@@ -96,8 +89,6 @@ async fn a_self_signed_version_1_certificate_is_trusted_on_first_use() {
     );
 }
 
-/// TLS 1.2 checks the handshake signature on a path of its own, which takes a version 1
-/// certificate too.
 #[tokio::test]
 async fn a_self_signed_version_1_certificate_completes_a_tls_1_2_handshake() {
     let (port, server) = signing_server(V1_KEY, &[&TLS12]).await.expect("a loopback tls server");
@@ -108,8 +99,6 @@ async fn a_self_signed_version_1_certificate_completes_a_tls_1_2_handshake() {
     assert!(connected.is_ok(), "{connected:?}");
 }
 
-/// The pin trusts the certificate's key, so a handshake signed by any other key is
-/// refused on either version.
 #[tokio::test]
 async fn a_handshake_signed_by_a_key_the_certificate_does_not_hold_is_refused() {
     for version in [&TLS12, &TLS13] {

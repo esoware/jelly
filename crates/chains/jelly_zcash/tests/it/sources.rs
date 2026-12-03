@@ -1,4 +1,3 @@
-use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -8,7 +7,7 @@ use jelly_core::{
     test_util::{RefusingCursorStore, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
-use jelly_zcash::{ENTRY, ZcashAdapter, ZcashError};
+use jelly_zcash::{ENTRY, ZcashAdapter};
 use serde_json::json;
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::BranchId;
@@ -19,29 +18,29 @@ use super::common::{CHAIN, HEIGHT, Node, OWNER, document, key, request, transact
 const SECOND_ID: i64 = 2;
 const SECOND_COIN_ZAT: u64 = 300_000;
 
-fn second_key() -> Result<KeyMaterial, ZcashError> {
-    Ok(Secp256k1Key::from_secret_bytes(&[9; 32])?.key_material())
+fn second_key() -> KeyMaterial {
+    Secp256k1Key::from_secret_bytes(&[9; 32]).expect("nine is a scalar").key_material()
 }
 
-/// The owner, address 1, holding its 1,000,000 zatoshi coin, and a second watched address
-/// holding 300,000.
-async fn two_sources() -> Result<(Arc<Node>, ZcashAdapter, String), Box<dyn Error>> {
-    let node = Node::new()?;
-    let second = ENTRY.address(&second_key()?, Some(ScriptKind::P2pkh))?;
-    let coin = transaction(OutPoint::new([43; 32], 0), &second, SECOND_COIN_ZAT)?;
+async fn two_sources() -> (Arc<Node>, ZcashAdapter, String) {
+    let node = Node::new();
+    let second =
+        ENTRY.address(&second_key(), Some(ScriptKind::P2pkh)).expect("the key has an address");
+    let coin = transaction(OutPoint::new([43; 32], 0), &second, SECOND_COIN_ZAT);
     let txid = coin.txid().to_string();
     {
         let mut state = node.state.lock();
-        state.transactions.insert(txid.clone(), document(&coin, Some(HEIGHT))?);
+        state.transactions.insert(txid.clone(), document(&coin, Some(HEIGHT)));
         state
             .address_coins
             .insert(second.clone(), json!([{"txid":txid,"vout":0,"value":"300000"}]));
     }
-    let adapter = node.adapter().await?;
+    let adapter = node.adapter().await;
     adapter
         .set_watch_set(&[watched(), WatchedAddressBuilder::new(SECOND_ID, CHAIN, &second).build()])
-        .await?;
-    Ok((node, adapter, second))
+        .await
+        .expect("both addresses are watchable");
+    (node, adapter, second)
 }
 
 fn pooled(sources: &[i64], amount_zat: u128) -> TxRequest {
@@ -52,19 +51,16 @@ fn pooled(sources: &[i64], amount_zat: u128) -> TxRequest {
     }
 }
 
-/// Neither coin alone pays, so the payment spends both, each signed by the key of the
-/// address that holds it, returns its change to the first source, and is reserved
-/// under both before it is broadcast.
 #[tokio::test]
 async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
-    let (node, adapter, second) = two_sources().await.unwrap();
+    let (node, adapter, second) = two_sources().await;
     let request = pooled(&[1, SECOND_ID], 1_200_000);
     assert_eq!(adapter.quote_fee(&request).await.unwrap().fee.base_units(), 10_000);
     let unsigned = adapter.build_tx(&request).await.unwrap();
     assert_eq!(unsigned.preview.from, [OWNER.to_owned(), second.clone()]);
     assert_eq!(unsigned.preview.amount.base_units(), 1_200_000);
 
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap(), second_key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key(), second_key()]).unwrap();
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     let bundle = decoded.transparent_bundle().unwrap();
     assert_eq!(bundle.vin.len(), 2);
@@ -72,7 +68,7 @@ async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
     let owner_script = ENTRY.codec().script_pubkey(OWNER).unwrap();
     assert_eq!(bundle.vout[1].script_pubkey().0.0, owner_script, "change goes to the first");
 
-    let swapped = adapter.sign_tx(&unsigned, &[second_key().unwrap(), key().unwrap()]);
+    let swapped = adapter.sign_tx(&unsigned, &[second_key(), key()]);
     assert!(matches!(swapped, Err(ChainError::InvalidInput(..))), "{swapped:?}");
 
     assert_eq!(adapter.broadcast(&signed).await.unwrap(), signed.txid);
@@ -90,14 +86,12 @@ async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
     assert!(matches!(again, ChainError::InsufficientFunds { .. }), "{again:?}");
 }
 
-/// The first source receives the change even when the selection needed none of its
-/// coins, and it then signs nothing.
 #[tokio::test]
 async fn a_first_source_with_no_coin_spent_still_receives_the_change() {
-    let (_node, adapter, second) = two_sources().await.unwrap();
+    let (_node, adapter, second) = two_sources().await;
     let unsigned = adapter.build_tx(&pooled(&[SECOND_ID, 1], 500_000)).await.unwrap();
     assert_eq!(unsigned.preview.from, [second.clone(), OWNER.to_owned()]);
-    let signed = adapter.sign_tx(&unsigned, &[second_key().unwrap(), key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[second_key(), key()]).unwrap();
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     let bundle = decoded.transparent_bundle().unwrap();
     assert_eq!(bundle.vin.len(), 1);
@@ -108,7 +102,7 @@ async fn a_first_source_with_no_coin_spent_still_receives_the_change() {
 
 #[tokio::test]
 async fn a_send_max_spends_every_source() {
-    let (_node, adapter, _second) = two_sources().await.unwrap();
+    let (_node, adapter, _second) = two_sources().await;
     let request =
         TxRequest { from_address_ids: vec![1, SECOND_ID], amount: SendAmount::Max, ..request() };
     let quote = adapter.quote_fee(&request).await.unwrap();
@@ -117,7 +111,7 @@ async fn a_send_max_spends_every_source() {
 
 #[tokio::test]
 async fn a_failed_send_write_leaves_every_source_releasable() {
-    let (node, _, second) = two_sources().await.unwrap();
+    let (node, _, second) = two_sources().await;
     let cursors = Arc::new(RefusingCursorStore::default());
     let adapter = node.adapter_over(Arc::<RefusingCursorStore>::clone(&cursors));
     adapter
@@ -126,7 +120,7 @@ async fn a_failed_send_write_leaves_every_source_releasable() {
         .unwrap();
     let request = pooled(&[1, SECOND_ID], 1_200_000);
     let unsigned = adapter.build_tx(&request).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key().unwrap(), second_key().unwrap()]).unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key(), second_key()]).unwrap();
     cursors.reservation_refusal().store(true, Ordering::SeqCst);
     adapter.broadcast(&signed).await.unwrap_err();
     assert!(node.state.lock().submissions.is_empty());
@@ -137,7 +131,7 @@ async fn a_failed_send_write_leaves_every_source_releasable() {
 
 #[tokio::test]
 async fn a_payment_from_no_source_or_an_unwatched_one_is_refused() {
-    let (_node, adapter, _second) = two_sources().await.unwrap();
+    let (_node, adapter, _second) = two_sources().await;
     for sources in [&[][..], &[1, 99][..]] {
         let error = adapter.quote_fee(&pooled(sources, 500_000)).await.unwrap_err();
         assert!(matches!(error, ChainError::InvalidInput(..)), "{sources:?}: {error:?}");

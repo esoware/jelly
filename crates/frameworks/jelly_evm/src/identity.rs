@@ -8,7 +8,6 @@ use jelly_net::{
 use crate::method::Method;
 use crate::params::EvmParams;
 
-/// A JSON-RPC node must answer `eth_chainId` with the network's own id.
 #[async_trait]
 impl IdentityCheck<HttpEndpoint> for EvmParams {
     async fn identify(
@@ -22,8 +21,6 @@ impl IdentityCheck<HttpEndpoint> for EvmParams {
     }
 }
 
-/// The same question over the socket, so a pool never waits on pushes from a host
-/// that serves another network.
 #[async_trait]
 impl IdentityCheck<WsClient> for EvmParams {
     async fn identify(
@@ -101,8 +98,6 @@ mod tests {
         }
     }
 
-    /// The probe runs the check the websocket pool is built with, so a socket on
-    /// another network is reported rather than admitted.
     #[tokio::test]
     async fn a_websocket_probe_asks_for_the_chain_id_over_the_socket() {
         let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());

@@ -6,28 +6,22 @@ use serde::Deserialize;
 
 use crate::error::EvmError;
 
-/// A transfer history service.
-///
-/// Without one, sync reads `eth_getLogs`, and native transfers show up only as
-/// balance changes unless the network logs them.
+/// Without one, sync reads `eth_getLogs`, and native transfers show up only as balance
+/// changes unless the network logs them.
 #[async_trait]
 pub trait HistoryApi: Send + Sync + fmt::Debug {
-    /// Normal transactions sent from or to `address`, at or after `start_block`.
     async fn native(
         &self,
         address: Address,
         start_block: u64,
     ) -> Result<HistoryPage<NativeRow>, EvmError>;
 
-    /// Token transfers of `address` at or after `start_block`.
     async fn tokens(
         &self,
         address: Address,
         start_block: u64,
     ) -> Result<HistoryPage<TokenRow>, EvmError>;
 
-    /// Native coin that contract calls moved to or from `address`, at or after
-    /// `start_block`.
     async fn internal(
         &self,
         address: Address,
@@ -50,14 +44,12 @@ impl<T> HistoryPage<T> {
         &self.rows
     }
 
-    /// True when the service stopped short of the whole history, so the cursor
-    /// can only advance as far as the rows reach.
+    /// Set when the service stopped short, so the cursor advances only as far as the
+    /// rows reach.
     pub const fn is_truncated(&self) -> bool {
         self.is_truncated
     }
 
-    /// Derived from the rows, so every [`HistoryApi`] reports the same resume
-    /// block for the same rows.
     pub(crate) fn highest_block(&self) -> Option<u64>
     where
         T: HistoryRow,
@@ -70,8 +62,6 @@ pub(crate) trait HistoryRow {
     fn block(&self) -> u64;
 }
 
-/// One normal (externally sent) transaction as `txlist` reports it, including
-/// zero-value contract calls. Numbers arrive as decimal strings.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeRow {
@@ -81,7 +71,6 @@ pub struct NativeRow {
     pub timestamp: i64,
     pub hash: B256,
     pub from: Address,
-    /// Absent on a contract creation, which pays nobody.
     #[serde(default, deserialize_with = "text::address")]
     pub to: Option<Address>,
     #[serde(deserialize_with = "text::decimal")]
@@ -90,7 +79,6 @@ pub struct NativeRow {
     pub gas_used: Option<u64>,
     #[serde(default, deserialize_with = "text::optional_decimal")]
     pub gas_price: Option<u128>,
-    /// `1` when execution failed.
     #[serde(rename = "isError", default, deserialize_with = "text::flag")]
     pub is_failed: bool,
 }
@@ -101,10 +89,7 @@ impl HistoryRow for NativeRow {
     }
 }
 
-/// One token transfer as the `tokentx` action reports it.
-///
-/// `tokenDecimal` is ignored, because decimals come from the compiled-in
-/// registry.
+/// `tokenDecimal` is ignored, because decimals come from the compiled-in registry.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenRow {
@@ -130,10 +115,6 @@ impl HistoryRow for TokenRow {
     }
 }
 
-/// One call inside a transaction as the `txlistinternal` action reports it.
-///
-/// It carries no fee. Only the transaction's sender pays gas, and that's on the
-/// transaction's own row.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InternalRow {
@@ -141,18 +122,16 @@ pub struct InternalRow {
     pub block_number: u64,
     #[serde(rename = "timeStamp", deserialize_with = "text::decimal")]
     pub timestamp: i64,
-    /// The hash of the transaction the call ran in.
     pub hash: B256,
     pub from: Address,
-    /// Absent when the call created a contract.
     #[serde(default, deserialize_with = "text::address")]
     pub to: Option<Address>,
     #[serde(deserialize_with = "text::decimal")]
     pub value: u128,
     #[serde(rename = "isError", default, deserialize_with = "text::flag")]
     pub is_failed: bool,
-    /// A delegate call, a static call or a call code runs in its caller's own
-    /// context and moves no coin, whatever value the row reports.
+    /// A delegate call, static call or call code moves no coin, whatever value the row
+    /// reports.
     #[serde(rename = "type", default, deserialize_with = "text::context_call")]
     pub is_context_call: bool,
 }
@@ -163,7 +142,6 @@ impl HistoryRow for InternalRow {
     }
 }
 
-/// Deserializers for the string-encoded fields the service sends.
 mod text {
     use std::str::FromStr;
 
@@ -200,7 +178,6 @@ mod text {
             .any(|call| kind.eq_ignore_ascii_case(call)))
     }
 
-    /// An empty address member means there was no recipient.
     pub(super) fn address<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Address>, D::Error> {

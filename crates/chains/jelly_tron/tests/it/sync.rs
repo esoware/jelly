@@ -26,10 +26,10 @@ use crate::common::{
 #[tokio::test]
 async fn a_pass_reports_every_balance_and_the_tip() {
     let fake = quiet_history(&balances_only(OWNER));
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let sink = FakeEventSink::new();
 
-    let progress = pass(&harness, &sink).await.unwrap();
+    let progress = pass(&harness, &sink).await;
     assert_eq!(progress.chain(), ChainId::Tron);
     assert_eq!(progress.tip_height(), Some(85_304_913));
     assert!(progress.is_complete());
@@ -61,7 +61,7 @@ async fn a_recorded_mainnet_account_row_reports_its_recorded_balance() {
     harness.adapter.set_watch_set(&[watched(1, RECIPIENT)]).await.unwrap();
     let sink = FakeEventSink::new();
 
-    pass(&harness, &sink).await.unwrap();
+    pass(&harness, &sink).await;
     let seen = balances(&sink.drain());
     assert!(
         seen.contains(&(1, TRX, Amount::from_base_units(2_061_293_364_479_502))),
@@ -75,9 +75,9 @@ async fn native_history_classifies_direction_amount_and_fee() {
         .on(Route::NativeHistory, Answer::body(fixture!("native_page1")))
         .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
-    let harness = watching_owner(&fake, TronConfig::default()).await.unwrap();
+    let harness = watching_owner(&fake, TronConfig::default()).await;
     let sink = FakeEventSink::new();
-    pass(&harness, &sink).await.unwrap();
+    pass(&harness, &sink).await;
 
     let records = records(&sink.drain());
     assert_eq!(records.len(), 2, "both rows on the recorded page are transfers from this account");
@@ -107,7 +107,7 @@ async fn token_history_classifies_direction_amount_and_block() {
     let harness = Harness::new(&fake);
     harness.adapter.set_watch_set(&[watched(9, TOKEN_HISTORY)]).await.unwrap();
     let sink = FakeEventSink::new();
-    pass(&harness, &sink).await.unwrap();
+    pass(&harness, &sink).await;
 
     let records = records(&sink.drain());
     assert_eq!(records.len(), 3);
@@ -128,21 +128,20 @@ async fn a_forward_budget_that_ran_out_short_of_the_frontier_does_not_move_it() 
         .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
     let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
-    let harness = watching_owner(&fake, config).await.unwrap();
+    let harness = watching_owner(&fake, config).await;
     let sink = FakeEventSink::new();
-    pass(&harness, &sink).await.unwrap();
+    pass(&harness, &sink).await;
     assert_eq!(records(&sink.drain()).len(), 1);
 
-    // Two newer transactions arrive, and one page per pass can't reach the frontier.
-    // The fake answers the page the next pass resumes from with the same rows.
+    // The fake answers the resumed page with the same rows.
     fake.always(Route::NativeHistory, Answer::body(fixture!("native_page1")))
         .always(Route::Account, account(TRX_OWNER, 6_999_990));
     let second = FakeEventSink::new();
-    pass(&harness, &second).await.unwrap();
+    pass(&harness, &second).await;
     assert_eq!(records(&second.drain()).len(), 2);
 
     let third = FakeEventSink::new();
-    pass(&harness, &third).await.unwrap();
+    pass(&harness, &third).await;
     assert_eq!(
         records(&third.drain()).len(),
         2,
@@ -163,7 +162,7 @@ async fn an_airdropped_token_never_reaches_the_interface() {
     let harness = Harness::new(&fake);
     harness.adapter.set_watch_set(&[watched(9, TOKEN_HISTORY)]).await.unwrap();
     let sink = FakeEventSink::new();
-    pass(&harness, &sink).await.unwrap();
+    pass(&harness, &sink).await;
     assert!(records(&sink.drain()).is_empty());
 }
 
@@ -173,19 +172,17 @@ async fn the_forward_frontier_stops_at_the_last_transaction_this_wallet_reported
         .on(Route::NativeHistory, Answer::body(fixture!("native_page1")))
         .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
-    let harness = watching_owner(&fake, TronConfig::default()).await.unwrap();
+    let harness = watching_owner(&fake, TronConfig::default()).await;
 
     let first = FakeEventSink::new();
-    pass(&harness, &first).await.unwrap();
+    pass(&harness, &first).await;
     assert_eq!(records(&first.drain()).len(), 2);
 
-    // The sweep reads the newest page again and reports nothing, because the first
-    // row on it is the one the frontier names.
     fake.always(Route::NativeHistory, Answer::body(fixture!("native_page1")));
     harness.clock.advance(HISTORY_SWEEP);
     harness.fake.forget_calls();
     let second = FakeEventSink::new();
-    pass(&harness, &second).await.unwrap();
+    pass(&harness, &second).await;
     assert!(records(&second.drain()).is_empty(), "nothing new is nothing reported");
     assert_eq!(
         harness.fake.count(Route::NativeHistory),
@@ -202,10 +199,10 @@ async fn the_backfill_walks_older_pages_and_then_closes() {
         .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
     let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
-    let harness = watching_owner(&fake, config).await.unwrap();
+    let harness = watching_owner(&fake, config).await;
 
     let sink = FakeEventSink::new();
-    let progress = pass(&harness, &sink).await.unwrap();
+    let progress = pass(&harness, &sink).await;
     assert_eq!(records(&sink.drain()).len(), 3, "two rows from page one and one from page two");
     assert!(progress.synced_height().is_none(), "a history still filling in is not synced");
     assert!(
@@ -218,10 +215,8 @@ async fn the_backfill_walks_older_pages_and_then_closes() {
         "the walk was written out"
     );
 
-    // The backfill reaches the empty page and closes, and the token stream is
-    // already complete, so the address is synced.
     let sink = FakeEventSink::new();
-    let progress = pass(&harness, &sink).await.unwrap();
+    let progress = pass(&harness, &sink).await;
     assert_eq!(progress.synced_height(), Some(85_304_913));
     assert!(progress.is_complete());
 }
@@ -232,8 +227,8 @@ async fn an_empty_forward_page_ends_history_even_with_a_fingerprint() {
     for route in [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory] {
         fake.always(route, history_page(&[], Some("unused-next-page")));
     }
-    let harness = ready(&fake).await.unwrap();
-    let progress = pass(&harness, &FakeEventSink::new()).await.unwrap();
+    let harness = ready(&fake).await;
+    let progress = pass(&harness, &FakeEventSink::new()).await;
     assert_eq!(progress.synced_height(), Some(85_304_913));
     for route in [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory] {
         assert_eq!(fake.count(route), 1, "an empty page must not start backfill");
@@ -249,9 +244,9 @@ async fn an_empty_forward_page_ends_history_even_with_a_fingerprint() {
 #[tokio::test]
 async fn a_quiet_pass_writes_no_cursor_at_all() {
     let fake = quiet_history(&balances_only(OWNER));
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let sink = FakeEventSink::new();
-    pass(&harness, &sink).await.unwrap();
+    pass(&harness, &sink).await;
     let after_first = harness
         .cursors
         .load_scan(CursorScope::Address(1), ScanStream::TronTransfers)
@@ -260,7 +255,7 @@ async fn a_quiet_pass_writes_no_cursor_at_all() {
     assert!(after_first.is_some(), "the first pass records that both streams are complete");
     let advances = harness.cursors.advance_count();
 
-    pass(&harness, &sink).await.unwrap();
+    pass(&harness, &sink).await;
     assert_eq!(harness.cursors.advance_count(), advances, "a quiet pass writes nothing");
     assert_eq!(
         harness
@@ -291,21 +286,19 @@ async fn an_unreadable_stored_state_walks_the_address_again() {
         .unwrap();
     harness.adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await.unwrap();
     let sink = FakeEventSink::new();
-    pass(&harness, &sink).await.unwrap();
+    pass(&harness, &sink).await;
     assert_eq!(records(&sink.drain()).len(), 2, "a cache miss costs a rescan, not correctness");
 }
 
 #[tokio::test]
 async fn a_history_route_no_endpoint_serves_never_costs_a_balance() {
-    // A plain full node answers 404 for the /v1 routes. That says nothing about the
-    // wallet.
     let fake = balances_only(OWNER)
         .on(Route::NativeHistory, Answer::Status(404))
         .on(Route::TokenHistory, Answer::Status(404))
         .always(Route::InternalHistory, Answer::Status(404));
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let sink = FakeEventSink::new();
-    let progress = pass(&harness, &sink).await.unwrap();
+    let progress = pass(&harness, &sink).await;
 
     let events = sink.drain();
     assert_eq!(balances(&events).len(), 3, "every balance still reported");
@@ -327,7 +320,7 @@ async fn one_address_that_will_not_answer_does_not_abort_the_pass() {
     let harness = Harness::new(&fake);
     harness.adapter.set_watch_set(&[watched(1, OWNER), watched(4, TRX_OWNER)]).await.unwrap();
     let sink = FakeEventSink::new();
-    pass(&harness, &sink).await.unwrap();
+    pass(&harness, &sink).await;
 
     let events = sink.drain();
     assert!(
@@ -349,9 +342,9 @@ async fn a_token_that_will_not_answer_does_not_cost_the_coin() {
         usdt,
         Answer::Transport,
     );
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let sink = FakeEventSink::new();
-    pass(&harness, &sink).await.unwrap();
+    pass(&harness, &sink).await;
     let assets: Vec<AssetId> =
         balances(&sink.drain()).into_iter().map(|(_, asset, _)| asset).collect();
     assert_eq!(
@@ -364,15 +357,13 @@ async fn a_token_that_will_not_answer_does_not_cost_the_coin() {
 #[tokio::test]
 async fn an_expired_deadline_stops_the_pass_before_any_address_work() {
     let fake = quiet_history(&balances_only(OWNER));
-    let harness = ready(&fake).await.unwrap();
+    let harness = ready(&fake).await;
     let sink = FakeEventSink::new();
     let progress = harness.adapter.sync(Deadline::EXPIRED, &sink).await.unwrap();
     assert_eq!(progress.tip_height(), Some(85_304_913), "the tip is read before anything else");
     assert!(sink.is_empty(), "no address work starts after the deadline");
 }
 
-/// Each native history page takes a second, on the runtime timer and on the
-/// adapter's clock alike, the way a rate-limited indexer answers.
 #[derive(Debug)]
 struct SlowHistory {
     inner: Arc<FakeNode>,
@@ -415,7 +406,6 @@ async fn a_pass_whose_deadline_falls_during_a_page_returns_the_walk_it_made() {
     );
     adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await.unwrap();
 
-    // The first page is still being read when the deadline passes.
     let sink = FakeEventSink::new();
     let deadline = clock.deadline_in(Duration::from_millis(500));
     let progress = adapter
@@ -438,7 +428,7 @@ async fn an_empty_watch_set_is_a_complete_pass() {
     let harness = Harness::new(&funded(1));
     harness.adapter.set_watch_set(&[]).await.unwrap();
     let sink = FakeEventSink::new();
-    let progress = pass(&harness, &sink).await.unwrap();
+    let progress = pass(&harness, &sink).await;
     assert!(progress.is_complete());
     assert_eq!(progress.synced_height(), Some(85_304_913));
     assert!(sink.is_empty());
@@ -459,7 +449,7 @@ async fn a_watch_set_row_from_another_chain_is_refused() {
 
 #[tokio::test]
 async fn dropping_an_address_from_the_watch_set_stops_following_its_sends() {
-    let harness = ready(&sender()).await.unwrap();
+    let harness = ready(&sender()).await;
     let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
     harness.adapter.broadcast(&signed).await.unwrap();
@@ -467,7 +457,7 @@ async fn dropping_an_address_from_the_watch_set_stops_following_its_sends() {
 
     harness.adapter.set_watch_set(&[]).await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 0, "a dropped address leaves nothing to follow");
-    let progress = pass(&harness, &FakeEventSink::new()).await.unwrap();
+    let progress = pass(&harness, &FakeEventSink::new()).await;
     assert!(progress.is_complete());
 }
 
@@ -496,18 +486,16 @@ async fn rows_between_a_full_forward_budget_and_the_frontier_are_reported_on_a_l
         )
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
     let config = TronConfig { forward_pages: 1, ..TronConfig::default() };
-    let harness = watching_owner(&fake, config).await.unwrap();
+    let harness = watching_owner(&fake, config).await;
     let first = FakeEventSink::new();
-    pass(&harness, &first).await.unwrap();
+    pass(&harness, &first).await;
     assert_eq!(records(&first.drain()).len(), 1, "the whole history is one row at first");
 
-    // Three rows arrive, more than one forward page holds, and the balance shows
-    // the fifteen sun they sent.
     fake.always(Route::Account, account(TRX_OWNER, 6_999_985));
     let mut reported: Vec<String> = Vec::new();
     for _ in 0..4u8 {
         let sink = FakeEventSink::new();
-        pass(&harness, &sink).await.unwrap();
+        pass(&harness, &sink).await;
         reported.extend(
             records(&sink.drain()).into_iter().map(|record| record.txid.value().to_owned()),
         );
@@ -521,7 +509,7 @@ async fn rows_between_a_full_forward_budget_and_the_frontier_are_reported_on_a_l
 
 #[tokio::test]
 async fn a_trc20_transfer_from_the_indexer_is_recorded_in_its_block() {
-    // The row shape api.trongrid.io answered on 2026-10-05, which has no block number.
+    // The row shape api.trongrid.io answered on 2026-10-05, with no block number.
     let page = format!(
         r#"{{"data":[{{"transaction_id":"{TOKEN_TXID}","token_info":{{"symbol":"USDT",
             "address":"{USDT}","decimals":6,"name":"Tether USD"}},"block_timestamp":1786585806000,
@@ -540,7 +528,7 @@ async fn a_trc20_transfer_from_the_indexer_is_recorded_in_its_block() {
     let harness = Harness::new(&fake);
     harness.adapter.set_watch_set(&[watched(9, TOKEN_HISTORY)]).await.unwrap();
     let sink = FakeEventSink::new();
-    pass(&harness, &sink).await.unwrap();
+    pass(&harness, &sink).await;
 
     let reported = records(&sink.drain());
     let record = reported.first().expect("the transfer is reported");
@@ -552,9 +540,7 @@ async fn a_trc20_transfer_from_the_indexer_is_recorded_in_its_block() {
     );
 }
 
-/// `TronGrid` lists a TRC-20 transfer, unconfirmed ones included, with no block
-/// number, so its block comes from a full node's receipt. A full node a block
-/// behind the indexer answers `{}` for it at first.
+/// A full node a block behind the indexer answers `{}` for the receipt at first.
 #[tokio::test]
 async fn an_incoming_trc20_transfer_listed_before_its_receipt_is_placed_once_a_node_has_it() {
     let row = format!(
@@ -577,7 +563,7 @@ async fn an_incoming_trc20_transfer_listed_before_its_receipt_is_placed_once_a_n
     let mut heights = Vec::new();
     for _ in 0..4u8 {
         let sink = FakeEventSink::new();
-        pass(&harness, &sink).await.unwrap();
+        pass(&harness, &sink).await;
         heights.extend(
             records(&sink.drain())
                 .into_iter()
@@ -612,9 +598,9 @@ async fn the_trx_a_trc20_send_burned_is_on_its_history_record() {
     let fake = balances_only(TRX_OWNER)
         .on(Route::NativeHistory, history_page(&[call.as_str()], None))
         .on(Route::TokenHistory, history_page(&[transfer.as_str()], None));
-    let harness = watching_owner(&fake, TronConfig::default()).await.unwrap();
+    let harness = watching_owner(&fake, TronConfig::default()).await;
     let sink = FakeEventSink::new();
-    pass(&harness, &sink).await.unwrap();
+    pass(&harness, &sink).await;
 
     let reported = records(&sink.drain());
     assert!(reported.iter().any(|record| record.txid.value() == TOKEN_TXID), "{reported:?}");

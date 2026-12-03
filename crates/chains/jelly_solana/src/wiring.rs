@@ -8,8 +8,6 @@ use crate::entry::SPEC;
 use crate::identity::SolanaIdentity;
 use crate::node::PooledNode;
 
-/// The adapter over the HTTP pool, woken by websocket pushes when a websocket endpoint
-/// is configured. Construction opens no sockets.
 pub async fn build(
     network: &Network,
     request: &BuildRequest,
@@ -28,8 +26,6 @@ pub async fn build(
     Ok(Arc::new(builder.build()))
 }
 
-/// Asks one endpoint which network it serves, through the connector its pool is built
-/// with, so the endpoint editor and the pool's guard can't disagree.
 pub async fn probe(network: &Network, endpoint: &Endpoint) -> ProbeReport {
     let clock = network.clock().as_ref();
     match endpoint.transport() {

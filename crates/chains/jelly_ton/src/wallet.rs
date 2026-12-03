@@ -8,8 +8,7 @@ use crate::address::non_bounceable;
 use crate::config::CHAIN;
 
 jelly_core::wire_enum! {
-    /// The wallet contract versions one key can hold Gram in, the default first. A
-    /// payment stores its version, so the strings are a stored format.
+    /// The default first. Payments store these strings, so they are a disk format.
     pub(crate) enum Version {
         V5r1 => "v5r1",
         V4r2 => "v4r2",
@@ -41,7 +40,6 @@ impl Version {
         }
     }
 
-    /// The version's name as the TON ecosystem writes it.
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::V5r1 => "V5R1",
@@ -51,36 +49,24 @@ impl Version {
     }
 }
 
-/// The wallet of `version` that `pubkey` controls, under the version's default wallet
-/// id.
-///
-/// The wallet carries no secret key, so it must never sign for itself. Signing goes
-/// through [`jelly_keypair::Ed25519Key::sign`].
-pub(crate) fn ton_wallet(pubkey: &[u8; 32], version: Version) -> Result<TonWallet, KeyError> {
+/// Holds no secret key, so it must never sign. Signing goes through
+/// [`jelly_keypair::Ed25519Key::sign`].
+pub(crate) fn ton_wallet(pubkey: &[u8; 32], version: Version) -> TonWallet {
     TonWallet::new(
         version.wallet_version(),
         KeyPair { public_key: pubkey.to_vec(), secret_key: Vec::new() },
     )
-    .map_err(|_| KeyError::internal("ton wallet state init"))
+    .expect("a 32-byte key builds the state init of every version")
 }
 
-/// A wallet's own address is written non-bounceable, because the wallet isn't deployed
-/// until its first send, and a bounceable transfer to it would return to the sender.
-pub(crate) fn wallet_address(pubkey: &[u8; 32], version: Version) -> Result<String, KeyError> {
-    Ok(non_bounceable(&ton_wallet(pubkey, version)?.address))
+/// Non-bounceable, since the wallet isn't deployed until its first send and a bounceable
+/// transfer to it would return.
+pub(crate) fn wallet_address(pubkey: &[u8; 32], version: Version) -> String {
+    non_bounceable(&ton_wallet(pubkey, version).address)
 }
 
-/// The version whose wallet for `pubkey` sits at `address`, if any does.
-pub(crate) fn version_at(
-    pubkey: &[u8; 32],
-    address: &TonAddress,
-) -> Result<Option<Version>, KeyError> {
-    for version in Version::ALL {
-        if ton_wallet(pubkey, version)?.address == *address {
-            return Ok(Some(version));
-        }
-    }
-    Ok(None)
+pub(crate) fn version_at(pubkey: &[u8; 32], address: &TonAddress) -> Option<Version> {
+    Version::ALL.into_iter().find(|version| ton_wallet(pubkey, *version).address == *address)
 }
 
 #[cfg(test)]
@@ -91,9 +77,9 @@ mod tests {
     fn each_version_is_found_at_its_own_address_and_no_other() {
         let pubkey = [7; 32];
         for version in Version::ALL {
-            let address = ton_wallet(&pubkey, version).unwrap().address;
-            assert_eq!(version_at(&pubkey, &address).unwrap(), Some(version));
-            assert_eq!(version_at(&[8; 32], &address).unwrap(), None);
+            let address = ton_wallet(&pubkey, version).address;
+            assert_eq!(version_at(&pubkey, &address), Some(version));
+            assert_eq!(version_at(&[8; 32], &address), None);
         }
     }
 

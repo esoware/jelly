@@ -4,15 +4,11 @@ use jelly_core::{TxPreview, TxWarning};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use sha2::{Digest as _, Sha256};
 
-/// Domain string of the preview digest. Every field after it is length-prefixed, so no
-/// two previews frame to the same bytes.
+/// Every field after it is length-prefixed, so no two previews frame to the same bytes.
 const PREVIEW_DOMAIN: &[u8] = b"jelly-engine/v1/tx-preview";
 
-/// The digest a submit is bound to.
-///
-/// The interface echoes the digest of the preview the user approved, and a submit that
-/// carries a different one is refused, so what was shown is what gets signed. It isn't a
-/// secret, so an ordinary comparison is fine.
+/// A submit must echo the digest of the preview the user approved, so what was shown is
+/// what gets signed. It isn't a secret, so an ordinary comparison is fine.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PreviewDigest(#[cfg_attr(feature = "ipc", specta(type = String))] [u8; Self::LEN]);
@@ -20,8 +16,6 @@ pub struct PreviewDigest(#[cfg_attr(feature = "ipc", specta(type = String))] [u8
 impl PreviewDigest {
     pub const LEN: usize = 32;
 
-    /// The digest of `preview` as the user sees it, with `fee_warning` after its own
-    /// warnings.
     pub(crate) fn of(preview: &TxPreview, fee_warning: Option<&TxWarning>) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(PREVIEW_DOMAIN);
@@ -39,16 +33,13 @@ impl PreviewDigest {
             field(&mut hasher, detail.label.as_bytes());
             field(&mut hasher, detail.value.as_bytes());
         }
-        count(
-            &mut hasher,
-            preview.warnings.len().saturating_add(usize::from(fee_warning.is_some())),
-        );
+        count(&mut hasher, preview.warnings.len() + usize::from(fee_warning.is_some()));
         for warning in preview.warnings.iter().chain(fee_warning) {
             field(&mut hasher, warning.kind.as_str().as_bytes());
             field(&mut hasher, warning.message.as_bytes());
         }
-        // Last, and only when present. Everything before them is self-delimiting and the
-        // two differ in width, so which ones are present is never ambiguous.
+        // Last and only when present. Everything before is self-delimiting and the two
+        // differ in width, so which are present is never ambiguous.
         if let Some(rent) = preview.rent {
             field(&mut hasher, &rent.base_units().to_be_bytes());
         }
@@ -58,9 +49,8 @@ impl PreviewDigest {
         Self(hasher.finalize().into())
     }
 
-    /// The exact inverse of [`Display`](fmt::Display), two lowercase hex digits per
-    /// byte. An uppercase or mixed-case echo was never handed out, so it's refused instead
-    /// of normalized.
+    /// An uppercase or mixed-case echo was never handed out, so it's refused, not
+    /// normalized.
     fn parse(text: &str) -> Option<Self> {
         if !text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
             return None;
@@ -102,7 +92,7 @@ fn field(hasher: &mut Sha256, bytes: &[u8]) {
 }
 
 fn count(hasher: &mut Sha256, value: usize) {
-    hasher.update(u64::try_from(value).unwrap_or(u64::MAX).to_be_bytes());
+    hasher.update((value as u64).to_be_bytes());
 }
 
 #[cfg(test)]
@@ -113,7 +103,6 @@ mod tests {
     use super::*;
     use crate::fixtures::preview;
 
-    /// A change to the framing has to fail here first.
     #[test]
     fn the_digest_is_frozen() {
         let digest = PreviewDigest::of(&preview(), None);
@@ -139,12 +128,10 @@ mod tests {
         let mixed = text.replacen('a', "A", 1);
         assert_ne!(mixed, text, "the fixed digest has to contain an 'a' to mix");
         assert_eq!(PreviewDigest::parse(&mixed), None);
-        // The same contract on the wire, whose error message already promises it.
         deserialize(&text).unwrap();
         deserialize(&text.to_uppercase()).unwrap_err();
     }
 
-    /// Deserializes a digest the way the interface's echo arrives.
     fn deserialize(text: &str) -> Result<PreviewDigest, ValueError> {
         PreviewDigest::deserialize(StrDeserializer::<ValueError>::new(text))
     }
@@ -200,7 +187,6 @@ mod tests {
         assert_ne!(PreviewDigest::of(&both, None), PreviewDigest::of(&rented, None));
     }
 
-    /// Without length prefixing these previews would frame to the same bytes.
     #[test]
     fn adjacent_fields_cannot_be_confused() {
         let mut first = preview();

@@ -13,11 +13,11 @@ use jelly_keypair::{
 };
 use jelly_utxo::test_util::address_at;
 
-/// BIP-84 publishes the address for `m/84'/0'/0'/0/0` next to the WIF.
+/// BIP-84's published address for `m/84'/0'/0'/0/0`.
 const BIP84_ADDRESS: &str = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
 
-/// The secret scalar one as an uncompressed WIF, and the P2PKH address of its
-/// uncompressed public key, where a legacy wallet holding it was paid.
+/// Secret scalar one as an uncompressed WIF, and the P2PKH address of its uncompressed
+/// public key.
 const UNCOMPRESSED_WIF: &str = "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf";
 const UNCOMPRESSED_P2PKH: &str = "1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm";
 
@@ -25,7 +25,7 @@ const NAME: &str = "Bitcoin WIF key";
 
 #[test]
 fn the_bitcoin_wif_round_trips() {
-    let exported = ENTRY.export_key(&key_at("m/84'/0'/0'/0/0").unwrap()).unwrap();
+    let exported = ENTRY.export_key(&key_at("m/84'/0'/0'/0/0")).unwrap();
     assert_eq!(exported.as_str(), BIP84_WIF);
 
     let imported = ENTRY.import_key(BIP84_WIF, None).unwrap();
@@ -35,8 +35,8 @@ fn the_bitcoin_wif_round_trips() {
 
 #[test]
 fn an_exported_key_reimports_to_the_same_address() {
-    let first = PathTemplate::parse(SPEC.default_path).unwrap().path_at(0).unwrap().to_string();
-    let exported = ENTRY.export_key(&key_at(&first).unwrap()).unwrap();
+    let first = PathTemplate::parse(SPEC.default_path).path_at(0).unwrap().to_string();
+    let exported = ENTRY.export_key(&key_at(&first)).unwrap();
     let reimported = ENTRY.import_key(&exported, None).unwrap();
     assert_eq!(
         ENTRY.address(&reimported.material, reimported.named_script).unwrap(),
@@ -52,8 +52,8 @@ fn the_compressed_flag_decides_whether_a_wif_imports() {
     imported.material.with_bytes(|bytes| assert_eq!(bytes, key));
     assert_eq!(ENTRY.recognize_key(&compressed), Some(NAME));
 
-    // Jelly derives every address from the compressed key, but an uncompressed WIF's
-    // funds sit at the uncompressed key's address.
+    // Addresses derive from the compressed key, but an uncompressed WIF's funds sit at
+    // the uncompressed key's address.
     let uncompressed = uncompressed_wif(&key, 0x80);
     assert!(matches!(ENTRY.import_key(&uncompressed, None), Err(KeyError::UncompressedKey)));
     assert_eq!(ENTRY.recognize_key(&uncompressed), Some(NAME));
@@ -125,8 +125,8 @@ fn electrum_3_version_byte_offsets_name_the_address_type() {
 #[test]
 fn a_version_byte_names_only_its_own_network() {
     let key = [7u8; 32];
-    // Bitcoin's P2PKH address byte, an offset Electrum never assigned, and Litecoin's
-    // and Dogecoin's WIF bytes.
+    // Bitcoin's P2PKH byte, an offset Electrum never assigned, and Litecoin's and
+    // Dogecoin's WIF bytes.
     for version in [0x00, 0x83, 0xb0, 0x9e] {
         let wif = wif_encode(&key, version);
         assert!(

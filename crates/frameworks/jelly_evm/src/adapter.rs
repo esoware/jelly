@@ -31,7 +31,6 @@ use crate::token::TokenTable;
 use crate::watched::{self, Watched};
 use crate::{send, sent_set, sign};
 
-/// One EIP-155 network over one rotating pool of JSON-RPC endpoints.
 pub struct EvmAdapter {
     params: &'static EvmParams,
     config: EvmConfig,
@@ -43,14 +42,11 @@ pub struct EvmAdapter {
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
     ledger: Mutex<Ledger>,
-    /// Held for a whole pass, so `sync` is single-flight, and carries what one
-    /// pass learned about its services to the next.
+    /// Held for a whole pass, which makes `sync` single-flight.
     pass: AsyncMutex<Carried>,
-    /// Held for a whole build, so a build's nonce is in the ledger before the
-    /// next build picks one.
+    /// Held for a whole build, so the next build sees this build's nonce in the ledger.
     building: AsyncMutex<()>,
-    /// Serializes sent-set writes, so a slow write of an older snapshot can't
-    /// overwrite a newer one.
+    /// Keeps a slow write of an older sent set from overwriting a newer one.
     writing: AsyncMutex<()>,
     is_blocked: AtomicBool,
 }
@@ -84,8 +80,7 @@ impl EvmAdapter {
         }
     }
 
-    /// Transactions holding a nonce slot, whether built but unsent or sent but not
-    /// yet deep enough to forget. A replacement and its original count separately.
+    /// Transactions holding a nonce slot. A replacement and its original count separately.
     #[cfg(feature = "test-util")]
     pub fn in_flight(&self) -> usize {
         self.ledger.lock().len()
@@ -102,16 +97,14 @@ impl EvmAdapter {
         Ok(())
     }
 
-    /// Stored state that doesn't read back blocks every later operation, so
-    /// nothing overwrites it.
+    /// Once stored state fails to read back, every later operation refuses, so nothing
+    /// overwrites it.
     fn block_if_unreadable(&self, error: &EvmError) {
         if matches!(error, EvmError::UnreadableState) {
             self.is_blocked.store(true, Ordering::Release);
         }
     }
 
-    /// Restores the stored sends of newly watched addresses, refusing the whole set
-    /// when one of their scan cursors or sent sets doesn't read back.
     async fn restore(&self, watched: &[Watched]) -> Result<(), EvmError> {
         let _writing = self.writing.lock().await;
         self.ensure_readable()?;
@@ -146,8 +139,6 @@ fn txid_of(txid: &TxId) -> Result<B256, EvmError> {
     txid.value().parse::<B256>().map_err(|_| EvmError::NotATxid)
 }
 
-/// `build` can fail, so an unreadable token registry is reported up front
-/// instead of on the first balance read.
 #[derive(Debug)]
 pub struct EvmAdapterBuilder {
     params: &'static EvmParams,
@@ -167,31 +158,26 @@ impl EvmAdapterBuilder {
         self
     }
 
-    /// Without a history service, sync scans `eth_getLogs` for token transfers
-    /// and infers native activity from the balance, unless the network logs
-    /// native transfers too.
     #[must_use]
     pub fn history(mut self, history: Arc<dyn HistoryApi>) -> Self {
         self.history = Some(history);
         self
     }
 
-    /// Without a push pool the chain relies on its poll timer.
     #[must_use]
     pub fn pushes(mut self, pushes: Arc<Pool<WsClient>>) -> Self {
         self.pushes = Some(pushes);
         self
     }
 
-    pub fn build(self) -> Result<EvmAdapter, ChainError> {
+    pub fn build(self) -> EvmAdapter {
         let params = self.params;
-        let tokens = TokenTable::for_params(params).map_err(ChainError::from)?;
         let carried = Carried::new(params, &self.config);
-        Ok(EvmAdapter {
+        EvmAdapter {
             params,
             config: self.config,
             client: EvmClient::new(self.node, params.chain),
-            tokens,
+            tokens: TokenTable::for_params(params),
             history: self.history,
             pushes: self.pushes,
             cursors: self.cursors,
@@ -202,7 +188,7 @@ impl EvmAdapterBuilder {
             building: AsyncMutex::new(()),
             writing: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
-        })
+        }
     }
 }
 
@@ -223,12 +209,8 @@ impl ChainAdapter for EvmAdapter {
         Ok(())
     }
 
-    /// Single-flight per instance, so a second call waits for the running pass.
-    ///
-    /// Log windows and indexed reads check the deadline and stop early with the
-    /// progress they have, but the tip, receipts and balances are always read. The
-    /// whole pass also runs under a timeout [`Deadline::GRACE`] past the deadline,
-    /// so a call that outlasts both is reported instead of waited on.
+    /// Log windows and indexed reads stop at the deadline, but a pass always reads the
+    /// tip, receipts and balances.
     async fn sync(
         &self,
         deadline: Deadline,
@@ -262,8 +244,6 @@ impl ChainAdapter for EvmAdapter {
         Ok(progress.inspect_err(|error| self.block_if_unreadable(error))?)
     }
 
-    /// Wakes sync on `newHeads` pushes without trusting their contents, at most once per
-    /// `watch_floor`. Without a push pool this never resolves.
     async fn wait_activity(&self) {
         let Some(pushes) = self.pushes.as_ref() else {
             pending::<()>().await;
@@ -284,8 +264,8 @@ impl ChainAdapter for EvmAdapter {
         Ok(self.prepare(&Draft::of(request)?).await?)
     }
 
-    /// Makes no network call. Signing is the only step that knows both the txid
-    /// and the sender, so the nonce slot learns its txid here.
+    /// Signing is the only step that knows both the txid and the sender, so the nonce
+    /// slot learns its txid here.
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         let key = sole_key(keys)?;
         self.ensure_readable()?;
@@ -309,14 +289,8 @@ impl ChainAdapter for EvmAdapter {
         Ok(signed)
     }
 
-    /// One attempt against one endpoint.
-    ///
-    /// The sender's sent set is saved before the bytes go out, so after a crash
-    /// the wallet still knows to ask about the transaction and has bytes a pass
-    /// can resend. If that write fails nothing is sent, and a first attempt gives
-    /// its nonce slot back. A refusal of a first attempt that proves the
-    /// transaction is in no mempool releases the slot, and anything ambiguous
-    /// keeps it.
+    /// One attempt against one endpoint. It saves the sent set before the bytes go out,
+    /// so after a crash a pass can still ask about the transaction and resend it.
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         self.ensure_readable()?;
         if tx.chain() != self.params.chain {
@@ -332,8 +306,7 @@ impl ChainAdapter for EvmAdapter {
             (sender, was_sent)
         };
         if let Err(error) = self.store_sent_set(sender).await {
-            // An earlier attempt may already be in a mempool, so only a first
-            // attempt gives its slot back.
+            // An earlier attempt may already be in a mempool.
             if !was_sent {
                 self.ledger.lock().release(txid);
             }
@@ -342,9 +315,8 @@ impl ChainAdapter for EvmAdapter {
 
         match send::deliver(&self.client, tx).await {
             Ok(id) => Ok(id),
-            // The first attempt may already be pending or mined (geth rejects a
-            // resend of a mined tx as "nonce too low"), so this refusal says
-            // nothing about it.
+            // Geth refuses a resend of a mined transaction as "nonce too low", so
+            // refusing a resend proves nothing about the first attempt.
             Err(EvmError::Rejected(rejection)) => {
                 let released =
                     !was_sent && self.ledger.lock().release_refused(txid, rejection.retry);

@@ -17,8 +17,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let manifest = tauri_build::AppManifest::new().commands(COMMAND_NAMES);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))?;
 
-    // Tauri links its common-controls-v6 manifest into the app binary only.
-    // Integration test executables also link Wry and need the same manifest.
+    // Tauri links its common-controls-v6 manifest only into the app binary, but tests link Wry too.
     #[cfg(feature = "test-util")]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let resource = PathBuf::from(env::var("OUT_DIR")?).join("resource.lib");

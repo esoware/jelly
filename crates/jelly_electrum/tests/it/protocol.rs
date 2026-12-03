@@ -12,28 +12,18 @@ use crate::common::{
     vector,
 };
 
-/// The Bitcoin genesis coinbase, a real transaction with a well-known txid.
 const GENESIS_COINBASE: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000";
 const GENESIS_COINBASE_TXID: &str =
     "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
 
-/// A Litecoin mainnet `HogEx` as Litecoin Core serves it at its default
-/// `-rpcserialversion=2`.
-///
-/// A `HogEx` is the integrating transaction that carries every peg-out from the
-/// MWEB. This serialization has the MWEB flag bit 0x08 and one zero byte for the
-/// absent MWEB body, and its txid hashes the serialization without either.
 const LITECOIN_HOGEX: &str = "020000000008025d4ced0e013362e9fd61f564ed8fbfb7e87ec4d7bde765dfb1d00a947bc609610000000000ffffffff089df252a764e1759cad007c353e4bfe723589f999574c0f2e587c92fbc35b5e0000000000ffffffff01d9c77186cc290000225820ec36b7d01e94af8029e9429978d9a45c27e334d18c26ab2518f8b3c7fb3e79cd0000000000";
 const LITECOIN_HOGEX_TXID: &str =
     "4a0fcff630b8c758ba9591cd20a50be1bdd372c8c23d26bb6f1bf3b27f3edbeb";
 
-/// What Fulcrum answers a successful `blockchain.transaction.broadcast` with,
-/// instead of the txid, when the client name parses as a version below 3.3.4.
 const FULCRUM_OLD_CLIENT_WARNING: &str = "<br/><br/>Your transaction was successfully broadcast.<br/><br/>However, you are using a VULNERABLE version of Electrum.<br/>Download the latest version from this web site ONLY:<br/>https://electrum.org/<br/><br/>";
 
-fn genesis_coinbase() -> Option<Transaction> {
-    let bytes = hex::decode(GENESIS_COINBASE).ok()?;
-    deserialize(&bytes).ok()
+fn genesis_coinbase() -> Transaction {
+    deserialize(&hex::decode(GENESIS_COINBASE).expect("hex")).expect("a transaction")
 }
 
 mod negotiation {
@@ -83,8 +73,6 @@ mod negotiation {
         );
     }
 
-    /// Offered `["1.4", "1.6"]`, `ElectrumX` 1.16 answers its own maximum 1.4.2,
-    /// 1.17 and 1.18 answer 1.4.3, and Fulcrum 1.9 to 1.12 answer 1.5.2 or 1.5.3.
     #[tokio::test]
     async fn a_three_part_protocol_version_negotiates() {
         for (software, protocol) in [
@@ -169,9 +157,7 @@ mod scripts {
 
         let first = client.histories(&[script()]).await.expect("a history");
         let second = client.histories(&[script()]).await.expect("a history");
-        let digest = |answered: &[Vec<HistoryEntry>]| {
-            HistoryDigest::of(answered.first().map(Vec::as_slice).unwrap_or_default())
-        };
+        let digest = |answered: &[Vec<HistoryEntry>]| HistoryDigest::of(&answered[0]);
         assert_eq!(digest(&first), digest(&second));
         assert!(digest(&first).is_some());
     }
@@ -187,10 +173,7 @@ mod scripts {
 
         let before = client.histories(&[script()]).await.expect("a history");
         let after = client.histories(&[script()]).await.expect("a history");
-        assert_ne!(
-            HistoryDigest::of(before.first().map(Vec::as_slice).unwrap_or_default()),
-            HistoryDigest::of(after.first().map(Vec::as_slice).unwrap_or_default())
-        );
+        assert_ne!(HistoryDigest::of(&before[0]), HistoryDigest::of(&after[0]));
     }
 
     #[tokio::test]
@@ -341,7 +324,7 @@ mod txs {
         let fake = FakeElectrum::new();
         fake.always(Method::Broadcast, Answer::Result(quoted(GENESIS_COINBASE_TXID)));
         let client = fake.client().await.expect("the fake negotiates");
-        let tx = genesis_coinbase().expect("a transaction");
+        let tx = genesis_coinbase();
         let txid = client.broadcast(&tx).await.expect("the broadcast lands");
         assert_eq!(txid.to_string(), GENESIS_COINBASE_TXID);
     }
@@ -356,10 +339,7 @@ mod txs {
             )),
         );
         let client = fake.client().await.expect("the fake negotiates");
-        let error = client
-            .broadcast(&genesis_coinbase().expect("a transaction"))
-            .await
-            .expect_err("the answer is refused");
+        let error = client.broadcast(&genesis_coinbase()).await.expect_err("the answer is refused");
         assert!(
             matches!(
                 error,
@@ -386,10 +366,7 @@ mod txs {
             },
         );
         let client = fake.client().await.expect("the fake negotiates");
-        let error = client
-            .broadcast(&genesis_coinbase().expect("a transaction"))
-            .await
-            .expect_err("a rejection");
+        let error = client.broadcast(&genesis_coinbase()).await.expect_err("a rejection");
         let rejection = error.rejection().expect("the failure carries a rejection");
         assert_eq!(rejection.kind, RejectionKind::BelowRelayFee);
         assert_eq!(rejection.retry, RetryPolicy::DidNotLand);
@@ -408,12 +385,8 @@ mod txs {
         assert!(served.is_hogex, "the MWEB serialization marks a HogEx");
     }
 
-    /// The fake plays Fulcrum, which answers with its warning instead of the
-    /// txid for any client name it reads as a version below 3.3.4.
-    ///
-    /// Its `Version(QString)` drops everything up to the first slash and a
-    /// leading `v`, and stops at the first dot-separated part that isn't a
-    /// number.
+    /// Mirrors Fulcrum's `Version(QString)`, which drops everything up to the first slash
+    /// and a leading `v` and stops at the first dot-separated part that isn't a number.
     #[tokio::test]
     async fn fulcrum_does_not_read_the_client_name_as_an_outdated_electrum() {
         let fake = FakeElectrum::new();
@@ -446,7 +419,7 @@ mod txs {
             Answer::Result(serde_json::to_string(answer).expect("a json string")),
         );
 
-        let tx = genesis_coinbase().expect("a transaction");
+        let tx = genesis_coinbase();
         let txid = client
             .broadcast(&tx)
             .await

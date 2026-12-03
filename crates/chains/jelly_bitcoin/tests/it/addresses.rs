@@ -10,7 +10,7 @@ use crate::common::vectors;
 
 #[test]
 fn each_derived_vector_path_gives_its_recorded_address() {
-    let suite = vectors().unwrap();
+    let suite = vectors();
     assert_eq!(suite.derived.len(), 8);
     for row in &suite.derived {
         assert_eq!(address_at(ENTRY, &row.path, row.script).unwrap(), row.address, "{}", row.path);
@@ -19,7 +19,7 @@ fn each_derived_vector_path_gives_its_recorded_address() {
 
 #[test]
 fn each_raw_vector_key_gives_its_recorded_address() {
-    for row in &vectors().unwrap().raw {
+    for row in &vectors().raw {
         let key = key_material_of(KeyKind::Secp256k1, hex::decode(&row.secret).unwrap());
         assert_eq!(ENTRY.address(&key, row.script).unwrap(), row.address);
     }
@@ -27,7 +27,7 @@ fn each_raw_vector_key_gives_its_recorded_address() {
 
 #[test]
 fn each_script_vector_gives_its_recorded_script_and_kind() {
-    let suite = vectors().unwrap();
+    let suite = vectors();
     assert_eq!(suite.scripts.len(), 6);
     let codec = ENTRY.codec();
     assert_eq!(codec.chain(), ChainId::Bitcoin);
@@ -45,11 +45,10 @@ fn each_script_vector_gives_its_recorded_script_and_kind() {
 
 #[test]
 fn valid_addresses_canonicalise_to_themselves() {
-    for case in &vectors().unwrap().valid {
+    for case in &vectors().valid {
         let address = ENTRY.validate_address(case).unwrap();
         assert_eq!(address.value(), case);
         assert_eq!(address.chain(), ChainId::Bitcoin);
-        // Whitespace around a paste isn't part of the address.
         let padded = format!("  {case}  ");
         assert_eq!(ENTRY.validate_address(&padded).unwrap().value(), case);
     }
@@ -57,7 +56,7 @@ fn valid_addresses_canonicalise_to_themselves() {
 
 #[test]
 fn invalid_addresses_are_refused() {
-    for case in &vectors().unwrap().invalid {
+    for case in &vectors().invalid {
         assert!(ENTRY.validate_address(&case.address).is_err(), "{}: {}", case.address, case.why);
     }
     ENTRY.validate_address("").unwrap_err();
@@ -89,7 +88,7 @@ fn a_path_without_a_purpose_takes_the_chains_default_flavor() {
 
 #[test]
 fn the_first_default_address_is_the_published_bip84_one() {
-    let first = PathTemplate::parse(SPEC.default_path).unwrap().path_at(0).unwrap();
+    let first = PathTemplate::parse(SPEC.default_path).path_at(0).unwrap();
     assert_eq!(first, parse_path("m/84'/0'/0'/0/0").unwrap());
     assert_eq!(
         address_at(ENTRY, "m/84'/0'/0'/0/0", None).unwrap(),
@@ -113,7 +112,7 @@ fn bitcoin_tells_a_bad_checksum_from_another_networks_address() {
 
 #[test]
 fn payment_uris_yield_the_address_they_pay() {
-    for case in &vectors().unwrap().uris.accepted {
+    for case in &vectors().uris.accepted {
         assert_eq!(
             ENTRY.validate_address(&case.uri).unwrap().value(),
             case.address,
@@ -125,7 +124,7 @@ fn payment_uris_yield_the_address_they_pay() {
 
 #[test]
 fn payment_uris_refuse_what_jelly_cannot_send() {
-    for case in &vectors().unwrap().uris.unsupported {
+    for case in &vectors().uris.unsupported {
         assert_eq!(
             ENTRY.validate_address(&case.uri),
             Err(AddressError::UnsupportedRequest { chain: ChainId::Bitcoin }),

@@ -13,8 +13,6 @@ use crate::error::{self, EvmError};
 use crate::method::Method;
 use crate::params::EvmParams;
 
-/// A method and its parameter list, serialized once so every endpoint the pool
-/// tries gets identical bytes.
 #[derive(Debug)]
 pub struct RpcCall {
     method: Method,
@@ -23,13 +21,12 @@ pub struct RpcCall {
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
-    pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Result<Self, EvmError> {
-        let params = to_raw_value(params)
-            .map_err(|source| EvmError::Encode { what: method.as_str(), source })?;
-        Ok(Self { method, params })
+    pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
+        let params = to_raw_value(params).expect("every parameter list this crate sends is json");
+        Self { method, params }
     }
 
-    pub(crate) fn bare(method: Method) -> Result<Self, EvmError> {
+    pub(crate) fn bare(method: Method) -> Self {
         Self::new(method, &[(); 0])
     }
 
@@ -42,8 +39,6 @@ impl RpcCall {
     }
 }
 
-/// Unparsed results that carry their endpoint, so an unreadable shape is
-/// reported against the host that produced it.
 #[derive(Debug, Clone)]
 pub struct Answered {
     endpoint: EndpointLabel,
@@ -59,8 +54,6 @@ impl Answered {
         &self.endpoint
     }
 
-    /// Answers are read by position, so a batch of the wrong length is refused
-    /// whole.
     pub(crate) fn check_count(&self, method: Method, asked: usize) -> Result<(), EvmError> {
         if self.results.len() == asked {
             return Ok(());
@@ -88,7 +81,7 @@ impl Answered {
                 format!("there is no answer at position {index}"),
             )
         })?;
-        // Report only the position, because serde's message quotes the input back.
+        // Only the position, because serde's message quotes the input back.
         serde_json::from_str(raw.get()).map_err(|source| {
             EvmError::answer(
                 &self.endpoint,
@@ -99,15 +92,8 @@ impl Answered {
     }
 }
 
-/// Node operations with distinct retry rules.
-///
-/// - `call` tries endpoints until one answers.
-/// - `batch` sends one document, and results keep request order.
-/// - `broadcast` tries one endpoint only, so a transport failure leaves the
-///   outcome unknown.
-///
-/// Results are unparsed. A response that fails decoding is reported against its
-/// endpoint rather than retried through the pool.
+/// `call` tries endpoints until one answers. `batch` takes at least one call and keeps
+/// request order. `broadcast` tries one endpoint only.
 #[async_trait]
 pub trait EvmNode: Send + Sync + fmt::Debug {
     async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError>;
@@ -117,11 +103,6 @@ pub trait EvmNode: Send + Sync + fmt::Debug {
     async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError>;
 }
 
-/// JSON-RPC over the shared HTTP client and failover pool.
-///
-/// The pool's connector runs [`EvmParams`]'s `eth_chainId` check once per
-/// endpoint per session, so a host serving another network is disqualified
-/// before it can answer a balance.
 pub struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
     timeout: Duration,
@@ -137,8 +118,6 @@ impl fmt::Debug for PooledNode {
 }
 
 impl PooledNode {
-    /// A pool for another chain or with no endpoints fails here as a
-    /// configuration mistake.
     pub fn new(params: &EvmParams, pool: Arc<Pool<HttpEndpoint>>) -> Result<Self, EvmError> {
         let chain = pool.chain();
         if chain != params.chain {
@@ -199,20 +178,15 @@ impl EvmNode for PooledNode {
     }
 
     async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
-        let Some(first) = calls.first() else {
-            return Err(EvmError::EmptyBatch);
-        };
-        // Ids follow position, so each answer pairs with its own request.
-        // `jelly_net` reorders the answers and checks the length.
+        // `jelly_net` reorders the answers by id and checks the length.
         let mut items = Vec::with_capacity(calls.len());
         for (id, call) in (1u64..).zip(calls) {
             items.push(document(id, call)?);
         }
         let batch = JsonRpcBatch::new(&items);
         let timeout = self.timeout;
-        // A batch mixes methods and never holds a broadcast, so it fails over like
-        // an ordinary read.
-        let method = first.method();
+        // A batch never holds a broadcast, so it fails over like an ordinary read.
+        let method = calls[0].method();
         self.pool
             .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
                 let batch = batch.clone();
@@ -244,12 +218,11 @@ mod tests {
 
     #[test]
     fn a_call_serializes_its_parameter_list_once_and_keeps_its_method() {
-        let call = RpcCall::new(Method::GetTransactionCount, &("0xabc", BlockTag::Pending))
-            .expect("it serializes");
+        let call = RpcCall::new(Method::GetTransactionCount, &("0xabc", BlockTag::Pending));
         assert_eq!(call.method(), Method::GetTransactionCount);
         assert_eq!(call.params().get(), r#"["0xabc","pending"]"#);
 
-        let bare = RpcCall::bare(Method::BlockNumber).expect("it serializes");
+        let bare = RpcCall::bare(Method::BlockNumber);
         assert_eq!(bare.params().get(), "[]");
     }
 

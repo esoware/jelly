@@ -4,11 +4,11 @@ use crate::error::StoreError;
 
 pub(crate) type Migration = fn(&Connection) -> rusqlite::Result<()>;
 
-/// `user_version` counts the steps a file has run, and a fresh file runs them all.
+/// `user_version` counts the steps a file has run.
 ///
-/// A shipped step never changes: a schema change appends one, and `tests/golden` records
+/// A shipped step never changes. A schema change appends one, and `tests/golden` records
 /// the schema each version builds. Steps run with foreign keys off, so a step that deletes
-/// a row has to delete its children too.
+/// a row must delete its children too.
 pub(crate) const MIGRATIONS: &[Migration] = &[|connection| connection.execute_batch(V1)];
 
 const V1: &str = "
@@ -149,8 +149,7 @@ CREATE TABLE contacts (
 ) STRICT;
 ";
 
-/// The version the file records and the one `migrations` build, refusing a file from a
-/// newer build. `user_version` sits in the file header, so reading it parses no schema.
+/// `user_version` sits in the file header, so reading it parses no schema.
 pub(crate) fn versions(
     connection: &Connection,
     migrations: &[Migration],
@@ -158,30 +157,28 @@ pub(crate) fn versions(
     let stamp: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let found = u32::try_from(stamp)
         .map_err(|_| StoreError::Decode { entity: "pragma", column: "user_version" })?;
-    let supported = (1..).zip(migrations).last().map_or(0, |(version, _)| version);
+    let supported = u32::try_from(migrations.len()).expect("a handful of migrations");
     if found > supported {
         return Err(StoreError::SchemaTooNew { found, supported });
     }
     Ok((found, supported))
 }
 
-/// Runs the steps the file hasn't had in one transaction, so a failed upgrade leaves it as
-/// the last build wrote it. On success it leaves foreign keys on.
 pub(crate) fn migrate(
     connection: &mut Connection,
     migrations: &[Migration],
 ) -> Result<(), StoreError> {
     let failed = |error| StoreError::sqlite("migrating the schema", error);
-    // Rebuilding a table drops the original, and with foreign keys on, the drop cascades into
-    // every table that refers to it. The pragma is a no-op inside a transaction.
+    // With foreign keys on, dropping a rebuilt table's original cascades into its children.
+    // The pragma is a no-op inside a transaction.
     connection.pragma_update(None, "foreign_keys", false).map_err(failed)?;
-    // Immediate, so another connection can't upgrade between this read and the commit.
+    // Immediate, so another connection can't migrate between this read and the commit.
     let transaction =
         connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
     let (found, supported) = versions(&transaction, migrations)?;
     if found < supported {
         tracing::info!(target: "jelly::store", found, supported, "migrating the wallet database");
-        for (_, migration) in (1..).zip(migrations).filter(|&(version, _)| version > found) {
+        for migration in &migrations[found as usize..] {
             migration(&transaction).map_err(failed)?;
         }
         let mut check = transaction.prepare("PRAGMA foreign_key_check").map_err(failed)?;
@@ -222,7 +219,6 @@ mod tests {
         connection.query_row(sql, [], |row| row.get(0)).unwrap()
     }
 
-    /// Each table followed by its indexes, as the steps wrote them.
     fn schema(steps: &[Migration]) -> String {
         let mut connection = connection();
         migrate(&mut connection, steps).unwrap();
@@ -244,9 +240,6 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/golden/v{version}.sql"))
     }
 
-    /// ```text
-    /// cargo test -p jelly_store --lib regenerate_golden -- --ignored
-    /// ```
     #[test]
     #[ignore = "records the schema of a new version; run with --ignored after appending a step"]
     fn regenerate_golden() {
@@ -272,7 +265,7 @@ mod tests {
                  so append one, or if v{version} hasn't shipped, delete its file and regenerate"
             );
         }
-        let next = MIGRATIONS.len().saturating_add(1);
+        let next = MIGRATIONS.len() + 1;
         assert!(!golden(next).exists(), "v{next} has a recorded schema but no step");
     }
 
@@ -286,7 +279,6 @@ mod tests {
         migrate(&mut connection, &steps[..1]).unwrap();
         assert_eq!(scalar(&connection, "PRAGMA user_version"), 1);
 
-        // Running the first step again would fail, because its table exists.
         migrate(&mut connection, &steps).unwrap();
         migrate(&mut connection, &steps).unwrap();
         assert_eq!(scalar(&connection, "PRAGMA user_version"), 2);
@@ -345,8 +337,7 @@ mod tests {
         assert_eq!(scalar(&connection, "SELECT count(*) FROM parent"), 1);
     }
 
-    /// The ids are handed out at v1 and checked at the latest version, so a step that rebuilds
-    /// one of these tables has to carry its `sqlite_sequence` row over.
+    /// A step that rebuilds one of these tables must carry over its `sqlite_sequence` row.
     #[test]
     fn a_deleted_rows_id_is_never_handed_out_again() {
         let inserts = [

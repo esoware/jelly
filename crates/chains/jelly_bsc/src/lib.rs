@@ -1,5 +1,3 @@
-//! BNB Smart Chain.
-
 #![deny(clippy::float_arithmetic)]
 mod bsc;
 

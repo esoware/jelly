@@ -1,9 +1,5 @@
-//! Crash-safe vault replacement. A synced temporary file in the destination directory is
-//! renamed over the vault, so a failure before the rename leaves the old vault intact.
-//!
-//! On Unix, new directories are 0o700, files are 0o600, and the directory is synced after
-//! the rename. Windows inherits the directory's permissions and gets no directory sync.
-//! Either way, confidentiality rests on the encryption, not on file permissions.
+//! Windows inherits the directory's permissions and gets no directory sync. Confidentiality
+//! rests on the encryption, not on file permissions.
 
 use std::fs;
 use std::io::{ErrorKind, Write as _};
@@ -43,10 +39,8 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<(), VaultError> {
     }
 }
 
-/// A synced temporary file in `directory`. Dropping it without persisting it removes it.
 fn stage(directory: &Path, bytes: &[u8]) -> Result<NamedTempFile, VaultError> {
-    // Only directories created here are made owner-only. An existing one keeps its
-    // permissions.
+    // The mode applies only to directories this creates.
     let mut directories = fs::DirBuilder::new();
     directories.recursive(true);
     #[cfg(unix)]
@@ -75,8 +69,7 @@ fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
 }
 
-/// Best effort. The file itself is already durable, and a failure here only risks the
-/// rename not surviving a power loss right after it.
+/// Best effort. A failure only risks the rename not surviving an immediate power loss.
 #[cfg(unix)]
 fn sync_dir(directory: &Path) {
     if let Err(error) = fs::File::open(directory).and_then(|handle| handle.sync_all()) {
@@ -101,7 +94,6 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"second-and-longer");
     }
 
-    /// A crash before the rename leaves the state checked before the drop.
     #[test]
     fn a_stage_never_touches_the_destination_and_an_abandoned_one_is_removed() {
         let directory = tempfile::tempdir().unwrap();

@@ -20,17 +20,15 @@ use crate::pin::PinRow;
 use crate::tx::TxWrite;
 use crate::wallet::{ChainStatePatch, ChainStateRow, NewWallet, WalletRow, WalletSettingsRow};
 
-/// The wallet database. Every query runs on the blocking pool, off the runtime's workers.
 #[derive(Debug)]
 pub struct Store {
-    /// Taken before a write goes to the blocking pool and released there after the commit,
-    /// so the next holder sees every write already dispatched.
+    /// Released in the blocking task after the commit, so the next holder sees every
+    /// dispatched write.
     writer: Arc<Mutex<Connection>>,
     readers: Arc<ReadPool>,
     clock: Arc<dyn Clock>,
 }
 
-/// One connection inside one snapshot.
 #[derive(Debug)]
 pub(crate) struct Reader<'a> {
     connection: &'a Connection,
@@ -42,7 +40,6 @@ impl Reader<'_> {
     }
 }
 
-/// One transaction, with one timestamp for every row it writes.
 #[derive(Debug)]
 pub struct Writer<'a> {
     connection: &'a Connection,
@@ -59,9 +56,6 @@ impl Writer<'_> {
     }
 }
 
-/// Declares async `Store` methods that run a [`Reader`] or [`Writer`] method through
-/// [`Store::read`] or [`Store::transact`]. Each body calls the method it wraps, so the two
-/// can't drift apart.
 macro_rules! forward {
     ($via:ident => $(
         $(#[$meta:meta])*
@@ -96,9 +90,7 @@ forward! { read =>
     fn list_balances(wallet_id: i64) -> Vec<BalanceRow> = |reader| reader.list_balances(wallet_id);
     fn balance_totals(wallet_id: i64) -> Vec<AssetTotal> = |reader| reader.balance_totals(wallet_id);
 
-    /// One page of history, newest first.
     fn list_txs(filter: TxFilter) -> TxPage = |reader| reader.list_txs(filter);
-    /// One page of history with one entry per transaction and asset, newest first.
     fn list_tx_groups(filter: TxGroupFilter) -> TxGroupPage = |reader| reader.list_tx_groups(filter);
 
     fn load_scans(scopes: Vec<CursorScope>, streams: Vec<ScanStream>) -> Vec<ScanAdvance> =
@@ -148,10 +140,6 @@ forward! { transact =>
 }
 
 impl Store {
-    /// Opens `jelly.sqlite` in `directory`, creating it or upgrading its schema as needed.
-    ///
-    /// A damaged file is moved aside for a fresh one, and [`Recovered`] reports it. A file
-    /// from a newer build is refused.
     pub async fn open(
         directory: &Path,
         clock: Arc<dyn Clock>,
@@ -166,15 +154,12 @@ impl Store {
         .await
     }
 
-    /// Checkpoints the write-ahead log, so the next open has nothing to replay.
     pub async fn close(self) -> Result<(), StoreError> {
         let Self { writer, readers, .. } = self;
         let connection = writer.lock_owned().await;
         blocking(move || db::close(&connection, &readers)).await
     }
 
-    /// Runs `work` in one transaction. Every row it writes carries the same timestamp, read
-    /// before the call waits for the writer.
     pub async fn transact<T, F>(&self, work: F) -> Result<T, StoreError>
     where
         F: FnOnce(&Writer<'_>) -> Result<T, StoreError> + Send + 'static,
@@ -182,16 +167,16 @@ impl Store {
     {
         let now_unix_secs = self.clock.now_secs()?;
         let mut writer = Arc::clone(&self.writer).lock_owned().await;
-        // The guard moves into the blocking task, so canceling the caller can't release
-        // the writer before the commit.
+        // The guard moves into the blocking task, so a canceled caller can't release the
+        // writer before the commit.
         blocking(move || {
             db::write(&mut writer, |connection| work(&Writer { connection, now_unix_secs }))
         })
         .await
     }
 
-    /// Waits for the writer first, so a replacement adapter sees reservations whose callers
-    /// were canceled after dispatching them.
+    /// Waits for the writer, so a replacement adapter sees reservations whose callers were
+    /// canceled after dispatching them.
     pub async fn load_reservations(
         &self,
         scopes: Vec<CursorScope>,
@@ -237,11 +222,8 @@ mod tests {
 
     const fn assert_send_sync<T: Send + Sync>() {}
 
-    // Reader and Writer are deliberately neither, because each borrows a connection
-    // that never leaves its blocking task.
     const _: () = assert_send_sync::<Store>();
 
-    /// A store on a fresh file. The directory is returned so it outlives the store.
     async fn opened(clock: &Arc<FakeClock>) -> (TempDir, Store) {
         let scratch = tempfile::tempdir().unwrap();
         let (store, _) = Store::open(scratch.path(), Arc::<FakeClock>::clone(clock)).await.unwrap();

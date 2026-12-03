@@ -4,8 +4,6 @@ use crate::chain::ChainId;
 use crate::coin::Coin;
 use crate::token::TokenId;
 
-/// A native coin or supported token. Decimals belong to the asset, while `Amount` stores
-/// base units.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -18,8 +16,6 @@ impl AssetId {
     #[cfg(feature = "test-util")]
     pub const COUNT: usize = ChainId::COUNT + TokenId::COUNT;
 
-    /// Every native coin in [`ChainId::ALL`] order, then every token in [`TokenId::ALL`]
-    /// order.
     pub fn all() -> impl Iterator<Item = Self> {
         ChainId::ALL.into_iter().map(Self::Native).chain(TokenId::ALL.into_iter().map(Self::Token))
     }
@@ -45,7 +41,7 @@ impl AssetId {
         }
     }
 
-    /// The stable `<kind>:<name>` string the store's `asset` columns hold.
+    /// Persisted in the store's `asset` columns.
     pub fn key(self) -> String {
         match self {
             Self::Native(chain) => format!("native:{}", chain.as_str()),
@@ -53,7 +49,6 @@ impl AssetId {
         }
     }
 
-    /// The inverse of [`AssetId::key`].
     pub fn parse_key(key: &str) -> Option<Self> {
         match key.split_once(':')? {
             ("native", chain) => ChainId::parse(chain).map(Self::Native),

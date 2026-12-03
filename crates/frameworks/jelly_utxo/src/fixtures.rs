@@ -1,4 +1,3 @@
-use std::error::Error;
 use std::slice::from_ref;
 
 use bitcoin::consensus::deserialize;
@@ -18,16 +17,12 @@ use crate::test_util::{
 };
 use crate::utxo::{Origin, Utxo, units};
 
-pub(crate) type Fallible<T> = Result<T, Box<dyn Error>>;
-
 pub(crate) const TIP: u32 = 800_000;
 
-/// A height a hundred blocks below [`TIP`], past the confirmation watch window.
+/// Below [`TIP`] by more than the confirmation watch depth.
 pub(crate) const MINED_AT: u32 = 799_900;
 
-/// What the stranger's funding transaction in [`received`] holds.
 pub(crate) const FUNDED_SAT: u64 = 200_000;
-/// What its payment to our address carries.
 pub(crate) const RECEIVED_SAT: u64 = 190_000;
 
 pub(crate) const ONE_PER_VB: FeeRate = FeeRate::from_sat_per_kwu(250);
@@ -55,22 +50,18 @@ fn utxo(key: &TestKey, seed: u8, value: u64, height: Option<u32>, origin: Origin
     )
 }
 
-/// Confirmed at [`TIP`], so no filter drops it.
 pub(crate) fn confirmed(key: &TestKey, seed: u8, value: u64) -> Utxo {
     utxo(key, seed, value, Some(TIP), Origin::Ordinary)
 }
 
-/// Unconfirmed change from a transaction the wallet sent itself.
 pub(crate) fn unconfirmed(key: &TestKey, seed: u8, value: u64) -> Utxo {
     utxo(key, seed, value, None, Origin::Own)
 }
 
-/// An unconfirmed payment from someone else.
 pub(crate) fn incoming(key: &TestKey, seed: u8, value: u64) -> Utxo {
     utxo(key, seed, value, None, Origin::Ordinary)
 }
 
-/// The wallet's own fixture key and a stranger's, on one chain.
 #[derive(Debug)]
 pub(crate) struct Scene {
     pub(crate) params: UtxoParams,
@@ -78,44 +69,41 @@ pub(crate) struct Scene {
     pub(crate) theirs: TestKey,
 }
 
-/// The scene's table prices change at one base unit per virtual byte, or at the
-/// relay floor if that's higher. Every change figure in the tests assumes that rate.
-pub(crate) fn scene(params: &UtxoParams, kind: ScriptKind) -> Fallible<Scene> {
-    Ok(Scene {
+/// Every change figure in the tests assumes this long-term rate.
+pub(crate) fn scene(params: &UtxoParams, kind: ScriptKind) -> Scene {
+    Scene {
         params: UtxoParams { long_term_fee_rate: ONE_PER_VB.max(params.min_relay_fee), ..*params },
-        ours: test_key(params, kind, 1)?,
-        theirs: test_key(params, kind, 2)?,
-    })
+        ours: test_key(params, kind, 1),
+        theirs: test_key(params, kind, 2),
+    }
 }
 
-pub(crate) fn bitcoin_scene() -> Fallible<Scene> {
+pub(crate) fn bitcoin_scene() -> Scene {
     scene(&BITCOIN, ScriptKind::P2wpkh)
 }
 
-pub(crate) fn litecoin_scene() -> Fallible<Scene> {
+pub(crate) fn litecoin_scene() -> Scene {
     scene(&LITECOIN, ScriptKind::P2wpkh)
 }
 
-pub(crate) fn bitcoin_cash_scene() -> Fallible<Scene> {
+pub(crate) fn bitcoin_cash_scene() -> Scene {
     scene(&BITCOIN_CASH, ScriptKind::P2pkh)
 }
 
 impl Scene {
-    /// Confirmed coins of the given values, each with its own outpoint.
     pub(crate) fn coins(&self, values: &[u64]) -> Vec<Utxo> {
         values
             .iter()
             .enumerate()
             .map(|(index, value)| {
-                let seed = u8::try_from(index).unwrap_or(u8::MAX).saturating_add(1);
+                let seed = u8::try_from(index + 1).expect("a scene names at most 255 coins");
                 confirmed(&self.ours, seed, *value)
             })
             .collect()
     }
 
-    /// Confirmed coins worth `value` of their output index. A seed byte names at most
-    /// 255 fixture coins, so these share one txid that `fixture_txid` never returns and
-    /// differ by output index.
+    /// A seed byte names at most 255 fixture coins, so these share one txid that
+    /// `fixture_txid` never returns.
     pub(crate) fn many_coins(&self, count: u32, value: impl Fn(u32) -> u64) -> Vec<Utxo> {
         let txid = Txid::from_byte_array([0xcc; 32]);
         (0..count)
@@ -131,7 +119,6 @@ impl Scene {
             .collect()
     }
 
-    /// A `None` amount is a send-max, from the scene's own key alone.
     pub(crate) fn request<'a>(
         &'a self,
         amount: Option<u64>,
@@ -164,7 +151,6 @@ impl Scene {
         build_tx(&self.params, &self.request(amount, rate, coins))
     }
 
-    /// A build pooling the coins of every key in `keys`, change to the first.
     pub(crate) fn build_from(
         &self,
         keys: &[&TestKey],
@@ -180,7 +166,6 @@ impl Scene {
         build_tx(&self.params, &request)
     }
 
-    /// A selection paying the stranger, with change back to our own address.
     pub(crate) fn selection(&self, target: u64, rate: FeeRate) -> SelectionRequest<'_> {
         SelectionRequest {
             amount: SendAmount::Exact { value: units(target) },
@@ -191,7 +176,6 @@ impl Scene {
         }
     }
 
-    /// A send-max to the stranger.
     pub(crate) fn send_max(&self, rate: FeeRate) -> SelectionRequest<'_> {
         SelectionRequest { amount: SendAmount::Max, ..self.selection(0, rate) }
     }
@@ -205,8 +189,6 @@ impl Scene {
     }
 }
 
-/// Our Bitcoin key and a stranger's, the stranger's funding transaction, and the
-/// payment it makes to our address.
 pub(crate) struct Received {
     pub(crate) ours: TestKey,
     pub(crate) theirs: TestKey,
@@ -214,35 +196,29 @@ pub(crate) struct Received {
     pub(crate) payment: Transaction,
 }
 
-/// Two transactions is the smallest history with a knowable fee and sender.
-pub(crate) fn received() -> Fallible<Received> {
-    let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1)?;
-    let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2)?;
+pub(crate) fn received() -> Received {
+    let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+    let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
     let funding = tx_paying(&[(theirs.script_pubkey(), FUNDED_SAT)]);
     let payment = tx_spending(&funding, 0, &[(ours.script_pubkey(), RECEIVED_SAT)]);
-    Ok(Received { ours, theirs, funding, payment })
+    Received { ours, theirs, funding, payment }
 }
 
-/// A transaction `scene` built and signed out of one confirmed coin worth `funded`,
-/// resolved as the original a bump speeds up, with the transaction that funded it.
-///
-/// A `None` amount is a send-max.
 pub(crate) fn sent_original(
     scene: &Scene,
     amount: Option<u64>,
     rate: FeeRate,
     funded: u64,
-) -> Fallible<(Original, Vec<Transaction>)> {
+) -> (Original, Vec<Transaction>) {
     let coin = confirmed(&scene.ours, 1, funded);
-    let built = scene.build(amount, rate, from_ref(&coin))?;
-    let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()])?;
+    let built = scene.build(amount, rate, from_ref(&coin)).expect("the scene builds the send");
+    let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()])
+        .expect("the scene's own key signs");
     let funding = vec![tx_paying(&[(scene.ours.script_pubkey(), funded)])];
     // The input has to name the funding fixture's outpoint for the original to
     // resolve.
-    let mut tx: Transaction = deserialize(signed.raw())?;
-    if let (Some(txin), Some(parent)) = (tx.input.first_mut(), funding.first()) {
-        txin.previous_output = OutPoint { txid: parent.compute_txid(), vout: 0 };
-    }
-    let original = Original::new(tx, &funding)?;
-    Ok((original, funding))
+    let mut tx: Transaction = deserialize(signed.raw()).expect("a signed transaction decodes");
+    tx.input[0].previous_output = OutPoint { txid: funding[0].compute_txid(), vout: 0 };
+    let original = Original::new(tx, &funding).expect("the original resolves against its funding");
+    (original, funding)
 }

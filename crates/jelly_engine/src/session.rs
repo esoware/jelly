@@ -23,19 +23,15 @@ const TARGET: &str = "jelly::engine::session";
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// Why the wallet is locked.
     pub enum LockReason {
         /// Nothing is open, or the user locked it.
         Requested => "requested",
-        /// The session sat idle past its timeout.
         Idle => "idle",
     }
 }
 
-/// The lock state the interface shows.
-///
-/// Advisory, so anything irreversible re-reads the real state instead of trusting a
-/// stale event.
+/// Advisory, so anything irreversible re-reads the real state instead of trusting a stale
+/// event.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -56,21 +52,14 @@ impl LockState {
     }
 }
 
-/// Exists only while a wallet is unlocked. Nothing outside it holds the vault or keys
-/// (except adapters' account keys, until lock), so dropping it drops every secret.
-///
-/// `last_activity_millis` advances only through [`WalletEngine::touch_session`], so
-/// background work and the interface's refreshes after it can't keep the session open.
+/// Nothing outside it holds the vault or keys, except adapters' account keys until lock,
+/// so dropping it drops every secret.
 pub(crate) struct Session {
     wallet_id: i64,
     table: &'static ChainTable,
-    /// Writes and Argon2id reauthentication run on the blocking pool, and reads of the
-    /// decrypted payload run inline.
-    ///
-    /// An `RwLock` lets reads proceed during a reauthentication, which only needs shared
-    /// access but can take hundreds of milliseconds. A write (a whole-file rewrite, or a
-    /// password change's two Argon2id passes) holds it exclusively and blocks inline reads
-    /// on their runtime worker.
+    /// An `RwLock` lets reads proceed during a reauthentication, which needs only shared
+    /// access but can take hundreds of milliseconds. A write holds it exclusively and
+    /// blocks inline reads on their runtime worker.
     vault: Arc<RwLock<UnlockedVault>>,
     keys: SeedKeys,
     last_activity_millis: AtomicU64,
@@ -124,13 +113,10 @@ impl Session {
         &self.keys.seed
     }
 
-    /// The account index the keys were opened for, which the wallet's subaddress chains
-    /// derive under.
     pub(crate) const fn account(&self) -> u32 {
         self.keys.account
     }
 
-    /// The account key of a chain whose spec needs one.
     pub(crate) fn account_key(&self, chain: ChainId) -> Result<&KeyMaterial, CoreError> {
         self.keys
             .account_keys
@@ -139,13 +125,11 @@ impl Session {
             .ok_or(CoreError::Unsupported("this chain has no account key"))
     }
 
-    /// Every account key the session holds, for the adapter build.
     pub(crate) fn account_keys(&self) -> BTreeMap<ChainId, Arc<KeyMaterial>> {
         self.keys.account_keys.clone()
     }
 
-    /// No crypto or I/O, so it runs inline, but it blocks while a vault write holds the
-    /// lock.
+    /// No crypto or I/O, so it runs inline, but it blocks while a vault write holds the lock.
     pub(crate) fn vault_read<T>(
         &self,
         access: impl FnOnce(&UnlockedVault) -> Result<T, VaultError>,
@@ -163,8 +147,7 @@ impl Session {
         blocking(move || access(&mut vault.write())).await
     }
 
-    /// A read that re-derives the key from a password. That's an Argon2id pass, so it
-    /// runs on the blocking pool.
+    /// The access re-derives the key with Argon2id, so it runs on the blocking pool.
     pub(crate) async fn vault_reauth<T, F>(&self, access: F) -> Result<T, CoreError>
     where
         F: FnOnce(&UnlockedVault) -> Result<T, VaultError> + Send + 'static,
@@ -174,22 +157,18 @@ impl Session {
         blocking(move || access(&vault.read())).await
     }
 
-    /// The check happens inside `jelly_vault`, which re-derives the key from the
-    /// password, so a caller can't skip it.
+    /// `jelly_vault` performs the check itself, so a caller can't skip it.
     pub(crate) async fn verify_password(&self, password: SecretString) -> Result<(), CoreError> {
         let password = VaultPassword::new(password);
         self.vault_reauth(move |vault| vault.verify_password(&password)).await
     }
 }
 
-/// Holds the open session, plus channels for the advisory lock state and the idle
-/// timeout the watcher follows.
 #[derive(Debug)]
 pub(crate) struct SessionSlot {
     current: RwLock<Option<Arc<Session>>>,
     /// Held through retirement and through creating, unlocking, editing, or deleting a
-    /// wallet. Adapter publication relies on the slot's read guard instead (see
-    /// `rebuild_adapters`).
+    /// wallet. Adapter publication relies on the slot's read guard instead.
     pub(crate) transition: Mutex<()>,
     state: watch::Sender<LockState>,
     timeout: watch::Sender<Duration>,
@@ -202,8 +181,7 @@ impl SessionSlot {
         Self { current: RwLock::new(None), transition: Mutex::new(()), state, timeout }
     }
 
-    /// The open session, skipping the expiry check. Background work leaves that to the
-    /// idle watcher.
+    /// Skips the expiry check, which background work leaves to the idle watcher.
     pub(crate) fn current(&self) -> Option<Arc<Session>> {
         self.read().as_ref().map(Arc::clone)
     }
@@ -224,8 +202,8 @@ impl SessionSlot {
         self.state.borrow().clone()
     }
 
-    /// Sends nothing when the state is unchanged, because subscribers treat every
-    /// notification as a lock or unlock.
+    /// Subscribers treat every notification as a lock or unlock, so an unchanged state
+    /// sends nothing.
     pub(crate) fn publish(&self, state: LockState) {
         self.state.send_if_modified(|current| {
             if *current == state {
@@ -253,19 +231,15 @@ impl SessionSlot {
     }
 }
 
-/// What the idle watcher should do next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Idle {
     NoSession,
-    /// Auto-lock is off, so wait for the timeout to change.
     Disabled,
-    /// The session has this long left if nothing touches it.
     Wait(Duration),
     Expired,
 }
 
 impl WalletEngine {
-    /// Lock and unlock transitions, including auto-lock.
     pub fn lock_state(&self) -> watch::Receiver<LockState> {
         self.inner.session.subscribe()
     }
@@ -275,23 +249,18 @@ impl WalletEngine {
     }
 
     /// The only thing that resets the auto-lock countdown. The interface re-reads after
-    /// every background event, so other operations don't count as user activity, and the
-    /// command layer calls this on user input instead.
+    /// every background event, so other operations can't count as user activity.
     pub async fn touch_session(&self) -> Result<(), CoreError> {
         let session = self.require_session().await?;
         session.touch(self.inner.clock.as_ref());
         Ok(())
     }
 
-    /// Cancels the session's tasks, drops the adapter set, and wipes every key it held.
-    /// Idempotent.
     pub async fn lock_wallet(&self) {
         let _transition = self.inner.session.transition.lock().await;
         self.lock_inner(LockReason::Requested).await;
     }
 
-    /// Locks the session if it's been idle past the timeout, and returns whether it did.
-    ///
     /// The idle watcher and every session-scoped operation go through this, so an expired
     /// session is never usable even if the watcher is late.
     pub(crate) async fn poll_auto_lock(&self) -> bool {
@@ -306,7 +275,7 @@ impl WalletEngine {
         true
     }
 
-    /// The open session, refusing an expired one. Doesn't count as activity.
+    /// Doesn't count as activity.
     pub(crate) async fn require_session(&self) -> Result<Arc<Session>, CoreError> {
         if self.poll_auto_lock().await {
             return Err(CoreError::Locked);
@@ -375,8 +344,7 @@ impl WalletEngine {
     }
 
     /// Runs on the engine's tracker, not the session's, because it may trigger
-    /// `lock_inner`, which waits for the session's tracker to drain. It holds only a weak
-    /// handle, so it never keeps the engine alive.
+    /// `lock_inner`, which waits for the session's tracker to drain.
     fn spawn_idle_watch(&self, cancel: CancellationToken) {
         let weak = Arc::downgrade(&self.inner);
         let mut retuned = self.inner.session.subscribe_timeout();

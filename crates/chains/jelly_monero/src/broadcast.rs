@@ -2,36 +2,17 @@ use jelly_core::{Rejection, RejectionKind, RetryPolicy, wire_enum};
 use serde::Deserialize;
 
 wire_enum! {
-    /// Why `monerod` refused a transaction.
-    ///
-    /// `send_raw_transaction` answers with a free-form `reason` plus one boolean
-    /// per refusal class. The booleans are read first, and the text is only a
-    /// fallback for a node that set none of them. The declaration order is the
-    /// order the booleans are tested in, most specific first.
+    /// `refusal` tests the booleans in declaration order, most specific first.
     pub(crate) enum BroadcastRefusal {
-        /// A key image this transaction spends is already spent on chain or in
-        /// the pool. Only one of the two can ever land.
         DoubleSpend => "double_spend",
-        /// One of the outputs the ring names is gone or already consumed. A
-        /// rebuild picks a fresh ring.
         InvalidInput => "invalid_input",
-        /// The inputs don't cover the outputs plus the fee.
         Overspend => "overspend",
-        /// Below this network's relay floor at the moment it was offered.
         FeeTooLow => "fee_too_low",
-        /// A ring of the wrong length, which is consensus-invalid.
         LowMixin => "low_mixin",
-        /// An output the network won't accept.
         InvalidOutput => "invalid_output",
-        /// Fewer outputs than Monero's two-output minimum.
         TooFewOutputs => "too_few_outputs",
-        /// Larger than the network relays.
         TooBig => "too_big",
-        /// Not relayed under this node's own policy, which another node may not
-        /// share.
         NotRelayed => "not_relayed",
-        /// This node refused and said nothing this build understands. The
-        /// node's own words travel as the rejection's detail.
         Unclassified => "unclassified",
     }
 }
@@ -54,24 +35,18 @@ impl BroadcastRefusal {
 
     const fn retry(self) -> RetryPolicy {
         match self {
-            // The network will refuse this transaction as it stands, wherever it
-            // is offered.
             Self::DoubleSpend
             | Self::Overspend
             | Self::LowMixin
             | Self::InvalidOutput
             | Self::TooFewOutputs
             | Self::TooBig => RetryPolicy::FinalEverywhere,
-            // The transaction is in no pool, so a rebuild is safe and necessary.
             Self::InvalidInput | Self::FeeTooLow | Self::Unclassified => RetryPolicy::DidNotLand,
-            // This node's policy, not the network's.
             Self::NotRelayed => RetryPolicy::TryAnotherEndpoint,
         }
     }
 
-    /// The detail for a refusal that came with no reason text, because a rejection's
-    /// detail is never empty. It only reaches the log. The interface words a refusal
-    /// from its [`RejectionKind`].
+    /// Only reaches the log. The frontend words a refusal from its [`RejectionKind`].
     const fn explain(self) -> &'static str {
         match self {
             Self::DoubleSpend => "one of the coins this transaction spends is already spent",
@@ -87,8 +62,6 @@ impl BroadcastRefusal {
         }
     }
 
-    /// The fallback for a refusal that set no boolean, and the one place Monero's
-    /// refusal text is read. Everything downstream branches on [`RejectionKind`].
     pub(crate) fn classify(reason: &str) -> Self {
         let lower = reason.to_ascii_lowercase();
         let has = |needle: &str| lower.contains(needle);
@@ -113,7 +86,6 @@ impl BroadcastRefusal {
         }
     }
 
-    /// The typed rejection, keeping the node's own words as the detail.
     pub(crate) fn into_rejection(self, reason: &str) -> Rejection {
         let trimmed = reason.trim();
         let detail =
@@ -122,25 +94,12 @@ impl BroadcastRefusal {
     }
 }
 
-/// What one broadcast attempt answered.
-///
-/// A refusal is an answer, not a transport failure, so it's typed, stops the
-/// failover, and carries the node's own words.
 #[derive(Debug, PartialEq, Eq)]
 pub enum BroadcastReply {
     Accepted,
-    /// The network refused, already classified.
     Refused(Rejection),
 }
 
-/// monerod's `send_raw_transaction`.
-///
-/// `reason` is free-form text kept only as the rejection's detail, and nothing
-/// branches on it unless every boolean is unset.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "monerod's wire format, one boolean per refusal class"
-)]
 #[derive(Debug, Deserialize)]
 pub(crate) struct SendRawAnswer {
     status: String,
@@ -182,13 +141,12 @@ impl SendRawAnswer {
         }
     }
 
-    /// The first boolean set, most specific first.
     fn refusal(&self) -> Option<BroadcastRefusal> {
         BroadcastRefusal::ALL.into_iter().find(|refusal| self.is_set(*refusal))
     }
 
-    /// monerod answers `OK` for a transaction it already holds, which makes
-    /// resending the identical bytes safe.
+    /// monerod also answers `OK` for a transaction already in its pool, so resending
+    /// is safe.
     pub(crate) fn read(&self) -> BroadcastReply {
         if self.status == "OK" {
             return BroadcastReply::Accepted;

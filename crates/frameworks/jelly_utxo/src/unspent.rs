@@ -11,10 +11,6 @@ use crate::script::SpendableScript;
 use crate::slp;
 use crate::utxo::{Origin, Utxo, units, value_of};
 
-/// Why an unspent entry a server listed wasn't believed.
-///
-/// A light client can't verify that an output is still unspent, but it verifies
-/// everything else against the funding transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnspentRefusal {
     NoFundingTransaction,
@@ -50,21 +46,15 @@ impl fmt::Display for RefusedUnspent {
     }
 }
 
-/// What a pass knows about the transactions that funded the listed coins.
 pub(crate) struct Funding<'a> {
     pub(crate) params: &'a UtxoParams,
     pub(crate) txs: &'a BTreeMap<Txid, Transaction>,
-    /// The Litecoin `HogEx` transactions among `txs`.
     pub(crate) hogexes: &'a BTreeSet<Txid>,
     pub(crate) prevouts: &'a PrevoutMap,
-    /// Every watched address's script, which is what makes a transaction the
-    /// wallet's own.
     pub(crate) own_scripts: Vec<&'a Script>,
 }
 
 impl Funding<'_> {
-    /// Whether every input of `tx` spends one of the wallet's own outputs. An input
-    /// whose prevout the pass couldn't read isn't assumed to be ours.
     fn is_own(&self, tx: &Transaction) -> bool {
         !tx.is_coinbase()
             && tx.input.iter().all(|txin| {
@@ -76,17 +66,10 @@ impl Funding<'_> {
     }
 }
 
-/// Verifies listed values and scripts against the funding transactions, so an
-/// inflated legacy prevout can't turn into excess fee.
+/// Values come from the funding transactions, since a legacy input's sighash doesn't
+/// commit to its value and an inflated prevout would turn into excess fee.
 ///
-/// Duplicates are dropped so a balance can't double and an input can't repeat.
-/// Spentness is still the server's word. The funding transaction also tells whether
-/// the coin has to mature first (a coinbase output, or a peg-out after a `HogEx`'s
-/// first output), whether the wallet made it, and whether it carries tokens through a
-/// `CashTokens` prefix or an SLP message. The server's own token report isn't trusted.
-///
-/// A coin in `verified` passed all that in an earlier pass, so only its value is
-/// checked again and its funding transaction isn't needed.
+/// Spentness is still the server's word, but its token report isn't trusted.
 pub(crate) fn verified_unspents(
     listed: &[Unspent],
     script: &SpendableScript,
@@ -120,8 +103,7 @@ pub(crate) fn verified_unspents(
             refuse(UnspentRefusal::NoFundingTransaction);
             continue;
         };
-        let index = usize::try_from(outpoint.vout).unwrap_or(usize::MAX);
-        let Some(txout) = tx.output.get(index) else {
+        let Some(txout) = tx.output.get(outpoint.vout as usize) else {
             refuse(UnspentRefusal::NoSuchOutput);
             continue;
         };
@@ -187,7 +169,7 @@ mod tests {
 
     #[test]
     fn a_server_that_lies_about_an_unspent_entry_is_caught() {
-        let received = received().unwrap();
+        let received = received();
         let txid = received.payment.compute_txid();
         let mut txs = BTreeMap::new();
         txs.insert(txid, received.payment.clone());
@@ -204,7 +186,7 @@ mod tests {
         let (kept, refused) =
             verified_unspents(from_ref(&honest), received.ours.script(), &[], &funding);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept.first().map(Utxo::value), Some(units(RECEIVED_SAT)));
+        assert_eq!(kept[0].value(), units(RECEIVED_SAT));
         assert!(refused.is_empty());
 
         let inflated = Unspent { value: bitcoin::Amount::from_sat(5_000_000), ..honest };
@@ -238,7 +220,7 @@ mod tests {
 
     #[test]
     fn an_outpoint_listed_twice_is_counted_once() {
-        let received = received().unwrap();
+        let received = received();
         let txid = received.payment.compute_txid();
         let mut txs = BTreeMap::new();
         txs.insert(txid, received.payment.clone());
@@ -257,7 +239,7 @@ mod tests {
         );
         assert_eq!(kept.len(), 1);
         assert_eq!(
-            Utxo::total(&kept).unwrap(),
+            Utxo::total(&kept),
             units(RECEIVED_SAT),
             "the balance is the coin, not two of it"
         );
@@ -269,11 +251,9 @@ mod tests {
 
     #[test]
     fn the_funding_transaction_says_which_coins_wait_to_mature() {
-        let received = received().unwrap();
+        let received = received();
         let mut coinbase = tx_paying(&[(received.ours.script_pubkey(), RECEIVED_SAT)]);
-        if let Some(txin) = coinbase.input.first_mut() {
-            txin.previous_output = OutPoint::null();
-        }
+        coinbase.input[0].previous_output = OutPoint::null();
         assert!(coinbase.is_coinbase());
         let hogex = tx_paying(&[
             (received.theirs.script_pubkey(), FUNDED_SAT),
@@ -321,9 +301,6 @@ mod tests {
         locking_script: String,
     }
 
-    /// A mainnet output carrying tokens to a P2PKH script is that address's coin on
-    /// Bitcoin Cash, held back from spending, and on a chain without tokens it pays
-    /// some other script.
     #[test]
     fn a_mainnet_token_coin_is_counted_and_held_back_from_spending() {
         let file: TokenTransaction = serde_json::from_str(TOKEN_TRANSACTION).unwrap();
@@ -350,13 +327,13 @@ mod tests {
         };
         let (kept, refused) = verified_unspents(from_ref(&listed), &script, &[], &on_bitcoin_cash);
         assert!(refused.is_empty(), "{refused:?}");
-        let coin = kept.first().expect("the coin");
+        let coin = &kept[0];
         assert!(coin.has_tokens());
         assert_eq!(coin.value(), units(file.value));
         assert!(!coin.is_selectable(&BITCOIN_CASH, 980_000), "tokens are never spent");
 
         let cursor = SyncCursor::new(None, &kept, &[], Vec::new());
-        let back = SyncCursor::decode(&cursor.encode().unwrap()).expect("it decodes");
+        let back = SyncCursor::decode(&cursor.encode()).expect("it decodes");
         assert_eq!(back.restore(&script), kept, "the flag survives a restart");
         let known = back.coins().to_vec();
         let (again, _) = verified_unspents(from_ref(&listed), &script, &known, &on_bitcoin_cash);
@@ -385,11 +362,6 @@ mod tests {
         tx: String,
     }
 
-    /// A mainnet SPICE send paid one address both a token output and its plain
-    /// change.
-    ///
-    /// On Bitcoin Cash the token output is that address's coin, counted and held
-    /// back, while the change stays spendable, and the flag survives a restart.
     #[test]
     fn a_mainnet_slp_output_is_held_and_the_change_beside_it_is_not() {
         let file: SlpTransactions = serde_json::from_str(SLP_TRANSACTIONS).unwrap();
@@ -406,7 +378,7 @@ mod tests {
             .into_iter()
             .map(|vout| Unspent {
                 outpoint: OutPoint { txid, vout },
-                value: tx.output[usize::try_from(vout).unwrap()].value,
+                value: tx.output[vout as usize].value,
                 height: Some(600_000),
             })
             .collect();
@@ -425,13 +397,13 @@ mod tests {
         let held: Vec<(u32, bool)> =
             kept.iter().map(|coin| (coin.outpoint().vout, coin.has_tokens())).collect();
         assert_eq!(held, [(2, true), (3, false)]);
-        assert_eq!(Utxo::total(&kept).unwrap(), units(546 + 699_093), "both count");
+        assert_eq!(Utxo::total(&kept), units(546 + 699_093), "both count");
         assert!(
             kept.iter().all(|coin| coin.is_selectable(&BITCOIN_CASH, 700_000) != coin.has_tokens())
         );
 
         let cursor = SyncCursor::new(None, &kept, &[], Vec::new());
-        let back = SyncCursor::decode(&cursor.encode().unwrap()).expect("it decodes");
+        let back = SyncCursor::decode(&cursor.encode()).expect("it decodes");
         assert_eq!(back.restore(&script), kept, "the flag survives a restart");
 
         let without_slp = UtxoParams { has_slp_tokens: false, ..BITCOIN_CASH };
@@ -442,7 +414,7 @@ mod tests {
 
     #[test]
     fn a_mempool_output_is_unconfirmed_rather_than_at_height_zero() {
-        let received = received().unwrap();
+        let received = received();
         let txid = received.payment.compute_txid();
         let mut txs = BTreeMap::new();
         txs.insert(txid, received.payment.clone());
@@ -459,17 +431,14 @@ mod tests {
             &funding(&txs, &no_hogex, &prevouts, &received.ours),
         );
         assert!(refused.is_empty());
-        let coin = kept.first().expect("a coin");
+        let coin = &kept[0];
         assert_eq!(coin.height(), None);
         assert!(!coin.is_confirmed());
     }
 
-    /// Change from a transaction that spends only the wallet's own coins is
-    /// trusted before it confirms. A payment whose input the wallet doesn't own, or
-    /// whose input the pass couldn't read, isn't.
     #[test]
     fn only_a_transaction_spending_the_wallets_own_coins_makes_trusted_change() {
-        let received = received().unwrap();
+        let received = received();
         let change = tx_spending(
             &received.payment,
             0,
@@ -512,6 +481,6 @@ mod tests {
             &[],
             &funding(&txs, &no_hogex, &unread, &received.ours),
         );
-        assert_eq!(kept.first().map(Utxo::origin), Some(Origin::Ordinary));
+        assert_eq!(kept[0].origin(), Origin::Ordinary);
     }
 }

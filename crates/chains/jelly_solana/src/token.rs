@@ -1,9 +1,3 @@
-//! The SPL tokens Jelly carries, and what a token account at one of their
-//! addresses allows a transfer to do.
-//!
-//! Decimals and owning programs are trusted configuration, never read from the
-//! chain.
-
 use jelly_core::{AssetId, TokenId};
 use solana_pubkey::Pubkey;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM;
@@ -23,19 +17,11 @@ use crate::config::{CHAIN, NATIVE};
 use crate::error::SolanaError;
 use crate::rpc::RawAccount;
 
-/// Bytes of account data an SPL token account holds, which is what its
-/// rent-exempt minimum is quoted against.
 const TOKEN_ACCOUNT_BYTES: u64 = 165;
-
-/// Bytes of account data a Token-2022 account of a Paxos mint holds. The mints
-/// require transfer-fee and hook state, plus the ATA immutable owner.
 const FEE_AND_HOOK_ACCOUNT_BYTES: u64 = 187;
-
-/// Bytes of account data a Token-2022 account of the PUMP mint holds, whose mint
-/// has a hook but no transfer fee, so its accounts carry no withheld amount.
 const HOOK_ACCOUNT_BYTES: u64 = 175;
 
-/// In `TokenId::ALL` order. Built in a const so a mint that doesn't parse fails the build.
+/// In `TokenId::ALL` order. A const, so a mint that doesn't parse fails the build.
 const TOKENS: [SolanaToken; 12] = [
     SolanaToken::new(TokenId::LinkSpl),
     SolanaToken::new(TokenId::WbtcSpl),
@@ -62,7 +48,6 @@ impl SolanaToken {
         Self { id, mint: Pubkey::from_str_const(id.contract()) }
     }
 
-    /// The Solana tokens Jelly carries, in the order they are reported.
     pub(crate) fn all() -> impl ExactSizeIterator<Item = Self> {
         TOKENS.into_iter()
     }
@@ -76,8 +61,6 @@ impl SolanaToken {
         self.mint
     }
 
-    /// The program that owns the mint. It's a seed of every associated token address,
-    /// so an unknown mint couldn't be handled without reading it.
     pub(crate) const fn program(self) -> Pubkey {
         if self.is_token_2022() { TOKEN_2022_PROGRAM } else { TOKEN_PROGRAM }
     }
@@ -147,7 +130,7 @@ impl SolanaToken {
         let bytes =
             try_calculate_account_len_from_mint_data(&data, &[ExtensionType::ImmutableOwner])
                 .map_err(|_| invalid())?;
-        if u64::try_from(bytes).ok() != Some(self.account_bytes()) {
+        if bytes as u64 != self.account_bytes() {
             return Err(invalid());
         }
         Ok(())
@@ -161,21 +144,16 @@ impl SolanaToken {
         AssetId::Token(self.id)
     }
 
-    /// The token with this id, or a refusal for one that lives on another chain.
     pub(crate) fn of(id: TokenId) -> Result<Self, SolanaError> {
         Self::all()
             .find(|token| token.id == id)
             .ok_or(SolanaError::ForeignAsset { asset: AssetId::Token(id) })
     }
 
-    /// The associated token account of `owner` for this token.
     pub(crate) fn account_of(self, owner: &Pubkey) -> Pubkey {
         get_associated_token_address_with_program_id(owner, &self.mint, &self.program())
     }
 
-    /// What `owner` holds of this token at one of its associated addresses, or `None`
-    /// when that account doesn't exist, holds only lamports, or was reassigned to
-    /// another owner.
     pub(crate) fn balance_of(
         self,
         owner: &Pubkey,
@@ -184,8 +162,6 @@ impl SolanaToken {
         Ok(self.held_by(owner, account)?.map(|held| held.amount))
     }
 
-    /// What a transfer can move out of `owner`'s associated account. A frozen account
-    /// refuses the transfer.
     pub(crate) fn spendable_by(
         self,
         owner: &Pubkey,
@@ -198,14 +174,6 @@ impl SolanaToken {
         }
     }
 
-    /// Where a transfer of this token to `recipient` credits, or why it mustn't be
-    /// sent. `associated` is the recipient's associated address.
-    ///
-    /// A recipient that is itself a token account of the mint takes the tokens
-    /// directly, and any other token account is the wrong token. An off-curve address
-    /// that isn't a token account would leave the tokens to a program. Any other
-    /// recipient is credited at its associated token account, which must belong to it.
-    /// Either way, the account credited must be able to receive.
     pub(crate) fn destination(
         self,
         recipient: Pubkey,
@@ -242,10 +210,8 @@ impl SolanaToken {
         Ok(self.associated(account)?.filter(|held| held.owner == *owner))
     }
 
-    /// The token account of this mint at one of its associated addresses, or `None`
-    /// when there's nothing or only lamports there. The associated-token program
-    /// couldn't have made anything else there, so the read is refused rather than taken
-    /// as empty.
+    /// The associated-token program never makes anything else at this address, so anything
+    /// else is refused rather than read as empty.
     fn associated(self, account: Option<&RawAccount>) -> Result<Option<TokenAccount>, SolanaError> {
         let Some(account) = account.filter(|account| account.owner != SYSTEM_PROGRAM) else {
             return Ok(None);
@@ -257,37 +223,27 @@ impl SolanaToken {
     }
 }
 
-/// The token account a transfer credits, and whether it already exists to take
-/// the tokens or the transfer has to create it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Destination {
     pub(crate) account: Pubkey,
     pub(crate) is_open: bool,
 }
 
-/// A token account and the rules its own state sets on a transfer.
-///
-/// Read from base64 with Token-2022's reader, which reads a classic account too,
-/// because a classic account is the same layout without the extensions.
+/// Token-2022's reader reads a classic account too, which is the same layout without
+/// extensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TokenAccount {
-    /// The token program that owns the account.
     program: Pubkey,
     mint: Pubkey,
-    /// The address the balance belongs to. A classic account's owner can be
-    /// reassigned, so it need not be the one an associated address was derived
-    /// from.
+    /// A classic account's owner can be reassigned, so it may differ from the one its
+    /// associated address came from.
     owner: Pubkey,
     amount: u64,
-    /// The mint's freeze authority froze it, so nothing moves in or out.
     is_frozen: bool,
-    /// Its `MemoTransfer` extension refuses a transfer in without a memo.
     is_memo_required: bool,
 }
 
 impl TokenAccount {
-    /// `None` for an account neither token program owns, or whose data is not an
-    /// initialized token account, such as a mint.
     fn read(account: &RawAccount) -> Option<Self> {
         if !is_token_program(account.owner) {
             return None;
@@ -304,13 +260,10 @@ impl TokenAccount {
         })
     }
 
-    /// Owned by `token`'s program and of its mint.
     fn is_of(&self, token: SolanaToken) -> bool {
         self.program == token.program() && self.mint == token.mint()
     }
 
-    /// A frozen account takes nothing, and one that requires a memo refuses a
-    /// transfer without one, which Jelly never attaches.
     const fn check_receivable(&self, token: SolanaToken) -> Result<(), SolanaError> {
         if self.is_frozen {
             return Err(SolanaError::FrozenDestination { token: token.id });
@@ -326,8 +279,6 @@ fn is_token_program(program: Pubkey) -> bool {
     program == TOKEN_PROGRAM || program == TOKEN_2022_PROGRAM
 }
 
-/// Splits an asset into native lamports or one token, refusing anything that is
-/// not Solana's.
 pub(crate) fn asset_token(asset: AssetId) -> Result<Option<SolanaToken>, SolanaError> {
     match asset {
         NATIVE => Ok(None),
@@ -373,7 +324,7 @@ mod tests {
         Ok(SolanaToken::of(token)?.account_of(&owner).to_string())
     }
 
-    /// The mints are spelled apart from `TokenId::contract`, so a typo there fails here.
+    /// Spelled apart from `TokenId::contract`, so a typo there fails here.
     #[test]
     fn every_carried_token_reads_its_issued_mint() {
         let carried: Vec<(TokenId, String)> =
@@ -510,8 +461,6 @@ mod tests {
         assert!(matches!(token.validate_mint(&account), Err(SolanaError::TokenConfiguration)));
     }
 
-    /// Token-2022's reader takes a classic account, which is the same layout with
-    /// no extension area.
     #[test]
     fn a_classic_and_a_token_2022_account_read_alike_with_their_rules() {
         let usdg = SolanaToken::of(TokenId::UsdgSpl).unwrap();
@@ -582,8 +531,6 @@ mod tests {
         assert_eq!(usdc().balance_of(&OWNER, None).expect("a balance"), None);
     }
 
-    /// A classic token account's owner can be reassigned, after which the
-    /// balance at the derived address is the new owner's to spend.
     #[test]
     fn an_associated_account_reassigned_away_holds_none_of_the_owners_tokens() {
         let account = token_account(&usdc(), &OWNER, 50_000_000, TokenState::default());
@@ -591,8 +538,6 @@ mod tests {
         assert_eq!(usdc().spendable_by(&PEER, Some(&account)).expect("nothing to spend"), 0);
     }
 
-    /// Anyone can fund an uncreated associated address with lamports, and the
-    /// system account that leaves holds no tokens.
     #[test]
     fn an_associated_address_holding_only_lamports_holds_no_tokens() {
         let funded = RawAccount { owner: SYSTEM_PROGRAM, data: (String::new(), Encoding::Base64) };
@@ -751,16 +696,12 @@ mod tests {
     #[test]
     fn every_pinned_associated_address_derives_to_the_same_value() {
         let root: Value = serde_json::from_str(VECTORS).unwrap();
-        let rows = root
-            .get("associatedTokenAddresses")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let rows = root["associatedTokenAddresses"].as_array().unwrap();
         assert!(!rows.is_empty(), "the vector file lists derivations");
         for row in rows {
-            let owner = row.get("owner").and_then(Value::as_str).unwrap_or_default();
-            let mint = row.get("mint").and_then(Value::as_str).unwrap_or_default();
-            let expected = row.get("address").and_then(Value::as_str).unwrap_or_default();
+            let owner = row["owner"].as_str().unwrap();
+            let mint = row["mint"].as_str().unwrap();
+            let expected = row["address"].as_str().unwrap();
             let token = match mint {
                 USDC_MINT => TokenId::UsdcSpl,
                 USDT_MINT => TokenId::UsdtSpl,

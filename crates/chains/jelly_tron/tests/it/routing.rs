@@ -1,7 +1,3 @@
-//! Which host each request reaches, through the shipped node and pool over loopback
-//! stand-ins for the shipped endpoints. A stand-in for a full node answers the `/v1`
-//! routes 404, as a real one does.
-
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::Arc;
@@ -21,7 +17,7 @@ use jelly_net::{
 use jelly_tron::{PooledNode, TronAdapter, TronIdentity, test_util::OWNER};
 use tokio::time::timeout;
 
-use crate::common::{Fallible, TRX, balances, fixture, watched};
+use crate::common::{TRX, balances, fixture, watched};
 
 const TRONGRID: &str = "https://api.trongrid.io";
 const TOKENPOCKET: &str = "https://trx.mytokenpocket.vip";
@@ -60,9 +56,7 @@ impl Host {
     }
 }
 
-/// The shipped connector's identity check, with each configured endpoint connected to
-/// its own stand-in. An endpoint with no stand-in is refused, so nothing a test does
-/// leaves the machine.
+/// Refuses an endpoint with no stand-in, so nothing a test does leaves the machine.
 #[derive(Debug)]
 struct Redirect {
     client: HttpClient,
@@ -91,19 +85,18 @@ impl Connect<HttpEndpoint> for Redirect {
     }
 }
 
-fn shipped_full_nodes() -> Fallible<Vec<String>> {
+fn shipped_full_nodes() -> Vec<String> {
     let registry = EndpointRegistry::new(&[jelly_tron::ENTRY]);
-    Ok(registry
-        .defaults(ChainId::Tron)?
+    registry
+        .defaults(ChainId::Tron)
+        .expect("the shipped endpoints")
         .endpoints
         .iter()
         .map(|entry| entry.url.clone())
         .filter(|url| url != TRONGRID)
-        .collect())
+        .collect()
 }
 
-/// A loopback stand-in for every shipped endpoint, the registry that lists them, and the
-/// runtime the pool is built on.
 struct Hosts {
     clock: Arc<FakeClock>,
     runtime: Arc<NetRuntime>,
@@ -113,81 +106,81 @@ struct Hosts {
 }
 
 impl Hosts {
-    /// Every host in `down` answers 500 to everything.
-    async fn start(down: &[String]) -> Fallible<Self> {
+    async fn start(down: &[String]) -> Self {
         let clock = Arc::new(FakeClock::default());
         let runtime =
             NetRuntime::with_pacing(Arc::<FakeClock>::clone(&clock), PacerPolicy::UNTHROTTLED);
         let registry = EndpointRegistry::new(&[jelly_tron::ENTRY]);
         let mut local = HashMap::new();
         let mut servers = BTreeMap::new();
-        for entry in &registry.defaults(ChainId::Tron)?.endpoints {
+        for entry in &registry.defaults(ChainId::Tron).expect("the shipped endpoints").endpoints {
             let host = Host {
                 can_serve_history: entry.url == TRONGRID,
                 is_down: down.contains(&entry.url),
             };
-            let server = LoopbackHttp::start(move |request| host.reply(request.path())).await?;
+            let server = LoopbackHttp::start(move |request| host.reply(request.path()))
+                .await
+                .expect("a loopback server");
             local.insert(
                 entry.url.clone(),
-                Endpoint::parse(ChainId::Tron, Transport::TronHttp, server.url())?,
+                Endpoint::parse(ChainId::Tron, Transport::TronHttp, server.url())
+                    .expect("a loopback url"),
             );
             servers.insert(entry.url.clone(), server);
         }
-        Ok(Self { clock, runtime, registry, local, servers })
+        Self { clock, runtime, registry, local, servers }
     }
 
-    /// The endpoints the registry hands the TRON pool once `rows` are the stored
-    /// overrides.
-    fn configured(&self, rows: Vec<EndpointOverride>) -> Fallible<Vec<Endpoint>> {
+    fn configured(&self, rows: Vec<EndpointOverride>) -> Vec<Endpoint> {
         self.registry.load_overrides(rows.into_iter().map(|row| (ChainId::Tron, row)));
-        Ok(self.registry.enabled(ChainId::Tron, Transport::TronHttp)?)
+        self.registry.enabled(ChainId::Tron, Transport::TronHttp).expect("the enabled endpoints")
     }
 
-    /// Gives every host the same good health record.
     fn equally_healthy(&self) {
         for url in self.servers.keys() {
             self.runtime.health().restore(ChainId::Tron, url, proven());
         }
     }
 
-    /// An adapter watching [`OWNER`] over a pool of `endpoints`, in that order.
-    async fn adapter(&self, endpoints: Vec<Endpoint>, key: Option<&str>) -> Fallible<TronAdapter> {
-        let connector = Redirect { client: HttpClient::new(None)?, local: self.local.clone() };
+    async fn adapter(&self, endpoints: Vec<Endpoint>, key: Option<&str>) -> TronAdapter {
+        let client = HttpClient::new(None).expect("an http client");
+        let connector = Redirect { client, local: self.local.clone() };
         let pool =
             self.runtime.pool(ChainId::Tron, Transport::TronHttp, Arc::new(connector), endpoints);
-        let node = PooledNode::new(Arc::new(pool), key.map(|key| SecretText::new(key.to_owned())))?;
+        let node = PooledNode::new(Arc::new(pool), key.map(|key| SecretText::new(key.to_owned())))
+            .expect("a tron pool with endpoints");
         let adapter = TronAdapter::new(
             Arc::new(node),
             Arc::new(MemoryCursorStore::new()),
             Arc::<FakeClock>::clone(&self.clock),
         );
-        adapter.set_watch_set(&[watched(1, OWNER)]).await?;
-        Ok(adapter)
+        adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
+        adapter
     }
 
-    /// One pass, which must succeed, and the balances it reported.
-    async fn pass(&self, adapter: &TronAdapter) -> Fallible<Vec<(i64, AssetId, Amount)>> {
+    async fn pass(&self, adapter: &TronAdapter) -> Vec<(i64, AssetId, Amount)> {
         let sink = FakeEventSink::new();
         let deadline = self.clock.deadline_in(Duration::from_secs(30));
-        timeout(Duration::from_secs(60), adapter.sync(deadline, &sink)).await??;
-        Ok(balances(&sink.drain()))
+        timeout(Duration::from_secs(60), adapter.sync(deadline, &sink))
+            .await
+            .expect("the pass ends inside a minute")
+            .expect("the pass completes");
+        balances(&sink.drain())
     }
 
     fn requests(&self, url: &str) -> Vec<ServedRequest> {
-        self.servers.get(url).map(LoopbackHttp::requests).unwrap_or_default()
+        self.servers[url].requests()
     }
 
     fn paths(&self, url: &str) -> Vec<String> {
         self.requests(url).iter().map(|request| request.path().to_owned()).collect()
     }
 
-    /// Every path the full nodes were asked for, together.
-    fn full_node_paths(&self) -> Fallible<Vec<String>> {
-        Ok(shipped_full_nodes()?.iter().flat_map(|url| self.paths(url)).collect())
+    fn full_node_paths(&self) -> Vec<String> {
+        shipped_full_nodes().iter().flat_map(|url| self.paths(url)).collect()
     }
 }
 
-/// What an earlier session leaves behind for a host that answered it well.
 fn proven() -> EndpointHealth {
     EndpointHealth {
         score_permille: 1000,
@@ -197,8 +190,6 @@ fn proven() -> EndpointHealth {
     }
 }
 
-/// The `/wallet` reads among `paths`, leaving out the identity check every host is
-/// asked before its first request.
 fn wallet_reads(paths: &[String]) -> Vec<String> {
     paths
         .iter()
@@ -215,34 +206,31 @@ fn has_reported_trx(balances: &[(i64, AssetId, Amount)]) -> bool {
     balances.contains(&(1, TRX, Amount::from_base_units(7_000_000)))
 }
 
-/// `TronGrid` is listed first here, so only its standing can put it behind the full
-/// nodes.
+/// `TronGrid` goes first, so only its standing can put it behind the full nodes.
 #[tokio::test]
 async fn wallet_reads_go_to_a_full_node_ahead_of_an_equally_healthy_trongrid() {
-    let hosts = Hosts::start(&[]).await.unwrap();
+    let hosts = Hosts::start(&[]).await;
     hosts.equally_healthy();
-    let mut endpoints = hosts.configured(Vec::new()).unwrap();
+    let mut endpoints = hosts.configured(Vec::new());
     endpoints.sort_by_key(|endpoint| endpoint.url() != TRONGRID);
     assert_eq!(endpoints.first().map(Endpoint::url), Some(TRONGRID));
-    let adapter = hosts.adapter(endpoints, None).await.unwrap();
+    let adapter = hosts.adapter(endpoints, None).await;
 
-    assert!(has_reported_trx(&hosts.pass(&adapter).await.unwrap()));
+    assert!(has_reported_trx(&hosts.pass(&adapter).await));
     assert_eq!(wallet_reads(&hosts.paths(TRONGRID)), Vec::<String>::new());
-    let served = wallet_reads(&hosts.full_node_paths().unwrap());
+    let served = wallet_reads(&hosts.full_node_paths());
     for route in ["/wallet/getblock", "/wallet/getaccount", "/wallet/triggerconstantcontract"] {
         assert!(served.iter().any(|path| path == route), "{route}: {served:?}");
     }
 }
 
-/// An existing user's `TronGrid` has a long health record and the full nodes have none.
-/// The balance reads still go to the full nodes.
 #[tokio::test]
 async fn history_goes_to_trongrid_and_wallet_reads_to_full_nodes_nobody_has_tried() {
-    let hosts = Hosts::start(&[]).await.unwrap();
+    let hosts = Hosts::start(&[]).await;
     hosts.runtime.health().restore(ChainId::Tron, TRONGRID, proven());
-    let adapter = hosts.adapter(hosts.configured(Vec::new()).unwrap(), None).await.unwrap();
+    let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
 
-    assert!(has_reported_trx(&hosts.pass(&adapter).await.unwrap()));
+    assert!(has_reported_trx(&hosts.pass(&adapter).await));
     let trongrid = hosts.paths(TRONGRID);
     assert_eq!(wallet_reads(&trongrid), Vec::<String>::new());
     assert_eq!(
@@ -253,18 +241,18 @@ async fn history_goes_to_trongrid_and_wallet_reads_to_full_nodes_nobody_has_trie
             format!("/v1/accounts/{OWNER}/internal-transactions"),
         ]
     );
-    let full_nodes = hosts.full_node_paths().unwrap();
+    let full_nodes = hosts.full_node_paths();
     assert_eq!(history_reads(&full_nodes), Vec::<String>::new());
     assert!(!wallet_reads(&full_nodes).is_empty());
 }
 
 #[tokio::test]
 async fn wallet_reads_fall_back_to_trongrid_when_every_full_node_fails() {
-    let hosts = Hosts::start(&shipped_full_nodes().unwrap()).await.unwrap();
-    let adapter = hosts.adapter(hosts.configured(Vec::new()).unwrap(), None).await.unwrap();
+    let hosts = Hosts::start(&shipped_full_nodes()).await;
+    let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
 
-    assert!(has_reported_trx(&hosts.pass(&adapter).await.unwrap()));
-    for url in shipped_full_nodes().unwrap() {
+    assert!(has_reported_trx(&hosts.pass(&adapter).await));
+    for url in shipped_full_nodes() {
         let asked = hosts.paths(&url);
         assert!(!asked.is_empty(), "{url} was never tried");
         assert!(asked.iter().all(|path| path == IDENTITY_PATH), "{url}: {asked:?}");
@@ -277,12 +265,12 @@ async fn wallet_reads_fall_back_to_trongrid_when_every_full_node_fails() {
 
 #[tokio::test]
 async fn the_trongrid_key_never_reaches_a_full_node() {
-    let hosts = Hosts::start(&[]).await.unwrap();
-    let adapter = hosts.adapter(hosts.configured(Vec::new()).unwrap(), Some(KEY)).await.unwrap();
+    let hosts = Hosts::start(&[]).await;
+    let adapter = hosts.adapter(hosts.configured(Vec::new()), Some(KEY)).await;
 
-    assert!(has_reported_trx(&hosts.pass(&adapter).await.unwrap()));
-    assert!(!wallet_reads(&hosts.full_node_paths().unwrap()).is_empty());
-    for url in shipped_full_nodes().unwrap() {
+    assert!(has_reported_trx(&hosts.pass(&adapter).await));
+    assert!(!wallet_reads(&hosts.full_node_paths()).is_empty());
+    for url in shipped_full_nodes() {
         for request in hosts.requests(&url) {
             assert_eq!(
                 request.header(KEY_HEADER),
@@ -294,42 +282,39 @@ async fn the_trongrid_key_never_reaches_a_full_node() {
     }
 }
 
-/// A user who pinned `TronGrid` chose it for every request.
 #[tokio::test]
 async fn a_pinned_trongrid_keeps_the_wallet_reads() {
-    let hosts = Hosts::start(&[]).await.unwrap();
+    let hosts = Hosts::start(&[]).await;
     let pin = EndpointOverride { is_pinned: true, ..EndpointOverride::new(TRONGRID) };
-    let adapter = hosts.adapter(hosts.configured(vec![pin]).unwrap(), None).await.unwrap();
+    let adapter = hosts.adapter(hosts.configured(vec![pin]), None).await;
 
-    assert!(has_reported_trx(&hosts.pass(&adapter).await.unwrap()));
+    assert!(has_reported_trx(&hosts.pass(&adapter).await));
     assert!(!wallet_reads(&hosts.paths(TRONGRID)).is_empty());
-    assert_eq!(hosts.full_node_paths().unwrap(), Vec::<String>::new());
+    assert_eq!(hosts.full_node_paths(), Vec::<String>::new());
 }
 
 #[tokio::test]
 async fn a_pinned_full_node_takes_the_wallet_reads_and_never_history() {
-    let hosts = Hosts::start(&[]).await.unwrap();
+    let hosts = Hosts::start(&[]).await;
     let pin = EndpointOverride { is_pinned: true, ..EndpointOverride::new(TOKENPOCKET) };
-    let adapter = hosts.adapter(hosts.configured(vec![pin]).unwrap(), None).await.unwrap();
+    let adapter = hosts.adapter(hosts.configured(vec![pin]), None).await;
 
-    assert!(has_reported_trx(&hosts.pass(&adapter).await.unwrap()));
+    assert!(has_reported_trx(&hosts.pass(&adapter).await));
     let pinned = hosts.paths(TOKENPOCKET);
     assert!(!wallet_reads(&pinned).is_empty());
     assert_eq!(history_reads(&pinned), Vec::<String>::new());
     assert_eq!(history_reads(&hosts.paths(TRONGRID)).len(), 3);
 }
 
-/// Balances still come from the full nodes, and no host is asked for history it
-/// can't serve.
 #[tokio::test]
 async fn with_trongrid_turned_off_no_host_is_asked_for_history() {
-    let hosts = Hosts::start(&[]).await.unwrap();
+    let hosts = Hosts::start(&[]).await;
     let off = EndpointOverride { is_enabled: false, ..EndpointOverride::new(TRONGRID) };
-    let adapter = hosts.adapter(hosts.configured(vec![off]).unwrap(), None).await.unwrap();
+    let adapter = hosts.adapter(hosts.configured(vec![off]), None).await;
 
-    assert!(has_reported_trx(&hosts.pass(&adapter).await.unwrap()));
+    assert!(has_reported_trx(&hosts.pass(&adapter).await));
     assert_eq!(hosts.paths(TRONGRID), Vec::<String>::new());
-    let full_nodes = hosts.full_node_paths().unwrap();
+    let full_nodes = hosts.full_node_paths();
     assert!(!wallet_reads(&full_nodes).is_empty());
     assert_eq!(history_reads(&full_nodes), Vec::<String>::new());
 }

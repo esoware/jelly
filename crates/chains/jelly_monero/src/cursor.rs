@@ -21,9 +21,9 @@ const SCAN_VERSION: u16 = 2;
 const SENDS_MAGIC: &[u8; 8] = b"JLYXMRIF";
 const SENDS_VERSION: u16 = 1;
 
-// Two disk formats, both little endian. They're separate blobs because the scan blob
-// is progress, committed behind the rows its pass emitted, while the sends blob is a
-// reservation, durable before any signed bytes leave the process.
+// Both blobs are little endian. They're separate because the scan blob is progress,
+// committed after the rows its pass emitted, and the sends blob is a reservation,
+// durable before any signed bytes leave the process.
 //
 // Scan blob, after the eight-byte magic and the u16 version:
 //
@@ -49,44 +49,22 @@ const SENDS_VERSION: u16 = 1;
 //   ring count (4), then per ring: the spent output's key image (32), member
 //     count (1), and each member's position on the blockchain (8), ascending.
 
-/// The scan blob up to its recent block count.
 const SCAN_HEADER_BYTES: usize = 82;
-
-/// One block id and its height.
 const BLOCK_REF_BYTES: usize = 40;
-
-/// One output's height, timestamp, key image, and spend presence flag.
 const OUTPUT_BOOKKEEPING_BYTES: usize = 49;
-
-/// The sends blob up to its first send.
 const SENDS_HEADER_BYTES: usize = 46;
-
-/// One send's fixed fields: the transaction id, the height, the amount, the
-/// subaddress, and the four count and length prefixes.
 const SEND_FIXED_BYTES: usize = 68;
 const TERMINAL_FIXED_BYTES: usize = 59;
-
-/// One ring's key image and member count.
 const RING_FIXED_BYTES: usize = 33;
 
-/// Serializes the scan state without the sends.
-///
-/// The blob is sized before anything is written, so it never grows and leaves no
-/// copy of a key offset behind, and each output is written straight into it.
+/// Carries every output's key offset, so it's sized up front.
 fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
-    let mut size = SCAN_HEADER_BYTES
-        .saturating_add(4)
-        .saturating_add(state.recent_blocks().count().saturating_mul(BLOCK_REF_BYTES))
-        .saturating_add(4);
+    let mut size = SCAN_HEADER_BYTES + 4 + state.recent_blocks().count() * BLOCK_REF_BYTES + 4;
     for owned in state.outputs() {
         let mut counted = ByteCount::default();
-        owned.output().write(&mut counted).map_err(|_| unserializable())?;
+        owned.output().write(&mut counted).expect("counting bytes cannot fail");
         let spend = owned.spend().map_or(0, |_| 40);
-        size = size
-            .saturating_add(4)
-            .saturating_add(counted.total())
-            .saturating_add(OUTPUT_BOOKKEEPING_BYTES)
-            .saturating_add(spend);
+        size += 4 + counted.total() + OUTPUT_BOOKKEEPING_BYTES + spend;
     }
 
     let mut encoded = Vec::with_capacity(size);
@@ -113,15 +91,9 @@ fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
     for owned in state.outputs() {
         let length_at = encoded.len();
         encoded.extend_from_slice(&[0; 4]);
-        owned.output().write(&mut encoded).map_err(|_| unserializable())?;
-        let length = persisted_count(
-            encoded.len().saturating_sub(length_at).saturating_sub(4),
-            "an output is too large",
-        )?;
-        encoded
-            .get_mut(length_at..length_at.saturating_add(4))
-            .ok_or_else(unserializable)?
-            .copy_from_slice(&length.to_le_bytes());
+        owned.output().write(&mut encoded).expect("writing to a Vec cannot fail");
+        let length = persisted_count(encoded.len() - length_at - 4, "an output is too large")?;
+        encoded[length_at..length_at + 4].copy_from_slice(&length.to_le_bytes());
         encoded.extend_from_slice(&owned.height().to_le_bytes());
         encoded.extend_from_slice(&owned.timestamp_secs().to_le_bytes());
         encoded.extend_from_slice(&owned.key_image());
@@ -138,22 +110,22 @@ fn encode_scan(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
     Ok(encoded)
 }
 
-/// Serializes the sends in flight, the terminal sends, and the rings, sized up front like
-/// the scan blob.
 fn encode_sends(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
-    let size = state.in_flight_sends().fold(SENDS_HEADER_BYTES, |size, send| {
-        size.saturating_add(SEND_FIXED_BYTES)
-            .saturating_add(send.key_images.len().saturating_mul(32))
-            .saturating_add(send.recipient.len())
-            .saturating_add(send.endpoint.len())
-            .saturating_add(send.raw.len())
-    });
-    let size = state.terminal_sends().iter().fold(size.saturating_add(4), |size, send| {
-        size.saturating_add(TERMINAL_FIXED_BYTES).saturating_add(send.recipient.len())
-    });
-    let size = state.rings().values().fold(size.saturating_add(4), |size, positions| {
-        size.saturating_add(RING_FIXED_BYTES).saturating_add(positions.len().saturating_mul(8))
-    });
+    let in_flight_bytes: usize = state
+        .in_flight_sends()
+        .map(|send| {
+            SEND_FIXED_BYTES
+                + send.key_images.len() * 32
+                + send.recipient.len()
+                + send.endpoint.len()
+                + send.raw.len()
+        })
+        .sum();
+    let terminal_bytes: usize =
+        state.terminal_sends().iter().map(|send| TERMINAL_FIXED_BYTES + send.recipient.len()).sum();
+    let ring_bytes: usize =
+        state.rings().values().map(|positions| RING_FIXED_BYTES + positions.len() * 8).sum();
+    let size = SENDS_HEADER_BYTES + in_flight_bytes + 4 + terminal_bytes + 4 + ring_bytes;
     let mut encoded = Vec::with_capacity(size);
     encoded.extend_from_slice(SENDS_MAGIC);
     encoded.extend_from_slice(&SENDS_VERSION.to_le_bytes());
@@ -215,7 +187,6 @@ fn encode_sends(state: &ScanState) -> Result<Vec<u8>, MoneroError> {
     Ok(encoded)
 }
 
-/// Reads back the scan state, refusing a blob written for another account.
 fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanState, MoneroError> {
     let mut reader = Reader::new(blob, ends_early);
     if reader.take(SCAN_MAGIC.len())? != SCAN_MAGIC.as_slice() {
@@ -275,8 +246,6 @@ fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanState, MoneroE
         .ok_or(MoneroError::Blob { what: "it names the same output twice" })
 }
 
-/// What the sends blob holds.
-///
 /// No `Debug`, because the rings are keyed by key image.
 struct Sends {
     in_flight: Vec<InFlight>,
@@ -284,8 +253,6 @@ struct Sends {
     rings: BTreeMap<[u8; 32], Vec<u64>>,
 }
 
-/// Refuses a blob written for another account, whose sends would otherwise be followed
-/// up as this one's.
 fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroError> {
     let mut reader = Reader::new(blob, ends_early);
     if reader.take(SENDS_MAGIC.len())? != SENDS_MAGIC.as_slice() {
@@ -298,7 +265,8 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
         return Err(MoneroError::Blob { what: "it belongs to a different monero account" });
     }
     let send_count = read_length(&mut reader)?;
-    if send_count > blob.len().saturating_sub(SENDS_HEADER_BYTES).saturating_div(SEND_FIXED_BYTES) {
+    // Can't underflow, since the header was read.
+    if send_count > (blob.len() - SENDS_HEADER_BYTES) / SEND_FIXED_BYTES {
         return Err(ends_early());
     }
     let mut in_flight = Vec::with_capacity(send_count);
@@ -308,7 +276,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
         let amount_piconero = reader.u64()?;
         let subaddress = Subaddress::new(reader.u32()?, reader.u32()?);
         let image_count = read_length(&mut reader)?;
-        if image_count > blob.len().saturating_div(32) {
+        if image_count > blob.len() / 32 {
             return Err(ends_early());
         }
         let mut key_images = Vec::with_capacity(image_count);
@@ -331,7 +299,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
         });
     }
     let terminal_count = read_length(&mut reader)?;
-    if terminal_count > blob.len().saturating_div(TERMINAL_FIXED_BYTES) {
+    if terminal_count > blob.len() / TERMINAL_FIXED_BYTES {
         return Err(ends_early());
     }
     let mut terminal = Vec::with_capacity(terminal_count);
@@ -359,7 +327,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
         });
     }
     let ring_count = read_length(&mut reader)?;
-    if ring_count > blob.len().saturating_div(RING_FIXED_BYTES) {
+    if ring_count > blob.len() / RING_FIXED_BYTES {
         return Err(ends_early());
     }
     let mut rings = BTreeMap::new();
@@ -383,17 +351,12 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
     Ok(Sends { in_flight, terminal, rings })
 }
 
-/// Reads and writes the two persisted blobs.
-///
-/// Both are secret, so the cursor port routes both to the vault. The scan blob
-/// carries every output's key offset, and the sends blob carries key images, signed
-/// transactions, and recipients.
+/// Both blobs hold secrets, so the cursor store keeps them in the vault.
 #[derive(Debug)]
 pub(crate) struct Blobs {
     cursors: Arc<dyn CursorStore>,
-    /// Serializes writes of the sends blob. Each write encodes the whole set, so two
-    /// overlapping writes could land out of order and drop a sent transaction, freeing
-    /// its inputs for a rebuild that pays twice.
+    /// Each write encodes the whole set, so overlapping writes could land out of order
+    /// and drop a send.
     writing_sends: AsyncMutex<()>,
 }
 
@@ -402,11 +365,8 @@ impl Blobs {
         Self { cursors, writing_sends: AsyncMutex::new(()) }
     }
 
-    /// An unreadable scan blob only costs a rescan, but an unreadable sends blob fails
-    /// the restore, so no adapter spends without its reservations.
-    ///
-    /// A lower restore height or a wider subaddress window restarts the scan, and the
-    /// sends are restored either way, so a rescan can't lose a broadcast's follow-up.
+    /// An unreadable sends blob fails the restore, so no adapter spends without its
+    /// reservations. An unreadable scan blob only costs a rescan.
     pub(crate) async fn restore(
         &self,
         public_spend: [u8; 32],
@@ -462,9 +422,7 @@ impl Blobs {
         Ok(state)
     }
 
-    /// Goes through `advance`, so it's durable only once the rows its pass emitted
-    /// are. Encoded under the guard instead of cloning a state that holds every
-    /// output the wallet owns.
+    /// `advance` makes it durable only after the rows its pass emitted.
     pub(crate) async fn write_scan(&self, state: &Mutex<ScanState>) -> Result<(), MoneroError> {
         let blob = encode_scan(&state.lock())?;
         self.cursors
@@ -473,8 +431,7 @@ impl Blobs {
             .map_err(MoneroError::Cursor)
     }
 
-    /// Returns only once the sends are durable. Nothing may be broadcast before it
-    /// has returned `Ok`.
+    /// Nothing may be broadcast until this returns `Ok`.
     pub(crate) async fn write_sends(&self, state: &Mutex<ScanState>) -> Result<(), MoneroError> {
         let _serialized = self.writing_sends.lock().await;
         let blob = encode_sends(&state.lock())?;
@@ -489,15 +446,10 @@ fn persisted_count(value: usize, what: &'static str) -> Result<u32, MoneroError>
     u32::try_from(value).map_err(|_| MoneroError::TooLargeToPersist { what })
 }
 
-const fn unserializable() -> MoneroError {
-    MoneroError::Internal { context: "an output did not serialize" }
-}
-
 const fn ends_early() -> MoneroError {
     MoneroError::Blob { what: "it ends early" }
 }
 
-/// A length prefix, refused when it can't address memory on this target.
 fn read_length(reader: &mut Reader<'_>) -> Result<usize, MoneroError> {
     usize::try_from(reader.u32()?)
         .map_err(|_| MoneroError::Blob { what: "a length is out of range" })
@@ -508,7 +460,6 @@ mod tests {
     use super::*;
     use crate::fixtures::{PUBLIC_SPEND, recorded_outputs};
 
-    /// One send in flight, one terminal send at checkpoint 6, and two rings.
     fn state() -> ScanState {
         let mut state = ScanState::new(PUBLIC_SPEND, 2_400_000, (3, 7));
         state.advance_to(2_400_500);
@@ -538,29 +489,20 @@ mod tests {
             endpoint: "https://node.invalid:18081".to_owned(),
         });
         state.remember_rings(BTreeMap::from([
-            (
-                [1; 32],
-                (0..16u64).map(|member| member.saturating_mul(1_000).saturating_add(7)).collect(),
-            ),
+            ([1; 32], (0..16).map(|member| member * 1_000 + 7).collect()),
             ([3; 32], vec![5, 6, 9]),
         ]));
         state
     }
 
-    /// Damaged copies of `blob`, each with the account it is decoded for and the
-    /// reason the decoder has to give.
     fn damaged(
         blob: &[u8],
         magic_refusal: &'static str,
     ) -> Vec<(String, Vec<u8>, [u8; 32], &'static str)> {
         let mut wrong_magic = blob.to_vec();
-        if let Some(byte) = wrong_magic.first_mut() {
-            *byte = b'X';
-        }
+        wrong_magic[0] = b'X';
         let mut wrong_version = blob.to_vec();
-        if let Some(byte) = wrong_version.get_mut(8) {
-            *byte = 9;
-        }
+        wrong_version[8] = 9;
         let mut trailing = blob.to_vec();
         trailing.push(0);
         let mut cases = vec![
@@ -580,8 +522,8 @@ mod tests {
             ("trailing bytes".to_owned(), trailing, PUBLIC_SPEND, "it has trailing bytes"),
             ("empty".to_owned(), Vec::new(), PUBLIC_SPEND, "it ends early"),
         ];
-        for truncate_at in [8usize, 12, 40, 60, 90] {
-            let short = blob.get(..truncate_at.min(blob.len())).unwrap_or_default().to_vec();
+        for truncate_at in [8, 12, 40, 60, 90] {
+            let short = blob[..truncate_at.min(blob.len())].to_vec();
             cases.push((
                 format!("truncated at {truncate_at}"),
                 short,
@@ -613,7 +555,6 @@ mod tests {
         assert_eq!(restored.recent_blocks().count(), 2);
         assert_eq!(encode_scan(&restored).expect("it serializes"), blob);
 
-        // The sends are their own blob, so the scan blob restores without them.
         assert_eq!(restored.in_flight_sends().count(), 0);
         let sends = encode_sends(&state).expect("it serializes");
         let Sends { in_flight, terminal, rings } =
@@ -626,8 +567,6 @@ mod tests {
         assert_eq!(encode_sends(&restored).expect("it serializes"), encode_sends(&state).unwrap());
     }
 
-    /// A blob that grew while it was written would have left a copy of what it
-    /// held in the allocation it moved out of.
     #[test]
     fn both_blobs_are_written_into_a_buffer_of_their_final_size() {
         let mut state = state();
@@ -646,8 +585,6 @@ mod tests {
         assert_eq!(sends.capacity(), sends.len());
     }
 
-    /// The scan blob holds no signed transaction, so a rescan can neither lose nor
-    /// roll back a payment in flight.
     #[test]
     fn the_scan_blob_holds_no_send() {
         let state = state();
@@ -675,7 +612,6 @@ mod tests {
         {
             assert_refused(decode_sends(&damaged, public_spend), expected, &case);
         }
-        // Neither blob may be read as the other.
         let scan = encode_scan(&state()).expect("it serializes");
         assert_refused(
             decode_sends(&scan, PUBLIC_SPEND),
@@ -692,9 +628,9 @@ mod tests {
     #[test]
     fn send_counts_cannot_allocate_more_than_the_frame_contains() {
         let blob = encode_sends(&state()).unwrap();
-        for count_at in [42usize, 102] {
+        for count_at in [42, 102] {
             let mut damaged = blob.clone();
-            damaged[count_at..count_at.saturating_add(4)].copy_from_slice(&u32::MAX.to_le_bytes());
+            damaged[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert_refused(
                 decode_sends(&damaged, PUBLIC_SPEND),
                 "it ends early",
@@ -735,7 +671,7 @@ mod tests {
         state.remember_rings(BTreeMap::from([([1; 32], vec![4, 9])]));
         let blob = encode_sends(&state).expect("it serializes");
         let mut swapped = blob;
-        let members = swapped.len().saturating_sub(16);
+        let members = swapped.len() - 16;
         swapped[members..].copy_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
         assert_refused(
             decode_sends(&swapped, PUBLIC_SPEND),
@@ -745,7 +681,7 @@ mod tests {
 
         state.remember_rings(BTreeMap::from([([2; 32], vec![4, 9])]));
         let mut twice = encode_sends(&state).expect("it serializes");
-        let second = twice.len().saturating_sub(16 + 1 + 32);
+        let second = twice.len() - (16 + 1 + 32);
         twice[second..second + 32].copy_from_slice(&[1; 32]);
         assert_refused(decode_sends(&twice, PUBLIC_SPEND), "it names one ring twice", "a twin");
     }

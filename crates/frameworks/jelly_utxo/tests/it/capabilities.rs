@@ -5,9 +5,9 @@ use crate::common::{Harness, Setup, TABLES, spec};
 #[test]
 fn the_chain_spec_declares_exactly_the_capabilities_this_adapter_implements() {
     for params in TABLES {
-        let harness = Harness::new(Setup::on(&params)).unwrap();
+        let harness = Harness::new(Setup::on(&params));
         let adapter = &harness.adapter;
-        let metadata = spec(&params).unwrap();
+        let metadata = spec(&params);
 
         assert_eq!(adapter.chain(), params.chain);
         assert_eq!(

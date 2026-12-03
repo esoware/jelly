@@ -1,5 +1,3 @@
-//! Bitcoin mainnet.
-
 #![deny(clippy::float_arithmetic)]
 mod bitcoin;
 

@@ -1,6 +1,5 @@
-//! A refusal arrives as HTTP 200 with a `code` member. It's returned as a
-//! classified `Rejection`, not a network error, so the pool doesn't shop around
-//! bytes that other nodes would refuse too.
+//! A refusal arrives as HTTP 200 with a `code` member. It becomes a `Rejection`, not a
+//! network error, so the pool doesn't retry bytes every node would refuse.
 
 use jelly_core::{Rejection, RejectionKind, RetryPolicy, wire_enum};
 use serde::{Deserialize, Serialize};
@@ -12,59 +11,36 @@ use crate::raw::{self, DecodedBody};
 use crate::shape::read_message;
 
 wire_enum! {
-    /// java-tron's `response_code`, spelled exactly as upstream.
-    ///
-    /// `api.proto` misspells `BANDWITH_ERROR`, and [`BroadcastCode::classify`] also
-    /// accepts the corrected spelling some forks use. An unknown code is
-    /// [`BroadcastCode::Unclassified`].
+    /// java-tron's `response_code`. Upstream misspells `BANDWITH_ERROR`.
     enum BroadcastCode {
-        /// The node accepted the transaction.
         Success => "SUCCESS",
-        /// The signature doesn't verify.
         SigError => "SIGERROR",
-        /// The network refused the transfer as invalid, for example for a missing
-        /// balance or account.
         ContractValidateError => "CONTRACT_VALIDATE_ERROR",
-        /// The contract ran and reverted.
         ContractExeError => "CONTRACT_EXE_ERROR",
-        /// Not enough bandwidth, and not enough TRX to pay for it either.
         BandwidthError => "BANDWITH_ERROR",
-        /// The network already has this transaction, so it counts as a success.
         DupTransactionError => "DUP_TRANSACTION_ERROR",
-        /// The reference block is no longer recent.
         TaposError => "TAPOS_ERROR",
-        /// Above the protocol's size limit.
         TooBigTransactionError => "TOO_BIG_TRANSACTION_ERROR",
-        /// The expiration passed before the transaction was accepted.
         TransactionExpirationError => "TRANSACTION_EXPIRATION_ERROR",
-        /// The node is overloaded.
         ServerBusy => "SERVER_BUSY",
-        /// The node has no peers to relay to.
         NoConnection => "NO_CONNECTION",
-        /// The node has too few peers to relay.
         NotEnoughEffectiveConnection => "NOT_ENOUGH_EFFECTIVE_CONNECTION",
-        /// The node's head is too far past its last solidified block, so it won't
-        /// take transactions until it catches up.
         BlockUnsolidified => "BLOCK_UNSOLIDIFIED",
-        /// The node reported an unspecified error.
         OtherError => "OTHER_ERROR",
-        /// A code we don't recognize.
         Unclassified => "UNCLASSIFIED",
     }
 }
 
 impl BroadcastCode {
-    /// The only place a node's `code` string is interpreted.
     fn classify(text: &str) -> Self {
         match text.trim().to_ascii_uppercase().as_str() {
-            // Spellings some forks use instead of the upstream ones.
+            // Spellings some forks use.
             "BANDWIDTH_ERROR" => Self::BandwidthError,
             "DUP_TRANSACTION" => Self::DupTransactionError,
             other => Self::parse(other).unwrap_or(Self::Unclassified),
         }
     }
 
-    /// True when the network already holds the transaction, so the send is done.
     const fn is_accepted(self) -> bool {
         matches!(self, Self::Success | Self::DupTransactionError)
     }
@@ -88,9 +64,6 @@ impl BroadcastCode {
         }
     }
 
-    /// A stale reference means this attempt is dead and a rebuild is safe. A busy,
-    /// peerless, or lagging node is worth asking elsewhere. Anything else is final,
-    /// since every node would refuse the same bytes.
     const fn retry(self) -> RetryPolicy {
         match self {
             Self::DupTransactionError => RetryPolicy::AlreadyLanded,
@@ -110,7 +83,6 @@ impl BroadcastCode {
         }
     }
 
-    /// What this code means, for the rejection's detail.
     const fn explain(self) -> &'static str {
         match self {
             Self::Success => "the node accepted the transaction",
@@ -139,10 +111,9 @@ impl BroadcastCode {
         }
     }
 
-    /// The full rejection, with the node's own wording kept for diagnostics.
     fn into_rejection(self, message: Option<&str>) -> Rejection {
         let mut detail = format!("{}: {}", self.as_str(), self.explain());
-        let words = message.map(read_message).unwrap_or_default();
+        let words = message.map_or_default(read_message);
         if !words.is_empty() {
             detail.push_str(" (");
             detail.push_str(&words);
@@ -154,17 +125,13 @@ impl BroadcastCode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BroadcastReply {
-    /// The network holds the transaction. `txid` is the node's echo, if any.
-    Accepted {
-        txid: Option<String>,
-    },
+    Accepted { txid: Option<String> },
     Refused(Rejection),
 }
 
 impl BroadcastReply {
-    /// A bare `{"result": true}` is accepted. A `code` member overrides `result`,
-    /// because some gateways omit `result` on a refusal and others set it false
-    /// alongside a code that means success.
+    /// `code` overrides `result`, since some gateways omit `result` on a refusal and others
+    /// set it false beside a success code.
     fn read(answer: &Answered) -> Result<Self, TronError> {
         let reply: Response = answer.decode()?;
         match (reply.result, reply.code.as_deref()) {
@@ -195,8 +162,6 @@ struct Response {
     txid: Option<String>,
 }
 
-/// One attempt against one endpoint. The JSON fallback body is derived here from
-/// the same signed bytes.
 pub(crate) async fn deliver(
     client: &TronClient,
     signed: &[u8],
@@ -207,14 +172,10 @@ pub(crate) async fn deliver(
     BroadcastReply::read(&answer)
 }
 
-/// The JSON broadcast body, for a gateway that doesn't serve `broadcasthex`.
+/// Fallback for a gateway without `broadcasthex`.
 ///
-/// java-tron rebuilds the transaction from the `raw_data` object and ignores
-/// `raw_data_hex`, so we emit `raw_data` field by field from the signed bytes, with
-/// `parameter.value` holding the contract's own fields. Addresses are hex because
-/// the body carries no `visible` flag. The hex route is preferred, since a
-/// re-encoding that differs by one varint changes the txid and breaks the
-/// signature.
+/// java-tron re-encodes `raw_data` and ignores `raw_data_hex`, so one differing varint breaks
+/// the signature. Addresses are hex because the body has no `visible` flag.
 fn json_body(raw_data: &[u8], signature: &[u8; raw::SIGNATURE_BYTES]) -> Result<String, TronError> {
     let decoded = raw::decode(raw_data)?;
     let kind = decoded.body.contract();
@@ -247,7 +208,7 @@ fn json_body(raw_data: &[u8], signature: &[u8; raw::SIGNATURE_BYTES]) -> Result<
         txid: hex::encode(raw::txid(raw_data)),
         signature: vec![hex::encode(signature)],
     };
-    serde_json::to_string(&body).map_err(|_| TronError::Encode { what: "the broadcast body" })
+    Ok(serde_json::to_string(&body).expect("strings and integers always serialize"))
 }
 
 #[derive(Debug, Serialize)]
@@ -283,8 +244,7 @@ struct JsonParameter {
     value: JsonBody,
 }
 
-/// The two contract bodies we build. java-tron needs no other fields to re-encode
-/// them, since we leave the rest at their defaults.
+/// Every other field stays at its default, so java-tron re-encodes the same bytes.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum JsonBody {
@@ -394,9 +354,6 @@ mod tests {
             "only a success and a duplicate mean the network holds the transaction"
         );
 
-        // java-tron checks BLOCK_UNSOLIDIFIED alongside SERVER_BUSY and
-        // NO_CONNECTION, before it reads the transaction, so a node that's keeping
-        // up can take the same bytes.
         let unsolidified = BroadcastCode::classify("BLOCK_UNSOLIDIFIED");
         assert_eq!(
             (unsolidified.kind(), unsolidified.retry()),

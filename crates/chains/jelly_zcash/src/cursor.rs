@@ -8,8 +8,8 @@ use crate::record::Record;
 
 const SCAN_VERSION: u8 = 1;
 
-/// How far the history scan has read, stored per address as the `zcash.transactions` scan
-/// cursor. Its field names and those of its records are a stored format.
+/// Stored per address as the `zcash.transactions` scan cursor, so field names are a disk
+/// format.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Cursor {
@@ -17,8 +17,8 @@ pub(crate) struct Cursor {
     pub(crate) tip_height: u32,
     pub(crate) tip_hash: String,
     pub(crate) records: BTreeMap<String, Record>,
-    /// Records read against a tip a reorg has since replaced, not yet fetched again. They're
-    /// never reused, and a complete pass either fetches each again or reports it dropped.
+    /// Read against a tip a reorg replaced. Never reused. A complete pass fetches each again
+    /// or reports it dropped.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) unverified: BTreeMap<String, Record>,
     pub(crate) is_complete: bool,
@@ -50,10 +50,8 @@ impl Cursor {
         Ok(cursor)
     }
 
-    pub(crate) fn encode(&self) -> Result<CursorBytes, ZcashError> {
-        let bytes = serde_json::to_vec(self)
-            .map_err(|_| ZcashError::Internal("the Zcash scan cursor did not serialize"))?;
-        Ok(CursorBytes::new(bytes))
+    pub(crate) fn encode(&self) -> CursorBytes {
+        CursorBytes::new(serde_json::to_vec(self).expect("a cursor serializes"))
     }
 }
 
@@ -65,10 +63,10 @@ mod tests {
 
     #[test]
     fn a_cursor_round_trips_and_one_of_another_or_no_version_is_refused() {
-        let bytes = Cursor::default().encode().unwrap().with_bytes(<[u8]>::to_vec);
+        let bytes = Cursor::default().encode().with_bytes(<[u8]>::to_vec);
         let mut wire: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(serde_json::to_vec(&Cursor::decode(&bytes).unwrap()).unwrap(), bytes);
-        wire["version"] = json!(SCAN_VERSION.saturating_add(1));
+        wire["version"] = json!(SCAN_VERSION + 1);
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
         wire.as_object_mut().unwrap().remove("version");
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();

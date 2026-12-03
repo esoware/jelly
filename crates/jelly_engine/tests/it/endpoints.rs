@@ -24,7 +24,7 @@ fn health(url: &str, score_permille: u16) -> EndpointHealthRecord {
 
 #[tokio::test]
 async fn endpoint_overrides_are_edited_with_no_wallet_open() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.engine.add_endpoint(CHAIN, URL.to_owned(), "my node".to_owned()).await.unwrap();
     harness.engine.set_endpoint_pinned(CHAIN, URL.to_owned(), true).await.unwrap();
     harness.engine.set_endpoint_enabled(CHAIN, URL.to_owned(), false).await.unwrap();
@@ -50,7 +50,7 @@ async fn endpoint_overrides_are_edited_with_no_wallet_open() {
 
 #[tokio::test]
 async fn endpoint_health_is_written_whole_or_not_at_all() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     let refused = harness
         .engine
         .put_endpoint_health(vec![

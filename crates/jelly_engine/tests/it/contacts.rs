@@ -14,8 +14,8 @@ fn is_invalid(outcome: &Result<impl Debug, CoreError>, wanted: &str) -> bool {
 
 #[tokio::test]
 async fn a_contact_is_saved_in_its_canonical_spelling_with_a_trimmed_name() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("book").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("book").await;
 
     let lowercase = CHECKSUMMED.to_ascii_lowercase();
     let saved = harness
@@ -33,8 +33,8 @@ async fn a_contact_is_saved_in_its_canonical_spelling_with_a_trimmed_name() {
 
 #[tokio::test]
 async fn an_address_the_chain_refuses_never_reaches_the_book() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("strict").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("strict").await;
 
     let typo = harness.engine.add_contact(ChainId::Ethereum, BAD_CHECKSUM, "Typo", None).await;
     assert!(is_invalid(&typo, "address"), "{typo:?}");
@@ -49,8 +49,8 @@ async fn an_address_the_chain_refuses_never_reaches_the_book() {
 
 #[tokio::test]
 async fn the_same_address_on_one_chain_is_saved_once() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("dupes").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("dupes").await;
     harness.engine.add_contact(ChainId::Ethereum, CHECKSUMMED, "First", None).await.unwrap();
 
     let lowercase = CHECKSUMMED.to_ascii_lowercase();
@@ -62,8 +62,8 @@ async fn the_same_address_on_one_chain_is_saved_once() {
 
 #[tokio::test]
 async fn an_edit_checks_the_new_address_against_the_saved_chain() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("edits").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("edits").await;
     let saved = harness.engine.add_contact(ChainId::Bitcoin, BITCOIN, "Bob", None).await.unwrap();
 
     let refused = harness.engine.update_contact(saved.id, CHECKSUMMED, "Bob", None).await;
@@ -87,11 +87,11 @@ async fn an_edit_checks_the_new_address_against_the_saved_chain() {
 
 #[tokio::test]
 async fn each_wallet_keeps_its_own_book() {
-    let harness = harness().await.unwrap();
-    let first = harness.seed_wallet("first").await.unwrap();
+    let harness = harness().await;
+    let first = harness.seed_wallet("first").await;
     let kept = harness.engine.add_contact(ChainId::Bitcoin, BITCOIN, "Kept", None).await.unwrap();
 
-    harness.seed_wallet("second").await.unwrap();
+    harness.seed_wallet("second").await;
     assert!(harness.engine.list_contacts().await.unwrap().is_empty());
     let reached = harness.engine.update_contact(kept.id, BITCOIN, "Taken", None).await;
     assert!(matches!(reached, Err(CoreError::NotFound { .. })), "{reached:?}");
@@ -104,8 +104,8 @@ async fn each_wallet_keeps_its_own_book() {
 
 #[tokio::test]
 async fn a_locked_wallet_has_no_book_to_read_or_write() {
-    let harness = harness().await.unwrap();
-    harness.seed_wallet("locked").await.unwrap();
+    let harness = harness().await;
+    harness.seed_wallet("locked").await;
     let saved =
         harness.engine.add_contact(ChainId::Bitcoin, BITCOIN, "Hidden", None).await.unwrap();
     harness.engine.lock_wallet().await;

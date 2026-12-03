@@ -12,8 +12,7 @@ use jelly_keypair::{
 use jelly_litecoin::{ENTRY, SPEC};
 use jelly_utxo::test_util::address_at;
 
-/// The Litecoin WIF of `m/44'/2'/0'/0/0`, cross-checked against an independent
-/// implementation.
+/// `m/44'/2'/0'/0/0`, cross-checked against an independent implementation.
 const LITECOIN_WIF: &str = "T5b4RiWRs7XG8xZ2bCHBoJcn4JrpMTbGRFYXgoZHd7nD8izwqhMK";
 
 const NAME: &str = "Litecoin WIF key";
@@ -21,7 +20,7 @@ const NAME: &str = "Litecoin WIF key";
 #[test]
 fn the_litecoin_wif_round_trips() {
     let litecoin_path = "m/44'/2'/0'/0/0";
-    let exported = ENTRY.export_key(&key_at(litecoin_path).unwrap()).unwrap();
+    let exported = ENTRY.export_key(&key_at(litecoin_path)).unwrap();
     assert_eq!(exported.as_str(), LITECOIN_WIF);
 
     let imported = ENTRY.import_key(LITECOIN_WIF, None).unwrap();
@@ -34,8 +33,8 @@ fn the_litecoin_wif_round_trips() {
 
 #[test]
 fn an_exported_key_reimports_to_the_same_address() {
-    let first = PathTemplate::parse(SPEC.default_path).unwrap().path_at(0).unwrap().to_string();
-    let exported = ENTRY.export_key(&key_at(&first).unwrap()).unwrap();
+    let first = PathTemplate::parse(SPEC.default_path).path_at(0).unwrap().to_string();
+    let exported = ENTRY.export_key(&key_at(&first)).unwrap();
     let reimported = ENTRY.import_key(&exported, None).unwrap();
     assert_eq!(
         ENTRY.address(&reimported.material, reimported.named_script).unwrap(),
@@ -71,8 +70,6 @@ fn electrum_script_prefixes_name_the_address_type() {
         imported.material.with_bytes(|bytes| assert_eq!(bytes, key));
         assert_eq!(ENTRY.recognize_key(&input), Some(NAME));
     }
-    // A taproot prefix imports, but Litecoin doesn't derive taproot, so the address is
-    // refused.
     let taproot = ENTRY.import_key(&format!("p2tr:{}", wif.as_str()), None).unwrap();
     assert_eq!(taproot.named_script, Some(ScriptKind::P2tr));
     assert!(matches!(
@@ -95,8 +92,7 @@ fn electrum_3_version_byte_offsets_name_the_address_type() {
     }
 }
 
-/// Another chain's WIF isn't recognized here, so the chain table can name the chain it
-/// belongs to.
+/// Refusing another chain's WIF lets the chain table name the chain it belongs to.
 #[test]
 fn a_version_byte_names_only_its_own_network() {
     let key = [7u8; 32];

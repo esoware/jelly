@@ -10,8 +10,7 @@ pub(crate) struct Watched {
     pub(crate) owner: Address,
 }
 
-/// All or nothing. Silently dropping a foreign or invalid address would show it
-/// with a confident zero balance.
+/// All or nothing, because a dropped address would show a confident zero balance.
 pub(crate) fn resolve(
     chain: ChainId,
     addresses: &[WatchedAddress],

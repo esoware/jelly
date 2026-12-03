@@ -1,8 +1,3 @@
-//! The port an adapter talks to, and the shipped node behind it.
-//!
-//! The port is typed in `monero-wallet`'s own vocabulary, so there's no untyped
-//! call layer to decode.
-
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -20,55 +15,42 @@ use crate::error::MoneroError;
 use crate::fee::FeeLadder;
 use crate::params::{CHAIN, check_chain};
 
-/// An object-safe node interface, so adapter tests can run offline. The
-/// library's `Provides*` traits return `impl Trait` and can't be trait objects.
+/// The library's `Provides*` traits return `impl Trait` and can't be trait objects.
 ///
-/// Ring selection stays on one endpoint, because combining nodes' ring answers
-/// could reveal the real input. A transaction's bytes and every question about it go
-/// to that endpoint too, and to another only once it can't be reached.
+/// A ring, the transaction built on it, and every question about that transaction go
+/// to the endpoint that served the ring, and to another only when it can't be reached.
 #[async_trait]
 pub trait MoneroNode: Send + Sync + fmt::Debug {
     async fn tip_height(&self) -> Result<u64, MoneroError>;
 
-    /// A contiguous range of blocks, validated to build on each other and to
-    /// carry the transactions their headers name.
+    /// Each block builds on the one before and carries the transactions its header
+    /// names.
     async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError>;
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError>;
 
-    /// The cumulative `RingCT` output distribution up to and including `height`.
+    /// Includes `height`.
     async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError>;
 
-    /// Ring members by their index on the blockchain, from the endpoint named,
-    /// so one build's whole ring comes from one node.
     async fn ring_members(
         &self,
         endpoint: &str,
         indexes: &[u64],
     ) -> Result<Vec<Option<[Point; 2]>>, MoneroError>;
 
-    /// Broadcasts through `endpoint` when one is named, and through one endpoint of
-    /// the pool for `None`.
-    ///
-    /// Exactly one attempt, because a transport failure leaves the outcome
-    /// unknown, and unknown is not failed. The caller re-checks by txid and
-    /// resends the identical bytes.
+    /// Exactly one attempt. A transport failure leaves the outcome unknown, so the
+    /// caller rechecks by txid before it resends the same bytes.
     async fn broadcast(
         &self,
         endpoint: Option<&str>,
         transaction: &Transaction,
     ) -> Result<BroadcastReply, MoneroError>;
 
-    /// Whether `endpoint`, or for `None` whichever node of the pool answers, holds
-    /// this transaction, in a block or in its pool.
-    ///
-    /// Scanning only sees blocks, so this is the only way to tell a send still in a
-    /// mempool from one every mempool has forgotten.
+    /// In a block or in the node's pool. Scanning sees only blocks, so only this tells
+    /// a send still in a mempool from a forgotten one.
     async fn is_known(&self, endpoint: Option<&str>, txid: [u8; 32]) -> Result<bool, MoneroError>;
 }
 
-/// The shipping node, monerod over the shared client and failover pool. A named
-/// endpoint is reached through the pool's own connection to it.
 pub(crate) struct PooledNode {
     pool: Arc<Pool<DaemonEndpoint>>,
 }
@@ -80,8 +62,6 @@ impl fmt::Debug for PooledNode {
 }
 
 impl PooledNode {
-    /// A pool on another chain or with no endpoints is a configuration mistake, so
-    /// it fails here instead of at runtime.
     pub(crate) fn new(pool: Arc<Pool<DaemonEndpoint>>) -> Result<Self, MoneroError> {
         check_chain(pool.chain())?;
         if pool.endpoints().is_empty() {
@@ -100,7 +80,7 @@ impl MoneroNode for PooledNode {
                 node.latest_block_number().await
             })
             .await?;
-        height_of_index(index)
+        Ok(index as u64)
     }
 
     async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError> {
@@ -171,10 +151,6 @@ impl MoneroNode for PooledNode {
     }
 }
 
-/// Broadcasts through `endpoint`, the node that served the ring.
-///
-/// Another node of the pool gets the bytes only when that one can't be reached at
-/// all. Any answer from the ring node, a refusal included, is returned as is.
 pub(crate) async fn broadcast_through_ring(
     node: &dyn MoneroNode,
     endpoint: &str,
@@ -186,8 +162,8 @@ pub(crate) async fn broadcast_through_ring(
     }
 }
 
-/// A refusal travels as an error so the pool's classifier can stop the walk on
-/// it, and is unwrapped by [`answered`].
+/// Returns a refusal as an error so the pool's classifier stops the walk. [`answered`]
+/// unwraps it.
 async fn broadcast_through(
     node: &DaemonEndpoint,
     transaction: &Transaction,
@@ -198,7 +174,6 @@ async fn broadcast_through(
     }
 }
 
-/// Unwraps the refusal a broadcast carried as an error back into an answer.
 fn answered(result: Result<BroadcastReply, NetError>) -> Result<BroadcastReply, MoneroError> {
     result.or_else(|error| {
         let error = MoneroError::from(error);
@@ -210,21 +185,10 @@ fn answered(result: Result<BroadcastReply, NetError>) -> Result<BroadcastReply, 
     })
 }
 
-/// A height as the library counts it, in `usize`.
 pub(crate) fn height_index(height: u64) -> Result<usize, MoneroError> {
     usize::try_from(height).map_err(|_| MoneroError::HeightOutOfRange { height })
 }
 
-/// A height the library counted in `usize`.
-pub(crate) fn height_of_index(index: usize) -> Result<u64, MoneroError> {
-    u64::try_from(index)
-        .map_err(|_| MoneroError::Internal { context: "a block height does not fit in u64" })
-}
-
-/// The pool classifier for every Monero read.
-///
-/// A malformed request gets the same answer everywhere, so rotating would hide
-/// the cause, and anything else is worth another endpoint.
 const fn classify(error: &NetError) -> Outcome {
     if let NetError::Rpc { code, .. } = *error {
         jelly_net::json_rpc_outcome(code)
@@ -233,10 +197,7 @@ const fn classify(error: &NetError) -> Outcome {
     }
 }
 
-/// The pool classifier for a broadcast.
-///
-/// A classified refusal is the node's answer, not its failure, so accepting it
-/// keeps the typed [`jelly_core::Rejection`] instead of burying it inside `AllFailed`.
+/// Accepting a refusal keeps the typed [`jelly_core::Rejection`] out of `AllFailed`.
 fn classify_broadcast(error: &NetError) -> Outcome {
     if matches!(error.source_of::<MoneroError>(), Some(MoneroError::Rejected(_))) {
         Outcome::Accept
@@ -254,7 +215,6 @@ mod tests {
     use crate::broadcast::BroadcastRefusal;
     use crate::fixtures::label;
 
-    /// A connector that never dials, because these checks are about construction.
     #[derive(Debug)]
     struct NeverDials;
 

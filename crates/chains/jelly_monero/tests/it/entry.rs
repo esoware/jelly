@@ -16,10 +16,10 @@ fn the_entry_serves_its_own_spec_codec_and_endpoints() {
     assert_eq!(SPEC.chain, CHAIN);
     assert_eq!(ENTRY.spec(), &SPEC);
     assert_eq!(ENTRY.codec().chain(), CHAIN);
-    assert_eq!(SPEC.transports.first(), Some(&SPEC.primary_transport));
+    assert_eq!(SPEC.transports[0], SPEC.primary_transport);
     assert!(ENTRY.default_endpoints().contains("\"chain\": \"monero\""));
     assert_eq!(
-        PathTemplate::parse(SPEC.default_path).unwrap().path_at(1).unwrap().to_string(),
+        PathTemplate::parse(SPEC.default_path).path_at(1).unwrap().to_string(),
         "44'/128'/1'"
     );
     assert!(matches!(SPEC.resolve_script(None, None), Ok(None)));
@@ -28,16 +28,16 @@ fn the_entry_serves_its_own_spec_codec_and_endpoints() {
         Err(KeyError::ScriptNotApplicable { chain: ChainId::Monero })
     ));
     assert!(matches!(
-        ENTRY.address(&hd_account(0).unwrap(), Some(ScriptKind::P2pkh)),
+        ENTRY.address(&hd_account(0), Some(ScriptKind::P2pkh)),
         Err(KeyError::ScriptNotApplicable { chain: ChainId::Monero })
     ));
 }
 
-/// The scanner watches only the wallet's own account, so Monero can't import a key.
-/// Recognizing one would steer a user who pasted it toward a chain that can't take it.
+/// The scanner watches only the wallet's own account, so recognizing a pasted key would
+/// steer the user toward a chain that can't import it.
 #[test]
 fn monero_reads_and_recognizes_no_key() {
-    let account = hd_account(0).unwrap();
+    let account = hd_account(0);
     let hex_key = ENTRY.export_key(&account).unwrap();
     let words = ENTRY.account_seed_words(&account).unwrap();
     let wif = wif_encode(&[7; 32], 0x80);
@@ -49,16 +49,16 @@ fn monero_reads_and_recognizes_no_key() {
 
 #[test]
 fn hd_subaddresses_and_their_keys_agree() {
-    let account = hd_account(0).unwrap();
+    let account = hd_account(0);
     let keys = account
         .with_bytes(|bytes| MoneroKeys::from_spend_bytes(&<[u8; 32]>::try_from(bytes).unwrap()));
     assert_ne!(
         ENTRY.address(&account, None).unwrap(),
-        ENTRY.address(&hd_account(1).unwrap(), None).unwrap()
+        ENTRY.address(&hd_account(1), None).unwrap()
     );
     for (major, minor) in [(0u32, 0u32), (0, 1), (1, 0), (2, 5)] {
         let address = ENTRY.subaddress(&account, major, minor).unwrap();
-        assert_eq!(address, keys.address(major, minor).unwrap());
+        assert_eq!(address, keys.address(major, minor));
         assert_eq!(ENTRY.validate_address(&address).unwrap().value(), address);
         let key = ENTRY.subaddress_key(&account, major, minor).unwrap();
         assert_eq!(key.kind(), KeyKind::MoneroSpend);
@@ -72,7 +72,7 @@ fn hd_subaddresses_and_their_keys_agree() {
 
 #[test]
 fn a_monero_address_has_no_script_pubkey() {
-    let address = ENTRY.address(&hd_account(0).unwrap(), None).unwrap();
+    let address = ENTRY.address(&hd_account(0), None).unwrap();
     assert_eq!(ENTRY.codec().script_pubkey(&address), Err(AddressError::NoScript { chain: CHAIN }));
     assert_eq!(ENTRY.codec().script_kind(&address), None);
 }

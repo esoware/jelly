@@ -24,15 +24,12 @@ use crate::state::States;
 use crate::sync;
 use crate::watched::{self, Watched};
 
-/// Gram and the registry jettons over one rotating pool of TON HTTP JSON-RPC endpoints.
 #[derive(Debug)]
 pub struct TonAdapter {
     client: TonClient,
     states: States,
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
-    /// Serializes watch set changes, passes, builds, broadcasts, and discards, so `sync`
-    /// is single-flight.
     gate: Mutex<()>,
 }
 
@@ -110,7 +107,7 @@ impl ChainAdapter for TonAdapter {
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
         let (_, payment) = self.resolve(request).await?;
         Ok(FeeQuote {
-            fee: Amount::from(payment.cost_nanogram()?),
+            fee: Amount::from(payment.cost_nanogram()),
             custom: None,
             max_amount: payment.is_max.then(|| payment.amount()),
             levels: Vec::new(),
@@ -120,7 +117,7 @@ impl ChainAdapter for TonAdapter {
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let _guard = self.gate.lock().await;
         let (source_id, payment) = self.resolve(request).await?;
-        let tx = UnsignedTx { preview: preview::of(&payment)?, payload: payment.encode()? };
+        let tx = UnsignedTx { preview: preview::of(&payment), payload: payment.encode() };
         self.states.hold(source_id, payment);
         Ok(tx)
     }
@@ -161,12 +158,10 @@ impl PendingTracker for TonAdapter {
     }
 }
 
-/// Reads no sync state, so it doesn't wait for a pass to finish.
+/// Takes no gate, since it reads no sync state.
 ///
-/// Every call is paced, so the probe stops at an address's first sign of use: its own
-/// account first, then for each registry jetton the wallet the master names for it and
-/// that wallet's account. A wallet that only ever received jettons has no Gram history,
-/// so only its deployed jetton wallet shows it was used.
+/// A wallet that only ever received jettons has no Gram history, so its deployed jetton
+/// wallet is the only sign of use. Calls are paced, so the probe stops at the first sign.
 #[async_trait]
 impl ScriptProbe for TonAdapter {
     async fn used(&self, addresses: &[Address]) -> Result<Vec<Address>, ChainError> {

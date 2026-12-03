@@ -9,17 +9,12 @@ use crate::error::XrpError;
 use crate::method::Method;
 use crate::node::{XrpNode, covers_range};
 
-// AccountRoot flags, as the XRP Ledger defines them.
 const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
 const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
-// The network's reference transaction cost, which no fee goes below.
 const REFERENCE_FEE_DROPS: u64 = 10;
-// rippled refuses to delete an account whose Sequence is within this many ledgers of the
-// current one, so a recreated account can't replay its old transactions.
 const DELETION_SEQUENCE_GAP: u32 = 256;
-// rippled's largest `account_objects` page. An account owning more than 1000 objects
-// can't be deleted at all, so three pages with no end in sight settle it.
+// rippled's page cap. It won't delete an account that owns over 1000 objects.
 const OBJECTS_PAGE_LIMIT: u32 = 400;
 const MAX_OBJECT_PAGES: usize = 3;
 const HISTORY_PAGE_LIMIT: u32 = 200;
@@ -29,12 +24,9 @@ pub(crate) struct XrpClient {
     node: Arc<dyn XrpNode>,
 }
 
-/// What a payment costs on the network right now, as rippled's `fee` reports it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NetworkFee {
-    /// The cost of the current open ledger, which the normal level pays.
     pub(crate) normal_drops: u64,
-    /// The least a payment may pay and still be queued for a later ledger.
     pub(crate) minimum_drops: u64,
 }
 
@@ -55,7 +47,6 @@ pub(crate) struct AccountRoot {
     pub(crate) sequence: u32,
     owner_count: u32,
     flags: u32,
-    /// Present only on an account that has minted NFTs.
     #[serde(rename = "FirstNFTokenSequence")]
     first_nftoken_sequence: Option<u32>,
     #[serde(rename = "MintedNFTokens")]
@@ -75,18 +66,14 @@ impl AccountRoot {
         self.flags & LSF_DEPOSIT_AUTH != 0
     }
 
-    /// Whether rippled's `AccountDelete` could refuse this account with `tecTOO_SOON`.
-    ///
-    /// It refuses while the account's Sequence, or its first NFT sequence plus the NFTs it
-    /// minted, is within [`DELETION_SEQUENCE_GAP`] ledgers of the ledger it's applied in.
-    /// That ledger comes after the validated `ledger`, so measuring from `ledger` errs
-    /// toward refusing.
+    /// rippled fails `AccountDelete` with `tecTOO_SOON` while the Sequence, or
+    /// `FirstNFTokenSequence` plus `MintedNFTokens`, is within [`DELETION_SEQUENCE_GAP`] ledgers of
+    /// the ledger that applies it. That ledger follows `ledger`, so this errs toward refusing.
     pub(crate) fn is_too_new_to_delete(&self, ledger: &Ledger) -> bool {
-        let nft_sequence = self
-            .first_nftoken_sequence
-            .unwrap_or(0)
-            .saturating_add(self.minted_nftokens.unwrap_or(0));
-        self.sequence.max(nft_sequence).saturating_add(DELETION_SEQUENCE_GAP) >= ledger.seq
+        let nft_sequence = u64::from(self.first_nftoken_sequence.unwrap_or(0))
+            + u64::from(self.minted_nftokens.unwrap_or(0));
+        u64::from(self.sequence).max(nft_sequence) + u64::from(DELETION_SEQUENCE_GAP)
+            >= u64::from(ledger.seq)
     }
 
     pub(crate) fn balance_drops(&self) -> Result<u64, XrpError> {
@@ -102,27 +89,19 @@ impl AccountRoot {
     }
 }
 
-/// One `account_tx` page, its rows oldest first.
 #[derive(Debug)]
 pub(crate) struct HistoryPage {
     pub(crate) rows: Vec<Value>,
-    /// Where the next page of the same range starts, or `None` once the range is read.
     pub(crate) marker: Option<Value>,
 }
 
-/// What a `tx` lookup found.
 #[derive(Debug)]
 pub(crate) enum TxLookup {
-    /// The transaction, in a validated ledger.
     Validated(Value),
-    /// `txnNotFound`. `has_searched_all` is whether the server held every ledger it was
-    /// asked to look in.
     NotFound { has_searched_all: bool },
-    /// Any other answer, such as the transaction in a ledger not yet validated.
     Unvalidated,
 }
 
-/// How the network took a submitted payment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Submission {
     Accepted,
@@ -131,10 +110,8 @@ pub(crate) enum Submission {
 
 impl Submission {
     fn classify(engine_result: &str) -> Self {
-        // tesSUCCESS and tec results were applied to the open ledger (a tec one charging only
-        // the fee), terQUEUED waits in the queue, and tefALREADY means the same payment is
-        // already applied or queued. Anything else stays tracked as unresolved until a
-        // validated ledger or the expiry proof settles it.
+        // tec results apply and charge only the fee.
+        // tefALREADY means rippled already holds this payment.
         if matches!(engine_result, "tesSUCCESS" | "terQUEUED" | "tefALREADY")
             || engine_result.starts_with("tec")
         {
@@ -196,24 +173,22 @@ impl XrpClient {
                 json!({"account": address, "ledger_hash": ledger.hash, "strict": true}),
             )
             .await?;
-        if result.get("error").and_then(Value::as_str) == Some("actNotFound") {
+        if result["error"] == "actNotFound" {
             return Ok(None);
         }
-        if result.get("validated").and_then(Value::as_bool) != Some(true) {
+        if result["validated"] != true {
             return Err(XrpError::Protocol);
         }
-        let account: AccountRoot = decode(result.get("account_data").ok_or(XrpError::Protocol)?)?;
+        let account: AccountRoot = decode(&result["account_data"])?;
         if account.account != address
             || account.sequence == 0
-            || result.get("ledger_index").and_then(Value::as_u64) != Some(u64::from(ledger.seq))
+            || result["ledger_index"] != u64::from(ledger.seq)
         {
             return Err(XrpError::Protocol);
         }
         Ok(Some(account))
     }
 
-    /// Whether `recipient`, an account that requires deposit authorization, accepts
-    /// deposits from `from`.
     pub(crate) async fn is_deposit_authorized(
         &self,
         from: &str,
@@ -225,11 +200,9 @@ impl XrpClient {
             "ledger_hash": ledger.hash,
         });
         let authorization = self.node.call(Method::DepositAuthorized, params).await?;
-        Ok(authorization.get("deposit_authorized").and_then(Value::as_bool) == Some(true))
+        Ok(authorization["deposit_authorized"] == true)
     }
 
-    /// Whether `address` owns any ledger object that blocks its deletion, such as a trust
-    /// line, an escrow, a payment channel, or a check.
     pub(crate) async fn has_deletion_blockers(
         &self,
         address: &str,
@@ -241,21 +214,14 @@ impl XrpClient {
                 "account": address, "ledger_hash": ledger.hash,
                 "deletion_blockers_only": true, "limit": OBJECTS_PAGE_LIMIT,
             });
-            if let Some(marker) = marker.take()
-                && let Some(object) = params.as_object_mut()
-            {
-                object.insert(String::from("marker"), marker);
+            if let Some(marker) = marker.take() {
+                params["marker"] = marker;
             }
             let mut result = self.node.call(Method::AccountObjects, params).await?;
-            if result.get("validated").and_then(Value::as_bool) != Some(true)
-                || result.get("account").and_then(Value::as_str) != Some(address)
-            {
+            if result["validated"] != true || result["account"] != address {
                 return Err(XrpError::Protocol);
             }
-            let objects = result
-                .get("account_objects")
-                .and_then(Value::as_array)
-                .ok_or(XrpError::Protocol)?;
+            let objects = result["account_objects"].as_array().ok_or(XrpError::Protocol)?;
             if !objects.is_empty() {
                 return Ok(true);
             }
@@ -274,8 +240,6 @@ impl XrpClient {
         Ok(NetworkFee { normal_drops, minimum_drops })
     }
 
-    /// A validated page of `address`'s history from a server holding all of
-    /// `first_ledger..=last_ledger`, resumed from `marker`.
     pub(crate) async fn history(
         &self,
         address: &str,
@@ -288,14 +252,12 @@ impl XrpClient {
             "ledger_index_max": last_ledger, "forward": true, "binary": false,
             "limit": HISTORY_PAGE_LIMIT,
         });
-        if let Some(marker) = marker
-            && let Some(object) = params.as_object_mut()
-        {
-            object.insert(String::from("marker"), marker.clone());
+        if let Some(marker) = marker {
+            params["marker"] = marker.clone();
         }
         let mut result = self.node.call(Method::AccountTx, params).await?;
         if !covers_range(&result, u64::from(first_ledger), u64::from(last_ledger))
-            || result.get("account").and_then(Value::as_str) != Some(address)
+            || result["account"] != address
         {
             return Err(XrpError::Protocol);
         }
@@ -306,8 +268,7 @@ impl XrpClient {
         Ok(HistoryPage { rows, marker })
     }
 
-    /// The transaction `hash`, looked for only in the ledgers that could hold it, so a
-    /// `txnNotFound` answer's `searched_all` covers exactly those.
+    /// rippled's `searched_all` covers only `first_ledger..=last_ledger`.
     pub(crate) async fn tx(
         &self,
         hash: &str,
@@ -321,29 +282,21 @@ impl XrpClient {
             "max_ledger": last_ledger,
         });
         let result = self.node.call(Method::Tx, params).await?;
-        if result.get("validated").and_then(Value::as_bool) == Some(true) {
-            if result
-                .get("hash")
-                .and_then(Value::as_str)
-                .is_none_or(|found| !found.eq_ignore_ascii_case(hash))
-            {
+        if result["validated"] == true {
+            if result["hash"].as_str().is_none_or(|found| !found.eq_ignore_ascii_case(hash)) {
                 return Err(XrpError::Protocol);
             }
             return Ok(TxLookup::Validated(result));
         }
-        if result.get("error").and_then(Value::as_str) == Some("txnNotFound") {
-            let has_searched_all =
-                result.get("searched_all").and_then(Value::as_bool) == Some(true);
-            return Ok(TxLookup::NotFound { has_searched_all });
+        if result["error"] == "txnNotFound" {
+            return Ok(TxLookup::NotFound { has_searched_all: result["searched_all"] == true });
         }
         Ok(TxLookup::Unvalidated)
     }
 
-    /// Submits the signed `blob` once.
     pub(crate) async fn submit(&self, blob: &str) -> Result<Submission, XrpError> {
         let result = self.node.broadcast(blob).await?;
-        let engine_result =
-            result.get("engine_result").and_then(Value::as_str).ok_or(XrpError::Protocol)?;
+        let engine_result = result["engine_result"].as_str().ok_or(XrpError::Protocol)?;
         Ok(Submission::classify(engine_result))
     }
 }
@@ -365,14 +318,10 @@ mod tests {
     fn account(fields: &Value) -> AccountRoot {
         let mut root = json!({"Account":"rfxdLwsZnoespnTDDb1Xhvbc8EFNdztaoq","Balance":"10000000",
             "Sequence":7,"OwnerCount":0,"Flags":0});
-        if let (Some(root), Some(fields)) = (root.as_object_mut(), fields.as_object()) {
-            root.extend(fields.clone());
-        }
+        root.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         decode(&root).unwrap()
     }
 
-    /// rippled's `AccountDelete::preclaim` answers `tecTOO_SOON` while the Sequence, or
-    /// `FirstNFTokenSequence` plus `MintedNFTokens`, is within 255 of the open ledger.
     #[test]
     fn an_account_is_too_new_to_delete_near_its_sequence_or_the_nfts_it_minted() {
         assert!(!account(&json!({})).is_too_new_to_delete(&ledger()));

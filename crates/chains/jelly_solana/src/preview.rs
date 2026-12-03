@@ -1,6 +1,3 @@
-//! The instruction rows are decoded from the bytes that will be signed, not from the
-//! request.
-
 use jelly_core::{Amount, AssetId, TxDetail, TxPreview, TxWarning, TxWarningKind};
 use solana_message::VersionedMessage;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM;
@@ -15,7 +12,6 @@ use crate::route::Leg;
 use crate::send::Plan;
 use crate::sign;
 
-/// `base_units` of `asset` at the asset's own scale, followed by its symbol.
 fn amount_text(asset: AssetId, base_units: u64) -> String {
     format!("{} {}", Amount::from(base_units).format(asset.decimals()), asset.coin().symbol())
 }
@@ -24,12 +20,15 @@ pub(crate) fn sol_text(lamports: u64) -> String {
     CHAIN.format_amount(Amount::from(lamports))
 }
 
-/// SOL and lamports both, as every fee row in a preview shows them.
 pub(crate) fn lamports_text(lamports: u64) -> String {
     format!("{} ({lamports} lamports)", sol_text(lamports))
 }
 
-pub(crate) fn of(plan: &Plan, payload: &SolanaPayload) -> Result<TxPreview, SolanaError> {
+pub(crate) fn of(
+    plan: &Plan,
+    payload: &SolanaPayload,
+    remainder: u64,
+) -> Result<TxPreview, SolanaError> {
     Ok(TxPreview {
         chain: CHAIN,
         asset: plan.route.leg.asset(),
@@ -40,7 +39,7 @@ pub(crate) fn of(plan: &Plan, payload: &SolanaPayload) -> Result<TxPreview, Sola
         fee: Amount::from(plan.fee()?),
         rent: plan.token_account_rent.map(|rent| Amount::from(rent.lamports())),
         details: details(plan, payload)?,
-        warnings: warnings(plan),
+        warnings: warnings(plan, remainder),
     })
 }
 
@@ -106,7 +105,7 @@ fn message_details(payload: &SolanaPayload, details: &mut Vec<TxDetail>) {
     ));
 }
 
-fn warnings(plan: &Plan) -> Vec<TxWarning> {
+fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
     let mut warnings = Vec::new();
     if let Some(rent) = plan.token_account_rent {
         warnings.push(TxWarning::new(
@@ -139,18 +138,12 @@ fn warnings(plan: &Plan) -> Vec<TxWarning> {
     if matches!(plan.route.leg, Leg::Native) {
         recipient_warnings(plan, &mut warnings);
     }
-    rent_warnings(plan, &mut warnings);
+    rent_warnings(plan, remainder, &mut warnings);
     warnings
 }
 
-/// Only for native transfers, because the build already refused any token recipient
-/// the tokens couldn't safely reach.
-///
-/// A wallet address is owned by the system program. Lamports sent to an account any
-/// other program owns are lost unless that program can move them, and sending SOL to a
-/// token account is the classic way to lose it. A program-derived address is off the
-/// curve, and SOL sent to one is recoverable only if the owning program allows it.
-/// Both are warnings, not refusals, because a program can be paid on purpose.
+/// Native only, since the build already refused any token recipient the tokens couldn't
+/// reach. These warn rather than refuse, because a program can be paid on purpose.
 fn recipient_warnings(plan: &Plan, warnings: &mut Vec<TxWarning>) {
     if let Some(owner) = plan.recipient_program.filter(|owner| *owner != SYSTEM_PROGRAM) {
         warnings.push(TxWarning::new(
@@ -168,11 +161,8 @@ fn recipient_warnings(plan: &Plan, warnings: &mut Vec<TxWarning>) {
     }
 }
 
-/// Rent is no longer collected, but a transaction that would leave a nonzero balance
-/// below the rent-exempt minimum fails, and an emptied account is removed.
-fn rent_warnings(plan: &Plan, warnings: &mut Vec<TxWarning>) {
+fn rent_warnings(plan: &Plan, remainder: u64, warnings: &mut Vec<TxWarning>) {
     let is_native = matches!(plan.route.leg, Leg::Native);
-    let remainder = plan.remainder();
     if plan.should_send_max && is_native {
         warnings.push(TxWarning::new(
             TxWarningKind::RentExemption,

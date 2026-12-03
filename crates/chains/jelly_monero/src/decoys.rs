@@ -21,16 +21,10 @@ use crate::params::RING_LEN;
 
 const TARGET: &str = "jelly::monero::decoys";
 
-/// The cumulative `RingCT` output distribution, the height it covers, and the
-/// endpoint that served it.
+/// Runs from block zero, tens of megabytes on mainnet, so it's cached for a window.
 ///
-/// Decoy selection needs the whole distribution from block zero, tens of
-/// megabytes on mainnet, so one is reused for a fixed window and each build
-/// records the height its ring was chosen against.
-///
-/// The ring and the transaction built on it go back to that endpoint, which is kept
-/// as its canonical URL because only the URL tells two endpoints on one host apart.
-/// It can carry credentials, so `Debug` leaves it out.
+/// `endpoint` is the canonical URL, since only the URL tells two endpoints on one host
+/// apart. It can carry credentials, so `Debug` omits it.
 pub struct Distribution {
     cumulative_outputs: Vec<u64>,
     height: u64,
@@ -51,8 +45,6 @@ impl Distribution {
         Self { cumulative_outputs, height, endpoint: endpoint.to_owned() }
     }
 
-    /// The block the distribution runs to, which is the block a ring built from
-    /// it is chosen against.
     pub(crate) const fn height(&self) -> u64 {
         self.height
     }
@@ -61,14 +53,11 @@ impl Distribution {
         &self.endpoint
     }
 
-    /// How many outputs the chain held at [`Distribution::height`].
     fn output_count(&self) -> u64 {
         self.cumulative_outputs.last().copied().unwrap_or_default()
     }
 }
 
-/// An output a send may spend, with the ring an earlier build offered it with.
-///
 /// No `Debug`, because the output carries its key offset.
 pub(crate) struct Candidate {
     pub output: WalletOutput,
@@ -76,19 +65,15 @@ pub(crate) struct Candidate {
     pub ring: Option<Vec<u64>>,
 }
 
-/// The output's key (32), key offset (32), and commitment (40), which precede the
-/// decoys in the encoding `OutputWithDecoys::read` takes.
+/// Key (32), key offset (32), and commitment (40), which precede the decoys in the
+/// encoding `OutputWithDecoys::read` takes.
 const OUTPUT_DATA_BYTES: usize = 104;
 
-/// Feeds `monero-wallet` decoy selection the cached output distribution and ring
-/// candidates from one endpoint.
-///
-/// The original error is stashed separately because `InterfaceError` can't carry
-/// it.
 struct RingSource<'a> {
     node: &'a dyn MoneroNode,
     distribution: &'a Distribution,
     height: usize,
+    /// `InterfaceError` can't carry a [`MoneroError`], so the real one waits here.
     failure: Mutex<Option<MoneroError>>,
 }
 
@@ -112,15 +97,12 @@ impl ProvidesUnvalidatedDecoys for RingSource<'_> {
         range: impl Send + RangeBounds<usize>,
     ) -> impl Send + Future<Output = Result<Vec<u64>, InterfaceError>> {
         async move {
-            let cumulative_outputs = &self.distribution.cumulative_outputs;
-            let end = match range.end_bound() {
-                Bound::Included(value) => Some(*value),
-                Bound::Excluded(value) => value.checked_sub(1),
-                Bound::Unbounded => None,
+            let block_count = match range.end_bound() {
+                Bound::Included(end) => end.saturating_add(1),
+                Bound::Excluded(end) => *end,
+                Bound::Unbounded => usize::MAX,
             };
-            let block_count =
-                end.and_then(|end| end.checked_add(1)).unwrap_or(cumulative_outputs.len());
-            Ok(cumulative_outputs.iter().take(block_count).copied().collect())
+            Ok(self.distribution.cumulative_outputs.iter().take(block_count).copied().collect())
         }
     }
 
@@ -138,15 +120,12 @@ impl ProvidesUnvalidatedDecoys for RingSource<'_> {
     }
 }
 
-/// A ring for each candidate, against one endpoint's view of the chain.
+/// Fills `chosen` as it goes, so a failure on a later candidate loses none of the
+/// earlier rings.
 ///
-/// Each ring's member positions go into `chosen` by the candidate's key image the
-/// moment it's settled, so a failure on a later candidate loses none of them.
-///
-/// A candidate offered with a ring before gets that exact ring again, unless it no
-/// longer holds on this chain, so whoever sees both learns nothing by comparing them.
-/// All the members come from one node, because a ring stitched from two nodes'
-/// answers tells each of them something about which member is real.
+/// A candidate's earlier ring is reused while it still holds, because two rings for
+/// one output reveal it by intersection. All members come from one node, because a
+/// ring stitched from two nodes' answers tells each something about the real member.
 pub(crate) async fn select_rings(
     node: &dyn MoneroNode,
     distribution: &Distribution,
@@ -179,14 +158,6 @@ pub(crate) async fn select_rings(
     Ok(selected)
 }
 
-/// `output` with the ring at `positions`, or `None` when that ring no longer holds on
-/// the chain `distribution` reads, as after a reorganization moved the output or a
-/// member.
-///
-/// It holds while it has [`RING_LEN`] members that the chain had at the distribution's
-/// height, `output` among them, and the node serves every member unlocked: `output`
-/// exactly as the wallet scanned it, and every decoy a torsion-free point other than
-/// the identity.
 async fn reuse(
     node: &dyn MoneroNode,
     distribution: &Distribution,
@@ -226,30 +197,22 @@ async fn reuse(
     }
     let offsets = positions
         .iter()
-        .scan(0u64, |previous, position| {
-            let offset = position.saturating_sub(*previous);
-            *previous = *position;
+        .scan(0, |previous, &position| {
+            let offset = position - *previous;
+            *previous = position;
             Some(offset)
         })
         .collect();
-    let Some(decoys) =
-        u8::try_from(signer).ok().and_then(|signer| Decoys::new(offsets, signer, ring))
-    else {
-        return Ok(None);
-    };
-    let unassembled = || MoneroError::Internal { context: "a reused ring did not assemble" };
-    let mut bytes = Zeroizing::new(Vec::with_capacity(
-        OUTPUT_DATA_BYTES.saturating_add(decoys.serialize().len()),
-    ));
+    let signer = u8::try_from(signer).expect("a ring has sixteen members");
+    let decoys = Decoys::new(offsets, signer, ring).expect("the ring was checked for shape");
+    let mut bytes =
+        Zeroizing::new(Vec::with_capacity(OUTPUT_DATA_BYTES + decoys.serialize().len()));
     bytes.extend_from_slice(&output.key().compress().to_bytes());
-    output.key_offset().write(&mut *bytes).map_err(|_| unassembled())?;
-    output.commitment().write(&mut *bytes).map_err(|_| unassembled())?;
-    decoys.write(&mut *bytes).map_err(|_| unassembled())?;
-    let mut reader = bytes.as_slice();
-    let assembled = OutputWithDecoys::read(&mut reader).map_err(|_| unassembled())?;
-    if !reader.is_empty() {
-        return Err(unassembled());
-    }
+    output.key_offset().write(&mut *bytes).expect("writing to a Vec cannot fail");
+    output.commitment().write(&mut *bytes).expect("writing to a Vec cannot fail");
+    decoys.write(&mut *bytes).expect("writing to a Vec cannot fail");
+    let assembled = OutputWithDecoys::read(&mut bytes.as_slice())
+        .expect("an output and its decoys read back as they were written");
     Ok(Some(assembled))
 }
 

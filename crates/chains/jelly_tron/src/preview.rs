@@ -1,9 +1,3 @@
-//! The preview is rendered from the same [`Plan`] the transaction was built with,
-//! so it describes the bytes that will be signed.
-//!
-//! Every figure that could be wrong says so, such as a price the node didn't
-//! report or a surcharge that can rise before execution.
-
 use jelly_core::{Amount, AssetId, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
 use crate::config::CHAIN;
@@ -123,8 +117,7 @@ fn warnings(plan: &Plan, facts: &Facts) -> Vec<TxWarning> {
         }
     }
     if matches!(facts.asset, AssetId::Token(_)) {
-        // A token send never reads the recipient's account, so this note always
-        // shows. A TRC-20 transfer never activates an address.
+        // A token send never reads the recipient's account, so this always shows.
         warnings.push(TxWarning::new(
             TxWarningKind::Other,
             format!(
@@ -144,15 +137,10 @@ fn warnings(plan: &Plan, facts: &Facts) -> Vec<TxWarning> {
     warnings
 }
 
-/// How long the transaction stays valid, in seconds below a minute and in whole
-/// minutes from there.
 fn expiry(header: &Header) -> String {
     let window_secs = header.window_secs();
-    let (count, unit) = if window_secs < 60 {
-        (window_secs, "second")
-    } else {
-        (window_secs.saturating_div(60), "minute")
-    };
+    let (count, unit) =
+        if window_secs < 60 { (window_secs, "second") } else { (window_secs / 60, "minute") };
     let plural = if count == 1 { "" } else { "s" };
     format!("{count} {unit}{plural} after building")
 }
@@ -198,9 +186,8 @@ fn energy_charge(energy: &EnergyCost, params: &ChainParams) -> String {
     )
 }
 
-/// What the limit is and what it caps, at the current energy price.
 fn fee_limit(fee_limit_sun: u64, params: &ChainParams) -> String {
-    let ceiling = fee_limit_sun.checked_div(params.energy_price_sun.max(1)).unwrap_or_default();
+    let ceiling = fee_limit_sun / params.energy_price_sun.max(1);
     format!(
         "The fee limit is {}. It caps this call at {ceiling} energy at the current price and is \
          a ceiling, not a charge.",
@@ -208,7 +195,6 @@ fn fee_limit(fee_limit_sun: u64, params: &ChainParams) -> String {
     )
 }
 
-/// One line naming both prices and where they came from.
 fn prices(params: &ChainParams) -> String {
     let source = if params.is_from_chain { "reported by the node" } else { "Jelly's defaults" };
     format!(

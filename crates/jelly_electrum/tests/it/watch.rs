@@ -9,8 +9,6 @@ use tokio::time::timeout;
 
 use crate::common::script;
 
-/// A `blockchain.headers.subscribe` answer built from the genesis header, the one
-/// header the fake always has.
 fn tip_answer() -> Answer {
     Answer::Result(format!(r#"{{"height":100,"hex":"{}"}}"#, bitcoin_genesis_header()))
 }
@@ -42,8 +40,7 @@ async fn a_server_push_wakes_a_waiting_watch() {
         async move { client.watch(&[]).await }
     });
 
-    // The fake sends queued pushes with its next answer, so any request flushes this
-    // one. The counter keeps the wake race-free.
+    // The fake sends queued pushes with its next answer.
     fake.push_notification(Method::HeadersSubscribe, r#"[{"height":101}]"#);
     client.tip_height().await.expect("a request that flushes the push");
 
@@ -64,9 +61,8 @@ async fn a_changed_script_set_reregisters_before_waiting() {
         "an empty set registers nothing"
     );
 
-    // The push arrives with the re-registration's own answer, so the call both
-    // registers the new script and wakes on it. The counter keeps the wake
-    // race-free whichever line the reader handles first.
+    // The push arrives with the re-registration's answer, so this one call registers
+    // and wakes.
     fake.push_notification(Method::ScripthashSubscribe, r#"["ab","cd"]"#);
     timeout(Duration::from_secs(5), client.watch(&[script()]))
         .await
@@ -99,7 +95,6 @@ async fn a_dead_socket_fails_the_watch_and_the_next_call_reregisters() {
         async move { client.watch(&[]).await }
     });
 
-    // Killing the socket must wake the waiter with an error, not strand it.
     fake.on(Method::HeadersSubscribe, Answer::HangUp);
     let _ = client.tip_height().await;
     let outcome = timeout(Duration::from_secs(5), waiter)
@@ -108,7 +103,6 @@ async fn a_dead_socket_fails_the_watch_and_the_next_call_reregisters() {
         .expect("the waiter task runs");
     assert!(matches!(outcome, Err(ElectrumError::Closed { .. })), "{outcome:?}");
 
-    // The next call re-dials underneath and registers afresh.
     let registrations_before = fake.calls_to(Method::HeadersSubscribe).len();
     client.watch(&[]).await.expect("the re-registration resolves");
     assert!(fake.sockets_opened() > sockets_before, "a fresh socket was dialed");

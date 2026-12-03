@@ -8,18 +8,15 @@ use crate::config::CHAIN;
 use crate::error::SolanaError;
 use crate::payload::SolanaPayload;
 
-/// The largest transaction the network moves, set by the IPv6 MTU. A larger one is
-/// refused everywhere, so it's checked before the user approves anything.
+/// Set by the IPv6 MTU. Checked before the user approves anything, since every node refuses
+/// a larger one.
 const MAX_TRANSACTION_BYTES: usize = 1232;
 
-/// What one signature and its length prefix add to a serialized message.
+/// A one-byte shortvec count and one 64-byte signature.
 pub(crate) const SIGNATURE_OVERHEAD_BYTES: usize = 65;
 
-/// Signs the payload's message bytes, which are the signing preimage, so the signature
-/// covers exactly what the preview decoded.
-///
-/// Ed25519 signing is deterministic, so re-signing the same payload yields the same
-/// transaction, not a second one.
+/// Ed25519 is deterministic, so re-signing a payload yields the same transaction, not a
+/// second one.
 pub(crate) fn sign(payload: &SolanaPayload, key: &KeyMaterial) -> Result<SignedTx, SolanaError> {
     if key.kind() != KeyKind::Ed25519Seed {
         return Err(SolanaError::WrongKeyKind { got: key.kind() });
@@ -36,8 +33,7 @@ pub(crate) fn sign(payload: &SolanaPayload, key: &KeyMaterial) -> Result<SignedT
 
     let transaction =
         VersionedTransaction { signatures: vec![signature], message: payload.message().clone() };
-    let raw = wincode::serialize(&transaction)
-        .map_err(|_| SolanaError::Encode { what: "signed transaction" })?;
+    let raw = wincode::serialize(&transaction).expect("a transaction serializes into a vec");
     check_size(raw.len())?;
     Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: TxId::new(CHAIN, signature.to_string()) })
 }
@@ -53,11 +49,9 @@ pub(crate) const fn check_size(bytes: usize) -> Result<(), SolanaError> {
 }
 
 pub(crate) const fn signed_size(message_bytes: usize) -> usize {
-    message_bytes.saturating_add(SIGNATURE_OVERHEAD_BYTES)
+    message_bytes + SIGNATURE_OVERHEAD_BYTES
 }
 
-/// The kind is checked before the key is read, so a seed of the wrong length is
-/// the one refusal left.
 const fn key_failure(error: &KeyError, key: &KeyMaterial) -> SolanaError {
     if let KeyError::InvalidKeyLength { got } = *error {
         SolanaError::WrongKeyLength { got }
@@ -74,8 +68,7 @@ mod tests {
 
     use super::*;
 
-    /// Fixed seeds over fixed messages, produced by an implementation this crate doesn't
-    /// link. RFC 8032 signing is deterministic, so these are exact.
+    /// Produced by an implementation this crate doesn't link.
     const VECTORS: &str = include_str!("../tests/vectors/signing.json");
 
     #[derive(Debug, Deserialize)]
@@ -96,8 +89,6 @@ mod tests {
         KeyMaterial::new(KeyKind::Ed25519Seed, Zeroizing::new(seed.to_vec()))
     }
 
-    /// This crate signs with the workspace's own signer, checked here against the
-    /// vectors and the upstream keypair.
     #[test]
     fn every_pinned_signature_matches_the_signer_this_crate_uses_and_the_reference_signer() {
         let vectors: Vectors = serde_json::from_str(VECTORS).expect("the vector file parses");
@@ -126,8 +117,8 @@ mod tests {
 
     #[test]
     fn a_seed_of_the_wrong_length_is_refused_by_its_length() {
-        for length in [0usize, 31, 33, 64] {
-            let key = seed_key(&vec![7u8; length]);
+        for length in [0, 31, 33, 64] {
+            let key = seed_key(&vec![7; length]);
             let error = Ed25519Key::from_key_material(&key).expect_err("wrong length");
             assert!(
                 matches!(key_failure(&error, &key), SolanaError::WrongKeyLength { got } if got == length),
@@ -140,7 +131,7 @@ mod tests {
     fn the_packet_limit_is_the_protocol_one_and_is_checked_by_size() {
         assert_eq!(MAX_TRANSACTION_BYTES, 1232);
         check_size(MAX_TRANSACTION_BYTES).unwrap();
-        let error = check_size(MAX_TRANSACTION_BYTES.saturating_add(1)).expect_err("too large");
+        let error = check_size(MAX_TRANSACTION_BYTES + 1).expect_err("too large");
         assert!(matches!(error, SolanaError::TransactionTooLarge { .. }), "{error:?}");
         assert_eq!(signed_size(100), 165);
     }

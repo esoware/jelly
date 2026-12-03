@@ -15,16 +15,13 @@ pub const SPEC: ChainSpec = ChainSpec {
     default_path: "m/44'/195'/0'/0/{index}",
     script_kinds: &[],
     default_script: None,
-    // A block is solidified once 19 of the 27 super representatives have
-    // confirmed it, about 57 seconds. Past that TRON has no reorg risk in
-    // practice.
+    // Solidified once 19 of the 27 super representatives confirm it, about 57 seconds.
     settled_confirmations: 19,
     poll_secs: 12,
     fee_rate_unit: None,
     fee_levels: &[],
     custom_fee: None,
-    // About $5. That's above the 6.5 to 13.4 TRX a USDT transfer burns without staked
-    // energy, so an ordinary token send doesn't warn.
+    // Above the 6.5 to 13.4 TRX a USDT transfer burns without staked energy.
     high_fee: Amount::from_base_units(15_000_000),
     can_pin_nonce: false,
     can_carry_data: false,
@@ -83,8 +80,6 @@ impl ChainEntry for TronEntry {
         address::from_pubkey(&Secp256k1Key::from_key_material(key)?.public_uncompressed())
     }
 
-    /// TRON keys are Ethereum keys, so this accepts the same two forms an Ethereum
-    /// wallet exports.
     fn recognize_key(&self, input: &str) -> Option<&'static str> {
         recognize_web3_key(input)
     }

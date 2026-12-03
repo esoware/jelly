@@ -10,7 +10,6 @@ use spl_token_2022_interface::extension::transfer_fee::instruction::transfer_che
 use spl_token_interface::instruction::transfer_checked;
 
 use crate::config::NATIVE;
-use crate::error::SolanaError;
 use crate::fee::ComputeUnits;
 use crate::token::SolanaToken;
 
@@ -29,21 +28,13 @@ impl Leg {
     }
 }
 
-/// The accounts one transfer touches.
-///
-/// Both associated addresses are derived locally, because the token program is
-/// one of the seeds and is compiled in for every carried mint.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Route {
     pub(crate) payer: Pubkey,
     pub(crate) recipient: Pubkey,
     pub(crate) leg: Leg,
-    /// True when the account this transfer credits already exists: the recipient's own
-    /// account for a native transfer, or an open token account of the mint for a token
-    /// one.
-    ///
-    /// False until the build reads say otherwise, so a token transfer carries a creation
-    /// it may not need rather than lacking one it does.
+    /// False until the build reads say otherwise, so a token transfer carries an unneeded
+    /// creation rather than lacking a needed one.
     pub(crate) has_destination_account: bool,
 }
 
@@ -65,8 +56,6 @@ impl Route {
         }
     }
 
-    /// True when this transfer has to create the recipient's token account and
-    /// deposit its rent.
     pub(crate) const fn is_account_creation(&self) -> bool {
         matches!(self.leg, Leg::Token { .. }) && !self.has_destination_account
     }
@@ -80,8 +69,7 @@ impl Route {
         Shape { kind, is_account_creation: self.is_account_creation() }
     }
 
-    /// The accounts a prioritization-fee sample is asked about. A cluster-wide sample
-    /// would let one unrelated hot account price a plain transfer.
+    /// A cluster-wide fee sample would let one unrelated hot account price a plain transfer.
     pub(crate) fn writable_accounts(&self) -> Vec<String> {
         match self.leg {
             Leg::Native => vec![self.payer.to_string(), self.recipient.to_string()],
@@ -91,20 +79,15 @@ impl Route {
         }
     }
 
-    /// Account creation uses the idempotent variant, so a recipient account that
-    /// appears before the transaction lands makes it a no-op instead of failing the
-    /// transfer. The transfer uses the checked variant, which carries the mint and
-    /// decimals, so the token program refuses an amount at the wrong scale instead of
-    /// moving it.
-    ///
-    /// Both compute-budget instructions are always present, whatever the price, so the
-    /// simulation measures the same transaction that will be sent.
+    /// Idempotent creation makes a recipient account that appears before landing a no-op.
+    /// Both compute-budget instructions are present at any price, so the simulation measures
+    /// the transaction that gets sent.
     fn instructions(
         &self,
         amount: u64,
         units: ComputeUnits,
         micro_lamports_per_unit: u64,
-    ) -> Result<Vec<Instruction>, SolanaError> {
+    ) -> Vec<Instruction> {
         let mut instructions = Vec::with_capacity(4);
         instructions.push(ComputeBudgetInstruction::set_compute_unit_limit(units.limit()));
         instructions
@@ -151,26 +134,24 @@ impl Route {
                         token.decimals(),
                     )
                 }
-                .map_err(|_| SolanaError::Encode { what: "token transfer" })?;
+                .expect("a carried token names its own token program");
                 instructions.push(transfer);
             }
         }
-        Ok(instructions)
+        instructions
     }
 
-    /// A v0 message even with no address lookup tables, because a legacy message
-    /// buys nothing here.
     pub(crate) fn compile(
         &self,
         amount: u64,
         units: ComputeUnits,
         micro_lamports_per_unit: u64,
         blockhash: Hash,
-    ) -> Result<VersionedMessage, SolanaError> {
-        let instructions = self.instructions(amount, units, micro_lamports_per_unit)?;
+    ) -> VersionedMessage {
+        let instructions = self.instructions(amount, units, micro_lamports_per_unit);
         let message = v0::Message::try_compile(&self.payer, &instructions, &[], blockhash)
-            .map_err(SolanaError::Compile)?;
-        Ok(VersionedMessage::V0(message))
+            .expect("a transfer names a handful of accounts and no lookup tables");
+        VersionedMessage::V0(message)
     }
 }
 
@@ -181,7 +162,6 @@ pub(crate) enum TransferKind {
     Token2022,
 }
 
-/// What makes two transfers consume the same compute units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Shape {
     pub(crate) kind: TransferKind,
@@ -202,7 +182,7 @@ mod tests {
     use crate::program;
 
     fn units(limit: u32) -> ComputeUnits {
-        ComputeUnits::new(limit, UnitSource::Simulated).expect("a limit")
+        ComputeUnits::new(limit, UnitSource::Simulated)
     }
 
     #[test]
@@ -211,11 +191,9 @@ mod tests {
         assert!(!route.is_account_creation(), "a native transfer never creates a token account");
         assert_eq!(route.writable_accounts(), vec![OWNER.to_string(), PEER.to_string()]);
         assert_eq!(route.shape(), Shape { kind: TransferKind::Native, is_account_creation: false });
-        assert_eq!(route.instructions(1, units(500), 0).expect("instructions").len(), 3);
+        assert_eq!(route.instructions(1, units(500), 0).len(), 3);
     }
 
-    /// A route assumes the destination is missing until told otherwise, because an
-    /// unneeded creation is a no-op and a missing one fails the transfer.
     #[test]
     fn a_token_route_writes_to_both_token_accounts_and_never_to_the_recipient() {
         let mut route = Route::token(OWNER, PEER, usdc());
@@ -223,11 +201,11 @@ mod tests {
         assert_eq!(writable.len(), 3);
         assert!(!writable.contains(&PEER.to_string()), "{writable:?}");
         assert_eq!(route.shape(), Shape { kind: TransferKind::Token, is_account_creation: true });
-        let instructions = route.instructions(1, units(500), 0).expect("instructions");
+        let instructions = route.instructions(1, units(500), 0);
         assert_eq!(instructions.len(), 4, "creation is included");
 
         route.has_destination_account = true;
-        assert_eq!(route.instructions(1, units(500), 0).expect("instructions").len(), 3);
+        assert_eq!(route.instructions(1, units(500), 0).len(), 3);
         assert_eq!(route.shape(), Shape { kind: TransferKind::Token, is_account_creation: false });
     }
 
@@ -242,7 +220,7 @@ mod tests {
         assert_ne!(route.shape(), Route::token(OWNER, PEER, usdc()).shape());
         for has_destination in [false, true] {
             route.has_destination_account = has_destination;
-            let instructions = route.instructions(2_500_000, units(80_000), 0).unwrap();
+            let instructions = route.instructions(2_500_000, units(80_000), 0);
             let transfer = instructions.last().unwrap();
             assert_eq!(transfer.program_id, token.program());
             assert!(matches!(
@@ -260,7 +238,7 @@ mod tests {
             assert_eq!(transfer.accounts[0].pubkey, token.account_of(&OWNER));
             assert_eq!(transfer.accounts[2].pubkey, token.account_of(&PEER));
             assert_eq!(instructions.len(), if has_destination { 3 } else { 4 });
-            let message = route.compile(2_500_000, units(80_000), 0, Hash::default()).unwrap();
+            let message = route.compile(2_500_000, units(80_000), 0, Hash::default());
             let VersionedMessage::V0(message) = message else { panic!("a v0 message") };
             let decoded = program::decode_message(&message);
             let last = decoded.last().unwrap();
@@ -273,8 +251,8 @@ mod tests {
     #[test]
     fn the_compute_budget_instructions_are_there_at_any_price() {
         let route = Route::native(OWNER, PEER);
-        for price in [0u64, 1, u64::MAX] {
-            let instructions = route.instructions(1, units(500), price).expect("instructions");
+        for price in [0, 1, u64::MAX] {
+            let instructions = route.instructions(1, units(500), price);
             assert_eq!(instructions.len(), 3, "{price}");
             let programs: Vec<Pubkey> = instructions.iter().map(|entry| entry.program_id).collect();
             assert_eq!(

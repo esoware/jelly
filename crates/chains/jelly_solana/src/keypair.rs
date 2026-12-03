@@ -5,23 +5,15 @@ use zeroize::Zeroizing;
 const SEED_BYTES: usize = 32;
 const KEYPAIR_BYTES: usize = 64;
 
-/// The private-key encodings Solana accepts on import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyFormat {
-    /// Thirty-two bytes of hex, with or without the `0x` prefix.
     Hex32,
-    /// Base58 of the 64-byte `secret || public` keypair, or of the bare 32-byte
-    /// secret.
     KeypairBase58,
-    /// The 64-byte keypair as hex, with or without the `0x` prefix.
     KeypairHex,
-    /// The keypair or the bare secret as a JSON byte array, which is what
-    /// solana-keygen writes.
     KeypairJson,
 }
 
 impl KeyFormat {
-    /// What key recognition and a wrong-chain error call this format.
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Hex32 => HEX_KEY_FORMAT,
@@ -31,7 +23,6 @@ impl KeyFormat {
     }
 }
 
-/// Key bytes as an encoding wrote them, before the public half is checked.
 struct Decoded {
     format: KeyFormat,
     raw: Zeroizing<[u8; KEYPAIR_BYTES]>,
@@ -40,17 +31,14 @@ struct Decoded {
 
 impl Decoded {
     fn bytes(&self) -> &[u8] {
-        self.raw.get(..self.count).unwrap_or_default()
+        &self.raw[..self.count]
     }
 
-    /// Whether the bytes have the length of a bare secret or of a keypair.
     const fn has_key_length(&self) -> bool {
         matches!(self.count, SEED_BYTES | KEYPAIR_BYTES)
     }
 }
 
-/// The format `input` is written in, read from its shape and length. The public half
-/// of a keypair isn't checked.
 pub(crate) fn recognize(input: &str) -> Option<KeyFormat> {
     decode(input).filter(Decoded::has_key_length).map(|decoded| decoded.format)
 }
@@ -61,14 +49,13 @@ pub(crate) fn import(input: &str) -> Result<KeyMaterial, KeyError> {
     Ok(KeyMaterial::new(KeyKind::Ed25519Seed, Zeroizing::new(seed.to_vec())))
 }
 
-/// Base58 of `secret || public`, which is what Phantom exports.
+/// Phantom's export format.
 pub(crate) fn export(key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
     let keypair = Ed25519Key::from_key_material(key)?.to_keypair_bytes();
     Ok(Zeroizing::new(bs58::encode(keypair.as_slice()).into_string()))
 }
 
-/// Order matters. A JSON array is unambiguous, and hex is tried before base58 because
-/// their alphabets overlap.
+/// Tries hex before base58, because their alphabets overlap.
 fn decode(input: &str) -> Option<Decoded> {
     let trimmed = input.trim();
     if trimmed.starts_with('[') {
@@ -76,13 +63,11 @@ fn decode(input: &str) -> Option<Decoded> {
     }
     if let Some(seed) = decode_secret_hex(trimmed) {
         let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
-        raw.get_mut(..SEED_BYTES)?.copy_from_slice(seed.as_slice());
+        raw[..SEED_BYTES].copy_from_slice(seed.as_slice());
         return Some(Decoded { format: KeyFormat::Hex32, raw, count: SEED_BYTES });
     }
     let body = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
-    if body.len() == KEYPAIR_BYTES.saturating_mul(2)
-        && body.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if body.len() == KEYPAIR_BYTES * 2 && body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
         hex::decode_to_slice(body, raw.as_mut_slice()).ok()?;
         return Some(Decoded { format: KeyFormat::KeypairHex, raw, count: KEYPAIR_BYTES });
@@ -92,28 +77,25 @@ fn decode(input: &str) -> Option<Decoded> {
     Some(Decoded { format: KeyFormat::KeypairBase58, raw, count })
 }
 
-/// Parsed by hand, because `serde_json` would read the array into a `Vec<u8>` that
-/// holds the key and is never wiped.
+/// Parsed by hand, because `serde_json` would leave the key in a `Vec<u8>` that's never
+/// wiped.
 fn json(input: &str) -> Option<Decoded> {
     let inner = input.strip_prefix('[')?.strip_suffix(']')?;
     let mut raw = Zeroizing::new([0u8; KEYPAIR_BYTES]);
-    let mut count: usize = 0;
+    let mut count = 0;
     for part in inner.split(',') {
         let number = part.trim();
         if number.is_empty() {
             continue;
         }
         *raw.get_mut(count)? = number.parse::<u8>().ok()?;
-        count = count.saturating_add(1);
+        count += 1;
     }
     Some(Decoded { format: KeyFormat::KeypairJson, raw, count })
 }
 
-/// Accepts the 64-byte keypair or a bare 32-byte secret.
-///
-/// The public half is never trusted. It's recomputed from the secret and the two must
-/// agree, because a mismatched pair is an oracle that leaks the private scalar across
-/// two signatures.
+/// A mismatched public half is an oracle that leaks the private scalar across two
+/// signatures, so it must match the secret.
 fn keypair_seed(raw: &[u8]) -> Result<Zeroizing<[u8; SEED_BYTES]>, KeyError> {
     let (secret, public) = raw.split_first_chunk::<SEED_BYTES>().ok_or(KeyError::UnknownFormat)?;
     let mut seed = Zeroizing::new([0u8; SEED_BYTES]);
@@ -189,9 +171,7 @@ mod tests {
     #[test]
     fn a_keypair_with_the_wrong_public_half_is_rejected() {
         let mut bytes = Ed25519Key::from_seed_bytes(&SEED).to_keypair_bytes();
-        if let Some(last) = bytes.last_mut() {
-            *last ^= 0xff;
-        }
+        bytes[KEYPAIR_BYTES - 1] ^= 0xff;
         let json = keypair_json(bytes.as_slice());
         assert_eq!(recognize(&json), Some(KeyFormat::KeypairJson), "the shape alone is named");
         assert!(matches!(import(&json), Err(KeyError::InvalidSecretKey)));

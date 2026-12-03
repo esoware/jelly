@@ -12,25 +12,14 @@ use crate::params::UtxoParams;
 use crate::replacement::{ReplacementRequest, build_replacement, min_replacement_rate};
 use crate::utxo::Utxo;
 
-/// The sources and recipient of the original, recovered from the chain so they
-/// survive a restart.
-///
-/// The recipient is the first output paying none of the addresses the original
-/// spends from, or the first output if they all do. The change is the last other
-/// output that pays the wallet. Getting the change wrong can only shift which output
-/// pays the higher fee, never redirect funds.
+/// Misidentifying the change only shifts which output pays the higher fee, never
+/// redirects funds.
 #[derive(Debug, Clone)]
 pub(super) struct Replacing {
     original: Original,
-    /// The change address first when the original has change, then every address
-    /// it spends from in input order. Coins a replacement adds come only from these.
     sources: Vec<Watched>,
-    /// The script the payment output pays, exactly as the original carries it.
     recipient: ScriptBuf,
-    /// The address of `recipient`, which the payload names.
     recipient_address: String,
-    /// The mempool transactions descending from the original, which the
-    /// replacement evicts with it.
     descendants: Descendants,
 }
 
@@ -63,7 +52,6 @@ impl Replacing {
         Ok(Self { original, sources, recipient, recipient_address, descendants })
     }
 
-    /// The cheapest rate the network will take for the replacement.
     pub(super) fn min_rate(&self, params: &UtxoParams) -> Result<FeeRate, UtxoError> {
         min_replacement_rate(params, &self.original, self.descendants.fee)
     }
@@ -72,8 +60,7 @@ impl Replacing {
         &self.sources
     }
 
-    /// The original as a pass leaves a send pending, in the direction the engine
-    /// recorded it, which is a self-transfer only when it paid one of its own sources.
+    /// The direction has to match what a pass records for the same send.
     pub(super) fn pending(&self) -> CursorPending {
         let direction =
             if self.sources.iter().any(|source| source.address == self.recipient_address) {
@@ -84,13 +71,10 @@ impl Replacing {
         CursorPending { txid: self.original.txid(), direction, spends: self.original.spends() }
     }
 
-    /// How many later transactions the replacement cancels.
     pub(super) const fn evicted(&self) -> usize {
         self.descendants.count
     }
 
-    /// `extras` are coins the planner may add when the change can't cover the higher
-    /// fee. It drops unconfirmed ones, since BIP-125 rule 2 forbids adding them.
     pub(super) fn build(
         &self,
         fee_context: &FeeContext,

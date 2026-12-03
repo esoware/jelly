@@ -10,15 +10,13 @@ use jelly_net::{Endpoint, Network, ProbeReport};
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: ChainId::Bsc,
-    // Ethereum's coin type, not BNB's own, so a seed has the same address on both
-    // networks.
+    // Ethereum's coin type, not BNB's, so a seed gives the same address as on Ethereum.
     slip44: 60,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/60'/0'/0/{index}",
     script_kinds: &[],
     default_script: None,
-    // Fast finality makes a block final once the two after it carry the validators'
-    // votes, about a second and a half.
+    // Fast finality makes a block final once the next two carry validator votes.
     settled_confirmations: 3,
     poll_secs: 8,
     fee_rate_unit: None,
@@ -46,9 +44,8 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 56,
     request_timeout: Duration::from_secs(10),
-    // Binance's own copies of LINK and ether, which its withdrawals send and the
-    // network's exchanges trade, not the ERC-677 LINK that Chainlink's PegSwap issues
-    // to pay its oracles. ENA is Ethena's own deployment.
+    // LINK and WETH are Binance's own copies, which exchanges trade, not the ERC-677 LINK
+    // from Chainlink's PegSwap.
     tokens: &[
         TokenId::LinkBep20,
         TokenId::WethBep20,
@@ -58,20 +55,17 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::XautBep20,
     ],
     token_standard: "BEP-20",
-    // One block every 0.45 seconds since the Fermi hard fork of 14 January 2026.
+    // Since the Fermi hard fork of 14 January 2026.
     block_millis: 450,
-    // A pass per block would be wasteful at this pace.
     watch_floor: Duration::from_secs(6),
-    // 45 seconds of blocks.
     fee_history_blocks: 100,
-    // The base fee is near zero, so the tip is what gets a transaction included.
+    // The base fee is near zero, so the tip decides inclusion.
     min_priority_fee_wei: 50_000_000,
     max_priority_fee_wei: None,
-    // About seven seconds, past finality, to cover a public node behind the one that
-    // reported the tip.
+    // Past finality, plus room for a public node lagging the one that reported the tip.
     confirmations_target: 15,
     log_window_blocks: 1_000,
-    // The USDT deployment, the oldest supported contract.
+    // USDT's deployment, the oldest supported contract.
     backfill_floor: 176_416,
     has_native_transfer_logs: false,
     has_l1_data_fee: false,

@@ -3,47 +3,35 @@ use std::collections::HashMap;
 use bitcoin::{Script, Transaction, Txid};
 use jelly_core::{Amount, AssetId, TxDirection, TxRecord};
 
-use crate::error::UtxoError;
 use crate::params::UtxoParams;
 use crate::prevout::PrevoutMap;
-use crate::utxo::value_of;
+use crate::utxo::{sum, value_of};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Confirmed {
     pub(crate) height: u32,
-    /// The confirming block's time, when the header was fetched.
     pub(crate) unix_seconds: Option<i64>,
 }
 
-/// What one transaction means for one watched address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TxSummary {
     direction: TxDirection,
-    /// What arrived if incoming, what left for others without the fee if
-    /// outgoing, and what came back if a self-transfer.
     amount: Amount,
-    /// Only derivable when every input's previous output is known.
     fee: Option<Amount>,
-    /// The first other-side address found, when any of those scripts has one.
     counterparty: Option<String>,
 }
 
-/// Classifies `tx` for the watched address with `script_pubkey`, one of the wallet's
-/// `own_scripts`.
+/// Each record is what its address lost or gained.
 ///
-/// Outputs are matched by the locking script behind any token prefix, so the coins
-/// an output carries along with its tokens are counted like any other.
-///
-/// When several of the wallet's addresses fund the transaction, each one's record is
-/// what it lost or gained, and the fee is charged to the owner of the wallet's first
-/// input, so the records of one transaction add up to what left the wallet.
+/// The fee goes to the owner of the wallet's first input, so the records add up to what
+/// left the wallet.
 fn summarize(
     params: &UtxoParams,
     tx: &Transaction,
     script_pubkey: &Script,
     own_scripts: &[&Script],
     prevouts: &PrevoutMap,
-) -> Result<TxSummary, UtxoError> {
+) -> TxSummary {
     let mut ours_in = Amount::ZERO;
     let mut total_in = Amount::ZERO;
     let mut is_every_input_known = !tx.input.is_empty();
@@ -55,10 +43,10 @@ fn summarize(
         match prevouts.get(txin.previous_output) {
             Some(previous) => {
                 let value = value_of(previous);
-                total_in = add(total_in, value, "an input total")?;
+                total_in = sum([total_in, value]);
                 let locking = params.locking(previous.script_pubkey.as_script()).script;
                 if locking == script_pubkey {
-                    ours_in = add(ours_in, value, "an input total")?;
+                    ours_in = sum([ours_in, value]);
                 } else if sender.is_none() {
                     sender = params.address_of(previous.script_pubkey.as_script());
                 }
@@ -78,12 +66,12 @@ fn summarize(
     let mut stranger = None;
     for txout in &tx.output {
         let value = value_of(txout);
-        total_out = add(total_out, value, "an output total")?;
+        total_out = sum([total_out, value]);
         let locking = params.locking(txout.script_pubkey.as_script()).script;
         if locking == script_pubkey {
-            ours_out = add(ours_out, value, "an output total")?;
+            ours_out = sum([ours_out, value]);
         } else {
-            to_others = add(to_others, value, "an output total")?;
+            to_others = sum([to_others, value]);
             if recipient.is_none() {
                 recipient = params.address_of(txout.script_pubkey.as_script());
             }
@@ -93,20 +81,17 @@ fn summarize(
         }
     }
 
-    // A coinbase has no real inputs, and a transaction paying out more than it
-    // takes in has no fee to report either.
-    let fee = (is_every_input_known && !tx.is_coinbase())
-        .then(|| total_in.checked_sub(total_out))
-        .flatten();
-    // A payment names the stranger it paid ahead of any other address of the wallet's.
+    let fee = if is_every_input_known && !tx.is_coinbase() {
+        total_in.checked_sub(total_out)
+    } else {
+        None
+    };
     let paid = stranger.or(recipient);
 
     let (direction, amount, counterparty) = if ours_in.is_zero() {
         (TxDirection::Incoming, ours_out, sender)
     } else if !has_other_payer {
         if to_others.is_zero() {
-            // Every output comes back, so this is a consolidation and only the fee
-            // moved.
             (TxDirection::SelfTransfer, ours_out, None)
         } else {
             (TxDirection::Outgoing, to_others, paid)
@@ -114,7 +99,7 @@ fn summarize(
     } else {
         let charged =
             if payer == Some(script_pubkey) { fee.unwrap_or(Amount::ZERO) } else { Amount::ZERO };
-        let cost = add(ours_out, charged, "a share of a transaction")?;
+        let cost = sum([ours_out, charged]);
         match ours_in.checked_sub(cost) {
             Some(lost) if !lost.is_zero() => (TxDirection::Outgoing, lost, paid),
             Some(_) => (TxDirection::SelfTransfer, ours_out, None),
@@ -122,15 +107,11 @@ fn summarize(
         }
     };
 
-    Ok(TxSummary { direction, amount, fee, counterparty })
+    TxSummary { direction, amount, fee, counterparty }
 }
 
-/// The parent `tx` pays for, when `tx` is a child that moves nothing but its own fee.
-///
-/// That's a transaction whose inputs and single output are all the wallet's, and
-/// whose first input spends an output of an unconfirmed transaction. A parent mined
-/// in the same block counts too, since only a child of an unconfirmed parent can share
-/// its block. A child built to speed up a send spends that send's change first.
+/// A parent mined in the same block counts, since only a child of an unconfirmed parent
+/// can share its block. A child built to speed up a send spends that send's change first.
 fn paid_for(
     params: &UtxoParams,
     tx: &Transaction,
@@ -156,15 +137,10 @@ fn paid_for(
     (parent_height.is_none() || parent_height == confirmed.map(|at| at.height)).then_some(parent)
 }
 
-/// The watched address a record is written for, and what the pass knows of the rest
-/// of the wallet.
 pub(crate) struct Viewpoint<'a> {
     pub(crate) address_id: i64,
     pub(crate) script_pubkey: &'a Script,
-    /// Every watched address's script, `script_pubkey`'s among them.
     pub(crate) own_scripts: &'a [&'a Script],
-    /// The confirming height of every transaction in a watched history, absent while
-    /// it's in the mempool.
     pub(crate) heights: &'a HashMap<Txid, Option<u32>>,
 }
 
@@ -175,12 +151,10 @@ pub(crate) fn tx_record(
     prevouts: &PrevoutMap,
     confirmed: Option<Confirmed>,
     tip_height: u32,
-) -> Result<TxRecord, UtxoError> {
+) -> TxRecord {
     let Viewpoint { address_id, script_pubkey, own_scripts, heights } = *viewpoint;
-    let summary = summarize(params, tx, script_pubkey, own_scripts, prevouts)?;
+    let summary = summarize(params, tx, script_pubkey, own_scripts, prevouts);
     let parent = paid_for(params, tx, own_scripts, prevouts, confirmed, heights);
-    // A speed-up moves nothing between parties, so its amount is zero and its fee is
-    // all it costs.
     let (direction, amount) = match parent {
         Some(_) => (TxDirection::SelfTransfer, Amount::ZERO),
         None => (summary.direction, summary.amount),
@@ -205,13 +179,9 @@ pub(crate) fn tx_record(
         builder =
             builder.confirmed_at(u64::from(at.height), at.unix_seconds, u64::from(tip_height));
     }
-    // Every record comes from a decoded transaction, never a balance delta, so
-    // the detection stays the default `Full`.
-    Ok(builder.build())
-}
-
-fn add(total: Amount, value: Amount, context: &'static str) -> Result<Amount, UtxoError> {
-    total.checked_add(value).ok_or_else(|| UtxoError::overflow(context))
+    // Every record comes from a decoded transaction, so detection stays the default
+    // `Full`.
+    builder.build()
 }
 
 #[cfg(test)]
@@ -225,8 +195,6 @@ mod tests {
     };
     use crate::utxo::units;
 
-    /// Each key of `funded` paid by its own output of one transaction, and those
-    /// outputs spent together into `outputs`.
     fn pooled(
         funded: &[(&TestKey, u64)],
         outputs: &[(ScriptBuf, u64)],
@@ -250,17 +218,14 @@ mod tests {
     ) -> TxSummary {
         let scripts: Vec<ScriptBuf> = own.iter().map(|key| key.script_pubkey()).collect();
         let scripts: Vec<&Script> = scripts.iter().map(ScriptBuf::as_script).collect();
-        summarize(params, tx, key.script_pubkey().as_script(), &scripts, prevouts).unwrap()
+        summarize(params, tx, key.script_pubkey().as_script(), &scripts, prevouts)
     }
 
-    /// Two of our addresses pay one stranger, with change to the first. Each
-    /// record is what its address lost, the fee charged to the first input's, so
-    /// together they are what the stranger received.
     #[test]
     fn the_records_of_a_pooled_send_add_up_to_the_payment() {
-        let first = test_key(&BITCOIN, ScriptKind::P2wpkh, 1).unwrap();
-        let second = test_key(&BITCOIN, ScriptKind::P2tr, 3).unwrap();
-        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2).unwrap();
+        let first = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+        let second = test_key(&BITCOIN, ScriptKind::P2tr, 3);
+        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
         let (tx, prevouts) = pooled(
             &[(&first, 60_000), (&second, 70_000)],
             &[(theirs.script_pubkey(), 120_000), (first.script_pubkey(), 9_000)],
@@ -273,19 +238,17 @@ mod tests {
             (TxDirection::Outgoing, units(50_000), Some(units(1_000)))
         );
         assert_eq!((joined.direction, joined.amount), (TxDirection::Outgoing, units(70_000)));
-        assert_eq!(paid.amount.checked_add(joined.amount), Some(units(120_000)));
+        assert_eq!(sum([paid.amount, joined.amount]), units(120_000));
         for summary in [&paid, &joined] {
             assert_eq!(summary.counterparty.as_deref(), Some(theirs.address()));
         }
     }
 
-    /// The first address's own coins can come back to it with more than it put in,
-    /// which its record shows as what it gained.
     #[test]
     fn a_pooled_address_that_gains_on_balance_records_what_it_gained() {
-        let first = test_key(&BITCOIN, ScriptKind::P2wpkh, 1).unwrap();
-        let second = test_key(&BITCOIN, ScriptKind::P2pkh, 4).unwrap();
-        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2).unwrap();
+        let first = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+        let second = test_key(&BITCOIN, ScriptKind::P2pkh, 4);
+        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
         let (tx, prevouts) = pooled(
             &[(&first, 10_000), (&second, 200_000)],
             &[(theirs.script_pubkey(), 100_000), (first.script_pubkey(), 109_000)],
@@ -298,16 +261,11 @@ mod tests {
         assert_eq!(lost.amount.checked_sub(gained.amount), Some(units(100_000)));
     }
 
-    /// Change to an address that put nothing in is that address's income.
-    ///
-    /// The one address that spent records everything it sent away, so the difference
-    /// is the payment, and the payment names the stranger ahead of our own change
-    /// address.
     #[test]
     fn change_to_another_of_our_addresses_is_its_income() {
-        let change = test_key(&BITCOIN, ScriptKind::P2wpkh, 1).unwrap();
-        let spender = test_key(&BITCOIN, ScriptKind::P2pkh, 4).unwrap();
-        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2).unwrap();
+        let change = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+        let spender = test_key(&BITCOIN, ScriptKind::P2pkh, 4);
+        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
         let (tx, prevouts) = pooled(
             &[(&spender, 130_000)],
             &[(change.script_pubkey(), 9_000), (theirs.script_pubkey(), 120_000)],
@@ -329,12 +287,10 @@ mod tests {
         ScriptBuf::from(bytes)
     }
 
-    /// A payment that sends tokens with some coins to the address counts those
-    /// coins, and the sender is named through the plain script behind its prefix.
     #[test]
     fn the_coins_riding_with_tokens_are_counted_and_the_sender_is_named() {
-        let ours = test_key(&BITCOIN_CASH, ScriptKind::P2pkh, 1).unwrap();
-        let theirs = test_key(&BITCOIN_CASH, ScriptKind::P2pkh, 2).unwrap();
+        let ours = test_key(&BITCOIN_CASH, ScriptKind::P2pkh, 1);
+        let theirs = test_key(&BITCOIN_CASH, ScriptKind::P2pkh, 2);
         let funding = tx_paying(&[(with_tokens(&theirs.script_pubkey()), 5_000)]);
         let payment = tx_spending(
             &funding,
@@ -345,28 +301,22 @@ mod tests {
         let own = [ours.script_pubkey()];
         let own: Vec<&Script> = own.iter().map(ScriptBuf::as_script).collect();
         let summary =
-            summarize(&BITCOIN_CASH, &payment, ours.script_pubkey().as_script(), &own, &prevouts)
-                .unwrap();
+            summarize(&BITCOIN_CASH, &payment, ours.script_pubkey().as_script(), &own, &prevouts);
         assert_eq!(summary.direction, TxDirection::Incoming);
         assert_eq!(summary.amount, units(800));
         assert_eq!(summary.fee, Some(units(1_200)));
         assert_eq!(summary.counterparty.as_deref(), Some(theirs.address()));
 
-        // Spending it is an outgoing payment of the coins that left with the
-        // tokens, which a token wallet on the same keys can make.
         let spend = tx_spending(&payment, 0, &[(with_tokens(&theirs.script_pubkey()), 700)]);
         let prevouts = PrevoutMap::index([&payment]);
         let summary =
-            summarize(&BITCOIN_CASH, &spend, ours.script_pubkey().as_script(), &own, &prevouts)
-                .unwrap();
+            summarize(&BITCOIN_CASH, &spend, ours.script_pubkey().as_script(), &own, &prevouts);
         assert_eq!(summary.direction, TxDirection::Outgoing);
         assert_eq!(summary.amount, units(700));
         assert_eq!(summary.counterparty.as_deref(), Some(theirs.address()));
 
-        // On a chain without tokens the same bytes pay no address of ours.
         let on_bitcoin =
-            summarize(&BITCOIN, &payment, ours.script_pubkey().as_script(), &own, &prevouts)
-                .unwrap();
+            summarize(&BITCOIN, &payment, ours.script_pubkey().as_script(), &own, &prevouts);
         assert_eq!(on_bitcoin.amount, Amount::ZERO);
     }
 }

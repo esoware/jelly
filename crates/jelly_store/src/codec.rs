@@ -1,23 +1,17 @@
-//! Every encoding here is a disk format.
-//!
-//! Closed vocabularies use [`jelly_core`]'s spelling (`as_str`/`parse`, or `key`/`parse_key`
-//! for assets), so the wire, log, and column strings are one literal. `tests/it/format.rs`
-//! pins the bytes that reach the file.
+//! Every encoding here is a disk format, and `tests/it/format.rs` pins its bytes.
 
 use jelly_core::Amount;
 use rusqlite::Row;
 
 use crate::error::StoreError;
 
-/// Money is a 16-byte big-endian unsigned integer, so blob order is numeric
-/// order and a range filter needs no decoding.
+/// Big-endian, so blob order is numeric order and a range filter needs no decoding.
 const AMOUNT_BYTES: usize = 16;
 
 pub(crate) const fn amount_to_blob(amount: Amount) -> [u8; AMOUNT_BYTES] {
     amount.base_units().to_be_bytes()
 }
 
-/// A column and the entity it belongs to, so an error names where it came from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Column {
     entity: &'static str,
@@ -29,8 +23,6 @@ impl Column {
         Self { entity, name }
     }
 
-    /// For a value this module can't decode itself, such as a `KeySource`, or a failure
-    /// that isn't a decode.
     pub(crate) const fn name(self) -> &'static str {
         self.name
     }
@@ -40,8 +32,6 @@ impl Column {
     }
 }
 
-/// `SQLite` integers are signed, so a value above `i64::MAX` is refused rather than
-/// truncated.
 pub(crate) fn u64_to_db(value: u64, column: Column) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::Rejected {
         entity: column.entity,
@@ -56,7 +46,6 @@ pub(crate) fn optional_u64_to_db(
     value.map(|value| u64_to_db(value, column)).transpose()
 }
 
-/// A closed vocabulary stored as its wire spelling.
 pub(crate) fn wire<T>(
     row: &Row<'_>,
     column: Column,
@@ -85,7 +74,6 @@ pub(crate) fn optional_amount(row: &Row<'_>, column: Column) -> Result<Option<Am
     raw.map(|bytes| amount_from_blob(&bytes).ok_or_else(|| column.decode_error())).transpose()
 }
 
-/// A stored value outside `T`'s range is refused rather than truncated.
 pub(crate) fn int<T: TryFrom<i64>>(row: &Row<'_>, column: Column) -> Result<T, StoreError> {
     let raw: i64 = row.get(column.name)?;
     T::try_from(raw).map_err(|_| column.decode_error())
@@ -127,7 +115,7 @@ mod tests {
             (0, "00000000000000000000000000000000"),
             (1, "00000000000000000000000000000001"),
             (u128::from(u64::MAX), "0000000000000000ffffffffffffffff"),
-            (u128::from(u64::MAX).saturating_add(1), "00000000000000010000000000000000"),
+            (u128::from(u64::MAX) + 1, "00000000000000010000000000000000"),
             (u128::MAX, "ffffffffffffffffffffffffffffffff"),
         ];
         for (value, expected) in cases {

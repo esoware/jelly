@@ -22,7 +22,6 @@ use crate::{WalletEngine, derive};
 const TARGET: &str = "jelly::engine::tx";
 
 impl WalletEngine {
-    /// What a transfer would pay at its fee selection, straight from the adapter.
     pub async fn quote_fees(&self, request: TxRequest) -> Result<FeeQuote, CoreError> {
         let (session, _sending) = self.begin_send().await?;
         let (request, _sources) = self.resolve_request(&session, request).await?;
@@ -30,8 +29,6 @@ impl WalletEngine {
         Ok(adapter.quote_fee(&request).await?)
     }
 
-    /// Builds a transaction and authorizes it. The returned preview is exactly what will
-    /// be signed, and its digest binds the two together.
     pub async fn prepare_tx(&self, request: TxRequest) -> Result<PreparedTx, CoreError> {
         let (session, _sending) = self.begin_send().await?;
         let (request, sources) = self.resolve_request(&session, request).await?;
@@ -43,10 +40,7 @@ impl WalletEngine {
         self.hold(chain, signers, &adapter, unsigned)
     }
 
-    /// What speeding up an unconfirmed transaction at `fee` would cost. Nothing is built
-    /// and nothing is reserved.
-    ///
-    /// A fee level is raised to the network's floor for the bump, so
+    /// Reserves nothing. A fee level is raised to the network's floor for the bump, so
     /// [`WalletEngine::bump_fee`] never refuses it as too cheap.
     pub async fn quote_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, CoreError> {
         let (_session, _sending) = self.begin_send().await?;
@@ -55,12 +49,8 @@ impl WalletEngine {
         Ok(bump.quote_bump(txid, fee).await?)
     }
 
-    /// Plans a fee bump for an unconfirmed transaction, either a replacement or a child
-    /// that pays for it, and authorizes it.
-    ///
-    /// Only the price is read from `fee`. The recipient, amount, and coins, nonce slot, or
-    /// change come from the transaction being sped up, so nothing here can redirect a
-    /// payment.
+    /// Only the price comes from `fee`. Everything else comes from the transaction being
+    /// sped up, so a bump can't redirect a payment.
     pub async fn bump_fee(&self, txid: &TxId, fee: &FeeSelection) -> Result<PreparedTx, CoreError> {
         let (session, _sending) = self.begin_send().await?;
         self.require_sent_tx(session.wallet_id(), txid).await?;
@@ -71,8 +61,7 @@ impl WalletEngine {
         self.hold_replacement(&session, txid.chain(), &adapter, unsigned).await
     }
 
-    /// What canceling an unconfirmed transaction at `fee` would cost. Nothing is built and
-    /// nothing is reserved.
+    /// Reserves nothing.
     pub async fn quote_cancel(
         &self,
         txid: &TxId,
@@ -84,9 +73,7 @@ impl WalletEngine {
         Ok(cancel.quote_cancel(txid, fee).await?)
     }
 
-    /// Plans a replacement that moves nothing for an unconfirmed transaction and
-    /// authorizes it, under the same rules as [`WalletEngine::bump_fee`]. Only the price
-    /// is read from `fee`, and the sender and slot come from the transaction canceled.
+    /// Only the price comes from `fee`, as in [`WalletEngine::bump_fee`].
     pub async fn cancel_tx(
         &self,
         txid: &TxId,
@@ -102,7 +89,7 @@ impl WalletEngine {
     }
 
     /// Keeps the authorization through the password check and signing, so those failures
-    /// stay retryable, and consumes it immediately before broadcast.
+    /// stay retryable, and consumes it just before broadcast.
     ///
     /// After a successful send, a local persistence failure is retried in the background,
     /// not reported as a failed payment.
@@ -155,8 +142,8 @@ impl WalletEngine {
             }
         };
         let record = sent_record(&spent, &txid, seen_unix_secs);
-        // Persistence precedes the announcement here too, so a record the database
-        // refused is announced only by the retry that lands it.
+        // Persist before announcing, so a record the database refused is announced only by
+        // the retry that lands it.
         match record_sent(&self.inner, record.clone()).await {
             Ok(write) => self.inner.events.publish(announcement(record, write)),
             Err(error) => {
@@ -172,8 +159,6 @@ impl WalletEngine {
         Ok(txid)
     }
 
-    /// Drops an authorization without signing it, releasing whatever the adapter
-    /// reserved for it.
     pub async fn delete_pending_tx(&self, id: PendingTxId) -> Result<(), CoreError> {
         let (_session, _sending) = self.begin_send().await?;
         let pending = self.inner.pending.take(id)?;
@@ -181,7 +166,6 @@ impl WalletEngine {
         Ok(())
     }
 
-    /// Authorizations still awaiting a submit, stale ones already released.
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) async fn list_pending_txs(&self) -> Result<Vec<PreparedTx>, CoreError> {
         let (_session, _sending) = self.begin_send().await?;
@@ -189,8 +173,7 @@ impl WalletEngine {
         Ok(self.inner.pending.views())
     }
 
-    /// The open session and the send guard, refusing a session a lock canceled while
-    /// this waited for the guard.
+    /// Refuses a session a lock canceled while this waited for the guard.
     async fn begin_send(&self) -> Result<(Arc<Session>, OwnedMutexGuard<()>), CoreError> {
         let session = self.require_session().await?;
         let sending = Arc::clone(&self.inner.sends).lock_owned().await;
@@ -200,8 +183,6 @@ impl WalletEngine {
         Ok((session, sending))
     }
 
-    /// The authorization for `id`, refusing one that has outlived the pending TTL or its
-    /// adapter, and a digest that is not the one it was issued with.
     async fn authorized(
         &self,
         id: PendingTxId,
@@ -212,8 +193,6 @@ impl WalletEngine {
         if pending.digest == digest { Ok(pending) } else { Err(CoreError::RebuildRequired) }
     }
 
-    /// Authorizes a replacement of one of the wallet's sends, signed by whichever of the
-    /// chain's addresses its preview names.
     async fn hold_replacement(
         &self,
         session: &Arc<Session>,
@@ -223,18 +202,13 @@ impl WalletEngine {
     ) -> Result<PreparedTx, CoreError> {
         let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         let signers = signers_of(&unsigned.preview, &rows)?;
-        // Verified like a fresh send's sources, since these rows' keys sign the
-        // replacement.
+        // These rows' keys sign the replacement, so verify them like a fresh send's.
         let signers = derive::verify_rows(Arc::clone(session), signers).await?;
         self.hold(chain, signers, adapter, unsigned)
     }
 
-    /// Authorizes `unsigned`, which `adapter` built on `chain` from `signers`, the rows of
-    /// its preview's sources in order.
-    ///
     /// The preview's chain is what the digest covers and what picks the adapter that signs
-    /// and broadcasts, so a preview that names a different chain from its sources is
-    /// refused.
+    /// and broadcasts, so a preview whose chain differs from its sources' is refused.
     fn hold(
         &self,
         chain: ChainId,
@@ -250,18 +224,15 @@ impl WalletEngine {
         let fee_warning = self.inner.table.spec(chain).high_fee_warning(unsigned.preview.fee);
         let now_millis = self.inner.clock.elapsed_millis();
         let id = PendingTxId::from_bytes(*random_bytes::<{ PendingTxId::LEN }>()?);
-        let pending = PendingTx::new(signers, unsigned, fee_warning, adapter, now_millis)?;
+        let pending = PendingTx::new(signers, unsigned, fee_warning, adapter, now_millis);
         let view = pending.view(id);
         self.inner.pending.insert(id, pending);
         Ok(view)
     }
 
-    /// Releases every authorization that has run out or whose adapter a rebuild replaced.
-    /// The replacement never saw the old reservations and could hand the same coins or
-    /// nonce to another send, so such an authorization mustn't stay submittable.
-    ///
-    /// Telling the adapter keeps an abandoned preview from holding an outpoint lock or a
-    /// nonce slot for the rest of the session.
+    /// A replacement adapter never saw the old reservations and could hand the same coins
+    /// or nonce to another send, so its predecessor's authorizations mustn't stay
+    /// submittable.
     async fn evict_stale(&self) {
         let now_millis = self.inner.clock.elapsed_millis();
         let adapters = self.inner.chains.adapters();
@@ -270,16 +241,13 @@ impl WalletEngine {
         }
     }
 
-    /// Retries a record the store refused after a successful broadcast, on the engine's
-    /// tracker so shutdown waits for it.
-    ///
-    /// The attempt that lands announces it. That's the only event the interface gets for
-    /// this transaction until a sync pass finds it.
+    /// Runs on the engine's tracker so shutdown waits for it. The attempt that lands is the
+    /// only announcement until a sync pass finds the transaction.
     fn retry_record(&self, record: TxRecord) {
         let weak = Arc::downgrade(&self.inner);
         let cancel = self.inner.cancel.clone();
         let delay = self.inner.config.retry_delay;
-        let attempts = self.inner.config.attempts().saturating_sub(1);
+        let attempts = self.inner.config.attempts() - 1;
         self.inner.tasks.spawn(async move {
             for _ in 0..attempts {
                 tokio::select! {
@@ -309,13 +277,11 @@ impl WalletEngine {
         });
     }
 
-    /// Resolves the sending addresses to the rows the store holds and verifies each, so a
-    /// command can't smuggle in a foreign address or a different key. A UTXO chain pools
-    /// several addresses, and every other chain sends from exactly one.
+    /// Verifies each sending address, so a command can't smuggle in a foreign address or a
+    /// different key.
     ///
-    /// The request comes back with its recipient as the chain's payment target. TON keeps
-    /// the validated payment URI because its comment is part of the signed transfer, and
-    /// other chains get the canonical address.
+    /// TON keeps the validated payment URI as the recipient, because its comment is part of
+    /// the signed transfer.
     async fn resolve_request(
         &self,
         session: &Arc<Session>,
@@ -367,10 +333,8 @@ impl WalletEngine {
         Ok((request, rows))
     }
 
-    /// Refuses `txid` unless the wallet holds an outgoing or self-transfer row of it,
-    /// which proves one of its addresses spent in it. An incoming row isn't enough, since
-    /// a send to another of the wallet's own addresses has one for an address whose key
-    /// signed nothing.
+    /// An incoming row isn't enough, since a send between the wallet's own addresses leaves
+    /// one for an address whose key signed nothing.
     async fn require_sent_tx(&self, wallet_id: i64, txid: &TxId) -> Result<(), CoreError> {
         for direction in [TxDirection::Outgoing, TxDirection::SelfTransfer] {
             let filter = TxFilter {
@@ -388,12 +352,10 @@ impl WalletEngine {
     }
 }
 
-/// The field a request's sending addresses arrive in.
 const SOURCES: &str = "fromAddressIds";
 
-/// The rows of `preview`'s sources, in its order, each one of `candidates`. An adapter
-/// that names an address the request didn't offer is refused, so it can't sign with a
-/// key the user didn't choose.
+/// An adapter that names an address the request didn't offer is refused, so it can't
+/// sign with a key the user didn't choose.
 fn signers_of(
     preview: &TxPreview,
     candidates: &[AddressRow],
@@ -416,11 +378,9 @@ fn signers_of(
         .collect()
 }
 
-/// The row a broadcast transaction leaves behind, taken from the preview the user
-/// approved, not from the request.
-///
-/// It's filed under the first source, which the transaction always spends from, so the
-/// sync pass that sees the transaction rewrites it with that address's own share.
+/// Built from the approved preview, not the request. Filed under the first source, which
+/// the transaction always spends from, so the sync pass that sees it rewrites the row with
+/// that address's own share.
 fn sent_record(pending: &PendingTx, txid: &TxId, seen_unix_secs: i64) -> TxRecord {
     let preview = pending.preview();
     let direction = if preview.from.contains(&preview.to) {
@@ -446,10 +406,10 @@ fn sent_record(pending: &PendingTx, txid: &TxId, seen_unix_secs: i64) -> TxRecor
     record.build()
 }
 
-/// Files a broadcast transaction's record and returns what the store did with it.
-async fn record_sent(inner: &Inner, record: TxRecord) -> Result<Option<TxWrite>, StoreError> {
+async fn record_sent(inner: &Inner, record: TxRecord) -> Result<TxWrite, StoreError> {
     let batch = SyncBatch { txs: vec![record], ..SyncBatch::default() };
-    Ok(inner.store.apply_sync_batch(batch).await?.into_iter().next())
+    let writes = inner.store.apply_sync_batch(batch).await?;
+    Ok(writes[0])
 }
 
 /// Only the adapter that built a transaction holds its reservations. Asking another
@@ -470,11 +430,10 @@ async fn release(pending: &PendingTx) {
     }
 }
 
-/// Releases a refused transaction's reservations, but only when the refusal proves it's
-/// in no mempool anywhere.
+/// Releases only when the refusal proves the transaction is in no mempool.
 ///
-/// Anything transport-ambiguous keeps them, because the bytes may have landed and a
-/// released outpoint or nonce is how one payment becomes two.
+/// Anything ambiguous keeps the reservations, because the bytes may have landed and a released
+/// outpoint or nonce is how one payment becomes two.
 async fn release_refused(adapter: &dyn ChainAdapter, unsigned: &UnsignedTx, error: &ChainError) {
     let is_definitive = matches!(
         *error,
@@ -496,11 +455,8 @@ async fn release_refused(adapter: &dyn ChainAdapter, unsigned: &UnsignedTx, erro
     }
 }
 
-/// Signs on the blocking pool.
-///
-/// Key material is resolved inside the task, so it never exists on a runtime worker,
-/// and an expensive signer such as Monero's can take as long as it needs without
-/// stalling one.
+/// Resolves key material inside the blocking task, so it never exists on a runtime worker
+/// and a slow signer like Monero's stalls none.
 async fn sign(
     session: Arc<Session>,
     adapter: Arc<dyn ChainAdapter>,
@@ -516,9 +472,8 @@ async fn sign(
                 .map(|row| derive::resolve_key(&session, row))
                 .collect::<Result<Vec<_>, _>>()?;
             let signed = adapter.sign_tx(&unsigned, &keys)?;
-            // The task holds the send guard, so even if the caller is dropped, nothing can
-            // retire the adapter or release its nonce until the signer is done with its
-            // reservations.
+            // The task holds the send guard, so a dropped caller can't let anything retire
+            // the adapter or release its nonce before signing finishes.
             Ok((signed, sending))
         })
         .await

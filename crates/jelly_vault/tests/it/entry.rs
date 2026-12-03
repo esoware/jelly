@@ -1,7 +1,6 @@
 use jelly_vault::BlobKind;
 
-/// The payload stores each kind under its spelling, so editing one makes every entry of
-/// that kind unreadable.
+/// Persisted, so editing one makes every entry of that kind unreadable.
 #[test]
 fn blob_kinds_keep_their_persisted_spellings() {
     let spellings = [

@@ -12,7 +12,7 @@ workspace = true
 [features]
 default = []
 ipc = ["dep:specta"]
-# Deterministic test fakes. Enable only from [dev-dependencies].
+# Enable only from [dev-dependencies].
 test-util = ["dep:parking_lot"]
 
 [dependencies]

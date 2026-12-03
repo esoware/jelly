@@ -1,8 +1,7 @@
 use jelly_core::wire_enum;
 
 wire_enum! {
-    /// Electrum method names. `get_balance` is absent because balances come from
-    /// verified unspents.
+    /// No `get_balance`, since balances come from verified unspents.
     pub enum Method {
         ServerVersion => "server.version",
         ServerFeatures => "server.features",

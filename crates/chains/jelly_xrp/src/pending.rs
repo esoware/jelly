@@ -7,8 +7,6 @@ use crate::record::record;
 use crate::state::{Stage, States};
 use crate::watched::Watched;
 
-/// Settles, resends, or lets go of the send `entry` holds, as the validated ledger at
-/// `tip` shows it.
 pub(crate) async fn follow(
     client: &XrpClient,
     states: &States,
@@ -28,9 +26,8 @@ pub(crate) async fn follow(
                 events.emit(WalletEvent::TxDetected(record)).await;
                 states.settle(entry.address_id).await?;
             }
-            // A tip past LastLedgerSequence means no later ledger can include the payment, and
-            // `searched_all` means the server held every ledger it could be in, with no gap to
-            // hide it. Together they prove it was never applied and charged no fee.
+            // Past LastLedgerSequence no later ledger can include it, and `searched_all` rules
+            // out a gap, so it never applied and charged no fee.
             TxLookup::NotFound { has_searched_all: true } if tip > last_ledger => {
                 let record = TxRecord::builder(
                     AssetId::Native(CHAIN),
@@ -48,8 +45,6 @@ pub(crate) async fn follow(
             }
             TxLookup::NotFound { .. } if tip <= last_ledger => {
                 states.persist_sent(entry.address_id, &pending.payment, signed).await?;
-                // Best effort. The send stays tracked until a validated ledger or the expiry
-                // proof settles it.
                 let _ = client.submit(&signed.blob).await;
             }
             TxLookup::NotFound { .. } | TxLookup::Unvalidated => {}

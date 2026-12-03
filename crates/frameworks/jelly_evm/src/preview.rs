@@ -1,8 +1,5 @@
-//! The preview shows two fees on purpose.
-//!
-//! Its fee is the expected cost, what the transaction pays if it lands in the next block, so
-//! it matches the quote the user saw. The worst case, which the node reserves and a send-max
-//! subtracts, is a detail row.
+//! The preview's fee is the expected cost, so it matches the quote the user saw. The worst
+//! case is a detail row.
 
 use alloy::hex;
 use jelly_core::{Amount, TxDetail, TxPreview, TxWarning, TxWarningKind};
@@ -14,7 +11,6 @@ use crate::payload::EvmPayload;
 use crate::send::Plan;
 use crate::token::TokenTable;
 
-/// Wei per gwei, as a decimal exponent.
 const GWEI_DECIMALS: u8 = 9;
 
 pub(crate) fn of(
@@ -95,7 +91,8 @@ pub(crate) fn of(
     }
 
     let native_cost_wei = plan.native_cost_wei()?;
-    let left_wei = plan.native_balance_wei.saturating_sub(native_cost_wei);
+    // The build refuses a plan the balance doesn't cover before it asks for a preview.
+    let left_wei = plan.native_balance_wei - native_cost_wei;
     details.push(TxDetail::new(
         "Maximum total cost",
         if plan.token.is_some() {

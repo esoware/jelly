@@ -4,8 +4,6 @@ use jelly_keypair::keccak_address_bytes;
 
 use crate::error::EvmError;
 
-/// A key has the same address on every EVM network, so the chain only tags errors
-/// and the [`Address`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvmCodec {
     chain: ChainId,
@@ -28,14 +26,12 @@ impl AddressCodec for EvmCodec {
     }
 }
 
-/// The EIP-55 spelling of an address.
 pub(crate) fn checksummed(bytes: [u8; 20]) -> String {
     EvmAddress::from(bytes).to_checksum(None)
 }
 
-/// Mixed-case input must carry a valid EIP-55 checksum. Single-case input is
-/// accepted, as other wallets accept it, though alloy's `parse_checksummed` would
-/// refuse it. `chain` only tags the error.
+/// Accepts single-case input without a checksum, as other wallets do, which alloy's
+/// `parse_checksummed` would refuse.
 pub(crate) fn evm_address_bytes(chain: ChainId, value: &str) -> Result<[u8; 20], AddressError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -46,14 +42,13 @@ pub(crate) fn evm_address_bytes(chain: ChainId, value: &str) -> Result<[u8; 20],
         return Err(AddressError::WrongLength { chain });
     }
     if let Some(offset) = body.bytes().position(|byte| !byte.is_ascii_hexdigit()) {
-        let position = trimmed.len().saturating_sub(body.len()).saturating_add(offset);
+        let position = trimmed.len() - body.len() + offset;
         return Err(AddressError::Malformed { chain, position });
     }
-    let address: EvmAddress =
-        body.parse().map_err(|_| AddressError::Malformed { chain, position: 0 })?;
+    let address: EvmAddress = body.parse().expect("forty hex digits are an address");
     let is_mixed_case = body.bytes().any(|byte| byte.is_ascii_uppercase())
         && body.bytes().any(|byte| byte.is_ascii_lowercase());
-    if is_mixed_case && address.to_checksum_buffer(None).as_str().get(2..) != Some(body) {
+    if is_mixed_case && &address.to_checksum_buffer(None).as_str()[2..] != body {
         return Err(AddressError::Checksum { chain });
     }
     Ok(address.into_array())
@@ -63,8 +58,8 @@ pub(crate) fn parse(chain: ChainId, text: &str) -> Result<EvmAddress, EvmError> 
     Ok(EvmAddress::from(evm_address_bytes(chain, text).map_err(EvmError::InvalidAddress)?))
 }
 
-/// Derived by the same code as the address the wallet shows, so signing checks the
-/// key against the address the user was given.
+/// Uses the same derivation as the address the wallet shows, so signing checks the key
+/// against that address.
 pub(crate) fn of_public_key(public_uncompressed: &[u8]) -> Result<EvmAddress, EvmError> {
     Ok(EvmAddress::from(keccak_address_bytes(public_uncompressed).map_err(EvmError::Signing)?))
 }

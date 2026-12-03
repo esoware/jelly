@@ -31,13 +31,13 @@ struct Derived {
     addresses: BTreeMap<ScriptKind, String>,
 }
 
-fn suites() -> Result<Vec<Suite>, serde_json::Error> {
-    serde_json::from_str(include_str!("../vectors/addresses.json"))
+fn suites() -> Vec<Suite> {
+    serde_json::from_str(include_str!("../vectors/addresses.json")).expect("the vectors parse")
 }
 
 #[test]
 fn derived_keys_match_the_published_addresses_and_secrets_at_the_default_path() {
-    for suite in suites().unwrap() {
+    for suite in suites() {
         let seed = Seed::from_bytes(&hex::decode(&suite.seed).unwrap()).unwrap();
         for row in &suite.derived {
             let material =
@@ -56,7 +56,7 @@ fn derived_keys_match_the_published_addresses_and_secrets_at_the_default_path() 
 
 #[test]
 fn an_exported_key_imports_to_the_same_address_with_or_without_a_prefix() {
-    for row in suites().unwrap().into_iter().flat_map(|suite| suite.derived) {
+    for row in suites().into_iter().flat_map(|suite| suite.derived) {
         for input in [row.secret.clone(), format!(" 0x{} ", row.secret.to_uppercase())] {
             assert_eq!(ENTRY.recognize_key(&input), Some("32-byte hex key"));
             let imported = ENTRY.import_key(&input, None).unwrap();
@@ -70,8 +70,7 @@ fn an_exported_key_imports_to_the_same_address_with_or_without_a_prefix() {
     }
 }
 
-/// tonlib-core 0.26.11's `test_ton_wallet_create`, which derives a TON mnemonic's V3R2
-/// and V4R2 wallets as TON wallet apps show them.
+/// Vectors from tonlib-core 0.26.11's `test_ton_wallet_create`.
 #[test]
 fn a_ton_seed_holds_its_v3r2_and_v4r2_wallets_at_the_reference_addresses() {
     let phrase = "fancy carpet hello mandate penalty trial consider property top vicious exit rebuild tragic profit urban major total month holiday sudden rib gather media vicious";
@@ -129,8 +128,7 @@ fn a_ton_seed_is_named_and_imports_with_its_password() {
     assert!(matches!(ENTRY.import_key(PROTECTED_TON_SEED, None), Err(KeyError::PasswordRequired)));
 }
 
-/// Naming a BIP-39 seed phrase is the engine's job, so the entry only reports why the
-/// phrase isn't a TON seed.
+/// The engine names a BIP-39 phrase, so the entry only reports why it isn't a TON seed.
 #[test]
 fn a_seed_phrase_fails_as_a_ton_seed() {
     assert_eq!(ENTRY.recognize_key(TEST_PHRASE), None);
@@ -192,5 +190,5 @@ fn the_shipped_endpoints_belong_to_this_chain_and_its_transports() {
         let transport = endpoint["transport"].as_str().unwrap();
         assert!(SPEC.transports.iter().any(|known| known.as_str() == transport), "{transport}");
     }
-    assert_eq!(SPEC.transports.first(), Some(&SPEC.primary_transport));
+    assert_eq!(SPEC.transports[0], SPEC.primary_transport);
 }

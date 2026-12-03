@@ -11,7 +11,7 @@ const TXID_PLACEHOLDER: &str = "{txid}";
 
 const MAX_TXID_BYTES: usize = 128;
 
-/// Prices the request's fee selection without building a transaction or reserving funds.
+/// Builds nothing and reserves no funds.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn quote_fees(
@@ -48,10 +48,7 @@ pub(crate) async fn submit_tx(
     .await
 }
 
-/// Prices a fee bump at `fee` without reserving funds.
-///
-/// The bump is a replacement, or a child spending the send's change on a chain whose nodes
-/// don't relay replacements. A fee level is raised to the network's minimum for the bump.
+/// Reserves no funds. A fee level is raised to the network's minimum for the bump.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn quote_bump(
@@ -62,8 +59,7 @@ pub(crate) async fn quote_bump(
     with_engine(&state, async move |engine| engine.quote_bump(&txid, &fee).await).await
 }
 
-/// Builds a fee bump using only the price from `fee`. The original transaction supplies
-/// the recipient, amount, and reserved inputs or nonce, or the change a child spends.
+/// Takes only the price from `fee`. Everything else comes from the original transaction.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn bump_fee(
@@ -74,8 +70,7 @@ pub(crate) async fn bump_fee(
     with_engine(&state, async move |engine| engine.bump_fee(&txid, &fee).await).await
 }
 
-/// Prices a cancel at `fee` without reserving funds. A fee level is raised to the network's
-/// replacement minimum.
+/// Reserves no funds. A fee level is raised to the network's replacement minimum.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn quote_cancel(
@@ -86,8 +81,7 @@ pub(crate) async fn quote_cancel(
     with_engine(&state, async move |engine| engine.quote_cancel(&txid, &fee).await).await
 }
 
-/// Builds a replacement that pays nothing to anyone, using only the price from `fee`. The
-/// original transaction supplies the sender and the nonce.
+/// Takes only the price from `fee`. The original transaction supplies the sender and nonce.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn cancel_tx(
@@ -98,7 +92,7 @@ pub(crate) async fn cancel_tx(
     with_engine(&state, async move |engine| engine.cancel_tx(&txid, &fee).await).await
 }
 
-/// Abandons an authorization, releasing whatever the adapter reserved for it.
+/// Releases whatever the adapter reserved.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn delete_pending_tx(
@@ -108,7 +102,7 @@ pub(crate) async fn delete_pending_tx(
     with_engine(&state, async move |engine| engine.delete_pending_tx(pending_id).await).await
 }
 
-/// Returns one keyset page of the matching transactions.
+/// One keyset page.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn list_txs(
@@ -118,7 +112,6 @@ pub(crate) async fn list_txs(
     with_engine(&state, async move |engine| engine.list_txs(query).await).await
 }
 
-/// Opens the chain's built-in transaction explorer, and only for a plain txid.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn open_tx_explorer(txid: TxId) -> Result<(), IpcError> {
@@ -142,7 +135,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_txid_that_could_change_the_explorer_destination_is_refused() {
-        let oversized = "a".repeat(MAX_TXID_BYTES.saturating_add(1));
+        let oversized = "a".repeat(MAX_TXID_BYTES + 1);
         for chain in ChainId::ALL {
             for value in [
                 "",

@@ -11,19 +11,14 @@ use tokio::time::timeout;
 
 use crate::common::{endpoint, loopback_server};
 
-/// A remote name the endpoint policy refuses over plaintext. The fake proxy answers for
-/// it, so nothing leaves the machine.
 const REMOTE: &str = "plaintext-node.example";
 
-/// Every request line the fake proxy read.
 type Lines = Arc<Mutex<Vec<String>>>;
 
-/// Answers as both a loopback endpoint and the HTTP proxy every request goes through. It
-/// redirects the endpoint to a plaintext remote host and answers the remote host itself.
 async fn serve(mut stream: TcpStream, lines: Lines) {
     loop {
         let Ok(head) = read_head(&mut stream).await else { return };
-        let line = head.lines().next().unwrap_or_default().to_owned();
+        let line = head.lines().next().expect("a request line").to_owned();
         let reply = if line.contains(REMOTE) {
             "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok".to_owned()
         } else {
@@ -39,10 +34,6 @@ async fn serve(mut stream: TcpStream, lines: Lines) {
     }
 }
 
-/// A redirect must not carry a request to a host and scheme nobody configured.
-///
-/// The endpoint policy admits plaintext only to loopback or with the user's say-so, and
-/// the pools key health and identity on the configured host.
 #[tokio::test]
 async fn a_redirect_to_a_plaintext_remote_host_is_not_followed() {
     let refused = endpoint(&format!("http://{REMOTE}"))
@@ -83,7 +74,6 @@ const CHUNK_BYTES: usize = 1024;
 
 const CHUNKS: usize = 16;
 
-/// Answers with a chunked body, so the client learns the body's size only as it arrives.
 async fn stream_body(mut stream: TcpStream) -> io::Result<()> {
     read_head(&mut stream).await?;
     stream
@@ -102,12 +92,11 @@ async fn a_response_body_that_streams_past_the_cap_is_refused() {
     let (address, server) = loopback_server(stream_body).await.expect("a loopback server");
     let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
     let http = HttpClient::new(None).expect("the client builds");
-    let whole = CHUNK_BYTES.saturating_mul(CHUNKS);
+    let whole = CHUNK_BYTES * CHUNKS;
     let budget = Duration::from_secs(5);
 
-    let refused = http
-        .send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(whole.saturating_sub(1)))
-        .await;
+    let refused =
+        http.send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(whole - 1)).await;
     let fitting = http.send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(whole)).await;
     server.abort();
 
@@ -119,7 +108,6 @@ async fn a_response_body_that_streams_past_the_cap_is_refused() {
 
 const ENDLESS_CHUNK_BYTES: usize = 65_536;
 
-/// Answers with a chunked body that never ends, until the client hangs up.
 async fn endless_body(mut stream: TcpStream) -> io::Result<()> {
     read_head(&mut stream).await?;
     stream
@@ -131,8 +119,6 @@ async fn endless_body(mut stream: TcpStream) -> io::Result<()> {
     }
 }
 
-/// A request that sets no cap still has one, because reqwest decodes gzip and a body
-/// with no bound could unpack into more memory than the machine has.
 #[tokio::test]
 async fn a_request_without_its_own_cap_still_refuses_an_endless_body() {
     let (address, server) = loopback_server(endless_body).await.expect("a loopback server");
@@ -151,7 +137,7 @@ async fn a_request_without_its_own_cap_still_refuses_an_endless_body() {
 
 const DECODED_BYTES: usize = 16_384;
 
-/// This gzip member decodes to `DECODED_BYTES` bytes of `a`.
+/// Decodes to `DECODED_BYTES` bytes of `a`.
 const GZIPPED: [u8; 52] = [
     0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x0a, 0xed, 0xc1, 0x31, 0x01, 0x00, 0x00,
     0x00, 0xc2, 0xa0, 0xac, 0xeb, 0x5f, 0xc2, 0x18, 0x3e, 0x40, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -169,7 +155,6 @@ async fn gzip_body(mut stream: TcpStream) -> io::Result<()> {
     stream.write_all(&GZIPPED).await
 }
 
-/// The cap counts the decoded body, so a small compressed answer can't unpack past it.
 #[tokio::test]
 async fn a_gzip_body_is_decoded_and_capped_at_its_decoded_size() {
     let (address, server) = loopback_server(gzip_body).await.expect("a loopback server");
@@ -177,13 +162,8 @@ async fn a_gzip_body_is_decoded_and_capped_at_its_decoded_size() {
     let http = HttpClient::new(None).expect("the client builds");
     let budget = Duration::from_secs(5);
 
-    let refused = http
-        .send(
-            &endpoint,
-            "",
-            HttpRequest::get(budget).with_max_bytes(DECODED_BYTES.saturating_sub(1)),
-        )
-        .await;
+    let refused =
+        http.send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(DECODED_BYTES - 1)).await;
     let fitting =
         http.send(&endpoint, "", HttpRequest::get(budget).with_max_bytes(DECODED_BYTES)).await;
     server.abort();

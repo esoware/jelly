@@ -1,7 +1,6 @@
 use jelly_core::Coin;
 use jelly_prices::Ticker;
 
-/// Wrapped ether is the one coin priced under another coin's ticker.
 #[test]
 fn every_coin_but_wrapped_ether_trades_under_its_own_ticker() {
     for coin in Coin::ALL.into_iter().filter(|coin| *coin != Coin::Weth) {

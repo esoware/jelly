@@ -14,19 +14,17 @@ impl AddressCodec for TonCodec {
         CHAIN
     }
 
-    /// A raw address keeps its raw spelling, because it carries no bounce flag and the
-    /// recipient's state decides one at send time.
+    /// A raw address stays raw, since it has no bounce flag and the recipient's state picks
+    /// one at send time.
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
         let destination = TonDestination::parse(value)?;
         Ok(Address::assume_canonical(CHAIN, destination.spelling()))
     }
 }
 
-/// Where a TON address or `ton://transfer/` request pays.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TonDestination {
     pub(crate) address: TonAddress,
-    /// The flag a user-friendly address carries, or `None` for a raw `0:...` address.
     pub(crate) is_bounceable: Option<bool>,
     pub(crate) comment: Option<String>,
 }
@@ -82,7 +80,6 @@ impl TonDestination {
     }
 }
 
-/// The user-friendly mainnet spelling of `address`, flagged non-bounceable.
 pub(crate) fn non_bounceable(address: &TonAddress) -> String {
     address.to_base64_url_flags(true, false)
 }
@@ -94,7 +91,7 @@ mod tests {
 
     #[test]
     fn friendly_flags_and_raw_addresses_preserve_the_account() {
-        let address = ton_wallet(&[1; 32], Version::V5r1).unwrap().address;
+        let address = ton_wallet(&[1; 32], Version::V5r1).address;
         for is_non_bounceable in [false, true] {
             let friendly = address.to_base64_url_flags(is_non_bounceable, false);
             assert_eq!(
@@ -118,7 +115,7 @@ mod tests {
 
     #[test]
     fn a_payment_request_keeps_its_comment_and_refuses_fields_it_cannot_honor() {
-        let address = wallet_address(&[1; 32], Version::V5r1).unwrap();
+        let address = wallet_address(&[1; 32], Version::V5r1);
         let request = format!("ton://transfer/{address}?amount=123&text=order%207");
         assert_eq!(TonDestination::parse(&request).unwrap().comment.as_deref(), Some("order 7"));
         for query in ["bin=AAAA", "init=AAAA", "text=one&text=two", "amount=-1"] {

@@ -11,7 +11,7 @@ use jelly_utxo::{
     KnownBlock, Replacement, UtxoCodec, UtxoEntry, UtxoParams, WifFormat,
 };
 
-/// The litoshi is abbreviated lit, as litecoinspace.org writes it.
+/// Abbreviates the litoshi as litecoinspace.org does.
 const FEE_RATE_UNIT: &str = "lit/vB";
 
 /// Pays to taproot but doesn't derive it, since no other Litecoin wallet does.
@@ -27,7 +27,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     fee_rate_unit: Some(FEE_RATE_UNIT),
     fee_levels: &FeeLevel::ALL,
     custom_fee: Some(CustomFee::Rate),
-    // About $2. The 0.02 LTC fee ceiling refuses any fee before it gets this high.
+    // About $2. The 0.02 LTC fee ceiling refuses any fee before it gets here.
     high_fee: Amount::from_base_units(3_500_000),
     can_pin_nonce: false,
     can_carry_data: false,
@@ -45,18 +45,16 @@ pub const SPEC: ChainSpec = ChainSpec {
     needs_account_key: false,
 };
 
-/// P2PKH renders as `L` and P2SH as `M`. Litecoin Core still decodes the superseded P2SH
-/// byte, which renders as `3` and is Bitcoin's P2SH byte, so a `3...` address is valid on
-/// both chains.
+/// Litecoin Core still decodes the superseded P2SH byte, Bitcoin's 0x05, so a `3...`
+/// address is valid on both chains.
 const CODEC: UtxoCodec = UtxoCodec {
     chain: SPEC.chain,
     segwit_hrp: Some("ltc"),
     base58: Base58Versions { p2pkh: 0x30, p2sh: 0x32, superseded_p2sh: Some(0x05) },
 };
 
-/// Rates are per kwu, a quarter of Litecoin Core's per-kvB figures: the 30000 lit/kvB
-/// dust relay fee, ten times Bitcoin's, is 7500, and the 1000 lit/kvB minimum and
-/// incremental relay fees are 250.
+/// Rates are per kwu, a quarter of Litecoin Core's per-kvB figures. Its 30000 lit/kvB dust
+/// relay fee is 7500, and its 1000 lit/kvB minimum and incremental relay fees are 250.
 pub const PARAMS: UtxoParams = UtxoParams {
     chain: SPEC.chain,
     codec: &CODEC,
@@ -67,9 +65,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
         0x98, 0xc9, 0x9d, 0x97, 0x14, 0xd3, 0x34, 0xef, 0xa4, 0x1a, 0x19, 0x5a, 0x7e, 0x7e, 0x04,
         0xbf, 0xe2,
     ],
-    // The third halving (2023-08-02), after every chain that shares Litecoin's block
-    // zero: Feathercoin, which differs from block one, and Litecoin Cash, which split
-    // at 1371111.
+    // The third halving. It follows every chain sharing Litecoin's genesis, Feathercoin
+    // from block one and Litecoin Cash from 1371111.
     checkpoint: Some(KnownBlock {
         height: 2_520_000,
         hash: [
@@ -86,8 +83,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     incremental_relay_fee: FeeRate::from_sat_per_kwu(250),
     max_money: Amount::from_base_units(84_000_000 * 100_000_000),
     max_standard_weight: Weight::from_wu(400_000),
-    // Litecoin Core's `DEFAULT_TRANSACTION_MINFEE` of 10000 lit/kvB, ten times its
-    // relay floor.
+    // Litecoin Core's `DEFAULT_TRANSACTION_MINFEE` of 10000 lit/kvB.
     min_tx_fee: FeeRate::from_sat_per_kwu(2_500),
     fee_market: FeeMarket::Auction(Auction {
         // An hour, Litecoin Core's `DEFAULT_TX_CONFIRM_TARGET`, and two blocks, at 2.5
@@ -98,8 +94,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
         api_route: "/v1/fees/recommended",
         api_fallback_route: None,
     }),
-    // Litecoin Core relays a replacement only when `-mempoolreplacement` is set, and
-    // it's off by default.
+    // Litecoin Core relays replacements only with `-mempoolreplacement`, off by default.
     replacement: Replacement::WhenConfigured,
     bump_method: Some(BumpMethod::ChildPaysForParent),
     sighash_fork_id: None,
@@ -108,22 +103,17 @@ pub const PARAMS: UtxoParams = UtxoParams {
     confirmation_watch_depth: 6,
     coinbase_maturity: 100,
     pegout_maturity: 6,
-    // A `3...` address may be Bitcoin's, and paying the wrong chain can be
-    // unrecoverable.
     address_notes: &[AddressNote {
         prefix: "3",
         kind: TxWarningKind::AmbiguousAddress,
         message: "This legacy 3... address is valid on both Litecoin and Bitcoin. Confirm the recipient expects Litecoin before sending.",
     }],
-    // An MWEB address (LIP-0002 to LIP-0004) isn't an output script, and its
-    // transactions live in an extension block Electrum's scripthash index can't
-    // see, so a scripthash wallet can neither pay nor watch one.
+    // An MWEB address isn't an output script, and Electrum's scripthash index can't see
+    // its extension block.
     address_refusals: &[AddressRefusal {
         prefix: "ltcmweb",
         message: "Jelly cannot send to or scan Litecoin MWEB addresses. Use a regular Litecoin address.",
     }],
-    // Nearly three orders of magnitude above a 250 vB payment at Litecoin Core's
-    // 10 lit/vB wallet floor.
     fee_ceiling: Amount::from_base_units(2_000_000),
     // The relay floor, not Core's higher consolidation rate, so coin selection
     // doesn't overprice change.

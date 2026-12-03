@@ -14,38 +14,29 @@ use crate::transport::Transport;
 use crate::wire_enum;
 
 wire_enum! {
-    /// A third-party service a stored API key unlocks. Adapters ask by service, so the
-    /// engine doesn't need to know which chains share a key.
     pub enum KeyService {
         Etherscan => "etherscan",
         TronGrid => "trongrid",
     }
 }
 
-/// Session data and settings for one adapter rebuild, read once so every chain in it sees
-/// the same settings.
-///
 /// The cursor store keeps the wallet ID, so a retired adapter can't write into the next
-/// session's vault. Read API keys through [`BuildRequest::with_api_key`]. `Debug` lists only
-/// which services have a key.
+/// session's vault. Read API keys through [`BuildRequest::with_api_key`].
 #[derive(Clone)]
 pub struct BuildRequest {
     pub chains: Vec<ChainId>,
     pub cursors: Arc<dyn CursorStore>,
     pub proxy: Option<ProxySetting>,
     pub api_keys: BTreeMap<KeyService, SecretText>,
-    /// The height a chain's scan may start from, for a chain whose wallet records a
-    /// birthday. Zero is the safe default: starting above the true birthday silently misses
-    /// funds, while starting below it only costs scan time.
+    /// Zero is the safe default. Starting above the true birthday misses funds, and starting
+    /// below it only costs scan time.
     pub restore_heights: BTreeMap<ChainId, u64>,
-    /// The account key of each chain whose spec needs one to scan, when the open wallet
-    /// holds it.
     pub account_keys: BTreeMap<ChainId, Arc<KeyMaterial>>,
 }
 
 impl BuildRequest {
-    /// Trims the key and reads a blank one as none. Clearing a key stores an empty string,
-    /// which a history client would reject, failing the whole adapter.
+    /// Reads a blank key as none. Clearing a key stores an empty string, which a history
+    /// client would reject.
     pub fn with_api_key<R>(&self, service: KeyService, read: impl FnOnce(Option<&str>) -> R) -> R {
         match self.api_keys.get(&service) {
             Some(key) => key.with_str(|key| read(Some(key.trim()).filter(|key| !key.is_empty()))),
@@ -75,13 +66,10 @@ impl fmt::Debug for BuildRequest {
     }
 }
 
-/// Why one chain has no adapter after a build.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
     #[error("{} has no {transport} endpoint configured", chain.display_name())]
     NoEndpoints { chain: ChainId, transport: Transport },
-    /// The chain can't be scanned from public data, so it has an adapter only while the
-    /// session holds the account key.
     #[error("{} can't sync without its account key", chain.display_name())]
     NoKeys { chain: ChainId },
     #[error(transparent)]
@@ -100,32 +88,24 @@ impl BuildError {
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// Why a chain has no adapter after a rebuild. A builder never reports a chain the
-    /// wallet switched off, since the engine already knows.
+    /// Never reported for a chain the wallet switched off.
     pub enum SkipReason {
-        /// The endpoint registry offered nothing to talk to, which is a configuration
-        /// problem.
         NoEndpoints => "no_endpoints",
-        /// This wallet holds no key the chain can be scanned or spent with, and no rebuild
-        /// will change that.
+        /// Permanent for this wallet.
         NoKeys => "no_keys",
-        /// Endpoints exist but the adapter couldn't be built. The next rebuild retries.
+        /// The next rebuild retries.
         BuildFailed => "build_failed",
     }
 }
 
-/// What a builder decided about one chain. Every requested chain gets one, so a chain
-/// missing from the set is a builder defect the engine can name.
+/// Every requested chain gets one, so a missing chain is a builder defect.
 #[derive(Debug, Clone)]
 pub enum ChainOutcome {
     Built(Arc<dyn ChainAdapter>),
     Skipped(SkipReason),
 }
 
-/// The adapters for one unlocked wallet.
-///
-/// Immutable and published whole, so the sync loops and commands never see a half-rebuilt
-/// set. Build one by collecting outcomes.
+/// Immutable and published whole, so no reader sees a half-rebuilt set.
 #[derive(Debug, Default)]
 pub struct AdapterSet {
     outcomes: BTreeMap<ChainId, ChainOutcome>,
@@ -143,12 +123,10 @@ impl AdapterSet {
         self.outcomes.get(&chain)
     }
 
-    /// The chains that have an adapter, in chain order.
     pub fn built(&self) -> Vec<ChainId> {
         self.adapters().map(|(chain, _)| chain).collect()
     }
 
-    /// Every built adapter with its chain, in chain order.
     pub fn adapters(&self) -> impl Iterator<Item = (ChainId, &Arc<dyn ChainAdapter>)> {
         self.outcomes.iter().filter_map(|(&chain, outcome)| match *outcome {
             ChainOutcome::Built(ref adapter) => Some((chain, adapter)),
@@ -163,8 +141,6 @@ impl FromIterator<(ChainId, ChainOutcome)> for AdapterSet {
     }
 }
 
-/// How the engine obtains adapters. The chain registry implements it, since building one
-/// needs endpoints and every chain crate.
 #[async_trait]
 pub trait AdapterBuilder: Send + Sync + fmt::Debug {
     async fn build(&self, request: &BuildRequest) -> AdapterSet;

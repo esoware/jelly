@@ -1,6 +1,3 @@
-//! How the engine's endpoint tables reach the network layer, through real startup,
-//! reloads, and shutdown with the price feed asking for nothing.
-
 use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
@@ -13,11 +10,11 @@ use jelly_net::{Endpoint, EndpointOrigin, HealthClass, NetError};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
-use crate::common::{Fallible, deps, offline_config};
+use crate::common::{deps, offline_config};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 const TRANSPORT: Transport = Transport::ElectrumSsl;
-/// Already canonical, as the endpoint commands canonicalize a URL before storing it.
+/// Canonical, as the endpoint commands store it.
 const MY_NODE_URL: &str = "ssl://node.example:50002";
 const START_UNIX_MILLIS: u64 = 1_767_225_600_000;
 
@@ -29,15 +26,15 @@ fn manual_clock() -> Arc<FakeClock> {
     Arc::new(FakeClock::new(START_UNIX_MILLIS))
 }
 
-/// The URLs a pool on `chain` and `transport` walks, in configured order.
-fn rotation(services: &Services, chain: ChainId, transport: Transport) -> Fallible<Vec<String>> {
-    Ok(services
+fn rotation(services: &Services, chain: ChainId, transport: Transport) -> Vec<String> {
+    services
         .network()
         .registry()
-        .enabled(chain, transport)?
+        .enabled(chain, transport)
+        .expect("the registry reads")
         .iter()
         .map(|endpoint| endpoint.url().to_owned())
-        .collect())
+        .collect()
 }
 
 #[tokio::test]
@@ -45,21 +42,21 @@ async fn a_reload_replaces_the_whole_rotation() {
     let directory = tempfile::tempdir().unwrap();
     let services = Services::start(offline_config(), deps(directory.path())).await.unwrap();
     let engine = services.engine().unwrap();
-    let shipped_urls = rotation(&services, CHAIN, TRANSPORT).unwrap();
+    let shipped_urls = rotation(&services, CHAIN, TRANSPORT);
     let curated = shipped_urls.first().cloned().unwrap();
 
     engine.add_endpoint(CHAIN, MY_NODE_URL.to_owned(), "my node".to_owned()).await.unwrap();
     engine.set_endpoint_enabled(CHAIN, curated.clone(), false).await.unwrap();
     services.endpoints_changed().await.unwrap();
 
-    let edited_urls = rotation(&services, CHAIN, TRANSPORT).unwrap();
+    let edited_urls = rotation(&services, CHAIN, TRANSPORT);
     assert!(edited_urls.iter().any(|url| url == MY_NODE_URL), "{edited_urls:?}");
     assert!(!edited_urls.contains(&curated), "{edited_urls:?}");
 
     engine.delete_endpoint(CHAIN, MY_NODE_URL.to_owned()).await.unwrap();
     engine.delete_endpoint(CHAIN, curated).await.unwrap();
     services.endpoints_changed().await.unwrap();
-    assert_eq!(rotation(&services, CHAIN, TRANSPORT).unwrap(), shipped_urls);
+    assert_eq!(rotation(&services, CHAIN, TRANSPORT), shipped_urls);
 
     drop(engine);
     services.shutdown().await;
@@ -83,7 +80,7 @@ async fn an_override_carries_its_whole_row_into_the_rotation() {
     assert_eq!(mine.endpoint.origin(), EndpointOrigin::Pinned);
     assert!(mine.is_enabled);
     assert_eq!(
-        rotation(&services, CHAIN, TRANSPORT).unwrap().first().map(String::as_str),
+        rotation(&services, CHAIN, TRANSPORT).first().map(String::as_str),
         Some(MY_NODE_URL)
     );
 
@@ -104,7 +101,7 @@ async fn a_stored_plaintext_override_joins_the_rotation() {
         .unwrap();
     services.endpoints_changed().await.unwrap();
 
-    let urls = rotation(&services, ChainId::Solana, Transport::HttpJsonrpc).unwrap();
+    let urls = rotation(&services, ChainId::Solana, Transport::HttpJsonrpc);
     assert!(urls.iter().any(|url| url == plaintext), "{urls:?}");
 
     services.shutdown().await;
@@ -127,14 +124,13 @@ async fn a_pinned_override_reaches_the_registry_at_the_head_of_the_list() {
         .find(|status| status.endpoint.url() == "https://rpc.example.test")
         .expect("the override reached the registry");
     assert_eq!(added.endpoint.origin(), EndpointOrigin::Pinned);
-    // The list puts pinned endpoints first. Pools still rank by health, so pinning only
-    // breaks ties there.
+    // Pools rank by health and pinning only breaks ties there, so check the list instead.
     assert_eq!(rows.first().map(|status| status.endpoint.url()), Some("https://rpc.example.test"));
 
     services.shutdown().await;
 }
 
-/// Wakes the test when the reload it was handed to has finished reading the table.
+/// Wakes the test once the reload has read the table.
 struct ReadFinished(Notify);
 
 impl Wake for ReadFinished {
@@ -143,11 +139,8 @@ impl Wake for ReadFinished {
     }
 }
 
-/// Two endpoint commands from the settings page run at once.
-///
-/// Each is a write followed by a reload. The first reload reads the table before the
-/// second command's write and is resumed only after the second command has finished, as a
-/// busy runtime may resume it.
+/// The first reload reads the table before the second command's write, and resumes only after
+/// the second command finishes, as a busy runtime may resume it.
 #[tokio::test(start_paused = true)]
 async fn a_reload_that_read_before_a_concurrent_edit_does_not_revert_it() {
     let directory = tempfile::tempdir().unwrap();
@@ -161,8 +154,8 @@ async fn a_reload_that_read_before_a_concurrent_edit_does_not_revert_it() {
     {
         let read_finished = Arc::new(ReadFinished(Notify::new()));
         let waker = Waker::from(Arc::clone(&read_finished));
-        // On a busy machine the read can finish before the first poll checks on it, and the
-        // reload then completes without pausing, so we keep starting reloads until one pauses.
+        // On a busy machine the read can finish before the first poll and the reload completes
+        // without pausing, so the loop retries until one pauses.
         let mut paused_reload = None;
         for _ in 0..100 {
             let mut reload = Box::pin(services.endpoints_changed());
@@ -181,9 +174,8 @@ async fn a_reload_that_read_before_a_concurrent_edit_does_not_revert_it() {
             engine.set_endpoint_enabled(ChainId::Ethereum, shipped.clone(), false).await.unwrap();
             services.endpoints_changed().await.unwrap();
         });
-        // Reloads that wait for one another can't let the second finish first. The paused
-        // clock jumps only when nothing but timers can run, and a database call on the
-        // blocking pool holds it still, so the timeout fires only once the second is stuck.
+        // The paused clock jumps only when nothing but timers can run, and a blocking-pool
+        // database call holds it still, so the timeout fires only once the second is stuck.
         if timeout(Duration::from_secs(10), second_command.as_mut()).await.is_err() {
             let (first, ()) = tokio::join!(first_reload.as_mut(), second_command.as_mut());
             first.unwrap();
@@ -208,7 +200,6 @@ async fn a_reload_that_read_before_a_concurrent_edit_does_not_revert_it() {
     );
 }
 
-/// No pool reads such a row, and the endpoint list can't show it for the user to delete.
 #[tokio::test]
 async fn an_unusable_stored_endpoint_is_deleted_and_its_chain_keeps_the_curated_list() {
     let directory = tempfile::tempdir().unwrap();
@@ -227,8 +218,6 @@ async fn an_unusable_stored_endpoint_is_deleted_and_its_chain_keeps_the_curated_
     services.shutdown().await;
 }
 
-/// A stored row on a transport its chain never uses still lets the shell start. It's
-/// deleted at the first start and never listed.
 #[tokio::test]
 async fn a_stored_endpoint_on_a_transport_its_chain_never_uses_is_deleted_at_startup() {
     let directory = tempfile::tempdir().unwrap();
@@ -291,7 +280,6 @@ async fn health_crosses_a_restart_and_a_quarantine_does_not() {
     assert_ne!(entry.class, HealthClass::Quarantined, "a quarantine is a judgment about one run");
     second.shutdown().await;
 
-    // The restored tracker writes back exactly the row it was built from.
     let third = Services::start(offline_config(), deps_on(directory.path(), &clock)).await.unwrap();
     assert_eq!(third.engine().unwrap().list_endpoint_health().await.unwrap(), written_records);
     third.shutdown().await;
@@ -308,7 +296,6 @@ async fn a_session_that_touched_no_endpoint_writes_no_row() {
     second.shutdown().await;
 }
 
-/// Restoring seeds only stored rows, never a record for each curated endpoint.
 #[tokio::test]
 async fn an_empty_table_restores_no_record() {
     let directory = tempfile::tempdir().unwrap();
@@ -317,10 +304,6 @@ async fn an_empty_table_restores_no_record() {
     services.shutdown().await;
 }
 
-/// A restored score is aged by how long ago the endpoint was last heard from.
-///
-/// A run that sends the endpoint nothing learns nothing new, so the run after it must
-/// restore the same score instead of aging the aged one again from the same moment.
 #[tokio::test]
 async fn a_restart_that_touches_no_endpoint_does_not_age_its_health_again() {
     let directory = tempfile::tempdir().unwrap();

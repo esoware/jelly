@@ -29,8 +29,6 @@ use crate::watched::{self, Watched};
 
 const TARGET: &str = "jelly::tron::adapter";
 
-/// TRX and the TRC-20 tokens in `token::TOKENS` over one rotating pool of TRON
-/// HTTP endpoints.
 pub struct TronAdapter {
     config: TronConfig,
     client: TronClient,
@@ -38,8 +36,6 @@ pub struct TronAdapter {
     states: States,
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
-    /// Held for a whole pass, so `sync` is single-flight. Each address's `Gate`
-    /// carries over from one pass to the next.
     pass: AsyncMutex<HashMap<i64, Gate>>,
 }
 
@@ -76,7 +72,6 @@ impl TronAdapter {
         self
     }
 
-    /// How many sends this adapter is still tracking.
     #[cfg(feature = "test-util")]
     pub fn in_flight(&self) -> usize {
         self.states.pending_count()
@@ -86,11 +81,6 @@ impl TronAdapter {
         Arc::clone(&self.watch.read())
     }
 
-    /// Shared by quotes and builds, so the user approves the same numbers the
-    /// transaction is built with. Each call reads a fresh block reference.
-    ///
-    /// The governance parameters come from [`ParamCache`], which falls back to the
-    /// compiled figures until a node answers.
     async fn resolve(&self, request: &TxRequest) -> Result<send::Plan, TronError> {
         let address_id = request.sole_source().ok_or(TronError::NotOneSource)?;
         self.states.ensure_readable()?;
@@ -133,13 +123,6 @@ impl ChainAdapter for TronAdapter {
         Ok(())
     }
 
-    /// Single-flight per instance, so a second call waits for the running pass.
-    ///
-    /// The tip is always read. Follow-up, and each address's balances and history,
-    /// start only if the deadline hasn't passed, so the pass stops early with the
-    /// progress it has. The whole pass also runs under a timeout
-    /// [`Deadline::GRACE`] past the deadline, so a pass that overruns both is
-    /// reported instead of waited on.
     async fn sync(
         &self,
         deadline: Deadline,
@@ -177,11 +160,7 @@ impl ChainAdapter for TronAdapter {
         Ok(plan.unsigned()?)
     }
 
-    /// Makes no network call. Tracking starts here, the last point where both the
-    /// signature and the payload's facts are in hand.
-    ///
-    /// Nothing is persisted yet, since a build that's never broadcast isn't a
-    /// transaction. Its in-memory entry ages out at its expiration.
+    /// Tracks in memory only, since a build that's never broadcast isn't a transaction.
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
         let (facts, signed) = sign::sign(tx, sole_key(keys)?)?;
         self.states.ensure_readable()?;
@@ -205,11 +184,7 @@ impl ChainAdapter for TronAdapter {
         Ok(signed)
     }
 
-    /// One attempt against one endpoint, after the send is persisted.
-    ///
-    /// If the write fails, nothing is sent. A definite refusal stops tracking, and
-    /// anything ambiguous keeps it, since the transaction may have reached the
-    /// network.
+    /// An ambiguous failure keeps tracking, since the transaction may have reached the network.
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let chain = tx.chain();
         if chain != CHAIN {
@@ -221,9 +196,7 @@ impl ChainAdapter for TronAdapter {
         }
         match broadcast::deliver(&self.client, tx.raw.as_bytes()).await? {
             BroadcastReply::Accepted { txid: echoed } => {
-                // We computed the txid as `sha256(raw_data)`, so a different echo
-                // means the endpoint is misreporting. Accepting is still safe,
-                // since follow-up only asks about our own txid.
+                // Harmless, since follow-up only asks about our own txid.
                 if let Some(echoed) = echoed.filter(|value| !value.is_empty())
                     && echoed != txid
                 {
@@ -252,8 +225,6 @@ impl ChainAdapter for TronAdapter {
 
 #[async_trait]
 impl PendingTracker for TronAdapter {
-    /// TRON has no nonce or output to release, so this just stops tracking an
-    /// unsent transaction before it expires.
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
         self.states.forget_unsent(&TronPayload::decode(&tx.payload)?.txid_hex());
         Ok(())

@@ -1,14 +1,15 @@
 {
-  "$schema": "https://unpkg.com/knip@6/schema.json",
-  "workspaces": {
-    "apps/wallet": {
-      "entry": ["src/styles/index.css"],
-      "ignoreIssues": {
-        "src/**/*.gen.ts": ["exports", "types"]
-      }
-    },
-    "packages/icons": {
-      "includeEntryExports": true
+    "$schema": "https://unpkg.com/knip@6/schema.json",
+    "workspaces": {
+        "apps/wallet": {
+            "entry": ["src/styles/index.css"],
+            "ignoreDependencies": ["@tauri-apps/cli"],
+            "ignoreIssues": {
+                "src/**/*.gen.ts": ["exports", "types"]
+            }
+        },
+        "packages/icons": {
+            "includeEntryExports": true
+        }
     }
-  }
 }

@@ -18,14 +18,12 @@ use crate::sign;
 
 const SENDS_VERSION: u8 = 1;
 
-/// The send one address holds, from its build until it settles.
 #[derive(Debug, Clone)]
 pub(crate) struct Pending {
     pub(crate) payment: Payment,
     pub(crate) stage: Stage,
 }
 
-/// How far a held send has got. Only a sent one is stored.
 #[derive(Debug, Clone)]
 pub(crate) enum Stage {
     Built,
@@ -33,7 +31,6 @@ pub(crate) enum Stage {
     Sent(SignedBoc),
 }
 
-/// A signed payment's normalized hash and its external message, as base64 BOC.
 #[derive(Debug, Clone)]
 pub(crate) struct SignedBoc {
     pub(crate) hash: String,
@@ -59,8 +56,7 @@ impl Pending {
     }
 }
 
-/// A sent [`Pending`] as the `ton.sends` reservation stores it, so its field names are a
-/// stored format.
+/// Stored in the `ton.sends` reservation, so the field names are a disk format.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredSend {
@@ -77,8 +73,6 @@ struct Sends {
     pending: Option<StoredSend>,
 }
 
-/// The send each watched address holds, at most one, and the stored state behind it.
-/// Once any stored state proves unreadable, every send is refused.
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
@@ -102,9 +96,6 @@ impl States {
         Ok(())
     }
 
-    /// Reads the stored sends of `address_ids` and the stored cursors of the `admitted`
-    /// ones, which are new to the watch set, and holds each admitted address's stored send
-    /// unless it already holds one. Anything stored that can't be read blocks spending.
     pub(crate) async fn load(&self, address_ids: &[i64], admitted: &[i64]) -> Result<(), TonError> {
         self.ensure_readable()?;
         let scans = if admitted.is_empty() {
@@ -126,8 +117,6 @@ impl States {
         Ok(())
     }
 
-    /// The history cursor stored for `address_id`, or a fresh one before its first walk.
-    /// One that can't be read blocks spending.
     pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, TonError> {
         let stored = self
             .cursors
@@ -141,7 +130,7 @@ impl States {
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), TonError> {
         let scope = CursorScope::Address(address_id);
-        self.cursors.advance(scope, ScanStream::TonTransactions, cursor.encode()?).await?;
+        self.cursors.advance(scope, ScanStream::TonTransactions, cursor.encode()).await?;
         Ok(())
     }
 
@@ -153,8 +142,7 @@ impl States {
         self.pending.read().contains_key(&address_id)
     }
 
-    /// The lt the sent send of `address_id` was built after, which a walk reaches back to
-    /// so it sees the send settle.
+    /// The walk reaches back to this lt to see the sent payment settle.
     pub(crate) fn sent_floor(&self, address_id: i64) -> Option<u64> {
         self.pending
             .read()
@@ -163,7 +151,6 @@ impl States {
             .map(|pending| pending.payment.before_lt)
     }
 
-    /// Whether `txid` is the send `address_id` holds as sent, which its record settles.
     pub(crate) fn is_settled_by(&self, address_id: i64, txid: &str) -> bool {
         self.pending
             .read()
@@ -175,7 +162,6 @@ impl States {
         self.pending.write().insert(address_id, Pending { payment, stage: Stage::Built });
     }
 
-    /// Keeps the signed form of the held, unsent `payment`.
     pub(crate) fn attach_signed(
         &self,
         payment: &Payment,
@@ -193,8 +179,7 @@ impl States {
         Ok(())
     }
 
-    /// Marks the held send that `tx` signs as sent, and stores it before returning the
-    /// BOC to send, so a failed write keeps it from ever leaving.
+    /// Persists before returning the BOC, so a failed write keeps the payment from leaving.
     pub(crate) async fn mark_sent(
         &self,
         tx: &SignedTx,
@@ -230,7 +215,6 @@ impl States {
         self.pending.write().retain(|_, entry| entry.is_sent() || entry.payment != *payment);
     }
 
-    /// Stores that `address_id` holds `payment`, sent as `signed`.
     pub(crate) async fn persist_sent(
         &self,
         address_id: i64,
@@ -248,7 +232,7 @@ impl States {
     async fn persist(&self, address_id: i64, pending: Option<StoredSend>) -> Result<(), TonError> {
         self.ensure_readable()?;
         let bytes = serde_json::to_vec(&Sends { version: SENDS_VERSION, pending })
-            .map_err(|_| TonError::Internal("a TON send did not serialize"))?;
+            .expect("a send serializes");
         self.cursors
             .reserve(
                 CursorScope::Address(address_id),
@@ -259,7 +243,6 @@ impl States {
         Ok(())
     }
 
-    /// Stores that `address_id` holds no send, then stops holding the one it did.
     pub(crate) async fn settle(&self, address_id: i64) -> Result<(), TonError> {
         self.persist(address_id, None).await?;
         self.pending.write().remove(&address_id);
@@ -271,8 +254,6 @@ fn scopes(address_ids: &[i64]) -> Vec<CursorScope> {
     address_ids.iter().copied().map(CursorScope::Address).collect()
 }
 
-/// The sends stored in `rows`. Fails unless every cursor in `scans` and every stored send
-/// reads, and each send's BOC is the signed message of its payment under its hash.
 fn restore(
     scans: &[ScanAdvance],
     rows: &[HeldReservation],

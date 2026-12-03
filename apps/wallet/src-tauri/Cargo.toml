@@ -11,11 +11,10 @@ workspace = true
 
 [features]
 default = []
-# IPC inspection and Windows test linking. Enable only from [dev-dependencies].
+# Enable only from [dev-dependencies].
 test-util = ["dep:specta-typescript"]
 
-# The library and the binary need different names, or on Windows both write the
-# same pdb.
+# Same-named library and binary write the same pdb on Windows.
 [lib]
 name = "jelly_lib"
 path = "src/lib.rs"

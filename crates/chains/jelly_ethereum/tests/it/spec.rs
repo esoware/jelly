@@ -91,8 +91,6 @@ fn the_shipped_endpoints_use_exactly_the_specs_transports() {
     assert_eq!(used, declared);
 }
 
-/// The adapter sends no key on this chain, so every shipped history service has to
-/// answer without one.
 #[test]
 fn every_shipped_history_service_answers_without_a_key() {
     let file: DefaultEndpoints = serde_json::from_str(ENTRY.default_endpoints()).unwrap();
@@ -105,8 +103,7 @@ fn every_shipped_history_service_answers_without_a_key() {
     assert_eq!(services, ["https://api.routescan.io/v2/network/mainnet/evm/1/etherscan/api"]);
 }
 
-/// The publicnode.com endpoint refuses a log filter naming more than 10 contracts, and
-/// each filter names every token contract, so its row can't promise log windows.
+/// The publicnode.com endpoint refuses a log filter naming more than 10 contracts.
 #[test]
 fn the_publicnode_row_promises_no_log_windows() {
     assert!(PARAMS.tokens.len() > 10);

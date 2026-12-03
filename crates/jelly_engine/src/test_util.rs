@@ -1,9 +1,3 @@
-//! Test-only access to persisted state, sessions, sync loops, and the event pump, plus
-//! fixtures and fakes. Only `[dev-dependencies]` enable the `test-util` feature.
-//!
-//! Only the engine holds the wallet database, so a test that has to see where a cursor
-//! landed, or plant a row the engine would never write, goes through these.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,20 +15,17 @@ use jelly_vault::Argon2Params;
 use crate::pending::{self, PreparedTx};
 use crate::{EngineConfig, WalletEngine, wallet};
 
-/// The shipped configuration with [`Argon2Params::MINIMUM`] as the vault profile.
-///
-/// That's the lowest profile the vault accepts, so a fixture can't write a file the
-/// shipped build would refuse, and a suite skips a 256 MiB derivation per wallet.
+/// [`Argon2Params::MINIMUM`] is the lowest profile the vault accepts, so a fixture can't
+/// write a file the shipped build would refuse, and a suite skips a 256 MiB derivation
+/// per wallet.
 pub fn config() -> EngineConfig {
     EngineConfig { vault_kdf: Argon2Params::MINIMUM, ..EngineConfig::default() }
 }
 
-/// Where the engine keeps the vault of `wallet_id` under `data_dir`.
 pub fn vault_path(data_dir: &Path, wallet_id: i64) -> PathBuf {
     wallet::vault_path(data_dir, wallet_id)
 }
 
-/// A builder that answers every request with an empty set.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NullAdapterBuilder;
 
@@ -45,9 +36,8 @@ impl AdapterBuilder for NullAdapterBuilder {
     }
 }
 
-/// A fake clock whose wall-clock reads can be made to fail. The wallet database reads the
-/// wall clock before every write, so a broken clock is the cheapest way to make a write
-/// fail.
+/// The wallet database reads the wall clock before every write, so a broken clock is the
+/// cheapest way to make a write fail.
 #[derive(Debug, Default)]
 pub struct BreakableClock {
     clock: FakeClock,
@@ -55,7 +45,6 @@ pub struct BreakableClock {
 }
 
 impl BreakableClock {
-    /// Moves both the wall clock and the monotonic reading forward.
     pub fn advance(&self, by: Duration) {
         self.clock.advance(by);
     }
@@ -78,28 +67,26 @@ impl Clock for BreakableClock {
     }
 }
 
-/// The scan cursors the wallet database holds, without the routing that sends secret
-/// streams to the vault.
+/// Skips the routing that sends secret streams to the vault.
 pub async fn stored_scans(
     engine: &WalletEngine,
     scopes: &[CursorScope],
     streams: &[ScanStream],
-) -> Result<Vec<ScanAdvance>, CoreError> {
-    Ok(engine.inner.store.load_scans(scopes.to_vec(), streams.to_vec()).await?)
+) -> Vec<ScanAdvance> {
+    engine.inner.store.load_scans(scopes.to_vec(), streams.to_vec()).await.expect("the scans load")
 }
 
-/// The reservations the wallet database holds, without the routing that sends secret
-/// slots to the vault.
+/// Skips the routing that sends secret slots to the vault.
 pub async fn stored_reservations(
     engine: &WalletEngine,
     scopes: &[CursorScope],
     slots: &[ReservationSlot],
-) -> Result<Vec<HeldReservation>, CoreError> {
-    Ok(engine.inner.store.load_reservations(scopes.to_vec(), slots.to_vec()).await?)
+) -> Vec<HeldReservation> {
+    let store = &engine.inner.store;
+    store.load_reservations(scopes.to_vec(), slots.to_vec()).await.expect("the reservations load")
 }
 
-/// Stores a derived address row as given, without deriving it, the way a tampered
-/// database would hold one. Returns the row's id.
+/// Stores the row without deriving it, the way a tampered database would hold one.
 pub async fn insert_underived_address(
     engine: &WalletEngine,
     wallet_id: i64,
@@ -107,7 +94,7 @@ pub async fn insert_underived_address(
     address: &str,
     path: DerivationPath,
     script_kind: ScriptKind,
-) -> Result<i64, CoreError> {
+) -> i64 {
     let new = NewAddress {
         wallet_id,
         chain,
@@ -117,69 +104,56 @@ pub async fn insert_underived_address(
         derivation_index: None,
         label: None,
     };
-    Ok(engine.inner.store.insert_address(new).await?.id)
+    engine.inner.store.insert_address(new).await.expect("the row is stored").id
 }
 
-/// A sink into the event pump, for callers that stand in for an adapter.
 pub fn event_sink(engine: &WalletEngine) -> Arc<dyn EventSink> {
     Arc::new(engine.inner.events.sink())
 }
 
-/// The cursor port the engine hands a build for `wallet_id`.
 pub fn cursors(engine: &WalletEngine, wallet_id: i64) -> Arc<dyn CursorStore> {
     engine.cursors(wallet_id)
 }
 
-/// The published adapter for `chain`.
 pub fn adapter(engine: &WalletEngine, chain: ChainId) -> Result<Arc<dyn ChainAdapter>, CoreError> {
     engine.adapter(chain)
 }
 
-/// Rebuilds and republishes the adapter set for the open session.
 pub async fn rebuild_adapters(engine: &WalletEngine) -> Result<(), CoreError> {
     engine.rebuild_adapters().await
 }
 
-/// Locks the session if it has sat idle past its timeout, and reports whether it did.
 pub async fn poll_auto_lock(engine: &WalletEngine) -> bool {
     engine.poll_auto_lock().await
 }
 
-/// How many passes `chain` has completed since the session opened.
 pub fn sync_passes(engine: &WalletEngine, chain: ChainId) -> u64 {
     engine.inner.chains.slot(chain).passes.count()
 }
 
-/// Waits until `chain` has completed a pass beyond `after`, so a test need not sleep.
 pub async fn wait_for_pass(engine: &WalletEngine, chain: ChainId, after: u64) {
     let slot = engine.inner.chains.slot(chain);
     slot.passes.wait_past(after).await;
 }
 
-/// What the last finished pass of `chain` failed with, or `None` when it succeeded.
 pub fn last_sync_failure(engine: &WalletEngine, chain: ChainId) -> Option<String> {
     engine.inner.chains.slot(chain).passes.last_failure()
 }
 
-/// The height the status board holds `chain` as synced to.
 pub fn synced_height(engine: &WalletEngine, chain: ChainId) -> Option<u64> {
     engine.inner.chains.status.heights(chain)?.synced_height
 }
 
-/// The tip the status board holds for `chain`.
 pub fn tip_height(engine: &WalletEngine, chain: ChainId) -> Option<u64> {
     engine.inner.chains.status.heights(chain)?.tip_height
 }
 
-/// How many events producers dropped because the sink was full.
 pub fn dropped_events(engine: &WalletEngine) -> u64 {
     engine.inner.events.dropped()
 }
 
-/// How long an authorization stays submittable, so a test can step the clock past it.
 pub const PENDING_TTL: Duration = pending::PENDING_TTL;
 
-/// Authorizations still awaiting a submit, stale ones already released.
 pub async fn list_pending_txs(engine: &WalletEngine) -> Result<Vec<PreparedTx>, CoreError> {
     engine.list_pending_txs().await
 }

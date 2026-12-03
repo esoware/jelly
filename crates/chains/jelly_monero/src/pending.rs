@@ -1,12 +1,3 @@
-//! Sends in flight. Their inputs are reserved before broadcast and stay reserved
-//! through a transport failure, so a rebuild never selects them. Resending the
-//! identical signed bytes is always safe.
-//!
-//! Only a key image on chain proves a spend. A send displaced by a conflicting spend,
-//! or refused everywhere when it's resent, is reported failed at once. Otherwise it's
-//! reported failed, with no fee, only once its ring node no longer holds it and its
-//! block budget has run out.
-
 use std::fmt;
 
 use jelly_core::{
@@ -25,30 +16,22 @@ use crate::sync::Pass;
 
 const TARGET: &str = "jelly::monero::pending";
 
-/// A transaction this wallet broadcast whose fate isn't known yet.
-///
-/// Its inputs are reserved, not spent, because only a key image on chain proves a
-/// spend. Reserving them makes a rebuild safe, since a second transaction spending
-/// different outputs could land alongside this one and pay twice.
+/// Its inputs stay reserved until a key image lands on chain. Otherwise a rebuild could
+/// spend different outputs and land alongside it, paying twice.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct InFlight {
     pub txid: [u8; 32],
     pub key_images: Vec<[u8; 32]>,
-    /// Exactly the bytes that were signed, so a resend is byte identical and the
-    /// network deduplicates it.
     pub raw: Vec<u8>,
     pub sent_at_height: u64,
     pub amount_piconero: u64,
     pub recipient: String,
     pub subaddress: Subaddress,
-    /// The node that served the ring, the only one the bytes go to while it can be
-    /// reached. Its URL can carry credentials.
+    /// The ring node's URL, which can carry credentials.
     pub endpoint: String,
 }
 
 impl fmt::Debug for InFlight {
-    /// The transaction id and counts, but no key image, no signed byte, and no
-    /// endpoint, which the sends blob keeps in the vault.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InFlight")
             .field("txid", &hex::encode(self.txid))
@@ -59,22 +42,16 @@ impl fmt::Debug for InFlight {
     }
 }
 
-/// What the chain has settled about a transaction in flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Settled {
-    /// A key image it spends is spent on chain by this very transaction, so it
-    /// landed. The scan has already reported it with its real height and fee.
-    Landed { height: u64 },
-    /// A key image it spends is spent on chain by a different transaction. Only
-    /// one transaction spending a key image can ever land, and this was not it.
+    /// The scan has already reported it with its real height and fee.
+    Landed {
+        height: u64,
+    },
     Displaced,
 }
 
 impl InFlight {
-    /// Reads the chain's verdict out of what the scan recorded.
-    ///
-    /// No node is asked, because only a key image on chain proves a spend, and the
-    /// scan sees those.
     fn settled(&self, state: &ScanState) -> Option<Settled> {
         let mut landed = None;
         for image in &self.key_images {
@@ -88,19 +65,14 @@ impl InFlight {
         landed.map(|height| Settled::Landed { height })
     }
 
-    /// True once the send's block budget has run out. The caller also checks that the
-    /// node it was sent to no longer holds it.
-    ///
-    /// Monero transactions don't expire, since one stays valid as long as its key
-    /// images are unspent. Gone is an observation, not a protocol fact, and the budget
-    /// turns a run of observations into a decision.
+    /// Monero transactions never expire, so only a budget can turn a run of "not held"
+    /// answers into giving up.
     const fn is_out_of_budget(&self, tip_height: u64, budget_blocks: u64) -> bool {
         tip_height.saturating_sub(self.sent_at_height) >= budget_blocks
     }
 }
 
-/// A send whose fate is known, kept only to replay its record until a committed scan
-/// covers it. It reserves no input and holds no signed byte.
+/// Kept only to replay its record until a committed scan covers it.
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct TerminalSend {
     pub txid: [u8; 32],
@@ -141,16 +113,7 @@ impl TerminalSend {
     }
 }
 
-/// Decides each in-flight transaction's fate, resending the ones its ring node lost.
-///
-/// The node that served a transaction's ring is the only one asked about it and the
-/// only one its bytes go to, so its origin isn't spread over the pool. Another node is
-/// asked only while that one can't be reached at all, and a node that can't answer is
-/// asked again next pass. A transaction is resent only once it's in neither the
-/// node's pool nor its chain.
-///
-/// The terminal sends are written before `settled_through` moves past them, whether or
-/// not the sends blob changed for any other reason.
+/// The terminal sends must be durable before `settled_through` moves past them.
 pub(crate) async fn follow_up(
     pass: &Pass<'_>,
     tip: u64,
@@ -158,8 +121,8 @@ pub(crate) async fn follow_up(
 ) -> Result<(), MoneroError> {
     let waiting_sends: Vec<InFlight> = pass.state.lock().in_flight_sends().cloned().collect();
     for send in waiting_sends {
-        // Bound separately, because a guard in the match scrutinee would still be
-        // held when an arm locks the state again.
+        // A guard in the match scrutinee would live through the arms, which lock the
+        // state again.
         let verdict = send.settled(&pass.state.lock());
         match verdict {
             Some(Settled::Landed { height }) => {
@@ -222,11 +185,7 @@ pub(crate) async fn follow_up(
     Ok(())
 }
 
-/// Resends the identical bytes, which is always safe because the txid is derived
-/// from them and the network deduplicates.
-///
-/// They go through the ring node, or through the pool for `None` when the ring node
-/// couldn't be reached.
+/// Resending the identical bytes is safe because the network deduplicates by txid.
 async fn resend(pass: &Pass<'_>, send: &InFlight, via: Option<&str>) -> Result<(), MoneroError> {
     let Ok(transaction) = parse_signed(&send.raw) else {
         tracing::warn!(
@@ -357,8 +316,6 @@ mod tests {
         assert_eq!(record.timestamp, Some(1_700_000_500));
     }
 
-    /// A clock that can't be read gives no date, so the record carries none and
-    /// the store times the row it writes.
     #[test]
     fn a_failed_record_with_no_clock_reading_carries_no_timestamp() {
         let record = terminal().failed_record(42, None);

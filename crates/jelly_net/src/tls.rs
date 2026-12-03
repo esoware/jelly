@@ -16,17 +16,12 @@ use crate::spki::{public_key_parts, spki_sha256, subject_public_key_info};
 const NO_PROTOCOL_VERSION: &str =
     "the ring provider does not support the default protocol versions";
 
-/// Every configuration here names `ring` explicitly, so nothing depends on a process-wide
-/// default provider being installed.
 fn crypto_provider() -> &'static Arc<CryptoProvider> {
     static CELL: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     CELL.get_or_init(|| Arc::new(ring::default_provider()))
 }
 
-/// The compiled-in Mozilla root bundle.
-///
-/// The platform store isn't used, so a root pushed onto the machine by policy can't
-/// intercept wallet traffic.
+/// Not the platform store, so a root installed by policy can't intercept wallet traffic.
 fn roots() -> &'static Arc<RootCertStore> {
     static CELL: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     CELL.get_or_init(|| Arc::new(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }))
@@ -48,8 +43,6 @@ fn ca_verifier() -> Result<Arc<WebPkiServerVerifier>, NetError> {
     })
 }
 
-/// Full CA validation against the compiled-in root bundle, for every transport but
-/// Electrum, including the shared HTTP client.
 pub(crate) fn ca_validated_client_config() -> Result<Arc<ClientConfig>, NetError> {
     static CELL: OnceLock<Result<Arc<ClientConfig>, rustls::Error>> = OnceLock::new();
     CELL.get_or_init(|| {
@@ -63,10 +56,7 @@ pub(crate) fn ca_validated_client_config() -> Result<Arc<ClientConfig>, NetError
     .map_err(|source| NetError::config(NO_PROTOCOL_VERSION, source))
 }
 
-/// Electrum-only TLS verification that pins the SPKI hash on first use.
-///
-/// The key is pinned even when the certificate is CA-valid, and `verdict` uses CA validity
-/// to decide whether a later key change is allowed.
+/// Trust on first use, because most public Electrum servers are self-signed.
 pub(crate) fn pinned_client_config(
     pins: Arc<dyn PinStore>,
     clock: Arc<dyn Clock>,
@@ -88,22 +78,15 @@ pub(crate) fn pinned_client_config(
     Ok(Arc::new(config))
 }
 
-/// What the pinning verifier does with the key a server just presented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict<'a> {
-    /// The recorded key was presented again. Nothing to write.
     Known,
-    /// The host has never been seen, or a chain to the compiled-in roots vouches for the
-    /// new key.
     Record,
-    /// The recorded key changed and no authority vouches for the replacement. It carries
-    /// the pin so the refusal can name both fingerprints.
     Refused(&'a SpkiPin),
 }
 
-/// A changed key is accepted only when its certificate validates against the
-/// compiled-in roots, which allows CA-backed renewal. Any other change is refused and
-/// never re-pinned.
+/// A CA-valid key may replace a pin, because a CA certificate gets a fresh key on
+/// renewal.
 fn verdict<'a>(
     recorded: Option<&'a SpkiPin>,
     presented: &[u8; 32],
@@ -155,8 +138,7 @@ impl ServerCertVerifier for TofuVerifier {
                     .map_err(|_| rustls::Error::General("pin store unavailable".to_owned()))?;
                 Ok(ServerCertVerified::assertion())
             }
-            // Public key hashes are safe to log, and a user reporting this needs both to
-            // compare.
+            // Key hashes are safe to log, and a report needs both.
             Verdict::Refused(pin) => Err(rustls::Error::General(format!(
                 "the tls key for {host} changed: pinned {pin}, presented {}",
                 hex::encode(presented)
@@ -164,13 +146,11 @@ impl ServerCertVerifier for TofuVerifier {
         }
     }
 
-    /// The handshake is checked against the certificate's key alone, since that's what the
-    /// pin trusts. rustls's own check parses the whole certificate, and its parser refuses the
-    /// version 1 certificates some self-signed Electrum servers still present.
+    /// Checks against the key alone, because rustls's own check parses the whole
+    /// certificate and refuses version 1.
     ///
-    /// rustls offers a key-only check for TLS 1.3 but not for TLS 1.2, so this is that
-    /// check. A TLS 1.2 scheme names no curve and maps to several algorithms, so the one
-    /// matching the key's own algorithm checks the signature.
+    /// rustls has a key-only check for TLS 1.3 but not 1.2. A TLS 1.2 scheme names no
+    /// curve, so the algorithm matching the key's own checks the signature.
     fn verify_tls12_signature(
         &self,
         message: &[u8],
@@ -193,8 +173,7 @@ impl ServerCertVerifier for TofuVerifier {
         else {
             let signature_algorithm_id = candidates
                 .first()
-                .map(|candidate| candidate.signature_alg_id().as_ref().to_vec())
-                .unwrap_or_default();
+                .map_or_default(|candidate| candidate.signature_alg_id().as_ref().to_vec());
             return Err(CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext {
                 signature_algorithm_id,
                 public_key_algorithm_id: algorithm_id.to_vec(),
@@ -207,7 +186,6 @@ impl ServerCertVerifier for TofuVerifier {
             .map_err(|_| CertificateError::BadSignature.into())
     }
 
-    /// Checked against the certificate's key alone, for the reason the TLS 1.2 check gives.
     fn verify_tls13_signature(
         &self,
         message: &[u8],
@@ -257,9 +235,6 @@ mod tests {
         assert_eq!(verdict(Some(&recorded), &SECOND, false), Verdict::Refused(&recorded));
     }
 
-    /// A certificate from a public authority is renewed with a fresh key every
-    /// few months. Refusing that would take an Electrum server on Let's Encrypt
-    /// out of the rotation for good.
     #[test]
     fn a_ca_valid_replacement_is_recorded_over_the_old_key() {
         assert_eq!(verdict(Some(&pinned(FIRST)), &SECOND, true), Verdict::Record);

@@ -3,7 +3,6 @@ use serde::Deserialize;
 
 const TARGET: &str = "jelly::net::defaults";
 
-/// One curated default, as it appears in a chain's `endpoints.json`.
 #[derive(Debug, Deserialize)]
 pub struct DefaultEndpoint {
     pub url: String,
@@ -11,7 +10,7 @@ pub struct DefaultEndpoint {
     pub note: Option<String>,
 }
 
-/// One curated defaults file, compiled into its chain's crate.
+/// A chain's `endpoints.json`.
 #[derive(Debug, Deserialize)]
 pub struct DefaultEndpoints {
     pub chain: ChainId,

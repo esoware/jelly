@@ -9,25 +9,22 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::wire_enum;
 
 wire_enum! {
-    /// The curve and role of a private key.
     pub enum KeyKind {
-        /// secp256k1 scalar for the UTXO chains, the EVM networks, TRON, and XRP.
         Secp256k1 => "secp256k1",
-        /// Solana's and TON's ed25519 seed as SLIP-10 produces it, not a clamped scalar.
+        /// The SLIP-10 seed, not a clamped scalar.
         Ed25519Seed => "ed25519_seed",
-        /// Monero spend scalar, already reduced mod l. The view key derives from it.
+        /// Already reduced mod l.
         MoneroSpend => "monero_spend",
     }
 }
 
-/// Private key bytes wiped on drop. The signer validates the length for `kind`.
+/// The signer validates the length for `kind`.
 pub struct KeyMaterial {
     kind: KeyKind,
     secret: Zeroizing<Vec<u8>>,
 }
 
 impl KeyMaterial {
-    /// Takes ownership without copying secret bytes.
     pub const fn new(kind: KeyKind, bytes: Zeroizing<Vec<u8>>) -> Self {
         Self { kind, secret: bytes }
     }
@@ -46,7 +43,7 @@ impl KeyMaterial {
         self.secret.is_empty()
     }
 
-    /// Borrows the key within the closure. Any retained copy must use zeroizing storage.
+    /// Any copy kept must use zeroizing storage.
     pub fn with_bytes<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
         read(&self.secret)
     }
@@ -58,21 +55,18 @@ impl fmt::Debug for KeyMaterial {
     }
 }
 
-/// A secret string that is never logged or displayed. It deserializes for IPC inputs
-/// but deliberately never serializes.
 #[derive(Clone)]
 pub struct SecretText(SecretString);
 
 impl SecretText {
-    /// Copies `value` into an exactly sized secret and wipes the argument, spare capacity
-    /// included.
+    /// Wipes `value`, spare capacity included.
     pub fn new(mut value: String) -> Self {
         let secret = SecretString::from(value.as_str());
         value.zeroize();
         Self(secret)
     }
 
-    /// Borrows the text within the closure. Any retained copy must use zeroizing storage.
+    /// Any copy kept must use zeroizing storage.
     pub fn with_str<R>(&self, read: impl FnOnce(&str) -> R) -> R {
         read(self.0.expose_secret())
     }

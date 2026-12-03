@@ -11,8 +11,6 @@ workspace = true
 
 [features]
 default = []
-# The adapter's and the node's test seams, and the fixtures both test suites
-# share. Enable only from [dev-dependencies].
 test-util = []
 
 [dependencies]
@@ -53,6 +51,6 @@ jelly_net          = { workspace = true, features = ["test-util"] }
 jelly_solana       = { workspace = true, features = ["test-util"] }
 tokio              = { workspace = true, features = ["test-util"] }
 
-# Upstream reference signers the tests check ours against.
+# Reference signers the tests check ours against.
 solana-keypair = { workspace = true }
 solana-signer  = { workspace = true }

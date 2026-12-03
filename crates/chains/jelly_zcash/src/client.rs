@@ -17,20 +17,16 @@ use crate::route::Route;
 use crate::sign;
 use crate::zat::add;
 
-// Blockbook indexes a block shortly after its node has it, and a wider gap means the
-// indexer is still catching up.
 const MAX_INDEXER_LAG_BLOCKS: u32 = 10;
-// Zcash targets a block every 75 seconds, so a tip over an hour old most likely means a
-// stale endpoint. The lead allows for a local clock that runs behind the network.
+// Zcash targets a block every 75 seconds, so an hour-old tip means a stale endpoint. The
+// lead allows for a local clock that runs behind.
 const MAX_NODE_LAG_SECONDS: i64 = 3_600;
 const MAX_NODE_LEAD_SECONDS: i64 = 120;
 const MAX_HISTORY_PAGES: u32 = 10_000;
 const MAX_UNSPENT_ROWS: usize = 100_000;
 
-/// The transactions one read has fetched, by txid.
 pub(crate) type TxCache = BTreeMap<String, Arc<TxInfo>>;
 
-/// Every Blockbook read and the broadcast, with the checks each answer has to pass.
 #[derive(Debug)]
 pub(crate) struct ZcashClient {
     node: Arc<dyn ZcashNode>,
@@ -153,8 +149,6 @@ impl ZcashClient {
         Ok(Tip { height, hash, branch })
     }
 
-    /// The tip, refused unless the endpoint's block at that height has the tip's hash and
-    /// a recent timestamp by `clock`.
     pub(crate) async fn fresh_tip(&self, clock: &dyn Clock) -> Result<Tip, ZcashError> {
         let tip = self.tip().await?;
         let block = self.node.get(Route::Block(tip.height)).await?;
@@ -179,7 +173,6 @@ impl ZcashClient {
         Ok(hash.to_owned())
     }
 
-    /// The transaction `txid`, from `cache` when this read has fetched it already.
     pub(crate) async fn tx(
         &self,
         txid: &str,
@@ -222,7 +215,7 @@ impl ZcashClient {
         if rows.len() > MAX_UNSPENT_ROWS {
             return Err(ZcashError::Protocol);
         }
-        let owned_script = script(address)?;
+        let owned_script = script(address);
         let mut cache = TxCache::new();
         let mut points = BTreeSet::new();
         let mut coins = Vec::with_capacity(rows.len());
@@ -232,10 +225,7 @@ impl ZcashClient {
             }
             let previous = self.tx(&row.txid, &mut cache).await?;
             let bundle = previous.tx.transparent_bundle().ok_or(ZcashError::Protocol)?;
-            let output = bundle
-                .vout
-                .get(usize::try_from(row.vout).map_err(|_| ZcashError::Protocol)?)
-                .ok_or(ZcashError::Protocol)?;
+            let output = bundle.vout.get(row.vout as usize).ok_or(ZcashError::Protocol)?;
             let value_zat = decimal_zat(&row.value)?;
             let is_key_hash = output.script_pubkey() == &owned_script;
             if (!is_key_hash && !is_pay_to_pubkey(output, address))
@@ -243,7 +233,7 @@ impl ZcashClient {
             {
                 return Err(ZcashError::Protocol);
             }
-            // A transaction that spends a coinbase output can't have transparent outputs, and
+            // Zcash forbids transparent outputs in a transaction that spends a coinbase, and
             // every payment built here has one. A pay-to-pubkey output needs an unlocking
             // script this adapter never signs.
             if is_key_hash && !bundle.is_coinbase() && value_zat > 0 {
@@ -277,8 +267,6 @@ impl ZcashClient {
         Ok(result)
     }
 
-    /// Every page of the history of `address`, refused unless they are one snapshot that
-    /// lists each of its transactions once.
     pub(crate) async fn history(&self, address: &str) -> Result<AddressPage, ZcashError> {
         let mut merged = self.history_page(address, 1).await?;
         for page in 2..=merged.total_pages {
@@ -291,14 +279,12 @@ impl ZcashClient {
         let unique: BTreeSet<&str> = merged.txids.iter().map(String::as_str).collect();
         let expected =
             merged.txs.checked_add(merged.unconfirmed_txs).ok_or(ZcashError::Protocol)?;
-        if unique.len() != merged.txids.len() || u64::try_from(unique.len()).ok() != Some(expected)
-        {
+        if unique.len() != merged.txids.len() || unique.len() as u64 != expected {
             return Err(ZcashError::Protocol);
         }
         Ok(merged)
     }
 
-    /// Submits `raw_hex` and checks that Blockbook reports it as `txid`.
     pub(crate) async fn broadcast(&self, raw_hex: &str, txid: &str) -> Result<(), ZcashError> {
         if self.node.broadcast(raw_hex).await? != txid {
             return Err(ZcashError::Protocol);

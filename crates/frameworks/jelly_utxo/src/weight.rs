@@ -6,17 +6,7 @@ use crate::error::UtxoError;
 use crate::params::UtxoParams;
 use crate::script::UtxoScript;
 
-/// The script-signature and witness sizes each script kind spends with, assuming the
-/// largest signature encoding, so a prediction never undershoots.
-///
-/// ```text
-/// | kind        | scriptSig | witness items    | input weight |
-/// | ----------- | --------- | ---------------- | ------------ |
-/// | p2tr        | empty     | 64-byte schnorr  | 230          |
-/// | p2wpkh      | empty     | 72 sig, 33 key   | 272          |
-/// | p2sh_p2wpkh | 23 bytes  | 72 sig, 33 key   | 364          |
-/// | p2pkh       | 107 bytes | none             | 592          |
-/// ```
+/// Assumes the largest signature encoding, so a prediction never undershoots.
 const fn input_prediction(kind: UtxoScript) -> InputWeightPrediction {
     match kind {
         UtxoScript::P2tr => InputWeightPrediction::P2TR_KEY_DEFAULT_SIGHASH,
@@ -27,10 +17,7 @@ const fn input_prediction(kind: UtxoScript) -> InputWeightPrediction {
     }
 }
 
-/// Weight of one input of `kind`, outpoint and sequence included.
-///
-/// A `const` table so selection arithmetic needs no prediction. An in-module
-/// test pins it to the `bitcoin` predictor.
+/// A test pins this table to the `bitcoin` predictor.
 pub(crate) const fn input_weight(kind: UtxoScript) -> Weight {
     Weight::from_wu(match kind {
         UtxoScript::P2tr => 230,
@@ -40,18 +27,11 @@ pub(crate) const fn input_weight(kind: UtxoScript) -> Weight {
     })
 }
 
-/// Weight of one output paying `script_pubkey`, all of it non-witness data.
 pub(crate) fn output_weight(script_pubkey: &Script) -> Weight {
-    // `usize` is at most 64 bits on every target this workspace builds for, so
-    // the fallback is unreachable.
-    let length = u64::try_from(script_pubkey.len()).unwrap_or(u64::MAX);
-    let prefix = u64::try_from(VarInt(length).size()).unwrap_or(u64::MAX);
-    let bytes = 8u64.saturating_add(prefix).saturating_add(length);
-    Weight::from_wu(bytes.saturating_mul(Weight::WITNESS_SCALE_FACTOR))
+    let length = script_pubkey.len() as u64;
+    Weight::from_non_witness_data_size(8 + VarInt(length).size() as u64 + length)
 }
 
-/// Total weight of a signed transaction spending `inputs` into `outputs`,
-/// predicted before any signature exists.
 pub(crate) fn predict_weight<'a>(
     inputs: impl IntoIterator<Item = UtxoScript>,
     outputs: impl IntoIterator<Item = &'a Script>,
@@ -62,13 +42,11 @@ pub(crate) fn predict_weight<'a>(
     )
 }
 
-/// Virtual size as a node charges it, the weight divided by four and rounded up.
 pub(crate) const fn vsize(weight: Weight) -> u64 {
     weight.to_wu().div_ceil(Weight::WITNESS_SCALE_FACTOR)
 }
 
-/// Refuses a transaction the network wouldn't relay for its size alone. With at most
-/// two outputs, only its `inputs` can make it that large.
+/// With at most two outputs, only the inputs can make a transaction this large.
 pub(crate) const fn check_standard_weight(
     params: &UtxoParams,
     weight: Weight,
@@ -87,7 +65,6 @@ mod tests {
     use bitcoin::ScriptBuf;
 
     use super::*;
-    use crate::fixtures::Fallible;
     use crate::test_util::{BITCOIN, BITCOIN_CASH, DOGECOIN, test_key};
 
     #[test]
@@ -102,34 +79,21 @@ mod tests {
         }
     }
 
-    fn script_pubkey(kind: UtxoScript) -> Fallible<ScriptBuf> {
-        Ok(test_key(&BITCOIN, kind.into(), 1)?.script_pubkey())
+    fn script_pubkey(kind: UtxoScript) -> ScriptBuf {
+        test_key(&BITCOIN, kind.into(), 1).script_pubkey()
     }
 
     #[test]
     fn an_output_weighs_its_value_its_length_prefix_and_its_script() {
-        // A 22-byte P2WPKH script is 8 value + 1 prefix + 22 script bytes, all
-        // non-witness.
-        assert_eq!(
-            output_weight(script_pubkey(UtxoScript::P2wpkh).unwrap().as_script()).to_wu(),
-            31 * 4
-        );
-        // A 34-byte P2TR script.
-        assert_eq!(
-            output_weight(script_pubkey(UtxoScript::P2tr).unwrap().as_script()).to_wu(),
-            43 * 4
-        );
-        // A 25-byte P2PKH script.
-        assert_eq!(
-            output_weight(script_pubkey(UtxoScript::P2pkh).unwrap().as_script()).to_wu(),
-            34 * 4
-        );
+        assert_eq!(output_weight(script_pubkey(UtxoScript::P2wpkh).as_script()).to_wu(), 31 * 4);
+        assert_eq!(output_weight(script_pubkey(UtxoScript::P2tr).as_script()).to_wu(), 43 * 4);
+        assert_eq!(output_weight(script_pubkey(UtxoScript::P2pkh).as_script()).to_wu(), 34 * 4);
     }
 
     #[test]
     fn a_one_input_two_output_segwit_spend_is_one_hundred_and_forty_one_vbytes() {
-        let recipient = script_pubkey(UtxoScript::P2wpkh).unwrap();
-        let change = script_pubkey(UtxoScript::P2wpkh).unwrap();
+        let recipient = script_pubkey(UtxoScript::P2wpkh);
+        let change = script_pubkey(UtxoScript::P2wpkh);
         let weight =
             predict_weight([UtxoScript::P2wpkh], [recipient.as_script(), change.as_script()]);
         assert_eq!(vsize(weight), 141);
@@ -137,12 +101,11 @@ mod tests {
 
     #[test]
     fn a_legacy_only_transaction_carries_no_witness_overhead() {
-        let recipient = script_pubkey(UtxoScript::P2pkh).unwrap();
+        let recipient = script_pubkey(UtxoScript::P2pkh);
         let legacy = predict_weight([UtxoScript::P2pkh], [recipient.as_script()]);
         let segwit = predict_weight([UtxoScript::P2wpkh], [recipient.as_script()]);
-        // Ten non-witness frame bytes for the version, locktime, and two counts, plus
-        // one input and one output. Only the segwit form pays the two weight units of
-        // marker and flag.
+        // Version, locktime, and two counts make 10 frame bytes. Only segwit pays the
+        // 2 wu of marker and flag.
         assert_eq!(legacy.to_wu(), 10 * 4 + 592 + 34 * 4);
         assert_eq!(segwit.to_wu(), 10 * 4 + 2 + 272 + 34 * 4);
     }
@@ -157,9 +120,6 @@ mod tests {
         assert_eq!(vsize(Weight::from_wu(564)), 141);
     }
 
-    /// A chain without segregated witness counts its limit in bytes, a quarter of the
-    /// weight, so every chain refuses the same weight, and the refusal counts coins
-    /// rather than either unit.
     #[test]
     fn a_transaction_above_the_standard_weight_limit_is_refused_by_its_coin_count() {
         for params in [BITCOIN, BITCOIN_CASH, DOGECOIN] {

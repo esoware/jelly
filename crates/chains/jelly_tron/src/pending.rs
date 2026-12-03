@@ -1,9 +1,5 @@
-//! Pending sends, identified by `sha256(raw_data)`. After an ambiguous failure
-//! the identical bytes are retried, because a fresh timestamp would make a second
-//! payment.
-//!
-//! `verdict` allows a rebuild only once head-block time has reached the
-//! expiration and no node holds the transaction.
+//! After an ambiguous failure, resend the identical bytes. A fresh timestamp would make a
+//! second payment.
 
 use jelly_core::{
     Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder, confirmations,
@@ -16,29 +12,21 @@ use crate::shape::{BlockRef, ContractResult, TransactionInfo};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tracked {
-    /// `sha256(raw_data)` as 64 hex characters.
     pub(crate) txid: String,
-    /// The row of the watched address that paid for it.
     pub(crate) address_id: i64,
-    /// The spending address, so a send to itself is reported as one.
     pub(crate) owner: String,
     pub(crate) recipient: String,
     pub(crate) asset: AssetId,
     pub(crate) amount: Amount,
-    /// The network refuses this transaction once a head block's timestamp reaches
-    /// this millisecond.
     #[serde(rename = "expirationMs")]
     pub(crate) expiration_millis: i64,
-    /// The signed bytes, hex, for a resend. A signed transaction is public.
+    /// Signed bytes, hex, kept for a resend. A signed transaction is public.
     pub(crate) raw: String,
-    /// False while the bytes are signed but not yet handed to an endpoint.
     #[serde(rename = "sent")]
     pub(crate) is_sent: bool,
 }
 
 impl Tracked {
-    /// The base of every record follow-up writes for this send, fully decoded and
-    /// naming its recipient.
     fn record(&self, moved: Amount, outcome: TxOutcome, fee: Amount) -> TxRecordBuilder {
         let direction = if self.recipient == self.owner {
             TxDirection::SelfTransfer
@@ -57,29 +45,22 @@ impl Tracked {
         .fee(fee)
     }
 
-    /// Records the fee the receipt says was charged, not the preview's estimate.
-    /// A failed transaction still pays it.
     pub(crate) fn landed_record(&self, landed: &Landed, tip_height: u64) -> TxRecord {
         let outcome =
             if landed.result.is_success() { TxOutcome::Success } else { TxOutcome::Failed };
-        // A failed transaction moved nothing, so its record mustn't add to any
-        // total.
         let moved = if landed.result.is_success() { self.amount } else { Amount::ZERO };
         self.record(moved, outcome, Amount::from(landed.fee_sun))
             .confirmed_at(landed.height, landed.timestamp_millis.map(millis_to_secs), tip_height)
             .build()
     }
 
-    /// Zero fee, because the network never accepted it. Stamped with the head-block
-    /// time that decided the expiry, not the local clock.
     pub(crate) fn expired_record(&self, head_unix_secs: i64) -> TxRecord {
         self.record(Amount::ZERO, TxOutcome::Failed, Amount::ZERO).seen_at(head_unix_secs).build()
     }
 }
 
-/// TRON timestamps are milliseconds, and a record's are seconds.
 pub(crate) const fn millis_to_secs(millis: i64) -> i64 {
-    millis.saturating_div(1_000)
+    millis / 1_000
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,22 +73,15 @@ pub(crate) struct Landed {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// The transaction is in a block. `is_settled` is true once it's deep enough
-    /// for TRON to consider it final, when the wallet stops tracking it.
-    Landed { landed: Landed, is_settled: bool },
-    /// No receipt, and either a node still holds it or head-block time hasn't
-    /// reached its expiration. The same bytes are worth sending again.
+    Landed {
+        landed: Landed,
+        is_settled: bool,
+    },
     InFlight,
-    /// No receipt, no node holds it, and head-block time has reached the
-    /// expiration. The transaction is dead and a rebuild is safe.
+    /// Can never land, so a rebuild is safe.
     Expired,
 }
 
-/// Judges where a send stands from its receipt and the tip.
-///
-/// `is_held` is whether any node answered `gettransactionbyid`, which covers the
-/// pool, so a transaction in a mempool is in flight however long it's waited.
-/// Expiry is judged by the tip's timestamp, the clock the network uses.
 pub(crate) fn verdict(
     info: &TransactionInfo,
     is_held: bool,
@@ -130,8 +104,7 @@ pub(crate) fn verdict(
     Verdict::Expired
 }
 
-/// java-tron refuses a transaction whose expiration isn't after the head block's
-/// timestamp, so no block from then on can include it.
+/// java-tron refuses a transaction whose expiration isn't after the head block's timestamp.
 pub(crate) const fn has_expired(tip: &BlockRef, expiration_millis: i64) -> bool {
     tip.timestamp_millis >= expiration_millis
 }
@@ -200,8 +173,6 @@ mod tests {
 
     #[test]
     fn a_send_that_expired_records_a_zero_fee_because_nothing_was_charged() {
-        // Stamped with the head block that decided the expiry, so it lands in
-        // history where it happened whatever the local clock says.
         let record = tracked("aa", 7).expired_record(millis_to_secs(1_786_599_999_000));
         assert_eq!(record.outcome, TxOutcome::Failed);
         assert_eq!(record.fee, Some(Amount::ZERO));

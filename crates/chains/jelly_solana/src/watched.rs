@@ -16,9 +16,6 @@ pub(crate) struct Watched {
 }
 
 impl Watched {
-    /// The owner, then each carried token's associated account with the token it
-    /// holds. A token balance moves only in its own account, and a transfer into
-    /// an existing one names that account and never its owner.
     pub(crate) fn accounts(&self) -> impl Iterator<Item = (Option<SolanaToken>, Pubkey)> {
         let owner = self.owner;
         let tokens = SolanaToken::all().map(move |token| (Some(token), token.account_of(&owner)));
@@ -26,8 +23,8 @@ impl Watched {
     }
 }
 
-/// All or nothing. A foreign or invalid address fails the whole set, because
-/// silently dropping it would report a confident zero balance.
+/// Fails the whole set on one bad address, because dropping it would report a confident
+/// zero balance.
 pub(crate) fn resolve(addresses: &[WatchedAddress]) -> Result<Vec<Watched>, SolanaError> {
     let mut watched = Vec::with_capacity(addresses.len());
     for entry in addresses {

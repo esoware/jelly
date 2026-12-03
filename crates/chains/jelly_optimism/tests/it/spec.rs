@@ -58,8 +58,6 @@ fn the_params_carry_the_eip_155_chain_id_and_op_mainnets_figures() {
     assert_eq!(PARAMS.log_window_blocks, 10_000, "the OP Labs endpoint's cap");
 }
 
-/// Only each issuer's own deployment of a real world asset, never a bridged copy, and
-/// otherwise coins the wallet carries on another network or OP itself.
 #[test]
 fn the_tokens_are_issuer_deployments_with_no_bridged_real_world_asset() {
     assert_eq!(

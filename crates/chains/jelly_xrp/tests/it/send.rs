@@ -9,7 +9,7 @@ use super::common::{
 #[tokio::test]
 async fn send_max_leaves_the_live_base_and_owner_reserve() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let mut request = request();
     request.amount = SendAmount::Max;
     let quote = adapter.quote_fee(&request).await.unwrap();
@@ -25,13 +25,11 @@ async fn send_max_leaves_the_live_base_and_owner_reserve() {
     );
 }
 
-/// The normal level pays the open ledger's cost, and a custom fee only has to be
-/// enough to be queued for a later ledger.
 #[tokio::test]
 async fn a_custom_fee_is_paid_as_given_between_the_queue_minimum_and_the_ceiling() {
     let node = Node::new();
     node.state.lock().fee = String::from("12");
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let mut request = request();
     let quote = adapter.quote_fee(&request).await.unwrap();
     assert_eq!(quote.fee.base_units(), 12);
@@ -54,7 +52,7 @@ async fn a_custom_fee_is_paid_as_given_between_the_queue_minimum_and_the_ceiling
     request.fee = FeeSelection::Total { fee: Amount::from_base_units(10) };
     let quote = adapter.quote_fee(&request).await.unwrap();
     assert_eq!(quote.fee.base_units(), 10, "below the open ledger's cost it waits in the queue");
-    assert_eq!(quote.levels.first().map(|row| row.fee.base_units()), Some(12));
+    assert_eq!(quote.levels[0].fee.base_units(), 12);
     let tx = adapter.build_tx(&request).await.unwrap();
     assert_eq!(tx.preview.fee.base_units(), 10);
 }
@@ -64,7 +62,7 @@ async fn reserve_changes_are_read_not_hardcoded() {
     let node = Node::new();
     node.state.lock().reserve_base = 2_000_000;
     node.state.lock().reserve_inc = 500_000;
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let mut request = request();
     request.amount = SendAmount::Max;
     assert_eq!(
@@ -75,7 +73,7 @@ async fn reserve_changes_are_read_not_hardcoded() {
 
 #[tokio::test]
 async fn exact_payments_cannot_spend_the_reserve() {
-    let adapter = Node::new().adapter().await.unwrap();
+    let adapter = Node::new().adapter().await;
     let mut request = request();
     request.amount = SendAmount::Exact { value: Amount::from_base_units(8_600_000) };
     assert!(matches!(
@@ -88,7 +86,7 @@ async fn exact_payments_cannot_spend_the_reserve() {
 async fn activation_requires_the_live_base_reserve() {
     let node = Node::new();
     node.state.lock().recipient.is_funded = false;
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let mut request = request();
     request.amount = SendAmount::Exact { value: Amount::from_base_units(999_999) };
     assert_refused(
@@ -104,7 +102,7 @@ async fn activation_requires_the_live_base_reserve() {
 async fn required_tags_include_zero_and_are_visible_before_signing() {
     let node = Node::new();
     node.state.lock().recipient.flags = LSF_REQUIRE_DEST_TAG;
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     let mut request = request();
     assert_refused(
         &adapter.build_tx(&request).await.unwrap_err(),
@@ -123,7 +121,7 @@ async fn required_tags_include_zero_and_are_visible_before_signing() {
 
 #[tokio::test]
 async fn x_addresses_keep_tags_and_refuse_conflicts() {
-    let adapter = Node::new().adapter().await.unwrap();
+    let adapter = Node::new().adapter().await;
     let mut request = request();
     request.to = ENTRY.validate_address(&format!("xrpl:{RECIPIENT}?dt=123")).unwrap().into_value();
     request.destination_tag = Some(456);
@@ -143,7 +141,7 @@ async fn x_addresses_keep_tags_and_refuse_conflicts() {
 #[tokio::test]
 async fn disabled_master_keys_and_unauthorized_deposits_are_refused() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     node.state.lock().sender.flags = LSF_DISABLE_MASTER;
     assert_refused(
         &adapter.build_tx(&request()).await.unwrap_err(),
@@ -162,7 +160,7 @@ async fn disabled_master_keys_and_unauthorized_deposits_are_refused() {
 #[tokio::test]
 async fn unvalidated_accounts_and_excessive_or_malformed_fees_are_refused() {
     let node = Node::new();
-    let adapter = node.adapter().await.unwrap();
+    let adapter = node.adapter().await;
     node.state.lock().is_validated = false;
     assert!(matches!(adapter.build_tx(&request()).await.unwrap_err(), ChainError::Rpc(_)));
     node.state.lock().is_validated = true;
@@ -179,7 +177,7 @@ async fn unvalidated_accounts_and_excessive_or_malformed_fees_are_refused() {
 
 #[tokio::test]
 async fn one_account_cannot_build_two_competing_payments() {
-    let adapter = Node::new().adapter().await.unwrap();
+    let adapter = Node::new().adapter().await;
     let request = request();
     let (first, second) = tokio::join!(adapter.build_tx(&request), adapter.build_tx(&request));
     let (tx, refusal) = match (first, second) {

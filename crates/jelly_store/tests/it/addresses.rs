@@ -6,8 +6,8 @@ use crate::common;
 
 #[tokio::test]
 async fn every_key_source_survives_the_round_trip() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "sources").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "sources").await;
 
     let sources = [
         KeySource::Derived { path: DerivationPath::new("m/44'/60'/0'/0/2") },
@@ -27,8 +27,8 @@ async fn every_key_source_survives_the_round_trip() {
 
 #[tokio::test]
 async fn a_row_may_carry_an_index_or_none_at_all() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "indexes").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "indexes").await;
 
     let fixed = NewAddress {
         derivation_index: Some(9),
@@ -45,8 +45,8 @@ async fn a_row_may_carry_an_index_or_none_at_all() {
 
 #[tokio::test]
 async fn the_same_address_twice_in_one_wallet_already_exists() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "dupes").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "dupes").await;
     harness
         .store
         .insert_address(common::new_address(wallet.id, ChainId::Bitcoin, "bc1qsame"))
@@ -69,9 +69,9 @@ async fn the_same_address_twice_in_one_wallet_already_exists() {
 
 #[tokio::test]
 async fn the_same_address_under_two_wallets_is_two_rows() {
-    let harness = common::harness().await.unwrap();
-    let first = common::wallet(&harness.store, "first").await.unwrap();
-    let second = common::wallet(&harness.store, "second").await.unwrap();
+    let harness = common::harness().await;
+    let first = common::wallet(&harness.store, "first").await;
+    let second = common::wallet(&harness.store, "second").await;
 
     let mine = harness
         .store
@@ -94,7 +94,7 @@ async fn the_same_address_under_two_wallets_is_two_rows() {
 
 #[tokio::test]
 async fn an_address_under_a_wallet_that_is_not_there_is_refused() {
-    let harness = common::harness().await.unwrap();
+    let harness = common::harness().await;
     let error = harness
         .store
         .insert_address(common::new_address(404, ChainId::Bitcoin, "bc1qorphan"))
@@ -105,13 +105,11 @@ async fn an_address_under_a_wallet_that_is_not_there_is_refused() {
 
 #[tokio::test]
 async fn a_key_source_with_the_wrong_payload_cannot_reach_the_file() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "shape").await.unwrap();
-    let closed = harness.close().await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "shape").await;
+    let closed = harness.close().await;
     let connection = rusqlite::Connection::open(common::db_path(&closed.directory)).unwrap();
 
-    // The schema check keeps the discriminant and its detail columns consistent, so no
-    // read has to cope with a mismatch.
     let refused = connection
         .execute(
             "INSERT INTO addresses (wallet_id, chain, address, key_source, created_at) \
@@ -142,8 +140,8 @@ async fn a_key_source_with_the_wrong_payload_cannot_reach_the_file() {
 
 #[tokio::test]
 async fn listing_filters_by_chain() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "listing").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "listing").await;
     let bitcoin = harness
         .store
         .insert_address(common::new_address(wallet.id, ChainId::Bitcoin, "bc1qlisted"))
@@ -164,8 +162,8 @@ async fn listing_filters_by_chain() {
 
 #[tokio::test]
 async fn a_label_can_be_set_and_cleared() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "labels").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "labels").await;
     let row = harness
         .store
         .insert_address(common::new_address(wallet.id, ChainId::Bitcoin, "bc1qlabel"))
@@ -182,8 +180,8 @@ async fn a_label_can_be_set_and_cleared() {
 
 #[tokio::test]
 async fn deleting_an_address_reports_a_second_attempt_as_missing() {
-    let harness = common::harness().await.unwrap();
-    let wallet = common::wallet(&harness.store, "delete").await.unwrap();
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "delete").await;
     let row = harness
         .store
         .insert_address(common::new_address(wallet.id, ChainId::Bitcoin, "bc1qgone"))

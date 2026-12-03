@@ -4,11 +4,8 @@ use serde::Serialize;
 
 use crate::WalletEngine;
 
-/// One address's balance in one asset. The interface reads the address itself from its
-/// own record.
-///
-/// There's no write time, because each pass restates the balance, so its age is the
-/// chain's sync state.
+/// No write time, because each pass restates the balance and its age is the chain's sync
+/// state.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,8 +21,6 @@ impl From<BalanceRow> for BalanceRecord {
     }
 }
 
-/// One asset's total across the wallet. The interface reads its scale from the asset's
-/// metadata, as it does for a balance.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -1,10 +1,8 @@
-//! Turns the transactions of a wallet and its jetton wallets into history records.
+//! A bounce or a jetton excess arrives in a later transaction than its send, and rewrites
+//! the send's record instead of showing as a receipt.
 //!
-//! A send isn't over when its own transaction is: a bounceable Gram message can bounce
-//! back, and a jetton transfer returns an excess or a bounce under its query id, each in a
-//! later transaction. The send's record is rewritten with what came back, so a return
-//! never shows as a receipt of its own. A walk reads newest first, so [`Returns`] holds
-//! both the sends still waiting for a return and the returns read before their send.
+//! The walk reads newest first, so [`Returns`] holds sends awaiting a return and returns
+//! read before their send.
 
 use jelly_core::{Amount, AssetId, TokenId, TxDirection, TxId, TxOutcome, TxRecord};
 use serde::{Deserialize, Serialize};
@@ -16,18 +14,16 @@ use crate::error::TonError;
 use crate::jetton::{Body, INTERNAL_TRANSFER, TRANSFER, read_body};
 use crate::tx::{Inbound, Tx};
 
-/// A bounce or an excess lands seconds after its send. A send waits this long for its
-/// returns, and a return this long for its send, before history settles them.
+/// A bounce or an excess lands seconds after its send.
 const RETURN_WINDOW_SECONDS: u32 = 3600;
 
-/// The jetton wallet the owner holds under one registry master.
 #[derive(Debug)]
 pub(crate) struct Held {
     pub(crate) token: TokenId,
     pub(crate) wallet: TonAddress,
 }
 
-/// Part of the history cursor, so its field names are a stored format.
+/// Part of the stored history cursor, so the field names are a disk format.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Returns {
@@ -35,16 +31,14 @@ pub(crate) struct Returns {
     orphans: Vec<Orphan>,
 }
 
-/// A send as its record stands. One that awaits a return is kept until the return window
-/// passes, even once everything has come back, so a walk that reads a return again knows
-/// it isn't new.
+/// Kept for the whole return window, even once every part came back, so a reread return
+/// isn't counted as new.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Sent {
     txid: String,
     lt: u64,
     utime: u32,
-    /// The tip the send was first read at, which stands in for its height.
     height: u64,
     asset: AssetId,
     direction: TxDirection,
@@ -59,20 +53,16 @@ struct Sent {
 #[serde(deny_unknown_fields)]
 struct Await {
     part: Part,
-    /// The txid of the transaction that returned this part.
     returned_by: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Part {
-    /// A bounceable Gram message, which the account it paid may bounce.
     Bounce { to: String, value_nanogram: u64 },
-    /// A jetton transfer, which returns an excess or a bounce under its query id.
     Jetton { query_id: u64, amount: Amount },
 }
 
-/// A return the walk read before its send.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Orphan {
@@ -89,20 +79,22 @@ struct Orphan {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Back {
-    /// The Gram a jetton transfer didn't spend, which its last jetton wallet returns.
-    Excess { query_id: u64 },
-    /// A transfer the sender's own jetton wallet refused, bounced to the sender.
-    JettonBounce { query_id: u64 },
-    /// An `internal_transfer` the recipient's jetton wallet refused, bounced to the
-    /// sender's jetton wallet, which keeps the Gram it carried.
-    RecipientBounce { query_id: u64 },
-    /// A Gram message the account it paid bounced.
+    Excess {
+        query_id: u64,
+    },
+    /// The sender's own jetton wallet refused the transfer.
+    JettonBounce {
+        query_id: u64,
+    },
+    /// The recipient's jetton wallet refused the `internal_transfer`. The sender's jetton
+    /// wallet keeps the Gram it carried.
+    RecipientBounce {
+        query_id: u64,
+    },
     Bounce,
 }
 
 impl Back {
-    /// Whether the return reached the owner's own wallet, whose history holds the send,
-    /// rather than one of its jetton wallets.
     const fn is_wallet_return(self) -> bool {
         match self {
             Self::Excess { .. } | Self::JettonBounce { .. } | Self::Bounce => true,
@@ -112,7 +104,6 @@ impl Back {
 }
 
 impl Orphan {
-    /// Whether this returns `part`, which nothing has returned yet.
     fn is_return_of(&self, part: &Await) -> bool {
         part.returned_by.is_none()
             && match (self.back, &part.part) {
@@ -139,16 +130,13 @@ impl Sent {
         self.awaits.iter().any(|part| orphan.is_return_of(part))
     }
 
-    /// Rewrites the send with what `orphan` brought back, charging only the fees the send
-    /// actually lost.
     fn absorb(&mut self, orphan: &Orphan) -> Result<(), TonError> {
         let Self { awaits, amount, fee_nanogram, outcome, .. } = self;
         let part = awaits
             .iter_mut()
             .find(|part| orphan.is_return_of(part))
-            .ok_or(TonError::Internal("a return was absorbed by a send it does not claim"))?;
+            .expect("a send absorbs only a return it claims");
         part.returned_by = Some(orphan.txid.clone());
-        // What came back, net of the fee the return itself cost the wallet.
         let refund_nanogram = orphan.value_nanogram.saturating_sub(orphan.fee_nanogram);
         let lost_nanogram = orphan.fee_nanogram.saturating_sub(orphan.value_nanogram);
         match (&part.part, orphan.back) {
@@ -166,8 +154,7 @@ impl Sent {
             }
             (Part::Bounce { value_nanogram, .. }, Back::Bounce) => {
                 *amount = amount.saturating_sub(Amount::from(*value_nanogram));
-                // The bounced value is no longer paid out, and the part of it that didn't
-                // come back is a cost.
+                // The part of the bounced value that didn't come back is a cost.
                 *fee_nanogram = add_u64(
                     add_u64(*fee_nanogram, *value_nanogram)?.saturating_sub(refund_nanogram),
                     lost_nanogram,
@@ -177,11 +164,7 @@ impl Sent {
             | (
                 Part::Bounce { .. },
                 Back::Excess { .. } | Back::JettonBounce { .. } | Back::RecipientBounce { .. },
-            ) => {
-                return Err(TonError::Internal(
-                    "a return was absorbed by a send it does not claim",
-                ));
-            }
+            ) => unreachable!("a return claims only a part of its own kind"),
         }
         let is_bounce = !matches!(orphan.back, Back::Excess { .. });
         if is_bounce && amount.is_zero() {
@@ -191,7 +174,6 @@ impl Sent {
     }
 }
 
-/// One send's movement in one asset, before it becomes a record.
 #[derive(Debug, Default)]
 struct Movement {
     amount: u128,
@@ -200,23 +182,16 @@ struct Movement {
     awaits: Vec<Await>,
 }
 
-fn add_u128(left: u128, right: u128) -> Result<u128, TonError> {
-    left.checked_add(right).ok_or(TonError::Protocol)
-}
-
 fn add_u64(left: u64, right: u64) -> Result<u64, TonError> {
     left.checked_add(right).ok_or(TonError::Protocol)
 }
 
-/// Reads one owner's transactions into records.
 #[derive(Debug)]
 pub(crate) struct Reader<'a> {
     pub(crate) address_id: i64,
     pub(crate) owner: &'a TonAddress,
     pub(crate) held: &'a [Held],
     pub(crate) tip: u64,
-    /// The node's time, which decides whether a send is recent enough to see a return
-    /// the walk hasn't read yet.
     pub(crate) sync_utime: u32,
 }
 
@@ -225,7 +200,6 @@ impl Reader<'_> {
         self.held.iter().find(|held| held.wallet == *wallet).map(|held| held.token)
     }
 
-    /// The records one transaction of the owner's wallet adds or rewrites.
     pub(crate) fn wallet_tx(
         &self,
         tx: &Tx,
@@ -244,8 +218,7 @@ impl Reader<'_> {
                         Some(Back::JettonBounce { query_id })
                     }
                     (true, _) => Some(Back::Bounce),
-                    // A notification from one of the owner's jetton wallets is the
-                    // jetton's own movement, which that wallet's history records.
+                    // The jetton wallet's own history records this movement.
                     (false, Body::Notification) if self.held_token(from).is_some() => {
                         return Ok(records);
                     }
@@ -274,7 +247,6 @@ impl Reader<'_> {
         Ok(records)
     }
 
-    /// The records one transaction of the owner's jetton wallet adds or rewrites.
     pub(crate) fn jetton_tx(
         &self,
         tx: &Tx,
@@ -324,9 +296,7 @@ impl Reader<'_> {
         }
     }
 
-    /// Settles what's left after a complete walk of the owner's wallet. An unclaimed
-    /// wallet return has no send in the history, so it's a receipt after all, and
-    /// anything older than the window is dropped.
+    /// Call after a complete walk. A wallet return that no send claimed is a receipt after all.
     pub(crate) fn settle(&self, returns: &mut Returns) -> Result<Vec<TxRecord>, TonError> {
         let now = self.sync_utime;
         let records = returns
@@ -339,8 +309,8 @@ impl Reader<'_> {
         Ok(records)
     }
 
-    /// A wallet return more than a window newer than `utime` can't belong to any send the
-    /// walk has yet to read, so it settles as a receipt now and the cursor stays small.
+    /// A wallet return more than a window newer than `utime` has no unread send left, so it
+    /// settles as a receipt now.
     fn expire(&self, utime: u32, returns: &mut Returns) -> Result<Vec<TxRecord>, TonError> {
         let horizon = utime.saturating_add(RETURN_WINDOW_SECONDS);
         returns
@@ -412,7 +382,7 @@ impl Reader<'_> {
                     let orphan = returns.orphans.remove(index);
                     sent.absorb(&orphan)?;
                 } else {
-                    index = index.saturating_add(1);
+                    index += 1;
                 }
             }
             records.push(self.sent_record(&sent));
@@ -425,14 +395,11 @@ impl Reader<'_> {
         Ok(records)
     }
 
-    /// What one send moved in each asset. The transaction's own fee goes to the Gram
-    /// movement when the send moved Gram, and to its first jetton otherwise.
     fn movements(&self, tx: &Tx) -> Result<Vec<(AssetId, Movement)>, TonError> {
         let mut native = Movement::default();
         let mut jettons: Vec<(TokenId, Movement)> = Vec::new();
         for message in &tx.outbound {
             let transfer = match read_body(&message.body) {
-                // A transfer of no jettons moves only the Gram it carried.
                 Body::Transfer { query_id, amount, destination } if amount > 0 => {
                     self.held_token(&message.to).map(|token| (token, query_id, amount, destination))
                 }
@@ -447,11 +414,11 @@ impl Reader<'_> {
                 if !jettons.iter().any(|(held, _)| *held == token) {
                     jettons.push((token, Movement::default()));
                 }
-                let Some((_, movement)) = jettons.iter_mut().find(|(held, _)| *held == token)
-                else {
-                    return Err(TonError::Internal("a jetton movement went missing"));
-                };
-                movement.amount = add_u128(movement.amount, amount)?;
+                let (_, movement) = jettons
+                    .iter_mut()
+                    .find(|(held, _)| *held == token)
+                    .expect("the token has a movement");
+                movement.amount = movement.amount.checked_add(amount).ok_or(TonError::Protocol)?;
                 movement.fee_nanogram = add_u64(
                     movement.fee_nanogram,
                     add_u64(message.value_nanogram, message.fee_nanogram)?,
@@ -462,7 +429,7 @@ impl Reader<'_> {
                     returned_by: None,
                 });
             } else {
-                native.amount = add_u128(native.amount, u128::from(message.value_nanogram))?;
+                native.amount += u128::from(message.value_nanogram);
                 native.fee_nanogram = add_u64(native.fee_nanogram, message.fee_nanogram)?;
                 native.targets.push(message.to.clone());
                 if message.is_bounceable {
@@ -480,7 +447,8 @@ impl Reader<'_> {
         if !native.targets.is_empty() || jettons.is_empty() {
             native.fee_nanogram = add_u64(native.fee_nanogram, tx.fee_nanogram)?;
             movements.push((AssetId::Native(CHAIN), native));
-        } else if let Some((_, first)) = jettons.first_mut() {
+        } else {
+            let (_, first) = &mut jettons[0];
             first.fee_nanogram = add_u64(first.fee_nanogram, tx.fee_nanogram)?;
         }
         movements
@@ -505,7 +473,6 @@ impl Reader<'_> {
         record.build()
     }
 
-    /// A wallet return no send claimed, as the receipt it is.
     fn receipt(&self, orphan: &Orphan) -> Result<TxRecord, TonError> {
         let from = TonAddress::from_hex_str(&orphan.from).map_err(|_| TonError::Protocol)?;
         let direction =
@@ -523,7 +490,6 @@ impl Reader<'_> {
         .build())
     }
 
-    /// A transaction that is neither a send nor a return, netted into one Gram record.
     fn native(&self, tx: &Tx) -> Result<TxRecord, TonError> {
         let (incoming_nanogram, mut counterparty) = match tx.inbound {
             Inbound::Internal { ref from, value_nanogram, .. } => {
@@ -531,13 +497,10 @@ impl Reader<'_> {
             }
             Inbound::External | Inbound::None => (0, None),
         };
-        let mut outgoing_nanogram = 0u64;
+        let mut outgoing_nanogram = 0;
         let mut fee_nanogram = tx.fee_nanogram;
         for message in &tx.outbound {
             outgoing_nanogram = add_u64(outgoing_nanogram, message.value_nanogram)?;
-            // `total_fees` counts only the share of forwarding fees collected here. The
-            // rest travels in each message's `fwd_fee` and `ihr_fee`, and the account
-            // pays it too.
             fee_nanogram = add_u64(fee_nanogram, message.fee_nanogram)?;
         }
         if let [only] = tx.outbound.as_slice() {
@@ -546,15 +509,15 @@ impl Reader<'_> {
             counterparty = None;
         }
         let (mut direction, amount_nanogram) = if tx.phases.is_bounced {
-            // The bounce returned the inbound value less the fees it paid, so the
-            // account itself paid only the rest.
+            // The bounce returned the inbound value less its fees, so the account paid only
+            // the rest.
             fee_nanogram =
                 add_u64(fee_nanogram, outgoing_nanogram)?.saturating_sub(incoming_nanogram);
             (TxDirection::Incoming, 0)
         } else if outgoing_nanogram > incoming_nanogram {
-            (TxDirection::Outgoing, outgoing_nanogram.saturating_sub(incoming_nanogram))
+            (TxDirection::Outgoing, outgoing_nanogram - incoming_nanogram)
         } else {
-            (TxDirection::Incoming, incoming_nanogram.saturating_sub(outgoing_nanogram))
+            (TxDirection::Incoming, incoming_nanogram - outgoing_nanogram)
         };
         if counterparty.as_ref() == Some(self.owner) {
             direction = TxDirection::SelfTransfer;
@@ -597,11 +560,8 @@ mod tests {
     const NATIVE: AssetId = AssetId::Native(CHAIN);
     const USDT: AssetId = AssetId::Token(TokenId::UsdtJetton);
 
-    /// What a V5R1 wallet's send of four bounceable messages cost when all four bounced.
-    ///
-    /// It's charged its own fees, the forwarding of its four messages, and what the
-    /// bounces didn't bring back: 807689 + 4 * 44446 + 349443 - 104, where 104 is what
-    /// the four returns brought in above their own fees.
+    /// A V5R1 send of four messages that all bounced. Fees 807689, forwarding 4 * 44446, and
+    /// the 349443 sent, less the 104 the returns brought in above their own fees.
     const BOUNCED_SEND_FEE_NANOGRAM: u128 = 1_334_812;
 
     fn usdt(wallet: &str) -> [Held; 1] {
@@ -612,7 +572,6 @@ mod tests {
         Reader { address_id: 1, owner, held, tip: 100, sync_utime: 0 }
     }
 
-    /// Reads `rows` the way a walk of the owner's wallet does.
     fn walk(reader: &Reader<'_>, returns: &mut Returns, rows: &[AccountTx]) -> Vec<TxRecord> {
         let mut records = Vec::new();
         for row in rows {
@@ -656,9 +615,8 @@ mod tests {
 
     #[test]
     fn a_bounced_incoming_transfer_reads_as_a_failed_receipt_of_nothing() {
-        // A real mainnet transaction: a bounceable transfer of 86492 nanogram reached an
-        // undeployed account, its compute phase was skipped, and the bounce phase sent
-        // 19825 back to the sender, so the account kept nothing.
+        // On mainnet, a bounceable 86492 nanogram reached an undeployed account, which skipped
+        // compute and bounced 19825 back, keeping nothing.
         let row: AccountTx =
             serde_json::from_str(include_str!("../tests/fixtures/bounced.json")).unwrap();
         let owner = address("EQB61bsO2ekfVGrBkk8o8HWqoQkdbht3q2B9VywE4dnv-5Ko");
@@ -678,8 +636,7 @@ mod tests {
 
     #[test]
     fn an_external_send_of_a_zero_value_message_reads_as_a_success() {
-        // A real mainnet V5R1 transaction whose action phase succeeded and created one
-        // internal message carrying no value.
+        // A mainnet V5R1 send whose one internal message carries no value.
         let row: AccountTx =
             serde_json::from_str(include_str!("../tests/fixtures/zero_value.json")).unwrap();
         let owner = address("EQCapl10YPW2yGLt62420qxAZUBOxceNaj4PB-EUA8TzpXWj");
@@ -743,8 +700,8 @@ mod tests {
         let rows = rows(include_str!("../tests/fixtures/native_bounces.json"));
         let send = rows[4].read(&owner).unwrap();
         for (sync_utime, is_kept) in [
-            (send.utime.saturating_add(RETURN_WINDOW_SECONDS), true),
-            (send.utime.saturating_add(RETURN_WINDOW_SECONDS).saturating_add(1), false),
+            (send.utime + RETURN_WINDOW_SECONDS, true),
+            (send.utime + RETURN_WINDOW_SECONDS + 1, false),
         ] {
             let reader = Reader { sync_utime, ..reader(&owner, &[]) };
             let mut returns = Returns::default();
@@ -755,8 +712,8 @@ mod tests {
 
     #[test]
     fn a_jetton_send_is_charged_net_of_its_excess_and_its_bounce_fails_it() {
-        // A V4R2 wallet's USDT history: a 15.99 USDT transfer its jetton wallet refused
-        // and bounced, and a 0.75 USDT transfer that delivered and returned an excess.
+        // A V4R2 wallet's USDT history, with a 15.99 USDT transfer its jetton wallet bounced and
+        // a delivered 0.75 USDT transfer that returned an excess.
         let owner = address("0:6B0D3FA7A07B0C116C947436FB46CB269C1E9FC4BA113001BF72C060404041A5");
         let held = usdt("0:26052FDC85FD7FA37BD4B16827F52FB1575002991943217EAA6FD78B549C3CAD");
         let reader = reader(&owner, &held);
@@ -797,8 +754,8 @@ mod tests {
 
     #[test]
     fn notifications_and_excesses_of_registry_jettons_are_not_gram_receipts() {
-        // The wallet-core test wallet's mainnet history: USDT arriving with a notification,
-        // Gram funding, then two USDT transfers that each returned an excess.
+        // The wallet-core test wallet's mainnet history has USDT with a notification, Gram
+        // funding, then two USDT transfers that each returned an excess.
         let owner = address("UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_");
         let held = usdt("EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC");
         let reader = reader(&owner, &held);
@@ -865,8 +822,7 @@ mod tests {
 
     #[test]
     fn a_transfer_the_recipients_wallet_refused_fails_the_send_without_a_refund() {
-        // A wallet's 500000 USDT transfer whose recipient's jetton wallet bounced the
-        // internal_transfer back to the sender's jetton wallet, which keeps the Gram.
+        // A 500000 USDT transfer whose recipient's jetton wallet bounced the `internal_transfer`.
         let owner = address("0:BABFC7B073E63D5C072463E7E3CF069767847B8937C92AC80086A323E9BF58BA");
         let held = usdt("0:5192CD62508B80067FF41E3377DCC99CE4CE831B8723D44B91122605538A051D");
         let reader = reader(&owner, &held);
@@ -939,7 +895,7 @@ mod tests {
         let excess = rows[0].read(&owner).unwrap();
         assert!(reader.wallet_tx(&excess, &mut returns).unwrap().is_empty());
         let mut funding = rows[4].read(&owner).unwrap();
-        funding.utime = excess.utime.saturating_sub(RETURN_WINDOW_SECONDS.saturating_add(1));
+        funding.utime = excess.utime - RETURN_WINDOW_SECONDS - 1;
         let [receipt, _] = reader.wallet_tx(&funding, &mut returns).unwrap().try_into().unwrap();
         assert_eq!(
             (receipt.txid.value(), receipt.direction),

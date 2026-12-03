@@ -12,7 +12,7 @@ const PAYMENT_SAT: u64 = 100_000;
 async fn every_spendable_kind_signs_into_the_witness_or_script_the_network_expects() {
     for params in CHAINS {
         for &kind in params.script_kinds {
-            let (harness, wallet) = synced(Setup::on(&params), kind, &[FUNDING_SAT]).await.unwrap();
+            let (harness, wallet) = synced(Setup::on(&params), kind, &[FUNDING_SAT]).await;
             let unsigned = harness
                 .adapter
                 .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "2"))
@@ -21,34 +21,30 @@ async fn every_spendable_kind_signs_into_the_witness_or_script_the_network_expec
             let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
             assert_eq!(signed.chain(), params.chain);
 
-            let decoded = decode(signed.raw.as_bytes()).unwrap();
+            let decoded = decode(signed.raw.as_bytes());
             assert_eq!(decoded.compute_txid().to_string(), signed.txid.value(), "{kind:?}");
-            let input = decoded.input.first().expect("one input");
+            let input = &decoded.input[0];
             let raw = signed.raw.as_bytes();
             match kind {
                 ScriptKind::P2tr => {
                     assert_eq!(input.witness.len(), 1, "a key-path spend is one signature");
                     assert!(input.script_sig.is_empty());
-                    assert_eq!(raw.get(4..6), Some(&[0x00, 0x01][..]));
+                    assert_eq!(raw[4..6], [0x00, 0x01]);
                 }
                 ScriptKind::P2wpkh => {
                     assert_eq!(input.witness.len(), 2, "signature and public key");
                     assert!(input.script_sig.is_empty());
-                    assert_eq!(
-                        raw.get(4..6),
-                        Some(&[0x00, 0x01][..]),
-                        "the segwit marker and flag"
-                    );
+                    assert_eq!(raw[4..6], [0x00, 0x01], "the segwit marker and flag");
                 }
                 ScriptKind::P2shP2wpkh => {
                     assert_eq!(input.witness.len(), 2);
                     assert_eq!(input.script_sig.len(), 23, "the redeem script is pushed");
-                    assert_eq!(raw.get(4..6), Some(&[0x00, 0x01][..]));
+                    assert_eq!(raw[4..6], [0x00, 0x01]);
                 }
                 ScriptKind::P2pkh => {
                     assert!(input.witness.is_empty(), "a legacy input carries no witness");
                     assert!(!input.script_sig.is_empty());
-                    assert_ne!(raw.get(4..6), Some(&[0x00, 0x01][..]), "no segwit marker");
+                    assert_ne!(raw[4..6], [0x00, 0x01], "no segwit marker");
                 }
                 other @ (ScriptKind::TonV5r1 | ScriptKind::TonV4r2 | ScriptKind::TonV3r2) => {
                     panic!("{other} is no output script of {}", params.chain)
@@ -78,15 +74,14 @@ async fn every_spendable_kind_signs_into_the_witness_or_script_the_network_expec
 #[tokio::test]
 async fn a_key_that_does_not_control_the_address_is_refused() {
     for params in CHAINS {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         let unsigned = harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "2"))
             .await
             .unwrap();
 
-        let stranger = harness.key(kind_of(&params), 42).unwrap();
+        let stranger = harness.key(kind_of(&params), 42);
         let error = harness
             .adapter
             .sign_tx(&unsigned, &[stranger.material()])
@@ -101,8 +96,7 @@ async fn a_key_that_does_not_control_the_address_is_refused() {
 #[tokio::test]
 async fn a_payload_from_another_chain_or_from_nowhere_is_refused() {
     for (params, other) in [(BITCOIN, LITECOIN), (LITECOIN, BITCOIN)] {
-        let (harness, wallet) =
-            synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await.unwrap();
+        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         let unsigned = harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "2"))

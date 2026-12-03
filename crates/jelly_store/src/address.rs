@@ -10,13 +10,11 @@ use crate::wallet::WALLET;
 pub(crate) const ADDRESS: &str = "address";
 const UNIQUE_COLUMNS: &str = "wallet_id, chain, address";
 
-/// The `key_source` spelling of each [`KeySource`] variant. The schema's CHECK repeats
-/// them, and the tests check both.
+// The schema's CHECK on `key_source` repeats these.
 const DERIVED: &str = "derived";
 const IMPORTED: &str = "imported";
 const SUBADDRESS: &str = "subaddress";
 
-/// Every column `map` reads.
 macro_rules! columns {
     () => {
         "id, wallet_id, chain, address, key_source, derivation_path, vault_entry, \
@@ -38,8 +36,7 @@ statements! {
 
     GET = concat!("SELECT ", columns!(), " FROM addresses WHERE id = ?1");
 
-    /// The unique index on `(wallet_id, chain, address)` already carries this order, so
-    /// the query needs no sort.
+    /// The unique index on `(wallet_id, chain, address)` supplies this order.
     LIST =
         concat!(
             "SELECT ",
@@ -53,8 +50,7 @@ statements! {
 
     DELETE = "DELETE FROM addresses WHERE id = ?1";
 
-    /// Writes about an address are filed under the wallet and chain its row names, never
-    /// the caller's.
+    /// Writes take the wallet and chain from the address row, never from the caller.
     OWNER = "SELECT wallet_id, chain FROM addresses WHERE id = ?1";
 }
 
@@ -70,8 +66,6 @@ pub struct AddressRow {
     pub label: Option<String>,
 }
 
-/// `derivation_index` is the caller's own numbering. The engine takes it from the
-/// derivation path or the subaddress minor index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAddress {
     pub wallet_id: i64,
@@ -155,8 +149,6 @@ impl Writer<'_> {
     pub(crate) fn insert_address(&self, new: &NewAddress) -> Result<AddressRow, StoreError> {
         let NewAddress { wallet_id, chain, address, source, script_kind, derivation_index, label } =
             new;
-        // Each variant leaves the detail columns it doesn't own null, as the schema
-        // requires.
         let (discriminant, path, entry, major, minor) = match source {
             KeySource::Derived { path } => (DERIVED, Some(path.as_str()), None, None, None),
             KeySource::Imported { vault_entry } => {
@@ -209,8 +201,7 @@ impl Writer<'_> {
             .ok_or_else(|| StoreError::not_found(ADDRESS, address_id))
     }
 
-    /// The schema cascades the delete to the address's balances, transactions, and
-    /// cursors. An imported address's vault entry is the caller's to remove.
+    /// The caller removes an imported address's vault entry.
     pub(crate) fn delete_address(&self, address_id: i64) -> Result<(), StoreError> {
         let removed = sql::run(self.connection(), DELETE, params![address_id])?;
         if removed == 0 {

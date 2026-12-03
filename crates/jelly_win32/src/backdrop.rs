@@ -13,29 +13,23 @@ use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
 };
-use windows::core::{BOOL, Error as WindowsError, IInspectable, Interface as _, Ref};
+use windows::core::{BOOL, IInspectable, Interface as _, Ref};
 use windows_numerics::Vector2;
 
 use crate::error::Win32Error;
 
-/// Windows 11 reports major version 10 like Windows 10, which can't blur behind a window,
-/// so only its first build number tells the two apart.
+/// Windows 11 reports major version 10, so only the build number tells it from Windows 10.
 const FIRST_BACKDROP_BUILD: u32 = 22_000;
 
 pub fn is_backdrop_supported() -> bool {
     windows_version::OsVersion::current().build >= FIRST_BACKDROP_BUILD
 }
 
-/// A tint drawn behind the window's children, over a blur of the screen behind the window
-/// while the layer is blurred.
+/// The app draws this layer instead of using a system backdrop, so focus doesn't decide when
+/// it blurs.
 ///
-/// The window manager samples and blurs the screen itself, as it does for the Windows 11
-/// acrylic material, so the app never sees those pixels. The app draws this layer, not the
-/// window frame, so it decides what the page sits on while the frame's shadow and border
-/// still follow focus. The layer lasts as long as this value.
-///
-/// Create it and call its methods on the thread that owns the window, since Windows won't
-/// draw into a window from any other thread.
+/// Create and use it on the thread that owns the window. Windows won't draw into a window from
+/// another thread.
 #[derive(Debug)]
 pub struct BackdropLayer {
     blur_visual: SpriteVisual,
@@ -46,7 +40,6 @@ pub struct BackdropLayer {
 }
 
 impl BackdropLayer {
-    /// A solid layer paints the tint opaque with nothing under it.
     pub fn set_blurred(&self, is_blurred: bool) -> Result<(), Win32Error> {
         let tint_alpha = if is_blurred { self.tint.alpha } else { 0xff };
         self.blur_visual.SetIsVisible(is_blurred)?;
@@ -69,7 +62,6 @@ impl From<Tint> for Color {
     }
 }
 
-/// The layer starts out blurred.
 #[expect(unsafe_code, reason = "these Win32 calls have no safe wrapper")]
 pub fn attach_backdrop(
     window: &impl HasWindowHandle,
@@ -81,11 +73,11 @@ pub fn attach_backdrop(
     };
     let hwnd = HWND(without_provenance_mut(handle.hwnd.get().cast_unsigned()));
 
-    // The window manager samples the screen for a window only once it has opted in.
+    // A host backdrop brush draws nothing until the window opts in.
     let is_allowed = BOOL::from(true);
-    let attribute_bytes = u32::try_from(size_of::<BOOL>()).map_err(WindowsError::from)?;
-    // SAFETY: the pointer and size describe one BOOL that outlives the call, and
-    // `window_handle` is held, so `hwnd` is a live window for this call.
+    let attribute_bytes = u32::try_from(size_of::<BOOL>()).expect("a BOOL is 4 bytes");
+    // SAFETY: the pointer and size describe one live BOOL, and holding `window_handle` keeps
+    // `hwnd` valid.
     unsafe {
         DwmSetWindowAttribute(
             hwnd,
@@ -99,10 +91,9 @@ pub fn attach_backdrop(
     let queue_controller = if DispatcherQueue::GetForCurrentThread().is_ok() {
         None
     } else {
-        let options_bytes =
-            u32::try_from(size_of::<DispatcherQueueOptions>()).map_err(WindowsError::from)?;
         let options = DispatcherQueueOptions {
-            dwSize: options_bytes,
+            dwSize: u32::try_from(size_of::<DispatcherQueueOptions>())
+                .expect("the options are 12 bytes"),
             threadType: DQTYPE_THREAD_CURRENT,
             apartmentType: DQTAT_COM_NONE,
         };
@@ -126,7 +117,7 @@ pub fn attach_backdrop(
 
     let interop: ICompositorDesktopInterop = compositor.cast()?;
     let is_topmost = false;
-    // SAFETY: `window_handle` is held, so `hwnd` is a live window for this call.
+    // SAFETY: holding `window_handle` keeps `hwnd` valid.
     let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, is_topmost) }?;
     target.SetRoot(&root)?;
     let layer = BackdropLayer {
@@ -140,8 +131,7 @@ pub fn attach_backdrop(
     Ok(layer)
 }
 
-/// A subscription to the transparency effects switch in Windows settings, which battery
-/// saver also turns off. Dropping it ends the subscription.
+/// Battery saver also turns the transparency effects switch off.
 #[derive(Debug)]
 pub struct EffectsWatch {
     settings: UISettings,
@@ -154,8 +144,7 @@ impl Drop for EffectsWatch {
     }
 }
 
-/// Reports whether transparency effects are on now, and calls `on_change` from a system
-/// thread each time the switch moves.
+/// Returns whether effects are on now, and calls `on_change` from a system thread.
 pub fn watch_effects(
     on_change: impl Fn(bool) + Send + 'static,
 ) -> Result<(bool, EffectsWatch), Win32Error> {

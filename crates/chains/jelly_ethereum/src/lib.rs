@@ -1,5 +1,3 @@
-//! Ethereum mainnet.
-
 #![deny(clippy::float_arithmetic)]
 mod ethereum;
 

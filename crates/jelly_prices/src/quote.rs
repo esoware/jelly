@@ -1,6 +1,3 @@
-//! Kraken's Ticker endpoint, `GET /0/public/Ticker?pair=...`, which asks for every
-//! ticker and every rate in one request.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use jelly_core::FiatCurrency;
@@ -11,8 +8,6 @@ use crate::kraken::{self, Listed, Pair, RatePair};
 use crate::price::{Price, QuoteRejection};
 use crate::ticker::Ticker;
 
-/// One HTTP GET to the provider, and the tickers and rates its answer must
-/// account for.
 #[derive(Debug)]
 pub struct QuoteRequest {
     url: String,
@@ -21,14 +16,11 @@ pub struct QuoteRequest {
 }
 
 impl QuoteRequest {
-    /// One pair entry is a few hundred bytes and a request asks for at most one
-    /// pair per [`Ticker`] and one per [`FiatCurrency`].
+    /// Kraken's entry for one pair is a few hundred bytes.
     pub(crate) const MAX_BYTES: usize = 65_536;
 
-    /// A single request that prices all of `tickers`, or `None` when there are none.
-    ///
-    /// It asks for the dollar's rate in every currency the wallet can show, not just the
-    /// one it shows, so the request says nothing about the user.
+    /// Asks every rate, not just the shown currency's, so the request reveals nothing
+    /// about the user.
     pub(crate) fn for_tickers(tickers: &BTreeSet<Ticker>) -> Option<Self> {
         if tickers.is_empty() {
             return None;
@@ -41,14 +33,10 @@ impl QuoteRequest {
         Some(Self { url, tickers: tickers.iter().copied().collect(), rate_pairs })
     }
 
-    /// What this request is expected to price. Every one of them appears in the
-    /// decoded [`Quotes`], accepted or rejected.
     pub(crate) fn tickers(&self) -> &[Ticker] {
         &self.tickers
     }
 
-    /// The currencies this request asks a rate for, each of which appears in the
-    /// decoded [`Quotes`] the same way.
     #[cfg(test)]
     pub(crate) fn currencies(&self) -> Vec<FiatCurrency> {
         self.rate_pairs.iter().map(|rate| rate.currency).collect()
@@ -58,8 +46,6 @@ impl QuoteRequest {
         &self.url
     }
 
-    /// A decode error or a refusal rejects the whole body. A single ticker that fails goes
-    /// in `Quotes::rejected`, and a single rate in `Quotes::unrated`.
     pub(crate) fn decode(&self, body: &str) -> Result<Quotes, PriceError> {
         let result = kraken::result::<Entry>(body)?;
         let mut quotes = Quotes::default();
@@ -86,8 +72,6 @@ struct Entry {
     c: Vec<String>,
 }
 
-/// The pair's last trade as the number the book holds: a ticker's dollar price,
-/// or how many units of a currency one dollar buys.
 fn last_trade(result: &BTreeMap<String, Entry>, pair: Pair) -> Result<Price, QuoteRejection> {
     let last = pair.find(result).and_then(|entry| entry.c.first()).ok_or(QuoteRejection::Absent)?;
     let quoted = Price::quote(last)?;
@@ -103,31 +87,24 @@ pub(crate) struct Quote {
     pub(crate) usd: Price,
 }
 
-/// One ticker the provider was asked for and didn't usably answer.
 #[derive(Debug)]
 pub(crate) struct RejectedQuote {
     pub(crate) ticker: Ticker,
     pub(crate) reason: QuoteRejection,
 }
 
-/// How many units of a currency one US dollar buys.
 #[derive(Debug)]
 pub(crate) struct Rate {
     pub(crate) currency: FiatCurrency,
     pub(crate) per_dollar: Price,
 }
 
-/// One currency the provider was asked a rate for and didn't usably answer.
 #[derive(Debug)]
 pub(crate) struct RejectedRate {
     pub(crate) currency: FiatCurrency,
     pub(crate) reason: QuoteRejection,
 }
 
-/// What one answered request yielded, in request order. Empty when nothing was answered.
-///
-/// `accepted` and `rejected` together name each ticker an answered request asked for
-/// exactly once, and `rates` and `unrated` each currency.
 #[derive(Debug, Default)]
 pub(crate) struct Quotes {
     pub(crate) accepted: Vec<Quote>,
@@ -141,27 +118,22 @@ mod tests {
     use super::*;
     use crate::fixtures::{kraken_key, kraken_rate_key, planned, rated_currencies};
 
-    /// One recorded body and what the decoder must make of it.
     #[derive(Debug, Deserialize)]
     struct DecodeCase {
         name: String,
-        /// Ticker codes the request asks for.
         tickers: Vec<String>,
         body: String,
-        /// Ticker code to expected price, in base units.
+        /// In base units.
         #[serde(default)]
         accepted: BTreeMap<String, String>,
-        /// Ticker code to expected rejection.
         #[serde(default)]
         rejected: BTreeMap<String, String>,
-        /// Currency code to expected units per dollar, in base units.
+        /// Units per dollar, in base units.
         #[serde(default)]
         rates: BTreeMap<String, String>,
-        /// Currency code to expected rejection. Every currency neither here nor in
-        /// `rates` is expected to be absent.
+        /// A currency in neither this nor `rates` is expected to be absent.
         #[serde(default)]
         unrated: BTreeMap<String, String>,
-        /// Set when the whole body is unusable.
         #[serde(default)]
         error: Option<String>,
     }
@@ -216,7 +188,6 @@ mod tests {
             let found = quotes.accepted.iter().find(|quote| quote.ticker.coin().symbol() == code);
             match found {
                 None => panic!("{}: {code} was not priced", case.name),
-                // Display is base units, which is the wire form the fixture records.
                 Some(quote) => {
                     assert_eq!(quote.usd.to_string(), *expected, "{}: {code}", case.name);
                 }
@@ -238,7 +209,7 @@ mod tests {
             let accepted = quotes.accepted.iter().filter(|quote| quote.ticker == ticker).count();
             let rejected = quotes.rejected.iter().filter(|quote| quote.ticker == ticker).count();
             assert_eq!(
-                accepted.saturating_add(rejected),
+                accepted + rejected,
                 1,
                 "{}: {ticker:?} was accounted for twice or not at all",
                 case.name
@@ -266,7 +237,7 @@ mod tests {
                 .map(|rate| rate.reason)
                 .collect();
             assert_eq!(
-                rates.saturating_add(declined.len()),
+                rates + declined.len(),
                 1,
                 "{}: {code} was accounted for twice or not at all",
                 case.name

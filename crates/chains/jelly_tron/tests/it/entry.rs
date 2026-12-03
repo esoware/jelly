@@ -13,10 +13,9 @@ use zeroize::Zeroizing;
 
 const VECTORS_JSON: &str = include_str!("../vectors/addresses.json");
 
-/// The first address of the test seed at the default path.
 const ADDRESS: &str = "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH";
 
-/// The `MetaMask` default key of the test seed and its published Ethereum address.
+/// The test seed's `MetaMask` default key and its published Ethereum address.
 const ETHEREUM_SECRET: &str = "1ab42cc412b618bdea3a599e3c9bae199ebf030895b039e9db1e30dafb12b727";
 const ETHEREUM_ADDRESS: &str = "9858effd232b4033e47d90003d41ec34ecaeda94";
 
@@ -54,38 +53,38 @@ struct Keystore {
     pbkdf2: String,
 }
 
-fn vectors() -> serde_json::Result<Vectors> {
-    serde_json::from_str(VECTORS_JSON)
+fn vectors() -> Vectors {
+    serde_json::from_str(VECTORS_JSON).expect("the vector file parses")
 }
 
-fn default_path(index: u32) -> Result<Bip32Path, KeyError> {
-    PathTemplate::parse(SPEC.default_path)?.path_at(index)
+fn default_path(index: u32) -> Bip32Path {
+    PathTemplate::parse(SPEC.default_path).path_at(index).expect("the default path")
 }
 
-fn derived(path: &Bip32Path) -> Result<KeyMaterial, KeyError> {
-    test_seed().key_material_at(SPEC.key_kind, path)
+fn derived(path: &Bip32Path) -> KeyMaterial {
+    test_seed().key_material_at(SPEC.key_kind, path).expect("a derived key")
 }
 
-fn address_of(material: &KeyMaterial) -> Result<String, KeyError> {
-    ENTRY.address(material, None)
+fn address_of(material: &KeyMaterial) -> String {
+    ENTRY.address(material, None).expect("a tron address")
 }
 
-fn imported_address(input: &str) -> Result<String, KeyError> {
-    address_of(&ENTRY.import_key(input, None)?.material)
+fn imported_address(input: &str) -> String {
+    address_of(&ENTRY.import_key(input, None).expect("an importable key").material)
 }
 
-/// The TRON spelling of an EVM address, encoded by `bs58`, not by the code under test.
-fn tron_of_evm(evm_hex: &str) -> Result<String, hex::FromHexError> {
+/// Encoded by `bs58`, not by the code under test.
+fn tron_of_evm(evm_hex: &str) -> String {
     let mut body = vec![0x41];
-    body.extend(hex::decode(evm_hex)?);
-    Ok(bs58::encode(body).with_check().into_string())
+    body.extend(hex::decode(evm_hex).expect("a hex address"));
+    bs58::encode(body).with_check().into_string()
 }
 
 #[test]
 fn each_derived_vector_path_gives_its_recorded_address() {
-    for row in &vectors().unwrap().derived {
+    for row in &vectors().derived {
         assert_eq!(
-            address_of(&derived(&parse_path(&row.path).unwrap()).unwrap()).unwrap(),
+            address_of(&derived(&parse_path(&row.path).unwrap())),
             row.address,
             "{}",
             row.path
@@ -95,31 +94,27 @@ fn each_derived_vector_path_gives_its_recorded_address() {
 
 #[test]
 fn each_raw_vector_key_gives_and_imports_to_its_recorded_address() {
-    for row in &vectors().unwrap().raw {
+    for row in &vectors().raw {
         let bytes = hex::decode(&row.secret).expect("the vector secret is hex");
         let material = KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(bytes));
-        assert_eq!(address_of(&material).unwrap(), row.address);
-        assert_eq!(imported_address(&row.secret).unwrap(), row.address);
+        assert_eq!(address_of(&material), row.address);
+        assert_eq!(imported_address(&row.secret), row.address);
     }
 }
 
 #[test]
 fn the_default_path_family_derives_the_documented_addresses() {
-    assert_eq!(default_path(0).unwrap(), parse_path("m/44'/195'/0'/0/0").unwrap());
-    assert_eq!(address_of(&derived(&default_path(0).unwrap()).unwrap()).unwrap(), ADDRESS);
-    assert_eq!(
-        address_of(&derived(&default_path(1).unwrap()).unwrap()).unwrap(),
-        "TSeJkUh4Qv67VNFwY8LaAxERygNdy6NQZK"
-    );
+    assert_eq!(default_path(0), parse_path("m/44'/195'/0'/0/0").unwrap());
+    assert_eq!(address_of(&derived(&default_path(0))), ADDRESS);
+    assert_eq!(address_of(&derived(&default_path(1))), "TSeJkUh4Qv67VNFwY8LaAxERygNdy6NQZK");
 }
 
 #[test]
 fn valid_addresses_canonicalise_to_themselves() {
-    for case in &vectors().unwrap().valid {
+    for case in &vectors().valid {
         let address = ENTRY.validate_address(case).expect("validate");
         assert_eq!(address.value(), case);
         assert_eq!(address.chain(), ChainId::Tron);
-        // Surrounding whitespace is the caller's paste, not part of the value.
         let padded = format!("  {case}  ");
         assert_eq!(ENTRY.validate_address(&padded).expect("validate").value(), case);
     }
@@ -127,7 +122,7 @@ fn valid_addresses_canonicalise_to_themselves() {
 
 #[test]
 fn invalid_addresses_are_refused() {
-    for case in &vectors().unwrap().invalid {
+    for case in &vectors().invalid {
         assert!(ENTRY.validate_address(&case.address).is_err(), "{}", case.address);
     }
     for blank in ["", "   "] {
@@ -187,21 +182,18 @@ fn tron_addresses_have_no_script() {
         Err(KeyError::ScriptNotApplicable { chain: ChainId::Tron })
     ));
     assert!(matches!(
-        ENTRY.address(&derived(&default_path(0).unwrap()).unwrap(), Some(ScriptKind::P2pkh)),
+        ENTRY.address(&derived(&default_path(0)), Some(ScriptKind::P2pkh)),
         Err(KeyError::ScriptNotApplicable { chain: ChainId::Tron })
     ));
 }
 
 #[test]
 fn a_tron_address_is_the_ethereum_address_behind_its_prefix() {
-    assert_eq!(imported_address(ETHEREUM_SECRET).unwrap(), tron_of_evm(ETHEREUM_ADDRESS).unwrap());
-    assert_eq!(
-        imported_address(&format!("0x{ETHEREUM_SECRET}")).unwrap(),
-        tron_of_evm(ETHEREUM_ADDRESS).unwrap()
-    );
-    let ethereum = derived(&parse_path("m/44'/60'/0'/0/0").unwrap()).unwrap();
+    assert_eq!(imported_address(ETHEREUM_SECRET), tron_of_evm(ETHEREUM_ADDRESS));
+    assert_eq!(imported_address(&format!("0x{ETHEREUM_SECRET}")), tron_of_evm(ETHEREUM_ADDRESS));
+    let ethereum = derived(&parse_path("m/44'/60'/0'/0/0").unwrap());
     assert_eq!(ethereum.with_bytes(|bytes| hex::encode(bytes)), ETHEREUM_SECRET);
-    assert_eq!(address_of(&ethereum).unwrap(), tron_of_evm(ETHEREUM_ADDRESS).unwrap());
+    assert_eq!(address_of(&ethereum), tron_of_evm(ETHEREUM_ADDRESS));
 }
 
 #[test]
@@ -217,13 +209,13 @@ fn a_key_of_another_kind_has_no_tron_address() {
 fn a_generated_key_has_a_valid_address() {
     let material = generate_key(KeyKind::Secp256k1).expect("generate");
     assert_eq!(material.kind(), SPEC.key_kind);
-    let address = address_of(&material).unwrap();
+    let address = address_of(&material);
     assert_eq!(ENTRY.validate_address(&address).expect("validate").value(), address);
 }
 
 #[test]
 fn derived_key_material_is_the_spec_kind() {
-    let material = derived(&default_path(0).unwrap()).unwrap();
+    let material = derived(&default_path(0));
     assert_eq!(material.kind(), KeyKind::Secp256k1);
     assert_eq!(material.len(), 32);
     assert!(format!("{material:?}").contains("redacted"));
@@ -232,10 +224,10 @@ fn derived_key_material_is_the_spec_kind() {
 #[test]
 fn exported_keys_are_bare_hex_and_reimport_to_the_same_address() {
     for index in 0..3 {
-        let material = derived(&default_path(index).unwrap()).unwrap();
+        let material = derived(&default_path(index));
         let exported = ENTRY.export_key(&material).expect("export");
         assert_eq!(exported.as_str(), material.with_bytes(|bytes| hex::encode(bytes)));
-        assert_eq!(imported_address(&exported).unwrap(), address_of(&material).unwrap(), "{index}");
+        assert_eq!(imported_address(&exported), address_of(&material), "{index}");
         assert_eq!(ENTRY.recognize_key(&exported), Some("32-byte hex key"));
     }
 }
@@ -249,7 +241,7 @@ fn a_hex_scalar_outside_the_curve_order_is_refused() {
 
 #[test]
 fn a_keystore_document_asks_for_its_password_and_then_imports() {
-    let suite = vectors().unwrap().keystore;
+    let suite = vectors().keystore;
     assert_eq!(ENTRY.recognize_key(&suite.pbkdf2), Some("keystore file"));
     assert!(matches!(ENTRY.import_key(&suite.pbkdf2, None), Err(KeyError::PasswordRequired)));
     assert!(matches!(
@@ -260,12 +252,10 @@ fn a_keystore_document_asks_for_its_password_and_then_imports() {
     let password = SecretText::new(suite.password.clone());
     let imported = ENTRY.import_key(&suite.pbkdf2, Some(&password)).expect("import");
     assert_eq!(imported.named_script, None);
-    assert_eq!(address_of(&imported.material).unwrap(), tron_of_evm(&suite.evm_address).unwrap());
+    assert_eq!(address_of(&imported.material), tron_of_evm(&suite.evm_address));
     assert_eq!(ENTRY.export_key(&imported.material).expect("export").as_str(), suite.secret);
 }
 
-/// Another chain's key or a phrase isn't a TRON key. The chain table says what it is
-/// instead.
 #[test]
 fn keys_in_other_encodings_are_not_recognized() {
     for input in [
@@ -283,7 +273,7 @@ fn keys_in_other_encodings_are_not_recognized() {
 
 #[test]
 fn tron_has_no_subaddresses() {
-    let material = derived(&default_path(0).unwrap()).unwrap();
+    let material = derived(&default_path(0));
     assert!(matches!(
         ENTRY.subaddress(&material, 0, 1),
         Err(KeyError::NoSubaddresses { chain: ChainId::Tron })
@@ -329,7 +319,7 @@ fn a_rejected_address_or_key_never_appears_in_its_error() {
 
 #[test]
 fn a_rejected_keystore_never_leaks_its_password() {
-    let suite = vectors().unwrap().keystore;
+    let suite = vectors().keystore;
     let password = SecretText::new(String::from("zzzzwrongpassword"));
     let refused = ENTRY.import_key(&suite.pbkdf2, Some(&password)).expect_err("wrong password");
     assert_redacted("import_key", "zzzzwrongpassword", &refused);

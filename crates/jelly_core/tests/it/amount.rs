@@ -2,8 +2,8 @@ use jelly_core::{Amount, DecimalError, FeeRate};
 use proptest::{prelude::*, test_runner::RngSeed};
 use serde::Deserialize;
 
-const U64_MAX: u128 = 18_446_744_073_709_551_615;
-const U64_MAX_PLUS_ONE: u128 = 18_446_744_073_709_551_616;
+const U64_MAX: u128 = u64::MAX as u128;
+const U64_MAX_PLUS_ONE: u128 = U64_MAX + 1;
 
 const PROPERTY_SEED: u64 = 20_261_021;
 
@@ -64,7 +64,6 @@ impl ExpectedError {
     }
 }
 
-#[expect(clippy::expect_used, reason = "test helper")]
 fn vectors() -> Vectors {
     serde_json::from_str(VECTORS_JSON).expect("the vector file parses")
 }
@@ -169,11 +168,6 @@ mod arithmetic {
     }
 
     #[test]
-    fn saturating_add_stops_at_the_maximum() {
-        assert_eq!(Amount::MAX.saturating_add(Amount::from_base_units(1)), Amount::MAX);
-    }
-
-    #[test]
     fn checked_sum_starts_at_zero_and_reports_overflow() {
         let total = Amount::checked_sum([
             Amount::from_base_units(1),
@@ -198,7 +192,7 @@ mod non_ascii {
 
     #[test]
     fn a_non_ascii_digit_is_rejected_where_it_stands() {
-        // U+0660 ARABIC-INDIC DIGIT ZERO, built without a non-ASCII literal.
+        // U+0660 ARABIC-INDIC DIGIT ZERO.
         let digit = char::from_u32(0x0660).expect("valid scalar");
         let text = format!("1{digit}");
         assert_eq!(Amount::parse(&text, 8), Err(DecimalError::InvalidDigit { position: 1 }));

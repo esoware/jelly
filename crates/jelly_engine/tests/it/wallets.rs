@@ -17,8 +17,8 @@ use crate::common::{OTHER_PASSWORD, PASSWORD, harness, harness_in, harness_with_
 
 #[tokio::test]
 async fn a_new_seed_wallet_opens_and_reopens() {
-    let harness = harness().await.unwrap();
-    let created = harness.seed_wallet("first").await.unwrap();
+    let harness = harness().await;
+    let created = harness.seed_wallet("first").await;
     assert_eq!(created.phrase.split_whitespace().count(), 12);
     assert_eq!(created.wallet.color, WalletColor::default());
     assert!(harness.engine.lock_state_now().is_unlocked());
@@ -42,7 +42,7 @@ async fn a_new_seed_wallet_opens_and_reopens() {
 
 #[tokio::test]
 async fn wallet_colors_survive_every_creation_flow_an_edit_and_restart() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     let seed_color = WalletColor::parse("#a855f7").unwrap();
     let restored_color = WalletColor::parse("#ff0000").unwrap();
     let edited_color = WalletColor::parse("#22c55e").unwrap();
@@ -74,8 +74,8 @@ async fn wallet_colors_survive_every_creation_flow_an_edit_and_restart() {
     let edited = WalletRecord { name: "edited".to_owned(), color: edited_color, ..restored };
 
     let keystore = Arc::clone(&harness.keystore);
-    let scratch = harness.shut_down().await.unwrap();
-    let harness = harness_in(test_util::config(), scratch, keystore).await.unwrap();
+    let scratch = harness.shut_down().await;
+    let harness = harness_in(test_util::config(), scratch, keystore).await;
     assert_eq!(harness.engine.list_wallets().await.unwrap(), vec![seed.wallet, edited.clone()]);
     let reopened = harness.engine.unlock_wallet(edited.id, secret(PASSWORD), None).await.unwrap();
     assert_eq!(reopened, edited);
@@ -83,8 +83,8 @@ async fn wallet_colors_survive_every_creation_flow_an_edit_and_restart() {
 
 #[tokio::test]
 async fn debug_of_a_created_wallet_leaves_out_its_phrase() {
-    let harness = harness().await.unwrap();
-    let created = harness.seed_wallet("printed").await.unwrap();
+    let harness = harness().await;
+    let created = harness.seed_wallet("printed").await;
     let rendered = format!("{created:?}");
     let words: Vec<&str> = created.phrase.split_whitespace().collect();
     assert!(!rendered.contains(&words.join(" ")), "the seed phrase reached a debug rendering");
@@ -92,8 +92,8 @@ async fn debug_of_a_created_wallet_leaves_out_its_phrase() {
 
 #[tokio::test]
 async fn a_wrong_password_does_not_open_a_wallet() {
-    let harness = harness().await.unwrap();
-    let created = harness.seed_wallet("first").await.unwrap();
+    let harness = harness().await;
+    let created = harness.seed_wallet("first").await;
     harness.engine.lock_wallet().await;
 
     let refused =
@@ -104,7 +104,7 @@ async fn a_wrong_password_does_not_open_a_wallet() {
 
 #[tokio::test]
 async fn a_one_character_password_is_accepted() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     let created = harness
         .engine
         .create_seed_wallet(
@@ -123,8 +123,8 @@ async fn a_one_character_password_is_accepted() {
 
 #[tokio::test]
 async fn an_imported_phrase_reproduces_the_same_wallet() {
-    let harness = harness().await.unwrap();
-    let created = harness.seed_wallet("source").await.unwrap();
+    let harness = harness().await;
+    let created = harness.seed_wallet("source").await;
     let phrase = created.phrase.to_string();
     let first = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     harness.engine.lock_wallet().await;
@@ -147,8 +147,8 @@ async fn an_imported_phrase_reproduces_the_same_wallet() {
 
 #[tokio::test]
 async fn editing_the_open_wallet_updates_the_lock_state() {
-    let harness = harness().await.unwrap();
-    let created = harness.seed_wallet("before").await.unwrap();
+    let harness = harness().await;
+    let created = harness.seed_wallet("before").await;
     harness.engine.update_wallet(created.wallet.id, "after", created.wallet.color).await.unwrap();
     assert_eq!(
         harness.engine.lock_state_now(),
@@ -158,8 +158,8 @@ async fn editing_the_open_wallet_updates_the_lock_state() {
 
 #[tokio::test]
 async fn editing_only_the_color_announces_no_lock_change() {
-    let harness = harness().await.unwrap();
-    let created = harness.seed_wallet("open").await.unwrap();
+    let harness = harness().await;
+    let created = harness.seed_wallet("open").await;
     let states = harness.engine.lock_state();
     let color = WalletColor::parse("#22c55e").unwrap();
     harness.engine.update_wallet(created.wallet.id, "open", color).await.unwrap();
@@ -168,10 +168,10 @@ async fn editing_only_the_color_announces_no_lock_change() {
 
 #[tokio::test]
 async fn editing_another_wallet_leaves_the_open_one_alone() {
-    let harness = harness().await.unwrap();
-    let other = harness.seed_wallet("other").await.unwrap();
+    let harness = harness().await;
+    let other = harness.seed_wallet("other").await;
     harness.engine.lock_wallet().await;
-    let open = harness.seed_wallet("open").await.unwrap();
+    let open = harness.seed_wallet("open").await;
 
     harness.engine.update_wallet(other.wallet.id, "renamed", other.wallet.color).await.unwrap();
     assert_eq!(
@@ -182,7 +182,7 @@ async fn editing_another_wallet_leaves_the_open_one_alone() {
 
 #[tokio::test]
 async fn a_wallet_name_is_trimmed_and_never_blank() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     let refused = harness
         .engine
         .create_seed_wallet(
@@ -195,7 +195,7 @@ async fn a_wallet_name_is_trimmed_and_never_blank() {
         .await;
     assert!(matches!(refused, Err(CoreError::InvalidInput { field: "name", .. })), "{refused:?}");
 
-    let created = harness.seed_wallet(" padded ").await.unwrap();
+    let created = harness.seed_wallet(" padded ").await;
     assert_eq!(created.wallet.name, "padded");
     let refused =
         harness.engine.update_wallet(created.wallet.id, " ", WalletColor::default()).await;
@@ -204,34 +204,31 @@ async fn a_wallet_name_is_trimmed_and_never_blank() {
 }
 
 #[tokio::test]
-async fn deleting_needs_the_name_and_the_password() {
-    let harness = harness().await.unwrap();
-    let created = harness.seed_wallet("doomed").await.unwrap();
+async fn deleting_the_open_wallet_needs_its_name_and_locks_it() {
+    let harness = harness().await;
+    let created = harness.seed_wallet("doomed").await;
     let id = created.wallet.id;
 
-    let refused = harness.engine.delete_wallet(id, secret(PASSWORD), "wrong").await;
+    let refused = harness.engine.delete_wallet(id, "wrong").await;
     assert!(matches!(refused, Err(CoreError::ConfirmationRequired { .. })), "{refused:?}");
+    assert!(harness.engine.lock_state_now().is_unlocked());
 
-    let refused = harness.engine.delete_wallet(id, secret(OTHER_PASSWORD), "doomed").await;
-    assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
-    assert_eq!(harness.engine.list_wallets().await.unwrap().len(), 1);
-
-    harness.engine.delete_wallet(id, secret(PASSWORD), "doomed").await.unwrap();
+    harness.engine.delete_wallet(id, "doomed").await.unwrap();
     assert!(harness.engine.list_wallets().await.unwrap().is_empty());
     assert!(!harness.engine.lock_state_now().is_unlocked());
+    assert!(!test_util::vault_path(harness.scratch.path(), id).exists());
+    assert!(!harness.keystore.contains(&id.to_string()));
 }
 
 #[tokio::test]
 async fn a_closed_wallet_is_deleted_without_touching_the_session() {
-    let harness = harness().await.unwrap();
-    let doomed = harness.seed_wallet("doomed").await.unwrap();
+    let harness = harness().await;
+    let doomed = harness.seed_wallet("doomed").await;
     harness.engine.lock_wallet().await;
-    let open = harness.seed_wallet("open").await.unwrap();
+    let open = harness.seed_wallet("open").await;
 
-    let refused = harness.engine.delete_wallet(doomed.wallet.id, secret("nope"), "doomed").await;
-    assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
-
-    harness.engine.delete_wallet(doomed.wallet.id, secret(PASSWORD), "doomed").await.unwrap();
+    harness.engine.delete_wallet(doomed.wallet.id, "doomed").await.unwrap();
+    assert!(!harness.keystore.contains(&doomed.wallet.id.to_string()));
     assert_eq!(harness.engine.list_wallets().await.unwrap().len(), 1);
     assert_eq!(
         harness.engine.lock_state_now(),
@@ -241,8 +238,8 @@ async fn a_closed_wallet_is_deleted_without_touching_the_session() {
 
 #[tokio::test]
 async fn rotating_the_password_retires_the_old_one() {
-    let harness = harness().await.unwrap();
-    let created = harness.seed_wallet("rotating").await.unwrap();
+    let harness = harness().await;
+    let created = harness.seed_wallet("rotating").await;
     harness.engine.change_password(secret(PASSWORD), secret(OTHER_PASSWORD)).await.unwrap();
     harness.engine.lock_wallet().await;
 
@@ -253,7 +250,7 @@ async fn rotating_the_password_retires_the_old_one() {
 
 #[tokio::test]
 async fn session_operations_refuse_a_locked_engine() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     assert!(matches!(harness.engine.list_addresses(None).await, Err(CoreError::Locked)));
     assert!(matches!(harness.engine.list_enabled_chains().await, Err(CoreError::Locked)));
     assert!(matches!(harness.engine.list_balances().await, Err(CoreError::Locked)));
@@ -264,7 +261,7 @@ async fn session_operations_refuse_a_locked_engine() {
 
 #[tokio::test]
 async fn a_wallet_whose_vault_fails_leaves_nothing_behind() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     // A directory where the vault file belongs is refused as a vault that already exists.
     let vault = test_util::vault_path(harness.scratch.path(), 1);
     fs::create_dir_all(&vault).unwrap();
@@ -289,26 +286,23 @@ async fn a_wallet_whose_vault_fails_leaves_nothing_behind() {
 
 #[tokio::test]
 async fn a_wallet_id_a_leftover_vault_file_still_holds_is_stepped_over() {
-    let harness = harness().await.unwrap();
-    let first = harness.seed_wallet("before").await.unwrap();
+    let harness = harness().await;
+    let first = harness.seed_wallet("before").await;
     let orphaned = test_util::vault_path(harness.scratch.path(), first.wallet.id);
     assert!(orphaned.is_file());
 
     // A rebuilt database leaves exactly this behind, a vault file without its row.
-    // The engine's own delete removes both.
-    let scratch = harness.shut_down().await.unwrap();
+    let scratch = harness.shut_down().await;
     fs::write(scratch.path().join("jelly.sqlite"), b"this is not a database").unwrap();
-    let harness =
-        harness_in(test_util::config(), scratch, Arc::new(MemoryKeyStore::new())).await.unwrap();
+    let harness = harness_in(test_util::config(), scratch, Arc::new(MemoryKeyStore::new())).await;
     assert!(harness.engine.list_wallets().await.unwrap().is_empty());
     assert!(orphaned.is_file());
 
-    let created = harness.seed_wallet("after").await.unwrap();
+    let created = harness.seed_wallet("after").await;
     assert_ne!(created.wallet.id, first.wallet.id);
     assert!(orphaned.is_file(), "the orphaned vault must not be clobbered");
     assert_eq!(harness.engine.list_wallets().await.unwrap().len(), 1);
 
-    // The wallet that was created is the one that can be opened.
     harness.engine.lock_wallet().await;
     let reopened =
         harness.engine.unlock_wallet(created.wallet.id, secret(PASSWORD), None).await.unwrap();
@@ -341,19 +335,19 @@ async fn a_start_that_fails_after_replacing_the_database_still_reports_where_it_
 
 #[tokio::test]
 async fn a_wallet_id_a_leftover_master_key_still_holds_is_stepped_over() {
-    let harness = harness().await.unwrap();
-    let first = harness.seed_wallet("before").await.unwrap();
+    let harness = harness().await;
+    let first = harness.seed_wallet("before").await;
     let keystore = Arc::clone(&harness.keystore);
 
-    // A rebuilt database after the vault file was moved aside leaves only its master
-    // key behind, and that key is the only one the moved file opens under.
-    let scratch = harness.shut_down().await.unwrap();
+    // A rebuilt database after the vault file moved aside leaves only its master key, the
+    // only key the moved file opens under.
+    let scratch = harness.shut_down().await;
     let moved = scratch.path().join("moved-aside.vault");
     fs::rename(test_util::vault_path(scratch.path(), first.wallet.id), &moved).unwrap();
     fs::write(scratch.path().join("jelly.sqlite"), b"this is not a database").unwrap();
-    let harness = harness_in(test_util::config(), scratch, keystore).await.unwrap();
+    let harness = harness_in(test_util::config(), scratch, keystore).await;
 
-    let created = harness.seed_wallet("after").await.unwrap();
+    let created = harness.seed_wallet("after").await;
     assert_ne!(created.wallet.id, first.wallet.id);
 
     let original = Vault::new(
@@ -367,12 +361,12 @@ async fn a_wallet_id_a_leftover_master_key_still_holds_is_stepped_over() {
 
 #[tokio::test]
 async fn a_wallet_delete_can_finish_after_database_cleanup_failed() {
-    let harness = harness().await.unwrap();
-    let wallet = harness.seed_wallet("doomed").await.unwrap().wallet;
+    let harness = harness().await;
+    let wallet = harness.seed_wallet("doomed").await.wallet;
     let path = test_util::vault_path(harness.scratch.path(), wallet.id);
     harness.clock.set_broken(true);
 
-    let refused = harness.engine.delete_wallet(wallet.id, secret(PASSWORD), "doomed").await;
+    let refused = harness.engine.delete_wallet(wallet.id, "doomed").await;
     assert!(refused.is_err(), "the database could not read the clock for the delete");
     assert!(!path.exists());
     assert!(!harness.keystore.contains(&wallet.id.to_string()));
@@ -380,17 +374,16 @@ async fn a_wallet_delete_can_finish_after_database_cleanup_failed() {
     assert!(!harness.engine.lock_state_now().is_unlocked());
 
     harness.clock.set_broken(false);
-    let refused = harness.engine.delete_wallet(wallet.id, secret(PASSWORD), "wrong name").await;
+    let refused = harness.engine.delete_wallet(wallet.id, "wrong name").await;
     assert!(matches!(refused, Err(CoreError::ConfirmationRequired { .. })), "{refused:?}");
-    harness.engine.delete_wallet(wallet.id, secret(""), "doomed").await.unwrap();
+    harness.engine.delete_wallet(wallet.id, "doomed").await.unwrap();
     assert!(harness.engine.list_wallets().await.unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn missing_vault_cleanup_preserves_a_moved_vaults_master_key() {
-    let harness = harness().await.unwrap();
-    let wallet = harness.seed_wallet("keep").await.unwrap().wallet;
-    harness.engine.lock_wallet().await;
+    let harness = harness().await;
+    let wallet = harness.seed_wallet("keep").await.wallet;
     let path = test_util::vault_path(harness.scratch.path(), wallet.id);
     let backup = path.with_extension("backup");
     fs::rename(&path, &backup).unwrap();
@@ -400,40 +393,38 @@ async fn missing_vault_cleanup_preserves_a_moved_vaults_master_key() {
         Arc::<MemoryKeyStore>::clone(&harness.keystore),
         Argon2Params::MINIMUM,
     );
+
+    let refused = harness.engine.delete_wallet(wallet.id, "keep").await;
+    assert!(refused.is_err(), "a missing vault authorizes nothing");
+    assert!(harness.keystore.contains(&wallet.id.to_string()));
+    assert_eq!(harness.engine.list_wallets().await.unwrap(), vec![wallet.clone()]);
+    assert!(harness.engine.lock_state_now().is_unlocked(), "a refused delete leaves it open");
     moved.unlock(&password(PASSWORD)).unwrap().lock();
 
-    for supplied in [secret("wrong password"), secret(PASSWORD)] {
-        let refused = harness.engine.delete_wallet(wallet.id, supplied, "keep").await;
-        assert!(refused.is_err(), "a missing vault authorizes nothing");
-        assert!(harness.keystore.contains(&wallet.id.to_string()));
-        assert_eq!(harness.engine.list_wallets().await.unwrap(), vec![wallet.clone()]);
-        moved.unlock(&password(PASSWORD)).unwrap().lock();
-    }
-
     fs::rename(backup, path).unwrap();
-    harness.engine.delete_wallet(wallet.id, secret(PASSWORD), "keep").await.unwrap();
+    harness.engine.delete_wallet(wallet.id, "keep").await.unwrap();
     assert!(!harness.keystore.contains(&wallet.id.to_string()));
     assert!(harness.engine.list_wallets().await.unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn an_unreadable_vault_does_not_authorize_cleanup() {
-    let harness = harness().await.unwrap();
-    let wallet = harness.seed_wallet("keep").await.unwrap().wallet;
+    let harness = harness().await;
+    let wallet = harness.seed_wallet("keep").await.wallet;
     harness.engine.lock_wallet().await;
     let path = test_util::vault_path(harness.scratch.path(), wallet.id);
     let backup = path.with_extension("backup");
     fs::rename(&path, &backup).unwrap();
     fs::create_dir(&path).unwrap();
 
-    let refused = harness.engine.delete_wallet(wallet.id, secret(PASSWORD), "keep").await;
+    let refused = harness.engine.delete_wallet(wallet.id, "keep").await;
     assert!(refused.is_err(), "a directory is not a vault");
     assert!(harness.keystore.contains(&wallet.id.to_string()));
     assert_eq!(harness.engine.list_wallets().await.unwrap(), vec![wallet.clone()]);
 
     fs::remove_dir(&path).unwrap();
     fs::write(&path, b"not a vault").unwrap();
-    let refused = harness.engine.delete_wallet(wallet.id, secret(PASSWORD), "keep").await;
+    let refused = harness.engine.delete_wallet(wallet.id, "keep").await;
     assert!(refused.is_err(), "a file that does not parse is not a vault");
     assert!(harness.keystore.contains(&wallet.id.to_string()));
     fs::remove_file(&path).unwrap();
@@ -443,7 +434,7 @@ async fn an_unreadable_vault_does_not_authorize_cleanup() {
 
 #[tokio::test]
 async fn new_wallets_and_password_rotations_require_nonempty_passwords() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     for outcome in [
         harness
             .engine
@@ -475,7 +466,7 @@ async fn new_wallets_and_password_rotations_require_nonempty_passwords() {
     assert!(harness.engine.list_wallets().await.unwrap().is_empty());
     assert!(harness.keystore.is_empty());
 
-    let wallet = harness.seed_wallet("keep").await.unwrap().wallet;
+    let wallet = harness.seed_wallet("keep").await.wallet;
     let refused = harness.engine.change_password(secret(PASSWORD), secret("")).await;
     assert!(
         matches!(refused, Err(CoreError::InvalidInput { field: "password", .. })),
@@ -485,8 +476,6 @@ async fn new_wallets_and_password_rotations_require_nonempty_passwords() {
     harness.engine.unlock_wallet(wallet.id, secret(PASSWORD), None).await.unwrap();
 }
 
-/// A credential store whose next delete fails once, the way a platform store does when
-/// it's briefly unavailable.
 #[derive(Debug, Default)]
 struct FailOnceDeleteKeyStore {
     store: MemoryKeyStore,
@@ -513,23 +502,23 @@ impl MasterKeyStore for FailOnceDeleteKeyStore {
 #[tokio::test]
 async fn a_wallet_delete_can_retry_after_a_transient_master_key_deletion_failure() {
     let keystore = Arc::new(FailOnceDeleteKeyStore::default());
-    let harness = harness_with_keystore(Arc::clone(&keystore)).await.unwrap();
-    let wallet = harness.seed_wallet("doomed").await.unwrap().wallet;
+    let harness = harness_with_keystore(Arc::clone(&keystore)).await;
+    let wallet = harness.seed_wallet("doomed").await.wallet;
     let path = test_util::vault_path(harness.scratch.path(), wallet.id);
     keystore.should_fail_delete.store(true, Ordering::SeqCst);
 
-    let error = harness.engine.delete_wallet(wallet.id, secret(PASSWORD), "doomed").await;
+    let error = harness.engine.delete_wallet(wallet.id, "doomed").await;
     assert!(matches!(error, Err(CoreError::Keychain { .. })), "{error:?}");
     assert!(!keystore.should_fail_delete.load(Ordering::SeqCst));
     assert!(keystore.store.contains(&wallet.id.to_string()));
     assert_eq!(harness.engine.list_wallets().await.unwrap(), vec![wallet.clone()]);
     assert!(!harness.engine.lock_state_now().is_unlocked());
 
-    let scratch = harness.shut_down().await.unwrap();
-    let harness = harness_in(test_util::config(), scratch, Arc::clone(&keystore)).await.unwrap();
+    let scratch = harness.shut_down().await;
+    let harness = harness_in(test_util::config(), scratch, Arc::clone(&keystore)).await;
     harness
         .engine
-        .delete_wallet(wallet.id, secret(PASSWORD), "doomed")
+        .delete_wallet(wallet.id, "doomed")
         .await
         .expect("retrying an authorized deletion must finish after the keychain recovers");
     assert!(!path.exists());
@@ -539,13 +528,9 @@ async fn a_wallet_delete_can_retry_after_a_transient_master_key_deletion_failure
 
 #[tokio::test]
 async fn settings_do_not_need_an_open_wallet() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     let settings = harness.engine.app_settings().await;
-    harness
-        .engine
-        .set_auto_lock_minutes(settings.auto_lock_minutes.saturating_add(1))
-        .await
-        .unwrap();
+    harness.engine.set_auto_lock_minutes(settings.auto_lock_minutes + 1).await.unwrap();
     let after = harness.engine.app_settings().await;
-    assert_eq!(after.auto_lock_minutes, settings.auto_lock_minutes.saturating_add(1));
+    assert_eq!(after.auto_lock_minutes, settings.auto_lock_minutes + 1);
 }

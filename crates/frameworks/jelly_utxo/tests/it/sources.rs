@@ -1,10 +1,3 @@
-//! Sending from several addresses at once.
-//!
-//! The coins of every source pool into one selection, each input is signed by its
-//! own address's key, change returns to the first source, and a replacement keeps
-//! every input and adds coins only from the sources of the transaction it
-//! replaces.
-
 use bitcoin::{OutPoint, Transaction};
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, FeeRate, FeeSelection, KeyMaterial, ScriptKind,
@@ -13,8 +6,8 @@ use jelly_core::{
 use jelly_utxo::test_util::{TestKey, claimed, tx_paying, tx_spending_each};
 
 use crate::common::{
-    BITCOIN, CHANGE_VOUT, Fallible, Harness, MINED_AT, ScriptLedger, Setup, at, decode, payload,
-    sats, watched,
+    BITCOIN, CHANGE_VOUT, Harness, MINED_AT, ScriptLedger, Setup, at, decode, payload, sats,
+    watched,
 };
 
 /// Above Bitcoin's 10 sat/vB long-term rate, so a build adds no coin it doesn't need.
@@ -26,9 +19,6 @@ const TAPROOT: i64 = 8;
 const LEGACY: i64 = 9;
 const EMPTY: i64 = 10;
 
-/// Four addresses of one wallet: a native segwit one holding 60 000, a taproot
-/// one holding 70 000 and 50 000, a legacy one holding 500 000, and one holding
-/// nothing, beside a stranger.
 struct Wallet {
     harness: Harness,
     native: TestKey,
@@ -61,27 +51,26 @@ impl Wallet {
         .build()
     }
 
-    fn key_of(&self, address: &str) -> Fallible<KeyMaterial> {
+    fn key_of(&self, address: &str) -> KeyMaterial {
         self.keys()
             .into_iter()
             .find(|key| key.address() == address)
-            .map(TestKey::material)
-            .ok_or_else(|| format!("{address} is none of ours").into())
+            .unwrap_or_else(|| panic!("{address} is none of ours"))
+            .material()
     }
 
-    /// The keys of `unsigned`'s sources, in the order the preview names them.
-    fn keys_for(&self, unsigned: &UnsignedTx) -> Fallible<Vec<KeyMaterial>> {
+    fn keys_for(&self, unsigned: &UnsignedTx) -> Vec<KeyMaterial> {
         unsigned.preview.from.iter().map(|address| self.key_of(address)).collect()
     }
 }
 
-async fn wallet() -> Fallible<Wallet> {
-    let harness = Harness::new(Setup::on(&BITCOIN))?;
-    let native = harness.key(ScriptKind::P2wpkh, 1)?;
-    let theirs = harness.key(ScriptKind::P2wpkh, 2)?;
-    let taproot = harness.key(ScriptKind::P2tr, 3)?;
-    let legacy = harness.key(ScriptKind::P2pkh, 4)?;
-    let empty = harness.key(ScriptKind::P2wpkh, 5)?;
+async fn wallet() -> Wallet {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let native = harness.key(ScriptKind::P2wpkh, 1);
+    let theirs = harness.key(ScriptKind::P2wpkh, 2);
+    let taproot = harness.key(ScriptKind::P2tr, 3);
+    let legacy = harness.key(ScriptKind::P2pkh, 4);
+    let empty = harness.key(ScriptKind::P2wpkh, 5);
     let funding = tx_paying(&[(theirs.script_pubkey(), 1_000_000)]);
     let payment = tx_spending_each(
         &[OutPoint { txid: funding.compute_txid(), vout: 0 }],
@@ -109,25 +98,23 @@ async fn wallet() -> Fallible<Wallet> {
             watched(&BITCOIN, LEGACY, wallet.legacy.address()),
             watched(&BITCOIN, EMPTY, wallet.empty.address()),
         ])
-        .await?;
-    wallet.harness.sync().await?;
+        .await
+        .expect("every address is watchable");
+    wallet.harness.sync().await.expect("the first pass succeeds");
     wallet.harness.drain();
-    Ok(wallet)
+    wallet
 }
 
-fn spent(unsigned: &UnsignedTx) -> Fallible<Vec<OutPoint>> {
+fn spent(unsigned: &UnsignedTx) -> Vec<OutPoint> {
     let mut spent: Vec<OutPoint> =
-        payload(unsigned)?.tx.input.iter().map(|txin| txin.previous_output).collect();
+        payload(unsigned).tx.input.iter().map(|txin| txin.previous_output).collect();
     spent.sort();
-    Ok(spent)
+    spent
 }
 
-/// Neither address alone pays, so the build takes a coin of each, signs each with
-/// its own key, and returns the change to the first. The legacy address the
-/// request did not name is never touched.
 #[tokio::test]
 async fn a_send_pools_the_coins_of_its_sources_and_returns_change_to_the_first() {
-    let wallet = wallet().await.unwrap();
+    let wallet = wallet().await;
     let unsigned = wallet
         .harness
         .adapter
@@ -141,16 +128,16 @@ async fn a_send_pools_the_coins_of_its_sources_and_returns_change_to_the_first()
     );
     let mut expected = vec![wallet.coin(0), wallet.coin(1)];
     expected.sort();
-    assert_eq!(spent(&unsigned).unwrap(), expected);
+    assert_eq!(spent(&unsigned), expected);
     assert_eq!(claimed(&wallet.harness.adapter), expected, "every input is claimed");
-    let payload = payload(&unsigned).unwrap();
-    let change = &payload.tx.output[usize::try_from(CHANGE_VOUT).unwrap()];
+    let payload = payload(&unsigned);
+    let change = &payload.tx.output[CHANGE_VOUT as usize];
     assert_eq!(change.script_pubkey, wallet.native.script_pubkey());
     assert_eq!(unsigned.preview.amount, sats(PAYMENT_SAT));
 
-    let keys = wallet.keys_for(&unsigned).unwrap();
+    let keys = wallet.keys_for(&unsigned);
     let signed = wallet.harness.adapter.sign_tx(&unsigned, &keys).unwrap();
-    let tx = decode(signed.raw.as_bytes()).unwrap();
+    let tx = decode(signed.raw.as_bytes());
     assert_eq!(tx.compute_txid().to_string(), signed.txid.value());
     for txin in &tx.input {
         let items = if txin.previous_output == wallet.coin(1) { 1 } else { 2 };
@@ -166,10 +153,9 @@ async fn a_send_pools_the_coins_of_its_sources_and_returns_change_to_the_first()
     assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
 }
 
-/// A send-max quotes and drains every coin of every source.
 #[tokio::test]
 async fn a_send_max_spends_the_total_of_every_source() {
-    let wallet = wallet().await.unwrap();
+    let wallet = wallet().await;
     let request = TxRequestBuilder::new(
         NATIVE,
         wallet.theirs.address(),
@@ -188,27 +174,24 @@ async fn a_send_max_spends_the_total_of_every_source() {
     assert_eq!(unsigned.preview.amount, quote.max_amount.unwrap());
     let mut expected = vec![wallet.coin(0), wallet.coin(1), wallet.coin(2)];
     expected.sort();
-    assert_eq!(spent(&unsigned).unwrap(), expected);
+    assert_eq!(spent(&unsigned), expected);
 }
 
-/// The first source receives the change even when the selection needed none of
-/// its coins, and a source with nothing to give and no change is left out of what
-/// the transaction names.
 #[tokio::test]
 async fn the_preview_names_only_the_sources_the_transaction_moves() {
-    let wallet = wallet().await.unwrap();
+    let wallet = wallet().await;
     let change_only = wallet
         .harness
         .adapter
         .build_tx(&wallet.send(&[NATIVE, LEGACY], PAYMENT_SAT))
         .await
         .unwrap();
-    assert_eq!(spent(&change_only).unwrap(), [wallet.coin(3)]);
+    assert_eq!(spent(&change_only), [wallet.coin(3)]);
     assert_eq!(
         change_only.preview.from,
         [wallet.native.address().to_owned(), wallet.legacy.address().to_owned()]
     );
-    let keys = wallet.keys_for(&change_only).unwrap();
+    let keys = wallet.keys_for(&change_only);
     wallet.harness.adapter.sign_tx(&change_only, &keys).unwrap();
 
     let request = TxRequestBuilder::new(
@@ -227,7 +210,7 @@ async fn the_preview_names_only_the_sources_the_transaction_moves() {
 
 #[tokio::test]
 async fn a_send_with_no_source_or_an_unwatched_one_is_refused() {
-    let wallet = wallet().await.unwrap();
+    let wallet = wallet().await;
     for sources in [&[][..], &[NATIVE, 99][..]] {
         let error = wallet
             .harness
@@ -239,21 +222,18 @@ async fn a_send_with_no_source_or_an_unwatched_one_is_refused() {
     }
 }
 
-/// The replacement keeps both original inputs, and when the change cannot cover
-/// the higher fee it adds the taproot address's other coin, never the legacy
-/// address's, which the original did not spend from.
 #[tokio::test]
 async fn a_replacement_keeps_every_input_and_adds_coins_only_from_its_sources() {
-    let wallet = wallet().await.unwrap();
+    let wallet = wallet().await;
     let unsigned = wallet
         .harness
         .adapter
         .build_tx(&wallet.send(&[NATIVE, TAPROOT], PAYMENT_SAT))
         .await
         .unwrap();
-    let keys = wallet.keys_for(&unsigned).unwrap();
+    let keys = wallet.keys_for(&unsigned);
     let signed = wallet.harness.adapter.sign_tx(&unsigned, &keys).unwrap();
-    let original = decode(signed.raw.as_bytes()).unwrap();
+    let original = decode(signed.raw.as_bytes());
     wallet.ledger.clone().known(&original).serve(&wallet.harness, &wallet.keys());
 
     let bump = wallet.harness.adapter.fee_bump().expect("bitcoin replaces");
@@ -261,12 +241,12 @@ async fn a_replacement_keeps_every_input_and_adds_coins_only_from_its_sources() 
     let replacement = bump.build_bump(&signed.txid, &at(rate)).await.unwrap();
     let mut expected = vec![wallet.coin(0), wallet.coin(1), wallet.coin(2)];
     expected.sort();
-    assert_eq!(spent(&replacement).unwrap(), expected);
+    assert_eq!(spent(&replacement), expected);
     assert_eq!(
         replacement.preview.from,
         [wallet.native.address().to_owned(), wallet.taproot.address().to_owned()]
     );
     assert_eq!(replacement.preview.amount, sats(PAYMENT_SAT), "the payment is untouched");
-    let keys = wallet.keys_for(&replacement).unwrap();
+    let keys = wallet.keys_for(&replacement);
     wallet.harness.adapter.sign_tx(&replacement, &keys).unwrap();
 }

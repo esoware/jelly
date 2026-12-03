@@ -104,9 +104,6 @@ async fn a_congested_mempool_raises_the_floor_above_the_relay_minimum() {
     assert!(info.relay_floor() > info.min_relay_tx_fee);
 }
 
-/// Fulcrum copies only the keys the daemon returned, and Litecoin Core's
-/// `getmempoolinfo` has no `incrementalrelayfee`, so this is a Litecoin
-/// server's whole answer.
 #[tokio::test]
 async fn mempool_info_without_an_incremental_fee_keeps_the_floors_it_states() {
     let fake = FakeElectrum::new();

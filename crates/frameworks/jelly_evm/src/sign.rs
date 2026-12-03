@@ -9,8 +9,6 @@ use crate::error::EvmError;
 use crate::params::EvmParams;
 use crate::payload::EvmPayload;
 
-/// Makes no network call and keeps no key. Refuses a payload for another chain id
-/// and a key that doesn't derive the payload's sender.
 pub(crate) fn sign(
     params: &EvmParams,
     payload: &EvmPayload,
@@ -34,7 +32,7 @@ pub(crate) fn sign(
         return Err(EvmError::KeyNotOwner);
     }
 
-    let compact = signing.sign_prehash_recoverable(&digest.0).map_err(EvmError::Signing)?;
+    let compact = signing.sign_prehash_recoverable(&digest.0);
     let signature = signature_from_compact(&compact)?;
     let signed: Signed<_> = payload.tx().clone().into_signed(signature);
     Ok(SignedTx {
@@ -43,11 +41,9 @@ pub(crate) fn sign(
     })
 }
 
-/// Splits `r || s || recovery id` into the y-parity a typed transaction carries.
-///
-/// Recovery ids two and three occur only when R's x-coordinate is at least the
-/// curve order, with probability around 2^-128. They're refused rather than folded
-/// onto a parity that would verify against the wrong key.
+/// Recovery ids two and three need R's x-coordinate at or above the curve order, with
+/// probability around 2^-128. Folding one onto a parity would verify against the wrong
+/// key.
 fn signature_from_compact(compact: &[u8; 65]) -> Result<Signature, EvmError> {
     let [body @ .., recovery] = *compact;
     let parity = match recovery {
@@ -94,8 +90,7 @@ mod tests {
         }
     }
 
-    /// Trust Wallet Core's own Polygon signing vector, which Polygon mined in block
-    /// 41,713,617 under the txid asserted here.
+    /// Trust Wallet Core's Polygon signing vector, mined in block 41,713,617.
     #[test]
     fn a_polygon_transaction_signs_to_the_bytes_trust_wallet_core_broadcast() {
         let secret =

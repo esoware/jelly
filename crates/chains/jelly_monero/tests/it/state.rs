@@ -6,17 +6,16 @@ use jelly_monero::{
     test_util::{account_balance, replace_scan, stored_scan},
 };
 
-use crate::common::{Fallible, Harness, config, reopen, stranger};
+use crate::common::{Harness, config, reopen, stranger};
 
 #[tokio::test]
 async fn a_restart_keeps_the_balance_without_scanning_again() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let held = account_balance(&harness.adapter, 0).total();
     assert!(held > Amount::ZERO);
 
     let before = harness.node.block_calls();
-    let reopened =
-        reopen(&harness, harness.account.clone(), harness.height, config()).await.unwrap();
+    let reopened = reopen(&harness, harness.account.clone(), harness.height, config()).await;
     assert_eq!(
         account_balance(&reopened, 0).total(),
         held,
@@ -27,23 +26,17 @@ async fn a_restart_keeps_the_balance_without_scanning_again() {
 
 #[tokio::test]
 async fn a_higher_birthday_keeps_the_scan_and_a_lower_one_restarts_it() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let held = account_balance(&harness.adapter, 0).total();
 
-    let higher =
-        reopen(&harness, harness.account.clone(), harness.height.saturating_add(100), config())
-            .await
-            .unwrap();
+    let higher = reopen(&harness, harness.account.clone(), harness.height + 100, config()).await;
     assert_eq!(
         account_balance(&higher, 0).total(),
         held,
         "a birthday above the one already scanned loses nothing"
     );
 
-    let lower =
-        reopen(&harness, harness.account.clone(), harness.height.saturating_sub(1), config())
-            .await
-            .unwrap();
+    let lower = reopen(&harness, harness.account.clone(), harness.height - 1, config()).await;
     assert_eq!(
         account_balance(&lower, 0).total(),
         Amount::ZERO,
@@ -53,13 +46,11 @@ async fn a_higher_birthday_keeps_the_scan_and_a_lower_one_restarts_it() {
 
 #[tokio::test]
 async fn a_blob_belonging_to_another_account_is_discarded() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     assert!(account_balance(&harness.adapter, 0).total() > Amount::ZERO);
     assert!(stored_scan(&*harness.cursors).await.unwrap().is_some());
 
-    // The blob is bound to its account, so one written for other keys is refused
-    // rather than mis-attributed.
-    let reopened = reopen(&harness, stranger().unwrap(), harness.height, config()).await.unwrap();
+    let reopened = reopen(&harness, stranger(), harness.height, config()).await;
     assert_eq!(
         account_balance(&reopened, 0).total(),
         Amount::ZERO,
@@ -67,45 +58,35 @@ async fn a_blob_belonging_to_another_account_is_discarded() {
     );
 }
 
-/// A scan blob written back with every output in it twice.
-///
-/// Before the outputs come magic (8), version (2), account (32), restore (8),
-/// next (8), tip (8), lookahead major (4) and minor (4), settled-through (8), the
-/// recent block count (4) and forty bytes per block, then the output count (4). The
-/// outputs run to the end.
-fn with_every_output_twice(blob: &[u8]) -> Fallible<Vec<u8>> {
-    fn u32_at(blob: &[u8], offset: usize) -> Option<u32> {
-        let bytes: [u8; 4] = blob.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
-        Some(u32::from_le_bytes(bytes))
-    }
-    let recent = usize::try_from(u32_at(blob, 82).ok_or("a recent block count")?)?;
-    let count_at = 86usize.saturating_add(recent.saturating_mul(40));
-    let outputs = u32_at(blob, count_at).ok_or("an output count")?;
-    if outputs == 0 {
-        return Err("the fixture wallet owns no outputs".into());
-    }
+/// Offsets follow the scan blob layout in `src/cursor.rs`, with an 82-byte header and
+/// 40 bytes per recent block.
+fn with_every_output_twice(blob: &[u8]) -> Vec<u8> {
+    let u32_at = |offset: usize| {
+        u32::from_le_bytes(blob[offset..offset + 4].try_into().expect("four bytes"))
+    };
+    let count_at = 86 + u32_at(82) as usize * 40;
+    let outputs = u32_at(count_at);
+    assert_ne!(outputs, 0, "the fixture wallet owns no outputs");
 
-    let head = blob.get(..count_at).ok_or("a header")?;
-    let tail = blob.get(count_at.saturating_add(4)..).ok_or("an output section")?;
-    let mut forged = head.to_vec();
-    forged.extend_from_slice(&outputs.saturating_mul(2).to_le_bytes());
+    let tail = &blob[count_at + 4..];
+    let mut forged = blob[..count_at].to_vec();
+    forged.extend_from_slice(&(outputs * 2).to_le_bytes());
     forged.extend_from_slice(tail);
     forged.extend_from_slice(tail);
-    Ok(forged)
+    forged
 }
 
 #[tokio::test]
 async fn a_blob_that_names_the_same_output_twice_is_discarded() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let held = account_balance(&harness.adapter, 0).total();
     assert!(held > Amount::ZERO);
 
     let blob = stored_scan(&*harness.cursors).await.unwrap().expect("a checkpoint was written");
-    let forged = blob.with_bytes(with_every_output_twice).unwrap();
+    let forged = blob.with_bytes(with_every_output_twice);
     replace_scan(&*harness.cursors, CursorBytes::new(forged)).await.unwrap();
 
-    let reopened =
-        reopen(&harness, harness.account.clone(), harness.height, config()).await.unwrap();
+    let reopened = reopen(&harness, harness.account.clone(), harness.height, config()).await;
     assert_eq!(
         account_balance(&reopened, 0).total(),
         Amount::ZERO,
@@ -119,11 +100,11 @@ async fn a_blob_that_names_the_same_output_twice_is_discarded() {
 
 #[tokio::test]
 async fn a_wider_subaddress_window_forces_a_rescan_at_the_next_unlock() {
-    let harness = Harness::new().await.unwrap();
+    let harness = Harness::new().await;
     let held = account_balance(&harness.adapter, 0).total();
 
     let wider = MoneroConfig { lookahead_major: 20, lookahead_minor: 500, ..config() };
-    let reopened = reopen(&harness, harness.account.clone(), harness.height, wider).await.unwrap();
+    let reopened = reopen(&harness, harness.account.clone(), harness.height, wider).await;
     assert_eq!(
         account_balance(&reopened, 0).total(),
         Amount::ZERO,

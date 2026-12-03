@@ -1,8 +1,3 @@
-//! The JSON-RPC shapes this build sends and reads.
-//!
-//! Members the wallet doesn't use aren't declared, and an amount that arrives as a
-//! decimal string is parsed here once.
-
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -18,12 +13,6 @@ use solana_pubkey::Pubkey;
 use crate::address;
 
 wire_enum! {
-    /// How settled a value must be before this build reads it.
-    ///
-    /// `processed` can vanish with a fork, `confirmed` is voted by a
-    /// supermajority, and `finalized` is rooted and irreversible. This is also
-    /// the vocabulary `getSignatureStatuses` answers with in
-    /// `confirmationStatus`.
     pub(crate) enum Commitment {
         Processed => "processed",
         Confirmed => "confirmed",
@@ -32,30 +21,23 @@ wire_enum! {
 }
 
 impl Commitment {
-    /// True once a supermajority has voted for the block, which is when the
-    /// wallet stops watching its own transaction.
     pub(crate) const fn is_settled(self) -> bool {
         matches!(self, Self::Confirmed | Self::Finalized)
     }
 }
 
 wire_enum! {
-    /// The encodings this build sends transactions in and reads account and
-    /// transaction data in.
     pub(crate) enum Encoding {
         Base64 => "base64",
         JsonParsed => "jsonParsed",
     }
 }
 
-/// `{"commitment": ...}`, the configuration object almost every read takes.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub(crate) struct CommitmentQuery {
     pub(crate) commitment: Commitment,
 }
 
-/// `{"encoding": ..., "commitment": ...}`, the configuration `getAccountInfo`
-/// takes.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountQuery {
@@ -63,30 +45,24 @@ pub(crate) struct AccountQuery {
     pub(crate) commitment: Commitment,
 }
 
-/// One page of `getSignaturesForAddress`, newest first.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PageQuery<'a> {
     pub(crate) limit: u32,
     pub(crate) commitment: Commitment,
-    /// Walks backwards from this signature, exclusive.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) before: Option<&'a str>,
 }
 
-/// `getSignatureStatuses` looks only at a recent cache unless it is told to
-/// search history, and a wallet asking about its own send needs the search.
+/// Without `searchTransactionHistory`, `getSignatureStatuses` checks only a recent cache.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StatusQuery {
     pub(crate) search_transaction_history: bool,
 }
 
-/// The version cap is the newest transaction format this build reads.
-///
-/// Without it a node refuses every versioned transaction, and a transaction
-/// newer than the cap is refused with `-32015` rather than answered in a shape
-/// this build could misread.
+/// Without `maxSupportedTransactionVersion` a node refuses every versioned transaction. A
+/// version past the cap fails with `-32015` instead of arriving in an unknown shape.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TxQuery {
@@ -95,8 +71,6 @@ pub(crate) struct TxQuery {
     pub(crate) max_supported_transaction_version: u8,
 }
 
-/// A measurement-only simulation, with no signature check and the node's own
-/// blockhash, so a compute-unit reading never needs a fresh blockhash.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SimulateQuery {
@@ -106,22 +80,17 @@ pub(crate) struct SimulateQuery {
     pub(crate) commitment: Commitment,
 }
 
-/// `max_retries` is left out, so the node forwards the transaction to successive
-/// leaders until its blockhash expires. Every pass also rebroadcasts the same
-/// bytes.
+/// No `maxRetries`, so the node keeps forwarding until the blockhash expires.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SendQuery {
     pub(crate) encoding: Encoding,
-    /// False for a first attempt, so the node's simulation classifies a refusal.
-    /// True for a rebroadcast, where preflight only reports what is already
-    /// known.
+    /// Preflight runs on a first attempt to classify a refusal and is skipped on a rebroadcast.
     pub(crate) skip_preflight: bool,
     pub(crate) preflight_commitment: Commitment,
 }
 
-/// The `context` and `value` wrapper state reads answer with. The context slot is
-/// not read, because the commitment asked for decides a value's age.
+/// `context.slot` goes unread, since the requested commitment decides a value's age.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Contextual<T> {
     pub(crate) value: T,
@@ -132,14 +101,9 @@ pub(crate) struct Contextual<T> {
 pub(crate) struct BlockhashInfo {
     #[serde(deserialize_with = "base58_hash")]
     pub(crate) blockhash: Hash,
-    /// The last block height at which a transaction carrying this blockhash can
-    /// still land. Past it the transaction is dead and a rebuild is provably
-    /// safe.
     pub(crate) last_valid_block_height: u64,
 }
 
-/// An account read with base64: the program that owns it and its data, which a
-/// token account or a mint is unpacked from.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RawAccount {
     #[serde(deserialize_with = "base58_pubkey")]
@@ -148,7 +112,6 @@ pub(crate) struct RawAccount {
 }
 
 impl RawAccount {
-    /// `None` for data in another encoding or that does not decode.
     pub(crate) fn bytes(&self) -> Option<Vec<u8>> {
         if self.data.1 != Encoding::Base64 {
             return None;
@@ -157,8 +120,7 @@ impl RawAccount {
     }
 }
 
-/// Base units as a decimal string. The scale is the compiled registry's, never
-/// the node's.
+/// The node's `decimals` stays unread. The scale comes from the compiled registry.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UiTokenAmount {
@@ -185,7 +147,7 @@ pub(crate) struct SignatureStatus {
     pub(crate) slot: u64,
     #[serde(default)]
     pub(crate) err: Option<TransactionFailure>,
-    /// Absent on nodes that predate the member, which reads as `processed`.
+    /// Older nodes omit it, which counts as `processed`.
     #[serde(default)]
     pub(crate) confirmation_status: Option<Commitment>,
 }
@@ -205,10 +167,6 @@ pub(crate) struct Simulation {
     pub(crate) units_consumed: Option<u64>,
 }
 
-/// A validator `TransactionError`, reduced to its variant name.
-///
-/// The wire form is a bare string such as `"BlockhashNotFound"` or a
-/// single-member object such as `{"InstructionError":[0,{"Custom":1}]}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TransactionFailure(String);
 
@@ -218,7 +176,6 @@ impl TransactionFailure {
         Self(name.into())
     }
 
-    /// The variant name, or an empty string for a shape with no name in it.
     pub(crate) fn name(&self) -> &str {
         &self.0
     }
@@ -228,8 +185,6 @@ impl TransactionFailure {
 #[serde(untagged)]
 enum FailureWire {
     Named(String),
-    /// A single-member object whose one key is the variant name. The member's value is
-    /// a runtime type this build doesn't read.
     #[expect(
         clippy::zero_sized_map_values,
         reason = "the wire shape is a map, and only its key is read"
@@ -247,7 +202,6 @@ impl<'de> Deserialize<'de> for TransactionFailure {
     }
 }
 
-/// One transaction as `jsonParsed` returns it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TransactionRow {
@@ -282,9 +236,7 @@ pub(crate) struct ParsedAccountKey {
 pub(crate) struct ParsedInstruction {
     #[serde(default)]
     pub(crate) program: Option<String>,
-    /// Most programs' `parsed` member is an object, but spl-memo's is a bare
-    /// string. A shape this build does not read names nothing it needs, so it
-    /// reads as absent rather than failing the transaction.
+    /// spl-memo's `parsed` is a bare string, so an unreadable shape counts as absent.
     #[serde(default, deserialize_with = "readable_or_absent")]
     pub(crate) parsed: Option<ParsedBody>,
 }
@@ -297,8 +249,6 @@ pub(crate) struct ParsedBody {
     pub(crate) info: Option<ParsedInfo>,
 }
 
-/// The members the wallet reads out of a parsed instruction. Every one is
-/// optional because the member set differs per instruction type.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ParsedInfo {
@@ -312,8 +262,7 @@ pub(crate) struct ParsedInfo {
     pub(crate) new_account: Option<String>,
 }
 
-/// A node answers `null` for a list it did not record, which is how older
-/// transactions arrive, so every list reads `null` as empty.
+/// Older transactions arrive with `null` lists.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TransactionMeta {
@@ -342,21 +291,16 @@ pub(crate) struct InnerInstructions {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TokenBalance {
-    /// The token account's place in the message's account keys.
     pub(crate) account_index: usize,
     pub(crate) mint: String,
-    /// Absent on very old records, where the account cannot be attributed to an
-    /// owner and is therefore not this wallet's.
+    /// Absent on very old records, which then can't be this wallet's.
     #[serde(default)]
     pub(crate) owner: Option<String>,
     pub(crate) ui_token_amount: UiTokenAmount,
 }
 
-/// One JSON-RPC response kept whole.
-///
-/// The shared decoder keeps only an error's code and message. A
-/// `sendTransaction` refusal carries its preflight result in `data`, so the send
-/// path reads the envelope itself.
+/// The shared decoder drops an error's `data`, where a `sendTransaction` refusal carries
+/// its preflight result.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Envelope<'a> {
     #[serde(borrow, default)]
@@ -373,7 +317,6 @@ pub(crate) struct RpcErrorObject {
     pub(crate) data: Option<Preflight>,
 }
 
-/// What a refused `sendTransaction` carries in its error `data`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Preflight {

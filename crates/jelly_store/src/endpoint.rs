@@ -1,5 +1,4 @@
-//! Every row keys on the exact URL string it's given, and `jelly_net` owns the canonical
-//! form.
+//! Rows key on the exact URL given. `jelly_net` canonicalizes it.
 
 use jelly_core::{ChainId, EndpointHealth, EndpointHealthRecord, EndpointLabel, EndpointOverride};
 use rusqlite::{Row, params};
@@ -14,15 +13,13 @@ const HEALTH: &str = "endpoint health";
 const UNIQUE_COLUMNS: &str = "chain, url";
 
 statements! {
-    /// Re-adding a listed endpoint re-enables and relabels it but keeps its pin, since
-    /// typing it again isn't a way to unpin it.
+    /// Re-adding keeps the pin, because typing an endpoint again shouldn't unpin it.
     ADD =
         "INSERT INTO endpoint_overrides (chain, url, display, enabled, pinned) \
          VALUES (?1, ?2, ?3, 1, 0) \
          ON CONFLICT (chain, url) DO UPDATE SET \
            display = excluded.display, enabled = 1";
 
-    /// Creates the row if it's missing, and otherwise touches only this flag.
     SET_ENABLED =
         "INSERT INTO endpoint_overrides (chain, url, display, enabled, pinned) \
          VALUES (?1, ?2, ?2, ?3, 0) \
@@ -137,8 +134,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// A user-added endpoint can carry a credential in userinfo, the path, or the query, so
-    /// a missing one is named only by its [`EndpointLabel`].
+    /// A user URL can carry a credential, so the error names only its [`EndpointLabel`].
     pub(crate) fn delete_endpoint(&self, chain: ChainId, url: &str) -> Result<(), StoreError> {
         let removed = sql::run(self.connection(), DELETE, params![chain.as_str(), url])?;
         if removed == 0 {

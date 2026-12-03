@@ -1,8 +1,3 @@
-//! Walks the indexer history streams that an address's [`Gate`] says are due.
-//!
-//! Records are emitted before the cursor advances, so saved progress never skips
-//! unreported history.
-
 use std::collections::{HashMap, HashSet};
 
 use jelly_core::{Deadline, EventSink, TxRecordBuilder, WalletEvent};
@@ -18,13 +13,7 @@ use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::walk";
 
-/// Reads each of the address's history streams that `gate` says is due. Reading
-/// every stream of every address each pass would push even a few addresses past a
-/// keyless `TronGrid` budget.
-///
-/// A failure is logged and swallowed, since the `/v1` routes have one host,
-/// `TronGrid`, which may be down, out of budget, or turned off. The cursor doesn't
-/// move past the failure, so the next read retries.
+/// Swallows failures, since the `/v1` routes have one host, which may be down or out of budget.
 pub(crate) async fn run(
     inputs: &PassInputs<'_>,
     entry: &Watched,
@@ -74,33 +63,25 @@ struct AddressWalk<'a> {
     tip: BlockRef,
     deadline: Deadline,
     events: &'a dyn EventSink,
-    /// Block heights by txid, from the rows this pass has read that name one. A
-    /// TRC-20 row names none, so a height from the native stream, walked first,
-    /// saves a receipt lookup.
+    /// A TRC-20 row names no block, so a height from the native stream, walked first, saves a
+    /// receipt lookup.
     heights: HashMap<String, u64>,
-    /// Transactions whose TRX this pass has reported in full, from a native row
-    /// (which lists its internal transfers) or an internal transfer's parent row.
     reported_whole: HashSet<String>,
-    /// Transactions this pass reported with no block. The forward frontier stays
-    /// below them, so a later walk reads them again and places them.
     unplaced_txids: HashSet<String>,
     explained: Explained,
 }
 
 impl AddressWalk<'_> {
-    /// Forward to the frontier, then a bounded backfill, from the stored `cursor`.
     async fn stream(&mut self, stream: Stream, mut cursor: StreamCursor) -> Result<(), TronError> {
         let states = self.inputs.states;
         let address_id = self.entry.address_id;
         let before = cursor.clone();
 
         self.forward(stream, &mut cursor).await?;
-        // A backfill page that fails leaves the cursor before it, so what the walk
-        // did up to there is still saved.
+        // A failed backfill page leaves the cursor before it, so progress up to it still saves.
         let backfilled =
             if cursor.is_complete { Ok(()) } else { self.backfill(stream, &mut cursor).await };
 
-        // A quiet pass shouldn't cost a database transaction.
         if cursor != before {
             states.set_cursor(address_id, stream, cursor);
             states.persist_scan(address_id).await?;
@@ -108,12 +89,6 @@ impl AddressWalk<'_> {
         backfilled
     }
 
-    /// Reads from the newest end down to the last transaction we reported, so a
-    /// quiet address costs one page. The per-pass budget bounds a busy one, and a
-    /// walk an earlier pass left short of the frontier resumes where it stopped.
-    ///
-    /// The frontier never moves above a row reported with no block, so the next
-    /// walk reads that row again and places it once a node has its receipt.
     async fn forward(
         &mut self,
         stream: Stream,
@@ -136,8 +111,7 @@ impl AddressWalk<'_> {
                 has_unplaced,
                 is_caught_up: is_frontier_reached,
             } = self.read_page(stream, fingerprint.as_deref(), Some(&*cursor)).await?;
-            // A row with no block pulls the frontier below it, even if an earlier
-            // page of this walk set it higher.
+            // A row with no block pulls the frontier below it, overriding an earlier page.
             if has_unplaced || newest.is_none() {
                 newest = seen;
             }
@@ -149,12 +123,8 @@ impl AddressWalk<'_> {
             }
         }
 
-        // Move the frontier only once everything above it is reported: the walk
-        // reached it, the stream ended, or there was no frontier and the backfill
-        // picks up where this walk stopped. A walk that ran out short of the
-        // frontier saves where it stopped instead, so the next pass reads the gap
-        // rather than the same newest pages. Duplicate records are harmless, but
-        // moving the frontier over unreported history would lose it for good.
+        // Moving the frontier over unreported history would lose it for good, while duplicate
+        // records are harmless. A walk short of the frontier saves where it stopped instead.
         if has_prior_frontier && !is_caught_up && !has_ended {
             if let Some(fingerprint) = fingerprint {
                 let (txid, timestamp_millis) = newest.unzip();
@@ -169,8 +139,6 @@ impl AddressWalk<'_> {
         if let Some((txid, timestamp_millis)) = newest {
             cursor.advance_forward(&txid, timestamp_millis);
         }
-        // A forward walk that reached the end of the history leaves nothing to
-        // backfill. Otherwise the backfill starts where the forward walk stopped.
         if !is_caught_up && has_ended {
             cursor.finish_backfill();
         } else if !is_caught_up && cursor.backfill.is_none() {
@@ -179,7 +147,6 @@ impl AddressWalk<'_> {
         Ok(())
     }
 
-    /// Reads older pages, a few per pass.
     async fn backfill(
         &mut self,
         stream: Stream,
@@ -199,8 +166,6 @@ impl AddressWalk<'_> {
         Ok(())
     }
 
-    /// Emits the records on one page. `frontier` is `Some` on the forward walk,
-    /// which stops there, and `None` on the backfill.
     async fn read_page(
         &mut self,
         stream: Stream,
@@ -213,8 +178,7 @@ impl AddressWalk<'_> {
                 let page: Page<NativeRow> = self.page(stream, fingerprint).await?;
                 let fresh_rows = above_frontier(&page.data, frontier);
                 for row in fresh_rows {
-                    // A native row lists its internal transfers, so the TRX
-                    // record it makes is already whole.
+                    // A native row lists its internal transfers, so its TRX record is whole.
                     self.reported_whole.insert(row.txid().to_owned());
                     self.report(stream, row, is_forward).await?;
                 }
@@ -247,7 +211,6 @@ impl AddressWalk<'_> {
         self.inputs.client.history(stream, &self.entry.address, fingerprint).await
     }
 
-    /// Emits a row's records and remembers its block.
     async fn report<T: Recorded + Sync>(
         &mut self,
         stream: Stream,
@@ -264,13 +227,8 @@ impl AddressWalk<'_> {
         self.emit_placed(stream, row, records, is_forward).await
     }
 
-    /// Emits what the transaction behind an internal transfer moved for this
-    /// address.
-    ///
-    /// The store keeps one TRX record per transaction, so the record comes from
-    /// the whole transaction, read the same way as on the native stream, never
-    /// from this one step. A transaction this pass already reported whole is
-    /// skipped.
+    /// The store keeps one TRX record per transaction, so the record comes from the parent
+    /// transaction, never from this one step.
     async fn internal(&mut self, row: &InternalRow, is_forward: bool) -> Result<(), TronError> {
         let txid = row.txid();
         if !row.pays(&self.entry.address) || self.reported_whole.contains(txid) {
@@ -312,11 +270,8 @@ impl AddressWalk<'_> {
         self.emit_placed(Stream::Internal, &parent, vec![record], is_forward).await
     }
 
-    /// Emits the records of `row`'s transaction, each placed in its block.
-    ///
-    /// The store reads a record with no height as pending, so a mined row is
-    /// placed before it is reported. A row no endpoint can place yet is noted in
-    /// [`Self::unplaced_txids`], which keeps the forward frontier below it.
+    /// The store reads a record with no height as pending, so a mined row is placed before it is
+    /// reported.
     async fn emit_placed<T: Recorded + Sync>(
         &mut self,
         stream: Stream,
@@ -341,8 +296,6 @@ impl AddressWalk<'_> {
         Ok(())
     }
 
-    /// The block of a row that doesn't name one, from a row this pass already read
-    /// or else from the receipt. `None` while there's no receipt yet.
     async fn height_of(&self, txid: &str) -> Result<Option<u64>, TronError> {
         if let Some(height) = self.heights.get(txid) {
             return Ok(Some(*height));
@@ -355,30 +308,20 @@ impl AddressWalk<'_> {
 struct PageRead {
     row_count: usize,
     fingerprint: Option<String>,
-    /// The row the forward frontier may move to: the newest on the page or, if the
-    /// page reported a transaction with no block, the newest row below the oldest
-    /// such row that isn't itself unplaced. `None` if the page has no such row.
     newest: Option<(String, Option<i64>)>,
-    /// True when the page reported a transaction with no block.
     has_unplaced: bool,
-    /// True when the page reached the transaction the frontier names.
     is_caught_up: bool,
 }
 
-/// The rows above the forward frontier, which are the ones to report. With no
-/// frontier, that's every row.
 fn above_frontier<'page, T: Row>(rows: &'page [T], frontier: Option<&StreamCursor>) -> &'page [T] {
     let fresh_count = frontier
         .and_then(|cursor| {
             rows.iter().position(|row| cursor.is_caught_up(row.txid(), row.timestamp_millis()))
         })
         .unwrap_or(rows.len());
-    rows.get(..fresh_count).unwrap_or_default()
+    &rows[..fresh_count]
 }
 
-/// What a page whose first `fresh_count` rows were reported says about its
-/// stream's frontier. `unplaced_txids` is every transaction this pass reported
-/// with no block.
 fn page_read<T: Row>(
     page: &Page<T>,
     fresh_count: usize,
@@ -386,10 +329,10 @@ fn page_read<T: Row>(
 ) -> PageRead {
     let rows = page.data.as_slice();
     let is_unplaced = |row: &T| unplaced_txids.contains(row.txid());
-    let oldest_unplaced = rows.get(..fresh_count).unwrap_or_default().iter().rposition(is_unplaced);
+    let oldest_unplaced = rows[..fresh_count].iter().rposition(is_unplaced);
     let newest = match oldest_unplaced {
         None => rows.first(),
-        Some(index) => rows.iter().skip(index.saturating_add(1)).find(|row| !is_unplaced(row)),
+        Some(index) => rows[index + 1..].iter().find(|row| !is_unplaced(row)),
     };
     PageRead {
         row_count: rows.len(),
@@ -417,8 +360,7 @@ mod tests {
         assert_eq!(placed.newest, Some((String::from("aa"), Some(3))));
         assert!(!placed.has_unplaced);
 
-        // Both "aa" rows share a txid, so a frontier on the older one would stop
-        // the next walk at the newer one.
+        // A frontier on the older "aa" row would stop the next walk at the newer one.
         let held = page_read(&page, 4, &HashSet::from([String::from("aa")]));
         assert_eq!(held.newest, Some((String::from("cc"), Some(1))));
         assert!(held.has_unplaced);

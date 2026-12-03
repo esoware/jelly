@@ -61,8 +61,8 @@ pub(crate) fn decode(raw: &[u8]) -> Result<Transaction, ZcashError> {
         return Err(ZcashError::Protocol);
     }
     let mut remaining = raw;
-    // A v5 transaction carries its own branch id. From an earlier version we only read the
-    // txid and the bundles, and neither depends on the branch.
+    // A v5 transaction carries its own branch id. Earlier versions are read only for the
+    // txid and bundles, and neither depends on the branch.
     let tx =
         Transaction::read(&mut remaining, BranchId::Sprout).map_err(|_| ZcashError::Protocol)?;
     if !remaining.is_empty() {
@@ -71,8 +71,6 @@ pub(crate) fn decode(raw: &[u8]) -> Result<Transaction, ZcashError> {
     Ok(tx)
 }
 
-/// Decodes `raw`, refusing it unless `payment` is valid and `raw` is exactly that payment,
-/// signed. Callers only look at whether it was refused.
 pub(crate) fn validate_signed(payment: &Payment, raw: &[u8]) -> Result<Transaction, ZcashError> {
     payment.validate()?;
     let tx = decode(raw)?;
@@ -88,11 +86,11 @@ pub(crate) fn validate_signed(payment: &Payment, raw: &[u8]) -> Result<Transacti
         return Err(ZcashError::Protocol);
     }
     let bundle = tx.transparent_bundle().ok_or(ZcashError::Protocol)?;
-    if bundle.vin.len() != payment.inputs.len() || bundle.vout != payment.outputs()? {
+    if bundle.vin.len() != payment.inputs.len() || bundle.vout != payment.outputs() {
         return Err(ZcashError::Protocol);
     }
     for (input, coin) in bundle.vin.iter().zip(&payment.inputs) {
-        if *input.prevout() != coin.outpoint()?
+        if *input.prevout() != coin.outpoint()
             || input.sequence() != u32::MAX
             || input.script_sig().0.0.is_empty()
         {
@@ -102,14 +100,11 @@ pub(crate) fn validate_signed(payment: &Payment, raw: &[u8]) -> Result<Transacti
     Ok(tx)
 }
 
-/// One source's signing key and the compressed public key its address hashes.
 struct Signer {
     key: Secp256k1Key,
     pubkey: [u8; 33],
 }
 
-/// Pairs each of `payment`'s sources with its key from `keys`, which is in source order,
-/// and refuses a key that doesn't own its source.
 fn signers(payment: &Payment, keys: &[KeyMaterial]) -> Result<Vec<Signer>, ZcashError> {
     if keys.len() != payment.sources.len()
         || keys.iter().any(|key| key.kind() != KeyKind::Secp256k1)
@@ -128,11 +123,7 @@ fn signers(payment: &Payment, keys: &[KeyMaterial]) -> Result<Vec<Signer>, Zcash
     Ok(signers)
 }
 
-/// Signs each input of `payment` with the key of the source that holds its coin.
-///
-/// `payment` must have passed `Payment::decode` and still match `approved`. `keys` is in
-/// source order, and a key that doesn't own its source is refused before anything is
-/// signed.
+/// `payment` must have passed `Payment::decode`. `keys` is in source order.
 pub(crate) fn sign(
     payment: &Payment,
     approved: &TxPreview,
@@ -147,18 +138,17 @@ pub(crate) fn sign(
     let mut owners = Vec::with_capacity(payment.inputs.len());
     let mut inputs = Vec::with_capacity(payment.inputs.len());
     for coin in &payment.inputs {
-        let owner = payment
+        let position = payment
             .sources
             .iter()
             .position(|source| source.address == coin.address)
-            .and_then(|position| signers.get(position))
-            .ok_or(ZcashError::Invalid(FOREIGN_KEY))?;
-        amounts.push(zatoshis(coin.value_zat)?);
-        scripts.push(script(&coin.address)?);
-        owners.push(owner);
-        inputs.push(TxIn::from_parts(coin.outpoint()?, Script::default(), u32::MAX));
+            .expect("a valid payment spends only its sources' coins");
+        amounts.push(zatoshis(coin.value_zat));
+        scripts.push(script(&coin.address));
+        owners.push(&signers[position]);
+        inputs.push(TxIn::from_parts(coin.outpoint(), Script::default(), u32::MAX));
     }
-    let outputs = payment.outputs()?;
+    let outputs = payment.outputs();
     let context = InputContext { amounts, scripts };
     let data = TransactionData::<Signing>::from_parts(
         TxVersion::V5,
@@ -170,11 +160,8 @@ pub(crate) fn sign(
         None,
         None,
     );
-    let bundle = data
-        .transparent_bundle()
-        .ok_or(ZcashError::Internal("a Zcash payment has no transparent bundle"))?;
+    let bundle = data.transparent_bundle().expect("the data was built with a transparent bundle");
     let digests = data.digest(TxIdDigester);
-    let too_long = || ZcashError::Internal("a Zcash signature does not fit a script");
     let mut signed_inputs = Vec::with_capacity(bundle.vin.len());
     for (index, ((input, value), (spent, owner))) in bundle
         .vin
@@ -191,13 +178,13 @@ pub(crate) fn sign(
             spent,
             *value,
         )
-        .map_err(|_| ZcashError::Internal("a Zcash input is not signable"))?;
+        .expect("the index is one of the bundle's inputs");
         let digest = signature_hash(&data, &SignableInput::Transparent(signable), &digests);
-        let mut signature = owner.key.sign_prehash_der(digest.as_ref())?;
+        let mut signature = owner.key.sign_prehash_der(digest.as_ref());
         signature.push(SighashType::ALL.encode());
         let unlock = Component(vec![
-            pv::push_value(&signature).ok_or_else(too_long)?,
-            pv::push_value(&owner.pubkey).ok_or_else(too_long)?,
+            pv::push_value(&signature).expect("a signature fits in one push"),
+            pv::push_value(&owner.pubkey).expect("a public key fits in one push"),
         ]);
         signed_inputs.push(TxIn::from_parts(
             input.prevout().clone(),
@@ -216,11 +203,9 @@ pub(crate) fn sign(
         None,
     )
     .freeze()
-    .map_err(|_| ZcashError::Internal("a signed Zcash transaction is not valid"))?;
+    .expect("a signed payment is a valid transaction");
     let mut raw = Vec::new();
-    signed
-        .write(&mut raw)
-        .map_err(|_| ZcashError::Internal("a signed Zcash transaction did not serialize"))?;
+    signed.write(&mut raw).expect("a transaction writes to a vector");
     Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: TxId::new(CHAIN, signed.txid().to_string()) })
 }
 
@@ -319,8 +304,6 @@ mod tests {
         }
     }
 
-    /// Two sources, the first holding one coin and the second two, each input signed
-    /// by its own source's key over the ZIP 244 digest of its own script.
     #[test]
     fn generated_signatures_authenticate_every_input_by_its_own_sources_key() {
         let (first, second) = (key(7), key(8));
@@ -356,7 +339,7 @@ mod tests {
         let signed = sign(&payment, &approved, &keys).unwrap();
         let tx = decode(signed.raw.as_bytes()).unwrap();
         let scripts: Vec<Script> =
-            payment.inputs.iter().map(|coin| script(&coin.address).unwrap()).collect();
+            payment.inputs.iter().map(|coin| script(&coin.address)).collect();
         let context = InputContext {
             amounts: payment
                 .inputs
@@ -367,15 +350,14 @@ mod tests {
         };
         let data = with_context(&tx, context);
         let bundle = data.transparent_bundle().unwrap();
-        assert_eq!(bundle.vout[1].script_pubkey(), &script(&first_address).unwrap());
+        assert_eq!(bundle.vout[1].script_pubkey(), &script(&first_address));
         for (index, input) in bundle.vin.iter().enumerate() {
             let bytes = &input.script_sig().0.0;
             let signature_length = usize::from(bytes[0]);
             assert_eq!(bytes[signature_length], 1);
-            assert_eq!(bytes[signature_length.saturating_add(1)], 33);
+            assert_eq!(bytes[signature_length + 1], 33);
             let signature = Signature::from_der(&bytes[1..signature_length]).unwrap();
-            let pubkey =
-                PublicKey::from_slice(&bytes[signature_length.saturating_add(2)..]).unwrap();
+            let pubkey = PublicKey::from_slice(&bytes[signature_length + 2..]).unwrap();
             let signable = sighash::SignableInput::from_parts(
                 bundle,
                 SighashType::ALL,
@@ -409,7 +391,7 @@ mod tests {
         let mut bytes = hex::decode(&vectors()[0].tx).unwrap();
         bytes.push(0);
         decode(&bytes).unwrap_err();
-        bytes.truncate(bytes.len().saturating_sub(2));
+        bytes.truncate(bytes.len() - 2);
         decode(&bytes).unwrap_err();
     }
 }

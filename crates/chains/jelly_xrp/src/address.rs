@@ -25,7 +25,6 @@ impl AddressCodec for XrpCodec {
     }
 }
 
-/// Where an XRP address, X-address, or `xrpl:` request pays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct XrpDestination {
     pub(crate) account: [u8; 20],
@@ -33,8 +32,6 @@ pub(crate) struct XrpDestination {
 }
 
 impl XrpDestination {
-    /// Parses a classic address, X-address, or payment URI, keeping any tag it carries. A
-    /// URI's tag must agree with the X-address it names.
     pub(crate) fn parse(value: &str) -> Result<Self, AddressError> {
         let value = value.trim();
         if value.is_empty() {
@@ -56,20 +53,15 @@ impl XrpDestination {
 
 pub(crate) fn classic_address(account: &[u8; 20]) -> String {
     let mut bytes = [0; 21];
-    let [_, body @ ..] = &mut bytes;
-    *body = *account;
+    bytes[1..].copy_from_slice(account);
     bs58::encode(bytes).with_alphabet(Alphabet::RIPPLE).with_check().into_string()
 }
 
-/// The account `text` names, if `text` is spelled exactly as that account's classic
-/// address.
 pub(crate) fn classic_account(text: &str) -> Option<[u8; 20]> {
     let account = XrpDestination::parse(text).ok()?.account;
     (classic_address(&account) == text).then_some(account)
 }
 
-/// The mainnet X-address of `account` with `tag`, whose flag byte marks the tag present
-/// and whose last four bytes are reserved as zero.
 fn x_address(account: &[u8; 20], tag: u32) -> String {
     let mut bytes = Vec::with_capacity(31);
     bytes.extend_from_slice(&[0x05, 0x44]);
@@ -80,12 +72,10 @@ fn x_address(account: &[u8; 20], tag: u32) -> String {
     bs58::encode(bytes).with_alphabet(Alphabet::RIPPLE).with_check().into_string()
 }
 
-/// The classic address of a SEC1 compressed public key.
 pub(crate) fn pubkey_address(pubkey: &[u8; 33]) -> String {
     classic_address(&hash160::Hash::hash(pubkey).to_byte_array())
 }
 
-/// The address an `xrpl:` or `ripple:` request pays, and the destination tag it names.
 fn payment_request<'a>(
     scheme: &str,
     rest: &'a str,
@@ -115,8 +105,6 @@ fn payment_request<'a>(
     Ok((target, tag))
 }
 
-/// The account of a classic address or mainnet X-address, with the tag an X-address
-/// carries.
 fn decode_address(target: &str) -> Result<XrpDestination, AddressError> {
     if target.len() > 60 {
         return Err(AddressError::WrongLength { chain: CHAIN });

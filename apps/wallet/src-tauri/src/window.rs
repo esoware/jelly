@@ -21,49 +21,36 @@ const TARGET: &str = "jelly::app::window";
 
 pub(crate) const MAIN_WINDOW: &str = "main";
 
-// `--color-canvas` from `styles/tokens.css`. A window without a backdrop layer shows it
-// before the page paints and wherever a resize runs ahead of the page.
+// Matches `--color-canvas` in `styles/tokens.css`.
 const CANVAS: Color = Color(0x18, 0x18, 0x18, 0xff);
 
-/// A crash this soon after a reload leaves the page blank, so a page that crashes while it
-/// loads isn't reloaded forever.
 #[cfg(windows)]
 const CRASH_RELOAD_COOLDOWN: Duration = Duration::from_secs(10);
 
 wire_enum! {
     #[derive(Type)]
-    /// What fills the window behind the page.
     pub(crate) enum WindowBackdrop {
-        /// The window is transparent over a layer the app draws, either a tinted blur of
-        /// what's behind the window or the plain canvas. The page leaves its canvas
-        /// unpainted.
+        /// The page leaves its canvas unpainted.
         Composed => "composed",
-        /// The window paints the canvas, and so does the page.
+        /// The page paints its canvas too.
         Solid => "solid",
     }
 }
 
 wire_enum! {
     #[derive(Type)]
-    /// Who draws the buttons that minimize, maximize, and close the window.
     pub(crate) enum WindowControls {
-        /// The page draws them at the right end of its title bar.
         Page => "page",
-        /// The system draws them over the page's title bar.
+        /// Drawn over the page's title bar.
         System => "system",
     }
 }
 
-/// macOS users expect the system's buttons at the top left. Elsewhere the window has no
-/// frame, so the page draws its own.
 pub(crate) const WINDOW_CONTROLS: WindowControls =
     if cfg!(target_os = "macos") { WindowControls::System } else { WindowControls::Page };
 
-/// Builds the main window in code, so it can refuse navigation, new windows, and downloads.
-///
-/// The content security policy stops fetches and subresources, but not a top-level
-/// navigation, `window.open`, or a download. Refusing those too leaves a script that gets
-/// into the page no way to reach the network or the disk.
+/// The CSP doesn't stop a top-level navigation, `window.open`, or a download, so the builder
+/// refuses them.
 pub(crate) fn open_main(app: &App) -> Result<(), AppError> {
     let config = app.config();
     let window_config = config
@@ -91,8 +78,7 @@ pub(crate) fn open_main(app: &App) -> Result<(), AppError> {
             }
             false
         });
-    // A transparent window shows the desktop wherever nothing paints, so only a window
-    // that can get a backdrop layer is made transparent.
+    // Transparent only with a backdrop layer, or the desktop shows through.
     #[cfg(windows)]
     let builder = builder.transparent(jelly_win32::is_backdrop_supported());
     #[cfg(target_os = "macos")]
@@ -101,7 +87,7 @@ pub(crate) fn open_main(app: &App) -> Result<(), AppError> {
     let window = builder.build()?;
     #[cfg(windows)]
     reload_after_crash(&window)?;
-    // A debug build keeps the browser keys and menu for reloading and inspecting the page.
+    // Debug builds keep the browser keys and menu for reloading and inspecting.
     #[cfg(all(windows, not(debug_assertions)))]
     window.with_webview(|webview| {
         if let Err(error) = jelly_win32::lock_down_webview(&webview.controller()) {
@@ -121,7 +107,6 @@ pub(crate) fn open_main(app: &App) -> Result<(), AppError> {
     Ok(())
 }
 
-/// A page whose renderer exits stays blank until something reloads it.
 #[cfg(windows)]
 fn reload_after_crash(window: &WebviewWindow) -> Result<(), AppError> {
     use jelly_core::{Clock as _, Deadline, SystemClock};
@@ -156,12 +141,9 @@ pub(crate) const fn apply_backdrop(
 ) {
 }
 
-/// Whether a navigation to `url` stays inside the app.
-///
-/// Production pages load from `tauri://localhost`, or on Windows from
-/// `http://tauri.localhost`, since the window leaves `useHttpsScheme` off. The webview
-/// serves no other scheme on those hosts, and `tauri.localhost` on any other scheme is a
-/// loopback socket. Development pages load from the Vite server.
+/// Windows serves the app from `http://tauri.localhost` because `useHttpsScheme` is off, and
+/// other platforms from `tauri://localhost`. `tauri.localhost` on any other scheme is a
+/// loopback socket.
 fn is_app_origin(url: &Url, dev_url: Option<&Url>) -> bool {
     match url.scheme() {
         "tauri" => !cfg!(windows) && url.host_str() == Some("localhost") && url.port().is_none(),

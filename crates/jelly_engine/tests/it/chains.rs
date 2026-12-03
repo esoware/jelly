@@ -8,31 +8,31 @@ use jelly_core::{
 use jelly_engine::{LockState, test_util};
 use tokio::time::{pause, sleep};
 
-use crate::common::{Fallible, Harness, PASSWORD, harness, secret};
+use crate::common::{Harness, PASSWORD, harness, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 
 #[tokio::test]
 async fn a_rebuild_publishes_one_generation() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await.unwrap();
+    harness.seed_wallet("chains").await;
 
     let builds = harness.builder.builds();
     test_util::rebuild_adapters(&harness.engine).await.unwrap();
     assert_eq!(harness.engine.sync_now(None).await.unwrap(), vec![CHAIN]);
-    assert_eq!(harness.builder.builds(), builds.saturating_add(1));
+    assert_eq!(harness.builder.builds(), builds + 1);
 
-    let request = harness.builder.last_request().expect("the fixture recorded a request");
+    let request = harness.builder.last_request();
     assert!(request.chains.contains(&CHAIN));
     assert!(request.account_key(ChainId::Monero).is_some(), "a seed wallet has a monero account");
 }
 
 #[tokio::test]
 async fn a_chain_nothing_was_installed_for_has_no_adapter() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await.unwrap();
+    harness.seed_wallet("chains").await;
 
     let missing = test_util::adapter(&harness.engine, ChainId::Solana);
     assert!(
@@ -43,11 +43,11 @@ async fn a_chain_nothing_was_installed_for_has_no_adapter() {
 
 #[tokio::test]
 async fn only_the_chains_the_builder_built_are_synced() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN, ChainId::Solana, ChainId::Monero]);
     harness.builder.skip(ChainId::Solana, SkipReason::NoEndpoints);
     harness.builder.skip(ChainId::Monero, SkipReason::NoKeys);
-    harness.seed_wallet("chains").await.unwrap();
+    harness.seed_wallet("chains").await;
 
     test_util::rebuild_adapters(&harness.engine).await.unwrap();
     assert_eq!(harness.engine.sync_now(None).await.unwrap(), vec![CHAIN]);
@@ -67,9 +67,9 @@ async fn only_the_chains_the_builder_built_are_synced() {
 
 #[tokio::test]
 async fn disabling_a_chain_takes_its_adapter_out_of_the_set() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await.unwrap();
+    harness.seed_wallet("chains").await;
     assert!(harness.engine.list_enabled_chains().await.unwrap().contains(&CHAIN));
 
     harness.engine.set_chain_enabled(CHAIN, false).await.unwrap();
@@ -87,20 +87,20 @@ async fn disabling_a_chain_takes_its_adapter_out_of_the_set() {
 
 #[tokio::test]
 async fn a_disabled_chain_is_not_in_the_build_request() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await.unwrap();
+    harness.seed_wallet("chains").await;
     harness.engine.set_chain_enabled(CHAIN, false).await.unwrap();
 
-    let request = harness.builder.last_request().expect("the fixture recorded a request");
+    let request = harness.builder.last_request();
     assert!(!request.chains.contains(&CHAIN));
 }
 
 #[tokio::test]
 async fn locking_retires_the_generation() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await.unwrap();
+    harness.seed_wallet("chains").await;
     let weak = harness.builder.weak(CHAIN);
     assert!(weak.upgrade().is_some(), "the fixture never built an adapter");
 
@@ -114,9 +114,9 @@ async fn locking_retires_the_generation() {
 
 #[tokio::test]
 async fn a_rebuild_that_outlives_its_session_publishes_nothing() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await.unwrap();
+    harness.seed_wallet("chains").await;
 
     harness.builder.hold_next_build();
     let engine = harness.engine.clone();
@@ -139,9 +139,9 @@ async fn a_rebuild_that_outlives_its_session_publishes_nothing() {
 
 #[tokio::test]
 async fn a_rebuild_cannot_publish_into_a_reopened_session_of_the_same_wallet() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    let created = harness.seed_wallet("chains").await.unwrap();
+    let created = harness.seed_wallet("chains").await;
 
     harness.builder.hold_next_build();
     let engine = harness.engine.clone();
@@ -164,9 +164,9 @@ async fn a_rebuild_cannot_publish_into_a_reopened_session_of_the_same_wallet() {
 
 #[tokio::test]
 async fn a_poll_interval_change_keeps_the_adapters() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await.unwrap();
+    harness.seed_wallet("chains").await;
     let builds = harness.builder.builds();
     let weak = harness.builder.weak(CHAIN);
 
@@ -181,9 +181,9 @@ async fn a_poll_interval_change_keeps_the_adapters() {
 
 #[tokio::test]
 async fn a_poll_interval_of_zero_is_refused_as_invalid_input() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await.unwrap();
+    harness.seed_wallet("chains").await;
 
     let refused = harness.engine.set_poll_interval(CHAIN, Some(0)).await;
     assert!(
@@ -193,41 +193,37 @@ async fn a_poll_interval_of_zero_is_refused_as_invalid_input() {
     harness.engine.set_poll_interval(CHAIN, Some(1)).await.unwrap();
 }
 
-/// The restore heights the wallet list shows for `wallet_id`.
-async fn listed_restore_heights(
-    harness: &Harness,
-    wallet_id: i64,
-) -> Fallible<BTreeMap<ChainId, u64>> {
-    let wallets = harness.engine.list_wallets().await?;
+async fn listed_restore_heights(harness: &Harness, wallet_id: i64) -> BTreeMap<ChainId, u64> {
+    let wallets = harness.engine.list_wallets().await.expect("the wallets are listed");
     let wallet = wallets.into_iter().find(|wallet| wallet.id == wallet_id);
-    Ok(wallet.ok_or("the wallet is not listed")?.restore_heights)
+    wallet.expect("the wallet is listed").restore_heights
 }
 
 #[tokio::test]
 async fn a_restore_height_is_remembered_and_rebuilds_the_adapters() {
-    let harness = harness().await.unwrap();
-    let created = harness.seed_wallet("monero").await.unwrap();
+    let harness = harness().await;
+    let created = harness.seed_wallet("monero").await;
     assert!(created.wallet.restore_heights.is_empty());
 
     harness.engine.set_restore_height(ChainId::Monero, Some(3_000_000)).await.unwrap();
-    let heights = listed_restore_heights(&harness, created.wallet.id).await.unwrap();
+    let heights = listed_restore_heights(&harness, created.wallet.id).await;
     assert_eq!(heights, BTreeMap::from([(ChainId::Monero, 3_000_000)]));
-    let request = harness.builder.last_request().expect("the fixture recorded a request");
+    let request = harness.builder.last_request();
     assert_eq!(request.restore_height(ChainId::Monero), 3_000_000);
 
     harness.engine.set_restore_height(ChainId::Monero, None).await.unwrap();
-    let heights = listed_restore_heights(&harness, created.wallet.id).await.unwrap();
+    let heights = listed_restore_heights(&harness, created.wallet.id).await;
     assert!(heights.is_empty());
-    let request = harness.builder.last_request().expect("the fixture recorded a request");
+    let request = harness.builder.last_request();
     assert_eq!(request.restore_height(ChainId::Monero), 0);
 }
 
 #[tokio::test]
 async fn a_rebuild_carries_the_stored_proxy_and_api_keys() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await.unwrap();
-    let request = harness.builder.last_request().expect("the fixture recorded a request");
+    harness.seed_wallet("chains").await;
+    let request = harness.builder.last_request();
     assert_eq!(request.proxy, None);
     request.with_api_key(KeyService::Etherscan, |key| assert_eq!(key, None));
     request.with_api_key(KeyService::TronGrid, |key| assert_eq!(key, None));
@@ -245,7 +241,7 @@ async fn a_rebuild_carries_the_stored_proxy_and_api_keys() {
         .unwrap();
     test_util::rebuild_adapters(&harness.engine).await.unwrap();
 
-    let request = harness.builder.last_request().expect("the fixture recorded a request");
+    let request = harness.builder.last_request();
     assert_eq!(request.proxy, Some(ProxySetting::System));
     request.with_api_key(KeyService::Etherscan, |key| assert_eq!(key, Some("etherscan-key")));
     request.with_api_key(KeyService::TronGrid, |key| assert_eq!(key, Some("trongrid-key")));
@@ -253,31 +249,30 @@ async fn a_rebuild_carries_the_stored_proxy_and_api_keys() {
 
 #[tokio::test]
 async fn endpoint_edits_are_debounced_into_one_rebuild() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await.unwrap();
+    harness.seed_wallet("chains").await;
     let builds = harness.builder.builds();
     pause();
 
     for _ in 0..5 {
         harness.engine.endpoints_changed();
     }
-    harness.builder.builds_reach(builds.saturating_add(1)).await;
-    // If another edit had its own rebuild, it would have run by now.
+    harness.builder.builds_reach(builds + 1).await;
+    // Any extra rebuild would have run by now.
     sleep(Duration::from_millis(500)).await;
-    assert_eq!(harness.builder.builds(), builds.saturating_add(1));
+    assert_eq!(harness.builder.builds(), builds + 1);
 }
 
 #[tokio::test]
 async fn a_build_is_handed_a_cursor_store_that_reaches_the_vault() {
-    let harness = harness().await.unwrap();
+    let harness = harness().await;
     harness.builder.install(&[CHAIN]);
-    harness.seed_wallet("chains").await.unwrap();
+    harness.seed_wallet("chains").await;
 
-    let cursors = harness.builder.cursors().expect("a request was recorded");
-    // The wallet scope has no address row, so only the vault side of the port can store
-    // it. A write that succeeds proves the build got the routing port, not a
-    // database-only one.
+    let cursors = harness.builder.cursors();
+    // Only the vault side can store a wallet-scoped write, so success proves the build got
+    // the routing port.
     cursors
         .reserve(
             CursorScope::Wallet,

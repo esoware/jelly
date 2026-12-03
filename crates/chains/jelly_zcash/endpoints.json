@@ -1,17 +1,17 @@
 {
-  "chain": "zcash",
-  "note": "Public Zcash Blockbook servers, each checked with /api/v2 reporting Zcash in sync, the genesis hash from /api/v2/block-index/0, and the block, transaction, unspent, and address history reads. Each one answers HTTP 429 after a few dozen reads a minute, but each keeps its own count, so a refused read moves on to the next server. Zelcore's zec-2 host shares the first row's count and was left out, and Trezor's and Guarda's hosts refuse requests from outside their own wallets.",
-  "endpoints": [
-    { "url": "https://blockbook.zec.zelcore.io", "transport": "blockbook", "note": "Zelcore" },
-    {
-      "url": "https://blockbook.zec-1.zelcore.io",
-      "transport": "blockbook",
-      "note": "Zelcore, second host"
-    },
-    {
-      "url": "https://blockbook-zec.sspwallet.io",
-      "transport": "blockbook",
-      "note": "SSP Wallet"
-    }
-  ]
+    "chain": "zcash",
+    "note": "Public Zcash Blockbook servers, each checked with /api/v2 reporting Zcash in sync, the genesis hash from /api/v2/block-index/0, and the block, transaction, unspent, and address history reads. Each one answers HTTP 429 after a few dozen reads a minute, but each keeps its own count, so a refused read moves on to the next server. Zelcore's zec-2 host shares the first row's count and was left out, and Trezor's and Guarda's hosts refuse requests from outside their own wallets.",
+    "endpoints": [
+        { "url": "https://blockbook.zec.zelcore.io", "transport": "blockbook", "note": "Zelcore" },
+        {
+            "url": "https://blockbook.zec-1.zelcore.io",
+            "transport": "blockbook",
+            "note": "Zelcore, second host"
+        },
+        {
+            "url": "https://blockbook-zec.sspwallet.io",
+            "transport": "blockbook",
+            "note": "SSP Wallet"
+        }
+    ]
 }

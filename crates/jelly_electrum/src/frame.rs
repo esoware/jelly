@@ -1,17 +1,12 @@
 use jelly_net::JsonRpcResponse;
 use serde_json::value::RawValue;
 
-/// Electrum frames one JSON-RPC document per line and uses no other framing.
 const TERMINATOR: u8 = b'\n';
 
-/// One JSON-RPC message off the wire. A server push is a message with no `id`.
-///
-/// A `result` that is present but null stays `Some(null)`. Folding it into `None` would
-/// make the line look malformed and retire the socket with every request in flight.
+/// A null `result` stays `Some(null)`. Reading it as `None` would make the line look
+/// malformed and retire the socket.
 pub(crate) type Message = JsonRpcResponse<Box<RawValue>>;
 
-/// A whole line. A batch is answered with an array and everything else with an
-/// object, so the first non-space byte decides without a trial parse.
 #[derive(Debug)]
 pub(crate) enum Frame {
     Single(Message),
@@ -26,15 +21,9 @@ pub(crate) fn parse_frame(line: &[u8]) -> Result<Frame, serde_json::Error> {
     serde_json::from_slice(line).map(Frame::Single)
 }
 
-/// Splits a byte stream into newline-delimited frames.
-///
-/// The limit applies only to the unterminated tail, so many complete lines in one read
-/// are fine but an endless line isn't.
 #[derive(Debug)]
 pub(crate) struct FrameReader {
     buffer: Vec<u8>,
-    /// How much of `buffer` is known to hold no newline, so a line arriving over many
-    /// reads is scanned only once.
     scanned_bytes: usize,
     limit_bytes: usize,
 }
@@ -48,14 +37,13 @@ impl FrameReader {
         self.buffer.extend_from_slice(chunk);
     }
 
-    /// The next complete line, without its newline or a carriage return before it.
     pub(crate) fn take_line(&mut self) -> Option<Vec<u8>> {
-        let unscanned = self.buffer.get(self.scanned_bytes..).unwrap_or_default();
+        let unscanned = &self.buffer[self.scanned_bytes..];
         let Some(offset) = unscanned.iter().position(|byte| *byte == TERMINATOR) else {
             self.scanned_bytes = self.buffer.len();
             return None;
         };
-        let position = self.scanned_bytes.saturating_add(offset);
+        let position = self.scanned_bytes + offset;
         self.scanned_bytes = 0;
         let mut line: Vec<u8> = self.buffer.drain(..=position).collect();
         line.pop();
@@ -65,7 +53,6 @@ impl FrameReader {
         Some(line)
     }
 
-    /// True once the unterminated tail is past the limit.
     pub(crate) const fn is_oversized(&self) -> bool {
         self.buffer.len() > self.limit_bytes
     }
@@ -77,7 +64,7 @@ impl FrameReader {
 }
 
 pub(crate) fn encode_line(body: &str) -> Vec<u8> {
-    let mut line = Vec::with_capacity(body.len().saturating_add(1));
+    let mut line = Vec::with_capacity(body.len() + 1);
     line.extend_from_slice(body.as_bytes());
     line.push(TERMINATOR);
     line
@@ -149,7 +136,6 @@ mod tests {
         assert_eq!(encode_line("{}"), b"{}\n".to_vec());
     }
 
-    /// Reading a null result as absent would retire the socket over an answer.
     #[test]
     fn a_null_result_is_present_and_an_absent_one_is_not() {
         let with_null = parse_frame(b"{\"id\":1,\"result\":null}").expect("json");

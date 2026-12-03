@@ -24,35 +24,27 @@ use crate::rpc::{
 use crate::token::{Destination, SolanaToken};
 
 const TARGET: &str = "jelly::solana::client";
-
-/// A status query accepts at most this many signatures.
 const MAX_STATUS_SIGNATURES: usize = 256;
 
-/// For everything but history. `finalized` would add about 13 seconds to every number
-/// on screen, and no `confirmed` block has ever been rolled back on mainnet.
+/// `finalized` would add about 13 seconds to every number on screen, and mainnet has never
+/// rolled back a `confirmed` block.
 const READ_COMMITMENT: Commitment = Commitment::Confirmed;
 
-/// History is written to the database for good, so it's read only once rooted.
+/// History is stored for good, so it waits for rooted blocks.
 const HISTORY_COMMITMENT: Commitment = Commitment::Finalized;
 
-/// Base64, so the build unpacks token account and mint state itself.
 const ACCOUNT_QUERY: AccountQuery =
     AccountQuery { encoding: Encoding::Base64, commitment: READ_COMMITMENT };
 
-/// Slots count confirmation depth and block height counts a blockhash's validity
-/// window. Skipped slots make them diverge, so mixing them up would eventually
-/// declare a live transaction dead.
+/// Skipped slots make these diverge. Blockhash expiry counts block height, never slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Tip {
     pub(crate) slot: u64,
     pub(crate) block_height: u64,
 }
 
-/// One signature's status as one endpoint saw it.
-///
-/// An endpoint behind the tip has no status for a transaction in a block it hasn't
-/// reached, so its silence is judged against its own block height and never against
-/// another endpoint's.
+/// An endpoint behind the tip has no status for a later block, so its silence is judged
+/// against its own height.
 #[derive(Debug, Clone)]
 pub(crate) struct StatusReading {
     pub(crate) status: Option<SignatureStatus>,
@@ -62,8 +54,6 @@ pub(crate) struct StatusReading {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TokenHolding {
     pub(crate) token: SolanaToken,
-    /// What the owner's associated account holds, or `None` when the owner has no
-    /// account there.
     pub(crate) balance: Option<u64>,
 }
 
@@ -76,8 +66,6 @@ pub(crate) struct Holdings {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Balances {
     pub(crate) lamports: u64,
-    /// From the associated token account only, because that's the one a transfer
-    /// spends from.
     pub(crate) token_spendable: Option<u64>,
 }
 
@@ -85,11 +73,7 @@ pub(crate) struct Balances {
 pub(crate) struct BuildReads {
     pub(crate) blockhash: BlockhashInfo,
     pub(crate) balances: Balances,
-    /// The program that owns the recipient's account, or `None` when it doesn't exist.
-    /// A wallet is owned by the system program, and SOL sent to any other program's
-    /// account can be lost.
     pub(crate) recipient_owner: Option<Pubkey>,
-    /// Where a token transfer credits. `None` for a native transfer.
     pub(crate) destination: Option<Destination>,
 }
 
@@ -100,7 +84,6 @@ pub(crate) struct OptionalReads {
     pub(crate) fee_samples: Vec<PrioritizationFee>,
 }
 
-/// The adapter's JSON-RPC calls, decoded into this crate's own types.
 #[derive(Debug)]
 pub(crate) struct SolanaClient {
     node: Arc<dyn SolanaNode>,
@@ -112,18 +95,16 @@ impl SolanaClient {
         Self { node, batch_size: config.batch_size() }
     }
 
-    /// `method` names the batch in a length failure.
     async fn batch(&self, method: Method, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
         let answered = self.node.batch(calls).await?;
         answered.check_count(method, calls.len())?;
         Ok(answered)
     }
 
-    /// The slot and the block height, at the reading commitment.
     pub(crate) async fn tip(&self) -> Result<Tip, SolanaError> {
         let query = (CommitmentQuery { commitment: READ_COMMITMENT },);
         let calls =
-            [RpcCall::new(Method::GetSlot, &query)?, RpcCall::new(Method::GetBlockHeight, &query)?];
+            [RpcCall::new(Method::GetSlot, &query), RpcCall::new(Method::GetBlockHeight, &query)];
         let answered = self.batch(Method::GetSlot, &calls).await?;
         Ok(Tip {
             slot: answered.decode_at(0, Method::GetSlot)?,
@@ -131,25 +112,22 @@ impl SolanaClient {
         })
     }
 
-    /// One batch per group of owners, with each owner's balance and every associated
-    /// token account read together.
-    ///
-    /// Token accounts are read by address, because public endpoints refuse
-    /// `getTokenAccountsByOwner` without a key. Answers are read at a fixed stride, so a
-    /// group always holds whole owners, even past the configured batch size.
+    /// Reads token accounts by address, because public endpoints refuse
+    /// `getTokenAccountsByOwner` without a key. A group holds whole owners, even past the batch
+    /// size.
     pub(crate) async fn holdings(&self, owners: &[Pubkey]) -> Result<Vec<Holdings>, SolanaError> {
-        let stride = SolanaToken::all().len().saturating_add(1);
-        let per_chunk = self.batch_size.checked_div(stride).unwrap_or(1).max(1);
+        let stride = SolanaToken::all().len() + 1;
+        let per_chunk = (self.batch_size / stride).max(1);
         let mut holdings = Vec::with_capacity(owners.len());
         for group in owners.chunks(per_chunk) {
-            let mut calls = Vec::with_capacity(group.len().saturating_mul(stride));
+            let mut calls = Vec::with_capacity(group.len() * stride);
             for owner in group {
                 calls.push(RpcCall::new(
                     Method::GetBalance,
                     &(owner.to_string(), CommitmentQuery { commitment: READ_COMMITMENT }),
-                )?);
+                ));
                 for token in SolanaToken::all() {
-                    calls.push(account_call(&token.account_of(owner))?);
+                    calls.push(account_call(&token.account_of(owner)));
                 }
             }
             let answered = self.batch(Method::GetBalance, &calls).await?;
@@ -160,24 +138,18 @@ impl SolanaClient {
         Ok(holdings)
     }
 
-    /// The blockhash, the payer's balances, and the accounts the transfer could credit,
-    /// in one batch.
-    ///
-    /// Both the recipient and its associated token account are read, because the
-    /// recipient may itself be the token account to credit. A Token-2022 mint is read
-    /// too, and an unsupported configuration refuses the build.
     pub(crate) async fn build_reads(&self, route: &Route) -> Result<BuildReads, SolanaError> {
         let query = CommitmentQuery { commitment: READ_COMMITMENT };
         let mut calls = vec![
-            RpcCall::new(Method::GetLatestBlockhash, &(query,))?,
-            RpcCall::new(Method::GetBalance, &(route.payer.to_string(), query))?,
-            account_call(&route.recipient)?,
+            RpcCall::new(Method::GetLatestBlockhash, &(query,)),
+            RpcCall::new(Method::GetBalance, &(route.payer.to_string(), query)),
+            account_call(&route.recipient),
         ];
         if let Leg::Token { token, source, destination } = route.leg {
-            calls.push(account_call(&destination)?);
-            calls.push(account_call(&source)?);
+            calls.push(account_call(&destination));
+            calls.push(account_call(&source));
             if token.is_token_2022() {
-                calls.push(account_call(&token.mint())?);
+                calls.push(account_call(&token.mint()));
             }
         }
         let answered = self.batch(Method::GetLatestBlockhash, &calls).await?;
@@ -219,30 +191,33 @@ impl SolanaClient {
         })
     }
 
-    /// Reads a build can do without, so a failure only degrades the estimate. Without
-    /// them, rent falls back to the compiled ceiling and every level prices at its floor.
-    ///
-    /// Fee samples are read even for a custom fee, because a quote prices every level
-    /// beside the one the user chose.
+    /// A failure here only degrades the estimate. Fee samples are read even for a custom fee,
+    /// because a quote prices every level.
     pub(crate) async fn optional_reads(&self, route: &Route) -> OptionalReads {
         let token_account_bytes = match route.leg {
             Leg::Native => None,
             Leg::Token { token, .. } => Some(token.account_bytes()),
         };
         let sizes: Vec<u64> = iter::once(0).chain(token_account_bytes).collect();
-        let rent_calls = sizes
-            .iter()
-            .map(|bytes| RpcCall::new(Method::GetMinimumBalanceForRentExemption, &(bytes,)));
         let fee_call =
             RpcCall::new(Method::GetRecentPrioritizationFees, &(route.writable_accounts(),));
-        let calls = match rent_calls.chain(iter::once(fee_call)).collect::<Result<Vec<_>, _>>() {
-            Ok(calls) => calls,
-            Err(error) => return degraded(&error),
-        };
+        let calls: Vec<RpcCall> = sizes
+            .iter()
+            .map(|bytes| RpcCall::new(Method::GetMinimumBalanceForRentExemption, &(bytes,)))
+            .chain(iter::once(fee_call))
+            .collect();
 
         let answered = match self.node.batch(&calls).await {
             Ok(answered) => answered,
-            Err(error) => return degraded(&error),
+            Err(error) => {
+                tracing::debug!(
+                    target: TARGET,
+                    %error,
+                    "a rent or fee sample was unavailable; compiled figures are used and the \
+                     preview says so"
+                );
+                return OptionalReads::default();
+            }
         };
         let rent_at = |index: usize| {
             answered.decode_at::<u64>(index, Method::GetMinimumBalanceForRentExemption).ok()
@@ -257,13 +232,11 @@ impl SolanaClient {
         }
     }
 
-    /// Compute units consumed in simulation, or `None` when the simulation failed or
-    /// reported zero. The node supplies the blockhash and skips signature checks.
     pub(crate) async fn simulate(
         &self,
         message: &VersionedMessage,
     ) -> Result<Option<u64>, SolanaError> {
-        let encoded = BASE64.encode(unsigned_wire(message)?);
+        let encoded = BASE64.encode(unsigned_wire(message));
         let call = RpcCall::new(
             Method::SimulateTransaction,
             &(
@@ -275,7 +248,7 @@ impl SolanaClient {
                     commitment: READ_COMMITMENT,
                 },
             ),
-        )?;
+        );
         let answered = self.node.call(&call).await?;
         let result: Contextual<Simulation> = answered.decode(Method::SimulateTransaction)?;
         if result.value.err.is_some() {
@@ -284,10 +257,7 @@ impl SolanaClient {
         Ok(result.value.units_consumed.filter(|units| *units > 0))
     }
 
-    /// One page of signatures per request, in request order.
-    ///
-    /// `until` is applied locally, because a provider can reject it once it no longer
-    /// indexes that transaction.
+    /// Applies `until` locally, because a provider can reject one it no longer indexes.
     pub(crate) async fn signature_pages(
         &self,
         requests: &[(&str, PageRequest)],
@@ -306,7 +276,7 @@ impl SolanaClient {
                             before: page.before.as_deref(),
                         },
                     ),
-                )?);
+                ));
             }
             let answered = self.batch(Method::GetSignaturesForAddress, &calls).await?;
             for (index, (_, page)) in group.iter().enumerate() {
@@ -324,13 +294,8 @@ impl SolanaClient {
         Ok(pages)
     }
 
-    /// In request order. History is searched, because the recent-status cache doesn't
-    /// reach a send from minutes ago.
-    ///
-    /// Each group shares a batch with a block height read, so every status arrives with
-    /// the height of the endpoint that answered it. The height is asked first, so an
-    /// endpoint that answers the two in turn has already reached that height when it
-    /// reports the status.
+    /// Reads the block height first in the same batch, so each status comes with a height its
+    /// endpoint had already reached.
     pub(crate) async fn statuses(
         &self,
         signatures: &[&str],
@@ -341,11 +306,11 @@ impl SolanaClient {
                 RpcCall::new(
                     Method::GetBlockHeight,
                     &(CommitmentQuery { commitment: READ_COMMITMENT },),
-                )?,
+                ),
                 RpcCall::new(
                     Method::GetSignatureStatuses,
                     &(group, StatusQuery { search_transaction_history: true }),
-                )?,
+                ),
             ];
             let answered = self.batch(Method::GetSignatureStatuses, &calls).await?;
             let block_height: u64 = answered.decode_at(0, Method::GetBlockHeight)?;
@@ -366,8 +331,6 @@ impl SolanaClient {
         Ok(found)
     }
 
-    /// One attempt against one endpoint. After a transport failure, the next sync
-    /// pass looks the signature up and resends only the identical signed bytes.
     pub(crate) async fn send_transaction(
         &self,
         raw: &[u8],
@@ -383,18 +346,14 @@ impl SolanaClient {
                     preflight_commitment: READ_COMMITMENT,
                 },
             ),
-        )?;
+        );
         self.node.broadcast(&call).await
     }
 
-    /// One transaction, or `None` when the endpoint doesn't have it.
+    /// Not batched, because public endpoints refuse a batch with more than one `getTransaction`.
     ///
-    /// Each is its own request, because public endpoints refuse a batch that carries
-    /// more than one `getTransaction`.
-    ///
-    /// A v1 answer differs from a v0 one only by a `transactionConfig` member this build
-    /// doesn't read and by naming every account inline. Its `meta.fee` already includes
-    /// the priority fee.
+    /// A v1 answer adds only an unread `transactionConfig` and names every account inline. Its
+    /// `meta.fee` already includes the priority fee.
     pub(crate) async fn transaction(
         &self,
         signature: &str,
@@ -404,51 +363,35 @@ impl SolanaClient {
             commitment: HISTORY_COMMITMENT,
             max_supported_transaction_version: 1,
         };
-        let call = RpcCall::new(Method::GetTransaction, &(signature, query))?;
+        let call = RpcCall::new(Method::GetTransaction, &(signature, query));
         self.node.call(&call).await?.decode(Method::GetTransaction)
     }
 }
 
-/// Wakes sync whenever `account` changes, with the encoding and commitment
-/// [`SolanaClient`] reads it at.
 pub(crate) fn account_subscription(account: &Pubkey) -> WsSubscription {
     WsSubscription::new("accountSubscribe", serde_json::json!([account.to_string(), ACCOUNT_QUERY]))
 }
 
-fn account_call(account: &Pubkey) -> Result<RpcCall, SolanaError> {
+fn account_call(account: &Pubkey) -> RpcCall {
     RpcCall::new(Method::GetAccountInfo, &(account.to_string(), ACCOUNT_QUERY))
 }
 
-/// One owner's balances, from the answers [`SolanaClient::holdings`] lays out
-/// from `base`.
 fn holdings_at(answered: &Answered, owner: &Pubkey, base: usize) -> Result<Holdings, SolanaError> {
     let lamports: Contextual<u64> = answered.decode_at(base, Method::GetBalance)?;
     let mut tokens = Vec::with_capacity(SolanaToken::all().len());
     for (offset, token) in SolanaToken::all().enumerate() {
-        let at = base.saturating_add(offset).saturating_add(1);
         let account: Contextual<Option<RawAccount>> =
-            answered.decode_at(at, Method::GetAccountInfo)?;
+            answered.decode_at(base + offset + 1, Method::GetAccountInfo)?;
         let balance = token.balance_of(owner, account.value.as_ref())?;
         tokens.push(TokenHolding { token, balance });
     }
     Ok(Holdings { lamports: lamports.value, tokens })
 }
 
-/// The message with a placeholder signature, which is enough for a simulation that
-/// skips signature checks.
-fn unsigned_wire(message: &VersionedMessage) -> Result<Vec<u8>, SolanaError> {
+fn unsigned_wire(message: &VersionedMessage) -> Vec<u8> {
     let transaction =
         VersionedTransaction { signatures: vec![Signature::default()], message: message.clone() };
-    wincode::serialize(&transaction).map_err(|_| SolanaError::Encode { what: "simulation" })
-}
-
-fn degraded(error: &SolanaError) -> OptionalReads {
-    tracing::debug!(
-        target: TARGET,
-        %error,
-        "a rent or fee sample was unavailable; compiled figures are used and the preview says so"
-    );
-    OptionalReads::default()
+    wincode::serialize(&transaction).expect("a transaction serializes into a vec")
 }
 
 #[cfg(test)]
@@ -466,10 +409,10 @@ mod tests {
         let compiled = v0::Message::try_compile(&OWNER, &[instruction], &[], Hash::default())
             .expect("it compiles");
         let message = VersionedMessage::V0(compiled);
-        let bytes = unsigned_wire(&message).expect("it serializes");
+        let bytes = unsigned_wire(&message);
         // One signature in a shortvec, then the message.
-        assert_eq!(bytes.first().copied(), Some(1));
-        assert_eq!(bytes.get(1..65), Some(&[0u8; 64][..]));
-        assert_eq!(bytes.get(65..), Some(message.serialize().as_slice()));
+        assert_eq!(bytes[0], 1);
+        assert_eq!(bytes[1..65], [0; 64]);
+        assert_eq!(bytes[65..], message.serialize());
     }
 }

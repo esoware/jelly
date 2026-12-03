@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 default = []
-# Vault fakes and fixtures for tests. Enable only from [dev-dependencies].
+# Enable only from [dev-dependencies].
 test-util = []
 
 [dependencies]
