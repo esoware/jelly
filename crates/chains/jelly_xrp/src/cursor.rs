@@ -5,15 +5,10 @@ use serde_json::Value;
 use crate::error::XrpError;
 
 const SCAN_VERSION: u8 = 1;
-// Mainnet ledgers before this one were lost, so no server can serve them.
+// Earlier mainnet ledgers were lost, so no server has them.
 const FIRST_MAINNET_LEDGER: u32 = 32_570;
 
-/// How far the history walk has read, stored per address, so its field names are a
-/// stored format.
-///
-/// `next_ledger` is the lower bound of the next page's range, or `None` before the first
-/// walk. `last_ledger` is the upper bound pinned while a walk is in progress, and `marker`
-/// is the node's opaque token for resuming within that range.
+/// Stored per address, so the field names are a disk format.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Cursor {
@@ -43,8 +38,6 @@ impl Cursor {
         CursorBytes::new(serde_json::to_vec(self).expect("a cursor serializes"))
     }
 
-    /// The first and last ledger of the range the next page reads. A walk that isn't in
-    /// progress reads through the validated `tip`.
     pub(crate) fn range(&self, tip: u32) -> (u32, u32) {
         (self.next_ledger.unwrap_or(FIRST_MAINNET_LEDGER), self.last_ledger.unwrap_or(tip))
     }
@@ -53,24 +46,20 @@ impl Cursor {
         self.marker.as_ref()
     }
 
-    /// Whether the next page's range starts after `tip`.
     pub(crate) fn is_past(&self, tip: u32) -> bool {
         self.next_ledger.is_some_and(|next| next > tip)
     }
 
-    /// Whether every ledger through `tip` is read, with no range left part read.
     pub(crate) fn has_read_through(&self, tip: u32) -> bool {
         self.marker.is_none() && self.is_past(tip)
     }
 
-    /// Moves past the page just read of the range at `tip`, whose last row is in
-    /// `reached_ledger`.
+    /// `reached_ledger` is the ledger of the page's last row.
     ///
-    /// A marker means something only to the kind of server that wrote it. rippled's names
-    /// the next row it hasn't returned and Clio's the last row it returned, so the other kind
-    /// resuming it can skip a row. A page that got past the range's first ledger is resumed
-    /// from the ledger it reached, which is read again in full. Only a page that finished no
-    /// ledger is resumed from its marker.
+    /// rippled's marker names the next row it hasn't returned and Clio's the last row it
+    /// returned, so resuming on the other kind of server can skip a row. A page that got past
+    /// the first ledger resumes by rereading the ledger it reached. Only a page that finished
+    /// no ledger resumes from its marker.
     pub(crate) fn mark_read(
         &mut self,
         marker: Option<Value>,

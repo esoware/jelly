@@ -44,7 +44,6 @@ fn the_shipped_endpoints_use_exactly_the_specs_transports() {
     assert_eq!(used, declared);
 }
 
-/// The framework's own unit tests run on a copy of this table.
 #[test]
 fn the_table_matches_the_frameworks_test_copy() {
     assert_eq!(format!("{PARAMS:?}"), format!("{:?}", test_util::LITECOIN));

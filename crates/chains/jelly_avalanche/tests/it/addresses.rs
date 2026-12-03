@@ -63,8 +63,6 @@ fn a_payment_request_pays_its_address_only_on_the_c_chain() {
     );
 }
 
-/// The X-Chain and P-Chain hold their own coin under bech32 addresses that this
-/// network cannot pay.
 #[test]
 fn an_x_chain_or_p_chain_address_is_refused() {
     let bech32 = "avax1npvwllfr9dqr8erajqqr6s0vxnk2ak55ujlzx8";

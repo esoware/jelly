@@ -15,7 +15,6 @@ use zeroize::Zeroizing;
 
 use crate::common::WALLET_ID;
 
-/// Distinctive enough that a substring search is meaningful.
 const SECRET: &[u8] = b"peculiar-vault-secret-material-0123456789";
 const PASSWORD: &str = "distinctive-password-not-in-any-message";
 

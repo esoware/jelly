@@ -128,14 +128,12 @@ impl TerminalCase {
     }
 }
 
-/// What happens to the scan checkpoint the settling pass wrote before the replay.
 #[derive(Clone, Copy)]
 enum Checkpoint {
     Uncommitted,
     Discarded,
 }
 
-/// Whether the wallet locks and unlocks between the settling pass and the replay.
 #[derive(Clone, Copy)]
 enum Session {
     Kept,
@@ -318,8 +316,6 @@ async fn a_send_that_lands_stops_being_in_flight_and_is_reported_once() {
     let mut txid = [0u8; 32];
     hex::decode_to_slice(signed.txid.value(), &mut txid).unwrap();
 
-    // The chain now contains the transaction at the next height, with three
-    // blocks on top.
     let landed = harness.tip + 1;
     harness.node.serve(
         base_chain(harness.height)
@@ -341,8 +337,6 @@ async fn a_send_that_lands_stops_being_in_flight_and_is_reported_once() {
     assert!(failed(&reported).is_none(), "a landed send is not a failure");
     assert_eq!(spend.confirmations, 4);
 
-    // The reservation is gone on disk too, so an unlock doesn't bring it back and
-    // hold coins the chain already moved.
     let raw = signed.raw.as_bytes();
     let blob = stored_sends(&*harness.cursors).await.unwrap().expect("the build stored its ring");
     assert!(
@@ -351,8 +345,6 @@ async fn a_send_that_lands_stops_being_in_flight_and_is_reported_once() {
     );
 }
 
-/// The change comes back to the paying address in the same transaction. The outgoing
-/// amount is net of it, so it's never a payment of its own.
 #[tokio::test]
 async fn the_change_of_a_landed_send_is_not_reported_as_a_payment_in() {
     let harness = Harness::new().await;
@@ -381,7 +373,6 @@ async fn a_send_displaced_by_a_conflicting_transaction_is_reported_failed() {
     let (_, signed) = harness.send(Some(1_000)).await;
     let images = key_images(&signed);
 
-    // Something else spent the same key image, which only one transaction can.
     let landed = harness.tip + 1;
     harness
         .node
@@ -403,7 +394,6 @@ async fn a_send_no_node_holds_is_resent_until_its_budget_runs_out() {
     let mut txid = [0u8; 32];
     hex::decode_to_slice(signed.txid.value(), &mut txid).unwrap();
 
-    // Every mempool forgot it, and the chain has barely moved.
     harness.node.forget(&txid);
     let sent = harness.node.published().len();
     let (_, events) = harness.sync().await;
@@ -417,7 +407,6 @@ async fn a_send_no_node_holds_is_resent_until_its_budget_runs_out() {
     );
     assert!(harness.node.known_endpoints().iter().all(|endpoint| *endpoint == ring_node));
 
-    // Now the chain has moved past the budget with the transaction still nowhere.
     harness.node.set_tip(harness.tip + 30);
     harness.node.serve(base_chain(harness.height).run(harness.tip + 1, 30, 1).finish());
     harness.node.forget(&txid);
@@ -431,8 +420,6 @@ async fn a_send_no_node_holds_is_resent_until_its_budget_runs_out() {
         "its inputs went back"
     );
 
-    // The follow-up ended the reservation on disk too, so an unlock doesn't hold
-    // those coins again.
     let reopened = reopen(&harness, harness.account.clone(), harness.height, config()).await;
     assert_eq!(in_flight(&reopened), 0, "a dead send does not come back at the next unlock");
     assert!(account_balance(&reopened, 0).spendable() > Amount::ZERO);
@@ -494,9 +481,6 @@ async fn an_in_flight_send_survives_a_restart() {
 
 const MONERO: AssetId = AssetId::Native(ChainId::Monero);
 
-/// The scanner watches account 1 too, but paying it from account 0 is still a payment
-/// out. wallet2 nets an outgoing amount only against what came back to the spending
-/// account.
 #[tokio::test]
 async fn a_payment_to_another_of_its_own_accounts_leaves_the_account_it_spent_from() {
     let harness = Harness::new().await;
@@ -523,11 +507,6 @@ async fn a_payment_to_another_of_its_own_accounts_leaves_the_account_it_spent_fr
     );
 }
 
-/// The engine files a send under the address the request named.
-///
-/// If the scan filed it under the watched subaddress that held its largest input instead,
-/// the engine's row would never resolve and the history would show one payment on two
-/// addresses.
 #[tokio::test]
 async fn a_landed_send_is_filed_under_the_address_it_was_sent_from_not_the_one_that_funded_it() {
     let (harness, swept) = cross_funded().await;
@@ -561,11 +540,6 @@ async fn a_landed_send_is_filed_under_the_address_it_was_sent_from_not_the_one_t
     );
 }
 
-/// The abandon budget counts from the height the ring was chosen at, not the older tip in
-/// the saved scan state.
-///
-/// Otherwise the first pass after an unlock would abandon a fresh send just because no node
-/// has it yet.
 #[tokio::test]
 async fn a_send_made_right_after_a_long_lock_stays_in_flight_inside_its_budget() {
     let harness = Harness::new().await;
@@ -575,8 +549,6 @@ async fn a_send_made_right_after_a_long_lock_stays_in_flight_inside_its_budget()
     harness.node.serve(base_chain(harness.height).run(harness.tip + 1, gap, 1).finish());
     harness.node.set_tip(grown);
 
-    // The wallet unlocks with the scan state it locked with, and the payment goes out
-    // before its first pass.
     let adapter = reopen(&harness, harness.account.clone(), harness.height, config()).await;
     let unsigned = adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
@@ -584,7 +556,6 @@ async fn a_send_made_right_after_a_long_lock_stays_in_flight_inside_its_budget()
     let mut txid = [0u8; 32];
     hex::decode_to_slice(signed.txid.value(), &mut txid).unwrap();
 
-    // The first pass asks a node that hasn't seen the transaction yet.
     harness.node.forget(&txid);
     let events = FakeEventSink::new();
     adapter.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();

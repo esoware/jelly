@@ -31,29 +31,22 @@ pub(crate) const HISTORY_PUBKEY: [u8; 32] = [
     0x30, 0x5a, 0x12, 0x05, 0x64, 0xb2, 0xb6, 0xfb, 0xb7, 0xb4, 0x21, 0x5f, 0xb3, 0x5e, 0x20, 0x02,
 ];
 pub(crate) const HISTORY_OWNER: &str = "UQDv2YSmlrlLH3hLNOVxC8FcQf4F9eGNs4vb2zKma4txo6i3";
-/// The wallet-core test key whose V5R1 wallet holds USDT on mainnet.
+/// wallet-core's test key, whose V5R1 wallet holds USDT on mainnet.
 pub(crate) const USDT_SECRET: &str =
     "502d60b0f3327382e7d0585b789f1db9aa04907fe5cddc5c28818ec163ebf4ba";
 pub(crate) const USDT_OWNER: &str = "UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_";
 pub(crate) const USDT_WALLET: &str = "EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC";
-/// 32 zero bytes in base64, the hash of a position that names no transaction.
 pub(crate) const ZERO_HASH: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
-/// The jettons the fake masters serve, each with the byte its wallet addresses derive from.
-///
-/// The watched owner's jetton wallet is that byte repeated, and another owner's is that
-/// owner's hash with the byte XOR applied to its first byte.
 const JETTONS: [(TokenId, u8); 3] =
     [(TokenId::UsdtJetton, 1), (TokenId::XautJetton, 2), (TokenId::EnaJetton, 3)];
 
-/// One jetton wallet the fake master names for the watched owner.
 #[derive(Debug)]
 pub(crate) struct FakeJetton {
     pub(crate) token: TokenId,
     pub(crate) wallet: TonAddress,
     pub(crate) status: String,
     pub(crate) balance: u128,
-    /// The owner the wallet's `get_wallet_data` names, or the watched wallet for `None`.
     pub(crate) owner: Option<TonAddress>,
     pub(crate) position: Value,
     pub(crate) pages: VecDeque<Value>,
@@ -61,8 +54,6 @@ pub(crate) struct FakeJetton {
 
 #[derive(Debug)]
 pub(crate) struct State {
-    /// The watched wallet, the default key's V5R1 wallet until an adapter starts watching
-    /// another. Its version decides the code and data it reports.
     pub(crate) sender: TonAddress,
     pub(crate) version: ScriptKind,
     pub(crate) balance_nanogram: u64,
@@ -76,7 +67,6 @@ pub(crate) struct State {
     pub(crate) position: Value,
     pub(crate) pages: VecDeque<Value>,
     pub(crate) jettons: Vec<FakeJetton>,
-    /// Addresses the probe finds in use.
     pub(crate) used: Vec<TonAddress>,
     pub(crate) calls: Vec<(Method, Value)>,
     pub(crate) submissions: Vec<String>,
@@ -175,7 +165,6 @@ fn cell(address: &TonAddress) -> Value {
     json!(["cell", {"bytes": STANDARD.encode(boc)}])
 }
 
-/// The owner a `get_wallet_address` call asks about, out of its one-slice stack.
 fn stack_owner(params: &Value) -> TonAddress {
     let encoded =
         params.pointer("/stack/0/1").and_then(Value::as_str).expect("the stack holds a slice");
@@ -187,7 +176,6 @@ fn stack_owner(params: &Value) -> TonAddress {
         .expect("the slice holds an address")
 }
 
-/// The jetton wallet the fake master names for an owner other than the watched wallet.
 pub(crate) fn jetton_wallet_of(token: TokenId, owner: &TonAddress) -> TonAddress {
     let (_, seed) =
         JETTONS.into_iter().find(|&(jetton, _)| jetton == token).expect("the masters serve it");
@@ -216,25 +204,18 @@ impl Node {
         })
     }
 
-    /// An adapter over this node and its clock that keeps its state in `cursors` and
-    /// watches nothing yet.
     pub(crate) fn adapter_over(self: &Arc<Self>, cursors: Arc<dyn CursorStore>) -> TonAdapter {
         TonAdapter::new(Arc::<Self>::clone(self), cursors, Arc::<FakeClock>::clone(&self.clock))
     }
 
-    /// An adapter over this node, its clock, and its store that watches the default key's
-    /// V5R1 wallet.
     pub(crate) async fn adapter(self: &Arc<Self>) -> TonAdapter {
         self.try_adapter().await.expect("the default wallet is admitted")
     }
 
-    /// [`Node::adapter`], or the error admitting the default wallet failed with.
     pub(crate) async fn try_adapter(self: &Arc<Self>) -> Result<TonAdapter, ChainError> {
         self.watch(watched()).await
     }
 
-    /// An adapter over this node, its clock, and its store that watches `watched`, which
-    /// the node then answers for as the sender.
     pub(crate) async fn adapter_watching(self: &Arc<Self>, watched: WatchedAddress) -> TonAdapter {
         self.watch(watched).await.expect("the watched wallet is admitted")
     }

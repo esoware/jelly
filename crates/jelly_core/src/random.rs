@@ -1,9 +1,7 @@
-//! Every crate's path to OS entropy. A failure propagates and never falls back to a
-//! userspace RNG, because a key or nonce that isn't random is worse than none at all.
+//! Never fall back to a userspace RNG on failure.
 //!
-//! The exception is `jelly_monero`: its Monero library takes a `rand_core` 0.6 RNG, so it
-//! passes `rand_core_06::OsRng`, which reads the same OS source but can't report a failure
-//! through here.
+//! `jelly_monero` passes `rand_core_06::OsRng` instead, because its Monero library takes a
+//! `rand_core` 0.6 RNG.
 
 use zeroize::Zeroizing;
 
@@ -16,7 +14,6 @@ pub fn random_fill(target: &mut [u8]) -> Result<(), EntropyError> {
     getrandom::fill(target).map_err(EntropyError)
 }
 
-/// `N` fresh bytes in a buffer that wipes on drop.
 pub fn random_bytes<const N: usize>() -> Result<Zeroizing<[u8; N]>, EntropyError> {
     let mut bytes = Zeroizing::new([0u8; N]);
     random_fill(bytes.as_mut())?;

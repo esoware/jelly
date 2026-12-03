@@ -2,8 +2,6 @@ use jelly_chains::chains;
 use jelly_core::{ChainId, CustomFee, FeeLevel, ScriptKind};
 use jelly_keypair::{PathTemplate, stored_path};
 
-/// The table lists every chain in declaration order, so a new chain fails here until it
-/// has a row.
 #[test]
 fn every_chain_derives_under_its_expected_coin_type() {
     let expected = [
@@ -31,10 +29,8 @@ fn every_chain_derives_under_its_expected_coin_type() {
     }
 }
 
-/// A seed has one address on Ethereum and every EVM network, under each network's own name.
-///
-/// The rollups pay gas in ether, and wallets derive Avalanche's C-Chain at Ethereum's coin
-/// type even though its X-Chain and P-Chain derive at Avalanche's own 9000.
+/// Wallets derive Avalanche's C-Chain at coin type 60, though its X-Chain and P-Chain use
+/// 9000.
 #[test]
 fn every_evm_network_derives_ethereums_address_under_its_own_name() {
     let ethereum = chains().spec(ChainId::Ethereum);
@@ -74,8 +70,6 @@ fn every_chain_spec_is_complete() {
     }
 }
 
-/// A UTXO chain's flavors are output scripts, and TON's are the wallet contract
-/// versions one key can hold Gram in.
 #[test]
 fn only_the_utxo_chains_and_ton_have_script_flavors() {
     for chain in ChainId::ALL {
@@ -108,8 +102,7 @@ fn script_flavors_and_defaults_match_what_each_chain_supports() {
     assert_eq!(ton.default_script, Some(ScriptKind::TonV5r1));
 }
 
-/// Zcash prices logical actions, not bytes. A chain whose custom fee is a rate names the
-/// unit it's entered in.
+/// Zcash prices logical actions, not bytes.
 #[test]
 fn byte_priced_chains_name_a_fee_rate_unit() {
     for chain in ChainId::ALL {
@@ -126,16 +119,13 @@ fn byte_priced_chains_name_a_fee_rate_unit() {
     assert_eq!(chains().spec(ChainId::Monero).fee_rate_unit, Some("piconero/B"));
 }
 
-/// Only the chains with a way to speed up or cancel a send offer one.
+/// Bitcoin and Dogecoin replace by BIP-125.
 ///
-/// Bitcoin and Dogecoin replace by BIP-125, and EVM chains reuse the nonce, which also
-/// cancels a send by spending its nonce on nothing. Litecoin Core nodes refuse replacements
-/// unless `-mempoolreplacement` is set, so a Litecoin send is sped up by a child spending
-/// its change.
+/// EVM chains replace by nonce, which can also cancel. Litecoin Core refuses replacements without
+/// `-mempoolreplacement`, so a Litecoin bump is a child that spends the change.
 ///
-/// Bitcoin Cash and Monero have no replacement at all, and Solana, TRON, XRP, TON, and
-/// Zcash payments expire instead. Only XRP can delete an account, with `AccountDelete`, and
-/// only an XRP payment carries a destination tag.
+/// Bitcoin Cash and Monero can't replace, and Solana, TRON, XRP, TON, and Zcash payments
+/// expire instead.
 #[test]
 fn capability_flags_agree_with_the_chains_that_have_them() {
     for chain in ChainId::ALL {
@@ -178,11 +168,8 @@ fn capability_flags_agree_with_the_chains_that_have_them() {
     }
 }
 
-/// Every chain whose fee follows a market offers the same three levels, slowest first.
-///
-/// Dogecoin and Bitcoin Cash, whose reference wallets pay one flat rate, and XRP and
-/// Zcash, whose fee is one network figure, offer only the normal level and a custom fee.
-/// TRON and TON charge what their protocol computes, so they offer neither.
+/// Dogecoin and Bitcoin Cash reference wallets pay one flat rate, and XRP and Zcash have
+/// one network fee. TRON and TON charge what the protocol computes.
 #[test]
 fn every_chain_offers_the_fee_levels_and_custom_fee_its_market_allows() {
     for chain in ChainId::ALL {
@@ -218,7 +205,7 @@ fn every_chain_lists_its_primary_transport_first() {
     }
 }
 
-/// Monero's ten-block depth is also its output spendability rule.
+/// Monero outputs become spendable after 10 blocks.
 #[test]
 fn settled_confirmations_match_each_chains_finality() {
     let expected = [
@@ -246,8 +233,7 @@ fn settled_confirmations_match_each_chains_finality() {
     }
 }
 
-/// The frontend shows `default_path` with the index filled in, and the engine derives
-/// from the template it parses to, so the two must name the same paths.
+/// The frontend shows `default_path`, but the engine derives from its parsed template.
 #[test]
 fn default_paths_match_their_parsed_templates() {
     for chain in ChainId::ALL {

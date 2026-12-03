@@ -1,5 +1,3 @@
-//! The watch set and the sync pass over it, through the adapter.
-
 use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,11 +35,8 @@ async fn a_replacement_a_discarded_pass_reported_is_reported_again_once_it_confi
     replays_a_discarded_replacement(true).await;
 }
 
-/// A pass sees a replacement that leaves the wallet no change and settles the
-/// original it displaced, and the engine then discards that pass's cursor writes.
-///
-/// The next pass has to report both again, the replacement at its height when
-/// `should_confirm` mines it first.
+/// After the engine discards the cursor writes of a pass that saw a replacement, the
+/// next pass has to report the replacement and the settled original again.
 async fn replays_a_discarded_replacement(should_confirm: bool) {
     let cursors = Arc::new(ControlledCursorStore::default());
     let harness = Harness::with_store(
@@ -293,7 +288,6 @@ async fn an_unchanged_history_restores_the_unspent_set_without_refetching() {
             "nothing was refetched, so nothing was reclassified"
         );
 
-        // The restored coins are still spendable.
         let unsigned = harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), 50_000, "2"))
@@ -303,8 +297,6 @@ async fn an_unchanged_history_restores_the_unspent_set_without_refetching() {
     }
 }
 
-/// The txids every pass since the last `forget_calls` downloaded, in request
-/// order.
 fn downloaded(harness: &Harness) -> Vec<String> {
     harness
         .chain
@@ -318,8 +310,6 @@ fn downloaded(harness: &Harness) -> Vec<String> {
         .collect()
 }
 
-/// A transaction never changes, so a pass downloads what is new to the history
-/// and the parents that price it, and reports nothing it reported before.
 #[tokio::test]
 async fn a_moved_history_downloads_and_reports_only_what_is_new() {
     for params in CHAINS {
@@ -355,8 +345,6 @@ async fn a_moved_history_downloads_and_reports_only_what_is_new() {
     }
 }
 
-/// A mempool transaction this session decoded is reported at its height once it
-/// is mined, from what was decoded, and its change is the coin already verified.
 #[tokio::test]
 async fn a_send_this_session_decoded_confirms_without_a_download() {
     for params in CHAINS {
@@ -458,8 +446,6 @@ async fn a_short_transaction_batch_fails_the_pass_and_persists_nothing() {
     }
 }
 
-/// Bitcoin and Litecoin servers share the protocol and the ports, so block zero is
-/// what tells them apart.
 #[tokio::test]
 async fn a_server_on_the_other_chain_is_refused_before_it_is_asked_anything_else() {
     for (params, other) in [(BITCOIN, LITECOIN), (LITECOIN, BITCOIN)] {
@@ -478,15 +464,6 @@ async fn a_server_on_the_other_chain_is_refused_before_it_is_asked_anything_else
     }
 }
 
-/// Feathercoin and Litecoin Cash share Litecoin's block zero.
-///
-/// Feathercoin's chainparams assert Litecoin's genesis hash, and `ElectrumX`'s coin table
-/// records the same hash for both, whose servers listen on the same default ports.
-///
-/// Such a server answers height zero like a Litecoin server and every later height
-/// with a block Litecoin never mined, here a block one on the shared block zero. The
-/// checkpoint has to refuse it, as Bitcoin's refuses a Bitcoin Cash server, or it
-/// reports an empty history for every Litecoin address.
 #[tokio::test]
 async fn a_server_on_a_chain_that_shares_litecoins_block_zero_is_refused_at_the_checkpoint() {
     let elsewhere = Header {
@@ -623,8 +600,6 @@ async fn an_asset_from_another_chain_is_refused() {
     }
 }
 
-/// A sink that applies backpressure forever to one address's records, the way a
-/// full engine queue does while a deadline runs out.
 #[derive(Debug)]
 struct StallingSink {
     stalled_address_id: i64,
@@ -646,8 +621,6 @@ impl EventSink for StallingSink {
     }
 }
 
-/// A pass cut after one address's cursor advanced leaves that cursor ahead of the
-/// adapter's state, and the next pass reads the address as unchanged.
 #[tokio::test(start_paused = true)]
 async fn a_pass_cut_after_one_cursor_advanced_never_leaves_a_build_on_spent_coins() {
     for params in CHAINS {
@@ -659,7 +632,6 @@ async fn a_pass_cut_after_one_cursor_advanced_never_leaves_a_build_on_spent_coin
         harness.watch(&addresses).await.unwrap();
         harness.sync().await.unwrap();
 
-        // The coin is spent, with the change coming back to the same address.
         let spend = tx_spending(
             &wallet.payment,
             0,
@@ -724,11 +696,6 @@ async fn a_quiet_pass_keeps_the_depths_the_previous_one_established() {
     assert!(error.to_string().contains("already confirmed"), "{error}");
 }
 
-/// A sink whose queue is full whenever `is_full` is set.
-///
-/// The engine's bounded queue is full this way right after a pass pushed a long run
-/// of records with backpressure. A full sink drops what `try_emit` offers and still
-/// waits to take what `emit` does.
 #[derive(Debug, Default)]
 struct FullSink {
     is_full: AtomicBool,
@@ -748,11 +715,6 @@ impl EventSink for FullSink {
     }
 }
 
-/// A balance update a full queue dropped has to reach the engine on a later pass.
-///
-/// The balance of an address only ever leaves through `try_emit`, which a full
-/// queue drops. The cursor still advances, so every later pass reads the address as
-/// unchanged and the engine keeps whatever balance it had before.
 #[tokio::test]
 async fn a_balance_update_a_full_queue_dropped_is_sent_again_by_a_later_pass() {
     for params in CHAINS {

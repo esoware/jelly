@@ -65,7 +65,6 @@ fn each_kind_derives_thirty_two_bytes_of_its_own_scheme() {
         assert_eq!(material.kind(), kind);
         assert_eq!(material.len(), 32);
     }
-    // The spend key is already a scalar, so reducing it again changes nothing.
     monero.with_bytes(|bytes| {
         let again = Scalar::from_bytes_mod_order(bytes.try_into().unwrap());
         assert_eq!(again.as_bytes().as_slice(), bytes);

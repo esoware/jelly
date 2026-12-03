@@ -32,8 +32,7 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
     let harness = Harness::new(Setup::default().one_window());
     harness.watch_owner().await.unwrap();
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
-    // The sender-side filter goes first and answers with the recorded window. The
-    // recipient-side one answers with nothing.
+    // The sender-side filter goes first and gets the recorded window.
     harness.node.on(Method::GetLogs, Answer::ok(&logs("result")));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     let mut balances = sheet(5 * ETH);
@@ -175,8 +174,6 @@ async fn an_unexplained_native_change_becomes_a_balance_delta_record() {
     harness.sync().await.unwrap();
     harness.drain();
 
-    // The tip hasn't moved, so there are no new logs to read and only the balance
-    // changed.
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(7 * ETH))));
     harness.sync().await.unwrap();
 
@@ -211,8 +208,6 @@ async fn a_balance_change_a_receipt_explains_yields_no_delta_record() {
     harness.sync().await.unwrap();
     harness.drain();
 
-    // The one coin send lands at 65,000 gas and 20 gwei, which accounts for the
-    // balance change the same pass sees.
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success")));
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(4 * ETH - FEE_WEI))));
@@ -225,8 +220,6 @@ async fn a_balance_change_a_receipt_explains_yields_no_delta_record() {
     );
 }
 
-/// Base charges the L1 data fee its receipt reports on top of the gas, so the landed
-/// send accounts for the whole drop and leaves no stray delta.
 #[tokio::test]
 async fn an_op_stack_send_explains_its_l1_data_fee_and_yields_no_delta_record() {
     const GAS_FEE_WEI: u128 = 21_000 * 20 * GWEI;
@@ -282,8 +275,7 @@ async fn an_incoming_payment_in_the_pass_a_send_lands_is_still_recorded() {
     harness.sync().await.unwrap();
     harness.drain();
 
-    // The one coin send lands at 65,000 gas and 20 gwei, and a peer pays the
-    // address two coins in the same interval.
+    // A peer pays two coins in the same interval.
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success")));
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH - FEE_WEI))));
@@ -310,7 +302,6 @@ async fn a_send_reported_in_an_earlier_pass_does_not_hide_a_later_native_change(
     harness.sync().await.unwrap();
     harness.drain();
 
-    // Nothing new lands, and a peer pays the address two coins.
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH))));
     harness.sync().await.unwrap();
 
@@ -323,11 +314,7 @@ async fn a_send_reported_in_an_earlier_pass_does_not_hide_a_later_native_change(
     );
 }
 
-/// A block can land between the receipt read and the balance read, so the balance shows a
-/// send that has no receipt yet.
-///
-/// The nonce says the balance includes it, so the drop waits for the receipt instead of
-/// becoming an unknown payment out beside the send itself.
+/// A block can land between the receipt read and the balance read.
 #[tokio::test]
 async fn a_send_the_balance_shows_before_its_receipt_is_recorded_once() {
     const FEE_WEI: u128 = 65_000 * 20 * GWEI;
@@ -352,9 +339,6 @@ async fn a_send_the_balance_shows_before_its_receipt_is_recorded_once() {
 }
 
 /// A receipt can come from a node ahead of the one that read the balance.
-///
-/// The nonce says that balance doesn't include the send yet, so the send is counted against
-/// the first balance that does, and a payment beside it keeps its own amount.
 #[tokio::test]
 async fn a_receipt_read_ahead_of_the_balance_is_counted_once_the_balance_shows_the_send() {
     const FEE_WEI: u128 = 21_000 * 20 * GWEI;
@@ -386,8 +370,8 @@ async fn a_receipt_read_ahead_of_the_balance_is_counted_once_the_balance_shows_t
     );
 }
 
-/// The receipt comes from a node at least the confirmation target ahead of the one
-/// that answers the balance, which on BNB Smart Chain is under seven seconds.
+/// The receipt's node can be a whole confirmation target ahead of the balance's, which on
+/// BNB Smart Chain is under seven seconds.
 #[tokio::test]
 async fn a_send_retired_before_the_balance_shows_it_is_not_recorded_again_as_a_delta() {
     const FEE_WEI: u128 = 21_000 * 20 * GWEI;
@@ -402,8 +386,6 @@ async fn a_send_retired_before_the_balance_shows_it_is_not_recorded_again_as_a_d
     harness.sync().await.unwrap();
     harness.drain();
 
-    // The receipt is deep enough to stop watching the send, while the balance and
-    // nonce still predate it.
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, TIP - 20)));
     harness.sync().await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 0, "the send is retired");
@@ -422,8 +404,6 @@ async fn a_send_retired_before_the_balance_shows_it_is_not_recorded_again_as_a_d
     );
 }
 
-/// `allowFailure` keeps one reverting contract from losing the batch, and a
-/// contract that answers 2^256-1 should cost no more than one that reverts.
 #[tokio::test]
 async fn a_token_balance_wider_than_128_bits_is_left_unknown_and_the_pass_goes_on() {
     const SENTINEL: u128 = 0x00ab_cdef_0123_4567_89ab_cdef;
@@ -451,8 +431,6 @@ async fn a_token_balance_wider_than_128_bits_is_left_unknown_and_the_pass_goes_o
     );
 }
 
-/// The cursor store refused the write at the end of a pass that had already
-/// reported a native change, so the next pass judged the same change again.
 #[tokio::test]
 async fn a_delta_judged_again_after_a_failed_pass_keeps_its_txid() {
     let store = Arc::new(RefusingCursorStore::default());
@@ -475,7 +453,6 @@ async fn a_delta_judged_again_after_a_failed_pass_keeps_its_txid() {
     adapter.sync(clock.deadline_in(Duration::from_secs(60)), &events).await.unwrap();
     events.drain();
 
-    // A peer pays two coins, and the write that would remember the judgment fails.
     node.always(Method::Call, Answer::ok(&sheet(7 * ETH)));
     store.scan_refusal().store(true, Ordering::SeqCst);
     adapter
@@ -511,7 +488,6 @@ async fn the_synced_height_is_absent_while_one_address_has_never_been_scanned() 
     setup.config.min_log_window_blocks = 32;
     let harness = Harness::new(setup);
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
-    // One sheet for the pass over one address, then a standing one for the two.
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(0))));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheets_on(ETHEREUM, 2, 0))));
 
@@ -520,9 +496,8 @@ async fn the_synced_height_is_absent_while_one_address_has_never_been_scanned() 
     let first = harness.sync().await.unwrap();
     assert_eq!(first.synced_height(), Some(TIP));
 
-    // A second address joins unscanned and forms its own group, whose window is
-    // refused at the narrowest width. The fresh group sorts first, and the
-    // caught-up one has nothing left to ask for.
+    // The fresh group sorts first and gets the refusal. The caught-up one has nothing
+    // to ask for.
     harness
         .watch(&[watched(7, ChainId::Ethereum, OWNER), watched(8, ChainId::Ethereum, SECOND)])
         .await
@@ -552,7 +527,6 @@ async fn a_pass_that_moves_nothing_writes_no_cursor() {
         .expect("a cursor row");
     let advances = harness.cursors.advance_count();
 
-    // The tip and balances have not moved, so there is nothing to write.
     harness.sync().await.unwrap();
     assert_eq!(harness.cursors.advance_count(), advances, "a quiet pass wrote nothing");
     assert_eq!(
@@ -660,8 +634,6 @@ async fn a_pass_whose_budget_has_run_out_walks_no_windows() {
     harness.watch_owner().await.unwrap();
     harness.node.quiet(&sheet(ETH));
 
-    // Only the log reads are skipped. An expired budget is no reason to report
-    // nothing, so the balances are still read.
     let progress = harness.sync_expired().await.unwrap();
     assert_eq!(progress.tip_height(), Some(TIP));
     assert!(harness.node.calls_to(Method::GetLogs).is_empty(), "no window was asked for");
@@ -683,8 +655,6 @@ async fn a_pass_that_cannot_finish_inside_its_budget_is_reported_rather_than_wai
     assert_eq!(operation, "a sync pass inside its deadline");
 }
 
-/// Each log query takes a second, on the runtime timer and on the adapter's clock
-/// alike, the way a rate-limited public node answers.
 #[derive(Debug)]
 struct SlowLogs {
     inner: Arc<FakeNode>,

@@ -1,21 +1,12 @@
 use jelly_core::{Rejection, RejectionKind, RetryPolicy};
 
-/// Bitcoin Core's `sendrawtransaction` refusal strings, which Core-derived nodes emit
-/// verbatim and Electrum servers relay mostly unchanged.
+/// Matched in order, so a specific reason precedes a general one its message contains.
 ///
-/// Dogecoin Core is Bitcoin Core 0.14 underneath and still refuses by priority and
-/// by a full mempool, so those older strings are here too.
-///
-/// Since Bitcoin Core 0.12, which every chain here builds on, `insufficient fee` only
-/// refuses a replacement, because the relay floors have their own reasons. Dogecoin
-/// sends that reason bare.
-///
-/// Bitcoin Core 31's cluster mempool refuses a replacement that doesn't improve the
-/// feerate diagram as `replacement-failed`, and a send past its cluster limits as
+/// Dogecoin Core is Bitcoin Core 0.14 underneath and still refuses by priority and by a
+/// full mempool. Since Core 0.12, `insufficient fee` refuses only a replacement, and
+/// Dogecoin sends that reason bare. Core 31's cluster mempool refuses a replacement that
+/// doesn't improve the feerate diagram as `replacement-failed`, and says
 /// `too-large-cluster` where Core 30 said `too-long-mempool-chain`.
-///
-/// Matched in order, so a specific reason comes before a general one its message also
-/// contains.
 const CORE_REFUSALS: &[(&str, RejectionKind, RetryPolicy)] = &[
     ("txn-already-in-mempool", RejectionKind::AlreadyKnown, RetryPolicy::AlreadyLanded),
     ("txn-already-known", RejectionKind::AlreadyKnown, RetryPolicy::AlreadyLanded),
@@ -80,12 +71,8 @@ const CORE_REFUSALS: &[(&str, RejectionKind, RetryPolicy)] = &[
     ("fee exceeds maximum", RejectionKind::Unclassified, RetryPolicy::TryAnotherEndpoint),
 ];
 
-/// The detail for a refusal with no readable reason, since a [`Rejection`]'s detail is
-/// never empty.
 const UNEXPLAINED: &str = "the node refused the transaction and gave no reason";
 
-/// Unknown text becomes `Unclassified` with `TryAnotherEndpoint`. The caller must
-/// check the txid before retrying an ambiguous send.
 pub(crate) fn classify_rejection(message: &str) -> Rejection {
     let detail = condense(message);
     if detail.is_empty() {
@@ -97,8 +84,7 @@ pub(crate) fn classify_rejection(message: &str) -> Rejection {
     }
     let lower = detail.to_ascii_lowercase();
 
-    // A relayed replacement refusal names the rule it broke, and only the feerate
-    // comparison means the rate itself was too low.
+    // Of the replacement rules, only the feerate comparison means the rate was too low.
     if lower.contains("rejecting replacement") {
         let is_underpriced = lower.contains("new feerate") || lower.contains("old feerate");
         let kind = if is_underpriced {
@@ -117,8 +103,7 @@ pub(crate) fn classify_rejection(message: &str) -> Rejection {
     Rejection::new(RejectionKind::Unclassified, RetryPolicy::TryAnotherEndpoint, detail)
 }
 
-/// One line, without the rejected transaction hex `ElectrumX` echoes back.
-/// Idempotent.
+/// Drops the transaction hex `ElectrumX` echoes back.
 fn condense(message: &str) -> String {
     let trimmed = match message.rsplit_once("\n[") {
         Some((head, tail)) if tail.ends_with(']') => head,
@@ -225,8 +210,6 @@ mod tests {
         assert!(!rejection.detail.contains("0200000001"), "{}", rejection.detail);
     }
 
-    /// Bitcoin Core 28 renamed `ALREADY_IN_CHAIN` to `ALREADY_IN_UTXO_SET`, and
-    /// `sendrawtransaction` reports a confirmed transaction with this text.
     #[test]
     fn the_core_28_already_confirmed_text_is_already_landed() {
         for message in [
@@ -240,7 +223,6 @@ mod tests {
         }
     }
 
-    /// Bitcoin Core 30 renamed the two script verification reject reasons.
     #[test]
     fn the_core_30_script_verify_failures_are_final_everywhere() {
         for message in [
@@ -254,10 +236,6 @@ mod tests {
         }
     }
 
-    /// Bitcoin Core 31's cluster mempool dropped the old feerate comparison.
-    ///
-    /// A replacement whose feerate doesn't beat what it would evict now fails the
-    /// feerate diagram check under the `replacement-failed` reason.
     #[test]
     fn the_core_31_replacement_failed_reason_is_an_underpriced_replacement() {
         let message = "the transaction was rejected by network rules.\n\nreplacement-failed, \
@@ -273,10 +251,6 @@ mod tests {
         );
     }
 
-    /// Dogecoin Core's `sendrawtransaction` reports only the reject code and reason.
-    ///
-    /// The `rejecting replacement` detail never arrives, and its validation uses the
-    /// `insufficient fee` reason for nothing but a refused replacement.
     #[test]
     fn the_dogecoin_insufficient_fee_reason_is_a_refused_replacement() {
         let message = "the transaction was rejected by network rules.\n\n66: insufficient \
@@ -295,9 +269,6 @@ mod tests {
         );
     }
 
-    /// Bitcoin Core 31 replaced the ancestor and descendant limits with cluster
-    /// limits, so a send past them is refused as `too-large-cluster` where Core 30
-    /// said `too-long-mempool-chain`.
     #[test]
     fn the_core_31_too_large_cluster_reason_is_a_too_long_mempool_chain() {
         let message =

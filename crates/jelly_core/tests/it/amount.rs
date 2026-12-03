@@ -192,7 +192,7 @@ mod non_ascii {
 
     #[test]
     fn a_non_ascii_digit_is_rejected_where_it_stands() {
-        // U+0660 ARABIC-INDIC DIGIT ZERO, built without a non-ASCII literal.
+        // U+0660 ARABIC-INDIC DIGIT ZERO.
         let digit = char::from_u32(0x0660).expect("valid scalar");
         let text = format!("1{digit}");
         assert_eq!(Amount::parse(&text, 8), Err(DecimalError::InvalidDigit { position: 1 }));

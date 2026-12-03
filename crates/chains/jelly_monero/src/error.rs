@@ -7,22 +7,18 @@ use monero_wallet::send::SendError;
 
 use crate::params::{CHAIN, FEE_RATE_UNIT, MAX_HARDFORK_VERSION};
 
-/// A node's own wording appears only in a classified [`Rejection`].
+/// `Debug` is safe to log.
 ///
-/// Every endpoint inside is an [`EndpointLabel`], so a `Debug` print is safe to
-/// log, and no variant carries a fragment of an address, a key, or a scan blob.
+/// Endpoints are [`EndpointLabel`]s, a node's own words appear only in a [`Rejection`],
+/// and no variant carries a fragment of an address, a key, or a blob.
 #[derive(Debug, thiserror::Error)]
 pub enum MoneroError {
     #[error(transparent)]
     Net(NetError),
-    /// A node refused a broadcast.
     #[error("{0}")]
     Rejected(Rejection),
-    /// The node answered, but the answer can't be used. Carries the endpoint so the
-    /// pool rotates past it.
     #[error("{endpoint}: {what}")]
     Answer { endpoint: EndpointLabel, what: &'static str },
-    /// The node quoted a fee this build refuses to pay.
     #[error(
         "{endpoint}: the quoted fee of {piconero_per_weight} piconero per weight unit is above the ceiling of {ceiling_piconero_per_weight}"
     )]
@@ -35,11 +31,9 @@ pub enum MoneroError {
         "monero hardfork v{version} at height {height} is newer than this build reads (v{MAX_HARDFORK_VERSION})"
     )]
     ProtocolTooNew { version: u8, height: u64 },
-    /// Wrapped at each call site instead of by `#[from]`, so no other failure that
-    /// happens to be a [`CoreError`] is reported as a storage one.
+    /// No `#[from]`, so no other [`CoreError`] is reported as a storage failure.
     #[error("monero wallet state could not be read or written")]
     Cursor(#[source] CoreError),
-    /// The scan blob or the sends blob, read back and refused.
     #[error("a persisted monero blob is unusable: {what}")]
     Blob { what: &'static str },
     #[error("monero wallet state is too large to persist: {what}")]
@@ -67,15 +61,11 @@ pub enum MoneroError {
     NotWatched { address_id: i64 },
     #[error("Choose one address to send from.")]
     NotOneSource,
-    /// The detail comes from the address codec, whose messages never carry a
-    /// fragment of its input.
     #[error("invalid monero address")]
     Address(#[source] AddressError),
 
     #[error("The amount exceeds Monero's limit.")]
     AmountTooLarge,
-    /// Carried as typed amounts instead of text, so the interface formats them
-    /// with the asset's own decimals.
     #[error(
         "{} needed and only {} unlocked in {}",
         needed.format(asset.decimals()),
@@ -89,7 +79,6 @@ pub enum MoneroError {
     HeightOutOfRange { height: u64 },
     #[error("a node answered a request for monero block {expected} with block {found}")]
     BlockRange { expected: u64, found: u64 },
-    /// The library's own message goes to the log, never into this error.
     #[error("ring selection failed")]
     Decoys,
 
@@ -106,9 +95,8 @@ pub enum MoneroError {
 
     #[error("monero key material: {what}")]
     Key { what: &'static str },
-    /// The operating system's entropy source refused. There's no userspace
-    /// fallback, because a transaction whose ephemeral secrets aren't random is
-    /// worse than one that was never built.
+    /// No userspace fallback. A transaction with non-random ephemeral secrets is worse
+    /// than none.
     #[error("the system entropy source is unavailable")]
     Entropy {
         #[source]
@@ -178,10 +166,8 @@ impl MoneroError {
         }
     }
 
-    /// Whether a build failed at the node its ring is pinned to, so the next build
-    /// fetches a fresh distribution instead of reusing that node's. A build asks no
-    /// other node anything, so a transport failure or an unusable answer can only
-    /// have come from that one.
+    /// A build asks only its ring node, so any transport failure or unusable answer came
+    /// from it.
     pub(crate) const fn is_ring_node_fault(&self) -> bool {
         match *self {
             Self::Net(_) | Self::Answer { .. } | Self::Decoys => true,
@@ -223,14 +209,10 @@ impl MoneroError {
         }
     }
 
-    /// Whether the node asked couldn't be reached at all, the only failure that sends
-    /// a broadcast transaction's follow-up to another node.
     pub(crate) fn is_unreachable(&self) -> bool {
         matches!(self, Self::Net(inner) if inner.is_unreachable())
     }
 
-    /// The class the health tracker records. Nothing re-derives it from a
-    /// message.
     const fn kind(&self) -> FailureKind {
         match *self {
             Self::Net(ref inner) => inner.kind(),
@@ -275,16 +257,14 @@ impl MoneroError {
     }
 }
 
-/// A `NetError` carrying one of ours came from a closure inside the pool, so it's
-/// unwrapped instead of wrapped twice.
+/// A `NetError` from a closure inside the pool can carry one of ours, which is unwrapped
+/// instead of wrapped twice.
 impl From<NetError> for MoneroError {
     fn from(error: NetError) -> Self {
         error.into_source_of::<Self>().unwrap_or_else(Self::Net)
     }
 }
 
-/// Puts a Monero failure into the shape the pool classifies, keeping the
-/// original as the source so the typed value survives the round trip.
 impl From<MoneroError> for NetError {
     fn from(error: MoneroError) -> Self {
         if let MoneroError::Net(net) = error {

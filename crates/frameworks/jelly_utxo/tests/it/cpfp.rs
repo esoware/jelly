@@ -1,9 +1,3 @@
-//! Speeding up a Litecoin send with a child that spends its change.
-//!
-//! Litecoin Core relays no replacement by default, so the bump is a second
-//! transaction. These tests check what it spends, who it pays, and that its fee lifts
-//! the whole unconfirmed package.
-
 use bitcoin::{OutPoint, Transaction};
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, FeeRate, FeeSelection, ScriptKind, SignedTx, TxId,
@@ -17,16 +11,12 @@ use crate::common::{
 };
 
 const FUNDING_SAT: u64 = 500_000;
-/// Where a build puts change, as an index into the outputs.
 const CHANGE_INDEX: usize = 1;
 const PAYMENT_SAT: u64 = 100_000;
 const RATE: &str = "4";
-/// A hundred litoshi per virtual byte, so a package's fee at it is its size times a
-/// hundred.
 const HIGHER: FeeRate = FeeRate::from_sat_per_kwu(25_000);
 const HIGHER_PER_VB: u64 = 100;
 
-/// A send the last pass saw in the mempool, with what it spent and its change.
 struct Sent {
     harness: Harness,
     wallet: Wallet,
@@ -34,14 +24,12 @@ struct Sent {
     tx: Transaction,
 }
 
-/// What a transaction pays and how many virtual bytes it is.
+/// The fee and the virtual size.
 fn priced(tx: &Transaction, spent: u64) -> (u64, u64) {
     let paid: u64 = tx.output.iter().map(|txout| txout.value.to_sat()).sum();
     (spent - paid, tx.weight().to_vbytes_ceil())
 }
 
-/// A Litecoin wallet that sent `amount`, or everything for `None`, and whose next
-/// pass saw the send in the mempool.
 async fn sent(amount: Option<u64>) -> Sent {
     let (harness, wallet) = synced(Setup::on(&LITECOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
     let request = match amount {
@@ -72,16 +60,13 @@ impl Sent {
     }
 }
 
-/// What a child of `child_vsize` virtual bytes pays at [`HIGHER`] for a package of
-/// `members`, each its fee and virtual bytes: the rate over everything, less what the
-/// members already paid.
+/// Each of `members` is a fee and a virtual size.
 fn package_fee(members: &[(u64, u64)], child_vsize: u64) -> Amount {
     let vsize = members.iter().map(|(_, vsize)| vsize).sum::<u64>() + child_vsize;
     let paid: u64 = members.iter().map(|(fee, _)| fee).sum();
     sats(vsize * HIGHER_PER_VB - paid)
 }
 
-/// The virtual size the child was priced at, as its preview states it.
 fn priced_vsize(child: &UnsignedTx) -> u64 {
     let row = child
         .preview
@@ -171,8 +156,6 @@ async fn a_child_at_a_level_pays_at_least_just_above_the_package() {
     assert!(matches!(refused, ChainError::InvalidInput(..)), "{refused:?}");
 }
 
-/// A send that spends the change of another still in the mempool waits on it, so the
-/// child pays for both.
 #[tokio::test]
 async fn a_child_pays_for_every_unconfirmed_ancestor_the_wallet_sees() {
     let sent = sent(Some(PAYMENT_SAT)).await;

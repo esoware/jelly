@@ -1,9 +1,3 @@
-//! Test helpers: a direct network on a fake clock, an in-memory websocket JSON-RPC
-//! server, and a loopback HTTP server.
-//!
-//! The websocket server speaks the real protocol over a duplex pipe, so an offline test
-//! exercises the same handshake, framing, routing, and reconnection a TLS socket would.
-
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,33 +26,23 @@ use crate::ws::{WsClient, WsSockets};
 
 const PIPE_CAPACITY_BYTES: usize = 65_536;
 
-/// The address every fake socket answers for. The `.invalid` name never resolves.
 const URL: &str = "wss://ws.invalid";
 
-/// A direct network serving `chains`, on a fake clock with no pins stored.
 pub fn direct_network(chains: ChainEntries) -> Arc<Network> {
     Network::start(Arc::new(FakeClock::default()), Arc::new(MemoryPinStore::new()), None, chains)
         .expect("a network with no proxy starts")
 }
 
-/// What the fake answers one request with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsAnswer {
-    /// The `result` member, verbatim JSON.
     Result(String),
-    Error {
-        code: i64,
-        message: String,
-    },
-    /// Closes the socket instead of answering.
+    Error { code: i64, message: String },
     HangUp,
 }
 
-/// One request the fake saw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WsCall {
     pub method: String,
-    /// The `params` member as it arrived, verbatim JSON.
     pub params: String,
 }
 
@@ -67,18 +51,14 @@ struct State {
     endpoint: EndpointLabel,
     queued: Mutex<HashMap<String, VecDeque<WsAnswer>>>,
     fallbacks: Mutex<HashMap<String, WsAnswer>>,
-    /// Every live server task subscribes here, so a push reaches each open socket at once
-    /// and apart from any answer, as a real notification does.
     pushes: broadcast::Sender<String>,
     hangups: broadcast::Sender<()>,
     calls: Mutex<Vec<WsCall>>,
     sockets_opened: AtomicU64,
-    /// One server task per open socket. Each holds the state weakly, so dropping the last
-    /// handle drops this set, which aborts them.
+    /// The tasks hold the state weakly, so dropping the last handle aborts them.
     servers: Mutex<JoinSet<()>>,
 }
 
-/// A scriptable websocket JSON-RPC server with no socket behind it.
 #[derive(Debug, Clone)]
 pub struct FakeWs {
     state: Arc<State>,
@@ -108,30 +88,23 @@ impl FakeWs {
         }
     }
 
-    /// Queues one answer for `method`, consumed by the next call.
     pub fn on(&self, method: &str, answer: WsAnswer) {
         self.state.queued.lock().entry(method.to_owned()).or_default().push_back(answer);
     }
 
-    /// Sets the answer `method` falls back to once its queue is empty.
     pub fn always(&self, method: &str, answer: WsAnswer) {
         self.state.fallbacks.lock().insert(method.to_owned(), answer);
     }
 
-    /// Sends an id-less push to every open socket, as a real subscription notification
-    /// arrives. With no socket open, it's lost.
     pub fn push_notification(&self, method: &str, params: &str) {
         let line = format!(r#"{{"jsonrpc":"2.0","method":"{method}","params":{params}}}"#);
         let _ = self.state.pushes.send(line);
     }
 
-    /// Closes every open socket without a close frame or a request in flight, as a
-    /// provider's idle timeout or restart does.
     pub fn hang_up_sockets(&self) {
         let _ = self.state.hangups.send(());
     }
 
-    /// Every request the fake has seen, oldest first.
     pub fn calls(&self) -> Vec<WsCall> {
         self.state.calls.lock().clone()
     }
@@ -144,8 +117,6 @@ impl FakeWs {
         self.state.calls.lock().iter().any(|call| call.method == method)
     }
 
-    /// How many sockets have been opened against this server, each with its own websocket
-    /// handshake.
     pub fn sockets_opened(&self) -> u64 {
         self.state.sockets_opened.load(Ordering::SeqCst)
     }
@@ -154,8 +125,6 @@ impl FakeWs {
         WsClient::open(self.source(), clock).await
     }
 
-    /// A pool connector over this server that runs `check` the way
-    /// [`crate::WsConnector`] does.
     pub fn connector(
         &self,
         clock: Arc<dyn Clock>,
@@ -187,7 +156,6 @@ impl FakeWs {
         })
     }
 
-    /// A fresh byte stream, with a websocket server task behind it.
     fn spawn_socket(&self) -> Box<dyn Socket> {
         self.state.sockets_opened.fetch_add(1, Ordering::SeqCst);
         let (client, server) = duplex(PIPE_CAPACITY_BYTES);
@@ -197,7 +165,6 @@ impl FakeWs {
         Box::new(client)
     }
 
-    /// Turns one request into its answer.
     fn respond(&self, text: &str) -> WsReply {
         let value: Value = serde_json::from_str(text).expect("the client sends json");
         let id = value.get("id").and_then(Value::as_u64).expect("every request has an id");
@@ -293,8 +260,6 @@ impl WsSockets for FakeWsSockets {
     }
 }
 
-/// A pool connector that hands out clients over the in-memory server, running a
-/// chain's identity check over the scripted answers.
 #[derive(Debug, Clone)]
 pub struct FakeWsConnector {
     fake: FakeWs,
@@ -317,8 +282,7 @@ impl Connect<WsClient> for FakeWsConnector {
     }
 }
 
-/// Reads one HTTP head through its blank line, a byte at a time, so whatever follows it
-/// on the stream, such as a TLS handshake inside a tunnel, is left unread.
+/// Byte at a time, so a TLS handshake after the head stays unread.
 pub async fn read_head(stream: &mut TcpStream) -> io::Result<String> {
     let mut head: Vec<u8> = Vec::new();
     let mut byte = [0u8; 1];
@@ -329,23 +293,18 @@ pub async fn read_head(stream: &mut TcpStream) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&head).into_owned())
 }
 
-/// One request a [`LoopbackHttp`] read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServedRequest {
-    /// The request line and headers, through the blank line.
     pub head: String,
-    /// The `content-length` bytes after the head, as text.
     pub body: String,
 }
 
 impl ServedRequest {
-    /// The target of the request line, without its query.
     pub fn path(&self) -> &str {
         let target = self.head.split(' ').nth(1).expect("the request line names a target");
         target.split_once('?').map_or(target, |(path, _)| path)
     }
 
-    /// The value of the first header named `name`, in any case.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.head
             .lines()
@@ -356,12 +315,6 @@ impl ServedRequest {
     }
 }
 
-/// A plaintext HTTP/1.1 server on a loopback port that keeps every request it reads.
-///
-/// It answers one request per connection with the status, such as `200 OK`, and the JSON
-/// body its reply function gives for that request. A request is kept before its reply is
-/// written, so it's there by the time the reply arrives. The server stops when it's
-/// dropped.
 #[derive(Debug)]
 pub struct LoopbackHttp {
     url: String,
@@ -407,12 +360,10 @@ impl LoopbackHttp {
         Ok(Self { url, requests, _server: server })
     }
 
-    /// `http://` and the server's loopback address, with no path.
     pub fn url(&self) -> &str {
         &self.url
     }
 
-    /// Every request read so far, oldest first.
     pub fn requests(&self) -> Vec<ServedRequest> {
         self.requests.lock().clone()
     }

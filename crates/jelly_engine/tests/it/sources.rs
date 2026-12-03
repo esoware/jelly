@@ -1,5 +1,3 @@
-//! Sending from several addresses, and the history such transactions leave.
-
 use jelly_core::{
     Amount, AssetId, ChainId, CoreError, FeeSelection, SendAmount, TxDirection, TxId, TxRecord,
     TxRequest, WalletEvent,
@@ -11,8 +9,6 @@ use crate::common::{Harness, PASSWORD, harness, secret};
 const CHAIN: ChainId = ChainId::Bitcoin;
 const RECIPIENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 
-/// A wallet with `count` addresses on each of `chains`, every one handed to its
-/// adapter, and their ids by chain in the order they were added.
 async fn wallet(chains: &[ChainId], count: usize) -> (Harness, Vec<Vec<i64>>) {
     let harness = harness().await;
     harness.builder.install(chains);
@@ -48,8 +44,6 @@ fn send(chain: ChainId, sources: &[i64]) -> TxRequest {
     }
 }
 
-/// Both sources sign, and the send shows once in the wallet's history, recorded
-/// under the first.
 #[tokio::test]
 async fn a_send_from_several_addresses_is_signed_by_each_and_recorded_once() {
     let (harness, ids) = wallet(&[CHAIN], 2).await;
@@ -89,8 +83,6 @@ async fn a_send_names_its_sources_once_each_on_one_chain() {
     }
 }
 
-/// Only a UTXO chain pools addresses. An account chain refuses a second source with
-/// copy the interface shows.
 #[tokio::test]
 async fn an_account_chain_sends_from_exactly_one_address() {
     let (harness, ids) = wallet(&[ChainId::Ethereum], 2).await;
@@ -131,10 +123,6 @@ fn only(rows: &[TxEntry]) -> &TxEntry {
     entry
 }
 
-/// A pooled send, a transfer between two of the wallet's addresses, and a payment to two of
-/// them each list once in the wallet's history.
-///
-/// Each is combined from every address's share, and each address still lists its own share.
 #[tokio::test]
 async fn the_history_lists_a_shared_transaction_once_and_each_address_its_share() {
     let (harness, ids) = wallet(&[CHAIN], 2).await;

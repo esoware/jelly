@@ -20,15 +20,11 @@ pub(crate) fn txid(bytes: &[u8]) -> String {
     hex::encode_upper(sha512_half(TXID_PREFIX, bytes))
 }
 
-/// Expects a validated `payment`, whose addresses always decode.
 fn serialize(payment: &Payment, pubkey: &[u8; 33], signature: Option<&[u8]>) -> Vec<u8> {
     let account = classic_account(&payment.from).expect("a validated sender decodes");
     let destination = classic_account(&payment.to).expect("a validated recipient decodes");
-    // The XRP Ledger's canonical binary format: each field behind its header byte, sorted by
-    // type code and then field code. That puts TransactionType (Payment 0 or AccountDelete
-    // 21), Flags (tfFullyCanonicalSig), Sequence, DestinationTag, LastLedgerSequence, a
-    // Payment's Amount, Fee, SigningPubKey, TxnSignature, Account, and Destination in that
-    // order. A native amount has bit 63 clear (XRP, not a token) and bit 62 set (positive).
+    // Canonical binary format, with fields sorted by type code and then field code. Flags is
+    // tfFullyCanonicalSig. A native amount clears bit 63 for XRP and sets bit 62 for positive.
     let (transaction_type, amount_drops) = match payment.kind {
         SendKind::Payment => (0u16, Some(payment.amount_drops)),
         SendKind::AccountDelete => (21, None),
@@ -66,7 +62,6 @@ fn serialize(payment: &Payment, pubkey: &[u8; 33], signature: Option<&[u8]>) -> 
     bytes
 }
 
-/// Signs the payment `tx` carries, and returns that payment beside the signed bytes.
 pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, SignedTx), XrpError> {
     let payment = Payment::decode(&tx.payload)?;
     if tx.preview != preview::of(&payment) {

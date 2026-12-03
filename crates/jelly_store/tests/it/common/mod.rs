@@ -10,7 +10,7 @@ use tempfile::TempDir;
 
 pub(crate) const DB_FILE: &str = "jelly.sqlite";
 
-/// A real temp-dir file, so every test exercises the shipped pragmas.
+/// A real file, so tests run the shipped pragmas.
 #[derive(Debug)]
 pub(crate) struct Harness {
     pub(crate) store: Store,
@@ -29,8 +29,6 @@ pub(crate) async fn harness() -> Harness {
     Harness { store, clock, recovered, directory, scratch }
 }
 
-/// The store is closed but the temp directory stays alive, so a test can inspect or
-/// damage the file before reopening it.
 #[derive(Debug)]
 pub(crate) struct Closed {
     pub(crate) clock: Arc<FakeClock>,
@@ -102,8 +100,6 @@ pub(crate) async fn address(
         .expect("the address is added")
 }
 
-/// A timestamp makes the record mined. Without one it's pending, and the file orders it by
-/// when it was first stored.
 pub(crate) fn record(address_id: i64, txid: &str, timestamp: Option<i64>) -> TxRecord {
     let builder = TxRecord::builder(
         AssetId::Native(ChainId::Bitcoin),

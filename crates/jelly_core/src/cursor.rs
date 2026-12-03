@@ -7,10 +7,7 @@ use crate::error::CoreError;
 use crate::wire_enum;
 
 wire_enum! {
-    /// Where one chain records how far a pass has read.
-    ///
-    /// The string form is `<chain-or-family>.<stream>`, fixed in [`ScanStream::as_str`]
-    /// and never concatenated at runtime.
+    /// Persisted as `<chain-or-family>.<stream>`, never built at runtime.
     pub enum ScanStream {
         BitcoinElectrumStatus => "bitcoin.electrum_status",
         LitecoinElectrumStatus => "litecoin.electrum_status",
@@ -27,10 +24,8 @@ wire_enum! {
 }
 
 impl ScanStream {
-    /// Whether the stream records only how much history a pass has covered, so forgetting
-    /// it costs a rescan and nothing else. The other streams keep their last committed
-    /// checkpoint, including conflict and reconciliation state, for the next pass to
-    /// reconcile against.
+    /// Forgetting a reconstructible stream costs only a rescan. The others hold
+    /// reconciliation state the next pass needs.
     pub const fn is_reconstructible(self) -> bool {
         match self {
             Self::SolanaSignatures
@@ -49,8 +44,8 @@ impl ScanStream {
 }
 
 wire_enum! {
-    /// Reservations that must survive a restart. Zcash retains its expiring outpoints,
-    /// account chains retain nonces or signatures, and Monero retains key images.
+    /// Zcash holds expiring outpoints, account chains hold nonces or signatures, and Monero
+    /// holds key images.
     pub enum ReservationSlot {
         ZcashSends => "zcash.sends",
         EvmNonces => "evm.nonces",
@@ -62,16 +57,11 @@ wire_enum! {
     }
 }
 
-/// Opaque cursor bytes wiped on drop. Monero payloads can contain output keys, key images,
-/// and signed transactions.
-///
-/// Read through `with_bytes`. There's no serialization or `Display`, and `Debug` shows only
-/// the length.
+/// Monero payloads can hold output keys, key images, and signed transactions.
 #[derive(Clone, Default, PartialEq, Eq, Zeroize)]
 pub struct CursorBytes(Zeroizing<Vec<u8>>);
 
 impl CursorBytes {
-    /// Takes ownership without copying secret bytes.
     pub fn new(bytes: Vec<u8>) -> Self {
         Self(Zeroizing::new(bytes))
     }
@@ -90,7 +80,7 @@ impl CursorBytes {
         self.0.is_empty()
     }
 
-    /// Borrows bytes within the closure. Callers must zeroize any copies they retain.
+    /// Callers must zeroize any copy they keep.
     pub fn with_bytes<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
         read(&self.0)
     }
@@ -104,13 +94,9 @@ impl fmt::Debug for CursorBytes {
     }
 }
 
-/// Whose state a cursor holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CursorScope {
-    /// The wallet as a whole, for state that belongs to no one address, such as Monero's
-    /// scan and its sends.
     Wallet,
-    /// One watched address, by its row ID.
     Address(i64),
 }
 
@@ -137,18 +123,9 @@ pub struct HeldReservation {
     pub payload: CursorBytes,
 }
 
-/// Stores scan progress and transaction reservations. The engine routes each opaque payload
-/// to the database or the vault, and adapters never see which.
-///
-/// - `advance` buffers progress until the database transaction holding the scanned rows
-///   commits, and never persists it ahead of them. A crash can cost a rescan.
-/// - `reserve` is durable on success. Every adapter that holds a `ReservationSlot` must
-///   record its reservation before broadcast, and a failed write must stop the send.
-///
-/// Adapters must include enough context in scan payloads to detect reorgs and rewind.
+/// Scan payloads must carry enough context to detect reorgs and rewind.
 #[async_trait]
 pub trait CursorStore: Send + Sync + fmt::Debug {
-    /// Reads every pair of `scopes` and `streams` in one query. Unwritten pairs are absent.
     async fn load_scans(
         &self,
         scopes: &[CursorScope],
@@ -161,6 +138,8 @@ pub trait CursorStore: Send + Sync + fmt::Debug {
         slots: &[ReservationSlot],
     ) -> Result<Vec<HeldReservation>, CoreError>;
 
+    /// Buffered until the database transaction holding the scanned rows commits, so a crash
+    /// can cost a rescan.
     async fn advance(
         &self,
         scope: CursorScope,
@@ -168,8 +147,8 @@ pub trait CursorStore: Send + Sync + fmt::Debug {
         cursor: CursorBytes,
     ) -> Result<(), CoreError>;
 
-    /// Replaces the slot's payload in one write. On error the slot still holds its old
-    /// payload, so a failed write leaves no record of a send that never happened.
+    /// Durable on success, and an error leaves the old payload. Reserve before broadcast, and
+    /// stop the send if this fails.
     async fn reserve(
         &self,
         scope: CursorScope,

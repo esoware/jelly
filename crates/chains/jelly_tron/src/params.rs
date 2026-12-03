@@ -1,9 +1,3 @@
-//! TRON's resource prices are set by governance, not a market.
-//!
-//! They do move (`getEnergyFee` fell from 210 to 100 sun in August 2025), so we
-//! read them at most every five minutes and cache them. The compiled figures are
-//! only a stand-in, and a quote says when it uses them.
-
 use std::time::Duration;
 
 use jelly_core::{Clock, Deadline};
@@ -14,33 +8,21 @@ use crate::shape::ChainParameters;
 
 const TARGET: &str = "jelly::tron::params";
 
-/// How long the governance parameters are reused before being read again.
 const PARAMS_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChainParams {
-    /// `getTransactionFee`, in sun per bandwidth point.
     pub(crate) bandwidth_price_sun: u64,
-    /// `getEnergyFee`, in sun per energy unit.
     pub(crate) energy_price_sun: u64,
-    /// `getCreateAccountFee`, the flat bandwidth charge when a transfer
-    /// activates an account without enough staked bandwidth.
     pub(crate) create_account_fee_sun: u64,
-    /// `getCreateNewAccountFeeInSystemContract`, charged on every activation,
-    /// staked bandwidth or not.
     pub(crate) create_account_contract_fee_sun: u64,
-    /// `getCreateNewAccountBandwidthRate`, a multiplier on the bandwidth points
-    /// of an activation.
     pub(crate) create_account_bandwidth_rate: u64,
-    /// `getMaxFeeLimit`, the protocol ceiling on `raw_data.fee_limit`.
     pub(crate) max_fee_limit_sun: u64,
-    /// True only when a node reported usable bandwidth and energy prices.
     pub(crate) is_from_chain: bool,
 }
 
 impl ChainParams {
-    /// Mainnet's values on 2026-08-14. A quote built from these carries a
-    /// warning, because a price that has since risen would understate the cost.
+    /// Mainnet's values on 2026-08-14.
     pub(crate) const FALLBACK: Self = Self {
         bandwidth_price_sun: 1_000,
         energy_price_sun: 100,
@@ -53,9 +35,6 @@ impl ChainParams {
 }
 
 impl From<&ChainParameters> for ChainParams {
-    /// Keeps the compiled value for any key the node omits or reports as
-    /// negative. `is_from_chain` needs both prices from the node, so a partial
-    /// answer is still labeled compiled.
     fn from(reported: &ChainParameters) -> Self {
         let reported_value = |key: &str| {
             let value = reported.get(key)?;
@@ -82,11 +61,7 @@ impl From<&ChainParameters> for ChainParams {
     }
 }
 
-/// The mutex is held across the fetch, so a burst of quotes costs one read.
-///
-/// A failed read caches the compiled figures for the same interval instead of
-/// re-asking on every quote, and quotes built meanwhile say which figures they
-/// used.
+/// Holds the lock across the fetch, so a burst of quotes costs one read.
 #[derive(Debug, Default)]
 pub(crate) struct ParamCache {
     held: AsyncMutex<Option<Held>>,

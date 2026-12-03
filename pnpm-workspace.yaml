@@ -12,16 +12,14 @@ catalog:
     vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
     vite-plus: 1.8.0
 
-# Every vite in the graph, plugin peers included, resolves to the one Vite+ bundles.
 overrides:
     vite@*: "catalog:"
 
 minimumReleaseAge: 1440
-# Lets pnpm install a younger version when nothing older satisfies the range, such as the
-# fixed version in a Renovate security PR.
+# Allows a younger version when nothing older satisfies the range, as in a Renovate security PR.
 minimumReleaseAgeStrict: false
 trustPolicy: no-downgrade
-# Every tsrs release reads as a downgrade from its staged bootstrap placeholder
-# (oxc-project/tsrs#945). vp migrate moves this pin when Vite+ moves to another tsrs.
+# Every tsrs release reads as a downgrade from its bootstrap placeholder, per oxc-project/tsrs#945.
+# vp migrate moves this pin.
 trustPolicyExclude:
     - tsrs@7.1.0-beta.tsrs4

@@ -10,8 +10,6 @@ async fn the_shipped_endpoints_build_an_adapter_with_the_specs_fee_bump() {
     assert_eq!(adapter.fee_bump().is_some(), SPEC.can_bump_fee);
 }
 
-/// The fee service is optional, so an auctioned chain without one still builds and
-/// falls back to the Electrum estimator.
 #[tokio::test]
 async fn a_chain_without_a_fee_service_still_builds() {
     let network = direct_network(&[ENTRY]);
@@ -26,8 +24,7 @@ async fn a_chain_without_a_fee_service_still_builds() {
     assert_eq!(adapter.chain(), ChainId::Bitcoin);
 }
 
-/// The registry probes a REST service itself, so a chain asked about one sends
-/// nothing and gives the registry's own refusal.
+/// The registry probes REST services itself.
 #[tokio::test]
 async fn a_probe_of_a_transport_the_chain_does_not_identify_asks_nothing() {
     let network = direct_network(&[ENTRY]);

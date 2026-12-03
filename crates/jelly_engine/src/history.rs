@@ -8,11 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::WalletEngine;
 
-/// One page request against the wallet's history.
-///
-/// A request that names an address lists that address's own share of each transaction
-/// it took part in. One that names none lists each transaction once, as the wallet's
-/// addresses together saw it.
+/// Naming an address lists its own share of each transaction. Naming none lists each
+/// transaction once, as the wallet's addresses together saw it.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,44 +23,36 @@ pub struct TxQuery {
     pub cursor: Option<String>,
 }
 
-/// One transaction of one asset in the history.
-///
-/// An outgoing amount is what reached others, without the fee. An incoming one is what
-/// reached the wallet's addresses, and a self-transfer's is what moved between them, or
-/// what came back when it all returned to one address.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TxEntry {
     pub txid: String,
     pub asset: AssetId,
-    /// The wallet's addresses whose own share of the transaction is outgoing or a
-    /// self-transfer.
+    /// Addresses whose own share is outgoing or a self-transfer.
     pub sender_ids: Vec<i64>,
-    /// The wallet's addresses whose own share of it is incoming.
     pub receiver_ids: Vec<i64>,
     pub direction: TxDirection,
     pub outcome: TxOutcome,
+    /// Outgoing is what reached others, without the fee. Incoming is what reached the
+    /// wallet's addresses. A self-transfer is what moved between them, or what came back
+    /// when it all returned to one address.
     pub amount: Amount,
     pub fee: Option<Amount>,
-    /// What the wallet's addresses paid besides the fee to open token accounts the
-    /// transfer needed, such as the recipient's, in the native asset. `None` when they
-    /// paid none.
+    /// Paid besides the fee, in the native asset, to open token accounts the transfer
+    /// needed. `None` when zero.
     pub rent: Option<Amount>,
-    /// The other side, or for a self-transfer the address it went to, when known.
+    /// For a self-transfer, the address it went to.
     pub counterparty: Option<String>,
-    /// The unconfirmed transaction this one pays the fee of, for a speed-up that
-    /// spends that transaction's change and moves nothing else.
+    /// The parent txid of a child-pays-for-parent bump.
     pub pays_for: Option<String>,
     pub height: Option<u64>,
     /// The block's time, or the first sighting's while unmined.
     pub timestamp_unix_secs: Option<i64>,
-    /// Derived from the current tip.
     pub confirmations: u32,
     pub detection: TxDetection,
 }
 
-/// One page of history.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -115,8 +104,8 @@ impl WalletEngine {
             (entries, page.next_cursor)
         };
         let mut tips = self.inner.chains.status.tips();
-        // The session is published before its adapters are built, and the board has
-        // no heights until then, so a read in that gap counts from the stored ones.
+        // The board has no heights until the adapters are built, so a read before then
+        // counts from the stored ones.
         let is_mined_without_tip = entries.iter().any(|entry| {
             let lead = entry.lead();
             lead.height.is_some() && !tips.contains_key(&lead.chain)
@@ -138,7 +127,6 @@ impl WalletEngine {
     }
 }
 
-/// A page item before the tip is applied.
 enum Entry {
     Row(TxRow),
     Group(TxGroup),
@@ -160,7 +148,6 @@ impl Entry {
     }
 }
 
-/// One address's own row as an entry.
 fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
     let (sender_ids, receiver_ids) = match row.direction {
         TxDirection::Incoming => (Vec::new(), vec![row.address_id]),
@@ -186,10 +173,8 @@ fn entry_of_row(row: TxRow, tips: &BTreeMap<ChainId, u64>) -> TxEntry {
     }
 }
 
-/// Adds up the wallet's rows of one transaction into one entry.
-///
-/// Every row that spent records what it sent away and every row that only received
-/// records what arrived, so what reached others is the first total less the second.
+/// A spending row records what it sent away and a receiving row what arrived, so what
+/// reached others is the first total less the second.
 fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEntry, StoreError> {
     let TxGroup { direction, members } = group;
     let lead = &members[0].row;
@@ -276,7 +261,6 @@ fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEnt
     })
 }
 
-/// The confirmation count the cached tip implies for a row mined at `height`.
 fn depth(chain: ChainId, height: Option<u64>, tips: &BTreeMap<ChainId, u64>) -> u32 {
     let tip = height.map(|height| tips.get(&chain).copied().unwrap_or(height));
     tip.map_or(0, |tip| confirmations(height, tip))

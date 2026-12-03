@@ -10,14 +10,12 @@ use jelly_net::{Endpoint, Network, ProbeReport};
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: ChainId::Optimism,
-    // Ethereum's coin type, as in MetaMask and Trust Wallet, so a seed has the same
-    // address on both networks.
     slip44: 60,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/60'/0'/0/{index}",
     script_kinds: &[],
     default_script: None,
-    // The sequencer's blocks stand unless it fails to post a batch to Ethereum.
+    // A sequencer block stands unless its batch fails to post to Ethereum.
     settled_confirmations: 1,
     poll_secs: 8,
     fee_rate_unit: None,
@@ -45,9 +43,8 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 10,
     request_timeout: Duration::from_secs(10),
-    // Each issuer's own deployment: Ethena's ENA, Tether's USDT0, Circle's USDC, and
-    // Sky's USDS. The bridged USDC.e and the standard bridge's USDT are left out. LINK
-    // is Chainlink's, WETH the OP Stack's predeploy, and OP is issued here.
+    // Issuer deployments, not the bridged USDC.e or the standard bridge's USDT. WETH is
+    // the OP Stack predeploy.
     tokens: &[
         TokenId::LinkOptimism,
         TokenId::WethOptimism,
@@ -59,22 +56,17 @@ pub const PARAMS: EvmParams = EvmParams {
     ],
     token_standard: "ERC-20",
     block_millis: 2_000,
-    // A pass per block would be wasteful at this pace.
     watch_floor: Duration::from_secs(6),
-    // A minute of blocks.
     fee_history_blocks: 30,
-    // The tip op-geth suggests when blocks have room, 0.001 gwei. Senders here tip
-    // about 20 wei, so every level's sampled tip rises to this floor.
+    // The tip op-geth suggests when blocks have room.
     min_priority_fee_wei: 1_000_000,
     max_priority_fee_wei: None,
-    // Twenty seconds, to cover a public node behind the one that reported the tip.
+    // Covers a public node lagging the one that reported the tip.
     confirmations_target: 10,
-    // The OP Labs endpoint caps eth_getLogs at this width, and the other shipped
-    // endpoint that serves old logs takes it.
+    // The OP Labs endpoint caps `eth_getLogs` at this width.
     log_window_blocks: 10_000,
-    // WETH logged its first transfers in block 2179, and OP and LINK moved long before
-    // the Bedrock upgrade at block 105235063, so a floor at Bedrock would lose history.
-    // The shipped endpoints that serve old logs reach back to genesis.
+    // WETH's first transfers are in block 2179, and OP and LINK moved long before Bedrock
+    // at block 105235063.
     backfill_floor: 0,
     has_native_transfer_logs: false,
     has_l1_data_fee: true,

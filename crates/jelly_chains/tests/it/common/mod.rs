@@ -6,18 +6,14 @@ use jelly_net::{
     test_util::{self, LoopbackHttp},
 };
 
-/// A registry over every chain's shipped defaults.
 pub(crate) fn registry() -> EndpointRegistry {
     EndpointRegistry::new(jelly_chains::chains().entries())
 }
 
-/// A direct network serving every chain, on a fake clock with no pins stored.
 pub(crate) fn direct_network() -> Arc<Network> {
     test_util::direct_network(jelly_chains::chains().entries())
 }
 
-/// A loopback HTTP server that answers each request with the next of `replies`, as
-/// `(status, body)`, and with a 503 once they run out.
 pub(crate) async fn serve(replies: Vec<(&'static str, &'static str)>) -> LoopbackHttp {
     let next = AtomicUsize::new(0);
     LoopbackHttp::start(move |_| {

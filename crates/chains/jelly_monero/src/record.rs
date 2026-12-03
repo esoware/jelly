@@ -14,7 +14,6 @@ use crate::watched::Watched;
 
 const TARGET: &str = "jelly::monero::record";
 
-/// What the scan of one block found.
 pub(crate) struct Scanned {
     pub block: BlockRef,
     pub timestamp_secs: u64,
@@ -22,16 +21,12 @@ pub(crate) struct Scanned {
     pub spends: Vec<SpendingTx>,
 }
 
-/// A transaction in a block, as far as spend detection cares.
 pub(crate) struct SpendingTx {
     txid: [u8; 32],
     key_images: Vec<[u8; 32]>,
     fee_piconero: u64,
 }
 
-/// Pulls the key images and the fee out of a block's transactions before the
-/// scanner consumes the block. A miner transaction generates coins and has no key
-/// image, so it never appears here.
 pub(crate) fn spends_in(block: &ScannableBlock) -> Vec<SpendingTx> {
     let mut spends = Vec::with_capacity(block.transactions.len());
     for (txid, transaction) in block.block.transactions.iter().zip(&block.transactions) {
@@ -48,8 +43,6 @@ pub(crate) fn spends_in(block: &ScannableBlock) -> Vec<SpendingTx> {
     spends
 }
 
-/// Applies one scanned block to `state` and returns the records it owes, its
-/// spends before its payments.
 pub(crate) fn record_block(
     watched: &Watched,
     state: &mut ScanState,
@@ -63,21 +56,15 @@ pub(crate) fn record_block(
     records
 }
 
-/// What one block paid this wallet, in piconero.
+/// Amounts in piconero.
 #[derive(Debug, Default)]
 struct Receipts {
-    /// What each transaction paid each account of this wallet. A spend is netted only
-    /// against what came back to the account it spent from, because a payment to
-    /// another of this wallet's accounts left it like any other payment.
+    /// Keyed by account because a spend nets only against what came back to its own
+    /// account. A payment to another of this wallet's accounts leaves like any other.
     received_by_txid_and_account: BTreeMap<([u8; 32], u32), u128>,
-    /// One payment is every output of one transaction that landed on one
-    /// subaddress, newly found by this scan.
     payments: BTreeMap<([u8; 32], Subaddress), u128>,
 }
 
-/// Records what one block paid this wallet.
-///
-/// The block's outputs move into the state, so it leaves them empty.
 fn record_receipts(state: &mut ScanState, block: &mut Scanned) -> Receipts {
     let mut receipts = Receipts::default();
     for (output, key_image) in mem::take(&mut block.outputs) {
@@ -92,8 +79,7 @@ fn record_receipts(state: &mut ScanState, block: &mut Scanned) -> Receipts {
                 add_to_total(&mut receipts.received_by_txid_and_account, received_key, amount);
                 *receipts.payments.entry((txid, subaddress)).or_default() += u128::from(amount);
             }
-            // A re-scanned block. The output is already counted, but a spend
-            // inside this block still has to be reconciled against it.
+            // A rescanned block. A spend in it still nets against this output.
             Recorded::Again => {
                 add_to_total(&mut receipts.received_by_txid_and_account, received_key, amount);
             }
@@ -107,7 +93,6 @@ fn record_receipts(state: &mut ScanState, block: &mut Scanned) -> Receipts {
     receipts
 }
 
-/// One incoming record for each payment to a watched subaddress.
 fn payment_records(
     watched: &Watched,
     block: &Scanned,
@@ -134,15 +119,11 @@ fn payment_records(
     records
 }
 
-/// Records what one block spent of this wallet's coins.
+/// A send of ours stays under the subaddress the engine filed it under when it went
+/// out, or the engine's row never resolves.
 ///
-/// A send in flight or awaiting scan acknowledgment is filed under the subaddress
-/// it was made from, which is where the engine filed it when it went out. Any other
-/// spend is filed under the subaddress of its largest input.
-///
-/// A send returns its change to its account's primary address, so whatever a spend
-/// paid there is taken out of `receipts.payments`. That's netted against the spend,
-/// not recorded as a payment in.
+/// Change goes to the account's primary address, so it comes out of
+/// `receipts.payments` and nets against the spend instead.
 fn record_spends(
     watched: &Watched,
     state: &mut ScanState,
@@ -214,8 +195,6 @@ fn add_to_total(totals: &mut BTreeMap<([u8; 32], u32), u128>, key: ([u8; 32], u3
     *totals.entry(key).or_default() += u128::from(amount);
 }
 
-/// The fee a pruned transaction paid, which is the form a scanned block carries.
-/// Only a `RingCT` transaction states one.
 const fn pruned_fee_of(transaction: &Transaction<Pruned>) -> u64 {
     match transaction {
         Transaction::V2 { proofs: Some(proofs), .. } => proofs.base.fee,

@@ -1,9 +1,5 @@
-//! Wallet session and sync engine. One engine owns a data directory and at most one
-//! unlocked session. It builds adapters, runs a sync loop per chain, and persists their
-//! events.
-//!
-//! Only the engine holds the database handle, endpoint and TLS pin tables included, so
-//! only a surviving engine clone can keep shutdown from checkpointing it.
+//! Only the engine holds the database handle, so only a surviving engine clone can keep
+//! shutdown from checkpointing it.
 
 #![deny(clippy::float_arithmetic)]
 

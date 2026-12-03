@@ -12,8 +12,7 @@ use jelly_keypair::{
 };
 use jelly_utxo::test_util::address_at;
 
-/// The WIF of `m/44'/145'/0'/0/0`, reproduced by `bip_utils`, an independent
-/// implementation. It carries Bitcoin's version byte, as Electron Cash writes it.
+/// `m/44'/145'/0'/0/0`, reproduced by `bip_utils`.
 const BITCOIN_CASH_WIF: &str = "KxbEv3FeYig2afQp7QEA9R3gwqdTBFwAJJ6Ma7j1SkmZoxC9bAXZ";
 
 const NAME: &str = "Bitcoin WIF key";
@@ -42,8 +41,6 @@ fn an_exported_key_reimports_to_the_same_address() {
     );
 }
 
-/// Bitcoin Cash kept Bitcoin's version byte, so a Bitcoin WIF is also a Bitcoin Cash
-/// key.
 #[test]
 fn a_bitcoin_wif_imports() {
     let imported = ENTRY.import_key(BIP84_WIF, None).unwrap();
@@ -64,8 +61,6 @@ fn the_compressed_flag_decides_whether_a_wif_imports() {
     assert_eq!(ENTRY.recognize_key(&uncompressed), Some(NAME));
 }
 
-/// An Electrum 3.0 segwit WIF imports with its P2WPKH type, which this chain then
-/// refuses.
 #[test]
 fn a_segwit_wif_names_a_flavor_the_chain_refuses() {
     let wif = wif_encode(&[7u8; 32], 0x81);

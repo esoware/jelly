@@ -22,15 +22,13 @@ async fn background_writes_do_not_hold_the_session_open() {
     for n in 0..BACKGROUND_WRITES {
         let detected = record(added.id, &format!("background-{n}"));
         sink.emit(WalletEvent::TxDetected(detected)).await;
-        // The writes span the whole one-minute window.
         harness.clock.advance(Duration::from_millis(600));
     }
     for _ in 0..BACKGROUND_WRITES {
         events.recv().await.unwrap();
     }
 
-    // None of the writes is user activity, so the window has run out. Whether the idle
-    // watcher or this poll closes it, the reason is idle.
+    // Whether the idle watcher or this poll closes it, the reason is idle.
     test_util::poll_auto_lock(&harness.engine).await;
     assert_eq!(harness.engine.lock_state_now(), IDLE);
 
@@ -101,13 +99,10 @@ async fn an_explicit_lock_is_not_reported_as_a_timeout() {
     harness.engine.lock_wallet().await;
     assert_eq!(harness.engine.lock_state_now(), REQUESTED);
 
-    // A poll with nothing open must not invent a timeout.
     assert!(!test_util::poll_auto_lock(&harness.engine).await);
     assert_eq!(harness.engine.lock_state_now(), REQUESTED);
 }
 
-/// Every pass restates each balance, and the interface re-reads balances whenever one
-/// arrives. Neither of those is the user.
 #[tokio::test]
 async fn refreshing_after_a_background_event_does_not_hold_the_session_open() {
     let harness = harness().await;
@@ -129,7 +124,6 @@ async fn refreshing_after_a_background_event_does_not_hold_the_session_open() {
         let _ = harness.engine.list_balances().await;
     }
 
-    // Two minutes passed without user activity against a one-minute timeout.
     test_util::poll_auto_lock(&harness.engine).await;
     assert_eq!(harness.engine.lock_state_now(), IDLE);
 }

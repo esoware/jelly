@@ -4,10 +4,7 @@ use crate::wire_enum;
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// The supported chains. The database and IPC use these wire strings.
-    ///
-    /// The wallet lists chains as declared, so the rollups that pay fees in ether follow
-    /// Ethereum.
+    /// The wallet lists chains in declaration order.
     pub enum ChainId {
         Bitcoin => "bitcoin",
         Litecoin => "litecoin",
@@ -66,7 +63,6 @@ impl ChainId {
         }
     }
 
-    /// The coin the chain pays fees in.
     pub const fn coin(self) -> Coin {
         match self {
             Self::Bitcoin => Coin::Btc,
@@ -86,13 +82,12 @@ impl ChainId {
         }
     }
 
-    /// An amount of the chain's own coin with its symbol, such as `0.0001 BTC`.
     pub fn format_amount(self, amount: Amount) -> String {
         format!("{} {}", amount.format(self.native_decimals()), self.coin().symbol())
     }
 
-    /// Arbitrum One and OP Mainnet take their network's full name, because Arbitrum Nova
-    /// and the rest of the Superchain share their brands.
+    /// Arbitrum One and OP Mainnet use full names because Arbitrum Nova and the Superchain
+    /// share their brands.
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Bitcoin => "Bitcoin",

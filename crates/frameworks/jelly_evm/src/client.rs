@@ -16,25 +16,14 @@ use crate::units;
 
 const TARGET: &str = "jelly::evm::client";
 
-/// One entry of a balance read, answered in the order it was asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BalanceRead {
-    Native {
-        owner: Address,
-    },
-    Token {
-        owner: Address,
-        token: TokenMeta,
-    },
-    /// The owner's transaction count at the latest block, which each of its sends
-    /// bumps.
-    Nonce {
-        owner: Address,
-    },
+    Native { owner: Address },
+    Token { owner: Address, token: TokenMeta },
+    Nonce { owner: Address },
 }
 
 impl BalanceRead {
-    /// The read as a JSON-RPC call of its own.
     fn call(self) -> RpcCall {
         match self {
             Self::Native { owner } => RpcCall::new(Method::GetBalance, &(owner, BlockTag::Latest)),
@@ -51,7 +40,6 @@ impl BalanceRead {
         }
     }
 
-    /// The answer at `index` to [`Self::call`].
     fn decode(self, answered: &Answered, index: usize) -> Result<U256, EvmError> {
         match self {
             Self::Native { .. } => answered.decode_at(index, Method::GetBalance),
@@ -64,11 +52,9 @@ impl BalanceRead {
     }
 }
 
-/// A second look at sends with no receipt. One node answers the whole batch, so a
-/// nonce it says was taken and a receipt it says is missing describe the same chain.
+/// One node answers the whole batch, so its nonces and receipts describe the same chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Recheck {
-    /// Each owner's account nonce at the block the recheck asked about.
     pub(crate) nonces: Vec<(Address, u64)>,
     pub(crate) sightings: Vec<Sighting>,
 }
@@ -83,29 +69,22 @@ impl Recheck {
     }
 }
 
-/// What the rechecking node knows of one transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Sighting {
     pub(crate) txid: B256,
-    /// The node has a receipt that puts the transaction in a block.
     pub(crate) has_receipt: bool,
-    /// `eth_getTransactionByHash` returned it, from a block or from the mempool.
+    /// `eth_getTransactionByHash` found it, in a block or the mempool.
     pub(crate) is_known: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Preflight {
-    /// The next nonce the node will accept, counting this sender's executable
-    /// transactions in the node's mempool.
     pub(crate) nonce: u64,
     pub(crate) native_balance_wei: u128,
     pub(crate) token_balance: Option<u128>,
-    /// Absent when the caller asked for no fee history.
     pub(crate) fees: Option<FeeHistory>,
 }
 
-/// The adapter's HTTP JSON-RPC calls, typed and decoded into this crate's own
-/// shapes.
 #[derive(Debug)]
 pub(crate) struct EvmClient {
     node: Arc<dyn EvmNode>,
@@ -133,8 +112,7 @@ impl EvmClient {
         self.node.call(&call).await?.decode(Method::GetLogs)
     }
 
-    /// `None` where the node has no receipt, which is how both a pending and an
-    /// evicted transaction look.
+    /// `None` for both a pending and an evicted transaction.
     pub(crate) async fn receipts(&self, txids: &[B256]) -> Result<Vec<Option<Receipt>>, EvmError> {
         if txids.is_empty() {
             return Ok(Vec::new());
@@ -150,8 +128,6 @@ impl EvmClient {
             .collect()
     }
 
-    /// Every owner's nonce at `at_block`, and for every txid its receipt and whether the
-    /// node knows it, in one batch so one node answers all of it.
     pub(crate) async fn recheck(
         &self,
         owners: &[Address],
@@ -191,8 +167,6 @@ impl EvmClient {
         Ok(Recheck { nonces, sightings })
     }
 
-    /// Tries one Multicall3 `eth_call` first, and falls back to a JSON-RPC batch
-    /// for an endpoint that won't serve it.
     pub(crate) async fn balances(
         &self,
         reads: &[BalanceRead],
@@ -211,11 +185,6 @@ impl EvmClient {
         self.balances_by_batch(reads).await
     }
 
-    /// A call to an address with no code returns `0x`, so an empty answer is
-    /// reported as a missing contract instead of an ABI decode failure.
-    ///
-    /// No contract can read a nonce, so nonces ride after the aggregate in the same
-    /// JSON-RPC batch.
     async fn balances_by_multicall(
         &self,
         reads: &[BalanceRead],
@@ -298,11 +267,7 @@ impl EvmClient {
         answered.decode(Method::FeeHistory)
     }
 
-    /// The nonce, the balances, and with `fee_history_blocks` the fee history, in
-    /// one batch.
-    ///
-    /// Public endpoints are paced at one request per 200 ms, so the reads share
-    /// one round trip.
+    /// Public endpoints are paced, so the reads share one batch.
     pub(crate) async fn preflight(
         &self,
         owner: Address,
@@ -345,8 +310,6 @@ impl EvmClient {
         })
     }
 
-    /// The most the OP Stack's L1 data fee can be for an unsigned transaction of
-    /// `unsigned_tx_size` bytes.
     pub(crate) async fn l1_fee_upper_bound(
         &self,
         unsigned_tx_size: usize,
@@ -363,7 +326,6 @@ impl EvmClient {
         units::to_u128("L1 data fee", abi::decode_l1_fee(returned.as_ref())?)
     }
 
-    /// One attempt against one endpoint.
     pub(crate) async fn send_raw(&self, raw: &[u8]) -> Result<B256, EvmError> {
         let call = RpcCall::new(Method::SendRawTransaction, &(Bytes::copy_from_slice(raw),));
         self.node.broadcast(&call).await?.decode(Method::SendRawTransaction)

@@ -4,8 +4,6 @@ use tonlib_core::types::TonAddress;
 
 use super::common::{Node, jetton_wallet_of, key};
 
-/// The default key's V4R2 and V3R2 wallets, the versions a probe asks about beside the
-/// V5R1 wallet it was found under.
 fn other_versions() -> Vec<Address> {
     let key = key();
     [ScriptKind::TonV4r2, ScriptKind::TonV3r2]

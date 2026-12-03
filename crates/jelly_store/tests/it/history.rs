@@ -62,8 +62,6 @@ async fn a_record_round_trips_without_a_confirmation_count() {
     assert_eq!(page.next_cursor, None);
 }
 
-/// A send's own row carries the rent its review showed. A sighting that can't tell keeps
-/// it, and one that saw what the transaction really paid replaces it.
 #[tokio::test]
 async fn a_sighting_without_a_rent_keeps_the_one_stored() {
     let harness = common::harness().await;
@@ -309,11 +307,6 @@ async fn a_write_says_whether_the_row_was_already_there() {
     );
 }
 
-/// An EVM token transfer is the owner's call to the token contract, which an indexer
-/// also lists as a native transaction that moved nothing and paid the fee.
-///
-/// The two fees can differ: on the OP Stack, an indexed row that got no fee from its
-/// receipt leaves out the L1 data fee.
 #[tokio::test]
 async fn a_call_to_a_token_contract_is_dropped_beside_the_token_row_that_paid_its_fee() {
     let harness = common::harness().await;
@@ -511,7 +504,6 @@ async fn a_record_with_no_time_of_its_own_is_ordered_by_when_it_was_seen() {
     let wallet = common::wallet(&harness.store, "ordering").await;
     let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qorder").await;
 
-    // A transaction detected now with no timestamp belongs above old mined history.
     write(&harness.store, vec![record(address.id, "old", Some(1_500_000_000))]).await.unwrap();
     write(&harness.store, vec![record(address.id, "just-seen", None)]).await.unwrap();
 
@@ -624,8 +616,6 @@ async fn rows_that_share_a_timestamp_still_page_apart() {
     assert_eq!(seen, tied);
 }
 
-/// One of the wallet's Bitcoin rows of `txid` for `address_id`, mined when `timestamp`
-/// is given.
 fn share(
     address_id: i64,
     txid: &str,
@@ -651,7 +641,6 @@ fn share(
     }
 }
 
-/// Every transaction of the wallet, a page from the newest.
 const fn group_filter(wallet_id: i64) -> TxGroupFilter {
     TxGroupFilter { wallet_id, chain: None, asset: None, txid: None, direction: None, cursor: None }
 }
@@ -661,11 +650,6 @@ fn summary(group: &TxGroup) -> (String, TxDirection, Vec<i64>) {
     (txid, group.direction, group.members.iter().map(|member| member.row.address_id).collect())
 }
 
-/// A transaction several of the wallet's addresses share lists once.
-///
-/// A send pooled from two addresses, a transfer between two of the wallet's addresses,
-/// and a payment to two of them each take the direction the wallet's rows give the whole
-/// transaction, while an address's own rows stay apart.
 #[tokio::test]
 async fn a_transaction_several_addresses_share_lists_once_with_the_wallets_direction() {
     let harness = common::harness().await;
@@ -783,7 +767,6 @@ async fn a_group_pages_by_its_first_row_and_keeps_its_mined_position() {
     assert!(early.members.iter().any(|member| member.row.height == Some(800_000)));
 }
 
-/// The switched-off chain holds the newest transactions, more than a page of them.
 #[tokio::test]
 async fn a_list_naming_no_chain_pages_past_a_chain_the_wallet_switched_off() {
     let harness = common::harness().await;

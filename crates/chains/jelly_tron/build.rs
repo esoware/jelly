@@ -2,14 +2,12 @@ use std::env;
 use std::error::Error;
 use std::path::PathBuf;
 
-// proto/core/** is java-tron's protocol/src/main/protos at commit
-// f8b05d40abc949fa588ab64d8fd8fd82845ebeed (GreatVoyage-v4.8.2), fetched 2026-08-13, copied
-// verbatim except for one non-ASCII character in a Tron.proto comment. java-tron is
-// LGPL-3.0, whose text is proto/COPYING.LESSER, and proto/COPYING is the GPL-3.0 it builds on.
+// proto/core is java-tron's protocol/src/main/protos at commit
+// f8b05d40abc949fa588ab64d8fd8fd82845ebeed, tag GreatVoyage-v4.8.2, fetched 2026-08-13. It's
+// verbatim except for one non-ASCII character in a Tron.proto comment. proto/COPYING.LESSER
+// is java-tron's LGPL-3.0, and proto/COPYING is the GPL-3.0 it builds on.
 //
-// Tron.proto holds Transaction and imports core/Discover.proto, core/contract/common.proto,
-// and google/protobuf/any.proto, which protox supplies. The two contract files add
-// TransferContract and TriggerSmartContract, the only contract bodies we build.
+// protox supplies google/protobuf/any.proto, which Tron.proto imports.
 const ROOTS: [&str; 3] = [
     "core/Tron.proto",
     "core/contract/balance_contract.proto",

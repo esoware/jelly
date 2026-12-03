@@ -17,18 +17,13 @@ use crate::record::{self, Record};
 use crate::state::States;
 use crate::watched::Watched;
 
-// The most transactions one pass fetches for an address, so a long history is committed
-// over several passes.
 const MAX_FETCHES_PER_PASS: usize = 100;
 
-/// The state one pass shares across every watched address.
 struct Pass<'a> {
     client: &'a ZcashClient,
     states: &'a States,
     tip: &'a Tip,
-    /// Every watched address, so a record can tell the wallet's own from strangers'.
     own: &'a [&'a str],
-    /// The outputs spent by history transactions that no pass has summarized yet.
     fetched_previous_outputs: &'a mut BTreeMap<OutPoint, TxOut>,
     clock: &'a dyn Clock,
     deadline: Deadline,
@@ -71,8 +66,6 @@ pub(crate) async fn run(
 }
 
 impl Pass<'_> {
-    /// Reads the history of `entry`, commits what it read, and reports whether that was
-    /// all of it.
     async fn sync_address(&mut self, entry: &Watched) -> Result<bool, ZcashError> {
         let tip = self.tip;
         let previous = self.states.cursor(entry.address_id).await?;
@@ -114,8 +107,8 @@ impl Pass<'_> {
                         break;
                     }
                     // After some progress, a network failure ends the pass incomplete so the
-                    // progress is saved. With none, the failure is returned, so a broken
-                    // endpoint is reported instead of looking like an endless partial sync.
+                    // progress is saved. With none, it's returned, so a broken endpoint
+                    // doesn't look like an endless partial sync.
                     Err(ZcashError::Net(_)) if fetched_count > 0 => {
                         is_complete = false;
                         break;
@@ -143,8 +136,6 @@ impl Pass<'_> {
         Ok(is_complete)
     }
 
-    /// The record of `txid` for `address`, or `None` when the deadline passes before the
-    /// outputs it spends are all fetched.
     async fn record(
         &mut self,
         txid: &str,
@@ -161,8 +152,6 @@ impl Pass<'_> {
         record::summarize(&info, address, self.own, &previous_outputs).map(Some)
     }
 
-    /// The outputs `tx` spends, or `None` when the deadline passes before they are all
-    /// fetched.
     async fn previous_outputs(
         &mut self,
         tx: &Transaction,
@@ -199,8 +188,6 @@ impl Pass<'_> {
         Ok(Some(outputs))
     }
 
-    /// Reports what `cursor` holds of `entry`'s history against `previous`, settles its
-    /// sends, and then stores the cursor.
     async fn commit(
         &self,
         entry: &Watched,

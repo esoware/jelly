@@ -137,8 +137,6 @@ fn every_token_names_a_contract_on_its_own_chain() {
     }
 }
 
-/// Tether's omnichain `USDT0` and `XAUt0` on Polygon read as the coins they
-/// stand for, so a holder sees one USDT and one XAUT across networks.
 #[test]
 fn polygon_tokens_read_as_the_coins_they_stand_for() {
     for (token, coin) in [

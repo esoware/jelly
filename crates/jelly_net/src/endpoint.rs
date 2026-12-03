@@ -8,8 +8,7 @@ use crate::error::NetError;
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// Where a resolved endpoint came from. Declaration order is preference
-    /// order among equally healthy endpoints.
+    /// Declaration order is preference order.
     pub enum EndpointOrigin {
         Pinned => "pinned",
         User => "user",
@@ -17,19 +16,12 @@ wire_enum! {
     }
 }
 
-/// Whether an address without TLS is acceptable.
-///
-/// Loopback always is, since a node on the same machine has no network to be intercepted
-/// on. Anything else needs the user's explicit decision, which [`PlaintextPolicy::Allowed`]
-/// records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaintextPolicy {
     LoopbackOnly,
     Allowed,
 }
 
-/// Why a URL was refused. The rejected text is never echoed, because a user endpoint
-/// can carry an API key in its query string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrlRejection {
     Empty,
@@ -53,7 +45,6 @@ impl UrlRejection {
         Self::UnusedTransport,
     ];
 
-    /// The sentence shown to the user. It never repeats any part of the input.
     pub const fn message(self) -> &'static str {
         match self {
             Self::Empty => "Enter an endpoint URL.",
@@ -75,11 +66,6 @@ impl fmt::Display for UrlRejection {
     }
 }
 
-/// An endpoint keyed by its canonical URL, credentials and query included, for health,
-/// pacing, connections, and stored overrides.
-///
-/// Logs, errors, and events get only the redacted `label`, and so does `Debug`. The host is
-/// read from the label, and `port` is the label's with the scheme's default filled in.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Endpoint {
     chain: ChainId,
@@ -94,13 +80,10 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// Parses `input` for `transport`, refusing plaintext outside loopback.
     pub fn parse(chain: ChainId, transport: Transport, input: &str) -> Result<Self, NetError> {
         Self::parse_with(chain, transport, input, PlaintextPolicy::LoopbackOnly)
     }
 
-    /// Parses `input` under an explicit plaintext policy. Electrum is TLS only
-    /// whatever the policy says.
     pub(crate) fn parse_with(
         chain: ChainId,
         transport: Transport,
@@ -151,45 +134,30 @@ impl Endpoint {
         self.origin
     }
 
-    /// The canonical URL, which keys everything stored about this endpoint and is the
-    /// address an HTTP client is given.
     pub fn url(&self) -> &str {
         &self.url
     }
 
-    /// What the user typed, preserved for display only.
     pub fn input(&self) -> &str {
         &self.input
     }
 
-    /// The curated note shipped with a default endpoint, if it has one.
     pub fn note(&self) -> Option<&str> {
         self.note.as_deref()
     }
 
-    /// True when the endpoint is reached without TLS. Only a loopback address
-    /// or an explicit [`PlaintextPolicy::Allowed`] can produce one.
     pub const fn is_plaintext(&self) -> bool {
         self.is_plaintext
     }
 
-    /// The only representation of this endpoint permitted in an error, a log, or an
-    /// event.
     pub const fn label(&self) -> &EndpointLabel {
         &self.label
     }
 
-    /// Host and port for a raw socket, without an IPv6 literal's brackets. An address
-    /// that names no port takes its scheme's default.
     pub(crate) fn host_port(&self) -> (&str, u16) {
         (self.label.host(), self.port)
     }
 
-    /// The canonical URL with `path` appended and `query` merged into the query the
-    /// endpoint already carries. Meaningful for the HTTP transports only.
-    ///
-    /// Build every address through this, so an API key in the query string is never
-    /// dropped and a path never lands after the query.
     pub(crate) fn join(&self, path: &str, query: &str) -> String {
         let (base, carried) = self.url.split_once('?').unwrap_or((self.url.as_str(), ""));
         let mut url = String::with_capacity(self.url.len() + path.len() + query.len() + 2);
@@ -228,10 +196,7 @@ impl fmt::Display for Endpoint {
     }
 }
 
-/// Canonicalizes `input` to a lowercase host, the transport's own scheme, no default
-/// port, no trailing slash, and no fragment.
-///
-/// Anything that keys on an endpoint keys on the result.
+/// The database keys endpoints on this form.
 pub(crate) fn canonicalize(
     input: &str,
     transport: Transport,
@@ -244,7 +209,6 @@ struct CanonicalParts {
     url: String,
     scheme: &'static str,
     host: String,
-    /// `None` when the port is the scheme's default.
     named_port: Option<u16>,
     port: u16,
     is_plaintext: bool,
@@ -261,13 +225,11 @@ fn canonical_parts(
     }
     let parsed = Url::parse(trimmed).map_err(|_| UrlRejection::Unparsable)?;
 
-    // The parser has already lowercased the scheme.
     let is_plaintext = match parsed.scheme() {
         "https" | "wss" | "ssl" | "tls" => false,
         "http" | "ws" => true,
         _ => return Err(UrlRejection::UnsupportedScheme),
     };
-    // Electrum is TLS only, even on loopback and whatever the plaintext policy says.
     if is_plaintext && transport == Transport::ElectrumSsl {
         return Err(UrlRejection::UnsupportedScheme);
     }
@@ -328,8 +290,6 @@ const fn scheme_of(transport: Transport, is_plaintext: bool) -> &'static str {
     }
 }
 
-/// The port an address means when it names none. Electrum's `ssl` has no default, so an
-/// Electrum address must name its port.
 fn default_port(scheme: &str) -> Option<u16> {
     match scheme {
         "https" | "wss" => Some(443),
@@ -338,15 +298,11 @@ fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-/// Drops the port when it's the canonical scheme's default, so two spellings of one
-/// endpoint collapse to one key.
 fn normalized_port(parsed: &Url, scheme: &str) -> Option<u16> {
     let port = parsed.port_or_known_default()?;
     if Some(port) == default_port(scheme) { None } else { Some(port) }
 }
 
-/// Any name but `localhost` could resolve anywhere, so only a literal loopback address
-/// counts.
 fn is_loopback(host: &str) -> bool {
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|address| address.is_loopback())
 }
@@ -438,7 +394,6 @@ mod tests {
         let plaintext = electrum("http://example.com:50002").expect_err("plaintext");
         assert_eq!(plaintext, UrlRejection::UnsupportedScheme);
 
-        // Not even with permission, because the transport itself is TLS only.
         let permitted = canonicalize(
             "http://127.0.0.1:50002",
             Transport::ElectrumSsl,

@@ -19,12 +19,10 @@ use crate::utxo::{Origin, Utxo, units};
 
 pub(crate) const TIP: u32 = 800_000;
 
-/// A height a hundred blocks below [`TIP`], past the confirmation watch window.
+/// Below [`TIP`] by more than the confirmation watch depth.
 pub(crate) const MINED_AT: u32 = 799_900;
 
-/// What the stranger's funding transaction in [`received`] holds.
 pub(crate) const FUNDED_SAT: u64 = 200_000;
-/// What its payment to our address carries.
 pub(crate) const RECEIVED_SAT: u64 = 190_000;
 
 pub(crate) const ONE_PER_VB: FeeRate = FeeRate::from_sat_per_kwu(250);
@@ -52,22 +50,18 @@ fn utxo(key: &TestKey, seed: u8, value: u64, height: Option<u32>, origin: Origin
     )
 }
 
-/// Confirmed at [`TIP`], so no filter drops it.
 pub(crate) fn confirmed(key: &TestKey, seed: u8, value: u64) -> Utxo {
     utxo(key, seed, value, Some(TIP), Origin::Ordinary)
 }
 
-/// Unconfirmed change from a transaction the wallet sent itself.
 pub(crate) fn unconfirmed(key: &TestKey, seed: u8, value: u64) -> Utxo {
     utxo(key, seed, value, None, Origin::Own)
 }
 
-/// An unconfirmed payment from someone else.
 pub(crate) fn incoming(key: &TestKey, seed: u8, value: u64) -> Utxo {
     utxo(key, seed, value, None, Origin::Ordinary)
 }
 
-/// The wallet's own fixture key and a stranger's, on one chain.
 #[derive(Debug)]
 pub(crate) struct Scene {
     pub(crate) params: UtxoParams,
@@ -75,8 +69,7 @@ pub(crate) struct Scene {
     pub(crate) theirs: TestKey,
 }
 
-/// The scene's table prices change at one base unit per virtual byte, or at the
-/// relay floor if that's higher. Every change figure in the tests assumes that rate.
+/// Every change figure in the tests assumes this long-term rate.
 pub(crate) fn scene(params: &UtxoParams, kind: ScriptKind) -> Scene {
     Scene {
         params: UtxoParams { long_term_fee_rate: ONE_PER_VB.max(params.min_relay_fee), ..*params },
@@ -98,7 +91,6 @@ pub(crate) fn bitcoin_cash_scene() -> Scene {
 }
 
 impl Scene {
-    /// Confirmed coins of the given values, each with its own outpoint.
     pub(crate) fn coins(&self, values: &[u64]) -> Vec<Utxo> {
         values
             .iter()
@@ -110,9 +102,8 @@ impl Scene {
             .collect()
     }
 
-    /// Confirmed coins worth `value` of their output index. A seed byte names at most
-    /// 255 fixture coins, so these share one txid that `fixture_txid` never returns and
-    /// differ by output index.
+    /// A seed byte names at most 255 fixture coins, so these share one txid that
+    /// `fixture_txid` never returns.
     pub(crate) fn many_coins(&self, count: u32, value: impl Fn(u32) -> u64) -> Vec<Utxo> {
         let txid = Txid::from_byte_array([0xcc; 32]);
         (0..count)
@@ -128,7 +119,6 @@ impl Scene {
             .collect()
     }
 
-    /// A `None` amount is a send-max, from the scene's own key alone.
     pub(crate) fn request<'a>(
         &'a self,
         amount: Option<u64>,
@@ -161,7 +151,6 @@ impl Scene {
         build_tx(&self.params, &self.request(amount, rate, coins))
     }
 
-    /// A build pooling the coins of every key in `keys`, change to the first.
     pub(crate) fn build_from(
         &self,
         keys: &[&TestKey],
@@ -177,7 +166,6 @@ impl Scene {
         build_tx(&self.params, &request)
     }
 
-    /// A selection paying the stranger, with change back to our own address.
     pub(crate) fn selection(&self, target: u64, rate: FeeRate) -> SelectionRequest<'_> {
         SelectionRequest {
             amount: SendAmount::Exact { value: units(target) },
@@ -188,7 +176,6 @@ impl Scene {
         }
     }
 
-    /// A send-max to the stranger.
     pub(crate) fn send_max(&self, rate: FeeRate) -> SelectionRequest<'_> {
         SelectionRequest { amount: SendAmount::Max, ..self.selection(0, rate) }
     }
@@ -202,8 +189,6 @@ impl Scene {
     }
 }
 
-/// Our Bitcoin key and a stranger's, the stranger's funding transaction, and the
-/// payment it makes to our address.
 pub(crate) struct Received {
     pub(crate) ours: TestKey,
     pub(crate) theirs: TestKey,
@@ -211,7 +196,6 @@ pub(crate) struct Received {
     pub(crate) payment: Transaction,
 }
 
-/// Two transactions is the smallest history with a knowable fee and sender.
 pub(crate) fn received() -> Received {
     let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
     let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
@@ -220,10 +204,6 @@ pub(crate) fn received() -> Received {
     Received { ours, theirs, funding, payment }
 }
 
-/// A transaction `scene` built and signed out of one confirmed coin worth `funded`,
-/// resolved as the original a bump speeds up, with the transaction that funded it.
-///
-/// A `None` amount is a send-max.
 pub(crate) fn sent_original(
     scene: &Scene,
     amount: Option<u64>,

@@ -1,6 +1,3 @@
-//! Every assertion reads the raw column through a plain connection, so it pins the disk
-//! format rather than a round trip through this crate's encoder.
-
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, Clock as _, CursorBytes, CursorScope, DerivationPath,
     KeySource, ReservationSlot, ScanAdvance, ScanStream, ScriptKind, SpkiPin, TokenId, TxDetection,
@@ -96,7 +93,6 @@ async fn every_vocabulary_is_stored_as_the_string_the_workspace_speaks() {
         })
         .await
         .unwrap();
-    // A reservation lands in the same table under its own namespace.
     harness
         .store
         .reserve(

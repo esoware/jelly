@@ -8,10 +8,7 @@ use jelly_store::TxWrite;
 use tokio::sync::{broadcast, mpsc};
 
 /// Events and cursor advances share one FIFO queue, so progress can't overtake the rows
-/// that justify it.
-///
-/// Every advance carries the pump's loss count from when its scope was read. A secret
-/// advance also carries its wallet ID, so its write is refused after a session switch.
+/// that justify it. A secret advance carries its wallet ID so a session switch refuses it.
 #[derive(Debug)]
 pub(crate) enum Inbound {
     Event(WalletEvent),
@@ -32,12 +29,8 @@ impl Inbound {
     }
 }
 
-/// A bounded sink producers push into and a broadcast the interface subscribes to, with
-/// the pump between them. Some events go straight to the broadcast.
-///
-/// A subscriber that falls behind loses old events instead of stalling a sync pass.
-/// That's safe because every event is only a refresh hint and the next pass reports
-/// state again.
+/// A lagging subscriber loses old events. That's safe because every event is only a
+/// refresh hint and the next pass reports state again.
 #[derive(Debug)]
 pub(crate) struct Events {
     sender: mpsc::Sender<Inbound>,
@@ -63,11 +56,8 @@ impl Events {
         )
     }
 
-    /// How many times the pump has dropped transaction rows it couldn't persist.
-    ///
-    /// A cursor port notes it when it reads a scope. The pump refuses any advance noted
-    /// before the latest loss, since the adapter may have moved past the lost rows. A
-    /// scope read after the loss starts from the committed position and finds them again.
+    /// Counts the times the pump dropped rows it couldn't persist. A scope read after a
+    /// loss starts from the committed position and finds them again.
     pub(crate) fn losses(&self) -> u64 {
         self.losses.load(Ordering::SeqCst)
     }
@@ -84,14 +74,12 @@ impl Events {
         }
     }
 
-    /// Queues one scan's progress behind everything already emitted. Waits for room
-    /// instead of dropping, because losing the cursor would cost a rescan.
+    /// Waits for room instead of dropping, because losing the cursor would cost a rescan.
     pub(crate) async fn queue(&self, item: Inbound) {
         // An error means the pump has stopped for shutdown.
         let _ = self.sender.send(item).await;
     }
 
-    /// Straight to the interface, past the pump's coalescing.
     pub(crate) fn publish(&self, event: WalletEvent) {
         let _ = self.outbound.send(event);
     }
@@ -100,15 +88,12 @@ impl Events {
         self.outbound.subscribe()
     }
 
-    /// How many events producers dropped because the sink was full. Only `try_emit`
-    /// drops, because `emit` applies backpressure.
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::SeqCst)
     }
 }
 
-/// The bounded sink every adapter pushes into.
 #[derive(Debug)]
 pub(crate) struct EngineSink {
     sender: mpsc::Sender<Inbound>,
@@ -133,8 +118,6 @@ impl EventSink for EngineSink {
     }
 }
 
-/// What a stored record is announced as. Only a row the store didn't hold before is
-/// news.
 pub(crate) const fn announcement(record: TxRecord, write: TxWrite) -> WalletEvent {
     match write {
         TxWrite::Inserted => WalletEvent::TxDetected(record),

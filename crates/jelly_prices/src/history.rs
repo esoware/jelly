@@ -22,25 +22,16 @@ const TARGET: &str = "jelly::prices::history";
 const DAY_SECS: i64 = CandleInterval::Day.secs();
 /// Kraken's OHLC endpoint returns at most 720 candles.
 const HISTORY_SECS: i64 = 720 * DAY_SECS;
-/// How long a failed series waits before it's asked for again, or longer if the provider
-/// asks.
-///
-/// A daily close changes once a day, so nothing is lost by waiting, and an unreachable
-/// provider isn't asked every few seconds.
 const RETRY_DELAY: Duration = Duration::from_mins(5);
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DailyPrice {
-    /// Unix seconds at the start of the UTC day.
     day_unix_secs: i64,
-    /// The daily close.
     price: Price,
 }
 
-/// One USD price series, shared by every asset in `assets` because they trade as one
-/// ticker. Each price is US dollars per whole unit of the asset.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct AssetHistory {
@@ -48,8 +39,7 @@ struct AssetHistory {
     prices: Vec<DailyPrice>,
 }
 
-/// One exchange rate series. Each price is units of `currency` per US dollar, so a USD
-/// price times the rate is the price in `currency`.
+/// Units of `currency` per US dollar.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct RateHistory {
@@ -103,8 +93,6 @@ pub struct PriceHistoryLoader {
 }
 
 impl PriceHistoryLoader {
-    /// Loads every series while prices are enabled. Disabling prices cancels unfinished
-    /// requests and withdraws the history, so enabling them again loads it afresh.
     pub async fn run(self, mut enabled: watch::Receiver<bool>) {
         loop {
             if !wait_until_enabled(&mut enabled).await {
@@ -125,7 +113,6 @@ impl PriceHistoryLoader {
         }
     }
 
-    /// Asks again for each series that failed until every one has loaded.
     async fn load_all(&self) {
         let mut missing = self.requests.clone();
         loop {
@@ -137,9 +124,6 @@ impl PriceHistoryLoader {
         }
     }
 
-    /// Asks for every series in `missing` at once and adds each one that loaded to the
-    /// published history in one change, leaving the rest in `missing`. Returns how long
-    /// the provider asked to be left alone, if it did.
     async fn load(&self, missing: &mut Vec<CandleRequest>) -> Option<Duration> {
         let mut requests = JoinSet::new();
         for request in &*missing {
@@ -193,8 +177,6 @@ impl PriceHistoryLoader {
     }
 }
 
-/// One daily request per ticker and per rate, never per chain, and none at all
-/// without a ticker.
 fn daily_requests(tickers: &BTreeSet<Ticker>) -> Vec<CandleRequest> {
     if tickers.is_empty() {
         return Vec::new();
@@ -204,7 +186,6 @@ fn daily_requests(tickers: &BTreeSet<Ticker>) -> Vec<CandleRequest> {
     assets.chain(rates).collect()
 }
 
-/// The close of every finished UTC day Kraken can answer for.
 fn daily_closes(candles: &[Candle], now_unix_secs: i64) -> Vec<DailyPrice> {
     let today_unix_secs = now_unix_secs / DAY_SECS * DAY_SECS;
     let oldest_unix_secs = today_unix_secs - HISTORY_SECS;
@@ -229,11 +210,10 @@ mod tests {
     use crate::fixtures::{kraken_market_key, ohlc_body};
     use crate::quote::QuoteRequest;
 
-    /// The fake clock's default time, which opens a UTC day.
+    /// The fake clock's start, a UTC midnight.
     const TODAY_UNIX_SECS: i64 = 1_767_225_600;
     const YESTERDAY_UNIX_SECS: i64 = TODAY_UNIX_SECS - DAY_SECS;
 
-    /// Days that each traded flat at their close.
     fn body(pair: &str, days: &[(i64, &str)]) -> String {
         let rows: Vec<_> =
             days.iter().map(|&(day_unix_secs, close)| (day_unix_secs, [close; 4])).collect();
@@ -319,7 +299,6 @@ mod tests {
         }
     }
 
-    /// Every market there is a daily request for.
     fn market_count() -> usize {
         Ticker::all().count() + FiatCurrency::COUNT - 1
     }
@@ -328,7 +307,6 @@ mod tests {
     struct HistoryFetch {
         call_count: AtomicUsize,
         barrier: Option<Barrier>,
-        /// How many more bitcoin requests are refused.
         btc_refusals: AtomicUsize,
     }
 

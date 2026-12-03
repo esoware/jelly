@@ -1,11 +1,3 @@
-//! The framework every EVM chain crate runs on. Each one plugs in with its
-//! [`EvmParams`] and [`EvmEntry`].
-//!
-//! Signed transactions carry their EIP-155 chain id, so they can't be replayed on
-//! another network. Token symbols and decimals come from the compiled-in registry,
-//! never the chain, and the node's 256-bit values are narrowed with checks into
-//! integer base units.
-
 #![deny(clippy::float_arithmetic)]
 mod abi;
 mod adapter;

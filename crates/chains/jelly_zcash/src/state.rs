@@ -19,7 +19,6 @@ const MISMATCH: ZcashError =
 const NOT_SIGNED: ZcashError = ZcashError::Internal("a Zcash send is not signed");
 const SENDS_VERSION: u8 = 1;
 
-/// A signed payment's txid and its raw transaction, in hex.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SignedHex {
     pub(crate) txid: String,
@@ -32,17 +31,15 @@ impl From<&SignedTx> for SignedHex {
     }
 }
 
-/// One send an address holds, from its build until it settles.
-///
-/// A payment from several sources is held under each of them, so every address's coins
-/// stay reserved whichever address's state is read first.
+/// A multi-source payment is held under each source, so every source's coins stay
+/// reserved whichever state is read first.
 #[derive(Debug, Clone)]
 pub(crate) struct Pending {
     pub(crate) payment: Payment,
     stage: Stage,
 }
 
-/// How far a held send has got. Only a sent one is stored.
+/// Only `Sent` is stored.
 #[derive(Debug, Clone)]
 enum Stage {
     Built,
@@ -51,7 +48,6 @@ enum Stage {
 }
 
 impl Pending {
-    /// The signed transaction, once there is one.
     pub(crate) const fn signed(&self) -> Option<&SignedHex> {
         match &self.stage {
             Stage::Built => None,
@@ -63,7 +59,6 @@ impl Pending {
         matches!(self.stage, Stage::Sent(_))
     }
 
-    /// This send as the reservation stores it once it is sent, if it is signed.
     fn stored(&self) -> Option<StoredSend> {
         let signed = self.signed()?;
         Some(StoredSend {
@@ -74,8 +69,7 @@ impl Pending {
     }
 }
 
-/// A sent [`Pending`] as the `zcash.sends` reservation stores it, so its field names are
-/// a stored format.
+/// Stored in the `zcash.sends` reservation, so field names are a disk format.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredSend {
@@ -91,8 +85,7 @@ struct Sends {
     pending: Vec<StoredSend>,
 }
 
-/// The sends each watched address holds and the stored state behind them. Once any
-/// stored state proves unreadable, every send is refused.
+/// Once any stored state proves unreadable, every send is refused.
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
@@ -116,10 +109,8 @@ impl States {
         Ok(())
     }
 
-    /// Reads the stored sends of `address_ids` and the stored cursors of the `admitted`
-    /// ones, which are new to the watch set. Sends of addresses outside `address_ids` are
-    /// dropped, and each admitted address holds every stored send it doesn't hold yet.
-    /// Anything stored that can't be read blocks spending.
+    /// `admitted` are the addresses new to the watch set. Their cursors are read only to
+    /// check that they decode.
     pub(crate) async fn load(
         &self,
         address_ids: &[i64],
@@ -152,8 +143,6 @@ impl States {
         Ok(())
     }
 
-    /// The history cursor stored for `address_id`, or a fresh one before its first scan.
-    /// One that can't be read blocks spending.
     pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, ZcashError> {
         let stored = self
             .cursors
@@ -175,14 +164,12 @@ impl States {
         self.pending.read().get(&address_id).cloned().unwrap_or_default()
     }
 
-    /// Whether a payment held for any address spends the coin at `txid` and `index`.
     pub(crate) fn is_reserved(&self, txid: &str, index: u32) -> bool {
         self.pending.read().values().flatten().any(|send| {
             send.payment.inputs.iter().any(|coin| coin.txid == txid && coin.index == index)
         })
     }
 
-    /// Holds `payment` under every one of its sources.
     pub(crate) fn hold(&self, payment: &Payment) {
         let mut pending = self.pending.write();
         for source in &payment.sources {
@@ -193,7 +180,6 @@ impl States {
         }
     }
 
-    /// Keeps the signed form of the held, unsent `payment`.
     pub(crate) fn attach_signed(
         &self,
         payment: &Payment,
@@ -209,7 +195,6 @@ impl States {
         })
     }
 
-    /// The held payment that `signed` signs.
     pub(crate) fn signed_payment(&self, signed: &SignedHex) -> Result<Payment, ZcashError> {
         self.pending
             .read()
@@ -220,8 +205,7 @@ impl States {
             .ok_or(ZcashError::Invalid("Build the Zcash payment again before sending."))
     }
 
-    /// Marks every held copy of `payment` as sent, after storing each source's sends with
-    /// it included, so a failed write keeps it from being broadcast.
+    /// Stores before marking, so a failed write keeps the payment from being broadcast.
     pub(crate) async fn mark_sent(&self, payment: &Payment) -> Result<(), ZcashError> {
         self.ensure_readable()?;
         for source in &payment.sources {
@@ -250,7 +234,7 @@ impl States {
         }
     }
 
-    /// Stops holding `finished` under `address_id` alone, then stores what it still holds.
+    /// Releases `finished` under `address_id` only. Other sources keep their copies.
     pub(crate) async fn settle(
         &self,
         address_id: i64,
@@ -272,8 +256,6 @@ impl States {
         self.persist(address_id, sent).await
     }
 
-    /// Applies `change` to every held copy of `payment`, failing when no source holds
-    /// one.
     fn update(
         &self,
         payment: &Payment,
@@ -317,11 +299,6 @@ fn scopes(address_ids: &[i64]) -> Vec<CursorScope> {
     address_ids.iter().copied().map(CursorScope::Address).collect()
 }
 
-/// The sends stored in `rows`, refused unless every cursor in `scans` and every send
-/// decodes.
-///
-/// Each send must name the row's address among its sources and carry a signed
-/// transaction of its payment that hashes to its txid.
 fn restore(
     scans: &[ScanAdvance],
     rows: &[HeldReservation],

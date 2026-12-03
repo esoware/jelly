@@ -11,8 +11,6 @@ use crate::payload::{Payment, Transfer};
 use crate::state::States;
 use crate::watched::Watched;
 
-// A payment is built on the node's view of the sender, so that view must be recent, and
-// the lead allows for a local clock that runs slightly behind the network.
 const MAX_NODE_LAG_SECONDS: i64 = 120;
 const MAX_NODE_LEAD_SECONDS: i64 = 60;
 const VALIDITY_SECONDS: u32 = 300;
@@ -26,7 +24,6 @@ pub(crate) struct Inputs<'a> {
     pub(crate) watched: &'a [Watched],
 }
 
-/// The sender's state that every payment from it is built on.
 struct Sender<'a> {
     watched: &'a Watched,
     balance_nanogram: u64,
@@ -38,8 +35,6 @@ struct Sender<'a> {
 }
 
 impl Sender<'_> {
-    /// The payment of `transfer` to `to`, charged what the node estimates it costs plus a
-    /// margin.
     async fn payment(
         &self,
         client: &TonClient,
@@ -72,9 +67,6 @@ impl Sender<'_> {
     }
 }
 
-/// The payment `request` asks for, built on the node's latest block, with the id of the
-/// address it sends from. Quotes and builds share it, so the user approves the numbers
-/// the payment is built with.
 pub(crate) async fn resolve(
     inputs: &Inputs<'_>,
     request: &TxRequest,
@@ -167,9 +159,8 @@ async fn native_payment(
         return Err(funds(amount_nanogram.max(1)));
     }
     let TonDestination { address: recipient, is_bounceable, comment } = destination;
-    // A raw address carries no bounce flag, so the recipient's state decides one: a
-    // deployed contract can bounce what it refuses, and an account that isn't deployed yet
-    // must keep the payment.
+    // A raw address has no bounce flag, so bounce only to a deployed contract. An undeployed
+    // account must keep the payment.
     let is_bounceable = if is_bounceable == Some(false) {
         false
     } else {
@@ -217,7 +208,6 @@ async fn jetton_payment(
     jetton: Jetton,
 ) -> Result<Payment, TonError> {
     let owner = &sender.watched.address;
-    // The wallet sync already found for the sender, or else the one the master names.
     let cursor = states.cursor(sender.watched.address_id).await?;
     let wallet = match cursor.jettons.iter().find(|known| known.token == jetton.token) {
         Some(known) => known.address()?,

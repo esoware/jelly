@@ -33,8 +33,6 @@ async fn addresses_take_the_next_index_and_keep_their_script() {
     assert_eq!(path_of(&litecoin), "m/84'/2'/0'/0/0");
 }
 
-/// Neither chain has segwit, so each derives P2PKH under BIP-44 and refuses a segwit
-/// flavor.
 #[tokio::test]
 async fn the_chains_without_segwit_derive_bip44_pay_to_public_key_hash() {
     let harness = harness().await;
@@ -57,9 +55,6 @@ async fn the_chains_without_segwit_derive_bip44_pay_to_public_key_hash() {
     }
 }
 
-/// Each script flavor counts its own indices under its own purpose. An address derived
-/// under another flavor's purpose would be invisible to other wallets restoring the
-/// same phrase.
 #[tokio::test]
 async fn a_script_flavor_allocates_from_its_own_family() {
     let harness = harness().await;
@@ -79,7 +74,6 @@ async fn a_script_flavor_allocates_from_its_own_family() {
         assert_eq!(added.derivation_index, Some(0), "{script:?} starts its own count");
     }
 
-    // The default native segwit family kept counting on its own the whole time.
     let native =
         harness.engine.add_address(ChainId::Bitcoin, Some(ScriptKind::P2wpkh), None).await.unwrap();
     assert_eq!(path_of(&native), "m/84'/0'/0'/0/1");
@@ -112,8 +106,7 @@ async fn a_flavor_the_chain_does_not_have_is_refused() {
     harness.engine.add_address(ChainId::Monero, None, None).await.unwrap();
 }
 
-/// Solana's family varies its third component, `m/44'/501'/i'/0'`, so the last
-/// component is the same constant for every address.
+/// Solana's family is `m/44'/501'/i'/0'`, so the last component never changes.
 #[tokio::test]
 async fn each_solana_address_reports_the_index_its_family_varies() {
     let harness = harness().await;

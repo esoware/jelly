@@ -243,7 +243,6 @@ fn a_failure_with_typed_facts_carries_them_in_its_detail() {
     assert!(invalid.message.contains("that page token is not ours"));
 }
 
-/// The frontend uses rejection kinds, not the node's diagnostic wording.
 #[test]
 fn a_nodes_own_words_reach_neither_the_detail_nor_the_message() {
     let error = IpcError::from(ChainError::Rejected(Rejection::new(

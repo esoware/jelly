@@ -116,8 +116,6 @@ async fn a_deletion_pays_only_an_existing_recipient_that_accepts_it() {
     adapter.build_tx(&deletion()).await.unwrap();
 }
 
-/// rippled answers `tecTOO_SOON` while the Sequence plus 255 is above the ledger it
-/// applies the deletion in, which follows the validated one.
 #[tokio::test]
 async fn an_account_used_within_256_ledgers_is_too_new_to_delete() {
     let node = Node::new();
@@ -179,9 +177,7 @@ async fn a_deletion_refused_with_a_tec_result_records_failed_with_the_fee_charge
     adapter.build_tx(&deletion()).await.unwrap();
 }
 
-/// The real mainnet `AccountDelete`
-/// 1AF19BF9717DA0B05A3BFC5007873E7743BA54C0311CCCCC60776AAEAC5C4635, as rippled's `tx`
-/// returns it and as `account_tx` lists it for the account it deleted.
+/// Mainnet `AccountDelete` 1AF19BF9717DA0B05A3BFC5007873E7743BA54C0311CCCCC60776AAEAC5C4635.
 #[tokio::test]
 async fn a_deleted_account_reads_as_empty_and_its_history_is_still_read() {
     let node = Node::new();

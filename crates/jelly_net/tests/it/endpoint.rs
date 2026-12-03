@@ -20,8 +20,6 @@ fn nonsense_is_refused_without_echoing_it_back() {
     }
 }
 
-/// Matching every variant means a new rejection doesn't compile until it's placed here,
-/// and the test below checks the placement against `UrlRejection::ALL`.
 const fn position(reason: UrlRejection) -> usize {
     match reason {
         UrlRejection::Empty => 0,
@@ -65,8 +63,6 @@ fn declaration_order_is_preference_order_among_origins() {
     assert!(EndpointOrigin::User < EndpointOrigin::Default);
 }
 
-/// A DNS name that merely starts with `127.` can resolve anywhere, so plaintext to it
-/// needs the user's explicit permission like any other remote host.
 #[test]
 fn a_hostname_that_starts_with_127_is_not_loopback() {
     for input in ["http://127.attacker.example", "http://127.0.0.1.attacker.example:8545"] {

@@ -33,8 +33,7 @@ statements! {
     GET_SETTINGS =
         "SELECT passphrase_policy, account_index FROM wallet_settings WHERE wallet_id = ?1";
 
-    /// From `?4` on, each even parameter says whether to write the value after it, so
-    /// keeping and clearing stay distinct.
+    /// From `?4` on, each even parameter says whether to write the value after it.
     UPSERT_CHAIN_STATE =
         "INSERT INTO wallet_chain_state \
            (wallet_id, chain, enabled, poll_secs, restore_height, synced_height) \
@@ -66,16 +65,14 @@ pub struct NewWallet {
     pub account_index: u32,
 }
 
-/// Written once by [`crate::Store::create_wallet`] and read at every unlock. Both values
-/// decide which keys the wallet derives, so changing either would orphan every stored
-/// address.
+/// Written once. Both values decide which keys the wallet derives, so changing either would
+/// orphan every stored address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalletSettingsRow {
     pub passphrase_policy: PassphrasePolicy,
     pub account_index: u32,
 }
 
-/// A scan cursor derived from a view key is secret, so it lives in the vault, not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainStateRow {
     pub chain: ChainId,
@@ -154,7 +151,6 @@ impl Reader<'_> {
 }
 
 impl Writer<'_> {
-    /// Creates the settings row too, so no wallet exists without one.
     pub(crate) fn create_wallet(&self, new: &NewWallet) -> Result<WalletRow, StoreError> {
         let NewWallet { name, color, passphrase_policy, account_index } = new;
         let wallet = sql::required(
@@ -189,8 +185,6 @@ impl Writer<'_> {
         .ok_or_else(|| StoreError::not_found(WALLET, wallet_id))
     }
 
-    /// The schema cascades the delete to the wallet's settings, chain state, contacts,
-    /// addresses, and through them every balance, transaction, and cursor.
     pub(crate) fn delete_wallet(&self, wallet_id: i64) -> Result<(), StoreError> {
         let removed = sql::run(self.connection(), DELETE, params![wallet_id])?;
         if removed == 0 {

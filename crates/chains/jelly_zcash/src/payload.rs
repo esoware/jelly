@@ -16,8 +16,7 @@ use crate::zat::{add, zatoshis};
 pub(crate) const INVALID_PAYMENT: ZcashError =
     ZcashError::Invalid("The Zcash payment is not valid. Build it again.");
 
-/// One sending address of a payment. Serialized inside `Payment`, so its field names are
-/// a stored format.
+/// Stored inside `Payment`, so field names are a disk format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Source {
@@ -25,8 +24,7 @@ pub(crate) struct Source {
     pub(crate) address: String,
 }
 
-/// Serialized inside `Payment`, so its field names are a stored format. `address` is the
-/// source that holds the coin.
+/// Stored inside `Payment`, so field names are a disk format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Utxo {
@@ -37,17 +35,13 @@ pub(crate) struct Utxo {
 }
 
 impl Utxo {
-    /// Every coin's txid is checked when the coin is read from a server or a payload.
     pub(crate) fn outpoint(&self) -> OutPoint {
         OutPoint::new(hash_bytes(&self.txid).expect("a coin's txid was checked"), self.index)
     }
 }
 
-/// Serialized into the `UnsignedTx` payload and the `zcash.sends` reservation, so its field
-/// names are a stored format.
-///
-/// `sources` are the request's addresses that the payment spends from or returns change
-/// to, in the order the request named them. Change goes to the first.
+/// Stored in the `UnsignedTx` payload and the `zcash.sends` reservation, so field names
+/// are a disk format. `sources` keep the request's order, and change goes to the first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Payment {
@@ -68,12 +62,10 @@ impl Payment {
         branch_at(self.target_height)
     }
 
-    /// The address change returns to, the first source. A valid payment has one.
     pub(crate) fn change_address(&self) -> &str {
         &self.sources[0].address
     }
 
-    /// The payment, then the change when there is any. Only for a valid payment.
     pub(crate) fn outputs(&self) -> Vec<TxOut> {
         let mut outputs = vec![TxOut::new(zatoshis(self.amount_zat), script(&self.to))];
         if self.change_zat > 0 {
@@ -161,8 +153,6 @@ impl Payment {
     }
 }
 
-/// Parses a hash written as 64 lowercase hex digits, as Blockbook and txids show it, into
-/// internal byte order, which is reversed.
 pub(crate) fn hash_bytes(hash: &str) -> Result<[u8; 32], ZcashError> {
     if hash.len() != 64 || !hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(ZcashError::Protocol);

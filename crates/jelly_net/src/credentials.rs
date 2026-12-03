@@ -4,8 +4,8 @@ use base64::prelude::{BASE64_STANDARD, Engine as _};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
-/// The userinfo of an address, percent-decoded the way the shared HTTP client decodes it,
-/// so one address authenticates the same way on every transport.
+/// Percent-decoded as reqwest decodes userinfo, so every transport sends the same
+/// credentials.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Credentials {
     pub(crate) username: String,
@@ -19,7 +19,6 @@ impl fmt::Debug for Credentials {
 }
 
 impl Credentials {
-    /// `None` when `url` carries no userinfo. A username alone has an empty password.
     pub(crate) fn of(url: &Url) -> Option<Self> {
         let has_userinfo = !url.username().is_empty() || url.password().is_some();
         has_userinfo.then(|| Self {
@@ -28,8 +27,6 @@ impl Credentials {
         })
     }
 
-    /// The RFC 7617 basic credentials, as an `Authorization` or `Proxy-Authorization`
-    /// header value.
     pub(crate) fn basic(&self) -> String {
         let pair = format!("{}:{}", self.username, self.password);
         format!("Basic {}", BASE64_STANDARD.encode(pair))
@@ -50,7 +47,6 @@ mod tests {
         let credentials = Credentials::of(&url).expect("userinfo");
         assert_eq!(credentials.username, "us@er");
         assert_eq!(credentials.password, "p:ss");
-        // Base64 of `us@er:p:ss`.
         assert_eq!(credentials.basic(), "Basic dXNAZXI6cDpzcw==");
 
         let printed = format!("{credentials:?}");

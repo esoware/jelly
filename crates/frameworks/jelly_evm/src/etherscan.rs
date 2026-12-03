@@ -17,21 +17,16 @@ use crate::params::EvmParams;
 
 const TARGET: &str = "jelly::evm::history";
 
-/// Rows per page. The free tier refuses `page * offset` above 10000.
+/// The free tier refuses `page * offset` above 10000.
 const PAGE_SIZE: usize = 1_000;
 
-/// Pages per read before the answer is declared truncated.
 const MAX_PAGES: u32 = 10;
 
-/// A thousand rows are around 600 KB. The cap stops a hostile or broken service
-/// from forcing unbounded allocation.
+/// A thousand rows are around 600 KB.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
-/// The Etherscan-family response body.
-///
-/// A `status` of `0` isn't always a failure. An empty history comes back as an
-/// empty array or as a string result with a no-transactions message, and a
-/// refused key comes back as a string result.
+/// A `status` of `0` isn't always a failure. An empty history comes back as an empty
+/// array or as a string result saying there are no transactions.
 #[derive(Debug, Deserialize)]
 struct Response<'a> {
     #[serde(default)]
@@ -44,15 +39,12 @@ struct Response<'a> {
 
 #[derive(Debug)]
 pub(crate) struct Page<T> {
-    /// The rows this build could read.
     pub(crate) rows: Vec<T>,
-    /// Every row the service sent, readable or not. This, not `rows`, decides
-    /// whether another page follows.
+    /// Every row the service sent, readable or not. This decides whether another page
+    /// follows.
     pub(crate) served: usize,
 }
 
-/// Rows are decoded one at a time, so an unreadable row costs that row and a
-/// warning, not the page.
 pub(crate) fn read_page<T: DeserializeOwned>(body: &str) -> Result<Page<T>, EvmError> {
     let response: Response<'_> = serde_json::from_str(body).map_err(|source| {
         EvmError::HistoryShape { line: source.line(), column: source.column() }
@@ -78,7 +70,6 @@ pub(crate) fn read_page<T: DeserializeOwned>(body: &str) -> Result<Page<T>, EvmE
         }
         return Ok(Page { rows, served });
     }
-    // A string result with an empty-history message is an answer, not a refusal.
     let detail: String = serde_json::from_str(result.get()).map_err(|source| {
         EvmError::HistoryShape { line: source.line(), column: source.column() }
     })?;
@@ -92,11 +83,8 @@ pub(crate) fn read_page<T: DeserializeOwned>(body: &str) -> Result<Page<T>, EvmE
 }
 
 impl HistoryRefusal {
-    /// Classifies the Etherscan-family `NOTOK` result text, which is read only
-    /// here and never kept.
-    ///
-    /// Key checks come first, because a message that names the key is about the
-    /// key even when it also mentions a rate.
+    /// Key checks come first, because a message naming the key is about the key even
+    /// when it mentions a rate.
     fn classify(detail: &str) -> Self {
         let text = detail.to_ascii_lowercase();
         if text.contains("invalid api key") || text.contains("missing api key") {
@@ -123,10 +111,8 @@ wire_enum! {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageStep {
-    /// A short page is the end of the history.
     Done,
     More,
-    /// A full page at the page ceiling, so the service has more than it'll give.
     Truncated,
 }
 
@@ -138,14 +124,11 @@ const fn page_step(rows: usize, page: u32) -> PageStep {
     }
 }
 
-/// An Etherscan-compatible history service.
+/// Etherscan v2 serves every chain from one host, selected by `chainid`. A keyless
+/// service such as Routescan's serves one network per URL and ignores `chainid`.
 ///
-/// The Etherscan v2 multichain service takes a key and serves every chain from one
-/// host, selected by `chainid`. A keyless one, such as Routescan's, serves one
-/// network per URL and ignores `chainid`.
-///
-/// The key rides in the query string, so the URL is built here and only the
-/// redacted label reaches an error, log or event.
+/// The key rides in the query string, so only the redacted label may reach an error,
+/// log or event.
 pub struct EtherscanHistory {
     pool: Arc<Pool<HttpEndpoint>>,
     api_key: Option<SecretText>,
@@ -164,8 +147,7 @@ impl fmt::Debug for EtherscanHistory {
 }
 
 impl EtherscanHistory {
-    /// The v2 API refuses every request without a key, so a blank key fails here
-    /// as a configuration mistake.
+    /// The v2 API refuses every request without a key.
     pub fn new(
         pool: Arc<Pool<HttpEndpoint>>,
         api_key: &str,
@@ -183,7 +165,6 @@ impl EtherscanHistory {
         })
     }
 
-    /// For a service that answers without a key. It's never sent one.
     pub const fn keyless(pool: Arc<Pool<HttpEndpoint>>, params: &EvmParams) -> Self {
         Self { pool, api_key: None, chain_id: params.chain_id, timeout: params.request_timeout }
     }
@@ -221,8 +202,7 @@ impl EtherscanHistory {
         start_block: u64,
         page: u32,
     ) -> Result<String, EvmError> {
-        // No `endblock`: it's optional, and any fixed ceiling is one a fast chain
-        // eventually passes.
+        // No `endblock`, because any fixed ceiling is one a fast chain eventually passes.
         let mut query = Zeroizing::new(format!(
             "chainid={}&module=account&action={action}&address={address}&startblock={start_block}\
              &page={page}&offset={PAGE_SIZE}&sort=asc",
@@ -279,8 +259,6 @@ impl HistoryApi for EtherscanHistory {
     }
 }
 
-/// A refused key or a malformed query gets the same answer from every host, so it
-/// fails at once. Anything else rotates.
 const fn classify(error: &NetError) -> Outcome {
     match *error {
         NetError::Status { status: 400 | 401 | 403 | 404, .. } => Outcome::Fail,
@@ -421,7 +399,6 @@ mod tests {
         let recorded = [
             ("Invalid API Key", HistoryRefusal::InvalidKey),
             ("Missing API Key", HistoryRefusal::InvalidKey),
-            // Names both the key and the attempts, and the key is what to fix.
             (
                 "Too many invalid api key attempts, please try again later",
                 HistoryRefusal::InvalidKey,
@@ -451,8 +428,7 @@ mod tests {
         }
     }
 
-    /// The free plan stopped covering BNB Smart Chain, and that answer is about the
-    /// plan and the chain, not a broken key or a busy service.
+    /// The free plan stopped covering BNB Smart Chain.
     #[test]
     fn a_free_key_asked_about_a_paid_chain_is_told_the_plan_does_not_cover_it() {
         let refused =

@@ -16,7 +16,6 @@ async fn quote(fake: &Arc<FakeNode>, request: &TxRequest) -> FeeQuote {
     harness.adapter.quote_fee(request).await.expect("a quote")
 }
 
-/// The review rows, which explain the charge a quote states.
 async fn preview_details(fake: &Arc<FakeNode>, request: &TxRequest) -> Vec<TxDetail> {
     let harness = ready(fake).await;
     harness.adapter.build_tx(request).await.expect("a build").preview.details
@@ -54,11 +53,9 @@ async fn a_token_transfer_spells_out_bandwidth_energy_and_the_burn() {
     assert_eq!(detail(&rows, "Estimated burn").unwrap(), "13.0266 TRX");
 }
 
-/// A token whose deployer has staked energy pays its share of each call, and only the
-/// rest is the caller's to cover.
 #[tokio::test]
 async fn a_token_contracts_deployer_pays_its_share_of_the_energy() {
-    // A longer needle than the one `funded` scripts the spent deployer under.
+    // Longer than the needle `funded` uses, so this script wins.
     let origin = format!(r#""address":"{USDT_ORIGIN}""#);
     let fake = funded(100_000_000).always(Route::Contract, contract(USDT_ORIGIN, 0)).on_matching(
         Route::AccountResource,
@@ -111,8 +108,6 @@ async fn a_transfer_to_a_fresh_address_quotes_the_activation_fee() {
 
 #[tokio::test]
 async fn a_transfer_that_burns_says_the_pools_fell_short() {
-    // Each pool holds fewer points than the transfer needs, and TRON doesn't
-    // combine them, so the whole cost burns.
     let fake = funded(100_000_000).always(Route::AccountResource, resources(400, 200, 0));
     let quote = quote(&fake, &request(TRX, RECIPIENT, 1_000_000)).await;
     assert!(quote.fee > Amount::ZERO);

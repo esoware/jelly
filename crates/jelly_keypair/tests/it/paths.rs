@@ -199,7 +199,6 @@ fn the_next_index_fills_the_first_gap() {
     assert_eq!(next_default(&bitcoin, &used), "m/86'/0'/0'/0/2");
     assert_eq!(next_default(&bitcoin, &[]), "m/86'/0'/0'/0/0");
 
-    // Duplicates, other families and unparsable strings are all ignored.
     let noise = stored(&[
         "m/86'/0'/0'/0/0",
         "m/86'/0'/0'/0/0",

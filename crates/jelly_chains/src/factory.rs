@@ -10,12 +10,11 @@ use jelly_net::Network;
 
 const TARGET: &str = "jelly::chains::factory";
 
-/// Builds an adapter or a typed skip for every requested chain. Building opens no sockets.
+/// The shell calls `attach` once the engine runs, because TLS checks the engine's pins.
+/// Until then every chain is skipped.
 ///
-/// The shell calls `attach` only once the engine runs, because the network verifies TLS
-/// against the engine's pins. Until then every chain is skipped, and a later rebuild
-/// retries them. The network is never detached, which is safe because it reaches the
-/// engine only through the pin store, and that doesn't keep the database open.
+/// The network is never detached. It reaches the engine only through the pin store, which
+/// doesn't hold the database open.
 #[derive(Default)]
 pub struct AdapterFactory {
     network: OnceLock<Arc<Network>>,
@@ -82,11 +81,7 @@ fn every_chain_failed(request: &BuildRequest) -> AdapterSet {
         .collect()
 }
 
-/// A skip is logged and reported, not propagated, so one chain that can't be built doesn't
-/// cost the rest.
-///
-/// Only a failed build is a warning. The other reasons are expected states that would
-/// otherwise warn at every rebuild.
+/// Only a failed build warns. The other reasons are expected and would warn on every rebuild.
 async fn outcome(chain: ChainId, network: &Network, request: &BuildRequest) -> ChainOutcome {
     let error = match build(chain, network, request).await {
         Ok(adapter) => return ChainOutcome::Built(adapter),

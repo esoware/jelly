@@ -1,8 +1,3 @@
-//! Every Electrum read the adapter makes, and its one write, over the failover pool.
-//!
-//! The pool tags its logs and errors with its own chain, which `UtxoAdapter::new`
-//! checks against the table's, so operation names here leave the chain out.
-
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -18,11 +13,6 @@ use crate::original::Original;
 use crate::params::UtxoParams;
 use crate::pass::{self, PassOutcome, WatchedScript};
 
-/// Each Electrum call walks the failover pool once.
-///
-/// A read moves to the next server on any failure one server could be blamed for. It
-/// stops on a refusal every server would repeat, or on a method the negotiated
-/// protocol lacks, which was never sent.
 #[derive(Debug)]
 pub(super) struct UtxoClient {
     pool: Arc<Pool<ElectrumClient>>,
@@ -37,15 +27,12 @@ impl UtxoClient {
         self.call("tip", async |client| Ok(client.tip_height().await?)).await
     }
 
-    /// The relay floors that protocol 1.6 reports. Below 1.6 the call fails before
-    /// anything is sent and the walk stops without penalizing any server, so `bid`
-    /// takes the floor from the fee service instead.
+    /// Needs protocol 1.6. On an older server the call fails unsent and penalizes no
+    /// server.
     pub(super) async fn mempool_info(&self) -> Result<MempoolInfo, UtxoError> {
         self.call("mempool info", async |client| Ok(client.mempool_info().await?)).await
     }
 
-    /// The Electrum client drops the mode for servers below protocol 1.6.
-    /// `None` when the server has no estimate for `target_blocks`.
     pub(super) async fn estimate_fee(
         &self,
         target_blocks: u16,
@@ -63,10 +50,8 @@ impl UtxoClient {
         self.call("fee histogram", async |client| Ok(client.fee_histogram().await?)).await
     }
 
-    /// The transaction `txid` and the outputs it spends.
-    ///
-    /// Both come from one server in one walk, so a bump is priced from the
-    /// transactions themselves rather than a fee the server reports.
+    /// Fetches the funding too, so a bump prices the original from its inputs rather
+    /// than a fee the server reports.
     pub(super) async fn original(&self, txid: Txid) -> Result<Original, UtxoError> {
         self.call("original transaction", async |client| {
             let mut fetched = client.txs(&[txid]).await?;
@@ -85,8 +70,7 @@ impl UtxoClient {
         .await
     }
 
-    /// One attempt against one endpoint, since a failed send leaves its outcome
-    /// unknown.
+    /// One attempt only, since a failed send leaves its outcome unknown.
     pub(super) async fn broadcast(&self, tx: &Transaction) -> Result<Txid, UtxoError> {
         self.pool
             .broadcast_once("broadcast", classify_broadcast, async |client: Arc<ElectrumClient>| {
@@ -96,16 +80,12 @@ impl UtxoClient {
             .map_err(UtxoError::from_net)
     }
 
-    /// A connected client from the pool, for the activity listener.
-    ///
-    /// Only the connection goes through the pool. The subscription waits outside it,
-    /// so waiting for a block isn't cut off by the per-attempt timeout or counted
-    /// against the endpoint as slowness.
+    /// The subscription waits outside the pool, so the per-attempt timeout can't cut it
+    /// off or count it as slowness.
     pub(super) async fn watch_client(&self) -> Result<Arc<ElectrumClient>, UtxoError> {
         self.call("watch", async |client| Ok(client)).await
     }
 
-    /// One Electrum sync pass against one server.
     pub(super) async fn pass(
         &self,
         params: &UtxoParams,
@@ -120,8 +100,6 @@ impl UtxoClient {
         .await
     }
 
-    /// Walks the pool until an endpoint answers. A `UtxoError` from `attempt` comes
-    /// back as itself, not wrapped in a `NetError`.
     async fn call<T, F, Fut>(&self, operation: &'static str, attempt: F) -> Result<T, UtxoError>
     where
         T: Send,

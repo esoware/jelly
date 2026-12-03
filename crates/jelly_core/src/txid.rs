@@ -4,8 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::chain::ChainId;
 
-/// A chain-tagged transaction id. An adapter renders it canonically, but a value from IPC
-/// is unvalidated until the adapter parses it.
+/// Unvalidated when it comes from IPC.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,8 +33,7 @@ impl fmt::Display for TxId {
     }
 }
 
-/// Single-use transaction authorization: 128 random bits, rendered as lowercase hex and
-/// parsed in either case.
+/// Single-use authorization of a prepared transaction.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PendingTxId(#[cfg_attr(feature = "ipc", specta(type = String))] [u8; Self::LEN]);

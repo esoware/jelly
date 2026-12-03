@@ -16,24 +16,17 @@ use crate::{fee, weight};
 #[derive(Debug, Clone)]
 pub(crate) struct ReplacementRequest<'a> {
     pub(crate) fee_rate: FeeRate,
-    /// The addresses the replacement may spend from, the change address first.
     pub(crate) sources: Vec<Source<'a>>,
-    /// The address the payload names as the recipient.
     pub(crate) to: &'a str,
-    /// The script the payment output pays, token prefix and all. Supplied by the
-    /// caller, so the planner itself never guesses which output was the payment.
+    /// Token prefix included. The caller supplies it, so the planner never guesses which
+    /// output was the payment.
     pub(crate) to_script: &'a Script,
-    /// Coins of the sources the planner may add. BIP-125 rule 2 forbids adding an
-    /// unconfirmed one, so those are dropped, along with coins that carry tokens and
-    /// coinbase or peg-out outputs not yet mature at `tip_height`.
+    /// BIP-125 rule 2 forbids adding an unconfirmed input, so the planner drops those.
     pub(crate) extras: &'a [Utxo],
     pub(crate) tip_height: u32,
-    /// The total fee of the original's mempool descendants, which the replacement
-    /// evicts too.
     pub(crate) descendant_fee: Amount,
 }
 
-/// Where the payment and the change sit in the original.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Layout {
     recipient: usize,
@@ -42,33 +35,22 @@ struct Layout {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PlannedReplacement {
-    /// The original's inputs first, in their original order, then any added.
     inputs: Vec<Utxo>,
-    /// In the original's order, minus change that couldn't survive, plus any new
-    /// change at the end.
     outputs: Vec<TxOut>,
     priced: Priced,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Priced {
-    /// What the recipient ends up with.
     payment: Amount,
     change: Option<Amount>,
     fee: Amount,
     weight: Weight,
-    /// Value above the required fee, which goes to the miner because change that
-    /// small is worth less than it costs. Included in `fee`.
+    /// Leftover too small for change, paid to the miner. Included in `fee`.
     donated: Amount,
-    /// Set when the payment itself had to shrink.
     reduced_payment: Option<PaymentReduction>,
 }
 
-/// Plans a BIP-125 replacement at `request.fee_rate`.
-///
-/// The extra fee comes from shrinking change, then dropping it, then adding
-/// confirmed inputs, and last from shrinking the payment. Uneconomic change goes
-/// to the miner and produces a preview warning.
 fn plan_replacement(
     params: &UtxoParams,
     original: &Original,
@@ -157,12 +139,8 @@ pub(crate) fn build_replacement(
     Ok(BuiltTx { payload, selection })
 }
 
-/// The lowest rate the network will accept as a replacement for `original`,
-/// assuming the replacement is the same size, when its descendants pay
-/// `descendant_fee`.
-///
-/// Derived from the absolute floor with [`fee::rate_that_pays`], because a rate
-/// from a rounded-down division wouldn't pay that fee back.
+/// Assumes the replacement weighs the same as the original. Uses
+/// [`fee::rate_that_pays`] because a rounded-down division wouldn't pay the floor back.
 pub(crate) fn min_replacement_rate(
     params: &UtxoParams,
     original: &Original,
@@ -175,8 +153,6 @@ pub(crate) fn min_replacement_rate(
     Ok(by_floor.max(above_old))
 }
 
-/// The payment is the first output paying the recorded recipient, and the change
-/// is the last other output paying the change address.
 fn layout_of(
     tx: &Transaction,
     recipient_script_pubkey: &Script,
@@ -199,8 +175,7 @@ fn layout_of(
     Ok(Layout { recipient, change })
 }
 
-/// The outputs that are neither the payment nor the change. Jelly never builds one,
-/// but a transaction from elsewhere might.
+/// Jelly never builds these, but a transaction from elsewhere might have them.
 fn fixed_outputs(tx: &Transaction, layout: Layout) -> Vec<(usize, &TxOut)> {
     tx.output
         .iter()
@@ -209,7 +184,6 @@ fn fixed_outputs(tx: &Transaction, layout: Layout) -> Vec<(usize, &TxOut)> {
         .collect()
 }
 
-/// What stays fixed while `fund` tries input sets.
 struct Planner<'a> {
     params: &'a UtxoParams,
     request: &'a ReplacementRequest<'a>,
@@ -225,9 +199,6 @@ struct Planner<'a> {
 }
 
 impl Planner<'_> {
-    /// Adds confirmed inputs one at a time until the higher fee fits, keeping the
-    /// change output while it's worth keeping and folding it into the fee once it
-    /// isn't.
     fn fund(&self, extras: Vec<Utxo>) -> Result<PlannedReplacement, UtxoError> {
         let payment_value = value_of(self.payment);
         let mut inputs = self.original.inputs().to_vec();
@@ -276,8 +247,7 @@ impl Planner<'_> {
         }
     }
 
-    /// Takes the extra fee out of the payment, as a last resort. This is the only
-    /// way to unstick a send-max, which has no change and no coins left over.
+    /// The only way to unstick a send-max, which has no change and no coins left over.
     fn reduce(&self, inputs: Vec<Utxo>) -> Result<PlannedReplacement, UtxoError> {
         let payment_value = value_of(self.payment);
         let available = Utxo::total(&inputs);
@@ -302,8 +272,6 @@ impl Planner<'_> {
         })
     }
 
-    /// The weight and fee floor of a replacement spending `inputs`, with or
-    /// without a change output.
     fn requirement(&self, inputs: &[Utxo], has_change: bool) -> (Weight, Amount) {
         let scripts = once(self.payment.script_pubkey.as_script())
             .chain(self.fixed.iter().map(|&(_, txout)| txout.script_pubkey.as_script()))
@@ -314,7 +282,6 @@ impl Planner<'_> {
         (weight, by_rate.max(by_rule_four))
     }
 
-    /// Rebuilds the output list in the original's order.
     fn finish(&self, inputs: Vec<Utxo>, priced: Priced) -> Result<PlannedReplacement, UtxoError> {
         let count = self.original.tx().output.len();
         let mut outputs: Vec<TxOut> = Vec::with_capacity(count + 1);
@@ -331,8 +298,6 @@ impl Planner<'_> {
                 outputs.push(txout.clone());
             }
         }
-        // A replacement can add change the original didn't have, so a large leftover
-        // doesn't go to the miner.
         if self.layout.change.is_none()
             && let Some(value) = priced.change
         {
@@ -363,8 +328,6 @@ mod tests {
     const FUNDED_SAT: u64 = 500_000;
     const PAID_SAT: u64 = 100_000;
 
-    /// A signed Bitcoin transaction this crate built, with the transaction that funded
-    /// it.
     struct Story {
         scene: Scene,
         original: Original,
@@ -421,13 +384,9 @@ mod tests {
         assert_eq!(layout, Layout { recipient: 0, change: Some(1) });
     }
 
-    /// BIP-125 rule 4 is a floor on the absolute fee, so when the requested rate
-    /// doesn't clear it the floor wins.
     #[test]
     fn the_incremental_relay_floor_beats_the_requested_rate_when_it_has_to() {
         let story = story(Some(PAID_SAT), TEN_PER_VB, FUNDED_SAT);
-        // One unit per kilo-weight-unit above the old rate is a rate rise and nowhere
-        // near the absolute floor.
         let barely = kwu(story.original.rate().sat_per_kwu() + 1);
         let plan = story.plan(barely).unwrap();
         let floor =
@@ -462,7 +421,6 @@ mod tests {
 
     #[test]
     fn change_that_is_no_longer_worth_keeping_goes_to_the_miner() {
-        // Fund the original so tightly that raising the fee eats the change.
         let story = story(Some(PAID_SAT), ONE_PER_VB, PAID_SAT + 500);
         let plan = story.plan(kwu(story.original.rate().sat_per_kwu() + 300)).unwrap();
         assert_eq!(plan.priced.change, None, "the change could not survive");
@@ -474,7 +432,6 @@ mod tests {
     #[test]
     fn extra_confirmed_inputs_are_added_when_the_outputs_cannot_pay() {
         let story = story(None, ONE_PER_VB, FUNDED_SAT);
-        // A send-max has no change, so a much higher rate needs another coin.
         let extras = vec![confirmed(&story.scene.ours, 5, 200_000)];
         let plan = plan_replacement(
             &story.scene.params,
@@ -533,7 +490,6 @@ mod tests {
         assert_eq!(Utxo::total(&plan.inputs), sum([plan.priced.payment, plan.priced.fee]));
     }
 
-    /// BIP-125 rule 2 forbids a replacement from adding an unconfirmed input.
     #[test]
     fn an_unconfirmed_coin_is_never_added_to_a_replacement() {
         let story = story(None, ONE_PER_VB, FUNDED_SAT);
@@ -615,14 +571,11 @@ mod tests {
         assert!(fee_for(minimum, story.original.weight()) >= floor);
         assert!(story.plan(minimum).is_ok(), "the minimum has to be plannable");
 
-        // The server's own increment raises it.
         let charged = story.scene.params.with_incremental_relay_fee(Some(kwu(2_500)));
         let raised = min_replacement_rate(&charged, &story.original, Amount::ZERO).unwrap();
         assert!(raised > minimum, "{raised:?} must exceed {minimum:?}");
     }
 
-    /// BIP-125 rule 3 counts every transaction a replacement evicts, the original's
-    /// descendants as well as the original.
     #[test]
     fn what_the_descendants_paid_raises_the_floor() {
         let story = story(Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);

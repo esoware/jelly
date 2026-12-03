@@ -1,5 +1,3 @@
-//! The fee service over a loopback host.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,8 +16,7 @@ const WHOLE_NUMBER_ROUTE: &str = "/v1/fees/recommended";
 const RECOMMENDED: &str =
     r#"{"fastestFee":12,"halfHourFee":8,"hourFee":4,"economyFee":2,"minimumFee":1}"#;
 
-/// Answers like a deployment that predates the precise route: 404 for every route but
-/// the whole-number one.
+/// A deployment that predates the precise route, answering 404 to every other route.
 async fn fee_host() -> LoopbackHttp {
     LoopbackHttp::start(|request| {
         if request.path() == WHOLE_NUMBER_ROUTE {

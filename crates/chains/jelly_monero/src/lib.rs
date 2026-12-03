@@ -1,13 +1,5 @@
-//! Monero mainnet.
-//!
-//! Remote nodes aren't trusted. Sync scans raw blocks locally, refuses a batch with a gap,
-//! and locates reorganizations by block id, and a fee quote above a fixed ceiling is
-//! refused. A ring, the transaction built on it, and every question about that transaction
-//! go to one node, and to another only when that node can't be reached. A rebuild reuses
-//! the ring an output was first offered with.
-//!
-//! A broadcast persists its input reservations first, and only a key image on chain proves
-//! a spend.
+//! Remote nodes are untrusted. This crate scans raw blocks itself, locates reorgs by
+//! block id, and refuses a fee quote above a fixed ceiling.
 
 #![deny(clippy::float_arithmetic)]
 mod account;

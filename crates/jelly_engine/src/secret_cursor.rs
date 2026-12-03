@@ -8,19 +8,14 @@ use zeroize::Zeroizing;
 use crate::engine::Inner;
 use crate::session::Session;
 
-/// Frame version of a stored cursor. It's persisted in the vault, so later builds have
-/// to read it.
+/// Persisted in the vault, so later builds must still read this version.
 const VERSION: u8 = 1;
 
-/// Length of the little-endian scope id inside a frame.
 const SCOPE_ID_BYTES: usize = 8;
 
-/// The scope id a frame gives the wallet. Address row IDs start at 1, so it names no
-/// address.
+/// Address row IDs start at 1, so 0 names no address.
 const WALLET_SCOPE_ID: i64 = 0;
 
-/// Whether a scan stream lives in the vault instead of the wallet database.
-///
 /// The Monero scan blob is derived from the view key and carries every owned output's key
 /// offset, which is what spends it, so no byte of it may reach `SQLite`.
 pub(crate) const fn is_secret_scan(stream: ScanStream) -> bool {
@@ -39,8 +34,7 @@ pub(crate) const fn is_secret_scan(stream: ScanStream) -> bool {
     }
 }
 
-/// The same decision for reservation slots. Monero's holds key images and the signed
-/// bytes of sends still in flight.
+/// Monero's slot holds key images and the signed bytes of sends still in flight.
 pub(crate) const fn is_secret_slot(slot: ReservationSlot) -> bool {
     match slot {
         ReservationSlot::MoneroSends => true,
@@ -53,20 +47,15 @@ pub(crate) const fn is_secret_slot(slot: ReservationSlot) -> bool {
     }
 }
 
-/// The open session of `wallet_id`. It doesn't mark activity, because persistence is
-/// background work and mustn't hold a session open.
+/// Doesn't mark activity, because background persistence mustn't hold a session open.
 ///
-/// Any other session is refused, so a stale adapter can't write one wallet's output keys
-/// into another wallet's vault.
+/// Any other wallet's session is refused, so a stale adapter can't write one wallet's
+/// output keys into another wallet's vault.
 fn secret_session(inner: &Inner, wallet_id: i64) -> Result<Arc<Session>, CoreError> {
     let session = inner.session.current().ok_or(CoreError::Locked)?;
     if session.wallet_id() == wallet_id { Ok(session) } else { Err(CoreError::Locked) }
 }
 
-/// Every stored entry inside `scopes` whose label is the `label` of one of `wanted`.
-///
-/// A match returns the caller's own value, so nothing has to parse a label back into the
-/// enum it came from.
 pub(crate) fn read_secrets<T: Copy>(
     inner: &Inner,
     wallet_id: i64,
@@ -94,7 +83,6 @@ pub(crate) fn read_secrets<T: Copy>(
     })
 }
 
-/// Replaces or inserts the vault entry for `(scope, label)`.
 pub(crate) async fn write_secret(
     inner: &Inner,
     wallet_id: i64,
@@ -141,7 +129,6 @@ fn check_frames(vault: &UnlockedVault) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// The entry holding `(scope, label)`, if there is one.
 fn entry_for(vault: &UnlockedVault, scope: CursorScope, label: &str) -> Option<EntryId> {
     vault.entries_of_kind(BlobKind::MoneroScanState).find_map(|(id, blob)| {
         blob.with_bytes(|bytes| {
@@ -151,12 +138,11 @@ fn entry_for(vault: &UnlockedVault, scope: CursorScope, label: &str) -> Option<E
     })
 }
 
-/// One secret cursor, borrowed from the vault blob it was read from.
+/// Each `(scope, label)` is one `BlobKind::MoneroScanState` entry, framed as `version:u8 |
+/// scope_id:i64 le | label_length:u8 | label | payload`.
 ///
-/// Each `(scope, label)` is one `BlobKind::MoneroScanState` entry, framed as
-/// `version:u8 | scope_id:i64 le | label_length:u8 | label | payload`, where the scope id is
-/// an address row ID or [`WALLET_SCOPE_ID`]. Vault entry IDs are random, so the lookup key
-/// has to live in the frame. Stream and reservation labels never overlap.
+/// Vault entry IDs are random, so the lookup key lives in the frame. Stream and reservation labels
+/// never overlap.
 struct Frame<'a> {
     scope: CursorScope,
     label: &'a str,
@@ -212,7 +198,6 @@ mod tests {
 
     const LABEL: &str = ScanStream::MoneroScan.as_str();
 
-    /// The routing decision, in one place and exhaustive over both vocabularies.
     #[test]
     fn only_monero_is_secret() {
         let secret: Vec<&str> = ScanStream::ALL
@@ -263,7 +248,6 @@ mod tests {
     fn unreadable_frames_are_refused() {
         assert!(decode(&[]).is_none());
         assert!(decode(&[VERSION]).is_none());
-        // A frame from a future format is refused rather than misread.
         assert!(decode(&[VERSION + 1]).is_none());
     }
 
@@ -274,8 +258,6 @@ mod tests {
         assert!(decode(&framed).is_none());
     }
 
-    /// Streams and reservations share the frame, so both kinds of label have to come back
-    /// as themselves.
     #[test]
     fn a_reservation_frames_the_same_way() {
         let label = ReservationSlot::MoneroSends.as_str();
@@ -286,10 +268,7 @@ mod tests {
         );
     }
 
-    /// One frame the vault cannot route leaves no secret cursor trustworthy.
-    ///
-    /// Every secret read and write fails, the chain that needs them is not built, and the
-    /// frame itself stays as it was.
+    /// One frame the vault can't route leaves no secret cursor trustworthy.
     #[tokio::test]
     async fn a_bad_secret_frame_refuses_every_secret_read_and_write_and_the_monero_build() {
         for bytes in [

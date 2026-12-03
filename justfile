@@ -10,23 +10,21 @@ alias r := ready
 alias t := test
 alias f := fmt
 
-# Install the frontend packages with vp (viteplus.dev), cargo-nextest, cargo-deny, cargo-shear, zizmor, and cargo-about
+# Install the frontend packages and the cargo tools
 init:
     vp install
     cargo install --locked cargo-nextest@0.9.148 cargo-deny@0.20.2 cargo-shear@1.14.0 zizmor@1.31.1
     cargo install --locked --features cli cargo-about@0.9.2
 
-# Run the app with the frontend served by Vite
+# Run the app with Vite serving the frontend
 dev:
     vp -C apps/wallet exec tauri dev
 
-# Build the release app with the third-party notices, or pass tauri build args like --target aarch64-apple-darwin or --debug
+# Build the release app with third-party notices, passing args to tauri build
 build *args: notices
     vp -C apps/wallet exec tauri build --config src-tauri/tauri.notices.conf.json {{ args }}
 
-# CI runs this on every OS and fails if it leaves any file changed.
-
-# Regenerate the icons, then run fmt, clippy, rustdoc, cargo-shear, vp check, knip, zizmor, the frontend build, the tests, cargo-deny, and the third-party notices
+# Regenerate and format everything, then run every check
 ready:
     just icons
     just fmt
@@ -42,7 +40,7 @@ ready:
     just notices
     git status
 
-# Run all tests, or narrow them with nextest args like -p jelly_core amount
+# Run the tests, passing args to nextest
 test *args:
     cargo nextest run --workspace {{ args }}
 
@@ -55,29 +53,29 @@ fmt:
 lint *args:
     cargo clippy --workspace --all-targets --all-features --keep-going --config "build.warnings='deny'" {{ args }} -- --cap-lints warn
 
-# Apply oxlint's fixes and suggestions, such as canonical Tailwind classes
+# Apply oxlint's fixes and suggestions
 lint-fix:
     vp lint --fix --fix-suggestions
 
-# Check bans and sources
+# Check crate bans and sources
 deny:
     cargo deny check bans sources
 
-# Kept out of ready because a new advisory can fail an unchanged commit. CI runs it daily and before each release.
+# Not in ready because a new advisory can fail an unchanged commit.
 
-# Check the locked crates and the npm packages the app ships against published advisories
+# Check the crates and shipped npm packages for security advisories
 advisories:
     cargo deny check advisories
     vp pm audit --production
 
-# Write target/THIRD-PARTY-NOTICES.txt, failing if a crate or npm package the app ships has a license about.toml doesn't accept
+# Write target/THIRD-PARTY-NOTICES.txt, failing on a license about.toml doesn't accept
 notices:
     vp run jelly-wallet#notices
 
-# Regenerate apps/wallet/src/ipc/bindings.gen.ts after an IPC change
+# Regenerate bindings.gen.ts after an IPC change
 bindings:
     cargo test -p jelly --test it regenerate_bindings -- --ignored
 
-# Regenerate packages/icons/src/icons.gen.tsx from the SVGs in packages/icons/svg
+# Regenerate icons.gen.tsx from packages/icons/svg
 icons:
     vp run @jelly/icons#generate

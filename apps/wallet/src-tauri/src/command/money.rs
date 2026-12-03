@@ -23,8 +23,7 @@ pub(crate) async fn list_balance_totals(
     with_engine(&state, async move |engine| engine.list_balance_totals().await).await
 }
 
-/// Returns cached prices with their fetch times, and none while prices are off. Wallet
-/// operations don't wait for price updates.
+/// Empty while prices are off.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn list_prices(state: State<'_, AppState>) -> Result<PriceSnapshot, IpcError> {
@@ -40,8 +39,7 @@ pub(crate) async fn list_price_history(
     with_services(&state, async move |services| Ok(services.price_history().snapshot())).await
 }
 
-/// An asset's candles in the wallet's currency, fetched on first request and reused while
-/// fresh. Fails while prices are off.
+/// Fetched on first request and reused while fresh. Fails while prices are off.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn get_price_chart(

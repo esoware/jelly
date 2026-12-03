@@ -1,9 +1,6 @@
-//! Child-pays-for-parent, the fee bump for chains whose nodes don't relay replacements.
-//!
-//! The arithmetic is Electrum's `get_child_fee_from_total_feerate`: the child pays what
-//! brings the package and itself to the chosen rate, less what the package already
-//! paid. Electrum's package is just the parent, but here it includes every unconfirmed
-//! ancestor too, since a miner scores the child with all of them.
+//! The child fee follows Electrum's `get_child_fee_from_total_feerate`, except that the
+//! package includes every unconfirmed ancestor, since a miner scores the child with all
+//! of them.
 
 use std::iter::once;
 
@@ -19,7 +16,6 @@ use crate::select::{Eligible, LeftOut, Selection, Strategy, ordered_candidates};
 use crate::utxo::{Utxo, sum, tx_out};
 use crate::{fee, weight};
 
-/// An unconfirmed transaction a child pays for, as the mempool prices it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Unconfirmed {
     pub(crate) txid: Txid,
@@ -33,7 +29,6 @@ impl From<&Original> for Unconfirmed {
     }
 }
 
-/// The parent a child pays for, and every unconfirmed ancestor the parent waits on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Package {
     parent: Unconfirmed,
@@ -57,19 +52,16 @@ impl Package {
         sum(self.members().map(|member| member.fee))
     }
 
-    /// Virtual bytes, counted per transaction as a node counts an ancestor package.
+    /// Sums per-transaction vsizes, as a node counts an ancestor package.
     fn vsize(&self) -> u64 {
         self.members().map(|member| weight::vsize(member.weight)).sum()
     }
 
-    /// The rate the package pays now, which a child has to raise.
     pub(crate) fn rate(&self) -> FeeRate {
         fee::rate_for(self.fee(), Weight::from_vb_unwrap(self.vsize()))
     }
 }
 
-/// What a child of `child_weight` pays so that it and `package` together pay `rate`,
-/// and never less than it needs to be relayed on its own.
 fn child_fee(
     package: &Package,
     rate: FeeRate,
@@ -85,21 +77,15 @@ fn child_fee(
 #[derive(Debug, Clone)]
 pub(crate) struct ChildRequest<'a> {
     pub(crate) fee_rate: FeeRate,
-    /// The parent's sources. The child pays back to the first.
     pub(crate) sources: Vec<Source<'a>>,
-    /// The parent's change, which the child spends first.
     pub(crate) change: &'a Utxo,
-    /// Coins of the sources the child may add when the change can't pay. Only
-    /// confirmed ones are added, since an unconfirmed one brings ancestors the package
-    /// doesn't price.
+    /// Only confirmed ones get added, since an unconfirmed one brings ancestors the
+    /// package doesn't price.
     pub(crate) extras: &'a [Utxo],
     pub(crate) tip_height: u32,
     pub(crate) relay_floor: FeeRate,
 }
 
-/// A child spending the parent's change, adding confirmed coins one at a time until
-/// what's left after the fee clears the dust threshold, and paying it all back to the
-/// first source.
 pub(crate) fn build_child(
     params: &UtxoParams,
     package: &Package,
@@ -195,8 +181,6 @@ mod tests {
         }
     }
 
-    /// Electrum's `qetxfinalizer.py`: the package fee at the target rate over the
-    /// parent's size plus the child's, less what the parent paid.
     #[test]
     fn the_child_pays_the_package_rate_over_both_sizes_less_what_the_parent_paid() {
         let package = Package::new(pending(1, 200, 200), Vec::new());
@@ -235,8 +219,6 @@ mod tests {
         );
     }
 
-    /// A Litecoin send paying the stranger with change back to us, and the package it
-    /// starts.
     struct Parent {
         scene: Scene,
         tx: Transaction,

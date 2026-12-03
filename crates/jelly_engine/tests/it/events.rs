@@ -33,7 +33,6 @@ async fn balance_updates_coalesce_to_the_latest_in_the_window() {
     }
     sink.emit(WalletEvent::TxDetected(record(added.id, "coalescing-marker"))).await;
 
-    // The lossless marker leaves the pump first, then the window's survivors.
     assert!(matches!(events.recv().await.unwrap(), WalletEvent::TxDetected(_)));
     let received = events.recv().await.unwrap();
     let WalletEvent::BalanceChanged(update) = received else {
@@ -87,8 +86,6 @@ async fn next_sightings(
     sightings
 }
 
-/// A sync pass reads history it has already reported, and only the first sighting of
-/// a transaction is news, whether the repeat shares its window or comes later.
 #[tokio::test]
 async fn only_the_first_sighting_of_a_transaction_is_announced_as_detected() {
     let harness = harness().await;
@@ -268,7 +265,6 @@ async fn a_full_sink_drops_and_counts() {
     let sink = test_util::event_sink(&harness.engine);
 
     assert_eq!(test_util::dropped_events(&harness.engine), 0);
-    // The pump or the buffer takes the first one, and the rest can't fit.
     for units in 0..64u128 {
         sink.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
             address_id: 1,

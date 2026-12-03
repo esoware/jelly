@@ -24,18 +24,12 @@ use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::address";
 
-/// The typed confirmation an irreversible key deletion requires.
 const DELETE_KEY_CONFIRMATION: &str = "DELETE";
 
-/// How many times an index allocation tries, re-reading and re-deriving after each race
-/// it loses for the same address.
 const ALLOCATION_ATTEMPTS: u32 = 8;
 
-/// How long adding an address waits for the chain to say which other flavors of its
-/// key are in use, before it returns without them.
 const SCRIPT_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// One address of the open wallet.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,8 +58,6 @@ impl From<AddressRow> for AddressRecord {
 }
 
 impl WalletEngine {
-    /// Every address of the open wallet, each checked against its re-derived key before
-    /// it's returned.
     pub async fn list_addresses(
         &self,
         chain: Option<ChainId>,
@@ -76,8 +68,6 @@ impl WalletEngine {
         Ok(rows.into_iter().map(AddressRecord::from).collect())
     }
 
-    /// The lowest free index of the chain's default family, or of the requested script
-    /// flavor's family, so a removed address is the next one handed out again.
     pub async fn add_address(
         &self,
         chain: ChainId,
@@ -90,8 +80,8 @@ impl WalletEngine {
             return self.add_subaddress_for(&session, chain, script, label).await;
         }
         let family = family_for(spec, script)?;
-        // TON's wallet versions share one path family, so an index is taken only by an
-        // address of the same flavor.
+        // TON's wallet versions share one path family, so only a same-flavor address takes
+        // an index.
         let flavor = spec.resolve_script(None, script)?;
         let mut attempt: u32 = 0;
         loop {
@@ -117,7 +107,6 @@ impl WalletEngine {
         }
     }
 
-    /// An address at a path the caller names.
     pub async fn add_address_at(
         &self,
         chain: ChainId,
@@ -137,8 +126,7 @@ impl WalletEngine {
         Ok(added)
     }
 
-    /// The lowest free subaddress under the wallet's account. `(0, 0)` is the account's
-    /// primary address, so the first call hands that out.
+    /// `(0, 0)` is the account's primary address, so the first call hands that out.
     async fn add_subaddress_for(
         &self,
         session: &Session,
@@ -148,8 +136,7 @@ impl WalletEngine {
     ) -> Result<AddressRecord, CoreError> {
         let entry = session.entry(chain);
         let account = session.account_key(chain)?;
-        // A subaddress chain has no script flavors, so this refuses a requested one the
-        // same way a path would.
+        // Only refuses a requested flavor, since a subaddress chain has none.
         entry.spec().resolve_script(None, script)?;
         let major = session.account();
         let mut attempt: u32 = 0;
@@ -178,7 +165,6 @@ impl WalletEngine {
         }
     }
 
-    /// A fresh standalone key for `chain`, kept in the vault.
     pub async fn create_imported_address(
         &self,
         chain: ChainId,
@@ -192,11 +178,10 @@ impl WalletEngine {
         self.store_imported(&session, chain, material, script, label).await
     }
 
-    /// Imports a private key in any supported encoding. `key_password` is the
-    /// keystore-v3 password and is ignored by every other format.
+    /// `key_password` unlocks a keystore-v3 file and is ignored otherwise.
     ///
-    /// With no `script`, an address type the key names, like Electrum's `p2wpkh:` prefix,
-    /// wins over the chain default, as a path's purpose does.
+    /// With no `script`, a type the key names, like Electrum's `p2wpkh:` prefix, beats the
+    /// chain default.
     pub async fn import_private_key(
         &self,
         chain: ChainId,
@@ -233,9 +218,8 @@ impl WalletEngine {
         Ok(AddressRecord::from(row))
     }
 
-    /// Removes an address with its balances and history, as long as its key lives on in
-    /// the seed or in another address holding the same standalone key. Adding the address
-    /// again brings it back.
+    /// Refuses the last address of a standalone key, so deleting an address never loses a
+    /// key.
     pub async fn delete_address(&self, address_id: i64) -> Result<(), CoreError> {
         let session = self.require_session().await?;
         let row = self.require_row(session.wallet_id(), address_id).await?;
@@ -247,8 +231,6 @@ impl WalletEngine {
         Ok(self.inner.store.delete_address(address_id).await?)
     }
 
-    /// Deletes a standalone key and every address it holds. Unrecoverable, so it takes
-    /// the vault password and the typed confirmation.
     pub async fn delete_key(
         &self,
         address_id: i64,
@@ -263,8 +245,8 @@ impl WalletEngine {
         };
         let entry = EntryId::parse(vault_entry)?;
         session.verify_password(password).await?;
-        // The rows go first, so a failed vault write leaves an entry nothing reads instead
-        // of a row whose key is gone.
+        // Rows go first, so a failed vault write leaves an orphan entry, not a row without
+        // its key.
         for holder in self.key_holders(session.wallet_id(), &row).await? {
             self.inner.store.delete_address(holder.id).await?;
         }
@@ -279,7 +261,6 @@ impl WalletEngine {
         Ok(session.seed().xpub_at(&bip32_path)?)
     }
 
-    /// The account-level xpub behind a derived address, when it has one.
     pub async fn get_xpub_for_address(&self, address_id: i64) -> Result<Option<String>, CoreError> {
         let session = self.require_session().await?;
         let row = self.require_row(session.wallet_id(), address_id).await?;
@@ -296,7 +277,6 @@ impl WalletEngine {
         Ok(Some(session.seed().xpub_at(&account)?))
     }
 
-    /// Every row of the wallet sharing `row`'s standalone key, `row` included.
     async fn key_holders(
         &self,
         wallet_id: i64,
@@ -306,10 +286,8 @@ impl WalletEngine {
         Ok(rows.into_iter().filter(|other| other.source == row.source).collect())
     }
 
-    /// Adds every other script flavor of `added`'s key that the chain shows in use, so
-    /// funds another wallet put under another flavor show up. It asks once, when the key
-    /// is added, and only on a chain whose adapter can probe. A failure is logged and
-    /// never fails the address that was added.
+    /// Adds the key's other script flavors that the chain shows in use, so funds another
+    /// wallet put there show up.
     async fn adopt_used_scripts(&self, session: &Session, added: &AddressRecord) {
         let adopting = timeout(SCRIPT_PROBE_TIMEOUT, self.try_adopt_used_scripts(session, added));
         match adopting.await {
@@ -380,7 +358,6 @@ impl WalletEngine {
         Ok(())
     }
 
-    /// An address row that must belong to the open wallet.
     pub(crate) async fn require_row(
         &self,
         wallet_id: i64,
@@ -407,8 +384,8 @@ impl WalletEngine {
         let script_kind = spec.resolve_script(purpose_of(path), script)?;
         let key = session.seed().key_material_at(spec.key_kind, path)?;
         let address = entry.address(&key, script_kind)?;
-        // Solana's family varies a middle component, so the index is whichever one the
-        // family varies. A path outside the family falls back to its last component.
+        // Solana's family varies a middle component. A path outside the family falls back
+        // to its last component.
         let derivation_index = family_for(spec, script_kind)?
             .index_of(path)
             .or_else(|| path.as_ref().last().copied().map(child_index));
@@ -470,8 +447,7 @@ impl WalletEngine {
         Ok(AddressRecord::from(row))
     }
 
-    /// Widens the scanner's window so a new subaddress is recognized without a rescan.
-    /// Best effort, because the chain's adapter may not be built yet.
+    /// Lets the scanner recognize a new subaddress without a rescan.
     async fn register_subaddress(&self, chain: ChainId, major: u32, minor: u32) {
         let Ok(adapter) = self.adapter(chain) else {
             return;
@@ -489,10 +465,8 @@ impl WalletEngine {
     }
 }
 
-/// Reads a key through the chain's entry, and reports a pasted seed phrase as one.
-///
-/// The phrase check only applies when the entry refuses the input, because a TON seed
-/// uses BIP-39's words and passes as a valid BIP-39 phrase about once in 256 tries.
+/// A TON seed uses BIP-39's words and passes as a BIP-39 phrase about once in 256 tries,
+/// so the phrase check runs only after the entry refuses the input.
 fn import_key(
     table: &ChainTable,
     chain: ChainId,
@@ -506,10 +480,8 @@ fn import_key(
     }
 }
 
-/// Chooses the derivation family from the requested script type.
-///
-/// Encoding one path in another flavor would create addresses other wallets never scan
-/// during recovery. `resolve_script` refuses a type the chain doesn't support.
+/// Each flavor gets its purpose's family, because one path in another flavor makes
+/// addresses other wallets never scan during recovery.
 fn family_for(spec: &ChainSpec, script: Option<ScriptKind>) -> Result<PathTemplate, CoreError> {
     let Some(script) = script else {
         return Ok(PathTemplate::parse(spec.default_path));
@@ -537,8 +509,6 @@ fn require_confirmation(confirmation: &str) -> Result<(), CoreError> {
     }
 }
 
-/// The lowest minor index under `major` with no row, so a removed subaddress is the next
-/// one handed out again.
 fn next_minor(rows: &[AddressRow], major: u32) -> u32 {
     let taken: BTreeSet<u32> = rows
         .iter()

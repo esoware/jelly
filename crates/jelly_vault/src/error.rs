@@ -6,8 +6,7 @@ use jelly_core::{CoreError, EntropyError};
 use crate::entry::{BlobKind, EntryId};
 use crate::keychain::{KEYCHAIN_SERVICE, MASTER_KEY_LEN};
 
-/// Never exposes secret fragments through display or source errors. Paths, lengths,
-/// counts, ids, and fixed reasons are allowed.
+/// Never exposes a secret fragment. Paths, lengths, counts, ids, and fixed reasons are fine.
 #[derive(Debug, thiserror::Error)]
 pub enum VaultError {
     #[error("wrong password")]
@@ -83,7 +82,6 @@ impl VaultError {
         Self::Io { path: path.into(), source }
     }
 
-    /// A broken invariant inside this crate.
     pub(crate) const fn internal(context: &'static str) -> Self {
         Self::Internal { context }
     }
@@ -97,7 +95,7 @@ impl From<VaultError> for CoreError {
     fn from(error: VaultError) -> Self {
         match error {
             VaultError::WrongPassword => Self::WrongPassword,
-            // Asking a non-key entry for key material reads as no key under that id.
+            // A non-key entry reads as no key under that id.
             VaultError::EntryNotFound(id) | VaultError::NotKeyMaterial(id) => {
                 Self::not_found("vault entry", id.to_string())
             }

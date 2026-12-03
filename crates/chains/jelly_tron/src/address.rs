@@ -1,9 +1,3 @@
-//! TRON spells an address three ways: the base58check `T...` form people read, the
-//! 21-byte `0x41 || keccak-tail` body that protobuf and the HTTP API carry, and
-//! the bare 20-byte tail in an ABI word.
-//!
-//! A string is parsed once, by [`Body::parse`], and later steps work on the [`Body`].
-
 use std::fmt;
 
 use jelly_core::{Address, AddressCodec, AddressError, ChainId, KeyError};
@@ -12,12 +6,10 @@ use jelly_keypair::keccak_address_bytes;
 use crate::config::CHAIN;
 use crate::error::TronError;
 
-/// Mainnet's prefix byte, which makes every address start with `T`.
 pub(crate) const PREFIX: u8 = 0x41;
 
 const BODY_BYTES: usize = 21;
 
-/// The same 20 bytes as the key's Ethereum address.
 pub(crate) const TAIL_BYTES: usize = 20;
 
 pub(crate) const CODEC: &dyn AddressCodec = &TronCodec;
@@ -37,16 +29,11 @@ impl AddressCodec for TronCodec {
     }
 }
 
-/// The address body, prefix included. Every one carries mainnet's prefix, and it
-/// displays as the `T...` form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Body([u8; BODY_BYTES]);
 
 impl Body {
-    /// Parses a `T...` address or a 21-byte hex body, with or without `0x`.
-    ///
-    /// A bare 20-byte hex value is refused, because that's an Ethereum address and
-    /// recipient fields come through here.
+    /// Refuses a bare 20-byte hex value, which is an Ethereum address.
     pub(crate) fn parse(field: &'static str, value: &str) -> Result<Self, TronError> {
         let trimmed = value.trim();
         let stripped = trimmed.strip_prefix("0x").unwrap_or(trimmed);
@@ -59,7 +46,6 @@ impl Body {
             .map_err(|source| TronError::invalid_address(field, source.to_string()))
     }
 
-    /// 21 bytes, checked for the mainnet prefix.
     pub(crate) fn from_bytes(field: &'static str, raw: &[u8]) -> Result<Self, TronError> {
         let body: [u8; BODY_BYTES] = raw.try_into().map_err(|_| {
             TronError::invalid_address(field, format!("{} bytes, not 21", raw.len()))
@@ -73,7 +59,6 @@ impl Body {
         Ok(Self(body))
     }
 
-    /// Rebuilds the body from the 20-byte tail in an ABI word.
     pub(crate) fn from_tail(tail: &[u8; TAIL_BYTES]) -> Self {
         let mut body = [PREFIX; BODY_BYTES];
         body[1..].copy_from_slice(tail);
@@ -96,7 +81,6 @@ impl fmt::Display for Body {
     }
 }
 
-/// The body a `T...` address carries, checked for the mainnet prefix.
 fn decode_base58(value: &str) -> Result<Body, AddressError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -114,7 +98,6 @@ fn decode_base58(value: &str) -> Result<Body, AddressError> {
     Ok(Body(body))
 }
 
-/// The address of a secp256k1 public key in either SEC1 form.
 pub(crate) fn from_pubkey(pubkey: &[u8]) -> Result<String, KeyError> {
     Ok(Body::from_tail(&keccak_address_bytes(pubkey)?).to_string())
 }
@@ -127,7 +110,6 @@ mod tests {
     use super::*;
     use crate::test_util::{OWNER, OWNER_KEY, RECIPIENT};
 
-    /// The 21-byte body [`RECIPIENT`] decodes to.
     const RECIPIENT_HEX: &str = "41e28b3cfd4e0e909077821478e9fcb86b84be786e";
 
     const VECTORS_JSON: &str = include_str!("../tests/vectors/addresses.json");
@@ -164,8 +146,6 @@ mod tests {
 
     #[test]
     fn a_bare_twenty_byte_address_is_never_read_as_a_tron_address() {
-        // Twenty bytes of hex is an Ethereum address, and a pasted one is almost
-        // certainly meant for another chain.
         let error = Body::parse("recipient", "0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f")
             .expect_err("the bare tail is refused");
         assert!(matches!(error, TronError::InvalidAddress { field: "recipient", .. }), "{error:?}");
@@ -219,7 +199,6 @@ mod tests {
             derived,
             "either SEC1 form is the same key and so the same address"
         );
-        // The same key's Ethereum address behind TRON's prefix byte.
         assert_eq!(
             Body::parse("address", "0x419d8a62f656a8d1615c1294fd71e9cfb3e4855a4f")
                 .expect("a body")

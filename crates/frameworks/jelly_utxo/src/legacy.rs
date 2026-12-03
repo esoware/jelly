@@ -3,17 +3,14 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::{PubkeyHash, Script, ScriptBuf, ScriptHash, base58};
 use jelly_core::{AddressError, ChainId};
 
-/// The `Base58Check` version bytes of one chain's two legacy address forms.
 #[derive(Debug, Clone, Copy)]
 pub struct Base58Versions {
     pub p2pkh: u8,
     pub p2sh: u8,
-    /// A superseded P2SH version byte the chain's node software still accepts when
-    /// decoding. It's read but never written, so one script never has two spellings.
+    /// Read but never written, so one script never has two spellings.
     pub superseded_p2sh: Option<u8>,
 }
 
-/// A legacy address, which pays either a public key hash or a script hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Legacy {
     PubkeyHash(PubkeyHash),
@@ -28,7 +25,6 @@ impl Legacy {
         }
     }
 
-    /// The legacy form `script_pubkey` pays, when it is one.
     pub fn of(script_pubkey: &Script) -> Option<Self> {
         let bytes = script_pubkey.as_bytes();
         if script_pubkey.is_p2pkh() {
@@ -44,11 +40,8 @@ impl Legacy {
 }
 
 impl Base58Versions {
-    /// Reads a legacy address of `chain`.
-    ///
-    /// A chain's own segwit addresses are read before this, so a string the segwit
-    /// decoder accepts here is another network's address, and is reported that way
-    /// instead of as a bad base58 checksum.
+    /// The caller reads the chain's own segwit addresses first, so a string the segwit
+    /// decoder accepts here is another network's.
     pub fn decode(self, chain: ChainId, value: &str) -> Result<Legacy, AddressError> {
         if segwit::decode(value).is_ok() {
             return Err(AddressError::WrongNetwork { chain });
@@ -87,11 +80,8 @@ impl Base58Versions {
     }
 }
 
-/// Whether `text` is a legacy address, judged by its base58 checksum.
-///
-/// The alphabet can't tell, since about one P2SH address in twenty avoids every
-/// character base32 lacks. A `CashAddr` payload passes the four-byte checksum about
-/// once in four billion tries.
+/// Judged by checksum, since about one P2SH address in twenty uses only characters
+/// base32 also has.
 pub fn is_legacy(text: &str) -> bool {
     base58::decode_check(text).is_ok()
 }

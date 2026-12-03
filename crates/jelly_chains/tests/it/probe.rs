@@ -1,8 +1,5 @@
-//! Which endpoints the probe identifies and which it only reaches, through the
-//! connectors the pools are built with.
-//!
-//! Electrum and websocket endpoints need TLS or a websocket handshake, so their checks are
-//! tested through the same connectors in `jelly_electrum` and the chain crates instead.
+//! Electrum and websocket probes need TLS or a websocket handshake, so `jelly_electrum` and
+//! the chain crates test them.
 
 use jelly_chains::probe;
 use jelly_core::{ChainId, Transport};
@@ -12,8 +9,6 @@ use crate::common::{direct_network, serve};
 
 const BSC_CHAIN_ID_REPLY: &str = r#"{"jsonrpc":"2.0","id":1,"result":"0x38"}"#;
 
-/// The probe asks with the connector the Ethereum pool is built with, so a node that
-/// answers for BNB Smart Chain is reported as the wrong network.
 #[tokio::test]
 async fn an_ethereum_node_is_held_to_ethereums_chain_id() {
     let server = serve(vec![("200 OK", BSC_CHAIN_ID_REPLY)]).await;
@@ -131,8 +126,7 @@ async fn a_tron_node_is_held_to_mainnets_block_zero() {
     );
 }
 
-/// The Monero connector negotiates with the daemon first, and only then asks
-/// which network it runs.
+/// The Monero connector negotiates with the daemon before it asks for the network.
 #[tokio::test]
 async fn a_monero_daemon_is_held_to_mainnet() {
     let stagenet =
@@ -147,8 +141,6 @@ async fn a_monero_daemon_is_held_to_mainnet() {
     assert!(requests.last().unwrap().body.contains(r#""method":"get_info""#), "{requests:?}");
 }
 
-/// A REST service's pool sends nothing to identify it, so the probe only asks
-/// whether it answers.
 #[tokio::test]
 async fn a_rest_service_is_only_asked_whether_it_answers() {
     let network = direct_network();
@@ -170,8 +162,6 @@ async fn a_rest_service_is_only_asked_whether_it_answers() {
     }
 }
 
-/// The report carries only the cause, so no parser's words can reach the interface,
-/// and every way of answering badly is the same cause.
 #[tokio::test]
 async fn a_node_that_answers_badly_is_reported_as_a_bad_answer() {
     let network = direct_network();
@@ -204,8 +194,6 @@ async fn a_node_that_answers_badly_is_reported_as_a_bad_answer() {
     }
 }
 
-/// The registry never resolves such an endpoint, so one built by hand gets the
-/// registry's own refusal.
 #[tokio::test]
 async fn a_transport_no_pool_on_the_chain_uses_is_refused_without_a_dial() {
     let network = direct_network();

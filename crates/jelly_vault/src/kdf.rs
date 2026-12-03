@@ -1,5 +1,3 @@
-//! The password factor, Argon2id v1.3 per RFC 9106.
-
 use std::fmt;
 
 use argon2::{Algorithm, Argon2, Version};
@@ -9,16 +7,13 @@ use zeroize::Zeroizing;
 use crate::error::VaultError;
 use crate::keys::KEY_LEN;
 
-/// Argon2 v1.3, which the header writes as 19.
 pub(crate) const ARGON2_VERSION: Version = Version::V0x13;
 
 /// RFC 9106 recommends a 16-byte Argon2id salt.
 pub(crate) const KDF_SALT_LEN: usize = 16;
 
-/// Never logged or serialized.
-///
-/// Any password is accepted, even an empty one. Strength is the owner's call, and the
-/// keychain master key is a second factor either way.
+/// Any password is accepted, even an empty one, since the keychain master key is a second
+/// factor.
 pub struct VaultPassword(SecretString);
 
 impl VaultPassword {
@@ -33,11 +28,8 @@ impl fmt::Debug for VaultPassword {
     }
 }
 
-/// Stored in the vault header, so a file written under an older baseline still opens after
-/// the baseline is raised. The header tag covers them, so an edit can't downgrade them.
-///
-/// The KDF and the header parser both check [`Argon2Params::MINIMUM`] first, so a weaker
-/// set can be built but never used.
+/// A set below [`Argon2Params::MINIMUM`] can be built but never used, since the KDF and the
+/// header parser both check it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Argon2Params {
     pub(crate) m_cost_kib: u32,
@@ -46,12 +38,10 @@ pub struct Argon2Params {
 }
 
 impl Argon2Params {
-    /// The shipped baseline, m=262144 KiB, t=3, p=4. That's RFC 9106 section 4's second
-    /// recommended option with four times the memory.
+    /// RFC 9106 section 4's second recommended option with four times the memory.
     pub const RECOMMENDED: Self = Self { m_cost_kib: 262_144, t_cost: 3, p_cost: 4 };
 
-    /// The floor a file's parameters must meet before the KDF runs over it. That's the
-    /// OWASP Password Storage minimum, m=19456 KiB, t=2, p=1.
+    /// The OWASP Password Storage minimum.
     pub const MINIMUM: Self = Self { m_cost_kib: 19_456, t_cost: 2, p_cost: 1 };
 
     #[cfg(any(test, feature = "test-util"))]
@@ -74,8 +64,7 @@ impl Argon2Params {
         self.p_cost
     }
 
-    /// Names the first axis below the floor. Argon2's own range check would accept much
-    /// weaker sets.
+    /// Argon2's own range check accepts much weaker sets.
     pub(crate) const fn check_minimum(self) -> Result<(), VaultError> {
         let field = if self.m_cost_kib < Self::MINIMUM.m_cost_kib {
             "m_cost_kib"
@@ -89,10 +78,6 @@ impl Argon2Params {
         Err(VaultError::WeakKdfParams { field })
     }
 
-    /// Raises each axis to at least `floor`'s.
-    ///
-    /// An unlock upgrades a file to this, not to the handle's parameters, so no axis is ever
-    /// lowered. A handle asking for more passes over a file with more memory gets both.
     pub(crate) fn at_least(self, floor: Self) -> Self {
         Self {
             m_cost_kib: self.m_cost_kib.max(floor.m_cost_kib),
@@ -102,11 +87,8 @@ impl Argon2Params {
     }
 }
 
-/// Argon2 reads the password in place, so it's never copied, and the output lands in a
-/// wiping buffer.
-///
-/// RFC 9106's secret-key and associated-data inputs go unused. The master key comes in
-/// later, at the HKDF step.
+/// The RFC 9106 secret-key and associated-data inputs go unused. The master key joins at the
+/// HKDF step.
 pub(crate) fn hash_password(
     password: &VaultPassword,
     salt: &[u8; KDF_SALT_LEN],
@@ -138,8 +120,6 @@ mod tests {
         VaultPassword::new(SecretString::from(PASSWORD))
     }
 
-    /// Pins the algorithm, version, parameter, and output-length wiring. The RFC 9106
-    /// vector in `tests/it/vectors.rs` pins the primitive itself.
     #[test]
     fn the_output_is_pinned_at_both_shipped_parameter_sets() {
         let got = hash_password(&password(), &SALT, Argon2Params::MINIMUM).unwrap();
@@ -211,8 +191,7 @@ mod tests {
         ));
     }
 
-    /// Above the floor isn't the same as valid. Argon2 also requires m >= 8p, and that
-    /// refusal is reported as Argon2's, not as a weak set.
+    /// Argon2 also requires m >= 8p.
     #[test]
     fn a_set_the_algorithm_itself_refuses_is_reported_by_the_algorithm() {
         let params = Argon2Params::new(19_456, 2, 3_000);

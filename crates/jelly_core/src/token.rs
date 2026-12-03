@@ -4,11 +4,8 @@ use crate::wire_enum;
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// Supported token contracts and mints.
-    ///
-    /// Each chain's tokens sit together in chain order, and the wallet lists them as
-    /// declared: other tokens first, then real-world assets with the dollar coins before
-    /// gold, each group by market capitalization.
+    /// The wallet lists tokens in declaration order. Within a chain, other tokens come first,
+    /// then dollar coins, then gold, each group by market cap.
     pub enum TokenId {
         LinkErc20 => "link_erc20",
         WbtcErc20 => "wbtc_erc20",
@@ -88,18 +85,13 @@ wire_enum! {
     }
 }
 
-/// Ethena deploys its omnichain ENA at this address on Arbitrum, Base, Optimism, and BNB
-/// Smart Chain.
 const LAYERZERO_ENA: &str = "0x58538e6A46E07434d7E7375Bc268D3cb839C0133";
 
-/// Every OP Stack network predeploys WETH at this address.
 const OP_STACK_WETH: &str = "0x4200000000000000000000000000000000000006";
 
 struct Deployment {
-    /// What the token reads as, whatever its contract calls itself: Tether's omnichain
-    /// `USDT0` and `XAUt0` and bridged copies such as Avalanche's `LINK.e` take the coin
-    /// they stand for, and the ether Binance issues on BNB Smart Chain as `ETH` reads as
-    /// WETH, like every other network's.
+    /// The coin the token stands for, not its contract's symbol. Avalanche's `LINK.e` is LINK,
+    /// and BNB Smart Chain's `ETH` is WETH.
     coin: Coin,
     chain: ChainId,
     decimals: u8,

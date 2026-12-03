@@ -6,11 +6,7 @@ use parking_lot::Mutex;
 use crate::error::UtxoError;
 use crate::utxo::Utxo;
 
-/// Claims selected outpoints under the unsigned transaction's txid.
-///
-/// Rebuilding the same payload reuses its claims, but a payload at a different
-/// fee has a different txid and needs an explicit discard. A claim lasts until a
-/// discard, a replacement, or a sync that sees the spend.
+/// Keyed by unsigned txid, so a rebuild at another fee needs the old build discarded first.
 #[derive(Debug, Default)]
 pub(crate) struct OutpointClaims {
     held: Mutex<BTreeMap<OutPoint, Hold>>,
@@ -19,17 +15,13 @@ pub(crate) struct OutpointClaims {
 #[derive(Debug, Clone)]
 struct Hold {
     owner: Txid,
-    /// A mempool transaction already spent the coin when it was claimed, as the
-    /// original does for every input a replacement takes over.
     is_spent_at_claim: bool,
-    /// The hold a replacement took the coin over from. The original still spends the
-    /// coin until the replacement is broadcast, so releasing the replacement hands
-    /// the hold back.
+    /// The original still spends the coin until the replacement broadcasts, so releasing
+    /// the replacement restores this hold.
     displaced: Option<Box<Self>>,
 }
 
 impl OutpointClaims {
-    /// Claims every outpoint for `owner`, or claims none of them.
     pub(crate) fn claim(&self, owner: Txid, outpoints: &[OutPoint]) -> Result<(), UtxoError> {
         let mut held = self.held.lock();
         for outpoint in outpoints {
@@ -43,12 +35,6 @@ impl OutpointClaims {
         Ok(())
     }
 
-    /// Claims every outpoint for the replacement `owner`, taking over any claim that
-    /// holds one of them. `already_spent` lists the ones the replaced transaction
-    /// spends in the mempool.
-    ///
-    /// A claim taken over is released whole. Its hold on each coin the replacement
-    /// spends is kept beneath the replacement's, for [`Self::release`] to hand back.
     pub(crate) fn take_over(
         &self,
         owner: Txid,
@@ -73,8 +59,6 @@ impl OutpointClaims {
         }
     }
 
-    /// Releases every claim of `owner`, handing each coin a replacement took over
-    /// back to the hold it took it from.
     pub(crate) fn release(&self, owner: Txid) {
         let mut held = self.held.lock();
         for hold in held.values_mut() {
@@ -92,7 +76,6 @@ impl OutpointClaims {
         self.held.lock().get(&outpoint).map(|hold| hold.owner)
     }
 
-    /// Every claimed outpoint, in a stable order.
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn claimed(&self) -> Vec<OutPoint> {
         self.held.lock().keys().copied().collect()
@@ -107,16 +90,13 @@ impl OutpointClaims {
         self.held.lock().is_empty()
     }
 
-    /// `coins` minus every claimed one.
     pub(crate) fn spendable(&self, coins: &[Utxo]) -> Vec<Utxo> {
         let held = self.held.lock();
         coins.iter().filter(|coin| !held.contains_key(&coin.outpoint())).cloned().collect()
     }
 
-    /// Releases every claim that lost a coin which was unspent when claimed, since its
-    /// transaction confirmed or was replaced. A coin already spent at claim time says
-    /// nothing by being missing. A claim with no coin in `live` protects nothing and
-    /// is released too.
+    /// A coin gone from `live` that was unspent at claim time means its transaction
+    /// confirmed or was replaced. A coin spent at claim time was never in `live`.
     pub(crate) fn retain_live(&self, live: &[OutPoint]) {
         let live: HashSet<OutPoint> = live.iter().copied().collect();
         let mut held = self.held.lock();
@@ -155,7 +135,6 @@ mod tests {
         assert_eq!(spendable.len(), 1);
         assert!(spendable.iter().all(|coin| coin.outpoint() != first));
 
-        // The same owner can reclaim, and a different one conflicts.
         claims.claim(owner, &[first]).unwrap();
         let other = fixture_txid(8);
         assert!(matches!(claims.claim(other, &[first]), Err(UtxoError::OutpointClaimed { .. })));
@@ -219,8 +198,6 @@ mod tests {
         assert_eq!(claims.owner(outpoints[0]), Some(replacement));
     }
 
-    /// A replacement also claims the inputs its original spends in the mempool,
-    /// which no pass lists as unspent.
     #[test]
     fn a_coin_already_spent_when_claimed_does_not_release_the_claim() {
         let scene = bitcoin_scene();
@@ -240,8 +217,6 @@ mod tests {
         assert!(claims.is_empty(), "a claim on nothing unspent protects nothing");
     }
 
-    /// Backing out of a replacement hands the coins back to the transaction it would
-    /// have replaced, which still spends them in the mempool.
     #[test]
     fn releasing_a_replacement_hands_back_the_coins_it_took_over() {
         let scene = bitcoin_scene();

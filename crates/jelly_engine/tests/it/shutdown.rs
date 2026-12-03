@@ -48,16 +48,12 @@ async fn a_written_window_is_on_disk_after_shutdown() {
     let keystore = Arc::clone(&harness.keystore);
     let scratch = harness.shut_down().await;
 
-    // Reopening the same directory proves the row is on disk and the database was
-    // closed cleanly.
     let reopened = harness_in(test_util::config(), scratch, keystore).await;
     reopened.engine.unlock_wallet(created.wallet.id, secret(PASSWORD), None).await.unwrap();
     assert_eq!(reopened.engine.list_txs(TxQuery::default()).await.unwrap().rows.len(), 1);
     reopened.shut_down().await;
 }
 
-/// The network keeps the pin store and an adapter keeps its cursor port past shutdown,
-/// so neither may hold the database open.
 #[tokio::test]
 async fn shutdown_checkpoints_the_database_while_its_ports_live_on() {
     let harness = harness().await;

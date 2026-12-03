@@ -10,7 +10,6 @@ use jelly_core::{
 
 const fn assert_send_sync<T: Send + Sync>() {}
 
-// Trait objects, errors, and secrets cross task boundaries and must be `Send + Sync`.
 const _: () = assert_send_sync::<Arc<dyn Clock>>();
 const _: () = assert_send_sync::<Arc<dyn EventSink>>();
 const _: () = assert_send_sync::<Arc<dyn CursorStore>>();

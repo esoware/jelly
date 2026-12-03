@@ -1,6 +1,3 @@
-//! The Windows calls the shell makes for its window and webview. Most of them need
-//! `unsafe`, which no other crate may use.
-
 #![cfg(windows)]
 #![deny(clippy::float_arithmetic)]
 

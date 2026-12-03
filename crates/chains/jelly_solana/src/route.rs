@@ -28,21 +28,13 @@ impl Leg {
     }
 }
 
-/// The accounts one transfer touches.
-///
-/// Both associated addresses are derived locally, because the token program is
-/// one of the seeds and is compiled in for every carried mint.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Route {
     pub(crate) payer: Pubkey,
     pub(crate) recipient: Pubkey,
     pub(crate) leg: Leg,
-    /// True when the account this transfer credits already exists: the recipient's own
-    /// account for a native transfer, or an open token account of the mint for a token
-    /// one.
-    ///
-    /// False until the build reads say otherwise, so a token transfer carries a creation
-    /// it may not need rather than lacking one it does.
+    /// False until the build reads say otherwise, so a token transfer carries an unneeded
+    /// creation rather than lacking a needed one.
     pub(crate) has_destination_account: bool,
 }
 
@@ -64,8 +56,6 @@ impl Route {
         }
     }
 
-    /// True when this transfer has to create the recipient's token account and
-    /// deposit its rent.
     pub(crate) const fn is_account_creation(&self) -> bool {
         matches!(self.leg, Leg::Token { .. }) && !self.has_destination_account
     }
@@ -79,8 +69,7 @@ impl Route {
         Shape { kind, is_account_creation: self.is_account_creation() }
     }
 
-    /// The accounts a prioritization-fee sample is asked about. A cluster-wide sample
-    /// would let one unrelated hot account price a plain transfer.
+    /// A cluster-wide fee sample would let one unrelated hot account price a plain transfer.
     pub(crate) fn writable_accounts(&self) -> Vec<String> {
         match self.leg {
             Leg::Native => vec![self.payer.to_string(), self.recipient.to_string()],
@@ -90,14 +79,9 @@ impl Route {
         }
     }
 
-    /// Account creation uses the idempotent variant, so a recipient account that
-    /// appears before the transaction lands makes it a no-op instead of failing the
-    /// transfer. The transfer uses the checked variant, which carries the mint and
-    /// decimals, so the token program refuses an amount at the wrong scale instead of
-    /// moving it.
-    ///
-    /// Both compute-budget instructions are always present, whatever the price, so the
-    /// simulation measures the same transaction that will be sent.
+    /// Idempotent creation makes a recipient account that appears before landing a no-op.
+    /// Both compute-budget instructions are present at any price, so the simulation measures
+    /// the transaction that gets sent.
     fn instructions(
         &self,
         amount: u64,
@@ -157,8 +141,6 @@ impl Route {
         instructions
     }
 
-    /// A v0 message even with no address lookup tables, because a legacy message
-    /// buys nothing here.
     pub(crate) fn compile(
         &self,
         amount: u64,
@@ -180,7 +162,6 @@ pub(crate) enum TransferKind {
     Token2022,
 }
 
-/// What makes two transfers consume the same compute units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Shape {
     pub(crate) kind: TransferKind,
@@ -213,8 +194,6 @@ mod tests {
         assert_eq!(route.instructions(1, units(500), 0).len(), 3);
     }
 
-    /// A route assumes the destination is missing until told otherwise, because an
-    /// unneeded creation is a no-op and a missing one fails the transfer.
     #[test]
     fn a_token_route_writes_to_both_token_accounts_and_never_to_the_recipient() {
         let mut route = Route::token(OWNER, PEER, usdc());

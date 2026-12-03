@@ -41,8 +41,6 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     }
 }
 
-/// The ZIP 317 fee of the outputs the payment actually has, which is what a custom fee
-/// is measured against.
 fn conventional_zat(payment: &Payment) -> u64 {
     let outputs = payment.outputs();
     let scripts: Vec<&Script> = outputs.iter().map(TxOut::script_pubkey).collect();

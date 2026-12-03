@@ -3,15 +3,12 @@ use std::collections::BTreeMap;
 use jelly_core::{ChainId, ChainSyncProgress};
 use parking_lot::Mutex;
 
-/// What the board holds for one chain. The heights stay inside the engine, where history
-/// counts confirmations from them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ChainHeights {
     pub(crate) synced_height: Option<u64>,
     pub(crate) tip_height: Option<u64>,
 }
 
-/// Each chain's latest known heights.
 #[derive(Debug, Default)]
 pub(crate) struct StatusBoard {
     chains: Mutex<BTreeMap<ChainId, ChainHeights>>,
@@ -23,12 +20,9 @@ impl StatusBoard {
         self.chains.lock().get(&chain).copied()
     }
 
-    /// Every chain's cached tip in one lock, for a page of history that needs a
-    /// confirmation count per row.
-    ///
     /// The preloaded synced height stands in until the first pass reports a real tip.
-    /// Without it, a freshly unlocked wallet's history would show every confirmed
-    /// transaction as one block deep, however old.
+    /// Without it, a freshly unlocked wallet would show every confirmed transaction as one
+    /// block deep.
     pub(crate) fn tips(&self) -> BTreeMap<ChainId, u64> {
         self.chains
             .lock()
@@ -43,8 +37,6 @@ impl StatusBoard {
         self.chains.lock().clear();
     }
 
-    /// Applies a persisted height so a freshly unlocked wallet shows where the
-    /// last session got to, before the first pass of this one finishes.
     pub(crate) fn preload_height(&self, chain: ChainId, synced: u64) {
         self.update(chain, |heights| {
             if heights.synced_height.is_none() {
@@ -101,9 +93,7 @@ mod tests {
         assert_eq!(board.tips().get(&ChainId::Bitcoin).copied(), Some(96));
     }
 
-    /// An Electrum pass reports no synced height until it finishes, so clearing it
-    /// would leave the board without one for most of the session and erase the preloaded
-    /// one as soon as the first pass starts.
+    /// An Electrum pass reports no synced height until it finishes.
     #[test]
     fn progress_that_states_no_height_leaves_the_last_one_standing() {
         let board = StatusBoard::default();

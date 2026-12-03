@@ -11,18 +11,10 @@ use zeroize::Zeroizing;
 
 use crate::params::CHAIN;
 
-/// The C string `SubAddr` with its trailing NUL. wallet2 hashes `sizeof(prefix)` bytes,
-/// so the NUL is part of the domain separator, and leaving it out produces subaddresses
-/// no other wallet agrees with.
+/// wallet2 hashes `sizeof(prefix)`, so the trailing NUL is part of the domain separator.
 const SUBADDRESS_PREFIX: &[u8; 8] = b"SubAddr\0";
 
-/// Monero is `CryptoNote`, not BIP-32. An account is two ed25519 key pairs, spend
-/// `(ks, Ks)` and view `(kv, Kv)`, and its other addresses are subaddresses, not
-/// further derivations.
-///
-/// Both secrets are reduced scalars wiped on drop, and the public keys are their
-/// basepoint multiples. The public surface is bytes only, so no curve library type
-/// crosses this crate's boundary.
+/// Its public API is bytes only, so no curve library type crosses the crate boundary.
 #[cfg_attr(feature = "test-util", derive(Clone))]
 pub struct MoneroKeys {
     spend: Zeroizing<Scalar>,
@@ -32,12 +24,10 @@ pub struct MoneroKeys {
 }
 
 impl MoneroKeys {
-    /// Reduces any 32 bytes to the spend scalar, then derives the view key from it.
     pub fn from_spend_bytes(bytes: &[u8; 32]) -> Self {
         Self::from_spend_scalar(Scalar::from_bytes_mod_order(*bytes))
     }
 
-    /// The account whose spend scalar `material` holds.
     pub(crate) fn from_key_material(material: &KeyMaterial) -> Result<Self, KeyError> {
         if material.kind() != KeyKind::MoneroSpend {
             return Err(KeyError::WrongKeyKind { chain: CHAIN });
@@ -49,8 +39,6 @@ impl MoneroKeys {
         })
     }
 
-    /// wallet2's 25-word English seed, which carries only the spend key. The view key is
-    /// recomputed from it on restore.
     pub(crate) fn to_seed_words(&self) -> Zeroizing<String> {
         Seed::from_entropy(Language::English, Zeroizing::new(*self.spend.as_bytes()))
             .expect("the spend key is a reduced scalar")
@@ -61,8 +49,6 @@ impl MoneroKeys {
         read(self.spend.as_bytes())
     }
 
-    /// Secret but shareable. The view key reveals every incoming transfer, spends
-    /// nothing, and is what a watch-only scanner needs.
     pub fn with_view_bytes<R>(&self, read: impl FnOnce(&[u8; 32]) -> R) -> R {
         read(self.view.as_bytes())
     }
@@ -84,8 +70,6 @@ impl MoneroKeys {
         self.key_material_at(0, 0)
     }
 
-    /// `(0, 0)` is the primary address, not a subaddress, and uses the account keys
-    /// directly, as every Monero wallet does.
     pub fn address(&self, major: u32, minor: u32) -> String {
         let (spend, view) = self.address_keys(major, minor);
         let kind =
@@ -93,8 +77,6 @@ impl MoneroKeys {
         encode_address(kind, &spend, &view)
     }
 
-    /// The public key pair behind the address at `(major, minor)`, `(Ks, Kv)` at the
-    /// primary index and `(D, C)` at any other.
     fn address_keys(&self, major: u32, minor: u32) -> ([u8; 32], [u8; 32]) {
         if is_primary(major, minor) {
             return (self.public_spend(), self.public_view());
@@ -105,8 +87,6 @@ impl MoneroKeys {
         (d.compress().to_bytes(), c.compress().to_bytes())
     }
 
-    /// The scalar that spends outputs received at `(major, minor)`, `ks` at the primary
-    /// index and `ks + m` at any other.
     fn spend_key_at(&self, major: u32, minor: u32) -> Zeroizing<[u8; 32]> {
         if is_primary(major, minor) {
             return Zeroizing::new(self.spend.to_bytes());
@@ -120,8 +100,6 @@ impl MoneroKeys {
         KeyMaterial::new(KeyKind::MoneroSpend, Zeroizing::new(secret.to_vec()))
     }
 
-    /// `kv = sc_reduce32(keccak256(ks))`, which is what every deterministic
-    /// Monero wallet does. Keccak-256 here is the original padding, not SHA3.
     fn from_spend_scalar(spend: Scalar) -> Self {
         let view = Scalar::from_bytes_mod_order(keccak256(spend.as_bytes()));
         let public_spend = EdwardsPoint::mul_base(&spend);
@@ -136,12 +114,6 @@ impl fmt::Debug for MoneroKeys {
     }
 }
 
-/// `m = Hs("SubAddr\0" || kv || major_le || minor_le)`, what the spend key behind the
-/// address at `(major, minor)` adds to the account's. It's secret, because it offsets
-/// the spend key.
-///
-/// The view key is copied straight into a preimage sized for all of it, so no bare copy
-/// of it is left behind.
 pub(crate) fn subaddress_secret(view: &[u8; 32], major: u32, minor: u32) -> Zeroizing<Scalar> {
     let mut data = Zeroizing::new([0u8; 48]);
     data[..8].copy_from_slice(SUBADDRESS_PREFIX);
@@ -155,7 +127,6 @@ const fn is_primary(major: u32, minor: u32) -> bool {
     major == 0 && minor == 0
 }
 
-/// Renders a mainnet address from a pair of compressed public keys.
 fn encode_address(kind: AddressType, public_spend: &[u8; 32], public_view: &[u8; 32]) -> String {
     let spend = CompressedPoint::from(*public_spend).decompress().expect("a compressed point");
     let view = CompressedPoint::from(*public_view).decompress().expect("a compressed point");
@@ -306,7 +277,6 @@ mod tests {
             let derived = MoneroKeys::from_spend_bytes(&secret);
             assert_eq!(derived.public_spend(), public_spend, "({major}, {minor})");
         }
-        // The primary index is the account key itself, not a subaddress offset.
         keys.with_spend_bytes(|spend| {
             assert_eq!(keys.spend_key_at(0, 0).as_slice(), spend);
             assert_ne!(keys.spend_key_at(0, 1).as_slice(), spend);
@@ -347,8 +317,6 @@ mod tests {
         for (index, account) in [(0, &account_0), (1, &account_1)] {
             let address = account.address(0, 0);
             assert_eq!(ENTRY.validate_address(&address).expect("validate").value(), address);
-            // A derived spend key is already a reduced scalar, so the seed words written
-            // for it carry exactly the key the wider Monero ecosystem restores.
             hd_account(index).with_bytes(|derived| {
                 account.with_spend_bytes(|spend| assert_eq!(derived, spend.as_slice()));
             });

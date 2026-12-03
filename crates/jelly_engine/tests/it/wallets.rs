@@ -292,7 +292,6 @@ async fn a_wallet_id_a_leftover_vault_file_still_holds_is_stepped_over() {
     assert!(orphaned.is_file());
 
     // A rebuilt database leaves exactly this behind, a vault file without its row.
-    // The engine's own delete removes both.
     let scratch = harness.shut_down().await;
     fs::write(scratch.path().join("jelly.sqlite"), b"this is not a database").unwrap();
     let harness = harness_in(test_util::config(), scratch, Arc::new(MemoryKeyStore::new())).await;
@@ -304,7 +303,6 @@ async fn a_wallet_id_a_leftover_vault_file_still_holds_is_stepped_over() {
     assert!(orphaned.is_file(), "the orphaned vault must not be clobbered");
     assert_eq!(harness.engine.list_wallets().await.unwrap().len(), 1);
 
-    // The wallet that was created is the one that can be opened.
     harness.engine.lock_wallet().await;
     let reopened =
         harness.engine.unlock_wallet(created.wallet.id, secret(PASSWORD), None).await.unwrap();
@@ -341,8 +339,8 @@ async fn a_wallet_id_a_leftover_master_key_still_holds_is_stepped_over() {
     let first = harness.seed_wallet("before").await;
     let keystore = Arc::clone(&harness.keystore);
 
-    // A rebuilt database after the vault file was moved aside leaves only its master
-    // key behind, and that key is the only one the moved file opens under.
+    // A rebuilt database after the vault file moved aside leaves only its master key, the
+    // only key the moved file opens under.
     let scratch = harness.shut_down().await;
     let moved = scratch.path().join("moved-aside.vault");
     fs::rename(test_util::vault_path(scratch.path(), first.wallet.id), &moved).unwrap();
@@ -478,8 +476,6 @@ async fn new_wallets_and_password_rotations_require_nonempty_passwords() {
     harness.engine.unlock_wallet(wallet.id, secret(PASSWORD), None).await.unwrap();
 }
 
-/// A credential store whose next delete fails once, the way a platform store does when
-/// it's briefly unavailable.
 #[derive(Debug, Default)]
 struct FailOnceDeleteKeyStore {
     store: MemoryKeyStore,

@@ -4,7 +4,6 @@
     ignorePresets: [":semanticPrefixFixDepsChoreOthers"],
     semanticCommits: "enabled",
     schedule: ["* * * * 1"],
-    // minimumReleaseAge in pnpm-workspace.yaml holds pnpm to the same 1 day.
     minimumReleaseAge: "1 day",
     rangeStrategy: "bump",
     lockFileMaintenance: {
@@ -13,18 +12,16 @@
     },
     prBodyTemplate: "{{{table}}}{{{warnings}}}{{{notes}}}{{{controls}}}",
     packageRules: [
-        // The bare name keeps a PR title within the 72 characters CONTRIBUTING.md allows.
         {
             matchPackageNames: ["*"],
             commitMessageTopic: "{{depName}}",
         },
-        // A runner image sets the system libraries a build links against, so it moves only by hand.
+        // A runner image sets the system libraries the build links, so it moves by hand.
         {
             matchDatasources: ["github-runners"],
             enabled: false,
         },
-        // Cargo has no release-age check, so refreshing Cargo.lock would move every indirect crate to
-        // its newest release. An indirect crate moves only when a direct crate's update needs it.
+        // Cargo has no release-age check, so this would move every indirect crate to its newest release.
         {
             matchManagers: ["cargo"],
             matchUpdateTypes: ["lockFileMaintenance"],
@@ -34,7 +31,6 @@
             matchDepNames: ["rand_core_06"],
             allowedVersions: "<0.7",
         },
-        // Crates that share types take a breaking release together.
         {
             matchPackageNames: ["zcash_*"],
             groupName: "zcash crates",
@@ -80,13 +76,12 @@
             matchPackageNames: ["tauri", "tauri-build", "tauri-plugin-*", "@tauri-apps/*"],
             groupName: "Tauri packages",
         },
-        // vp refuses to run until vite-plus and the vite alias to its core are on the same release, and a
-        // new Vite+ release brings oxlint rules that can fail just ready.
+        // vp won't run until vite-plus and its vite alias are on the same release.
         {
             extends: ["packages:vitePlus"],
             groupName: "Vite+ packages",
         },
-        // A new oxc release can fail just ready, so it stays out of the npm group.
+        // A new oxc release can fail `just ready`.
         {
             matchPackageNames: ["oxc-transform-react"],
             groupName: "oxc packages",
@@ -126,12 +121,11 @@
                 "(?<depName>[a-z][a-z0-9-]*)@(?<currentValue>\\d+\\.\\d+\\.\\d+)",
             ],
             datasourceTemplate: "crate",
-            // These pins are exact versions, which Cargo's versioning would read as caret ranges.
+            // Cargo versioning would read these exact pins as caret ranges.
             versioningTemplate: "semver",
         },
-        // Tauri's bundler hardcodes the AppRun and linuxdeploy releases, so only the AppImage plugin is
-        // tracked. Each Linux entry in release.yml puts the plugin's URL right above its hash, so one
-        // match captures both the tag and the digest.
+        // Tauri's bundler pins AppRun and linuxdeploy, so only the AppImage plugin is tracked.
+        // Relies on release.yml putting the plugin URL on the line above its hash.
         {
             customType: "regex",
             managerFilePatterns: ["/^\\.github/workflows/release\\.yml$/"],

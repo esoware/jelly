@@ -1,39 +1,8 @@
-//! The on-disk vault file: a JSON envelope around the encrypted payload.
+//! `header_tag` covers the parsed values, not the JSON text, so reformatting doesn't break
+//! it. Covering the KDF parameters blocks a downgrade.
 //!
-//! ```text
-//! field                    | type    | meaning
-//! -------------------------|---------|------------------------------------------
-//! magic                    | string  | "jelly-vault"
-//! format_version           | u32     | 3
-//! wallet_id                | string  | opaque, also the keychain account
-//! kdf.algorithm            | string  | "argon2id"
-//! kdf.version              | u32     | 19 (0x13, Argon2 v1.3)
-//! kdf.m_cost_kib           | u32     | argon2id memory cost
-//! kdf.t_cost               | u32     | argon2id passes
-//! kdf.p_cost               | u32     | argon2id lanes
-//! kdf.salt                 | hex 16B | argon2id salt, fresh per rekey
-//! hkdf.hash                | string  | "sha256"
-//! hkdf.salt                | hex 32B | hkdf extract salt, fresh per rekey
-//! aead.algorithm           | string  | "xchacha20poly1305"
-//! aead.nonce               | hex 24B | fresh per write
-//! commitment               | hex 32B | key commitment of the password factor
-//! ciphertext               | hex     | XChaCha20-Poly1305(payload) || tag
-//! header_tag               | hex 32B | HMAC-SHA-256(header mac key, canonical bytes)
-//! ```
-//!
-//! The hex decoder length-checks every fixed-width field as it parses. Algorithm names
-//! are checked even though only one value is ever written, so a later version can add
-//! another cleanly.
-//!
-//! `header_tag` covers the parsed field values in a canonical, length-prefixed encoding,
-//! not the JSON text, so reformatting the file doesn't break it but any real change does.
-//! Covering the KDF parameters blocks a downgrade. The tag is checked under a key from
-//! the master key alone, before the password commitment, which is what keeps `Corrupt`
-//! and `WrongPassword` distinct.
-//!
-//! The tag can't prove freshness, so an older copy of the same wallet's file still
-//! verifies. Rollback protection would need state outside the file, and the design
-//! deliberately keeps none.
+//! Algorithm names are checked though only one value is ever written, so a later version can
+//! add another.
 
 use jelly_core::random_bytes;
 use secrecy::ExposeSecret as _;
@@ -47,8 +16,6 @@ use crate::keys::{
     SessionCipher, SessionKeys, TAG_LEN, length_prefix,
 };
 
-/// Older versions aren't read. The field lets a file from another build be refused by
-/// version instead of misparsed.
 const FORMAT_VERSION: u32 = 3;
 
 const MAGIC: &str = "jelly-vault";
@@ -57,9 +24,8 @@ const KDF_ALGORITHM: &str = "argon2id";
 const AEAD_ALGORITHM: &str = "xchacha20poly1305";
 const HKDF_HASH: &str = "sha256";
 
-/// AEAD associated data domain. Part of the on-disk format.
+// Disk format. Changing one bricks every existing vault.
 const AAD_DOMAIN: &[u8] = b"jelly-vault/v3/aad";
-/// Header MAC message domain. Part of the on-disk format.
 const MAC_DOMAIN: &[u8] = b"jelly-vault/v3/header";
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,7 +62,7 @@ struct AeadBlock {
     nonce: [u8; NONCE_LEN],
 }
 
-/// Holds no secrets. `ciphertext` is encrypted and everything else is metadata.
+/// Holds no secrets, so `Debug` is safe.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct VaultFile {
@@ -115,7 +81,6 @@ pub(crate) struct VaultFile {
 }
 
 impl VaultFile {
-    /// Seals `plaintext` under a fresh nonce and stamps the header tag.
     pub(crate) fn seal(
         wallet_id: &str,
         keys: &SessionKeys,
@@ -172,7 +137,7 @@ impl VaultFile {
         }
     }
 
-    /// Only after the commitment check, so a failure here means corruption.
+    /// Call only after the commitment check, so a failure means corruption.
     pub(crate) fn open(&self, cipher: &SessionCipher) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         cipher
             .open(&self.aead.nonce, &associated_data(&self.wallet_id), &self.ciphertext)
@@ -183,7 +148,6 @@ impl VaultFile {
         self.header_tag = self.mac(mac_key).finish();
     }
 
-    /// Password-independent, and always called before the commitment check.
     pub(crate) fn verify_integrity(&self, mac_key: &[u8; KEY_LEN]) -> Result<(), VaultError> {
         if self.mac(mac_key).verify(&self.header_tag) {
             Ok(())
@@ -192,7 +156,6 @@ impl VaultFile {
         }
     }
 
-    /// Covers every field except `header_tag` itself.
     fn mac(&self, mac_key: &[u8; KEY_LEN]) -> HeaderMac {
         let mut mac = HeaderMac::new(mac_key);
         mac.update(MAC_DOMAIN);
@@ -214,7 +177,6 @@ impl VaultFile {
         mac
     }
 
-    /// Structural validation only. Touches no key.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, VaultError> {
         let file: Self = serde_json::from_slice(bytes).map_err(VaultError::Malformed)?;
 
@@ -243,15 +205,12 @@ impl VaultFile {
         Ok(file)
     }
 
-    /// Pretty-printed so the header stays readable to someone doing forensics
-    /// on a backup.
+    /// Pretty-printed for forensics on a backup.
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec_pretty(self).expect("a vault file always serializes")
     }
 }
 
-/// Binds the format version and the length-prefixed wallet id into the AEAD, so a
-/// ciphertext transplanted from another wallet's file is refused.
 fn associated_data(wallet_id: &str) -> Vec<u8> {
     <[&[u8]]>::concat(&[
         AAD_DOMAIN,
@@ -309,8 +268,7 @@ mod tests {
         VaultFile::parse(&compact).unwrap().verify_integrity(&MAC_KEY).unwrap();
     }
 
-    /// Re-stamping after each mutation is the positive control. It shows the failure came
-    /// from the tag, not from the mutation itself.
+    /// Re-stamping is the positive control, showing the tag caused each failure.
     #[test]
     fn every_field_is_covered_by_the_tag() {
         let cases: [Mutation; 15] = [
@@ -455,7 +413,6 @@ mod tests {
         assert!(associated_data("").starts_with(AAD_DOMAIN));
     }
 
-    /// Editing any of these bricks every existing vault.
     #[test]
     fn on_disk_constants_are_pinned() {
         assert_eq!(MAGIC, "jelly-vault");

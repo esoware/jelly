@@ -2,8 +2,8 @@ use crate::wire_enum;
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// A coin the wallet holds, the same on every chain that carries it: ether on Ethereum
-    /// and its rollups, or USDT on every network Tether issues it on.
+    /// The same on every chain that carries it, such as USDT on every network Tether issues
+    /// it on.
     pub enum Coin {
         Btc => "btc",
         Ltc => "ltc",
@@ -124,7 +124,6 @@ impl Coin {
         }
     }
 
-    /// A dollar coin or a gold token.
     pub const fn is_real_world_asset(self) -> bool {
         match self {
             Self::Usdt

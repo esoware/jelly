@@ -1,24 +1,16 @@
-//! Rent-exempt minimums.
-//!
-//! Rent is no longer collected, but a transaction that would create or leave an
-//! account below the rent-exempt minimum for its size fails. The figure is part
-//! of what a transfer costs and what a preview shows.
+//! Rent is no longer collected, but a transaction that would leave an account below its
+//! rent-exempt minimum fails.
 
 use parking_lot::Mutex;
 
-/// Bytes of book-keeping every account carries on top of its data.
 const ACCOUNT_STORAGE_OVERHEAD_BYTES: u64 = 128;
 
-/// The rate before SIMD-0437 steps it down toward 696, so every figure derived from it
-/// is a ceiling, never a quote.
+/// The rate before SIMD-0437 steps it down toward 696, so figures from it are ceilings.
 const LAMPORTS_PER_BYTE_YEAR_CEILING: u64 = 6_960;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RentSource {
-    /// The node answered.
     Node,
-    /// The node couldn't be asked, so this is the compiled-in ceiling and the preview
-    /// says so.
     Ceiling,
 }
 
@@ -33,7 +25,6 @@ impl RentQuote {
         Self { lamports, source: RentSource::Node }
     }
 
-    /// Used only when the node couldn't be asked.
     const fn ceiling(bytes: u64) -> Self {
         Self { lamports: rent_ceiling(bytes), source: RentSource::Ceiling }
     }
@@ -42,21 +33,16 @@ impl RentQuote {
         self.lamports
     }
 
-    /// True when this is the compiled ceiling rather than the node's answer, so
-    /// the real cost is at or below what the preview shows.
     pub(crate) const fn is_ceiling(self) -> bool {
         matches!(self.source, RentSource::Ceiling)
     }
 }
 
-/// The compiled-in ceiling on the rent-exempt minimum for `bytes` of account
-/// data.
 const fn rent_ceiling(bytes: u64) -> u64 {
     (bytes + ACCOUNT_STORAGE_OVERHEAD_BYTES) * LAMPORTS_PER_BYTE_YEAR_CEILING
 }
 
-/// One session's rent answers, keyed by account size. The rate moves only at a feature
-/// activation, so a session-long cache can't go stale in a way that matters.
+/// The rate moves only at a feature activation, so a session-long cache is safe.
 #[derive(Debug, Default)]
 pub(crate) struct RentCache {
     entries: Mutex<Vec<(u64, u64)>>,
@@ -75,7 +61,6 @@ impl RentCache {
         entries.push((bytes, lamports));
     }
 
-    /// The cached answer, else the node's answer, else the ceiling.
     pub(crate) fn quote(&self, bytes: u64, answered: Option<u64>) -> RentQuote {
         if let Some(lamports) = self.get(bytes) {
             return RentQuote::from_node(lamports);

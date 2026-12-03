@@ -10,16 +10,14 @@ use jelly_net::{Endpoint, Network, ProbeReport};
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: ChainId::Avalanche,
-    // Ethereum's coin type, not Avalanche's 9000, which only the X-Chain and P-Chain
-    // use. Core, MetaMask, and Trust Wallet derive the C-Chain here too, so a seed has
-    // the same address as on Ethereum.
+    // Not Avalanche's 9000, which only the X-Chain and P-Chain use. Core and MetaMask
+    // derive the C-Chain at 60 too.
     slip44: 60,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/60'/0'/0/{index}",
     script_kinds: &[],
     default_script: None,
-    // An accepted block never reorganizes, and a node only has a receipt once the block
-    // has run, so the outcome it reports stands.
+    // An accepted block never reorgs, and a node has a receipt only once the block has run.
     settled_confirmations: 1,
     poll_secs: 8,
     fee_rate_unit: None,
@@ -47,11 +45,9 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 43_114,
     request_timeout: Duration::from_secs(10),
-    // Each issuer's own deployment: Tether's USDt and XAUt0, Circle's USDC, and
-    // Sky's USDS. The bridged USDT.e, USDC.e and DAI.e are left out, and so is
-    // PYUSD0, which LayerZero issues, not Paxos. LINK and WETH have no issuer's
-    // deployment here, so they're the Avalanche Bridge's LINK.e and WETH.e, which
-    // exchanges and wallets use.
+    // Issuer deployments, not bridged copies such as USDC.e. PYUSD0 is out because
+    // LayerZero issues it, not Paxos. LINK and WETH have no issuer deployment here, so
+    // they're the Avalanche Bridge's LINK.e and WETH.e.
     tokens: &[
         TokenId::LinkAvalanche,
         TokenId::WethAvalanche,
@@ -61,24 +57,19 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::XautAvalanche,
     ],
     token_standard: "ERC-20",
-    // About one block a second since Granite made the minimum block delay dynamic.
+    // Since Granite made the minimum block delay dynamic.
     block_millis: 1_000,
-    // A pass per block would be wasteful at this pace.
     watch_floor: Duration::from_secs(6),
-    // A minute of blocks.
     fee_history_blocks: 60,
-    // Nodes take a transaction that tips nothing.
     min_priority_fee_wei: 0,
-    // The most the node's own fee oracle suggests. Tips are burned and only order a
-    // block, and blocks are rarely full, so the few senders who tip whole gwei would
-    // otherwise nearly double every level's fee.
+    // The most the node's fee oracle suggests.
     max_priority_fee_wei: Some(150),
-    // Ten seconds. Execution settles at least five seconds after a block runs, and the
-    // rest covers a public node behind the one that reported the tip.
+    // Execution settles at least five seconds after a block runs. The rest covers a
+    // public node lagging the one that reported the tip.
     confirmations_target: 10,
-    // Every shipped endpoint that serves old logs takes a window this wide.
+    // Every shipped endpoint that serves old logs accepts this width.
     log_window_blocks: 10_000,
-    // The LINK.e deployment, the oldest supported contract.
+    // LINK.e's deployment, the oldest supported contract.
     backfill_floor: 2_749_890,
     has_native_transfer_logs: false,
     has_l1_data_fee: false,

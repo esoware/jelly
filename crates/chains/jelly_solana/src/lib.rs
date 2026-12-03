@@ -1,7 +1,7 @@
 //! Solana mainnet-beta.
 //!
-//! A send is persisted before broadcast and only ever resent as the same signed bytes,
-//! because a rebuild with a fresh blockhash could land alongside the original.
+//! A send is persisted before broadcast and resent only as the same signed bytes, because a
+//! rebuild with a fresh blockhash could land beside the original.
 
 #![deny(clippy::float_arithmetic)]
 mod adapter;

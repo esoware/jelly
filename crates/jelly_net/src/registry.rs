@@ -7,28 +7,19 @@ use crate::defaults::DefaultEndpoints;
 use crate::endpoint::{Endpoint, EndpointOrigin, PlaintextPolicy, UrlRejection, canonicalize};
 use crate::error::NetError;
 
-/// The entries of every chain the network layer serves. The registry reads each chain's
-/// transports from its spec and its curated defaults from its `endpoints.json`.
 pub type ChainEntries = &'static [&'static dyn ChainEntry];
 
 const TARGET: &str = "jelly::net::registry";
 
-/// An endpoint and whether it's enabled.
-///
-/// Whether it's pinned lives only in [`Endpoint::origin`], so the two can't disagree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointStatus {
     pub endpoint: Endpoint,
     pub is_enabled: bool,
 }
 
-/// Merges the curated defaults with the user's overrides, so the pools and the interface
-/// see one list.
 #[derive(Debug)]
 pub struct EndpointRegistry {
     chains: ChainEntries,
-    /// Each chain's curated defaults, parsed once, or why its file is unusable. Nothing is
-    /// fetched at runtime.
     defaults: HashMap<ChainId, Result<DefaultEndpoints, &'static str>>,
     overrides: RwLock<HashMap<ChainId, Vec<EndpointOverride>>>,
 }
@@ -45,7 +36,6 @@ impl EndpointRegistry {
         Self { chains, defaults, overrides: RwLock::default() }
     }
 
-    /// The spec of a chain this registry serves. A chain with no entry has no endpoints.
     fn spec(&self, chain: ChainId) -> Result<&'static ChainSpec, NetError> {
         self.chains
             .iter()
@@ -54,7 +44,6 @@ impl EndpointRegistry {
             .ok_or(NetError::NoEndpoints { chain })
     }
 
-    /// The curated defaults for `chain`, in shipped order, most preferred first.
     pub fn defaults(&self, chain: ChainId) -> Result<&DefaultEndpoints, NetError> {
         match self.defaults.get(&chain) {
             Some(Ok(file)) => Ok(file),
@@ -63,14 +52,11 @@ impl EndpointRegistry {
         }
     }
 
-    /// A stored override keeps its plaintext opt-in but must still name a transport the
-    /// chain uses.
+    /// Stored rows passed the plaintext check when the user added them.
     pub fn parse_stored(&self, chain: ChainId, input: &str) -> Result<Endpoint, NetError> {
         self.parse_for_chain(chain, input, PlaintextPolicy::Allowed)
     }
 
-    /// Reads `input` under the transport [`ChainSpec::transport_for`] picks, which must be
-    /// one the chain uses.
     fn parse_for_chain(
         &self,
         chain: ChainId,
@@ -85,7 +71,6 @@ impl EndpointRegistry {
         Endpoint::parse_with(chain, transport, input, plaintext)
     }
 
-    /// Replaces every chain's overrides with `rows`, skipping any that no longer parse.
     pub fn load_overrides(&self, rows: impl IntoIterator<Item = (ChainId, EndpointOverride)>) {
         let mut by_chain: HashMap<ChainId, Vec<EndpointOverride>> = HashMap::new();
         for (chain, row) in rows {
@@ -96,11 +81,6 @@ impl EndpointRegistry {
         *self.overrides.write() = by_chain;
     }
 
-    /// Every endpoint configured for `chain`, disabled ones included, with overrides
-    /// merged into the curated defaults by canonical URL.
-    ///
-    /// Pinned endpoints come first, then the user's, then the defaults, each group in its
-    /// stored or shipped order. Pools rank by health per request.
     pub fn configured(&self, chain: ChainId) -> Result<Vec<EndpointStatus>, NetError> {
         let overrides = self.overrides.read();
         let rows = overrides.get(&chain).map_or(&[][..], Vec::as_slice);
@@ -143,8 +123,6 @@ impl EndpointRegistry {
         Ok(ordered.into_iter().map(|(_, _, status)| status).collect())
     }
 
-    /// The enabled endpoints for one transport, in configured order. A pool sorts them by
-    /// health itself on every walk.
     pub fn enabled(&self, chain: ChainId, transport: Transport) -> Result<Vec<Endpoint>, NetError> {
         Ok(self
             .configured(chain)?
@@ -154,12 +132,6 @@ impl EndpointRegistry {
             .collect())
     }
 
-    /// Resolves a URL the user typed to the canonical endpoint the pools, the health
-    /// tracker, and the database key on.
-    ///
-    /// An address already in the list keeps its entry's transport. Anything else is read
-    /// as the chain's primary transport, or as the websocket transport when the scheme
-    /// says so, which a chain with no websocket pool refuses.
     pub fn resolve(
         &self,
         chain: ChainId,
@@ -172,14 +144,12 @@ impl EndpointRegistry {
         Ok(self.parse_for_chain(chain, url, plaintext)?.with_origin(EndpointOrigin::User))
     }
 
-    /// The configured endpoint, disabled or not, that any spelling of `url` names.
     pub fn find(&self, chain: ChainId, url: &str) -> Result<Option<Endpoint>, NetError> {
         let wanted = self.spec(chain)?.transport_for(url);
         for row in self.configured(chain)? {
             let transport = row.endpoint.transport();
-            // Canonicalizing under a row's transport replaces the scheme with that
-            // transport's own, so a websocket address would match the same host's HTTP row
-            // and the reverse. The scheme the user typed decides which they meant.
+            // Canonicalizing under a row's transport rewrites the scheme, so `wss://host`
+            // would match `https://host`. The typed scheme picks the transport.
             if (transport == Transport::WsJsonrpc) != (wanted == Transport::WsJsonrpc) {
                 continue;
             }
@@ -192,8 +162,6 @@ impl EndpointRegistry {
         Ok(None)
     }
 
-    /// A stored row that no longer parses is logged and skipped, so it can't keep the
-    /// rest from loading. The app's database loader also deletes it.
     fn is_usable(&self, chain: ChainId, row: &EndpointOverride) -> bool {
         let Err(error) = self.parse_stored(chain, &row.url) else {
             return true;

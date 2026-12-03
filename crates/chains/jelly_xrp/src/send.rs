@@ -10,8 +10,6 @@ use crate::payload::{Payment, SendKind};
 use crate::state::States;
 use crate::watched::Watched;
 
-// A payment is built on the node's view of the sender, so that view must be recent. The
-// lead allows for a local clock running slightly behind the network.
 const MAX_NODE_LAG_SECONDS: i64 = 120;
 const MAX_NODE_LEAD_SECONDS: i64 = 60;
 
@@ -24,18 +22,12 @@ pub(crate) struct Inputs<'a> {
     pub(crate) watched: &'a [Watched],
 }
 
-/// A payment resolved against the validated ledger.
 pub(crate) struct Resolved {
-    /// The id of the address the payment sends from.
     pub(crate) source_id: i64,
     pub(crate) payment: Payment,
-    /// What the normal level would pay, or `None` when the network asks more than a
-    /// level may pay.
     pub(crate) normal_fee_drops: Option<u64>,
 }
 
-/// The fee `selection` names in drops, or `None` for a level, which pays the network's
-/// own. Another chain's custom fee is refused rather than ignored.
 fn chosen_fee_drops(selection: &FeeSelection) -> Result<Option<u64>, XrpError> {
     match *selection {
         FeeSelection::Level { .. } => Ok(None),
@@ -48,8 +40,6 @@ fn chosen_fee_drops(selection: &FeeSelection) -> Result<Option<u64>, XrpError> {
     }
 }
 
-/// What a payment pays. A level pays the cost of the open ledger, and a custom fee has
-/// to be enough to be queued for a later one.
 const fn payment_fee_drops(
     network: NetworkFee,
     chosen_drops: Option<u64>,
@@ -67,8 +57,6 @@ const fn payment_fee_drops(
     }
 }
 
-/// The payment `request` asks for, built on the validated ledger. Quotes and builds share
-/// it, so the user approves the numbers the payment is built with.
 pub(crate) async fn resolve(
     inputs: &Inputs<'_>,
     request: &TxRequest,
@@ -172,9 +160,6 @@ pub(crate) async fn resolve(
     Ok(Resolved { source_id, payment, normal_fee_drops })
 }
 
-/// The transaction type `request` asks for. A deletion pays out everything the account
-/// holds, so it takes no other amount, and pays the owner reserve as its fee, so it
-/// takes no other fee.
 fn send_kind(request: &TxRequest) -> Result<SendKind, XrpError> {
     if !request.should_delete_account {
         return Ok(SendKind::Payment);
@@ -192,8 +177,6 @@ fn send_kind(request: &TxRequest) -> Result<SendKind, XrpError> {
     Ok(SendKind::AccountDelete)
 }
 
-/// Refuses what the recipient's account would refuse: a payment without the tag it
-/// requires, or one it hasn't authorized deposits from.
 async fn check_recipient(
     client: &XrpClient,
     from: &str,
@@ -214,8 +197,7 @@ async fn check_recipient(
     Ok(())
 }
 
-/// Refuses a deletion rippled would apply only to charge its fee, which for an
-/// `AccountDelete` is the whole owner reserve.
+/// A failed `AccountDelete` still charges its fee, the whole owner reserve.
 async fn check_deletable(
     client: &XrpClient,
     from: &str,

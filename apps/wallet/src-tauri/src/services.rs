@@ -29,8 +29,6 @@ pub struct ShellConfig {
     pub prices: PriceFeedConfig,
 }
 
-/// Lets startup tests inject the clock and credential store. An offline test also asks the
-/// price feed in [`ShellConfig`] for no tickers.
 #[derive(Debug, Clone)]
 pub struct ShellDeps {
     pub data_dir: PathBuf,
@@ -46,22 +44,18 @@ impl ShellDeps {
 }
 
 pub struct Services {
-    /// Taken at shutdown, since the engine checkpoints the write-ahead log only from its
-    /// last handle.
+    /// Taken at shutdown, since the engine checkpoints the WAL only from its last handle.
     engine: Mutex<Option<WalletEngine>>,
     network: Arc<Network>,
     proxy_write: AsyncMutex<()>,
-    /// Held from a reload's read of the endpoint table to its write to the registry, so a
-    /// reload that read before an edit can't land after the edit's own reload.
+    /// Held from a reload's table read to its registry write, so a stale reload can't land
+    /// after a newer one.
     endpoint_reload: AsyncMutex<()>,
     prices: PriceFeed,
     price_history: PriceHistoryFeed,
     price_charts: PriceCharts,
     price_feed_switch: watch::Sender<bool>,
-    /// Set when startup replaced the database, so the frontend can tell that from a first
-    /// run.
     rebuilt: Option<DatabaseRebuilt>,
-    /// Canceled and drained before engine shutdown.
     tasks: TaskTracker,
     cancel: CancellationToken,
 }
@@ -76,8 +70,8 @@ impl fmt::Debug for Services {
 }
 
 impl Services {
-    /// The order is fixed: the engine takes the factory, the network takes the engine's
-    /// stored TLS pins, and only then can the factory take the network.
+    /// The engine takes the factory, the network takes the engine's TLS pins, and only then
+    /// can the factory take the network.
     pub async fn start(config: ShellConfig, deps: ShellDeps) -> Result<Arc<Self>, StartFailure> {
         let clock = Arc::clone(&deps.clock);
         let adapters = Arc::new(AdapterFactory::new());
@@ -119,9 +113,8 @@ impl Services {
             Ok::<_, StartupError>((settings, network))
         }
         .await;
-        // Shut the engine down instead of dropping it. A dropped engine skips locking and
-        // leaves the checkpoint to SQLite's own close, which never runs while another
-        // connection is open.
+        // Shut the engine down rather than drop it. SQLite's own close never checkpoints while
+        // another connection is open.
         let (settings, network) = match wired {
             Ok(wired) => wired,
             Err(error) => {
@@ -161,7 +154,6 @@ impl Services {
         self.rebuilt.as_ref()
     }
 
-    /// Unavailable after shutdown takes the engine handle.
     pub fn engine(&self) -> Result<WalletEngine, IpcError> {
         self.engine.lock().clone().ok_or_else(|| IpcError::internal("Jelly is shutting down."))
     }
@@ -178,7 +170,6 @@ impl Services {
         &self.price_history
     }
 
-    /// Refused while prices are off, so nothing reaches the provider then.
     pub(crate) async fn price_chart(
         &self,
         asset: AssetId,
@@ -193,22 +184,19 @@ impl Services {
         })
     }
 
-    /// Saves the setting and pauses or resumes polling without stopping the feed task.
     pub(crate) async fn set_price_feed_enabled(&self, is_enabled: bool) -> Result<(), IpcError> {
         self.engine()?.set_price_feed_enabled(is_enabled).await?;
         self.price_feed_switch.send_replace(is_enabled);
         Ok(())
     }
 
-    /// Saves the setting and reprices from the rates already held, without a request.
     pub(crate) async fn set_fiat_currency(&self, currency: FiatCurrency) -> Result<(), IpcError> {
         self.engine()?.set_fiat_currency(currency).await?;
         self.prices.set_currency(currency);
         Ok(())
     }
 
-    /// Validates without changing egress, saves the setting, then publishes the prepared
-    /// route. The price feed follows it even while locked.
+    /// The price feed follows the route even while locked.
     pub async fn set_proxy(&self, proxy: Option<ProxySetting>) -> Result<(), IpcError> {
         let _writing = self.proxy_write.lock().await;
         let prepared =
@@ -218,8 +206,6 @@ impl Services {
         Ok(())
     }
 
-    /// Reloads the registry, which the endpoint list reads too, then asks for an adapter
-    /// rebuild.
     pub async fn endpoints_changed(&self) -> Result<(), IpcError> {
         let engine = self.engine()?;
         let _reloading = self.endpoint_reload.lock().await;
@@ -228,14 +214,11 @@ impl Services {
         Ok(())
     }
 
-    /// Registers a shell task that shutdown drops at whatever await it's parked on.
+    /// Shutdown drops the task at whatever await it's parked on.
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         self.tasks.spawn(self.cancel.clone().run_until_cancelled_owned(task));
     }
 
-    /// Drains shell tasks and persists endpoint health, then shuts the engine down, which
-    /// locks the wallet, wipes session keys, stops the pin writer, and checkpoints the
-    /// database.
     pub async fn shutdown(&self) {
         self.cancel.cancel();
         self.tasks.close();
@@ -257,7 +240,6 @@ fn unreadable(source: CoreError) -> StartupError {
     StartupError::Failed { context: "reading the wallet database", source: Box::new(source) }
 }
 
-/// Logs the redacted proxy error and returns fixed copy.
 pub(crate) fn proxy_refused(error: &NetError) -> IpcError {
     tracing::warn!(target: TARGET, %error, "the outbound route was refused");
     IpcError::invalid_input("That proxy address cannot be used.")

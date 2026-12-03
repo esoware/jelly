@@ -173,8 +173,8 @@ async fn a_first_attempt_asks_the_node_to_simulate_it() {
     assert!(!call.contains("maxRetries"), "the node keeps forwarding: {}", call.params);
 }
 
-/// The caller is told the send failed, so the bytes must never leave afterward,
-/// or a second payment the user makes in its place lands beside it.
+/// The caller was told the send failed, so a payment the user makes in its place would land
+/// beside it.
 #[tokio::test]
 async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
     let node = FakeNode::new();
@@ -222,8 +222,7 @@ mod overlapping_pass {
         "message":"Transaction simulation failed: Blockhash not found",
         "data":{"err":"BlockhashNotFound","logs":[]}}}"#;
 
-    /// Holds a send's first attempt until released and then refuses it, so a sync
-    /// pass can run while that attempt is in flight. Every other call, a resend
+    /// Holds a send's first attempt until released, then refuses it. Every other call, a resend
     /// included, reaches the scripted node.
     #[derive(Debug)]
     struct SlowRefusal {
@@ -254,10 +253,6 @@ mod overlapping_pass {
         }
     }
 
-    /// A pass that overlaps a first attempt resends its bytes without preflight.
-    ///
-    /// The send is marked sent before its first attempt leaves, so a refusal of
-    /// that attempt says nothing about whether the resent bytes were forwarded.
     #[tokio::test]
     async fn a_refused_first_attempt_never_drops_a_send_an_overlapping_pass_forwarded() {
         let node = FakeNode::new();

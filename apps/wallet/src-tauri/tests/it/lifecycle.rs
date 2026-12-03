@@ -1,6 +1,3 @@
-//! Exercises real startup and shutdown with the price feed asking for nothing, to avoid
-//! network access.
-
 use std::fs;
 use std::io::ErrorKind;
 use std::net::TcpListener;
@@ -40,8 +37,8 @@ async fn a_command_refuses_with_the_startup_failure_rather_than_a_reason_of_its_
     assert_eq!(refused.code, ErrorCode::Keychain.into(), "a command answers the startup failure");
 }
 
-/// The paused clock can't run the command's wait out while startup works on the blocking
-/// pool, however slow the machine.
+/// A blocking-pool call holds the paused clock, so the wait can't time out however slow the
+/// machine.
 #[tokio::test(start_paused = true)]
 async fn a_command_waits_for_startup_instead_of_refusing() {
     let directory = tempfile::tempdir().unwrap();
@@ -84,10 +81,7 @@ async fn a_replaced_database_reaches_the_startup_status() {
     services.shutdown().await;
 }
 
-/// The start that replaces a damaged database then stops at the stored proxy.
-///
-/// The proxy lives in the settings file and survives the replacement. The user repairs it
-/// and reopens Jelly, as the repair screen asks.
+/// The proxy lives in the settings file, so it survives the database replacement.
 #[tokio::test]
 async fn a_database_replaced_by_a_start_that_then_fails_is_still_reported() {
     let directory = tempfile::tempdir().unwrap();
@@ -150,8 +144,6 @@ fn the_shipped_price_feed_asks_for_at_least_one_ticker() {
     );
 }
 
-/// The price feed runs while locked. It must follow proxy changes without waiting for an
-/// adapter rebuild.
 #[tokio::test]
 async fn a_new_route_reaches_the_shared_client_with_no_wallet_open() {
     let directory = tempfile::tempdir().unwrap();
@@ -169,7 +161,7 @@ async fn a_new_route_reaches_the_shared_client_with_no_wallet_open() {
     services.shutdown().await;
 }
 
-/// A proxy the client refuses is never saved, or the next startup would fail on it.
+/// Saving it would fail the next startup.
 #[tokio::test]
 async fn a_route_the_client_refuses_is_never_stored() {
     let directory = tempfile::tempdir().unwrap();
@@ -184,11 +176,8 @@ async fn a_route_the_client_refuses_is_never_stored() {
     services.shutdown().await;
 }
 
-/// A second shell keeps the file open throughout.
-///
-/// `SQLite` checkpoints by itself when the last connection closes, which would hide an
-/// engine that was dropped rather than shut down. With another connection open, only an
-/// explicit checkpoint empties the log.
+/// A second shell keeps the file open, since `SQLite` checkpoints on its own when the last
+/// connection closes and would hide a dropped engine.
 #[tokio::test]
 async fn a_startup_failure_after_the_engine_opened_still_checkpoints_the_database() {
     let directory = tempfile::tempdir().unwrap();
@@ -211,8 +200,7 @@ async fn a_startup_failure_after_the_engine_opened_still_checkpoints_the_databas
     running.shutdown().await;
 }
 
-/// An open wallet starts syncing at once, so its traffic goes to a local proxy that never
-/// answers rather than to the shipped nodes.
+/// An open wallet syncs at once, so its traffic goes to a local proxy that never answers.
 #[tokio::test]
 async fn shutting_down_takes_the_engine_and_checkpoints_the_database() {
     let directory = tempfile::tempdir().unwrap();
@@ -240,7 +228,7 @@ async fn shutting_down_takes_the_engine_and_checkpoints_the_database() {
 
     let refused = services.engine().expect_err("the handle was taken at shutdown");
     assert_eq!(refused.code, ErrorCode::Internal.into());
-    // The network and the factory outlive the engine, and still the database closed.
+    // The network and factory outlive the engine, yet the database still closed.
     let log = directory.path().join("jelly.sqlite-wal");
     assert_eq!(fs::metadata(log).map_or(0, |found| found.len()), 0);
 }

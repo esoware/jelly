@@ -17,14 +17,11 @@ use crate::common::{
 const RECIPIENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 const CHAIN: ChainId = ChainId::Bitcoin;
 
-/// Just past the time an authorization stays submittable.
 const PAST_EXPIRY: Duration = test_util::PENDING_TTL.saturating_add(Duration::from_secs(1));
 
-/// A wallet with one address on a chain that has an adapter, and the address's id.
-///
-/// The address is added only once the unlock's first pass has finished. A pass still
-/// running could otherwise hand the fake the watch set between two builds and change
-/// the sender its previews name.
+/// Adds the address only after the unlock's first pass finishes. A pass still running
+/// could hand the fake a new watch set between two builds and change the sender its
+/// previews name.
 async fn ready() -> (Harness, i64) {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
@@ -35,20 +32,18 @@ async fn ready() -> (Harness, i64) {
     (harness, added.id)
 }
 
-/// Runs a pass, which hands the adapter every address the wallet now holds, so a
-/// preview names them.
+/// The fake resolves sources from the last watch set, so a pass must hand it new
+/// addresses.
 async fn watched(harness: &Harness) {
     let passes = test_util::sync_passes(&harness.engine, CHAIN);
     harness.engine.sync_now(Some(CHAIN)).await.expect("the chain syncs");
     test_util::wait_for_pass(&harness.engine, CHAIN, passes).await;
 }
 
-/// A digest the engine never issued, `byte` repeated, as the interface's echo arrives.
 fn forged(byte: &str) -> PreviewDigest {
     serde_json::from_value(byte.repeat(PreviewDigest::LEN).into()).expect("a lowercase hex digest")
 }
 
-/// A UTXO fee rate in sat/vB, which the fake adapter accepts.
 fn rate(sat_per_vb: &str) -> FeeSelection {
     FeeSelection::Rate { rate: String::from(sat_per_vb) }
 }
@@ -215,8 +210,6 @@ async fn the_same_request_previews_to_the_same_digest() {
     assert_ne!(first.preview_digest, third.preview_digest);
 }
 
-/// The fake's signer refuses any preview but the one it built, so the warning the engine
-/// adds can't reach it.
 #[tokio::test]
 async fn a_fee_above_the_chains_limit_is_warned_about_and_still_signs() {
     let (harness, from) = ready().await;
@@ -335,13 +328,11 @@ async fn a_store_failure_after_a_broadcast_is_not_an_error() {
 
     harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await.unwrap();
     assert_eq!(harness.builder.state(CHAIN).broadcast_count(), 1);
-    // Any announcement is published before `submit_tx` returns, so an empty drain
-    // here is the whole assertion.
+    // Any announcement is published before `submit_tx` returns, so an empty drain is
+    // enough.
     assert!(detected_so_far(&mut events).is_empty(), "a row that was never written was announced");
 }
 
-/// The engine reads the clock for the sent record before it broadcasts, since nothing
-/// after the broadcast may fail the send.
 #[tokio::test]
 async fn a_clock_failure_after_a_broadcast_still_reports_the_payment_as_sent() {
     let (harness, from) = ready().await;
@@ -491,8 +482,6 @@ async fn a_cancel_of_an_unknown_transaction_is_not_found() {
     );
 }
 
-/// A replaced send never ran, so it moved nothing and paid nothing, and the
-/// history says it was replaced rather than that it failed.
 #[tokio::test]
 async fn a_send_another_transaction_replaced_is_listed_as_replaced_with_nothing_paid() {
     let (harness, from) = ready().await;
@@ -586,7 +575,6 @@ async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
         .await
         .unwrap();
 
-    // The next pass finds the same transaction arriving at the receiving address.
     let mut events = harness.engine.subscribe();
     let arrival = TxRecord::builder(
         AssetId::Native(CHAIN),

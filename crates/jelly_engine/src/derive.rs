@@ -8,7 +8,6 @@ use jelly_vault::EntryId;
 use crate::error::blocking;
 use crate::session::Session;
 
-/// The address a row's key produces.
 pub(crate) fn expected_address(session: &Session, row: &AddressRow) -> Result<String, CoreError> {
     let entry = session.entry(row.chain);
     let spec = entry.spec();
@@ -38,8 +37,8 @@ fn verify_row(session: &Session, row: &AddressRow) -> Result<(), CoreError> {
     }
 }
 
-/// Verifies a whole list on the blocking pool. One row takes microseconds, but a
-/// wallet's worth is milliseconds of key derivation.
+/// A wallet's worth of rows is milliseconds of key derivation, too long for a runtime
+/// worker.
 pub(crate) async fn verify_rows(
     session: Arc<Session>,
     rows: Vec<AddressRow>,
@@ -56,7 +55,6 @@ pub(crate) async fn verify_rows(
     .await
 }
 
-/// The signing key behind a row.
 pub(crate) fn resolve_key(session: &Session, row: &AddressRow) -> Result<KeyMaterial, CoreError> {
     match row.source {
         KeySource::Derived { ref path } => {

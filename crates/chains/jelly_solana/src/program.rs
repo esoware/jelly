@@ -1,9 +1,3 @@
-//! Reads a compiled message back for the preview, one row per instruction.
-//!
-//! Instruction data is decoded by the programs' interface crates, so a row names
-//! an instruction only when its bytes decode as one. Anything else is shown with
-//! its raw bytes.
-
 use borsh::BorshDeserialize as _;
 use jelly_core::Amount;
 use solana_compute_budget_interface::{ComputeBudgetInstruction, ID as COMPUTE_BUDGET_PROGRAM};
@@ -22,7 +16,6 @@ use spl_token_interface::instruction::TokenInstruction;
 
 use crate::preview::lamports_text;
 
-/// One line of a decoded preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DecodedInstruction {
     pub(crate) index: usize,
@@ -30,9 +23,7 @@ pub(crate) struct DecodedInstruction {
     pub(crate) summary: String,
 }
 
-/// Decodes the compiled message rather than the caller's intent, so the user
-/// reads what gets signed. An unrecognized instruction is reported, never
-/// dropped.
+/// Decodes the compiled message rather than the intent, so the user reads what gets signed.
 pub(crate) fn decode_message(message: &v0::Message) -> Vec<DecodedInstruction> {
     message
         .instructions
@@ -76,7 +67,7 @@ fn account(accounts: &[String], index: usize) -> &str {
     accounts.get(index).map_or("unknown", String::as_str)
 }
 
-/// Trailing bytes are ignored, as the system program ignores them.
+/// Ignores trailing bytes, as the system program does.
 fn decode_system(data: &[u8], accounts: &[String]) -> String {
     match wincode::deserialize::<SystemInstruction>(data) {
         Ok(SystemInstruction::Transfer { lamports }) => format!(
@@ -92,7 +83,7 @@ fn decode_system(data: &[u8], accounts: &[String]) -> String {
     }
 }
 
-/// Trailing bytes are ignored, as the token program ignores them.
+/// Ignores trailing bytes, as the token program does.
 fn decode_token(data: &[u8], accounts: &[String]) -> String {
     match TokenInstruction::unpack(data) {
         Ok(TokenInstruction::TransferChecked { amount, decimals }) => {
@@ -115,8 +106,8 @@ fn decode_token(data: &[u8], accounts: &[String]) -> String {
     }
 }
 
-/// Token-2022 shares the classic layout, so anything but its fee-carrying
-/// transfer reads as a classic instruction.
+/// Token-2022 shares the classic layout, so anything but its fee-carrying transfer reads
+/// as a classic instruction.
 fn decode_token_2022(data: &[u8], accounts: &[String]) -> String {
     if Token2022Instruction::unpack(data) == Ok(Token2022Instruction::TransferFeeExtension)
         && let Ok(TransferFeeInstruction::TransferCheckedWithFee { amount, decimals, fee }) =
@@ -136,7 +127,7 @@ fn decode_token_2022(data: &[u8], accounts: &[String]) -> String {
     decode_token(data, accounts)
 }
 
-/// A trailing byte is unreadable, because the program refuses one.
+/// A trailing byte reads as unreadable, because the program refuses one.
 fn decode_associated_token(data: &[u8], accounts: &[String]) -> String {
     // Empty data is the original encoding of Create.
     let instruction = if data.is_empty() {
@@ -164,7 +155,7 @@ fn decode_associated_token(data: &[u8], accounts: &[String]) -> String {
     }
 }
 
-/// Trailing bytes are ignored, as the runtime ignores them.
+/// Ignores trailing bytes, as the runtime does.
 fn decode_compute_budget(data: &[u8]) -> String {
     let mut rest = data;
     match ComputeBudgetInstruction::deserialize(&mut rest) {
@@ -331,9 +322,6 @@ mod tests {
         );
     }
 
-    /// Each reader is as lenient about trailing bytes as the program it stands
-    /// for, so a row never names an instruction the program would refuse, nor
-    /// hides one it would run.
     #[test]
     fn trailing_bytes_are_read_the_way_each_program_reads_them() {
         assert_eq!(

@@ -1,9 +1,3 @@
-//! The flows the sat-scale suites run, at Dogecoin's own scale.
-//!
-//! A koinu is worth so little that the floors are three orders of magnitude higher.
-//! The dust rule is a fixed value, headers are merge-mined, the one fee level is the
-//! recommended rate, and a coinbase output waits 240 blocks.
-
 use std::slice::from_ref;
 
 use bitcoin::transaction::Version;
@@ -19,14 +13,10 @@ use crate::common::{
     header_vector, payload, quoted, sats, synced, watched,
 };
 
-/// Ten DOGE.
 const FUNDING_KOINU: u64 = 1_000_000_000;
-/// One DOGE.
 const PAYMENT_KOINU: u64 = 100_000_000;
-/// The soft dust limit, 0.01 DOGE.
 const DUST_KOINU: u64 = 1_000_000;
-/// What a one-input, two-output P2PKH spend of 226 bytes pays at the recommended
-/// 1000 koinu per byte.
+/// A 226-byte one-input, two-output P2PKH spend at the recommended 1000 koinu per byte.
 const FEE_KOINU: u64 = 226_000;
 
 const KIND: ScriptKind = ScriptKind::P2pkh;
@@ -54,8 +44,8 @@ async fn a_wallet_syncs_through_merge_mined_headers() {
     assert_eq!(record.timestamp, Some(1_702_188_235), "the time the merge-mined header carries");
 }
 
-/// Dogecoin Core's wallet pays the recommended 0.01 DOGE/kB, and the servers'
-/// estimators are never asked, because they swing by two orders of magnitude.
+/// Dogecoin servers' estimators swing by two orders of magnitude, so they're never
+/// asked.
 #[tokio::test]
 async fn the_normal_level_pays_the_recommended_rate_without_asking_a_server() {
     let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
@@ -86,9 +76,6 @@ async fn the_normal_level_pays_the_recommended_rate_without_asking_a_server() {
     assert_eq!(detail("Size"), Some("226 bytes"));
 }
 
-/// A node relays down to a tenth of the recommended rate and miners include from
-/// the recommended rate, so anything between is relayed but slow, and anything
-/// below is refused before it's built.
 #[tokio::test]
 async fn a_rate_below_the_recommendation_is_slow_and_below_the_relay_floor_is_refused() {
     let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
@@ -116,9 +103,7 @@ async fn a_rate_below_the_recommendation_is_slow_and_below_the_relay_floor_is_re
     assert!(error.to_string().contains("koinu/B"), "{error}");
 }
 
-/// Below 0.01 DOGE a node charges another 0.01 DOGE per output, so the reference
-/// wallet never writes one. A payment that small is refused, and change that small
-/// goes to the fee.
+/// Below 0.01 DOGE a node charges another 0.01 DOGE per output.
 #[tokio::test]
 async fn an_output_below_the_soft_dust_limit_is_never_written() {
     let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
@@ -134,7 +119,6 @@ async fn an_output_below_the_soft_dust_limit_is_never_written() {
         .await
         .expect("exactly the soft dust limit");
 
-    // Leave half the dust limit as change, which no node would take for free.
     let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
     let almost_all = FUNDING_KOINU - FEE_KOINU - DUST_KOINU / 2;
     let unsigned = harness
@@ -156,8 +140,6 @@ async fn an_output_below_the_soft_dust_limit_is_never_written() {
     );
 }
 
-/// Dogecoin Core relays BIP-125 replacements by default, so a stuck payment can be
-/// bumped, and the replacement keeps paying the same recipient.
 #[tokio::test]
 async fn a_dogecoin_payment_can_be_replaced_at_a_higher_rate() {
     let (harness, wallet) = synced(Setup::on(&DOGECOIN), KIND, &[FUNDING_KOINU]).await;
@@ -185,11 +167,9 @@ async fn a_dogecoin_payment_can_be_replaced_at_a_higher_rate() {
     assert_eq!(replacement.preview.amount, sats(PAYMENT_KOINU));
     assert!(after.fee > before.fee);
     assert!(after.tx.output.get(CHANGE_VOUT as usize).is_some());
-    // A replacement at the normal level pays the recommended rate, which miners include.
     assert!(after.fee >= sats(FEE_KOINU), "{}", after.fee);
 }
 
-/// A coinbase output waits 240 blocks on Dogecoin, not Bitcoin's hundred.
 #[tokio::test]
 async fn a_coinbase_output_waits_two_hundred_forty_blocks() {
     for (confirmations, is_spendable) in [(150u32, false), (239, false), (240, true)] {

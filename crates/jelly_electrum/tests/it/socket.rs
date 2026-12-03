@@ -30,8 +30,6 @@ mod framing {
     #[tokio::test]
     async fn a_line_that_arrives_in_pieces_still_decodes() {
         let fake = FakeElectrum::new();
-        // Eight bytes at a time in both directions, so no read ever sees a whole
-        // line.
         fake.set_pipe_capacity(8);
         fake.always(Method::FeeHistogram, histogram());
         let client = fake.client().await.expect("the fake negotiates");
@@ -72,8 +70,6 @@ mod framing {
             "{error}"
         );
 
-        // The socket is gone, so the next call opens another one rather than
-        // failing forever.
         assert_eq!(client.fee_histogram().await.expect("a histogram").len(), histogram_buckets());
         assert_eq!(fake.sockets_opened(), 2);
     }
@@ -104,7 +100,6 @@ mod lifecycle {
 
         let error = client.fee_histogram().await.expect_err("the request times out");
         assert!(matches!(error, ElectrumError::Timeout { .. }), "{error}");
-        // The timeout retired the silent socket, so the next call dials a fresh one.
         assert_eq!(client.fee_histogram().await.expect("a histogram").len(), histogram_buckets());
         assert_eq!(fake.sockets_opened(), 2);
     }
@@ -168,8 +163,7 @@ mod lifecycle {
 mod batching {
     use super::*;
 
-    /// `ElectrumX`'s default `MAX_SEND` for a coin that isn't merge-mined, the largest
-    /// response aiorpcx will send.
+    /// `ElectrumX`'s default for a coin that isn't merge-mined.
     const ELECTRUMX_MAX_SEND: usize = 1_000_000;
 
     #[tokio::test]
@@ -208,11 +202,6 @@ mod batching {
         assert!(matches!(error, ElectrumError::Rpc { code: -32600, .. }), "{error}");
     }
 
-    /// `electrum.blockstream.info`, a shipped Bitcoin endpoint running Blockstream's
-    /// electrs, drops the socket on a batch of more than 20.
-    ///
-    /// The fake answers at most 20 per batch, and a sync pass asks for every watched
-    /// script's history in one call.
     #[tokio::test]
     async fn a_large_request_fits_the_batch_a_shipped_server_accepts() {
         let fake = FakeElectrum::new();
@@ -232,19 +221,15 @@ mod batching {
         let client = fake.client().await.expect("the fake negotiates");
         client.verify_identity().await.expect("the socket is proved");
         fake.forget_calls();
-        // Twenty results per answer, so a single unsplit batch of forty-five
-        // would come back short and be refused.
         fake.always(Method::BlockHeader, Answer::Each(vec![quoted(&header_hex(0)); 20]));
 
-        // Non-consecutive heights, so the linkage check has nothing to say.
+        // Non-consecutive heights skip the linkage check.
         let heights: Vec<u32> = (0..90).step_by(2).collect();
         let headers = client.block_headers(&heights).await.expect("forty-five headers");
         assert_eq!(headers.len(), 45);
         assert_eq!(fake.calls_to(Method::BlockHeader).len(), 45);
     }
 
-    /// About thirty kilobytes, the size of a large consolidation, and different for
-    /// every `seed`.
     fn bulky_tx(seed: u8) -> Transaction {
         Transaction {
             version: Version::TWO,

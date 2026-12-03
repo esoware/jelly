@@ -17,7 +17,7 @@ use super::common::{
     watched,
 };
 
-/// Matches the pause `PooledNode` takes before every read.
+/// Matches `PooledNode`'s pause before each read.
 const READ_PACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]

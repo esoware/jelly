@@ -32,7 +32,6 @@ fn a_label_keeps_the_host_and_drops_everything_else() {
     }
 }
 
-/// TRON sends its API key as a header, so a request printed in a log must not carry it.
 #[test]
 fn a_request_names_its_headers_and_never_their_values() {
     let headers = [("TRON-PRO-API-KEY", SECRET)];

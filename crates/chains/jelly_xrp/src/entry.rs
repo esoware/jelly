@@ -22,8 +22,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     fee_rate_unit: None,
     fee_levels: &[FeeLevel::Normal],
     custom_fee: Some(CustomFee::Total),
-    // About $2. A payment's fee is capped at 0.1 XRP, so only an account deletion, which pays
-    // the owner reserve, could reach it.
+    // About $2. Only an account deletion, which pays the owner reserve, can reach it.
     high_fee: Amount::from_base_units(1_500_000),
     can_pin_nonce: false,
     can_carry_data: false,
@@ -60,8 +59,7 @@ impl ChainEntry for XrpEntry {
     }
 
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        // The codec reads an `xrpl:` request itself, because the destination tag it can
-        // carry decides who the payment reaches.
+        // The default would drop the destination tag an `xrpl:` request carries.
         CODEC.validate(value)
     }
 

@@ -1,9 +1,5 @@
-//! Per-address scan progress and pending sends, held in one map but persisted as
-//! separate blobs, so a scan write can't overwrite a concurrent send.
-//!
-//! `persist_scan` commits with the scanned rows, and `persist_sends` is durable before
-//! a broadcast. An async mutex serializes send writes. Scan writes are already
-//! single-flight.
+//! Scans and sends persist as separate blobs, so a scan write can't overwrite a concurrent
+//! send. Only send writes take the async mutex, since scan writes are already single-flight.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -21,37 +17,26 @@ use crate::pending::Tracked;
 use crate::token::SolanaToken;
 
 const TARGET: &str = "jelly::solana::state";
-
-/// Where the signature walks' cursors are stored.
 const SCAN_STREAM: ScanStream = ScanStream::SolanaSignatures;
-
-/// Where the sends that haven't settled yet are stored.
 const SENDS_SLOT: ReservationSlot = ReservationSlot::SolanaSends;
-
 const SCAN_VERSION: u8 = 1;
 const SENDS_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AddressState {
-    /// The owner's own signature walk.
     scan: SignatureCursor,
-    /// The walk of each carried token's associated account, keyed by the token's
-    /// asset key.
     token_scans: BTreeMap<String, SignatureCursor>,
     pending: Vec<Tracked>,
-    /// The first attempts still out, by signature. Never persisted, because no attempt
-    /// outlives the process.
     first_attempts: BTreeMap<String, FirstAttempts>,
     is_scan_dirty: bool,
     is_sends_dirty: bool,
 }
 
-/// The first attempts at one signature that haven't answered yet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct FirstAttempts {
     outstanding: usize,
-    /// True once one began while another was out, after which no single refusal
-    /// says the bytes never left.
+    /// Set once one began while another was out. No single refusal then proves the bytes never
+    /// left.
     is_overlapped: bool,
 }
 
@@ -79,9 +64,8 @@ impl ScanWire {
 }
 
 impl SendsWire {
-    /// Only sends handed to an endpoint are written, because a signed but unbroadcast
-    /// build means nothing after a restart. `sending` is written as sent before it's
-    /// marked so.
+    /// Writes only sends handed to an endpoint, since an unbroadcast build means nothing after a
+    /// restart. `sending` is written as sent before memory marks it.
     fn encode(pending: &[Tracked], sending: Option<&str>) -> Vec<u8> {
         let pending = pending
             .iter()
@@ -102,8 +86,7 @@ impl SendsWire {
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     map: Mutex<BTreeMap<i64, AddressState>>,
-    /// Held across composing the send blob and writing it, so two writers can't land
-    /// out of order.
+    /// Held from composing the send blob through writing it, so writes can't land out of order.
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
 }
@@ -125,9 +108,8 @@ impl States {
         Ok(())
     }
 
-    /// Reloads the scan cursors of every address in `address_ids`, so history whose
-    /// events were dropped is walked again. Sends are loaded only for addresses not
-    /// already held, so the sends and attempts in memory are kept.
+    /// Reloads every scan cursor, so history whose events were dropped is walked again. Sends
+    /// load only for addresses not already held, keeping the ones in memory.
     pub(crate) async fn load(&self, address_ids: &[i64]) -> Result<(), SolanaError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
@@ -194,8 +176,6 @@ impl States {
         Ok(())
     }
 
-    /// The cursor of the owner's own walk when `token` is `None`, else of that
-    /// token's associated account.
     pub(crate) fn scan(&self, address_id: i64, token: Option<SolanaToken>) -> SignatureCursor {
         let map = self.map.lock();
         let Some(state) = map.get(&address_id) else { return SignatureCursor::default() };
@@ -222,17 +202,13 @@ impl States {
         }
     }
 
-    /// True once the owner's history and every carried token account's history
-    /// have each been read at least once.
     pub(crate) fn is_complete(&self, address_id: i64) -> bool {
         self.scan(address_id, None).is_complete()
             && SolanaToken::all().all(|token| self.scan(address_id, Some(token)).is_complete())
     }
 
-    /// The sends a pass may act on, in address order for determinism.
-    ///
-    /// A send whose first attempt is still out is left to that attempt, because a
-    /// resend meanwhile would make that attempt's refusal meaningless.
+    /// Skips a send whose first attempt is still out, since a resend would make that attempt's
+    /// refusal meaningless.
     pub(crate) fn pending(&self) -> Vec<Tracked> {
         self.map
             .lock()
@@ -251,8 +227,7 @@ impl States {
         self.map.lock().values().map(|state| state.pending.len()).sum()
     }
 
-    /// Records a send, replacing any earlier entry for the same signature but
-    /// keeping its sent mark, so re-signing never undoes a durable record.
+    /// Keeps an earlier entry's sent mark, so re-signing never undoes a durable record.
     pub(crate) fn track(&self, mut entry: Tracked) {
         let mut map = self.map.lock();
         let state = map.entry(entry.address_id).or_default();
@@ -263,12 +238,8 @@ impl States {
         state.pending.push(entry);
     }
 
-    /// Writes a send as handed to an endpoint, then marks it so in memory, and returns
-    /// its address.
-    ///
-    /// The mark follows a successful write, so a send whose record failed is never
-    /// followed up or resent. It's made before the write lock is released, so no later
-    /// writer composes a blob without it.
+    /// Marks memory only after the write succeeds, so a send whose record failed is never
+    /// resent. The mark lands before the write lock drops, so no later blob leaves it out.
     pub(crate) async fn mark_sent(&self, signature: &str) -> Result<Option<i64>, SolanaError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
@@ -293,10 +264,6 @@ impl States {
         Ok(Some(address_id))
     }
 
-    /// Marks a first attempt at `signature` as out until the returned guard drops.
-    ///
-    /// The guard knows whether the bytes may already have left another way, through an
-    /// earlier attempt or another first attempt still out.
     pub(crate) fn first_attempt(&self, signature: &str) -> FirstAttempt<'_> {
         let mut map = self.map.lock();
         let followed = map.iter_mut().find_map(|(id, state)| {
@@ -317,10 +284,8 @@ impl States {
         FirstAttempt { states: self, signature: signature.to_owned(), address_id, is_alone }
     }
 
-    /// Stops following a send whose first attempt was refused, and returns its address.
-    ///
-    /// A refusal speaks only for its own attempt, so a send whose bytes may have left
-    /// another way is still followed.
+    /// A refusal speaks only for its own attempt, so a send that may have left another way
+    /// stays followed.
     pub(crate) fn forget_refused(&self, attempt: &FirstAttempt<'_>) -> Option<i64> {
         let address_id = attempt.address_id.filter(|_| attempt.is_alone)?;
         let mut map = self.map.lock();
@@ -337,7 +302,6 @@ impl States {
         Some(address_id)
     }
 
-    /// Stops following a send, and returns its address.
     pub(crate) fn forget(&self, signature: &str) -> Option<i64> {
         let mut map = self.map.lock();
         for (id, state) in map.iter_mut() {
@@ -351,8 +315,7 @@ impl States {
         None
     }
 
-    /// Stops following every send `is_abandoned` picks that was never handed to an
-    /// endpoint. Nothing is marked for writing, because such a send was never persisted.
+    /// Marks nothing dirty, since an unsent build was never persisted.
     pub(crate) fn forget_unsent(&self, is_abandoned: impl Fn(&Tracked) -> bool) {
         for state in self.map.lock().values_mut() {
             state.pending.retain(|held| held.is_sent || !is_abandoned(held));
@@ -382,9 +345,7 @@ impl States {
         Ok(())
     }
 
-    /// Durable once the database transaction carrying this pass's rows commits, not
-    /// when this returns. Cancellation before the store accepts it keeps the cursor
-    /// dirty.
+    /// Durable only when the transaction carrying this pass's rows commits, not on return.
     pub(crate) async fn persist_scan(&self, address_id: i64) -> Result<(), SolanaError> {
         let Some(snapshot) = self.map.lock().get(&address_id).map(|state| ScanWire {
             version: SCAN_VERSION,
@@ -407,8 +368,7 @@ impl States {
         Ok(())
     }
 
-    /// Durable when this returns, so a broadcast may follow. A send nobody recorded is
-    /// a payment nobody would follow up.
+    /// Durable on return, so a broadcast may follow.
     pub(crate) async fn persist_sends(&self, address_id: i64) -> Result<(), SolanaError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
@@ -436,15 +396,11 @@ const fn unreadable_sends() -> SolanaError {
     ))
 }
 
-/// One first attempt at a signature, out until this drops.
 #[derive(Debug)]
 pub(crate) struct FirstAttempt<'a> {
     states: &'a States,
     signature: String,
-    /// The address following the send, or `None` when nothing follows it.
     address_id: Option<i64>,
-    /// True when no earlier attempt sent these bytes and no other first attempt
-    /// was out when this one began.
     is_alone: bool,
 }
 
@@ -606,7 +562,6 @@ mod tests {
         assert_eq!(fresh.pending_count(), 1);
     }
 
-    /// An untouched token walk is absent from the sparse map.
     #[test]
     fn a_scan_blob_with_no_token_walks_still_reads() {
         let wire =
@@ -819,8 +774,6 @@ mod tests {
         assert!(store.is_empty());
     }
 
-    /// A send recorded before a broadcast cannot be undone by a pass writing its
-    /// scan cursor, because the two are separate rows.
     #[tokio::test]
     async fn progress_and_sends_are_separate_rows() {
         let (states, store) = states();

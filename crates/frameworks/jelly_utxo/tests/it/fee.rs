@@ -1,5 +1,3 @@
-//! Fee quotes through the adapter, from every source the reading falls through.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +15,7 @@ use crate::common::{
 
 const FUNDING_SAT: u64 = 500_000;
 
-/// A busy mempool, every level above both chains' wallet floors.
+/// Every level is above both chains' wallet floors.
 const fn recommended() -> RecommendedFees {
     RecommendedFees {
         hour: FeeRate::from_sat_per_kwu(2_750),
@@ -37,7 +35,6 @@ fn payment(wallet: &Wallet, params: &UtxoParams, fee: FeeSelection) -> TxRequest
         .build()
 }
 
-/// A quote over one confirmed coin, which is the shape most sends have.
 async fn quote_over(harness: &Harness, wallet: &Wallet) -> Result<FeeQuote, ChainError> {
     let request = payment(wallet, &harness.params, FeeSelection::NORMAL);
     harness.adapter.quote_fee(&request).await
@@ -87,8 +84,6 @@ async fn a_quote_prices_every_level_at_the_fee_it_builds_at() {
     }
 }
 
-/// A reading that ranks a faster level below a slower one is raised, so picking a
-/// faster level never pays less.
 #[tokio::test]
 async fn a_faster_level_never_pays_less_than_a_slower_one() {
     for params in AUCTIONED {
@@ -120,7 +115,6 @@ async fn a_silent_fee_service_falls_through_to_the_server_estimator() {
         assert_eq!(quoted_rate(&quote), kwu(3_750), "{}", params.chain);
         assert_eq!(api.calls(), 1);
 
-        // Only a send that can be replaced later may be estimated economically.
         let mode = if params.bump_method == Some(BumpMethod::Replace) {
             "ECONOMICAL"
         } else {
@@ -132,7 +126,6 @@ async fn a_silent_fee_service_falls_through_to_the_server_estimator() {
     }
 }
 
-/// The same backlog clears inside different block counts on each chain.
 #[tokio::test]
 async fn a_node_with_no_estimate_falls_through_to_the_mempool_histogram_at_each_chains_target() {
     for params in AUCTIONED {
@@ -277,8 +270,6 @@ async fn a_send_max_quote_refuses_when_its_fee_leaves_dust() {
     assert!(error.to_string().contains("network minimum"), "{error}");
 }
 
-/// Right after unlock no pass has run yet, so a send-max is priced against the
-/// coins the last session's pass left in the cursor rather than against none.
 #[tokio::test]
 async fn a_send_max_before_this_sessions_first_pass_spends_the_stored_coins() {
     for params in AUCTIONED {
@@ -385,8 +376,6 @@ async fn one_reading_serves_a_burst_of_quotes_and_expires_with_its_window() {
     }
 }
 
-/// Each chain's recorded fee answers, driven through the adapter one source at a
-/// time.
 #[tokio::test]
 async fn the_recorded_answers_produce_the_recorded_rates() {
     for params in AUCTIONED {
@@ -404,8 +393,7 @@ async fn the_recorded_answers_produce_the_recorded_rates() {
             assert_eq!(quoted_rate(&quote), expected(pointer), "{}{pointer}", params.chain);
         }
 
-        // One adapter for the rest, with the cached reading expired between rows so
-        // each one asks the server.
+        // One adapter for the rest, expiring the cached reading between rows.
         let (harness, wallet) =
             synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
         let answer_at = format!("{}PerKvb", params.chain.coin().as_str());

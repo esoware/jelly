@@ -8,16 +8,12 @@ use sha2::Sha512;
 use unicode_normalization::UnicodeNormalization as _;
 use zeroize::Zeroizing;
 
-/// Fixed by BIP-39, so never raise it. The phrase's entropy is what protects the wallet.
+/// Fixed by BIP-39, so never raise it.
 const SEED_ROUNDS: u32 = 2048;
 
 const SEED_SALT_PREFIX: &str = "mnemonic";
 
-/// A checksum-validated BIP-39 phrase on the English word list.
-///
-/// Holds the library's word indices, which its `zeroize` feature wipes on drop. The phrase
-/// and the entropy the vault stores are produced on demand into buffers that wipe on drop
-/// too.
+/// The library's `zeroize` feature wipes the word indices on drop.
 pub struct Mnemonic(bip39::Mnemonic);
 
 impl Mnemonic {
@@ -31,7 +27,6 @@ impl Mnemonic {
         Self::from_entropy(&entropy)
     }
 
-    /// Rebuilds a phrase from the entropy the vault stores.
     pub fn from_entropy(entropy: &[u8]) -> Result<Self, KeyError> {
         bip39::Mnemonic::from_entropy(entropy).map(Self).map_err(key_error)
     }
@@ -46,7 +41,6 @@ impl Mnemonic {
         self.0.word_count()
     }
 
-    /// The phrase, single-space separated, in a buffer that wipes on drop.
     pub fn phrase(&self) -> Zeroizing<String> {
         join_words(|| self.0.words().map(str::chars))
     }
@@ -57,11 +51,8 @@ impl Mnemonic {
         read(&bytes[..*length])
     }
 
-    /// PBKDF2-HMAC-SHA512 for 2048 rounds over the space-joined phrase, salted with
-    /// `mnemonic` and the NFKD-normalized passphrase.
-    ///
-    /// An empty passphrase means no passphrase. Every passphrase yields a valid seed, so
-    /// a wrong one produces a different wallet rather than an error.
+    /// Every passphrase yields a valid seed, so a wrong one opens a different wallet instead
+    /// of failing.
     pub fn to_seed(&self, passphrase: &str) -> Seed {
         let phrase = self.phrase();
         let salt = collect_exact(|| SEED_SALT_PREFIX.chars().chain(passphrase.nfkd()));
@@ -94,11 +85,8 @@ fn key_error(error: bip39::Error) -> KeyError {
     }
 }
 
-/// Collapses whitespace, folds case, and normalizes to NFKD, since the library splits only
-/// on whitespace and matches words exactly.
-///
 /// BIP-39 requires only NFKD. The rest lets a phrase pasted with odd spacing, capitals, or
-/// list numbers still parse.
+/// list numbers parse, since the library matches words exactly.
 fn normalize_phrase(phrase: &str) -> Zeroizing<String> {
     join_words(|| phrase_words(phrase).map(|word| word.chars().flat_map(char::to_lowercase).nfkd()))
 }
@@ -110,8 +98,8 @@ where
     collect_exact(|| words().flat_map(|word| iter::once(' ').chain(word)).skip(1))
 }
 
-/// Collects `chars`, which must yield the same text on every call, into a buffer sized up
-/// front, so it never reallocates and leaves an unwiped copy behind.
+/// `chars` must yield the same text on every call. Sizing the buffer up front means it
+/// never reallocates and leaves an unwiped copy.
 fn collect_exact<C>(chars: impl Fn() -> C) -> Zeroizing<String>
 where
     C: Iterator<Item = char>,

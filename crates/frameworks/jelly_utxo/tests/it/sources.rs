@@ -1,10 +1,3 @@
-//! Sending from several addresses at once.
-//!
-//! The coins of every source pool into one selection, each input is signed by its
-//! own address's key, change returns to the first source, and a replacement keeps
-//! every input and adds coins only from the sources of the transaction it
-//! replaces.
-
 use bitcoin::{OutPoint, Transaction};
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, FeeRate, FeeSelection, KeyMaterial, ScriptKind,
@@ -26,9 +19,6 @@ const TAPROOT: i64 = 8;
 const LEGACY: i64 = 9;
 const EMPTY: i64 = 10;
 
-/// Four addresses of one wallet: a native segwit one holding 60 000, a taproot
-/// one holding 70 000 and 50 000, a legacy one holding 500 000, and one holding
-/// nothing, beside a stranger.
 struct Wallet {
     harness: Harness,
     native: TestKey,
@@ -69,7 +59,6 @@ impl Wallet {
             .material()
     }
 
-    /// The keys of `unsigned`'s sources, in the order the preview names them.
     fn keys_for(&self, unsigned: &UnsignedTx) -> Vec<KeyMaterial> {
         unsigned.preview.from.iter().map(|address| self.key_of(address)).collect()
     }
@@ -123,9 +112,6 @@ fn spent(unsigned: &UnsignedTx) -> Vec<OutPoint> {
     spent
 }
 
-/// Neither address alone pays, so the build takes a coin of each, signs each with
-/// its own key, and returns the change to the first. The legacy address the
-/// request did not name is never touched.
 #[tokio::test]
 async fn a_send_pools_the_coins_of_its_sources_and_returns_change_to_the_first() {
     let wallet = wallet().await;
@@ -167,7 +153,6 @@ async fn a_send_pools_the_coins_of_its_sources_and_returns_change_to_the_first()
     assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
 }
 
-/// A send-max quotes and drains every coin of every source.
 #[tokio::test]
 async fn a_send_max_spends_the_total_of_every_source() {
     let wallet = wallet().await;
@@ -192,9 +177,6 @@ async fn a_send_max_spends_the_total_of_every_source() {
     assert_eq!(spent(&unsigned), expected);
 }
 
-/// The first source receives the change even when the selection needed none of
-/// its coins, and a source with nothing to give and no change is left out of what
-/// the transaction names.
 #[tokio::test]
 async fn the_preview_names_only_the_sources_the_transaction_moves() {
     let wallet = wallet().await;
@@ -240,9 +222,6 @@ async fn a_send_with_no_source_or_an_unwatched_one_is_refused() {
     }
 }
 
-/// The replacement keeps both original inputs, and when the change cannot cover
-/// the higher fee it adds the taproot address's other coin, never the legacy
-/// address's, which the original did not spend from.
 #[tokio::test]
 async fn a_replacement_keeps_every_input_and_adds_coins_only_from_its_sources() {
     let wallet = wallet().await;

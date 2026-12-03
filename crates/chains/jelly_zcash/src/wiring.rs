@@ -22,8 +22,7 @@ pub async fn build(
     Ok(Arc::new(adapter))
 }
 
-/// Asks one endpoint which network it serves, through the connector the pool is built
-/// with, so the endpoint editor and the pool's guard can't disagree.
+/// Uses the pool's connector, so the endpoint editor and the pool's guard can't disagree.
 pub async fn probe(network: &Network, endpoint: &Endpoint) -> ProbeReport {
     if endpoint.transport() == SPEC.primary_transport {
         jelly_net::probe(&blockbook(network), network.clock().as_ref(), endpoint).await

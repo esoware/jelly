@@ -9,7 +9,6 @@ use crate::common::{BITCOIN, CHAINS, Harness, LITECOIN, Setup, Wallet, kind_of, 
 const FUNDING_SAT: u64 = 500_000;
 const PAYMENT_SAT: u64 = 100_000;
 
-/// A built and signed transaction over a wallet with one confirmed coin.
 async fn signed(params: &UtxoParams) -> (Harness, Wallet, SignedTx) {
     let (harness, wallet) = synced(Setup::on(params), kind_of(params), &[FUNDING_SAT]).await;
     let unsigned = harness
@@ -55,8 +54,6 @@ async fn a_transaction_the_network_already_has_is_a_send_that_landed() {
     }
 }
 
-/// Litecoin Core emits Bitcoin Core's reject strings verbatim, so one table
-/// classifies both.
 #[tokio::test]
 async fn cores_reject_strings_are_classified_with_what_may_be_done_next() {
     let cases = [

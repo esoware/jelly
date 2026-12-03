@@ -7,10 +7,6 @@ use crate::error::KeyError;
 use crate::secret::SecretText;
 use crate::spec::ChainSpec;
 
-/// Every chain's entry, one per [`ChainId`] variant.
-///
-/// Built once by the registry crate, the only crate that names every chain crate.
-/// Everything else reaches a chain through [`ChainTable::entry`].
 pub struct ChainTable {
     entries: [&'static dyn ChainEntry; ChainId::COUNT],
 }
@@ -22,8 +18,7 @@ impl fmt::Debug for ChainTable {
 }
 
 impl ChainTable {
-    /// `entries` must be in [`ChainId::ALL`] order. Panics on the first slot whose entry
-    /// declares another chain.
+    /// `entries` must be in [`ChainId::ALL`] order.
     pub fn new(entries: &[&'static dyn ChainEntry; ChainId::COUNT]) -> Self {
         for (chain, entry) in ChainId::ALL.into_iter().zip(entries) {
             assert_eq!(
@@ -37,8 +32,7 @@ impl ChainTable {
     }
 
     pub fn entry(&self, chain: ChainId) -> &'static dyn ChainEntry {
-        // A variant's discriminant is its index in `ALL`, and the constructor checked that
-        // each slot holds its own chain.
+        // A discriminant is its index in `ALL`, and `new` checked each slot.
         self.entries[chain as usize]
     }
 
@@ -46,20 +40,16 @@ impl ChainTable {
         self.entry(chain).spec()
     }
 
-    /// Every entry, in [`ChainId::ALL`] order.
     pub fn entries(&self) -> &[&'static dyn ChainEntry] {
         &self.entries
     }
 
-    /// Reads a bare address or a payment URI for `chain`. Another chain's payment URI is
-    /// refused as the wrong network, not read as a malformed address.
+    /// Refuses another chain's payment URI as the wrong network, not a malformed address.
     pub fn validate_address(&self, chain: ChainId, value: &str) -> Result<Address, KeyError> {
         let trimmed = self.refuse_foreign_scheme(chain, value)?;
         Ok(self.entry(chain).validate_address(trimmed)?)
     }
 
-    /// What a send on `chain` to `value` carries as its destination. Refuses another
-    /// chain's payment URI like [`ChainTable::validate_address`].
     pub fn payment_target(&self, chain: ChainId, value: &str) -> Result<String, KeyError> {
         let trimmed = self.refuse_foreign_scheme(chain, value)?;
         Ok(self.entry(chain).payment_target(trimmed)?)
@@ -81,8 +71,6 @@ impl ChainTable {
         Ok(trimmed)
     }
 
-    /// Imports a key for `chain`. When the text is in no encoding that chain accepts but
-    /// another chain recognizes it, the error names that chain's key format.
     pub fn import_key(
         &self,
         chain: ChainId,

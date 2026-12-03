@@ -8,19 +8,13 @@ use jelly_electrum::{HistoryDigest, HistoryEntry};
 use crate::script::SpendableScript;
 use crate::utxo::{Origin, Utxo, to_u64, units};
 
-/// The first field of every cursor. Bytes with any other version don't decode, so
-/// they read as unreadable state, not as a missing cursor.
+/// Any other version decodes as unreadable state, not as a missing cursor.
 const CURSOR_VERSION: u32 = 6;
 
-/// The flags, txid, vout, value, and height.
 const COIN_BYTES: usize = 1 + 32 + 4 + 8 + 4;
-/// The txid and height.
 const SEEN_BYTES: usize = 32 + 4;
-/// The txid, direction, and spend count, without the spends.
 const PENDING_BYTES: usize = 32 + 1 + 4;
-/// The txid and vout.
 const OUTPOINT_BYTES: usize = 32 + 4;
-/// The version, digest flag, and the three counts, without the optional digest.
 const HEADER_BYTES: usize = 4 + 1 + 4 + 4 + 4;
 
 const CONFIRMED: u8 = 0b001;
@@ -37,17 +31,11 @@ const SELF_TRANSFER: u8 = 2;
 pub(crate) struct CursorUtxo {
     pub(crate) outpoint: OutPoint,
     pub(crate) value: Amount,
-    /// Absent while the funding transaction is in the mempool.
     pub(crate) height: Option<u32>,
     pub(crate) origin: Origin,
     pub(crate) has_tokens: bool,
 }
 
-/// A transaction a pass decoded in the mempool, or a send a replacement was built for.
-///
-/// It holds enough for a later pass to settle it if a conflicting transaction replaces
-/// it, even in a session that never decoded it, and is kept until a pass sees it mined
-/// or replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CursorPending {
     pub(crate) txid: Txid,
@@ -55,9 +43,6 @@ pub(crate) struct CursorPending {
     pub(crate) spends: Vec<OutPoint>,
 }
 
-/// What one address's sync pass leaves for the next one. Only a successful pass
-/// writes one, and the balance isn't stored because it's the sum of the coins.
-///
 /// On disk, little-endian throughout:
 ///
 /// ```text
@@ -73,22 +58,16 @@ pub(crate) struct CursorPending {
 ///                     spends count * { txid [u8; 32], vout u32 } }
 /// ```
 ///
-/// A coin's flags are bit 0 for confirmed, bit 1 for a coinbase output, bit 2 for
-/// a peg-out, bit 3 for an output of the wallet's own transaction, and bit 4 for
-/// an output that carries tokens. A history entry's height is zero while it's in
-/// the mempool, since no wallet's history holds the genesis block. A pending
-/// transaction's direction is 0 for incoming, 1 for outgoing, and 2 for a
-/// self-transfer.
+/// Coin flag bits are 0 for confirmed, 1 for coinbase, 2 for peg-out, 3 for the wallet's
+/// own transaction, and 4 for tokens. A history height of zero means the mempool, since
+/// no wallet's history holds the genesis block. Direction is 0 for incoming, 1 for
+/// outgoing, and 2 for a self-transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SyncCursor {
-    /// The history fingerprint the writing pass saw. Not the protocol's `status`
-    /// hash, since servers legitimately order entries within a block differently and
-    /// a failover would invalidate every cursor.
+    /// Not the protocol's `status` hash, since servers order entries within a block
+    /// differently and a failover would invalidate every cursor.
     digest: Option<HistoryDigest>,
     coins: Vec<CursorUtxo>,
-    /// Every transaction the writing pass reported, at the height it reported it,
-    /// absent while in the mempool. A transaction never changes, so the next pass
-    /// downloads only the ones that are new or have moved.
     seen: BTreeMap<Txid, Option<u32>>,
     pending: Vec<CursorPending>,
 }
@@ -117,7 +96,6 @@ impl SyncCursor {
         }
     }
 
-    /// Whether the writing pass reported `txid` confirmed at `height`.
     pub(crate) fn is_seen_at(&self, txid: Txid, height: u32) -> bool {
         self.seen.get(&txid) == Some(&Some(height))
     }
@@ -135,7 +113,6 @@ impl SyncCursor {
         &self.pending
     }
 
-    /// Adds `tx` unless it's already remembered, and says whether it was added.
     pub(crate) fn remember(&mut self, tx: &CursorPending) -> bool {
         if self.pending.iter().any(|known| known.txid == tx.txid) {
             return false;
@@ -144,7 +121,6 @@ impl SyncCursor {
         true
     }
 
-    /// A match means the address's history hasn't moved since the writing pass.
     pub(crate) fn matches(&self, digest: Option<HistoryDigest>) -> bool {
         self.digest == digest
     }
@@ -222,8 +198,6 @@ impl SyncCursor {
         encoded
     }
 
-    /// `None` means unreadable state, which callers must not treat as an absent
-    /// cursor.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut reader = Reader { bytes };
         if u32::from_le_bytes(reader.take::<4>()?) != CURSOR_VERSION {
@@ -235,8 +209,7 @@ impl SyncCursor {
             _ => return None,
         };
         let count = u32::from_le_bytes(reader.take::<4>()?) as usize;
-        // Checked before anything is allocated, so a corrupt count can't ask for
-        // more memory than the bytes could describe.
+        // Bounds the allocation by what the bytes could describe.
         if reader.remaining() < count.checked_mul(COIN_BYTES)? {
             return None;
         }
@@ -372,9 +345,6 @@ mod tests {
         assert!(!back.is_seen_at(fixture_txid(4), TIP - 5), "seen only in the mempool");
         assert!(!back.is_seen_at(fixture_txid(5), TIP - 5), "never seen");
 
-        // The header, the digest, one 49-byte record per coin, one 36-byte record
-        // per history entry, and a 37-byte record per pending transaction with 36
-        // bytes for each outpoint it spends.
         assert_eq!(bytes.len(), 4 + 1 + 32 + 4 + 3 * 49 + 4 + 2 * 36 + 4 + 37 + 2 * 36);
 
         assert!(SyncCursor::decode(b"").is_none());
@@ -388,8 +358,6 @@ mod tests {
         assert!(SyncCursor::decode(&wrong_version).is_none());
     }
 
-    /// A coinbase or peg-out coin is held back until it matures, and a later
-    /// session has only the cursor to say which coins those are.
     #[test]
     fn a_maturing_coin_keeps_its_origin_through_the_cursor() {
         let ours = test_key(&LITECOIN, ScriptKind::P2wpkh, 1);

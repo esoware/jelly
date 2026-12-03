@@ -1,5 +1,3 @@
-/// A nullable value in a partial update. Keeping and clearing stay distinct all the way
-/// to the write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Patch<T> {
     #[default]
@@ -13,7 +11,6 @@ impl<T> Patch<T> {
         value.map_or(Self::Clear, Self::Set)
     }
 
-    /// Whether the statement should write the column.
     pub(crate) const fn is_touched(&self) -> bool {
         match self {
             Self::Keep => false,

@@ -19,8 +19,6 @@ use crate::common::rotate;
 
 const NO_FLOOR: Duration = Duration::ZERO;
 
-/// Asks the socket one question and admits only one answer, which is the shape a
-/// chain's own check takes.
 #[derive(Debug)]
 struct AnswerCheck {
     method: &'static str,
@@ -65,7 +63,6 @@ async fn client(fake: &FakeWs) -> WsClient {
     fake.client(clock()).await.expect("the handshake completes over the pipe")
 }
 
-/// An Ethereum websocket pool of one endpoint over `fake`, guarded by the Ethereum check.
 fn ws_pool(fake: &FakeWs) -> Pool<WsClient> {
     let clock: Arc<dyn Clock> = clock();
     let runtime = NetRuntime::with_pacing(Arc::clone(&clock), PacerPolicy::UNTHROTTLED);
@@ -104,7 +101,6 @@ async fn a_fresh_registration_wakes_once_and_a_push_wakes_the_next_wait() {
     client.register(&[heads()]).await.expect("the registration goes out");
     assert_eq!(fake.calls_to("eth_subscribe").len(), 1);
 
-    // The first wait covers the gap, so it resolves without any push.
     timeout(Duration::from_secs(5), client.wait_notice(NO_FLOOR))
         .await
         .expect("a fresh registration is itself a wake")
@@ -115,8 +111,6 @@ async fn a_fresh_registration_wakes_once_and_a_push_wakes_the_next_wait() {
         async move { client.wait_notice(NO_FLOOR).await }
     });
 
-    // The fake delivers the push at once, and the counter keeps the wake race-free
-    // whatever the request's timing.
     fake.push_notification("eth_subscription", r#"{"subscription":"0xsub","result":{}}"#);
     let _: String = client.call("eth_chainId", &[(); 0]).await.expect("a flushing request");
 
@@ -208,7 +202,6 @@ async fn a_dead_socket_fails_the_wait_and_reregistration_dials_afresh() {
         async move { client.wait_notice(NO_FLOOR).await }
     });
 
-    // Killing the socket must wake the waiter with an error, not strand it.
     fake.on("eth_chainId", WsAnswer::HangUp);
     let _ = client.call::<_, String>("eth_chainId", &[(); 0]).await;
     let outcome = timeout(Duration::from_secs(5), waiter)
@@ -220,7 +213,6 @@ async fn a_dead_socket_fails_the_wait_and_reregistration_dials_afresh() {
         "a dead socket is an error, not activity: {outcome:?}"
     );
 
-    // Registering again re-dials underneath and registers afresh.
     client.register(&[heads()]).await.expect("the re-registration");
     assert_eq!(fake.sockets_opened(), 2, "a fresh socket was dialed");
     assert_eq!(fake.calls_to("eth_subscribe").len(), 2, "the set was registered again");
@@ -241,7 +233,7 @@ async fn pushes_inside_the_floor_collapse_into_one_wake() {
         async move { client.wait_notice(floor).await }
     });
 
-    // Paused time moves only once the waiter is asleep on the floor, so this push lands
+    // Paused time advances only once the waiter sleeps on the floor, so this push lands
     // inside it.
     sleep(Duration::from_secs(1)).await;
     fake.push_notification("eth_subscription", r#"{"subscription":"0xsub","result":2}"#);
@@ -268,11 +260,6 @@ async fn the_pool_refuses_a_websocket_on_the_wrong_network() {
     assert!(matches!(error, NetError::AllFailed { .. }), "{error}");
 }
 
-/// The head of the handshake request the shipped websocket connector sends.
-///
-/// The connector dials direct with no identity check to a loopback server that reads the
-/// handshake request, refuses it, and hands back the head it read. `address` turns the
-/// server's address into the endpoint URL.
 async fn handshake_head(address: impl FnOnce(SocketAddr) -> String) -> io::Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = address(listener.local_addr()?);
@@ -293,11 +280,6 @@ async fn handshake_head(address: impl FnOnce(SocketAddr) -> String) -> io::Resul
     server.await.expect("the server task ran")
 }
 
-/// A websocket key in the query of the root path is asked for at `/?key`.
-///
-/// Providers such as `wss://mainnet.helius-rpc.com/?api-key=...` take their key that way.
-/// RFC 6455 section 4.1 and RFC 9112 section 3.2.1 make the request target an absolute
-/// path, so it starts with a slash, followed by the query.
 #[tokio::test]
 async fn a_websocket_url_with_a_query_on_its_root_asks_for_the_root_path() {
     let head = handshake_head(|address| format!("ws://{address}/?api-key=KEY"))
@@ -311,18 +293,12 @@ async fn a_websocket_url_with_a_query_on_its_root_asks_for_the_root_path() {
     );
 }
 
-/// The websocket handshake carries the credentials in the endpoint URL.
-///
-/// The shared HTTP client sends the userinfo of an endpoint URL as basic credentials, so
-/// a node behind basic authentication answers the HTTP transports. The websocket
-/// handshake to the same node must carry the credentials the user typed as well.
 #[tokio::test]
 async fn the_websocket_handshake_presents_the_credentials_in_the_endpoint_url() {
     let head = handshake_head(|address| format!("ws://user:secret@{address}"))
         .await
         .expect("the handshake was read");
 
-    // Base64 of `user:secret`, the RFC 7617 basic credentials.
     let has_credentials =
         head.lines().filter_map(|line| line.split_once(':')).any(|(name, value)| {
             name.eq_ignore_ascii_case("authorization") && value.trim() == "Basic dXNlcjpzZWNyZXQ="

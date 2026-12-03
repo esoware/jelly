@@ -18,8 +18,8 @@ pub(crate) const AVALANCHE: EvmParams = shipped(&jelly_avalanche::PARAMS);
 pub(crate) const NETWORKS: [EvmParams; 7] =
     [ETHEREUM, ARBITRUM, BASE, OPTIMISM, BSC, POLYGON, AVALANCHE];
 
-/// The chain crates link this crate's library build, so the params they ship are that
-/// build's `EvmParams`, a different type from the one these tests see.
+/// The chain crates link this crate's library build, whose `EvmParams` is a different
+/// type from the one these tests see.
 const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
     let jelly_evm::EvmParams {
         chain,
@@ -85,7 +85,6 @@ pub(crate) fn held(from: Address, nonce: u64, cap: u128) -> Tracked {
     Tracked::held(payment(from, address(9)), nonce, pair(cap), 0)
 }
 
-/// Stand-in signed bytes for `seed`, paired with their keccak hash as the txid.
 pub(crate) fn envelope(seed: u8) -> Envelope {
     let raw = Bytes::from(vec![0x02, seed]);
     Envelope { txid: keccak256(&raw), raw }
@@ -99,7 +98,6 @@ pub(crate) fn signed(from: Address, nonce: u64, cap: u128, seed: u8) -> Tracked 
     Tracked::signed(payment(from, address(9)), nonce, pair(cap), None, envelope(seed))
 }
 
-/// A ledger holding one send signed from `seed` at nonce 5, already broadcast.
 pub(crate) fn sent_ledger(seed: u8) -> Ledger {
     let mut ledger = Ledger::new();
     ledger.record_signed(signed(address(1), 5, 1_000, seed));

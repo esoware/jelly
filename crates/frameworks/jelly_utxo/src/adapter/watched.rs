@@ -6,8 +6,6 @@ use crate::original::Original;
 use crate::params::UtxoParams;
 use crate::script::SpendableScript;
 
-/// A watched address and its script. The script carries its kind, so nothing
-/// downstream classifies the address again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Watched {
     pub(super) address_id: i64,
@@ -15,8 +13,8 @@ pub(super) struct Watched {
     pub(super) script: SpendableScript,
 }
 
-/// Rejects the whole watch set if any address is unspendable, because skipping
-/// one could report a false zero balance.
+/// Rejects the whole set on one bad address, since skipping it could report a false
+/// zero balance.
 pub(super) fn resolve(
     params: &UtxoParams,
     addresses: &[WatchedAddress],
@@ -35,10 +33,6 @@ pub(super) fn sources_of(watched: &[Watched]) -> Vec<Source<'_>> {
     watched.iter().map(|entry| Source { address: &entry.address, script: &entry.script }).collect()
 }
 
-/// The entries the inputs of `original` spend from, in input order, each once.
-///
-/// Fails with [`UtxoError::NotOurs`] when there are none, since nothing could fund or
-/// sign a bump.
 pub(super) fn spenders(
     watched: &[Watched],
     original: &Original,
@@ -58,8 +52,6 @@ pub(super) fn spenders(
     Ok(spenders)
 }
 
-/// The sources a bump may draw coins from: `first`, which the bump pays back to, then
-/// every other spender.
 pub(super) fn sources_led_by(first: Option<&Watched>, spenders: Vec<Watched>) -> Vec<Watched> {
     let mut sources: Vec<Watched> = first.into_iter().cloned().collect();
     for spender in spenders {

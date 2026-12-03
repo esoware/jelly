@@ -11,8 +11,8 @@ fn at(mut request: TxRequest, level: FeeLevel) -> TxRequest {
     request
 }
 
-/// The fake node can't say how full the chain is, so the normal level keeps the
-/// normal tier and each level pays the tier at its own position.
+/// The fake's ladder never runs `with_normal`, so each level pays the tier at its own
+/// position.
 fn rate(level: FeeLevel) -> FeeRate {
     let index =
         FeeLevel::ALL.iter().position(|each| *each == level).expect("every level is listed");
@@ -132,8 +132,8 @@ async fn a_custom_rate_is_quoted_and_built_as_given_and_refused_below_the_slow_r
 #[tokio::test]
 async fn a_level_too_dear_for_one_coin_is_quoted_with_two() {
     let harness = Harness::new().await;
-    // A one-input transaction weighs over a thousand bytes, so the fast level costs
-    // more than one of this wallet's two outputs holds.
+    // A one-input transaction weighs over a thousand bytes, so its fast fee exceeds one
+    // fixture output.
     let one_output = Amount::from(harness.recorded.output_amount);
     let quote_at = async |level| {
         harness.adapter.quote_fee(&at(harness.request(Some(1_000)), level)).await.unwrap().fee

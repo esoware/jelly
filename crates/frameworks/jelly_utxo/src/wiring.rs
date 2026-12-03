@@ -8,21 +8,11 @@ use crate::adapter::UtxoAdapter;
 use crate::fee_api::{FeeApi, MempoolFeeApi};
 use crate::params::{FeeMarket, UtxoParams};
 
-/// The connector a chain's Electrum pool and its endpoint probe share.
-///
-/// It checks block zero, and the checkpoint when the table names one, against the
-/// table's, which keeps one chain's server out of another's pool. The chains share
-/// the protocol, so a wrong-network server could otherwise report an empty wallet.
-/// The pool runs the check before an endpoint's first request, the probe runs it on
-/// demand, and the client runs it again on every new socket.
 fn electrum(network: &Network, params: &UtxoParams) -> Result<ElectrumConnector, NetError> {
     Ok(ElectrumConnector::new(network.electrum_dialer(params.chain)?, params.electrum_chain()))
 }
 
-/// The chain's adapter over its Electrum pool. Construction opens no sockets.
-///
-/// An auctioned chain without a fee service falls back to the Electrum server's
-/// estimates. A flat chain reads no market, so it gets no fee service.
+/// Opens no sockets.
 pub async fn build(
     spec: &ChainSpec,
     params: &UtxoParams,
@@ -42,13 +32,11 @@ pub async fn build(
     Ok(Arc::new(adapter))
 }
 
-/// Asks one Electrum endpoint which network it serves, through the connector the
-/// chain's pool is built with, so the endpoint editor and the pool's guard can't
+/// Uses the pool's own connector, so the endpoint editor and the pool's guard can't
 /// disagree.
 ///
-/// The registry probes a REST service itself before dispatching here, so an endpoint
-/// on any other transport was built outside the registry and gets the registry's own
-/// refusal.
+/// The registry probes REST services itself, so any other transport here came from
+/// outside the registry.
 pub async fn probe(params: &UtxoParams, network: &Network, endpoint: &Endpoint) -> ProbeReport {
     if endpoint.transport() != Transport::ElectrumSsl {
         return ProbeReport::unused_transport(endpoint.label());

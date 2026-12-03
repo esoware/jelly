@@ -1,32 +1,17 @@
-//! History cursors, each with a forward frontier and a backfill position.
-//!
-//! The forward walk reads from the newest entry down to the previous frontier, or
-//! until the page budget runs out. A walk cut short resumes on the next pass, and
-//! the frontier only moves once it gets there. It never moves above a transaction
-//! reported with no block, so a later walk reads that one again and places it.
-//!
-//! The backfill resumes from the stored fingerprint and ends at an empty page or a
-//! missing fingerprint. An unreadable cursor costs a rescan.
-
 use serde::{Deserialize, Serialize};
 
 use crate::route::Route;
 
-/// The three history streams a walk covers.
-///
-/// Walks match on this instead of [`Route`], so every match pairing a stream with
-/// its cursor, row shape, and path is exhaustive.
+/// Walks match on this instead of [`Route`] so each match stays exhaustive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Stream {
     Native,
     Token,
-    /// The transfers contracts made to or from the address.
     Internal,
 }
 
 impl Stream {
-    /// Every stream, in the order a pass walks them. Internal goes last so it can
-    /// skip a transaction the native stream already reported whole.
+    /// Internal goes last so it can skip a transaction the native stream already reported whole.
     pub(crate) const ALL: [Self; 3] = [Self::Native, Self::Token, Self::Internal];
 
     pub(crate) const fn route(self) -> Route {
@@ -38,46 +23,31 @@ impl Stream {
     }
 }
 
-/// One stream's forward frontier and backfill position.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StreamCursor {
-    /// The newest txid reported on this stream that's below every one reported
-    /// with no block. The forward walk stops when it sees it again.
+    /// Never above a row reported with no block, so a later walk reads that row again.
     pub(crate) newest: Option<String>,
-    /// The block time of that transaction, in milliseconds.
-    ///
-    /// A row older than this is behind the frontier even if the indexer has
-    /// pruned the txid, which keeps the walk bounded on an endpoint that trims
-    /// history.
+    /// Bounds the walk when the indexer has pruned the `newest` txid.
     #[serde(rename = "newestMs")]
     pub(crate) newest_millis: Option<i64>,
-    /// Set when a forward walk ran out of pages or time short of the frontier.
     pub(crate) resume: Option<Resume>,
-    /// The indexer fingerprint the backfill resumes from.
     pub(crate) backfill: Option<String>,
-    /// True once the backfill has reached the end of the stream.
     #[serde(rename = "complete")]
     pub(crate) is_complete: bool,
 }
 
-/// Where an interrupted forward walk picks up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Resume {
-    /// The indexer fingerprint of the first page the walk hasn't read.
     pub(crate) fingerprint: String,
-    /// The txid that becomes the frontier once the walk reaches the old one: the
-    /// newest it read below every row it reported with no block. `None` if it
-    /// hasn't read one yet.
+    /// Becomes the frontier once the walk reaches the old one.
     pub(crate) newest: Option<String>,
     #[serde(rename = "newestMs")]
     pub(crate) newest_millis: Option<i64>,
 }
 
 impl StreamCursor {
-    /// Whether a row is at or behind the forward frontier, where the forward walk
-    /// stops.
     pub(crate) fn is_caught_up(&self, txid: &str, timestamp_millis: Option<i64>) -> bool {
         if self.newest.as_deref() == Some(txid) {
             return true;
@@ -88,15 +58,12 @@ impl StreamCursor {
         }
     }
 
-    /// Call only after the row is emitted, so the frontier never moves over
-    /// unreported history.
+    /// Call only after emitting the row.
     pub(crate) fn advance_forward(&mut self, txid: &str, timestamp_millis: Option<i64>) {
         self.newest = Some(txid.to_owned());
         self.newest_millis = timestamp_millis;
     }
 
-    /// Records where the backfill stopped after a page of `row_count` rows, or
-    /// that it has finished.
     pub(crate) fn advance_backfill(&mut self, fingerprint: Option<&str>, row_count: usize) {
         if row_count == 0 {
             self.finish_backfill();
@@ -105,13 +72,10 @@ impl StreamCursor {
         }
     }
 
-    /// Records that the stream has been walked all the way back.
     pub(crate) const fn finish_backfill(&mut self) {
         self.is_complete = true;
     }
 
-    /// Starts the backfill at `fingerprint`, or records that there's nothing older
-    /// to read.
     pub(crate) fn backfill_from(&mut self, fingerprint: Option<&str>) {
         match fingerprint {
             Some(cursor) => self.backfill = Some(cursor.to_owned()),

@@ -5,8 +5,8 @@ use crate::command::with_engine;
 use crate::error::IpcError;
 use crate::state::AppState;
 
-/// Wakes the sync loop of `chain`, or of every chain with an adapter when it's `None`, and
-/// returns the chains it woke. It never starts a pass of its own, so passes can't overlap.
+/// Wakes sync loops instead of starting a pass, so passes can't overlap. Returns the chains
+/// it woke.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn sync_now(
@@ -45,7 +45,7 @@ pub(crate) async fn set_poll_interval(
     with_engine(&state, async move |engine| engine.set_poll_interval(chain, poll_secs).await).await
 }
 
-/// Sets the block the chain's scan starts from. `None` starts it from block zero.
+/// `None` starts the scan from block zero.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn set_restore_height(

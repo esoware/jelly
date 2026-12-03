@@ -27,7 +27,6 @@ pub(crate) fn filled() -> TempVault {
     fixture
 }
 
-/// Every entry of `kind`, in id order.
 pub(crate) fn ids_of_kind(vault: &UnlockedVault, kind: BlobKind) -> Vec<EntryId> {
     vault.entries_of_kind(kind).map(|(id, _)| id).collect()
 }

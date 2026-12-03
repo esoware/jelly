@@ -9,22 +9,17 @@ use crate::error::IpcError;
 use crate::state::{AppState, StartupStatus};
 use crate::window::{WINDOW_CONTROLS, WindowBackdrop, WindowControls};
 
-/// The native coin's scale is in `AssetMeta` and its symbol in `CoinMeta`. The path and
-/// explorer templates use `{index}`, `{txid}`, and `{address}` placeholders.
+/// Templates take `{index}`, `{txid}`, and `{address}` placeholders.
 #[derive(Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChainMeta {
     chain: ChainId,
     name: &'static str,
     fee_rate_unit: Option<&'static str>,
-    /// The fee levels a send can pick from, slowest first. Empty on a chain whose
-    /// protocol fixes the fee.
+    /// Slowest first. Empty when the protocol fixes the fee.
     fee_levels: &'static [FeeLevel],
-    /// What a custom fee sets, or `None` if the chain takes no custom fee.
     custom_fee: Option<CustomFee>,
-    /// Whether a send can set its own nonce in place of the account's next one.
     can_pin_nonce: bool,
-    /// Whether a send can carry calldata in place of the generated transfer.
     can_carry_data: bool,
     settled_confirmations: u32,
     default_path: &'static str,
@@ -34,21 +29,14 @@ pub(crate) struct ChainMeta {
     explorer_address_url: Option<&'static str>,
     can_bump_fee: bool,
     can_cancel: bool,
-    /// Whether a send can delete the sending account, as XRP's `AccountDelete` does.
     can_delete_account: bool,
-    /// Whether a payment can carry a destination tag, the number a shared receiving
-    /// account files it under.
     has_destination_tags: bool,
-    /// Whether a payment can carry a comment, the text a shared receiving account files
-    /// it under.
     has_comments: bool,
     has_subaddresses: bool,
     can_hold_standalone_keys: bool,
-    /// Whether one send can spend coins from several addresses, as only a UTXO chain can.
     can_pool_sources: bool,
 }
 
-/// What the frontend shows for a coin on every chain that carries it.
 #[derive(Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CoinMeta {
@@ -58,8 +46,6 @@ pub(crate) struct CoinMeta {
     is_real_world_asset: bool,
 }
 
-/// Where an asset lives and its scale. What it's called is in its coin's `CoinMeta`, and
-/// contract addresses stay in Rust on `TokenId`.
 #[derive(Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AssetMeta {
@@ -69,7 +55,6 @@ pub(crate) struct AssetMeta {
     decimals: u8,
 }
 
-/// Works before the engine starts and touches no database, vault, or network.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn get_app_version(handle: AppHandle) -> Result<String, IpcError> {
@@ -91,8 +76,7 @@ pub(crate) async fn get_startup_status(
     Ok(state.status())
 }
 
-/// Saves a replacement proxy without starting networking. It takes effect once Jelly is
-/// reopened.
+/// Takes effect once Jelly is reopened.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn repair_proxy(
@@ -181,7 +165,6 @@ pub(crate) async fn list_coin_metadata() -> Result<Vec<CoinMeta>, IpcError> {
     Ok(metadata.collect())
 }
 
-/// Every native coin in chain order, then every token in token order.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn list_asset_metadata() -> Result<Vec<AssetMeta>, IpcError> {

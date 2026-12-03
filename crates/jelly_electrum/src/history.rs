@@ -5,11 +5,6 @@ use bitcoin::{Amount, Txid};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest as _, Sha256};
 
-/// Electrum history position.
-///
-/// Positive heights are confirmed blocks. Zero is a mempool entry with confirmed
-/// parents. Negative heights are mempool entries with unconfirmed parents, including
-/// nonstandard values below -1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confirmation {
     Confirmed { height: u32 },
@@ -24,8 +19,6 @@ impl Confirmation {
         }
     }
 
-    /// The protocol's signed height, with the two mempool cases as 0 and -1 so servers
-    /// that spell unconfirmed differently still agree on the history digest.
     fn wire_height(self) -> i32 {
         match self {
             Self::Confirmed { height } => {
@@ -48,12 +41,10 @@ impl Confirmation {
     }
 }
 
-/// One entry of `blockchain.scripthash.get_history`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub txid: Txid,
     pub confirmation: Confirmation,
-    /// The mempool fee, which a server reports for unconfirmed entries only.
     pub fee: Option<Amount>,
 }
 
@@ -75,25 +66,17 @@ impl<'de> Deserialize<'de> for HistoryEntry {
     }
 }
 
-/// A digest of an address's history that comes out the same from every server.
-///
 /// Electrum's status hash depends on intra-block and mempool order, which servers
-/// disagree on, so this sorts first. It's only comparable with other Jelly digests.
+/// disagree on, so this sorts first.
 ///
-/// This is a disk format. Sync cursors store the bytes and compare them on the next pass,
-/// so any change to [`HistoryDigest::of`], its sort key or its preimage, invalidates every
-/// stored cursor and costs each address one full pass.
+/// Disk format. Sync cursors store it, so changing [`HistoryDigest::of`] costs every
+/// address one full pass.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HistoryDigest([u8; Self::LEN]);
 
 impl HistoryDigest {
     pub const LEN: usize = 32;
 
-    /// `None` when the address has no history.
-    ///
-    /// Entries sort confirmed first by height, then mempool entries with confirmed
-    /// parents, then those with an unconfirmed parent, with txid breaking ties.
-    /// The preimage is the `txid:height:` run the protocol's own status uses.
     pub fn of(history: &[HistoryEntry]) -> Option<Self> {
         if history.is_empty() {
             return None;
@@ -101,8 +84,6 @@ impl HistoryDigest {
         let mut sorted_entries: Vec<&HistoryEntry> = history.iter().collect();
         sorted_entries.sort_unstable_by_key(|entry| {
             let confirmation = entry.confirmation;
-            // The absolute value keeps both orders, since confirmed heights ascend
-            // and the mempool's 0 and -1 become 0 and 1.
             (
                 u8::from(!confirmation.is_confirmed()),
                 confirmation.wire_height().unsigned_abs(),
@@ -146,7 +127,6 @@ mod tests {
             Confirmation::from_wire(-1),
             Confirmation::Mempool { has_unconfirmed_parents: true }
         );
-        // No conforming server sends this, and it means the same thing.
         assert_eq!(Confirmation::from_wire(-7), Confirmation::from_wire(-1));
     }
 

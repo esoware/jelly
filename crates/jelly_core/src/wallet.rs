@@ -4,18 +4,15 @@ use crate::wire_enum;
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// Whether a wallet uses a BIP-39 passphrase and, if so, where it lives.
     pub enum PassphrasePolicy {
         None => "none",
-        /// In use and kept in the vault, so unlock never asks for it.
+        /// Kept in the vault.
         Stored => "stored",
-        /// In use and never persisted, so every unlock asks for it.
+        /// Never persisted, so every unlock asks for it.
         Prompt => "prompt",
     }
 }
 
-/// Opaque sRGB stored as lowercase `#rrggbb`. Display balancing doesn't change the saved
-/// color.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]

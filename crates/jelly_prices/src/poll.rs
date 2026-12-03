@@ -15,65 +15,42 @@ use crate::ticker::Ticker;
 
 const TARGET: &str = "jelly::prices::poll";
 
-/// What became of the one request a pass may send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum PassOutcome {
-    /// No ticker is configured, so nothing was asked.
     #[default]
     NotSent,
-    /// Held back because the provider had asked to be left alone.
     Resting,
-    /// The request failed outright, or the pass never reached it.
     Failed,
-    /// The body decoded.
     Answered,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct PassReport {
     pub(crate) outcome: PassOutcome,
-    /// Tickers that came back with a usable price.
     pub(crate) quoted: usize,
-    /// Tickers an answered request declined to price.
     pub(crate) rejected: usize,
-    /// Configured tickers this pass did not quote.
     pub(crate) missing: usize,
-    /// Currencies that came back with a usable rate.
     pub(crate) rated: usize,
-    /// Currencies an answered request declined to rate.
     pub(crate) unrated: usize,
-    /// Price and rate records whose value moved.
     pub(crate) moved: usize,
-    /// Price and rate records re-confirmed at the same value.
     pub(crate) refreshed: usize,
-    /// Price and rate records dropped for being too old to show.
     pub(crate) discarded: usize,
-    /// How long the provider asked to be left alone.
     pub(crate) retry_after: Option<Duration>,
 }
 
 impl PassReport {
-    /// True when the pass failed outright or got an answer that priced nothing, either of
-    /// which backs the feed off. A provider that answers about the wrong pair is as much
-    /// an outage as one that doesn't answer.
-    ///
-    /// A pass held back by a rest, or with no ticker configured, isn't a failure.
     pub(crate) const fn is_failure(&self) -> bool {
         self.quoted == 0 && (matches!(self.outcome, PassOutcome::Failed) || self.rejected > 0)
     }
 }
 
-/// Fills a [`PriceFeed`] and owns all polling state without a lock, because there's
-/// exactly one poller and it belongs to one task.
 #[derive(Debug)]
 pub struct PricePoller {
     feed: PriceFeed,
-    /// `None` when no ticker is configured.
     request: Option<QuoteRequest>,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
     schedule: Schedule,
-    /// The provider isn't asked again before this.
     resting_until: Deadline,
 }
 
@@ -91,8 +68,6 @@ impl PricePoller {
         Self { feed, request, fetch, clock, schedule, resting_until: Deadline::EXPIRED }
     }
 
-    /// One pass over every configured ticker and every rate. A pass that can't read the
-    /// clock fails before its request, so the schedule backs off.
     pub(crate) async fn poll_once(&mut self) -> PassReport {
         let now_unix_secs = match self.clock.now_secs() {
             Ok(now_unix_secs) => now_unix_secs,
@@ -114,8 +89,6 @@ impl PricePoller {
                         (PassOutcome::Answered, quotes, None)
                     }
                     Err(error) => {
-                        // Honors a `Retry-After`, so the provider isn't asked again
-                        // until it said it would be ready, however often the feed polls.
                         let retry_after = error.retry_after(now_unix_secs);
                         if let Some(wait) = retry_after {
                             self.resting_until = self.clock.deadline_in(wait);
@@ -145,11 +118,6 @@ impl PricePoller {
         report
     }
 
-    /// Polls until `enabled`'s sender is dropped.
-    ///
-    /// A `false` value suspends the feed without ending the task, so turning
-    /// prices off costs nothing and turning them back on needs no restart. It also
-    /// withdraws every price and rate, so nothing is shown while prices are off.
     pub async fn run(mut self, mut enabled: watch::Receiver<bool>) {
         loop {
             if !*enabled.borrow_and_update() {
@@ -166,9 +134,6 @@ impl PricePoller {
         }
     }
 
-    /// Awaits `waiting`, dropping each record the moment it grows too old to show,
-    /// so a feed that is resting serves nothing older than
-    /// [`DISCARD_AFTER`](crate::book::DISCARD_AFTER) either.
     async fn expire_while(&self, waiting: impl Future<Output = bool>) -> bool {
         tokio::pin!(waiting);
         loop {
@@ -238,10 +203,6 @@ fn log_pass(report: &PassReport) {
     );
 }
 
-/// Sleeps out the cadence, returning early only when the feed is switched off.
-///
-/// A repeated `true` doesn't shorten the wait. Switching off ends it, so turning prices
-/// back on polls at once. False once the sender is gone.
 async fn wait_out(delay: Duration, enabled: &mut watch::Receiver<bool>) -> bool {
     tokio::select! {
         () = sleep(delay) => true,
@@ -281,13 +242,10 @@ mod tests {
 
     const PRICED_ASSETS: usize = AssetId::COUNT;
 
-    /// Every currency but the dollar has a rate.
     const RATED_CURRENCIES: usize = FiatCurrency::COUNT - 1;
 
     const fn assert_send_sync<T: Send + Sync>() {}
 
-    /// The feed is read from every task that renders a balance, and the poller is
-    /// spawned onto the runtime.
     const _: () = assert_send_sync::<PriceFeed>();
     const _: () = assert_send_sync::<PricePoller>();
 
@@ -335,7 +293,6 @@ mod tests {
         let mut harness = answering_everything();
         harness.poller.poll_once().await;
 
-        // Bitcoin is a hundred dollars, and one dollar buys half a euro and two yen.
         let cases = [
             (FiatCurrency::Eur, "5000000000"),
             (FiatCurrency::Jpy, "20000000000"),
@@ -590,7 +547,6 @@ mod tests {
     #[tokio::test]
     async fn a_body_that_prices_nothing_asked_for_leaves_the_snapshot_alone() {
         let config = PriceFeedConfig { tickers: BTreeSet::from([Ticker::of(Coin::Btc)]) };
-        // An answer about a pair nobody asked about.
         let fetch =
             ScriptedFetch::new(|_| Reply::Body(kraken_body(&[(Ticker::of(Coin::Ltc), "96.31")])));
         let mut harness = harness_with(&config, fetch);
@@ -642,7 +598,7 @@ mod tests {
 
         watcher.changed().await.expect("the feed publishes its first pass");
         is_limiting.store(true, Ordering::SeqCst);
-        // Past the longest jittered cadence, so the second pass is told to wait two days.
+        // The longest jittered cadence is 75 seconds.
         advance(Duration::from_secs(76)).await;
         for _ in 0..8u8 {
             yield_now().await;
@@ -689,8 +645,6 @@ mod tests {
         }
         assert_eq!(fetch.count(), sent, "a switched-off feed sent a request");
 
-        // Changing the currency is what makes the app publish the book again while the
-        // feed is off.
         feed.set_currency(FiatCurrency::Eur);
         assert!(feed.snapshot().is_empty(), "a currency change brought a price back");
         let book = feed.subscribe().borrow().clone();
@@ -705,10 +659,8 @@ mod tests {
         task.await.expect("the task ends when the switch is dropped");
     }
 
-    /// What the scripted provider quotes every dollar fiat pair at.
-    ///
-    /// Kraken lists the euro, the pound, and the Australian dollar in dollars, so
-    /// one dollar buys half of each of them and two of every other currency.
+    /// Kraken lists the euro, pound, and Australian dollar in dollars, so a dollar buys
+    /// half of each and two of every other currency.
     const PAIR_PRICE: &str = "2.0";
 
     fn kraken_body(quotes: &[(Ticker, &str)]) -> String {
@@ -740,8 +692,6 @@ mod tests {
         currencies: Vec<FiatCurrency>,
     }
 
-    /// A transport with no sockets, where a closure decides what each planned
-    /// request answers and every call is recorded.
     struct ScriptedFetch {
         reply: Box<dyn Fn(&QuoteRequest) -> Reply + Send + Sync>,
         calls: Mutex<Vec<Call>>,
@@ -765,7 +715,6 @@ mod tests {
             })
         }
 
-        /// Every later request is unreachable, whatever the script says.
         fn mute(&self) {
             self.is_muted.store(true, Ordering::SeqCst);
         }
@@ -815,8 +764,6 @@ mod tests {
         }
     }
 
-    /// A price the provider quotes for everything, which a test can turn between
-    /// passes.
     #[derive(Debug, Clone)]
     struct Dial(Arc<Mutex<String>>);
 
@@ -829,7 +776,6 @@ mod tests {
             price.clone_into(&mut self.0.lock());
         }
 
-        /// A script answering every request with the current price.
         fn script(&self) -> impl Fn(&QuoteRequest) -> Reply + Send + Sync + use<> {
             let price = Arc::clone(&self.0);
             move |request| {
@@ -839,8 +785,6 @@ mod tests {
         }
     }
 
-    /// Answers any request with `amount` for every ticker it asked about and
-    /// [`PAIR_PRICE`] for every currency.
     fn answer(request: &QuoteRequest, amount: &str) -> Reply {
         let quotes: Vec<(Ticker, &str)> =
             request.tickers().iter().map(|&ticker| (ticker, amount)).collect();
@@ -853,7 +797,6 @@ mod tests {
         move |request| answer(request, amount)
     }
 
-    /// A feed on a clock only the test moves, and the poller that fills it.
     #[derive(Debug)]
     struct Harness {
         feed: PriceFeed,

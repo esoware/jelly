@@ -4,8 +4,8 @@ use jelly_core::{ClockError, CoreError};
 use rusqlite::{ErrorCode, ffi};
 use tokio::task::JoinError;
 
-/// Messages never carry user data. A missing row's id is an integer or a redacted endpoint
-/// label, never an address or a full URL.
+/// Messages never carry user data, so an id is an integer or an endpoint label, never an
+/// address or URL.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("there is no {entity} with id {id}")]
@@ -14,9 +14,8 @@ pub enum StoreError {
     #[error("this {entity} has the same {columns} as one already stored")]
     AlreadyExists { entity: &'static str, columns: &'static str },
 
-    /// A reference that shouldn't have failed, such as one to a row resolved earlier in
-    /// the same transaction. A missing parent the caller named is [`StoreError::NotFound`]
-    /// instead.
+    /// A reference that shouldn't fail, such as one to a row read earlier in the
+    /// transaction. A missing parent the caller named is [`StoreError::NotFound`].
     #[error("this {entity} refers to a row that isn't there")]
     MissingReference { entity: &'static str },
 
@@ -67,8 +66,7 @@ impl StoreError {
         Self::NotFound { entity, id: id.to_string() }
     }
 
-    /// The only place a damaged or locked file is recognized, so every path reports them
-    /// the same way.
+    /// The only place that recognizes a damaged or locked file.
     pub(crate) fn sqlite(context: &'static str, source: rusqlite::Error) -> Self {
         match source.sqlite_error_code() {
             Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Self::Corrupt,
@@ -84,9 +82,6 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
-// A missing row and a duplicate are answers for the caller. Everything else is a storage
-// failure whose message names only the wallet database, with the details left to the
-// source chain.
 impl From<StoreError> for CoreError {
     fn from(error: StoreError) -> Self {
         match error {
@@ -108,15 +103,12 @@ impl From<StoreError> for CoreError {
     }
 }
 
-/// Reclassifies a failure with what the statement knows.
 pub(crate) trait Classify<T> {
-    /// `entity` and `columns` are schema text chosen by the statement, never caller
-    /// input.
+    /// `entity` and `columns` reach the message, so they're schema text, never caller input.
     fn constrained(self, entity: &'static str, columns: &'static str) -> Result<T, StoreError>;
 
-    /// Reports a foreign-key failure as the parent row `id` not being found. Use it where
-    /// the caller named that parent, and before `constrained` on a statement that needs
-    /// both.
+    /// Use where the caller named the parent, and before `constrained`, which would claim
+    /// the foreign-key failure.
     fn referring_to(self, entity: &'static str, id: i64) -> Result<T, StoreError>;
 }
 
@@ -132,7 +124,7 @@ impl<T> Classify<T> for Result<T, StoreError> {
                 }
                 Some(ffi::SQLITE_CONSTRAINT_FOREIGNKEY) => StoreError::MissingReference { entity },
                 Some(ffi::SQLITE_CONSTRAINT_CHECK | ffi::SQLITE_CONSTRAINT_NOTNULL) => {
-                    // The name `SQLite` gives the constraint is the tail of its message.
+                    // SQLite ends the message with the constraint's text.
                     let tail = if let rusqlite::Error::SqliteFailure(_, Some(message)) = source {
                         message.split_once(": ").map(|(_, tail)| tail)
                     } else {

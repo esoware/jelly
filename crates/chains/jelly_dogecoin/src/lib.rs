@@ -1,5 +1,3 @@
-//! Dogecoin mainnet.
-
 #![deny(clippy::float_arithmetic)]
 mod dogecoin;
 

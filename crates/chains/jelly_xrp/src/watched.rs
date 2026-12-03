@@ -7,11 +7,9 @@ use crate::error::XrpError;
 #[derive(Debug)]
 pub(crate) struct Watched {
     pub(crate) address_id: i64,
-    /// The classic address, whatever spelling the store holds.
     pub(crate) address: String,
 }
 
-/// All or nothing: one foreign, unreadable, or tagged address fails the whole set.
 pub(crate) fn resolve(addresses: &[WatchedAddress]) -> Result<Vec<Watched>, XrpError> {
     let mut watched = Vec::with_capacity(addresses.len());
     for entry in addresses {

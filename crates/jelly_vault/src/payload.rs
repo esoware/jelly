@@ -1,24 +1,7 @@
-//! The binary encoding of a vault's decrypted entries, the plaintext inside the AEAD.
+//! Binary, not JSON, because JSON would leave an unwipeable `String` copy of each secret.
 //!
-//! ```text
-//! payload := version:u8 = 1, count:u32le, entry * count
-//! entry   := id:[u8; 16],
-//!            kind:     u8 len, utf-8 bytes   (BlobKind::as_str)
-//!            key_kind: u8 len, utf-8 bytes   (KeyKind::as_str, empty when absent)
-//!            secret:   u32le len, bytes
-//! ```
-//!
-//! Entries are written in id order, so an unchanged vault re-encodes to the same bytes.
-//!
-//! [`decode`] reads back anything [`encode`] writes. The entry count and the secret length
-//! are the only limits, and both sides use the same `u32`, because a decoder cap the
-//! encoder didn't enforce would turn a large wallet into a vault that seals but never
-//! opens again. Nothing else bounds the input: `decode` only runs on plaintext the AEAD
-//! has authenticated, and every read is checked against the bytes present.
-//!
-//! It's binary and not JSON because JSON would render each secret as hex or base64 text,
-//! leaving an unwipeable `String` copy on both the encode and the decode path. Here a
-//! secret is copied exactly twice, into and out of a buffer that zeroizes.
+//! [`decode`] caps nothing beyond the `u32` fields [`encode`] writes, since a tighter cap
+//! would make a large vault seal but never open. It only runs on AEAD-authenticated plaintext.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -30,12 +13,9 @@ use crate::entry::{BlobContent, BlobKind, EntryId, SecretBlob};
 use crate::error::VaultError;
 use crate::keys::TAG_LEN;
 
-/// Encoding version of the plaintext, independent of the file format version
-/// that wraps it.
 const PAYLOAD_VERSION: u8 = 1;
 
-/// The wiping buffer is sized once for the plaintext plus the AEAD tag. It never grows,
-/// so no reallocation can strand a copy of a secret in freed heap.
+/// Sized once, tag included, so no reallocation strands a secret in freed heap.
 pub(crate) fn encode(
     entries: &BTreeMap<EntryId, SecretBlob>,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
@@ -120,7 +100,6 @@ fn push_label(bytes: &mut Vec<u8>, text: &str) {
     bytes.extend_from_slice(text.as_bytes());
 }
 
-/// A cursor over the payload that refuses a read past its end.
 struct Reader<'a> {
     bytes: &'a [u8],
 }
@@ -216,8 +195,8 @@ mod tests {
     fn entries_are_encoded_in_id_order() {
         let encoded = encode(&sample()).unwrap();
         assert_eq!(&encoded[5..21], &[1u8; 16]);
-        // The first entry's id is followed by its kind label, an empty key kind label, the
-        // secret length, and the 32-byte secret.
+        // After the first id come its kind label, an empty key kind label, the length, and
+        // 32 secret bytes.
         let second_at = 21 + 1 + BlobKind::SeedEntropy.as_str().len() + 1 + 4 + 32;
         assert_eq!(&encoded[second_at..second_at + 16], &[2u8; 16]);
     }
@@ -262,8 +241,7 @@ mod tests {
         assert!(matches!(decode(&doubled), Err(VaultError::Corrupt { .. })));
     }
 
-    /// A count with nothing behind it fails at the first missing entry, without
-    /// allocating for the count first.
+    /// Must fail without allocating for the count first.
     #[test]
     fn an_absurd_count_is_refused_at_the_first_missing_byte() {
         let mut bytes = vec![PAYLOAD_VERSION];

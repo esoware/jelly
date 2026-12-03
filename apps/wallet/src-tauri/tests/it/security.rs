@@ -1,5 +1,3 @@
-//! Checks the shipped capability and network restrictions, not test copies.
-
 use std::collections::BTreeSet;
 use std::fs;
 
@@ -8,7 +6,6 @@ use serde_json::{Value, json};
 
 use crate::common::{manifest_dir, tauri_conf};
 
-/// Secret exports and capture protection require a separate capability grant.
 const SECRET_COMMANDS: [&str; 6] = [
     "export_seed_phrase",
     "export_seed_passphrase",
@@ -18,8 +15,8 @@ const SECRET_COMMANDS: [&str; 6] = [
     "set_secret_screen",
 ];
 
-/// Window chrome and event listening. Anything else from `core:` needs a reason and a
-/// line here, and a plugin permission needs both in `PLUGIN_PERMISSIONS`.
+/// Anything else from `core:` needs a reason and a line here, and a plugin permission needs
+/// both in `PLUGIN_PERMISSIONS`.
 const CORE_PERMISSIONS: [&str; 10] = [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
@@ -96,7 +93,6 @@ fn only_the_secret_commands_are_granted_by_the_secret_capability() {
     assert_eq!(granted(SECRET_CAPABILITY), expected);
 }
 
-/// Catches a new export granted by the main capability, as long as it's named `export_*`.
 #[test]
 fn no_command_outside_the_secret_capability_is_named_like_an_export() {
     let stray: Vec<&&str> = COMMAND_NAMES
@@ -119,9 +115,6 @@ fn the_page_can_neither_forge_events_nor_take_the_core_defaults() {
     );
 }
 
-/// A plugin permission such as `http:allow-fetch` or `opener:allow-open-url` would let the
-/// page reach the network through Rust, and a webview the page creates would carry none
-/// of the navigation guards.
 #[test]
 fn the_capabilities_grant_only_commands_and_the_listed_core_and_plugin_permissions() {
     for file in [MAIN_CAPABILITY, SECRET_CAPABILITY] {
@@ -154,8 +147,6 @@ fn sensitive_browser_copies_keep_incognito_clipboard_protection() {
     assert_eq!(config.pointer("/app/windows/0/incognito"), Some(&Value::Bool(true)));
 }
 
-/// Both capabilities are scoped to the wallet window, so a future window doesn't inherit
-/// them.
 #[test]
 fn every_capability_is_scoped_to_the_wallet_window() {
     for file in [MAIN_CAPABILITY, SECRET_CAPABILITY] {
@@ -168,7 +159,6 @@ fn every_capability_is_scoped_to_the_wallet_window() {
     }
 }
 
-/// With no network egress, an injected script can't send secrets anywhere.
 #[test]
 fn the_page_has_no_network_egress() {
     let config = tauri_conf();
@@ -197,8 +187,6 @@ fn the_page_has_no_network_egress() {
     );
 }
 
-/// The policy can't stop a top-level navigation, so the window is built in code with a
-/// handler that can. A window Tauri creates from the configuration would have none.
 #[test]
 fn the_wallet_window_is_built_in_code() {
     let config = tauri_conf();
@@ -219,8 +207,6 @@ fn the_page_references_no_remote_resource() {
     }
 }
 
-/// The page gets no global bridge for an injected script to find, and no asset protocol
-/// that serves files off disk.
 #[test]
 fn the_application_ships_one_window_with_no_global_bridge_or_asset_protocol() {
     let config = tauri_conf();

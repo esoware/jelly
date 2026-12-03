@@ -32,8 +32,7 @@ fn balance_delta(metadata: &Value, owner: &str) -> Result<Option<i128>, XrpError
             Change::Created => "NewFields",
             Change::Modified | Change::Deleted => "FinalFields",
         }) else {
-            // rippled writes no fields for an account the transaction only threads, whose
-            // balance is unchanged.
+            // rippled writes no fields for an account the transaction only threads.
             if matches!(change, Change::Modified) && entry.get("PreviousFields").is_none() {
                 continue;
             }
@@ -86,8 +85,7 @@ pub(crate) fn record(row: &Value, entry: &Watched, tip: u32) -> Result<Option<Tx
         } else {
             TxOutcome::Failed
         };
-    // The amount is the owner's balance change, not the payment's `Amount`, because a partial
-    // payment can deliver less. A sender's fee is added back so the amount leaves it out.
+    // A partial payment can deliver less than its `Amount`, so this reads the balance change.
     let Some(mut delta_drops) = balance_delta(metadata, owner)? else { return Ok(None) };
     if is_sent_by_owner {
         delta_drops += i128::from(fee_drops);
@@ -132,12 +130,10 @@ pub(crate) fn record(row: &Value, entry: &Watched, tip: u32) -> Result<Option<Tx
     Ok(Some(record.confirmed_at(u64::from(height), unix_secs, u64::from(tip)).build()))
 }
 
-/// The transaction fields of an `account_tx` row or a `tx` result.
+/// `account_tx` v1 nests the fields under `tx`, v2 of either method under `tx_json`, and
+/// `tx` v1 returns them flat. Requests leave `api_version` to the server's default.
 ///
-/// Version 1 of `account_tx` nests them under `tx`, version 2 of either method nests them
-/// under `tx_json`, and version 1 of `tx` returns them flat. No request pins `api_version`,
-/// so a server answers in its default. `hash` and `ledger_index` sit on the row itself,
-/// except in a version 1 `account_tx` row, which keeps them among the transaction fields.
+/// `hash` and `ledger_index` sit on the row, except in a v1 `account_tx` row.
 fn tx_fields(row: &Value) -> &Value {
     row.get("tx").or_else(|| row.get("tx_json")).unwrap_or(row)
 }

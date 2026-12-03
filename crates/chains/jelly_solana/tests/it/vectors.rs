@@ -1,6 +1,3 @@
-//! Each instruction layout is read back off a transaction this build signed, deserialized
-//! by the ecosystem's own reader, and compared with `vectors/instructions.json`.
-
 use jelly_core::TokenId;
 use jelly_solana::Method;
 
@@ -84,8 +81,6 @@ async fn a_token_transfer_carries_the_pinned_layouts_and_account_order() {
     );
 }
 
-/// The checked transfer carries the compiled decimals, so the token program refuses it
-/// if the mint's scale differs.
 #[tokio::test]
 async fn the_checked_transfer_carries_the_compiled_scale() {
     let harness = Harness::priced().await;
@@ -101,8 +96,7 @@ async fn the_checked_transfer_carries_the_compiled_scale() {
     );
 }
 
-/// A chosen priority fee is spread over the measured limit: 84 lamports over 12000 units
-/// is 7000 micro-lamports a unit.
+/// 84 lamports over 12000 units is 7000 micro-lamports a unit.
 #[tokio::test]
 async fn a_chosen_priority_fee_reaches_the_message_over_the_measured_limit() {
     let harness = Harness::priced().await;

@@ -5,13 +5,10 @@ use tauri::{App, AppHandle, Manager as _, WebviewWindow};
 
 use super::{CANVAS, TARGET, WindowBackdrop};
 
-// The canvas at 85% over the blur. The layer applies it, not the page, so the strip a resize
-// uncovers before the page catches up is tinted too, and so is what a popup shows through the
-// hole it cuts in the page.
+// The layer tints instead of the page, so a strip a resize uncovers and a popup's hole in the
+// page are tinted too.
 const BACKDROP_TINT: Tint = Tint { red: CANVAS.0, green: CANVAS.1, blue: CANVAS.2, alpha: 0xd9 };
 
-/// Blurs only while the setting asks for it and transparency effects are on, whether or
-/// not the window is active.
 struct Backdrop {
     layer: BackdropLayer,
     setting: BackdropSetting,
@@ -28,8 +25,7 @@ impl Backdrop {
     }
 }
 
-/// Starts from the shipped default setting, and the stored one follows once the engine has
-/// read it.
+/// Starts from the default setting until the engine reads the stored one.
 pub(super) fn attach(app: &App, window: &WebviewWindow) -> WindowBackdrop {
     if !jelly_win32::is_backdrop_supported() {
         return WindowBackdrop::Solid;
@@ -59,8 +55,6 @@ pub(super) fn attach(app: &App, window: &WebviewWindow) -> WindowBackdrop {
     WindowBackdrop::Composed
 }
 
-/// Windows refuses to draw into a window from any thread but the one that created it, so
-/// the change runs on the main thread. A window without a layer has nothing to change.
 fn update_backdrop(handle: &AppHandle, change: impl FnOnce(&mut Backdrop) + Send + 'static) {
     let main_thread_handle = handle.clone();
     let queued = handle.run_on_main_thread(move || {

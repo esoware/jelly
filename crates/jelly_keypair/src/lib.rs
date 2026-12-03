@@ -1,8 +1,4 @@
-//! Curve keys, BIP-32 and SLIP-10 derivation, derivation paths, and the key file formats
-//! more than one chain reads. Knows no chain.
-//!
-//! Secrets live in zeroizing storage with redacted `Debug`, and errors carry positions and
-//! counts, never input fragments.
+//! Knows no chain. Errors carry positions and counts, never input fragments.
 
 #![deny(clippy::float_arithmetic)]
 mod bip32;

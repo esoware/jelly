@@ -16,15 +16,12 @@ use crate::wallet::{Version, ton_wallet};
 const SEND_PAY_FEES_SEPARATELY: u8 = 1;
 const SEND_IGNORE_ERRORS: u8 = 2;
 const SEND_CARRY_ALL_BALANCE: u8 = 128;
-/// The least a transfer can forward and still have TEP-74 notify the recipient.
+/// TEP-74 notifies the recipient only when a transfer forwards a nonzero amount.
 const FORWARD_NANOGRAM: u32 = 1;
-/// A text comment's root cell holds this many bytes after its 32-bit zero opcode, and
-/// each cell it references holds `COMMENT_TAIL_BYTES`.
 const COMMENT_HEAD_BYTES: usize = 123;
 const COMMENT_TAIL_BYTES: usize = 127;
 
-/// The unsigned body of the external message `payment` sends, in the layout of the
-/// wallet's version. Expects a built or validated `payment`, whose addresses all parse.
+/// Expects a validated `payment`.
 pub(crate) fn body(payment: &Payment) -> Result<Cell, TonError> {
     let wallet = ton_wallet(&payment.pubkey, payment.version);
     let (message, mode) = internal_message(payment)?;
@@ -58,13 +55,11 @@ pub(crate) fn body(payment: &Payment) -> Result<Cell, TonError> {
     Ok(cell)
 }
 
-/// The one internal message the wallet sends, with the mode it sends it in.
 fn internal_message(payment: &Payment) -> Result<(ArcCell, u8), TonError> {
     let to = TonDestination::parse(&payment.to).expect("a payment's recipient parses").address;
     let (target, is_bounceable, value, mode, body) = match payment.transfer {
         Transfer::Native { amount_nanogram, is_bounceable, ref comment } => {
-            // A message sent with `SEND_CARRY_ALL_BALANCE` carries the whole remaining
-            // balance and ignores its value.
+            // Mode 128 sends the whole remaining balance and ignores the value.
             let (value, mode) = if payment.is_max {
                 (0, SEND_CARRY_ALL_BALANCE | SEND_IGNORE_ERRORS)
             } else {
@@ -77,9 +72,7 @@ fn internal_message(payment: &Payment) -> Result<(ArcCell, u8), TonError> {
         } => {
             let from =
                 TonDestination::parse(&payment.from).expect("a payment's sender parses").address;
-            // The forward payload goes inline when the comment fits in the body and in a
-            // reference otherwise, as MyTonWallet writes it. No comment is an empty inline
-            // payload, a single zero bit.
+            // Inline when the comment fits and in a reference otherwise, as MyTonWallet writes it.
             let body = JettonTransferMessage {
                 query_id,
                 amount: amount.base_units().into(),
@@ -118,8 +111,6 @@ fn internal_message(payment: &Payment) -> Result<(ArcCell, u8), TonError> {
     Ok((message.to_arc(), mode))
 }
 
-/// A text comment is a snake: a 32-bit zero opcode and its head in the root cell, then
-/// the rest in a chain of referenced cells. No comment is an empty body.
 fn comment_body(comment: Option<&str>) -> Result<Cell, TonError> {
     let mut body = CellBuilder::new();
     if let Some(comment) = comment {

@@ -11,15 +11,12 @@ use crate::select::{Selection, SelectionRequest, select_coins};
 use crate::utxo::{Utxo, tx_out};
 use crate::{fee, weight};
 
-/// A sending address, canonical and already through the table's address gate.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Source<'a> {
     pub(crate) address: &'a str,
     pub(crate) script: &'a SpendableScript,
 }
 
-/// The sources `inputs` spend from, in order, plus the first when change returns to
-/// it. The payload names these, and their keys sign it.
 pub(crate) fn participants(
     sources: &[Source<'_>],
     inputs: &[Utxo],
@@ -36,24 +33,15 @@ pub(crate) fn participants(
         .collect()
 }
 
-/// Both ends are already canonical and through the table's address gate, so a
-/// build parses no address.
 #[derive(Debug, Clone)]
 pub(crate) struct BuildRequest<'a> {
-    /// The addresses whose coins pool into `coins`, in the request's order. Change
-    /// goes to the first.
     pub(crate) sources: Vec<Source<'a>>,
     pub(crate) to: &'a str,
     pub(crate) to_script: &'a Script,
     pub(crate) amount: SendAmount,
     pub(crate) fee_rate: FeeRate,
-    /// Every source's verified unspent coins, minus claimed ones.
     pub(crate) coins: &'a [Utxo],
-    /// The tip the anti-fee-sniping locktime is set from, and the one a coinbase
-    /// or peg-out output has to have matured by.
     pub(crate) tip_height: u32,
-    /// The lowest rate the network currently relays, never under the table's
-    /// compiled floor.
     pub(crate) relay_floor: FeeRate,
 }
 
@@ -63,7 +51,6 @@ pub(crate) struct BuiltTx {
     pub(crate) selection: Selection,
 }
 
-/// Does no I/O. Everything the network had to say is already in `request`.
 pub(crate) fn build_tx(
     params: &UtxoParams,
     request: &BuildRequest<'_>,
@@ -78,8 +65,6 @@ pub(crate) fn build_tx(
         }
     }
 
-    // A node refuses the whole transaction if any input is an immature coinbase or
-    // peg-out output, and spending an input that carries tokens would burn them.
     let selectable: Vec<Utxo> = request
         .coins
         .iter()
@@ -98,8 +83,6 @@ pub(crate) fn build_tx(
         &selectable,
     )?;
 
-    // The recipient is output zero and change, if any, is output one. Outputs are
-    // never shuffled.
     let mut outputs = vec![tx_out(selection.recipient_value, request.to_script.to_owned())?];
     if let Some(value) = selection.change {
         outputs.push(tx_out(value, change.script.script_buf().clone())?);
@@ -129,11 +112,6 @@ pub(crate) fn build_tx(
     Ok(BuiltTx { payload, selection })
 }
 
-/// Version 2, every input at the chain's sequence, and an anti-fee-sniping
-/// locktime at the current tip.
-///
-/// The locktime keeps the transaction out of a reorged earlier block and matches
-/// what other wallets set.
 pub(crate) fn assemble(
     sequence: Sequence,
     inputs: &[Utxo],
@@ -185,8 +163,6 @@ mod tests {
         assert!(tx.input.iter().all(|txin| txin.sequence.is_rbf()));
     }
 
-    /// Bitcoin Cash has no replacement, so its inputs don't signal, but the locktime
-    /// is still enforced.
     #[test]
     fn a_bitcoin_cash_transaction_signals_no_replacement_and_keeps_its_locktime() {
         let scene = bitcoin_cash_scene();
@@ -197,7 +173,6 @@ mod tests {
         assert!(tx.input.iter().all(|txin| txin.sequence.enables_absolute_lock_time()));
     }
 
-    /// A coin that carries tokens is never an input, so a payment can't burn them.
     #[test]
     fn a_coin_that_carries_tokens_is_never_spent() {
         let scene = bitcoin_cash_scene();
@@ -312,7 +287,6 @@ mod tests {
     #[test]
     fn a_fee_above_the_ceiling_is_refused_until_the_table_raises_it() {
         let scene = bitcoin_scene();
-        // Every coin is worth spending at this rate, and the resulting fee is absurd.
         let coins: Vec<_> =
             (1..=40u8).map(|seed| confirmed(&scene.ours, seed, 10_000_000)).collect();
         let rate = FeeRate::from_sat_per_kwu(2_000_000);

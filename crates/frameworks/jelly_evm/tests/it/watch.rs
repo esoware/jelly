@@ -50,8 +50,7 @@ async fn a_new_head_push_resolves_the_activity_listener() {
     let fake = subscribing_fake();
     let adapter = Arc::new(adapter(&fake));
 
-    // The first listen checks the endpoint's identity, registers the
-    // subscription and resolves at once, so sync covers the gap.
+    // The first listen resolves at once, so sync covers the gap before the subscription.
     timeout(Duration::from_secs(30), adapter.wait_activity()).await.unwrap();
     assert!(
         fake.has_been_called(Method::ChainId.as_str()),
@@ -61,7 +60,6 @@ async fn a_new_head_push_resolves_the_activity_listener() {
     assert_eq!(registered.len(), 1);
     assert!(registered[0].params.contains("newHeads"), "the new-heads subscription was registered");
 
-    // The second listen resolves only on a push.
     let waiter = tokio::spawn({
         let adapter = Arc::clone(&adapter);
         async move { adapter.wait_activity().await }
@@ -78,8 +76,6 @@ async fn a_dead_websocket_is_redialed_and_reregistered() {
     timeout(Duration::from_secs(30), adapter.wait_activity()).await.unwrap();
     assert_eq!(fake.sockets_opened(), 1);
 
-    // Drop the socket the way a provider's idle timeout does. The next wait registers
-    // again on a fresh socket and resolves at once, as the first one did.
     fake.hang_up_sockets();
     timeout(Duration::from_secs(60), adapter.wait_activity()).await.unwrap();
     assert_eq!(fake.sockets_opened(), 2, "a fresh socket was dialed");

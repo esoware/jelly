@@ -20,8 +20,6 @@ fn runtime() -> (Arc<NetRuntime>, Arc<FakeClock>) {
     (runtime, clock)
 }
 
-/// A pool of one endpoint over the in-memory server, built on `runtime` the way a chain
-/// crate builds one and running the real chain guard.
 fn pool_on(fake: &FakeElectrum, runtime: &Arc<NetRuntime>) -> Arc<Pool<ElectrumClient>> {
     let endpoint = Endpoint::parse(ChainId::Bitcoin, Transport::ElectrumSsl, ENDPOINT_URL)
         .expect("a canonical url");
@@ -145,8 +143,6 @@ mod walking {
         assert!(matches!(error, ElectrumError::Net(NetError::AllFailed { .. })), "{error}");
     }
 
-    /// Most public servers negotiate below 1.6, so blaming each one for lacking
-    /// `mempool.get_info` would back off the whole pool at once.
     #[tokio::test(start_paused = true)]
     async fn a_server_below_the_protocol_a_method_needs_keeps_its_health() {
         let fake = FakeElectrum::new();
@@ -177,8 +173,7 @@ mod walking {
         let first = bucket_count(&pool).await.expect_err("the endpoint is on another chain");
         assert!(matches!(first, ElectrumError::Net(NetError::AllFailed { .. })), "{first}");
 
-        // Past the pacer's backoff, so only the disqualification can keep the
-        // endpoint out of rotation.
+        // Past the pacer's backoff, so only the disqualification keeps the endpoint out.
         clock.advance(Duration::from_secs(1));
         let sockets = fake.sockets_opened();
         let second = bucket_count(&pool).await.expect_err("and stays disqualified");
@@ -219,11 +214,8 @@ mod walking {
         }
     }
 
-    /// The pool never identifies a client it rebuilds for an endpoint.
-    ///
-    /// It proves an endpoint once per session and drops its cached client on any
-    /// rotating failure, so only the rebuilt client's own proof keeps a foreign
-    /// chain out.
+    /// The pool identifies an endpoint once per session, so only the rebuilt client's own
+    /// proof keeps a foreign chain out.
     #[tokio::test(start_paused = true)]
     async fn a_client_rebuilt_after_a_failure_proves_its_chain_before_serving() {
         let fake = FakeElectrum::new();
@@ -239,7 +231,6 @@ mod walking {
         fake.on(Method::FeeHistogram, Answer::Error { code: 1, message: "busy".to_owned() });
         bucket_count(&pool).await.expect_err("one failure that rotates");
 
-        // The host now serves another chain.
         fake.always(Method::ServerFeatures, Answer::Result("{}".to_owned()));
         fake.always(Method::BlockHeader, Answer::Result(quoted(&foreign_genesis_header())));
         clock.advance(Duration::from_secs(1));

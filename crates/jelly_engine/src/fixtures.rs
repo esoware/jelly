@@ -15,7 +15,7 @@ pub(crate) fn password() -> SecretString {
     SecretString::from("test wallet password")
 }
 
-/// The preview the frozen digest in `digest.rs` was taken from.
+/// The frozen digest in `digest.rs` hashes this preview.
 pub(crate) fn preview() -> TxPreview {
     TxPreview {
         chain: ChainId::Bitcoin,
@@ -31,8 +31,6 @@ pub(crate) fn preview() -> TxPreview {
     }
 }
 
-/// An engine's ports on `directory`: a fake clock, an in-memory credential store, and a
-/// builder that builds nothing.
 pub(crate) fn deps(directory: &Path) -> EngineDeps {
     EngineDeps {
         data_dir: directory.to_path_buf(),
@@ -43,7 +41,6 @@ pub(crate) fn deps(directory: &Path) -> EngineDeps {
     }
 }
 
-/// A new seed wallet, left open.
 pub(crate) async fn seed_wallet(engine: &WalletEngine, name: &str) -> WalletRecord {
     engine
         .create_seed_wallet(

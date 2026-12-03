@@ -1,5 +1,3 @@
-//! Base.
-
 #![deny(clippy::float_arithmetic)]
 mod base;
 

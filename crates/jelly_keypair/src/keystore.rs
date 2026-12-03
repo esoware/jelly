@@ -12,24 +12,17 @@ use crate::keccak::keccak_address_bytes;
 use crate::secp256k1::Secp256k1Key;
 use crate::secret_hex::hex_body;
 
-/// Caps the memory a hostile file can demand. geth's default needs 256 MiB, so 1 GiB
-/// leaves room for any real document.
+/// geth's default needs 256 MiB, so 1 GiB fits any real document.
 const MAX_SCRYPT_MEMORY_BYTES: u64 = 1 << 30;
 
-/// Caps the time a hostile file can demand, counted as `128 * n * r * p`, the bytes the
-/// mixing passes touch.
-///
-/// The memory cap alone allows `n = 2, r = p = 65536`, hours of work that the scrypt
-/// crate's own check can't refuse, because its `r * p` overflows first.
+/// The memory cap alone allows `n = 2, r = p = 65536`, hours of work the scrypt crate
+/// can't refuse because its `r * p` overflows first.
 const MAX_SCRYPT_WORK_BYTES: u64 = 1 << 30;
 
-/// The same cap for PBKDF2, whose work is its round count once per 32-byte output block.
 const MAX_PBKDF2_ROUNDS: u64 = 10_000_000;
 
 const PBKDF2_BLOCK_BYTES: usize = 32;
 
-/// Real documents ask for 32 bytes, so the ceiling only bounds the buffer and the PBKDF2
-/// blocks a hostile file can demand.
 const MAX_DERIVED_KEY_BYTES: usize = 1024;
 
 type Aes128Ctr = Ctr128BE<Aes128>;
@@ -74,17 +67,13 @@ struct Pbkdf2Params {
     salt: String,
 }
 
-/// Tells a Web3 Secret Storage v3 document from other key text by its shape, without
-/// validating it.
 pub(crate) fn is_keystore_v3(input: &str) -> bool {
     let trimmed = input.trim_start();
     trimmed.starts_with('{') && (trimmed.contains("\"crypto\"") || trimmed.contains("\"Crypto\""))
 }
 
-/// Decrypts a Web3 Secret Storage v3 document into the secp256k1 key it holds.
-///
-/// A MAC mismatch is [`KeyError::WrongPassword`] whether the password was wrong or the
-/// file was altered, since the MAC can't tell the two apart.
+/// A MAC mismatch is [`KeyError::WrongPassword`] even for a tampered file, since the MAC
+/// can't tell the two apart.
 pub(crate) fn decrypt_keystore_v3(
     json: &str,
     password: &SecretText,
@@ -122,7 +111,7 @@ pub(crate) fn decrypt_keystore_v3(
         .map_err(|_| KeyError::InvalidKeyLength { got: plain.len() })?;
     let key = Secp256k1Key::from_secret_bytes(secret)?;
 
-    // The address field is optional, but a well-formed one must match the key.
+    // Optional, but a well-formed one must match the key.
     if let Some(claimed) = document.address.as_deref().map(hex_body)
         && claimed.len() == 40
     {
@@ -318,14 +307,13 @@ mod tests {
             suite.pbkdf2.replace(r#""c":262144"#, r#""c":4000000000"#),
             suite.scrypt.replace(r#""n":262144"#, r#""n":1099511627776"#),
             suite.scrypt.replace(r#""n":262144"#, r#""n":262143"#),
-            // Little memory and an enormous repeat count, about a terabyte of work that the
-            // memory ceiling alone lets through and the scrypt crate's own check overflows on.
+            // Within the memory cap but about a terabyte of work.
             suite
                 .scrypt
                 .replace(r#""n":262144"#, r#""n":2"#)
                 .replace(r#""r":1"#, r#""r":65536"#)
                 .replace(r#""p":8"#, r#""p":65536"#),
-            // A long derived key multiplies the rounds counted against the ceiling.
+            // A long derived key multiplies the rounds.
             suite
                 .pbkdf2
                 .replace(r#""c":262144"#, r#""c":9000000"#)

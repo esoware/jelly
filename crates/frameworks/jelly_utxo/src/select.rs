@@ -10,23 +10,14 @@ use crate::script::SpendableScript;
 use crate::utxo::{Utxo, milli, sum};
 use crate::{fee, weight};
 
-/// Caps the changeless search, which is exponential in the worst case, so a large
-/// unspent set can't hang the wallet.
 const MAX_BNB_ROUNDS: usize = 100_000;
 
 wire_enum! {
-    /// Which rule produced a selection, recorded in the payload.
     pub(crate) enum Strategy {
-        /// An exact match inside the cost-of-change window, so no change output.
         Changeless => "changeless",
-        /// The fewest coins that pay, plus any further confirmed coins that lower the
-        /// waste.
         LowestWaste => "lowest_waste",
-        /// Everything spendable, for a send-max.
         Drain => "drain",
-        /// A replacement reusing the replaced transaction's inputs.
         Replacement => "replacement",
-        /// A child spending its parent's change, with more coins only as needed.
         ChildPaysForParent => "child_pays_for_parent",
     }
 }
@@ -35,9 +26,6 @@ wire_enum! {
 pub(crate) struct SelectionRequest<'a> {
     pub(crate) amount: SendAmount,
     pub(crate) fee_rate: FeeRate,
-    /// The rate a change output is assumed to cost to spend later. It drives the
-    /// waste metric, decides whether a small leftover is worth paying back, and
-    /// caps how far a cheaper rate consolidates.
     pub(crate) long_term_fee_rate: FeeRate,
     pub(crate) recipient_script_pubkey: &'a Script,
     /// The first source, since Jelly has no change keychain.
@@ -47,25 +35,19 @@ pub(crate) struct SelectionRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Selection {
     pub(crate) inputs: Vec<Utxo>,
-    /// What the recipient receives, the exact amount unless this is a send-max.
     pub(crate) recipient_value: Amount,
     pub(crate) change: Option<Amount>,
-    /// Leftover too small to be worth a change output. It goes to the miner and is
-    /// included in `fee`.
+    /// Leftover paid to the miner. Included in `fee`.
     pub(crate) donated: Amount,
     pub(crate) fee: Amount,
-    /// Predicted weight of the signed transaction.
     pub(crate) weight: Weight,
     pub(crate) strategy: Strategy,
     pub(crate) left_out: LeftOut,
 }
 
-/// What a send-max leaves out of the coins it could otherwise spend.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct LeftOut {
-    /// Other people's payments that aren't confirmed yet.
     pub(crate) unconfirmed: Amount,
-    /// How many coins don't fit in one standard transaction, and what they hold.
     pub(crate) overflow_count: usize,
     pub(crate) overflow: Amount,
 }
@@ -82,22 +64,15 @@ impl Selection {
     }
 }
 
-/// Which coins a selection may spend before they confirm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Eligible {
     Confirmed,
-    /// Confirmed coins and the wallet's own unconfirmed change, Bitcoin Core's
-    /// trusted coins. Someone else's unconfirmed payment waits until it confirms.
     Trusted,
 }
 
-/// The `eligible` coins worth spending at `rate`, by descending effective value, then
-/// by outpoint.
-///
-/// Confirmation doesn't affect the order. [`select_coins`] already tries confirmed
-/// coins alone first, and sorting a large mempool coin behind many small confirmed
-/// ones could leave every set that reaches it too heavy. The bump planners use the
-/// same order, so the inputs they add stay predictable.
+/// Confirmation doesn't affect the order. [`select_coins`] tries confirmed coins alone
+/// first, and sorting a large mempool coin behind many small confirmed ones could make
+/// every set that reaches it too heavy.
 pub(crate) fn ordered_candidates(coins: &[Utxo], rate: FeeRate, eligible: Eligible) -> Vec<Utxo> {
     let mut candidates: Vec<Utxo> = coins
         .iter()
@@ -105,7 +80,6 @@ pub(crate) fn ordered_candidates(coins: &[Utxo], rate: FeeRate, eligible: Eligib
             Eligible::Confirmed => coin.is_confirmed(),
             Eligible::Trusted => coin.is_trusted(),
         })
-        // Costs more to spend than it's worth at this rate.
         .filter(|coin| coin.effective_milli(rate) > 0)
         .cloned()
         .collect();
@@ -113,14 +87,8 @@ pub(crate) fn ordered_candidates(coins: &[Utxo], rate: FeeRate, eligible: Eligib
     candidates
 }
 
-/// Tries confirmed coins alone first and adds the wallet's own unconfirmed change only
-/// when they can't pay, because unconfirmed change carries reorg risk and a BIP-125
-/// replacement can't add it later.
-///
-/// Send-max spends the trusted candidates instead, as many as one transaction can.
-///
-/// When the trusted coins fall short only because someone else's payment isn't
-/// confirmed yet, the refusal says so instead of naming a balance that leaves it out.
+/// Unconfirmed change joins only when confirmed coins can't pay, because it carries
+/// reorg risk and a BIP-125 replacement can't add it later.
 pub(crate) fn select_coins(
     params: &UtxoParams,
     request: &SelectionRequest<'_>,
@@ -163,7 +131,6 @@ pub(crate) fn select_coins(
     }
 }
 
-/// Pays exactly `target`.
 fn from_candidates(
     params: &UtxoParams,
     request: &SelectionRequest<'_>,
@@ -179,15 +146,10 @@ fn from_candidates(
     Ok(accumulate(request, target, candidates, count, priced, cap, change_floor))
 }
 
-/// The length of the shortest run from the front of the ordered candidates that
-/// pays, with its price.
+/// The candidates are sorted by effective value, so no smaller set pays.
 ///
-/// The candidates are sorted by effective value, so no smaller set pays. With one
-/// script kind no lighter set pays either, and mixed kinds only move that bound by the
+/// With one script kind no lighter set pays either, and mixed kinds only move that bound by the
 /// difference between their input weights.
-///
-/// Fails for weight when only a run too heavy to relay pays, and for funds when even
-/// every candidate together can't.
 fn fewest(
     params: &UtxoParams,
     request: &SelectionRequest<'_>,
@@ -211,9 +173,8 @@ fn fewest(
         }
         too_few = count;
     }
-    // The error names the length of the shortest run that pays. Every candidate adds
-    // more than its input costs, so apart from rounding a longer run pays whenever a
-    // shorter one does, and a binary search finds it without pricing every run.
+    // Every candidate adds more than its input costs, so apart from rounding a longer
+    // run pays whenever a shorter one does.
     let mut count = candidates.len();
     while count - too_few > 1 {
         let middle = too_few.midpoint(count);
@@ -226,30 +187,19 @@ fn fewest(
     Err(UtxoError::TooManyInputs { inputs: count })
 }
 
-/// The heaviest selection worth making, given the weight of the lightest set that
-/// pays.
-///
-/// Below the long-term rate the waste metric rewards every extra input, so
-/// consolidation stops at the weight whose fee at this rate matches the lightest
-/// set's fee at the long-term rate. Without the cap, a low rate could quote many
-/// times the fee of a higher one.
+/// Below the long-term rate the waste metric rewards every extra input, so without
+/// this cap a low rate could quote many times the fee of a higher one.
 fn weight_cap(params: &UtxoParams, request: &SelectionRequest<'_>, lightest: Weight) -> Weight {
     let now_per_kwu = request.fee_rate.sat_per_kwu();
     let later_per_kwu = request.long_term_fee_rate.sat_per_kwu();
     if now_per_kwu >= later_per_kwu {
         return params.max_standard_weight;
     }
-    // A zero rate can afford any weight.
     let affordable_wu =
         (lightest.to_wu() * later_per_kwu).checked_div(now_per_kwu).unwrap_or(u64::MAX);
     Weight::from_wu(affordable_wu).min(params.max_standard_weight)
 }
 
-/// Branch and bound for a changeless selection no heavier than `cap`.
-///
-/// A changeless transaction is smaller, leaves no coin to spend later, and reveals no
-/// change amount, so it wins whenever one fits the cost-of-change window. The search
-/// only picks coins, and [`price`] re-checks every set it would keep.
 fn changeless(
     request: &SelectionRequest<'_>,
     target: Amount,
@@ -263,9 +213,9 @@ fn changeless(
     }
     let rate_per_kwu = i128::from(request.fee_rate.sat_per_kwu());
     let later_per_kwu = i128::from(request.long_term_fee_rate.sat_per_kwu());
-    // Uses the first coin's overhead, rounded to whole vbytes, for every selection.
-    // That's a few wu off for mixed legacy/segwit inputs, odd P2TR counts, and 253+
-    // inputs, which is fine since `price` re-checks every set the search keeps.
+    // The first coin's overhead stands in for every selection. That's a few wu off for
+    // mixed legacy and segwit inputs, odd P2TR counts, and 253+ inputs, which is fine
+    // since `price` re-checks every set the search keeps.
     let overhead_wu = plain_weight(request, from_ref(first)).to_wu() - first.input_weight().to_wu();
     let charged_overhead_wu =
         weight::vsize(Weight::from_wu(overhead_wu)) * Weight::WITNESS_SCALE_FACTOR;
@@ -313,36 +263,25 @@ fn changeless(
     })
 }
 
-/// One candidate as the changeless search models it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Modeled {
     effective_milli: i128,
     input_wu: u64,
-    /// What spending this input now costs over spending it at the long-term rate.
     timing_milli: i128,
 }
 
-/// What a modeled selection has to satisfy.
 #[derive(Debug)]
 struct Bounds {
-    /// The effective value that pays the recipient and the rest of the plain
-    /// transaction.
     target_milli: i128,
-    /// The excess over `target_milli` at which [`price`] makes change instead.
     limit_milli: i128,
     max_input_wu: u64,
-    /// Above the long-term rate every input adds waste, so a partial selection
-    /// already more wasteful than the best one is abandoned.
+    /// Above the long-term rate every input adds waste, so a partial selection already
+    /// worse than the best can be abandoned.
     is_rate_high: bool,
 }
 
-/// The least-waste changeless selection `settle` accepts, after Bitcoin Core's
-/// `SelectCoinsBnB`.
-///
-/// A depth-first search that tries including each coin before excluding it. The model
-/// only sums effective values, so `settle` checks each set against [`price`]. A set
-/// `settle` refuses is skipped and the search goes on. A coin identical to the one just
-/// excluded isn't included in its place, since that branch was already explored.
+/// After Bitcoin Core's `SelectCoinsBnB`. The model only sums effective values, so
+/// `settle` checks each set against [`price`].
 fn search(
     coins: &[Modeled],
     bounds: &Bounds,
@@ -405,9 +344,6 @@ fn search(
     best.map(|(_, selection)| selection)
 }
 
-/// Adds further confirmed coins to the first `count` candidates, which pay at
-/// `priced`, up to `cap`, and keeps the set with the least waste.
-///
 /// An unconfirmed coin is never added just to consolidate, since each one lengthens a
 /// mempool chain that relay policy limits.
 fn accumulate(
@@ -452,21 +388,11 @@ fn accumulate(
     }
 }
 
-/// Reports the shortfall against this tier's eligible coins, not the full
-/// balance.
-///
-/// Excluded or uneconomic coins can't fund the payment. The fee assumes every
-/// candidate is spent, since each adds more than it costs.
 fn insufficient(request: &SelectionRequest<'_>, target: Amount, candidates: &[Utxo]) -> UtxoError {
     let fee = fee::fee_for(request.fee_rate, plain_weight(request, candidates));
     UtxoError::InsufficientFunds { needed: sum([target, fee]), available: Utxo::total(candidates) }
 }
 
-/// The waste metric, in thousandths of a base unit so nothing has to divide.
-///
-/// The timing cost of spending these inputs now rather than at the long-term
-/// rate, plus the cost of change, or the donated leftover when there is no
-/// change.
 fn waste(request: &SelectionRequest<'_>, inputs: &[Utxo], priced: &Priced) -> i128 {
     let input_wu: i128 = inputs.iter().map(|coin| i128::from(coin.input_weight().to_wu())).sum();
     let now_per_kwu = i128::from(request.fee_rate.sat_per_kwu());
@@ -488,8 +414,6 @@ struct Priced {
     weight: Weight,
 }
 
-/// Prices one input set paying `target`, with and without change, keeping change when
-/// it reaches `change_floor`. `None` when the set can't pay.
 fn price(
     request: &SelectionRequest<'_>,
     target: Amount,
@@ -515,19 +439,14 @@ fn price(
         });
     }
 
-    // Not worth a change output, so the leftover goes to the miner and the preview
-    // says so.
     let plain = plain_weight(request, inputs);
     let fee_plain = fee::fee_for(request.fee_rate, plain);
     let donated = total.checked_sub(target)?.checked_sub(fee_plain)?;
     Some(Priced { change: None, donated, fee: sum([fee_plain, donated]), weight: plain })
 }
 
-/// Send-max, spending the candidates into one output with no change.
-///
-/// When one standard transaction can't spend them all, it spends the most valuable
-/// that fit and leaves the rest for another send-max. Nothing to spend fails the same
-/// arithmetic as too little to cover the fee, so there's no separate empty case.
+/// Nothing to spend fails the same arithmetic as too little to cover the fee, so
+/// there's no separate empty case.
 fn drain(
     params: &UtxoParams,
     request: &SelectionRequest<'_>,
@@ -562,7 +481,6 @@ fn drain(
     })
 }
 
-/// How many candidates, from the front, one standard transaction can spend.
 fn fitting(params: &UtxoParams, request: &SelectionRequest<'_>, candidates: &[Utxo]) -> usize {
     let fits =
         |count: usize| plain_weight(request, &candidates[..count]) <= params.max_standard_weight;
@@ -581,7 +499,6 @@ fn fitting(params: &UtxoParams, request: &SelectionRequest<'_>, candidates: &[Ut
     fitting
 }
 
-/// Weight of the signed transaction paying `inputs` to the recipient alone.
 fn plain_weight(request: &SelectionRequest<'_>, inputs: &[Utxo]) -> Weight {
     weight::predict_weight(inputs.iter().map(Utxo::kind), [request.recipient_script_pubkey])
 }
@@ -647,14 +564,11 @@ mod tests {
     #[test]
     fn a_coin_with_no_positive_effective_value_is_not_a_candidate() {
         let scene = bitcoin_scene();
-        // A P2WPKH input weighs 272 wu, which costs 680 base units at ten per vB.
         let coins = vec![confirmed(&scene.ours, 1, 500)];
         assert!(ordered_candidates(&coins, TEN_PER_VB, Eligible::Trusted).is_empty());
         assert_eq!(ordered_candidates(&coins, ONE_PER_VB, Eligible::Trusted).len(), 1);
     }
 
-    /// A mempool coin adds reorg risk and runs into BIP-125 rule 2 later, so it's
-    /// never spent while confirmed coins would do.
     #[test]
     fn confirmed_coins_alone_are_tried_before_any_mempool_coin_is_admitted() {
         let scene = bitcoin_scene();
@@ -663,13 +577,10 @@ mod tests {
         assert_eq!(selection.inputs.len(), 1);
         assert!(selection.inputs.iter().all(Utxo::is_confirmed), "{:?}", selection.inputs);
 
-        // Only when the confirmed coins can't pay does the mempool coin come in.
         let selection = scene.select(&scene.selection(500_000, ONE_PER_VB), &coins).unwrap();
         assert!(selection.inputs.iter().any(|coin| !coin.is_confirmed()));
     }
 
-    /// A large mempool coin ordered behind many small confirmed ones would leave
-    /// every set that reaches it too heavy to relay.
     #[test]
     fn a_large_mempool_coin_is_not_stuck_behind_many_small_confirmed_ones() {
         let scene = scene(&BITCOIN, ScriptKind::P2pkh);
@@ -680,8 +591,6 @@ mod tests {
         assert!(selection.inputs.iter().all(|coin| !coin.is_confirmed()));
     }
 
-    /// The sender of an unconfirmed payment can still replace it, which would
-    /// invalidate a spend of it, so only the wallet's own change is trusted.
     #[test]
     fn someone_elses_unconfirmed_payment_is_never_spent_and_our_own_change_is() {
         let scene = bitcoin_scene();
@@ -707,8 +616,6 @@ mod tests {
     #[test]
     fn a_refusal_is_short_by_exactly_what_a_send_max_could_not_cover() {
         let scene = bitcoin_scene();
-        // At ten per vB a P2WPKH input costs 680 base units to spend, so the
-        // 600-unit coins are never candidates.
         let mut coins = scene.coins(&[100_000]);
         coins.extend((20..23).map(|seed| confirmed(&scene.ours, seed, 600)));
 
@@ -720,8 +627,6 @@ mod tests {
         assert_eq!(available, units(100_000), "the uneconomic coins can pay nothing");
         assert!(needed > available, "{needed} must exceed {available}");
 
-        // A send-max out of the same coins is the most this address can deliver, and
-        // the refusal is short by exactly the amount the payment exceeds it.
         let drain = scene.send_max(TEN_PER_VB);
         let sendable = scene.select(&drain, &coins).unwrap().recipient_value;
         assert_eq!(
@@ -746,7 +651,6 @@ mod tests {
     fn an_exact_match_produces_no_change_output() {
         let scene = bitcoin_scene();
         let target = 50_000u64;
-        // One input and one output are 110 vB.
         let coins = scene.coins(&[target + 110]);
         let selection = scene.select(&scene.selection(target, ONE_PER_VB), &coins).unwrap();
         assert_eq!(selection.strategy, Strategy::Changeless);
@@ -761,7 +665,6 @@ mod tests {
         let scene = bitcoin_scene();
         let floor = change_floor(&scene.params, ONE_PER_VB, scene.ours.script());
         let target = 50_000u64;
-        // Enough for the one-output fee plus a leftover one unit under the floor.
         let leftover = u64::try_from(floor.base_units()).unwrap() - 1;
         let coins = scene.coins(&[target + 110 + leftover]);
         let selection = scene.select(&scene.selection(target, ONE_PER_VB), &coins).unwrap();
@@ -775,7 +678,6 @@ mod tests {
         let scene = bitcoin_scene();
         let floor = change_floor(&scene.params, ONE_PER_VB, scene.ours.script());
         let target = 50_000u64;
-        // The two-output form is 141 vB.
         let coins = scene.coins(&[target + 141 + u64::try_from(floor.base_units()).unwrap()]);
         let selection = scene.select(&scene.selection(target, ONE_PER_VB), &coins).unwrap();
         assert_eq!(selection.change, Some(floor));
@@ -835,13 +737,9 @@ mod tests {
         assert_eq!(selection.inputs[0].value(), units(200_000));
     }
 
-    /// Below the long-term rate every extra input lowers the waste, so consolidation
-    /// stops where its fee reaches what the lightest set would cost at the long-term
-    /// rate.
     #[test]
     fn a_cheap_rate_never_pays_more_to_consolidate_than_the_long_term_rate_would() {
         let scene = bitcoin_scene();
-        // The large coin alone pays, and 1,500 small ones could be swept in with it.
         let mut coins = scene.coins(&[1_000_000]);
         coins.extend(scene.many_coins(1_500, |_| 10_000));
         let mut cheap = scene.selection(50_000, ONE_PER_VB);
@@ -860,12 +758,9 @@ mod tests {
         );
     }
 
-    /// Every mempool input lengthens a chain that relay policy limits, so only
-    /// confirmed coins are swept in.
     #[test]
     fn a_cheap_rate_never_consolidates_mempool_coins() {
         let scene = bitcoin_scene();
-        // The confirmed coins can't pay alone, so mempool coins are admitted.
         let mut coins = scene.coins(&[10_000, 10_000, 10_000]);
         coins.push(unconfirmed(&scene.ours, 10, 1_000_000));
         coins.extend((20..60u8).map(|seed| unconfirmed(&scene.ours, seed, 10_000)));
@@ -879,11 +774,8 @@ mod tests {
     }
 
     /// With an odd number of P2TR inputs the search's fee model runs 2 wu over what a
-    /// node charges.
-    ///
-    /// These three coins look changeless to it, and below the long-term rate their
-    /// extra inputs make them its first choice, but once priced they leave exactly
-    /// the change floor.
+    /// node charges, so these three coins look changeless to it but leave exactly the
+    /// change floor once priced.
     #[test]
     fn a_set_the_model_misjudges_is_passed_over_for_one_that_needs_no_change() {
         let scene = scene(&BITCOIN, ScriptKind::P2tr);
@@ -906,18 +798,14 @@ mod tests {
     #[test]
     fn a_payment_only_an_oversized_set_could_fund_is_refused_by_its_coin_count() {
         let scene = scene(&BITCOIN, ScriptKind::P2pkh);
-        // About 675 legacy inputs fit in one transaction, and they hold too little.
         let coins = scene.many_coins(700, |_| 1_000);
         let refused = scene.select(&scene.selection(580_000, ONE_PER_VB), &coins);
-        // The refusal names the fewest coins that pay.
         assert!(
             matches!(refused, Err(UtxoError::TooManyInputs { inputs: 681 })),
             "expected a refusal for the coin count, got {refused:?}"
         );
     }
 
-    /// The most valuable coins go first, so what's left out is the least a sweep could
-    /// have moved.
     #[test]
     fn a_send_max_over_more_coins_than_one_transaction_can_spend_moves_the_most_it_can() {
         let scene = bitcoin_scene();
@@ -1085,8 +973,6 @@ mod tests {
                         prop_assert!(change >= floor);
                     }
                 }
-                // A refusal never names a total the address already holds, since
-                // both figures come from the same coins.
                 Err(UtxoError::InsufficientFunds { needed, available }) => {
                     prop_assert!(needed > available, "{} against {}", needed, available);
                 }
@@ -1094,9 +980,7 @@ mod tests {
             }
         }
 
-        /// Settles every subset of a small pool within the consolidation cap the way a
-        /// selection would, and checks the search against the best of them. Repeated
-        /// values exercise the skip over identical coins.
+        /// Repeated values exercise the skip over identical coins.
         #[test]
         fn the_changeless_search_finds_a_set_whenever_a_brute_force_does(
             values in prop::collection::vec(
@@ -1118,13 +1002,10 @@ mod tests {
             );
             let per_input = (i128::from(rate) - i128::from(long_term))
                 * i128::from(input_weight(UtxoScript::P2wpkh).to_wu());
-            // The waste metric in thousandths of a base unit, as the selection scores it.
             let waste = |count: usize, donated: Amount| -> i128 {
                 count as i128 * per_input + milli(donated)
             };
 
-            // The weight a set is priced at, and what it donates when it makes no change.
-            // `None` when it can't pay.
             let settle = |picked: &[Utxo]| -> Option<(Weight, Option<Amount>)> {
                 let kinds = vec![UtxoScript::P2wpkh; picked.len()];
                 let plain = predict_weight(kinds.clone(), [request.recipient_script_pubkey]);
@@ -1137,8 +1018,6 @@ mod tests {
                 let donated = spare.checked_sub(fee_for(request.fee_rate, plain))?;
                 Some((plain, Some(donated)))
             };
-            // Below the long-term rate no set may outweigh the fewest largest coins that
-            // pay by more than the ratio of the rates.
             let mut largest_first = coins.clone();
             largest_first.sort_by_key(|coin| Reverse(coin.value()));
             let lightest = (1..=largest_first.len())
@@ -1169,8 +1048,8 @@ mod tests {
             if let Some(least) = least {
                 let selection = selected.expect("a changeless set exists");
                 prop_assert_eq!(selection.strategy, Strategy::Changeless);
-                // Below the long-term rate a larger set in the window can waste less, and
-                // the search, like Core's, never grows a set that is already in it.
+                // Below the long-term rate a larger set can waste less, and the search,
+                // like Core's, never grows a set already in the window.
                 if rate >= long_term {
                     let wasted = waste(selection.inputs.len(), selection.donated);
                     // The search models fees to the thousandth of a base unit and a node

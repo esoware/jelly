@@ -14,11 +14,6 @@ use crate::rpc::{Execution, Landing, Receipt};
 use crate::watched::{Watched, address_of};
 use crate::{record, sent_set};
 
-/// What a landed send took out of its sender's native balance.
-///
-/// A reverted one still paid its fee, and a token transfer or a send to itself
-/// moves no native value. A receipt that doesn't state its fee or its outcome
-/// can't be netted.
 fn spent_by(tracked: &Tracked, receipt: &Receipt) -> Explained {
     let Some(fee) = receipt.fee_wei() else { return Explained::Wholly };
     let value = match receipt.execution() {
@@ -32,8 +27,6 @@ fn spent_by(tracked: &Tracked, receipt: &Receipt) -> Explained {
     fee.checked_add(value).map_or(Explained::Wholly, Explained::Spent)
 }
 
-/// One watched send at its nonce. `spent` is what it took out of its sender's
-/// native balance, or `None` until a receipt says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Spend {
     pub(super) address_id: i64,
@@ -41,18 +34,11 @@ pub(super) struct Spend {
     pub(super) spent: Option<Explained>,
 }
 
-/// Returns every watched send at its nonce, priced where a receipt answered for
-/// it.
+/// A settlement stays persisted until a loaded cursor's checkpoint covers its record and the
+/// cursor's native nonce includes its spend.
 ///
-/// A send stops being watched only when its receipt reaches the confirmation depth
-/// or another transaction takes its nonce at that depth. Until then it's watched
-/// however long that takes, and its signed bytes are resent whenever the rechecking
-/// node doesn't know it.
-///
-/// A settlement stays in the persisted ledger until a loaded cursor's checkpoint
-/// covers its record and the cursor's native nonce includes its spend. The event
-/// queue accepting a record doesn't mean it's stored, and a balance read can lag
-/// the node that gave the receipt.
+/// The event queue accepting a record doesn't mean it's stored, and a balance read can lag the node
+/// that gave the receipt.
 pub(super) async fn poll_sends(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -145,12 +131,8 @@ pub(super) async fn poll_sends(
     Ok(recovered_spends)
 }
 
-/// Asks one node, for every send with no receipt, whether its nonce was taken at
-/// depth, whether it has a receipt after all, and whether it knows the transaction.
-///
-/// The depth is the confirmation target, so a nonce counts as taken only where a
-/// receipt would have retired the send that took it. If the node can't answer,
-/// those sends stay as they are for this pass.
+/// Reads nonces at the confirmation depth, so a nonce counts as taken only where a
+/// receipt would have retired the send that took it.
 async fn recheck(
     inputs: &PassInputs<'_>,
     in_flight: &[InFlight],
@@ -185,10 +167,8 @@ async fn recheck(
     }
 }
 
-/// Resends the exact signed bytes of each send the rechecking node doesn't know.
-///
-/// A refusal is expected when another transaction already took the nonce. Either
-/// way, the next pass judges the send on what it finds.
+/// A refusal is expected once another transaction took the nonce. The next pass
+/// judges the send either way.
 async fn resend(inputs: &PassInputs<'_>, txids: &[B256]) {
     for txid in txids {
         let raw = inputs.ledger.lock().entry(*txid).and_then(Tracked::sent_bytes).cloned();
@@ -209,8 +189,7 @@ async fn resend(inputs: &PassInputs<'_>, txids: &[B256]) {
     }
 }
 
-/// What one receipt poll decided, held back from the ledger until its records
-/// are delivered.
+/// Held back from the ledger until its records are delivered.
 #[derive(Debug, Default)]
 struct Verdicts {
     spends: Vec<Spend>,
@@ -218,20 +197,11 @@ struct Verdicts {
     records: Vec<TxRecord>,
     depths: Vec<TxConfirmation>,
     landings: Vec<(B256, Option<Landing>)>,
-    /// Sends whose nonce another transaction took at depth, each with a replaced
-    /// record.
     replaced: BTreeSet<B256>,
-    /// Sends deep enough to stop watching, with receipts retained for replay.
     retired: Vec<(B256, Receipt)>,
-    /// Sends the rechecking node doesn't know, whose signed bytes go out again.
     resends: Vec<B256>,
 }
 
-/// A send without a receipt is replaced once its nonce is taken at depth, whoever took it.
-///
-/// That's one of this wallet's sends at that nonce that landed at depth, or any transaction
-/// the rechecking node counts in the account's nonce at depth while it has no receipt for
-/// this one.
 fn judge(
     params: &EvmParams,
     ledger: &Ledger,

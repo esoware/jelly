@@ -5,11 +5,8 @@ use zeroize::Zeroizing;
 
 use crate::error::VaultError;
 
-/// 16 OS-random bytes with nothing secret in them, so it's safe in `SQLite`, in a log, and
-/// over IPC.
-///
-/// [`Display`](fmt::Display) and [`EntryId::parse`] round-trip through 32 lowercase hex
-/// characters, the form the address table stores.
+/// Not secret, so it's safe in `SQLite`, a log, or IPC. The address table stores its
+/// `Display` form.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EntryId([u8; Self::LEN]);
 
@@ -48,24 +45,17 @@ impl fmt::Debug for EntryId {
 }
 
 wire_enum! {
-    /// The kind a vault entry is listed and searched under.
     pub enum BlobKind {
-        /// BIP-39 entropy of the wallet seed.
         SeedEntropy => "seed_entropy",
-        /// BIP-39 passphrase, present only under `PassphrasePolicy::Stored`.
+        /// Present only under `PassphrasePolicy::Stored`.
         SeedPassphrase => "seed_passphrase",
-        /// Proof that an unlock supplied the same passphrase as creation.
+        /// Checks that an unlock supplied the creation passphrase.
         PassphraseVerifier => "passphrase_verifier",
         PrivateKey => "private_key",
         MoneroScanState => "monero_scan_state",
     }
 }
 
-/// What a blob holds, with the key kind for a private key.
-///
-/// One enum instead of a [`BlobKind`] and an optional [`KeyKind`], so a private key
-/// without a key kind, or a seed with one, can't be built. Each variant holds what the
-/// [`BlobKind`] variant of the same name documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlobContent {
     SeedEntropy,
@@ -96,8 +86,6 @@ impl BlobContent {
         }
     }
 
-    /// Rebuilds the content from its on-disk pair, or `None` for a pair this type can't
-    /// represent.
     pub(crate) const fn from_parts(kind: BlobKind, key_kind: Option<KeyKind>) -> Option<Self> {
         match (kind, key_kind) {
             (BlobKind::SeedEntropy, None) => Some(Self::SeedEntropy),
@@ -117,17 +105,14 @@ impl BlobContent {
     }
 }
 
-/// One secret, wiped on drop and never serialized or printed.
-///
-/// Deliberately not `Clone`. Only the [`crate::UnlockedVault`] methods that return an
-/// owned blob copy one.
+/// Deliberately not `Clone`. Only [`crate::UnlockedVault`] methods that return an owned blob
+/// copy one.
 pub struct SecretBlob {
     content: BlobContent,
     bytes: Zeroizing<Vec<u8>>,
 }
 
 impl SecretBlob {
-    /// Takes ownership of `bytes` without copying.
     pub const fn new(content: BlobContent, bytes: Zeroizing<Vec<u8>>) -> Self {
         Self { content, bytes }
     }
@@ -154,7 +139,6 @@ impl SecretBlob {
         read(&self.bytes)
     }
 
-    /// Only a private key qualifies, because a seed is derived from, not signed with.
     pub(crate) fn into_key_material(self) -> Option<KeyMaterial> {
         self.content.key_kind().map(|kind| KeyMaterial::new(kind, self.bytes))
     }

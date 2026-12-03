@@ -12,14 +12,10 @@ use crate::select::Strategy;
 use crate::utxo::{Utxo, sum, to_u64, tx_out, units, value_of};
 use crate::weight;
 
-/// The BIP-174 proprietary key prefix every Jelly field carries.
 const PREFIX: &[u8] = b"jelly";
 
-/// Proprietary global field subtypes. They're wire format, so a number is never
-/// reused for another meaning.
-///
-/// A source's field is keyed by its position as a big-endian `u32`, so the fields
-/// sort in position order. Every other field has an empty key.
+/// Wire format, so a number is never reused. A source's field is keyed by its position
+/// as a big-endian `u32`, so the fields sort in position order.
 const FIELD_SOURCE: u8 = 0;
 const FIELD_TO: u8 = 1;
 const FIELD_STRATEGY: u8 = 2;
@@ -28,39 +24,30 @@ const FIELD_REPLACES: u8 = 4;
 const FIELD_REDUCED_PAYMENT: u8 = 5;
 const FIELD_PAYS_FOR: u8 = 6;
 
-/// The payment before and after a replacement took its extra fee out of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaymentReduction {
     pub(crate) from: Amount,
     pub(crate) to: Amount,
 }
 
-/// The transaction a replacement replaces, and what it cost the recipient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Replaced {
     pub(crate) txid: Txid,
     pub(crate) reduced_payment: Option<PaymentReduction>,
 }
 
-/// What a build decided beyond what the transaction already says.
-///
-/// The fee, weight, script kinds, and inputs are read back off the PSBT rather
-/// than recorded, so a payload can't disagree with itself.
+/// The fee, weight, script kinds, and inputs are read back off the PSBT rather than
+/// recorded, so a payload can't disagree with itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Intent {
-    /// The sending addresses, in the request's order. Change goes to the first, and
-    /// the signer refuses a key that doesn't match its address.
+    /// Change goes to the first.
     pub(crate) sources: Vec<String>,
-    /// Where the payment is going, so the preview can tell the payment from the
-    /// change when both pay the same address.
+    /// Lets the preview tell the payment from the change when both pay the same
+    /// address.
     pub(crate) to: String,
     pub(crate) strategy: Strategy,
-    /// Leftover handed to the miner rather than paid back, because a change
-    /// output of that size is worth less than it costs.
     pub(crate) donated: Amount,
     pub(crate) replaces: Option<Replaced>,
-    /// For a child-pays-for-parent bump, the unconfirmed parent whose change it
-    /// spends. Such a child moves nothing else.
     pub(crate) pays_for: Option<Txid>,
 }
 
@@ -78,15 +65,10 @@ impl SpentOutput {
     }
 }
 
-/// A BIP-174 PSBT plus the proprietary fields previews and replacements need, so
-/// signing and the preview read the same transaction.
+/// Every input uses `witness_utxo`, legacy ones included.
 ///
-/// Parsing requires spendable prevout scripts, inputs that cover the outputs, and
-/// the sender, recipient, and strategy fields.
-///
-/// Every input uses `witness_utxo`, legacy ones included. That's safe only because
-/// sync checked values against the funding transactions and the payload never
-/// leaves the process. A hardware signer would need the full parent transactions.
+/// That's safe only because sync checked values against the funding transactions and the payload
+/// never leaves the process. A hardware signer would need the full parent transactions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UtxoPayload {
     psbt: Psbt,
@@ -97,8 +79,7 @@ pub(crate) struct UtxoPayload {
 }
 
 impl UtxoPayload {
-    /// `inputs` must be the coins the transaction spends, in input order. A
-    /// payload from outside the crate arrives through [`Self::decode`].
+    /// `inputs` must be the coins the transaction spends, in input order.
     pub(crate) fn assemble(
         tx: Transaction,
         inputs: &[Utxo],
@@ -123,7 +104,6 @@ impl UtxoPayload {
         Self::from_psbt(psbt)
     }
 
-    /// A serialized PSBT, so any PSBT reader can inspect it.
     pub(crate) fn encode(&self) -> Vec<u8> {
         self.psbt.serialize()
     }
@@ -141,17 +121,14 @@ impl UtxoPayload {
         &self.psbt.unsigned_tx
     }
 
-    /// The key the outpoint claims hold this payload's coins under.
     pub(crate) fn unsigned_txid(&self) -> Txid {
         self.psbt.unsigned_tx.compute_txid()
     }
 
-    /// The outputs this payload commits to spending, in input order.
     pub(crate) fn inputs(&self) -> &[SpentOutput] {
         &self.inputs
     }
 
-    /// The outputs this payload spends, as the `TxOut`s a sighash cache takes.
     pub(crate) fn prevouts(&self) -> Vec<TxOut> {
         self.inputs.iter().map(SpentOutput::tx_out).collect()
     }
@@ -164,8 +141,6 @@ impl UtxoPayload {
         self.fee
     }
 
-    /// Weight of the signed transaction, predicted from the input script kinds
-    /// and the output scripts.
     pub(crate) const fn predicted_weight(&self) -> Weight {
         self.weight
     }
@@ -286,8 +261,6 @@ fn read_intent(psbt: &Psbt) -> Result<Intent, UtxoError> {
     Ok(Intent { sources, to, strategy, donated, replaces, pays_for })
 }
 
-/// The source fields in position order, which have to run from zero without a gap or
-/// a repeat.
 fn sources(psbt: &Psbt) -> Result<Vec<String>, UtxoError> {
     let mut sources = Vec::new();
     for (position, (field, value)) in (0u32..).zip(
@@ -325,8 +298,6 @@ mod tests {
     use super::*;
     use crate::fixtures::{ONE_PER_VB, bitcoin_scene};
 
-    /// The field numbers are wire format, so changing one changes what an existing
-    /// unsigned transaction means.
     #[test]
     fn the_proprietary_field_numbers_are_fixed() {
         assert_eq!(PREFIX, b"jelly");

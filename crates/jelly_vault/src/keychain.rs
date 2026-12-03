@@ -5,17 +5,14 @@ use zeroize::Zeroizing;
 
 use crate::error::VaultError;
 
-/// Every Jelly credential lives under this service, with the wallet id as the account.
-/// Changing it orphans every existing credential.
+/// The wallet id is the account. Changing this orphans every existing credential.
 pub(crate) const KEYCHAIN_SERVICE: &str = "Jelly";
 
-/// Only this key goes in the OS store. Windows Credential Manager caps a secret at 2560
-/// bytes, and the vault payload doesn't belong there anyway.
+/// Windows Credential Manager caps a secret at 2560 bytes, so only this key goes in the OS
+/// store.
 pub(crate) const MASTER_KEY_LEN: usize = 32;
 
-/// The keychain factor, which a stolen vault file doesn't come with.
-///
-/// Wiped on drop and deliberately not `Clone`, `Display`, or serializable.
+/// Deliberately not `Clone`.
 pub struct MasterKey(Zeroizing<[u8; MASTER_KEY_LEN]>);
 
 impl MasterKey {
@@ -28,8 +25,6 @@ impl MasterKey {
         Self(Zeroizing::new(bytes))
     }
 
-    /// The width check stops a truncated or foreign credential from posing as a key
-    /// that decrypts nothing.
     fn from_slice(bytes: &[u8]) -> Result<Self, VaultError> {
         <[u8; MASTER_KEY_LEN]>::try_from(bytes)
             .map(|bytes| Self(Zeroizing::new(bytes)))
@@ -48,15 +43,13 @@ impl fmt::Debug for MasterKey {
     }
 }
 
-/// One credential per wallet. Every implementor upholds these invariants.
+/// Every implementor upholds these.
 ///
-/// - `get` answers `Ok(None)` for a missing credential and an error for a backend
-///   failure. Mixing the two up makes a broken keychain look like a fresh install.
+/// - `get` returns `Ok(None)` only for a missing credential. A backend failure is an error,
+///   or a broken keychain looks like a fresh install.
 /// - `delete` of a missing credential is `Ok(())`.
 /// - `put` replaces whatever was there.
 pub trait MasterKeyStore: Send + Sync + fmt::Debug {
-    /// Called once at startup, so a machine with no credential store fails there and not
-    /// at the first unlock.
     fn check_available(&self) -> Result<(), VaultError> {
         Ok(())
     }
@@ -68,8 +61,8 @@ pub trait MasterKeyStore: Send + Sync + fmt::Debug {
     fn delete(&self, wallet_id: &str) -> Result<(), VaultError>;
 }
 
-/// The OS credential store. `keyring`'s `v1` feature selects Windows Credential Manager,
-/// macOS Keychain Services, or the zbus Secret Service client.
+/// `keyring`'s `v1` feature picks Windows Credential Manager, macOS Keychain Services, or the
+/// zbus Secret Service client.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyringStore;
 
@@ -141,14 +134,12 @@ mod tests {
         }
     }
 
-    /// Changing either strands every credential already in the platform store.
     #[test]
     fn the_keychain_constants_are_pinned() {
         assert_eq!(KEYCHAIN_SERVICE, "Jelly");
         assert_eq!(MASTER_KEY_LEN, 32);
     }
 
-    /// A headless or locked session can't serve the platform store.
     #[test]
     #[ignore = "writes to the platform credential store"]
     fn the_platform_store_round_trips_the_master_key() {

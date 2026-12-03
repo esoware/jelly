@@ -1,15 +1,3 @@
-//! Every request this crate makes, typed once.
-//!
-//! TRON's HTTP API has no batch form, so each method is one request and one
-//! decode, except [`TronClient::parent`], which takes at least two. A TRX quote
-//! costs four round trips and a token quote five, plus one for the token contract's
-//! terms the first time and one when its deployer pays part of a call's energy. A
-//! pass costs one per address for the TRX balance plus one per token. When an
-//! address's history is due, it also costs one per history page, one receipt per
-//! TRC-20 row whose block the pass hasn't seen, and one parent lookup per internal
-//! transfer the native stream hasn't already reported. So nothing here fetches a
-//! value it can derive.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -31,19 +19,15 @@ use crate::shape::{
     TransactionInfo, TransactionRow,
 };
 
-/// The most pages of a sender's history at one block time that a parent lookup
-/// reads.
-///
-/// That's 1000 rows, far more than one account sends in a block, so the bound only
-/// stops an indexer whose fingerprints never run out.
+/// Stops an indexer whose fingerprints never run out. 1000 rows is far more than one
+/// account sends in a block.
 const PARENT_PAGES: u32 = 5;
 
 #[derive(Debug)]
 pub(crate) struct TronClient {
     node: Arc<dyn TronNode>,
-    /// Each token contract's energy terms, read once. A deployer can change them but
-    /// rarely does, and a stale share moves only the quoted burn, never the fee limit
-    /// or the balance check.
+    /// Never refreshed. A stale share moves only the quoted burn, never the fee limit or the
+    /// balance check.
     contracts: Mutex<HashMap<TokenId, SmartContract>>,
 }
 
@@ -52,32 +36,26 @@ impl TronClient {
         Self { node, contracts: Mutex::new(HashMap::new()) }
     }
 
-    /// The head block: the tip, and the TAPOS reference every transaction pins
-    /// itself to.
     pub(crate) async fn now_block(&self) -> Result<BlockRef, TronError> {
         let answer = self.node.call(&Request::now_block()).await?;
         let block: NowBlock = answer.decode()?;
         block.block_ref(&answer)
     }
 
-    /// The governance parameters that set fee prices.
     pub(crate) async fn chain_parameters(&self) -> Result<ChainParams, TronError> {
         let reported: ChainParameters =
             self.node.call(&Request::chain_parameters()).await?.decode()?;
         Ok(ChainParams::from(&reported))
     }
 
-    /// The TRX balance and whether the account exists at all.
     pub(crate) async fn account(&self, address: &str) -> Result<Account, TronError> {
         self.node.call(&Request::account(address)).await?.decode()
     }
 
-    /// One account's bandwidth and energy pools.
     pub(crate) async fn resources(&self, address: &str) -> Result<Resources, TronError> {
         self.node.call(&Request::account_resource(address)).await?.decode()
     }
 
-    /// A TRC-20 balance, from `balanceOf(owner)`.
     pub(crate) async fn token_balance(
         &self,
         owner: &address::Body,
@@ -89,11 +67,6 @@ impl TronClient {
         abi::decode_balance(word).ok_or_else(|| answer.unusable("return word"))
     }
 
-    /// The energy `transfer(to, amount)` would use, measured by the node running
-    /// the call read-only.
-    ///
-    /// `energy_used` already includes `energy_penalty`, the dynamic surcharge on a
-    /// busy contract, so don't add them together.
     pub(crate) async fn measure_transfer(
         &self,
         owner: &address::Body,
@@ -106,7 +79,6 @@ impl TronClient {
         Ok(EnergyReading { needed: call.energy_used(), penalty: call.energy_penalty() })
     }
 
-    /// A read-only contract call that executed cleanly, with the answer it came in.
     async fn constant_call(
         &self,
         request: &Request,
@@ -119,8 +91,6 @@ impl TronClient {
         Ok((answer, call))
     }
 
-    /// The part of a call to `token` its deployer pays for `caller`, from the energy
-    /// the deployer has left.
     pub(crate) async fn origin_share(
         &self,
         caller: &address::Body,
@@ -153,21 +123,17 @@ impl TronClient {
         Ok(contract)
     }
 
-    /// A mined transaction's receipt, with its block, its result, and the TRX it
-    /// burned.
     pub(crate) async fn transaction_info(&self, txid: &str) -> Result<TransactionInfo, TronError> {
         self.node.call(&Request::transaction_info_by_id(txid)).await?.decode()
     }
 
-    /// Whether the network holds a transaction at all, pool included, which tells
-    /// an unlanded send that's in flight from a dead one.
+    /// Counts the pool too, which tells an in-flight send from a dead one.
     pub(crate) async fn holds_transaction(&self, txid: &str) -> Result<bool, TronError> {
         let row: TransactionRow =
             self.node.call(&Request::transaction_by_id(txid)).await?.decode()?;
         Ok(row.is_found())
     }
 
-    /// One page of an indexer history stream, newest first.
     pub(crate) async fn history<T: DeserializeOwned>(
         &self,
         stream: Stream,
@@ -178,14 +144,9 @@ impl TronClient {
         self.node.call(&request).await?.decode()
     }
 
-    /// The indexer row of the transaction an internal transfer ran in. It's found
-    /// in the sender's history at the transfer's block time, so it's the same row,
-    /// internal transfers and all, that the sender's native stream lists.
+    /// The indexer row of the transaction an internal transfer ran in.
     ///
-    /// The sender comes from `gettransactionbyid`, which every full node answers
-    /// alike. A row the sender's history doesn't list within [`PARENT_PAGES`] pages
-    /// is `None` rather than guessed at, and a search `deadline` cuts short is an
-    /// error, so a later pass tries again.
+    /// Read from the sender's history, so it matches the row the sender's native stream lists.
     pub(crate) async fn parent(
         &self,
         txid: &str,
@@ -218,7 +179,6 @@ impl TronClient {
         }
     }
 
-    /// Sends the signed bytes to exactly one endpoint, once.
     pub(crate) async fn broadcast(
         &self,
         signed: &[u8],

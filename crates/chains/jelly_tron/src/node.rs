@@ -14,30 +14,22 @@ use crate::config::CHAIN;
 use crate::error::TronError;
 use crate::route::{Request, Route};
 
-/// Budget for one HTTP exchange. The pool bounds the whole rotation on top of it.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The header `TronGrid` reads an API key from. The key raises a rate limit but
-/// is never required.
 const API_KEY_HEADER: &str = "TRON-PRO-API-KEY";
 
-/// The only host that serves the `/v1` indexer routes. The API key is a `TronGrid`
-/// credential, so it goes only to this host, over TLS.
 const TRONGRID_HOST: &str = "api.trongrid.io";
 
 fn is_trongrid(endpoint: &EndpointLabel) -> bool {
     endpoint.scheme() == "https" && endpoint.host() == TRONGRID_HOST
 }
 
-/// A full node answers 404 for the `/v1` routes, so it's never asked for them.
+/// A full node answers 404 for the `/v1` routes.
 fn indexer_standing(endpoint: &Endpoint) -> Standing {
     if is_trongrid(endpoint.label()) { Standing::Preferred } else { Standing::Excluded }
 }
 
-/// `TronGrid` serves the `/wallet` routes only after every healthy full node, so
-/// the balance reads every pass makes don't spend the free budget history needs.
-///
-/// Pinning it puts it back among the full nodes.
+/// Saves `TronGrid`'s free request budget for history.
 fn wallet_standing(endpoint: &Endpoint) -> Standing {
     if is_trongrid(endpoint.label()) && endpoint.origin() != EndpointOrigin::Pinned {
         Standing::Fallback
@@ -46,20 +38,15 @@ fn wallet_standing(endpoint: &Endpoint) -> Standing {
     }
 }
 
-/// Every failure rotates.
-///
-/// Only transport failures reach here, since [`TronNode`] returns the body
-/// unparsed and decoding happens after the pool returns. TRON's HTTP API has no
-/// transport-level refusal that every node would repeat.
+/// Only transport failures reach here, and TRON has none that every node would repeat.
 const fn classify(_: &NetError) -> Outcome {
     Outcome::Rotate
 }
 
-/// Reads retry through the pool, and a broadcast makes one endpoint attempt.
+/// A broadcast makes one endpoint attempt.
 ///
-/// When `/wallet/broadcasthex` answers 404 or 405, the broadcast tries the
-/// fallback route on the same endpoint. Any other transport failure leaves the
-/// outcome unknown. A response that fails to decode doesn't trigger failover.
+/// It tries `fallback` on the same endpoint only when `preferred` answers 404 or 405, since any
+/// other failure leaves the outcome unknown.
 #[async_trait]
 pub trait TronNode: Send + Sync + fmt::Debug {
     async fn call(&self, request: &Request) -> Result<Answered, TronError>;
@@ -71,8 +58,6 @@ pub trait TronNode: Send + Sync + fmt::Debug {
     ) -> Result<Answered, TronError>;
 }
 
-/// An unparsed body tagged with its endpoint, so a bad answer is reported against
-/// the host that sent it.
 #[derive(Debug, Clone)]
 pub struct Answered {
     endpoint: EndpointLabel,
@@ -85,10 +70,6 @@ impl Answered {
         Self { endpoint, route, body }
     }
 
-    /// A body with TRON's `{"Error": ...}` member becomes [`TronError::Fault`],
-    /// since several nodes report a refusal that way with HTTP 200. An unreadable
-    /// body is reported by line and column only, because serde's message embeds
-    /// the input.
     pub(crate) fn decode<T: DeserializeOwned>(&self) -> Result<T, TronError> {
         if let Ok(fault) = serde_json::from_str::<Fault>(&self.body)
             && let Some(detail) = fault.message()
@@ -107,14 +88,12 @@ impl Answered {
         })
     }
 
-    /// A field that parsed but can't be used, named without quoting it.
     pub(crate) fn unusable(&self, what: &'static str) -> TronError {
         TronError::Shape { endpoint: self.endpoint.clone(), route: self.route, what }
     }
 }
 
-/// A few nodes answer a well-formed request with `{"Error": "..."}` and HTTP 200.
-/// Some gateways spell it `error`.
+/// Some gateways spell the member `error`.
 #[derive(Debug, Deserialize)]
 struct Fault {
     #[serde(rename = "Error", default)]
@@ -129,14 +108,6 @@ impl Fault {
     }
 }
 
-/// TRON's HTTP API over the shared client and failover pool.
-///
-/// The pool's connector runs [`crate::TronIdentity`]'s genesis check once per
-/// endpoint per session, so a host on another network is ruled out before it can
-/// answer a balance.
-///
-/// The `/v1` routes go only to `TronGrid` and the `/wallet` routes to the full
-/// nodes first, so one pool, with one health record per host, serves both.
 pub struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
     api_key: Option<SecretText>,
@@ -152,10 +123,6 @@ impl fmt::Debug for PooledNode {
 }
 
 impl PooledNode {
-    /// Fails on a pool for another chain or with no endpoints, since either is a
-    /// configuration mistake.
-    ///
-    /// The API key lives only here, so no printable configuration value holds it.
     pub fn new(
         pool: Arc<Pool<HttpEndpoint>>,
         api_key: Option<SecretText>,
@@ -187,8 +154,7 @@ impl PooledNode {
             Some(body) => HttpRequest::post_json(body, REQUEST_TIMEOUT),
             None => HttpRequest::get(REQUEST_TIMEOUT),
         };
-        // `send_query` equals `send` for an empty query, and it's the only form
-        // that keeps a query already in the endpoint's URL.
+        // The only form that keeps a query already in the endpoint's URL.
         let body = endpoint
             .send_query(
                 request.path(),
@@ -225,17 +191,13 @@ impl TronNode for PooledNode {
                 preferred.route().as_str(),
                 classify,
                 wallet_standing,
-                async |endpoint: Arc<HttpEndpoint>| {
-                    match self.exchange(&endpoint, preferred).await {
-                        Ok(answer) => Ok(answer),
-                        // A 404 or 405 means the gateway doesn't serve that
-                        // route, so nothing was accepted. Anything else leaves
-                        // the outcome unknown and must not be retried.
-                        Err(NetError::Status { status: 404 | 405, .. }) => {
-                            self.exchange(&endpoint, fallback).await
-                        }
-                        Err(other) => Err(other),
+                async |endpoint: Arc<HttpEndpoint>| match self.exchange(&endpoint, preferred).await
+                {
+                    Ok(answer) => Ok(answer),
+                    Err(NetError::Status { status: 404 | 405, .. }) => {
+                        self.exchange(&endpoint, fallback).await
                     }
+                    Err(other) => Err(other),
                 },
             )
             .await
@@ -255,7 +217,6 @@ mod tests {
     use crate::shape::NowBlock;
     use crate::test_util::endpoint;
 
-    /// These checks are about construction, so the connector never dials.
     #[derive(Debug)]
     struct NeverDials;
 
@@ -350,7 +311,7 @@ mod tests {
             answered(Route::Account, r#"{"error":"bad request"}"#).decode();
         assert!(matches!(lower, Err(TronError::Fault { .. })));
 
-        // An empty Error member is what a healthy node sends for an absent row.
+        // A healthy node sends an empty `Error` for an absent row.
         let fine: serde_json::Value =
             answered(Route::Account, r#"{"Error":""}"#).decode().expect("not a fault");
         assert!(fine.is_object());

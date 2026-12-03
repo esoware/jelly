@@ -9,17 +9,12 @@ use crate::error::XrpError;
 use crate::method::Method;
 use crate::node::{XrpNode, covers_range};
 
-// AccountRoot flags, as the XRP Ledger defines them.
 const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
 const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
-// The network's reference transaction cost, which no fee goes below.
 const REFERENCE_FEE_DROPS: u64 = 10;
-// rippled refuses to delete an account whose Sequence is within this many ledgers of the
-// current one, so a recreated account can't replay its old transactions.
 const DELETION_SEQUENCE_GAP: u32 = 256;
-// rippled's largest `account_objects` page. An account owning more than 1000 objects
-// can't be deleted at all, so three pages with no end in sight settle it.
+// rippled's page cap. It won't delete an account that owns over 1000 objects.
 const OBJECTS_PAGE_LIMIT: u32 = 400;
 const MAX_OBJECT_PAGES: usize = 3;
 const HISTORY_PAGE_LIMIT: u32 = 200;
@@ -29,12 +24,9 @@ pub(crate) struct XrpClient {
     node: Arc<dyn XrpNode>,
 }
 
-/// What a payment costs on the network right now, as rippled's `fee` reports it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NetworkFee {
-    /// The cost of the current open ledger, which the normal level pays.
     pub(crate) normal_drops: u64,
-    /// The least a payment may pay and still be queued for a later ledger.
     pub(crate) minimum_drops: u64,
 }
 
@@ -55,7 +47,6 @@ pub(crate) struct AccountRoot {
     pub(crate) sequence: u32,
     owner_count: u32,
     flags: u32,
-    /// Present only on an account that has minted NFTs.
     #[serde(rename = "FirstNFTokenSequence")]
     first_nftoken_sequence: Option<u32>,
     #[serde(rename = "MintedNFTokens")]
@@ -75,12 +66,9 @@ impl AccountRoot {
         self.flags & LSF_DEPOSIT_AUTH != 0
     }
 
-    /// Whether rippled's `AccountDelete` could refuse this account with `tecTOO_SOON`.
-    ///
-    /// It refuses while the account's Sequence, or its first NFT sequence plus the NFTs it
-    /// minted, is within [`DELETION_SEQUENCE_GAP`] ledgers of the ledger it's applied in.
-    /// That ledger comes after the validated `ledger`, so measuring from `ledger` errs
-    /// toward refusing.
+    /// rippled fails `AccountDelete` with `tecTOO_SOON` while the Sequence, or
+    /// `FirstNFTokenSequence` plus `MintedNFTokens`, is within [`DELETION_SEQUENCE_GAP`] ledgers of
+    /// the ledger that applies it. That ledger follows `ledger`, so this errs toward refusing.
     pub(crate) fn is_too_new_to_delete(&self, ledger: &Ledger) -> bool {
         let nft_sequence = u64::from(self.first_nftoken_sequence.unwrap_or(0))
             + u64::from(self.minted_nftokens.unwrap_or(0));
@@ -101,27 +89,19 @@ impl AccountRoot {
     }
 }
 
-/// One `account_tx` page, its rows oldest first.
 #[derive(Debug)]
 pub(crate) struct HistoryPage {
     pub(crate) rows: Vec<Value>,
-    /// Where the next page of the same range starts, or `None` once the range is read.
     pub(crate) marker: Option<Value>,
 }
 
-/// What a `tx` lookup found.
 #[derive(Debug)]
 pub(crate) enum TxLookup {
-    /// The transaction, in a validated ledger.
     Validated(Value),
-    /// `txnNotFound`. `has_searched_all` is whether the server held every ledger it was
-    /// asked to look in.
     NotFound { has_searched_all: bool },
-    /// Any other answer, such as the transaction in a ledger not yet validated.
     Unvalidated,
 }
 
-/// How the network took a submitted payment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Submission {
     Accepted,
@@ -130,10 +110,8 @@ pub(crate) enum Submission {
 
 impl Submission {
     fn classify(engine_result: &str) -> Self {
-        // tesSUCCESS and tec results were applied to the open ledger (a tec one charging only
-        // the fee), terQUEUED waits in the queue, and tefALREADY means the same payment is
-        // already applied or queued. Anything else stays tracked as unresolved until a
-        // validated ledger or the expiry proof settles it.
+        // tec results apply and charge only the fee.
+        // tefALREADY means rippled already holds this payment.
         if matches!(engine_result, "tesSUCCESS" | "terQUEUED" | "tefALREADY")
             || engine_result.starts_with("tec")
         {
@@ -211,8 +189,6 @@ impl XrpClient {
         Ok(Some(account))
     }
 
-    /// Whether `recipient`, an account that requires deposit authorization, accepts
-    /// deposits from `from`.
     pub(crate) async fn is_deposit_authorized(
         &self,
         from: &str,
@@ -227,8 +203,6 @@ impl XrpClient {
         Ok(authorization["deposit_authorized"] == true)
     }
 
-    /// Whether `address` owns any ledger object that blocks its deletion, such as a trust
-    /// line, an escrow, a payment channel, or a check.
     pub(crate) async fn has_deletion_blockers(
         &self,
         address: &str,
@@ -266,8 +240,6 @@ impl XrpClient {
         Ok(NetworkFee { normal_drops, minimum_drops })
     }
 
-    /// A validated page of `address`'s history from a server holding all of
-    /// `first_ledger..=last_ledger`, resumed from `marker`.
     pub(crate) async fn history(
         &self,
         address: &str,
@@ -296,8 +268,7 @@ impl XrpClient {
         Ok(HistoryPage { rows, marker })
     }
 
-    /// The transaction `hash`, looked for only in the ledgers that could hold it, so a
-    /// `txnNotFound` answer's `searched_all` covers exactly those.
+    /// rippled's `searched_all` covers only `first_ledger..=last_ledger`.
     pub(crate) async fn tx(
         &self,
         hash: &str,
@@ -323,7 +294,6 @@ impl XrpClient {
         Ok(TxLookup::Unvalidated)
     }
 
-    /// Submits the signed `blob` once.
     pub(crate) async fn submit(&self, blob: &str) -> Result<Submission, XrpError> {
         let result = self.node.broadcast(blob).await?;
         let engine_result = result["engine_result"].as_str().ok_or(XrpError::Protocol)?;
@@ -352,8 +322,6 @@ mod tests {
         decode(&root).unwrap()
     }
 
-    /// rippled's `AccountDelete::preclaim` answers `tecTOO_SOON` while the Sequence, or
-    /// `FirstNFTokenSequence` plus `MintedNFTokens`, is within 255 of the open ledger.
     #[test]
     fn an_account_is_too_new_to_delete_near_its_sequence_or_the_nfts_it_minted() {
         assert!(!account(&json!({})).is_too_new_to_delete(&ledger()));

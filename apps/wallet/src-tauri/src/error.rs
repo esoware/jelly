@@ -9,7 +9,6 @@ use serde::Serialize;
 use specta::Type;
 use tokio::task::JoinError;
 
-/// Failures that stop the app from running. They never cross IPC.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     #[error("the async runtime couldn't be built")]
@@ -31,11 +30,9 @@ pub enum AppError {
 wire_enum! {
     #[derive(Type)]
     pub enum ShellErrorCode {
-        /// Startup timed out before the command ran.
+        /// No command ran, so retrying is safe.
         Starting => "starting",
-        /// The price provider didn't answer, or prices are off.
         PricesUnavailable => "prices_unavailable",
-        /// The command task panicked.
         Panic => "panic",
     }
 }
@@ -62,10 +59,7 @@ impl fmt::Display for IpcErrorCode {
     }
 }
 
-/// Amounts stay in base units so the frontend can apply the asset's decimals.
-///
-/// `NoAdapter` has no reason when the chain is switched off or the wallet's adapters aren't
-/// built yet.
+/// `NoAdapter` has no reason when the chain is off or the adapters aren't built yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcErrorDetail {
@@ -77,8 +71,7 @@ pub enum IpcErrorDetail {
     SchemaTooNew { found: u32, supported: u32 },
 }
 
-/// `message` is copy. It never holds a secret, a raw URL, a file path, or a library's error
-/// text. The frontend branches on `code` and `detail`, never on the wording.
+/// The frontend branches on `code` and `detail`, never on the wording.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, thiserror::Error)]
 #[error("{code}: {message}")]
 #[serde(rename_all = "camelCase")]
@@ -93,7 +86,6 @@ impl IpcError {
         Self { code, message: message.to_owned(), detail: None }
     }
 
-    /// No command ran, so retrying is safe.
     pub fn starting() -> Self {
         Self::new(IpcErrorCode::Shell(ShellErrorCode::Starting), "Jelly is still starting.")
     }
@@ -109,14 +101,12 @@ impl IpcError {
         Self::new(ErrorCode::InvalidInput.into(), message)
     }
 
-    /// Takes fixed copy. Log the details separately.
+    /// Log the details separately.
     pub(crate) fn internal(message: &'static str) -> Self {
         Self::new(ErrorCode::Internal.into(), message)
     }
 }
 
-/// Only invalid input carries its own text, which is copy by contract. Every other error
-/// gets a fixed fallback, so node text, contexts, and base units stay in Rust.
 impl From<CoreError> for IpcError {
     fn from(error: CoreError) -> Self {
         let code = IpcErrorCode::from(error.code());

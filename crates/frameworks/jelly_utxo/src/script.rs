@@ -3,8 +3,8 @@ use jelly_core::ScriptKind;
 
 use crate::error::UtxoError;
 
-/// The output script types this framework derives, weighs, and signs: the UTXO subset
-/// of [`ScriptKind`], so no other chain's flavor reaches selection or signing.
+/// The UTXO subset of [`ScriptKind`], so no other chain's flavor reaches selection or
+/// signing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UtxoScript {
     P2tr,
@@ -39,10 +39,7 @@ impl From<UtxoScript> for ScriptKind {
     }
 }
 
-/// An output script the wallet can spend, with its kind.
-///
 /// The only constructor derives the kind from the script, so the two can't disagree.
-/// Coin selection, weight prediction, and signing all take the kind from here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SpendableScript {
     script_pubkey: ScriptBuf,
@@ -50,7 +47,6 @@ pub(crate) struct SpendableScript {
 }
 
 impl SpendableScript {
-    /// Fails unless the script is one of the four forms the wallet signs for.
     pub(crate) fn new(script_pubkey: ScriptBuf) -> Result<Self, UtxoError> {
         let kind = script_kind_of(&script_pubkey).ok_or(UtxoError::UnspendableScript)?;
         Ok(Self { script_pubkey, kind })

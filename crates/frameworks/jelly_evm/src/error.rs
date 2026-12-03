@@ -9,32 +9,23 @@ use jelly_net::{NetError, Outcome, json_rpc_outcome};
 use crate::broadcast::BroadcastRefusal;
 use crate::method::Method;
 
-/// A node's own wording appears only in a classified [`Rejection`],
-/// [`EvmError::Rpc`] and [`EvmError::Reverted`].
-///
-/// Endpoints are always an [`EndpointLabel`], and no variant interpolates key
-/// material, a URL or a query string, so `Debug` output is safe to log.
+/// No variant carries key material, a URL or a query string, so `Debug` output is
+/// safe to log.
 #[derive(Debug, thiserror::Error)]
 pub enum EvmError {
     #[error(transparent)]
     Net(NetError),
-    /// A broadcast refusal whose wording matched a known reason.
     #[error("{0}")]
     Rejected(Rejection),
-    /// A JSON-RPC error with no more specific variant.
     #[error("{endpoint}: {method} failed with rpc error {code}: {message}")]
     Rpc { endpoint: EndpointLabel, method: Method, code: i64, message: String },
-    /// The call reverts, and every endpoint would say the same.
     #[error("{endpoint}: {method} reverted: {message}")]
     Reverted { endpoint: EndpointLabel, method: Method, message: String },
-    /// Not a host failure. The log scan shrinks the window and retries.
     #[error("{endpoint}: the log window is wider than this endpoint allows")]
     LogWindowTooWide { endpoint: EndpointLabel },
-    /// An answer this build can't read, blamed on the endpoint that sent it.
     #[error("{endpoint}: the {method} answer cannot be used: {detail}")]
     Answer { endpoint: EndpointLabel, method: Method, detail: String },
-    /// Mapped explicitly, not with `#[from]`, so no other [`CoreError`] is
-    /// reported as a storage failure.
+    /// No `#[from]`, so no other [`CoreError`] passes as a storage failure.
     #[error("the cursor store failed")]
     Cursor(#[source] CoreError),
     #[error("stored EVM state is unreadable")]
@@ -54,21 +45,15 @@ pub enum EvmError {
     NotWatched { address_id: i64 },
     #[error("Choose one address to send from.")]
     NotOneSource,
-    /// The codec's own refusal, which never carries a fragment of its input.
+    /// The codec's refusal never quotes its input.
     #[error("Enter a valid EVM address. {0}")]
     InvalidAddress(AddressError),
     #[error("Enter a 64-digit hexadecimal transaction ID.")]
     NotATxid,
-    /// The adapter isn't tracking this transaction, so it holds no nonce slot to
-    /// send or replace it in.
     #[error("Transaction {txid} is not pending in this wallet.")]
     NotOurs { txid: String },
-    /// A replacement of a transaction already seen in a block. Its nonce is
-    /// spent, so the network would refuse it.
     #[error("Transaction {txid} is already confirmed and cannot be replaced.")]
     AlreadyConfirmed { txid: String },
-    /// Typed amounts, not text, so the frontend formats them with the asset's own
-    /// decimals.
     #[error(
         "{} needed and only {} available in {}",
         needed.format(asset.decimals()),
@@ -97,8 +82,6 @@ pub enum EvmError {
         "To replace nonce {nonce}, set at least {min_max_fee_per_gas} wei per gas for the maximum fee and {min_priority_fee_per_gas} wei per gas for the priority fee."
     )]
     ReplacementUnderpriced { nonce: u64, min_max_fee_per_gas: u128, min_priority_fee_per_gas: u128 },
-    /// The gas estimate reverted, so the transaction would fail on chain and still
-    /// pay for the gas it burned.
     #[error(
         "The network expects this transaction to fail, so Jelly will not send it. Check the recipient, the amount, and any custom data."
     )]
@@ -140,16 +123,11 @@ pub enum EvmError {
     UnencodableRecovery { got: u8 },
 }
 
-/// Why the history API wouldn't answer.
-///
-/// A closed set, not the service's text, so no third-party text is kept. It
-/// still tells a key to fix from a limit to wait out.
+/// A closed set instead of the service's text, so no third-party text is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum HistoryRefusal {
     #[error("the api key was rejected")]
     InvalidKey,
-    /// The key is valid, but its plan doesn't cover this network. Waiting won't
-    /// help.
     #[error("the api key's plan does not cover this network")]
     ChainNotCovered,
     #[error("the api key is over its rate limit")]
@@ -169,11 +147,8 @@ impl EvmError {
         Self::Answer { endpoint: endpoint.clone(), method, detail: detail.into() }
     }
 
-    /// The method decides how a message is read, because the same wording can be
-    /// a refusal for a broadcast and mean nothing for a log read.
-    ///
-    /// Public so a scripted [`crate::EvmNode`] classifies refusals the same way
-    /// the shipped one does.
+    /// Public so a scripted [`crate::EvmNode`] classifies refusals as the shipped one
+    /// does.
     pub fn from_net(method: Method, error: NetError) -> Self {
         match error {
             NetError::Rpc { endpoint, code, message } => {
@@ -218,8 +193,6 @@ impl EvmError {
         matches!(*self, Self::LogWindowTooWide { .. })
     }
 
-    /// A history failure that waiting cures, such as a busy, slow or unreachable
-    /// service. A refused key or query and an unreadable answer aren't.
     pub(crate) const fn is_transient(&self) -> bool {
         match *self {
             Self::Net(NetError::Status { status, .. }) => status >= 500,
@@ -328,7 +301,7 @@ impl From<EvmError> for ChainError {
     }
 }
 
-/// The pool classifier for idempotent reads.
+/// For idempotent reads.
 pub(crate) fn classify(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { code, ref message, .. } => {
@@ -354,12 +327,11 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
     }
 }
 
-/// The pool classifier for log reads.
+/// A window complaint or an oversized answer fails at once so the window shrinks, instead of
+/// costing a request per endpoint.
 ///
-/// A window complaint or an answer past the size cap fails at once so the window
-/// shrinks, instead of costing one request per endpoint at a width that's already too
-/// wide. A host that won't serve this query is skipped without a penalty, because
-/// backing it off would also lose it for the balance reads that follow.
+/// A host that won't serve logs is skipped without a penalty, so it stays up for the balance reads
+/// that follow.
 pub(crate) fn classify_logs(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { ref message, .. } if is_range_complaint(message) => Outcome::Fail,
@@ -382,10 +354,8 @@ pub(crate) fn classify_logs(error: &NetError) -> Outcome {
     }
 }
 
-/// The pool classifier for broadcasts.
-///
 /// A classified refusal counts as an answer, so the typed rejection reaches the
-/// caller instead of being lost in an all-endpoints-failed report.
+/// caller instead of an all-endpoints-failed report.
 pub(crate) fn classify_broadcast(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { ref message, .. } => {
@@ -411,12 +381,8 @@ pub(crate) fn classify_broadcast(error: &NetError) -> Outcome {
     }
 }
 
-/// True when a JSON-RPC failure means the `eth_getLogs` window is too wide.
-///
-/// No provider reports this with a code, so the wording is the only signal. A
-/// bare `limit exceeded` doesn't count: the BNB Chain data seeds send it for every
-/// `eth_getLogs` at any width, and reading it as a range complaint would keep
-/// shrinking the window for a host that never serves a log.
+/// No provider gives this a code. A bare `limit exceeded` doesn't count, because the
+/// BNB Chain data seeds send it for every `eth_getLogs` at any width.
 fn is_range_complaint(message: &str) -> bool {
     const NEEDLES: [&str; 11] = [
         "block range",
@@ -435,31 +401,25 @@ fn is_range_complaint(message: &str) -> bool {
     !is_behind_head(&text) && NEEDLES.iter().any(|needle| text.contains(needle))
 }
 
-/// True when a host refuses `eth_getLogs` for a reason no window would fix.
-///
-/// The BNB Chain data seeds answer a bare `limit exceeded` to every log query, a
-/// pruned node answers `header not found` below the history it keeps, and a node
-/// behind the tip refuses a window that ends past its head.
+/// A refusal no window would fix. The BNB Chain data seeds answer a bare
+/// `limit exceeded` to every log query, and a pruned node answers `header not found`
+/// below the history it keeps.
 fn is_log_refusal(message: &str) -> bool {
     let text = message.trim().to_ascii_lowercase();
     text == "limit exceeded" || text.contains("header not found") || is_behind_head(&text)
 }
 
-/// Gateways such as Pocket Network's sometimes route to a backend far behind the
-/// tip, which names the block range in its refusal although the width is fine.
+/// Gateways such as Pocket Network's can route to a backend far behind the tip, whose
+/// refusal names the block range though the width is fine.
 fn is_behind_head(lowercase: &str) -> bool {
     lowercase.contains("beyond current head")
 }
 
-/// True when a JSON-RPC failure means the call reverts, which every endpoint
-/// would repeat.
 fn is_revert(message: &str) -> bool {
     let text = message.to_ascii_lowercase();
     text.contains("execution reverted") || text.contains("gas required exceeds allowance")
 }
 
-/// The code geth and its forks give a reverted call. `json_rpc_outcome` handles
-/// the standard JSON-RPC codes.
 const GETH_REVERT_CODE: i64 = 3;
 
 #[cfg(test)]
@@ -534,8 +494,6 @@ mod tests {
         assert_eq!(classify_logs(&error), Outcome::Fail);
     }
 
-    /// Every host would send the same oversized answer, so a log read narrows its
-    /// window rather than rotating through them all.
     #[test]
     fn an_answer_past_the_size_cap_narrows_a_log_window_and_rotates_any_other_read() {
         let oversized = || NetError::TooLarge { endpoint: endpoint(), max_bytes: 1024 };
@@ -547,10 +505,6 @@ mod tests {
         assert!(matches!(error, EvmError::Net(NetError::TooLarge { .. })), "{error:?}");
     }
 
-    /// The BNB Chain data seeds answer this to a one-block window too.
-    ///
-    /// The pool moves on to a host that serves logs instead of shrinking forever,
-    /// and leaves the seed healthy for the balance reads it does serve.
     #[test]
     fn a_host_that_serves_no_logs_is_skipped_rather_than_shrinking_the_window() {
         let refusal = rpc(-32005, "limit exceeded");
@@ -559,8 +513,6 @@ mod tests {
         assert!(!error.is_window_too_wide(), "{error:?}");
     }
 
-    /// Another host can serve the same window at full width, so the pool moves on
-    /// instead of shrinking it for every host.
     #[test]
     fn a_host_behind_the_tip_is_skipped_rather_than_shrinking_the_window() {
         let behind = rpc(
@@ -572,9 +524,8 @@ mod tests {
         assert!(!error.is_window_too_wide(), "{error:?}");
     }
 
-    /// A public node answers a log query below its recent window, or one naming more
-    /// contracts than it allows, with HTTP 403, and a pruned node with header not found.
-    /// Neither says anything about a balance.
+    /// A public node answers HTTP 403 to a log query below its recent window or naming
+    /// too many contracts.
     #[test]
     fn a_host_without_the_history_a_log_query_needs_is_skipped() {
         let archive = NetError::Status { endpoint: endpoint(), status: 403 };

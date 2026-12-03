@@ -3,8 +3,7 @@ use std::fmt;
 use crate::chain::ChainId;
 use crate::error::CoreError;
 
-/// SHA-256 of the DER `SubjectPublicKeyInfo`, including its header. Records a host's first
-/// key for comparison on later handshakes.
+/// SHA-256 of the DER `SubjectPublicKeyInfo`, header included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SpkiPin {
     sha256: [u8; 32],
@@ -31,11 +30,8 @@ impl fmt::Display for SpkiPin {
     }
 }
 
-/// TLS trust-on-first-use pin storage. The certificate verifier calls it synchronously, so
-/// implementations must answer from memory without blocking I/O.
-///
-/// `put` replaces any existing pin, and the verifier decides whether that's allowed.
-/// Callers lowercase hosts, so store them exactly as given.
+/// The certificate verifier calls it synchronously, so answer from memory without blocking
+/// I/O. Callers lowercase hosts, and `put` replaces any existing pin.
 pub trait PinStore: Send + Sync + fmt::Debug {
     fn get(&self, chain: ChainId, host: &str) -> Result<Option<SpkiPin>, CoreError>;
 

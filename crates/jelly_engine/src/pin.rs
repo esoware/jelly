@@ -11,21 +11,18 @@ use crate::engine::Inner;
 
 const TARGET: &str = "jelly::engine::pins";
 
-/// How many pin writes may be in flight before one is dropped. A host's key is
-/// written when it is first seen and again only if it changes, so the queue only
-/// ever holds a burst.
+/// A host's key is written when first seen and again only if it changes, so the queue
+/// only holds a burst.
 const QUEUE_DEPTH: usize = 64;
 
-/// Trust on first use for endpoint TLS keys, answered from memory.
+/// [`PinStore`] runs inside a certificate verifier mid-handshake, so neither method may block or
+/// touch the disk.
 ///
-/// [`PinStore`] is called from inside a certificate verifier mid-handshake, so neither
-/// method may block or touch the disk. Reads come from the map, and writes go to
-/// [`persist`] through a bounded queue. A dropped write loses the pin's persistence but
-/// not its effect, because the rest of the session compares against the map.
+/// A dropped write loses the pin's persistence but not its effect, because the session compares
+/// against the map.
 #[derive(Debug)]
 pub(crate) struct PinCache {
-    /// Keyed by chain first, so a lookup borrows the host instead of allocating a key for
-    /// it.
+    /// Keyed by chain first, so a lookup borrows the host instead of allocating a key.
     pins: RwLock<HashMap<ChainId, HashMap<String, SpkiPin>>>,
     writes: mpsc::Sender<PinRow>,
 }
@@ -49,8 +46,6 @@ impl PinStore for PinCache {
     }
 }
 
-/// Reads every recorded pin and returns the store the verifier uses, with the queue that
-/// [`persist`] drains.
 pub(crate) async fn load(
     store: &Store,
 ) -> Result<(Arc<PinCache>, mpsc::Receiver<PinRow>), StoreError> {
@@ -63,13 +58,10 @@ pub(crate) async fn load(
     Ok((Arc::new(PinCache { pins: RwLock::new(pins), writes }), incoming))
 }
 
-/// Drains queued pins into the database until the engine is canceled.
+/// Cancellation closes the queue, but the writer still stores what was in it, because the
+/// store stays open until the tracker drains.
 ///
-/// Cancellation closes the queue, but the writer still stores what was already in it,
-/// because the store stays open until the tracker has drained.
-///
-/// Holds the engine weakly, so the writer never keeps alive an engine that was dropped
-/// without a shutdown.
+/// Holds the engine weakly, so it never keeps alive an engine dropped without a shutdown.
 pub(crate) async fn persist(
     weak: Weak<Inner>,
     mut incoming: mpsc::Receiver<PinRow>,
@@ -157,8 +149,8 @@ mod tests {
 
         let engine = engine_on(directory.path()).await;
         engine.pin_store().put(ChainId::Bitcoin, "node.example", pin).expect("the map accepts it");
-        // The writer stores the pin in the background and signals nothing. Each read
-        // yields to it, so the loop ends once the row lands, however long the write takes.
+        // The writer signals nothing. Each read yields to it, so the loop ends once the row
+        // lands.
         let stored = loop {
             let stored = engine.inner.store.list_pins().await.expect("a read");
             if !stored.is_empty() {

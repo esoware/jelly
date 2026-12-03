@@ -1,8 +1,3 @@
-//! `CashAddr`: a base32 version byte and hash under a 40-bit BCH-code checksum.
-//!
-//! The checksum also covers the network prefix. The prefix is optional in text, so text
-//! without one is checked against the prefix the caller expects.
-
 use std::iter;
 
 use bitcoin::bech32::{ByteIterExt as _, Fe32, Fe32IterExt as _};
@@ -11,22 +6,17 @@ const SEPARATOR: char = ':';
 
 const CHECKSUM_GROUPS: usize = 8;
 
-/// The version byte's top bit is reserved and must be clear.
 const RESERVED_BIT: u8 = 0x80;
 
-/// Hash lengths in bytes, indexed by the version byte's low three bits.
 const HASH_LENGTHS: [usize; 8] = [20, 24, 28, 32, 40, 48, 56, 64];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CashAddr {
-    /// Lowercase.
     pub(crate) prefix: String,
-    /// The type in bits 3 to 6 and the hash size in bits 0 to 2.
     version: u8,
     pub(crate) hash: Vec<u8>,
 }
 
-/// Positions are byte offsets into the text as given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Error {
     InvalidCharacter { position: usize },
@@ -37,20 +27,17 @@ pub(crate) enum Error {
 }
 
 impl CashAddr {
-    /// `prefix` is lowercase and `address_type` is the four type bits. `None` for a hash
-    /// length the format can't encode.
+    /// `prefix` must be lowercase.
     pub(crate) fn new(prefix: &str, address_type: u8, hash: &[u8]) -> Option<Self> {
         let size = HASH_LENGTHS.iter().position(|&length| length == hash.len())?;
         let version = (address_type << 3) | u8::try_from(size).expect("eight hash lengths");
         Some(Self { prefix: prefix.to_owned(), version, hash: hash.to_vec() })
     }
 
-    /// The type bits, such as 0 for P2PKH and 1 for P2SH.
     pub(crate) const fn address_type(&self) -> u8 {
         (self.version >> 3) & 0x0f
     }
 
-    /// Lowercase, with the prefix.
     pub(crate) fn encode(&self) -> String {
         let data: Vec<Fe32> =
             iter::once(self.version).chain(self.hash.iter().copied()).bytes_to_fes().collect();
@@ -67,7 +54,6 @@ impl CashAddr {
         text
     }
 
-    /// When `text` has no prefix, the checksum is verified against `default_prefix`.
     pub(crate) fn decode(text: &str, default_prefix: &str) -> Result<Self, Error> {
         check_case(text)?;
         let (prefix, payload, offset) = match text.split_once(SEPARATOR) {
@@ -97,8 +83,7 @@ impl CashAddr {
     }
 }
 
-/// Upper case is accepted so a QR code can use its alphanumeric mode, but a mix of
-/// the two is refused, as the specification requires.
+/// The spec allows upper case for QR alphanumeric mode but refuses mixed case.
 fn check_case(text: &str) -> Result<(), Error> {
     let mut letters = text.bytes().enumerate().filter(|(_, byte)| byte.is_ascii_alphabetic());
     let Some((_, first)) = letters.next() else {
@@ -110,7 +95,6 @@ fn check_case(text: &str) -> Result<(), Error> {
     }
 }
 
-/// The low five bits of each prefix character, then a zero for the separator.
 fn prefix_values(prefix: &str) -> impl Iterator<Item = u8> + '_ {
     prefix.bytes().map(|byte| byte & 0x1f).chain([0])
 }
@@ -131,10 +115,8 @@ fn polymod(values: impl Iterator<Item = u8>) -> u64 {
     checksum ^ 1
 }
 
-/// Regroups five-bit values into bytes.
-///
-/// `fes_to_bytes` silently drops leftover bits, so they're checked here. An encoder
-/// leaves fewer than five, all zero.
+/// `fes_to_bytes` silently drops leftover bits. An encoder leaves fewer than five, all
+/// zero.
 fn from_five_bits(values: &[Fe32]) -> Result<Vec<u8>, Error> {
     let bytes: Vec<u8> = values.iter().copied().fes_to_bytes().collect();
     let leftover_bits = values.len() * 5 - bytes.len() * 8;
@@ -229,8 +211,7 @@ mod tests {
         assert_eq!(CashAddr::decode("", "bitcoincash"), Err(Error::Length));
     }
 
-    /// The specification's checksum vectors, whose payloads are deliberately not
-    /// addresses.
+    /// The spec's checksum vectors. Their payloads aren't addresses.
     #[test]
     fn the_published_checksum_vectors_verify() {
         for text in [

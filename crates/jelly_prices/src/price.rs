@@ -3,16 +3,10 @@ use std::fmt;
 use jelly_core::{Amount, wire_enum};
 use serde::{Serialize, Serializer};
 
-/// The price of one unit of something in a fiat currency, in base units of
-/// `Price::DECIMALS`. The currency travels beside a price, never inside it.
-///
-/// A price is money, so it is parsed straight into an integer and crosses IPC as
-/// a string of base units, like an `Amount`.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Price(#[cfg_attr(feature = "ipc", specta(type = String))] u128);
 
-/// One whole currency unit in base units.
 const SCALE: u128 = 100_000_000;
 
 const _: () = assert!(
@@ -21,18 +15,12 @@ const _: () = assert!(
 );
 
 impl Price {
-    /// A base unit is a hundred-millionth of a currency unit.
-    ///
-    /// `PRICE_DECIMALS` in `apps/wallet/src/lib/fiat.ts` must stay equal to this.
+    /// `PRICE_DECIMALS` in `apps/wallet/src/lib/fiat.ts` must match.
     pub const DECIMALS: u8 = 8;
 
-    /// One billion currency units. A quote above this is a broken or hostile feed, not a
-    /// market, and is refused.
     pub(crate) const CEILING: Self = Self(100_000_000_000_000_000);
 
-    /// Parses a provider's decimal string. Digits past [`Price::DECIMALS`] are dropped,
-    /// never rounded, so a displayed price never exceeds the quoted one. Surrounding
-    /// whitespace is allowed.
+    /// Truncates past [`Price::DECIMALS`], so a shown price never exceeds the quote.
     pub(crate) fn quote(raw: &str) -> Result<Self, QuoteRejection> {
         let text = truncated(raw).ok_or(QuoteRejection::NotADecimal)?;
         let amount =
@@ -44,33 +32,24 @@ impl Price {
         Ok(price)
     }
 
-    /// This price in another currency, given how many units of that currency one
-    /// unit of this one buys. Truncates like `Price::quote`, and is `None` when the
-    /// product overflows or truncates to zero.
     pub(crate) fn convert(self, rate: Self) -> Option<Self> {
         Self::nonzero(self.0.checked_mul(rate.0)? / SCALE)
     }
 
-    /// How many of the other unit one of this one buys, truncated, or `None` when that
-    /// truncates to zero.
     pub(crate) fn inverse(self) -> Option<Self> {
         Self::nonzero(SCALE * SCALE / self.0)
     }
 
-    /// `None` for zero. No price is zero, because a zero price would show a balance as
-    /// worthless.
     fn nonzero(base_units: u128) -> Option<Self> {
         (base_units != 0).then_some(Self(base_units))
     }
 
-    /// Decimal rendering with trailing fraction zeros removed.
     #[cfg(test)]
     pub(crate) fn format(self) -> String {
         Amount::from_base_units(self.0).format(Self::DECIMALS)
     }
 }
 
-/// Base units as a decimal string, the wire representation.
 impl fmt::Display for Price {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
@@ -83,10 +62,6 @@ impl Serialize for Price {
     }
 }
 
-/// Keeps at most [`Price::DECIMALS`] fraction digits.
-///
-/// Only precision is dropped. A tail past the last kept digit that isn't all digits is
-/// `None`, and anything else malformed is left for the exact parse to refuse.
 fn truncated(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     let Some((_, fraction)) = trimmed.split_once('.') else {
@@ -103,18 +78,10 @@ fn truncated(raw: &str) -> Option<&str> {
 }
 
 wire_enum! {
-    /// Why one ticker or currency in an answered request has no price or rate.
-    ///
-    /// Carries nothing from the response body, so a provider's bytes never reach a log.
     pub(crate) enum QuoteRejection {
-        /// The provider answered without the pair, or without a last trade for it.
         Absent => "absent",
-        /// The price isn't a decimal number.
         NotADecimal => "not_a_decimal",
-        /// The price, or a rate after inversion, is zero, which would show every
-        /// balance as worthless.
         Zero => "zero",
-        /// The price is above [`Price::CEILING`].
         OutOfRange => "out_of_range",
     }
 }
@@ -125,7 +92,6 @@ mod tests {
 
     use super::*;
 
-    /// Quoted string, and the base units it must become.
     const QUOTES: [(&str, &str); 10] = [
         ("118432.55", "11843255000000"),
         ("4218.07", "421807000000"),
@@ -133,7 +99,6 @@ mod tests {
         ("0.99987", "99987000"),
         ("1", "100000000"),
         ("0.00000001", "1"),
-        // Digits finer than the scale are dropped, never rounded up.
         ("0.2456789999", "24567899"),
         ("0.999999999", "99999999"),
         ("  42.5  ", "4250000000"),
@@ -149,8 +114,6 @@ mod tests {
         ("n/a", QuoteRejection::NotADecimal),
         ("1.2.3", QuoteRejection::NotADecimal),
         ("1e9", QuoteRejection::NotADecimal),
-        // Truncation drops precision and nothing else, so a decimal point with no
-        // digits on one side still isn't a number.
         ("1.", QuoteRejection::NotADecimal),
         (".5", QuoteRejection::NotADecimal),
         ("1 000", QuoteRejection::NotADecimal),
@@ -208,8 +171,7 @@ mod tests {
 
         let tron = Price(33_431_800);
         let euro_per_dollar = Price(88_956_891);
-        // 0.334318 times 0.88956891 is 0.29739889885338, and every digit past the
-        // eighth is dropped.
+        // 0.334318 times 0.88956891 is 0.29739889885338.
         assert_eq!(tron.convert(euro_per_dollar), Some(Price(29_739_889)));
 
         assert_eq!(Price(1).convert(euro_per_dollar), None);

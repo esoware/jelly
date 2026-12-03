@@ -1,5 +1,5 @@
-//! One tip is read per pass and used for every confirmation depth. Records are
-//! emitted before their cursors advance.
+//! A pass reads one tip and uses it for every confirmation depth. It emits records
+//! before their cursors advance.
 
 mod balances;
 mod indexed;
@@ -30,10 +30,8 @@ use crate::record;
 use crate::token::TokenTable;
 use crate::watched::Watched;
 
-/// The record builders run inside a pass, so they log under this target too.
 pub(crate) const TARGET: &str = "jelly::evm::sync";
 
-/// Where each address's [`ScanCursor`] lives.
 const SCAN_STREAM: ScanStream = ScanStream::EvmLogScan;
 
 #[derive(Debug)]
@@ -48,8 +46,6 @@ pub(crate) struct PassInputs<'a> {
     pub(crate) ledger: &'a Mutex<Ledger>,
     pub(crate) writing: &'a AsyncMutex<()>,
     pub(crate) events: &'a dyn EventSink,
-    /// Checked before each log window and each indexed read, so a pass that runs
-    /// out keeps its progress.
     pub(crate) deadline: Deadline,
 }
 
@@ -59,18 +55,15 @@ impl PassInputs<'_> {
     }
 }
 
-/// What one pass leaves for the next. None of it is persisted, so a restart
-/// begins again from the defaults.
 #[derive(Debug)]
 pub(crate) struct Carried {
     window: WindowSize,
-    /// The history service said its plan doesn't cover this network, so passes
-    /// read logs until the adapter is rebuilt.
+    /// Set when the service's plan doesn't cover this network. Passes read logs until
+    /// the adapter is rebuilt.
     is_history_unserved: bool,
     indexing_by_address: HashMap<i64, Indexing>,
-    /// The tip at which each address's unstored balance delta was first recorded.
-    /// If a pass fails to store its judgment, the next one judges the same change
-    /// again and keeps the txid the failed pass gave it.
+    /// The tip at which each address's unstored balance delta was first recorded, so a
+    /// retried judgment keeps the txid the failed pass gave it.
     deltas: HashMap<i64, u64>,
 }
 
@@ -85,13 +78,11 @@ impl Carried {
     }
 }
 
-/// Reads the tip, then receipts, then the balance sheet, then history, and judges
-/// the native balances last.
+/// Receipts and history come before the balance judgment so it can tell an explained native change
+/// from an unexplained one.
 ///
-/// Receipts and history come before the judgment so it can tell an explained
-/// native change from an unexplained one, which is the only trace a native transfer
-/// leaves without an indexer or native transfer logs. The sheet comes before
-/// history, because an indexed pass reads only the addresses whose sheet shows news.
+/// The sheet comes before history, because an indexed pass reads only addresses whose sheet shows
+/// news.
 pub(crate) async fn run(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -155,8 +146,6 @@ pub(crate) async fn run(
     Ok(progress(chain, watched, &cursors, tip))
 }
 
-/// The synced height is the lowest forward frontier, and absent while any address is
-/// unscanned.
 fn progress(
     chain: ChainId,
     watched: &[Watched],

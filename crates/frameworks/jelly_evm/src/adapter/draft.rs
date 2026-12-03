@@ -16,8 +16,6 @@ use crate::token::TokenMeta;
 
 const TARGET: &str = "jelly::evm::adapter";
 
-/// A send to resolve, either the user's request or a replacement derived from
-/// the send it replaces.
 #[derive(Debug, Clone)]
 pub(super) struct Draft<'a> {
     pub(super) from_address_id: i64,
@@ -51,12 +49,8 @@ impl EvmAdapter {
             .ok_or(EvmError::NotWatched { address_id })
     }
 
-    /// Reads the nonce, balances and fees in one batch where possible, then
-    /// estimates gas.
-    ///
-    /// Quotes and builds share this, so the user approves the numbers the build
-    /// was priced with, and a price too low for a reused nonce slot is refused
-    /// before it's quoted.
+    /// Quotes and builds share this, so the user approves the numbers the build is
+    /// priced with.
     pub(super) async fn resolve(&self, draft: &Draft<'_>) -> Result<Plan, EvmError> {
         let overrides = &draft.overrides;
         let from = self.sender(draft.from_address_id)?;
@@ -72,8 +66,7 @@ impl EvmAdapter {
             let nonce = overrides.nonce.unwrap_or_else(|| ledger.next_nonce(from, read.nonce));
             (nonce, ledger.replacement_floor(from, nonce)?)
         };
-        // Only a request that pins both halves can lack a market, so the zero
-        // default is never read.
+        // Only a request pinning both halves lacks a market, so the zero is never read.
         let automatic = market.map_or(FeePair::ZERO, |market| market.level(overrides.level));
         let pair = overrides.pair(automatic, replaces)?;
         if let Some(floor) = replaces
@@ -88,7 +81,7 @@ impl EvmAdapter {
 
         let calldata = overrides.calldata.clone();
         // A recipient's code can spend more gas on a payment than on nothing, so
-        // a send-max estimates gas against the whole balance.
+        // send-max estimates with the whole balance.
         let provisional = match draft.amount {
             SendAmount::Max if token.is_some() => {
                 read.token_balance.expect("a token send reads its token balance")
@@ -99,7 +92,7 @@ impl EvmAdapter {
         let shape = Shape::of(token, to, provisional, calldata.as_ref());
         let gas = self.gas_limit(overrides, from, &shape, read.native_balance_wei).await?;
         // The provisional amount is never below the real one, so the sized
-        // transaction is never shorter and its L1 fee bounds the real fee.
+        // transaction is never shorter and its L1 fee is an upper bound.
         let data_fee_wei = if self.params.has_l1_data_fee {
             let sized = payload::transaction(self.params, nonce, gas.limit(), pair, &shape);
             self.client.l1_fee_upper_bound(sized.payload_len_for_signature()).await?
@@ -107,8 +100,7 @@ impl EvmAdapter {
             0
         };
 
-        // Calldata replaces a native transfer and attaches no coin, so the amount
-        // approved, signed and recorded is zero.
+        // A native send with calldata attaches no coin.
         let is_coinless_call = token.is_none() && calldata.is_some();
         let amount = match draft.amount {
             _ if is_coinless_call => Amount::ZERO,
@@ -145,9 +137,9 @@ impl EvmAdapter {
         })
     }
 
-    /// A pinned price needs the market only for its expected fee, so the fee
-    /// history is read beside the batch instead of in it. A node that won't serve
-    /// the history then costs the estimate, not the send.
+    /// A pinned price needs the market only for its expected fee, so this reads the fee
+    /// history outside the batch. A node that won't serve it then costs the estimate,
+    /// not the send.
     async fn preflight(
         &self,
         from: Address,
@@ -177,9 +169,6 @@ impl EvmAdapter {
         Ok((read?, market.ok()))
     }
 
-    /// The user's limit, else the node's estimate. A call the estimate says reverts
-    /// is refused, because it would fail on chain and still pay for its gas.
-    ///
     /// The value is clamped to the balance because some providers won't estimate a
     /// transfer larger than the sender holds.
     async fn gas_limit(

@@ -5,7 +5,6 @@ use crate::config::MoneroConfig;
 use crate::error::MoneroError;
 use crate::params::RING_LEN;
 
-/// The wallet2 priorities a fee level pays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MoneroPriority {
     Unimportant,
@@ -13,23 +12,17 @@ pub(crate) enum MoneroPriority {
     Elevated,
 }
 
-/// The most a fee may pay per unit of weight, whether a node quotes it or the user
-/// chooses it.
-///
-/// It must be at least the elevated tier, up to 25 times the base rate, or an honest
-/// node's quote would be refused.
+/// Must stay at or above the elevated tier, up to 25 times the base rate, or an honest
+/// node's quote is refused.
 pub(crate) const MAX_PICONERO_PER_WEIGHT: u64 = 100_000_000;
 
-/// What a request asks its fee to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Chosen {
     Level(FeeLevel),
-    /// A custom rate in piconero per unit of weight.
+    /// Piconero per unit of weight.
     Rate(u64),
 }
 
-/// One node's fee tiers from a single `get_fee_estimate` call, and the priority the
-/// normal level pays.
 #[derive(Debug, Clone)]
 pub struct FeeLadder {
     rates: [FeeRate; 3],
@@ -38,12 +31,6 @@ pub struct FeeLadder {
 }
 
 impl FeeLadder {
-    /// The unimportant, normal, and elevated piconero-per-weight rates, with the
-    /// quantization mask monerod rounds fees up to. `None` for a zero rate or a zero
-    /// mask, neither of which is a usable fee.
-    ///
-    /// The normal level pays the normal priority until `FeeLadder::with_normal`
-    /// says how full the chain is.
     pub fn new(piconero_per_weight: [u64; 3], mask: u64) -> Option<Self> {
         let [unimportant, normal, elevated] = piconero_per_weight;
         let rates = [
@@ -54,8 +41,7 @@ impl FeeLadder {
         Some(Self { rates, mask, normal: MoneroPriority::Normal })
     }
 
-    /// The priority and rate `chosen` pays. A custom rate pays no priority, and has to
-    /// clear the slow level's rate, which is the least monerod relays.
+    /// A custom rate must clear the slow rate, the least monerod relays.
     pub(crate) fn resolve(
         &self,
         chosen: Chosen,
@@ -88,9 +74,6 @@ impl FeeLadder {
         self
     }
 
-    /// The slow level pays the unimportant rate and the fast level the elevated one.
-    /// The normal level pays what wallet2's default priority would, which on a quiet
-    /// chain is also the unimportant rate.
     pub(crate) const fn priority(&self, level: FeeLevel) -> MoneroPriority {
         match level {
             FeeLevel::Slow => MoneroPriority::Unimportant,
@@ -113,31 +96,22 @@ impl FeeLadder {
     }
 }
 
-/// Blocks wallet2 reads to judge how full the chain is.
 pub(crate) const RECENT_BLOCKS: u8 = 10;
-
-/// Percent of the full reward zone above which recent blocks count as full.
 const FULL_PERCENT: u128 = 80;
 
-/// Every transaction this adapter builds pays one recipient and returns change.
 pub(crate) const PAYMENT_AND_CHANGE: u64 = 2;
 const _: () =
     assert!(PAYMENT_AND_CHANGE == 2, "The weight estimate is wallet2's for exactly two outputs.");
 
-/// The size of the `extra` field of every transaction this adapter builds.
-///
-/// That's one transaction public key, 1 + 32 for its tag and the key, and an encrypted
-/// payment id, 1 + 1 + 1 + 8 for the nonce tag, its length, the payment id tag, and the id.
+/// A transaction public key, 1 + 32 for its tag and the key, and an encrypted payment
+/// id, 1 + 1 + 1 + 8 for the nonce tag, its length, the payment id tag, and the id.
 ///
 /// monero-wallet adds no additional keys to a two-output transaction whose change it
-/// can view, so paying a subaddress makes the one key `rB` and leaves the extra the
-/// same size.
+/// can view. Paying a subaddress makes the one key `rB` and leaves the size alone.
 const EXTRA_SIZE: u64 = 44;
 
-/// The level or custom rate a request asked for.
-///
-/// Another chain's fee selection is refused instead of defaulted, because it means the
-/// interface and the adapter disagree about which chain is being paid.
+/// Another chain's selection is refused, not defaulted, because it means the frontend
+/// and the adapter disagree about which chain is being paid.
 impl TryFrom<&FeeSelection> for Chosen {
     type Error = MoneroError;
 
@@ -156,16 +130,14 @@ impl TryFrom<&FeeSelection> for Chosen {
     }
 }
 
-/// wallet2's `adjust_priority`, which its default priority runs and the normal level
-/// follows.
+/// wallet2's `adjust_priority`, which the normal level follows.
 ///
-/// Normal when the pool holds a full reward zone (half the block weight limit) of
-/// transactions, or when the last ten blocks fill more than 80 percent of it, and
-/// unimportant otherwise. wallet2 counts only pool transactions paying at least the
-/// unimportant rate, which monerod answers as a binary blob even over JSON, so
-/// `pool_weight` is the whole pool's weight. That only overcounts the rare transaction
-/// paying less. Unlike wallet2, which falls back to unimportant, anything this can't
-/// judge is normal, because a Monero fee can't be bumped.
+/// wallet2 counts only pool transactions paying at least the unimportant rate, which
+/// monerod returns as a binary blob even over JSON, so `pool_weight` is the whole pool.
+/// That overcounts only the rare transaction paying less.
+///
+/// wallet2 falls back to unimportant, but anything this can't judge is normal, because
+/// a Monero fee can't be bumped.
 pub(crate) fn automatic_priority(
     pool_weight: u64,
     block_weights: &[u64],
@@ -184,15 +156,14 @@ pub(crate) fn automatic_priority(
     if percent > FULL_PERCENT { MoneroPriority::Normal } else { MoneroPriority::Unimportant }
 }
 
-/// wallet2's `estimate_rct_tx_size`, from `src/wallet/wallet2.cpp`, for the one shape
-/// this adapter builds.
+/// wallet2's `estimate_rct_tx_size` for the one shape this adapter builds.
 ///
-/// That shape is CLSAG with Bulletproofs+ and view tags, a ring of [`RING_LEN`], one payment
-/// and its change, and an [`EXTRA_SIZE`] extra field. wallet2's `estimate_tx_weight` adds a
-/// Bulletproof clawback only past two outputs, so for this shape the weight is the size.
+/// That's CLSAG with Bulletproofs+ and view tags, a ring of [`RING_LEN`], two outputs,
+/// and an [`EXTRA_SIZE`] extra. wallet2's `estimate_tx_weight` adds a Bulletproof
+/// clawback only past two outputs, so here the weight is the size.
 ///
-/// Only quotes and input counts use this. The fee a transaction commits to is always
-/// `SignableTransaction::necessary_fee`, from the real weight.
+/// Only quotes and input counts use this. A transaction's fee always comes from
+/// `SignableTransaction::necessary_fee` on the real weight.
 pub(crate) fn estimate_weight(input_count: usize) -> u64 {
     let inputs = input_count as u64;
     let outputs = PAYMENT_AND_CHANGE;
@@ -218,18 +189,12 @@ pub(crate) fn estimate_weight(input_count: usize) -> u64 {
     size + 4
 }
 
-/// The fee a payment spending `input_count` outputs would pay at this rate,
-/// quantized the way the network quantizes it.
 pub(crate) fn estimate_fee(rate: FeeRate, input_count: usize) -> Amount {
     Amount::from_base_units(rate.calculate_fee_from_weight(estimate_weight(input_count)))
 }
 
-/// The fewest leading outputs whose total covers the payment and the fee for
-/// spending exactly them, or all of them for a sweep.
-///
-/// The caller sorts the amounts largest first. The build starts from this count
-/// and grows it only if the exact fee disagrees, so a quote and the build that
-/// follows count the same inputs.
+/// Expects amounts largest first. The build starts from this count too, so a quote and
+/// its build agree on inputs.
 pub(crate) fn inputs_for(
     amounts_piconero: impl IntoIterator<Item = u64>,
     target_piconero: Option<u64>,
@@ -251,12 +216,7 @@ pub(crate) fn inputs_for(
     count.max(1)
 }
 
-/// The fee this request's transaction would pay at `rate`, and at every level.
-///
-/// Monero prices per byte of weight, so the exact fee is fixed only once the
-/// transaction is built. The input count is the one estimated dimension, because a
-/// dearer rate can need one more input to pay for itself, and a sweep's amount
-/// inherits the estimate.
+/// Each level recounts inputs, since a dearer rate can need one more.
 pub(crate) fn quote(
     config: &MoneroConfig,
     ladder: &FeeLadder,
@@ -387,12 +347,8 @@ mod tests {
         assert!(quote.levels.windows(2).all(|pair| pair[0].fee < pair[1].fee));
     }
 
-    /// wallet2 pays the lowest priority unless the pool holds a full reward zone,
-    /// which is half the weight limit, or recent blocks fill more than 80 percent
-    /// of it.
     #[test]
     fn the_automatic_priority_is_unimportant_until_the_pool_or_recent_blocks_are_full() {
-        // A 600000-byte limit is a 300000-byte zone, whose 80 percent is 240000.
         let limit = 600_000;
         let recent = usize::from(RECENT_BLOCKS);
         let quiet = vec![20_000; recent];

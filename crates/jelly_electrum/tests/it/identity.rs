@@ -68,8 +68,6 @@ async fn a_failed_genesis_proof_discards_the_socket_before_the_next_use() {
     assert_eq!(fake.sockets_opened(), 3, "a corrected endpoint is proved on a fresh socket");
 }
 
-/// Both hashes reach the probe's log line and the pool's `WrongNetwork` error, so
-/// they must be in the reversed byte order explorers print.
 #[tokio::test]
 async fn a_mismatch_names_block_zero_in_the_order_explorers_print() {
     let expected = BlockHash::all_zeros();
@@ -139,15 +137,12 @@ async fn a_reconnected_socket_that_serves_another_chain_is_refused() {
         Identity::Confirmed { .. }
     ));
 
-    // The host starts serving another chain, and the socket goes away.
     fake.always(Method::BlockHeader, Answer::Result(quoted(&foreign_genesis_header())));
     fake.always(Method::FeeHistogram, Answer::HangUp);
     let error = client.fee_histogram().await.expect_err("the new socket is refused");
     assert!(matches!(error, ElectrumError::WrongChain { .. }), "{error}");
 }
 
-/// Opening a client only negotiates, so the probe reaches the genesis check and
-/// reports a server on another chain as the wrong network, not as unreachable.
 #[tokio::test(start_paused = true)]
 async fn a_probe_of_a_server_on_another_chain_reports_the_wrong_network() {
     let fake = FakeElectrum::new();
@@ -159,8 +154,6 @@ async fn a_probe_of_a_server_on_another_chain_reports_the_wrong_network() {
     assert_eq!(report, ProbeReport::WrongNetwork);
 }
 
-/// The recorded header at `index` as the checkpoint of a chain whose block zero is
-/// Bitcoin's, which is how Bitcoin and Bitcoin Cash tell their servers apart.
 fn checkpointed(index: usize) -> ElectrumChain {
     let hash = header_hash(index).parse().expect("a block hash");
     ElectrumChain { checkpoint: Some(Checkpoint { height: 840_000, hash }), ..bitcoin_chain() }
@@ -182,8 +175,6 @@ async fn a_server_proves_block_zero_and_the_checkpoint_in_one_batch() {
     assert_eq!(asked, ["[0]", "[840000]"]);
 }
 
-/// Two chains that share block zero split at a later block, and a server of the
-/// other one serves that block differently.
 #[tokio::test]
 async fn a_server_of_a_chain_that_shares_block_zero_is_refused_at_the_checkpoint() {
     let fake = FakeElectrum::new();
@@ -201,8 +192,6 @@ async fn a_server_of_a_chain_that_shares_block_zero_is_refused_at_the_checkpoint
     assert!(matches!(error, ElectrumError::WrongChain { height: 840_000, .. }), "{error}");
 }
 
-/// A merge-mined chain's tip carries its parent chain's proof of work, which only
-/// that chain's framing accepts.
 #[tokio::test]
 async fn a_merge_mined_tip_reads_only_on_a_merge_mined_chain() {
     let recorded = vector(AUXPOW_HEADER);

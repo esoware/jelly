@@ -16,17 +16,11 @@ use crate::params::UtxoParams;
 use crate::payload::UtxoPayload;
 use crate::script::{SpendableScript, UtxoScript};
 
-/// `SIGHASH_ALL`, the only ECDSA sighash type this build signs with.
 const SIGHASH_ALL: u32 = 0x01;
-
-/// `SIGHASH_FORKID`, which Bitcoin Cash requires on every signature.
 const SIGHASH_FORKID: u32 = 0x40;
 
-/// A signed transaction's wire bytes and txid, produced together so nothing can
-/// serialize a different transaction than the one signed.
-///
-/// The encoder writes the BIP-144 marker only when an input has a witness, since
-/// nodes reject a witness serialization with no witness data.
+/// Bytes and txid come out together, so nothing can serialize a different transaction
+/// than the one signed.
 #[derive(Debug, Clone)]
 pub(crate) struct Signed {
     raw: Vec<u8>,
@@ -49,13 +43,7 @@ impl Signed {
     }
 }
 
-/// Signs every input with the key of the source it spends from, with no network I/O
-/// or retained state.
-///
-/// `keys` holds one key per payload source, in the same order. Each source's address
-/// is re-derived from its key and compared before any of its inputs is signed.
-///
-/// An input that spends from no source is refused, so nothing goes out unsigned.
+/// `keys` holds one key per payload source, in the same order.
 pub(crate) fn sign_tx(
     params: &UtxoParams,
     payload: &UtxoPayload,
@@ -100,11 +88,9 @@ pub(crate) fn sign_tx(
     Ok(Signed { raw, txid })
 }
 
-/// One source's share of a signing pass.
 struct Signer<'a> {
     source: &'a str,
     own: &'a SpendableScript,
-    /// Indices of the inputs that spend from it.
     ours: &'a [usize],
 }
 
@@ -117,9 +103,8 @@ fn sign_with(
     let mut key = SecretKey::from_slice(secret)
         .map_err(|_| UtxoError::signing("the key is not a valid secp256k1 scalar"))?;
     let mut keypair = Keypair::from_secret_key(signing_context(), &key);
-    // The keypair has its own copy of the scalar, so wipe this one now. `fill` wipes
-    // each copy it derives for a signature, and the keypair is wiped below on every
-    // path out of `Signer::sign`.
+    // The keypair holds its own copy of the scalar. `fill` wipes each copy it derives,
+    // and the keypair is wiped below on every path out of `Signer::sign`.
     key.non_secure_erase();
 
     let outcome = signer.sign(params, &keypair, signing);
@@ -149,8 +134,8 @@ impl Signer<'_> {
     }
 }
 
-/// Signatures go into a copy of the transaction, because the sighash cache borrows
-/// the unsigned one. Every source writes into the same copy.
+/// Signatures go into a copy, because the sighash cache borrows the unsigned
+/// transaction.
 struct SigningTx<'a> {
     unsigned: &'a Transaction,
     prevouts: &'a [TxOut],
@@ -162,7 +147,6 @@ impl<'a> SigningTx<'a> {
         Self { unsigned, prevouts, signed: unsigned.clone() }
     }
 
-    /// `fork_id` is [`UtxoParams::sighash_fork_id`].
     fn fill(
         &mut self,
         kind: UtxoScript,
@@ -211,8 +195,8 @@ impl<'a> SigningTx<'a> {
                     input.script_sig = ScriptBuf::new();
                 }
                 UtxoScript::P2shP2wpkh => {
-                    // BIP-49 nests P2WPKH in P2SH, so the sighash uses the
-                    // `OP_0 <keyhash>` redeem script rather than the P2SH output.
+                    // The sighash takes the `OP_0 <keyhash>` redeem script, not the P2SH
+                    // output.
                     let redeem = ScriptBuf::new_p2wpkh(&compressed.wpubkey_hash());
                     let signature =
                         segwit_v0(&mut cache, index, redeem.as_script(), value, keypair)?;
@@ -256,7 +240,6 @@ impl<'a> SigningTx<'a> {
     }
 }
 
-/// `SIGHASH_ALL | SIGHASH_FORKID` with the fork id in the upper 24 bits.
 const fn fork_id_sighash_type(fork_id: u32) -> Result<u32, UtxoError> {
     if fork_id > 0x00ff_ffff {
         return Err(UtxoError::signing("the fork id does not fit the sighash type"));
@@ -264,9 +247,7 @@ const fn fork_id_sighash_type(fork_id: u32) -> Result<u32, UtxoError> {
     Ok((fork_id << 8) | SIGHASH_FORKID | SIGHASH_ALL)
 }
 
-/// Bitcoin Cash's replay-protected digest: BIP-143 over a legacy input, committing to
-/// all of `sighash_type`. A Bitcoin node checks a different digest, so it refuses the
-/// signature.
+/// BIP-143 over a legacy input, committing to all of `sighash_type`.
 ///
 /// Only `SIGHASH_ALL` is built, so every input, sequence, and output is hashed. The
 /// spent output carries no token prefix, because a coin with tokens is never spent.
@@ -305,9 +286,7 @@ fn fork_id_digest(
     encode().expect("a hash engine never fails to write")
 }
 
-/// One BIP-143 signature over `script_code`, with the `SIGHASH_ALL` byte attached.
-/// `secp256k1` signs with RFC-6979 nonces and normalizes to low S, so it's
-/// deterministic.
+/// `secp256k1` signs with RFC 6979 nonces and low S, so this is deterministic.
 fn segwit_v0(
     cache: &mut SighashCache<&Transaction>,
     index: usize,
@@ -391,8 +370,6 @@ mod tests {
 
     #[test]
     fn a_witnessless_transaction_goes_out_in_the_legacy_form() {
-        // The version is followed directly by the input count, with no 0x00 0x01
-        // marker pair.
         let legacy = sign_one(ScriptKind::P2pkh);
         assert_ne!(legacy.raw()[4..6], [0x00, 0x01]);
         assert_eq!(legacy.raw()[4], 0x01, "one input, unmarked");
@@ -488,8 +465,6 @@ mod tests {
         assert_eq!(items[1], key.public_compressed());
     }
 
-    /// The taproot spend signs with the tweaked key, whose BIP-341 negations are easy
-    /// to get wrong.
     #[test]
     fn a_taproot_signature_verifies_against_the_output_key() {
         let scene = scene(&BITCOIN, ScriptKind::P2tr);
@@ -505,7 +480,6 @@ mod tests {
         let tx = transaction(&signed);
         let raw = tx.input[0].witness.iter().next().expect("a signature");
         let signature = schnorr::Signature::from_slice(raw).unwrap();
-        // The output key is the 32 bytes the script pays.
         let program = &scene.ours.script().script_pubkey().as_bytes()[2..34];
         let output_key = XOnlyPublicKey::from_slice(program).unwrap();
         verification_context()
@@ -534,8 +508,7 @@ mod tests {
         ));
     }
 
-    /// The declared source is another address the key owns, so the ownership check
-    /// would pass and the input would be left for no one to sign.
+    /// The key owns the declared source, so only the coverage check catches the input.
     #[test]
     fn an_input_no_source_owns_is_refused_rather_than_left_unsigned() {
         let scene = bitcoin_scene();
@@ -553,7 +526,6 @@ mod tests {
         ));
     }
 
-    /// One fixture key per kind, each with one coin worth `value`.
     fn mixed(kinds: &[ScriptKind], value: u64) -> (Vec<TestKey>, Vec<Utxo>) {
         let mut keys = Vec::new();
         let mut coins = Vec::new();
@@ -565,11 +537,6 @@ mod tests {
         (keys, coins)
     }
 
-    /// One transaction spends a legacy, a wrapped, a native, and a taproot coin of
-    /// four addresses.
-    ///
-    /// Each is signed by its own key in its own slot, and every signature verifies
-    /// against the digest its kind commits to.
     #[test]
     fn every_input_of_a_mixed_transaction_is_signed_by_its_own_address() {
         let scene = bitcoin_scene();
@@ -664,8 +631,6 @@ mod tests {
         }
     }
 
-    /// The keys arrive in the sources' order, so a swapped pair, a missing key, or
-    /// one key too many is refused before anything is signed.
     #[test]
     fn the_keys_must_match_the_sources_one_for_one() {
         let scene = bitcoin_scene();
@@ -683,8 +648,6 @@ mod tests {
         }
     }
 
-    /// Change goes to the first source even when none of its coins was needed, and
-    /// its key then has nothing to sign, which isn't an error.
     #[test]
     fn a_first_source_that_only_receives_change_still_signs() {
         let scene = bitcoin_scene();
@@ -718,15 +681,11 @@ mod tests {
         let tx = transaction(&signed);
         assert_eq!(tx.input[0].witness.len(), 2);
 
-        // A Bitcoin key derived from the same secret controls a different address, so
-        // the codec is what the ownership check actually depends on.
         let btc = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
         assert_ne!(btc.address(), ltc.ours.address());
         assert_eq!(btc.secret(), ltc.ours.secret());
     }
 
-    /// The script signature of a one-input P2PKH spend, as the signature without
-    /// its sighash byte, that byte, and the public key.
     fn p2pkh_parts(tx: &Transaction) -> (ecdsa_sig::Signature, u8, PublicKey) {
         let script_sig = &tx.input[0].script_sig;
         let pushes: Vec<Vec<u8>> = script_sig
@@ -790,8 +749,6 @@ mod tests {
             serde_json::from_str(VECTORS).unwrap()
         }
 
-        /// Bitcoin Cash Node's own vectors, which commit the whole sighash type,
-        /// fork id bits included.
         #[test]
         fn the_digest_matches_bitcoin_cash_nodes_vectors() {
             let cases = file().digests;
@@ -811,8 +768,6 @@ mod tests {
             }
         }
 
-        /// A spend the network accepted verifies against this digest under its own
-        /// key, so the digest is the one Bitcoin Cash nodes check.
         #[test]
         fn a_mainnet_signature_verifies_against_the_digest() {
             let (tx, script, value) = file().mainnet.parts();
@@ -824,9 +779,6 @@ mod tests {
                 .unwrap();
         }
 
-        /// Every Bitcoin Cash signature carries `SIGHASH_FORKID`, and none of them
-        /// verifies against the digest Bitcoin checks, which is the replay
-        /// protection.
         #[test]
         fn a_bitcoin_cash_signature_is_replay_protected() {
             let scene = bitcoin_cash_scene();
@@ -883,8 +835,6 @@ mod tests {
             mainnet: Spend,
         }
 
-        /// Dogecoin kept Bitcoin's legacy sighash, so a spend the network accepted
-        /// verifies against it.
         #[test]
         fn a_mainnet_signature_verifies_against_the_legacy_digest() {
             let file: File = serde_json::from_str(VECTORS).unwrap();
@@ -943,9 +893,6 @@ mod tests {
             signature: String,
         }
 
-        /// The two published examples, signed by the path a payload takes. The
-        /// native case signs over the script it spends, and the wrapped case over
-        /// the redeem script the signer derives from the key.
         #[test]
         fn the_published_segwit_v0_examples_sign_the_same_way() {
             let file: File = serde_json::from_str(BIP143).unwrap();

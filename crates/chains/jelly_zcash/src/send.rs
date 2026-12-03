@@ -33,16 +33,11 @@ struct Selection {
     dropped_change_zat: u64,
 }
 
-/// A payment resolved against a fresh tip.
 pub(crate) struct Resolved {
     pub(crate) payment: Payment,
-    /// What the normal level would pay over the same coins, or `None` when the coins
-    /// can't pay it.
     pub(crate) normal_fee_zat: Option<u64>,
 }
 
-/// The fee `selection` names in zatoshis, or `None` for the level, which pays the ZIP
-/// 317 fee. Another chain's custom fee is refused rather than ignored.
 fn chosen_fee_zat(selection: &FeeSelection) -> Result<Option<u64>, ZcashError> {
     match *selection {
         FeeSelection::Level { .. } => Ok(None),
@@ -57,9 +52,8 @@ fn chosen_fee_zat(selection: &FeeSelection) -> Result<Option<u64>, ZcashError> {
     }
 }
 
-/// The payment `request` asks for, built on a fresh tip from the coins of its sources
-/// that no held payment spends. Quotes and builds share it, so the user approves the
-/// numbers the payment is built with.
+/// Quotes and builds share this, so the user approves the numbers the payment is built
+/// with.
 pub(crate) async fn resolve(
     inputs: &Inputs<'_>,
     request: &TxRequest,
@@ -117,7 +111,6 @@ pub(crate) async fn resolve(
     Ok(Resolved { payment, normal_fee_zat })
 }
 
-/// The watched addresses of `address_ids`, in their order, each once.
 fn sources(watched: &[Watched], address_ids: &[i64]) -> Result<Vec<Source>, ZcashError> {
     let mut sources: Vec<Source> = Vec::with_capacity(address_ids.len());
     for &address_id in address_ids {
@@ -132,8 +125,6 @@ fn sources(watched: &[Watched], address_ids: &[i64]) -> Result<Vec<Source>, Zcas
     Ok(sources)
 }
 
-/// Picks from `coins` largest first, with change to `change_address`, at the ZIP 317 fee
-/// or the custom fee `chosen_zat`.
 fn select(
     coins: &[Utxo],
     amount: SendAmount,
@@ -170,8 +161,8 @@ fn select(
     let mut inputs = Vec::new();
     let mut total_zat = 0;
     for coin in largest_first {
-        // Past the grace actions each input adds the marginal fee, so a coin worth no more
-        // than that adds nothing to the payment.
+        // Past the grace actions each input costs the marginal fee, so a coin worth no more
+        // adds nothing.
         if inputs.len() >= GRACE_ACTIONS && coin.value_zat <= u64::from(MARGINAL_FEE) {
             continue;
         }

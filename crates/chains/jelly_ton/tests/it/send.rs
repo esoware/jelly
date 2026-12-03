@@ -21,10 +21,8 @@ use super::common::{
 };
 
 const MISMATCH: &str = "The TON payment does not match the approved preview or signing key.";
-/// `MyTonWallet`'s attachment for a USDT transfer.
 const USDT_ATTACHED_NANOGRAM: u128 = 18_000_000;
 
-/// The one internal message a signed V5R1 external message carries, and its mode.
 fn v5_message(raw: &[u8]) -> (Message, u8) {
     let message = Message::from_boc(raw).expect("a signed message parses");
     let body = WalletExtMsgBodyV5::from_cell(&message.body.value).expect("a V5R1 body parses");
@@ -36,7 +34,6 @@ const fn bounce_flag(message: &Message) -> Option<bool> {
     if let CommonMsgInfo::Int(ref info) = message.info { Some(info.bounce) } else { None }
 }
 
-/// The bytes a snake holds: the data of `cell`, then of each first reference in turn.
 fn snake_bytes(mut cell: &Cell) -> Vec<u8> {
     let mut bytes = Vec::new();
     loop {
@@ -142,8 +139,8 @@ async fn a_comment_from_the_request_or_the_field_is_signed_and_shown_but_not_bot
 async fn long_utf8_comments_round_trip_through_snake_cells_up_to_the_limit() {
     let node = Node::new();
     let adapter = node.adapter().await;
-    // Four-byte characters straddle the 123-byte root and most 127-byte cell boundaries,
-    // and 256 of them fill the 1024-byte limit exactly.
+    // Four-byte characters straddle most cell boundaries, and 256 of them fill the 1024-byte
+    // limit.
     let comment = "\u{1f600}".repeat(256);
     for (to, explicit_comment) in [
         (format!("ton://transfer/{RECIPIENT}?text={comment}"), None),
@@ -424,8 +421,6 @@ async fn a_jetton_wallet_that_names_another_owner_is_refused() {
     assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
 }
 
-/// The Gram a jetton transfer forwards and its comment, read back out of its signed
-/// forward payload.
 fn forward_comment(raw: &[u8]) -> (u128, EitherRefLayout, Vec<u8>) {
     let (outgoing, _) = v5_message(raw);
     let transfer =

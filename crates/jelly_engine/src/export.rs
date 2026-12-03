@@ -10,8 +10,6 @@ use crate::{WalletEngine, derive, seed};
 const TARGET: &str = "jelly::engine::export";
 
 impl WalletEngine {
-    /// The wallet's BIP-39 phrase. The vault checks the password itself, so a caller
-    /// can't skip it.
     pub async fn export_seed_phrase(
         &self,
         password: SecretString,
@@ -35,7 +33,6 @@ impl WalletEngine {
         Ok(passphrase)
     }
 
-    /// The raw BIP-39 entropy behind the phrase.
     pub async fn export_seed_entropy_hex(
         &self,
         password: SecretString,
@@ -45,7 +42,6 @@ impl WalletEngine {
         Ok(entropy.with_bytes(|bytes| Zeroizing::new(hex::encode(bytes))))
     }
 
-    /// The account's own seed words on a chain that has them, such as Monero's 25 words.
     pub async fn export_account_seed(
         &self,
         chain: ChainId,
@@ -63,7 +59,6 @@ impl WalletEngine {
         Ok(seed)
     }
 
-    /// One address's private key in the chain's usual export encoding.
     pub async fn export_private_key(
         &self,
         address_id: i64,
@@ -78,7 +73,7 @@ impl WalletEngine {
         Ok(key)
     }
 
-    /// The blob of `kind`, behind a password check the vault performs itself.
+    /// The vault checks the password itself, so a caller can't skip it.
     async fn reauthed_export(
         &self,
         password: SecretString,

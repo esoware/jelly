@@ -13,21 +13,17 @@ use crate::fetch::Fetch;
 use crate::kraken::RatePair;
 use crate::ticker::Ticker;
 
-/// One asset's candles in one currency, oldest first.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PriceChart {
     currency: FiatCurrency,
-    /// The last is usually still open, so its close is the latest trade Kraken had.
+    /// The last is usually still open.
     candles: Vec<Candle>,
 }
 
 type Slot = Arc<Mutex<Option<Held>>>;
 
-/// Candles fetched when a chart asks for them and reused while fresh, so switching
-/// ranges, modes, or coins rarely sends a request. Charts in one currency share its
-/// rate candles.
 #[derive(Debug)]
 pub struct PriceCharts {
     tickers: BTreeSet<Ticker>,
@@ -47,10 +43,6 @@ impl PriceCharts {
         Self { tickers: config.tickers.clone(), fetch, clock, slots: Mutex::default() }
     }
 
-    /// Each candle converts at the close of the latest rate candle opened by then, so
-    /// it keeps the dollar candle's shape. A candle older than every rate is left out.
-    ///
-    /// An asset whose ticker isn't configured is refused without a request.
     pub async fn chart(
         &self,
         asset: AssetId,
@@ -71,8 +63,7 @@ impl PriceCharts {
         Ok(PriceChart { currency, candles: convert(&prices, &rates) })
     }
 
-    /// A caller asking for candles already in flight waits for that request instead of
-    /// sending its own. A failure isn't kept, so the next caller asks again.
+    /// Holds the slot's lock across the fetch, so concurrent callers share one request.
     async fn candles(&self, request: CandleRequest) -> Result<Arc<[Candle]>, PriceError> {
         let slot = Arc::clone(
             self.slots.lock().await.entry((request.market(), request.interval())).or_default(),
@@ -93,9 +84,8 @@ impl PriceCharts {
     }
 }
 
-/// How long candles are reused. The frontend draws the open candle's close from the
-/// live feed, so this bounds only how stale that candle's high and low, and the last
-/// finished candle, can be.
+/// The frontend draws the open candle's close from the live feed, so this bounds only
+/// how stale its high, its low, and the last finished candle get.
 const fn freshness(interval: CandleInterval) -> Duration {
     match interval {
         CandleInterval::Hour => Duration::from_mins(5),
@@ -136,9 +126,6 @@ mod tests {
     const BTC: AssetId = AssetId::Native(ChainId::Bitcoin);
     const ETH: AssetId = AssetId::Native(ChainId::Ethereum);
 
-    /// Every asset trades at 100, then 90 to 120 closing at 110, then 110, over the
-    /// last three candles of whatever interval is asked for. The euro is quoted from
-    /// the second of them on, at two dollars.
     #[derive(Debug, Default)]
     struct CandleFetch {
         calls: parking_lot::Mutex<Vec<(Market, CandleInterval)>>,

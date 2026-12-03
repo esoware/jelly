@@ -1,4 +1,4 @@
-//! Zcash mainnet, transparent addresses only.
+//! Transparent addresses only.
 
 #![deny(clippy::float_arithmetic)]
 

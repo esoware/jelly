@@ -12,7 +12,6 @@ use crate::token::SolanaToken;
 pub(crate) const OWNER: Pubkey =
     Pubkey::from_str_const("9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM");
 
-/// An address outside the wallet.
 pub(crate) const PEER: Pubkey =
     Pubkey::from_str_const("5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9");
 
@@ -20,8 +19,6 @@ pub(crate) const PEER: Pubkey =
 pub(crate) const OFF_CURVE: Pubkey =
     Pubkey::from_str_const("FGETo8T8wMcN2wCjav8VK6eh3dLk63evNDPxzLSJra8B");
 
-/// A token account of `token` that `owner` holds `amount` in, as its program
-/// stores it.
 pub(crate) fn token_account(
     token: &SolanaToken,
     owner: &Pubkey,
@@ -36,8 +33,6 @@ pub(crate) fn usdc() -> SolanaToken {
     SolanaToken::of(TokenId::UsdcSpl).expect("usdc is carried")
 }
 
-/// A native send of a thousand lamports that was signed but not yet handed to an
-/// endpoint.
 pub(crate) fn tracked(signature: &str, address_id: i64) -> Tracked {
     Tracked {
         signature: signature.to_owned(),

@@ -193,7 +193,6 @@ async fn a_poll_interval_of_zero_is_refused_as_invalid_input() {
     harness.engine.set_poll_interval(CHAIN, Some(1)).await.unwrap();
 }
 
-/// The restore heights the wallet list shows for `wallet_id`.
 async fn listed_restore_heights(harness: &Harness, wallet_id: i64) -> BTreeMap<ChainId, u64> {
     let wallets = harness.engine.list_wallets().await.expect("the wallets are listed");
     let wallet = wallets.into_iter().find(|wallet| wallet.id == wallet_id);
@@ -260,7 +259,7 @@ async fn endpoint_edits_are_debounced_into_one_rebuild() {
         harness.engine.endpoints_changed();
     }
     harness.builder.builds_reach(builds + 1).await;
-    // If another edit had its own rebuild, it would have run by now.
+    // Any extra rebuild would have run by now.
     sleep(Duration::from_millis(500)).await;
     assert_eq!(harness.builder.builds(), builds + 1);
 }
@@ -272,9 +271,8 @@ async fn a_build_is_handed_a_cursor_store_that_reaches_the_vault() {
     harness.seed_wallet("chains").await;
 
     let cursors = harness.builder.cursors();
-    // The wallet scope has no address row, so only the vault side of the port can store
-    // it. A write that succeeds proves the build got the routing port, not a
-    // database-only one.
+    // Only the vault side can store a wallet-scoped write, so success proves the build got
+    // the routing port.
     cursors
         .reserve(
             CursorScope::Wallet,

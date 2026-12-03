@@ -14,19 +14,17 @@ impl AddressCodec for TonCodec {
         CHAIN
     }
 
-    /// A raw address keeps its raw spelling, because it carries no bounce flag and the
-    /// recipient's state decides one at send time.
+    /// A raw address stays raw, since it has no bounce flag and the recipient's state picks
+    /// one at send time.
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
         let destination = TonDestination::parse(value)?;
         Ok(Address::assume_canonical(CHAIN, destination.spelling()))
     }
 }
 
-/// Where a TON address or `ton://transfer/` request pays.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TonDestination {
     pub(crate) address: TonAddress,
-    /// The flag a user-friendly address carries, or `None` for a raw `0:...` address.
     pub(crate) is_bounceable: Option<bool>,
     pub(crate) comment: Option<String>,
 }
@@ -82,7 +80,6 @@ impl TonDestination {
     }
 }
 
-/// The user-friendly mainnet spelling of `address`, flagged non-bounceable.
 pub(crate) fn non_bounceable(address: &TonAddress) -> String {
     address.to_base64_url_flags(true, false)
 }

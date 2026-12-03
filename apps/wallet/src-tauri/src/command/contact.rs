@@ -6,7 +6,7 @@ use crate::command::with_engine;
 use crate::error::IpcError;
 use crate::state::AppState;
 
-/// The open wallet's address book, sorted by chain, then address.
+/// Sorted by chain, then address.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn list_contacts(
@@ -15,8 +15,6 @@ pub(crate) async fn list_contacts(
     with_engine(&state, async move |engine| engine.list_contacts().await).await
 }
 
-/// Refuses an address the chain doesn't accept, and saves the canonical spelling of one it
-/// does.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn add_contact(
@@ -32,7 +30,7 @@ pub(crate) async fn add_contact(
     .await
 }
 
-/// The contact keeps its chain, and the new address is checked against it.
+/// The contact keeps its chain.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn update_contact(

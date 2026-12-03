@@ -9,7 +9,6 @@ use jelly_net::Network;
 
 use super::common::history_watched;
 
-/// An adapter over the shipped mainnet endpoints, on the system clock.
 async fn mainnet_adapter(clock: &Arc<SystemClock>) -> Arc<dyn ChainAdapter> {
     let network = Network::start(
         Arc::<SystemClock>::clone(clock),
@@ -38,8 +37,7 @@ async fn mainnet_read_smoke() {
     assert!(events.iter().any(|event| matches!(event, WalletEvent::TxDetected(_))));
 }
 
-/// wallet-core's Trust Wallet test phrase holds its funds in a V4R2 wallet, which the
-/// probe finds in use on mainnet, and leaves its never-used V3R2 wallet out.
+/// wallet-core's Trust Wallet test phrase holds funds in V4R2 and never used V3R2.
 #[tokio::test]
 #[ignore = "Queries public mainnet accounts and depends on TON Center availability."]
 async fn mainnet_probe_finds_the_wallet_version_a_key_was_used_under() {

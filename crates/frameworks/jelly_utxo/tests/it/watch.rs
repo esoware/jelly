@@ -22,8 +22,8 @@ async fn a_server_push_resolves_the_activity_listener() {
             "the scripts registered"
         );
 
-        // The second listen waits for a real push. The fake delivers queued pushes
-        // with the next answer, so a concurrent pass flushes it.
+        // The fake delivers queued pushes with the next answer, so a concurrent pass
+        // flushes this one.
         let woken = harness.adapter.wait_activity();
         let trigger = async {
             harness.chain.server.push_notification(Method::HeadersSubscribe, r#"[{"height":101}]"#);

@@ -1,16 +1,13 @@
 use jelly_core::{Rejection, RejectionKind, RetryPolicy, wire_enum};
 
 wire_enum! {
-    /// Why a node refused `eth_sendRawTransaction`.
-    ///
-    /// No client gives these a stable JSON-RPC error code, so `classify` matches
-    /// substrings of each client's wording.
+    /// No client gives these a stable JSON-RPC error code, so `classify` matches each
+    /// client's wording.
     pub(crate) enum BroadcastRefusal {
-        /// The network already has these exact bytes, so the send is done.
         AlreadyKnown => "already_known",
         NonceTooLow => "nonce_too_low",
-        /// A nonce above the next one the node expects. A node that queues such a
-        /// transaction answers with its hash, so a refusal means it holds nothing.
+        /// A node that queues a future nonce answers with its hash, so this refusal
+        /// means it holds nothing.
         NonceGap => "nonce_gap",
         ReplacementUnderpriced => "replacement_underpriced",
         InsufficientFunds => "insufficient_funds",
@@ -18,14 +15,11 @@ wire_enum! {
         FeeTooLow => "fee_too_low",
         Oversized => "oversized",
         Reverted => "reverted",
-        /// Wording no row matches. It's kept verbatim and tried on another endpoint.
         Unclassified => "unclassified",
     }
 }
 
 impl BroadcastRefusal {
-    /// `Oversized` maps to `Unclassified` because [`RejectionKind`] has no size
-    /// refusal. Its [`RetryPolicy`] still says no endpoint will take it.
     pub(crate) const fn kind(self) -> RejectionKind {
         match self {
             Self::AlreadyKnown => RejectionKind::AlreadyKnown,
@@ -55,8 +49,7 @@ impl BroadcastRefusal {
         }
     }
 
-    /// Fallback detail for a refusal with no readable message. Only the log shows
-    /// it.
+    /// Only the log shows this.
     pub(crate) const fn explain(self) -> &'static str {
         match self {
             Self::AlreadyKnown => "the network already has this transaction",
@@ -76,7 +69,6 @@ impl BroadcastRefusal {
         }
     }
 
-    /// Keeps the node's own wording, or [`Self::explain`] when it gave none.
     pub(crate) fn into_rejection(self, message: &str) -> Rejection {
         let trimmed = message.trim();
         let detail =
@@ -84,8 +76,8 @@ impl BroadcastRefusal {
         Rejection::new(self.kind(), self.retry(), detail)
     }
 
-    /// Specific rows come first, because a replacement refusal also contains
-    /// `underpriced`, which the plain fee row matches.
+    /// Order matters. A replacement refusal also contains `underpriced`, which the fee
+    /// row matches.
     pub(crate) fn classify(message: &str) -> Self {
         let text = message.to_ascii_lowercase();
         let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
@@ -147,7 +139,6 @@ impl BroadcastRefusal {
 mod tests {
     use super::*;
 
-    /// Error wordings recorded from each client.
     const RECORDED: [(&str, &str, BroadcastRefusal, RejectionKind, RetryPolicy); 15] = [
         (
             "geth",

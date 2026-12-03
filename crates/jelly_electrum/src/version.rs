@@ -1,6 +1,5 @@
 use std::fmt;
 
-/// An Electrum protocol version as `major.minor[.patch]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion {
     major: u16,
@@ -11,7 +10,6 @@ pub struct ProtocolVersion {
 impl ProtocolVersion {
     pub const V1_4: Self = Self::new(1, 4);
     pub const V1_6: Self = Self::new(1, 6);
-    /// 1.4 is the oldest version still widely deployed.
     pub const MINIMUM: Self = Self::V1_4;
     pub const MAXIMUM: Self = Self::V1_6;
 
@@ -19,9 +17,6 @@ impl ProtocolVersion {
         Self { major, minor, patch: 0 }
     }
 
-    /// A version with no minor part is refused, because the protocol always
-    /// spells both. The patch part is optional, and servers between 1.4 and 1.6
-    /// answer with versions such as 1.4.2 and 1.5.3.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let mut parts = text.trim().split('.');
         let major = parts.next()?.parse().ok()?;

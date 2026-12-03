@@ -11,11 +11,8 @@ use crate::common::{self, Harness, drain, harness, harness_with, next_detected};
 const CHAIN: ChainId = ChainId::Bitcoin;
 const TIP: u64 = 100;
 
-/// A wallet with one watched address on a chain that has an adapter, as the wallet's id
-/// and the address's id.
-///
-/// Unlocking starts a pass, so the address is added only once that pass has finished.
-/// Otherwise it could find the address and sync it alongside the pass a test kicks.
+/// Adds the address only after the unlock's pass finishes, so that pass can't sync it
+/// alongside the one a test kicks.
 async fn watching(harness: &Harness) -> (i64, i64) {
     harness.builder.install(&[CHAIN]);
     let created = harness.seed_wallet("syncing").await;
@@ -72,8 +69,8 @@ async fn the_watch_set_hands_the_adapter_the_stored_address() {
     assert!(state.watch_set_count() >= 1);
 }
 
-/// Every pass hands the adapter its watch set first, so a second pass beside the one
-/// that hangs would show up as a second watch set.
+/// Every pass hands over its watch set first, so a second pass would show as a second
+/// watch set.
 #[tokio::test]
 async fn concurrent_kicks_never_stack_a_second_pass() {
     let harness = harness().await;
@@ -100,14 +97,13 @@ async fn a_pass_that_moves_the_tip_reannounces_confirmation_depths() {
     let before = test_util::sync_passes(&harness.engine, CHAIN);
     harness.engine.sync_now(Some(CHAIN)).await.unwrap();
     next_detected(&mut events).await;
-    // That pass announces the first confirmation only if the pump wrote the row before
-    // the pass looked, so whatever it announced is set aside.
+    // That pass announces only if the pump wrote the row before it looked, so drop
+    // whatever it announced.
     test_util::wait_for_pass(&harness.engine, CHAIN, before).await;
     drain(&mut events);
 
-    // The chain grows a block, and nothing new happens to the recorded transaction.
-    // The fake stops reporting new ones, so the announcement can't depend on whether the
-    // pump wrote one before the pass read the store.
+    // Stop new rows, so the announcement can't depend on whether the pump wrote one before
+    // the pass read the store.
     let state = harness.builder.state(CHAIN);
     state.stop_emitting();
     state.tip.store(TIP + 1, Ordering::SeqCst);
@@ -121,7 +117,6 @@ async fn a_pass_that_moves_the_tip_reannounces_confirmation_depths() {
     let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
     assert_eq!(page.rows.first().map(|row| row.confirmations), Some(2));
 
-    // A pass that finds the tip where it was announces nothing.
     let before = test_util::sync_passes(&harness.engine, CHAIN);
     harness.engine.sync_now(Some(CHAIN)).await.unwrap();
     test_util::wait_for_pass(&harness.engine, CHAIN, before).await;
@@ -130,10 +125,6 @@ async fn a_pass_that_moves_the_tip_reannounces_confirmation_depths() {
     assert!(!has_repeat, "an unmoved tip is not news");
 }
 
-/// A tip that moves many blocks at once, such as the first pass after an unlock, carries
-/// a transaction straight past settled.
-///
-/// It was unsettled at the tip the interface last counted from, so it's still announced.
 #[tokio::test]
 async fn a_tip_that_jumps_past_settled_announces_what_was_unsettled() {
     let harness = harness().await;
@@ -155,11 +146,6 @@ async fn a_tip_that_jumps_past_settled_announces_what_was_unsettled() {
     assert_eq!(confirmations_in(drain(&mut events)), vec![51]);
 }
 
-/// Unlocking publishes the session before the adapter set is built, so the interface
-/// can read history before any pass has reported a tip.
-///
-/// Those rows count from the height the last session reached rather than reading as one
-/// block deep.
 #[tokio::test]
 async fn history_read_before_the_adapters_are_built_counts_from_the_stored_height() {
     let harness = harness().await;
@@ -191,7 +177,6 @@ async fn history_read_before_the_adapters_are_built_counts_from_the_stored_heigh
     assert_eq!(page.unwrap().rows.first().map(|row| row.confirmations), Some(100));
 }
 
-/// The confirmation counts announced among `events`, in order.
 fn confirmations_in(events: Vec<WalletEvent>) -> Vec<u32> {
     events
         .into_iter()
@@ -264,8 +249,6 @@ async fn an_adapter_that_never_returns_is_abandoned() {
     );
 }
 
-/// The pass hangs and the shipped watchdog is minutes long, so a lock that waited for
-/// the pass would hang the test.
 #[tokio::test]
 async fn locking_does_not_wait_for_a_pass_in_flight() {
     let harness = harness().await;
@@ -274,7 +257,7 @@ async fn locking_does_not_wait_for_a_pass_in_flight() {
     state.should_hang_sync.store(true, Ordering::SeqCst);
 
     harness.engine.sync_now(Some(CHAIN)).await.unwrap();
-    // The watch set reaches the adapter just before it hangs.
+    // The adapter takes the watch set just before it hangs.
     state.watch_sets_reach(1).await;
 
     harness.engine.lock_wallet().await;
@@ -295,8 +278,7 @@ async fn a_chain_with_no_addresses_is_already_synced() {
     assert_eq!(harness.builder.state(CHAIN).sync_count(), 0, "the adapter was not asked");
 }
 
-/// Waits for the pump to publish an in-flight progress report, which it does only after
-/// writing that report to the board, and hands back everything received on the way.
+/// The pump publishes an in-flight report only after writing it to the board.
 async fn through_partway(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<WalletEvent> {
     let mut received = Vec::new();
     loop {
@@ -312,8 +294,6 @@ async fn through_partway(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<W
     }
 }
 
-/// Adapters report the tip they're scanning against while the pass runs, so the board
-/// holds the new tip before the pass returns.
 #[tokio::test]
 async fn a_tip_first_reported_in_flight_is_still_announced() {
     let harness = harness().await;

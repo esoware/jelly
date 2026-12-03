@@ -55,14 +55,11 @@ fn the_bindings_are_ascii() {
     assert!(offender.is_none(), "non-ascii in the generated bindings: {offender:?}");
 }
 
-/// IPC integers other than `Amount` and `Price` must stay below 2^53 for lossless conversion
-/// to JS numbers.
 #[test]
 fn no_value_crosses_as_a_bigint() {
     assert!(!generated().contains("bigint"), "a bigint reached the bindings");
 }
 
-/// Money crosses IPC as decimal strings and is parsed as bigint, never JS number.
 #[test]
 fn amounts_and_prices_cross_as_decimal_strings() {
     let generated = generated();
@@ -71,7 +68,6 @@ fn amounts_and_prices_cross_as_decimal_strings() {
     }
 }
 
-/// Skips the runtime code tauri-specta appends.
 #[test]
 fn every_field_that_crosses_ipc_is_camel_case() {
     const RUNTIME: &str = "/* Tauri Specta runtime */";
@@ -86,7 +82,6 @@ fn every_field_that_crosses_ipc_is_camel_case() {
     }
 }
 
-/// Finds declaration identifiers followed by an optional `?` and a colon.
 fn field_names(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut names = Vec::new();
@@ -123,8 +118,7 @@ fn is_field_end(chars: &[char], at: usize) -> bool {
     }
 }
 
-/// Prices don't carry their scale over IPC. Rust and TypeScript must agree, or fiat values
-/// differ by a power of ten.
+/// Prices cross IPC without their scale, so Rust and TypeScript must agree on it.
 #[test]
 fn the_interface_reads_a_price_at_the_scale_rust_writes_it() {
     let fiat = fs::read_to_string(manifest_dir().join(FIAT_PATH)).unwrap();

@@ -14,7 +14,6 @@ use super::common::{
     watched, watched_as,
 };
 
-/// The USDT balances `events` reported since it was last drained, in order.
 fn usdt_balances(events: &FakeEventSink) -> Vec<u128> {
     events
         .drain()
@@ -79,8 +78,6 @@ async fn jetton_wallets_are_resolved_once_and_read_only_when_they_change() {
     assert_eq!(usdt_balances(&events), [0, 42, 42]);
 }
 
-/// The wallet walk needs every jetton wallet to tell jetton transfers from Gram payments,
-/// so a failed lookup holds back that address's history, and nothing else.
 #[tokio::test]
 async fn a_failed_jetton_lookup_holds_back_only_its_addresss_history() {
     let node = Node::new();
@@ -170,8 +167,6 @@ async fn paginated_history_resumes_from_linked_cells_without_skipping_transactio
     assert!(events.records().is_empty());
 }
 
-/// The wallet-core test key's V5R1 wallet and its USDT jetton wallet, read from their
-/// real mainnet histories through the adapter.
 #[tokio::test]
 async fn a_wallets_jetton_activity_is_read_from_both_histories() {
     let watched = watched_as(USDT_SECRET, ScriptKind::TonV5r1);

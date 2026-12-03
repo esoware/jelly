@@ -4,23 +4,19 @@ use jelly_core::{KeyError, SecretText, phrase_words};
 use sha2::Sha512;
 use zeroize::Zeroizing;
 
-/// A TON mnemonic is always this many words from BIP-39's English list.
 const TON_SEED_WORDS: usize = 24;
 
-/// ton-crypto's `PBKDF_ITERATIONS`, the rounds that stretch the entropy into the key seed.
+/// ton-crypto's `PBKDF_ITERATIONS`.
 const DEFAULT_SEED_ROUNDS: u32 = 100_000;
 const DEFAULT_SEED_SALT: &[u8] = b"TON default seed";
 
-/// `max(1, DEFAULT_SEED_ROUNDS / 256)`, the rounds ton-crypto spends telling a basic seed
-/// from any other phrase.
+/// ton-crypto's `max(1, PBKDF_ITERATIONS / 256)`.
 const SEED_VERSION_ROUNDS: u32 = 390;
 const SEED_VERSION_SALT: &[u8] = b"TON seed version";
 
-/// The single round ton-crypto spends on the password-seed check.
 const FAST_SEED_VERSION_ROUNDS: u32 = 1;
 const FAST_SEED_VERSION_SALT: &[u8] = b"TON fast seed version";
 
-/// Whether `input` is spelled as a TON mnemonic, without checking that it is one.
 pub(crate) fn is_ton_seed_shape(input: &str) -> bool {
     let lowered = Zeroizing::new(input.to_ascii_lowercase());
     let words: Vec<&str> = phrase_words(&lowered).collect();
@@ -31,12 +27,10 @@ fn is_listed(word: &str) -> bool {
     Language::English.word_list().binary_search(&word).is_ok()
 }
 
-/// The ed25519 seed a 24-word TON mnemonic expands to, following ton-crypto's
-/// `mnemonicToEntropy` and `mnemonicValidate`.
+/// Follows ton-crypto's `mnemonicToEntropy` and `mnemonicValidate`.
 ///
-/// tonlib's `Mnemonic` implements the same scheme, but it never wipes the words, the
-/// password, or the entropy, and its password check inverts ton-crypto's final one, so it
-/// refuses a protected seed under its own password.
+/// tonlib's `Mnemonic` never wipes the words, password, or entropy, and its inverted
+/// password check refuses a protected seed under its own password.
 pub(crate) fn decode_ton_seed(
     input: &str,
     password: Option<&SecretText>,
@@ -97,8 +91,6 @@ pub(crate) fn decode_ton_seed(
     Ok(seed)
 }
 
-/// The first byte of `PBKDF2-HMAC-SHA512(entropy, salt, rounds)`, which ton-crypto reads
-/// as the phrase's version.
 fn seed_version_byte(entropy: &[u8; 64], salt: &[u8], rounds: u32) -> u8 {
     let mut version = Zeroizing::new([0; 64]);
     pbkdf2::pbkdf2_hmac::<Sha512>(entropy, salt, rounds, version.as_mut_slice());

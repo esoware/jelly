@@ -10,15 +10,13 @@ use crate::wallet::WALLET;
 const CONTACT: &str = "contact";
 const UNIQUE_COLUMNS: &str = "wallet_id, chain, address";
 
-/// Every column `map` reads.
 macro_rules! columns {
     () => {
         "id, chain, address, name, note"
     };
 }
 
-// Every statement after the insert is scoped by `wallet_id`, so one wallet can never read
-// or change another's contacts.
+// Scoping by `wallet_id` keeps one wallet out of another's contacts.
 statements! {
     INSERT =
         concat!(
@@ -30,8 +28,7 @@ statements! {
 
     GET = concat!("SELECT ", columns!(), " FROM contacts WHERE wallet_id = ?1 AND id = ?2");
 
-    /// The unique index on `(wallet_id, chain, address)` already carries this order, so
-    /// the query needs no sort.
+    /// The unique index on `(wallet_id, chain, address)` supplies this order.
     LIST =
         concat!(
             "SELECT ",
@@ -68,7 +65,7 @@ pub struct NewContact {
     pub note: Option<String>,
 }
 
-/// The chain can't change, since the address was validated against it.
+/// The chain can't change because the address was validated against it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactEdit {
     pub address: String,

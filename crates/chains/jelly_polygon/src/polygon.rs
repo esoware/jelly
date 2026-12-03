@@ -10,8 +10,8 @@ use jelly_net::{Endpoint, Network, ProbeReport};
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: ChainId::Polygon,
-    // Ethereum's coin type, not Polygon's own 966, as in MetaMask and Trust Wallet, so a
-    // seed has the same address on both networks.
+    // Ethereum's coin type, not Polygon's 966, so a seed gives the same address as on
+    // Ethereum.
     slip44: 60,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/60'/0'/0/{index}",
@@ -45,10 +45,8 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 137,
     request_timeout: Duration::from_secs(10),
-    // Each issuer's own deployment: Tether's USDT0 and XAUt0, Circle's USDC, and
-    // Paxos's PYUSD. Bridged copies, such as USDC.e and the PoS DAI, are left out.
-    // LINK and ether are the PoS bridge's copies, which exchanges and wallets use, not
-    // the ERC-677 LINK that Chainlink's PegSwap issues to pay its oracles.
+    // Issuer deployments, not bridged copies such as USDC.e and the PoS DAI. LINK and WETH
+    // are the PoS bridge's copies, not the ERC-677 LINK from Chainlink's PegSwap.
     tokens: &[
         TokenId::LinkPolygon,
         TokenId::WethPolygon,
@@ -58,22 +56,19 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::XautPolygon,
     ],
     token_standard: "ERC-20",
-    // One block every 1.5 seconds since the second stage of PIP-86.
+    // Since the second stage of PIP-86.
     block_millis: 1_500,
-    // A pass per block would be wasteful at this pace.
     watch_floor: Duration::from_secs(6),
-    // A minute of blocks.
     fee_history_blocks: 40,
     // Bor refuses a tip under 25 gwei on mainnet.
     min_priority_fee_wei: 25_000_000_000,
     max_priority_fee_wei: None,
-    // About 24 seconds, past milestone finality, to cover a public node behind the one
-    // that reported the tip.
+    // Past milestone finality, plus room for a public node lagging the one that reported
+    // the tip.
     confirmations_target: 16,
-    // Every shipped endpoint that serves logs takes a window this wide.
+    // Every shipped endpoint that serves logs accepts this width.
     log_window_blocks: 10_000,
-    // Native transfers are logged from the first blocks, so the backfill runs back to
-    // genesis.
+    // Bor logs native transfers from genesis.
     backfill_floor: 0,
     has_native_transfer_logs: true,
     has_l1_data_fee: false,

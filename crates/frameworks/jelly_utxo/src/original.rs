@@ -7,10 +7,6 @@ use crate::prevout::PrevoutMap;
 use crate::script::SpendableScript;
 use crate::utxo::{Origin, Utxo, sum, value_of};
 
-/// An unconfirmed transaction a bump speeds up, with the outputs it spends.
-///
-/// Every input's previous output was found among the funding transactions, so
-/// the fee and rate come from those transactions, not from what a server reports.
 #[derive(Debug, Clone)]
 pub(crate) struct Original {
     txid: Txid,
@@ -22,11 +18,8 @@ pub(crate) struct Original {
 }
 
 impl Original {
-    /// Resolves `tx` against the transactions that funded it.
-    ///
-    /// The inputs get no confirmation height, since BIP-125 rule 2 only constrains
-    /// inputs a replacement adds, and `Origin::Ordinary`, since a mempool already
-    /// accepted `tx` spending them, so maturity is moot.
+    /// Inputs get no height, since BIP-125 rule 2 only constrains inputs a replacement
+    /// adds, and `Origin::Ordinary`, since the mempool already accepted `tx` spending them.
     pub(crate) fn new(tx: Transaction, funding: &[Transaction]) -> Result<Self, UtxoError> {
         let known = PrevoutMap::index(funding);
         let mut inputs = Vec::with_capacity(tx.input.len());
@@ -58,28 +51,22 @@ impl Original {
         &self.tx
     }
 
-    /// The coins it spends, in its own input order.
     pub(crate) fn inputs(&self) -> &[Utxo] {
         &self.inputs
     }
 
-    /// What it actually paid, its inputs less its outputs.
     pub(crate) const fn fee(&self) -> Amount {
         self.fee
     }
 
-    /// Weight of the signed transaction, which is what the network charged.
     pub(crate) const fn weight(&self) -> Weight {
         self.weight
     }
 
-    /// The rate it actually paid, which a replacement has to beat.
     pub(crate) const fn rate(&self) -> FeeRate {
         self.rate
     }
 
-    /// BIP-125 rule 1 signaling, at least one input with a sequence below
-    /// `0xfffffffe`.
     pub(crate) fn is_replaceable(&self) -> bool {
         self.tx.input.iter().any(|txin| txin.sequence.is_rbf())
     }
@@ -88,8 +75,6 @@ impl Original {
         self.tx.input.iter().map(|txin| txin.previous_output).collect()
     }
 
-    /// The total fee of everything a replacement evicts, this transaction and its
-    /// descendants. BIP-125 rule 3 makes the replacement pay at least this.
     pub(crate) fn evicted_fee(&self, descendant_fee: Amount) -> Amount {
         sum([self.fee, descendant_fee])
     }

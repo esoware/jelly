@@ -38,10 +38,8 @@ use crate::utxo::Utxo;
 
 const TARGET: &str = "jelly::utxo::adapter";
 
-/// Resubscribes well within a poll interval without hammering a dead server.
 const WATCH_RETRY: Duration = Duration::from_secs(5);
 
-/// One UTXO chain over a rotating pool of Electrum servers.
 pub struct UtxoAdapter {
     params: UtxoParams,
     client: UtxoClient,
@@ -51,7 +49,6 @@ pub struct UtxoAdapter {
     state: RwLock<ChainState>,
     claims: OutpointClaims,
     fee_cache: FeeCache,
-    /// Held through a whole pass or watch-set change, so `sync` is single-flight.
     pass: Mutex<()>,
     is_blocked: AtomicBool,
 }
@@ -68,10 +65,6 @@ impl fmt::Debug for UtxoAdapter {
 }
 
 impl UtxoAdapter {
-    /// A quote prefers `fee_api`, when there is one, over the Electrum server's own
-    /// estimates.
-    ///
-    /// Fails on a pool for another chain or one with no endpoints.
     pub fn new(
         params: &UtxoParams,
         pool: Arc<Pool<ElectrumClient>>,
@@ -114,16 +107,12 @@ impl UtxoAdapter {
         Ok(())
     }
 
-    /// Unreadable stored state blocks every later operation, since its pending
-    /// bookkeeping can't be rebuilt from history.
     fn block_if_unreadable(&self, error: &UtxoError) {
         if matches!(error, UtxoError::UnreadableState) {
             self.is_blocked.store(true, Ordering::Release);
         }
     }
 
-    /// Replaces the watch set with `addresses`. The stored cursors of newly watched
-    /// addresses are read first, and one that doesn't decode refuses the whole set.
     async fn admit(&self, addresses: &[WatchedAddress]) -> Result<(), UtxoError> {
         self.ensure_readable()?;
         let resolved = watched::resolve(&self.params, addresses)?;
@@ -135,7 +124,6 @@ impl UtxoAdapter {
         Ok(())
     }
 
-    /// The watched entries of `address_ids`, in their order, each once.
     fn sources(&self, address_ids: &[i64]) -> Result<Vec<Watched>, UtxoError> {
         self.ensure_readable()?;
         if address_ids.is_empty() {
@@ -163,12 +151,8 @@ impl UtxoAdapter {
         }
     }
 
-    /// The spendable coins of `sources` and the tip, read under one lock so a build
-    /// can't mix one pass's coins with another pass's height.
-    ///
-    /// An address no pass has reported on this session takes its coins from its
-    /// stored cursor, and the tip is left for the plan to fetch, so a send right after
-    /// unlock isn't priced against an empty wallet.
+    /// Reads coins and tip under one lock, so a build can't pair one pass's coins with
+    /// another pass's height.
     async fn snapshot(&self, sources: &[Watched]) -> Result<(Vec<Utxo>, Option<u32>), UtxoError> {
         let (mut coins, unreported, tip) = {
             let state = self.state.read();
@@ -219,7 +203,6 @@ impl UtxoAdapter {
         let rate = fee::rate_of(&request.fee, &fee_context)?;
         let plan = self.plan(sources, request).await?;
         let built = send::build(&fee_context, &plan, rate)?;
-        // Keeps a second build from spending these coins in a conflicting transaction.
         self.claims.claim(built.payload.unsigned_txid(), &built.payload.outpoints())?;
         send::unsigned(&built, &fee_context, 0)
     }
@@ -246,11 +229,7 @@ impl ChainAdapter for UtxoAdapter {
         self.admit(addresses).await.map_err(|error| error.into_chain_error(self.params.chain))
     }
 
-    /// Single-flight: a second call waits for the running pass instead of starting
-    /// another.
-    ///
-    /// The pass stops at `deadline`. A cut pass persists and publishes nothing more,
-    /// and the in-memory state stays as the last full pass left it.
+    /// A pass cut at `deadline` leaves in-memory state as the last full pass left it.
     async fn sync(
         &self,
         deadline: Deadline,
@@ -273,10 +252,7 @@ impl ChainAdapter for UtxoAdapter {
             .map_err(|error| error.into_chain_error(self.params.chain))
     }
 
-    /// Returns on any Electrum notification without trusting its content. A failed
-    /// listener backs off and retries, and polling covers the gap.
-    ///
-    /// Only a failed subscription is logged here, since the pool logs its own failures.
+    /// The pool logs its own failures, so this logs only a failed subscription.
     async fn wait_activity(&self) {
         loop {
             let scripts: Vec<bitcoin::ScriptBuf> =
@@ -308,10 +284,8 @@ impl ChainAdapter for UtxoAdapter {
         self.sign(tx, keys).map_err(|error| error.into_chain_error(self.params.chain))
     }
 
-    /// One attempt against one endpoint.
-    ///
-    /// Nothing needs recording first. The build claimed the coins, and they stay
-    /// claimed until a pass sees them spent.
+    /// Records nothing. The build claimed the coins, and they stay claimed until a pass
+    /// sees them spent.
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         self.deliver(tx).await.map_err(|error| error.into_chain_error(self.params.chain))
     }
@@ -327,8 +301,6 @@ impl ChainAdapter for UtxoAdapter {
 
 #[async_trait]
 impl PendingTracker for UtxoAdapter {
-    /// Releases the claim of a transaction that won't be broadcast. A discarded
-    /// replacement hands its coins back to the transaction it would have replaced.
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
         let payload = send::payload_of(&self.params, tx)
             .map_err(|error| error.into_chain_error(self.params.chain))?;

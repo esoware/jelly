@@ -1,10 +1,3 @@
-//! Resolves a request and builds its bytes, for quotes and sends alike. The
-//! preview fee is priced from the final bytes.
-//!
-//! For a send-max, the amount's varint width affects the bandwidth cost, so each
-//! width is priced once, widest first, instead of chasing a fee that depends on
-//! its own amount.
-
 use jelly_core::{
     Amount, AssetId, FeeQuote, FeeSelection, SendAmount, TokenId, TxRequest, UnsignedTx,
 };
@@ -25,30 +18,21 @@ use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::send";
 
-/// One request, resolved against the chain and built.
-///
-/// What the transaction says about itself is read back from [`Plan::payload`]
-/// through [`crate::payload::Facts`], so this holds only what the bytes can't,
-/// such as the charge and the prices.
+/// Holds only what the bytes can't state. The rest is read back through
+/// [`crate::payload::Facts`].
 #[derive(Debug, Clone)]
 pub(crate) struct Plan {
     pub(crate) params: ChainParams,
     pub(crate) cost: TxCost,
-    /// The `raw_data` bytes that will be signed.
     pub(crate) payload: TronPayload,
 }
 
 impl Plan {
-    /// The unsigned transaction, previewed from the bytes it carries.
     pub(crate) fn unsigned(&self) -> Result<UnsignedTx, TronError> {
         let facts = self.payload.facts()?;
         Ok(UnsignedTx { preview: preview::of(self, &facts), payload: self.payload.encode() })
     }
 
-    /// What the transfer burns. TRON has no fee market, so there's no price to
-    /// choose.
-    ///
-    /// A send-max quote also names the amount the plan settled on.
     pub(crate) fn quote(&self, amount: SendAmount) -> Result<FeeQuote, TronError> {
         let max_amount = match amount {
             SendAmount::Max => Some(self.payload.facts()?.amount),
@@ -70,11 +54,7 @@ pub(crate) struct Inputs<'a> {
     pub(crate) params: ChainParams,
 }
 
-/// Reads what a send needs from the chain and plans the transaction.
-///
 /// The reads are sequential because the endpoint pacer admits only a small burst.
-/// Four round trips in order, or up to seven for a token, beat the same number sent
-/// at once and turned away.
 pub(crate) async fn resolve(
     inputs: &Inputs<'_>,
     request: &TxRequest,
@@ -86,8 +66,8 @@ pub(crate) async fn resolve(
     }
 
     let to = address::Body::parse("recipient", &request.to)?;
-    // java-tron's TransferActuator refuses a TransferContract whose recipient is
-    // its owner. A TRC-20 transfer to the same address is an ordinary call.
+    // java-tron's `TransferActuator` refuses a TRX transfer to its owner. A TRC-20 one is an
+    // ordinary call.
     if token.is_none() && to == sender.body {
         return Err(TronError::TrxToSelf);
     }
@@ -113,7 +93,6 @@ pub(crate) async fn resolve(
     }
 }
 
-/// What TRX and token transfers both read.
 #[derive(Debug)]
 struct Common {
     asset: AssetId,
@@ -182,12 +161,10 @@ async fn token_transfer(
         });
     }
 
-    // Measure with the real recipient and amount, because a transfer to an
-    // address that holds none of the token writes a fresh storage slot and costs
-    // roughly twice as much.
+    // A recipient that holds none of the token costs about twice the energy, for a fresh
+    // storage slot.
     let energy = client.measure_transfer(&common.from, token, &common.to, amount).await?;
-    // The deployer's share only lowers the quoted burn, and the balance check leaves it
-    // out, so a share that can't be read is quoted as none.
+    // The share only lowers the quoted burn and the balance check ignores it, so none is safe.
     let origin = client.origin_share(&common.from, token).await.unwrap_or_else(|error| {
         tracing::debug!(
             target: TARGET,
@@ -200,9 +177,8 @@ async fn token_transfer(
     let header = header.with_fee_limit(fee_limit_sun, common.params.max_fee_limit_sun)?;
 
     let charge = Charge {
-        // A TRC-20 transfer never creates the recipient's account, because the
-        // balance lives in contract storage. The plain bandwidth rule applies even
-        // to a recipient with no account.
+        // A TRC-20 transfer never activates the recipient, since the balance lives in contract
+        // storage.
         is_activation: false,
         energy: Some((energy, origin)),
         params: common.params,
@@ -217,10 +193,6 @@ async fn token_transfer(
     );
     let cost = charge.of(&raw)?;
 
-    // A token transfer burns TRX for bandwidth and energy, so without enough TRX
-    // the broadcast is certain to fail. Check against the padded burn: the
-    // surcharge can rise by the margin the fee limit allows, and a call that runs
-    // out of energy still burns what it used.
     let padded_sun = cost.padded_burn_sun(&common.params)?;
     if padded_sun > common.trx_balance_sun {
         return Err(TronError::InsufficientFunds {
@@ -244,7 +216,6 @@ const fn requested_amount(amount: Amount) -> Result<u128, TronError> {
     Ok(amount)
 }
 
-/// One build of the transaction, with the amount it sends and what it costs.
 #[derive(Debug)]
 struct Built {
     amount: u128,
@@ -252,18 +223,10 @@ struct Built {
     cost: TxCost,
 }
 
-/// Finds the largest amount the balance can send after its own fee.
+/// Every amount of one varint width costs the same, and a wider one never costs less.
 ///
-/// The bytes differ only in the amount's varint, so every amount of one varint
-/// width costs the same and a wider one never costs less. The answer lies in the
-/// widest width whose smallest amount is affordable: the balance minus that
-/// width's fee, capped at the width's largest amount.
-///
-/// Each width is priced separately, because a pool can cover a narrower transfer
-/// whole and leave a wider one to burn in full, so one more byte can cost the
-/// whole fee. That's one build per width tried, plus one for the answer if it
-/// isn't the amount its width was priced at. The caller checks
-/// `amount + burn <= balance` either way.
+/// Each width is priced separately, since a pool can cover a narrower transfer whole and leave
+/// a wider one to burn in full.
 fn settle_send_max(common: &Common, header: &Header, charge: &Charge) -> Result<Built, TronError> {
     let balance = common.trx_balance_sun;
     let build = |amount: u64| -> Result<Built, TronError> {
@@ -327,8 +290,7 @@ mod tests {
 
     #[test]
     fn send_max_on_a_burned_transfer_leaves_exactly_the_burn_behind() {
-        // No free allowance and no stake, so every point is burned and the amount
-        // has to settle against a fee that depends on its own size.
+        // No free allowance and no stake.
         let common = common(100_000_000, resources(600, 0, 0));
         let settled =
             settle_send_max(&common, &header(), &charge(&common, false)).expect("it settles");
@@ -344,8 +306,6 @@ mod tests {
 
     #[test]
     fn send_max_settles_near_a_varint_boundary_without_ever_overspending() {
-        // Balances across several varint widths. Every answer must be affordable
-        // and leave at most one byte of bandwidth behind.
         let price = ChainParams::FALLBACK.bandwidth_price_sun;
         for balance in [
             266_000,
@@ -378,9 +338,7 @@ mod tests {
 
     #[test]
     fn send_max_settles_on_an_amount_the_free_allowance_covers_when_a_wider_one_would_burn() {
-        // Amounts below 2^28 encode in four varint bytes and 2^28 itself in five, so a
-        // free allowance sized for the shorter transfer covers every amount below 2^28
-        // and none at or above it.
+        // 2^28 is the first amount with a five-byte varint.
         const BOUNDARY: u64 = 268_435_456;
         let points = |amount: u64| {
             let raw = raw::transfer(&header(), &body(OWNER), &body(RECIPIENT), amount)
@@ -413,8 +371,6 @@ mod tests {
         let common = common(100_000_000, resources(600, 0, 0));
         let settled =
             settle_send_max(&common, &header(), &charge(&common, true)).expect("it settles");
-        // The flat account-creation charge doesn't depend on the size, so the
-        // whole remainder is sendable.
         assert_eq!(settled.cost.burn_sun, 1_100_000);
         assert_eq!(settled.amount, 98_900_000);
     }

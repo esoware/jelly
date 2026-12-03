@@ -14,16 +14,12 @@ use crate::window::MAIN_WINDOW;
 
 const TARGET: &str = "jelly::app::event";
 
-// Each event's wire name is its type name in kebab-case. Payloads derive only
-// `Serialize`, so none can become a command argument.
+// tauri-specta names each event after its type in kebab-case.
 
-/// An address's balance changed. The frontend refetches balances, so the event carries
-/// nothing.
 #[derive(Debug, Clone, Serialize, Type, Event)]
 pub(crate) struct BalanceChanged;
 
-/// A transaction the wallet hadn't recorded before. The history already holds every row
-/// its sync batch wrote, so the frontend reads the wallet's view of it from there.
+/// The history already holds every row of its sync batch.
 #[derive(Debug, Clone, Serialize, Type, Event)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TxDetected {
@@ -31,13 +27,9 @@ pub(crate) struct TxDetected {
     asset: AssetId,
 }
 
-/// A transaction the wallet already recorded changed. The frontend refetches transactions,
-/// so the event carries nothing.
 #[derive(Debug, Clone, Serialize, Type, Event)]
 pub(crate) struct TxUpdated;
 
-/// A transaction's confirmation count changed. The frontend refetches transactions, so
-/// the event carries nothing.
 #[derive(Debug, Clone, Serialize, Type, Event)]
 pub(crate) struct TxConfirmed;
 
@@ -47,15 +39,14 @@ pub(crate) struct LockChanged(LockState);
 #[derive(Debug, Clone, Serialize, Type, Event)]
 pub(crate) struct StartupChanged(StartupStatus);
 
-/// Every price in the currency the wallet shows, sent again when the currency changes.
+/// Sent again when the currency changes.
 #[derive(Debug, Clone, Serialize, Type, Event)]
 pub(crate) struct PricesChanged(PriceSnapshot);
 
 #[derive(Debug, Clone, Serialize, Type, Event)]
 pub(crate) struct PriceHistoryChanged(PriceHistory);
 
-/// Sends to the wallet window. The page lacks `core:event:allow-emit`, so it can't forge
-/// these.
+/// The page lacks `core:event:allow-emit`, so it can't forge these.
 fn emit<E>(handle: &AppHandle, event: &E)
 where
     E: Event + Serialize + Clone,
@@ -65,7 +56,7 @@ where
     }
 }
 
-/// Forwards startup status until a terminal phase. Startup owns this task.
+/// Startup owns this task.
 pub(crate) async fn startup_pump(handle: AppHandle, mut phases: watch::Receiver<Phase>) {
     loop {
         let (status, is_terminal) = {
@@ -79,8 +70,6 @@ pub(crate) async fn startup_pump(handle: AppHandle, mut phases: watch::Receiver<
     }
 }
 
-/// Starts event forwarding after startup. The services tracker cancels and drains these
-/// tasks before engine shutdown.
 pub(crate) fn spawn_pumps(handle: &AppHandle, services: &Services) {
     let Ok(engine) = services.engine() else {
         return;
@@ -98,8 +87,7 @@ pub(crate) fn spawn_pumps(handle: &AppHandle, services: &Services) {
     ));
 }
 
-/// Sends the current value, then every change, empty ones included so the frontend clears
-/// stale state.
+/// Sends empty values too, so the frontend clears stale state.
 async fn bridge<T, E>(
     handle: AppHandle,
     mut values: watch::Receiver<T>,

@@ -1,61 +1,34 @@
 # Contributing
 
-## License
+## Setup
 
-Jelly is under the [MIT license](LICENSE), and by opening a pull request you license your contribution under it too.
+You need [rustup](https://rustup.rs), which installs the Rust version `rust-toolchain.toml` pins, [just](https://github.com/casey/just), [Vite+](https://viteplus.dev) with the Node.js version `.node-version` pins, and the system packages [Tauri's prerequisites](https://v2.tauri.app/start/prerequisites/) list for your platform. On Linux, the tests also need a running Secret Service, such as GNOME Keyring. Then run `just init` once to install the frontend packages and the cargo tools the checks use.
 
-A crate or npm package the app ships needs a license that `about.toml` accepts. `just notices` checks them while it writes the third-party notices that every release carries.
+## Checking a change
 
-A third-party file committed to the repository keeps its license text beside it, as the fonts and the TRON protocol definitions do. The chain and token logos are trademarks of their owners.
+Run `just ready` before you open a pull request. It formats the code and runs every lint, test, and check CI runs, and CI fails if it leaves a file changed, so commit what it formats.
 
-## Commits and pull requests
+`just` lists every recipe. `just dev` runs the app, and `just test` runs the tests and takes nextest's arguments, as in `just test -p jelly_core`.
 
-PRs are squash merged, so the PR title becomes the commit subject and the PR description becomes the commit body.
+## Pull requests
 
-```
-fix(electrum): retry a request after the server drops the connection
+Pull requests are squash merged, and release notes come from their titles, so a title is `type(scope): subject`, as in `fix(electrum): retry a request after the server drops the connection`. The type is one of:
 
-When an Electrum server closed the connection mid-request, the whole scan failed and the chain showed as offline until the next refresh.
+- `feat`: something new a user or a caller can do
+- `fix`: a bug fix
+- `perf`: a speedup with no change in behavior
+- `refactor`: a code change with no change in behavior
+- `test`: tests only
+- `docs`: docs, comments, and agent instructions only
+- `build`: Cargo, pnpm, Vite+, Tauri bundling, and toolchain configuration
+- `ci`: GitHub workflows and actions
+- `chore`: anything else, such as dependency bumps
+- `revert`: undoing an earlier commit
 
-The client now reconnects once and resends the request before it reports an error.
-
-Closes #12
-```
-
-### Title
-
-The title is `type(scope): subject` and fits in 72 characters.
-
-| Type       | For                                                      |
-| ---------- | -------------------------------------------------------- |
-| `feat`     | Something new a user or a caller can do                  |
-| `fix`      | A bug fix                                                |
-| `perf`     | A speedup with no change in behavior                     |
-| `refactor` | A code change with no change in behavior                 |
-| `test`     | Tests only                                               |
-| `docs`     | Docs, comments, and agent instructions only              |
-| `build`    | Cargo, pnpm, Tauri bundling, and toolchain configuration |
-| `ci`       | GitHub workflows and actions                             |
-| `chore`    | Anything else, such as dependency bumps                  |
-| `revert`   | Undoing an earlier commit                                |
-
-The scope is required. It's a crate's directory name without `jelly_`, such as `core`, `engine`, `evm`, or `bitcoin_cash`, or one of these:
-
-- `wallet` for `apps/wallet/src`
-- `app` for `apps/wallet/src-tauri`
-- `icons` for `packages/icons`
-- `branding` for `packages/branding`
-- `deps` for dependency bumps
-- `repo` for root files and `.github`
-
-Separate several scopes with commas and no spaces, as in `fix(utxo,bitcoin): ...`. A revert reuses the scope and subject of the commit it undoes.
+The scope is a crate's directory name without `jelly_`, such as `core`, `engine`, `evm`, or `bitcoin_cash`, or `wallet` for `apps/wallet/src`, `app` for `apps/wallet/src-tauri`, `icons` for `packages/icons`, `branding` for `packages/branding`, `deps` for dependency bumps, or `repo` for root files and `.github`. Separate several with commas, as in `fix(utxo,bitcoin): ...`.
 
 Put `!` before the colon when existing installs have to migrate, such as for a new database schema, vault format, or persisted document: `feat(store)!: ...`.
 
-The subject starts with a lowercase imperative verb, such as `add`, and has no period.
+## License
 
-### Description
-
-Say what was wrong or missing, then what the change does about it. A few plain sentences are usually enough, and a list works when a change does several separate things.
-
-Trailers go at the end, `Closes #N` before `Co-authored-by:`.
+Jelly is under the [MIT license](LICENSE), and by opening a pull request you license your contribution under it too. A crate or npm package the app ships needs a license that `about.toml` accepts, which `just notices` checks while it writes the third-party notices every release carries. A third-party file committed to the repository keeps its license text beside it, as the fonts and the TRON protocol definitions do, and the chain and token logos are trademarks of their owners.

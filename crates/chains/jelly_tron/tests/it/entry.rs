@@ -13,10 +13,9 @@ use zeroize::Zeroizing;
 
 const VECTORS_JSON: &str = include_str!("../vectors/addresses.json");
 
-/// The first address of the test seed at the default path.
 const ADDRESS: &str = "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH";
 
-/// The `MetaMask` default key of the test seed and its published Ethereum address.
+/// The test seed's `MetaMask` default key and its published Ethereum address.
 const ETHEREUM_SECRET: &str = "1ab42cc412b618bdea3a599e3c9bae199ebf030895b039e9db1e30dafb12b727";
 const ETHEREUM_ADDRESS: &str = "9858effd232b4033e47d90003d41ec34ecaeda94";
 
@@ -74,7 +73,7 @@ fn imported_address(input: &str) -> String {
     address_of(&ENTRY.import_key(input, None).expect("an importable key").material)
 }
 
-/// The TRON spelling of an EVM address, encoded by `bs58`, not by the code under test.
+/// Encoded by `bs58`, not by the code under test.
 fn tron_of_evm(evm_hex: &str) -> String {
     let mut body = vec![0x41];
     body.extend(hex::decode(evm_hex).expect("a hex address"));
@@ -116,7 +115,6 @@ fn valid_addresses_canonicalise_to_themselves() {
         let address = ENTRY.validate_address(case).expect("validate");
         assert_eq!(address.value(), case);
         assert_eq!(address.chain(), ChainId::Tron);
-        // Surrounding whitespace is the caller's paste, not part of the value.
         let padded = format!("  {case}  ");
         assert_eq!(ENTRY.validate_address(&padded).expect("validate").value(), case);
     }
@@ -258,8 +256,6 @@ fn a_keystore_document_asks_for_its_password_and_then_imports() {
     assert_eq!(ENTRY.export_key(&imported.material).expect("export").as_str(), suite.secret);
 }
 
-/// Another chain's key or a phrase isn't a TRON key. The chain table says what it is
-/// instead.
 #[test]
 fn keys_in_other_encodings_are_not_recognized() {
     for input in [

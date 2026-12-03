@@ -1,7 +1,5 @@
 use std::time::Duration;
 
-/// What a `Retry-After` header said, kept in the form the server sent it. The delta form
-/// needs no clock, and the date form is resolved against one when the pacer applies it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryAfter {
     After(Duration),
@@ -9,8 +7,6 @@ pub enum RetryAfter {
 }
 
 impl RetryAfter {
-    /// Delta-seconds or an IMF-fixdate, per RFC 9110 section 10.2.3. Anything else
-    /// counts as no header.
     pub fn parse(header: &str) -> Option<Self> {
         let value = header.trim();
         if value.is_empty() {
@@ -22,8 +18,6 @@ impl RetryAfter {
         imf_fixdate_unix_secs(value).map(Self::AtUnixSecs)
     }
 
-    /// How long to wait, given the current wall clock. A date already past
-    /// asks for no wait.
     pub fn resolve(self, now_unix_secs: i64) -> Duration {
         match self {
             Self::After(delay) => delay,
@@ -38,10 +32,7 @@ impl RetryAfter {
 const MONTHS: [&str; 12] =
     ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-/// An IMF-fixdate such as `Sun, 06 Nov 1994 08:49:37 GMT`, in unix seconds.
-///
-/// It's read leniently: the weekday isn't checked, field widths aren't enforced, the
-/// second isn't range-checked, and any month takes a day up to 31.
+/// Such as `Sun, 06 Nov 1994 08:49:37 GMT`, read leniently.
 fn imf_fixdate_unix_secs(value: &str) -> Option<i64> {
     let (_, rest) = value.split_once(", ")?;
     let mut fields = rest.split(' ');
@@ -61,13 +52,11 @@ fn imf_fixdate_unix_secs(value: &str) -> Option<i64> {
     if time_fields.next().is_some() || !(0..24).contains(&hour) || !(0..60).contains(&minute) {
         return None;
     }
-    // Only the year and the second are unbounded.
     let days = days_from_civil(year, month, day)?;
     days.checked_mul(86_400)?.checked_add(hour * 3_600 + minute * 60)?.checked_add(second)
 }
 
-/// Days since 1970-01-01 for a proleptic Gregorian date, Howard Hinnant's
-/// `days_from_civil`.
+/// Howard Hinnant's `days_from_civil`.
 fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;

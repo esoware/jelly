@@ -5,23 +5,14 @@ use crate::error::MoneroError;
 use crate::frame::{ByteCount, Reader, write_text};
 use crate::subaddress::Subaddress;
 
-/// Identifies this adapter's signing payload.
 const MAGIC: &[u8; 8] = b"JLYXMRTX";
 
-// The layout is little endian. Magic (8), the account's public
-// spend key (32), the height the ring was chosen against (8), the sending
-// subaddress major (4) and minor (4), the endpoint length (2) and its utf-8
-// bytes, then `SignableTransaction::write` for the rest.
+// Little endian. Magic (8), the account's public spend key (32), the height the ring
+// was chosen against (8), the sending subaddress major (4) and minor (4), the endpoint
+// length (2) and its utf-8 bytes, then `SignableTransaction::write` for the rest.
 
-/// The frame up to the endpoint's bytes.
 const HEADER_BYTES: usize = 58;
 
-/// A signable transaction, which holds the inputs, rings, outputs, and fee, and the
-/// context signing and broadcast need beside it.
-///
-/// The public spend key lets signing refuse another account's payload, and the build
-/// height a stale ring. The endpoint is the ring node the transaction goes to, and the
-/// subaddress picks the signing key and files the pending send.
 pub(crate) struct UnsignedPayload {
     pub signable: SignableTransaction,
     pub public_spend: [u8; 32],
@@ -31,9 +22,8 @@ pub(crate) struct UnsignedPayload {
 }
 
 impl UnsignedPayload {
-    /// The signable transaction carries the outgoing view key, so it's written
-    /// straight into a frame sized up front, which never grows and so leaves no
-    /// copy behind.
+    /// The signable transaction carries the outgoing view key, so the frame is sized up
+    /// front.
     pub(crate) fn encode(&self) -> Result<TxPayload, MoneroError> {
         let mut counted = ByteCount::default();
         self.signable.write(&mut counted).expect("counting bytes cannot fail");

@@ -1,8 +1,3 @@
-//! Async Electrum client for the Bitcoin-derived chains. Every endpoint uses TLS
-//! and must prove its chain by hashing the blocks the caller names.
-//!
-//! Subscriptions only wake a sync, which re-fetches everything it uses.
-
 #![deny(clippy::float_arithmetic)]
 mod chain;
 mod client;

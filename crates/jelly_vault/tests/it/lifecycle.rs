@@ -268,8 +268,6 @@ fn creating_a_vault_never_overwrites_an_existing_master_key() {
         .with_bytes(|bytes| assert_eq!(bytes, &[0x11; 32]));
 }
 
-/// A malformed credential fails to read, yet the platform store still accepts a write
-/// over it.
 #[derive(Debug)]
 struct UnreadableKeyStore(MemoryKeyStore);
 
@@ -358,8 +356,7 @@ fn an_export_checks_the_password_before_it_looks_up_the_entry() {
         vault.verify_password(&password("not the password")),
         Err(VaultError::WrongPassword)
     ));
-    // The password is checked before the lookup, so a wrong one can't probe what the
-    // vault holds.
+    // The password check precedes the lookup, so a wrong one can't probe what the vault holds.
     assert!(matches!(
         vault.export(&password("not the password"), BlobKind::SeedPassphrase),
         Err(VaultError::WrongPassword)
@@ -447,7 +444,7 @@ fn changing_the_password_never_weakens_the_file() {
     let fixture = TempVault::new(WALLET_ID);
     fixture.handle(WALLET_ID, strong).create(&password(TEST_PASSWORD)).expect("create").lock();
 
-    // The fixture's own handle is at the floor, which is weaker on memory and passes.
+    // The fixture's own handle asks for the weaker floor.
     let mut vault = fixture.unlock().expect("unlock");
     assert_eq!(vault.kdf_params(), strong);
     vault.change_password(&password(TEST_PASSWORD), &password("a new one")).expect("rotate");

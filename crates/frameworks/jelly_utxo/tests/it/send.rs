@@ -85,8 +85,6 @@ async fn a_send_max_drains_the_address_and_leaves_no_change() {
     }
 }
 
-/// Bitcoin's P2WPKH dust threshold is 294 and Litecoin's is ten times that, so a
-/// thousand base units of leftover is change on one chain and dust on the other.
 #[tokio::test]
 async fn change_below_the_chains_own_dust_threshold_goes_to_the_miner() {
     let p2wpkh = test_key(&BITCOIN, ScriptKind::P2wpkh, 1).script_pubkey();
@@ -97,8 +95,6 @@ async fn change_below_the_chains_own_dust_threshold_goes_to_the_miner() {
         let dust = params.dust_threshold(&wallet.ours.script_pubkey());
         assert!(sats(leftover) < dust, "{}", params.chain);
 
-        // A first build shows the change this payment leaves. The second pays all of
-        // it but the leftover, which is below the dust threshold.
         let probe = harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "2"))
@@ -257,11 +253,6 @@ async fn an_absurd_fee_is_refused_by_the_ceiling_unless_the_table_raises_it() {
     }
 }
 
-/// Both chains follow Bitcoin Core's trusted-coin rule.
-///
-/// Change from the wallet's own unconfirmed transaction is spendable, and someone
-/// else's unconfirmed payment waits for a confirmation, because its sender can
-/// still replace it.
 #[tokio::test]
 async fn only_the_wallets_own_unconfirmed_change_is_spent_before_it_confirms() {
     for params in [BITCOIN, LITECOIN] {
@@ -299,8 +290,6 @@ async fn only_the_wallets_own_unconfirmed_change_is_spent_before_it_confirms() {
     }
 }
 
-/// A coinbase output can't be spent until it's 100 blocks deep, and a node refuses a
-/// transaction that spends one sooner.
 #[tokio::test]
 async fn an_immature_coinbase_output_is_never_selected() {
     for params in CHAINS {
@@ -309,7 +298,6 @@ async fn an_immature_coinbase_output_is_never_selected() {
         let theirs = harness.key(kind_of(&params), 2);
         let coinbase = coinbase_paying(ours.script_pubkey(), FUNDING_SAT, Version::TWO);
         assert!(coinbase.is_coinbase());
-        // Eleven confirmations, far short of the hundred a coinbase needs.
         let mined = TIP - 10;
         Ledger::new()
             .confirmed(&coinbase, mined)
@@ -340,8 +328,6 @@ async fn an_immature_coinbase_output_is_never_selected() {
     }
 }
 
-/// Litecoin's `PEGOUT_MATURITY` holds an output a `HogEx` pays out of MWEB for six
-/// blocks, and Litecoin Core refuses a spend of one sooner.
 #[tokio::test]
 async fn an_immature_litecoin_pegout_output_is_never_selected() {
     let harness = Harness::new(Setup::on(&LITECOIN));
@@ -381,7 +367,6 @@ async fn an_immature_litecoin_pegout_output_is_never_selected() {
     served.push(0x00);
     served.extend_from_slice(lock_time);
 
-    // Three confirmations, short of the six a pegout needs.
     let mined = TIP - 2;
     harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
     harness.chain.header(BLOCK_UNIX_SECONDS);

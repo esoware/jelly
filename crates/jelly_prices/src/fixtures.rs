@@ -9,14 +9,10 @@ pub(crate) fn planned(tickers: &[Ticker]) -> QuoteRequest {
     QuoteRequest::for_tickers(&tickers.iter().copied().collect()).expect("a planned request")
 }
 
-/// Every currency a request asks a rate for, which is every one but the dollar.
 pub(crate) fn rated_currencies() -> Vec<FiatCurrency> {
     FiatCurrency::ALL.into_iter().filter(|&currency| currency != FiatCurrency::Usd).collect()
 }
 
-/// An OHLC answer for `pair`, one row per open time with its open, high, low, and
-/// close. Kraken's `last` sits beside the pair in the result, as it does in a real
-/// answer.
 pub(crate) fn ohlc_body(pair: &str, rows: &[(i64, [&str; 4])]) -> String {
     let candles: Vec<_> = rows
         .iter()
@@ -28,7 +24,6 @@ pub(crate) fn ohlc_body(pair: &str, rows: &[(i64, [&str; 4])]) -> String {
     json!({ "error": [], "result": { pair: candles, "last": last_unix_secs } }).to_string()
 }
 
-/// The pair name an answer about `market` is keyed by.
 pub(crate) fn kraken_market_key(market: Market) -> &'static str {
     match market {
         Market::Asset(ticker) => kraken_key(ticker),
@@ -36,8 +31,7 @@ pub(crate) fn kraken_market_key(market: Market) -> &'static str {
     }
 }
 
-/// Kraken's result keys, kept independently of the crate's own table so a
-/// change to either has to be made twice, on purpose.
+/// Duplicates the crate's pair table on purpose, so a change has to be made twice.
 pub(crate) const fn kraken_key(ticker: Ticker) -> &'static str {
     match ticker.coin() {
         Coin::Btc => "XXBTZUSD",
@@ -77,8 +71,6 @@ pub(crate) const fn kraken_key(ticker: Ticker) -> &'static str {
     }
 }
 
-/// Kraken's pair of each currency with the dollar, kept independently like
-/// [`kraken_key`].
 pub(crate) const fn kraken_rate_key(currency: FiatCurrency) -> Option<&'static str> {
     match currency {
         FiatCurrency::Usd => None,

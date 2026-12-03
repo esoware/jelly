@@ -1,6 +1,3 @@
-//! Address vectors per chain, and the address gate as the adapter applies it to
-//! recipients and watch rows.
-
 use bitcoin::hashes::Hash as _;
 use bitcoin::{ScriptBuf, WScriptHash};
 use jelly_core::{ChainAdapter as _, ChainError, ScriptKind, TxWarningKind};
@@ -21,11 +18,9 @@ use crate::common::{
 const FUNDING_SAT: u64 = 500_000;
 const PAYMENT_SAT: u64 = 100_000;
 
-/// The tables whose recorded addresses derive from one public key. Litecoin's
-/// derive from a phrase, which its own test reads.
+/// Litecoin's recorded addresses derive from a phrase, which its own test reads.
 const FROM_ONE_KEY: [UtxoParams; 3] = [BITCOIN, BITCOIN_CASH, DOGECOIN];
 
-/// A valid P2WSH address on the chain, which this build pays but never spends from.
 fn p2wsh(params: &UtxoParams) -> String {
     let script_pubkey = ScriptBuf::new_p2wsh(&WScriptHash::hash(&[0x51]));
     params.address_of(&script_pubkey).expect("a P2WSH script has an address")
@@ -174,7 +169,6 @@ async fn the_form_litecoin_will_not_pay_is_refused_by_name() {
             assert!(error.to_string().contains("MWEB"), "{error}");
         }
     }
-    // A refused recipient never claims a coin.
     assert!(claimed(&harness.adapter).is_empty());
 }
 
@@ -237,8 +231,6 @@ fn the_only_script_kinds_each_chain_derives_are_the_ones_it_declares() {
     }
 }
 
-/// The same `3...` string is a valid script hash address on both chains, and only
-/// Litecoin's table warns about it.
 #[tokio::test]
 async fn a_recipient_in_litecoins_ambiguous_legacy_form_is_paid_with_a_warning() {
     let legacy = rows(&address_vectors(&LITECOIN), "/canonical")
@@ -265,8 +257,6 @@ async fn a_recipient_in_litecoins_ambiguous_legacy_form_is_paid_with_a_warning()
             unsigned.preview.warnings
         );
 
-        // The payment goes to that script, and the payload keeps the address as
-        // written.
         let payload = payload(&unsigned);
         assert_eq!(payload.to, legacy);
         let expected = params.script_pubkey(&legacy).unwrap();
@@ -290,7 +280,6 @@ async fn a_watch_set_row_that_does_not_resolve_fails_the_whole_set() {
             .expect_err("another chain is refused");
         assert!(matches!(error, ChainError::InvalidInput(..)), "{chain}: {error}");
 
-        // A row from another network, or a typo that skipping would hide.
         for row in &rows(&address_vectors(&params), "/invalid") {
             let address = text(row, "address");
             assert!(
@@ -306,7 +295,7 @@ async fn a_watch_set_row_that_does_not_resolve_fails_the_whole_set() {
             .expect_err("an address this build cannot spend from is refused");
         assert!(error.to_string().contains("cannot spend this output type"), "{chain}: {error}");
 
-        // Every refusal left the existing watch set as it was.
+        // The build proves every refusal left the watch set as it was.
         harness
             .adapter
             .build_tx(&harness.request(wallet.theirs.address(), 50_000, "2"))
@@ -328,8 +317,7 @@ async fn an_address_litecoin_refuses_by_name_cannot_be_watched_either() {
     );
 }
 
-/// The same output scripts spelled on both chains, which only the human-readable part
-/// tells apart: taproot, pay-to-witness-script-hash, and witness version two.
+/// Taproot, P2WSH, and witness version 2, spelled on each chain.
 const SHARED_SCRIPTS: [(&str, &str); 3] = [
     (
         "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr",

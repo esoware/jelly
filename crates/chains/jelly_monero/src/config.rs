@@ -1,38 +1,18 @@
-//! The adapter's tunables. The defaults are what ships, and what the network fixes
-//! lives in [`crate::params`].
-
 use std::time::Duration;
 
-/// The defaults target public remote nodes, which are bandwidth limited and
-/// rate-limit wide block ranges.
+/// Defaults suit public remote nodes, which rate-limit wide block ranges.
 #[derive(Debug, Clone)]
 pub struct MoneroConfig {
-    /// Blocks fetched per round trip.
     pub batch_blocks: u64,
-    /// Upper bound on the blocks one pass scans, so a restore from a distant
-    /// birthday returns partial progress instead of running for hours.
     pub blocks_per_pass: u64,
-    /// Blocks below the frontier a pass re-reads after a fork shows, so a
-    /// reorganization this shallow is located by the same request that fetches new
-    /// blocks. Re-scanning a block is idempotent.
     pub reorg_overlap_blocks: u64,
-    /// Minimum wall time between two scan-state checkpoints.
     pub checkpoint_interval: Duration,
-    /// Inputs per transaction, beyond which a send must be split.
-    ///
-    /// Monero limits a transaction's weight, not its inputs. wallet2 aims for two
-    /// thirds of the limit, which a ring of sixteen reaches at about 145 inputs.
+    /// Monero limits weight, not inputs. wallet2 targets two thirds of the weight limit,
+    /// which a ring of 16 reaches at about 145 inputs.
     pub max_inputs: usize,
-    /// Accounts registered with the scanner.
     pub lookahead_major: u32,
-    /// Addresses per account registered with the scanner.
     pub lookahead_minor: u32,
-    /// Decoys are chosen against one block, so a payload older than this many
-    /// blocks is refused instead of signed against a stale ring.
     pub max_payload_age_blocks: u64,
-    /// A broadcast transaction still unseen after this many blocks, and no longer held
-    /// by the node it was sent to, is treated as dropped: its inputs are released and
-    /// it's reported failed.
     pub abandon_after_blocks: u64,
 }
 
@@ -53,17 +33,14 @@ impl Default for MoneroConfig {
 }
 
 impl MoneroConfig {
-    /// Blocks per round trip, never zero.
     pub(crate) const fn batch(&self) -> u64 {
         if self.batch_blocks == 0 { 1 } else { self.batch_blocks }
     }
 
-    /// Blocks one pass may scan, never zero.
     pub(crate) const fn pass_blocks(&self) -> u64 {
         if self.blocks_per_pass == 0 { 1 } else { self.blocks_per_pass }
     }
 
-    /// Inputs per transaction, never zero.
     pub(crate) const fn inputs(&self) -> usize {
         if self.max_inputs == 0 { 1 } else { self.max_inputs }
     }
@@ -84,9 +61,8 @@ mod tests {
         );
     }
 
-    /// wallet2's `TX_WEIGHT_TARGET` is two thirds of the largest transaction the
-    /// network relays, which is half the 300000-byte minimum full reward zone less
-    /// 600 bytes, or 149400.
+    /// The target is wallet2's `TX_WEIGHT_TARGET`, two thirds of the relay limit. That
+    /// limit is half the 300000-byte minimum full reward zone less 600 bytes, or 149400.
     #[test]
     fn the_default_input_ceiling_fits_wallet2s_weight_target() {
         let target = 99_600u64;

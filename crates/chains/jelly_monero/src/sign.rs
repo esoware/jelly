@@ -10,32 +10,19 @@ use crate::params::{CHAIN, check_chain};
 use crate::payload::UnsignedPayload;
 use crate::subaddress::Subaddress;
 
-/// A signed transaction plus what its first broadcast needs to reserve its inputs
-/// and reach its ring node.
-///
-/// The key images are read straight off the signed transaction's inputs, not
-/// derived.
 pub(crate) struct Signed {
     pub tx: SignedTx,
     pub txid: [u8; 32],
     pub endpoint: String,
     pub key_images: Vec<[u8; 32]>,
-    /// The height the ring was chosen against, the newest height the build knew
-    /// of. The scan's own tip can be older, right after an unlock.
     pub build_height: u64,
-    /// What the preview said would be paid. A Monero transaction doesn't state its
-    /// own amounts, so a send that never lands is reported with this figure.
+    /// From the preview. A Monero transaction hides its amounts, so a send that never
+    /// lands is reported with this.
     pub amount_piconero: u64,
     pub recipient: String,
     pub subaddress: Subaddress,
 }
 
-/// Signs a built payload with the spend key behind the address it sends from,
-/// without any I/O.
-///
-/// The ring was chosen at build time and travels inside the payload, so a payload
-/// whose ring is older than the configured window is refused instead of signed
-/// against a stale view of the chain.
 pub(crate) fn sign(
     account: &MoneroAccount,
     tx: &UnsignedTx,
@@ -96,8 +83,6 @@ pub(crate) fn sign(
     })
 }
 
-/// The key images a transaction consumes, straight out of its inputs. A miner
-/// transaction's single input generates coins and has no key image.
 pub(crate) fn key_images_of<P: PotentiallyPruned>(transaction: &Transaction<P>) -> Vec<[u8; 32]> {
     transaction
         .prefix()
@@ -110,7 +95,6 @@ pub(crate) fn key_images_of<P: PotentiallyPruned>(transaction: &Transaction<P>) 
         .collect()
 }
 
-/// Reads a transaction back from the bytes that were signed.
 pub(crate) fn parse_signed(raw: &[u8]) -> Result<Transaction, MoneroError> {
     let mut bytes = raw;
     let transaction = Transaction::read(&mut bytes)

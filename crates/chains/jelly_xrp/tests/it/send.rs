@@ -25,8 +25,6 @@ async fn send_max_leaves_the_live_base_and_owner_reserve() {
     );
 }
 
-/// The normal level pays the open ledger's cost, and a custom fee only has to be
-/// enough to be queued for a later ledger.
 #[tokio::test]
 async fn a_custom_fee_is_paid_as_given_between_the_queue_minimum_and_the_ceiling() {
     let node = Node::new();

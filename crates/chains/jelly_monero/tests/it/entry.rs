@@ -33,8 +33,8 @@ fn the_entry_serves_its_own_spec_codec_and_endpoints() {
     ));
 }
 
-/// The scanner watches only the wallet's own account, so Monero can't import a key.
-/// Recognizing one would steer a user who pasted it toward a chain that can't take it.
+/// The scanner watches only the wallet's own account, so recognizing a pasted key would
+/// steer the user toward a chain that can't import it.
 #[test]
 fn monero_reads_and_recognizes_no_key() {
     let account = hd_account(0);

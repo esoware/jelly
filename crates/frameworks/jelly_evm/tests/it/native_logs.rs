@@ -1,6 +1,3 @@
-//! Bor logs every native transfer, so a Polygon wallet's coin history comes from the
-//! logs without an indexer, and a balance change never also becomes a delta.
-
 use jelly_core::{AssetId, ChainId, TxDetection, TxDirection};
 use jelly_evm::Method;
 
@@ -21,8 +18,6 @@ fn word(address: &str) -> String {
     format!("0x{:0>64}", address.trim_start_matches("0x").to_lowercase())
 }
 
-/// Bor's log of `value` wei moving from `from` to `to` in `block`, with the four
-/// balance words zeroed.
 fn native_log(from: &str, to: &str, value: u128, block: u64) -> String {
     format!(
         r#"[{{"address":"{BOR_NATIVE_TOKEN}","topics":["{LOG_TRANSFER}","{}","{}","{}"],
@@ -35,7 +30,6 @@ fn native_log(from: &str, to: &str, value: u128, block: u64) -> String {
     )
 }
 
-/// A Polygon wallet watching the owner, after one quiet pass at five coins.
 async fn quiet_wallet() -> Harness {
     let harness = Harness::new(Setup::on(POLYGON).one_window());
     harness.watch(&[watched(7, ChainId::Polygon, OWNER)]).await.expect("the owner is watched");
@@ -48,8 +42,7 @@ async fn quiet_wallet() -> Harness {
     harness
 }
 
-/// The filters go out as tokens sent, tokens received, coin sent and coin
-/// received, so the fourth answer is the payment.
+/// Filters go out as tokens sent, tokens received, coin sent and coin received.
 fn answer_payment(harness: &Harness, block: u64) {
     for _ in 0..3 {
         harness.node.on(Method::GetLogs, Answer::ok("[]"));
@@ -84,9 +77,6 @@ async fn a_native_payment_the_walk_finds_is_a_full_record_and_never_a_delta() {
     }
 }
 
-/// The balance is read after the tip, so it can already include a payment in a block
-/// the logs haven't covered yet. The next pass's log read records that payment, so a
-/// delta now would record it twice.
 #[tokio::test]
 async fn a_change_the_walk_has_not_reached_yet_waits_for_the_walk_instead_of_becoming_a_delta() {
     let harness = quiet_wallet().await;

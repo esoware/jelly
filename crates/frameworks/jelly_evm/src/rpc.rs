@@ -1,6 +1,5 @@
-//! Answer types carry only the members the adapter uses, so an endpoint can't make
-//! the process allocate fields nothing reads. Unknown members are ignored, because
-//! a node is free to add fields.
+//! Answer types carry only the members the adapter reads, so an endpoint can't make
+//! the process allocate fields nothing uses.
 
 use alloy::primitives::{Address, B256, Bytes, U256};
 use jelly_core::wire_enum;
@@ -12,14 +11,12 @@ use crate::units;
 wire_enum! {
     pub(crate) enum BlockTag {
         Latest => "latest",
-        /// Includes the sender's executable mempool, so two sends in a row don't
-        /// read the same nonce.
+        /// Counts the sender's executable mempool, so two sends in a row don't read
+        /// the same nonce.
         Pending => "pending",
     }
 }
 
-/// The call object `eth_call` and `eth_estimateGas` take.
-///
 /// An estimate sets `from`, because some providers check the value against the
 /// sender's balance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -34,8 +31,7 @@ pub(crate) struct CallObject {
     pub(crate) input: Bytes,
 }
 
-/// A call with no calldata omits the member instead of sending `0x`, which some
-/// providers read as a request to execute empty code.
+/// Some providers read an `input` of `0x` as a request to run empty code.
 fn no_calldata(input: &Bytes) -> bool {
     input.as_ref().is_empty()
 }
@@ -46,12 +42,6 @@ impl CallObject {
     }
 }
 
-/// One `eth_getLogs` filter.
-///
-/// `topics` is positional: element zero is the event signature and the rest are
-/// the indexed arguments in order. A `null` element matches anything, and an
-/// array element matches any of its values, so one window covers every watched
-/// address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LogFilter {
@@ -73,21 +63,20 @@ pub(crate) struct LogEntry {
     pub(crate) data: Bytes,
     #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) block_number: Option<u64>,
-    /// Served only by newer nodes. Without it a record carries its height and no
-    /// time.
+    /// Only newer nodes serve this.
     #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) block_timestamp: Option<u64>,
     pub(crate) transaction_hash: Option<B256>,
     #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) log_index: Option<u64>,
-    /// True when a reorg removed the log. Nothing may be recorded from one.
+    /// Set when a reorg removed the log. Nothing may be recorded from one.
     #[serde(default)]
     pub(crate) removed: bool,
 }
 
 impl LogEntry {
-    /// The identity a duplicate is recognized by. Both members are required,
-    /// because defaulting either would collapse distinct transfers onto one key.
+    /// Both members are required, because defaulting either would collapse distinct
+    /// transfers onto one key.
     pub(crate) const fn position(&self) -> Option<(B256, u64)> {
         match (self.transaction_hash, self.log_index) {
             (Some(hash), Some(index)) => Some((hash, index)),
@@ -96,9 +85,8 @@ impl LogEntry {
     }
 }
 
-/// `status` and `effective_gas_price` are optional because nodes serving very
-/// old receipts omit them. Absent means unknown, so a missing field never reports
-/// a transaction as failed or free.
+/// Nodes omit `status` and `effectiveGasPrice` from very old receipts. Absent means
+/// unknown, never failed or free.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Receipt {
@@ -109,13 +97,10 @@ pub(crate) struct Receipt {
     pub(crate) gas_used: Option<u64>,
     #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) effective_gas_price: Option<u128>,
-    /// What the OP Stack charged to post the transaction's data to Ethereum, which
-    /// the gas leaves out. Other networks omit it.
     #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) l1_fee: Option<u128>,
     #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) block_number: Option<u64>,
-    /// Lets a later poll tell a reorged inclusion from one that stood.
     pub(crate) block_hash: Option<B256>,
 }
 
@@ -135,8 +120,6 @@ impl Receipt {
         }
     }
 
-    /// Present whether or not execution succeeded, because a reverted
-    /// transaction still pays for the gas it burned.
     pub(crate) fn fee_wei(&self) -> Option<u128> {
         let used = self.gas_used?;
         let price = self.effective_gas_price?;
@@ -148,14 +131,10 @@ impl Receipt {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Landing {
     pub(crate) height: u64,
-    /// A changed hash means the inclusion was reorged. `None` when the node
-    /// doesn't report one.
     pub(crate) block_hash: Option<B256>,
 }
 
 impl Landing {
-    /// Without a hash on both sides only heights can be compared, which is weaker
-    /// but still catches a move to another height.
     pub(crate) fn is_same(self, other: Self) -> bool {
         match (self.block_hash, other.block_hash) {
             (Some(left), Some(right)) => left == right,
@@ -167,29 +146,22 @@ impl Landing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Execution {
     Succeeded,
-    /// Per EIP-658, the transaction is on chain, consumed its nonce and paid a
-    /// fee, but moved nothing.
     Reverted,
     Unknown,
 }
 
-/// `gasUsedRatio` is floating point, so it isn't read. No float may touch the
-/// fee path.
+/// `gasUsedRatio` is a float, so it isn't read.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FeeHistory {
-    /// One entry per sampled block, plus a trailing prediction for the next
-    /// block that some providers omit.
+    /// Some providers omit the trailing prediction for the next block.
     #[serde(default)]
     pub(crate) base_fee_per_gas: Vec<U256>,
-    /// Per block, the requested percentiles of the tips paid. Some providers
-    /// omit it, and empty blocks give all-zero rows.
+    /// Some providers omit this, and empty blocks give all-zero rows.
     pub(crate) reward: Option<Vec<Vec<U256>>>,
 }
 
 impl FeeHistory {
-    /// The base fee of the next block as the node predicts it, or the newest one
-    /// it did report.
     pub(crate) fn predicted_base_fee(&self) -> Result<u128, EvmError> {
         match self.base_fee_per_gas.last() {
             Some(value) => units::to_u128("base fee", *value),
@@ -197,10 +169,8 @@ impl FeeHistory {
         }
     }
 
-    /// A row of zeros comes from an empty block and is dropped, because a chain
-    /// with two empty blocks didn't become free. A zero in a busy block is a tip
-    /// someone paid and stays, so every column samples the same blocks and a lower
-    /// percentile never comes out above a higher one.
+    /// Drops all-zero rows, because empty blocks don't make the chain free. A zero in a
+    /// busy block is a real tip and stays, so every column samples the same blocks.
     pub(crate) fn column(&self, index: usize) -> Result<Vec<u128>, EvmError> {
         let Some(rows) = self.reward.as_ref() else {
             return Ok(Vec::new());
@@ -265,7 +235,7 @@ mod tests {
         assert!(landing.block_hash.is_some());
     }
 
-    /// Recorded from Base, where the L1 data fee is paid beside the gas.
+    /// Recorded from Base.
     #[test]
     fn an_op_stack_receipt_counts_its_l1_data_fee_in_the_fee() {
         let body = r#"{

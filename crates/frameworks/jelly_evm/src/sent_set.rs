@@ -14,15 +14,9 @@ use crate::watched::{Watched, address_of};
 
 const VERSION: u8 = 1;
 
-/// Where an address's sent set lives. It's a reservation, not scan progress,
-/// because another send mustn't reuse its nonces.
+/// A reservation, not scan progress, because another send mustn't reuse its nonces.
 const SENDS_SLOT: ReservationSlot = ReservationSlot::EvmNonces;
 
-/// One address's sent set as stored.
-///
-/// JSON, because nothing here is secret and a readable set helps a bug report more
-/// than a smaller one would. Only sent transactions are written, because a held
-/// slot means nothing after a restart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SentSet {
@@ -105,14 +99,11 @@ struct StoredSend {
     asset: AssetId,
     amount: Amount,
     to: Address,
-    /// Wei per gas, as decimal strings, so the numbers a replacement is measured
-    /// against survive a restart exactly.
+    /// Decimal strings, so the numbers a replacement must beat survive a restart exactly.
     max_fee_per_gas: Amount,
     max_priority_fee_per_gas: Amount,
-    /// Hex, and absent for a transfer.
     #[serde(skip_serializing_if = "Option::is_none")]
     calldata: Option<Bytes>,
-    /// The signed transaction as it was broadcast, in hex.
     raw: Bytes,
     landing: Option<Landing>,
 }
@@ -138,7 +129,6 @@ impl StoredSend {
 impl TryFrom<StoredSend> for Tracked {
     type Error = EvmError;
 
-    /// Refuses bytes that don't hash to the txid, which no broadcast of ours writes.
     fn try_from(stored: StoredSend) -> Result<Self, Self::Error> {
         if keccak256(&stored.raw) != stored.txid {
             return Err(EvmError::UnreadableState);
@@ -164,8 +154,7 @@ impl TryFrom<StoredSend> for Tracked {
     }
 }
 
-/// Stores `owner`'s sent set. Takes only the ports it uses, because a broadcast
-/// writes it outside any pass.
+/// Takes only the ports it uses, because a broadcast writes it outside any pass.
 pub(crate) async fn store(
     cursors: &dyn CursorStore,
     ledger: &Mutex<Ledger>,
@@ -184,11 +173,7 @@ pub(crate) async fn store(
         .map_err(EvmError::Cursor)
 }
 
-/// The stored sent sets of `address_ids`, to restore into a ledger whose watch set
-/// will be `watched`.
-///
-/// A set that doesn't read back, or holds a send of another network or of an
-/// address its row doesn't watch, is [`EvmError::UnreadableState`].
+/// `watched` is the watch set the ledger will have.
 pub(crate) async fn load(
     cursors: &dyn CursorStore,
     chain: ChainId,

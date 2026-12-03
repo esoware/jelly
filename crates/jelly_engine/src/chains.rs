@@ -24,14 +24,10 @@ use crate::sync::{self, ChainLoop};
 
 const TARGET: &str = "jelly::engine::chains";
 
-/// Quiet period before an endpoint change triggers an adapter rebuild.
 const REBUILD_DEBOUNCE: Duration = Duration::from_millis(500);
 
-/// A rebuild's whole input, read once from the chain-state rows and the settings file so
-/// everything the rebuild publishes comes from the same moment.
-///
-/// It names its session because a set is only ever published into the session it was
-/// planned for, never a later one of the same wallet.
+/// A set is published only into the session it was planned for, never a later one of the
+/// same wallet.
 #[derive(Debug)]
 struct BuildPlan {
     request: BuildRequest,
@@ -40,14 +36,11 @@ struct BuildPlan {
     synced_heights: BTreeMap<ChainId, u64>,
 }
 
-/// One chain's supervision state.
-///
-/// `announced_tip` is the tip the last confirmation refresh counted from. The board's
-/// tip can't stand in for it, because in-flight progress moves the board before the pass
-/// that found the block returns.
 #[derive(Debug, Default)]
 pub(crate) struct ChainSlot {
     kick: Notify,
+    /// The tip the last confirmation refresh counted from. The board's tip can't stand in,
+    /// because in-flight progress moves it before the pass that found the block returns.
     announced_tip: Mutex<Option<u64>>,
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) passes: PassLog,
@@ -58,12 +51,10 @@ impl ChainSlot {
         self.kick.notify_one();
     }
 
-    /// Sets the tip the first refresh counts from, unless a pass has already set one.
     fn preload_announced_tip(&self, tip: u64) {
         self.announced_tip.lock().get_or_insert(tip);
     }
 
-    /// Records `tip` as announced and returns the one it replaces.
     pub(crate) fn announce_tip(&self, tip: u64) -> Option<u64> {
         self.announced_tip.lock().replace(tip)
     }
@@ -73,8 +64,6 @@ impl ChainSlot {
     }
 }
 
-/// The passes a chain's loop has finished, so a test can wait for one instead of
-/// sleeping.
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 pub(crate) struct PassLog {
@@ -85,8 +74,8 @@ pub(crate) struct PassLog {
 
 #[cfg(any(test, feature = "test-util"))]
 impl PassLog {
-    /// Counts a finished pass and keeps what it failed with, so a waiter that sees the
-    /// pass also sees its failure.
+    /// Stores the failure before counting, so a waiter that sees the pass also sees its
+    /// failure.
     pub(crate) fn finished(&self, failure: Option<String>) {
         *self.last_failure.lock() = failure;
         self.count.fetch_add(1, Ordering::SeqCst);
@@ -114,16 +103,11 @@ impl PassLog {
     }
 }
 
-/// The published adapters, the token their sync loops run under, pending rebuilds, and
-/// each chain's heights.
 #[derive(Debug, Default)]
 pub(crate) struct Chains {
     adapters: ArcSwap<AdapterSet>,
     slots: Mutex<HashMap<ChainId, Arc<ChainSlot>>>,
-    /// The parent token of the running sync loops. A poll interval change replaces it
-    /// and the loops but keeps the adapters.
     supervision: Mutex<Option<CancellationToken>>,
-    /// One rebuild at a time.
     rebuild: AsyncMutex<()>,
     /// Only the latest request. A new one replaces it instead of queueing behind it.
     queued: Mutex<Option<BuildPlan>>,
@@ -141,8 +125,6 @@ impl Chains {
         Arc::clone(guard.entry(chain).or_insert_with(|| Arc::new(ChainSlot::default())))
     }
 
-    /// Drops the adapters and stops their loops. Nothing syncs or reports until a rebuild
-    /// publishes a new set.
     pub(crate) fn retire(&self) {
         let previous = self.supervision.lock().take();
         if let Some(previous) = previous {
@@ -155,8 +137,6 @@ impl Chains {
     }
 }
 
-/// Every chain without a row that disables it, so a chain is on until the wallet
-/// switches it off.
 pub(crate) fn enabled_chains(states: &[ChainStateRow]) -> Vec<ChainId> {
     ChainId::ALL
         .into_iter()
@@ -181,7 +161,6 @@ fn api_keys(settings: &StoredSettings) -> BTreeMap<KeyService, SecretText> {
         .collect()
 }
 
-/// The poll interval each chain's row overrides.
 fn poll_overrides(states: &[ChainStateRow]) -> BTreeMap<ChainId, u32> {
     states.iter().filter_map(|row| row.poll_secs.map(|poll_secs| (row.chain, poll_secs))).collect()
 }
@@ -203,8 +182,6 @@ impl WalletEngine {
         Ok(enabled_chains(&states))
     }
 
-    /// The enabled set is part of the build request, so switching a chain off drops its
-    /// adapter, not just its sync loop.
     pub async fn set_chain_enabled(
         &self,
         chain: ChainId,
@@ -242,7 +219,6 @@ impl WalletEngine {
         Ok(())
     }
 
-    /// The birthday is part of the build request, so this rebuilds the adapters.
     pub async fn set_restore_height(
         &self,
         chain: ChainId,
@@ -258,8 +234,7 @@ impl WalletEngine {
         Ok(())
     }
 
-    /// Wakes the sync loop of `chain`, or of every chain with an adapter. Never spawns a
-    /// pass of its own, so passes can't stack.
+    /// Only wakes the loops and never spawns a pass, so passes can't stack.
     pub async fn sync_now(&self, chain: Option<ChainId>) -> Result<Vec<ChainId>, CoreError> {
         self.require_session().await?;
         let chains = match chain {
@@ -275,14 +250,8 @@ impl WalletEngine {
         Ok(chains)
     }
 
-    /// Rebuilds and republishes the adapter set.
-    ///
-    /// Rebuilds run one at a time, and a request that arrives during one replaces any
-    /// pending request, so a burst of settings changes costs one rebuild with the newest
-    /// input.
-    ///
-    /// A set built for a session that has since closed is dropped unpublished, because
-    /// its adapters hold that session's keys.
+    /// A set built for a session that has since closed is dropped unpublished, because its
+    /// adapters hold that session's keys.
     pub(crate) async fn rebuild_adapters(&self) -> Result<(), CoreError> {
         let plan = self.build_plan().await?;
         self.inner.chains.queued.lock().replace(plan);
@@ -312,8 +281,8 @@ impl WalletEngine {
             .as_ref()
             .filter(|session| plan.session.ptr_eq(&Arc::downgrade(session)))
             .ok_or(CoreError::Locked)?;
-        // The set goes out before the heights and loops that describe it, so anything
-        // reacting to their state finds the adapter.
+        // Publish the set before its heights and loops, so anything reacting to them finds
+        // the adapter.
         let set = Arc::new(set);
         self.inner.chains.adapters.store(Arc::clone(&set));
         self.preload_heights(&plan, &set);
@@ -321,8 +290,6 @@ impl WalletEngine {
         Ok(())
     }
 
-    /// Schedules a debounced rebuild and returns. Several endpoint edits in a row
-    /// cost one rebuild.
     pub fn endpoints_changed(&self) {
         if self.inner.chains.is_debounce_pending.swap(true, Ordering::SeqCst) {
             return;
@@ -353,8 +320,6 @@ impl WalletEngine {
         });
     }
 
-    /// Preloads each chain's stored height, and logs any requested chain the builder
-    /// neither built nor skipped, since that's a builder bug.
     fn preload_heights(&self, plan: &BuildPlan, set: &AdapterSet) {
         for chain in &plan.request.chains {
             if set.outcome(*chain).is_none() {
@@ -393,8 +358,6 @@ impl WalletEngine {
         })
     }
 
-    /// Starts one sync loop per built chain of `set` under a fresh supervision token,
-    /// canceling the previous token and its loops.
     fn start_sync_tasks(
         &self,
         set: &AdapterSet,
@@ -459,7 +422,6 @@ mod tests {
         passes.finished(None);
         assert_eq!(passes.count(), 2);
         assert_eq!(passes.last_failure(), None, "a pass that succeeds clears the failure");
-        // Already past, so this returns without a notification.
         passes.wait_past(1).await;
     }
 }

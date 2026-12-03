@@ -1,50 +1,40 @@
-//! An account's signature history is read by a forward walk over new signatures and a
-//! backfill over old ones. Each gets the full page budget, so a one-page forward check
-//! can't starve the backfill.
+//! A forward walk reads new signatures and a backfill reads old ones. Each phase gets the
+//! full page budget, so a one-page forward check can't starve the backfill.
 //!
 //! A cursor moves only past rows that became records, and `newest` moves only once the
-//! forward walk has caught up, so no gap opens between passes.
+//! forward walk catches up, so no gap opens between passes.
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::SolanaConfig;
 use crate::rpc::SignatureRow;
 
-/// Where one account's walks resume.
+/// Stored in the scan cursor, so the field names are a disk format.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SignatureCursor {
-    /// The newest signature already recorded. A forward walk stops when it reaches it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) newest: Option<String>,
-    /// Where a forward walk that ran out of budget picks up, as `before`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) forward_before: Option<String>,
-    /// The newest signature that unfinished forward walk has seen. It becomes `newest`
-    /// once the walk finishes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) forward_newest: Option<String>,
-    /// Where the backfill continues, as `before`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) backfill_before: Option<String>,
-    /// True once the backfill has reached the account's oldest signature.
     #[serde(rename = "backfillComplete")]
     pub(crate) is_backfill_complete: bool,
 }
 
 impl SignatureCursor {
-    /// True while a forward walk spans passes and `newest` hasn't moved yet.
     const fn is_forward_in_progress(&self) -> bool {
         self.forward_before.is_some()
     }
 
-    /// True once this account's whole history has been read at least once.
     pub(crate) const fn is_complete(&self) -> bool {
         self.is_backfill_complete && !self.is_forward_in_progress()
     }
 }
 
-/// `until` is an exclusive stop signature, applied locally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PageRequest {
     pub(crate) limit: u32,
@@ -59,7 +49,6 @@ enum Phase {
     Done,
 }
 
-/// Where one walk stands, apart from the rows it has found.
 #[derive(Debug, Clone)]
 struct Position {
     cursor: SignatureCursor,
@@ -69,8 +58,6 @@ struct Position {
 }
 
 impl Position {
-    /// An account whose first walk found no history has no `newest`, so its forward
-    /// walk runs with no `until` and covers whatever has arrived since.
     fn new(cursor: SignatureCursor) -> Self {
         let phase = if cursor.newest.is_some() || cursor.is_backfill_complete {
             Phase::Forward
@@ -100,7 +87,6 @@ impl Position {
         }
     }
 
-    /// Moves the anchors past `rows`, newest first.
     fn advance(&mut self, rows: &[SignatureRow]) {
         let newest = rows.first().map(|row| row.signature.clone());
         match self.phase {
@@ -123,18 +109,13 @@ impl Position {
         }
     }
 
-    /// Ends the phase and returns true when a page came back with fewer than `limit`
-    /// rows.
-    ///
-    /// Pass only whole pages. A page the caller cut short still has rows below it.
+    /// Pass only whole pages, since a page the caller cut short still has rows below it.
     fn end_phase_if_short(&mut self, row_count: usize, limit: u32) -> bool {
         if row_count >= limit as usize {
             return false;
         }
         match self.phase {
             Phase::Forward => {
-                // Caught up with `newest`, so everything up to the newest signature
-                // seen is now accounted for.
                 if let Some(found) = self.pending_newest.take() {
                     self.cursor.newest = Some(found);
                 }
@@ -169,16 +150,12 @@ impl Position {
     }
 }
 
-/// One account's walk in progress.
-///
-/// A state machine rather than a loop, so a caller can advance every walk by one page
-/// per batched round trip, and a pass costs as many round trips as its deepest walk.
+/// A state machine rather than a loop, so a caller advances every walk one page per
+/// batched round trip.
 #[derive(Debug, Clone)]
 pub(crate) struct Walk {
-    /// Where this pass started, which [`Walk::finish`] replays the pages from.
     start: SignatureCursor,
     position: Position,
-    /// Pages the current phase has used this pass.
     pages: u32,
     limit: u32,
     budget: u32,
@@ -199,8 +176,6 @@ impl Walk {
         }
     }
 
-    /// The next page to ask for, or `None` when this walk is finished or out of
-    /// budget for this pass.
     pub(crate) fn next_page(&self) -> Option<PageRequest> {
         if self.pages >= self.budget {
             return None;
@@ -208,7 +183,6 @@ impl Walk {
         self.position.request(self.limit)
     }
 
-    /// Takes the answer to the page [`Walk::next_page`] asked for.
     pub(crate) fn accept(&mut self, rows: Vec<SignatureRow>) {
         if self.position.phase == Phase::Done {
             return;
@@ -222,20 +196,13 @@ impl Walk {
         self.found.extend(rows);
     }
 
-    /// The signatures found this pass, newest first.
-    ///
     /// One signature can appear in two walks, so the caller deduplicates across them.
-    /// Pages within one walk never overlap, because each starts below the last one's
-    /// oldest row and the two phases cover disjoint ranges of the history.
     pub(crate) fn rows(&self) -> &[SignatureRow] {
         &self.found
     }
 
-    /// The cursor to persist once the first `recorded` of [`Walk::rows`] have become
-    /// records.
-    ///
-    /// A pass that ran out of time records only some of what it found, so the pages are
-    /// replayed over those rows alone and the walk resumes below the last one recorded.
+    /// Replays the pages over only the first `recorded` rows, so a pass cut short resumes
+    /// below the last one recorded.
     pub(crate) fn finish(self, recorded: usize) -> SignatureCursor {
         let mut position = Position::new(self.start);
         let mut rest = self.found.as_slice();
@@ -259,8 +226,6 @@ impl Walk {
 mod tests {
     use super::*;
 
-    /// A ledger of signatures, newest first, that answers pages the way the
-    /// protocol does.
     struct Ledger {
         rows: Vec<SignatureRow>,
     }
@@ -315,7 +280,6 @@ mod tests {
         (walk.finish(found.len()), found, pages)
     }
 
-    /// A pass that records only the first `recorded` rows it found.
     fn cut_short(
         ledger: &Ledger,
         cursor: SignatureCursor,
@@ -435,8 +399,6 @@ mod tests {
         assert_eq!(bare, r#"{"backfillComplete":false}"#);
     }
 
-    /// A shared budget would spend its only page on the forward walk of a quiet
-    /// address and never reach the backfill, so the history would never fill in.
     #[test]
     fn a_budget_of_one_page_still_advances_the_backfill() {
         let config =
@@ -456,8 +418,6 @@ mod tests {
         assert_eq!(cursor.newest.as_deref(), Some("sig00000"));
     }
 
-    /// A new account's first pass finds nothing, so it has no `newest`, and its forward
-    /// walk asks for everything that has arrived since.
     #[test]
     fn the_walk_of_a_completed_address_with_no_frontier_still_looks_forward() {
         let cursor = SignatureCursor { is_backfill_complete: true, ..SignatureCursor::default() };
@@ -494,8 +454,6 @@ mod tests {
         assert_eq!(seen.len(), 10, "{seen:?}");
     }
 
-    /// A pass that ran out of time recorded some of what it found, and the next
-    /// one picks up below the last row it recorded.
     #[test]
     fn a_pass_cut_short_resumes_below_the_last_recorded_row() {
         let config = config();

@@ -1,10 +1,5 @@
-//! The Simple Ledger Protocol, whose message in a transaction's first output assigns
-//! tokens and mint batons to the outputs after it.
-//!
-//! The wallet doesn't manage tokens, so it reads a message only for the outputs it
-//! names, which a plain spend would burn. Checking that the tokens are valid would take
-//! the whole token graph, so like Electron Cash, the wallet holds back any output a
-//! well-formed message names.
+//! Validating SLP tokens would take the whole token graph, so like Electron Cash, the
+//! wallet holds back any output a well-formed message names.
 
 use bitcoin::Transaction;
 
@@ -26,8 +21,6 @@ const MAX_SEND_OUTPUTS: usize = 19;
 /// Outputs 0 and 1 are the message and the minted tokens, so a baton sits after them.
 const FIRST_BATON_VOUT: u8 = 2;
 
-/// Whether output `vout` of `tx` is one the SLP message in its first output assigns
-/// tokens or a mint baton to.
 pub(crate) fn carries_tokens(tx: &Transaction, vout: u32) -> bool {
     tx.output
         .first()
@@ -35,12 +28,7 @@ pub(crate) fn carries_tokens(tx: &Transaction, vout: u32) -> bool {
         .is_some_and(|vouts| vouts.contains(&vout))
 }
 
-/// The outputs the SLP message `script` assigns tokens or a mint baton to.
-///
-/// `None` means it isn't a well-formed message of token type 1, NFT1 child, or NFT1
-/// group, which by the specification carries no tokens at all.
-///
-/// An output named with a quantity of zero carries nothing and is left out.
+/// By the specification, a malformed message carries no tokens at all.
 fn token_vouts(script: &[u8]) -> Option<Vec<u32>> {
     let chunks = pushes(script)?;
     let [lokad_id, type_field, kind, fields @ ..] = chunks.as_slice() else {
@@ -113,11 +101,9 @@ fn send(fields: &[&[u8]]) -> Option<Vec<u32>> {
     Some(vouts)
 }
 
-/// A field the message may not hold, which makes the whole message carry no tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Malformed;
 
-/// GENESIS and MINT put their tokens on output 1 and the baton where the message says.
 fn minted(quantity: u64, baton: Option<u32>) -> Vec<u32> {
     let mut vouts = Vec::with_capacity(2);
     if quantity > 0 {
@@ -127,7 +113,6 @@ fn minted(quantity: u64, baton: Option<u32>) -> Vec<u32> {
     vouts
 }
 
-/// An empty field means there's no baton.
 fn baton_vout(field: &[u8]) -> Result<Option<u32>, Malformed> {
     match *field {
         [] => Ok(None),
@@ -136,7 +121,6 @@ fn baton_vout(field: &[u8]) -> Result<Option<u32>, Malformed> {
     }
 }
 
-/// An unsigned big-endian integer of `min_bytes` to `max_bytes` bytes.
 fn integer(field: &[u8], min_bytes: usize, max_bytes: usize) -> Option<u64> {
     if field.len() < min_bytes || field.len() > max_bytes {
         return None;
@@ -146,11 +130,8 @@ fn integer(field: &[u8], min_bytes: usize, max_bytes: usize) -> Option<u64> {
     Some(u64::from_be_bytes(bytes))
 }
 
-/// The data pushed after `OP_RETURN`.
-///
-/// The specification admits only the push opcodes `0x01` to `0x4e`, so `OP_0`, the
-/// number opcodes, and anything else invalidate the whole message, as does a script
-/// that ends inside a push.
+/// The specification admits only push opcodes `0x01` to `0x4e`, so `OP_0` and the
+/// number opcodes invalidate the whole message.
 fn pushes(script: &[u8]) -> Option<Vec<&[u8]>> {
     let (&OP_RETURN, mut rest) = script.split_first()? else {
         return None;
@@ -217,8 +198,6 @@ mod tests {
         token_vouts: Vec<u32>,
     }
 
-    /// Every message the SLP unit test suite calls valid parses, and every one it
-    /// refuses, for whatever reason, assigns no tokens.
     #[test]
     fn the_specifications_script_vectors_parse_exactly_when_they_are_valid() {
         let file: Scripts = serde_json::from_str(SCRIPTS).unwrap();
@@ -244,8 +223,6 @@ mod tests {
         assert!(vouts_of("OK: all output amounts 0").is_empty());
     }
 
-    /// Real token transactions of every type, decoded the way the sync pass decodes
-    /// a coin's funding transaction.
     #[test]
     fn mainnet_token_transactions_hold_exactly_their_token_outputs() {
         let file: Transactions = serde_json::from_str(TRANSACTIONS).unwrap();

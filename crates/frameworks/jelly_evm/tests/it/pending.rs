@@ -156,7 +156,7 @@ async fn outstanding_batch_loss(should_restart: bool, is_replaced: bool) {
     );
 
     if is_replaced {
-        // Another wallet holding the same key took both nonces, deep enough to stand.
+        // Another wallet with the same key took both nonces.
         harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(15)));
         harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
     } else {
@@ -286,7 +286,6 @@ async fn a_settled_receipt_explains_the_balance_after_a_restart_and_is_cleared_o
     }));
 }
 
-/// Never makes room for a transaction record, the way a full channel does.
 #[derive(Debug)]
 struct StalledSink;
 
@@ -387,7 +386,6 @@ async fn an_inclusion_a_reorg_removed_is_reported_pending_again_and_then_re_reco
     harness.sync().await.unwrap();
     assert_eq!(harness.records().len(), 1, "reported once");
 
-    // The block it was in is reorganized away.
     harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
     harness.sync().await.unwrap();
     let drained = harness.drain();
@@ -411,8 +409,8 @@ async fn an_inclusion_a_reorg_removed_is_reported_pending_again_and_then_re_reco
     assert_eq!(records[0].height, Some(18_000_002));
 }
 
-/// A node that knows the send, so a pass neither sends it again nor reads its
-/// nonce as taken until the script says so.
+/// The node has the send in its mempool, so a pass neither resends it nor counts its nonce
+/// as taken.
 fn known(harness: &Harness) {
     harness.node.always(Method::GetTransactionByHash, Answer::ok(r#"{"blockNumber":null}"#));
 }
@@ -482,8 +480,6 @@ async fn the_bytes_a_pass_sends_again_survive_a_restart() {
     assert_eq!(sent[0].params, format!("[\"0x{}\"]", hex::encode(signed.raw.as_bytes())));
 }
 
-/// Another wallet holding the same key sent its own transaction at the nonce this
-/// wallet's send took.
 #[tokio::test]
 async fn a_send_whose_nonce_another_transaction_took_is_replaced_once_that_is_deep() {
     let harness = Harness::sent().await;
@@ -492,8 +488,7 @@ async fn a_send_whose_nonce_another_transaction_took_is_replaced_once_that_is_de
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
     known(&harness);
 
-    // The other transaction is mined, but not yet as deep as the confirmation
-    // target, so the nonce at depth still says twelve.
+    // The nonce at depth still says twelve, because the other transaction isn't deep yet.
     harness.node.on(Method::GetTransactionCount, Answer::ok(&quantity(12)));
     harness.node.on(Method::GetTransactionCount, Answer::ok(&quantity(13)));
     harness.sync().await.unwrap();
@@ -554,10 +549,6 @@ async fn a_recheck_no_node_answers_leaves_the_send_as_it_was() {
     assert!(harness.node.calls_to(Method::SendRawTransaction).is_empty());
 }
 
-/// Another wallet's send spent a coin at the nonce this wallet's send held.
-///
-/// While that nonce could still go either way, the drop waits. Once it's taken for good, the
-/// drop is recorded as the other wallet's payment.
 #[tokio::test]
 async fn a_balance_another_wallet_spent_at_a_held_nonce_is_judged_once_the_send_is_replaced() {
     let harness = Harness::sent().await;

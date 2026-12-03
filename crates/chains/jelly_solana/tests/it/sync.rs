@@ -112,8 +112,6 @@ mod balances {
         )));
     }
 
-    /// Anyone can fund an owner's uncreated associated token address with lamports,
-    /// which leaves a system account there that holds no tokens.
     #[tokio::test]
     async fn a_lamport_funded_token_account_address_reads_as_no_tokens() {
         let harness = Harness::new();
@@ -136,8 +134,6 @@ mod balances {
         assert!(harness.balances().contains(&(7, usdc(), Amount::ZERO)));
     }
 
-    /// A classic token account's owner can be reassigned, after which the account
-    /// at the owner's associated address is no longer the owner's to spend from.
     #[tokio::test]
     async fn an_associated_account_reassigned_to_another_owner_holds_none_of_the_owners_tokens() {
         let harness = Harness::new();
@@ -299,9 +295,6 @@ mod records {
         assert!(directions.contains(&TxDirection::Incoming), "{directions:?}");
     }
 
-    /// A node indexes a signature under the account keys its transaction names. A
-    /// transfer into an existing token account names that account and never its
-    /// owner, so only the token account's history lists it.
     #[tokio::test]
     async fn an_incoming_token_transfer_naming_only_the_token_account_is_recorded() {
         let destination = token_account_address(PEER, TokenId::UsdcSpl);
@@ -349,7 +342,6 @@ mod records {
         );
     }
 
-    /// `jsonParsed` renders a memo instruction's `parsed` member as a bare string.
     #[tokio::test]
     async fn a_transaction_carrying_a_memo_is_recorded() {
         let mut transaction: serde_json::Value = serde_json::from_str(TX_NATIVE_TRANSFER).unwrap();
@@ -373,8 +365,6 @@ mod records {
         );
     }
 
-    /// The node answers `null` for metadata lists it didn't record, which is how older
-    /// transactions arrive.
     #[tokio::test]
     async fn a_transaction_whose_metadata_lists_are_null_is_recorded() {
         let mut transaction: serde_json::Value = serde_json::from_str(TX_NATIVE_TRANSFER).unwrap();
@@ -395,11 +385,6 @@ mod records {
         );
     }
 
-    /// A signature listed at the tip can't have been pruned.
-    ///
-    /// A `null` for it means the endpoint that answered hasn't rooted it yet, which
-    /// happens when a load-balanced pool lists the signature on one node and fetches it
-    /// from another.
     #[tokio::test]
     async fn a_transaction_not_yet_served_at_the_tip_is_recorded_once_an_endpoint_serves_it() {
         let mut transaction: serde_json::Value = serde_json::from_str(TX_NATIVE_TRANSFER).unwrap();
@@ -443,9 +428,7 @@ mod records {
     }
 }
 
-/// Recorded mainnet version 1 transactions. Each carries a `transactionConfig`
-/// member, names every account inline, and counts its priority fee in
-/// `meta.fee` as a lamport total.
+/// Recorded mainnet version 1 transactions.
 mod version_one {
     use jelly_core::TxRecord;
 
@@ -454,8 +437,7 @@ mod version_one {
 
     const NATIVE_SENDER: &str = "4k8mxqdkh8sNK2gt8pR5ofjk3zgVV5x5Uf7zNgVkuVGX";
     const NATIVE_RECIPIENT: &str = "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY";
-    /// The token authority of the USDC transfer. It signed the transfer and left
-    /// the fee to [`FEE_PAYER`].
+    /// Signed the USDC transfer and left the fee to [`FEE_PAYER`].
     const USDC_SENDER: &str = "7r39Edt7kKogwCrifgKGm9raJ39XTuthdmGxVXv5gRMW";
     /// The transfer names only this owner's token account.
     const USDC_RECIPIENT: &str = "43DbAvKxhXh1oSxkJSqGosNw3HpBnmsWiak6tB5wpecN";
@@ -464,8 +446,6 @@ mod version_one {
     const FAILED_PAYER: &str = "UpDAs5c2KjEFzoX9xEgjvEWfZdgaXJCLj6b9bea3VgF";
     const FAILED_PEER: &str = "HR8y1evkXdkaFzsJTUVpL54FDMRqgTAyDZKSSB5DSESK";
 
-    /// A node that answers every fetch with `transaction`, over addresses none
-    /// of which has a token account.
     fn serving(transaction: &str) -> Harness {
         let harness = Harness::with(paged());
         harness.node.quiet();
@@ -474,7 +454,6 @@ mod version_one {
         harness
     }
 
-    /// The one record for `address_id`.
     fn only(records: &[TxRecord], address_id: i64) -> &TxRecord {
         let found: Vec<&TxRecord> =
             records.iter().filter(|record| record.address_id == address_id).collect();
@@ -512,8 +491,8 @@ mod version_one {
         assert_eq!(received.counterparty.as_deref(), Some(NATIVE_SENDER));
     }
 
-    /// Two signatures at five thousand lamports each, plus a priority fee of 502
-    /// lamports, all charged to a fee payer that moved no USDC.
+    /// Two signatures at 5,000 lamports each plus a 502-lamport priority fee, all charged to a
+    /// fee payer that moved no USDC.
     #[tokio::test]
     async fn a_usdc_transfer_with_a_separate_fee_payer_reads_for_every_party() {
         assert_eq!(
@@ -574,9 +553,6 @@ mod version_one {
         assert_eq!(paid.height, Some(456_882_036));
     }
 
-    /// A node refuses a transaction newer than the version cap with `-32015`.
-    /// The pass fails on it rather than skip it or read it in a shape it was
-    /// never checked against, and the next pass asks again.
     #[tokio::test]
     async fn a_transaction_newer_than_the_cap_fails_the_pass_and_is_asked_for_again() {
         let newer = TX_V1_NATIVE_TRANSFER.replace(r#""version": 1"#, r#""version": 2"#);
@@ -629,8 +605,6 @@ mod walking {
         assert_eq!(seen.len(), 30, "every signature exactly once: {seen:?}");
     }
 
-    /// A new wallet's first pass finds no history, and what arrives afterward
-    /// must still be walked.
     #[tokio::test]
     async fn an_address_with_no_history_at_its_first_pass_records_what_arrives_later() {
         let harness = Harness::with(paged());
@@ -751,9 +725,6 @@ mod walking {
         );
     }
 
-    /// The instruction that creates an associated token account names its owner,
-    /// so the owner's own walk finds it, and the account's history matters only
-    /// once the owner holds it.
     #[tokio::test]
     async fn a_token_account_the_owner_does_not_hold_is_walked_until_read_and_once_held() {
         let account = token_account_address(OWNER, TokenId::UsdcSpl);
@@ -812,8 +783,6 @@ mod walking {
         assert_eq!(fetched, vec![String::from("new00000")], "only the new signature");
     }
 
-    /// Public endpoints refuse a batch that carries more than one
-    /// `getTransaction`, so every transaction is its own request.
     #[tokio::test]
     async fn every_transaction_is_fetched_in_a_request_of_its_own() {
         let harness = Harness::with(paged());
@@ -904,8 +873,7 @@ mod budget {
     use super::*;
     use crate::common::FakeNode;
 
-    /// Each `getTransaction` takes a second, on the runtime timer and on the
-    /// adapter's clock alike, the way a rate-limited public endpoint answers.
+    /// Takes a second per `getTransaction` on both the runtime timer and the adapter's clock.
     #[derive(Debug)]
     struct SlowTransactions {
         inner: Arc<FakeNode>,
@@ -937,8 +905,6 @@ mod budget {
         }
     }
 
-    /// An adapter over a fixture wallet whose history of `signatures`
-    /// transactions is served one second per fetch.
     fn slow_adapter(signatures: usize) -> (SolanaAdapter, Arc<FakeClock>, Arc<MemoryCursorStore>) {
         let node = FakeNode::new();
         node.quiet();
@@ -1010,8 +976,7 @@ mod budget {
         assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error}");
     }
 
-    /// Holds the first balance read it is asked for until released, so a test can
-    /// look at the node while that pass is part way through.
+    /// Holds the first balance read until released, so a test can inspect a pass midway.
     #[derive(Debug)]
     struct HeldBalances {
         inner: Arc<FakeNode>,

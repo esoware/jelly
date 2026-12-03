@@ -1,18 +1,14 @@
 use bitcoin::block;
 use bitcoin::consensus::deserialize;
 
-/// The header's own fields. A merge-mined header may continue past them.
 const HEADER_BYTES: usize = 80;
 
-/// The version bit a merge-mined header sets when its parent chain's proof of work
-/// follows the eighty bytes, as Namecoin's `AuxPoW` defined it and Dogecoin adopted.
+/// Set when the parent chain's proof of work follows the 80 bytes. Namecoin's `AuxPoW`
+/// defined it and Dogecoin adopted it.
 const AUXPOW_VERSION_BIT: i32 = 1 << 8;
 
-/// The eighty-byte header at the front of `text`.
-///
-/// Anything after it is refused unless the chain is merge-mined and the header's
-/// version says a proof follows. A merge-mined header sent without its proof, as
-/// `ElectrumX` does under a checkpoint, is accepted too.
+/// A bare 80 bytes passes even on a merge-mined chain, since `ElectrumX` drops the proof
+/// under a checkpoint.
 pub(crate) fn header_from_hex(text: &str, is_merge_mined: bool) -> Option<block::Header> {
     let bytes = hex::decode(text.trim()).ok()?;
     let (fields, proof) = bytes.split_at_checked(HEADER_BYTES)?;
@@ -27,8 +23,6 @@ mod tests {
 
     use super::*;
 
-    /// Dogecoin's block 5,000,000 as `ElectrumX` serves it, its eighty bytes followed
-    /// by the Litecoin proof of work that mined it.
     const MERGE_MINED: &str = include_str!("../tests/vectors/auxpow_header.json");
 
     fn merge_mined() -> (String, String) {

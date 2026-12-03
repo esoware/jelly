@@ -197,8 +197,6 @@ async fn the_shipped_schema_enforces_its_checks() {
     );
 }
 
-/// The newer schema uses syntax this build's `SQLite` can't parse, which reads as a damaged
-/// file to anything that parses it.
 #[tokio::test]
 async fn a_database_from_a_newer_build_is_refused_and_left_in_place() {
     let harness = common::harness().await;

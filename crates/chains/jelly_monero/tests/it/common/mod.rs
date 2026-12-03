@@ -1,9 +1,3 @@
-//! No test here opens a socket.
-//!
-//! The tests fake [`MoneroNode`] and run the shipped [`MoneroAdapter`] on top of it, so
-//! scanning, reorganization handling, ring selection, signing, and in-flight follow-up are
-//! all the real code.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io;
@@ -42,32 +36,21 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-/// The endpoint the fake serves its distribution from, so a test can check that a
-/// transaction's whole ring came from that one node.
 pub(crate) const ENDPOINT: &str = "https://node.invalid:18081";
 
-/// How [`ENDPOINT`] appears in a failure.
 fn endpoint_label() -> EndpointLabel {
     EndpointLabel::new("https", "node.invalid", Some(18_081))
 }
 
-/// Blocks in the fake's `RingCT` output distribution, and outputs per block.
 const DISTRIBUTION_BLOCKS: u64 = 8_000;
 const OUTPUTS_PER_BLOCK: u64 = 4;
 
-/// Empty blocks the harness serves after the recorded one.
-///
 /// Decoy selection draws output ages with a median of about a day and a half and
-/// rejects any older than the chain, so a shorter chain runs out of tries before it
-/// fills a ring. The recorded block is near its chain's genesis, so everything above
-/// it is synthetic.
+/// rejects any older than the chain, so a shorter chain can't fill a ring.
 pub(crate) const CHAIN_BLOCKS: u64 = 3_000;
 
-/// Per-weight rates for the unimportant, normal, and elevated tiers, in mainnet's
-/// 1:4:16 ratio.
 pub(crate) const RATES: [u64; 3] = [1, 4, 16];
 
-/// Ring size for CLSAG with Bulletproofs+, fixed by consensus since hardfork 15.
 const RING_LEN: u8 = 16;
 
 #[derive(Debug, Deserialize)]
@@ -87,8 +70,6 @@ pub(crate) fn recorded() -> Recorded {
         .expect("the fixture parses")
 }
 
-/// The spend key of HD account `index` of the all-abandon phrase, at the spec's
-/// default path.
 pub(crate) fn hd_account(index: u32) -> KeyMaterial {
     let path = PathTemplate::parse(SPEC.default_path).path_at(index).expect("the default path");
     test_seed().key_material_at(SPEC.key_kind, &path).expect("an account key")
@@ -98,13 +79,11 @@ pub(crate) fn bytes32(value: &str) -> [u8; 32] {
     hex::decode(value).expect("hex").try_into().expect("32 bytes")
 }
 
-/// The account the fixture's outputs were paid to.
 pub(crate) fn account(recorded: &Recorded) -> MoneroAccount {
     MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&bytes32(&recorded.spend_key)))
         .expect("the fixture's keys are usable")
 }
 
-/// An account no test wallet holds, to pay or to unlock as.
 pub(crate) fn stranger() -> MoneroAccount {
     MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&[0x42; 32])).expect("usable keys")
 }
@@ -131,14 +110,10 @@ pub(crate) fn recorded_height(recorded: &Recorded) -> u64 {
     recorded_block(recorded).block.number() as u64
 }
 
-/// The outputs the fixture's account owns in the fixture's block, found by the
-/// library's own scanner.
 pub(crate) fn scanned(recorded: &Recorded) -> Vec<WalletOutput> {
     owned_in(recorded, recorded_block(recorded), &[])
 }
 
-/// The outputs of `block` the fixture's account owns at its primary address and at
-/// `subaddresses`, found by the library's own scanner.
 pub(crate) fn owned_in(
     recorded: &Recorded,
     block: ScannableBlock,
@@ -158,18 +133,14 @@ pub(crate) fn owned_in(
     scanner.scan(block).expect("the block scans").ignore_additional_timelock()
 }
 
-/// A point nobody holds the key to, for a decoy or a key image the fake serves.
-///
-/// `biased_hash` clears the cofactor, so the result is torsion free and not the
-/// identity, as the library requires of a ring member.
+/// `biased_hash` clears the cofactor, so the point is torsion free and not the
+/// identity, as a ring member must be.
 pub(crate) fn unowned_point(tag: u8, index: u64) -> Point {
     let mut seed = [tag; 32];
     seed[..8].copy_from_slice(&index.to_le_bytes());
     Point::biased_hash(seed)
 }
 
-/// Builds blocks that link to each other, so the adapter's reorganization check has
-/// real hashes to compare.
 #[derive(Debug)]
 pub(crate) struct ChainBuilder {
     previous: [u8; 32],
@@ -181,8 +152,6 @@ impl ChainBuilder {
         Self { previous, blocks: Vec::new() }
     }
 
-    /// Appends a block from a fixture as it stands, adopting its hash as the
-    /// parent of whatever follows.
     #[must_use]
     pub(crate) fn recorded(mut self, block: ScannableBlock) -> Self {
         self.previous = block.block.hash();
@@ -190,8 +159,7 @@ impl ChainBuilder {
         self
     }
 
-    /// Appends `count` blocks with no transactions. `salt` makes two chains at the
-    /// same heights differ.
+    /// `salt` makes two chains at the same heights differ.
     #[must_use]
     pub(crate) fn run(mut self, from: u64, count: u64, salt: u8) -> Self {
         for offset in 0..count {
@@ -200,7 +168,6 @@ impl ChainBuilder {
         self
     }
 
-    /// Appends a block carrying one transaction that spends `key_images`.
     #[must_use]
     pub(crate) fn spending(
         self,
@@ -238,7 +205,6 @@ impl ChainBuilder {
         self.block(height, salt, vec![(txid, transaction)])
     }
 
-    /// Appends a block that mined `signed` as it was broadcast, outputs and all.
     #[must_use]
     pub(crate) fn landed(self, height: u64, salt: u8, signed: &SignedTx) -> Self {
         let transaction = Transaction::<NotPruned>::read(&mut signed.raw.as_bytes())
@@ -290,7 +256,6 @@ impl ChainBuilder {
     }
 }
 
-/// An in-memory monerod.
 #[derive(Debug)]
 pub(crate) struct FakeNode {
     tip: Mutex<u64>,
@@ -303,13 +268,8 @@ pub(crate) struct FakeNode {
     ring_endpoints: Mutex<Vec<String>>,
     broadcast_endpoints: Mutex<Vec<Option<String>>>,
     known_endpoints: Mutex<Vec<Option<String>>>,
-    /// Whether a request naming an endpoint fails to connect, as a node that went down
-    /// does.
     is_named_unreachable: Mutex<bool>,
-    /// Positions the node returns no ring member for, as if a reorganization removed
-    /// those outputs.
     missing_members: Mutex<HashSet<u64>>,
-    /// Ring requests time out until the node has served this many distributions.
     rings_time_out_until: AtomicUsize,
     fee_calls: AtomicUsize,
     distribution_calls: AtomicUsize,
@@ -344,8 +304,6 @@ impl FakeNode {
         }
     }
 
-    /// Replaces the chain the node serves. A height it doesn't hold comes back with no
-    /// block, as a height past the tip does.
     pub(crate) fn serve(&self, blocks: Vec<ScannableBlock>) {
         let mut guard = self.blocks.lock();
         guard.clear();
@@ -358,8 +316,7 @@ impl FakeNode {
         *self.tip.lock() = tip;
     }
 
-    /// Registers an output the wallet owns, so a ring request returns its real key and
-    /// commitment, which the library checks byte for byte.
+    /// The library checks a ring's real member byte for byte.
     pub(crate) fn register_real(&self, output: &WalletOutput) {
         self.real_outputs
             .lock()
@@ -370,7 +327,6 @@ impl FakeNode {
         self.published.lock().clone()
     }
 
-    /// Simulates every mempool forgetting a transaction.
     pub(crate) fn forget(&self, txid: &[u8; 32]) {
         self.known_txids.lock().remove(txid);
     }
@@ -399,18 +355,14 @@ impl FakeNode {
         self.missing_members.lock().insert(position);
     }
 
-    /// Replaces the cumulative `RingCT` output count the node reports at each block.
     pub(crate) fn distribute(&self, outputs_through: impl Fn(u64) -> u64) {
         *self.distribution.lock() = (0..DISTRIBUTION_BLOCKS).map(outputs_through).collect();
     }
 
-    /// Ring requests time out until the node has served `count` distributions, as if
-    /// the node behind each earlier distribution went down.
     pub(crate) fn time_out_rings_until_distribution(&self, count: usize) {
         self.rings_time_out_until.store(count, Ordering::SeqCst);
     }
 
-    /// The failure a request naming an endpoint meets while that node is down.
     fn refuse_named(&self, endpoint: Option<&str>) -> Result<(), MoneroError> {
         if endpoint.is_some() && *self.is_named_unreachable.lock() {
             return Err(MoneroError::Net(NetError::endpoint(
@@ -430,7 +382,6 @@ impl FakeNode {
         self.distribution_calls.load(Ordering::SeqCst)
     }
 
-    /// Blocks sent across all requests, counting a block again each time it's resent.
     pub(crate) fn blocks_served(&self) -> usize {
         self.blocks_served.load(Ordering::SeqCst)
     }
@@ -520,8 +471,6 @@ impl MoneroNode for FakeNode {
     }
 }
 
-/// The adapter under test, watching the fixture account's primary address, and
-/// synced unless built with [`Harness::unsynced`].
 #[derive(Debug)]
 pub(crate) struct Harness {
     pub(crate) node: Arc<FakeNode>,
@@ -537,7 +486,6 @@ pub(crate) struct Harness {
     pub(crate) outputs: Vec<WalletOutput>,
 }
 
-/// The address id the harness watches the primary address under.
 pub(crate) const PRIMARY_ID: i64 = 7;
 
 pub(crate) fn config() -> MoneroConfig {
@@ -552,8 +500,6 @@ pub(crate) fn config() -> MoneroConfig {
     }
 }
 
-/// The recorded block with empty blocks on top. A test adds its own blocks by
-/// continuing the builder.
 pub(crate) fn base_chain(height: u64) -> ChainBuilder {
     ChainBuilder::new([0; 32]).recorded(recorded_block(&recorded())).run(
         height + 1,
@@ -562,7 +508,6 @@ pub(crate) fn base_chain(height: u64) -> ChainBuilder {
     )
 }
 
-/// A payment of `amount` from the primary address the harness watches to `to`.
 pub(crate) fn payment(to: &str, amount: u64) -> TxRequest {
     TxRequestBuilder::new(PRIMARY_ID, to, AssetId::Native(ChainId::Monero), Amount::from(amount))
         .fee(FeeSelection::NORMAL)
@@ -574,7 +519,6 @@ pub(crate) fn watched(id: i64, major: u32, minor: u32, address: &str) -> Watched
 }
 
 impl Harness {
-    /// The recorded block followed by [`CHAIN_BLOCKS`] empty ones, synced.
     pub(crate) async fn new() -> Self {
         Self::with(config()).await
     }
@@ -585,8 +529,6 @@ impl Harness {
         harness
     }
 
-    /// The recorded block followed by [`CHAIN_BLOCKS`] empty ones, with no pass run
-    /// yet.
     pub(crate) async fn unsynced(config: MoneroConfig) -> Self {
         let recorded = recorded();
         let height = recorded_height(&recorded);
@@ -635,7 +577,6 @@ impl Harness {
         }
     }
 
-    /// One pass, with the events it emitted.
     pub(crate) async fn sync(&self) -> (ChainSyncProgress, Vec<WalletEvent>) {
         let events = FakeEventSink::new();
         let deadline = self.clock.deadline_in(Duration::from_secs(30));
@@ -643,7 +584,6 @@ impl Harness {
         (progress, events.drain())
     }
 
-    /// A payment of `amount` from the primary address to itself, or a sweep.
     pub(crate) fn request(&self, amount: Option<u64>) -> TxRequest {
         let builder = TxRequestBuilder::new(
             PRIMARY_ID,
@@ -659,7 +599,6 @@ impl Harness {
         KeyMaterial::new(KeyKind::MoneroSpend, Zeroizing::new(self.spend.to_vec()))
     }
 
-    /// Builds, signs and broadcasts one payment, answering with what it sent.
     pub(crate) async fn send(&self, amount: Option<u64>) -> (UnsignedTx, SignedTx) {
         let unsigned = self.adapter.build_tx(&self.request(amount)).await.expect("it builds");
         let signed = self.adapter.sign_tx(&unsigned, &[self.spend_key()]).expect("it signs");
@@ -667,14 +606,11 @@ impl Harness {
         (unsigned, signed)
     }
 
-    /// The key images this wallet's own outputs derive to.
     pub(crate) fn own_key_images(&self) -> Vec<[u8; 32]> {
         self.outputs.iter().map(|output| self.account.key_image(output)).collect()
     }
 }
 
-/// A second adapter over the harness's node, clock, and cursor store, watching the
-/// primary address of `account`, as an unlock after a lock would build.
 pub(crate) async fn reopen(
     harness: &Harness,
     account: MoneroAccount,
@@ -699,12 +635,10 @@ pub(crate) async fn reopen(
     adapter
 }
 
-/// The value of one detail row, whichever list it came from.
 pub(crate) fn row<'a>(details: &'a [TxDetail], label: &str) -> Option<&'a str> {
     details.iter().find(|detail| detail.label == label).map(|detail| detail.value.as_str())
 }
 
-/// Every balance announced for `address_id`, in the order the events went out.
 pub(crate) fn balances_announced(events: &[WalletEvent], address_id: i64) -> Vec<Amount> {
     events
         .iter()
@@ -721,13 +655,9 @@ pub(crate) fn balances_announced(events: &[WalletEvent], address_id: i64) -> Vec
         .collect()
 }
 
-/// What runs before each block request a [`HookedNode`] serves, given the range asked
-/// for.
 pub(crate) type BlocksHook =
     Box<dyn Fn(&RangeInclusive<u64>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
-/// A [`FakeNode`] whose block requests run a hook first, so a test can slow, hold or
-/// stall one.
 pub(crate) struct HookedNode {
     inner: Arc<FakeNode>,
     before_blocks: BlocksHook,
@@ -791,8 +721,6 @@ impl MoneroNode for HookedNode {
     }
 }
 
-/// An adapter for the fixture account over `node`, restoring from the recorded block
-/// and watching the primary address.
 pub(crate) async fn fixture_adapter(
     node: Arc<dyn MoneroNode>,
     cursors: Arc<dyn CursorStore>,
@@ -814,7 +742,6 @@ pub(crate) async fn fixture_adapter(
     adapter
 }
 
-/// A cursor store that forgets every write.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct NullCursorStore;
 
@@ -863,8 +790,6 @@ pub(crate) fn balance_event_count(events: &[WalletEvent]) -> usize {
     events.iter().filter(|event| matches!(event, WalletEvent::BalanceChanged(_))).count()
 }
 
-/// The positions on the blockchain of every ring member each input of `signed` names,
-/// in input order.
 pub(crate) fn rings_in(signed: &SignedTx) -> Vec<Vec<u64>> {
     let transaction = Transaction::<NotPruned>::read(&mut signed.raw.as_bytes())
         .expect("the signed bytes decode");

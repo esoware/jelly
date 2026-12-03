@@ -18,21 +18,17 @@ use crate::secret_cursor::write_secret;
 
 const TARGET: &str = "jelly::engine::events";
 
-/// Database-backed scan cursors, one per scope and stream.
 type Scans = BTreeMap<(CursorScope, ScanStream), CursorBytes>;
 
-/// Vault-backed scan cursors, one per scope and stream.
 type SecretScans = BTreeMap<(CursorScope, ScanStream), SecretCursor>;
 
-/// A vault-backed cursor with the wallet it was produced under.
 #[derive(Debug)]
 struct SecretCursor {
     wallet_id: i64,
     cursor: CursorBytes,
 }
 
-/// What a failed window keeps for retry. Progress isn't kept, because the next pass
-/// reports it again.
+/// Progress isn't kept, because the next pass reports it again.
 #[derive(Debug, Default)]
 struct Carry {
     events: Vec<WalletEvent>,
@@ -49,9 +45,9 @@ impl Carry {
             && self.secrets.is_empty()
     }
 
-    /// Keeps the newest `capacity` events and balances. Losing an event also drops the
-    /// carried cursors and counts a loss, which refuses the cursors still queued behind
-    /// it, so the next pass rescans from the last committed position.
+    /// Losing an event also drops the carried cursors and counts a loss, which refuses the
+    /// cursors still queued behind it, so the next pass rescans from the last committed
+    /// position.
     fn bounded(mut self, capacity: usize, events: &Events) -> Self {
         let has_lost = drop_oldest(&mut self.events, capacity);
         drop_oldest(&mut self.balances, capacity);
@@ -63,12 +59,9 @@ impl Carry {
         self
     }
 
-    /// Gives up on a window the database refused `attempts` times.
-    ///
-    /// Losing rows counts a loss, which refuses the advances still queued behind them,
-    /// and forgets the reconstructible scans of their addresses so the next pass rescans
-    /// them. Other streams keep their last committed checkpoint for the next pass to
-    /// reconcile.
+    /// Forgets the reconstructible scans of the lost rows' addresses so the next pass
+    /// rescans them. Other streams keep their last committed checkpoint for the next pass
+    /// to reconcile.
     async fn abandon(self, inner: &Inner, attempts: u32) {
         tracing::error!(
             target: TARGET,
@@ -91,7 +84,6 @@ impl Carry {
         }
     }
 
-    /// Every address whose detected transactions this carry still holds.
     fn address_ids(&self) -> Vec<i64> {
         let mut address_ids: Vec<i64> = self
             .events
@@ -111,7 +103,6 @@ impl Carry {
     }
 }
 
-/// Trims `values` to the newest `capacity`, reporting whether anything was lost.
 fn drop_oldest<T>(values: &mut Vec<T>, capacity: usize) -> bool {
     let over = values.len().saturating_sub(capacity);
     if over == 0 {
@@ -121,7 +112,6 @@ fn drop_oldest<T>(values: &mut Vec<T>, capacity: usize) -> bool {
     true
 }
 
-/// Coalesced buffer for one flush window.
 #[derive(Debug, Default)]
 struct Flush {
     balances: BTreeMap<(i64, AssetId), Amount>,
@@ -132,8 +122,7 @@ struct Flush {
 }
 
 impl Flush {
-    /// A window that starts with what the previous one couldn't persist. The carried
-    /// values go in first, so anything newer overwrites them.
+    /// The carried values go in first, so anything newer overwrites them.
     fn carrying(carry: Carry) -> Self {
         let mut flush = Self::default();
         for balance in carry.balances {
@@ -155,8 +144,7 @@ impl Flush {
             && self.secrets.is_empty()
     }
 
-    /// The coalescing kinds keep only the latest value, which for a cursor is the
-    /// furthest. The lossless kinds keep arrival order and every one is delivered.
+    /// Coalescing kinds keep only the latest value, which for a cursor is the furthest.
     fn absorb(&mut self, item: Inbound) {
         let event = match item {
             Inbound::Advance { advance, .. } => {
@@ -187,9 +175,6 @@ impl Flush {
         }
     }
 
-    /// The window's transaction records in arrival order, which is the order the store
-    /// answers in, split at each inclusion a reorganization dropped. The records after the
-    /// last split come back on their own.
     fn txs(&self) -> (Vec<DroppedInclusion>, Vec<TxRecord>) {
         let mut dropped = Vec::new();
         let mut txs = Vec::new();
@@ -219,8 +204,7 @@ impl Flush {
             .collect()
     }
 
-    /// The window's database-backed cursors. Vault-backed ones can't join the `SQLite`
-    /// transaction, so they're written after it.
+    /// Vault cursors can't join the `SQLite` transaction, so they're written after it.
     fn advances(&self) -> Vec<ScanAdvance> {
         self.scans
             .iter()
@@ -228,11 +212,7 @@ impl Flush {
             .collect()
     }
 
-    /// Persists a window before publishing it, so the interface can query the announced
-    /// rows. `SQLite` cursors commit with their rows, and vault cursors commit afterward.
-    ///
-    /// A failed write keeps the durable events for retry without publishing them.
-    /// Progress is published either way.
+    /// Persists before publishing, so the interface can query the announced rows.
     async fn apply(self, inner: &Inner, capacity: usize) -> Carry {
         if self.is_empty() {
             return Carry::default();
@@ -287,11 +267,8 @@ const fn is_dropped_inclusion(confirmation: &TxConfirmation) -> bool {
     confirmation.confirmations == 0
 }
 
-/// An inclusion a reorganization removed, and the window's records that arrived before
-/// it.
-///
-/// A record without a height keeps the one its row holds, so the clear has to land at
-/// its point in arrival order, after the records before it and before the ones after.
+/// A record without a height keeps the one its row holds, so the clear must land at its
+/// point in arrival order.
 #[derive(Debug)]
 struct DroppedInclusion {
     preceding: Vec<TxRecord>,
@@ -322,8 +299,6 @@ fn rebroadcast(
     }
 }
 
-/// Writes the vault cursors of a window whose rows are committed, and hands back the
-/// ones worth retrying.
 async fn write_secrets(inner: &Inner, secrets: SecretScans) -> SecretScans {
     let mut retries = SecretScans::new();
     for ((scope, stream), secret) in secrets {
@@ -350,11 +325,8 @@ async fn write_secrets(inner: &Inner, secrets: SecretScans) -> SecretScans {
     retries
 }
 
-/// Drains the sink, coalesces one window, writes it in one transaction, then
-/// rebroadcasts.
-///
-/// Ends on cancellation or once every sender is gone. The engine holds a sender for its
-/// whole life, so shutdown relies on the cancellation arm.
+/// The engine holds a sender for its whole life, so shutdown relies on the cancellation
+/// arm.
 pub(crate) async fn run(
     weak: Weak<Inner>,
     mut receiver: mpsc::Receiver<Inbound>,
@@ -376,16 +348,14 @@ pub(crate) async fn run(
             if received == 0 {
                 break;
             }
-            // Debounce, but never outlive a cancellation. The window still flushes, and
-            // the next iteration ends the task.
+            // The window still flushes on cancellation, and the next iteration ends the task.
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {}
                 () = sleep(config.event_flush) => {}
             }
         } else {
-            // A window is waiting to be retried. New events may join it, but the retry is
-            // paced so an unusable database isn't hammered.
+            // Pace the retry so an unusable database isn't hammered.
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
@@ -517,8 +487,6 @@ mod tests {
         assert_eq!(flush.lossless.len(), 3);
     }
 
-    /// A record without a height keeps the one its row holds, so a clear that moved past
-    /// the records around it would undo a later record's inclusion or miss an earlier one.
     #[test]
     fn a_dropped_inclusion_cuts_the_window_where_it_arrived() {
         let mut flush = Flush::default();
@@ -608,8 +576,6 @@ mod tests {
         assert_eq!(carry.bounded(8, &events).scans.len(), 1);
     }
 
-    /// One queue, so a window's cursor is the newest one emitted in it and the rows
-    /// emitted before it share the window.
     #[test]
     fn a_window_keeps_one_cursor_per_stream_and_the_newest_of_them() {
         let mut flush = Flush::default();
@@ -626,8 +592,6 @@ mod tests {
         assert!(first.cursor.with_bytes(|bytes| bytes == b"second"));
     }
 
-    /// A window with only a cursor is still worth a transaction, because the cursor is
-    /// durable.
     #[test]
     fn a_window_with_only_a_cursor_is_worth_a_transaction() {
         let mut flush = Flush::default();
@@ -636,8 +600,7 @@ mod tests {
         assert!(!flush.is_empty());
     }
 
-    /// A vault-bound cursor never joins the batch and keeps the wallet it was produced
-    /// under, because a lock and a second unlock can happen before it is written.
+    /// A lock and a second unlock can happen before the cursor is written.
     #[test]
     fn a_secret_cursor_stays_out_of_the_batch_and_keeps_its_wallet() {
         let mut flush = Flush::default();
@@ -763,8 +726,6 @@ mod tests {
         );
     }
 
-    /// A scope read after the loss starts from the committed position, so the pass that
-    /// read it finds the lost rows again and its cursor commits.
     #[tokio::test]
     async fn a_scope_read_after_a_loss_commits_its_cursor_again() {
         let harness = harness().await;

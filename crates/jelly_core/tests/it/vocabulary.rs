@@ -140,8 +140,7 @@ mod declaration {
 mod chains {
     use super::ChainId;
 
-    /// The table lists every chain in declaration order, so a new chain fails to compile
-    /// here until it has a row.
+    /// A new chain fails to compile here until it has a row.
     #[test]
     fn native_decimals_match_each_chains_smallest_unit() {
         let expected = [
@@ -229,8 +228,6 @@ mod coins {
         );
     }
 
-    /// A coin takes its network's name unless it has its own, and a rollup's coin is ether,
-    /// named as it is on Ethereum. The table lists every chain in declaration order.
     #[test]
     fn every_chain_names_its_own_coin() {
         let expected = [

@@ -8,8 +8,6 @@ use crate::health::HealthTracker;
 use crate::pacer::{Pacer, PacerPolicy};
 use crate::pool::Pool;
 
-/// The clock, health tracker, and pacer every pool shares, so all pools agree on time and
-/// on how each endpoint is behaving.
 #[derive(Debug)]
 pub struct NetRuntime {
     clock: Arc<dyn Clock>,
@@ -22,7 +20,6 @@ impl NetRuntime {
         Self::build(clock, PacerPolicy::DEFAULT)
     }
 
-    /// A runtime paced by `pacing`, for tests that build their pools by hand.
     #[cfg(any(test, feature = "test-util"))]
     pub fn with_pacing(clock: Arc<dyn Clock>, pacing: PacerPolicy) -> Arc<Self> {
         Self::build(clock, pacing)
@@ -46,7 +43,6 @@ impl NetRuntime {
         &self.pacer
     }
 
-    /// A pool over `endpoints`. The caller decides what an empty list means for its chain.
     pub fn pool<C: Send + Sync + 'static>(
         self: &Arc<Self>,
         chain: ChainId,

@@ -1,16 +1,8 @@
-//! Decodes the optional `/v1` indexer history, which a plain full node answers
-//! with 404. A history failure doesn't stop balance sync, which uses the `/wallet`
-//! routes.
+//! A token transfer of zero is ignored. Anyone can log one between any two addresses, and a
+//! zero `transferFrom` from a victim to a lookalike address plants the lookalike in its history.
 //!
-//! Non-transfer contracts and tokens we don't carry, unsolicited ones included,
-//! are ignored, and so is a token transfer of zero. Anyone can make a TRC-20
-//! contract log one between any two addresses: a zero `transferFrom` from the
-//! victim to a lookalike of an address it pays plants the lookalike in its
-//! history.
-//!
-//! The TRX a contract call moves comes from the internal transfers the indexer
-//! lists with the transaction. A full node keeps those in a receipt only when
-//! configured to, so we never read them from one.
+//! A full node keeps internal transfers in a receipt only when configured to, so they come from
+//! the indexer.
 
 use std::cmp::Ordering;
 
@@ -31,7 +23,7 @@ const TARGET: &str = "jelly::tron::history";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Page<T> {
-    // A bare `default` would make serde require `T: Default` of every row shape.
+    // A bare `default` would require `T: Default`.
     #[serde(default = "Vec::new")]
     pub(crate) data: Vec<T>,
     #[serde(default)]
@@ -45,25 +37,19 @@ struct PageMeta {
 }
 
 impl<T> Page<T> {
-    /// The cursor for the next page, when there might be one.
     pub(crate) fn fingerprint(&self) -> Option<&str> {
         self.meta.fingerprint.as_deref()
     }
 }
 
-/// An indexer row from any stream, reduced to the txid and time the frontier
-/// tracks.
 pub(crate) trait Row {
     fn txid(&self) -> &str;
     fn timestamp_millis(&self) -> Option<i64>;
 }
 
-/// A row that makes whole records on its own. An internal transfer doesn't,
-/// since it's one step of a larger transaction.
 pub(crate) trait Recorded: Row {
-    /// The block the row says it was mined in. `TronGrid`'s TRC-20 rows say none.
+    /// `TronGrid`'s TRC-20 rows carry none.
     fn height(&self) -> Option<u64>;
-    /// The records before [`place`] puts them in a block.
     fn records(&self, address_id: i64, watched: &str) -> Vec<TxRecordBuilder>;
 }
 
@@ -83,8 +69,6 @@ pub(crate) fn place(
     .build()
 }
 
-/// One row from `/v1/accounts/{address}/transactions`, a whole transaction plus
-/// the resource accounting and internal transfers the indexer adds to it.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct NativeRow {
     #[serde(rename = "txID", default)]
@@ -101,8 +85,6 @@ pub(crate) struct NativeRow {
     net_fee: u64,
     #[serde(default)]
     energy_fee: u64,
-    /// Every transfer made by contracts this transaction called, whoever they
-    /// paid.
     #[serde(default)]
     internal_transactions: Vec<InternalRow>,
 }
@@ -137,17 +119,14 @@ struct NativeValue {
     amount: Option<u128>,
     #[serde(default)]
     contract_address: Option<String>,
-    /// A contract call's calldata, hex.
     #[serde(default)]
     data: Option<String>,
-    /// The TRX a contract call carried to the contract, in sun.
     #[serde(default)]
     call_value: Option<u128>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct NativeRet {
-    /// TRX this transaction actually burned, in sun.
     #[serde(default)]
     fee: u64,
     #[serde(rename = "contractRet", default)]
@@ -155,10 +134,7 @@ struct NativeRet {
 }
 
 impl NativeRow {
-    /// Total TRX burned, in sun.
-    ///
-    /// `ret[0].fee` wins when present, since it covers both bandwidth and energy.
-    /// The flattened fields are the fallback for indexers that omit it.
+    /// `ret[0].fee` covers bandwidth and energy. Some indexers omit it.
     fn fee_sun(&self) -> u128 {
         match self.ret.first() {
             Some(entry) if entry.fee > 0 => u128::from(entry.fee),
@@ -166,8 +142,6 @@ impl NativeRow {
         }
     }
 
-    /// A row with no `contractRet` hasn't executed yet, which isn't the same as
-    /// having failed.
     fn outcome(&self) -> TxOutcome {
         match self.ret.first().and_then(|entry| entry.contract_ret.as_deref()) {
             None => TxOutcome::Unknown,
@@ -176,14 +150,10 @@ impl NativeRow {
         }
     }
 
-    /// The address that signed the transaction and paid its fee.
     pub(crate) fn sender(&self) -> Option<String> {
         self.raw_data.contract.first()?.parameter.value.owner_address.as_deref().and_then(canonical)
     }
 
-    /// The token, recipient, and amount when this transaction calls `transfer`
-    /// with a nonzero amount on a token we carry. A zero transfer is treated as a
-    /// call that moves neither TRX nor a token.
     fn token_transfer(&self) -> Option<(TokenId, String, u128)> {
         let contract = self.raw_data.contract.first()?;
         if Contract::parse(&contract.contract_type)? != Contract::TriggerSmartContract {
@@ -193,22 +163,18 @@ impl NativeRow {
         let token =
             value.contract_address.as_deref().and_then(canonical).and_then(|at| token_at(&at))?;
         let calldata = hex::decode(value.data.as_deref()?).ok()?;
-        // The VM ignores calldata past the two argument words, so a longer call
-        // moves what those words say.
+        // The VM ignores calldata past the two argument words.
         let call = calldata.get(..abi::TRANSFER_CALL_BYTES)?;
         let (recipient, amount) = abi::decode_transfer(call).ok()?;
         (amount > 0).then(|| (token, recipient.to_string(), amount))
     }
 
-    /// The TRC-20 stream reports the token movement without a fee, so the TRX the
-    /// call burned is reported here, on a record with the same asset and txid that
-    /// the store merges with that one.
+    /// Carries the fee the TRC-20 stream's row lacks. The store merges the two by asset and txid.
     fn token_record(&self, address_id: i64, watched: &str) -> Option<TxRecordBuilder> {
         let (token, recipient, amount) = self.token_transfer()?;
         let (direction, counterparty) =
             direction(watched, self.sender().as_deref(), Some(recipient.as_str()))?;
         let outcome = self.outcome();
-        // A failed transaction moved nothing but still cost its sender the fee.
         let moved = if outcome == TxOutcome::Failed { 0 } else { amount };
         let mut record = TxRecord::builder(
             AssetId::Token(token),
@@ -221,25 +187,18 @@ impl NativeRow {
         if let Some(other) = counterparty {
             record = record.counterparty(other);
         }
-        // Only the sender pays, so a fee on an incoming transfer would be wrong
-        // even though the indexer reports one for the transaction.
+        // Only the sender pays the fee the row reports.
         if direction != TxDirection::Incoming {
             record = record.fee(Amount::from_base_units(self.fee_sun()));
         }
         Some(record)
     }
 
-    /// All the TRX the transaction moved for one watched address, netted into one
-    /// record: the transfer itself or what a call carried, plus every internal
-    /// transfer to or from the address.
+    /// Nets all the TRX the transaction moved for `watched` into one record.
     ///
-    /// The store keeps one row per address, asset, and txid, so every stream that
-    /// reports this transaction reports it from here and none can overwrite the
-    /// others with a partial amount.
-    ///
-    /// A failed transaction moved nothing, so its internal transfers are skipped,
-    /// but it still cost the sender the fee. Only the sender pays, and a
-    /// carried-token transfer's fee is already on that token's record.
+    /// The store keeps one row per address, asset, and txid, so every stream reports this
+    /// transaction from here and none overwrites another with a partial amount. A token
+    /// transfer's fee goes on its token record instead.
     pub(crate) fn trx_record(&self, address_id: i64, watched: &str) -> Option<TxRecordBuilder> {
         let contract = self.raw_data.contract.first()?;
         let value = &contract.parameter.value;
@@ -303,8 +262,6 @@ impl Recorded for NativeRow {
         self.block_number
     }
 
-    /// Only TRX and carried-token transfers become records. Staking, delegation,
-    /// votes, and contract calls that move neither aren't transfers.
     fn records(&self, address_id: i64, watched: &str) -> Vec<TxRecordBuilder> {
         self.token_record(address_id, watched)
             .into_iter()
@@ -313,22 +270,17 @@ impl Recorded for NativeRow {
     }
 }
 
-/// Every TRX movement of one transaction for one watched address.
 #[derive(Debug, Default)]
 struct Moved {
     received: u128,
     sent: u128,
     to_self: u128,
-    /// The first other party that paid the address.
     sender: Option<String>,
-    /// The first other party the address paid.
     recipient: Option<String>,
     is_involved: bool,
 }
 
 impl Moved {
-    /// Adds one movement if the address is on either side. `None` if a sum
-    /// overflows `u128`.
     fn add(
         &mut self,
         watched: &str,
@@ -357,10 +309,6 @@ impl Moved {
         Some(())
     }
 
-    /// The net movement. More in than out is incoming and more out than in is
-    /// outgoing, each by the difference. A net of zero keeps its direction when
-    /// only one side had another party. What never left the address, or went out
-    /// and came back, is a self-transfer.
     fn net(&self, watched: &str) -> Option<(TxDirection, u128, Option<String>)> {
         if !self.is_involved {
             return None;
@@ -381,14 +329,9 @@ impl Moved {
     }
 }
 
-/// One row from `/v1/accounts/{address}/internal-transactions`: a transfer a
-/// contract made while a transaction ran.
-///
-/// A native row lists its own call's transfers in the same shape, minus the txid
-/// and time.
+/// A native row lists its call's internal transfers in this shape, minus the txid and time.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct InternalRow {
-    /// The transaction the transfer ran in.
     #[serde(default)]
     tx_id: String,
     #[serde(default)]
@@ -403,18 +346,15 @@ pub(crate) struct InternalRow {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct InternalData {
-    /// The kind of step that made the transfer.
     #[serde(default)]
     note: Option<String>,
-    /// True when the step reverted, so it moved nothing.
     #[serde(default)]
     rejected: bool,
     #[serde(default)]
     call_value: CallValue,
 }
 
-/// What a step moved, keyed by asset. `_` is TRX in sun, and every other key is a
-/// TRC-10 token, which we don't carry.
+/// Keyed by asset. `_` is TRX in sun, and every other key is a TRC-10 token.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 struct CallValue {
     #[serde(rename = "_", default)]
@@ -422,10 +362,6 @@ struct CallValue {
 }
 
 impl InternalRow {
-    /// The TRX this step moved, with its two sides. A rejected step moved
-    /// nothing, and only a call, a contract creation, or a self-destruct pays its
-    /// recipient. The other notes name staking and voting steps a contract took
-    /// for itself.
     fn transfer(&self) -> Option<(Option<String>, Option<String>, u128)> {
         if self.data.rejected || !is_payment(self.data.note.as_deref()) {
             return None;
@@ -436,8 +372,6 @@ impl InternalRow {
         Some((from, to, sun))
     }
 
-    /// Whether this step moved TRX to or from `watched`, which makes its
-    /// transaction worth reading.
     pub(crate) fn pays(&self, watched: &str) -> bool {
         self.transfer().is_some_and(|(from, to, _)| {
             from.as_deref() == Some(watched) || to.as_deref() == Some(watched)
@@ -445,9 +379,9 @@ impl InternalRow {
     }
 }
 
-/// The indexer documents the note as plain text but java-tron writes it hex
-/// encoded, so we read both. A missing note counts as a call, which nearly every
-/// transfer is.
+/// Other notes name staking and voting steps a contract took for itself.
+///
+/// java-tron writes the note hex encoded, though the indexer documents plain text.
 fn is_payment(note: Option<&str>) -> bool {
     let Some(note) = note else {
         return true;
@@ -466,7 +400,6 @@ impl Row for InternalRow {
     }
 }
 
-/// One row from `/v1/accounts/{address}/transactions/trc20`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct TokenRow {
     #[serde(default)]
@@ -479,7 +412,6 @@ pub(crate) struct TokenRow {
     to: Option<String>,
     #[serde(rename = "type", default)]
     event_type: Option<String>,
-    /// A decimal string, because a TRC-20 value can overflow a JSON number.
     #[serde(default)]
     value: Option<String>,
     #[serde(default)]
@@ -488,8 +420,7 @@ pub(crate) struct TokenRow {
     block_number: Option<u64>,
 }
 
-/// Only the contract address is read. The scale comes from the compiled token
-/// table, not the row's `decimals`.
+/// The scale comes from the compiled token table, never the row's `decimals`.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct TokenInfo {
     #[serde(default)]
@@ -497,18 +428,14 @@ struct TokenInfo {
 }
 
 impl TokenRow {
-    /// True unless the row names an event that isn't a transfer.
     fn is_transfer(&self) -> bool {
         self.event_type.as_deref().unwrap_or("Transfer").eq_ignore_ascii_case("Transfer")
     }
 
-    /// The token this row is about, if we carry it.
     fn token(&self) -> Option<TokenId> {
         token_at(&canonical(self.token_info.address.as_deref()?)?)
     }
 
-    /// The amount in base units. A value that doesn't parse is a fault, never
-    /// zero.
     fn amount(&self) -> Option<u128> {
         self.value.as_deref()?.parse::<u128>().ok()
     }
@@ -543,8 +470,6 @@ impl TokenRow {
         if let Some(other) = counterparty {
             record = record.counterparty(other);
         }
-        // This route reports token movement only. The TRX burned is on the
-        // record the native stream reports for the same txid.
         Some(record)
     }
 }
@@ -601,8 +526,6 @@ mod tests {
         serde_json::from_str(body).expect("a token row decodes")
     }
 
-    /// The first record placed in the block the row itself names, as a walk does
-    /// when the row names one.
     fn placed(
         row: &impl Recorded,
         address_id: i64,
@@ -613,8 +536,6 @@ mod tests {
         Some(place(record, row.height(), row.timestamp_millis(), tip_height))
     }
 
-    /// A call from [`TRX_OWNER`] to the USDT contract, with [`TRX_RECIPIENT`] and
-    /// five USDT as its two argument words.
     fn token_call(selector: &str, trailing: &str, contract_ret: &str) -> NativeRow {
         token_call_of(
             selector,
@@ -793,9 +714,6 @@ mod tests {
         );
     }
 
-    /// A third party's `transferFrom(owner, lookalike, 0)` reaches the TRC-20
-    /// stream as the owner sending nothing, and a stranger's transfer of nothing as
-    /// the owner receiving it.
     #[test]
     fn a_token_transfer_of_nothing_is_never_recorded_from_either_stream() {
         for (from, to) in [(TRX_OWNER, TRX_RECIPIENT), (TRX_RECIPIENT, TRX_OWNER)] {

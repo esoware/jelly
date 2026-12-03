@@ -9,7 +9,6 @@ fn main() -> ExitCode {
     }
     match jelly_lib::run() {
         Ok(()) => ExitCode::SUCCESS,
-        // Logged only if startup found the data directory and installed the subscriber.
         Err(error) => {
             tracing::error!(target: "jelly::app", %error, "jelly couldn't run");
             ExitCode::FAILURE
@@ -17,11 +16,10 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs a copy of Jelly without any `WEBVIEW2_*` environment variable and waits for it.
+/// The Windows webview reads `WEBVIEW2_*` variables at startup, so another program could set
+/// them to open a remote debugging port or load another runtime.
 ///
-/// The Windows webview reads those variables at startup, so any program running as the user
-/// could set them to open a remote debugging port into the page or load another browser
-/// runtime. Removing them from this process would take `unsafe`.
+/// Removing them in this process would take `unsafe`, so a clean copy runs instead.
 #[cfg(windows)]
 fn relaunch_without_webview2_overrides() -> Option<ExitCode> {
     use std::env;

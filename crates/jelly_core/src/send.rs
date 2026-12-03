@@ -9,7 +9,6 @@ use crate::fee::FeeSelection;
 use crate::txid::TxId;
 use crate::wire_enum;
 
-/// Decoded preview or fee detail. Labels are sentence case, not wire enum names.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,11 +25,8 @@ impl TxDetail {
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// Why a preview carries a warning.
     pub enum TxWarningKind {
         DustOutput => "dust_output",
-        /// The fee is unusually high: far above the market's rate, or above the chain's
-        /// high-fee limit.
         HighFee => "high_fee",
         DroppedChange => "dropped_change",
         AmbiguousAddress => "ambiguous_address",
@@ -39,15 +35,13 @@ wire_enum! {
         AccountDeletion => "account_deletion",
         RentExemption => "rent_exemption",
         Replacement => "replacement",
-        /// A second transaction that pays the fee of an unconfirmed one.
         ChildPays => "child_pays",
         Estimated => "estimated",
         Other => "other",
     }
 }
 
-/// A warning shown before signing. `message` is displayed verbatim and must use complete,
-/// sentence-case sentences ending in periods.
+/// `message` is shown verbatim, so it's copy.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,50 +56,40 @@ impl TxWarning {
     }
 }
 
-/// How much one outgoing transfer moves.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SendAmount {
-    Exact {
-        value: Amount,
-    },
-    /// Everything the address holds of the asset, less the fee when the asset pays it.
+    Exact { value: Amount },
     Max,
 }
 
-/// The user's intent for one outgoing transfer.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TxRequest {
-    /// The addresses the transfer spends from, in the order the user chose them. A UTXO
-    /// chain pools their coins and returns change to the first. Every other chain takes
-    /// exactly one.
+    /// A UTXO chain pools their coins and returns change to the first. Every other chain
+    /// takes exactly one.
     pub from_address_ids: Vec<i64>,
-    /// As the user typed it. The adapter validates it against the chain.
+    /// Unvalidated, as the user typed it.
     pub to: String,
-    /// The XRP destination tag. Every other chain refuses a request that carries one.
+    /// XRP only. Every other chain refuses a request that carries one.
     pub destination_tag: Option<u32>,
     pub comment: Option<String>,
-    /// Deletes the sending account and pays the recipient everything it holds, less the
-    /// deletion fee. Only a chain whose spec allows it takes one, and the amount must be
+    /// Pays the recipient everything less the deletion fee. Needs spec support and
     /// [`SendAmount::Max`].
     pub should_delete_account: bool,
     pub asset: AssetId,
     pub amount: SendAmount,
     pub fee: FeeSelection,
-    /// Used instead of the sending account's next nonce. Only a chain whose spec allows it
-    /// takes one.
+    /// Overrides the next nonce where the spec allows it.
     pub nonce: Option<u64>,
-    /// Calldata as hex, with or without `0x`, sent in place of the generated transfer.
-    /// Only a chain whose spec allows it takes any.
+    /// Hex calldata, `0x` optional, sent in place of the generated transfer where the spec
+    /// allows it.
     pub data: Option<String>,
 }
 
 impl TxRequest {
-    /// The one source of a request that names exactly one, as every chain but a UTXO
-    /// chain needs.
     pub const fn sole_source(&self) -> Option<i64> {
         match *self.from_address_ids.as_slice() {
             [address_id] => Some(address_id),
@@ -114,31 +98,27 @@ impl TxRequest {
     }
 }
 
-/// Decoded transaction for user approval. Only previewed data may be signed. The adapter
-/// supplies canonical `from` and `to` addresses.
+/// Only previewed data may be signed. `from` and `to` are canonical.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TxPreview {
     pub chain: ChainId,
     pub asset: AssetId,
-    /// The sending addresses the transaction moves funds of, in the order the request
-    /// named them. Change, when there is any, returns to the first.
+    /// In request order. Change returns to the first.
     pub from: Vec<String>,
     pub to: String,
-    /// The destination tag the payment carries, on a chain whose payments can carry one.
     pub destination_tag: Option<u32>,
     pub amount: Amount,
     pub fee: Amount,
-    /// What the sender pays besides the fee to open the recipient's token account, in
-    /// the native asset. Only the recipient can reclaim it.
+    /// Native-asset deposit to open the recipient's token account. Only the recipient can
+    /// reclaim it.
     pub rent: Option<Amount>,
     pub details: Vec<TxDetail>,
     pub warnings: Vec<TxWarning>,
 }
 
-/// State carried with an unsigned transaction, opaque to everything but the adapter
-/// that produced it.
+/// Opaque to everything but the adapter that produced it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TxPayload(Vec<u8>);
 
@@ -158,8 +138,8 @@ impl fmt::Debug for TxPayload {
     }
 }
 
-/// Signed wire bytes. After an ambiguous broadcast, resend these exact bytes rather than
-/// building another payment.
+/// After an ambiguous broadcast, resend these exact bytes rather than building another
+/// payment.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RawTx(Vec<u8>);
 
@@ -179,8 +159,6 @@ impl fmt::Debug for RawTx {
     }
 }
 
-/// Unsigned transaction the engine holds and returns to its adapter. It never crosses IPC,
-/// and its chain is recorded only in the preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsignedTx {
     pub preview: TxPreview,
@@ -193,8 +171,6 @@ impl UnsignedTx {
     }
 }
 
-/// Signed bytes and their precomputed transaction ID. The ID supports lookup after an
-/// ambiguous broadcast.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedTx {
     pub raw: RawTx,

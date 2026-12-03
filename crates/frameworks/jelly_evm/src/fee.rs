@@ -7,10 +7,6 @@ use crate::params::EvmParams;
 use crate::rpc::FeeHistory;
 use crate::units;
 
-/// A fee cap and priority fee, in wei per gas.
-///
-/// Validated at construction, because EIP-1559 makes a transaction whose tip
-/// exceeds its fee cap invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FeePair {
     max_fee_per_gas: u128,
@@ -41,13 +37,11 @@ impl FeePair {
         self.max_priority_fee_per_gas
     }
 
-    /// The most this pair can cost at `gas_limit`. The node reserves this much
-    /// until execution, so the balance must cover it and a send-max subtracts it.
+    /// The node requires the balance to cover this, so a send-max subtracts it.
     pub(crate) fn max_cost_wei(self, gas_limit: u64) -> Result<u128, EvmError> {
         units::cost("max fee", self.max_fee_per_gas, gas_limit)
     }
 
-    /// The cost if the base fee doesn't move, at `min(cap, base + tip)` per gas.
     pub(crate) fn expected_cost_wei(
         self,
         gas_limit: u64,
@@ -60,10 +54,8 @@ impl FeePair {
         units::cost("expected fee", per_gas, gas_limit)
     }
 
-    /// The lowest pair a node takes as a replacement for this one.
-    ///
-    /// Geth and its forks require both halves at least 10 percent higher. Rounded
-    /// up, because one wei short is a refusal.
+    /// Geth and its forks require both halves at least 10 percent higher, and one wei
+    /// short is a refusal.
     pub(crate) fn replacement_floor(self) -> Result<Self, EvmError> {
         Self::new(
             units::scale_pct_up("max fee per gas", self.max_fee_per_gas, 110)?,
@@ -71,9 +63,7 @@ impl FeePair {
         )
     }
 
-    /// Raises each half on its own, because a node compares them separately and a
-    /// cap that clears the floor may still carry a low tip. Neither tip is above
-    /// its own cap, so the higher tip is never above the higher cap.
+    /// Neither tip is above its own cap, so the higher tip is never above the higher cap.
     #[must_use]
     pub(crate) fn raised_to(self, floor: Self) -> Self {
         Self {
@@ -89,8 +79,6 @@ impl FeePair {
             && self.max_priority_fee_per_gas >= floor.max_priority_fee_per_gas
     }
 
-    /// The custom fee a user picking this pair and `gas_limit` by hand would have
-    /// sent.
     pub(crate) fn custom(self, gas_limit: u64) -> FeeSelection {
         FeeSelection::Evm {
             gas_limit: Some(gas_limit.to_string()),
@@ -100,12 +88,8 @@ impl FeePair {
     }
 }
 
-/// How one fee level reads the market, after `MetaMask`'s `eth_feeHistory` estimator.
-///
-/// The tip is the median across the sampled blocks of the reward at `percentile`,
-/// scaled by `tip_pct`. The cap is the next block's base fee scaled by
-/// `base_fee_pct`, plus that tip. `MetaMask`'s floors of one to two gwei suit only
-/// Ethereum, so each network's own floor and ceiling bound the tip instead.
+/// After `MetaMask`'s `eth_feeHistory` estimator. Its tip floors of one to two gwei suit
+/// only Ethereum, so each network's own floor and ceiling bound the tip instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LevelTuning {
     level: FeeLevel,
@@ -114,37 +98,23 @@ struct LevelTuning {
     base_fee_pct: u64,
 }
 
-/// In [`FeeLevel::ALL`] order, which is also the order of `eth_feeHistory`'s
-/// reward columns.
-///
-/// The percentiles rise with the level and every column samples the same blocks,
-/// so a faster level never comes out cheaper than a slower one.
+/// In [`FeeLevel::ALL`] order, which is also the order of the reward columns.
 const LEVELS: [LevelTuning; 3] = [
     LevelTuning { level: FeeLevel::Slow, percentile: 10, tip_pct: 94, base_fee_pct: 110 },
     LevelTuning { level: FeeLevel::Normal, percentile: 20, tip_pct: 97, base_fee_pct: 120 },
     LevelTuning { level: FeeLevel::Fast, percentile: 30, tip_pct: 98, base_fee_pct: 125 },
 ];
 
-/// The reward percentiles one `eth_feeHistory` read asks for, one per level.
 pub(crate) const REWARD_PERCENTILES: [u8; 3] =
     [LEVELS[0].percentile, LEVELS[1].percentile, LEVELS[2].percentile];
 
-/// The next block's base fee and the pair each fee level pays, from one
-/// `eth_feeHistory` read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FeeMarket {
     base_fee_per_gas: u128,
-    /// In the order of [`LEVELS`].
     levels: [FeePair; 3],
 }
 
 impl FeeMarket {
-    /// A tip is floored at the network minimum, which on BSC is what gets a
-    /// transaction included, and held under the network's ceiling where it has one.
-    ///
-    /// Tolerates what public nodes really return, such as a missing `reward`
-    /// matrix, zero rows from empty blocks, and a `baseFeePerGas` array without
-    /// the trailing prediction.
     pub(crate) fn from_history(history: &FeeHistory, params: &EvmParams) -> Result<Self, EvmError> {
         let base_fee_per_gas = history.predicted_base_fee()?;
         let mut levels = [FeePair::ZERO; 3];
@@ -175,14 +145,12 @@ impl FeeMarket {
         }
     }
 
-    /// Every level's pair, slowest first.
     pub(crate) fn levels(self) -> impl Iterator<Item = (FeeLevel, FeePair)> {
         FeeLevel::ALL.into_iter().zip(self.levels)
     }
 }
 
-/// The even case adds half the gap to the lower sample rather than halving the
-/// sum, which could overflow.
+/// Adds half the gap instead of halving the sum, which could overflow.
 fn median(values: &[u128]) -> u128 {
     if values.is_empty() {
         return 0;
@@ -197,32 +165,27 @@ fn median(values: &[u128]) -> u128 {
     lower + (upper - lower) / 2
 }
 
-/// Shown in the preview, because a limit set by hand was never checked against the
-/// call and an out-of-gas execution still burns the whole limit.
+/// Shown in the preview, because a hand-set limit was never checked against the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GasSource {
     Estimated,
     UserOverride,
 }
 
-/// The intrinsic gas of a transaction that carries no calldata and runs no code.
 const TRANSFER_GAS: u64 = 21_000;
 
-/// The EIP-7825 per-transaction gas cap, live on Ethereum mainnet since Fusaka.
+/// EIP-7825's per-transaction cap, live on Ethereum since Fusaka.
 const MAX_TX_GAS: u64 = 16_777_216;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GasLimit {
     limit: u64,
-    /// The node's unpadded estimate, or the user's own limit. Unused gas is
-    /// refunded, so this, not the limit, prices the fee to expect.
+    /// Unpadded. Unused gas is refunded, so this, not the limit, prices the expected fee.
     expected: u64,
     source: GasSource,
 }
 
 impl GasLimit {
-    /// EIP-7825 caps one transaction at 2^24 gas, so a limit above it is refused
-    /// here rather than at the node.
     pub(crate) const fn new(limit: u64, source: GasSource) -> Result<Self, EvmError> {
         if limit > MAX_TX_GAS {
             return Err(EvmError::GasAboveCap { gas_limit: limit, cap_gas: MAX_TX_GAS });
@@ -230,9 +193,7 @@ impl GasLimit {
         Ok(Self { limit, expected: limit, source })
     }
 
-    /// An estimate of the 21000 intrinsic gas is a transfer that runs no code and
-    /// always uses exactly that, so it isn't padded. `MetaMask` doesn't pad one
-    /// either.
+    /// A 21000 estimate is a plain transfer, which always uses exactly that.
     pub(crate) fn estimated(estimate: u64, config: &EvmConfig) -> Result<Self, EvmError> {
         let gas = Self::new(estimate, GasSource::Estimated)?;
         let padding_pct = if estimate <= TRANSFER_GAS { 0 } else { config.gas_padding_pct };
@@ -253,11 +214,8 @@ impl GasLimit {
     }
 }
 
-/// What a request pins by hand, read once, so a malformed value is refused before
-/// any of it reaches a node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Overrides {
-    /// The level an automatic half is priced at.
     pub(crate) level: FeeLevel,
     pub(crate) gas_limit: Option<u64>,
     pub(crate) max_fee_per_gas: Option<u128>,
@@ -267,8 +225,6 @@ pub(crate) struct Overrides {
 }
 
 impl Overrides {
-    /// The price of `request` with its nonce and calldata. Another chain's fee
-    /// selection is refused, not ignored.
     pub(crate) fn of(request: &TxRequest) -> Result<Self, EvmError> {
         let calldata = request
             .data
@@ -278,8 +234,6 @@ impl Overrides {
         Ok(Self { nonce: request.nonce, calldata, ..Self::price_of(&request.fee)? })
     }
 
-    /// Reads only the level, the price and the gas limit of `selection`, so a
-    /// replacement can take its nonce and calldata from the send it replaces.
     pub(crate) fn price_of(selection: &FeeSelection) -> Result<Self, EvmError> {
         match *selection {
             FeeSelection::Level { level } => Ok(Self { level, ..Self::AUTOMATIC }),
@@ -308,7 +262,6 @@ impl Overrides {
         }
     }
 
-    /// Nothing pinned, at the normal level.
     pub(crate) const AUTOMATIC: Self = Self {
         level: FeeLevel::Normal,
         gas_limit: None,
@@ -322,9 +275,6 @@ impl Overrides {
         self.max_fee_per_gas.is_some() && self.max_priority_fee_per_gas.is_some()
     }
 
-    /// A half the request leaves automatic is the market's at the request's level,
-    /// raised to `floor` when the build reuses a nonce slot, so an automatic price
-    /// always clears what the slot's other transactions pay.
     pub(crate) fn pair(
         &self,
         automatic: FeePair,
@@ -394,8 +344,6 @@ mod tests {
         assert!(!FeePair::new(112, 12).expect("a pair").clears(floor), "both halves must clear");
     }
 
-    /// Each block answers the tenth, twentieth and thirtieth percentile, and the
-    /// next base fee is twelve gwei.
     const RISING: &str = r#"{
         "baseFeePerGas":["0x2540be400","0x28fa6ae00","0x2cb417800","0x2cb417800"],
         "reward":[
@@ -502,8 +450,6 @@ mod tests {
         );
     }
 
-    /// BSC's base fee is zero, so each level's cap is its tip and the tip is the
-    /// legacy gas price.
     #[test]
     fn a_chain_without_a_base_fee_prices_every_level_as_a_gas_price() {
         let body = r#"{

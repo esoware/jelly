@@ -17,22 +17,11 @@ use crate::error::ElectrumError;
 use crate::frame::{Frame, FrameReader, Message, encode_line, parse_frame};
 use crate::method::Method;
 
-/// Long enough for a batch of transactions off a loaded server, short enough
-/// that a stalled socket is replaced well inside one sync pass.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_CHUNK_BYTES: usize = 65_536;
-/// How many request lines may be queued for the writer before a caller waits.
 const QUEUE_DEPTH: usize = 32;
-/// A batch of transactions is the largest legitimate line a server sends, so anything
-/// past this is treated as hostile.
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
-/// One socket carrying JSON-RPC lines, with a bounded request queue and
-/// per-request replies.
-///
-/// A timeout retires the socket and fails every waiter, so a half-answered connection
-/// is never reused. Dropping it aborts both tasks and closes the stream. `Connection`
-/// handles negotiation and what each answer means.
 pub(crate) struct RpcSocket {
     inner: Arc<Inner>,
     outgoing: mpsc::Sender<Vec<u8>>,
@@ -41,7 +30,6 @@ pub(crate) struct RpcSocket {
 }
 
 impl RpcSocket {
-    /// Spawns the reader and the writer over `socket`.
     pub(crate) fn open(socket: Box<dyn Socket>, endpoint: EndpointLabel) -> Self {
         let (outgoing, queue) = mpsc::channel(QUEUE_DEPTH);
         let (notices, _) = watch::channel(0u64);
@@ -66,13 +54,11 @@ impl RpcSocket {
         self.inner.is_live.load(Ordering::Acquire)
     }
 
-    /// Bumped once per server push on this socket, and once when the socket is
-    /// retired so a waiter wakes and finds [`RpcSocket::is_live`] false.
+    /// Also bumped on retirement, so a waiter wakes and sees the socket is dead.
     pub(crate) fn notices(&self) -> watch::Receiver<u64> {
         self.inner.notices.subscribe()
     }
 
-    /// The unparsed `result` of one call.
     pub(crate) async fn request<P: Serialize + Sync>(
         &self,
         method: Method,
@@ -84,8 +70,6 @@ impl RpcSocket {
         Ok(raws.into_iter().next().expect("a group of one id answers with one result"))
     }
 
-    /// The unparsed `result` of each call in one JSON-RPC batch, in the order
-    /// asked for. Empty input sends nothing.
     pub(crate) async fn batch<P: Serialize + Sync>(
         &self,
         method: Method,
@@ -107,8 +91,8 @@ impl RpcSocket {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Registers the waiter before the line goes out, so a reply can't arrive with
-    /// nowhere to go.
+    /// Registers before sending so no reply arrives with nowhere to go. A timeout retires
+    /// the socket, since a half-answered connection can't be reused.
     async fn dispatch(
         &self,
         method: Method,
@@ -133,20 +117,14 @@ impl RpcSocket {
     }
 }
 
-/// Why the socket stopped serving requests.
 #[derive(Debug, Clone, Copy)]
 enum RetireReason {
-    /// The peer went away, a write failed, or we gave up. In each case nothing in
-    /// flight was answered.
     Gone,
-    /// The server sent a line that isn't JSON-RPC.
     Malformed,
-    /// The server sent an unterminated line past the frame limit.
     Oversize,
 }
 
 impl RetireReason {
-    /// What a request on `method` that was still in flight fails with.
     fn error(self, endpoint: &EndpointLabel, method: Method) -> ElectrumError {
         match self {
             Self::Gone => ElectrumError::closed(endpoint),
@@ -170,8 +148,6 @@ struct Inner {
     endpoint: EndpointLabel,
     is_live: AtomicBool,
     pending: Mutex<Pending>,
-    /// Counts server pushes and the socket's retirement. A push is only a hint
-    /// to ask again, never data to act on.
     notices: watch::Sender<u64>,
 }
 
@@ -183,8 +159,8 @@ impl Inner {
         ids: Vec<u64>,
     ) -> Result<oneshot::Receiver<Answer>, ElectrumError> {
         let mut pending = self.pending.lock();
-        // Read under the lock, so a group is either refused here or drained by
-        // `retire`, which clears the flag before it takes the lock.
+        // `retire` clears the flag before taking the lock, so a group is either refused
+        // here or drained there.
         if !self.is_live.load(Ordering::Acquire) {
             return Err(ElectrumError::closed(&self.endpoint));
         }
@@ -202,8 +178,6 @@ impl Inner {
         let _ = self.pending.lock().take(group_id);
     }
 
-    /// Marks the socket dead and fails every waiter. The stream itself stays open
-    /// until the last handle drops.
     fn retire(&self, reason: RetireReason) {
         if !self.is_live.swap(false, Ordering::AcqRel) {
             return;
@@ -214,7 +188,6 @@ impl Inner {
             let _ = group.reply.send(Err(reason.error(&self.endpoint, group.method)));
         }
         drop(pending);
-        // Wake every notice waiter so it sees the dead socket instead of waiting forever.
         self.notices.send_modify(|count| *count += 1);
     }
 
@@ -227,14 +200,13 @@ impl Inner {
     }
 
     fn deliver_single(&self, message: Message) -> Result<(), RetireReason> {
-        // A line with no id is a server push. Its content is ignored, since the sync
-        // it triggers re-fetches everything it acts on.
+        // A push's content is ignored, since the sync it wakes re-fetches everything.
         let Some(id) = message.id else {
             self.notices.send_modify(|count| *count += 1);
             return Ok(());
         };
         let mut pending = self.pending.lock();
-        // An answer that arrived after its caller gave up.
+        // A late answer whose caller gave up.
         let Some(route) = pending.routes.get(&id).copied() else { return Ok(()) };
         pending.apply(&self.endpoint, route, message)
     }
@@ -249,8 +221,7 @@ impl Inner {
         };
         let group = &pending.groups[&route.group_id];
         let (method, requested) = (group.method, group.ids.len());
-        // Fail a short batch now, or its empty slots would wait until the timeout
-        // retired the socket.
+        // Fail a short batch now rather than at the timeout.
         if messages.len() != requested {
             let failure = ElectrumError::BatchLength {
                 endpoint: self.endpoint.clone(),
@@ -327,7 +298,6 @@ impl Pending {
     }
 }
 
-/// The requests that went out in one line, answered together.
 struct Group {
     method: Method,
     ids: Vec<u64>,
@@ -337,7 +307,6 @@ struct Group {
 }
 
 impl Group {
-    /// True once every slot holds an answer.
     fn fill(&mut self, slot: usize, value: Box<RawValue>) -> bool {
         let entry = &mut self.slots[slot];
         if entry.is_none() {
@@ -348,7 +317,6 @@ impl Group {
     }
 }
 
-/// Where the answer to one request id goes.
 #[derive(Debug, Clone, Copy)]
 struct Route {
     group_id: u64,

@@ -102,7 +102,6 @@ fn valid_addresses_canonicalise_to_themselves() {
         let address = ENTRY.validate_address(case).expect("validate");
         assert_eq!(address.value(), case);
         assert_eq!(address.chain(), ChainId::Solana);
-        // Surrounding whitespace is the caller's paste, not part of the value.
         let padded = format!("  {case}  ");
         assert_eq!(ENTRY.validate_address(&padded).expect("validate").value(), case);
     }
@@ -278,8 +277,7 @@ fn a_password_changes_nothing_about_a_plain_key() {
     assert_eq!(address_of(&imported.material), ADDRESS);
 }
 
-/// Another chain's key or a phrase isn't a Solana key, and naming its chain is the chain
-/// table's job.
+/// Naming another chain's key is the chain table's job, so the entry only refuses it.
 #[test]
 fn keys_in_other_encodings_are_not_recognized() {
     for input in

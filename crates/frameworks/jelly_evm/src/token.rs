@@ -4,11 +4,8 @@ use jelly_core::{AssetId, ChainId, TokenId};
 use crate::error::EvmError;
 use crate::params::EvmParams;
 
-/// A supported token resolved to its contract address.
-///
-/// Symbol and decimals come from the compiled-in registry and never from the
-/// chain, because a contract controls what it reports and wrong decimals corrupt
-/// every amount shown.
+/// Symbol and decimals come from the compiled-in registry, never the chain, because a
+/// contract controls what it reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TokenMeta {
     id: TokenId,
@@ -30,7 +27,6 @@ impl TokenMeta {
     }
 }
 
-/// The tokens one network carries, resolved once per adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TokenTable {
     chain: ChainId,
@@ -49,7 +45,6 @@ impl TokenTable {
         &self.tokens
     }
 
-    /// The contracts a log filter names, so one window covers every token.
     pub(crate) fn contracts(&self) -> Vec<Address> {
         self.tokens.iter().map(|token| token.address).collect()
     }
@@ -58,8 +53,6 @@ impl TokenTable {
         self.tokens.iter().copied().find(|token| token.address == address)
     }
 
-    /// `None` for this network's native asset, and a refusal for an asset of another
-    /// network.
     pub(crate) fn of_asset(&self, asset: AssetId) -> Result<Option<TokenMeta>, EvmError> {
         let foreign = || EvmError::ForeignAsset { asset, chain: self.chain };
         match asset {

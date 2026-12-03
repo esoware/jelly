@@ -190,8 +190,7 @@ async fn an_expired_send_reports_that_it_was_charged_no_fee() {
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
     let expired = sink.records().into_iter().find(|record| record.txid == signed.txid).unwrap();
     assert_eq!(expired.outcome, TxOutcome::Failed);
-    // The engine stored the broadcast row with the preview's fee, and the store keeps a
-    // stored fee whenever a later record carries none.
+    // The store keeps the preview's fee when a later record carries none.
     assert_eq!(
         expired.fee,
         Some(Amount::ZERO),

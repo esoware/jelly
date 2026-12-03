@@ -21,7 +21,6 @@ pub(crate) const fn rotate(_: &NetError) -> Outcome {
     Outcome::Rotate
 }
 
-/// A loopback server that hands every connection to `serve`, until its handle is aborted.
 pub(crate) async fn loopback_server<F, Fut>(serve: F) -> io::Result<(SocketAddr, JoinHandle<()>)>
 where
     F: Fn(TcpStream) -> Fut + Send + 'static,
@@ -39,14 +38,11 @@ where
     Ok((address, server))
 }
 
-/// Stands in for whatever a chain talks through. It carries the canonical URL
-/// so a test can assert which endpoint answered.
 #[derive(Debug)]
 pub(crate) struct FakeConnection {
     pub(crate) url: String,
 }
 
-/// A connector with no sockets behind it, set up through its public fields.
 #[derive(Debug)]
 pub(crate) struct FakeConnector {
     pub(crate) clock: Arc<FakeClock>,
@@ -54,10 +50,7 @@ pub(crate) struct FakeConnector {
     pub(crate) identity_checks: Mutex<Vec<String>>,
     pub(crate) refused_urls: Mutex<Vec<String>>,
     pub(crate) wrong_network_urls: Mutex<Vec<String>>,
-    /// How far the fake clock moves during each connect, so a test can spend part of an
-    /// attempt's budget on the dial.
     pub(crate) advance_on_connect: Mutex<Duration>,
-    /// Endpoints whose identity check never answers.
     pub(crate) silent_identity_urls: Mutex<Vec<String>>,
 }
 
@@ -120,8 +113,6 @@ impl Harness {
         self.runtime.health()
     }
 
-    /// Another pool over the same runtime and connector, so it shares this one's clock,
-    /// health, and pacing.
     pub(crate) fn pool_over(&self, endpoints: Vec<Endpoint>) -> Pool<FakeConnection> {
         self.runtime.pool(
             ChainId::Ethereum,
@@ -132,13 +123,10 @@ impl Harness {
     }
 }
 
-/// An Ethereum JSON-RPC endpoint, which most of these tests want.
 pub(crate) fn endpoint(url: &str) -> Result<Endpoint, NetError> {
     Endpoint::parse(ChainId::Ethereum, Transport::HttpJsonrpc, url)
 }
 
-/// A pool over `urls`, on a clock only a test moves and with pacing switched
-/// off so the walk is the only thing under test.
 pub(crate) fn harness(urls: &[&str]) -> Harness {
     harness_with(urls, PacerPolicy::UNTHROTTLED)
 }

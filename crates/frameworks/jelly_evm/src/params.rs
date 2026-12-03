@@ -2,56 +2,36 @@ use std::time::Duration;
 
 use jelly_core::{AssetId, ChainId, TokenId};
 
-/// What one EIP-155 network varies by, declared as a `const` in its chain crate.
-///
-/// Keys, addresses and the transaction format are the same on every network.
 #[derive(Debug, Clone, Copy)]
 pub struct EvmParams {
     pub chain: ChainId,
-    /// Signed into every transaction to prevent cross-chain replay, and checked
-    /// against `eth_chainId` before an endpoint serves its first request.
     pub chain_id: u64,
-    /// Budget for one JSON-RPC or history request.
     pub request_timeout: Duration,
-    /// Token metadata comes from this compiled-in list, never the chain.
     pub tokens: &'static [TokenId],
-    /// The token standard as a person reads it, for the preview.
     pub token_standard: &'static str,
     pub block_millis: u64,
-    /// The least time between two push-driven wakes, which collapses a burst of
-    /// `newHeads` pushes into one pass.
+    /// Least time between two passes woken by `newHeads`.
     pub watch_floor: Duration,
-    /// Blocks sampled by `eth_feeHistory`.
     pub fee_history_blocks: u64,
-    /// Floor for an automatic `maxPriorityFeePerGas`.
     pub min_priority_fee_wei: u128,
-    /// Ceiling for an automatic `maxPriorityFeePerGas`, where a few senders'
-    /// generous tips would otherwise lift the median far above what the network's
-    /// own fee oracle suggests.
+    /// For a network where a few large tips lift the sampled median far above the
+    /// node's fee oracle.
     pub max_priority_fee_wei: Option<u128>,
-    /// Confirmations after which a tracked send stops being watched, and at which a
-    /// nonce some other transaction took counts as taken for good.
+    /// Depth at which a tracked send stops being watched and a nonce another
+    /// transaction took counts as final.
     pub confirmations_target: u32,
-    /// The widest `eth_getLogs` window, and the width the adapter starts at.
-    ///
-    /// The window halves when an endpoint says the range is too wide and doubles
-    /// back after a clean window. It never grows past this, because rediscovering
-    /// a width no endpoint serves costs a refused request every pass.
+    /// The widest `eth_getLogs` window and the one the adapter starts at.
     pub log_window_blocks: u64,
-    /// The earliest block that can hold a `Transfer` of any supported contract, so
-    /// the backfill stops there instead of at genesis.
     pub backfill_floor: u64,
-    /// The node logs every native transfer, as Bor does from its system token
-    /// contract, so the log walk finds native history without an indexer.
+    /// The node logs native transfers, as Bor does, so the log walk finds native
+    /// history without an indexer.
     pub has_native_transfer_logs: bool,
-    /// The OP Stack charges for posting a transaction's data to Ethereum on top
-    /// of its gas. Its `GasPriceOracle` predeploy quotes the charge and each
-    /// receipt reports it as `l1Fee`. Arbitrum folds the same cost into gas, so it
-    /// doesn't set this.
+    /// The OP Stack charges an L1 data fee on top of gas. Its `GasPriceOracle`
+    /// predeploy quotes it and receipts report it as `l1Fee`. Arbitrum folds the
+    /// same cost into gas.
     pub has_l1_data_fee: bool,
-    /// The shipped history service answers without a key, as Routescan's does, so
-    /// it's read whether or not an Etherscan key is saved, and that key is never
-    /// sent to it.
+    /// The shipped history service, such as Routescan, needs no key. The adapter never
+    /// sends it the saved Etherscan key.
     pub has_keyless_history: bool,
 }
 
@@ -64,16 +44,10 @@ impl EvmParams {
         self.chain.coin().symbol()
     }
 
-    /// Each forward pass re-reads this many blocks behind its frontier to catch
-    /// reorged transfers. The overlap widens an existing request, and records
-    /// overwrite by txid.
     pub fn rescan_overlap_blocks(&self) -> u64 {
         u64::from(self.confirmations_target)
     }
 
-    /// Blocks a history service may trail the node by, two minutes on every
-    /// network. A complete indexed read claims no coverage closer to the tip than
-    /// this, so the next read still asks for rows the service indexes late.
     pub const fn indexer_lag_blocks(&self) -> u64 {
         (INDEXER_LAG_SECS * 1_000).div_ceil(self.block_millis)
     }

@@ -1,5 +1,5 @@
-//! The chain table names a key's chain by asking every entry to recognize it, so each
-//! entry must recognize exactly the keys of its own version byte.
+//! The chain table asks every entry to recognize a key, so each entry must recognize
+//! exactly the keys of its own version byte.
 
 use jelly_core::{ChainEntry, ChainId};
 use jelly_keypair::test_util::BIP84_WIF;
@@ -30,8 +30,6 @@ fn a_wif_imports_into_every_chain_its_version_byte_names() {
     }
 }
 
-/// A chain that refuses a key leaves it unnamed, so the table can name the chain it
-/// belongs to.
 #[test]
 fn a_key_another_chain_owns_is_named_by_that_chain() {
     for (input, owner, name) in [

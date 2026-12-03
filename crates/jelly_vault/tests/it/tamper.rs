@@ -8,7 +8,6 @@ use serde_json::Value;
 
 use crate::common::{WALLET_ID, blob, filled};
 
-/// A named edit to one field of the file on disk.
 type Mutation = (&'static str, fn(&mut Forge));
 
 #[test]
@@ -35,7 +34,6 @@ fn tampering_with_any_field_never_reads_as_a_wrong_password() {
         let mut forge = fixture.forge();
         mutate(&mut forge);
         forge.write();
-        // A mutation that happened to be a no-op would make the case vacuous.
         assert_ne!(fixture.read_file(), untouched, "{name} did not change");
 
         match fixture.unlock() {
@@ -81,9 +79,8 @@ fn an_attacker_holding_the_master_key_still_needs_the_password() {
     forge.restamp(&master);
     forge.write();
 
-    // The header verifies now, so the refusal comes from the password factor alone.
-    // Neither password opens it, because the donor's commitment was derived under a
-    // different master key and wallet id.
+    // The header verifies, so the refusal comes from the donor's commitment, derived under
+    // another master key and wallet id.
     assert!(matches!(fixture.unlock(), Err(VaultError::WrongPassword)));
     assert!(matches!(
         fixture.vault().unlock(&password("a different password")),

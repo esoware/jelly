@@ -39,7 +39,6 @@ fn a_history_service_with_no_key_is_refused_at_construction() {
     assert!(rendered.contains("chain_id: 1"), "{rendered}");
 }
 
-/// A harness whose history service serves the recorded pages.
 async fn indexed() -> Harness {
     let history = FakeHistory::new();
     history.serve(&fixture("etherscan.json", "txlist"), &fixture("etherscan.json", "tokentx"));
@@ -132,10 +131,7 @@ async fn a_truncated_indexed_read_resumes_where_its_shortest_list_stopped() {
 
     harness.sync().await.unwrap();
     let cursor = harness.stored_cursor().await;
-    // The internal list is untruncated and empty, so the native and token lists
-    // decide. Native rows reach 18_000_005 and token rows only 18_000_002, and the
-    // pass claims one block below the lower of the two, because that block may be
-    // only partly returned.
+    // Token rows reach only 18_000_002, and a truncated read stops a block below that.
     assert_eq!(cursor.get("forwardTo").and_then(Value::as_u64), Some(18_000_001));
     assert_eq!(
         cursor.get("backfillFrom").and_then(Value::as_u64),
@@ -163,7 +159,6 @@ async fn an_indexed_pass_that_reported_a_native_row_makes_no_balance_delta() {
     harness.sync().await.unwrap();
     harness.drain();
 
-    // The balance moves and the indexer explains it.
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH))));
     harness.sync().await.unwrap();
     let records = harness.records();
@@ -197,8 +192,6 @@ async fn a_second_indexed_pass_resumes_at_the_frontier_rather_than_the_floor() {
     harness.sync().await.unwrap();
     let after = history.reads();
     assert_eq!(after.len(), before + 2);
-    // Coverage stops short of the tip by the service's allowed lag, and the next read
-    // starts one reorg depth below that, since rows in those blocks can still change.
     let resume = TIP - ETHEREUM.indexer_lag_blocks() - ETHEREUM.rescan_overlap_blocks();
     assert!(
         after.iter().skip(before).all(|(_, start)| *start == resume),
@@ -206,14 +199,11 @@ async fn a_second_indexed_pass_resumes_at_the_frontier_rather_than_the_floor() {
     );
 }
 
-/// BSC moved to 0.45-second blocks at block 75,140,593 on 14 January 2026 and passed
-/// block 99,999,999 in May 2026.
+/// BSC passed block 99,999,999 in May 2026.
 const BSC_HEIGHT_IN_2026: u64 = 120_000_000;
 
 const EMPTY_PAGE: &str = r#"{"status":"0","message":"No transactions found","result":[]}"#;
 
-/// A history service on a loopback port, which answers each request with the body
-/// for the `page` it names, or with an empty page.
 async fn history_service(pages: Vec<String>) -> LoopbackHttp {
     LoopbackHttp::start(move |request| {
         let page = page_of(request_line(request));
@@ -228,12 +218,10 @@ fn request_line(request: &ServedRequest) -> &str {
     request.head.lines().next().expect("a request has a request line")
 }
 
-/// Every request line the service read, in order.
 fn request_lines(service: &LoopbackHttp) -> Vec<String> {
     service.requests().iter().map(|request| request_line(request).to_owned()).collect()
 }
 
-/// The 1-based `page` a request line asks for.
 fn page_of(line: &str) -> usize {
     line.split(['?', '&', ' '])
         .find_map(|pair| pair.strip_prefix("page="))
@@ -241,7 +229,6 @@ fn page_of(line: &str) -> usize {
         .expect("every history request names its page")
 }
 
-/// One `tokentx` row of `value` at `block`.
 fn token_row(block: u64, hash: B256, contract: &str, value: &str) -> Value {
     serde_json::json!({
         "blockNumber": block.to_string(),
@@ -257,8 +244,6 @@ fn token_row(block: u64, hash: B256, contract: &str, value: &str) -> Value {
     })
 }
 
-/// An address with a thousand token transfers, one of them airdrop spam whose value
-/// doesn't fit in 128 bits.
 #[tokio::test]
 async fn a_full_history_page_with_an_unreadable_row_does_not_end_the_walk() {
     const SPAM: &str = "0x00000000000000000000000000000000DeaDBeef";
@@ -322,8 +307,6 @@ async fn a_bsc_history_read_is_not_capped_below_the_current_height() {
     assert!(!is_capped_below_the_tip, "the read ends below where the chain already is: {line}");
 }
 
-/// Answers native rows at or after the asked block and no later than the block it
-/// has indexed to, as the service does.
 #[derive(Debug)]
 struct Indexer {
     head: Mutex<u64>,
@@ -397,7 +380,7 @@ async fn an_indexer_a_few_seconds_behind_the_node_loses_no_rows() {
     node.always(Method::Call, Answer::ok(&aggregate(&sheets_on(BSC, 1, 0))));
     node.always(Method::GetTransactionCount, Answer::ok(&quantity(0)));
 
-    // Nine seconds of BSC blocks behind the node, which the service often is.
+    // Nine seconds behind the node, as the service often is.
     adapter.sync(clock.deadline_in(Duration::from_secs(60)), &events).await.unwrap();
 
     // The balances don't show it, so only the sweep reads the service again.
@@ -433,8 +416,6 @@ async fn each_watched_address_gets_its_own_native_and_token_reads() {
     assert_eq!(reads.len(), 4, "two addresses, two actions each");
 }
 
-/// A harness on Ethereum whose history service has nothing to say yet, with the
-/// address holding `balance` wei.
 async fn quiet_indexer(balance: u128) -> (Harness, Arc<FakeHistory>) {
     let history = FakeHistory::new();
     let empty = fixture("etherscan.json", "empty");
@@ -446,8 +427,6 @@ async fn quiet_indexer(balance: u128) -> (Harness, Arc<FakeHistory>) {
     (harness, history)
 }
 
-/// A fresh adapter over the harness's node, cursors, clock, and `history`, as the
-/// next session builds it.
 fn restart(harness: &Harness, history: &Arc<FakeHistory>) -> EvmAdapter {
     EvmAdapter::builder(
         ETHEREUM,
@@ -459,7 +438,6 @@ fn restart(harness: &Harness, history: &Arc<FakeHistory>) -> EvmAdapter {
     .build()
 }
 
-/// A `txlist` page holding one coin paid to the owner in `block`.
 fn payment_in(block: u64) -> String {
     serde_json::json!({
         "status": "1",
@@ -538,7 +516,6 @@ async fn a_change_only_an_internal_call_explains_gets_no_delta_and_an_unexplaine
     harness.sync().await.unwrap();
     harness.drain();
 
-    // Contracts pay the address, and only the internal list says so.
     history.serve_internal(&fixture("etherscan.json", "txlistinternal"));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5_800_000_000_000_000_000))));
     harness.sync().await.unwrap();
@@ -549,8 +526,6 @@ async fn a_change_only_an_internal_call_explains_gets_no_delta_and_an_unexplaine
         "an internal transfer accounts for the change, so nothing is guessed at: {explained:?}"
     );
 
-    // Nothing the service reports explains the next change, which waits until
-    // the service could have indexed the block that showed it.
     history.serve_internal(&fixture("etherscan.json", "empty"));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6_800_000_000_000_000_000))));
     harness.sync().await.unwrap();
@@ -567,8 +542,6 @@ async fn a_change_only_an_internal_call_explains_gets_no_delta_and_an_unexplaine
     assert_eq!(delta.amount.base_units(), ETH);
 }
 
-/// A free Etherscan key allows 100,000 requests a day and a pass runs every
-/// block, so a pass that sees no news leaves the service alone.
 #[tokio::test]
 async fn a_pass_that_sees_no_news_does_not_ask_the_history_service() {
     let (harness, history) = quiet_indexer(5 * ETH).await;
@@ -599,8 +572,7 @@ async fn a_coin_or_token_balance_change_is_read_in_the_pass_that_sees_it() {
     }
 }
 
-/// The address's own send moves its nonce, which catches it even when a payment in
-/// exactly offsets what the send cost.
+/// A send moves the nonce even when a payment in exactly offsets what it cost.
 #[tokio::test]
 async fn a_nonce_change_is_read_even_when_no_balance_moved() {
     let (harness, history) = quiet_indexer(5 * ETH).await;
@@ -640,9 +612,6 @@ async fn the_sweep_reads_a_quiet_address_once_its_interval_has_passed() {
     );
 }
 
-/// An address the adapter hasn't read since it was built has no sheet to compare, so
-/// its first pass reads it whatever its balances say. After a restart, that's every
-/// address.
 #[tokio::test]
 async fn a_cold_address_is_read_on_its_first_pass() {
     let both =
@@ -664,8 +633,6 @@ async fn a_cold_address_is_read_on_its_first_pass() {
     assert_eq!(history.reads().len(), 8, "a restart reads every address once");
 }
 
-/// A restart forgets the sheet the last pass saw, but the cursor keeps the
-/// balance it judged, so a payment made while the wallet was closed is still news.
 #[tokio::test]
 async fn a_change_made_while_the_wallet_was_closed_is_news_after_a_restart() {
     let (harness, history) = quiet_indexer(5 * ETH).await;
@@ -683,10 +650,6 @@ async fn a_change_made_while_the_wallet_was_closed_is_news_after_a_restart() {
     assert_eq!(history.reads().len(), before + 2, "so it is asked again");
 }
 
-/// The node shows a payment before the service has indexed it.
-///
-/// The change waits instead of becoming a delta, the next pass reads the address again, and
-/// once the service reports the payment the address goes quiet.
 #[tokio::test]
 async fn a_change_the_service_reports_a_pass_late_is_read_again_and_then_left_alone() {
     let (harness, history) = quiet_indexer(5 * ETH).await;
@@ -710,10 +673,6 @@ async fn a_change_the_service_reports_a_pass_late_is_read_again_and_then_left_al
     assert!(harness.records().is_empty());
 }
 
-/// A solver sent the transaction that moved the owner's tokens, as in a gasless swap.
-///
-/// The `tokentx` row's `from` is the owner but its gas figures are the solver's, and `txlist`
-/// has no row for it because the owner sent nothing.
 #[tokio::test]
 async fn a_token_transfer_someone_else_sent_is_recorded_without_their_fee() {
     let pulled = serde_json::json!({
@@ -754,9 +713,7 @@ async fn a_token_transfer_someone_else_sent_is_recorded_without_their_fee() {
     );
 }
 
-/// The owner's token transfer is its own call to the token contract, so `txlist`
-/// lists it too, moving no coin. The store keeps the token record, which carries the
-/// same fee, and drops the call's.
+/// `txlist` also lists the owner's token transfer, as a call that moves no coin.
 #[tokio::test]
 async fn a_token_transfer_the_owner_sent_carries_its_fee_and_explains_the_coin_it_took() {
     let only_the_send = |key: &str| {
@@ -803,9 +760,6 @@ async fn a_token_transfer_the_owner_sent_carries_its_fee_and_explains_the_coin_i
     );
 }
 
-/// The OP Stack charges an L1 data fee on top of gas, which the service's rows leave
-/// out, so the owner's send is priced by its receipt. No receipt is fetched for a
-/// payment someone else sent.
 #[tokio::test]
 async fn an_op_stack_send_is_priced_by_its_receipt_rather_than_its_gas() {
     let sent = format!("0x{}", "5d".repeat(32));
@@ -879,9 +833,6 @@ async fn an_op_stack_send_is_priced_by_its_receipt_rather_than_its_gas() {
     );
 }
 
-/// Etherscan's free plan stopped covering BNB Smart Chain, but the key still works on
-/// Ethereum, so this adapter reads logs instead, without failing a pass or asking
-/// the service again.
 #[tokio::test]
 async fn a_free_key_on_bnb_smart_chain_falls_back_to_logs_and_stops_asking() {
     let history = FakeHistory::new();
@@ -908,7 +859,6 @@ async fn a_free_key_on_bnb_smart_chain_falls_back_to_logs_and_stops_asking() {
     );
 }
 
-/// No list is capped below the tip, so a call in the newest blocks isn't missed.
 #[tokio::test]
 async fn an_internal_read_names_the_chain_and_the_key_and_no_last_block() {
     let owner: Address = OWNER.parse().unwrap();

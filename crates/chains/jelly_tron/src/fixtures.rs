@@ -19,26 +19,21 @@ pub(crate) fn body(value: &str) -> address::Body {
     address::Body::parse("test", value).expect("a test address")
 }
 
-/// A ten-minute window pinned to a made-up head block.
 pub(crate) fn header() -> Header {
     let tip = BlockRef { number: 85_304_913, block_id: [3u8; 32], timestamp_millis: 1_700_000 };
     Header::from_block(&tip, Duration::from_secs(600)).expect("a header")
 }
 
-/// An account with the given pools, as `getaccountresource` reports it.
 pub(crate) fn resources(free_used: u64, staked_limit: u64, energy_limit: u64) -> Resources {
     serde_json::from_str(&account_resource(free_used, staked_limit, energy_limit))
         .expect("resources decode")
 }
 
-/// The compiled prices, labeled as a node's answer so quotes built on them skip
-/// the compiled-figures warning.
+/// Marked as from the chain so quotes skip the compiled-figures warning.
 pub(crate) fn priced_params() -> ChainParams {
     ChainParams { is_from_chain: true, ..ChainParams::FALLBACK }
 }
 
-/// An unsent TRX send of address `address_id`, whose window closes at a
-/// head-block time of 1,000,000 milliseconds.
 pub(crate) fn tracked(txid: &str, address_id: i64) -> Tracked {
     Tracked {
         txid: txid.to_owned(),
@@ -57,8 +52,6 @@ pub(crate) fn answered(route: Route, body: &str) -> Answered {
     Answered::new(endpoint(), route, body.to_owned())
 }
 
-/// `tests/vectors/contracts.json`, the contract table and selectors pinned against
-/// sources outside this crate.
 pub(crate) fn contracts() -> Value {
     serde_json::from_str(CONTRACTS).expect("the contract vectors parse")
 }

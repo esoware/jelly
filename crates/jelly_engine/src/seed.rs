@@ -15,24 +15,18 @@ use zeroize::Zeroizing;
 use crate::error::blocking;
 use crate::wallet::PassphraseInput;
 
-/// Domain string of the passphrase verifier.
-///
 /// Every existing wallet's verifier was computed under this exact string, so changing it
 /// makes every wallet refuse its own passphrase.
 const VERIFIER_LABEL: &[u8] = b"jelly-engine/v1/passphrase-verifier";
 
-/// Where a new seed wallet's phrase comes from.
 pub(crate) enum SeedSource {
     Generate(PhraseLength),
     Phrase(SecretText),
 }
 
-/// The keys a wallet's seed gives its session at one account index.
 pub(crate) struct SeedKeys {
     pub(crate) seed: Seed,
     pub(crate) account: u32,
-    /// The account key of every chain whose spec needs one to scan. Adapters share these
-    /// until a lock retires them.
     pub(crate) account_keys: BTreeMap<ChainId, Arc<KeyMaterial>>,
 }
 
@@ -52,23 +46,17 @@ impl SeedKeys {
     }
 }
 
-/// What a seed wallet's vault is created with.
 pub(crate) struct SeedSecrets {
     entropy: Zeroizing<Vec<u8>>,
-    /// Only set when the wallet stores its passphrase instead of asking at every unlock.
     passphrase: Option<Zeroizing<String>>,
     verifier: Zeroizing<Vec<u8>>,
 }
 
-/// What a new seed wallet's vault is created with, and the keys its first session opens
-/// with.
 pub(crate) struct NewSeed {
     pub(crate) secrets: SeedSecrets,
     pub(crate) keys: SeedKeys,
 }
 
-/// Produces the phrase to hand out and everything the new wallet needs. It runs on the
-/// blocking pool, because the PBKDF2 seed stretch and the account keys are real work.
 pub(crate) async fn derive_seed(
     source: SeedSource,
     passphrase: PassphraseInput,
@@ -99,8 +87,8 @@ pub(crate) async fn derive_seed(
     .await
 }
 
-/// Creates a seed wallet's vault and fills it in the same blocking pass, so no caller
-/// ever sees it half-populated.
+/// Fills the vault in the same blocking pass that creates it, so no caller sees it
+/// half-populated.
 pub(crate) async fn provision(
     handle: Vault,
     password: VaultPassword,
@@ -120,8 +108,6 @@ pub(crate) async fn provision(
     .await
 }
 
-/// Opens the vault and derives the session's keys in one blocking pass, because the KDF,
-/// the whole-file decryption, and the seed stretch all block.
 pub(crate) async fn unlock_vault_and_keys(
     handle: Vault,
     password: VaultPassword,
@@ -161,18 +147,15 @@ fn open_seed(
     Ok(mnemonic.to_seed(&passphrase_text))
 }
 
-/// A stored passphrase blob as the text it was stored from.
 pub(crate) fn passphrase_text(bytes: &[u8]) -> Result<Zeroizing<String>, CoreError> {
     str::from_utf8(bytes)
         .map(|text| Zeroizing::new(text.to_owned()))
         .map_err(|_| CoreError::internal_without_source("the stored passphrase is not text"))
 }
 
-/// HMAC-SHA256 of a fixed label, keyed by the expanded seed.
-///
-/// BIP-39 can't detect a wrong passphrase, since every passphrase yields a valid seed and
-/// a different wallet. The seed already carries the passphrase, so a tag that verifies
-/// proves the same passphrase was supplied.
+/// BIP-39 can't detect a wrong passphrase, since every passphrase yields a valid seed for
+/// a different wallet. The seed carries the passphrase, so a tag that verifies proves the
+/// same one was supplied.
 fn verifier_tag(seed: &Seed) -> Zeroizing<Vec<u8>> {
     let mut mac = seed
         .with_bytes(|bytes| Hmac::<Sha256>::new_from_slice(bytes))
@@ -181,7 +164,7 @@ fn verifier_tag(seed: &Seed) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(mac.finalize().into_bytes().to_vec())
 }
 
-/// Constant-time verification, through the MAC's own comparison.
+/// `verify_slice` compares in constant time.
 pub(crate) fn is_verifier_match(seed: &Seed, tag: &[u8]) -> bool {
     let mut mac = seed
         .with_bytes(|bytes| Hmac::<Sha256>::new_from_slice(bytes))
@@ -194,8 +177,6 @@ pub(crate) fn is_verifier_match(seed: &Seed, tag: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    /// The tag is an on-disk value, so a change to the label, the MAC, or the seed
-    /// accessor has to fail here first.
     #[test]
     fn the_verifier_tag_is_frozen() {
         let seed = Seed::from_boxed(Box::new([7u8; Seed::LEN]));

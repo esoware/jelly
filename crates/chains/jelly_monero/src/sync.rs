@@ -26,18 +26,12 @@ use crate::watched::Watched;
 
 const TARGET: &str = "jelly::monero::sync";
 
-/// How many times one pass rewinds and retries before it gives up locating a
-/// reorganization and rescans from the wallet birthday.
-///
-/// The first rewind comes from a walk that re-read nothing, so only the ones after
-/// it probe deeper.
+/// The first rewind follows a walk that reread nothing, so only later ones probe
+/// deeper.
 const MAX_REWINDS: u32 = 5;
 
-/// Minimum block advance between two progress events within a pass.
 const PROGRESS_EVERY_BLOCKS: u64 = 200;
 
-/// What one pass borrows from the adapter. Nothing here holds a state guard across
-/// an await.
 pub(crate) struct Pass<'a> {
     pub node: &'a Arc<dyn MoneroNode>,
     pub account: &'a Arc<MoneroAccount>,
@@ -50,16 +44,11 @@ pub(crate) struct Pass<'a> {
     pub watched: &'a Watched,
 }
 
-/// One pass, bounded by the block budget and the deadline.
+/// Scans before following up the sends, so they're judged against the newest chain.
 ///
-/// Blocks are scanned first, so the sends in flight are judged against the newest
-/// view of the chain, and the balance events go out last, so the interface is told
-/// what the pass finished with.
-///
-/// Balances are compared with `announced`, the spendable amount each address id was
-/// last announced with, not with the state the pass started from. An unlock, a
-/// reservation, or a failed pass's receipts can change a balance between passes,
-/// where no comparison within one pass would see it.
+/// Balances are compared with `announced`, not the state the pass started from,
+/// because an unlock, a reservation, or a failed pass can change a balance between
+/// passes.
 pub(crate) async fn run(
     pass: &Pass<'_>,
     announced: &mut BTreeMap<i64, Amount>,
@@ -102,16 +91,8 @@ pub(crate) async fn run(
     Ok(progress_of(synced, tip))
 }
 
-/// Scans forward, rewinding and retrying when a batch disagrees with what was
-/// already scanned.
-///
-/// The first walk reads only blocks not scanned yet, because one whose parent is
-/// the last block scanned proves nothing under it changed. Once a fork shows, each
-/// retry re-reads further back, starting at the configured overlap and doubling,
-/// so a reorganization deeper than the first probe is still located. A fork at the
-/// oldest block remembered, or forks still turning up after [`MAX_REWINDS`], may
-/// reach below anything this wallet remembers, so the scan restarts from the
-/// birthday.
+/// The first walk rereads nothing, because a block whose parent is the last block
+/// scanned proves nothing under it changed.
 async fn scan_to_tip(pass: &Pass<'_>, tip: u64) -> Result<(), MoneroError> {
     let first_probe = pass.config.reorg_overlap_blocks.clamp(1, REORG_WINDOW);
     let mut overlap = 0;
@@ -137,23 +118,18 @@ async fn scan_to_tip(pass: &Pass<'_>, tip: u64) -> Result<(), MoneroError> {
     }
 }
 
-/// One forward walk. `Some(height)` is a fork located at that height, and nothing
-/// from the batch that disagreed has been applied.
-///
-/// The batch prefetched ahead of the scan lives in a [`JoinSet`], so an error, a
-/// fork, or a dropped pass aborts it.
+/// `Some(height)` is a fork at that height, and nothing from the batch that disagreed
+/// was applied.
 async fn scan_forward(pass: &Pass<'_>, tip: u64, overlap: u64) -> Result<Option<u64>, MoneroError> {
     let (restore, next, lookahead, generation) = {
         let guard = pass.state.lock();
         (guard.restore_height(), guard.next_height(), guard.lookahead(), guard.generation())
     };
-    // A tip below the last block scanned means a node that's behind or a chain
-    // that got shorter. Only a block id tells the two apart, so read the node's
-    // own tip block instead of undoing anything on its word.
+    // A tip below the frontier means a lagging node or a shorter chain. Only a block
+    // id tells them apart, so read the node's tip block rather than undo anything on
+    // its word.
     let from = if next > tip.saturating_add(1) { tip } else { next };
-    // The overlap re-reads blocks already scanned, to find how deep a
-    // reorganization goes in the same request that fetches new ones. The budget
-    // counts from the frontier, so the overlap never eats into it.
+    // The budget counts from `next`, so the overlap doesn't eat into it.
     let start = from.saturating_sub(overlap).max(restore);
     if start > tip || pass.deadline.is_expired(pass.clock) {
         return Ok(None);
@@ -176,9 +152,8 @@ async fn scan_forward(pass: &Pass<'_>, tip: u64, overlap: u64) -> Result<Option<
         if blocks.is_empty() {
             break;
         }
-        // The frontier may only move over blocks actually received, so the batch
-        // is measured instead of assumed. Otherwise a node that answers short or
-        // from elsewhere would leave unscanned blocks marked scanned.
+        // Measure the batch rather than assume it. A node that answers short or from
+        // elsewhere would otherwise leave unscanned blocks marked scanned.
         let links = links_of(&blocks, asked_from)?;
         let batch_end = links.last().expect("a batch with blocks has links").height;
         let frontier = batch_end + 1;
@@ -190,9 +165,8 @@ async fn scan_forward(pass: &Pass<'_>, tip: u64, overlap: u64) -> Result<Option<
         if let Some(fork) = diverged {
             return Ok(Some(fork));
         }
-        // Blocks below the frontier were read only to check them. They're already
-        // in the state, and noting one again would forget the blocks remembered
-        // above it.
+        // Overlap blocks are already in the state, and noting one again would forget
+        // the blocks remembered above it.
         blocks.drain(..links.partition_point(|link| link.height < next));
 
         let account = Arc::clone(pass.account);
@@ -227,8 +201,6 @@ async fn scan_forward(pass: &Pass<'_>, tip: u64, overlap: u64) -> Result<Option<
     Ok(None)
 }
 
-/// Fetches one batch in its own task, answering with it and the height it was
-/// asked to start at.
 fn spawn_fetch(
     pass: &Pass<'_>,
     fetching: &mut JoinSet<Result<(Vec<ScannableBlock>, u64), MoneroError>>,
@@ -240,12 +212,11 @@ fn spawn_fetch(
     fetching.spawn(async move { node.blocks(from..=to).await.map(|blocks| (blocks, from)) });
 }
 
-/// A scanner registered with the whole subaddress window. The caller runs it on a
-/// blocking thread, because each subaddress costs a point multiplication.
+/// Each subaddress costs a point multiplication, so callers run this on a blocking
+/// thread.
 ///
-/// Subaddresses have to be registered before a block is scanned, so the window is a
-/// wallet-wide setting instead of following the watch set. An address outside it
-/// was invisible to every block already scanned.
+/// The scanner sees only subaddresses registered before a block, so the window is
+/// wallet-wide instead of following the watch set.
 fn scanner_for(account: &MoneroAccount, lookahead: (u32, u32)) -> Scanner {
     let mut scanner = Scanner::new(account.view_pair().clone());
     let (major, minor) = lookahead;
@@ -259,11 +230,6 @@ fn scanner_for(account: &MoneroAccount, lookahead: (u32, u32)) -> Scanner {
     scanner
 }
 
-/// Scans a batch. The caller runs it on a blocking thread, because scanning is CPU
-/// work.
-///
-/// A block past the hardfork ceiling becomes `ProtocolTooNew`, so the interface can
-/// ask for an update.
 fn scan_blocks(
     mut scanner: Scanner,
     account: &MoneroAccount,
@@ -294,11 +260,8 @@ fn scan_blocks(
     Ok((scanner, scanned))
 }
 
-/// Applies one scanned batch under a short guard and returns the events it owes.
-///
-/// `None` when the scan was reset after the walk read `generation`. The batch was
-/// scanned for a frontier and a window that no longer exist, and applying it would
-/// mark the cleared range scanned.
+/// `None` when the scan was reset since the walk read `generation`. Applying the batch
+/// would mark the cleared range scanned.
 fn apply(
     pass: &Pass<'_>,
     scanned: Vec<Scanned>,
@@ -319,10 +282,6 @@ fn apply(
     Some(records.into_iter().map(WalletEvent::TxDetected).collect())
 }
 
-/// Each watched address whose spendable balance differs from its last announcement.
-///
-/// A subaddress left with no outputs after a reorganization or a rescan announces
-/// zero like any other balance.
 fn balance_changes(
     watched: &Watched,
     announced: &BTreeMap<i64, Amount>,
@@ -339,11 +298,8 @@ fn balance_changes(
     updates
 }
 
-/// One batch as the chain check sees it, refusing anything but the consecutive run
-/// starting at `from` that was asked for.
-///
-/// A shorter run than requested is allowed, because a node may have fewer blocks
-/// than it claimed, and the next batch resumes where this one stopped.
+/// A short run is allowed. A node may have fewer blocks than it claimed, and the next
+/// batch resumes where this one stopped.
 fn links_of(blocks: &[ScannableBlock], from: u64) -> Result<Vec<BlockLink>, MoneroError> {
     let mut links = Vec::with_capacity(blocks.len());
     let mut expected = from;
@@ -362,8 +318,6 @@ fn links_of(blocks: &[ScannableBlock], from: u64) -> Result<Vec<BlockLink>, Mone
     Ok(links)
 }
 
-/// A wallet that has scanned past the tip of a node that's behind claims no more
-/// of the chain than that node has.
 fn progress_of(synced: u64, tip: u64) -> ChainSyncProgress {
     ChainSyncProgress::new(CHAIN).with_heights(Some(synced.min(tip)), Some(tip))
 }
@@ -392,7 +346,6 @@ mod tests {
         assert_eq!(ahead.tip_height(), Some(1_100));
     }
 
-    /// A block whose header names this hardfork version.
     fn block_at_hardfork(version: u8) -> ScannableBlock {
         let header = BlockHeader {
             hardfork_version: version,
@@ -417,8 +370,6 @@ mod tests {
         }
     }
 
-    /// The ceiling the error names is monero-wallet's own, which nothing else
-    /// would notice going stale.
     #[test]
     fn the_scanner_refuses_exactly_the_hardforks_past_the_ceiling() {
         let account = account();

@@ -22,7 +22,6 @@ fn at<'a>(value: &'a Value, pointer: &str) -> &'a Value {
     value.pointer(pointer).unwrap_or_else(|| panic!("the vector has nothing at {pointer}"))
 }
 
-/// The value at `pointer`, as the raw JSON a server would put in `result`.
 pub(crate) fn raw(text: &str, pointer: &str) -> String {
     at(&vector(text), pointer).to_string()
 }
@@ -47,7 +46,6 @@ pub(crate) fn rows(value: &Value, pointer: &str) -> Vec<Value> {
     at(value, pointer).as_array().unwrap_or_else(|| panic!("{pointer} is not an array")).clone()
 }
 
-/// An error object when the case names one, and the verbatim `result` otherwise.
 pub(crate) fn answer_of(case: &Value) -> Answer {
     match case.get("error") {
         Some(error) => Answer::Error {
@@ -62,12 +60,10 @@ pub(crate) fn quoted(body: &str) -> String {
     format!("\"{body}\"")
 }
 
-/// A `server.version` answer for protocol 1.4, so the version gates apply.
 pub(crate) fn old_server_version() -> Answer {
     Answer::Result(r#"["ElectrumX 1.16.0","1.4"]"#.to_owned())
 }
 
-/// How many buckets the recorded histogram decodes into.
 pub(crate) fn histogram_buckets() -> usize {
     rows(&vector(FEE_HISTOGRAM), "/expect").len()
 }
@@ -81,13 +77,10 @@ pub(crate) const fn tx() -> Transaction {
     }
 }
 
-/// The script of `1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa`, whose scripthash the
-/// protocol basics document publishes and history.json records.
 pub(crate) fn script() -> ScriptBuf {
     ScriptBuf::from_hex("76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac").expect("a script")
 }
 
-/// The header the vector file records at position `index`.
 pub(crate) fn header_hex(index: usize) -> String {
     text_at(&vector(BLOCK_HEADER), &format!("/headers/{index}/hex"))
 }

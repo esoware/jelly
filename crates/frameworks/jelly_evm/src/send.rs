@@ -11,37 +11,26 @@ use crate::{preview, units};
 
 const TARGET: &str = "jelly::evm::send";
 
-/// One send resolved against the network, shared by the quote and the build.
 #[derive(Debug, Clone)]
 pub(crate) struct Plan {
     pub(crate) params: &'static EvmParams,
     pub(crate) from: Address,
-    /// The recipient the user named.
     pub(crate) to: Address,
     pub(crate) asset: AssetId,
     pub(crate) token: Option<TokenMeta>,
-    /// The transfer in the asset's base units, already resolved for a send-max.
     pub(crate) amount: Amount,
     pub(crate) should_send_max: bool,
     pub(crate) nonce: u64,
     pub(crate) is_nonce_pinned: bool,
-    /// Absent when a pinned price was resolved against a node that wouldn't serve
-    /// the fee history.
     pub(crate) market: Option<FeeMarket>,
     pub(crate) fee: FeePair,
     pub(crate) gas: GasLimit,
-    /// Calldata that replaces the generated transfer verbatim.
     pub(crate) calldata: Option<Bytes>,
     pub(crate) native_balance_wei: u128,
     pub(crate) token_balance: Option<u128>,
-    /// The fee floor to clear when this build reuses a nonce slot, which makes it a
-    /// replacement.
+    /// The floor to clear when this build reuses a nonce slot.
     pub(crate) replaces: Option<FeePair>,
-    /// A replacement that pays nothing to its own sender, so the transaction it
-    /// replaces never runs.
     pub(crate) is_cancel: bool,
-    /// The oracle's bound on the L1 data fee at the prices it read, and zero on a
-    /// network that has none.
     pub(crate) data_fee_wei: u128,
 }
 
@@ -58,12 +47,6 @@ impl Plan {
         self.expected_fee_wei_at(self.fee)
     }
 
-    /// The unpadded gas estimate at the next base fee plus the tip, never above the
-    /// cap. Without a market there is no base fee to price against, so the worst
-    /// case is the only honest number.
-    ///
-    /// The data fee counts at the oracle's bound, without the headroom the worst
-    /// case holds back.
     fn expected_fee_wei_at(&self, pair: FeePair) -> Result<u128, EvmError> {
         let gas_wei = match self.market {
             Some(market) => pair.expected_cost_wei(self.gas.expected(), market.base_fee_per_gas()),
@@ -74,7 +57,6 @@ impl Plan {
             .ok_or(EvmError::FeeOverflow { field: "expected fee" })
     }
 
-    /// The worst-case fee, plus the amount when the transfer is native.
     pub(crate) fn native_cost_wei(&self) -> Result<u128, EvmError> {
         let fee_wei = self.worst_case_fee_wei()?;
         if self.token.is_some() {
@@ -86,11 +68,8 @@ impl Plan {
             .ok_or(EvmError::FeeOverflow { field: "total cost" })
     }
 
-    /// Prices the plan at its expected fee. The worst case is in the preview, and a
-    /// send-max's amount is what's left after it.
-    ///
-    /// Each level is priced at this plan's gas and raised to the slot's floor as the
-    /// level itself would be, so picking one costs what its row says.
+    /// Each level is raised to the slot's floor as a build at that level would be, so
+    /// picking one costs what its row says.
     pub(crate) fn quote(&self) -> Result<FeeQuote, EvmError> {
         let mut levels = Vec::new();
         if let Some(market) = self.market {
@@ -112,9 +91,6 @@ impl Plan {
     }
 }
 
-/// A native send-max is the balance minus the worst-case fee the node reserves.
-/// A token send-max is the whole token balance, because gas comes from the native
-/// balance.
 pub(crate) fn send_max_amount(
     asset: AssetId,
     native_balance_wei: u128,
@@ -137,12 +113,11 @@ pub(crate) fn send_max_amount(
     }
 }
 
-/// Percent of the oracle's bound a send holds back for the L1 data fee. The L1
-/// prices the bound was read at can rise before the transaction lands.
+/// L1 prices can rise between the oracle read and inclusion.
 const DATA_FEE_HEADROOM_PCT: u64 = 200;
 
-/// What the balance must cover before execution. An OP Stack node refuses a
-/// transaction whose sender can't pay the gas and the data fee together.
+/// An OP Stack node refuses a transaction whose sender can't pay the gas and the data
+/// fee together.
 fn reserved_wei(fee: FeePair, gas_limit: u64, data_fee_wei: u128) -> Result<u128, EvmError> {
     let data_wei = units::scale_pct("L1 data fee", data_fee_wei, DATA_FEE_HEADROOM_PCT)?;
     fee.max_cost_wei(gas_limit)?
@@ -161,8 +136,6 @@ pub(crate) fn build(plan: &Plan, tokens: &TokenTable) -> Result<UnsignedTx, EvmE
     Ok(UnsignedTx { preview, payload: built.encode() })
 }
 
-/// Gas is owed in the native coin, so a token send the token balance covers can
-/// still fail on the fee. The refusal names the asset that is short.
 fn check_funding(plan: &Plan, worst_case_fee_wei: u128) -> Result<(), EvmError> {
     if plan.token.is_some() {
         let held = plan.token_balance.expect("a token send reads its token balance");
@@ -206,9 +179,6 @@ pub(crate) fn payload_of(tx: &UnsignedTx, params: &EvmParams) -> Result<EvmPaylo
     Ok(payload)
 }
 
-/// Returns the locally computed txid, and treats an already-known refusal as
-/// success.
-///
 /// An endpoint's echoed hash isn't trusted, because a different one would break
 /// receipt lookup and replacement.
 pub(crate) async fn deliver(client: &EvmClient, tx: &SignedTx) -> Result<TxId, EvmError> {

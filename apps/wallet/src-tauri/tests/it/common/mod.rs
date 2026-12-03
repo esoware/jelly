@@ -27,8 +27,6 @@ pub(crate) fn tauri_conf() -> Value {
     serde_json::from_str(&text).expect("tauri.conf.json is json")
 }
 
-/// Asks the price feed for nothing and uses the vault's minimum Argon2id profile. Startup
-/// still uses the real database and network configuration but opens no sockets.
 pub(crate) fn offline_config() -> ShellConfig {
     ShellConfig {
         engine: test_util::config(),
@@ -36,7 +34,6 @@ pub(crate) fn offline_config() -> ShellConfig {
     }
 }
 
-/// Uses an in-memory credential store that never touches the platform keychain.
 pub(crate) fn deps(data_dir: &Path) -> ShellDeps {
     ShellDeps {
         data_dir: data_dir.to_path_buf(),

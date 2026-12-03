@@ -24,15 +24,12 @@ use crate::state::States;
 use crate::sync;
 use crate::watched::{self, Watched};
 
-/// Gram and the registry jettons over one rotating pool of TON HTTP JSON-RPC endpoints.
 #[derive(Debug)]
 pub struct TonAdapter {
     client: TonClient,
     states: States,
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
-    /// Serializes watch set changes, passes, builds, broadcasts, and discards, so `sync`
-    /// is single-flight.
     gate: Mutex<()>,
 }
 
@@ -161,12 +158,10 @@ impl PendingTracker for TonAdapter {
     }
 }
 
-/// Reads no sync state, so it doesn't wait for a pass to finish.
+/// Takes no gate, since it reads no sync state.
 ///
-/// Every call is paced, so the probe stops at an address's first sign of use: its own
-/// account first, then for each registry jetton the wallet the master names for it and
-/// that wallet's account. A wallet that only ever received jettons has no Gram history,
-/// so only its deployed jetton wallet shows it was used.
+/// A wallet that only ever received jettons has no Gram history, so its deployed jetton
+/// wallet is the only sign of use. Calls are paced, so the probe stops at the first sign.
 #[async_trait]
 impl ScriptProbe for TonAdapter {
     async fn used(&self, addresses: &[Address]) -> Result<Vec<Address>, ChainError> {

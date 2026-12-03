@@ -9,8 +9,6 @@ use crate::common::{
     sheet_index, usdt, word,
 };
 
-/// Scripts the nonce, native balance, fee history, gas estimate and L1 data fee a
-/// quote reads. Only an OP Stack network asks for the data fee.
 fn preflight(harness: &Harness, nonce: u64, native_wei: u128, key: &str) {
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(nonce))));
     harness.node.always(Method::GetBalance, Answer::ok(&quantity(native_wei)));
@@ -88,9 +86,8 @@ async fn a_level_quote_pays_that_levels_pair_and_a_level_build_matches_it() {
     }
 }
 
-/// Every recorded block tipped far above the node's own oracle, over a base fee at
-/// its 2.5 gwei floor, so every level is held at the oracle's 150 wei. The node
-/// predicted 2.5035 gwei next.
+/// The recorded blocks tipped far above the node's oracle, so every level is held at its
+/// 150 wei.
 #[tokio::test]
 async fn a_c_chain_quote_tips_what_its_own_oracle_would_over_its_base_fee() {
     let harness = Harness::new(Setup::on(AVALANCHE));
@@ -112,8 +109,6 @@ async fn a_quote_costs_one_batch_and_one_estimate() {
     preflight(&harness, 7, 5 * ETH, "result");
     harness.adapter.quote_fee(&request(PEER, ETHEREUM.native(), ETH)).await.unwrap();
 
-    // The nonce, balance and fee history share one batch. The gas estimate needs
-    // the amount, so it's the second and last round trip.
     assert_eq!(harness.node.calls_to(Method::GetTransactionCount).len(), 1);
     assert_eq!(harness.node.calls_to(Method::GetBalance).len(), 1);
     assert_eq!(harness.node.calls_to(Method::FeeHistory).len(), 1);
@@ -161,8 +156,6 @@ async fn a_send_max_quote_leaves_the_worst_case_behind() {
     assert_eq!(quote.max_amount.map(Amount::base_units), Some(ETH - worst));
 }
 
-/// A recipient whose code depends on the coin it receives, such as WETH's deposit
-/// writing a fresh balance slot, uses far more gas for a payment than for nothing.
 #[tokio::test]
 async fn a_native_send_max_estimates_gas_with_its_value_attached() {
     let harness = Harness::ethereum();
@@ -276,8 +269,6 @@ async fn a_gas_limit_above_the_eip_7825_cap_is_refused() {
     assert!(matches!(error, ChainError::InvalidInput(ref text, _) if text.contains("16777216")));
 }
 
-/// A token contract that would revert the transfer, such as one whose issuer froze
-/// the sender, makes the estimate revert, and the send is refused before review.
 #[tokio::test]
 async fn an_estimate_that_reverts_refuses_the_send_with_copy_the_user_can_act_on() {
     for revert in ["execution reverted: blacklisted", "gas required exceeds allowance (30000000)"] {
@@ -406,8 +397,6 @@ async fn an_aggregate_entry_that_failed_reads_as_unknown_rather_than_zero() {
     assert_eq!(balances, SHEET_ENTRIES - 1, "the failed entry is absent, not reported as zero");
 }
 
-/// Base charges the L1 data fee its oracle quotes on top of the gas, so a quote
-/// adds it and asks for it with the size of the transaction it priced.
 #[tokio::test]
 async fn an_op_stack_quote_adds_the_oracles_l1_data_fee_to_the_gas() {
     let harness = Harness::new(Setup::on(BASE));
@@ -461,8 +450,6 @@ async fn a_network_that_prices_its_data_in_gas_never_asks_the_oracle() {
     }
 }
 
-/// Arbitrum charges its L1 data in gas, so even a payment is estimated above the
-/// intrinsic 21,000 and padded like any call that runs code.
 #[tokio::test]
 async fn an_arbitrum_payment_pays_the_gas_its_estimate_says_its_l1_data_costs() {
     let harness = Harness::new(Setup::on(ARBITRUM));

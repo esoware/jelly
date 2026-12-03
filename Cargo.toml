@@ -93,8 +93,7 @@ percent-encoding = "2.3.2"
 
 unicode-normalization = { version = "0.1.25", default-features = false, features = ["std"] }
 
-# No std or alloc, which compiles out the normalizers that don't wipe and the Vec-returning
-# to_entropy. No rand either, since entropy comes from jelly_core::random_fill.
+# Without std or alloc, the normalizers that don't wipe and the Vec-returning to_entropy compile out.
 bip39     = { version = "3.0.0", default-features = false, features = ["zeroize"] }
 bitcoin   = { version = "0.32.102", default-features = false, features = ["std", "serde"] }
 secp256k1 = { version = "0.29.1", default-features = false, features = ["std", "recovery"] }
@@ -103,8 +102,7 @@ reqwest       = { version = "0.13.5", default-features = false, features = ["htt
 rustls        = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls  = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 webpki-roots  = "1.0.9"
-# Protocol only, with no TLS or connector. jelly_net dials the socket itself, so websockets
-# go through its TLS stack and egress policy.
+# No TLS or connector. jelly_net dials the socket, so websockets use its TLS stack and egress policy.
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 futures-util      = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 
@@ -112,13 +110,10 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 tempfile = "3.27.0"
 keyring  = { version = "4.2.0", default-features = false, features = ["v1"] }
 
-# Consensus types, the ABI codec, and primitives only. jelly_net makes the HTTP calls and
-# jelly_keypair signs, so alloy's transport, provider, and signer stacks stay off.
 alloy = { version = "2.5.0", default-features = false, features = [
     "std", "serde", "rlp", "consensus", "eips", "sol-types",
 ] }
-# For jelly_tron and jelly_keypair's tests, which need no consensus types. Keep them on the
-# alloy-core release the umbrella resolves so the tree holds one copy of each.
+# Keep on the alloy-core release that alloy resolves, so the tree holds one copy.
 alloy-primitives = { version = "1.7.3", default-features = false, features = ["std"] }
 alloy-sol-types  = { version = "1.7.3", default-features = false, features = ["std"] }
 
@@ -153,9 +148,7 @@ prost-types = "0.14.4"
 prost-build = "0.14.4"
 protox      = "0.9.1"
 
-# monero-daemon-rpc is generic over HttpTransport, so jelly_monero reaches monerod through
-# jelly_net's shared client. monero-simple-request-rpc stays out because its HTTPS client
-# trusts the platform root store.
+# monero-simple-request-rpc stays out because its HTTPS client trusts the platform root store.
 monero-wallet     = "=0.2.0"
 monero-interface  = "=0.2.0"
 monero-address    = "=0.1.0"
@@ -163,9 +156,8 @@ monero-daemon-rpc = "=0.2.0"
 rand_core_06      = { package = "rand_core", version = "0.6.4", features = ["getrandom"] }
 curve25519-dalek  = { version = "5.0.0", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
 monero-ed25519    = { version = "=0.1.0", default-features = false, features = ["std"] }
-# monero-oxide publishes monero-seed only from its wallet utilities repository, and the
-# crates.io name is an empty placeholder. This rev shares curve25519-dalek 4, zeroize, and
-# rand_core 0.6 with monero-wallet.
+# The crates.io monero-seed is an empty placeholder. This rev matches monero-wallet's
+# curve25519-dalek 4 and rand_core 0.6.
 monero-seed       = { git = "https://github.com/monero-oxide/monero-wallet-util", rev = "011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1" }
 
 tauri                         = "2.13.0"
@@ -179,7 +171,7 @@ specta-typescript             = "=0.0.12"
 tauri-specta                  = { version = "=2.0.0-rc.25", features = ["derive", "typescript"] }
 windows-version               = "0.1.7"
 raw-window-handle             = { version = "0.6.2", features = ["std"] }
-# Same version as tauri's, so the webview controller tauri hands out has the same type.
+# Must match tauri's, or the webview controller tauri hands out is a different type.
 webview2-com                  = "0.39.1"
 windows                       = { version = "0.62.2", features = [
     "Foundation", "System", "UI_Composition", "UI_Composition_Desktop", "UI_ViewManagement",
@@ -190,8 +182,8 @@ windows-numerics              = "0.3.1"
 
 proptest = "1.11.0"
 
-# Every level here is a warning. `just lint` and `cargo doc` turn warnings into errors through
-# `build.warnings`, so a build or a test run mid-edit still goes through.
+# Warn, not deny. `just lint` and `cargo doc` deny warnings through `build.warnings`, so a
+# mid-edit build still runs.
 [workspace.lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }
 
@@ -223,31 +215,25 @@ cargo    = { level = "warn", priority = -1 }
 nursery  = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
-# Third-party dependencies pull in more than one version of syn, windows-sys, and others.
 multiple_crate_versions = "allow"
-# `#[must_use]` goes where dropping the result is a bug, not on every pure fn.
+# `#[must_use]` goes only where dropping the result is a bug.
 must_use_candidate = "allow"
 # Its fix spells the empty value as `[] as [T; 0]`.
 assert_is_empty = "allow"
-# It flags related names such as `scanner` and `scanned`.
 similar_names = "allow"
-# Doc comments are the exception here, not a section per fallible or panicking fn.
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
-# Every bool struct it flagged here was a set of independent flags.
 struct_excessive_bools = "allow"
-# Length alone isn't a reason to split a function into single-caller helpers.
 too_many_lines = "allow"
 # Clippy documents both fixes as sometimes worse.
 option_if_let_else          = "allow"
 significant_drop_tightening = "allow"
-# Asks for `pub` on items in private modules, which rustc's unreachable_pub rejects.
+# Asks for `pub` in private modules, which unreachable_pub rejects.
 redundant_pub_crate = "allow"
 
-# Restriction lints are opted into one at a time. Each one here flags a bug, a panic, a
-# leak, nondeterminism, a confusing construct, or a break from an AGENTS.md rule, and its
-# fix is never worse code. Lints that only pick one of two equally good spellings, or
-# that trade a clear panic or plain arithmetic for a workaround, stay off.
+# Restriction lints, added one at a time. Each flags a real problem and its fix is never worse
+# code. Lints that pick between equal spellings, or swap a clear panic or plain arithmetic for a
+# workaround, stay off.
 allow_attributes                     = "warn"
 allow_attributes_without_reason      = "warn"
 as_pointer_underscore                = "warn"
@@ -263,7 +249,6 @@ empty_structs_with_brackets          = "warn"
 error_impl_error                     = "warn"
 exit                                 = "warn"
 filetype_is_file                     = "warn"
-# Money never touches a float.
 float_arithmetic                     = "warn"
 float_cmp_const                      = "warn"
 fn_to_numeric_cast_any               = "warn"
@@ -274,7 +259,6 @@ iter_over_hash_type                  = "warn"
 large_include_file                   = "warn"
 lossy_float_literal                  = "warn"
 map_with_unused_argument_over_ranges = "warn"
-# Forgetting a secret skips its zeroize.
 mem_forget                           = "warn"
 missing_assert_message               = "warn"
 mixed_read_write_in_expression       = "warn"

@@ -1,8 +1,4 @@
-// Command list shared by permission generation and IPC registration.
-//
-// `build.rs` generates `allow-<command>` and `deny-<command>` permissions. `src/surface.rs`
-// registers handlers and exports their TypeScript bindings. Each includer defines
-// `jelly_commands!` before including this file.
+// `build.rs` and `src/surface.rs` each define `jelly_commands!` before including this file.
 jelly_commands! {
     wallet: [
         list_wallets,

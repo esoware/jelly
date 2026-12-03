@@ -1,9 +1,3 @@
-//! Balance reads, pending-send lookups and each round of signature pages are
-//! batched across the watch set.
-//!
-//! This wallet's sends are followed up before history is walked, and records are
-//! emitted before cursors advance, so persisted progress never skips unreported history.
-
 use std::collections::HashSet;
 
 use jelly_core::{
@@ -25,9 +19,7 @@ use crate::{broadcast, record};
 
 const TARGET: &str = "jelly::solana::sync";
 
-/// The depth below the tip within which no endpoint has pruned a transaction, about
-/// ten minutes of slots. A healthy node trails the cluster by far less, and every node
-/// keeps its ledger for far longer.
+/// About ten minutes of slots, far less than any node keeps its ledger.
 const UNPRUNED_SLOTS: u64 = 1_500;
 
 #[derive(Debug, Clone, Copy)]
@@ -62,8 +54,6 @@ pub(crate) async fn run(
     Ok(progress(inputs, watched, tip))
 }
 
-/// `synced_height` stays absent until every address has finished its first full
-/// history walk, because a wallet still filling in history isn't synced to the tip.
 fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: Tip) -> ChainSyncProgress {
     let is_synced = watched.iter().all(|entry| inputs.states.is_complete(entry.address_id));
     ChainSyncProgress::new(CHAIN).with_heights(is_synced.then_some(tip.slot), Some(tip.slot))
@@ -93,10 +83,6 @@ async fn emit_balances(
     Ok(holdings_by_owner)
 }
 
-/// Settles, resends, or expires each broadcast send this wallet is still following.
-///
-/// A signed build that was never sent and whose blockhash has expired is dropped
-/// without a write, because it was never persisted.
 async fn follow_up(
     inputs: &PassInputs<'_>,
     tip: Tip,
@@ -142,7 +128,6 @@ async fn follow_up(
     Ok(())
 }
 
-/// Acts on one verdict, and returns the address whose state changed.
 async fn settle(
     inputs: &PassInputs<'_>,
     entry: &Tracked,
@@ -151,8 +136,6 @@ async fn settle(
     events: &dyn EventSink,
 ) -> Option<i64> {
     match verdict {
-        // A block only one leader has processed can still be skipped, so the send stays
-        // pending until a supermajority votes for it.
         Verdict::Landed { is_settled: false, .. } => None,
         Verdict::Landed { slot, is_failed, is_settled: true } => {
             events
@@ -192,11 +175,8 @@ async fn settle(
     }
 }
 
-/// Resends the identical bytes with preflight skipped, because a node that has seen
-/// the transaction would refuse one that's doing fine.
-///
-/// A failure is only logged, because a resend is a best effort on top of the node's
-/// own retries.
+/// Skips preflight, because a node that has seen the transaction would refuse one that's
+/// doing fine.
 async fn resend(inputs: &PassInputs<'_>, entry: &Tracked) {
     let Some(raw) = entry.raw_bytes() else {
         tracing::warn!(
@@ -221,22 +201,17 @@ async fn resend(inputs: &PassInputs<'_>, entry: &Tracked) {
     }
 }
 
-/// One account whose signature history a pass walks.
 struct Target<'a> {
     entry: &'a Watched,
-    /// `None` for the owner's own history, else the token whose associated
-    /// account this is.
     token: Option<SolanaToken>,
     account: String,
 }
 
-/// Each owner, followed by the associated account of every carried token the owner
-/// holds or whose history hasn't been read through yet.
-///
 /// A node lists a signature only under the accounts its transaction names, so token
-/// accounts are walked beside the owner. An account the owner doesn't hold is skipped
-/// once its history is read, because the instruction that creates it names the owner,
-/// and the first pass that finds it held walks forward from where its cursor stopped.
+/// accounts are walked beside the owner.
+///
+/// One the owner doesn't hold is skipped once read through, since the instruction that
+/// creates it names the owner.
 fn targets<'a>(
     inputs: &PassInputs<'_>,
     watched: &'a [Watched],
@@ -260,7 +235,6 @@ fn targets<'a>(
     targets
 }
 
-/// Cursors move only over the rows whose transactions were turned into records.
 async fn walk(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -302,8 +276,7 @@ async fn walk(
     let found = interleave(&walks);
     let recorded = emit_records(inputs, watched, &found, tip, deadline, events).await?;
 
-    // A cursor is written only when it moved, so a quiet pass costs no database
-    // transaction. An address's targets are adjacent, so one write covers them.
+    // An address's targets are adjacent, so `dedup` leaves one write per address.
     let mut moved: Vec<i64> = Vec::new();
     for (target, walk) in targets.iter().zip(walks) {
         let count =
@@ -322,11 +295,7 @@ async fn walk(
     Ok(())
 }
 
-/// Every row the walks found, each signature once, taking one row from each walk
-/// in turn.
-///
-/// One transaction can be in two walks, and a pass that runs out of time still
-/// moves every walk rather than spending itself on one long history.
+/// Round-robin, so a pass that runs out of time still moves every walk.
 fn interleave(walks: &[Walk]) -> Vec<SignatureRow> {
     let deepest = walks.iter().map(|walk| walk.rows().len()).max().unwrap_or(0);
     let mut seen: HashSet<&str> = HashSet::new();
@@ -343,17 +312,11 @@ fn interleave(walks: &[Walk]) -> Vec<SignatureRow> {
     found
 }
 
-/// One fetched transaction serves the whole watch set, so a transfer between two
-/// of this wallet's addresses is fetched once and reported from both sides.
+/// A missing transaction counts as dealt with only once old enough to have been pruned,
+/// since a newer one may just not be rooted on the node that answered.
 ///
-/// Stops fetching at the deadline and returns the signatures dealt with. A transaction
-/// the endpoint doesn't have counts as dealt with only once it's old enough to have
-/// been pruned. A newer one just isn't rooted on that node yet, which
-/// happens when a load-balanced pool lists a signature on one node and fetches it from
-/// another, so it's left for the next pass.
-///
-/// A transaction newer than the version cap fails the pass, so no cursor moves past
-/// history this build can't read.
+/// A transaction past the version cap fails the pass, so no cursor moves past history this
+/// build can't read.
 async fn emit_records<'a>(
     inputs: &PassInputs<'_>,
     watched: &[Watched],

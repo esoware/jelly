@@ -10,23 +10,8 @@ use crate::fee::FeePair;
 use crate::params::EvmParams;
 use crate::token::TokenMeta;
 
-/// An unsigned transaction and the intent it can't state about itself.
-///
 /// Every consensus field lives in one [`TxEip1559`], so the preview, the signature
 /// hash, and the broadcast bytes can't disagree.
-///
-/// The wire form is JSON so a bug report can read it. Quantities are hex strings,
-/// alloy's own representation, which round-trips exactly.
-///
-/// ```text
-/// | member        | meaning                                                    |
-/// | ------------- | ---------------------------------------------------------- |
-/// | tx            | the EIP-1559 transaction, hex quantities throughout        |
-/// | intent.from   | the sender, and signing refuses a key that does not own it |
-/// | intent.asset  | which asset the transfer moves                             |
-/// | intent.to     | the recipient the user named, not the contract             |
-/// | intent.amount | the transfer in the asset's base units, decimal            |
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EvmPayload {
@@ -70,13 +55,10 @@ impl EvmPayload {
         self.tx.nonce
     }
 
-    /// Refuses a payload whose tip is above its cap, which we never write.
     pub(crate) const fn fee(&self) -> Result<FeePair, EvmError> {
         FeePair::new(self.tx.max_fee_per_gas, self.tx.max_priority_fee_per_gas)
     }
 
-    /// The address the transaction calls, which is the contract for a token
-    /// transfer.
     pub(crate) const fn call_target(&self) -> Option<Address> {
         match self.tx.to {
             TxKind::Call(address) => Some(address),
@@ -92,8 +74,6 @@ impl EvmPayload {
         self.tx.input.as_ref()
     }
 
-    /// Calldata the user supplied in place of the transfer the intent describes,
-    /// or `None` when the input is that transfer.
     pub(crate) fn calldata(&self) -> Option<Bytes> {
         let transfer = match self.intent.asset {
             AssetId::Native(_) => Bytes::new(),
@@ -110,14 +90,13 @@ impl EvmPayload {
         self.intent
     }
 
-    /// The EIP-1559 signing digest, `keccak256(0x02 || rlp(unsigned fields))`.
     pub(crate) fn signature_hash(&self) -> B256 {
         self.tx.signature_hash()
     }
 }
 
-/// Built in one place, so the call a gas estimate is made against and the
-/// transaction that gets signed can't differ.
+/// One shape feeds both the gas estimate and the signed transaction, so they can't
+/// differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shape {
     pub(crate) to: Address,
@@ -126,8 +105,6 @@ pub(crate) struct Shape {
 }
 
 impl Shape {
-    /// A token transfer calls the contract and attaches no coin. Calldata the
-    /// user supplied replaces the transfer entirely and attaches no coin either.
     pub(crate) fn of(
         token: Option<TokenMeta>,
         to: Address,

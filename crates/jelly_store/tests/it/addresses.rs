@@ -110,8 +110,6 @@ async fn a_key_source_with_the_wrong_payload_cannot_reach_the_file() {
     let closed = harness.close().await;
     let connection = rusqlite::Connection::open(common::db_path(&closed.directory)).unwrap();
 
-    // The schema check keeps the discriminant and its detail columns consistent, so no
-    // read has to cope with a mismatch.
     let refused = connection
         .execute(
             "INSERT INTO addresses (wallet_id, chain, address, key_source, created_at) \

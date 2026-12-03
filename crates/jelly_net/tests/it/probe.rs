@@ -119,8 +119,6 @@ async fn a_rest_service_failing_on_its_own_side_is_unreachable() {
     assert_eq!(server.requests().len(), 1);
 }
 
-/// A loopback server that reads one TLS record, the client hello, and answers it with a
-/// fatal `handshake_failure` alert, RFC 8446 section 6.2.
 async fn refusing_tls() -> io::Result<(String, JoinHandle<io::Result<()>>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("https://{}", listener.local_addr()?);
@@ -131,17 +129,12 @@ async fn refusing_tls() -> io::Result<(String, JoinHandle<io::Result<()>>)> {
         let [_, _, _, high, low] = header;
         let mut hello = vec![0u8; usize::from(u16::from_be_bytes([high, low]))];
         stream.read_exact(&mut hello).await?;
-        // An alert record, TLS 1.2 on the wire, two bytes, fatal, handshake_failure.
+        // Alert record, version 3.3, length 2, fatal, handshake_failure.
         stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]).await
     });
     Ok((url, server))
 }
 
-/// An HTTPS endpoint whose TLS handshake fails is a TLS failure.
-///
-/// `ProbeFailure::Tls` is the report for a handshake that failed, and the Electrum and
-/// websocket dialer already classify one as `FailureKind::Tls`, so it must not be
-/// reported as an endpoint that couldn't be reached.
 #[tokio::test]
 async fn a_failed_tls_handshake_on_the_http_path_is_reported_as_a_tls_failure() {
     let (url, server) = refusing_tls().await.expect("a loopback server");

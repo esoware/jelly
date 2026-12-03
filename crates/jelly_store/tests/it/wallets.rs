@@ -6,7 +6,6 @@ use rusqlite::Connection;
 
 use crate::common;
 
-/// The one chain state the wallet holds.
 async fn only_state(store: &Store, wallet_id: i64) -> ChainStateRow {
     let states = store.list_chain_states(wallet_id).await.expect("the chain states load");
     let [state] = <[ChainStateRow; 1]>::try_from(states)

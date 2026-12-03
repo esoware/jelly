@@ -1,8 +1,5 @@
 //! Amounts come from the metadata's balance deltas, which cover inner and
 //! multi-instruction transfers.
-//!
-//! Parsed instructions name the counterparty, mark a record as decoded rather than
-//! balance-only, and show which lamports opened token accounts.
 
 use jelly_core::{
     Amount, AssetId, TxDetection, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder,
@@ -16,21 +13,17 @@ use crate::token::SolanaToken;
 
 const TRANSFERS: [&str; 2] = ["transfer", "transferWithSeed"];
 
-/// The system instructions that pay lamports into an account.
-///
-/// The associated token program opens an account with `createAccount`, or with a
-/// `transfer` of what it lacks when someone had already sent lamports to its address.
+/// The associated token program opens a prefunded account with a `transfer` of what it
+/// lacks.
 const FUNDING: [&str; 4] =
     ["createAccount", "createAccountWithSeed", "transfer", "transferWithSeed"];
 
-/// One transaction, read for one watched address.
 struct Seen<'a> {
     tx: &'a TransactionRow,
     metadata: &'a TransactionMeta,
     signature: &'a str,
     address: &'a str,
     address_id: i64,
-    /// Set only for the fee payer.
     fee: Option<Amount>,
     tip_slot: u64,
 }
@@ -56,7 +49,6 @@ pub(crate) fn of_transaction(
     };
 
     if metadata.err.is_some() {
-        // A failed transaction moved nothing but still cost the fee payer the fee.
         if !is_fee_payer {
             return Vec::new();
         }
@@ -86,8 +78,7 @@ pub(crate) fn of_transaction(
 }
 
 impl Seen<'_> {
-    /// Carries the rent the address paid to open accounts of the token, zero included,
-    /// so it replaces the figure a send's preview estimated.
+    /// Carries the rent even when zero, so it replaces the figure a send's preview estimated.
     fn token_record(&self, token: SolanaToken) -> Option<TxRecord> {
         let mint = token.mint().to_string();
         let delta = token_delta(self.metadata, self.address, &mint);
@@ -111,13 +102,8 @@ impl Seen<'_> {
         Some(record)
     }
 
-    /// The fee payer of a transaction that moved no token this build tracks still gets
-    /// a record, because the fee left the account and the history wouldn't add up
-    /// without it.
-    ///
-    /// Rent that `token_records` carry, such as for a recipient's new token account,
-    /// belongs to moving the tokens. It's added back to the SOL delta, and the accounts
-    /// it opened are never named as the SOL counterparty.
+    /// Rent that `token_records` carry belongs to moving the tokens. It's added back to the
+    /// SOL delta, and the accounts it opened are never the SOL counterparty.
     fn native_record(&self, token_records: &[TxRecord]) -> Option<TxRecord> {
         let keys = &self.tx.transaction.message.account_keys;
         let index = keys.iter().position(|key| key.pubkey == self.address)?;
@@ -164,9 +150,6 @@ impl Seen<'_> {
         Some(record)
     }
 
-    /// Each account of `mint` the transaction opened, meaning it holds the token after
-    /// and didn't before, with the lamports the address paid into it, up to what the
-    /// account kept.
     fn opened_accounts(&self, mint: &str) -> impl Iterator<Item = (&str, u64)> {
         let keys = &self.tx.transaction.message.account_keys;
         let metadata = self.metadata;
@@ -191,7 +174,6 @@ impl Seen<'_> {
                     .filter_map(|info| info.lamports)
                     .map(u128::from)
                     .sum::<u128>();
-                // An account that lost lamports kept none of them.
                 let kept_lamports =
                     u64::try_from(lamport_delta(metadata, opened.account_index)).unwrap_or(0);
                 let paid = u64::try_from(paid_lamports)
@@ -221,26 +203,20 @@ impl Seen<'_> {
     }
 }
 
-/// What one record says, over and above what [`Seen`] already holds.
 struct Parts {
     asset: AssetId,
     direction: TxDirection,
     amount: Amount,
     counterparty: Option<String>,
-    /// True when an instruction named the movement, false when only the balance
-    /// sheet did.
     is_decoded: bool,
     outcome: TxOutcome,
 }
 
-/// The fee payer's lamport delta includes the fee, so stripping it leaves what
-/// was transferred.
 fn native_delta(metadata: &TransactionMeta, index: usize, is_fee_payer: bool) -> i128 {
     let fee = if is_fee_payer { i128::from(metadata.fee) } else { 0 };
     lamport_delta(metadata, index) + fee
 }
 
-/// How the lamports of the account at `index` moved, fee included.
 fn lamport_delta(metadata: &TransactionMeta, index: usize) -> i128 {
     let pre = i128::from(metadata.pre_balances.get(index).copied().unwrap_or(0));
     let post = i128::from(metadata.post_balances.get(index).copied().unwrap_or(0));
@@ -267,8 +243,6 @@ fn token_delta(metadata: &TransactionMeta, owner: &str, mint: &str) -> i128 {
         - sum_owned(&metadata.pre_token_balances, owner, mint)
 }
 
-/// The owner whose delta for the same mint has the opposite sign and the largest
-/// size.
 fn token_counterparty(
     metadata: &TransactionMeta,
     address: &str,
@@ -295,8 +269,6 @@ fn token_counterparty(
         .map(|(owner, _)| owner.to_owned())
 }
 
-/// The account whose lamport delta has the opposite sign and the largest size, other
-/// than those in `skipped`.
 fn native_counterparty(
     metadata: &TransactionMeta,
     keys: &[ParsedAccountKey],
@@ -320,8 +292,6 @@ fn native_counterparty(
     best.map(|(key, _)| key.to_owned())
 }
 
-/// Every instruction, top level and inner, because a transfer through a program
-/// appears only in the inner list.
 fn all_instructions(tx: &TransactionRow) -> impl Iterator<Item = &ParsedInstruction> {
     let inner = tx.meta.iter().flat_map(|metadata| {
         metadata.inner_instructions.iter().flat_map(|group| group.instructions.iter())
@@ -329,7 +299,6 @@ fn all_instructions(tx: &TransactionRow) -> impl Iterator<Item = &ParsedInstruct
     tx.transaction.message.instructions.iter().chain(inner)
 }
 
-/// What `instruction` says when it is a system instruction of one of `kinds`.
 fn system_info<'a>(instruction: &'a ParsedInstruction, kinds: &[&str]) -> Option<&'a ParsedInfo> {
     if instruction.program.as_deref() != Some("system") {
         return None;
@@ -486,8 +455,6 @@ mod tests {
         assert_eq!(direction(-5, Some("me"), "me"), TxDirection::SelfTransfer);
     }
 
-    /// A stranger's transfer of nothing into the watched address's token account
-    /// leaves its token balance where it was, so no record names the stranger.
     #[test]
     fn a_token_movement_of_nothing_is_never_recorded() {
         let mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
@@ -548,9 +515,8 @@ mod tests {
         )
     }
 
-    /// A send of 10 USDC from "me", which pays the fee, to "peer", whose new token
-    /// account "opened" is. "mine" is the sender's token account, and "other" holds
-    /// no tokens.
+    /// "me" pays the fee and sends 10 USDC from "mine" to "peer"'s new account "opened".
+    /// "other" holds no tokens.
     fn usdc_send(
         instructions: Vec<ParsedInstruction>,
         pre_balances: Vec<u64>,
@@ -595,8 +561,7 @@ mod tests {
         }
     }
 
-    /// The rent went into an account someone had already sent a lamport to, so it is a
-    /// plain transfer, and "other" got 1,000 lamports from the address in a way only the
+    /// "opened" was prefunded with a lamport, and "other" gets 1,000 lamports that only the
     /// balances show.
     #[test]
     fn an_account_the_rent_opened_is_no_party_to_the_sol_the_address_moved_besides() {
@@ -654,8 +619,6 @@ mod tests {
         assert_eq!(rent_of(TokenId::UsdtSpl), Some(Amount::ZERO));
     }
 
-    /// A stake account or an escrow holds no tokens, and an account of a token this
-    /// build does not track is no part of moving one it does.
     #[test]
     fn sol_paid_into_anything_but_a_new_account_of_a_moved_token_is_a_sol_movement() {
         for untracked in [None, Some("an untracked mint")] {
@@ -678,7 +641,6 @@ mod tests {
         }
     }
 
-    /// A transaction from "me" to "peer" that ran and failed.
     fn failed_transfer() -> TransactionRow {
         TransactionRow {
             slot: 100,

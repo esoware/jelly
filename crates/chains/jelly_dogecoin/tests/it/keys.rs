@@ -12,8 +12,7 @@ use jelly_keypair::{
 };
 use jelly_utxo::test_util::address_at;
 
-/// The Dogecoin WIF of `m/44'/3'/0'/0/0`, reproduced by `bip_utils`, an independent
-/// implementation.
+/// `m/44'/3'/0'/0/0`, reproduced by `bip_utils`.
 const DOGECOIN_WIF: &str = "QPkeC1ZfHx3c9g7WTj9cQ8gnvk2iSAfAcbq1aVAWjNTwDAKfZUzx";
 
 const NAME: &str = "Dogecoin WIF key";
@@ -55,7 +54,6 @@ fn the_compressed_flag_decides_whether_a_wif_imports() {
     assert_eq!(ENTRY.recognize_key(&uncompressed), Some(NAME));
 }
 
-/// Without segwit, the bytes just above Dogecoin's WIF version name no script type.
 #[test]
 fn dogecoins_version_byte_carries_no_script_offset() {
     let key = [7u8; 32];
@@ -83,8 +81,7 @@ fn an_electrum_prefix_names_a_flavor_the_chain_then_resolves() {
     ));
 }
 
-/// Another chain's WIF isn't recognized here, so the chain table can name the chain it
-/// belongs to.
+/// Refusing another chain's WIF lets the chain table name the chain it belongs to.
 #[test]
 fn a_version_byte_names_only_its_own_network() {
     let key = [7u8; 32];

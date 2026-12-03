@@ -14,29 +14,19 @@ use crate::utxo::{Utxo, sum};
 #[derive(Debug, Clone, Default)]
 struct AddressState {
     coins: Vec<Utxo>,
-    /// Confirming height per transaction in this address's history, absent while
-    /// the transaction is in the mempool.
     heights: HashMap<Txid, Option<u32>>,
-    /// Shared with the next pass, which reads it without holding the state's lock.
+    /// The next pass reads this without holding the state's lock.
     pending: Arc<[PendingTx]>,
 }
 
-/// What a replacement evicts besides the original.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Descendants {
-    /// Their total fee, which BIP-125 rule 3 makes the replacement cover on top of
-    /// the original's.
     pub(super) fee: Amount,
     pub(super) count: usize,
 }
 
-/// What the last pass saw, read by builds, confirmation counts, and replacements
-/// instead of asking a server again.
-///
-/// Each pass rebuilds it from scratch. An address's coins come from its unspent set,
-/// or from its stored cursor when the history hasn't moved, and its depths come from
-/// the history the pass read. Nothing carries over, so the next full pass picks up
-/// any cursor a cut pass advanced.
+/// Each pass rebuilds this from scratch, so the next full pass picks up any cursor a
+/// cut pass advanced.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ChainState {
     tip: Option<u32>,
@@ -44,7 +34,6 @@ pub(super) struct ChainState {
 }
 
 impl ChainState {
-    /// An empty state for a pass that read `tip_height`.
     pub(super) const fn at_tip(tip_height: u32) -> Self {
         Self { tip: Some(tip_height), addresses: BTreeMap::new() }
     }
@@ -60,12 +49,10 @@ impl ChainState {
         self.addresses.insert(address_id, AddressState { coins, heights, pending: pending.into() });
     }
 
-    /// The tip the last pass saw, absent until there has been one.
     pub(super) const fn tip(&self) -> Option<u32> {
         self.tip
     }
 
-    /// The mempool transactions the last pass decoded, by address.
     pub(super) fn pending_by_address(&self) -> BTreeMap<i64, Arc<[PendingTx]>> {
         self.addresses
             .iter()
@@ -73,29 +60,22 @@ impl ChainState {
             .collect()
     }
 
-    /// The unspent coins of `address_id` minus claimed ones, or `None` until a pass
-    /// has reported on it.
     pub(super) fn spendable(&self, address_id: i64, claims: &OutpointClaims) -> Option<Vec<Utxo>> {
         self.addresses.get(&address_id).map(|state| claims.spendable(&state.coins))
     }
 
-    /// Depth of `txid` against the tip the last pass saw. A transaction no pass
-    /// has seen is zero, not an error.
     pub(super) fn confirmations(&self, txid: &Txid) -> u32 {
         let height =
             self.addresses.values().find_map(|state| state.heights.get(txid).copied().flatten());
         confirmations(height.map(u64::from), u64::from(self.tip.unwrap_or(0)))
     }
 
-    /// Whether the last pass saw `txid` in the mempool and in no block.
     pub(super) fn is_pending(&self, txid: &Txid) -> bool {
         let mut sightings =
             self.addresses.values().filter_map(|state| state.heights.get(txid)).peekable();
         sightings.peek().is_some() && sightings.all(Option::is_none)
     }
 
-    /// The mempool transactions the last pass saw that descend from `txid`, across
-    /// every watched address. A replacement of `txid` evicts all of them.
     pub(super) fn descendants(&self, txid: Txid) -> Result<Descendants, UtxoError> {
         let mut pending: BTreeMap<Txid, &PendingTx> = BTreeMap::new();
         for tx in self.addresses.values().flat_map(|state| state.pending.iter()) {
@@ -121,8 +101,6 @@ impl ChainState {
         Ok(Descendants { fee: total, count: evicted.len() - 1 })
     }
 
-    /// Drops every address that is no longer watched.
-    ///
     /// Leaves claims alone. The engine resets the watch set before every pass, so
     /// releasing them here would free every claimed coin each poll.
     pub(super) fn retain(&mut self, watched: &[Watched]) {

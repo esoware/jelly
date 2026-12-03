@@ -11,12 +11,9 @@ pub(crate) struct Watched {
     pub(crate) address_id: i64,
     pub(crate) address: TonAddress,
     pub(crate) pubkey: [u8; 32],
-    /// The wallet version whose wallet for `pubkey` sits at `address`.
     pub(crate) version: Version,
 }
 
-/// All or nothing: one foreign, keyless, or unreadable address, or one that isn't a wallet
-/// of its key, fails the whole set.
 pub(crate) fn resolve(addresses: &[WatchedAddress]) -> Result<Vec<Watched>, TonError> {
     let mut watched = Vec::with_capacity(addresses.len());
     for entry in addresses {

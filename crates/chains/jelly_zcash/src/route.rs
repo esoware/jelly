@@ -1,7 +1,7 @@
 const HISTORY_PAGE_SIZE: u32 = 1_000;
 
-/// A Blockbook read. The query is kept apart from the path because `jelly_net` merges it
-/// with any query the endpoint's URL already has.
+/// The query stays apart from the path because `jelly_net` merges it with any query in the
+/// endpoint's URL.
 #[derive(Debug, Clone, Copy)]
 pub enum Route<'a> {
     Status,
@@ -13,7 +13,6 @@ pub enum Route<'a> {
 }
 
 impl Route<'_> {
-    /// The path relative to the endpoint, and the query.
     pub(crate) fn path_and_query(self) -> (String, String) {
         match self {
             Self::Status => (String::from("api/v2"), String::new()),

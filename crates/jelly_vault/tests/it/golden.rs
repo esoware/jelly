@@ -1,20 +1,8 @@
-//! A committed vault file that this build must still open.
+//! Every other test writes and reads with the same code, so only this fixture catches format
+//! drift. Rerun `regenerate_golden` only after a deliberate format change, never to make
+//! drift go away.
 //!
-//! Every other test in this crate writes and reads with the same code, so none of them
-//! can catch format drift. This file only opens if the Argon2id parameter encoding, the
-//! HKDF salt, keying material, and info strings, the key commitment, the AEAD associated
-//! data, the canonical header MAC message, and the payload encoding are all unchanged
-//! since it was recorded. Don't regenerate it to make drift go away.
-//!
-//! It's written at [`Argon2Params::MINIMUM`] to keep the suite fast. The parameters live
-//! in the header, so any value runs the same code, and `src/kdf.rs` pins the shipped
-//! baseline.
-//!
-//! After a deliberate format change, record a new fixture with this command.
-//!
-//! ```text
-//! cargo test -p jelly_vault --test it regenerate_golden -- --ignored
-//! ```
+//! Written at [`Argon2Params::MINIMUM`] for speed. `src/kdf.rs` pins the shipped baseline.
 
 use std::fs;
 use std::path::PathBuf;
@@ -28,13 +16,11 @@ use serde_json::Value;
 
 use crate::common::{blob, ids_of_kind};
 
-/// The committed file's wallet id and password. Its master key is recorded beside it,
-/// because [`jelly_vault::Vault::create`] draws its own. Test material that protects
-/// nothing.
+/// Test material that protects nothing.
 const WALLET_ID: &str = "jelly-golden-wallet";
 const PASSWORD: &str = "correct horse battery staple";
 
-/// What the fixture holds. Ids are random at write time, so entries are looked up by kind.
+/// Ids are random at write time, so entries are looked up by kind.
 const CONTENTS: [(BlobKind, BlobContent, u8, usize); 5] = [
     (BlobKind::SeedEntropy, BlobContent::SeedEntropy, 0x11, 32),
     (BlobKind::PrivateKey, BlobContent::PrivateKey(KeyKind::Secp256k1), 0x22, 32),
@@ -60,7 +46,6 @@ fn master_key() -> [u8; 32] {
     <[u8; 32]>::try_from(bytes.as_slice()).expect("the key file holds 32 bytes")
 }
 
-/// Stages the fixture in a temp directory so no test writes to the committed file.
 fn staged(wallet_id: &str) -> TempVault {
     let fixture = TempVault::with_master_key(wallet_id, master_key());
     fixture.install(&read_golden("v3.vault"));
@@ -144,8 +129,6 @@ fn the_committed_vault_needs_both_of_its_factors() {
     assert!(matches!(fixture.vault().unlock(&password(PASSWORD)), Err(VaultError::Corrupt { .. })));
 }
 
-/// Rewriting the fixture under the same factors gives a different file that still opens,
-/// so today's writer and the recorded format agree.
 #[test]
 fn the_committed_vault_can_be_rewritten_and_reopened() {
     let fixture = staged(WALLET_ID);

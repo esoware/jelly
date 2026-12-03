@@ -11,7 +11,6 @@ use crate::keys::MoneroKeys;
 use crate::node::PooledNode;
 use crate::params::CHAIN;
 
-/// Async because building restores the persisted scan state.
 pub async fn build(
     network: &Network,
     request: &BuildRequest,
@@ -36,8 +35,8 @@ pub async fn build(
     Ok(Arc::new(adapter))
 }
 
-/// Asks one endpoint which network it serves, through the connector the pool is built
-/// with, so the endpoint editor and the pool's guard can't disagree.
+/// Uses the pool's own connector, so the endpoint editor and the pool's guard can't
+/// disagree.
 pub async fn probe(network: &Network, endpoint: &Endpoint) -> ProbeReport {
     if endpoint.transport() == SPEC.primary_transport {
         jelly_net::probe(&daemon_rpc(network), network.clock().as_ref(), endpoint).await
@@ -46,8 +45,6 @@ pub async fn probe(network: &Network, endpoint: &Endpoint) -> ProbeReport {
     }
 }
 
-/// The connector's request budget is the pool's per-attempt timeout, so both bound a
-/// request the same way.
 fn daemon_rpc(network: &Network) -> MoneroConnector {
     MoneroConnector::new(
         network.http(),

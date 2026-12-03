@@ -10,14 +10,12 @@ use jelly_net::{Endpoint, Network, ProbeReport};
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: ChainId::Base,
-    // Ethereum's coin type, as in MetaMask and Trust Wallet, so a seed has the same
-    // address on both networks.
     slip44: 60,
     key_kind: KeyKind::Secp256k1,
     default_path: "m/44'/60'/0'/0/{index}",
     script_kinds: &[],
     default_script: None,
-    // The sequencer's blocks stand unless it fails to post a batch to Ethereum.
+    // A sequencer block stands unless its batch fails to post to Ethereum.
     settled_confirmations: 1,
     poll_secs: 8,
     fee_rate_unit: None,
@@ -45,8 +43,7 @@ pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 8_453,
     request_timeout: Duration::from_secs(10),
-    // Each issuer's own deployment: Ethena's ENA, Circle's USDC, and Sky's USDS. The
-    // bridged USDbC is left out. LINK is Chainlink's, and WETH the OP Stack's predeploy.
+    // Issuer deployments, not the bridged USDbC. WETH is the OP Stack predeploy.
     tokens: &[
         TokenId::LinkBase,
         TokenId::WethBase,
@@ -56,18 +53,16 @@ pub const PARAMS: EvmParams = EvmParams {
     ],
     token_standard: "ERC-20",
     block_millis: 2_000,
-    // A pass per block would be wasteful at this pace.
     watch_floor: Duration::from_secs(6),
-    // A minute of blocks.
     fee_history_blocks: 30,
-    // The tip op-geth suggests when blocks have room, 0.001 gwei.
+    // The tip op-geth suggests when blocks have room.
     min_priority_fee_wei: 1_000_000,
     max_priority_fee_wei: None,
-    // Twenty seconds, to cover a public node behind the one that reported the tip.
+    // Covers a public node lagging the one that reported the tip.
     confirmations_target: 10,
-    // Every shipped endpoint that serves old logs takes a window this wide.
+    // Every shipped endpoint that serves old logs accepts this width.
     log_window_blocks: 10_000,
-    // WETH is a predeploy present from genesis, so the backfill runs back to it.
+    // The WETH predeploy is in genesis.
     backfill_floor: 0,
     has_native_transfer_logs: false,
     has_l1_data_fee: true,

@@ -1,7 +1,3 @@
-//! TRX that contracts move: paid to an address by a contract, sent by it through
-//! a contract call, and netted into one record per transaction whichever stream
-//! lists the transaction.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,11 +15,8 @@ use crate::common::{
     history_page, pass, transfer_row, watching_owner,
 };
 
-/// The contract that pays in these tests.
 const PAYER_HEX: &str = "416804040d601e099c588b5e7392e92c56a54609c9";
-/// The account that calls [`PAYER_HEX`] to make a payout.
 const OPERATOR_HEX: &str = "4125883a7c842f157d3a4cbea1976c92591d674d16";
-/// Someone else the contract pays.
 const OTHER_HEX: &str = TRX_RECIPIENT_HEX;
 
 /// The payout `internal_page1.json` and `internal_parent.json` describe.
@@ -32,7 +25,6 @@ const PAYOUT: &str = "7a3f0c9e1b5d2a8c4e6f0b1d3c5e7a9b2d4f6a8c0e1b3d5f7a9c1e3b5d
 const REJECTED: &str = "3e8d1f6a0c2b4d5e7f9a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9e1f2a4b6c8d0e";
 const SWAP: &str = "5c2e9a7f1d3b8e6a4c0f2d9b7e5a3c1f8d6b4e2a0c9f7d5b3e1a8c6f4d2b0e9a";
 
-/// One TRX movement a contract made while a transaction ran.
 #[derive(Debug, Clone, Copy)]
 struct Step {
     from_hex: &'static str,
@@ -50,12 +42,10 @@ impl Step {
         Self { is_rejected: true, ..self }
     }
 
-    /// As a native row lists it, inside its transaction.
     fn inner(&self) -> String {
         self.json("")
     }
 
-    /// As the internal stream lists it, naming its transaction.
     fn listed(&self, call: &ContractCall) -> String {
         self.json(&format!(
             r#""tx_id":"{}","block_timestamp":{},"#,
@@ -72,7 +62,6 @@ impl Step {
     }
 }
 
-/// A call to [`PAYER_HEX`] as the indexer lists it, with the steps the call took.
 #[derive(Debug, Clone)]
 struct ContractCall {
     txid: String,
@@ -86,8 +75,6 @@ struct ContractCall {
 }
 
 impl ContractCall {
-    /// A call that carries nothing, mined two blocks under the tip the shared
-    /// fixtures report.
     fn new(txid: &str, sender_hex: &'static str) -> Self {
         Self {
             txid: txid.to_owned(),
@@ -121,8 +108,6 @@ impl ContractCall {
         )
     }
 
-    /// What `gettransactionbyid` answers, which names the sender and no block,
-    /// fee, or internal transfer.
     fn held(&self) -> String {
         format!(
             r#"{{"ret":[{{"contractRet":"{}"}}],"txID":"{}",
@@ -133,8 +118,6 @@ impl ContractCall {
         )
     }
 
-    /// Scripts the two reads that find this transaction from one of its steps:
-    /// its sender, then the sender's history at its block time.
     fn findable(&self, fake: &Arc<FakeNode>) -> Arc<FakeNode> {
         fake.on_matching(Route::TransactionById, &self.txid, Answer::body(&self.held()))
             .on_matching(
@@ -244,13 +227,10 @@ async fn an_internal_transfers_parent_is_found_beyond_the_first_sender_history_p
     assert_eq!(fake.count(Route::InternalHistory), 0);
 }
 
-/// The sender history pages read while searching for a step's parent transaction.
 fn parent_pages(fake: &FakeNode) -> usize {
     fake.calls().iter().filter(|call| call.query.contains("only_from=true")).count()
 }
 
-/// A wallet whose one internal transfer is from `parent`, and whose other streams are
-/// quiet. The test scripts the sender history the search reads.
 fn paid_by(parent: &ContractCall, listed: &str) -> Arc<FakeNode> {
     balances_only(TRX_OWNER)
         .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
@@ -356,8 +336,6 @@ async fn trx_sent_through_a_contract_call_is_recorded_as_outgoing_with_its_fee()
 
 #[tokio::test]
 async fn every_trx_movement_of_one_transaction_nets_into_one_record() {
-    // The address sends a contract ten TRX, and the call pays it back three and
-    // two, pays someone else four, and has a seven TRX step that reverted.
     let back = Step::paid(PAYER_HEX, TRX_OWNER_HEX, 3_000_000);
     let more = Step::paid(PAYER_HEX, TRX_OWNER_HEX, 2_000_000);
     let mut swap = ContractCall::new(SWAP, TRX_OWNER_HEX);
@@ -368,7 +346,6 @@ async fn every_trx_movement_of_one_transaction_nets_into_one_record() {
         Step::paid(PAYER_HEX, OTHER_HEX, 4_000_000),
         Step::paid(PAYER_HEX, TRX_OWNER_HEX, 7_000_000).rejected(),
     ];
-    // An operator's payout whose call paid the address twice.
     let first = Step::paid(PAYER_HEX, TRX_OWNER_HEX, 1_000_000);
     let second = Step::paid(PAYER_HEX, TRX_OWNER_HEX, 500_000);
     let mut payout = ContractCall::new(PAYOUT, OPERATOR_HEX);
@@ -415,18 +392,13 @@ async fn every_trx_movement_of_one_transaction_nets_into_one_record() {
 
 #[tokio::test]
 async fn a_rejected_step_and_the_steps_of_a_failed_transaction_move_nothing() {
-    // An operator's payout that reverted, listed with a step the indexer didn't
-    // mark rejected.
     let refund = Step::paid(PAYER_HEX, TRX_OWNER_HEX, 1_000_000);
     let mut reverted = ContractCall::new(PAYOUT, OPERATOR_HEX);
     reverted.contract_ret = "REVERT";
     reverted.steps = vec![refund];
-    // A payout that succeeded, with a step that reverted on its own.
     let refused = Step::paid(PAYER_HEX, TRX_OWNER_HEX, 2_000_000).rejected();
     let mut partial = ContractCall::new(REJECTED, OPERATOR_HEX);
     partial.timestamp_millis = 1_786_585_500_000;
-    // The address's own call that carried five TRX, ran out of energy, and lists
-    // a step paying three back.
     let mut failed = ContractCall::new(SWAP, TRX_OWNER_HEX);
     failed.value_sun = 5_000_000;
     failed.contract_ret = "OUT_OF_ENERGY";
@@ -456,7 +428,6 @@ async fn a_rejected_step_and_the_steps_of_a_failed_transaction_move_nothing() {
     assert_eq!(lookups(&harness.fake, REJECTED), 0, "a rejected step is never looked up");
 }
 
-/// A payout of 1 TRX to the address, mined at `timestamp_millis`.
 fn payout(txid: &str, block: u64, timestamp_millis: i64) -> (ContractCall, String) {
     let mut call = ContractCall::new(txid, OPERATOR_HEX);
     call.block = block;
@@ -500,8 +471,6 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
     assert_eq!(reported, vec![p2.txid.clone(), p1.txid.clone(), p0.txid.clone()]);
     assert_eq!(progress.synced_height(), Some(85_304_913), "every stream is walked back");
 
-    // Three more payouts arrive and raise the balance, more than one forward page
-    // holds.
     fake.always(Route::Account, account(TRX_OWNER, 10_000_000))
         .always(
             Route::InternalHistory,
@@ -518,8 +487,6 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
         records(&second.drain()).into_iter().map(|record| record.txid.value().to_owned()).collect();
     assert_eq!(reported, vec![p5.txid.clone(), p4.txid.clone()]);
 
-    // Once the news window has passed, the forward walk that was cut short still
-    // makes the stream due, and it reads the one row left before the frontier.
     harness.clock.advance(Duration::from_secs(61));
     harness.fake.forget_calls();
     let third = FakeEventSink::new();
@@ -539,7 +506,6 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
 
 #[tokio::test]
 async fn a_transaction_both_streams_list_reads_the_same_whichever_lists_it_first() {
-    // The address sends a contract ten TRX and the call refunds four.
     let refund = Step::paid(PAYER_HEX, TRX_OWNER_HEX, 4_000_000);
     let mut swap = ContractCall::new(SWAP, TRX_OWNER_HEX);
     swap.value_sun = 10_000_000;
@@ -553,8 +519,6 @@ async fn a_transaction_both_streams_list_reads_the_same_whichever_lists_it_first
             .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
     };
 
-    // The internal stream lists it before the native stream does, which reads it
-    // on its sweep.
     let fake = swap.findable(&quiet().always(Route::InternalHistory, internal()));
     let harness = watching_owner(&fake, TronConfig::default()).await;
     let sink = FakeEventSink::new();
@@ -572,8 +536,6 @@ async fn a_transaction_both_streams_list_reads_the_same_whichever_lists_it_first
     assert_eq!(record.fee, Some(Amount::from_base_units(345_000)));
     assert_eq!(record.counterparty, Some(canonical(PAYER_HEX)));
 
-    // The native stream lists it a pass before the internal stream does, which
-    // reads it on its sweep.
     let fake = swap.findable(&quiet().always(Route::NativeHistory, native()));
     let harness = watching_owner(&fake, TronConfig::default()).await;
     pass(&harness, &sink).await;
@@ -586,7 +548,6 @@ async fn a_transaction_both_streams_list_reads_the_same_whichever_lists_it_first
     assert_eq!(native_first, internal_later);
     assert_eq!(native_first, from_native);
 
-    // Both list it in the same pass.
     let fake =
         quiet().always(Route::NativeHistory, native()).always(Route::InternalHistory, internal());
     let harness = watching_owner(&fake, TronConfig::default()).await;
@@ -613,7 +574,6 @@ async fn the_internal_stream_is_read_on_news_and_on_a_slow_sweep_and_not_on_a_qu
     pass(&harness, &sink).await;
     assert_eq!(reads(&harness), 0, "an unchanged balance is no news");
 
-    // One TRX arrives that neither other stream reports.
     fake.always(Route::Account, account(TRX_OWNER, 8_000_000));
     pass(&harness, &sink).await;
     assert_eq!(reads(&harness), 1, "an unexplained change is news");
@@ -642,14 +602,12 @@ async fn a_balance_change_the_native_stream_explains_is_no_news() {
     pass(&harness, &sink).await;
     harness.fake.forget_calls();
 
-    // The address sends five sun, and the native stream reports exactly that.
     let newer = transfer_row(&"b1".repeat(32), 1_786_585_100_000, TRX_OWNER_HEX, OTHER_HEX, 5);
     fake.always(Route::NativeHistory, history_page(&[newer.as_str(), oldest.as_str()], None))
         .always(Route::Account, account(TRX_OWNER, 6_999_995));
     pass(&harness, &sink).await;
     assert_eq!(harness.fake.count(Route::InternalHistory), 0, "the change is explained");
 
-    // It sends five more, and one more sun leaves that nothing reports.
     let newest = transfer_row(&"b2".repeat(32), 1_786_585_200_000, TRX_OWNER_HEX, OTHER_HEX, 5);
     fake.always(
         Route::NativeHistory,

@@ -131,8 +131,6 @@ async fn a_node_without_the_hex_route_takes_the_json_form_in_the_same_attempt() 
     assert_eq!(txid, signed.txid);
     assert_eq!(harness.fake.count(Route::BroadcastTransaction), 1);
 
-    // java-tron rebuilds the transaction from the decoded object and ignores
-    // raw_data_hex, so the object must be there and agree with the bytes.
     let sent = body(&harness.fake.last_body(Route::BroadcastTransaction).expect("a body"));
     assert_eq!(sent.get("txID").and_then(Value::as_str), Some(signed.txid.value()));
     let raw_data = sent.get("raw_data").expect("the decoded raw_data object");

@@ -12,7 +12,7 @@ use crate::error::ZcashError;
 use crate::payload::Payment;
 use crate::zat::add;
 
-/// Stored in the `zcash.transactions` scan cursor, so its field names are a stored format.
+/// Stored in the `zcash.transactions` scan cursor, so field names are a disk format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
@@ -26,7 +26,6 @@ pub(crate) struct Record {
 }
 
 impl Record {
-    /// What the first source shows for `payment` until its history has it.
     pub(crate) fn from_payment(payment: &Payment, txid: &str) -> Self {
         let is_self = payment.sources.iter().any(|source| source.address == payment.to);
         Self {
@@ -74,11 +73,9 @@ impl Record {
     }
 }
 
-/// The record of `info` for `address`, one of the wallet's `own` addresses.
-///
-/// When several of the wallet's addresses pay into the transaction, each record is what its
-/// address lost or gained, and the fee is charged to the owner of the first input the
-/// wallet owns, so one transaction's records add up to what left the wallet.
+/// With several wallet addresses paying in, each record is what its address lost or
+/// gained, and the fee goes to the owner of the first wallet input, so the records add up
+/// to what left the wallet.
 pub(crate) fn summarize(
     info: &TxInfo,
     address: &str,
@@ -159,9 +156,8 @@ pub(crate) fn summarize(
     } else {
         let spent_zat =
             ours_in_zat.saturating_sub(ours_out_zat).saturating_sub(fee_zat.unwrap_or_default());
-        // A transaction that pays no one else transparently is a self transfer, unless it
-        // has shielded parts and cost more than its fee. Then the rest went to a shielded
-        // recipient we can't see.
+        // Paying no one else transparently is a self transfer, unless shielded parts took
+        // more than the fee. The rest then went to a shielded recipient we can't see.
         if ours_out_zat > ours_in_zat {
             (TxDirection::Incoming, ours_out_zat - ours_in_zat, sender)
         } else if others_out_zat == 0 && (!is_shielded || spent_zat == 0) {
@@ -203,7 +199,6 @@ mod tests {
         TxOut::new(Zatoshis::from_u64(value_zat).unwrap(), script(address))
     }
 
-    /// A mined transaction spending one coin of each address in `funded` into `outputs`.
     fn pooled(funded: &[(&str, u64)], outputs: Vec<TxOut>) -> (TxInfo, BTreeMap<OutPoint, TxOut>) {
         let mut previous = BTreeMap::new();
         let mut vin = Vec::new();
@@ -227,9 +222,6 @@ mod tests {
         (TxInfo { tx, height: Some(HEIGHT), timestamp: None }, previous)
     }
 
-    /// Two of the wallet's addresses pay a stranger, with change to the first. Each record
-    /// is what its address lost, with the fee charged to the first input's owner, so
-    /// together they're the payment.
     #[test]
     fn the_records_of_a_pooled_payment_add_up_to_the_payment() {
         let (first, second, theirs) = (key_address(7), key_address(8), key_address(9));
@@ -249,8 +241,6 @@ mod tests {
         }
     }
 
-    /// The spender's record less the change is the payment, and it names the stranger
-    /// ahead of the wallet's own change address.
     #[test]
     fn change_to_another_of_the_wallets_addresses_is_its_income() {
         let (change, spender, theirs) = (key_address(7), key_address(8), key_address(9));

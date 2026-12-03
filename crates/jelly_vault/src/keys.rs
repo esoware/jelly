@@ -1,7 +1,4 @@
-//! The key hierarchy of one vault file.
-//!
-//! HKDF-SHA-256 combines the keychain master key and the Argon2id hash of the password,
-//! using the header's per-file extract salt and a separate `info` for each output.
+//! HKDF-SHA-256 with the header's per-file salt.
 //!
 //! ```text
 //! header mac key = HKDF(salt, ikm = master,                   info = HMAC_INFO || lp(wallet_id))
@@ -11,18 +8,11 @@
 //! lp(x)          = u64le(len(x)) || x
 //! ```
 //!
-//! The header MAC key doesn't depend on the password, so the file's integrity can be
-//! checked before the password is, and a tampered file never reads as a wrong password.
+//! The header MAC key skips the password, so a tampered file never reads as a wrong password.
 //!
-//! The commitment sits in the header in the clear. XChaCha20-Poly1305 isn't
-//! key-committing, so a ciphertext could in principle be crafted to open under more than
-//! one key. Checking the commitment before the AEAD rules that out, and means an AEAD
-//! failure is corruption, not a wrong password. It tells an attacker holding the file and
-//! the master key nothing they couldn't learn by trial decryption, and tells one holding
-//! only the file nothing at all.
-//!
-//! The `info` strings below, like the domains in `vault_file.rs`, are part of the on-disk
-//! format. Changing one makes every existing vault undecryptable.
+//! XChaCha20-Poly1305 isn't key-committing, so the commitment is checked before the AEAD, and
+//! an AEAD failure then means corruption. The commitment sits in the header in the clear and
+//! tells an attacker nothing trial decryption wouldn't.
 
 use std::fmt;
 use std::mem;
@@ -43,21 +33,19 @@ use crate::error::VaultError;
 use crate::kdf::{Argon2Params, KDF_SALT_LEN, VaultPassword, hash_password};
 use crate::keychain::MasterKey;
 
-/// Width of every derived key: the Argon2id output, the AEAD key, and the header MAC key.
 pub(crate) const KEY_LEN: usize = 32;
 pub(crate) const NONCE_LEN: usize = 24;
-/// Poly1305 tag length, appended to the ciphertext by `seal`.
 pub(crate) const TAG_LEN: usize = 16;
 pub(crate) const HKDF_SALT_LEN: usize = 32;
 pub(crate) const MAC_LEN: usize = 32;
 pub(crate) const COMMITMENT_LEN: usize = 32;
 
+// Disk format, like the domains in `vault_file.rs`. Changing one bricks every existing vault.
 const AEAD_INFO: &[u8] = b"jelly-vault/v3/aead";
 const HMAC_INFO: &[u8] = b"jelly-vault/v3/hmac";
 const COMMIT_INFO: &[u8] = b"jelly-vault/v3/commit";
 
-/// The per-file inputs to the hierarchy, which the header records. A rekey replaces all
-/// three, and every other write keeps them.
+/// A rekey replaces all three, and every other write keeps them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Derivation {
     pub(crate) kdf_params: Argon2Params,
@@ -66,7 +54,6 @@ pub(crate) struct Derivation {
 }
 
 impl Derivation {
-    /// Argon2id over the password, then HKDF over both factors.
     pub(crate) fn password_keys(
         &self,
         master: &MasterKey,
@@ -78,15 +65,12 @@ impl Derivation {
     }
 }
 
-/// What a password unlocks: the AEAD key, and the commitment proving it's the key this
-/// file was sealed under.
 pub(crate) struct PasswordKeys {
     aead_key: Zeroizing<[u8; KEY_LEN]>,
     commitment: [u8; COMMITMENT_LEN],
 }
 
 impl PasswordKeys {
-    /// Constant-time, so a mismatch doesn't leak where the two differ.
     pub(crate) fn check_commitment(
         &self,
         recorded: &[u8; COMMITMENT_LEN],
@@ -105,15 +89,12 @@ impl fmt::Debug for PasswordKeys {
     }
 }
 
-/// The keys a session seals under, and the header values that go with them.
-///
-/// The cipher and the header MAC key are boxed. An `UnlockedVault` is returned by value,
-/// and a move is a memcpy, so an inline key would leave an unwiped copy at every address
-/// the session has had.
+/// The cipher and MAC key are boxed because moving an `UnlockedVault` is a memcpy that would
+/// leave an unwiped copy of an inline key.
 pub(crate) struct SessionKeys {
     pub(crate) cipher: Box<SessionCipher>,
     pub(crate) mac_key: SecretBox<[u8; KEY_LEN]>,
-    /// Not secret, since the header holds the same value.
+    /// Not secret. The header holds it in the clear.
     pub(crate) commitment: [u8; COMMITMENT_LEN],
     pub(crate) derivation: Derivation,
 }
@@ -132,7 +113,6 @@ impl SessionKeys {
         }
     }
 
-    /// Both factors under fresh salts, for a new file or a rekey.
     pub(crate) fn derive(
         master: &MasterKey,
         password: &VaultPassword,
@@ -150,8 +130,6 @@ impl SessionKeys {
     }
 }
 
-/// The header tag's key, from the master key alone. Boxed so an open session holds it at
-/// one address for its lifetime.
 pub(crate) fn header_mac_key(
     master: &MasterKey,
     hkdf_salt: &[u8; HKDF_SALT_LEN],
@@ -178,10 +156,8 @@ fn combine_factors(
     }
 }
 
-/// `length` as eight little-endian bytes, part of the on-disk format.
-///
-/// Every variable-length field in a MAC message, an HKDF `info`, or the AEAD associated
-/// data carries this prefix, so two different field sets never serialize identically.
+/// Disk format. Every variable-length field in a MAC message, an HKDF `info`, or the AEAD
+/// associated data carries it, so two field sets never serialize alike.
 pub(crate) const fn length_prefix(length: usize) -> [u8; 8] {
     (length as u64).to_le_bytes()
 }
@@ -194,8 +170,6 @@ fn expand(hkdf: &Hkdf<Sha256>, info: &'static [u8], wallet_id: &str) -> Zeroizin
     key
 }
 
-/// HMAC-SHA-256 over the canonical header encoding, fed field by field so the ciphertext
-/// isn't copied just to be authenticated.
 pub(crate) struct HeaderMac(Hmac<Sha256>);
 
 impl HeaderMac {
@@ -207,7 +181,6 @@ impl HeaderMac {
         self.0.update(bytes);
     }
 
-    /// One [`length_prefix`]ed field.
     pub(crate) fn update_field(&mut self, bytes: &[u8]) {
         self.0.update(&length_prefix(bytes.len()));
         self.0.update(bytes);
@@ -230,8 +203,7 @@ impl fmt::Debug for HeaderMac {
     }
 }
 
-/// The AEAD of one unlocked session. The `zeroize` feature of `chacha20poly1305` wipes
-/// its key on drop.
+/// The `zeroize` feature of `chacha20poly1305` wipes the key on drop.
 pub(crate) struct SessionCipher(XChaCha20Poly1305);
 
 impl SessionCipher {
@@ -239,9 +211,8 @@ impl SessionCipher {
         Self(XChaCha20Poly1305::new(key.into()))
     }
 
-    /// Seals in place. Panics on a `plaintext` without spare capacity for [`TAG_LEN`] more
-    /// bytes, since appending the tag would reallocate and strand an unwipeable copy of the
-    /// plaintext in freed heap.
+    /// `plaintext` needs spare capacity for [`TAG_LEN`] bytes, since a reallocation would
+    /// strand an unwipeable copy in freed heap.
     pub(crate) fn seal(
         &self,
         nonce: &[u8; NONCE_LEN],
@@ -258,7 +229,6 @@ impl SessionCipher {
         mem::take(&mut *plaintext)
     }
 
-    /// `None` when the Poly1305 tag doesn't verify.
     pub(crate) fn open(
         &self,
         nonce: &[u8; NONCE_LEN],
@@ -297,9 +267,6 @@ mod tests {
         buffered
     }
 
-    /// Pins the HKDF wiring the on-disk format depends on: the per-file extract salt, the
-    /// input keying material layout, and an `info` of the domain constant plus the
-    /// length-prefixed wallet id.
     #[test]
     fn the_documented_salt_ikm_and_info_are_what_is_used() {
         let master_bytes = [0x11u8; MASTER_KEY_LEN];
@@ -367,8 +334,6 @@ mod tests {
         );
     }
 
-    /// The header tag is plain HMAC-SHA-256 over the fed bytes, with no framing beyond the
-    /// length prefixes the caller asks for.
     #[test]
     fn the_header_tag_is_plain_hmac_sha256() {
         let key = [0x5au8; KEY_LEN];
@@ -447,7 +412,6 @@ mod tests {
         assert_eq!(format!("{:?}", HeaderMac::new(&[1u8; KEY_LEN])), "HeaderMac(<in progress>)");
     }
 
-    /// Editing any of these bricks every existing vault.
     #[test]
     fn the_hkdf_info_strings_are_pinned() {
         assert_eq!(AEAD_INFO, b"jelly-vault/v3/aead");

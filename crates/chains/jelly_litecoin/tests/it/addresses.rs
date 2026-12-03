@@ -41,8 +41,7 @@ fn each_script_vector_gives_its_recorded_script_and_kind() {
     }
 }
 
-/// A superseded `3...` address validates to itself, not to the `M...` spelling of the
-/// same script.
+/// A superseded `3...` address stays as written, not respelled as `M...`.
 #[test]
 fn valid_addresses_canonicalise_to_themselves() {
     let suite = vectors();
@@ -51,7 +50,6 @@ fn valid_addresses_canonicalise_to_themselves() {
         let address = ENTRY.validate_address(case).unwrap();
         assert_eq!(address.value(), case);
         assert_eq!(address.chain(), ChainId::Litecoin);
-        // Whitespace around a paste isn't part of the address.
         let padded = format!("  {case}  ");
         assert_eq!(ENTRY.validate_address(&padded).unwrap().value(), case);
     }
@@ -88,8 +86,6 @@ fn a_path_without_a_purpose_takes_the_chains_default_flavor() {
     );
 }
 
-/// A taproot path fails instead of falling back to a P2WPKH address the user's other
-/// wallet would never show.
 #[test]
 fn litecoin_pays_taproot_without_deriving_it() {
     let refused = |result: Result<String, KeyError>| {
@@ -121,7 +117,6 @@ fn a_bech32_address_is_read_in_either_case_and_written_in_lower() {
     );
 }
 
-/// One Litecoin address of each form this build derives and spends.
 const LITECOIN_SPENDABLE: [&str; 3] = [
     "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh",
     "M7wtsL7wSHDBJVMWWhtQfTMSYYkyooAAXM",

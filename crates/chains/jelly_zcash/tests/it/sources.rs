@@ -22,8 +22,6 @@ fn second_key() -> KeyMaterial {
     Secp256k1Key::from_secret_bytes(&[9; 32]).expect("nine is a scalar").key_material()
 }
 
-/// The owner, address 1, holding its 1,000,000 zatoshi coin, and a second watched address
-/// holding 300,000.
 async fn two_sources() -> (Arc<Node>, ZcashAdapter, String) {
     let node = Node::new();
     let second =
@@ -53,9 +51,6 @@ fn pooled(sources: &[i64], amount_zat: u128) -> TxRequest {
     }
 }
 
-/// Neither coin alone pays, so the payment spends both, each signed by the key of the
-/// address that holds it, returns its change to the first source, and is reserved
-/// under both before it is broadcast.
 #[tokio::test]
 async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
     let (node, adapter, second) = two_sources().await;
@@ -91,8 +86,6 @@ async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
     assert!(matches!(again, ChainError::InsufficientFunds { .. }), "{again:?}");
 }
 
-/// The first source receives the change even when the selection needed none of its
-/// coins, and it then signs nothing.
 #[tokio::test]
 async fn a_first_source_with_no_coin_spent_still_receives_the_change() {
     let (_node, adapter, second) = two_sources().await;

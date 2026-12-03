@@ -1,9 +1,3 @@
-//! Replacing an unconfirmed payment with a higher-paying one.
-//!
-//! The BIP-125 arithmetic has its own unit tests in `src/`. These tests check which
-//! address funds the replacement, who it keeps paying, and that the floor follows what
-//! the server charges instead of the compiled constant.
-
 use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,17 +21,13 @@ use crate::common::{
 
 const FUNDING_SAT: u64 = 500_000;
 const PAYMENT_SAT: u64 = 100_000;
-/// Four base units per virtual byte, well above the relay floor, which leaves room to
-/// bid.
 const RATE: &str = "4";
 const HIGHER: FeeRate = FeeRate::from_sat_per_kwu(2_000);
 const LOWER: FeeRate = FeeRate::from_sat_per_kwu(1_000);
 
-/// Of the sat-scale tables only Bitcoin offers a replacement; tests/it/dogecoin.rs
-/// covers Dogecoin's at its own scale.
+/// Dogecoin replaces too, and `tests/it/dogecoin.rs` covers it at its own scale.
 const REPLACEABLE: [UtxoParams; 1] = [BITCOIN];
 
-/// A wallet that has built, signed and sent one payment.
 struct Sent {
     harness: Harness,
     wallet: Wallet,
@@ -62,8 +52,6 @@ async fn sent(params: &UtxoParams) -> Sent {
 }
 
 impl Sent {
-    /// Serves the two fetches a replacement makes, the original and then its
-    /// funding.
     fn serve_original(&self) {
         self.harness.queue_transactions(from_ref(&self.original));
         self.harness.queue_transactions(from_ref(&self.wallet.payment));
@@ -79,7 +67,6 @@ impl Sent {
         bump.build_bump(&self.signed.txid, &at(rate)).await
     }
 
-    /// The quote makes the same two fetches a build does.
     async fn quote(&self, fee: &FeeSelection) -> Result<FeeQuote, ChainError> {
         self.serve_original();
         let bump = self
@@ -91,12 +78,11 @@ impl Sent {
     }
 }
 
-/// The value of the change output.
 fn change_of(tx: &Transaction) -> u64 {
     tx.output[CHANGE_VOUT as usize].value.to_sat()
 }
 
-/// Drains the events and returns the outcomes reported for `txid` among them.
+/// Drains the events.
 fn outcomes_of(harness: &Harness, txid: &str) -> Vec<TxOutcome> {
     harness
         .records()
@@ -147,7 +133,6 @@ async fn a_replacement_reuses_the_original_inputs_and_stays_replaceable() {
             assert!(txin.sequence.is_rbf(), "a replacement is itself replaceable");
         }
 
-        // The higher fee came out of the change output, not out of the payment.
         let recipient = params.script_pubkey(sent.wallet.theirs.address()).unwrap();
         let paid = after
             .tx
@@ -190,16 +175,12 @@ async fn the_lowest_rate_the_network_will_accept_is_above_the_originals_own() {
     }
 }
 
-/// BIP-125 rule 4 is priced against whatever the server charges, not against an
-/// assumed compiled figure.
 #[tokio::test]
 async fn the_replacement_floor_follows_the_servers_incremental_relay_fee() {
     for params in REPLACEABLE {
         let sent = sent(&params).await;
         let compiled = quoted_rate(&sent.quote(&FeeSelection::NORMAL).await.unwrap());
 
-        // A second adapter over a server charging ten times the incremental relay
-        // fee.
         let raised = Harness::new(Setup::on(&params));
         raised.serve(Method::EstimateFee, "0.00001");
         raised.serve(
@@ -224,8 +205,6 @@ async fn the_replacement_floor_follows_the_servers_incremental_relay_fee() {
     }
 }
 
-/// Real wallets replace at the current market rate, or at the network's floor when
-/// the original already pays more than that.
 #[tokio::test]
 async fn a_replacement_at_a_level_pays_the_higher_of_the_estimate_and_the_floor() {
     for params in REPLACEABLE {
@@ -254,9 +233,6 @@ async fn a_manual_replacement_is_quoted_as_given_and_refused_below_the_floor() {
     }
 }
 
-/// A send-max leaves no change and no spare coin, so a higher fee can only come
-/// out of the payment, and a payment close to the dust threshold leaves it little
-/// room.
 #[tokio::test]
 async fn a_quote_nothing_can_fund_says_so_rather_than_blaming_the_rate() {
     let (harness, wallet) = synced(Setup::on(&BITCOIN), ScriptKind::P2wpkh, &[420]).await;
@@ -340,8 +316,6 @@ async fn a_server_answering_with_another_transaction_is_refused() {
 async fn a_transaction_that_does_not_spend_from_this_wallet_cannot_be_replaced() {
     for params in REPLACEABLE {
         let sent = sent(&params).await;
-        // A transaction of the stranger's, funded by the stranger, which the wallet
-        // has no address in.
         let theirs = sent.harness.key(ScriptKind::P2wpkh, 9);
         let elsewhere = tx_spending(&sent.wallet.funding, 0, &[(theirs.script_pubkey(), 200_000)]);
         sent.harness.queue_transactions(from_ref(&elsewhere));
@@ -397,11 +371,6 @@ async fn a_transaction_id_that_is_not_one_is_refused_before_anything_is_fetched(
     }
 }
 
-/// The wallet spends its own unconfirmed change, so a second send can descend
-/// from the first.
-///
-/// Replacing the first evicts the second, BIP-125 rule 3 makes the replacement
-/// pay at least what both paid, and the preview says the second is canceled.
 #[tokio::test]
 async fn a_replacement_pays_for_the_descendants_it_evicts() {
     let sent = sent(&BITCOIN).await;
@@ -444,11 +413,6 @@ async fn a_replacement_pays_for_the_descendants_it_evicts() {
     );
 }
 
-/// A replacement that adds a confirmed coin claims it alongside the original's
-/// inputs, which are already spent in the mempool.
-///
-/// A pass that doesn't list those inputs must not free the added coin while the
-/// replacement awaits broadcast.
 #[tokio::test]
 async fn a_pass_keeps_the_claim_on_a_coin_a_pending_replacement_added() {
     for params in REPLACEABLE {
@@ -489,7 +453,6 @@ async fn a_pass_keeps_the_claim_on_a_coin_a_pending_replacement_added() {
         );
         assert!(claimed(&restarted.adapter).contains(&added));
 
-        // The server's answers stand, so this pass sees the same history.
         restarted.sync().await.unwrap();
         assert!(
             claimed(&restarted.adapter).contains(&added),
@@ -499,8 +462,6 @@ async fn a_pass_keeps_the_claim_on_a_coin_a_pending_replacement_added() {
     }
 }
 
-/// Once its replacement is mined the original can never confirm, so the engine's row
-/// for it has to settle as replaced, like an EVM send whose nonce another send took.
 #[tokio::test]
 async fn a_replaced_original_is_reported_replaced_once_its_replacement_is_mined() {
     for params in REPLACEABLE {
@@ -545,8 +506,6 @@ async fn a_payment_from_a_previous_session_can_still_be_replaced() {
         let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]);
         let change = change_of(&sent.original);
 
-        // A fresh adapter over the same address, which knows only what the server
-        // tells it about the funding payment and the unconfirmed send.
         let restarted = Harness::new(Setup::on(&params));
         Ledger::new()
             .known(&wallet.funding)
@@ -571,11 +530,6 @@ async fn a_payment_from_a_previous_session_can_still_be_replaced() {
     }
 }
 
-/// The wallet's own later payment spends the original's change, so the replacement
-/// evicts it, and the preview says it is canceled.
-///
-/// Once the replacement is in, that payment's input no longer exists and it can
-/// never confirm, so its row has to settle as replaced the way the original's does.
 #[tokio::test]
 async fn a_later_payment_the_mined_replacement_cancels_is_reported_replaced() {
     let sent = sent(&BITCOIN).await;
@@ -618,11 +572,6 @@ async fn a_later_payment_the_mined_replacement_cancels_is_reported_replaced() {
     );
 }
 
-/// A broadcast send keeps its claim until a pass sees its coins spent.
-///
-/// Building a replacement takes that claim over, so backing out of the bump, which
-/// the engine reports as a discard of the replacement, must leave the original's
-/// coin claimed rather than free for the next payment.
 #[tokio::test]
 async fn discarding_a_replacement_keeps_the_coin_its_broadcast_original_spends_claimed() {
     let sent = sent(&BITCOIN).await;
@@ -636,7 +585,6 @@ async fn discarding_a_replacement_keeps_the_coin_its_broadcast_original_spends_c
     tracker.discard(&replacement).await.unwrap();
     let held = claimed(&sent.harness.adapter);
 
-    // No pass has run since the broadcast, so the last one still lists the coin.
     let next = sent
         .harness
         .adapter
@@ -652,10 +600,6 @@ async fn discarding_a_replacement_keeps_the_coin_its_broadcast_original_spends_c
     );
 }
 
-/// A replacement the wallet broadcast just before it closed is mined while it is closed.
-///
-/// The next session's first pass is the first to see the original gone, and the
-/// original can still never confirm, so its row has to settle as replaced.
 #[tokio::test]
 async fn an_original_replaced_before_a_restart_is_reported_replaced_by_the_next_session() {
     let sent = sent(&BITCOIN).await;
@@ -692,8 +636,6 @@ async fn an_original_replaced_before_a_restart_is_reported_replaced_by_the_next_
     );
 }
 
-/// The original went out and was replaced before any pass saw it, so only the bump
-/// knew it was ever pending.
 #[tokio::test]
 async fn an_original_no_pass_ever_saw_is_reported_replaced_once_its_replacement_shows() {
     for params in REPLACEABLE {
@@ -717,8 +659,6 @@ async fn an_original_no_pass_ever_saw_is_reported_replaced_once_its_replacement_
     }
 }
 
-/// A pass against a server that has neither the original nor its replacement can't
-/// settle the original, but mustn't forget it either.
 #[tokio::test]
 async fn an_original_a_pass_lost_sight_of_is_reported_replaced_once_its_replacement_shows() {
     for params in REPLACEABLE {

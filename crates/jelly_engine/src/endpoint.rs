@@ -1,9 +1,7 @@
-//! Endpoint overrides and health.
+//! After an edit the caller reloads the network layer's registry, then calls
+//! [`WalletEngine::endpoints_changed`].
 //!
-//! The engine stores them, but the registry the pools read lives in the network layer, so
-//! after an edit the caller reloads it and then calls [`WalletEngine::endpoints_changed`].
-//!
-//! A URL must already be canonical, because the database keys on the string it is given.
+//! A URL must already be canonical, because the database keys on the exact string.
 
 use jelly_core::{ChainId, CoreError, EndpointHealthRecord, EndpointOverride};
 
@@ -49,8 +47,8 @@ impl WalletEngine {
         Ok(self.inner.store.list_endpoint_health().await?)
     }
 
-    /// Writes every record in one transaction. This runs on exit, and with
-    /// `synchronous = FULL` a transaction per row would cost an fsync each.
+    /// One transaction, because this runs on exit and `synchronous = FULL` costs an fsync
+    /// per transaction.
     pub async fn put_endpoint_health(
         &self,
         records: Vec<EndpointHealthRecord>,

@@ -23,7 +23,6 @@ fn vectors() -> Value {
     serde_json::from_str(&text).expect("the signing vectors are json")
 }
 
-/// A harness watching the address the test key owns.
 async fn signer_wallet(token_units: Option<u128>) -> Harness {
     let harness = Harness::signer(Setup::default(), 0).await;
     if let Some(units) = token_units {
@@ -32,14 +31,12 @@ async fn signer_wallet(token_units: Option<u128>) -> Harness {
     harness
 }
 
-/// The native transfer the vectors pin: one coin at nonce 7, with a 30 gwei cap and
-/// a 1 gwei tip.
+/// The native transfer `signing.json` pins.
 async fn native_build(harness: &Harness) -> UnsignedTx {
     harness.adapter.build_tx(&payment(PEER, 7)).await.expect("the payment builds")
 }
 
-/// The token transfer the vectors pin: 2.5 USDT at nonce 12, with a 40 gwei cap and
-/// a 2 gwei tip.
+/// The token transfer `signing.json` pins.
 async fn token_build(harness: &Harness) -> UnsignedTx {
     let mut request = pinned(PEER, usdt(), 2_500_000, 40 * GWEI, 2 * GWEI, 65_000);
     request.nonce = Some(12);

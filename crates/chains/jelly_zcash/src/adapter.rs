@@ -24,20 +24,14 @@ use crate::state::{SignedHex, States};
 use crate::sync;
 use crate::watched::{self, Watched};
 
-/// Transparent payments from one or more key-hash addresses over one paced pool of
-/// Blockbook endpoints.
 #[derive(Debug)]
 pub struct ZcashAdapter {
     client: ZcashClient,
     states: States,
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
-    /// Serializes watch set changes, passes, quotes, builds, broadcasts, and discards, so
-    /// `sync` is single-flight.
-    ///
-    /// It also holds the outputs spent by history transactions not yet summarized, so a
-    /// transaction with more inputs than one pass can fetch picks up where the last pass
-    /// stopped. A complete pass empties it.
+    /// The map holds previous outputs of history transactions not yet summarized, so a
+    /// transaction with more inputs than one pass can fetch resumes on the next pass.
     gate: Mutex<BTreeMap<OutPoint, TxOut>>,
 }
 
@@ -97,7 +91,6 @@ impl ChainAdapter for ZcashAdapter {
         Ok(())
     }
 
-    /// The deadline covers the wait for the gate as well as the pass.
     async fn sync(
         &self,
         deadline: Deadline,
@@ -123,8 +116,8 @@ impl ChainAdapter for ZcashAdapter {
             .map_err(ChainError::from)
     }
 
-    /// A custom fee starts from what this payment pays, less any change too small to
-    /// keep, so it reproduces the same transaction.
+    /// The custom fee excludes dropped change, so choosing it rebuilds the same
+    /// transaction.
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
         let _guard = self.gate.lock().await;
         let Resolved { payment, normal_fee_zat } = self.resolve(request).await?;
@@ -181,8 +174,8 @@ impl ChainAdapter for ZcashAdapter {
             Ok(())
         };
         if let Err(error) = checked.await {
-            // Nothing reached the network, and the engine never submits a refused payment
-            // again, so holding its coins until expiry would only block the next payment.
+            // Nothing reached the network and the engine never resubmits a refused payment,
+            // so holding its coins would only block the next one.
             self.states.release_unsent(&payment);
             return Err(error.into());
         }

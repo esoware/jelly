@@ -12,45 +12,36 @@ const TARGET: &str = "jelly::evm::ledger";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum State {
-    /// Built, and holding its nonce slot so a second build can't claim it.
-    /// Released by an explicit discard or by the timeout. Never stored, because a
-    /// held slot means nothing after a restart.
-    Held { since_millis: u64 },
-    /// Signed bytes never expire, and an unsent signature is released only by an
-    /// explicit discard. Once sent, it keeps its slot until a receipt, another
-    /// transaction taking the nonce, or a definite refusal settles it, because a
-    /// transport failure leaves the outcome unknown.
-    Signed { envelope: Envelope, is_sent: bool },
+    /// Never stored, because a held slot means nothing after a restart.
+    Held {
+        since_millis: u64,
+    },
+    Signed {
+        envelope: Envelope,
+        is_sent: bool,
+    },
 }
 
-/// A signed transaction's id and the exact bytes it was broadcast as, which are
-/// resent while no node knows the transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Envelope {
     pub(crate) txid: B256,
     pub(crate) raw: Bytes,
 }
 
-/// One nonce slot and the transaction that holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tracked {
     pub(crate) from: Address,
     pub(crate) nonce: u64,
     pub(crate) asset: AssetId,
     pub(crate) amount: Amount,
-    /// The recipient the user named, not a token contract. A record shows it as
-    /// the counterparty.
+    /// The recipient the user named, not the token contract.
     pub(crate) to: Address,
-    /// The pair this transaction pays, from which a replacement's floor is
-    /// derived.
     pub(crate) fee: FeePair,
-    /// Calldata the user supplied in place of the transfer, which a replacement
-    /// carries again so a speed-up stays the same call. Known from signing onward.
+    /// Filled in at signing.
     pub(crate) calldata: Option<Bytes>,
     pub(crate) state: State,
-    /// Set once a record has been emitted for the inclusion, and cleared when the
-    /// inclusion is reorganized away, so the record is emitted again for the block
-    /// it lands in next.
+    /// Set once a record is emitted for the inclusion, and cleared when a reorg removes
+    /// it, so the next inclusion is reported again.
     pub(crate) landing: Option<Landing>,
 }
 
@@ -70,7 +61,6 @@ impl Tracked {
         }
     }
 
-    /// Signed and not yet sent.
     pub(crate) const fn signed(
         intent: Intent,
         nonce: u64,
@@ -92,7 +82,6 @@ impl Tracked {
         }
     }
 
-    /// Known from signing onward.
     pub(crate) const fn txid(&self) -> Option<B256> {
         match self.state {
             State::Held { .. } => None,
@@ -119,16 +108,14 @@ impl Tracked {
         self.from == other.from && self.nonce == other.nonce && self.fee == other.fee
     }
 
-    /// Works out what a receipt means for publishing, including a reorged
-    /// inclusion. It changes nothing: [`Ledger::land`] records the result, and
-    /// only once the records this produced are delivered.
+    /// Changes nothing. The caller records the result with [`Ledger::land`] only once
+    /// the records this produced are delivered.
     pub(crate) fn observe<'r>(&self, receipt: Option<&'r Receipt>) -> Observation<'r> {
         let found = receipt.and_then(|receipt| Some((receipt, receipt.landing()?)));
         match (self.landing, found) {
             (None, None) => Observation::StillPending,
-            // A receipt that vanished means the inclusion was reorged away. The
-            // transaction may still land, so the slot stays held and the record
-            // is emitted again when it does.
+            // A reorg removed the inclusion. The transaction may still land, so the
+            // slot stays held.
             (Some(_), None) => Observation::Unlanded,
             (None, Some((receipt, landing))) => {
                 Observation::Landed { receipt, landing, should_report: true }
@@ -146,18 +133,14 @@ pub(crate) struct InFlight {
     pub(crate) from: Address,
 }
 
-/// The nonce slots this adapter has committed to and the sends it's watching.
-///
-/// Only one transaction per nonce can confirm, so the nonce guards against
-/// double sends. A sent slot stays held until a receipt or a definite refusal
-/// settles it, because a transport failure proves nothing and a retry at a new
-/// nonce could pay twice.
+/// A sent slot stays held until a receipt or a definite refusal settles it, because a
+/// transport failure proves nothing and a retry at a new nonce could pay twice.
 #[derive(Debug)]
 pub(crate) struct Ledger {
     entries: Vec<Tracked>,
     settled: Vec<Settled>,
-    /// Released slots below one the same sender still holds. A send above a
-    /// missing nonce never gets mined, so the next build fills the lowest of them.
+    /// Released slots below one the same sender still holds. A send above a missing
+    /// nonce never gets mined, so the next build fills these first.
     given_back: Vec<(Address, u64)>,
 }
 
@@ -170,13 +153,9 @@ impl Ledger {
         self.entries.len()
     }
 
-    /// The node's pending count covers its executable pending transactions but
-    /// misses slots this adapter holds without sending, so the first free slot is
-    /// past both. A released slot below a held one comes first, because the
-    /// node's count stops below that gap.
-    ///
-    /// Only a slot this ledger released counts as a gap. A node that trails the
-    /// chain reports a count below nonces already mined, and those aren't gaps.
+    /// The node's pending count misses slots held here but unsent. Only a slot this
+    /// ledger released counts as a gap, because a node that trails the chain reports
+    /// a count below nonces already mined.
     pub(crate) fn next_nonce(&self, from: Address, node_pending: u64) -> u64 {
         let holds = |nonce: u64| {
             self.entries.iter().any(|entry| entry.from == from && entry.nonce == nonce)
@@ -195,11 +174,6 @@ impl Ledger {
             .fold(node_pending.max(past_held), u64::min)
     }
 
-    /// The floor a build at an occupied `nonce` must clear.
-    ///
-    /// Each half is the highest among everything holding the slot, taken
-    /// separately, because a replacement has to outbid every transaction it might
-    /// be racing on both the cap and the tip.
     pub(crate) fn replacement_floor(
         &self,
         from: Address,
@@ -223,9 +197,8 @@ impl Ledger {
         self.entries.push(entry);
     }
 
-    /// Fills in the txid and calldata of the matching held slot, or takes a fresh
-    /// slot when the reservation expired, because a signed transaction is about
-    /// to be sent and must be watched.
+    /// Takes a fresh slot when the reservation expired, because a signed transaction is
+    /// about to be sent and must be watched.
     pub(crate) fn record_signed(&mut self, signed: Tracked) {
         if let Some(existing) =
             self.entries.iter_mut().find(|entry| !entry.is_sent() && entry.is_same_build(&signed))
@@ -237,8 +210,6 @@ impl Ledger {
         self.hold(signed);
     }
 
-    /// Called before the bytes go out, so a crash mid-send still leaves a
-    /// transaction this wallet knows to ask about.
     pub(crate) fn mark_sent(&mut self, txid: B256) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.txid() == Some(txid))
             && let State::Signed { ref mut is_sent, .. } = entry.state
@@ -247,7 +218,6 @@ impl Ledger {
         }
     }
 
-    /// A sent transaction keeps its slot, because it may already be in a mempool.
     pub(crate) fn release_held(&mut self, from: Address, nonce: u64) {
         let before = self.entries.len();
         self.entries.retain(|entry| entry.is_sent() || entry.from != from || entry.nonce != nonce);
@@ -256,16 +226,11 @@ impl Ledger {
         }
     }
 
-    /// Only a refusal proving the transaction is in no mempool releases the slot,
-    /// which frees its nonce for the rebuild. A refusal another endpoint might not
-    /// repeat, or one saying the network already has the transaction, keeps it.
     pub(crate) fn release_refused(&mut self, txid: B256, retry: RetryPolicy) -> bool {
         matches!(retry, RetryPolicy::DidNotLand | RetryPolicy::FinalEverywhere)
             && self.release(txid)
     }
 
-    /// Releases the slot of a transaction no node holds, which frees its nonce for
-    /// the next build.
     pub(crate) fn release(&mut self, txid: B256) -> bool {
         let Some(index) = self.entries.iter().position(|entry| entry.txid() == Some(txid)) else {
             return false;
@@ -275,9 +240,7 @@ impl Ledger {
         true
     }
 
-    /// Stops watching a send whose nonce is taken for good, by itself when
-    /// `receipt` says so and by another transaction otherwise. The nonce is spent
-    /// either way, so the slot isn't given back.
+    /// The nonce is spent with or without `receipt`, so the slot isn't given back.
     pub(crate) fn retire(
         &mut self,
         txid: B256,
@@ -307,8 +270,7 @@ impl Ledger {
         &self.settled
     }
 
-    /// Drops `from`'s settlements once a loaded checkpoint covers their records.
-    /// One with a receipt also waits until the stored native nonce is past it,
+    /// A settlement with a receipt also waits until the stored native nonce is past it,
     /// because until then it still explains the balance.
     pub(crate) fn acknowledge(
         &mut self,
@@ -326,8 +288,6 @@ impl Ledger {
         self.settled.len() < before
     }
 
-    /// Remembers a released slot while one above it is still held, and forgets
-    /// slots with nothing held above them any more, since they're no longer gaps.
     fn give_back(&mut self, from: Address, nonce: u64) {
         let slot = (from, nonce);
         let is_still_held = self.entries.iter().any(|entry| (entry.from, entry.nonce) == slot);
@@ -380,7 +340,6 @@ impl Ledger {
         self.entries.iter().find(|entry| entry.txid() == Some(txid))
     }
 
-    /// Records the inclusion an observation found, or its absence.
     pub(crate) fn land(&mut self, txid: B256, landing: Option<Landing>) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.txid() == Some(txid)) {
             entry.landing = landing;
@@ -411,12 +370,8 @@ impl Ledger {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Observation<'r> {
-    /// No receipt yet, and none before.
     StillPending,
-    /// A receipt that was there is gone, so the inclusion was reorged away.
     Unlanded,
-    /// On chain, by the receipt that says so. `should_report` is true when no
-    /// record has been emitted for this inclusion yet.
     Landed { receipt: &'r Receipt, landing: Landing, should_report: bool },
 }
 
@@ -445,8 +400,6 @@ mod tests {
         }
     }
 
-    /// Observes `receipt` and records its landing, as a pass does once its records
-    /// are out.
     fn observe_and_land<'r>(
         ledger: &mut Ledger,
         txid: B256,

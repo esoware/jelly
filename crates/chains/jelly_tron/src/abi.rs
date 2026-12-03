@@ -1,9 +1,3 @@
-//! The two TRC-20 calls we make, `transfer` and `balanceOf`.
-//!
-//! A transaction carries the whole calldata, selector included, but
-//! `triggerconstantcontract` takes the signature as a string and the arguments as
-//! bare hex, so we encode both forms.
-
 use alloy_primitives::{Address, U256};
 use alloy_sol_types::abi::AbiDecoderConfig;
 use alloy_sol_types::{SolCall as _, sol};
@@ -12,7 +6,6 @@ use crate::address;
 use crate::error::TronError;
 
 sol! {
-    /// TRC-20 is the ERC-20 ABI.
     interface ITRC20 {
         function balanceOf(address owner) external view returns (uint256);
         function transfer(address to, uint256 value) external returns (bool);
@@ -26,8 +19,6 @@ const SELECTOR_BYTES: usize = ITRC20::transferCall::SELECTOR.len();
 const WORD_BYTES: usize = 32;
 pub(crate) const TRANSFER_CALL_BYTES: usize = SELECTOR_BYTES + 2 * WORD_BYTES;
 
-/// The pad byte just before the recipient's 20-byte tail, where older `TronWeb`
-/// leaves `0x41`.
 const LEGACY_PREFIX_AT: usize = SELECTOR_BYTES + WORD_BYTES - address::TAIL_BYTES - 1;
 
 /// Refuses trailing bytes and nonzero padding.
@@ -37,33 +28,25 @@ fn transfer_call(to: &address::Body, amount: u128) -> ITRC20::transferCall {
     ITRC20::transferCall { to: Address::from(to.tail()), value: U256::from(amount) }
 }
 
-/// `transfer(to, amount)` calldata, selector included.
 pub(crate) fn encode_transfer(to: &address::Body, amount: u128) -> Vec<u8> {
     transfer_call(to, amount).abi_encode()
 }
 
-/// `transfer(to, amount)` arguments only, hex, for `triggerconstantcontract`.
+/// Without the selector, since `triggerconstantcontract` takes the signature separately.
 pub(crate) fn transfer_args(to: &address::Body, amount: u128) -> String {
     let mut args = Vec::new();
     transfer_call(to, amount).abi_encode_raw(&mut args);
     hex::encode(args)
 }
 
-/// `balanceOf(owner)` arguments only, hex.
 pub(crate) fn balance_of_args(owner: &address::Body) -> String {
     let mut args = Vec::new();
     ITRC20::balanceOfCall { owner: Address::from(owner.tail()) }.abi_encode_raw(&mut args);
     hex::encode(args)
 }
 
-/// Splits `transfer` calldata into the recipient body and amount.
-///
-/// Accepts exactly two paddings: the twelve zero bytes we emit, and older
-/// `TronWeb`'s left-padded 21-byte body, which leaves `0x41` in the last pad byte.
-/// The VM reads the low 20 bytes either way.
-///
-/// An amount of 2^128 or more is refused, not truncated, since only a broken
-/// contract would move that much.
+/// Also accepts older `TronWeb` calldata, which leaves `0x41` in the last pad byte.
+/// The VM reads only the low 20 bytes.
 pub(crate) fn decode_transfer(data: &[u8]) -> Result<(address::Body, u128), TronError> {
     let mut calldata = data.to_vec();
     if let Some(pad) = calldata.get_mut(LEGACY_PREFIX_AT)
@@ -78,10 +61,6 @@ pub(crate) fn decode_transfer(data: &[u8]) -> Result<(address::Body, u128), Tron
     Ok((address::Body::from_tail(&call.to.into_array()), amount))
 }
 
-/// The word a `balanceOf` call returned, in base units.
-///
-/// A balance of 2^128 or more is `None`, not truncated, since only a broken
-/// contract would report one that wide.
 pub(crate) fn decode_balance(word_hex: &str) -> Option<u128> {
     let trimmed = word_hex.trim();
     let raw = hex::decode(trimmed.strip_prefix("0x").unwrap_or(trimmed)).ok()?;

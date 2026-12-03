@@ -8,11 +8,6 @@ use crate::history::{Held, Returns};
 
 const SCAN_VERSION: u8 = 2;
 
-/// How far one account's history has been read.
-///
-/// `latest_lt` is the head of the last completed walk, `head_lt` the head of the walk in
-/// progress, `stop_lt` the floor that walk stops at, and `next` the page it fetches next,
-/// or `None` once it is complete.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Walk {
@@ -23,9 +18,6 @@ pub(crate) struct Walk {
 }
 
 impl Walk {
-    /// Starts a walk down from `head` unless one is in progress. `floor` reaches back to
-    /// before a pending send, so its settlement is matched even if an earlier walk passed
-    /// it.
     pub(crate) fn begin(&mut self, head: &Position, floor: Option<u64>) {
         if self.next.is_some() {
             return;
@@ -45,8 +37,6 @@ impl Walk {
         self.stop_lt
     }
 
-    /// Moves past a page whose last row read was preceded by `previous`. A page that
-    /// reached the floor completes the walk, and any other leaves `previous` to fetch next.
     pub(crate) const fn mark_read(&mut self, previous: Position) {
         if previous.lt <= self.stop_lt {
             self.latest_lt = self.head_lt;
@@ -60,25 +50,18 @@ impl Walk {
     }
 }
 
-/// The owner's wallet under one registry master, its balance as last read, and how far
-/// its history has been read.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct JettonCursor {
     pub(crate) token: TokenId,
-    /// The jetton wallet the master names for the owner, written raw.
     wallet: String,
-    /// Whether the jetton wallet's own `get_wallet_data` has named the owner and the
-    /// master, which it can only once it is deployed.
     is_confirmed: bool,
     balance: Amount,
-    /// The jetton wallet's last lt when `balance` was read.
     balance_lt: u64,
     walk: Walk,
 }
 
 impl JettonCursor {
-    /// A jetton wallet the master has just named, nothing of it read yet.
     pub(crate) fn named(token: TokenId, wallet: &TonAddress) -> Self {
         Self {
             token,
@@ -103,34 +86,29 @@ impl JettonCursor {
         self.balance
     }
 
-    /// Whether the wallet's own data gave the balance when its last lt was `head_lt`, so
-    /// reading it again would tell nothing new.
     pub(crate) const fn is_confirmed_at(&self, head_lt: u64) -> bool {
         self.is_confirmed && self.balance_lt == head_lt
     }
 
-    /// Records `balance` as the wallet's own data gave it at `head_lt`.
     pub(crate) const fn confirm(&mut self, balance: Amount, head_lt: u64) {
         self.is_confirmed = true;
         self.balance = balance;
         self.balance_lt = head_lt;
     }
 
-    /// Records a zero balance at `head_lt` for a wallet that isn't deployed.
     pub(crate) const fn empty(&mut self, head_lt: u64) {
         self.balance = Amount::ZERO;
         self.balance_lt = head_lt;
     }
 }
 
-/// Which history of one address a walk reads.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Stream {
     Wallet,
     Jetton(usize),
 }
 
-/// Sync's stored state for one address, so its field names are a stored format.
+/// Stored per address, so the field names are a disk format.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Cursor {

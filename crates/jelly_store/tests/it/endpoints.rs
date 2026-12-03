@@ -10,7 +10,6 @@ async fn add(store: &Store, url: &str) {
         .expect("the endpoint is added");
 }
 
-/// The one row the store lists.
 async fn only_endpoint(store: &Store) -> (ChainId, EndpointOverride) {
     let rows = store.list_endpoints().await.expect("the endpoints load");
     let [row] = <[(ChainId, EndpointOverride); 1]>::try_from(rows)
@@ -109,7 +108,6 @@ async fn adding_a_listed_endpoint_re_enables_it_and_keeps_its_pin() {
     assert!(again.is_enabled, "adding an endpoint again is how a disabled one comes back");
     assert!(again.is_pinned, "adding an endpoint again must not unpin it");
 
-    // The key is the pair, so the same endpoint under another chain is its own row.
     harness.store.add_endpoint(ChainId::Solana, url.clone(), url).await.unwrap();
     assert_eq!(harness.store.list_endpoints().await.unwrap().len(), 2);
 }

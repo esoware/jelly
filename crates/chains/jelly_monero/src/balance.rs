@@ -20,7 +20,7 @@ impl MoneroBalance {
         self.reserved
     }
 
-    /// Every unspent output counts toward the total and toward at most one of the others.
+    /// Spendable and reserved never overlap, so this can't underflow.
     pub const fn locked(self) -> Amount {
         Amount::from_base_units(
             self.total.base_units() - self.spendable.base_units() - self.reserved.base_units(),

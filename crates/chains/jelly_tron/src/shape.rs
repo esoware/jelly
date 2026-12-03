@@ -1,6 +1,4 @@
-//! Decodes `/wallet` JSON. Protobuf omits default values, so a missing number
-//! reads as zero. Whether an account exists is tracked separately, since
-//! activating a missing account costs extra TRX.
+//! java-tron's JSON omits protobuf default values, so a missing number reads as zero.
 
 use jelly_core::wire_enum;
 use serde::Deserialize;
@@ -8,14 +6,10 @@ use serde::Deserialize;
 use crate::error::TronError;
 use crate::node::Answered;
 
-/// The TAPOS reference a transaction pins itself to, plus the network's own
-/// clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockRef {
     pub(crate) number: u64,
     pub(crate) block_id: [u8; 32],
-    /// Head block time in milliseconds. Expiry is judged by the network's clock,
-    /// not ours, so timing starts here.
     pub(crate) timestamp_millis: i64,
 }
 
@@ -69,22 +63,17 @@ impl Account {
         self.balance
     }
 
-    /// False when the address has no account at all, which makes a transfer to it
-    /// an activation.
     pub(crate) const fn is_activated(&self) -> bool {
         self.address.is_some() || self.create_time.is_some() || self.balance > 0
     }
 }
 
-/// One account's spendable resource pools.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 pub(crate) struct Resources {
-    /// The daily free allowance, refilled over a rolling twenty-four hours.
     #[serde(rename = "freeNetLimit", default)]
     free_net_limit: u64,
     #[serde(rename = "freeNetUsed", default)]
     free_net_used: u64,
-    /// Bandwidth from staked TRX.
     #[serde(rename = "NetLimit", default)]
     net_limit: u64,
     #[serde(rename = "NetUsed", default)]
@@ -109,16 +98,12 @@ impl Resources {
     }
 }
 
-/// What `getcontract` answers about who deployed a contract and how a call's energy is
-/// split with them.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct SmartContract {
     #[serde(default)]
     origin_address: Option<String>,
-    /// The percentage of a call's energy the caller pays. Unset means 0.
     #[serde(default)]
     consume_user_resource_percent: u64,
-    /// The most energy the deployer pays toward one call.
     #[serde(default)]
     origin_energy_limit: u64,
 }
@@ -131,7 +116,6 @@ impl SmartContract {
         self.origin_address.as_deref()
     }
 
-    /// The percentage of a call's energy the deployer pays.
     pub(crate) const fn origin_percent(&self) -> u64 {
         100u64.saturating_sub(self.consume_user_resource_percent)
     }
@@ -145,7 +129,6 @@ impl SmartContract {
     }
 }
 
-/// The governance parameters, a flat array of named values.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct ChainParameters {
     #[serde(rename = "chainParameter", default)]
@@ -155,7 +138,6 @@ pub(crate) struct ChainParameters {
 #[derive(Debug, Clone, Deserialize)]
 struct ChainParameter {
     key: String,
-    /// An unset parameter carries no value at all.
     #[serde(default)]
     value: Option<i64>,
 }
@@ -166,17 +148,13 @@ impl ChainParameters {
     }
 }
 
-/// What `triggerconstantcontract` answered: the return words, the energy the call
-/// would use, and whether it executed cleanly.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct ConstantCall {
     #[serde(default)]
     constant_result: Vec<String>,
-    /// Total energy the call would use, surcharge included.
     #[serde(default)]
     energy_used: u64,
-    /// The dynamic-energy surcharge inside `energy_used`, charged on contracts
-    /// whose recent usage is above the network threshold.
+    /// Already counted in `energy_used`.
     #[serde(default)]
     energy_penalty: u64,
     #[serde(default)]
@@ -200,10 +178,7 @@ impl ConstantCall {
         self.energy_penalty
     }
 
-    /// The revert reason, if the call didn't execute cleanly.
-    ///
-    /// `result.result` only says the request was well formed and stays true on a
-    /// revert, so the message is the only failure signal.
+    /// `result.result` stays true on a revert, so the message is the only failure signal.
     pub(crate) fn failure(&self) -> Option<String> {
         let message = self.result.message.as_deref().unwrap_or_default();
         if self.result.result && message.is_empty() {
@@ -220,9 +195,7 @@ impl ConstantCall {
     }
 }
 
-/// TRON returns `message` as hex for a contract revert and as plain text for a
-/// validation failure. We read both, and anything that doesn't decode to printable
-/// text is kept as it arrived.
+/// TRON sends `message` as hex for a revert and as plain text for a validation failure.
 pub(crate) fn read_message(message: &str) -> String {
     let trimmed = message.trim();
     if trimmed.len() >= 8
@@ -237,13 +210,7 @@ pub(crate) fn read_message(message: &str) -> String {
 }
 
 wire_enum! {
-    /// A transaction's result, as TRON reports it in `ret.contractRet` and in a
-    /// receipt's `receipt.result`.
-    ///
-    /// Mirrors `Transaction.Result.contractResult`, and a test pins the table
-    /// against the vendored enum. Any other word is
-    /// [`ContractResult::Unclassified`], and only [`ContractResult::Success`]
-    /// counts as success.
+    /// `Transaction.Result.contractResult`, as `ret.contractRet` and `receipt.result` report it.
     pub(crate) enum ContractResult {
         Default => "DEFAULT",
         Success => "SUCCESS",
@@ -266,7 +233,6 @@ wire_enum! {
 }
 
 impl ContractResult {
-    /// Reads one `contractRet` or `receipt.result` string.
     pub(crate) fn classify(text: &str) -> Self {
         Self::parse(text.trim().to_ascii_uppercase().as_str()).unwrap_or(Self::Unclassified)
     }
@@ -276,17 +242,13 @@ impl ContractResult {
     }
 }
 
-/// A mined transaction's receipt.
-///
-/// `gettransactioninfobyid` answers a bare `{}` for an unmined transaction, so the
-/// block number is the only signal read and the echoed `id` is ignored.
+/// `gettransactioninfobyid` answers a bare `{}` for an unmined transaction.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct TransactionInfo {
     #[serde(rename = "blockNumber", default)]
     block_number: Option<u64>,
     #[serde(rename = "blockTimeStamp", default)]
     block_timestamp: Option<i64>,
-    /// Total TRX burned, in sun. Absent means nothing was burned.
     #[serde(default)]
     fee: u64,
     #[serde(default)]
@@ -312,15 +274,12 @@ impl TransactionInfo {
         self.fee
     }
 
-    /// A native transfer has no receipt result, so an empty one on a transaction
-    /// that reached a block is a success.
+    /// A native transfer's receipt has no result.
     pub(crate) fn result(&self) -> ContractResult {
         self.receipt.result.as_deref().map_or(ContractResult::Success, ContractResult::classify)
     }
 }
 
-/// Enough of `gettransactionbyid` to know whether the network holds the
-/// transaction at all, pool included.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct TransactionRow {
     #[serde(rename = "txID", default)]

@@ -18,15 +18,9 @@ use crate::session::Session;
 
 const TARGET: &str = "jelly::engine::sync";
 
-/// Ceiling for the backoff after consecutive failing passes.
 const SYNC_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
-/// One chain's sync loop.
-///
-/// Exactly one runs per chain per supervision token (`Chains::supervision`), so a pass
-/// never overlaps itself. It wakes on a kick, a push from
-/// [`ChainAdapter::wait_activity`], the poll interval, or cancellation. For an adapter
-/// that listens for pushes, the interval is only a safety net.
+/// Exactly one runs per chain per supervision token, so a pass never overlaps itself.
 #[derive(Debug)]
 pub(crate) struct ChainLoop {
     pub(crate) chain: ChainId,
@@ -55,7 +49,6 @@ impl ChainLoop {
                     failures = 0;
                     self.poll
                 }
-                // The session is gone.
                 Err(CoreError::Locked) => break,
                 Err(ref error) => {
                     tracing::warn!(
@@ -88,12 +81,8 @@ impl ChainLoop {
         }
     }
 
-    /// Refreshes the watch set, runs sync, and publishes the result. The adapter's
-    /// deadline is shorter than the watchdog, so an adapter that honors it can return
-    /// partial progress.
-    ///
-    /// Canceling the supervision token drops the pass at an await. Committed batches
-    /// stay atomic, and uncommitted work resumes from the last cursor.
+    /// Canceling the supervision token drops the pass at an await. Committed batches stay
+    /// atomic, and uncommitted work resumes from the last cursor.
     async fn pass(&self, inner: &Inner) -> Result<(), CoreError> {
         let chain = self.chain;
         let session = inner.session.current().ok_or(CoreError::Locked)?;
@@ -110,8 +99,8 @@ impl ChainLoop {
             Ok(Ok(progress)) => {
                 inner.chains.status.record_success(chain, progress);
                 persist_height(inner, session.wallet_id(), progress).await;
-                // The terminal state goes straight out, because routing it through the pump
-                // would land it after the status this pass just recorded.
+                // Straight out, because the pump would deliver it after the status this pass
+                // just recorded.
                 inner.events.publish(WalletEvent::SyncProgress(progress));
                 if let Some(tip) = progress.tip_height() {
                     let prior_tip = self.slot.announce_tip(tip);
@@ -127,8 +116,8 @@ impl ChainLoop {
     }
 }
 
-/// Builds the watch set on the blocking pool, since each ed25519 row's public key costs a
-/// SLIP-10 derivation or a vault read.
+/// Each ed25519 row's public key costs a SLIP-10 derivation or a vault read, too much for
+/// a runtime worker.
 async fn watch_set(
     session: Arc<Session>,
     rows: Vec<AddressRow>,
@@ -155,12 +144,11 @@ async fn watch_set(
     .await
 }
 
-/// Publishes new confirmation depths when the tip moves, since history that didn't change
-/// would otherwise leave the interface's counts stale.
+/// Unchanged history would otherwise leave the interface's counts stale.
 ///
-/// Depths up to one block past settled are announced so the move to settled shows. So is
-/// every row that was unsettled at the prior tip, because a tip that jumps many blocks,
-/// as on the first pass after an unlock, can carry a row straight past settled.
+/// Depths up to one past settled are announced so the move to settled shows. So is every
+/// row unsettled at the prior tip, because a tip that jumps many blocks, as on the first
+/// pass after an unlock, can carry a row straight past settled.
 async fn announce_confirmations(
     inner: &Inner,
     wallet_id: i64,
@@ -201,8 +189,6 @@ async fn announce_confirmations(
     }
 }
 
-/// Records where the pass got to, so a freshly unlocked wallet can show the last
-/// session's progress before the first pass of this one finishes.
 async fn persist_height(inner: &Inner, wallet_id: i64, progress: ChainSyncProgress) {
     let Some(height) = progress.synced_height() else {
         return;
@@ -217,13 +203,10 @@ async fn persist_height(inner: &Inner, wallet_id: i64, progress: ChainSyncProgre
     }
 }
 
-/// The wallet's override for the chain, else the shipped default from its spec.
 pub(crate) fn interval_for(default_secs: u32, wallet_override_secs: Option<u32>) -> Duration {
     Duration::from_secs(u64::from(wallet_override_secs.unwrap_or(default_secs)))
 }
 
-/// The wait before pass `failures + 1`, which is the base interval doubled per
-/// consecutive failure, capped, then full-jittered.
 fn backoff(base: Duration, failures: u32) -> Duration {
     if failures == 0 {
         return base;
@@ -231,8 +214,6 @@ fn backoff(base: Duration, failures: u32) -> Duration {
     full_jitter((base * (1 << failures.min(16))).min(SYNC_BACKOFF_MAX))
 }
 
-/// A uniform draw from `0..=ceiling`. An entropy failure returns the full ceiling, the
-/// conservative choice for a retry delay.
 fn full_jitter(ceiling: Duration) -> Duration {
     let Ok(bytes) = random_bytes::<8>() else {
         return ceiling;

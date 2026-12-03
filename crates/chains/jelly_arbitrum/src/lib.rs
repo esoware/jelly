@@ -1,5 +1,3 @@
-//! Arbitrum One.
-
 #![deny(clippy::float_arithmetic)]
 mod arbitrum;
 

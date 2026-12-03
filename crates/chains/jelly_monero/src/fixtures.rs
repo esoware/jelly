@@ -1,5 +1,3 @@
-//! Fixtures the unit tests share.
-
 use jelly_core::{EndpointLabel, KeyKind, KeyMaterial};
 use jelly_keypair::{PathTemplate, test_util::test_seed};
 use monero_interface::ScannableBlock;
@@ -13,8 +11,6 @@ use crate::entry::SPEC;
 use crate::keys::MoneroKeys;
 use crate::state::OwnedOutput;
 
-/// The spend key of HD account `index` of the all-abandon phrase, at the spec's
-/// default path.
 pub(crate) fn hd_account(index: u32) -> KeyMaterial {
     let path = PathTemplate::parse(SPEC.default_path).path_at(index).expect("a default path");
     let material =
@@ -23,10 +19,9 @@ pub(crate) fn hd_account(index: u32) -> KeyMaterial {
     material
 }
 
-/// The spend key of the account the unit tests share.
 pub(crate) const SPEND_KEY: [u8; 32] = [7u8; 32];
 
-/// The account a persisted blob is bound to, which need not be a curve point.
+/// Need not be a curve point.
 pub(crate) const PUBLIC_SPEND: [u8; 32] = [0x11; 32];
 
 pub(crate) fn account() -> MoneroAccount {
@@ -46,8 +41,6 @@ struct Recorded {
     output_index_for_first_ringct_output: Option<u64>,
 }
 
-/// The outputs the recorded test-chain block pays its account, each with the key
-/// image that account derives for it.
 pub(crate) fn recorded_outputs() -> Vec<OwnedOutput> {
     let recorded: Recorded =
         serde_json::from_str(include_str!("../tests/fixtures/test_chain_block.json"))

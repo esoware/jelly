@@ -19,7 +19,7 @@ use crate::common::{
     Answer, FakeNode, Harness, TRX, key_material, ready, request, sender, watched,
 };
 
-/// A head block past the expiration every build in these tests is stamped with.
+/// Past the expiration of every build in these tests.
 fn later_head_block() -> Answer {
     Answer::body(
         r#"{"blockID":"000000000515a651af7c721ebc0c55d84f973b989508d8f40ba10affa980fd3e",
@@ -158,14 +158,10 @@ async fn a_send_whose_window_has_closed_and_that_no_node_holds_is_reported_dead(
     let fake = sender()
         .on(Route::TransactionInfoById, Answer::body("{}"))
         .on(Route::TransactionById, Answer::body("{}"))
-        // The build reads the head block the shared fixtures script, and the pass
-        // after it reads this later one.
+        // Queued after the shared head block, so the build reads that one and the pass this one.
         .on(Route::NowBlock, later_head_block());
     let harness = ready(&fake).await;
     let signed = sent(&harness).await;
-    // An unusable wall clock reads as the epoch here. The record takes its time
-    // from the head block that decided the expiry, so a wrong clock can't sink a
-    // payment to the bottom of the history.
     harness.clock.set_unix_millis(0);
 
     let sink = FakeEventSink::new();
@@ -236,7 +232,6 @@ async fn a_send_survives_a_restart_because_it_was_written_before_the_bytes_left(
         "the record names the transaction a restart has to ask about"
     );
 
-    // A second adapter over the same store stands in for a restart.
     let restarted = TronAdapter::new(
         Arc::<FakeNode>::clone(&fake),
         Arc::<MemoryCursorStore>::clone(&harness.cursors),
@@ -290,8 +285,6 @@ async fn a_pass_whose_deadline_has_passed_leaves_the_send_alone() {
     assert!(records(&sink.drain()).is_empty());
 }
 
-/// An adapter watching [`OWNER`] over `fake`, whose send writes fail once its
-/// store is told to refuse them.
 async fn unwritable(
     fake: &Arc<FakeNode>,
 ) -> (TronAdapter, Arc<RefusingCursorStore>, Arc<FakeClock>) {
@@ -343,7 +336,6 @@ async fn a_send_whose_record_could_not_be_written_leaves_no_record_when_its_wind
     store.reservation_refusal().store(false, Ordering::SeqCst);
     fake.forget_calls();
 
-    // The pass reads the later head block.
     let sink = FakeEventSink::new();
     adapter.sync(clock.deadline_in(Duration::from_secs(30)), &sink).await.unwrap();
     assert!(

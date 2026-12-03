@@ -151,7 +151,6 @@ fn the_eip_55_examples_read_back_checksummed_on_every_network() {
             }
         }
     }
-    // A mixed-case address with a wrong checksum is refused rather than fixed.
     let mangled = "0x52908400098527886E0F7030069857D2E4169Ee7";
     assert_eq!(
         ETHEREUM.validate_address(mangled),

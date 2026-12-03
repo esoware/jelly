@@ -1,55 +1,31 @@
-//! TRON resource charges.
-//!
-//! - Bandwidth must fit entirely in the staked pool or the free pool, or the whole cost
-//!   burns TRX.
-//! - A contract's deployer may pay part of a call's energy. The caller's allowance
-//!   covers what's left first, and TRX burns for the rest.
-//! - Activating an account can't use free bandwidth and also costs the system-contract
-//!   fee.
-
 use crate::error::TronError;
 use crate::params::ChainParams;
 use crate::raw;
 use crate::shape::Resources;
 
-/// Margin over the measured energy, since the dynamic-energy surcharge can rise
-/// before execution. Both `fee_limit` and the TRX a token transfer must hold
-/// before sending include it.
+/// The dynamic-energy surcharge can rise before execution.
 const ENERGY_MARGIN_PERCENT: u64 = 20;
 
-/// The lowest `fee_limit` a contract call carries, 100 TRX.
-///
-/// The limit only caps the burn, so a generous one costs nothing extra on a call
-/// that succeeds.
+/// The limit only caps the burn, so a generous floor costs nothing on a call that succeeds.
 const MIN_FEE_LIMIT_SUN: u64 = 100_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BandwidthSource {
-    /// Covered by bandwidth from staked TRX.
     Staked,
-    /// Covered by the free daily allowance.
     Free,
-    /// Neither pool covers it on its own, so TRX is burned.
     Burned,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BandwidthCost {
-    /// The serialized size plus the result allowance, times the activation rate
-    /// when the transaction activates an account.
     pub(crate) points: u64,
     pub(crate) source: BandwidthSource,
-    /// What the bandwidth alone burns. An activation's system-contract fee is
-    /// [`TxCost::activation_fee_sun`].
     pub(crate) burn_sun: u64,
 }
 
-/// How a transaction of a given size is charged, at the resources and prices a
-/// quote or build read.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Charge {
     pub(crate) is_activation: bool,
-    /// A contract call's measured energy and the deployer's part of it.
     pub(crate) energy: Option<(EnergyReading, OriginShare)>,
     pub(crate) params: ChainParams,
     pub(crate) resources: Resources,
@@ -71,7 +47,7 @@ impl Charge {
     }
 }
 
-/// Bandwidth for a transaction that doesn't activate an account.
+/// Bandwidth must fit entirely in one pool, or the whole cost burns TRX.
 fn bandwidth_cost(
     points: u64,
     resources: &Resources,
@@ -95,11 +71,9 @@ fn bandwidth_cost(
     Ok(BandwidthCost { points, source, burn_sun })
 }
 
-/// Bandwidth for a TRX transfer to an account that doesn't exist yet.
+/// Free bandwidth can't pay for an activation.
 ///
-/// Free bandwidth can't pay for an activation, so it's staked bandwidth or the
-/// flat `getCreateAccountFee`. The `getCreateNewAccountFeeInSystemContract`
-/// charged either way isn't bandwidth, so [`TxCost::new`] adds it.
+/// [`TxCost::new`] adds `getCreateNewAccountFeeInSystemContract`, which is charged either way.
 fn activation_cost(
     points: u64,
     resources: &Resources,
@@ -117,31 +91,22 @@ fn activation_cost(
     Ok(BandwidthCost { points: needed, source, burn_sun })
 }
 
-/// What one contract call needs, as the node measured it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EnergyReading {
-    /// Total energy the call needs, surcharge included.
     pub(crate) needed: u64,
-    /// The dynamic-energy surcharge inside `needed`. It rises with the contract's
-    /// recent usage, so it can be higher at execution.
+    /// Already counted in `needed`.
     pub(crate) penalty: u64,
 }
 
-/// The part of a call's energy the contract's deployer pays, split as java-tron's
-/// `ReceiptCapsule.payEnergyBill` splits it.
+/// Split as java-tron's `ReceiptCapsule.payEnergyBill` splits it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OriginShare {
-    /// The percentage of the call's energy the deployer pays.
     pub(crate) percent: u64,
-    /// The most the deployer pays toward one call.
     pub(crate) limit: u64,
-    /// The deployer's own energy left.
     pub(crate) available: u64,
 }
 
 impl OriginShare {
-    /// The caller pays it all, as when it deployed the contract, the deployer pays no
-    /// part, or the share can't be read.
     pub(crate) const NONE: Self = Self { percent: 0, limit: 0, available: 0 };
 
     fn of(self, needed: u64) -> u64 {
@@ -157,16 +122,13 @@ impl OriginShare {
 pub(crate) struct EnergyCost {
     pub(crate) needed: u64,
     pub(crate) penalty: u64,
-    /// What the contract's deployer pays.
     pub(crate) from_origin: u64,
     pub(crate) available: u64,
-    /// Energy that has to be paid for in TRX.
     pub(crate) shortfall: u64,
     pub(crate) burn_sun: u64,
 }
 
-/// Unlike bandwidth, the account's energy covers what it can of the caller's part and
-/// TRX pays for the rest.
+/// Unlike bandwidth, energy covers what it can of the caller's part and TRX pays the rest.
 fn energy_cost(
     reading: EnergyReading,
     origin: OriginShare,
@@ -192,12 +154,8 @@ fn energy_cost(
 pub(crate) struct TxCost {
     pub(crate) bandwidth: BandwidthCost,
     pub(crate) energy: Option<EnergyCost>,
-    /// True when this transfer creates the recipient's account.
     pub(crate) is_activation: bool,
-    /// `getCreateNewAccountFeeInSystemContract` on an activation, and zero
-    /// otherwise.
     pub(crate) activation_fee_sun: u64,
-    /// TRX that actually leaves the balance, in sun.
     pub(crate) burn_sun: u64,
 }
 
@@ -218,11 +176,9 @@ impl TxCost {
         Ok(Self { bandwidth, energy, is_activation, activation_fee_sun, burn_sun })
     }
 
-    /// The burn if energy use rises by the full margin `fee_limit` allows. The
-    /// balance has to hold this much so that only the fee limit can stop the call.
+    /// The balance must hold this so only the fee limit can stop the call.
     ///
-    /// The deployer's share is left out, because every caller of the contract draws on
-    /// the deployer's energy and it may be gone by the time this call runs.
+    /// Leaves out the deployer's share, since other callers may drain its energy first.
     pub(crate) fn padded_burn_sun(&self, params: &ChainParams) -> Result<u64, TronError> {
         let energy_sun = match self.energy {
             None => 0,
@@ -243,14 +199,11 @@ impl TxCost {
     }
 }
 
-/// The full measured requirement plus a margin, not just the shortfall.
+/// Covers the full requirement, not just the shortfall.
 ///
-/// A call can't use more energy than `fee_limit` divided by the price, even when
-/// staked energy pays for it, and the surcharge can rise before execution. Unused
-/// budget isn't charged.
-///
-/// Never below [`MIN_FEE_LIMIT_SUN`], so a surcharge jump at a maintenance period
-/// can't run the call out of energy, and never above the network's maximum.
+/// A call can't use more energy than `fee_limit` divided by the price, even when staked energy
+/// pays. The floor keeps a surcharge jump at a maintenance period from running the call out of
+/// energy.
 pub(crate) fn suggested_fee_limit(
     energy_needed: u64,
     params: &ChainParams,
@@ -261,7 +214,6 @@ pub(crate) fn suggested_fee_limit(
     Ok(u64::try_from(capped).expect("capped at a u64"))
 }
 
-/// `value` and [`ENERGY_MARGIN_PERCENT`] more, rounded up.
 fn with_margin(value: u128) -> Result<u128, TronError> {
     value
         .checked_mul(u128::from(100 + ENERGY_MARGIN_PERCENT))
@@ -277,18 +229,15 @@ mod tests {
     #[test]
     fn bandwidth_is_all_or_nothing_per_pool() {
         let params = priced_params();
-        // Staked covers it on its own.
         let cost = bandwidth_cost(265, &resources(0, 300, 0), &params).expect("a cost");
         assert_eq!(cost.source, BandwidthSource::Staked);
         assert_eq!(cost.burn_sun, 0);
 
-        // Staked is short, so the free allowance covers it.
         let cost = bandwidth_cost(265, &resources(0, 200, 0), &params).expect("a cost");
         assert_eq!(cost.source, BandwidthSource::Free);
         assert_eq!(cost.burn_sun, 0);
 
-        // Each pool holds 200 of the 265 points needed, so the whole cost burns
-        // instead of being split across them.
+        // Each pool holds 200 of the 265 points.
         let cost = bandwidth_cost(265, &resources(400, 200, 0), &params).expect("a cost");
         assert_eq!(cost.source, BandwidthSource::Burned);
         assert_eq!(cost.burn_sun, 265_000);
@@ -297,7 +246,6 @@ mod tests {
     #[test]
     fn activation_charges_the_creation_fee_and_never_the_free_allowance() {
         let params = priced_params();
-        // Enough staked bandwidth, so only the one TRX creation fee.
         let cost = activation_cost(266, &resources(0, 300, 0), &params).expect("a cost");
         assert_eq!(cost.source, BandwidthSource::Staked);
         assert_eq!(cost.burn_sun, 0, "staked bandwidth covers the bandwidth");
@@ -305,8 +253,6 @@ mod tests {
         assert_eq!(total.activation_fee_sun, 1_000_000);
         assert_eq!(total.burn_sun, 1_000_000);
 
-        // No stake, so the flat account-creation bandwidth fee applies too, even
-        // though 600 free points would cover a plain transfer.
         let cost = activation_cost(266, &resources(0, 0, 0), &params).expect("a cost");
         assert_eq!(cost.source, BandwidthSource::Burned);
         assert_eq!(cost.burn_sun, 100_000);
@@ -314,8 +260,6 @@ mod tests {
         let total = TxCost::new(cost, None, true, &params).expect("a total");
         assert_eq!(total.burn_sun, 1_100_000);
 
-        // The rate is a governance parameter. Above one, staked bandwidth has to
-        // cover more.
         let dear = ChainParams { create_account_bandwidth_rate: 10, ..params };
         let cost = activation_cost(266, &resources(0, 300, 0), &dear).expect("a cost");
         assert_eq!(cost.points, 2_660);
@@ -338,8 +282,6 @@ mod tests {
         assert_eq!(covered.burn_sun, 0);
     }
 
-    /// A Nile test token whose deployer pays every call's energy from what it has staked,
-    /// and the mainnet USDT contract, whose deployer's energy is spent.
     #[test]
     fn the_deployer_pays_its_share_of_a_call_before_the_caller_burns_for_the_rest() {
         let params = priced_params();
@@ -392,7 +334,6 @@ mod tests {
     #[test]
     fn the_suggested_fee_limit_buys_the_whole_requirement_and_is_floored_and_capped() {
         let params = priced_params();
-        // 1302850 energy at 100 sun, plus a twenty percent margin.
         assert_eq!(suggested_fee_limit(1_302_850, &params).expect("a limit"), 156_342_000);
         assert_eq!(
             suggested_fee_limit(130_285, &params).expect("a limit"),

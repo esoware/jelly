@@ -55,8 +55,6 @@ fn the_params_carry_the_eip_155_chain_id_and_the_c_chains_figures() {
     assert_eq!(PARAMS.log_window_blocks, 10_000);
 }
 
-/// Only each issuer's own deployment of a real world asset, never a bridged copy,
-/// and only coins the wallet already carries on another network.
 #[test]
 fn the_tokens_are_coins_carried_elsewhere_with_no_bridged_real_world_asset() {
     assert_eq!(
@@ -100,8 +98,7 @@ fn the_shipped_endpoints_use_exactly_the_specs_transports() {
     assert_eq!(used, declared);
 }
 
-/// Etherscan only serves the C-Chain on paid plans, and the adapter sends no key on
-/// this chain, so every shipped history service has to answer without one.
+/// Etherscan serves the C-Chain only on paid plans.
 #[test]
 fn every_shipped_history_service_answers_without_a_key() {
     let file: DefaultEndpoints = serde_json::from_str(ENTRY.default_endpoints()).unwrap();

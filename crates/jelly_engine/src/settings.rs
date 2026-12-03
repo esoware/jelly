@@ -1,12 +1,7 @@
-//! The app settings, kept in `settings.json` in the data directory so the user can read
-//! and edit them by hand.
+//! `settings.json` is meant for hand editing.
 //!
-//! The file is read once at startup and rewritten whole on every change, through a
-//! synced temporary file and a rename, so a crash mid-write leaves the previous file
-//! intact. A missing file is written out with the defaults so the user can find it. A
-//! file that doesn't parse fails startup, because falling back would silently change a
-//! setting. A missing key reads as its default, and unknown keys are ignored and dropped
-//! on the next write.
+//! A missing file is written with the defaults so the user can find it. A file that doesn't parse
+//! fails startup, because falling back would silently change a setting.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -27,11 +22,8 @@ const SETTINGS_FILE: &str = "settings.json";
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// What a typed send amount counts in.
     pub enum AmountEntry {
-        /// The fiat currency, converted to the asset at its current price.
         Fiat => "fiat",
-        /// The asset's own units.
         Units => "units",
     }
 }
@@ -39,17 +31,13 @@ wire_enum! {
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
     #[derive(Default)]
-    /// What the window shows behind the page, where the operating system can draw it.
     pub enum BackdropSetting {
-        /// A blur of whatever is behind the window, under the canvas.
         #[default]
         Blur => "blur",
-        /// The opaque canvas.
         Solid => "solid",
     }
 }
 
-/// The settings as the frontend sees them: whether each API key is set, never the key.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,8 +74,7 @@ impl From<&StoredSettings> for AppSettings {
     }
 }
 
-/// What `settings.json` holds. `Debug` reports only whether each API key is present
-/// (an empty one counts), so a log never echoes a key.
+/// `Debug` reports only whether each API key is present, so a log never echoes a key.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct StoredSettings {
@@ -100,7 +87,6 @@ pub(crate) struct StoredSettings {
     pub(crate) is_price_chart_enabled: bool,
     pub(crate) proxy: Option<ProxySetting>,
     pub(crate) backdrop: BackdropSetting,
-    /// The tokens shown in place of their chains' native coins, at most one per chain.
     pub(crate) shown_tokens: BTreeSet<TokenId>,
     pub(crate) fiat_currency: FiatCurrency,
     pub(crate) amount_entry: AmountEntry,
@@ -151,8 +137,6 @@ impl fmt::Debug for StoredSettings {
 }
 
 impl StoredSettings {
-    /// Shows `asset` in place of whatever its chain showed. A native asset puts its
-    /// chain back to the coin.
     fn show_asset(&mut self, asset: AssetId) {
         self.shown_tokens.retain(|token| token.chain() != asset.chain());
         if let AssetId::Token(token) = asset {
@@ -160,15 +144,12 @@ impl StoredSettings {
         }
     }
 
-    /// Turning the feed on enters amounts in fiat and turning it off enters them in units,
-    /// whatever was chosen before. Choosing an entry never touches the feed.
     const fn set_price_feed_enabled(&mut self, is_enabled: bool) {
         self.is_price_feed_enabled = is_enabled;
         self.amount_entry = if is_enabled { AmountEntry::Fiat } else { AmountEntry::Units };
     }
 }
 
-/// The settings file and the copy of it the engine answers from.
 #[derive(Debug)]
 pub(crate) struct Settings {
     path: PathBuf,
@@ -176,7 +157,6 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    /// Reads the file, or writes the defaults when there is none.
     pub(crate) fn load(data_dir: &Path) -> Result<Self, StartupError> {
         let path = data_dir.join(SETTINGS_FILE);
         let settings = match fs::read(&path) {
@@ -202,8 +182,8 @@ impl Settings {
         self.current.read().await.clone()
     }
 
-    /// Applies `change` to a copy, writes the file, and only then publishes the copy, so
-    /// a failed write leaves memory and disk agreeing.
+    /// Publishes the copy only after the write, so a failed write leaves memory and disk
+    /// agreeing.
     pub(crate) async fn update(
         &self,
         change: impl FnOnce(&mut StoredSettings),
@@ -244,8 +224,7 @@ impl WalletEngine {
         AppSettings::from(&*self.inner.settings.current.read().await)
     }
 
-    /// Saves the setting and retunes the live session's auto-lock, including from off to
-    /// on and back. Zero switches it off.
+    /// Zero switches auto-lock off.
     pub async fn set_auto_lock_minutes(&self, minutes: u32) -> Result<(), CoreError> {
         self.inner.settings.update(|settings| settings.auto_lock_minutes = minutes).await?;
         self.inner.session.set_timeout(auto_lock_duration(minutes));
@@ -309,7 +288,6 @@ mod tests {
     fn minutes_convert_to_a_timeout_and_zero_is_off() {
         assert_eq!(auto_lock_duration(0), Duration::ZERO);
         assert_eq!(auto_lock_duration(15), Duration::from_mins(15));
-        // The largest value stays a long timeout instead of wrapping into a short one.
         assert!(auto_lock_duration(u32::MAX) > Duration::from_secs(60));
     }
 
@@ -451,8 +429,7 @@ mod tests {
         ));
     }
 
-    /// The file is there but can't be read, which says nothing about whether the
-    /// directory can be written.
+    /// An unreadable file says nothing about whether the directory can be written.
     #[test]
     fn a_file_that_cannot_be_read_is_a_read_failure() {
         let directory = tempfile::tempdir().unwrap();

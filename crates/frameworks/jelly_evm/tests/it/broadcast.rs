@@ -43,7 +43,6 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
     );
 }
 
-/// A wallet holding a signed payment at nonce 7 that it has not broadcast.
 async fn signed() -> (Harness, SignedTx) {
     let harness = Harness::signer(Setup::default(), 7).await;
     let unsigned = harness.adapter.build_tx(&payment(PEER, 7)).await.expect("the payment builds");
@@ -248,9 +247,9 @@ async fn an_ambiguous_send_remains_retryable_after_its_reservation_is_restored()
     assert_eq!(restored.adapter.in_flight(), 1);
 }
 
-/// The first attempt timed out after the node took the bytes, and the transaction
-/// was mined before the retry. Geth only checks its pool for a known hash, so it
-/// answers the resend with nonce too low.
+/// The first attempt timed out after the node took the bytes and was mined before the
+/// retry. Geth checks only its pool for a known hash, so it answers the resend with nonce
+/// too low.
 #[tokio::test]
 async fn a_retried_send_refused_as_nonce_too_low_is_followed_to_its_receipt() {
     let harness = Harness::signer(Setup::default().one_window(), 7).await;

@@ -1,5 +1,3 @@
-//! Pinned vectors for key images.
-
 use serde::Deserialize;
 
 use crate::common::{account, recorded, scanned};

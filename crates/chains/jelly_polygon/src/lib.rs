@@ -1,5 +1,3 @@
-//! Polygon.
-
 #![deny(clippy::float_arithmetic)]
 mod polygon;
 

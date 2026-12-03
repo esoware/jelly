@@ -11,10 +11,6 @@ use crate::script::SpendableScript;
 use crate::slp;
 use crate::utxo::{Origin, Utxo, units, value_of};
 
-/// Why an unspent entry a server listed wasn't believed.
-///
-/// A light client can't verify that an output is still unspent, but it verifies
-/// everything else against the funding transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnspentRefusal {
     NoFundingTransaction,
@@ -50,21 +46,15 @@ impl fmt::Display for RefusedUnspent {
     }
 }
 
-/// What a pass knows about the transactions that funded the listed coins.
 pub(crate) struct Funding<'a> {
     pub(crate) params: &'a UtxoParams,
     pub(crate) txs: &'a BTreeMap<Txid, Transaction>,
-    /// The Litecoin `HogEx` transactions among `txs`.
     pub(crate) hogexes: &'a BTreeSet<Txid>,
     pub(crate) prevouts: &'a PrevoutMap,
-    /// Every watched address's script, which is what makes a transaction the
-    /// wallet's own.
     pub(crate) own_scripts: Vec<&'a Script>,
 }
 
 impl Funding<'_> {
-    /// Whether every input of `tx` spends one of the wallet's own outputs. An input
-    /// whose prevout the pass couldn't read isn't assumed to be ours.
     fn is_own(&self, tx: &Transaction) -> bool {
         !tx.is_coinbase()
             && tx.input.iter().all(|txin| {
@@ -76,17 +66,10 @@ impl Funding<'_> {
     }
 }
 
-/// Verifies listed values and scripts against the funding transactions, so an
-/// inflated legacy prevout can't turn into excess fee.
+/// Values come from the funding transactions, since a legacy input's sighash doesn't
+/// commit to its value and an inflated prevout would turn into excess fee.
 ///
-/// Duplicates are dropped so a balance can't double and an input can't repeat.
-/// Spentness is still the server's word. The funding transaction also tells whether
-/// the coin has to mature first (a coinbase output, or a peg-out after a `HogEx`'s
-/// first output), whether the wallet made it, and whether it carries tokens through a
-/// `CashTokens` prefix or an SLP message. The server's own token report isn't trusted.
-///
-/// A coin in `verified` passed all that in an earlier pass, so only its value is
-/// checked again and its funding transaction isn't needed.
+/// Spentness is still the server's word, but its token report isn't trusted.
 pub(crate) fn verified_unspents(
     listed: &[Unspent],
     script: &SpendableScript,
@@ -318,9 +301,6 @@ mod tests {
         locking_script: String,
     }
 
-    /// A mainnet output carrying tokens to a P2PKH script is that address's coin on
-    /// Bitcoin Cash, held back from spending, and on a chain without tokens it pays
-    /// some other script.
     #[test]
     fn a_mainnet_token_coin_is_counted_and_held_back_from_spending() {
         let file: TokenTransaction = serde_json::from_str(TOKEN_TRANSACTION).unwrap();
@@ -382,11 +362,6 @@ mod tests {
         tx: String,
     }
 
-    /// A mainnet SPICE send paid one address both a token output and its plain
-    /// change.
-    ///
-    /// On Bitcoin Cash the token output is that address's coin, counted and held
-    /// back, while the change stays spendable, and the flag survives a restart.
     #[test]
     fn a_mainnet_slp_output_is_held_and_the_change_beside_it_is_not() {
         let file: SlpTransactions = serde_json::from_str(SLP_TRANSACTIONS).unwrap();
@@ -461,9 +436,6 @@ mod tests {
         assert!(!coin.is_confirmed());
     }
 
-    /// Change from a transaction that spends only the wallet's own coins is
-    /// trusted before it confirms. A payment whose input the wallet doesn't own, or
-    /// whose input the pass couldn't read, isn't.
     #[test]
     fn only_a_transaction_spending_the_wallets_own_coins_makes_trusted_change() {
         let received = received();

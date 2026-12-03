@@ -8,8 +8,8 @@ on:
 permissions:
     contents: read
 
-# Any workflow run on main can write a cache entry, and apt installs a cached .deb of the right
-# size without checking its hash.
+# Any run on main can write a cache entry, and apt installs a cached .deb of the right size
+# without checking its hash.
 cache-mode: none
 
 concurrency:
@@ -29,7 +29,6 @@ jobs:
         outputs:
             notes: ${{ steps.notes.outputs.notes }}
         steps:
-            # git-cliff and the check that the tag is on main need the full history.
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   fetch-depth: 0
@@ -79,7 +78,6 @@ jobs:
             - name: Fail if an advisory affects a locked dependency
               run: just advisories
 
-            # A run without a tag writes the notes for the unreleased commits, so a dry run checks them too.
             - name: Write the release notes
               id: notes
               run: |
@@ -144,9 +142,8 @@ jobs:
 
             - uses: $/.github/actions/setup
 
-            # Tauri downloads any AppImage tool missing from its cache without checking a hash, and takes
-            # the plugin from a release tag that upstream overwrites. With verified copies already there,
-            # it downloads nothing.
+            # Tauri downloads a missing AppImage tool without checking a hash, from a release tag upstream
+            # overwrites. Verified copies in its cache stop the download.
             - name: Fetch the pinned AppImage tools
               if: runner.os == 'Linux'
               env:
@@ -194,8 +191,7 @@ jobs:
                   path: ${{ matrix.artifact }}
                   if-no-files-found: error
 
-            # The macOS and Linux bundles carry the third-party notices inside them. A Windows build is a
-            # bare exe, so the release carries the notices beside it.
+            # A Windows build is a bare exe, so the notices ship beside it. Other bundles carry them inside.
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               if: matrix.platform == 'windows-x64'
               with:
@@ -212,13 +208,12 @@ jobs:
         permissions:
             attestations: write # Stores the provenance attestation.
             contents: write # Creates the draft release.
-            id-token: write # Gets the Sigstore certificate that signs the attestation.
+            id-token: write # Gets the Sigstore certificate for the attestation.
         steps:
             - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
                   path: artifacts
 
-            # Both Windows builds are named jelly.exe, so they're renamed to match Tauri's other bundles.
             - name: Collect the release files
               run: |
                   version=${GITHUB_REF_NAME#v}

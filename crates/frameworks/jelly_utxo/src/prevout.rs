@@ -2,19 +2,12 @@ use std::collections::{BTreeSet, HashMap};
 
 use bitcoin::{OutPoint, Transaction, TxOut, Txid};
 
-/// Transaction outputs indexed by outpoint, for looking up what other
-/// transactions spend.
-///
-/// A transaction doesn't carry its inputs' values or scripts, so without this a fee
-/// is unknowable and an incoming payment has no sender.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct PrevoutMap {
     known: HashMap<OutPoint, TxOut>,
 }
 
 impl PrevoutMap {
-    /// Indexes every output of `txs`, so a transaction that spends a sibling in
-    /// the same batch needs no extra fetch.
     pub(crate) fn index<'a>(txs: impl IntoIterator<Item = &'a Transaction>) -> Self {
         let mut index = Self::default();
         for tx in txs {
@@ -34,8 +27,6 @@ impl PrevoutMap {
         self.known.get(&outpoint)
     }
 
-    /// The transactions still needed to price and attribute `txs`, each once and in
-    /// txid order. A coinbase has no real inputs, so it needs none.
     pub(crate) fn missing_parents<'a>(
         &self,
         txs: impl IntoIterator<Item = &'a Transaction>,

@@ -1,8 +1,3 @@
-//! Published vectors for every primitive the vault format rests on, run against the
-//! crates and features `jelly_vault` links.
-//!
-//! These prove the primitives. `tests/it/golden.rs` proves this crate's use of them.
-
 use std::fs;
 use std::ops::Deref;
 use std::path::Path;
@@ -17,7 +12,6 @@ use hmac::{Hmac, Mac as _};
 use serde::{Deserialize, de::DeserializeOwned};
 use sha2::Sha256;
 
-/// How a vector file spells a byte string.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Spelling {
@@ -27,7 +21,6 @@ enum Spelling {
     Seq { start: u8, count: u8 },
 }
 
-/// A byte string, read from its spelling as the vector file loads.
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "Spelling")]
 struct Bytes(Vec<u8>);
@@ -78,7 +71,6 @@ mod hmac_sha256 {
         truncate: Option<usize>,
     }
 
-    /// The header tag is HMAC-SHA-256.
     #[test]
     fn matches_the_rfc_4231_vectors() {
         let file: File<Case> = load("hmac.json");
@@ -111,7 +103,6 @@ mod hkdf_sha256 {
         okm: String,
     }
 
-    /// HKDF-SHA-256 combines the two factors into the session keys.
     #[test]
     fn matches_the_rfc_5869_vectors() {
         let file: File<Case> = load("hkdf.json");
@@ -142,8 +133,6 @@ mod xchacha20poly1305 {
         tag: String,
     }
 
-    /// The payload AEAD, including the `HChaCha20` subkey derivation that makes
-    /// the 192-bit nonce possible.
     #[test]
     fn matches_the_draft_irtf_cfrg_xchacha_03_vector() {
         let file: File<Case> = load("xchacha.json");
@@ -186,11 +175,7 @@ mod argon2id {
         tag: String,
     }
 
-    /// The RFC 9106 section 5.3 Argon2id vector.
-    ///
-    /// The secret-key and associated-data inputs are the RFC's own. The vault's KDF
-    /// exposes neither, so this checks only the primitive. `src/kdf.rs` and the golden
-    /// file pin the wiring.
+    /// Section 5.3.
     #[test]
     fn matches_the_rfc_9106_vector() {
         let file: File<Case> = load("argon2.json");

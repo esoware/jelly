@@ -4,8 +4,6 @@ use std::time::Duration;
 use jelly_core::{ChainError, ChainId, EndpointLabel, ErrorCode, FailureKind};
 use jelly_net::{NetError, UrlRejection};
 
-/// A configuration failure is this build's own, so it must not read to the user like a
-/// node's answer.
 #[test]
 fn a_configuration_failure_is_internal_and_a_node_failure_is_an_rpc_failure() {
     let label = EndpointLabel::new("https", "node.example", None);

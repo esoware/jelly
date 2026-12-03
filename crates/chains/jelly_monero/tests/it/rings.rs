@@ -4,8 +4,6 @@ use monero_wallet::WalletOutput;
 
 use crate::common::{Harness, config, reopen, rings_in};
 
-/// Builds and signs a payment of `amount` without broadcasting it, as a user who
-/// backs out of the review does.
 async fn abandoned(harness: &Harness, amount: u64) -> SignedTx {
     let unsigned =
         harness.adapter.build_tx(&harness.request(Some(amount))).await.expect("it builds");

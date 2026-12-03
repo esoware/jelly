@@ -5,8 +5,6 @@ use crate::entry::ENTRY;
 use crate::error::MoneroError;
 use crate::params::CHAIN;
 
-/// Encoding and decoding belong to `monero-address`. This crate only owns the keys
-/// behind them.
 pub(crate) const CODEC: &dyn AddressCodec = &MoneroCodec;
 
 #[derive(Debug)]
@@ -22,7 +20,6 @@ impl AddressCodec for MoneroCodec {
     }
 }
 
-/// Decodes and checksum-verifies a mainnet address of any kind.
 fn parse(value: &str) -> Result<MoneroAddress, AddressError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -43,11 +40,6 @@ fn parse(value: &str) -> Result<MoneroAddress, AddressError> {
     })
 }
 
-/// A recipient validated by the chain entry, whose refusals carry no fragment of
-/// the input.
-///
-/// It keeps the parsed address for the builder beside the canonical text for the
-/// preview, so nothing downstream re-parses or re-encodes it.
 #[derive(Debug)]
 pub(crate) struct Recipient {
     address: MoneroAddress,
@@ -55,7 +47,6 @@ pub(crate) struct Recipient {
 }
 
 impl Recipient {
-    /// Every address this crate pays goes through here.
     pub(crate) fn parse(value: &str) -> Result<Self, MoneroError> {
         let validated = ENTRY.validate_address(value).map_err(MoneroError::Address)?;
         let canonical = validated.into_value();
@@ -71,8 +62,6 @@ impl Recipient {
         &self.canonical
     }
 
-    /// An integrated address's payment id, which travels encrypted in the transaction
-    /// and earns a warning in the preview.
     pub(crate) fn payment_id(&self) -> Option<[u8; 8]> {
         self.address.payment_id()
     }

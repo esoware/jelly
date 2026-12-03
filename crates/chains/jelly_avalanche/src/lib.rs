@@ -1,5 +1,3 @@
-//! Avalanche C-Chain.
-
 #![deny(clippy::float_arithmetic)]
 mod avalanche;
 

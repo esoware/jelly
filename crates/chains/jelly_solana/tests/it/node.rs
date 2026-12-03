@@ -7,8 +7,7 @@ use jelly_net::{
 };
 use jelly_solana::{PooledNode, SolanaError};
 
-/// A real HTTP pool for construction checks. Building a pool opens no socket, so
-/// nothing is ever identified.
+/// Building a pool opens no socket, so nothing is identified.
 fn pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
     let http = HttpClient::new(None).expect("an http client");

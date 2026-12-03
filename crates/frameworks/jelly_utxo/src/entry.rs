@@ -11,16 +11,12 @@ use crate::legacy::is_legacy;
 use crate::params::UtxoParams;
 use crate::wif::WifFormat;
 
-/// The [`ChainEntry`] every UTXO chain uses, filled in by each chain crate with its
-/// spec, table, key format, and shipped endpoints.
 pub struct UtxoEntry {
     pub spec: &'static ChainSpec,
     pub params: &'static UtxoParams,
     pub wif: WifFormat,
-    /// Whether the payment request scheme is also the address's own prefix, as
-    /// `CashAddr`'s is, so an address written after the scheme is read with it.
+    /// The URI scheme is also the address prefix, as in `CashAddr`.
     pub is_scheme_prefix: bool,
-    /// The chain's shipped `endpoints.json`.
     pub default_endpoints: &'static str,
 }
 
@@ -44,8 +40,7 @@ impl ChainEntry for UtxoEntry {
         self.default_endpoints
     }
 
-    /// On a chain whose scheme is the address prefix, an address after the scheme keeps
-    /// it. A legacy address has no prefix of its own, so it's read bare.
+    /// A legacy address has no prefix of its own, so it's read without the scheme.
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
         let trimmed = value.trim();
         let target = request_target(self.spec, trimmed)?;
@@ -55,7 +50,6 @@ impl ChainEntry for UtxoEntry {
         self.params.codec.validate(target)
     }
 
-    /// `None` takes the chain's default flavor.
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
         let resolved = self
             .spec
@@ -91,13 +85,7 @@ impl UtxoEntry {
     }
 }
 
-/// The address a BIP-21 payment request for the chain pays, or `value` itself when it
-/// isn't one.
-///
-/// Parameters like an amount or a label are dropped, since the send form asks for those
-/// itself. BIP-21 voids a request with a `req-` parameter the client doesn't
-/// understand, so any `req-` parameter refuses the whole request, and dropping the rest
-/// can never produce a payment the recipient can't match.
+/// BIP-21 voids a request with a `req-` parameter the client doesn't understand.
 fn request_target<'a>(spec: &ChainSpec, value: &'a str) -> Result<&'a str, AddressError> {
     let Some(uri) = payment_uri(spec.uri_scheme, value) else {
         return Ok(value);
@@ -113,10 +101,7 @@ fn request_target<'a>(spec: &ChainSpec, value: &'a str) -> Result<&'a str, Addre
     Ok(uri.target)
 }
 
-/// `target` with the scheme in front, when the user wrote the two together.
-///
-/// A position the codec reports then counts from where the user's text does. A `//`
-/// between the two isn't part of any address, so that form yields the bare payload.
+/// Keeps the scheme so an error position counts from where the user's text does.
 fn with_scheme<'a>(trimmed: &'a str, target: &'a str) -> &'a str {
     let address = trimmed.split_once('?').map_or(trimmed, |(address, _)| address);
     match address.split_once(':') {

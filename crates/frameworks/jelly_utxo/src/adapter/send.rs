@@ -17,26 +17,18 @@ use crate::script::SpendableScript;
 use crate::sign::sign_tx;
 use crate::utxo::Utxo;
 
-/// Everything a build needs except the fee rate, so a quote prices exactly the
-/// transaction that would be built.
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
-    /// In the request's order. Change goes to the first.
     sources: Vec<Watched>,
     change_script: SpendableScript,
-    /// Canonical, and already through the table's address gate.
     to: String,
     to_script: ScriptBuf,
     amount: SendAmount,
-    /// The spendable coins of every source.
     coins: Vec<Utxo>,
     tip_height: u32,
 }
 
 impl Plan {
-    /// `known_tip` is the tip the last pass saw. Without one the height is fetched,
-    /// since the anti-fee-sniping locktime has to name a block the network already
-    /// has. The recipient is checked first, so a refused address costs no round trip.
     pub(super) async fn resolve(
         params: &UtxoParams,
         client: &UtxoClient,
@@ -73,7 +65,6 @@ impl Plan {
     }
 }
 
-/// The height the anti-fee-sniping locktime names.
 pub(super) async fn tip_height(client: &UtxoClient, known: Option<u32>) -> Result<u32, UtxoError> {
     match known {
         Some(height) => Ok(height),
@@ -81,8 +72,6 @@ pub(super) async fn tip_height(client: &UtxoClient, known: Option<u32>) -> Resul
     }
 }
 
-/// Does no I/O. Everything the network had to say is already in `fee_context` and
-/// `plan`.
 pub(super) fn build(
     fee_context: &FeeContext,
     plan: &Plan,
@@ -101,11 +90,8 @@ pub(super) fn build(
     build_tx(&fee_context.params, &request)
 }
 
-/// Decodes the preview from the payload the signer will consume, so what the user
-/// approves is exactly what gets signed.
-///
-/// `evicted` counts the later transactions a replacement cancels, which the preview
-/// warns about.
+/// The preview comes from the payload the signer consumes, so the user approves
+/// exactly what gets signed.
 pub(super) fn unsigned(
     built: &BuiltTx,
     fee_context: &FeeContext,
@@ -122,14 +108,12 @@ pub(super) fn unsigned(
     Ok(UnsignedTx { preview, payload: TxPayload::from_bytes(built.payload.encode()) })
 }
 
-/// The engine payload of an unsigned transaction, checked for this chain.
 pub(super) fn payload_of(params: &UtxoParams, tx: &UnsignedTx) -> Result<UtxoPayload, UtxoError> {
     params.check_chain(tx.chain())?;
     UtxoPayload::decode(tx.payload.as_bytes())
 }
 
-/// Signs with no I/O and refuses a key that doesn't match its source. `keys` follow
-/// the preview's sources, which are the payload's.
+/// `keys` follow the preview's sources, which have to match the payload's.
 pub(super) fn sign(
     params: &UtxoParams,
     tx: &UnsignedTx,
@@ -143,12 +127,8 @@ pub(super) fn sign(
     Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: params.txid(txid) })
 }
 
-/// Sends a signed transaction to one endpoint.
-///
-/// A transaction the network already has counts as sent. Any other refusal comes
-/// back as the node's classified rejection. Litecoin Core, Bitcoin Cash Node, and
-/// Dogecoin Core use Bitcoin Core's reject strings, so the one classifier in
-/// `jelly_electrum` covers every chain.
+/// Litecoin Core, Bitcoin Cash Node, and Dogecoin Core use Bitcoin Core's reject
+/// strings, so one classifier in `jelly_electrum` covers every chain.
 pub(super) async fn deliver(
     params: &UtxoParams,
     client: &UtxoClient,

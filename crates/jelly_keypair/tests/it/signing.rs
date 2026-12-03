@@ -3,11 +3,8 @@ use jelly_keypair::keccak256;
 
 use crate::common::secp256k1_key;
 
-/// The EIP-155 worked example, with nonce 9, 20 gwei, 21000 gas, one ether to the all-`35`
-/// address, and chain id 1.
-///
-/// This is the RLP signing data the specification prints. Hashing it here rather than
-/// pinning the digest puts [`keccak256`] under the same vector.
+/// The RLP signing data of EIP-155's worked example. Hashing it here, not pinning the
+/// digest, also tests [`keccak256`].
 const SIGNING_DATA: &str =
     "ec098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a764000080018080";
 const SIGNING_HASH: &str = "daf5a779ae972f972197303d7b574746c7ef83eadac0f2791ad23db92e4c8e53";
@@ -15,18 +12,14 @@ const SECRET: &str = "4646464646464646464646464646464646464646464646464646464646
 const SENDER: &str = "0x9d8A62f656a8d1615C1294fd71e9CFb3E4855A4F";
 const SIGNATURE_R: &str = "28ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276";
 const SIGNATURE_S: &str = "67cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83";
-/// EIP-155 prints `v = 37` for this transaction, and `v = chain_id * 2 + 35 +
-/// recovery_id` with chain id one leaves the recovery id at zero.
+/// EIP-155 prints `v = 37`, and `v = chain_id * 2 + 35 + recovery_id` with chain id 1
+/// leaves zero.
 const RECOVERY_ID: u8 = 0;
 
-/// Half the secp256k1 group order, big endian.
-///
-/// Of the two signatures that verify, the one whose `s` is at or below this is
-/// canonical. Bitcoin standardness under BIP-146, Ethereum consensus under EIP-2, and
-/// TRON all require it.
+/// Half the group order. BIP-146 standardness, EIP-2 consensus, and TRON all require `s`
+/// at or below it.
 const HALF_ORDER: &str = "7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0";
 
-/// The `s` half of a recoverable signature, as hex.
 fn s_half_hex(signature: &[u8; 65]) -> String {
     hex::encode(&signature[32..64])
 }
@@ -50,8 +43,6 @@ fn the_eip155_example_signature_is_reproduced() {
     assert_eq!(recoverable[64], RECOVERY_ID);
 }
 
-/// RFC 6979 derives the nonce from the key and the digest alone, so a signature is a
-/// pure function of its inputs.
 #[test]
 fn the_nonce_is_deterministic() {
     let key = secp256k1_key(SECRET);
@@ -91,7 +82,6 @@ fn the_recovery_id_is_the_raw_one() {
         assert!(recovery_id < 4, "{recovery_id} is not a recovery id");
         seen[usize::from(recovery_id)] = true;
     }
-    // Ids two and three need `r >= n`, which happens with probability about
-    // 2^-128, so only the first two are ever observed.
+    // Ids two and three need `r >= n`, which has probability about 2^-128.
     assert_eq!(seen[..2], [true, true], "both parities occur");
 }

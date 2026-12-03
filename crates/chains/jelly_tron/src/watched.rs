@@ -11,8 +11,7 @@ pub(crate) struct Watched {
     pub(crate) body: address::Body,
 }
 
-/// All or nothing. A foreign or invalid address fails the whole set, because
-/// silently dropping it would report a confident zero balance.
+/// All or nothing, since dropping a bad address would report a confident zero balance.
 pub(crate) fn resolve(addresses: &[WatchedAddress]) -> Result<Vec<Watched>, TronError> {
     let mut watched = Vec::with_capacity(addresses.len());
     for entry in addresses {

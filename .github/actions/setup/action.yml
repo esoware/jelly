@@ -1,11 +1,10 @@
 name: Setup
-description: Install the Linux packages, Vite+ and the frontend packages, the pinned Rust toolchain, and cargo tools.
+description: Install the Linux packages, Vite+, the frontend packages, the Rust toolchain, and the cargo tools.
 
 runs:
     using: composite
     steps:
-        # The runners' Ubuntu mirror sometimes serves at tens of kB/s, so we cache the .deb files from
-        # runs on main.
+        # The runners' Ubuntu mirror sometimes serves at tens of kB/s.
         - name: Restore the Linux packages
           if: runner.os == 'Linux'
           uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -38,15 +37,13 @@ runs:
               path: ~/apt-archives/*.deb
               key: apt-${{ runner.arch }}-${{ github.run_id }}
 
-        # Installs vp at the catalog's vite-plus version, Node.js from .node-version, and the pinned
-        # pnpm, then runs vp install.
+        # Also installs Node.js from .node-version and the pinned pnpm, then runs vp install.
         - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
           with:
               cache: true
               cache-save: ${{ github.ref == 'refs/heads/main' }}
 
-        # rust-cache keys on every installed toolchain, and runner images ship different stable ones,
-        # so we uninstall all but the pinned one.
+        # rust-cache keys on every installed toolchain, and runner images ship different stable ones.
         - name: Install the Rust toolchain
           shell: bash
           run: |

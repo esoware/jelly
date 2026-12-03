@@ -19,15 +19,13 @@ statements! {
          ON CONFLICT (address_id, namespace) DO UPDATE SET \
            cursor = excluded.cursor, updated_at = excluded.updated_at";
 
-    /// The two lists arrive as JSON arrays, so one cached statement serves any number of
-    /// addresses.
+    /// JSON array parameters let one cached statement take any number of ids.
     LIST =
         "SELECT address_id, namespace, cursor FROM scan_cursors \
          WHERE address_id IN (SELECT value FROM json_each(?1)) \
            AND namespace IN (SELECT value FROM json_each(?2))";
 
-    /// The caller names only scan streams, since reservations share this table and aren't
-    /// safe to drop.
+    /// Callers pass only scan streams. Reservations share this table and must survive.
     FORGET_SCANS =
         "DELETE FROM scan_cursors \
          WHERE address_id IN (SELECT value FROM json_each(?1)) \
@@ -41,7 +39,6 @@ fn json_array<T: Into<Value>>(values: impl IntoIterator<Item = T>) -> String {
 }
 
 impl Reader<'_> {
-    /// Pairs that were never written are absent rather than empty.
     pub(crate) fn load_scans(
         &self,
         scopes: &[CursorScope],
@@ -72,9 +69,6 @@ impl Reader<'_> {
         })
     }
 
-    /// Scan streams and reservation slots share the table, so the caller decodes the
-    /// namespace as the kind it asked for. A wallet scope has no address row, so it finds
-    /// nothing.
     fn load_cursors<T>(
         &self,
         scopes: &[CursorScope],
@@ -92,8 +86,8 @@ impl Writer<'_> {
         self.put_cursor(advance.scope, advance.stream.as_str(), &advance.cursor)
     }
 
-    /// The only cursor write outside a [`crate::SyncBatch`], because a reservation has to
-    /// commit before the signed bytes leave the process.
+    /// Bypasses [`crate::SyncBatch`] because a reservation must commit before the signed
+    /// bytes leave the process.
     pub(crate) fn reserve(
         &self,
         scope: CursorScope,
@@ -103,7 +97,6 @@ impl Writer<'_> {
         self.put_cursor(scope, slot.as_str(), payload)
     }
 
-    /// A wallet scope has no address row to file the cursor under, so it's refused.
     fn put_cursor(
         &self,
         scope: CursorScope,
@@ -123,8 +116,6 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// Forgets the reconstructible streams of `address_ids` and keeps every other stream
-    /// and every reservation.
     pub(crate) fn forget_reconstructible_scans(
         &self,
         address_ids: &[i64],

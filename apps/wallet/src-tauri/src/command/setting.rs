@@ -42,8 +42,7 @@ pub(crate) async fn set_auto_lock_minutes(
     with_engine(&state, async move |engine| engine.set_auto_lock_minutes(minutes).await).await
 }
 
-/// Pauses or resumes price polling without stopping its task. Turning the feed on also
-/// switches amount entry to fiat, and turning it off switches it to units.
+/// Also switches amount entry to fiat when on, and to units when off.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn set_price_feed_enabled(
@@ -82,8 +81,8 @@ pub(crate) async fn set_amount_entry(
     with_engine(&state, async move |engine| engine.set_amount_entry(entry).await).await
 }
 
-/// Validates and saves the proxy, then applies it. Prices switch to it at once, even while
-/// locked, and chain connections follow after a debounced adapter rebuild.
+/// Prices switch at once, even while locked. Chain connections follow after a debounced
+/// adapter rebuild.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn set_proxy(
@@ -93,8 +92,7 @@ pub(crate) async fn set_proxy(
     with_services(&state, async move |services| services.set_proxy(proxy).await).await
 }
 
-/// Saves the backdrop and applies it to the window at once. A window that can't blur
-/// behind itself stays solid whatever is saved.
+/// A window that can't blur behind itself stays solid whatever is saved.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn set_backdrop(
@@ -107,8 +105,7 @@ pub(crate) async fn set_backdrop(
     Ok(())
 }
 
-/// Shows a token in its chain's balance panel in place of the native coin. A native asset
-/// puts the coin back.
+/// Shows a token in place of the native coin in its chain's balance panel.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn set_shown_asset(

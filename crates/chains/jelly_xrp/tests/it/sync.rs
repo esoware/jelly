@@ -108,12 +108,8 @@ async fn a_row_that_only_threads_an_account_does_not_stop_history() {
 const TIP: u64 = 90_000_000;
 const HISTORY_LEDGERS: RangeInclusive<u64> = 50_000_001..=50_000_602;
 
-/// A node whose first pass is answered by rippled and every later pass by Clio.
-///
-/// The pool's default endpoints are both kinds. The account has one transaction in each
-/// history ledger. For the same position, rippled's `account_tx` marker names the next row
-/// it hasn't returned yet, and Clio's names the last row it returned, as both answer on
-/// mainnet.
+/// Answers as rippled on the first pass and as Clio after. rippled's marker names the next
+/// row it hasn't returned and Clio's the last row it returned.
 #[derive(Debug, Default)]
 struct SwitchingServers {
     passes: Mutex<u32>,

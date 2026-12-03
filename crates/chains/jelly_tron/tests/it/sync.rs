@@ -133,8 +133,7 @@ async fn a_forward_budget_that_ran_out_short_of_the_frontier_does_not_move_it() 
     pass(&harness, &sink).await;
     assert_eq!(records(&sink.drain()).len(), 1);
 
-    // Two newer transactions arrive, and one page per pass can't reach the frontier.
-    // The fake answers the page the next pass resumes from with the same rows.
+    // The fake answers the resumed page with the same rows.
     fake.always(Route::NativeHistory, Answer::body(fixture!("native_page1")))
         .always(Route::Account, account(TRX_OWNER, 6_999_990));
     let second = FakeEventSink::new();
@@ -179,8 +178,6 @@ async fn the_forward_frontier_stops_at_the_last_transaction_this_wallet_reported
     pass(&harness, &first).await;
     assert_eq!(records(&first.drain()).len(), 2);
 
-    // The sweep reads the newest page again and reports nothing, because the first
-    // row on it is the one the frontier names.
     fake.always(Route::NativeHistory, Answer::body(fixture!("native_page1")));
     harness.clock.advance(HISTORY_SWEEP);
     harness.fake.forget_calls();
@@ -218,8 +215,6 @@ async fn the_backfill_walks_older_pages_and_then_closes() {
         "the walk was written out"
     );
 
-    // The backfill reaches the empty page and closes, and the token stream is
-    // already complete, so the address is synced.
     let sink = FakeEventSink::new();
     let progress = pass(&harness, &sink).await;
     assert_eq!(progress.synced_height(), Some(85_304_913));
@@ -297,8 +292,6 @@ async fn an_unreadable_stored_state_walks_the_address_again() {
 
 #[tokio::test]
 async fn a_history_route_no_endpoint_serves_never_costs_a_balance() {
-    // A plain full node answers 404 for the /v1 routes. That says nothing about the
-    // wallet.
     let fake = balances_only(OWNER)
         .on(Route::NativeHistory, Answer::Status(404))
         .on(Route::TokenHistory, Answer::Status(404))
@@ -371,8 +364,6 @@ async fn an_expired_deadline_stops_the_pass_before_any_address_work() {
     assert!(sink.is_empty(), "no address work starts after the deadline");
 }
 
-/// Each native history page takes a second, on the runtime timer and on the
-/// adapter's clock alike, the way a rate-limited indexer answers.
 #[derive(Debug)]
 struct SlowHistory {
     inner: Arc<FakeNode>,
@@ -415,7 +406,6 @@ async fn a_pass_whose_deadline_falls_during_a_page_returns_the_walk_it_made() {
     );
     adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await.unwrap();
 
-    // The first page is still being read when the deadline passes.
     let sink = FakeEventSink::new();
     let deadline = clock.deadline_in(Duration::from_millis(500));
     let progress = adapter
@@ -501,8 +491,6 @@ async fn rows_between_a_full_forward_budget_and_the_frontier_are_reported_on_a_l
     pass(&harness, &first).await;
     assert_eq!(records(&first.drain()).len(), 1, "the whole history is one row at first");
 
-    // Three rows arrive, more than one forward page holds, and the balance shows
-    // the fifteen sun they sent.
     fake.always(Route::Account, account(TRX_OWNER, 6_999_985));
     let mut reported: Vec<String> = Vec::new();
     for _ in 0..4u8 {
@@ -521,7 +509,7 @@ async fn rows_between_a_full_forward_budget_and_the_frontier_are_reported_on_a_l
 
 #[tokio::test]
 async fn a_trc20_transfer_from_the_indexer_is_recorded_in_its_block() {
-    // The row shape api.trongrid.io answered on 2026-10-05, which has no block number.
+    // The row shape api.trongrid.io answered on 2026-10-05, with no block number.
     let page = format!(
         r#"{{"data":[{{"transaction_id":"{TOKEN_TXID}","token_info":{{"symbol":"USDT",
             "address":"{USDT}","decimals":6,"name":"Tether USD"}},"block_timestamp":1786585806000,
@@ -552,9 +540,7 @@ async fn a_trc20_transfer_from_the_indexer_is_recorded_in_its_block() {
     );
 }
 
-/// `TronGrid` lists a TRC-20 transfer, unconfirmed ones included, with no block
-/// number, so its block comes from a full node's receipt. A full node a block
-/// behind the indexer answers `{}` for it at first.
+/// A full node a block behind the indexer answers `{}` for the receipt at first.
 #[tokio::test]
 async fn an_incoming_trc20_transfer_listed_before_its_receipt_is_placed_once_a_node_has_it() {
     let row = format!(

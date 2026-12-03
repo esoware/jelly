@@ -4,14 +4,13 @@ use serde::Serialize;
 
 use crate::WalletEngine;
 
-/// An address the user saved to send to, kept with the open wallet.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContactRecord {
     pub id: i64,
     pub chain: ChainId,
-    /// Always the canonical spelling the chain's codec produced.
+    /// The chain's canonical spelling.
     pub address: String,
     pub name: String,
     pub note: Option<String>,
@@ -30,8 +29,6 @@ impl WalletEngine {
         Ok(rows.into_iter().map(ContactRecord::from).collect())
     }
 
-    /// Refuses an address the chain's codec doesn't accept, so a checksum typo never
-    /// reaches the address book.
     pub async fn add_contact(
         &self,
         chain: ChainId,
@@ -51,7 +48,6 @@ impl WalletEngine {
         Ok(ContactRecord::from(row))
     }
 
-    /// The contact keeps its chain, and the new address is checked against it.
     pub async fn update_contact(
         &self,
         contact_id: i64,

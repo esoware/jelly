@@ -37,7 +37,6 @@ impl Harness {
         }
     }
 
-    /// A request from a wallet that holds the Monero account key.
     fn request(&self, chains: &[ChainId]) -> BuildRequest {
         BuildRequest {
             account_keys: BTreeMap::from([(ChainId::Monero, Arc::clone(&self.account_key))]),
@@ -56,8 +55,7 @@ impl Harness {
         self.factory.build(&self.request(chains)).await
     }
 
-    /// Switches off every curated endpoint of `chains` that `should_disable` selects.
-    /// Loading replaces every chain's overrides, so all of them go in one load.
+    /// `load_overrides` replaces every chain's overrides, so all rows go in one call.
     fn disable(&self, chains: &[ChainId], should_disable: impl Fn(Transport) -> bool) {
         let registry = self.network.registry();
         let mut rows = Vec::new();
@@ -76,7 +74,6 @@ impl Harness {
     }
 }
 
-/// The API keys a wallet's settings hand the build.
 fn api_keys(etherscan: &str, trongrid: &str) -> BTreeMap<KeyService, SecretText> {
     BTreeMap::from([
         (KeyService::Etherscan, SecretText::new(etherscan.to_owned())),
@@ -84,8 +81,7 @@ fn api_keys(etherscan: &str, trongrid: &str) -> BTreeMap<KeyService, SecretText>
     ])
 }
 
-/// The optional services an adapter was built with are observable only through
-/// its `Debug`.
+/// An adapter shows its optional services only through `Debug`.
 fn rendered(set: &AdapterSet, chain: ChainId) -> String {
     format!("{:?}", adapter(set, chain))
 }
@@ -94,7 +90,6 @@ fn adapter(set: &AdapterSet, chain: ChainId) -> &Arc<dyn ChainAdapter> {
     set.adapter(chain).unwrap_or_else(|| panic!("{chain} has no adapter"))
 }
 
-/// Every chain the set has a reason for instead of an adapter, in chain order.
 fn skipped(set: &AdapterSet) -> Vec<(ChainId, SkipReason)> {
     ChainId::ALL
         .into_iter()
@@ -171,8 +166,6 @@ async fn a_chain_keeps_its_adapter_when_only_its_optional_service_is_gone() {
 
     let set = harness.factory.build(&request).await;
     assert_eq!(set.built(), ChainId::ALL.to_vec());
-    // With no history endpoint the key can't be used, so the pass falls back to walking
-    // logs.
     assert!(rendered(&set, ChainId::Ethereum).contains("indexed_history: false"));
 }
 
@@ -249,7 +242,6 @@ async fn an_egress_route_the_client_refuses_costs_every_chain() {
     assert_eq!(harness.network.proxy(), None, "the refused route was not installed");
 }
 
-/// The registry skips a row it can't read, so the row reaches no pool.
 #[tokio::test]
 async fn an_unreadable_endpoint_row_costs_no_chain() {
     let harness = Harness::new();
@@ -300,8 +292,6 @@ fn the_factory_prints_nothing_but_whether_it_is_attached() {
     assert_eq!(format!("{:?}", harness.factory), "AdapterFactory { is_attached: true, .. }");
 }
 
-/// The setting is a `TronGrid` credential, so a TRON node anyone else runs, curated or
-/// added by the user, never receives it.
 #[tokio::test]
 async fn the_trongrid_key_reaches_no_other_tron_node() {
     const TRONGRID_KEY: &str = "trongrid-secret";

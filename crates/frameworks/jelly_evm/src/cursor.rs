@@ -11,7 +11,6 @@ pub(crate) enum Frontier {
     Backfill,
 }
 
-/// An inclusive block range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Window {
     pub(crate) from: u64,
@@ -25,11 +24,8 @@ impl Window {
     }
 }
 
-/// The `eth_getLogs` window width, adapted to what endpoints will serve.
-///
-/// Provider limits differ by orders of magnitude and are often unpublished, so
-/// the width halves on a refusal and doubles back toward the ceiling after a
-/// clean window.
+/// Provider limits vary widely and often go unpublished, so the width halves on a
+/// refusal and doubles after a clean window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WindowSize {
     blocks: u64,
@@ -38,8 +34,6 @@ pub(crate) struct WindowSize {
 }
 
 impl WindowSize {
-    /// A floor above the ceiling or a zero width is clamped, not refused, because a
-    /// window size only shapes requests and never affects correctness.
     pub(crate) const fn new(params: &EvmParams, config: &EvmConfig) -> Self {
         let ceiling = if params.log_window_blocks == 0 { 1 } else { params.log_window_blocks };
         let floor =
@@ -69,21 +63,15 @@ impl WindowSize {
     }
 }
 
-/// Versioned JSON scan state. `forward_to` advances toward the tip and
-/// `backfill_from` toward the history floor.
-///
-/// A new cursor starts one window below the tip so recent activity appears
-/// first. The last judged native balance and nonce are kept, so a later pass can
-/// tell an unexplained native change from a cold start.
+/// Keeps the last judged native balance and nonce, so a later pass can tell an
+/// unexplained native change from a cold start.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ScanCursor {
-    /// Highest block scanned, inclusive.
     pub(crate) forward_to: Option<u64>,
-    /// Lowest block scanned, inclusive.
     pub(crate) backfill_from: Option<u64>,
     pub(crate) native_balance: Option<u128>,
-    /// The account nonce read beside `native_balance`, which says which of the
-    /// address's own sends that balance already reflects.
+    /// Read with `native_balance`, so it says which of the address's own sends that
+    /// balance reflects.
     pub(crate) native_nonce: Option<u64>,
     pub(crate) settled_through: u64,
 }
@@ -128,8 +116,6 @@ impl ScanCursor {
         })
     }
 
-    /// Re-reads `overlap` blocks for reorgs without moving the upper edge, so the
-    /// overlap adds no request. `None` when already at the tip.
     pub(crate) fn next_forward(self, tip: u64, window: u64, overlap: u64) -> Option<Window> {
         let window = window.max(1);
         match self.forward_to {
@@ -147,8 +133,6 @@ impl ScanCursor {
         }
     }
 
-    /// `None` when history is complete or the forward scan hasn't set a starting
-    /// point yet.
     pub(crate) fn next_backfill(self, floor: u64, window: u64) -> Option<Window> {
         let window = window.max(1);
         let start = self.backfill_from?;
@@ -160,11 +144,6 @@ impl ScanCursor {
         Some(Window { from, to, frontier: Frontier::Backfill })
     }
 
-    /// Records a scanned range from a log window or an indexer.
-    ///
-    /// The first forward range sets where the backfill starts. An indexed read is
-    /// recorded as a forward range ending as far as it got, so a truncated one
-    /// resumes instead of repeating from the floor.
     pub(crate) fn apply(&mut self, window: Window) {
         if window.frontier == Frontier::Forward {
             self.forward_to = Some(window.to);
@@ -173,8 +152,8 @@ impl ScanCursor {
             Some(self.backfill_from.map_or(window.from, |low| low.min(window.from)));
     }
 
-    /// Copies only the frontiers. A group cursor carries no balance, so copying it
-    /// whole would erase the native balance this address remembers.
+    /// A group cursor carries no balance, so copying it whole would erase this
+    /// address's native balance.
     pub(crate) const fn take_frontiers(&mut self, other: Self) {
         self.forward_to = other.forward_to;
         self.backfill_from = other.backfill_from;
@@ -187,11 +166,8 @@ impl ScanCursor {
         }
     }
 
-    /// Indexed history starts at the floor until backfill completes, then
-    /// `overlap` blocks before the forward frontier.
-    ///
-    /// Reading from the floor finds native transfers that earlier log-only scans
-    /// missed, and the overlap re-reads possible reorgs.
+    /// Reading from the floor until backfill completes finds native transfers that
+    /// log-only scans missed.
     pub(crate) fn history_from(self, floor: u64, overlap: u64) -> u64 {
         if self.is_backfill_complete(floor) {
             self.forward_to.map_or(floor, |to| to.saturating_sub(overlap).max(floor))
@@ -263,9 +239,6 @@ mod tests {
         assert!(cursor.is_backfill_complete(700));
     }
 
-    /// `eth_getLogs` answers about the chain as it is now, so the overlap re-reads
-    /// the recent blocks a reorg could have changed, inside a window that was going
-    /// out anyway.
     #[test]
     fn the_tip_ward_walk_re_reads_the_frontier_the_last_pass_left() {
         let mut cursor = ScanCursor::default();
@@ -276,15 +249,11 @@ mod tests {
         assert_eq!((next.from, next.to), (989, 1_050), "twelve blocks back, same upper edge");
         assert_eq!(cursor.next_forward(1_050, 100, 12).expect("a window").to, 1_050);
 
-        // A frontier at the tip is finished, so the overlap can't loop the scan
-        // forever.
         cursor.apply(next);
         assert_eq!(cursor.next_forward(1_050, 100, 12), None);
         assert_eq!(cursor.backfill_from, Some(901), "walking forward never moves the floor");
     }
 
-    /// An indexer answers about the chain as it is now too, so its resume point
-    /// takes the same overlap and never drops below the floor.
     #[test]
     fn an_indexed_read_resumes_the_same_overlap_below_the_frontier() {
         let mut cursor = ScanCursor::default();

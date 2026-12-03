@@ -92,8 +92,6 @@ async fn an_accepted_answer_credits_the_endpoint() {
     assert_eq!(harness.connector.connects.lock().len(), 1);
 }
 
-/// A host that refuses only one kind of query keeps its standing, so a request it
-/// does serve still reaches it straight away.
 #[tokio::test(start_paused = true)]
 async fn a_skipped_endpoint_is_passed_over_without_a_penalty() {
     let policy = PacerPolicy {
@@ -148,7 +146,7 @@ async fn a_reported_attempt_names_the_reason_and_not_only_its_class() {
 #[tokio::test(start_paused = true)]
 async fn the_walk_deadline_stops_the_rotation_early() {
     let harness = harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
-    // The whole walk gets forty-five seconds and every dial burns twenty.
+    // The walk has 45 seconds and each dial burns 20.
     *harness.connector.advance_on_connect.lock() = Duration::from_secs(20);
     harness.connector.refused_urls.lock().extend([
         ENDPOINT_A.to_owned(),
@@ -168,7 +166,6 @@ async fn the_walk_deadline_stops_the_rotation_early() {
     assert_eq!(attempts.len(), 3);
     assert_eq!(harness.connector.connects.lock().len(), 3);
 
-    // A fourth endpoint doesn't fit in the remaining budget.
     let four: Vec<_> = [ENDPOINT_A, ENDPOINT_B, ENDPOINT_C, "https://d.example"]
         .iter()
         .map(|url| endpoint(url).expect("a canonical url"))
@@ -249,8 +246,7 @@ async fn an_endpoint_on_the_wrong_network_is_never_tried_again() {
         .expect("the second endpoint answers");
     assert_eq!(answered, ENDPOINT_B);
 
-    // The clock moves past the cooldown the mismatch earned, so once b fails only the
-    // disqualification keeps a out of the walk.
+    // Past the mismatch's cooldown, so only the disqualification keeps a out.
     harness.connector.clock.advance(Duration::from_secs(1));
     harness.connector.identity_checks.lock().clear();
     harness.connector.connects.lock().clear();
@@ -276,8 +272,6 @@ async fn a_mismatch_rotates_even_when_the_classifier_would_stop() {
     let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
     harness.connector.wrong_network_urls.lock().push(ENDPOINT_A.to_owned());
 
-    // `fail` would end the walk at the first failure, but an identity mismatch isn't the
-    // caller's to accept.
     let answered = harness
         .pool
         .call("head", fail, async |connection| Ok(connection.url.clone()))
@@ -330,7 +324,6 @@ async fn a_broadcast_tries_exactly_one_endpoint() {
     assert_eq!(harness.connector.connects.lock().len(), 1);
 }
 
-/// One token, earned back every 200 ms, and a 5 second cooldown after a failure.
 const ONE_AT_A_TIME: PacerPolicy = PacerPolicy {
     min_interval: Duration::from_millis(200),
     burst: 1,
@@ -339,8 +332,8 @@ const ONE_AT_A_TIME: PacerPolicy = PacerPolicy {
     backoff_ceiling: Duration::from_secs(5),
 };
 
-/// Moves the fake clock on once the walk under test is asleep, since the pacer reads that
-/// clock and the walk sleeps on tokio's.
+/// The pacer reads the fake clock but the walk sleeps on tokio's, so this moves the fake
+/// clock once the walk is asleep.
 async fn advance_while_asleep(harness: &Harness, by: Duration) {
     sleep(Duration::from_millis(1)).await;
     harness.connector.clock.advance(by);
@@ -363,8 +356,6 @@ async fn a_walk_waits_for_its_only_endpoint_to_be_paced_back_in() {
     assert_eq!(answered.expect("the walk waited for the next token"), ENDPOINT_A);
 }
 
-/// A run of reads pinned to one node, as a Monero build makes for its rings, outlasts the
-/// node's burst and is paced rather than refused.
 #[tokio::test(start_paused = true)]
 async fn calls_at_one_endpoint_are_paced_past_its_burst() {
     let harness = harness_with(&[ENDPOINT_A, ENDPOINT_B], ONE_AT_A_TIME);
@@ -470,7 +461,6 @@ async fn a_quarantined_pin_falls_behind_an_untried_endpoint() {
     assert_eq!(*harness.connector.connects.lock(), vec![ENDPOINT_B.to_owned()]);
 }
 
-/// A falls back, b serves nothing, and every other endpoint is preferred.
 fn ranked(endpoint: &Endpoint) -> Standing {
     match endpoint.url() {
         ENDPOINT_A => Standing::Fallback,
@@ -524,8 +514,6 @@ async fn a_ranked_broadcast_tries_only_the_preferred_endpoint() {
     assert_eq!(*harness.connector.connects.lock(), vec![ENDPOINT_C.to_owned()]);
 }
 
-/// A fallback that has answered before doesn't keep the requests a preferred endpoint was
-/// never asked for, while an unranked walk still puts the proven endpoint first.
 #[tokio::test(start_paused = true)]
 async fn an_untried_preferred_endpoint_goes_before_a_fallback_that_has_answered() {
     let harness = harness(&[ENDPOINT_A, ENDPOINT_C]);
@@ -574,8 +562,6 @@ async fn a_walk_that_excludes_every_endpoint_sends_nothing() {
     assert!(harness.connector.connects.lock().is_empty(), "nothing was sent");
 }
 
-/// Answers the identity question with a JSON-RPC error for one host, as a node that
-/// speaks another protocol answers `eth_chainId`, and confirms every other host.
 #[derive(Debug)]
 struct RefusingIdentity {
     refusing: &'static str,
@@ -607,9 +593,6 @@ const fn by_rpc_code(error: &NetError) -> Outcome {
     if let NetError::Rpc { code, .. } = *error { json_rpc_outcome(code) } else { Outcome::Rotate }
 }
 
-/// The classifier judges the caller's request. A host that can't answer the identity
-/// question has proved nothing about the request, so the walk must move on to a host that
-/// can.
 #[tokio::test(start_paused = true)]
 async fn an_identity_check_that_errors_rotates_even_when_the_classifier_would_stop() {
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
@@ -634,10 +617,6 @@ async fn an_identity_check_that_errors_rotates_even_when_the_classifier_would_st
     );
 }
 
-/// Confirms the first identity check late and finds another network on every later one.
-///
-/// The first check is held open until the test releases it, as a load-balanced host with
-/// one misconfigured backend can answer.
 #[derive(Debug, Default)]
 struct SlowConfirmationThenMismatch {
     checks: AtomicU32,
@@ -665,11 +644,6 @@ impl Connect<FakeConnection> for SlowConfirmationThenMismatch {
     }
 }
 
-/// A mismatch disqualifies the endpoint for the rest of the session.
-///
-/// `Connect::identify` promises that, so a walk whose own check was still in flight when
-/// another walk found the wrong network must not undo it when its check comes back
-/// confirmed.
 #[tokio::test(start_paused = true)]
 async fn a_late_confirmation_never_readmits_an_endpoint_disqualified_for_another_network() {
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());

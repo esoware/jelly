@@ -18,16 +18,12 @@ use crate::tls;
 
 const UNUSABLE: &str = "the proxy address is not usable";
 
-/// The environment variable a raw socket reads for [`ProxySetting::System`], in both
-/// spellings, as curl and the shared HTTP client do.
 const SYSTEM_PROXY_VARS: [&str; 2] = ["ALL_PROXY", "all_proxy"];
 
 const MAX_CONNECT_HEAD_BYTES: usize = 8 * 1024;
 
-/// Routes the shared HTTP client.
-///
-/// No proxy means a direct connection, enforced with `no_proxy` so a proxy the
-/// environment names can't pick the traffic up after the user chose direct.
+/// `no_proxy` stops reqwest from using a proxy the environment names after the user chose
+/// direct.
 pub(crate) fn route_client(
     builder: ClientBuilder,
     proxy: Option<&ProxySetting>,
@@ -43,16 +39,10 @@ pub(crate) fn route_client(
     Ok(builder.proxy(proxy))
 }
 
-/// The address a named proxy setting means, or `None` for [`ProxySetting::System`].
+/// reqwest resolves names locally for `socks5`, so every SOCKS address becomes `socks5h`.
 ///
-/// The shared HTTP client and the raw-socket dialer both route by this one reading, so
-/// one setting can't take two routes.
-///
-/// A SOCKS address is always respelled `socks5h`, a bare `host:port` included, because
-/// reqwest resolves `socks5` names on this machine and Tor needs the proxy to resolve
-/// them. An HTTP address without a scheme is `http`, as reqwest reads one. Any scheme but
-/// `http` or `https` on an HTTP address is refused, because reqwest would skip a proxy it
-/// can't speak and connect directly.
+/// reqwest skips a proxy whose scheme it can't speak and connects directly, so an HTTP
+/// address must be `http` or `https`.
 fn named_url(proxy: &ProxySetting) -> Result<Option<Url>, NetError> {
     let unusable = |source| NetError::config(UNUSABLE, source);
     let parsed = match proxy {
@@ -79,9 +69,6 @@ fn named_url(proxy: &ProxySetting) -> Result<Option<Url>, NetError> {
     Ok(Some(parsed))
 }
 
-/// A stream to `host:port`, tunneled through `proxy` when there is one.
-///
-/// A configured proxy is never bypassed. If it can't be used, the connection fails.
 pub(crate) async fn route_socket(
     proxy: Option<&ProxySetting>,
     label: &EndpointLabel,
@@ -108,13 +95,10 @@ pub(crate) async fn route_socket(
     Ok(stream)
 }
 
-/// How a proxy is asked to open a tunnel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProxyProtocol {
     Socks5,
     HttpConnect,
-    /// HTTP CONNECT inside TLS to the proxy, as the shared HTTP client reaches an `https`
-    /// proxy address.
     HttpsConnect,
 }
 
@@ -128,7 +112,6 @@ impl ProxyProtocol {
     }
 }
 
-/// One resolved proxy hop, with where to dial and what to say once connected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProxyRoute {
     host: String,
@@ -137,11 +120,6 @@ struct ProxyRoute {
     credentials: Option<Credentials>,
 }
 
-/// The route a raw socket takes, where `None` is a direct connection.
-///
-/// `None` comes only from [`ProxySetting::System`] when the environment names no usable
-/// proxy. A named proxy that won't parse is an error, so a route the user chose is never
-/// silently dropped.
 fn proxy_route(proxy: &ProxySetting) -> Result<Option<ProxyRoute>, NetError> {
     let Some(url) = named_url(proxy)? else {
         return Ok(system_proxy());
@@ -149,20 +127,17 @@ fn proxy_route(proxy: &ProxySetting) -> Result<Option<ProxyRoute>, NetError> {
     Ok(Some(route_of(&url).expect("named_url passes only a host and a scheme route_of speaks")))
 }
 
-/// What [`ProxySetting::System`] resolves to for a raw socket. Only `ALL_PROXY` is read,
-/// though the shared HTTP client also reads `HTTP_PROXY` and `HTTPS_PROXY`.
+/// Reads only `ALL_PROXY`, though reqwest also reads `HTTP_PROXY` and `HTTPS_PROXY`.
 fn system_proxy() -> Option<ProxyRoute> {
     let value = SYSTEM_PROXY_VARS.into_iter().find_map(|name| env::var(name).ok())?;
     parse_system_proxy(&value)
 }
 
-/// Reads one `ALL_PROXY` value. Anything that isn't a proxy address this dialer can
-/// speak counts as no setting at all.
 fn parse_system_proxy(value: &str) -> Option<ProxyRoute> {
     http_address(value).ok().as_ref().and_then(route_of)
 }
 
-/// A proxy address that names no scheme is `http`, as reqwest reads one.
+/// reqwest reads a proxy address with no scheme as `http`.
 fn http_address(value: &str) -> Result<Url, url::ParseError> {
     let trimmed = value.trim();
     if trimmed.contains("://") {
@@ -172,12 +147,9 @@ fn http_address(value: &str) -> Result<Url, url::ParseError> {
     }
 }
 
-/// The hop a parsed proxy address names, or `None` when it names no host or a scheme
-/// this dialer can't speak.
 fn route_of(parsed: &Url) -> Option<ProxyRoute> {
     let protocol = match parsed.scheme() {
-        // A raw socket always sends the target as a name, so socks5 and socks5h are
-        // the same request and the proxy resolves either way.
+        // The target always goes as a name, so the proxy resolves it for both.
         "socks5" | "socks5h" => ProxyProtocol::Socks5,
         "http" => ProxyProtocol::HttpConnect,
         "https" => ProxyProtocol::HttpsConnect,
@@ -192,18 +164,15 @@ fn route_of(parsed: &Url) -> Option<ProxyRoute> {
     })
 }
 
-/// No timeout here, because the callers bound the whole connection with one budget.
+/// No timeout, because callers bound the whole connection.
 async fn dial(label: &EndpointLabel, host: &str, port: u16) -> Result<TcpStream, NetError> {
     let stream = TcpStream::connect((host, port))
         .await
         .map_err(|source| NetError::endpoint(label, FailureKind::Connect, source))?;
-    // Request and response are latency bound, not throughput bound.
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }
 
-/// The TLS an `https` proxy address asks for, validated against the compiled-in roots as
-/// the shared HTTP client validates it.
 async fn proxy_tls(
     label: &EndpointLabel,
     proxy_host: &str,
@@ -217,12 +186,7 @@ async fn proxy_tls(
         .map_err(|source| NetError::endpoint(label, FailureKind::Tls, source))
 }
 
-/// Opens a SOCKS5 CONNECT tunnel, RFC 1928, with username and password authentication,
-/// RFC 1929, when the proxy address carries credentials.
-///
-/// The target is always sent as a name, never an address, so the proxy resolves it as
-/// `socks5h` promises. It offers the one method the shared HTTP client would offer for
-/// the same address.
+/// SOCKS5 CONNECT per RFC 1928, with RFC 1929 password authentication.
 ///
 /// ```text
 /// greeting | 0x05 | nmethods=1 | 0x00 none or 0x02 password |
@@ -307,11 +271,6 @@ async fn socks5_connect(
     read_exact(label, stream, &mut sink).await
 }
 
-/// Opens an HTTP CONNECT tunnel, RFC 9110 section 9.3.6, with RFC 7617 basic credentials
-/// when the proxy address carries them.
-///
-/// The target is sent as a name, so the proxy resolves it. TLS normally runs inside the
-/// tunnel, so a plaintext proxy learns only the host name.
 async fn http_connect(
     label: &EndpointLabel,
     stream: &mut dyn Socket,
@@ -332,8 +291,7 @@ async fn http_connect(
     );
     write_all(label, stream, request.as_bytes()).await?;
 
-    // One byte at a time, because the TLS handshake follows the head on this socket and
-    // a buffered reader could swallow its first record.
+    // One byte at a time, so a buffered read can't swallow the TLS handshake that follows.
     let mut head: Vec<u8> = Vec::with_capacity(128);
     let mut byte = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -344,8 +302,6 @@ async fn http_connect(
         head.extend_from_slice(&byte);
     }
 
-    // The status is the second field of the first line, as in
-    // `HTTP/1.1 200 Connection established`, and any 2xx is a tunnel.
     let text = String::from_utf8_lossy(&head);
     let status = text
         .lines()
@@ -359,8 +315,7 @@ async fn http_connect(
     Ok(())
 }
 
-/// Flushes too, because TLS to an `https` proxy can hold written bytes back, and the
-/// proxy answers only once the whole request has arrived.
+/// Flushes, because TLS to an `https` proxy can hold written bytes back.
 async fn write_all(
     label: &EndpointLabel,
     stream: &mut dyn Socket,
@@ -401,8 +356,6 @@ mod tests {
             parse_system_proxy("socks5h://127.0.0.1:9050"),
             Some(route("127.0.0.1", 9050, ProxyProtocol::Socks5))
         );
-        // socks5 and socks5h are one route for a raw socket, because the target always
-        // goes to the proxy as a name.
         assert_eq!(
             parse_system_proxy("socks5://127.0.0.1:9050"),
             Some(route("127.0.0.1", 9050, ProxyProtocol::Socks5))

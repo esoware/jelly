@@ -15,27 +15,17 @@ use crate::params::Auction;
 
 const TARGET: &str = "jelly::utxo::fee_api";
 
-/// Five numbers and their field names fit easily, and a hostile endpoint can't make
-/// us allocate more.
 const MAX_ANSWER_BYTES: usize = 4096;
 
-/// Caps how long an unresponsive fee service holds up a quote before it falls back
-/// to the Electrum server.
 const FEE_API_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The fee service a quote prefers over the Electrum server's own estimator.
-///
-/// A trait so an offline test can drive a whole quote through it without a
-/// socket.
 #[async_trait]
 pub trait FeeApi: Send + Sync + fmt::Debug {
     async fn recommended(&self) -> Result<RecommendedFees, UtxoError>;
 }
 
-/// The mempool.space REST fee API, reached through the shared HTTP pool.
-///
-/// litecoinspace.org runs the same codebase, so the field names and shape match
-/// on both chains and only the unit and the table's routes differ.
+/// The mempool.space REST fee API. litecoinspace.org runs the same codebase, so only
+/// the unit and the routes differ.
 #[derive(Debug)]
 pub struct MempoolFeeApi {
     pool: Arc<Pool<HttpEndpoint>>,
@@ -51,8 +41,8 @@ impl MempoolFeeApi {
 
 #[async_trait]
 impl FeeApi for MempoolFeeApi {
-    /// A deployment that predates `api_route` answers it with 404, so the same
-    /// host is asked for the fallback route before the walk gives up on it.
+    /// A deployment that predates `api_route` answers it with 404, so the same host
+    /// gets asked for the fallback route.
     async fn recommended(&self) -> Result<RecommendedFees, UtxoError> {
         self.pool
             .call("fee api", classify, async |endpoint: Arc<HttpEndpoint>| {
@@ -90,8 +80,7 @@ async fn read(endpoint: &HttpEndpoint, route: &str) -> Result<RecommendedFees, N
     })
 }
 
-/// A fee service that refuses the request would refuse it everywhere, and
-/// anything else is worth another endpoint.
+/// A fee service that refuses the request would refuse it everywhere.
 const fn classify(error: &NetError) -> Outcome {
     match *error {
         NetError::Status { status: 400 | 401 | 403 | 404, .. } => Outcome::Fail,
@@ -112,22 +101,13 @@ const fn classify(error: &NetError) -> Outcome {
     }
 }
 
-/// The answer to `/v1/fees/recommended` or `/v1/fees/precise` from a
-/// mempool.space-style service.
-///
 /// mempool.space labels `hourFee`, `halfHourFee`, and `fastestFee` low, medium, and
-/// high priority, and Sparrow and Trezor Suite offer the same three, so they map to
-/// the slow, normal, and fast levels. `minimumFee` is the service's view of the relay
-/// floor. `economyFee` isn't read.
-///
-/// Every field is in base units per virtual byte. The JSON numbers are read as
-/// decimal text and rounded up, so no float touches the fee path.
+/// high priority, so they map to the slow, normal, and fast levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecommendedFees {
     pub hour: FeeRate,
     pub half_hour: FeeRate,
     pub fastest: FeeRate,
-    /// `None` when the service doesn't report a floor.
     pub minimum: Option<FeeRate>,
 }
 
@@ -155,8 +135,7 @@ impl<'de> Deserialize<'de> for RecommendedFees {
     }
 }
 
-/// [`read_sat_per_vb`] converts in integers and rounds up, because every
-/// consumer of a rate uses it as a floor.
+/// [`read_sat_per_vb`] rounds up, because every consumer uses a rate as a floor.
 fn rate<'de, D: Deserializer<'de>>(raw: &RawValue) -> Result<FeeRate, D::Error> {
     read_sat_per_vb(raw.get())
         .and_then(FeeReading::rate)
@@ -169,7 +148,6 @@ mod tests {
 
     use super::*;
 
-    /// A busy mempool.space answer and a busy litecoinspace.org one.
     #[test]
     fn a_recommended_answer_reads_as_integer_rates() {
         let cases = [
@@ -193,8 +171,6 @@ mod tests {
         }
     }
 
-    /// The precise route answers to a thousandth of a sat/vB, below one when the
-    /// mempool is quiet.
     #[test]
     fn a_precise_rate_stays_exact_and_the_floor_may_be_absent() {
         let body = r#"{"fastestFee":1.5,"halfHourFee":1.004,"hourFee":1,"economyFee":0.5}"#;
@@ -212,8 +188,6 @@ mod tests {
         assert_eq!(fees.minimum, Some(FeeRate::from_sat_per_kwu(25)));
     }
 
-    /// The litecoinspace.org answers recorded in the Litecoin vector file, with the
-    /// half-hour rate and floor each should read as.
     #[test]
     fn the_recorded_litecoin_answers_read_as_their_recorded_rates() {
         let file: serde_json::Value =
@@ -229,7 +203,6 @@ mod tests {
         assert_eq!(fees.half_hour, kwu(&recommended, "kwu"));
         assert_eq!(fees.minimum, Some(kwu(&recommended, "floorKwu")));
 
-        // A quiet service prices everything at one lit/vB, the relay floor.
         let fees: RecommendedFees =
             serde_json::from_value(row("/quiet/answer")).expect("the answer parses");
         assert_eq!(fees.half_hour, kwu(&file, "relayFloorKwu"));

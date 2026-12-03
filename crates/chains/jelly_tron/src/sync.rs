@@ -1,10 +1,3 @@
-//! A pass follows up pending sends first, then each address in turn.
-//!
-//! Each address reports its `/wallet` balances before its indexed history, so a
-//! history failure can't hide them. The balances also decide whether the history
-//! is read at all, since they're read every pass anyway and the indexer is the
-//! endpoint with the tight budget.
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jelly_core::{
@@ -33,8 +26,6 @@ pub(crate) struct PassInputs<'a> {
     pub(crate) clock: &'a dyn Clock,
 }
 
-/// `gates` carries each address's [`Gate`] from one pass to the next, keyed by
-/// address id.
 pub(crate) async fn run(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -71,18 +62,11 @@ pub(crate) async fn run(
     Ok(progress(inputs, watched, tip))
 }
 
-/// `synced_height` stays absent until every address has walked every stream all the
-/// way back once, since a wallet still filling in history isn't synced to the tip.
 fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: BlockRef) -> ChainSyncProgress {
     let is_synced = watched.iter().all(|entry| inputs.states.is_complete(entry.address_id));
     ChainSyncProgress::new(CHAIN).with_heights(is_synced.then_some(tip.number), Some(tip.number))
 }
 
-/// A missing account reads as a zero balance, and a failed token read is logged
-/// and skipped. If the account read fails, the token reads are skipped too instead
-/// of repeating failing requests.
-///
-/// Returns every balance an endpoint reported, in base units.
 async fn balances(
     inputs: &PassInputs<'_>,
     entry: &Watched,
@@ -128,18 +112,6 @@ fn emit_balance(events: &dyn EventSink, address_id: i64, asset: AssetId, balance
     }));
 }
 
-/// One receipt lookup per send, plus an existence lookup when there's no receipt,
-/// to tell a send still in a mempool from a dead one.
-///
-/// A build never handed to an endpoint isn't asked about, since no node can know
-/// it. It waits for a broadcast and is dropped without a record once its window
-/// closes, because it never was a transaction.
-///
-/// Nothing is rebuilt here. A resend is the identical bytes, because a rebuild
-/// would put two live transactions in the air.
-///
-/// Returns the addresses whose sends this pass reported landed or dead, which is
-/// news for their history.
 async fn follow_up(
     inputs: &PassInputs<'_>,
     tip: BlockRef,
@@ -172,20 +144,12 @@ async fn follow_up(
     Ok(reported_ids)
 }
 
-/// What following up one send did.
 #[derive(Debug, Clone, Copy)]
 enum FollowedUp {
-    /// Nothing was reported, because the send hasn't been handed to an endpoint
-    /// or is still in flight.
     Waiting,
-    /// The send was reported landed or dead. `forgotten` is its address once the
-    /// send is no longer tracked, so that address's sends get rewritten.
     Reported { forgotten: Option<i64> },
 }
 
-/// Every time reported here comes from the head block, the clock the network
-/// judges by, so a machine with a wrong clock still files its own sends
-/// correctly.
 async fn follow_up_send(
     inputs: &PassInputs<'_>,
     entry: &Tracked,
@@ -199,8 +163,6 @@ async fn follow_up_send(
         return Ok(FollowedUp::Waiting);
     }
     let info = inputs.client.transaction_info(&entry.txid).await?;
-    // Ask whether a node holds it only when there's no receipt, the only time the
-    // answer matters.
     let is_held_by_network = if info.height().is_some() {
         true
     } else {
@@ -240,11 +202,7 @@ async fn follow_up_send(
     }
 }
 
-/// Resends the identical bytes, which is always safe because the network answers
-/// `DUP_TRANSACTION_ERROR` for a transaction it already holds.
-///
-/// A failure is only logged, since a resend is a best effort on top of the
-/// network's own relaying.
+/// Safe to repeat, since the network answers `DUP_TRANSACTION_ERROR` for a transaction it holds.
 async fn resend(inputs: &PassInputs<'_>, entry: &Tracked) {
     let Ok(signed) = hex::decode(&entry.raw) else {
         tracing::warn!(

@@ -15,8 +15,6 @@ async fn a_host_keeps_one_pin_and_a_recorded_key_replaces_it() {
         })
         .await
         .unwrap();
-    // Host names are case insensitive, so the second write is the same row. The verifier
-    // has already approved the changed key, so the store records it.
     harness
         .store
         .put_pin(PinRow {

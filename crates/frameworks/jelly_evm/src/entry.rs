@@ -12,13 +12,10 @@ use zeroize::Zeroizing;
 use crate::address::{EvmCodec, checksummed};
 use crate::params::EvmParams;
 
-/// The [`ChainEntry`] every EVM chain crate fills in with its own spec, params,
-/// codec, and endpoints.
 pub struct EvmEntry {
     pub spec: &'static ChainSpec,
     pub params: &'static EvmParams,
     pub codec: &'static EvmCodec,
-    /// The chain's shipped `endpoints.json`.
     pub default_endpoints: &'static str,
 }
 
@@ -42,11 +39,7 @@ impl ChainEntry for EvmEntry {
         self.default_endpoints
     }
 
-    /// Reads a bare address or an EIP-681 payment request and returns the canonical
-    /// spelling.
-    ///
-    /// Parameters that describe the payment, such as `value`, are dropped. The send
-    /// form asks for those itself.
+    /// Drops payment parameters such as `value`. The send form asks for those itself.
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
         let Some(uri) = payment_uri(self.spec.uri_scheme, value) else {
             return self.codec.validate(value);
@@ -58,8 +51,6 @@ impl ChainEntry for EvmEntry {
         self.codec.validate(target)
     }
 
-    /// The checksummed address of `key`, the same on every EVM network. EVM has no
-    /// script types, so `script` must be `None`.
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
         let chain = self.params.chain;
         if script.is_some() {
@@ -89,12 +80,8 @@ impl ChainEntry for EvmEntry {
     }
 }
 
-/// EIP-681 puts an optional `pay-` prefix before the address, and an `@` chain id and a
-/// `/` function after it.
-///
-/// An ERC-20 `transfer` request targets the token contract and names the payee in its
-/// `address` parameter. Any other function is refused, because its `address`
-/// parameter isn't a payee.
+/// An ERC-20 `transfer` request names the payee in its `address` parameter. Other
+/// functions are refused because their `address` isn't a payee.
 fn request_target<'u>(
     params: &EvmParams,
     uri: &'u PaymentUri<'_>,

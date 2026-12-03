@@ -57,7 +57,6 @@ async fn this_builds_key_image_derivation_agrees_with_upstreams_signing_path() {
     );
 }
 
-/// Every refusal here is a signing failure, so the message is what tells them apart.
 fn assert_refused_for(error: &ChainError, reason: &str) {
     assert_eq!(error.code(), ErrorCode::Signing, "{error}");
     assert!(error.to_string().contains(reason), "expected {reason:?} in {error}");
@@ -125,7 +124,6 @@ async fn a_payload_from_elsewhere_is_refused() {
 async fn a_ring_chosen_too_long_ago_is_refused_rather_than_signed() {
     let harness = Harness::with(MoneroConfig { max_payload_age_blocks: 2, ..config() }).await;
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
-    // The chain moves on, so the ring this payload carries is stale.
     harness.node.set_tip(harness.tip + 50);
     harness.sync().await;
 
@@ -134,11 +132,6 @@ async fn a_ring_chosen_too_long_ago_is_refused_rather_than_signed() {
     assert!(error.to_string().contains("past the limit of 2"), "{error}");
 }
 
-/// The wallet signs with the key behind the row it sends from.
-///
-/// For a subaddress row that's the subaddress's spend key, `ks + m`. The payload names the
-/// subaddress, so the key is checked against it instead of refused for not being the
-/// account's.
 #[tokio::test]
 async fn a_send_from_a_subaddress_is_signed_with_the_key_the_wallet_holds_for_it() {
     const SUBADDRESS_ID: i64 = 8;

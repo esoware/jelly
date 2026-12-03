@@ -1,5 +1,3 @@
-//! OP Mainnet.
-
 #![deny(clippy::float_arithmetic)]
 mod optimism;
 

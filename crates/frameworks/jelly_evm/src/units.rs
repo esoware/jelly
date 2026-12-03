@@ -3,8 +3,6 @@ use alloy::primitives::U256;
 
 use crate::error::EvmError;
 
-/// A hostile or broken contract can answer `balanceOf` with 2^256-1, so a 256-bit
-/// word is narrowed here before it becomes an [`Amount`](jelly_core::Amount).
 pub(crate) fn to_u128(what: &'static str, value: U256) -> Result<u128, EvmError> {
     u128::try_from(value).map_err(|_| EvmError::ValueTooWide { what, bits: 128 })
 }
@@ -13,8 +11,6 @@ pub(crate) fn to_u64(what: &'static str, value: U256) -> Result<u64, EvmError> {
     u64::try_from(value).map_err(|_| EvmError::ValueTooWide { what, bits: 64 })
 }
 
-/// Decimal or `0x`-prefixed hex. Anything else, such as a sign or a digit
-/// separator, is refused rather than guessed at.
 pub(crate) fn parse_integer(field: &'static str, text: &str) -> Result<u128, EvmError> {
     let body = text.trim();
     if body.is_empty() {
@@ -39,7 +35,6 @@ pub(crate) fn parse_gas(field: &'static str, text: &str) -> Result<u64, EvmError
     u64::try_from(wide).map_err(|_| EvmError::IntegerTooWide { field, bits: 64 })
 }
 
-/// `0x`-prefixed or bare hex bytes.
 pub(crate) fn parse_hex(field: &'static str, text: &str) -> Result<Vec<u8>, EvmError> {
     let body = text.trim();
     let body = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")).unwrap_or(body);
@@ -56,8 +51,6 @@ pub(crate) fn scale_pct(field: &'static str, value: u128, pct: u64) -> Result<u1
         .ok_or(EvmError::FeeOverflow { field })
 }
 
-/// Rounds up, because a replacement floor rounded down can land one wei short
-/// and be refused.
 pub(crate) fn scale_pct_up(field: &'static str, value: u128, pct: u64) -> Result<u128, EvmError> {
     value
         .checked_mul(u128::from(pct))

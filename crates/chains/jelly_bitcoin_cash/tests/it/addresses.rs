@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::common::vectors;
 
-/// A `CashAddr` with `b`, which base32 lacks, as its last character.
+/// Ends in `b`, which base32 lacks.
 const OUTSIDE_ALPHABET: &str = "bitcoincash:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eylep8ekgb";
 
 const CASHADDR_JSON: &str = include_str!("../vectors/cashaddr.json");
@@ -65,7 +65,6 @@ fn valid_addresses_canonicalise_to_themselves() {
         let address = ENTRY.validate_address(case).unwrap();
         assert_eq!(address.value(), case);
         assert_eq!(address.chain(), ChainId::BitcoinCash);
-        // Whitespace around a paste isn't part of the address.
         let padded = format!("  {case}  ");
         assert_eq!(ENTRY.validate_address(&padded).unwrap().value(), case);
     }
@@ -89,8 +88,6 @@ fn the_codec_reports_the_flavor_a_path_derived() {
     }
 }
 
-/// The specification's legacy translations. Each legacy address pays the same script as
-/// its `CashAddr` form, and that script reads back as the `CashAddr` form.
 #[test]
 fn a_legacy_address_pays_the_script_of_its_published_cashaddr_translation() {
     let file: Translations = serde_json::from_str(CASHADDR_JSON).unwrap();
@@ -108,7 +105,6 @@ fn a_legacy_address_pays_the_script_of_its_published_cashaddr_translation() {
     }
 }
 
-/// A segwit path is refused, not downgraded to P2PKH.
 #[test]
 fn p2pkh_is_the_only_flavor() {
     assert_eq!(SPEC.default_script, Some(ScriptKind::P2pkh));
@@ -131,7 +127,6 @@ fn payment_uris_yield_the_address_they_pay() {
             case.uri
         );
     }
-    // A legacy address has no prefix of its own, so the scheme is dropped.
     let legacy = "1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu";
     assert_eq!(
         ENTRY.validate_address(&format!("bitcoincash:{legacy}?amount=1")).unwrap().value(),
@@ -152,8 +147,7 @@ fn payment_uris_refuse_what_jelly_cannot_send() {
     }
 }
 
-/// The scheme doubles as the `CashAddr` prefix and stays on the address, so an error
-/// position counts from the start of the user's text, payment request or not.
+/// The scheme stays on as the `CashAddr` prefix, so positions count from the user's text.
 #[test]
 fn a_reported_position_counts_from_the_users_text() {
     let malformed = Err(AddressError::Malformed { chain: ChainId::BitcoinCash, position: 53 });

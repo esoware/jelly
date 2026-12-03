@@ -8,8 +8,7 @@ on:
 permissions:
     contents: read
 
-# Only PR runs cancel. Main runs save the cache, and a release needs CI on its exact commit, so
-# each one gets its own group.
+# Main runs save the cache, and a release needs CI on its exact commit, so only PR runs cancel.
 concurrency:
     group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -39,7 +38,6 @@ jobs:
 
             - uses: $/.github/actions/setup
 
-            # The runner can't provide a Secret Service.
             - name: Start a Secret Service
               if: runner.os == 'Linux'
               run: |
@@ -53,7 +51,7 @@ jobs:
             - name: Fail if just ready changed or added a file
               run: git add --all && git diff --cached --exit-code
 
-            # just test skips this test because it writes to the developer's own credential store.
+            # just test skips this because it writes to the developer's credential store.
             - name: Run the keychain test
               timeout-minutes: 5
               run: just test --run-ignored only the_platform_store_round_trips_the_master_key

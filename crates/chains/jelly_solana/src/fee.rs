@@ -1,6 +1,4 @@
-//! What a Solana transfer costs, in integer lamports.
-//!
-//! The priority fee is a price times the compute-unit limit requested, not the units
+//! The priority fee is the price times the requested compute-unit limit, not the units
 //! consumed, so the limit is measured rather than guessed generously.
 
 use jelly_core::FeeLevel;
@@ -10,41 +8,30 @@ use crate::error::SolanaError;
 use crate::route::{Shape, TransferKind};
 use crate::rpc::PrioritizationFee;
 
-/// The fee rate governor is fixed at this figure, so the base fee is computed rather
-/// than read. `getFeeForMessage` would cost a round trip and answers `null` once the
-/// blockhash ages out.
+/// Fixed by the fee rate governor. `getFeeForMessage` would cost a round trip and answers
+/// `null` once the blockhash ages out.
 pub(crate) const LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 
-/// The most compute units one transaction may request.
 const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
-
-/// Margin added to a simulated compute-unit count, in thousandths.
 const COMPUTE_UNIT_MARGIN_PERMILLE: u64 = 200;
-
-/// The scale a compute-unit price is quoted in.
 const MICRO_LAMPORTS_PER_LAMPORT: u128 = 1_000_000;
 
-/// Rounded up, as the runtime rounds it.
+/// Rounds up, as the runtime does.
 pub(crate) fn priority_fee(micro_lamports_per_unit: u64, compute_unit_limit: u32) -> Option<u64> {
     let total = u128::from(micro_lamports_per_unit) * u128::from(compute_unit_limit);
     u64::try_from(total.div_ceil(MICRO_LAMPORTS_PER_LAMPORT)).ok()
 }
 
-/// The base fee of a single-signer transaction plus its priority fee.
 fn total_fee(micro_lamports_per_unit: u64, compute_unit_limit: u32) -> Option<u64> {
     LAMPORTS_PER_SIGNATURE.checked_add(priority_fee(micro_lamports_per_unit, compute_unit_limit)?)
 }
 
-/// The highest price whose fee over `compute_unit_limit` stays at or below
-/// `ceiling_lamports`. `None` when the price doesn't fit in a u64.
 fn price_within(ceiling_lamports: u64, compute_unit_limit: u32) -> Option<u64> {
     let room =
         u128::from(ceiling_lamports) * MICRO_LAMPORTS_PER_LAMPORT / u128::from(compute_unit_limit);
     u64::try_from(room).ok()
 }
 
-/// Nearest-rank percentile over an ascending sample. An empty sample gives zero,
-/// which [`Pricing::sampled`] then raises to the level floor.
 fn percentile(sorted_ascending: &[u64], percent: u8) -> u64 {
     if sorted_ascending.is_empty() {
         return 0;
@@ -53,8 +40,7 @@ fn percentile(sorted_ascending: &[u64], percent: u8) -> u64 {
     sorted_ascending[rank - 1]
 }
 
-/// The percentile of the recent prioritization fees a level pays. The normal level
-/// matches Trezor Suite.
+/// Normal matches Trezor Suite.
 const fn level_percentile(level: FeeLevel) -> u8 {
     match level {
         FeeLevel::Slow => 50,
@@ -63,27 +49,22 @@ const fn level_percentile(level: FeeLevel) -> u8 {
     }
 }
 
-/// The lowest price any level pays.
-///
-/// Each sample is its slot's cheapest landed price, so the samples read low, and
-/// Trezor Suite uses the same floor. A SOL transfer pays about 160 lamports at it.
+/// Each sample is its slot's cheapest landed price, so samples read low. Trezor Suite uses
+/// the same floor.
 const MIN_LEVEL_MICRO_LAMPORTS_PER_UNIT: u64 = 300_000;
 
-/// 1 SOL, Phantom's limit on a manual priority fee.
+/// Phantom's limit on a manual priority fee.
 pub(crate) const MAX_CHOSEN_PRIORITY_FEE_LAMPORTS: u64 = 1_000_000_000;
 
-/// What a plan pays per compute unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pricing {
     pub(crate) micro_lamports_per_unit: u64,
-    /// True when the sampled price was lowered to the ceiling.
     pub(crate) is_capped: bool,
 }
 
 impl Pricing {
-    /// The highest price whose priority fee over `compute_unit_limit` stays within the
-    /// `lamports` the user chose. The runtime rounds the fee up, so this charges exactly
-    /// `lamports` whenever the limit is at most a million units.
+    /// Charges exactly `lamports` whenever the limit is at most a million units, since the
+    /// runtime rounds the fee up.
     pub(crate) fn chosen(lamports: u64, compute_unit_limit: u32) -> Self {
         Self {
             micro_lamports_per_unit: price_within(lamports, compute_unit_limit)
@@ -92,12 +73,7 @@ impl Pricing {
         }
     }
 
-    /// The level's percentile of the samples, floored, then lowered to whatever keeps
-    /// the priority fee within `ceiling_lamports`.
-    ///
-    /// Each sample is the lowest price paid in one recent slot by a transaction touching
-    /// the queried accounts. The ceiling exists because the samples are the one input to
-    /// the fee that a remote host chooses.
+    /// The ceiling exists because the samples are the one fee input a remote host chooses.
     pub(crate) fn sampled(
         samples: &[PrioritizationFee],
         level: FeeLevel,
@@ -112,22 +88,16 @@ impl Pricing {
         Self { micro_lamports_per_unit: wanted.min(highest), is_capped: wanted > highest }
     }
 
-    /// The whole fee over `units`, excluding any rent deposit.
     pub(crate) fn fee(self, units: ComputeUnits) -> Result<u64, SolanaError> {
         total_fee(self.micro_lamports_per_unit, units.limit())
             .ok_or(SolanaError::Overflow { what: "the fee" })
     }
 }
 
-/// Shown in the preview, because a limit that wasn't measured is the one number in a
-/// fee that can be wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnitSource {
-    /// Measured by simulating this exact transaction shape.
     Simulated,
-    /// Measured earlier in this session for the same shape.
     Cached,
-    /// The compiled ceiling for the shape, because no simulation measured it.
     Compiled,
 }
 
@@ -143,10 +113,8 @@ impl ComputeUnits {
         Self { limit, source }
     }
 
-    /// What a simulation consumed, plus the margin, capped. `consumed` is above zero.
-    ///
-    /// The margin covers state that changes before inclusion. Running out of
-    /// compute units still charges the fee and moves nothing.
+    /// `consumed` must be above zero. The margin covers state that changes before inclusion,
+    /// since running out of compute units still charges the fee.
     pub(crate) fn measured(consumed: u64) -> Result<Self, SolanaError> {
         let widened = consumed
             .checked_mul(1_000 + COMPUTE_UNIT_MARGIN_PERMILLE)
@@ -157,10 +125,7 @@ impl ComputeUnits {
         Ok(Self::new(limit, UnitSource::Simulated))
     }
 
-    /// The compiled ceiling for `shape`, used when no simulation measured it.
-    ///
-    /// Each is a ceiling over what the shape consumes on mainnet. The priority fee is
-    /// the price times the limit, so a looser limit would overpay.
+    /// Each is a ceiling over what the shape consumes on mainnet.
     pub(crate) const fn compiled(shape: Shape) -> Self {
         let limit = match (shape.kind, shape.is_account_creation) {
             (TransferKind::Native, _) => 1_000,
@@ -185,16 +150,13 @@ impl ComputeUnits {
         self.source
     }
 
-    /// True for the compiled ceiling, when no measurement chose the limit.
     pub(crate) const fn is_fallback(self) -> bool {
         matches!(self.source, UnitSource::Compiled)
     }
 }
 
-/// One session's compute-unit measurements, keyed by shape.
-///
-/// Consumption depends on which instructions run, not on the amount or counterparty,
-/// so a measurement serves every later transfer of that shape.
+/// Consumption depends on which instructions run, not on the amount or counterparty, so
+/// one measurement serves the shape.
 #[derive(Debug, Default)]
 pub(crate) struct UnitCache {
     entries: Mutex<Vec<(Shape, ComputeUnits)>>,
@@ -258,8 +220,6 @@ mod tests {
         }
     }
 
-    /// Fifty lamports over a thousand units allows fifty thousand micro-lamports
-    /// per unit.
     #[test]
     fn a_price_above_the_ceiling_is_lowered_and_says_so() {
         let one = samples(&[1_000_000]);

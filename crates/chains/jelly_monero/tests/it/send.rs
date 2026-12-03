@@ -170,8 +170,6 @@ async fn one_output_distribution_serves_every_build_inside_its_window() {
 #[tokio::test]
 async fn a_build_with_every_coin_in_flight_reports_insufficient_funds() {
     let harness = Harness::new().await;
-    // One send puts both outputs in flight, so a second build has nothing left and
-    // says why.
     harness.send(None).await;
     let error = harness
         .adapter
@@ -189,8 +187,7 @@ async fn a_payment_only_the_input_cap_prevents_says_split_it_rather_than_short_o
     let held = account_balance(&harness.adapter, 0).spendable();
     assert_eq!(held, Amount::from_base_units(20_000), "two outputs of 10_000 each");
 
-    // Two inputs cover 12_000 and the slow priority's fee of a few thousand, but one
-    // doesn't.
+    // Two inputs cover 12_000 plus the slow fee, and one doesn't.
     let mut request = harness.request(Some(12_000));
     request.fee = FeeSelection::Level { level: FeeLevel::Slow };
     let error = harness.adapter.build_tx(&request).await.expect_err("one input cannot pay it");
@@ -202,14 +199,8 @@ async fn a_payment_only_the_input_cap_prevents_says_split_it_rather_than_short_o
     assert!(error.to_string().contains("Split it into smaller payments"), "{error}");
 }
 
-/// Outputs on chain before the block that pays this wallet.
 const EARLIER_OUTPUTS: u64 = 1_000;
 
-/// A build may reuse an earlier build's distribution while inside the distribution window.
-///
-/// It can't once the scan's newer tip has unlocked an input that was still locked at the
-/// distribution's height. A ring chosen there would hold a real input newer than every decoy
-/// it could draw, which marks it as the real spend to anyone reading the chain.
 #[tokio::test]
 async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() {
     let recorded = recorded();
@@ -227,8 +218,6 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
     for output in owned_in(&recorded, paid.clone(), &[]) {
         fake.register_real(&output);
     }
-    // Every `RingCT` output before the paying block sits in block zero, and the two this
-    // wallet owns are the only ones in the paying block.
     fake.distribute(|block| if block < height { EARLIER_OUTPUTS } else { EARLIER_OUTPUTS + 2 });
     let clock = Arc::new(FakeClock::default());
     let adapter = fixture_adapter(
@@ -241,7 +230,6 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
     let events = FakeEventSink::new();
     adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
 
-    // The person tries to pay while the coins are still locked, which is refused.
     let request = payment(&account(&recorded).address(0, 0), 1_000);
     let refused = adapter.build_tx(&request).await;
     assert!(
@@ -249,7 +237,6 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
         "the coins are still locked: {refused:?}"
     );
 
-    // A few blocks later the coins have unlocked, and the person tries again.
     let unlocked_tip = height + 15;
     fake.serve(chain(unlocked_tip));
     fake.set_tip(unlocked_tip);
@@ -269,8 +256,6 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
     );
 }
 
-/// A distribution whose node stopped answering ring requests leaves the cache, so a
-/// retry fetches a fresh one instead of failing the same way until the window closes.
 #[tokio::test]
 async fn a_retry_after_the_ring_node_dropped_chooses_its_ring_from_a_node_that_answers() {
     let harness = Harness::new().await;
@@ -280,7 +265,6 @@ async fn a_retry_after_the_ring_node_dropped_chooses_its_ring_from_a_node_that_a
     let first = harness.adapter.build_tx(&request).await;
     assert!(first.is_err(), "the node that served the distribution timed out on the ring");
 
-    // The person tries again a moment later.
     harness.clock.advance(Duration::from_secs(5));
     let retried = harness.adapter.build_tx(&request).await;
     assert!(

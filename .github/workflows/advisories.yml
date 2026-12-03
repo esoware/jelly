@@ -45,7 +45,7 @@ jobs:
         runs-on: ubuntu-24.04
         timeout-minutes: 5
         permissions:
-            issues: write # Opens an issue when the scan fails.
+            issues: write # Opens an issue on failure.
         steps:
             - name: Open an issue
               env:

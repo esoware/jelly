@@ -21,19 +21,14 @@ use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::wallet";
 
-/// Sub-directory of the data directory that holds one vault file per wallet.
 const VAULT_DIR: &str = "vaults";
 
-/// How many wallet ids one creation may skip before it gives up.
-///
 /// Each skip is a vault file or keychain master key a forgotten wallet left behind, so
 /// only a machine with hundreds of orphans reaches this.
 const MAX_SKIPPED_IDS: usize = 256;
 
-/// No caller offers a choice of account, so every seed wallet derives from the first.
 const ACCOUNT_INDEX: u32 = 0;
 
-/// One wallet as the interface sees it.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,8 +42,6 @@ pub struct WalletRecord {
     pub enabled_chains: Vec<ChainId>,
 }
 
-/// A new wallet and the phrase generated for it. Every later read of the phrase is a
-/// password-checked export.
 pub struct CreatedWallet {
     pub wallet: WalletRecord,
     pub phrase: Zeroizing<String>,
@@ -60,7 +53,6 @@ impl fmt::Debug for CreatedWallet {
     }
 }
 
-/// The passphrase a caller supplied, with the policy it implies.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -93,7 +85,6 @@ impl PassphraseInput {
     }
 }
 
-/// Where the vault of `wallet_id` lives under `data_dir`.
 pub(crate) fn vault_path(data_dir: &Path, wallet_id: i64) -> PathBuf {
     data_dir.join(VAULT_DIR).join(format!("wallet-{wallet_id}.vault"))
 }
@@ -108,7 +99,6 @@ impl WalletEngine {
         Ok(wallets)
     }
 
-    /// Creates a seed wallet, leaves it open, and returns its phrase once.
     pub async fn create_seed_wallet(
         &self,
         name: &str,
@@ -120,7 +110,6 @@ impl WalletEngine {
         self.create_seed(name, color, password, SeedSource::Generate(words), passphrase).await
     }
 
-    /// Imports a seed wallet from an existing BIP-39 phrase and leaves it open.
     pub async fn import_seed_wallet(
         &self,
         name: &str,
@@ -134,7 +123,6 @@ impl WalletEngine {
         Ok(created.wallet)
     }
 
-    /// Opens a wallet. Any wallet already open is locked first.
     pub async fn unlock_wallet(
         &self,
         wallet_id: i64,
@@ -157,8 +145,8 @@ impl WalletEngine {
 
         let session =
             Session::new(row.id, vault, keys, self.inner.clock.as_ref(), self.inner.table);
-        // Checked before the session is installed, so a wrong passphrase never
-        // opens anything.
+        // Checked before the session is installed, so a wrong passphrase never opens
+        // anything.
         self.verify_passphrase(&session).await?;
 
         let record = self.wallet_record(row).await?;
@@ -167,7 +155,6 @@ impl WalletEngine {
         Ok(record)
     }
 
-    /// Rotates the vault password. The session stays open.
     pub async fn change_password(
         &self,
         current: SecretString,
@@ -197,9 +184,8 @@ impl WalletEngine {
         Ok(())
     }
 
-    /// Erases a wallet's vault file, keychain master key, and every row. The
-    /// confirmation is the wallet's own name, and no password is asked, so a forgotten
-    /// one doesn't strand the wallet.
+    /// No password is asked, so a forgotten one doesn't strand the wallet. The wallet's own
+    /// name is the confirmation.
     pub async fn delete_wallet(&self, wallet_id: i64, confirmation: &str) -> Result<(), CoreError> {
         let _transition = self.begin_transition().await?;
         let row = self.inner.store.get_wallet(wallet_id).await?;
@@ -218,7 +204,6 @@ impl WalletEngine {
         Ok(())
     }
 
-    /// The transition lock, refusing once the engine has begun shutting down.
     async fn begin_transition(&self) -> Result<MutexGuard<'_, ()>, CoreError> {
         let transition = self.inner.session.transition.lock().await;
         if self.inner.cancel.is_cancelled() {
@@ -236,11 +221,9 @@ impl WalletEngine {
         )
     }
 
-    /// Allocates a wallet id with neither a vault file nor a keychain master key. A rebuilt
-    /// database restarts ids while old vaults and their keys may remain (a key can outlive
-    /// a file that was moved away), and the vault won't create over either.
-    ///
-    /// Placeholder rows hold the taken ids until a free one turns up, then are removed.
+    /// A rebuilt database restarts ids while old vault files and keychain keys may remain,
+    /// and the vault won't create over either. Placeholder rows hold the taken ids until a
+    /// free one turns up.
     async fn allocate_wallet(&self, new: &NewWallet) -> Result<WalletRow, CoreError> {
         let mut skipped: Vec<i64> = Vec::new();
         let outcome = loop {
@@ -300,8 +283,6 @@ impl WalletEngine {
         Ok(CreatedWallet { wallet, phrase })
     }
 
-    /// Locks whatever is open, allocates the wallet's row, and provisions its vault,
-    /// rolling the row back if that fails. The new wallet is left open.
     async fn create_wallet(
         &self,
         new: &NewWallet,
@@ -337,8 +318,8 @@ impl WalletEngine {
         Ok(record)
     }
 
-    /// Rebuilds the adapter set for a freshly opened session. A failure leaves the wallet
-    /// usable, so it's logged instead of reported as an unlock failure.
+    /// A failure leaves the wallet usable, so it's logged instead of reported as an unlock
+    /// failure.
     async fn publish_adapters(&self) {
         if let Err(error) = self.rebuild_adapters().await {
             tracing::warn!(
@@ -367,9 +348,7 @@ impl WalletEngine {
         if is_match { Ok(()) } else { Err(CoreError::WrongPassphrase) }
     }
 
-    /// Removes a half-created wallet's vault and row, so a failed creation leaves nothing
-    /// behind. Best effort, because the caller is already returning a failure and mustn't
-    /// mask it.
+    /// Best effort, because the caller is already returning a failure and mustn't mask it.
     ///
     /// A create refused as already existing wrote nothing, and the file or keychain key
     /// that refused it belongs to another vault, so only the row is removed.
@@ -456,8 +435,6 @@ mod tests {
         assert!(engine.inner.session.current().is_none());
     }
 
-    /// A credential store whose first `put` blocks until the test releases it, so the test
-    /// can act while a vault is being provisioned.
     #[derive(Debug)]
     struct PausedKeyStore {
         store: MemoryKeyStore,

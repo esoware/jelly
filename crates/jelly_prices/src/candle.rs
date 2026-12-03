@@ -1,6 +1,3 @@
-//! Kraken's OHLC candles, `GET /0/public/OHLC?pair=...&interval=...`, for one market at
-//! one interval per request.
-
 use std::collections::BTreeMap;
 
 use jelly_core::{FiatCurrency, wire_enum};
@@ -14,8 +11,8 @@ use crate::ticker::Ticker;
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// How long one candle lasts. Kraken opens every candle at a multiple of its length
-    /// since the Unix epoch, so a week opens on a Thursday.
+    /// Kraken opens each candle at a multiple of its length since the Unix epoch, so a
+    /// week opens on a Thursday.
     pub enum CandleInterval {
         Hour => "hour",
         Day => "day",
@@ -32,7 +29,6 @@ impl CandleInterval {
         }
     }
 
-    /// Kraken's `interval` parameter, which counts minutes.
     const fn minutes(self) -> u32 {
         match self {
             Self::Hour => 60,
@@ -42,14 +38,12 @@ impl CandleInterval {
     }
 }
 
-/// What a candle prices: a ticker in dollars, or the dollar in another currency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Market {
     Asset(Ticker),
     Rate(FiatCurrency),
 }
 
-/// The first, highest, lowest, and last price of one interval.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,8 +60,6 @@ impl Candle {
         self.low <= self.open.min(self.close) && self.high >= self.open.max(self.close)
     }
 
-    /// The same trading counted the other way round, so the inverse of the low is
-    /// the new high.
     fn inverse(self) -> Option<Self> {
         Some(Self {
             open: self.open.inverse()?,
@@ -78,8 +70,6 @@ impl Candle {
         })
     }
 
-    /// This candle in another currency, at `rate` units of it per unit of this one.
-    /// Every price truncates the same way, so the candle keeps its shape.
     pub(crate) fn convert(self, rate: Price) -> Option<Self> {
         Some(Self {
             open: self.open.convert(rate)?,
@@ -91,7 +81,6 @@ impl Candle {
     }
 }
 
-/// One OHLC request, and how to read its answer.
 #[derive(Debug, Clone)]
 pub struct CandleRequest {
     market: Market,
@@ -101,7 +90,7 @@ pub struct CandleRequest {
 }
 
 impl CandleRequest {
-    /// An answer holds about 720 candles of about a hundred bytes each.
+    /// Kraken answers with up to 720 candles of about a hundred bytes each.
     pub(crate) const MAX_BYTES: usize = 262_144;
 
     pub(crate) fn asset(ticker: Ticker, interval: CandleInterval) -> Self {
@@ -134,15 +123,8 @@ impl CandleRequest {
         &self.url
     }
 
-    /// Every candle opened by `now_unix_secs`, oldest first. Kraken answers with its
-    /// latest candles, and the last of them is still open.
-    ///
-    /// Drops a candle that's off the interval's grid, has a price that doesn't parse, or
-    /// isn't bounded by its own high and low. Of two candles at the same time, the later
-    /// one in the answer wins.
     pub(crate) fn decode(&self, body: &str, now_unix_secs: i64) -> Result<Vec<Candle>, PriceError> {
-        // The result also holds Kraken's `last`, a number, so each pair stays raw until
-        // it's the one asked for.
+        // The result also holds Kraken's `last`, a number, so pairs stay raw until picked.
         let result = kraken::result::<Box<RawValue>>(body)?;
         let raw_rows = self.pair.find(&result).ok_or(PriceError::Absent)?;
         let rows: Vec<Row> = serde_json::from_str(raw_rows.get())?;
@@ -175,7 +157,7 @@ fn quote_candle(open_unix_secs: i64, [open, high, low, close]: [&str; 4]) -> Opt
     })
 }
 
-// Kraken's rows are [time, open, high, low, close, vwap, volume, count].
+// Kraken's rows are `[time, open, high, low, close, vwap, volume, count]`.
 type Row = (i64, String, String, String, String, IgnoredAny, IgnoredAny, IgnoredAny);
 
 #[cfg(test)]

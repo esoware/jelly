@@ -17,29 +17,22 @@ use crate::runtime::NetRuntime;
 
 const TARGET: &str = "jelly::net::pool";
 
-/// What the failover walk does with a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// The error is the endpoint's answer. Stop and credit the endpoint.
+    /// The error is the endpoint's answer.
     Accept,
-    /// The endpoint failed. Penalize it and try the next one.
     Rotate,
-    /// The endpoint can't serve this request (e.g. it refuses log queries). Move on
-    /// without penalizing it.
+    /// The endpoint can't serve this request.
     Skip,
-    /// The request itself is wrong, so every endpoint would refuse it. Stop without
-    /// penalizing the endpoint.
+    /// Every endpoint would refuse this request.
     Fail,
 }
 
-/// Where one request puts an endpoint, for a chain whose endpoints don't all serve every
-/// request alike. Declaration order is preference order.
+/// Declaration order is preference order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Standing {
     Preferred,
-    /// Tried after every preferred endpoint that's as healthy.
     Fallback,
-    /// Never asked, because it doesn't serve the request.
     Excluded,
 }
 
@@ -47,10 +40,6 @@ const fn everywhere(_endpoint: &Endpoint) -> Standing {
     Standing::Preferred
 }
 
-/// Time budgets that cover dialing, TLS, identity checks, and calls.
-///
-/// `walk` limits the whole rotation and `per_attempt` one endpoint's turn. The walk stops
-/// once less than `floor` remains, instead of starting an attempt with too little time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeoutPolicy {
     pub connect: Duration,
@@ -60,7 +49,6 @@ pub struct TimeoutPolicy {
 }
 
 impl TimeoutPolicy {
-    /// What every transport but Monero gets.
     const DEFAULT: Self = Self {
         connect: CONNECT_TIMEOUT,
         per_attempt: Duration::from_secs(15),
@@ -68,7 +56,7 @@ impl TimeoutPolicy {
         floor: Duration::from_millis(250),
     };
 
-    /// For Monero, whose daemon block scans and output distribution calls are slow.
+    /// Monero daemon block scans and output distribution calls are slow.
     const SLOW: Self = Self {
         connect: CONNECT_TIMEOUT,
         per_attempt: Duration::from_secs(30),
@@ -90,25 +78,18 @@ impl TimeoutPolicy {
     }
 }
 
-/// Whether a walk may try another endpoint after one it tried failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rotation {
     Failover,
-    /// One endpoint at most, as for a send whose failure leaves its outcome unknown.
     Once,
 }
 
-/// What the pool learned from asking an endpoint which network it serves.
 enum Admission<C> {
-    /// The endpoint passed its identity check. `connection` is the one open to it, if any.
     Verified { connection: Option<Arc<C>> },
-    /// What the check expected and found, kept so a walk that learns of it late fails the
-    /// same way.
     Disqualified { expected: String, found: String },
 }
 
 impl<C> Admission<C> {
-    /// The failure a disqualified endpoint answers every later request with.
     fn refusal(&self, endpoint: &Endpoint) -> Option<NetError> {
         match self {
             Self::Verified { .. } => None,
@@ -121,17 +102,13 @@ impl<C> Admission<C> {
     }
 }
 
-/// A failure from one attempt, and whether the caller's classifier gets a say.
 enum Failed {
-    /// Rotates whatever the classifier would say. Only an identity check that failed or
-    /// found another network does this, since the classifier judges the caller's request
-    /// and no caller may accept an answer from a host that hasn't proved its network.
+    /// Bypasses the classifier. It judges the caller's request, and a host that hasn't
+    /// proved its network can't answer one.
     Rotate(NetError),
     Classify(NetError),
 }
 
-/// Tries endpoints in health order until one answers. Callers supply a connector, the
-/// request, and a classifier for failures.
 pub struct Pool<C> {
     runtime: Arc<NetRuntime>,
     chain: ChainId,
@@ -154,11 +131,6 @@ impl<C> fmt::Debug for Pool<C> {
 }
 
 impl<C: Send + Sync + 'static> Pool<C> {
-    /// A pool over `runtime`'s clock, health tracker, and pacer, with the transport's own
-    /// timeout policy.
-    ///
-    /// Only [`NetRuntime::pool`] builds one, so a pool can't rotate on one clock and record
-    /// on another.
     pub(crate) fn new(
         runtime: Arc<NetRuntime>,
         chain: ChainId,
@@ -185,8 +157,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
         &self.endpoints
     }
 
-    /// Walks the endpoints in health order until one answers, `classify` stops
-    /// the walk, or the walk deadline runs out.
     pub async fn call<T, F, Fut>(
         &self,
         operation: &'static str,
@@ -201,8 +171,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
         self.walk(operation, classify, everywhere, Rotation::Failover, f).await
     }
 
-    /// [`Pool::call`] over the endpoints `standing` admits, in the order it ranks
-    /// them. An endpoint it excludes is never connected for this request.
     pub async fn call_ranked<T, F, Fut>(
         &self,
         operation: &'static str,
@@ -218,8 +186,8 @@ impl<C: Send + Sync + 'static> Pool<C> {
         self.walk(operation, classify, standing, Rotation::Failover, f).await
     }
 
-    /// One attempt against one endpoint, because a failed send leaves its outcome unknown.
-    /// The caller re-checks by txid and re-sends the identical bytes, or gives up.
+    /// A failed send leaves its outcome unknown. The caller checks by txid, then resends
+    /// the same bytes or gives up.
     pub async fn broadcast_once<T, F, Fut>(
         &self,
         operation: &'static str,
@@ -234,10 +202,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
         self.walk(operation, classify, everywhere, Rotation::Once, f).await
     }
 
-    /// One attempt against the configured endpoint at `url`, for a request that must
-    /// reach that node and no other. An endpoint the user removed fails as
-    /// [`NetError::NoEndpoints`], and one found serving another network as
-    /// [`NetError::WrongNetwork`].
     pub async fn call_at<T, F, Fut>(
         &self,
         url: &str,
@@ -264,7 +228,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
         self.walk(operation, classify, standing, Rotation::Once, f).await
     }
 
-    /// [`Pool::broadcast_once`] against the endpoint `standing` ranks first.
     pub async fn broadcast_once_ranked<T, F, Fut>(
         &self,
         operation: &'static str,
@@ -326,8 +289,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
                 };
                 has_tried = true;
 
-                // The dial, the identity check, and the call share one deadline, since
-                // separate timeouts would add up.
                 let turn = deadline.min(self.clock().deadline_in(self.timeouts.per_attempt));
                 let started_millis = self.clock().elapsed_millis();
                 let result = self.attempt(endpoint, turn, &f).await;
@@ -355,9 +316,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
                 }
             }
 
-            // An endpoint its pacer held back gets its turn once the pacer admits it, if
-            // an attempt still fits in the walk after the wait. Time asleep counts
-            // against the walk even on a clock that doesn't see it.
+            // Time asleep counts against the walk even on a clock that doesn't see it.
             let Some(wait) = ready_in else { break };
             let left = deadline.remaining(self.clock()).min(sleep_left);
             if (has_tried && rotation == Rotation::Once)
@@ -393,8 +352,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
         Err(NetError::AllFailed { chain: self.chain, operation, attempts })
     }
 
-    /// One endpoint's turn: connect and check its identity if needed, then run the
-    /// caller's closure, all within `turn`.
     async fn attempt<T, F, Fut>(
         &self,
         endpoint: &Endpoint,
@@ -410,8 +367,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
         within(endpoint.label(), left, f(connection)).await.map_err(Failed::Classify)
     }
 
-    /// The cached connection for `endpoint`, or a new one that has proved which
-    /// network it serves. Only a connection that got that far is cached.
     async fn connection(&self, endpoint: &Endpoint, turn: Deadline) -> Result<Arc<C>, Failed> {
         if let Some(Admission::Verified { connection: Some(open) }) =
             self.admissions.lock().get(endpoint.url())
@@ -426,9 +381,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
         Ok(connection)
     }
 
-    /// Records the endpoint as verified with its connection, unless another walk
-    /// disqualified it while this one was dialing or checking. A mismatch holds for the
-    /// rest of the session, so a late confirmation changes nothing.
+    /// A disqualification from a concurrent walk outlasts this walk's late confirmation.
     fn admit(&self, endpoint: &Endpoint, connection: &Arc<C>) -> Result<(), Failed> {
         let mut admissions = self.admissions.lock();
         let admission = admissions
@@ -441,8 +394,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
         Ok(())
     }
 
-    /// A dial gets the transport's connect budget, or what's left of the turn if that's
-    /// shorter.
     async fn dial(&self, endpoint: &Endpoint, turn: Deadline) -> Result<Arc<C>, Failed> {
         let budget = turn.remaining(self.clock()).min(self.timeouts.connect);
         within(endpoint.label(), budget, self.connector.connect(endpoint))
@@ -450,8 +401,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
             .map_err(Failed::Classify)
     }
 
-    /// A check that fails rotates and a mismatch disqualifies, whatever the classifier
-    /// would say. A failed check may be transient, so only a mismatch is remembered.
     async fn verify(
         &self,
         endpoint: &Endpoint,
@@ -512,14 +461,9 @@ impl<C: Send + Sync + 'static> Pool<C> {
         EndpointAttempt::new(endpoint.label().clone(), error.kind(), reason(error))
     }
 
-    /// The configured endpoints `standing` admits, best first: by health class with an
-    /// untried endpoint counted as healthy, then standing, then the real class, origin,
-    /// latency tier, and configured position.
-    ///
-    /// Health beats origin, so a pinned endpoint that's down can't block every request,
-    /// but a pin wins among equally healthy endpoints. Counting an untried endpoint as
-    /// healthy keeps a fallback that has answered before from taking the requests a
-    /// preferred endpoint was never asked.
+    /// Health beats origin, so a pin that's down can't block every request. An untried
+    /// endpoint counts as healthy, so a proven fallback can't starve an unasked preferred
+    /// one.
     fn ordered(&self, standing: impl Fn(&Endpoint) -> Standing) -> Vec<&Endpoint> {
         let mut keyed: Vec<_> = self
             .endpoints
@@ -573,12 +517,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
     }
 }
 
-/// Why one endpoint failed, for the log, with the whole `source` chain rendered because
-/// [`NetError::Endpoint`]'s `Display` names only the endpoint and the failure class.
-///
-/// Every source boxed here is URL-free: reqwest's is stripped with `without_url`, and the
-/// TLS, io, and websocket errors carry no URL. A protocol crate that boxes its own error
-/// must keep it so.
 fn reason(error: &NetError) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();
@@ -606,7 +544,6 @@ mod tests {
     #[derive(Debug)]
     struct Connection;
 
-    /// Records every dial, so a test can tell whether anything was sent.
     #[derive(Debug, Default)]
     struct RecordingConnector {
         connects: Mutex<Vec<String>>,

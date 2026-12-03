@@ -1,9 +1,3 @@
-//! What Bitcoin Cash does that the other tables don't.
-//!
-//! Its outputs can carry `CashTokens` or SLP tokens, its legacy address forms are
-//! Bitcoin's too, a checkpoint tells its servers from Bitcoin's, its signatures are
-//! replay protected, and its fee asks no server.
-
 use std::sync::Arc;
 
 use bitcoin::{ScriptBuf, Transaction};
@@ -25,11 +19,9 @@ use crate::common::{
 
 const FUNDING_SAT: u64 = 500_000;
 const PAYMENT_SAT: u64 = 100_000;
-/// What a token output typically carries, the dust a token wallet funds it with.
 const TOKEN_DUST_SAT: u64 = 800;
 
-/// `script` behind a prefix carrying one hundred fungible tokens of a made-up
-/// category.
+/// A prefix carrying 100 fungible tokens of a made-up category.
 fn with_tokens(script: &ScriptBuf) -> ScriptBuf {
     let mut bytes = vec![0xef];
     bytes.extend_from_slice(&[0xbb; 32]);
@@ -51,8 +43,6 @@ fn balances(events: &[WalletEvent]) -> Vec<Amount> {
         .collect()
 }
 
-/// A wallet whose one payment brought a plain coin and a coin that carries
-/// tokens, the way a token wallet funds a token output.
 struct Holding {
     harness: Harness,
     ours: TestKey,
@@ -83,9 +73,6 @@ async fn holding(cursors: Arc<MemoryCursorStore>) -> Holding {
     Holding { harness, ours, theirs, payment }
 }
 
-/// Spending a coin that carries tokens into plain outputs burns the tokens, so it
-/// counts toward the balance, as an immature coinbase does, and is never an
-/// input.
 #[tokio::test]
 async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent() {
     let Holding { harness, theirs, payment, .. } =
@@ -124,8 +111,6 @@ async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent
     assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
 }
 
-/// The flag lives in the cursor, so a build before a later session's first pass
-/// still leaves the token coin alone.
 #[tokio::test]
 async fn a_later_session_keeps_a_coin_with_tokens_out_of_a_build() {
     let cursors = Arc::new(MemoryCursorStore::new());
@@ -151,8 +136,6 @@ async fn a_later_session_keeps_a_coin_with_tokens_out_of_a_build() {
     );
 }
 
-/// On a chain without tokens the prefixed output isn't the address's script, so it
-/// doesn't count even when a server lists it.
 #[tokio::test]
 async fn a_token_prefix_means_nothing_on_a_chain_without_tokens() {
     let harness = Harness::new(Setup::on(&BITCOIN));
@@ -178,8 +161,7 @@ async fn a_token_prefix_means_nothing_on_a_chain_without_tokens() {
     assert_eq!(balances(&harness.drain()), [sats(FUNDING_SAT)]);
 }
 
-/// An SLP SEND of a made-up token to output 1, with `quantity` written in
-/// `quantity.len()` bytes, which a well-formed message writes in eight.
+/// A well-formed message writes `quantity` in eight bytes.
 fn slp_send(quantity: &[u8]) -> ScriptBuf {
     let mut bytes = vec![0x6a, 0x04];
     bytes.extend_from_slice(b"SLP\x00");
@@ -192,8 +174,6 @@ fn slp_send(quantity: &[u8]) -> ScriptBuf {
     ScriptBuf::from(bytes)
 }
 
-/// A payment whose first output is `message`, which pays ours a token dust output
-/// and then a plain coin, as an SLP wallet sends tokens with change.
 async fn slp_holding(params: &UtxoParams, message: ScriptBuf) -> Holding {
     let harness = Harness::new(Setup::on(params));
     let ours = harness.key(ScriptKind::P2pkh, 1);
@@ -218,7 +198,6 @@ async fn slp_holding(params: &UtxoParams, message: ScriptBuf) -> Holding {
     Holding { harness, ours, theirs, payment }
 }
 
-/// The vouts a send-max from `holding` spends, in order.
 async fn drained_vouts(holding: &Holding, params: &UtxoParams) -> Vec<u32> {
     let request =
         drain(params, holding.theirs.address(), FeeSelection::Rate { rate: "1".to_owned() });
@@ -229,8 +208,6 @@ async fn drained_vouts(holding: &Holding, params: &UtxoParams) -> Vec<u32> {
     vouts
 }
 
-/// An SLP coin is a plain output whose tokens only its transaction's first output
-/// names. Like a `CashTokens` coin, it counts toward the balance and is never spent.
 #[tokio::test]
 async fn a_coin_an_slp_message_names_counts_toward_the_balance_and_is_never_spent() {
     let holding = slp_holding(&BITCOIN_CASH, slp_send(&100u64.to_be_bytes())).await;
@@ -255,8 +232,6 @@ async fn a_coin_an_slp_message_names_counts_toward_the_balance_and_is_never_spen
     assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
 }
 
-/// The specification gives a malformed message no tokens, so nothing is held, and
-/// on a chain without SLP the same message is an ordinary data output.
 #[tokio::test]
 async fn a_malformed_slp_message_or_a_chain_without_slp_holds_nothing() {
     let malformed = slp_holding(&BITCOIN_CASH, slp_send(&[0, 0, 0, 0, 0, 0, 100])).await;
@@ -268,9 +243,6 @@ async fn a_malformed_slp_message_or_a_chain_without_slp_holds_nothing() {
     assert_eq!(drained_vouts(&bitcoin, &BITCOIN).await, [1, 2]);
 }
 
-/// Bitcoin Cash kept Bitcoin's version bytes, so a legacy address can't say which
-/// chain its owner watches. A `CashAddr` can, and a token-aware one pays the plain
-/// script.
 #[tokio::test]
 async fn a_legacy_recipient_is_paid_with_a_warning_and_cashaddr_without_one() {
     let stranger = test_key(&BITCOIN, ScriptKind::P2pkh, 9);
@@ -303,8 +275,6 @@ async fn a_legacy_recipient_is_paid_with_a_warning_and_cashaddr_without_one() {
     }
 }
 
-/// Bitcoin and Bitcoin Cash share block zero, so a server proves the chain at the
-/// checkpoint, and each table refuses the other's server there.
 #[tokio::test]
 async fn bitcoins_and_bitcoin_cashs_servers_are_told_apart_at_the_checkpoint() {
     for (params, other) in [(BITCOIN, BITCOIN_CASH), (BITCOIN_CASH, BITCOIN)] {
@@ -320,8 +290,6 @@ async fn bitcoins_and_bitcoin_cashs_servers_are_told_apart_at_the_checkpoint() {
     }
 }
 
-/// Every signature commits to `SIGHASH_FORKID`, and no input signals a
-/// replacement no node would honor.
 #[tokio::test]
 async fn a_bitcoin_cash_payment_is_replay_protected_and_final_to_replacement() {
     let (harness, wallet) =
@@ -349,8 +317,6 @@ async fn a_bitcoin_cash_payment_is_replay_protected_and_final_to_replacement() {
     }
 }
 
-/// The one level is the relay floor whatever a server or a fee service says, and no
-/// one is asked.
 #[tokio::test]
 async fn the_normal_level_pays_the_floor_without_asking_anyone() {
     let api =

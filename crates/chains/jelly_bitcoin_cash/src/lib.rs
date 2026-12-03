@@ -1,5 +1,3 @@
-//! Bitcoin Cash mainnet.
-
 #![deny(clippy::float_arithmetic)]
 mod address;
 mod bitcoin_cash;

@@ -9,10 +9,7 @@ use crate::common::{
     token_account_address, usdc, with_chosen_fee,
 };
 
-/// The normal priority fee of a native transfer in the priced harness.
-///
-/// A transfer simulated at 450 units runs under a 540 unit limit, and the recorded
-/// mainnet sample reads below the floor price of 300000 micro-lamports per unit.
+/// 540 units at the 300000 micro-lamport floor, since the recorded sample reads below it.
 const NORMAL_PRIORITY_LAMPORTS: u64 = 162;
 
 #[tokio::test]
@@ -197,8 +194,6 @@ async fn a_token_quote_leaves_the_rent_deposit_out_of_the_fee() {
     assert!(rent.contains("2039280"), "{rent}");
 }
 
-/// The transfer writes to a recipient that is itself a token account, never to the
-/// associated address the recipient would own.
 #[tokio::test]
 async fn a_token_account_named_as_the_recipient_is_the_one_the_fee_is_sampled_over() {
     let harness = Harness::priced().await;

@@ -50,8 +50,6 @@ async fn a_blob_belonging_to_another_account_is_discarded() {
     assert!(account_balance(&harness.adapter, 0).total() > Amount::ZERO);
     assert!(stored_scan(&*harness.cursors).await.unwrap().is_some());
 
-    // The blob is bound to its account, so one written for other keys is refused
-    // rather than mis-attributed.
     let reopened = reopen(&harness, stranger(), harness.height, config()).await;
     assert_eq!(
         account_balance(&reopened, 0).total(),
@@ -60,12 +58,8 @@ async fn a_blob_belonging_to_another_account_is_discarded() {
     );
 }
 
-/// A scan blob written back with every output in it twice.
-///
-/// Before the outputs come magic (8), version (2), account (32), restore (8),
-/// next (8), tip (8), lookahead major (4) and minor (4), settled-through (8), the
-/// recent block count (4) and forty bytes per block, then the output count (4). The
-/// outputs run to the end.
+/// Offsets follow the scan blob layout in `src/cursor.rs`, with an 82-byte header and
+/// 40 bytes per recent block.
 fn with_every_output_twice(blob: &[u8]) -> Vec<u8> {
     let u32_at = |offset: usize| {
         u32::from_le_bytes(blob[offset..offset + 4].try_into().expect("four bytes"))

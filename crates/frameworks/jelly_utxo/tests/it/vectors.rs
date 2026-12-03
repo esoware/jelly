@@ -1,6 +1,5 @@
-//! Known-answer tests. Every expectation here comes from a published
-//! specification, from a chain's own constants, or from two independent
-//! implementations agreeing.
+//! Every expectation here comes from a published specification, a chain's own
+//! constants, or two independent implementations agreeing.
 
 use bitcoin::consensus::{Encodable as _, deserialize};
 use bitcoin::hashes::{Hash as _, HashEngine as _, sha256};
@@ -35,8 +34,6 @@ fn params_of(name: &str) -> Option<UtxoParams> {
     }
 }
 
-/// One script of each standard form, from the Bitcoin fixture key where a key
-/// produces one. A script's bytes are the same on every chain.
 fn scripts() -> Vec<(&'static str, ScriptBuf)> {
     let mut scripts = Vec::new();
     for (name, kind) in [
@@ -51,7 +48,6 @@ fn scripts() -> Vec<(&'static str, ScriptBuf)> {
     scripts
 }
 
-/// Bitcoin Cash's 32-byte script hash form, which no other chain has.
 fn p2sh32() -> ScriptBuf {
     ScriptBuf::builder()
         .push_opcode(OP_HASH256)
@@ -97,8 +93,8 @@ mod bip341 {
 
     const WRITES: &str = "a hash engine never fails to write";
 
-    /// The BIP-341 signature message written from the specification, so the
-    /// pinned digest is two independent implementations agreeing.
+    /// Written from the BIP-341 specification, so the pinned digest is two independent
+    /// implementations agreeing.
     fn sig_msg(tx: &Transaction, prevouts: &[TxOut], index: usize) -> [u8; 32] {
         let mut sha_prevouts = sha256::Hash::engine();
         let mut sha_amounts = sha256::Hash::engine();
@@ -188,8 +184,8 @@ mod dust {
         value: u64,
     }
 
-    /// Litecoin's thresholds are ten times Bitcoin's, and `Script::minimal_non_dust`
-    /// would give Bitcoin's on both, so the rule has to come from the table.
+    /// `Script::minimal_non_dust` gives Bitcoin's threshold on both chains, so the rule
+    /// has to come from the table.
     #[test]
     fn the_dust_table_matches_every_chain() {
         let file: File = load(DUST);
@@ -232,8 +228,6 @@ mod dust {
         }
     }
 
-    /// The recorded figures checked against each other and against the bitcoin
-    /// crate's own default rate, rather than against the tables.
     #[test]
     fn the_dust_thresholds_are_each_cores_own_and_litecoins_are_ten_times_bitcoins() {
         let file: File = load(DUST);
@@ -269,8 +263,6 @@ mod dust {
 mod addresses {
     use super::*;
 
-    /// On Bitcoin, script to address is checked against `bitcoin::Address`, a
-    /// separate implementation of BIP-173, BIP-350, and `Base58Check`.
     #[test]
     fn bitcoin_renders_every_standard_script_the_way_the_bitcoin_crate_does() {
         for (name, script) in scripts() {
@@ -284,8 +276,6 @@ mod addresses {
         }
     }
 
-    /// On Litecoin the cross-check is the codec, so a rendered address has to
-    /// decode back to its script.
     #[test]
     fn litecoin_renders_every_script_its_own_codec_can_read_back() {
         for (name, script) in scripts() {
@@ -320,9 +310,6 @@ mod addresses {
         }
     }
 
-    /// Neither chain has segregated witness, so a witness program is no address of
-    /// theirs, and each writes its own legacy forms. Only Bitcoin Cash has the
-    /// 32-byte script hash.
     #[test]
     fn the_chains_without_segwit_render_their_own_forms_and_no_witness_program() {
         let scripts = scripts();

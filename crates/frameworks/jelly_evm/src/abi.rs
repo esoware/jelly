@@ -14,12 +14,12 @@ sol! {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "the generated constructor takes each of the event's eight fields"
+    reason = "the generated constructor takes all eight event fields"
 )]
 mod bor {
     alloy::sol! {
-        /// Bor's system contract at `0x1010`. It logs every movement of the native
-        /// coin, internal ones included, with itself as `token`.
+        /// Bor's system contract at `0x1010`. It logs every native coin movement,
+        /// internal ones included, with itself as `token`.
         interface IBorNativeToken {
             event LogTransfer(
                 address indexed token,
@@ -52,7 +52,6 @@ sol! {
 }
 
 sol! {
-    /// The OP Stack's oracle for the L1 data fee, which is charged on top of gas.
     interface IGasPriceOracle {
         function getL1FeeUpperBound(uint256 unsignedTxSize) external view returns (uint256);
     }
@@ -64,13 +63,11 @@ pub(crate) const NATIVE_TRANSFER_TOPIC: B256 = bor::IBorNativeToken::LogTransfer
 
 pub(crate) const BOR_NATIVE_TOKEN: Address = address!("0x0000000000000000000000000000000000001010");
 
-/// Multicall3, at this address on every network we support.
+/// Deployed at this address on every supported network.
 pub(crate) const MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
 
-/// The `GasPriceOracle` predeploy, at this address on every OP Stack network.
 pub(crate) const GAS_PRICE_ORACLE: Address = address!("0x420000000000000000000000000000000000000F");
 
-/// A transfer decoded from an ERC-20 log or a Bor native-token log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Transfer {
     pub(crate) from: Address,
@@ -82,9 +79,7 @@ pub(crate) fn balance_of_calldata(owner: Address) -> Vec<u8> {
     IERC20::balanceOfCall { owner }.abi_encode()
 }
 
-/// The only state-changing call we generate. We never generate an approval,
-/// because an allowance that outlives the send is a standing risk. Calldata the
-/// user supplies is signed as given.
+/// The wallet never builds an approval, because an allowance outlives the send.
 pub(crate) fn transfer_calldata(to: Address, value: U256) -> Vec<u8> {
     IERC20::transferCall { to, value }.abi_encode()
 }
@@ -97,8 +92,7 @@ pub(crate) fn aggregate3_calldata(calls: Vec<IMulticall3::Call3>) -> Vec<u8> {
     IMulticall3::aggregate3Call { calls }.abi_encode()
 }
 
-/// `allowFailure` is always set, so one reverting contract doesn't lose the
-/// whole batch. A failed entry reads as an unknown balance, not a zero one.
+/// A failed entry is an unknown balance, not a zero one.
 pub(crate) fn call3(target: Address, call_data: Vec<u8>) -> IMulticall3::Call3 {
     IMulticall3::Call3 { target, allowFailure: true, callData: Bytes::from(call_data) }
 }
@@ -108,8 +102,7 @@ pub(crate) fn decode_balance(returned: &[u8]) -> Result<U256, EvmError> {
         .map_err(|source| EvmError::AbiDecode { what: "balanceOf", source })
 }
 
-/// The oracle adds the signature's bytes itself, so it takes the size of the
-/// unsigned transaction.
+/// The oracle adds the signature's size itself.
 pub(crate) fn l1_fee_upper_bound_calldata(unsigned_tx_size: usize) -> Vec<u8> {
     IGasPriceOracle::getL1FeeUpperBoundCall { unsignedTxSize: U256::from(unsigned_tx_size) }
         .abi_encode()
@@ -127,14 +120,13 @@ pub(crate) fn decode_aggregate3(
         .map_err(|source| EvmError::AbiDecode { what: "aggregate3", source })
 }
 
-/// `None` for a malformed log or an unrelated event that shares topic zero.
+/// `None` for a malformed log or another event with the same topic zero.
 pub(crate) fn decode_transfer(topics: &[B256], data: &[u8]) -> Option<Transfer> {
     let IERC20::Transfer { from, to, value } =
         IERC20::Transfer::decode_raw_log(topics.iter().copied(), data).ok()?;
     Some(Transfer { from, to, value })
 }
 
-/// `None` for a malformed log. The four balance words after the amount aren't read.
 pub(crate) fn decode_native_transfer(topics: &[B256], data: &[u8]) -> Option<Transfer> {
     let log =
         bor::IBorNativeToken::LogTransfer::decode_raw_log(topics.iter().copied(), data).ok()?;
@@ -191,9 +183,8 @@ mod tests {
         assert!(decode_transfer(&topics, &[]).is_none(), "a transfer carries a value word");
     }
 
-    /// A 0.0347 POL payment as Polygon logged it in block 95,473,283. The four
-    /// words after the amount are the sender's and the recipient's balances before
-    /// and after.
+    /// From Polygon block 95,473,283. The four words after the amount are both
+    /// parties' balances before and after.
     #[test]
     fn a_recorded_native_transfer_log_decodes_its_parties_and_amount() {
         let topics: Vec<B256> = [

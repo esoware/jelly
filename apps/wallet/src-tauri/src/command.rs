@@ -1,9 +1,7 @@
 //! A startup timeout returns `Starting` without running the command. Work runs in a joined
-//! task so a panic becomes `Panic` instead of a promise that never settles.
+//! task, so a panic becomes `Panic` instead of a promise that never settles.
 //!
-//! Secret arguments arrive as plain strings, and handlers move them into `secrecy` or
-//! `zeroize` types before use. Serializing a secret leaves copies we can't wipe, so the
-//! commands that return one sit in their own capability.
+//! Handlers move secret arguments into `secrecy` or `zeroize` types before use.
 
 pub(crate) mod address;
 pub(crate) mod app;
@@ -32,7 +30,6 @@ use crate::state::AppState;
 
 const TARGET: &str = "jelly::app::command";
 
-/// A secret for the frontend, kept in its zeroizing buffer until serde writes it out.
 #[derive(Type)]
 #[specta(transparent, inline)]
 pub(crate) struct RevealedSecret(#[specta(type = String)] Zeroizing<String>);
@@ -55,7 +52,6 @@ impl From<Zeroizing<String>> for RevealedSecret {
     }
 }
 
-/// Waits for the engine and joins command work so panics become IPC errors.
 async fn with_engine<T, Fut>(
     state: &AppState,
     work: impl FnOnce(WalletEngine) -> Fut,
@@ -68,7 +64,6 @@ where
     tokio::spawn(work(engine)).await?.map_err(IpcError::from)
 }
 
-/// Waits for services and joins command work so panics become IPC errors.
 async fn with_services<T, Fut>(
     state: &AppState,
     work: impl FnOnce(Arc<Services>) -> Fut,
@@ -81,8 +76,7 @@ where
     tokio::spawn(work(services)).await?
 }
 
-/// Opens a built-in explorer URL in the default browser, on a blocking thread because
-/// launching the browser can block.
+/// Launching the browser can block.
 async fn open_explorer(url: String) -> Result<(), IpcError> {
     spawn_blocking(move || {
         tauri_plugin_opener::open_url(url, None::<&str>)

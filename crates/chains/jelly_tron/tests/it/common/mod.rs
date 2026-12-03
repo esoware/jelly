@@ -1,11 +1,5 @@
-//! A scripted TRON node and the harness that runs the shipped adapter over it.
-//!
-//! The fake implements [`TronNode`], so the decoders, request encoders, history
-//! walk, and pending ledger all run as shipped.
-//!
-//! A script matches a [`Route`] and, optionally, a needle the request must
-//! contain. The longest matching needle wins. A script with several queued
-//! answers hands them out in order, then repeats the last one.
+//! A script matches a `Route` and an optional needle in the request. The longest needle wins,
+//! and queued answers go out in order, then the last one repeats.
 
 use std::collections::VecDeque;
 use std::fs;
@@ -31,19 +25,15 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// A recipient the tests script with no account row.
 pub(crate) const FRESH: &str = "TEpPGH6bFVgD7J4tnGfFqAstxTS3e6bPiF";
 /// The account `token_page1.json` was recorded for.
 pub(crate) const TOKEN_HISTORY: &str = "TBdQCi6AvGhCNk17Pmhqx9eoXMRFqEBiqo";
 
-/// The mainnet USDT contract's deployer, whose own energy is spent.
 pub(crate) const USDT_ORIGIN: &str = "THPvaUhoh2Qn2y9THCZML3H815hhFhn5YC";
 
-/// The length of the `0x41 || tail` body TRON's protobuf and HTTP API carry.
 pub(crate) const BODY_BYTES: usize = 21;
 
-/// The canonical spelling of an address a fixture carries as hex, encoded by `bs58`,
-/// not by the code under test.
+/// Encoded by `bs58`, not by the code under test.
 pub(crate) fn canonical(value: &str) -> String {
     let hex = value.strip_prefix("0x").unwrap_or(value);
     let body: [u8; BODY_BYTES] =
@@ -51,17 +41,13 @@ pub(crate) fn canonical(value: &str) -> String {
     bs58::encode(body).with_check().into_string()
 }
 
-/// The body of a `T...` address, decoded by `bs58`, not by the code under test.
+/// Decoded by `bs58`, not by the code under test.
 pub(crate) fn body_of(address: &str) -> [u8; BODY_BYTES] {
     let decoded = bs58::decode(address).with_check(None).into_vec().expect("a T address");
     decoded.try_into().expect("a 21-byte body")
 }
 
-/// The recipient body and amount of `transfer(address,uint256)` calldata.
-///
-/// Both are read by hand because the crate's decoder is under test. The
-/// recipient word holds the twenty-byte tail, and the body puts TRON's prefix
-/// byte back in front.
+/// Read by hand, since the crate's decoder is under test.
 pub(crate) fn transfer_arguments(calldata: &[u8]) -> ([u8; BODY_BYTES], u128) {
     let mut body = [0x41; BODY_BYTES];
     body[1..].copy_from_slice(&calldata[16..36]);
@@ -72,10 +58,8 @@ pub(crate) fn transfer_arguments(calldata: &[u8]) -> ([u8; BODY_BYTES], u128) {
 pub(crate) const TRX: AssetId = AssetId::Native(ChainId::Tron);
 pub(crate) const USDT_ASSET: AssetId = AssetId::Token(TokenId::UsdtTrc20);
 
-/// How long the adapter leaves a quiet address's history unread.
 pub(crate) const HISTORY_SWEEP: Duration = Duration::from_secs(600);
 
-/// A recorded answer from `tests/fixtures`, read in when the suite compiles.
 macro_rules! fixture {
     ($name:literal) => {
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/", $name, ".json"))
@@ -97,7 +81,6 @@ pub(crate) fn number(value: &Value, key: &str) -> Option<i64> {
     value.get(key).and_then(Value::as_i64)
 }
 
-/// A transaction as an endpoint reported it, for a rebuild to be compared against.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Recorded {
     pub(crate) raw_data_hex: String,
@@ -146,8 +129,6 @@ impl Recorded {
         &contract.parameter.value
     }
 
-    /// The window this transaction was stamped with, so a rebuild against the same
-    /// head block reproduces its bytes exactly.
     pub(crate) fn window(&self) -> Duration {
         let millis = self.raw_data.expiration - self.raw_data.timestamp;
         Duration::from_millis(u64::try_from(millis).expect("an expiration after the timestamp"))
@@ -184,10 +165,7 @@ pub(crate) fn send_max(asset: AssetId, to: &str) -> TxRequest {
 #[derive(Debug, Clone)]
 pub(crate) enum Answer {
     Body(String),
-    /// A completed exchange with a non-success status, as from a gateway that
-    /// doesn't serve the route.
     Status(u16),
-    /// The exchange never completed, so the outcome is unknown.
     Transport,
 }
 
@@ -196,7 +174,6 @@ impl Answer {
         Self::Body(text.to_owned())
     }
 
-    /// What the shipped node would return for this answer on `route`.
     fn reply(self, route: Route) -> Result<Answered, TronError> {
         match self {
             Self::Body(text) => Ok(Answered::new(endpoint(), route, text)),
@@ -243,13 +220,10 @@ impl FakeNode {
         Arc::new(Self::default())
     }
 
-    /// Scripts one answer for a route, whatever the request says.
     pub(crate) fn on(self: &Arc<Self>, route: Route, answer: Answer) -> Arc<Self> {
         self.queue(route, "", answer)
     }
 
-    /// Scripts one answer for a route whose path, query, or body contains
-    /// `needle`.
     pub(crate) fn on_matching(
         self: &Arc<Self>,
         route: Route,
@@ -259,8 +233,6 @@ impl FakeNode {
         self.queue(route, needle, answer)
     }
 
-    /// Replaces every script for a route with one standing answer, so a test can
-    /// override what the shared fixtures scripted.
     pub(crate) fn always(self: &Arc<Self>, route: Route, answer: Answer) -> Arc<Self> {
         let mut state = self.state.lock();
         state.scripts.retain(|script| script.route != route);
@@ -308,8 +280,7 @@ impl FakeNode {
         self.state.lock().calls.clear();
     }
 
-    /// Records the call and hands out the answer scripted for it. An unscripted
-    /// request panics, because an error could pass for the failure a test expects.
+    /// An unscripted request panics, since an error could pass for the failure a test expects.
     fn dispatch(&self, request: &Request) -> Answer {
         let route = request.route();
         let haystack = format!(
@@ -346,8 +317,6 @@ impl TronNode for FakeNode {
         self.dispatch(request).reply(request.route())
     }
 
-    /// Mirrors the shipped node, which makes one attempt on one endpoint and falls
-    /// back to the JSON route when the hex route answers 404 or 405.
     async fn broadcast(
         &self,
         preferred: &Request,
@@ -392,14 +361,12 @@ impl Harness {
     }
 }
 
-/// A harness whose watch set is [`OWNER`] as address 1.
 pub(crate) async fn ready(fake: &Arc<FakeNode>) -> Harness {
     let harness = Harness::new(fake);
     harness.adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
     harness
 }
 
-/// A harness whose watch set is [`TRX_OWNER`] as address 4.
 pub(crate) async fn watching_owner(fake: &Arc<FakeNode>, config: TronConfig) -> Harness {
     let harness = Harness::with(fake, config);
     harness
@@ -416,13 +383,10 @@ pub(crate) fn account(address: &str, balance_sun: u64) -> Answer {
     ))
 }
 
-/// What `getaccountresource` answers for an account with the given pools.
 pub(crate) fn resources(free_used: u64, staked_limit: u64, energy_limit: u64) -> Answer {
     Answer::Body(account_resource(free_used, staked_limit, energy_limit))
 }
 
-/// What `getcontract` answers for a token contract `origin` deployed, whose callers
-/// pay `user_percent` of each call's energy.
 pub(crate) fn contract(origin: &str, user_percent: u64) -> Answer {
     Answer::Body(format!(
         r#"{{"origin_address":"{origin}","consume_user_resource_percent":{user_percent},
@@ -430,8 +394,6 @@ pub(crate) fn contract(origin: &str, user_percent: u64) -> Answer {
     ))
 }
 
-/// Scripts the head block, governance parameters, and sender's pools that every
-/// build and quote reads, and token contracts with USDT's energy terms.
 pub(crate) fn base(fake: &Arc<FakeNode>) -> Arc<FakeNode> {
     fake.on(Route::NowBlock, Answer::body(fixture!("now_block")))
         .on(Route::ChainParameters, Answer::body(fixture!("chain_parameters")))
@@ -440,8 +402,6 @@ pub(crate) fn base(fake: &Arc<FakeNode>) -> Arc<FakeNode> {
         .on_matching(Route::AccountResource, USDT_ORIGIN, resources(0, 0, 0))
 }
 
-/// A wallet that can pay. The owner holds `balance` sun, [`RECIPIENT`] has an
-/// account row, and both TRC-20 constant calls answer.
 pub(crate) fn funded(balance: u64) -> Arc<FakeNode> {
     let fake = FakeNode::new();
     base(&fake)
@@ -459,21 +419,16 @@ pub(crate) fn funded(balance: u64) -> Arc<FakeNode> {
         )
 }
 
-/// A wallet that can send, with every history stream quiet so a pass is only
-/// about the follow-up.
 pub(crate) fn sender() -> Arc<FakeNode> {
     quiet_history(&funded(100_000_000)).on(Route::BroadcastHex, Answer::body(r#"{"result":true}"#))
 }
 
-/// An empty page on every history stream, as for a wallet with no history.
 pub(crate) fn quiet_history(fake: &Arc<FakeNode>) -> Arc<FakeNode> {
     fake.on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
         .on(Route::InternalHistory, Answer::body(fixture!("page_empty")))
 }
 
-/// A wallet holding 7 TRX whose token balances answer and that no contract has
-/// paid, so a test scripts only the native and TRC-20 history it's about.
 pub(crate) fn balances_only(address: &str) -> Arc<FakeNode> {
     let fake = FakeNode::new();
     base(&fake)
@@ -490,16 +445,12 @@ pub(crate) async fn pass(harness: &Harness, sink: &FakeEventSink) -> ChainSyncPr
     harness.adapter.sync(harness.deadline(), sink).await.expect("the pass completes")
 }
 
-/// One `/v1` history page of the given rows, with a fingerprint when a further
-/// page might exist.
 pub(crate) fn history_page(rows: &[&str], fingerprint: Option<&str>) -> Answer {
     let next =
         fingerprint.map_or_else(String::new, |cursor| format!(r#""fingerprint":"{cursor}""#));
     Answer::body(&format!(r#"{{"data":[{}],"meta":{{{next}}}}}"#, rows.join(",")))
 }
 
-/// A TRX transfer as the native stream lists it, mined in block 85304900 with no
-/// fee.
 pub(crate) fn transfer_row(
     txid: &str,
     timestamp_millis: i64,
@@ -534,8 +485,6 @@ pub(crate) fn detail<'a>(rows: &'a [TxDetail], label: &str) -> Option<&'a str> {
     rows.iter().find(|row| row.label == label).map(|row| row.value.as_str())
 }
 
-/// The `raw_data` a build carries, as hex. The payload is the seven-byte
-/// `tronraw` tag in front of the bytes that are signed.
 pub(crate) fn raw_data_hex(unsigned: &UnsignedTx) -> String {
     hex::encode(unsigned.payload.as_bytes().strip_prefix(b"tronraw").expect("the tronraw tag"))
 }

@@ -1,14 +1,7 @@
-//! Each data module declares its SQL through [`statements`], which also lists it for the
-//! plan tests below, so they check exactly the text that ships.
-//!
-//! Every statement goes through the connection's cache, so each is parsed once per
-//! connection.
-
 use rusqlite::{Connection, Params, Row};
 
 use crate::error::StoreError;
 
-/// Declares a module's statements and the `STATEMENTS` list the plan tests read.
 macro_rules! statements {
     ($(
         $(#[$meta:meta])*
@@ -19,7 +12,6 @@ macro_rules! statements {
             const $name: &str = $sql;
         )*
 
-        /// Every statement this module prepares, named for the plan tests by its path.
         #[cfg(test)]
         pub(crate) const STATEMENTS: &[(&str, &str)] =
             &[ $( (concat!(module_path!(), "::", stringify!($name)), $name) ),* ];
@@ -43,8 +35,6 @@ where
     rows.next().transpose()
 }
 
-/// For a statement that always yields a row, such as a `RETURNING` clause, a `COUNT`,
-/// or an `EXISTS`. An empty answer is an internal error named by `missing`.
 pub(crate) fn required<T, P, F>(
     connection: &Connection,
     sql: &str,
@@ -74,7 +64,6 @@ where
     rows.collect()
 }
 
-/// How many rows the statement changed.
 pub(crate) fn run<P: Params>(
     connection: &Connection,
     sql: &str,
@@ -83,7 +72,6 @@ pub(crate) fn run<P: Params>(
     Ok(connection.prepare_cached(sql)?.execute(params)?)
 }
 
-/// Every statement the data modules prepare, with its name.
 #[cfg(test)]
 pub(crate) fn shipped_statements() -> Vec<(&'static str, &'static str)> {
     use crate::{address, balance, contact, cursor, endpoint, history, pin, tx, wallet};
@@ -111,13 +99,10 @@ mod tests {
     use super::shipped_statements;
     use crate::db;
 
-    /// The two tables that grow with history. Every other table is bounded by the number of
-    /// wallets, addresses, contacts, chains, or endpoints, so scanning it is fine.
+    /// Every other table stays small enough to scan.
     const UNBOUNDED_TABLES: [&str; 2] = ["txs", "balances"];
     const TEMP_SORT: &str = "USE TEMP B-TREE FOR ORDER BY";
 
-    /// A file the shipped open and close wrote, so every plan sees the shipped schema. The
-    /// directory is returned so it outlives the connection.
     fn shipped_file() -> (TempDir, Connection) {
         let scratch = tempfile::tempdir().unwrap();
         {
@@ -128,8 +113,7 @@ mod tests {
         (scratch, connection)
     }
 
-    /// The unbounded table a plan step scans, if any. A plan names a table by the alias the
-    /// statement gives it, so `FROM txs t` scans as `SCAN t`.
+    /// A plan names a table by its alias, so `FROM txs t` scans as `SCAN t`.
     fn unbounded_scan(sql: &str, step: &str) -> Option<&'static str> {
         let target = step.strip_prefix("SCAN ")?.split_whitespace().next()?;
         let words: Vec<&str> =
@@ -139,8 +123,7 @@ mod tests {
             .find(|table| target == *table || words.windows(2).any(|pair| pair == [*table, target]))
     }
 
-    /// The plan is fixed at prepare time, so every parameter is bound null. The statement's
-    /// shape is under test, not any value.
+    /// The plan is fixed at prepare time, so null parameters are enough.
     fn plan(connection: &Connection, sql: &str) -> Vec<String> {
         let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let nulls = vec![Value::Null; statement.parameter_count()];
@@ -148,8 +131,7 @@ mod tests {
         rows.collect::<Result<_, _>>().unwrap()
     }
 
-    /// Indexes `SQLite` creates for a UNIQUE or PRIMARY KEY constraint are left out, because
-    /// those are the constraint, not a choice.
+    /// Leaves out the indexes `SQLite` creates for UNIQUE and PRIMARY KEY constraints.
     fn declared_indexes(connection: &Connection) -> Vec<String> {
         let mut statement = connection
             .prepare(

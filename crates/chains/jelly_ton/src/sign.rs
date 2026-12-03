@@ -34,7 +34,6 @@ pub(crate) fn normalized_hash(address: &TonAddress, body: &ArcCell) -> Result<St
     Ok(hex::encode(builder.build()?.cell_hash().as_slice()))
 }
 
-/// Signs `payment`, refusing unless `approved` is its preview and `key` holds its wallet.
 pub(crate) fn sign(
     payment: &Payment,
     approved: &TxPreview,
@@ -58,8 +57,7 @@ pub(crate) fn sign(
     Ok(SignedTx { txid: TxId::new(CHAIN, txid), raw: RawTx::from_bytes(external.to_boc(true)?) })
 }
 
-/// Checks that `signed.boc` is the signed external message of `payment`, which the caller
-/// has already validated, and that `signed.hash` is its normalized hash.
+/// Expects a validated `payment`.
 pub(crate) fn verify(payment: &Payment, signed: &SignedBoc) -> Result<(), TonError> {
     let cell = Cell::from_boc(&STANDARD.decode(&signed.boc).map_err(|_| MISMATCH)?)?;
     let wallet = ton_wallet(&payment.pubkey, payment.version);
@@ -76,8 +74,6 @@ pub(crate) fn verify(payment: &Payment, signed: &SignedBoc) -> Result<(), TonErr
     Ok(())
 }
 
-/// The signature a signed body carries. V5R1 appends its 512 bits after the signed
-/// fields, and V3R2 and V4R2 put them first.
 fn signature_of(version: Version, signed: &Cell) -> Option<Vec<u8>> {
     let mut parser = signed.parser();
     match version {
@@ -130,8 +126,8 @@ mod tests {
         serde_json::from_str(include_str!("../tests/vectors/signing.json")).unwrap()
     }
 
-    /// The payment a vector signs. It attaches the vector's Gram even where Jelly would
-    /// attach another amount, so another wallet's reference vector still pins the layout.
+    /// Attaches the vector's Gram even where Jelly would attach another amount, so another
+    /// wallet's vector still pins the layout.
     fn payment(vector: &Vector, pubkey: [u8; 32]) -> Payment {
         let (to, transfer) = match vector.jetton {
             None => (
@@ -169,7 +165,6 @@ mod tests {
         }
     }
 
-    /// The vectors whose payment Jelly itself could build.
     fn own(key: &KeyMaterial, vector: &Vector) -> Option<Payment> {
         let payment = payment(vector, Ed25519Key::from_key_material(key).unwrap().public_bytes());
         payment.validate().is_ok().then_some(payment)

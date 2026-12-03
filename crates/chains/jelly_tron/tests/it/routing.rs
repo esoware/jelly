@@ -1,7 +1,3 @@
-//! Which host each request reaches, through the shipped node and pool over loopback
-//! stand-ins for the shipped endpoints. A stand-in for a full node answers the `/v1`
-//! routes 404, as a real one does.
-
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::Arc;
@@ -60,9 +56,7 @@ impl Host {
     }
 }
 
-/// The shipped connector's identity check, with each configured endpoint connected to
-/// its own stand-in. An endpoint with no stand-in is refused, so nothing a test does
-/// leaves the machine.
+/// Refuses an endpoint with no stand-in, so nothing a test does leaves the machine.
 #[derive(Debug)]
 struct Redirect {
     client: HttpClient,
@@ -103,8 +97,6 @@ fn shipped_full_nodes() -> Vec<String> {
         .collect()
 }
 
-/// A loopback stand-in for every shipped endpoint, the registry that lists them, and the
-/// runtime the pool is built on.
 struct Hosts {
     clock: Arc<FakeClock>,
     runtime: Arc<NetRuntime>,
@@ -114,7 +106,6 @@ struct Hosts {
 }
 
 impl Hosts {
-    /// Every host in `down` answers 500 to everything.
     async fn start(down: &[String]) -> Self {
         let clock = Arc::new(FakeClock::default());
         let runtime =
@@ -140,21 +131,17 @@ impl Hosts {
         Self { clock, runtime, registry, local, servers }
     }
 
-    /// The endpoints the registry hands the TRON pool once `rows` are the stored
-    /// overrides.
     fn configured(&self, rows: Vec<EndpointOverride>) -> Vec<Endpoint> {
         self.registry.load_overrides(rows.into_iter().map(|row| (ChainId::Tron, row)));
         self.registry.enabled(ChainId::Tron, Transport::TronHttp).expect("the enabled endpoints")
     }
 
-    /// Gives every host the same good health record.
     fn equally_healthy(&self) {
         for url in self.servers.keys() {
             self.runtime.health().restore(ChainId::Tron, url, proven());
         }
     }
 
-    /// An adapter watching [`OWNER`] over a pool of `endpoints`, in that order.
     async fn adapter(&self, endpoints: Vec<Endpoint>, key: Option<&str>) -> TronAdapter {
         let client = HttpClient::new(None).expect("an http client");
         let connector = Redirect { client, local: self.local.clone() };
@@ -171,7 +158,6 @@ impl Hosts {
         adapter
     }
 
-    /// One pass, which must succeed, and the balances it reported.
     async fn pass(&self, adapter: &TronAdapter) -> Vec<(i64, AssetId, Amount)> {
         let sink = FakeEventSink::new();
         let deadline = self.clock.deadline_in(Duration::from_secs(30));
@@ -190,13 +176,11 @@ impl Hosts {
         self.requests(url).iter().map(|request| request.path().to_owned()).collect()
     }
 
-    /// Every path the full nodes were asked for, together.
     fn full_node_paths(&self) -> Vec<String> {
         shipped_full_nodes().iter().flat_map(|url| self.paths(url)).collect()
     }
 }
 
-/// What an earlier session leaves behind for a host that answered it well.
 fn proven() -> EndpointHealth {
     EndpointHealth {
         score_permille: 1000,
@@ -206,8 +190,6 @@ fn proven() -> EndpointHealth {
     }
 }
 
-/// The `/wallet` reads among `paths`, leaving out the identity check every host is
-/// asked before its first request.
 fn wallet_reads(paths: &[String]) -> Vec<String> {
     paths
         .iter()
@@ -224,8 +206,7 @@ fn has_reported_trx(balances: &[(i64, AssetId, Amount)]) -> bool {
     balances.contains(&(1, TRX, Amount::from_base_units(7_000_000)))
 }
 
-/// `TronGrid` is listed first here, so only its standing can put it behind the full
-/// nodes.
+/// `TronGrid` goes first, so only its standing can put it behind the full nodes.
 #[tokio::test]
 async fn wallet_reads_go_to_a_full_node_ahead_of_an_equally_healthy_trongrid() {
     let hosts = Hosts::start(&[]).await;
@@ -243,8 +224,6 @@ async fn wallet_reads_go_to_a_full_node_ahead_of_an_equally_healthy_trongrid() {
     }
 }
 
-/// An existing user's `TronGrid` has a long health record and the full nodes have none.
-/// The balance reads still go to the full nodes.
 #[tokio::test]
 async fn history_goes_to_trongrid_and_wallet_reads_to_full_nodes_nobody_has_tried() {
     let hosts = Hosts::start(&[]).await;
@@ -303,7 +282,6 @@ async fn the_trongrid_key_never_reaches_a_full_node() {
     }
 }
 
-/// A user who pinned `TronGrid` chose it for every request.
 #[tokio::test]
 async fn a_pinned_trongrid_keeps_the_wallet_reads() {
     let hosts = Hosts::start(&[]).await;
@@ -328,8 +306,6 @@ async fn a_pinned_full_node_takes_the_wallet_reads_and_never_history() {
     assert_eq!(history_reads(&hosts.paths(TRONGRID)).len(), 3);
 }
 
-/// Balances still come from the full nodes, and no host is asked for history it
-/// can't serve.
 #[tokio::test]
 async fn with_trongrid_turned_off_no_host_is_asked_for_history() {
     let hosts = Hosts::start(&[]).await;

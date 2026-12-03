@@ -1,5 +1,3 @@
-//! Shared types and contracts. Every crate reads the clock and OS entropy through here.
-
 #![deny(clippy::float_arithmetic)]
 
 mod adapter;

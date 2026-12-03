@@ -3,9 +3,6 @@ use std::time::Duration;
 use jelly_core::ClockError;
 use jelly_net::NetError;
 
-/// No variant carries a response fragment, even through a source error, so a
-/// malformed body reports only a position. These errors affect price freshness,
-/// never wallet operations.
 #[derive(Debug, thiserror::Error)]
 pub enum PriceError {
     #[error(transparent)]
@@ -20,7 +17,7 @@ pub enum PriceError {
     Clock(#[from] ClockError),
 }
 
-/// Keeps where the body stopped making sense and discards what it said.
+/// Keeps only the position, because serde's message quotes the body.
 impl From<serde_json::Error> for PriceError {
     fn from(cause: serde_json::Error) -> Self {
         Self::Malformed { line: cause.line(), column: cause.column() }
@@ -28,7 +25,6 @@ impl From<serde_json::Error> for PriceError {
 }
 
 impl PriceError {
-    /// How long the provider asked us to wait, if it did. Only a transport error says so.
     pub(crate) fn retry_after(&self, now_unix_secs: i64) -> Option<Duration> {
         match *self {
             Self::Net(ref net) => net.retry_after().map(|after| after.resolve(now_unix_secs)),
@@ -47,7 +43,6 @@ mod tests {
     use crate::fixtures::planned;
     use crate::ticker::Ticker;
 
-    /// Bodies that must not reach a log through an error.
     const HOSTILE_BODIES: [&str; 6] = [
         "SUPERSECRETMARKER",
         "{\"error\":[\"SUPERSECRETMARKER\"],\"result\":{}}",
@@ -57,7 +52,6 @@ mod tests {
         "{\"error\":[],\"result\":{\"XXBTZUSD\":{\"c\":[\"SUPERSECRETMARKER\"]}}}",
     ];
 
-    /// The error's display and debug forms, with its whole source chain.
     fn rendered(error: &PriceError) -> String {
         let mut parts = vec![format!("{error} {error:?}")];
         let mut current: Option<&dyn Error> = error.source();

@@ -13,10 +13,8 @@ use crate::state::States;
 use crate::watched::Watched;
 
 const TARGET: &str = "jelly::ton::sync";
-/// How many pages of transactions one walk reads in a pass.
 const PAGES_PER_PASS: usize = 3;
 
-/// The context every walk of one address shares in a pass.
 struct Pass<'a> {
     client: &'a TonClient,
     states: &'a States,
@@ -51,7 +49,6 @@ pub(crate) async fn run(
 }
 
 impl Pass<'_> {
-    /// Syncs one address and reports whether all its histories are now read to their heads.
     async fn sync_address(&self, tip: u64) -> Result<bool, TonError> {
         let entry = self.entry;
         let account = self.client.account(&entry.address, tip).await?;
@@ -82,8 +79,8 @@ impl Pass<'_> {
                 }
             }
         }
-        // The wallet walk tells a jetton transfer from a Gram payment only by the jetton
-        // wallet it involves, so it waits until every registry jetton's wallet is known.
+        // The wallet walk recognizes a jetton transfer only by its jetton wallet, so every one
+        // must be known first.
         if !is_resolved {
             return Ok(false);
         }
@@ -119,8 +116,6 @@ impl Pass<'_> {
         Ok(is_read)
     }
 
-    /// Reads one jetton wallet's balance and history. A jetton wallet that isn't deployed
-    /// holds nothing.
     async fn sync_jetton(
         &self,
         reader: &Reader<'_>,
@@ -153,8 +148,6 @@ impl Pass<'_> {
         self.walk(reader, cursor, Stream::Jetton(index), &account.last_transaction_id, None).await
     }
 
-    /// Reads up to [`PAGES_PER_PASS`] pages of one walk and reports whether it now
-    /// stands at `head`.
     async fn walk(
         &self,
         reader: &Reader<'_>,

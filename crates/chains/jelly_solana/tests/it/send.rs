@@ -12,7 +12,7 @@ use crate::common::{
     token_program_account, usdc, warns, watched,
 };
 
-/// The 450 units a simulated transfer consumes, plus the twenty percent margin.
+/// 450 simulated units plus the 20% margin.
 const SIMULATED_LIMIT: u32 = 540;
 
 mod native_transfers {
@@ -308,8 +308,6 @@ mod rent_and_warnings {
         assert!(warns(&unsigned.preview.warnings, TxWarningKind::Estimated));
     }
 
-    /// A custom fee built after a quote reuses the quote's measurement, so it is
-    /// not reported as a failed simulation.
     #[tokio::test]
     async fn a_custom_fee_after_a_quote_reuses_its_measurement() {
         let harness = Harness::priced().await;
@@ -536,8 +534,6 @@ mod token_transfers {
         );
     }
 
-    /// A pasted token account address names the account to credit, so the tokens go
-    /// straight into it instead of into a new associated account it would own.
     #[tokio::test]
     async fn a_recipient_that_is_itself_a_token_account_of_the_mint_is_credited_directly() {
         let harness = Harness::priced().await;
@@ -570,9 +566,6 @@ mod token_transfers {
         assert_eq!(common::accounts_of(&transaction, transfer)[2], PEER);
     }
 
-    /// A classic token account's owner can be reassigned, so the account at the
-    /// recipient's associated address can belong to someone else, and a transfer
-    /// into it would credit them.
     #[tokio::test]
     async fn an_associated_account_the_recipient_does_not_own_is_refused() {
         let harness = Harness::priced().await;
@@ -594,7 +587,6 @@ mod token_transfers {
         );
     }
 
-    /// The copy a build refuses `to` with, which a quote has to refuse too.
     async fn refusal(harness: &Harness, to: &str, asset: AssetId) -> String {
         let built = harness.adapter.build_tx(&request(to, asset, 1_000)).await;
         let Err(ChainError::InvalidInput(text, _)) = built else {
@@ -678,8 +670,6 @@ mod token_transfers {
         }
     }
 
-    /// Tokens sent to an address with no private key would land in an account
-    /// that only the program behind it could move.
     #[tokio::test]
     async fn an_off_curve_recipient_that_is_not_a_token_account_is_refused() {
         for account in [system_account(), missing_account()] {
@@ -730,8 +720,6 @@ mod token_transfers {
         assert!(priority > 0, "a fee level always carries the floor price");
     }
 
-    /// The associated account is read by address, so an owner who never held the
-    /// token has no account and nothing to send from it.
     #[tokio::test]
     async fn a_token_with_no_associated_account_is_refused_as_insufficient() {
         let harness = Harness::priced().await;

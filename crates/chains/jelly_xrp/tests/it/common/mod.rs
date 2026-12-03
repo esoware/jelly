@@ -16,7 +16,6 @@ pub(crate) const RECIPIENT: &str = "rU893viamSnsfP3zjzM2KPxjqZjXSXK6VF";
 const SECRET: &str = "a5576c0f63da10e584568c8d134569ff44017b0a249eb70657127ae04f38cc77";
 pub(crate) const BUSY: &str = "Wait for the pending XRP payment to finish before sending again.";
 const RIPPLE_EPOCH_UNIX_SECONDS: i64 = 946_684_800;
-// AccountRoot flags, as the XRP Ledger defines them.
 pub(crate) const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
 pub(crate) const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 pub(crate) const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
@@ -32,7 +31,6 @@ pub(crate) struct Recipient {
 pub(crate) struct Sender {
     pub(crate) flags: u32,
     pub(crate) sequence: u32,
-    /// Whether the account exists, which it stops doing once deleted.
     pub(crate) is_funded: bool,
 }
 
@@ -43,8 +41,6 @@ pub(crate) struct State {
     pub(crate) reserve_inc: u64,
     pub(crate) owner_count: u32,
     pub(crate) sender: Sender,
-    /// The `account_objects` pages a deletion check reads, in order. Once they run out the
-    /// account owns no blocker.
     pub(crate) object_pages: VecDeque<Value>,
     pub(crate) recipient: Recipient,
     pub(crate) is_validated: bool,
@@ -99,25 +95,20 @@ impl Node {
         })
     }
 
-    /// An adapter over this node and its clock that keeps its state in `cursors` and
-    /// watches nothing yet.
     pub(crate) fn adapter_over(self: &Arc<Self>, cursors: Arc<dyn CursorStore>) -> XrpAdapter {
         XrpAdapter::new(Arc::<Self>::clone(self), cursors, Arc::<FakeClock>::clone(&self.clock))
     }
 
-    /// An adapter over this node, its clock, and its store that watches the owner.
     pub(crate) async fn adapter(self: &Arc<Self>) -> XrpAdapter {
         self.try_adapter().await.expect("the owner is admitted")
     }
 
-    /// [`Node::adapter`], or the error admitting the owner failed with.
     pub(crate) async fn try_adapter(self: &Arc<Self>) -> Result<XrpAdapter, ChainError> {
         let adapter = self.adapter_over(Arc::<MemoryCursorStore>::clone(&self.cursors));
         adapter.set_watch_set(&[watched()]).await?;
         Ok(adapter)
     }
 
-    /// The params of every call to `method`, oldest first.
     pub(crate) fn calls_to(&self, method: Method) -> Vec<Value> {
         self.state
             .lock()

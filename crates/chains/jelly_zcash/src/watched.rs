@@ -8,12 +8,9 @@ use crate::error::ZcashError;
 #[derive(Debug, Clone)]
 pub(crate) struct Watched {
     pub(crate) address_id: i64,
-    /// The canonical spelling of a transparent mainnet key-hash address.
     pub(crate) address: String,
 }
 
-/// All or nothing: one unreadable, foreign, or script-hash address, or one that repeats
-/// another's id or address, fails the whole set.
 pub(crate) fn resolve(addresses: &[WatchedAddress]) -> Result<Vec<Watched>, ZcashError> {
     let mut watched: Vec<Watched> = Vec::with_capacity(addresses.len());
     for entry in addresses {

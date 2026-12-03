@@ -4,27 +4,16 @@ use jelly_core::duration_millis;
 
 use crate::poll::PassReport;
 
-/// Cadence after any pass that isn't a failure. Jitter is added on top.
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The shortest wait after a pass that got nothing, and the base the backoff
-/// window doubles from.
 const BACKOFF_FLOOR: Duration = Duration::from_secs(30);
 
-/// The longest a backoff draw can be. A longer `Retry-After` still wins.
 const BACKOFF_CEILING: Duration = Duration::from_mins(15);
 
-/// Caps the doubling so the shift and the multiplication stay in range.
 const MAX_SHIFT: u32 = 16;
 
-/// A pass that isn't a failure waits [`POLL_INTERVAL`] plus jitter of up to a quarter of it.
-///
-/// A failed pass draws uniformly from
-/// `[BACKOFF_FLOOR, min(BACKOFF_CEILING, BACKOFF_FLOOR << failures)]` so retrying
-/// clients don't fall into step, and waits longer when the provider asked it to.
 #[derive(Debug, Clone)]
 pub(crate) struct Schedule {
-    /// Consecutive passes that got nothing.
     failures: u32,
     rng_state: u64,
 }
@@ -45,15 +34,11 @@ impl Schedule {
         POLL_INTERVAL + self.uniform(POLL_INTERVAL / 4)
     }
 
-    /// How far above the floor a backoff may be drawn, so that the longest wait
-    /// is the ceiling exactly and the shortest is the floor exactly.
     fn backoff_span(&self) -> Duration {
         let top = BACKOFF_FLOOR * (1 << self.failures.min(MAX_SHIFT));
         top.min(BACKOFF_CEILING).saturating_sub(BACKOFF_FLOOR)
     }
 
-    /// Uniform in `[0, span]`. This generator only schedules requests and never
-    /// draws key material.
     fn uniform(&mut self, span: Duration) -> Duration {
         Duration::from_millis(self.next_u64() % (duration_millis(span) + 1))
     }

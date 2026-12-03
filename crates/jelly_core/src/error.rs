@@ -14,8 +14,7 @@ use crate::wire_enum;
 
 pub type BoxedSource = Box<dyn StdError + Send + Sync>;
 
-/// Adapter failures safe to log with `Debug`. Use `EndpointLabel` for endpoints. Never
-/// include secrets, raw URLs, or unredacted response bodies.
+/// Logged with `Debug`, so it never holds a secret, a raw URL, or an unredacted response body.
 #[derive(Debug, thiserror::Error)]
 pub enum ChainError {
     #[error("no {} endpoint answered for {operation}", chain.display_name())]
@@ -32,8 +31,7 @@ pub enum ChainError {
     Signing(#[source] BoxedSource),
     #[error("unsupported: {0}")]
     Unsupported(#[source] BoxedSource),
-    /// The shell shows this text to the user verbatim, so it's copy: full sentences in
-    /// sentence case, ASCII only, with no URL, file path, secret, or library error text.
+    /// Shown verbatim, so it's copy.
     #[error("{0}")]
     InvalidInput(String, #[source] BoxedSource),
     #[error("{} speaks protocol v{version}, which is newer than this build", chain.display_name())]
@@ -104,14 +102,12 @@ impl ChainError {
     }
 }
 
-/// A rejection classified by the adapter. Other crates must not parse the node's message
-/// again.
+/// Other crates must not reparse the node's message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejection {
     pub kind: RejectionKind,
     pub retry: RetryPolicy,
-    /// Redacted text for `Display`. Never empty, so use a fallback when the node gives no
-    /// readable message.
+    /// Redacted and never empty.
     pub detail: String,
 }
 
@@ -129,12 +125,10 @@ impl fmt::Display for Rejection {
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// Why the network refused a transaction.
     pub enum RejectionKind {
         AlreadyKnown => "already_known",
         BelowRelayFee => "below_relay_fee",
         BelowIncrementalRelayFee => "below_incremental_relay_fee",
-        /// A required coin, output, or account is missing.
         MissingOrSpent => "missing_or_spent",
         InsufficientFunds => "insufficient_funds",
         DoubleSpend => "double_spend",
@@ -152,20 +146,15 @@ wire_enum! {
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// What the caller may do after a rejection.
     pub enum RetryPolicy {
-        /// The transaction is in no mempool. Rebuild and resend.
+        /// In no mempool. Rebuild and resend.
         DidNotLand => "did_not_land",
-        /// Every endpoint will refuse this transaction as it stands.
         FinalEverywhere => "final_everywhere",
-        /// This endpoint refused, but another may accept.
         TryAnotherEndpoint => "try_another_endpoint",
-        /// The network already has it, so the send is done.
         AlreadyLanded => "already_landed",
     }
 }
 
-/// Engine and command errors. `code` must classify every variant for the frontend.
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
     #[error("wallet is locked")]
@@ -180,12 +169,10 @@ pub enum CoreError {
     NotFound { entity: &'static str, id: String },
     #[error("{entity} already exists")]
     AlreadyExists { entity: &'static str },
-    /// The shell shows `detail` to the user verbatim, so it's copy: full sentences in
-    /// sentence case, ASCII only, with no URL, file path, secret, or library error text.
+    /// The shell shows `detail` verbatim, so it's copy.
     #[error("{detail}")]
     InvalidInput { field: &'static str, detail: String },
-    /// `reason` is `None` when the chain is switched off or the wallet's adapters aren't
-    /// built yet.
+    /// `reason` is `None` when the chain is off or the adapters aren't built yet.
     #[error("no adapter for {}", chain.display_name())]
     NoAdapter { chain: ChainId, reason: Option<SkipReason> },
     #[error("unsupported: {0}")]
@@ -268,11 +255,7 @@ impl CoreError {
     }
 }
 
-/// Key, phrase, path, and address failures across every chain's key handling.
-///
-/// No message, nested ones included, quotes any fragment of its input. Messages carry only
-/// positions, counts, and kinds, so a seed word, a passphrase, or a key byte can't reach a
-/// log.
+/// No message quotes any fragment of the input, nested messages included.
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {
     #[error("The system could not generate secure random bytes.")]
@@ -334,7 +317,6 @@ pub enum KeyError {
     PasswordRequired,
     #[error("The password is incorrect.")]
     WrongPassword,
-    /// `format` is the key format's display name, such as `Litecoin WIF key`.
     #[error("This {format} cannot be used on {}.", chain.display_name())]
     WrongChain { format: &'static str, chain: ChainId },
 
@@ -354,7 +336,6 @@ pub enum KeyError {
 }
 
 impl KeyError {
-    /// A broken invariant in the key code.
     pub const fn internal(context: &'static str) -> Self {
         Self::Internal { context }
     }
@@ -411,7 +392,6 @@ impl From<KeyError> for CoreError {
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// Domain error codes. The shell adds its own codes for startup, prices, and panics.
     pub enum ErrorCode {
         Locked => "locked",
         WrongPassword => "wrong_password",
@@ -423,7 +403,6 @@ wire_enum! {
         InvalidAddress => "invalid_address",
         InsufficientFunds => "insufficient_funds",
         EndpointsDown => "endpoints_down",
-        /// The node returned an error response.
         Rpc => "rpc",
         NoAdapter => "no_adapter",
         Unsupported => "unsupported",

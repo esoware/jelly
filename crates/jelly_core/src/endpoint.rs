@@ -6,8 +6,7 @@ use serde::{Serialize, Serializer};
 use crate::chain::ChainId;
 use crate::wire_enum;
 
-/// Redacted endpoint identity for errors, logs, events, and health records. It keeps only
-/// the scheme, host, and port, since userinfo, paths, and queries can carry credentials.
+/// Drops userinfo, path, and query, which can carry credentials.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EndpointLabel {
     scheme: String,
@@ -16,8 +15,7 @@ pub struct EndpointLabel {
 }
 
 impl EndpointLabel {
-    /// Strips path, query, and fragment before removing userinfo. Searching for `@` first
-    /// could mistake an API key in the query for part of the host.
+    /// Cuts the path, query, and fragment before userinfo, since a query can hold an `@`.
     pub fn new(scheme: &str, after_scheme: &str, port: Option<u16>) -> Self {
         let authority = after_scheme
             .split_once(['/', '?', '#'])
@@ -30,11 +28,8 @@ impl EndpointLabel {
         }
     }
 
-    /// The label of a URL in whatever spelling it was stored or typed. Without a scheme
-    /// separator the whole string is the authority.
-    ///
-    /// Any port stays inside `host` and `port` is `None`, so this label differs from a
-    /// `new` label of the same endpoint that names its port separately.
+    /// Keeps any port inside `host`, so it differs from a `new` label that names the port
+    /// separately.
     pub fn from_url(url: &str) -> Self {
         let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
         Self::new(scheme, rest, None)
@@ -44,7 +39,6 @@ impl EndpointLabel {
         &self.scheme
     }
 
-    /// The bare host for a label from `new`, but host and port for one from `from_url`.
     pub fn host(&self) -> &str {
         &self.host
     }
@@ -53,8 +47,7 @@ impl EndpointLabel {
 impl fmt::Display for EndpointLabel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}://", self.scheme)?;
-        // A `from_url` label keeps any port inside `host`, so only a bare IPv6 literal is
-        // bracketed rather than every host with a colon.
+        // Only a bare IPv6 literal gets brackets, since a `from_url` host can hold a port.
         if self.host.parse::<Ipv6Addr>().is_ok() {
             write!(f, "[{}]", self.host)?;
         } else {
@@ -69,8 +62,7 @@ impl fmt::Display for EndpointLabel {
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// Network failure classes assigned by `jelly_net`. Downstream code must not reclassify
-    /// error messages.
+    /// Only `jelly_net` assigns these. Never reclassify from an error message.
     pub enum FailureKind {
         Connect => "connect",
         Tls => "tls",
@@ -84,8 +76,6 @@ wire_enum! {
 }
 
 impl FailureKind {
-    /// Whether the endpoint was never reached: it wouldn't connect, finish TLS, or answer
-    /// in time. Every other class is an answer, however unusable.
     pub const fn is_unreachable(self) -> bool {
         match self {
             Self::Connect | Self::Tls | Self::Timeout | Self::Transport => true,
@@ -94,17 +84,15 @@ impl FailureKind {
     }
 }
 
-/// One failed endpoint attempt. `message` is a log field that never crosses IPC, and
-/// callers must redact it before constructing this.
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EndpointAttempt {
-    /// The endpoint's label as text, such as `https://node.example.com:8443`.
     #[cfg_attr(feature = "ipc", specta(type = String))]
     #[serde(serialize_with = "label_text")]
     pub endpoint: EndpointLabel,
     pub kind: FailureKind,
+    /// The caller redacts it.
     #[serde(skip)]
     pub message: String,
 }
@@ -119,15 +107,11 @@ fn label_text<S: Serializer>(label: &EndpointLabel, serializer: S) -> Result<S::
     serializer.collect_str(label)
 }
 
-/// One endpoint the user added or flagged, as the engine stores it and the endpoint
-/// registry applies it.
-///
-/// Both URLs can carry credentials, so `Debug` leaves them out.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EndpointOverride {
-    /// The canonical URL, as the store holds it.
+    /// Canonical.
     pub url: String,
-    /// What the user typed.
+    /// As the user typed it.
     pub display: String,
     pub is_enabled: bool,
     pub is_pinned: bool,
@@ -150,11 +134,7 @@ impl fmt::Debug for EndpointOverride {
     }
 }
 
-/// What's remembered about one endpoint between runs, as the network layer records it and
-/// the engine stores it.
-///
-/// Nothing here reads the monotonic clock, so the record stays meaningful across a
-/// restart. That's why a quarantine deadline is never part of it.
+/// Persisted, so it never holds a monotonic-clock value such as a quarantine deadline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointHealth {
     pub score_permille: u16,
@@ -164,13 +144,12 @@ pub struct EndpointHealth {
     pub latency_ms: Option<u64>,
     pub last_success_unix_secs: Option<i64>,
     pub last_failure_unix_secs: Option<i64>,
-    /// The last failure's already-redacted message.
+    /// Already redacted.
     pub last_error: Option<String>,
 }
 
 impl EndpointHealth {
-    /// The score of an endpoint nothing has been heard from, and the one a stored score
-    /// decays back toward.
+    /// A stored score decays back toward this.
     pub const BASELINE_PERMILLE: u16 = 750;
 }
 
@@ -189,9 +168,6 @@ impl Default for EndpointHealth {
     }
 }
 
-/// One endpoint's health as it was last persisted, so ordering survives a restart.
-///
-/// `Debug` shows the URL only as its [`EndpointLabel`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct EndpointHealthRecord {
     pub chain: ChainId,

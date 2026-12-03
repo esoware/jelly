@@ -10,12 +10,9 @@ use crate::common::{
 };
 
 const NONCE: u64 = 7;
-/// The original [`payment`] pays 30 gwei with a 1 gwei tip, so a replacement has
-/// to clear 33 gwei and 1.1 gwei.
 const CAP_WEI: u128 = 30 * GWEI;
 const TIP_WEI: u128 = GWEI;
 
-/// A wallet whose one address has built, signed and sent a payment.
 struct Sent {
     harness: Harness,
     signed: SignedTx,
@@ -53,8 +50,6 @@ impl Sent {
         cancel.build_cancel(&self.signed.txid, fee).await
     }
 
-    /// Signs `unsigned` with the test key and broadcasts it to a node that echoes
-    /// its txid.
     async fn send(&self, unsigned: &UnsignedTx) -> SignedTx {
         let signed = self
             .harness
@@ -74,7 +69,6 @@ async fn a_normal_quote_clears_what_the_node_charges_to_replace() {
     let sent = sent().await;
     let quote = sent.quote(&FeeSelection::NORMAL).await.unwrap();
 
-    // Geth and its forks need both halves at least 10 percent higher.
     let min_cap = CAP_WEI * 110 / 100;
     let min_tip = TIP_WEI * 110 / 100;
     let (_, cap, tip) = custom_fee(&quote);
@@ -96,8 +90,8 @@ async fn a_quoted_custom_fee_sent_straight_back_builds_at_its_price() {
     assert_eq!(replacement.chain(), ChainId::Ethereum);
 }
 
-/// The recorded market's normal level tips 1.94 gwei under a 16.34 gwei cap, so
-/// the floor raises the cap and the market raises the tip.
+/// The recorded normal level tips 1.94 gwei under a 16.34 gwei cap, so only the cap
+/// rises to the floor.
 #[tokio::test]
 async fn a_normal_replacement_pays_the_normal_level_raised_to_the_floor() {
     let sent = sent().await;
@@ -237,7 +231,7 @@ async fn a_replaced_send_is_settled_as_replaced_once_its_replacement_is_final() 
 
     harness.node.quiet(&sheet(4 * ETH));
     harness.node.always(Method::GetTransactionReceipt, Answer::Unreachable);
-    // The original has no receipt, and the replacement is mined far below the tip.
+    // The original has no receipt, and the replacement is mined deep.
     harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
     harness.node.on(
         Method::GetTransactionReceipt,
@@ -313,8 +307,6 @@ async fn a_cancel_of_a_call_drops_its_calldata() {
     assert_eq!(detail(&unsigned.preview.details, "Gas limit"), "21000");
 }
 
-/// Arbitrum charges an empty transfer its L1 cost in gas, so a cancel there takes
-/// whatever the node estimates rather than the intrinsic 21,000.
 #[tokio::test]
 async fn an_arbitrum_cancel_pays_the_gas_its_estimate_names() {
     let harness = Harness::new(Setup::on(ARBITRUM));
@@ -361,8 +353,6 @@ async fn a_cancel_of_a_send_this_adapter_is_not_following_is_refused() {
     assert!(refused.to_string().contains("not pending in this wallet"), "{refused}");
 }
 
-/// Once the cancel lands at depth, the original never can, so it's recorded as
-/// replaced and the cancel as a self-transfer that paid the fee.
 #[tokio::test]
 async fn a_cancel_that_lands_replaces_the_original_and_is_recorded_as_a_paid_self_transfer() {
     let sent = sent_with(Setup::default().one_window()).await;
@@ -400,8 +390,6 @@ async fn a_cancel_that_lands_replaces_the_original_and_is_recorded_as_a_paid_sel
     assert_eq!(harness.adapter.in_flight(), 0);
 }
 
-/// A contract call the wallet sent with calldata, such as a WETH deposit, then sped
-/// up.
 #[tokio::test]
 async fn a_fee_bump_of_a_calldata_send_keeps_the_calldata() {
     const DEPOSIT: &str = "0xd0e30db0";

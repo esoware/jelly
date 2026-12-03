@@ -11,7 +11,6 @@ workspace = true
 
 [features]
 default = []
-# Deterministic UTXO fixtures for tests. Enable only from [dev-dependencies].
 test-util = ["jelly_core/test-util", "jelly_electrum/test-util", "jelly_keypair/test-util", "dep:hex"]
 
 [dependencies]
@@ -41,7 +40,6 @@ hex            = { workspace = true }
 proptest       = { workspace = true }
 tokio          = { workspace = true, features = ["test-util"] }
 
-# The integration tests run against each chain as its crate ships it.
 jelly_bitcoin      = { workspace = true }
 jelly_bitcoin_cash = { workspace = true }
 jelly_dogecoin     = { workspace = true }

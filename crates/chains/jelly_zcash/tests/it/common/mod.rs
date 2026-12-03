@@ -34,7 +34,6 @@ pub(crate) fn key() -> KeyMaterial {
         .material
 }
 
-/// A v5 transaction spending `inputs` into one output of `value_zat` locked by `script`.
 fn spending(inputs: Vec<OutPoint>, script: Vec<u8>, value_zat: u64) -> Transaction {
     TransactionData::<Authorized>::from_parts(
         TxVersion::V5,
@@ -69,8 +68,6 @@ pub(crate) fn consolidation(inputs: Vec<OutPoint>, address: &str, value_zat: u64
     spending(inputs, script, value_zat)
 }
 
-/// Pays `value_zat` to the owner's compressed public key with a bare pay-to-pubkey script,
-/// which Blockbook indexes under the owner's key-hash address.
 pub(crate) fn pay_to_owner_pubkey(input: OutPoint, value_zat: u64) -> Transaction {
     let pubkey = Secp256k1Key::from_key_material(&key())
         .expect("the fixture key is a secp256k1 key")
@@ -97,7 +94,7 @@ pub(crate) struct State {
     pub(crate) is_synced: bool,
     pub(crate) block_age_secs: i64,
     pub(crate) coins: Value,
-    /// The unspent outputs of addresses other than the owner's, by address.
+    /// Coins of addresses other than the owner's.
     pub(crate) address_coins: BTreeMap<String, Value>,
     pub(crate) transactions: BTreeMap<String, Value>,
     pub(crate) history: Vec<String>,
@@ -154,13 +151,10 @@ impl Node {
         })
     }
 
-    /// An adapter over this node and its clock that keeps its state in `cursors` and
-    /// watches nothing yet.
     pub(crate) fn adapter_over(self: &Arc<Self>, cursors: Arc<dyn CursorStore>) -> ZcashAdapter {
         ZcashAdapter::new(Arc::<Self>::clone(self), cursors, Arc::<FakeClock>::clone(&self.clock))
     }
 
-    /// An adapter over this node, its clock, and its store that watches the owner.
     pub(crate) async fn adapter(self: &Arc<Self>) -> ZcashAdapter {
         let adapter = self.adapter_over(Arc::<MemoryCursorStore>::clone(&self.cursors));
         adapter.set_watch_set(&[watched()]).await.expect("the owner is watchable");

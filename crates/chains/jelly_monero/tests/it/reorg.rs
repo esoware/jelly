@@ -7,8 +7,8 @@ use crate::common::{
     recorded, recorded_block,
 };
 
-/// A chain sharing the recorded block and `shared` blocks above it, then diverging
-/// and running `extra` blocks past the old tip. Returned with its own tip.
+/// Shares the recorded block and `shared` blocks above it, then runs `extra` blocks past
+/// the old tip.
 fn diverging(height: u64, shared: u64, extra: u64, salt: u8) -> (Vec<ScannableBlock>, u64) {
     let forked_at = height + 1 + shared;
     let after = CHAIN_BLOCKS - shared + extra;
@@ -20,7 +20,6 @@ fn diverging(height: u64, shared: u64, extra: u64, salt: u8) -> (Vec<ScannableBl
     (blocks, height + CHAIN_BLOCKS + extra)
 }
 
-/// A chain that shares nothing, replacing even the block the wallet was born at.
 fn replaced(height: u64, extra: u64, salt: u8) -> (Vec<ScannableBlock>, u64) {
     let count = CHAIN_BLOCKS + 1 + extra;
     let blocks = ChainBuilder::new([0; 32]).run(height, count, salt).finish();
@@ -34,7 +33,6 @@ async fn a_shallow_reorganization_is_located_without_rescanning_the_wallet() {
     assert!(held > Amount::ZERO, "the payment was found");
     let a_whole_rescan = harness.node.block_calls();
 
-    // The last four blocks are replaced, and four more are mined on top.
     let (blocks, tip) = diverging(harness.height, CHAIN_BLOCKS - 4, 4, 9);
     harness.node.serve(blocks);
     harness.node.set_tip(tip);
@@ -58,8 +56,6 @@ async fn a_shallow_reorganization_is_located_without_rescanning_the_wallet() {
 
 #[tokio::test]
 async fn a_fork_below_the_first_probe_is_found_by_widening_it() {
-    // With an overlap of one block, a fork six blocks down is past the first probe,
-    // so the overlap has to double more than once.
     let harness = Harness::with(MoneroConfig { reorg_overlap_blocks: 1, ..config() }).await;
     let held = account_balance(&harness.adapter, 0).total();
 
@@ -80,8 +76,6 @@ async fn a_payment_a_reorganization_removed_stops_counting() {
     let harness = Harness::new().await;
     assert!(account_balance(&harness.adapter, 0).total() > Amount::ZERO);
 
-    // A chain that replaces the block the payment was in, which is also the block
-    // this wallet was born at, so the fork is below anything the window remembers.
     let (blocks, tip) = replaced(harness.height, 4, 9);
     harness.node.serve(blocks);
     harness.node.set_tip(tip);
@@ -98,7 +92,6 @@ async fn a_payment_a_reorganization_removed_stops_counting() {
         "a payment on a chain that no longer exists is not a balance"
     );
 
-    // The pass after it walks the chain that does exist, and still finds nothing.
     let (rescanned, events) = harness.sync().await;
     assert_eq!(rescanned.synced_height(), Some(tip));
     assert!(records(&events).is_empty(), "there is no payment on this chain");
@@ -126,8 +119,6 @@ async fn a_chain_that_shrank_resumes_from_its_new_tip() {
     );
 }
 
-/// The first new block's parent proves nothing below it changed, so a pass picks up
-/// where the last one stopped.
 #[tokio::test]
 async fn a_pass_over_the_same_chain_downloads_only_the_new_blocks() {
     let harness = Harness::new().await;
@@ -173,9 +164,6 @@ async fn a_payment_a_reorganization_removed_announces_the_empty_balance_it_left(
     );
 }
 
-/// A node one block behind reports a lower tip, but every block it holds is one this
-/// wallet already scanned. Nothing about the chain changed, so nothing scanned may be
-/// undone.
 #[tokio::test]
 async fn a_node_one_block_behind_does_not_bring_a_spent_coin_back() {
     let harness = Harness::new().await;
@@ -190,7 +178,6 @@ async fn a_node_one_block_behind_does_not_bring_a_spent_coin_back() {
     let one_output = Amount::from(harness.recorded.output_amount);
     assert_eq!(account_balance(&harness.adapter, 0).total(), one_output, "one coin was spent");
 
-    // The next tip query reaches a node that hasn't received block `landed` yet.
     harness.node.set_tip(harness.tip);
     harness.sync().await;
     let after = account_balance(&harness.adapter, 0);
@@ -204,10 +191,6 @@ async fn a_node_one_block_behind_does_not_bring_a_spent_coin_back() {
     );
 }
 
-/// Runs with the overlap the adapter ships with.
-///
-/// Each rewind looks further back for the fork, and once the rewinds or remembered blocks
-/// run out, the adapter rescans from the birthday instead of carrying on over the new chain.
 #[tokio::test]
 async fn a_reorganization_deeper_than_the_window_drops_a_payment_the_new_chain_lacks() {
     let shipped = MoneroConfig::default().reorg_overlap_blocks;

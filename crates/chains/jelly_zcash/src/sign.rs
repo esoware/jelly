@@ -61,8 +61,8 @@ pub(crate) fn decode(raw: &[u8]) -> Result<Transaction, ZcashError> {
         return Err(ZcashError::Protocol);
     }
     let mut remaining = raw;
-    // A v5 transaction carries its own branch id. From an earlier version we only read the
-    // txid and the bundles, and neither depends on the branch.
+    // A v5 transaction carries its own branch id. Earlier versions are read only for the
+    // txid and bundles, and neither depends on the branch.
     let tx =
         Transaction::read(&mut remaining, BranchId::Sprout).map_err(|_| ZcashError::Protocol)?;
     if !remaining.is_empty() {
@@ -71,8 +71,6 @@ pub(crate) fn decode(raw: &[u8]) -> Result<Transaction, ZcashError> {
     Ok(tx)
 }
 
-/// Decodes `raw`, refusing it unless `payment` is valid and `raw` is exactly that payment,
-/// signed. Callers only look at whether it was refused.
 pub(crate) fn validate_signed(payment: &Payment, raw: &[u8]) -> Result<Transaction, ZcashError> {
     payment.validate()?;
     let tx = decode(raw)?;
@@ -102,14 +100,11 @@ pub(crate) fn validate_signed(payment: &Payment, raw: &[u8]) -> Result<Transacti
     Ok(tx)
 }
 
-/// One source's signing key and the compressed public key its address hashes.
 struct Signer {
     key: Secp256k1Key,
     pubkey: [u8; 33],
 }
 
-/// Pairs each of `payment`'s sources with its key from `keys`, which is in source order,
-/// and refuses a key that doesn't own its source.
 fn signers(payment: &Payment, keys: &[KeyMaterial]) -> Result<Vec<Signer>, ZcashError> {
     if keys.len() != payment.sources.len()
         || keys.iter().any(|key| key.kind() != KeyKind::Secp256k1)
@@ -128,11 +123,7 @@ fn signers(payment: &Payment, keys: &[KeyMaterial]) -> Result<Vec<Signer>, Zcash
     Ok(signers)
 }
 
-/// Signs each input of `payment` with the key of the source that holds its coin.
-///
-/// `payment` must have passed `Payment::decode` and still match `approved`. `keys` is in
-/// source order, and a key that doesn't own its source is refused before anything is
-/// signed.
+/// `payment` must have passed `Payment::decode`. `keys` is in source order.
 pub(crate) fn sign(
     payment: &Payment,
     approved: &TxPreview,
@@ -313,8 +304,6 @@ mod tests {
         }
     }
 
-    /// Two sources, the first holding one coin and the second two, each input signed
-    /// by its own source's key over the ZIP 244 digest of its own script.
     #[test]
     fn generated_signatures_authenticate_every_input_by_its_own_sources_key() {
         let (first, second) = (key(7), key(8));

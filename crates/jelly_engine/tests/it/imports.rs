@@ -1,6 +1,3 @@
-//! Chain entries don't parse BIP-39, so recognizing a pasted seed phrase is the engine's
-//! part of a key import.
-
 use jelly_core::{ChainId, CoreError, SecretText};
 use jelly_engine::AddressRecord;
 use jelly_keypair::test_util::TEST_PHRASE;
@@ -11,11 +8,11 @@ use crate::common::{Harness, harness};
 const SEED_PHRASE: &str =
     "This is a seed phrase, not a private key. Restore it as a wallet instead.";
 
-/// Every word shares its first three letters with a Monero word, which happens for about
-/// one 24-word phrase in thirty, and Monero matches a word by those letters.
+/// Every word shares its first three letters with a Monero word, as in about one 24-word
+/// phrase in thirty. Monero matches words by those letters.
 const TWENTY_FOUR_WORDS: &str = "secret busy topic cage length tragic soon smooth fragile slender secret thank alone dilemma camera relief song firm that country inject energy trap lava";
 
-/// A published Monero seed, from knaccc/subaddress-js.
+/// From knaccc/subaddress-js.
 const MONERO_SEED: &str = "vary ambush western rafts session laboratory jerseys napkin muffin exult tolerant efficient ensign fewest sulking wonders pledge alerts acquire tubes rogue outbreak lifestyle lopped pledge";
 
 async fn import(
@@ -74,8 +71,6 @@ async fn a_colon_numbered_seed_phrase_is_named_rather_than_refused_as_an_unknown
     );
 }
 
-/// A TON seed is spelled in BIP-39's words, so TON reads a phrase as its own seed first
-/// and names it a seed phrase only once that fails.
 #[tokio::test]
 async fn a_seed_phrase_that_is_no_ton_seed_is_named_on_ton() {
     let twenty_four = format!("{} art", ["abandon"; 23].join(" "));

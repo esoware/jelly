@@ -29,8 +29,6 @@ fn ws_pool(fake: &FakeWs, clock: &Arc<dyn Clock>) -> Arc<Pool<WsClient>> {
     ))
 }
 
-/// A Solana websocket serves subscriptions only, so it refuses every plain
-/// RPC method the way every public endpoint does.
 fn subscribing_fake() -> FakeWs {
     let fake = FakeWs::new();
     fake.always(
@@ -41,7 +39,6 @@ fn subscribing_fake() -> FakeWs {
     fake
 }
 
-/// The owner and each of its associated token accounts.
 fn watched_accounts(owner: &str) -> Vec<String> {
     let tokens = SOLANA_TOKEN_IDS.map(|token| token_account_address(owner, token));
     iter::once(owner.to_owned()).chain(tokens).collect()

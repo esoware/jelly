@@ -169,7 +169,6 @@ async fn the_recorded_payment_is_spendable_only_past_its_lock() {
     assert_eq!(locked.spendable(), Amount::ZERO, "still inside the ten-block lock");
     assert_eq!(locked.locked(), total);
 
-    // Past the lock, the same coins are spendable.
     harness.node.set_tip(harness.tip);
     harness.node.serve(base_chain(height).finish());
     harness.sync().await;
@@ -275,7 +274,7 @@ async fn a_subaddress_inside_the_window_costs_no_rescan_and_one_outside_forces_o
         .await
         .unwrap();
     let subaddresses = harness.adapter.subaddresses().expect("monero mints subaddresses");
-    // Already wide enough now, so this is a no-op rather than a second rescan.
+    // The watch set already widened the window, so this is a no-op.
     subaddresses.register_window(9, 9).await.unwrap();
 
     let (rescanned, events) = harness.sync().await;
@@ -350,8 +349,8 @@ async fn a_pass_its_deadline_stops_returns_the_progress_it_made() {
     let tip = height + CHAIN_BLOCKS;
     let fake = Arc::new(FakeNode::new(tip));
     fake.serve(base_chain(height).finish());
-    // Each batch costs the same on the adapter's clock and on tokio's paused one,
-    // so a timeout wrapped around the pass would also fire at the deadline.
+    // Each batch advances the adapter's clock and tokio's paused one alike, so a timeout
+    // around the pass would fire at the deadline too.
     let clock = Arc::new(FakeClock::default());
     let node = HookedNode::new(fake, {
         let clock = Arc::clone(&clock);
@@ -419,8 +418,8 @@ async fn a_window_widened_during_a_pass_loses_no_payment_below_the_frontier() {
     let held = account_balance(&adapter, 0).total();
     assert!(held > Amount::ZERO, "the payment was found");
 
-    // The chain grows, and the next pass is held inside its block request while a new
-    // subaddress outside the window is registered.
+    // Hold the next pass inside its block request while a subaddress outside the window
+    // is registered.
     fake.serve(base_chain(height).run(tip + 1, 10, 1).finish());
     fake.set_tip(tip + 10);
     is_armed.store(true, Ordering::SeqCst);
@@ -452,8 +451,6 @@ async fn a_window_widened_during_a_pass_loses_no_payment_below_the_frontier() {
     );
 }
 
-/// Sets its flag when dropped, so a test can see a future it can't reach get
-/// canceled.
 struct SetOnDrop(Arc<AtomicBool>);
 
 impl Drop for SetOnDrop {
@@ -509,9 +506,8 @@ async fn a_pass_that_fails_leaves_no_block_fetch_running() {
     for _ in 0..20 {
         yield_now().await;
     }
-    // The scan can fail before the runtime first polls the prefetch, and a task
-    // aborted unpolled never makes its request, so only a request that started
-    // has anything to drop.
+    // A prefetch aborted before its first poll never starts its request, so only a
+    // started one has anything to drop.
     assert!(
         !is_stalled.load(Ordering::SeqCst) || is_dropped.load(Ordering::SeqCst),
         "the block request the failed pass started is still running with nobody to stop it"

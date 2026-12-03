@@ -22,23 +22,17 @@ use crate::version::ProtocolVersion;
 
 const TARGET: &str = "jelly::electrum::connection";
 
-/// A name neither `ElectrumX` nor Fulcrum reads as an outdated Electrum wallet.
+/// `ElectrumX` and Fulcrum answer a broadcast with an upgrade warning instead of the txid when the
+/// client name parses as Electrum below 3.3.4.
 ///
-/// Both answer a successful broadcast with an upgrade warning instead of the txid when
-/// the client name parses as Electrum below 3.3.4. Fulcrum parses what follows the first
-/// slash, so the name has no slash and doesn't start with a number.
+/// Fulcrum parses the text after the first slash, so the name has no slash and no leading digit.
 const CLIENT_NAME: &str = "jelly";
-/// Blockstream's electrs, behind a shipped Bitcoin endpoint, closes the socket
-/// on a batch of more than 20.
+/// Blockstream's electrs closes the socket on a larger batch.
 const MAX_BATCH: usize = 20;
-/// How `ElectrumX` refuses an answer past its `MAX_SEND`.
-///
-/// Its aiorpcx counts a whole batch's answers against that limit, so every element past
-/// the running total gets this error, however small each answer is.
+/// `ElectrumX`'s error past its `MAX_SEND`. aiorpcx counts a whole batch against that
+/// limit, so every element past the running total gets it.
 const OVERSIZED_ANSWER: &str = "response too large";
 
-/// One negotiated socket, with its subscriptions and the checks on every answer.
-/// `ElectrumClient` handles reconnection and decides when a socket proves its chain.
 pub(crate) struct Connection {
     socket: RpcSocket,
     version: ServerVersion,
@@ -51,16 +45,13 @@ struct ServerVersion {
     protocol: ProtocolVersion,
 }
 
-/// What [`Connection::watch`] registered on this socket, and how many pushes it
-/// has already reported.
 struct Registration {
     scripts: Vec<ScriptBuf>,
     seen: u64,
 }
 
 impl Connection {
-    /// Opens a socket and negotiates on it. The protocol requires `server.version` to be
-    /// the first call and allows it only once.
+    /// The protocol requires `server.version` as the first call and allows it once.
     pub(crate) async fn open(
         sockets: &dyn SocketSource,
         chain: ElectrumChain,
@@ -86,20 +77,15 @@ impl Connection {
         self.socket.is_live()
     }
 
-    /// The tip's height. The protocol has no plain tip read, so this also subscribes the
-    /// socket to header pushes, which wake [`Connection::watch`].
-    ///
-    /// The header is decoded only so a malformed answer is refused.
+    /// The protocol has no plain tip read, so this also subscribes the socket to header
+    /// pushes. The header is decoded only to refuse a malformed one.
     pub(crate) async fn tip_height(&self) -> Result<u32, ElectrumError> {
         let wire: TipWire = self.call(Method::HeadersSubscribe, &[(); 0]).await?;
         self.header(Method::HeadersSubscribe, &wire.hex)?;
         Ok(wire.height)
     }
 
-    /// Registrations belong to the socket, so a replacement socket registers afresh.
-    ///
-    /// The wait holds no lock, so concurrent callers all wake on the next push instead of
-    /// queueing behind the first.
+    /// Waits without the lock so concurrent callers all wake on the next push.
     pub(crate) async fn watch(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
         let seen = {
             let mut registration = self.registration.lock().await;
@@ -126,11 +112,8 @@ impl Connection {
         if self.is_live() { Ok(()) } else { Err(ElectrumError::closed(self.endpoint())) }
     }
 
-    /// The returned statuses are dropped, since the protocol's status hash isn't our
-    /// history digest and a caller that just registered runs a pass anyway.
-    ///
-    /// A refusal isn't a failure. Retrying would get the same answer, and the header
-    /// subscription still wakes the watch once per block.
+    /// The statuses go unread because the protocol's status hash isn't our history digest.
+    /// A refusal is fine, since the header subscription still wakes the watch every block.
     async fn register_scripts(&self, scripts: &[ScriptBuf]) -> Result<(), ElectrumError> {
         let statuses: Result<Vec<Option<String>>, ElectrumError> =
             self.call_many(Method::ScripthashSubscribe, &script_hashes(scripts)).await;
@@ -150,11 +133,9 @@ impl Connection {
         }
     }
 
-    /// Checks this socket's blocks against the chain's.
-    ///
     /// The headers are the proof, since `server.features` is only a claim. A server whose
-    /// block zero contradicts its own claim is refused anyway, because that looks like a
-    /// proxy stitching two backends together.
+    /// block zero contradicts its own claim looks like a proxy stitching two backends
+    /// together, so it fails too.
     pub(crate) async fn prove(&self) -> Result<(), ElectrumError> {
         let heights: Vec<u32> = self.chain.proofs().map(|proof| proof.height).collect();
         let (features, headers) = tokio::join!(
@@ -173,7 +154,6 @@ impl Connection {
                 None
             }
         };
-        // One header per height, block zero first.
         let served_hashes: Vec<BlockHash> =
             headers?.iter().map(block::Header::block_hash).collect();
         if let Some(claim) = advertised
@@ -198,8 +178,6 @@ impl Connection {
         Ok(())
     }
 
-    /// Headers for `heights`, in order. Headers at consecutive heights must chain, so a
-    /// server can't fill a range with unrelated blocks.
     pub(crate) async fn block_headers(
         &self,
         heights: &[u32],
@@ -228,8 +206,6 @@ impl Connection {
         self.call_many(Method::ListUnspent, &script_hashes(scripts)).await
     }
 
-    /// The transactions for `txids`, in order. Each is checked against its txid, so a
-    /// server can't substitute another.
     pub(crate) async fn txs(&self, txids: &[Txid]) -> Result<Vec<ServedTx>, ElectrumError> {
         let params: Vec<(Txid,)> = txids.iter().map(|txid| (*txid,)).collect();
         let hexes: Vec<String> = self.call_many(Method::GetTransaction, &params).await?;
@@ -248,8 +224,6 @@ impl Connection {
         Ok(txs)
     }
 
-    /// A refusal is classified here into a [`jelly_core::Rejection`], so no other
-    /// crate reads the node's message.
     pub(crate) async fn broadcast(&self, tx: &Transaction) -> Result<Txid, ElectrumError> {
         let answered: String = match self.call(Method::Broadcast, &(serialize_hex(tx),)).await {
             Ok(answered) => answered,
@@ -278,11 +252,7 @@ impl Connection {
         ))
     }
 
-    /// `blockchain.estimatefee` for confirmation within `target_blocks`.
-    ///
-    /// The mode is sent only on protocol 1.6 and later, since older servers refuse the
-    /// whole call over a second argument. A target with no estimate comes back as
-    /// [`FeeReading::Absent`], never as a rate.
+    /// Servers below protocol 1.6 refuse the whole call over the mode argument.
     pub(crate) async fn estimate_fee(
         &self,
         target_blocks: u16,
@@ -306,9 +276,6 @@ impl Connection {
         self.call(Method::FeeHistogram, &[(); 0]).await
     }
 
-    /// The relay floors. Below protocol 1.6 this fails with
-    /// [`ElectrumError::MethodUnavailable`] without asking, since we don't fall back to
-    /// `blockchain.relayfee`.
     pub(crate) async fn mempool_info(&self) -> Result<MempoolInfo, ElectrumError> {
         if self.protocol() < ProtocolVersion::V1_6 {
             return Err(ElectrumError::MethodUnavailable {
@@ -377,10 +344,6 @@ impl Connection {
         decode(self.endpoint(), method, &raw)
     }
 
-    /// Sends `params` in sequential batches of at most [`MAX_BATCH`], keeping result
-    /// order. A batch whose answers together pass the server's response limit is asked
-    /// again in halves, so only an answer too large on its own fails. Empty input sends
-    /// nothing.
     async fn call_many<P: Serialize + Sync, T: DeserializeOwned>(
         &self,
         method: Method,
@@ -409,23 +372,19 @@ impl Connection {
     }
 }
 
-/// `server.features`, of which only the genesis hash is read.
-///
-/// The hash stays a raw string, so a claim that isn't even a hash contradicts block zero
-/// instead of failing the call and going unchecked.
 #[derive(Debug, Deserialize)]
 struct ServerFeatures {
+    /// A string, so a claim that isn't a hash contradicts block zero instead of failing
+    /// the call and going unchecked.
     genesis_hash: Option<String>,
 }
 
-/// `blockchain.headers.subscribe` as it arrives, before the header is framed.
 #[derive(Debug, Deserialize)]
 struct TipWire {
     height: u32,
     hex: String,
 }
 
-/// Offers the version range this code can parse, not one the caller picks.
 async fn negotiate(socket: &RpcSocket) -> Result<ServerVersion, ElectrumError> {
     let endpoint = socket.endpoint();
     let offered = [ProtocolVersion::MINIMUM.to_string(), ProtocolVersion::MAXIMUM.to_string()];
@@ -460,7 +419,7 @@ fn decode<T: DeserializeOwned>(
     raw: &RawValue,
 ) -> Result<T, ElectrumError> {
     serde_json::from_str(raw.get()).map_err(|source| {
-        // By position, because serde's message quotes the answer back.
+        // serde's message quotes the answer, so log only the position.
         tracing::debug!(
             target: TARGET,
             endpoint = %endpoint,

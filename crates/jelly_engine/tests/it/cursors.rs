@@ -31,7 +31,6 @@ async fn a_secret_cursor_round_trips_through_the_vault() {
     settled(&harness.engine).await;
     assert!(is_holding(cursors.load_scan(WALLET, SECRET).await.unwrap(), b"scan state"));
 
-    // A second write replaces the first.
     cursors.advance(WALLET, SECRET, CursorBytes::copied(b"further along")).await.unwrap();
     settled(&harness.engine).await;
     assert!(is_holding(cursors.load_scan(WALLET, SECRET).await.unwrap(), b"further along"));
@@ -102,7 +101,6 @@ async fn a_scope_and_a_stream_are_both_part_of_the_key() {
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row.slot == SECRET_SLOT));
 
-    // A stream nobody wrote is absent rather than confused with another.
     assert_eq!(cursors.load_scan(WALLET, SECRET).await.unwrap(), None);
     assert!(cursors.load_reservations(&[], &[SECRET_SLOT]).await.unwrap().is_empty());
     assert!(cursors.load_reservations(&[WALLET], &[]).await.unwrap().is_empty());
@@ -145,8 +143,6 @@ async fn a_reservation_is_durable_before_it_returns() {
     assert_eq!(rows.len(), 1, "a reservation is a row before the call returns");
     assert!(rows[0].payload.with_bytes(|read| read == b"nonce 7"));
 
-    // The caller sees a refused reservation as an error, which stops the send that was
-    // about to go out.
     let refused =
         cursors.reserve(CursorScope::Address(987_654), PLAIN_SLOT, CursorBytes::copied(b"x")).await;
     assert!(matches!(refused, Err(CoreError::NotFound { entity: "address", .. })), "{refused:?}");
@@ -182,9 +178,8 @@ async fn a_refused_window_advances_no_cursor() {
     let sink = test_util::event_sink(&harness.engine);
     let mut events = harness.engine.subscribe();
 
-    // The database refuses a balance for an address the wallet doesn't have, and the
-    // transaction row and the cursor in the same window go down with it. The window's
-    // progress is published whether or not the write landed, so it marks the attempt.
+    // The database refuses a balance for an unknown address, taking down the window's row
+    // and cursor. The window's progress is published either way, so it marks the attempt.
     sink.emit(WalletEvent::BalanceChanged(BalanceUpdate {
         address_id: 987_654,
         asset: AssetId::Native(ChainId::Bitcoin),

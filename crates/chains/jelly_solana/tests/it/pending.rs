@@ -12,8 +12,6 @@ use crate::common::{
     self, Answer, FakeNode, Harness, PEER, native, owner_key, request, statuses, stock_usdc, usdc,
 };
 
-/// Signs, sends, and leaves the outcome unknown, which is the state every case
-/// here starts from.
 async fn in_flight(harness: &Harness) -> SignedTx {
     let unsigned =
         harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.expect("it builds");
@@ -284,7 +282,6 @@ async fn a_discarded_build_stops_being_followed() {
     tracker.discard(&unsigned).await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 0);
 
-    // A second discard of the same build is harmless.
     tracker.discard(&unsigned).await.unwrap();
 }
 
@@ -309,14 +306,10 @@ mod endpoints {
 
     use super::*;
 
-    /// Where the endpoint that answers the status read stands.
     const BEHIND_SLOT: u64 = common::SLOT - 8;
     const BEHIND_HEIGHT: u64 = common::EXPIRY_HEIGHT - 2;
 
-    /// Two endpoints of one pool.
-    ///
-    /// Every document that asks about signature statuses reaches the one a few
-    /// blocks behind, and everything else reaches the one that has passed the
+    /// Status reads reach an endpoint a few blocks behind, and everything else one past the
     /// send's last valid block height.
     #[derive(Debug)]
     struct TwoEndpoints {
@@ -349,9 +342,6 @@ mod endpoints {
         }
     }
 
-    /// A node behind the tip has no status for a transaction in a block it hasn't
-    /// reached, so its silence says nothing while its own height is still inside the
-    /// window.
     #[tokio::test]
     async fn an_endpoints_silence_is_judged_against_its_own_block_height() {
         let ahead = FakeNode::new();

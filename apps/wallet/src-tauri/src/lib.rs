@@ -1,5 +1,3 @@
-//! Desktop entry point, IPC surface and wallet service lifecycle.
-
 #![deny(clippy::float_arithmetic)]
 mod command;
 mod endpoints;

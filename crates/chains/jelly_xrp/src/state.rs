@@ -18,14 +18,12 @@ use crate::sign;
 const MISMATCH: XrpError = XrpError::Internal("a stored XRP send does not match its hash");
 const SENDS_VERSION: u8 = 1;
 
-/// The send one address holds, from its build until it settles.
 #[derive(Debug, Clone)]
 pub(crate) struct Pending {
     pub(crate) payment: Payment,
     pub(crate) stage: Stage,
 }
 
-/// How far a held send has got. Only a sent one is stored.
 #[derive(Debug, Clone)]
 pub(crate) enum Stage {
     Built,
@@ -33,7 +31,6 @@ pub(crate) enum Stage {
     Sent(SignedBlob),
 }
 
-/// A signed payment's hash and the blob that submits it, in upper-case hex.
 #[derive(Debug, Clone)]
 pub(crate) struct SignedBlob {
     pub(crate) hash: String,
@@ -59,8 +56,7 @@ impl Pending {
     }
 }
 
-/// A sent [`Pending`] as the `xrp.sends` reservation stores it, so its field names are a
-/// stored format.
+/// Stored in the `xrp.sends` reservation, so the field names are a disk format.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredSend {
@@ -77,8 +73,6 @@ struct Sends {
     pending: Option<StoredSend>,
 }
 
-/// The send each watched address holds, at most one, and the stored state behind it.
-/// Once any stored state proves unreadable, every send is refused.
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
@@ -102,9 +96,6 @@ impl States {
         Ok(())
     }
 
-    /// Reads the stored sends of `address_ids` and the stored cursors of the `admitted`
-    /// ones, which are new to the watch set, and holds each admitted address's stored send
-    /// unless it already holds one. Anything stored that can't be read blocks spending.
     pub(crate) async fn load(&self, address_ids: &[i64], admitted: &[i64]) -> Result<(), XrpError> {
         self.ensure_readable()?;
         let scans = if admitted.is_empty() {
@@ -126,8 +117,6 @@ impl States {
         Ok(())
     }
 
-    /// The history cursor stored for `address_id`, or a fresh one before its first walk.
-    /// One that can't be read blocks spending.
     pub(crate) async fn cursor(&self, address_id: i64) -> Result<Cursor, XrpError> {
         let stored = self
             .cursors
@@ -157,7 +146,6 @@ impl States {
         self.pending.write().insert(address_id, Pending { payment, stage: Stage::Built });
     }
 
-    /// Keeps the signed form of the held, unsent `payment`.
     pub(crate) fn attach_signed(
         &self,
         payment: &Payment,
@@ -175,8 +163,7 @@ impl States {
         Ok(())
     }
 
-    /// Marks the held send that `tx` signs as sent, and stores it before returning the
-    /// blob to submit, so a failed write keeps it from ever leaving.
+    /// Persists before returning the blob, so a failed write keeps the payment from leaving.
     pub(crate) async fn mark_sent(&self, tx: &SignedTx) -> Result<String, XrpError> {
         self.ensure_readable()?;
         let invalid = XrpError::Invalid("The signed XRP payment is not valid.");
@@ -201,8 +188,6 @@ impl States {
         Ok(presented.blob)
     }
 
-    /// Stops holding the unsent send of `address_id` without storing anything, because
-    /// none of it was stored.
     pub(crate) fn release(&self, address_id: i64) {
         self.pending.write().remove(&address_id);
     }
@@ -211,7 +196,6 @@ impl States {
         self.pending.write().retain(|_, entry| entry.is_sent() || entry.payment != *payment);
     }
 
-    /// Stores that `address_id` holds `payment`, sent as `signed`.
     pub(crate) async fn persist_sent(
         &self,
         address_id: i64,
@@ -240,7 +224,6 @@ impl States {
         Ok(())
     }
 
-    /// Stores that `address_id` holds no send, then stops holding the one it did.
     pub(crate) async fn settle(&self, address_id: i64) -> Result<(), XrpError> {
         self.persist(address_id, None).await?;
         self.pending.write().remove(&address_id);
@@ -252,8 +235,6 @@ fn scopes(address_ids: &[i64]) -> Vec<CursorScope> {
     address_ids.iter().copied().map(CursorScope::Address).collect()
 }
 
-/// The sends stored in `rows`. Fails unless every cursor in `scans` and every send reads,
-/// and each send's blob hashes to its id.
 fn restore(
     scans: &[ScanAdvance],
     rows: &[HeldReservation],
