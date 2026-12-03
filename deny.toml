@@ -11,6 +11,7 @@ yanked = "deny"
 unmaintained = "workspace"
 ignore = [
   { id = "RUSTSEC-2026-0387", reason = "monero-ed25519 0.1.0 pins crypto-bigint 0.5, and no monero-ed25519 release moves to the fixed 0.7 yet" },
+  { id = "RUSTSEC-2026-0620", reason = "monero-oxide 0.1.0 pins curve25519-dalek 4, whose AVX-512 backend only builds on nightly, and the pinned toolchain is stable" },
 ]
 
 [bans]
