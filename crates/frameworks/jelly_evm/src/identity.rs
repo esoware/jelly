@@ -29,7 +29,7 @@ impl IdentityCheck<WsClient> for EvmParams {
         connection: &WsClient,
     ) -> Result<Identity, NetError> {
         let hex: String = connection.call(Method::ChainId.as_str(), &[(); 0]).await?;
-        verdict(self, connection.endpoint(), &hex)
+        verdict(self, connection.label(), &hex)
     }
 }
 

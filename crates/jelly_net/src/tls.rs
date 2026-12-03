@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use jelly_core::{ChainId, Clock, PinStore, SpkiPin};
+use jelly_core::{ChainId, Clock, EndpointLabel, FailureKind, PinStore, SpkiPin};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{VerifierBuilderError, WebPkiServerVerifier};
 use rustls::crypto::{CryptoProvider, ring, verify_tls13_signature_with_raw_key};
@@ -9,6 +9,9 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, PeerMisbehaved, RootCertStore,
     SignatureScheme,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 use crate::error::NetError;
 use crate::spki::{public_key_parts, spki_sha256, subject_public_key_info};
@@ -76,6 +79,20 @@ pub(crate) fn pinned_client_config(
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     Ok(Arc::new(config))
+}
+
+pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    connector: &TlsConnector,
+    label: &EndpointLabel,
+    host: &str,
+    stream: S,
+) -> Result<TlsStream<S>, NetError> {
+    let name = ServerName::try_from(host.to_owned())
+        .map_err(|source| NetError::endpoint(label, FailureKind::Tls, source))?;
+    connector
+        .connect(name, stream)
+        .await
+        .map_err(|source| NetError::endpoint(label, FailureKind::Tls, source))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

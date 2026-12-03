@@ -2,29 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    ChainAdapter as _, ChainId, Clock, Transport,
+    ChainAdapter as _, ChainId, Clock,
     test_util::{FakeClock, MemoryCursorStore},
 };
 use jelly_evm::{EvmAdapter, Method};
-use jelly_net::{
-    Endpoint, NetRuntime, PacerPolicy, Pool, WsClient,
-    test_util::{FakeWs, WsAnswer},
-};
+use jelly_net::test_util::{FakeWs, WsAnswer};
 use tokio::time::timeout;
 
 use crate::common::{ETHEREUM, FakeNode};
-
-fn ws_pool(fake: &FakeWs, clock: &Arc<dyn Clock>) -> Arc<Pool<WsClient>> {
-    let runtime = NetRuntime::with_pacing(Arc::clone(clock), PacerPolicy::UNTHROTTLED);
-    let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, "wss://ws.invalid")
-        .expect("a valid url");
-    Arc::new(runtime.pool(
-        ChainId::Ethereum,
-        Transport::WsJsonrpc,
-        Arc::new(fake.connector(Arc::clone(clock), Arc::new(*ETHEREUM))),
-        vec![endpoint],
-    ))
-}
 
 fn subscribing_fake() -> FakeWs {
     let fake = FakeWs::new();
@@ -41,7 +26,7 @@ fn adapter(fake: &FakeWs) -> EvmAdapter {
         Arc::new(MemoryCursorStore::new()),
         Arc::clone(&clock),
     )
-    .pushes(ws_pool(fake, &clock))
+    .pushes(fake.pool(ChainId::Ethereum, Arc::clone(&clock), Arc::new(*ETHEREUM)))
     .build()
 }
 

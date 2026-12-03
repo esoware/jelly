@@ -1,6 +1,6 @@
-use jelly_core::{ChainId, CoreError, EndpointHealthRecord};
+use jelly_core::{CoreError, EndpointHealthRecord};
 use jelly_engine::WalletEngine;
-use jelly_net::{EndpointRegistry, HealthEntry, HealthTracker};
+use jelly_net::{EndpointRegistry, HealthTracker};
 
 const TARGET: &str = "jelly::app::endpoints";
 
@@ -47,24 +47,4 @@ pub(crate) async fn restore_endpoint_health(
         tracker.restore(chain, url, health);
     }
     Ok(())
-}
-
-/// A record that was only restored keeps its stored row, so every later restore ages the
-/// same score from the same last-seen time.
-pub(crate) async fn persist_endpoint_health(
-    engine: &WalletEngine,
-    tracker: &HealthTracker,
-) -> Result<(), CoreError> {
-    let records: Vec<EndpointHealthRecord> = ChainId::ALL
-        .into_iter()
-        .flat_map(|chain| {
-            let touched = tracker.snapshot(chain).into_iter().filter(|entry| entry.is_touched);
-            touched.map(move |HealthEntry { url, health, .. }| EndpointHealthRecord {
-                chain,
-                url,
-                health,
-            })
-        })
-        .collect();
-    engine.put_endpoint_health(records).await
 }

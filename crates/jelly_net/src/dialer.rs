@@ -2,8 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{ChainId, Clock, FailureKind, PinStore, ProxySetting};
-use rustls::pki_types::ServerName;
+use jelly_core::{ChainId, Clock, PinStore, ProxySetting};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 
@@ -63,14 +62,7 @@ impl Dialer {
         if endpoint.is_plaintext() {
             return Ok(tunnel);
         }
-        let name = ServerName::try_from(host.to_owned())
-            .map_err(|source| NetError::endpoint(label, FailureKind::Tls, source))?;
-        let stream = self
-            .connector
-            .connect(name, tunnel)
-            .await
-            .map_err(|source| NetError::endpoint(label, FailureKind::Tls, source))?;
-        Ok(Box::new(stream))
+        Ok(Box::new(tls::handshake(&self.connector, label, host, tunnel).await?))
     }
 }
 

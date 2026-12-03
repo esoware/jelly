@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use async_trait::async_trait;
 use futures_util::{SinkExt as _, StreamExt as _};
 use jelly_core::test_util::{FakeClock, MemoryPinStore};
-use jelly_core::{Clock, EndpointLabel};
+use jelly_core::{ChainId, Clock, EndpointLabel, Transport};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
@@ -21,7 +21,10 @@ use crate::dialer::Socket;
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::network::Network;
+use crate::pacer::PacerPolicy;
+use crate::pool::Pool;
 use crate::registry::ChainEntries;
+use crate::runtime::NetRuntime;
 use crate::ws::{WsClient, WsSockets};
 
 const PIPE_CAPACITY_BYTES: usize = 65_536;
@@ -48,7 +51,7 @@ pub struct WsCall {
 
 #[derive(Debug)]
 struct State {
-    endpoint: EndpointLabel,
+    label: EndpointLabel,
     queued: Mutex<HashMap<String, VecDeque<WsAnswer>>>,
     fallbacks: Mutex<HashMap<String, WsAnswer>>,
     pushes: broadcast::Sender<String>,
@@ -76,7 +79,7 @@ impl FakeWs {
         let (hangups, _) = broadcast::channel(4);
         Self {
             state: Arc::new(State {
-                endpoint: EndpointLabel::from_url(URL),
+                label: EndpointLabel::from_url(URL),
                 queued: Mutex::new(HashMap::new()),
                 fallbacks: Mutex::new(HashMap::new()),
                 pushes,
@@ -133,8 +136,20 @@ impl FakeWs {
         FakeWsConnector { fake: self.clone(), clock, check }
     }
 
-    fn source(&self) -> Arc<dyn WsSockets> {
-        Arc::new(FakeWsSockets { fake: self.clone() })
+    pub fn pool(
+        &self,
+        chain: ChainId,
+        clock: Arc<dyn Clock>,
+        check: Arc<dyn IdentityCheck<WsClient>>,
+    ) -> Arc<Pool<WsClient>> {
+        let runtime = NetRuntime::with_pacing(Arc::clone(&clock), PacerPolicy::UNTHROTTLED);
+        let endpoint = Endpoint::parse(chain, Transport::WsJsonrpc, URL).expect("the fake's url");
+        let connector = Arc::new(self.connector(clock, check));
+        Arc::new(runtime.pool(chain, Transport::WsJsonrpc, connector, vec![endpoint]))
+    }
+
+    fn source(&self) -> Box<dyn WsSockets> {
+        Box::new(FakeWsSockets { fake: self.clone() })
     }
 
     fn record(&self, method: &str, params: &str) {
@@ -247,8 +262,8 @@ struct FakeWsSockets {
 
 #[async_trait]
 impl WsSockets for FakeWsSockets {
-    fn endpoint(&self) -> &EndpointLabel {
-        &self.fake.state.endpoint
+    fn label(&self) -> &EndpointLabel {
+        &self.fake.state.label
     }
 
     fn url(&self) -> &str {

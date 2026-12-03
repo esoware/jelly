@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_core::{ChainId, Clock, Transport, test_util::FakeClock};
+use jelly_core::{ChainId, Transport, test_util::FakeClock};
 use jelly_net::{
-    Connect as _, Endpoint, Identity, IdentityCheck, NetError, NetRuntime, NoIdentity, PacerPolicy,
-    Pool, WsClient, WsConnector, WsSubscription,
+    Connect as _, Endpoint, Identity, IdentityCheck, NetError, NoIdentity, WsClient, WsConnector,
+    WsSubscription,
     test_util::{FakeWs, WsAnswer, direct_network, read_head},
 };
 use tokio::io::AsyncWriteExt as _;
@@ -61,19 +61,6 @@ fn subscribing_fake() -> FakeWs {
 
 async fn client(fake: &FakeWs) -> WsClient {
     fake.client(clock()).await.expect("the handshake completes over the pipe")
-}
-
-fn ws_pool(fake: &FakeWs) -> Pool<WsClient> {
-    let clock: Arc<dyn Clock> = clock();
-    let runtime = NetRuntime::with_pacing(Arc::clone(&clock), PacerPolicy::UNTHROTTLED);
-    let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, "wss://ws.invalid")
-        .expect("a websocket endpoint");
-    runtime.pool(
-        ChainId::Ethereum,
-        Transport::WsJsonrpc,
-        Arc::new(fake.connector(clock, ethereum_check())),
-        vec![endpoint],
-    )
 }
 
 #[tokio::test]
@@ -248,7 +235,7 @@ async fn pushes_inside_the_floor_collapse_into_one_wake() {
 async fn the_pool_refuses_a_websocket_on_the_wrong_network() {
     let fake = FakeWs::new();
     fake.always("eth_chainId", WsAnswer::Result(r#""0x38""#.to_owned()));
-    let pool = ws_pool(&fake);
+    let pool = fake.pool(ChainId::Ethereum, clock(), ethereum_check());
 
     let error = pool
         .call("ws watch", rotate, async |client| {
@@ -313,7 +300,7 @@ async fn the_websocket_handshake_presents_the_credentials_in_the_endpoint_url() 
 #[tokio::test]
 async fn the_pool_admits_a_websocket_that_answers_for_its_own_network() {
     let fake = subscribing_fake();
-    let pool = ws_pool(&fake);
+    let pool = fake.pool(ChainId::Ethereum, clock(), ethereum_check());
 
     let client = pool
         .call("ws watch", rotate, async |client| {

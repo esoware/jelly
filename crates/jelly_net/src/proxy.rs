@@ -4,11 +4,9 @@ use std::net::Ipv6Addr;
 
 use jelly_core::{EndpointLabel, FailureKind, ProxySetting};
 use reqwest::ClientBuilder;
-use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
 use url::Url;
 
 use crate::credentials::Credentials;
@@ -34,9 +32,9 @@ pub(crate) fn route_client(
     let Some(url) = named_url(proxy)? else {
         return Ok(builder);
     };
-    let proxy =
+    let route =
         reqwest::Proxy::all(url.as_str()).map_err(|source| NetError::config(UNUSABLE, source))?;
-    Ok(builder.proxy(proxy))
+    Ok(builder.proxy(route))
 }
 
 /// reqwest resolves names locally for `socks5`, so every SOCKS address becomes `socks5h`.
@@ -75,13 +73,20 @@ pub(crate) async fn route_socket(
     host: &str,
     port: u16,
 ) -> Result<Box<dyn Socket>, NetError> {
-    let Some(route) = proxy.map(proxy_route).transpose()?.flatten() else {
+    let route = match proxy {
+        Some(proxy) => proxy_route(proxy)?,
+        None => None,
+    };
+    let Some(route) = route else {
         return Ok(Box::new(dial(label, host, port).await?));
     };
     let hop = dial(label, &route.host, route.port).await?;
     let mut stream: Box<dyn Socket> = match route.protocol {
         ProxyProtocol::Socks5 | ProxyProtocol::HttpConnect => Box::new(hop),
-        ProxyProtocol::HttpsConnect => Box::new(proxy_tls(label, &route.host, hop).await?),
+        ProxyProtocol::HttpsConnect => {
+            let connector = TlsConnector::from(tls::ca_validated_client_config()?);
+            Box::new(tls::handshake(&connector, label, &route.host, hop).await?)
+        }
     };
     let credentials = route.credentials.as_ref();
     match route.protocol {
@@ -173,19 +178,6 @@ async fn dial(label: &EndpointLabel, host: &str, port: u16) -> Result<TcpStream,
     Ok(stream)
 }
 
-async fn proxy_tls(
-    label: &EndpointLabel,
-    proxy_host: &str,
-    stream: TcpStream,
-) -> Result<TlsStream<TcpStream>, NetError> {
-    let name = ServerName::try_from(proxy_host.to_owned())
-        .map_err(|source| NetError::endpoint(label, FailureKind::Tls, source))?;
-    TlsConnector::from(tls::ca_validated_client_config()?)
-        .connect(name, stream)
-        .await
-        .map_err(|source| NetError::endpoint(label, FailureKind::Tls, source))
-}
-
 /// SOCKS5 CONNECT per RFC 1928, with RFC 1929 password authentication.
 ///
 /// ```text
@@ -251,14 +243,14 @@ async fn socks5_connect(
     if version != 0x05 || reply != 0x00 {
         return Err(NetError::protocol(label, "the proxy refused the connect request"));
     }
-    let trailing = match address_type {
+    let trailing_bytes = match address_type {
         0x01 => 6,
         0x04 => 18,
         0x03 => {
             let mut length_byte = [0u8; 1];
             read_exact(label, stream, &mut length_byte).await?;
-            let [name_length] = length_byte;
-            usize::from(name_length) + 2
+            let [bound_name_length] = length_byte;
+            usize::from(bound_name_length) + 2
         }
         _ => {
             return Err(NetError::protocol(
@@ -267,7 +259,7 @@ async fn socks5_connect(
             ));
         }
     };
-    let mut sink = vec![0u8; trailing];
+    let mut sink = vec![0u8; trailing_bytes];
     read_exact(label, stream, &mut sink).await
 }
 
@@ -381,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn a_variable_naming_nothing_this_dialer_speaks_is_no_setting() {
+    fn a_variable_naming_nothing_this_dialer_speaks_is_no_route() {
         for value in ["", "   ", "ftp://proxy.example", "socks4://p:1080"] {
             assert_eq!(parse_system_proxy(value), None, "{value}");
         }
@@ -464,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn an_http_route_naming_another_scheme_is_refused_on_every_transport() {
+    fn an_http_proxy_naming_another_scheme_is_refused_for_sockets_and_the_http_client() {
         for url in ["htpp://proxy.example", "socks5://proxy.example:1080", "ftp://proxy.example"] {
             let named = ProxySetting::Http { url: url.to_owned() };
             proxy_route(&named).expect_err(url);

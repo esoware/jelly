@@ -18,7 +18,7 @@ use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::endpoints::{load_endpoint_overrides, persist_endpoint_health, restore_endpoint_health};
+use crate::endpoints::{load_endpoint_overrides, restore_endpoint_health};
 use crate::error::IpcError;
 
 const TARGET: &str = "jelly::app::services";
@@ -227,7 +227,7 @@ impl Services {
         let Some(engine) = self.engine.lock().take() else {
             return;
         };
-        if let Err(error) = persist_endpoint_health(&engine, self.network.health()).await {
+        if let Err(error) = engine.put_endpoint_health(self.network.health().touched()).await {
             tracing::warn!(target: TARGET, %error, "endpoint health wasn't written");
         }
         if let Err(error) = engine.shutdown().await {
