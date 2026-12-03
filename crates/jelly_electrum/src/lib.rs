@@ -22,7 +22,7 @@ pub use crate::chain::{Checkpoint, ElectrumChain};
 pub use crate::client::ElectrumClient;
 pub use crate::connector::ElectrumConnector;
 pub use crate::error::{ElectrumError, classify, classify_broadcast};
-pub use crate::fee::{EstimationMode, FeeReading, HistogramBucket, MempoolInfo, read_sat_per_vb};
+pub use crate::fee::{EstimationMode, HistogramBucket, MempoolInfo, read_sat_per_vb};
 pub use crate::history::{Confirmation, HistoryDigest, HistoryEntry};
 pub use crate::method::Method;
 pub use crate::tx::ServedTx;

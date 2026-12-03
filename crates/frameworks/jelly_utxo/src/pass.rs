@@ -699,7 +699,6 @@ mod tests {
         let mined = HistoryEntry {
             txid: replacement.compute_txid(),
             confirmation: Confirmation::Confirmed { height: MINED_AT },
-            fee: None,
         };
         let histories = [vec![mined], Vec::new()];
 

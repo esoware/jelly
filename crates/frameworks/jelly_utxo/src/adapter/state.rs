@@ -125,18 +125,13 @@ mod tests {
             &[HistoryEntry {
                 txid,
                 confirmation: Confirmation::Mempool { has_unconfirmed_parents: false },
-                fee: None,
             }],
             Vec::new(),
         );
         state.record(
             2,
             Vec::new(),
-            &[HistoryEntry {
-                txid,
-                confirmation: Confirmation::Confirmed { height: 100 },
-                fee: None,
-            }],
+            &[HistoryEntry { txid, confirmation: Confirmation::Confirmed { height: 100 } }],
             Vec::new(),
         );
 

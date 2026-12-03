@@ -305,7 +305,7 @@ mod tests {
     use crate::test_util::{BITCOIN, LITECOIN, fixture_txid, test_key};
 
     fn entry(seed: usize, confirmation: Confirmation) -> HistoryEntry {
-        HistoryEntry { txid: fixture_txid(seed), confirmation, fee: None }
+        HistoryEntry { txid: fixture_txid(seed), confirmation }
     }
 
     #[test]
