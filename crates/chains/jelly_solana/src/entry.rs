@@ -80,7 +80,7 @@ impl ChainEntry for SolanaEntry {
         if key.kind() != KeyKind::Ed25519Seed {
             return Err(KeyError::WrongKeyKind { chain: CHAIN });
         }
-        Ok(address::encode(&Ed25519Key::from_key_material(key)?.public_bytes()))
+        Ok(address::encode(&Ed25519Key::try_from(key)?.public_bytes()))
     }
 
     fn recognize_key(&self, input: &str) -> Option<&'static str> {

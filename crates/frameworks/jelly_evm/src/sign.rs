@@ -1,10 +1,9 @@
 use alloy::consensus::{SignableTransaction as _, Signed};
 use alloy::eips::eip2718::Encodable2718 as _;
-use alloy::primitives::Signature;
+use alloy::primitives::{Address, Signature};
 use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId};
 use jelly_keypair::Secp256k1Key;
 
-use crate::address;
 use crate::error::EvmError;
 use crate::params::EvmParams;
 use crate::payload::EvmPayload;
@@ -27,8 +26,8 @@ pub(crate) fn sign(
             .map_err(|_| EvmError::WrongKeyLength { got: bytes.len() })?;
         Secp256k1Key::from_secret_bytes(secret).map_err(EvmError::Signing)
     })?;
-    let owner = address::of_public_key(&signing.public_uncompressed())?;
-    if owner != payload.from() {
+    // The same derivation as the address the wallet shows.
+    if Address::from(signing.keccak_address()) != payload.from() {
         return Err(EvmError::KeyNotOwner);
     }
 
@@ -59,7 +58,7 @@ mod tests {
     use alloy::consensus::TxEip1559;
     use alloy::eips::eip2930::AccessList;
     use alloy::hex;
-    use alloy::primitives::{Address, Bytes, TxKind, U256};
+    use alloy::primitives::{Bytes, TxKind, U256};
     use jelly_core::{Amount, AssetId};
     use zeroize::Zeroizing;
 

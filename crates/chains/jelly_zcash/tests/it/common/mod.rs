@@ -69,7 +69,7 @@ pub(crate) fn consolidation(inputs: Vec<OutPoint>, address: &str, value_zat: u64
 }
 
 pub(crate) fn pay_to_owner_pubkey(input: OutPoint, value_zat: u64) -> Transaction {
-    let pubkey = Secp256k1Key::from_key_material(&key())
+    let pubkey = Secp256k1Key::try_from(&key())
         .expect("the fixture key is a secp256k1 key")
         .public_compressed();
     let mut script = vec![33];

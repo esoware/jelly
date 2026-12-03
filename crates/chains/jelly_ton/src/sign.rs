@@ -44,7 +44,7 @@ pub(crate) fn sign(
     if *approved != preview::of(payment) {
         return Err(mismatch());
     }
-    let signer = Ed25519Key::from_key_material(key)?;
+    let signer = Ed25519Key::try_from(key)?;
     if signer.public_bytes() != payment.pubkey {
         return Err(mismatch());
     }
@@ -166,7 +166,7 @@ mod tests {
     }
 
     fn own(key: &KeyMaterial, vector: &Vector) -> Option<Payment> {
-        let payment = payment(vector, Ed25519Key::from_key_material(key).unwrap().public_bytes());
+        let payment = payment(vector, Ed25519Key::try_from(key).unwrap().public_bytes());
         payment.validate().is_ok().then_some(payment)
     }
 
@@ -180,7 +180,7 @@ mod tests {
                 "{}",
                 vector.name
             );
-            let signer = Ed25519Key::from_key_material(&key).unwrap();
+            let signer = Ed25519Key::try_from(&key).unwrap();
             let pubkey = signer.public_bytes();
             assert_eq!(hex::encode(pubkey), vector.pubkey);
             let payment = payment(&vector, pubkey);

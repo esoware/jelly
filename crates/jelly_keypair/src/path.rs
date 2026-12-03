@@ -3,17 +3,19 @@ use std::collections::BTreeSet;
 use bitcoin::bip32::{self, ChildNumber};
 use jelly_core::{DerivationPath, KeyError};
 
+pub type Bip32Path = bip32::DerivationPath;
+
 const INDEX_PLACEHOLDER: &str = "{index}";
 
 /// BIP-32 stores depth in one byte.
 const MAX_PATH_DEPTH: usize = 255;
 
-/// Use this, never [`bip32::DerivationPath`]'s `FromStr`, which refuses `M` and `H`,
-/// accepts a `+` before an index, and reports no position.
+/// Use this, never [`Bip32Path`]'s `FromStr`, which refuses `M` and `H`, accepts a `+`
+/// before an index, and reports no position.
 ///
 /// Also takes U+2019 as a hardened marker, since note apps replace `'` with it. Error
 /// components count from zero after the optional `m`.
-pub fn parse_path(text: &str) -> Result<bip32::DerivationPath, KeyError> {
+pub fn parse_path(text: &str) -> Result<Bip32Path, KeyError> {
     let components = parts(text)
         .enumerate()
         .map(|(component, part)| parse_component(part, component))
@@ -49,7 +51,7 @@ fn parse_component(part: &str, component: usize) -> Result<ChildNumber, KeyError
 }
 
 /// Address rows store this form, so it must not change.
-pub fn stored_path(path: &bip32::DerivationPath) -> DerivationPath {
+pub fn stored_path(path: &Bip32Path) -> DerivationPath {
     if path.is_master() {
         DerivationPath::new("m")
     } else {
@@ -57,7 +59,7 @@ pub fn stored_path(path: &bip32::DerivationPath) -> DerivationPath {
     }
 }
 
-pub fn purpose_of(path: &bip32::DerivationPath) -> Option<u32> {
+pub fn purpose_of(path: &Bip32Path) -> Option<u32> {
     match path.as_ref().first() {
         Some(ChildNumber::Hardened { index }) => Some(*index),
         Some(ChildNumber::Normal { .. }) | None => None,
@@ -71,13 +73,13 @@ pub const fn child_index(child: ChildNumber) -> u32 {
 }
 
 /// The deepest node whose xpub is safe to export.
-pub fn account_prefix(path: &bip32::DerivationPath) -> Option<bip32::DerivationPath> {
+pub fn account_prefix(path: &Bip32Path) -> Option<Bip32Path> {
     let components = path.as_ref();
     let last = components.iter().rposition(ChildNumber::is_hardened)?;
-    Some(bip32::DerivationPath::from(&components[..=last]))
+    Some(Bip32Path::from(&components[..=last]))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct PathTemplate {
     prefix: Vec<ChildNumber>,
     is_index_hardened: bool,
@@ -90,11 +92,14 @@ impl PathTemplate {
     pub fn parse(template: &str) -> Self {
         let mut prefix = Vec::new();
         let mut suffix = Vec::new();
-        let mut varying = None;
+        let mut is_index_hardened = None;
         for (component, part) in parts(template).enumerate() {
             if let Some(marker) = part.strip_prefix(INDEX_PLACEHOLDER) {
-                assert!(varying.is_none(), "the path template {template} names two indices");
-                varying = Some(match marker {
+                assert!(
+                    is_index_hardened.is_none(),
+                    "the path template {template} names two indices"
+                );
+                is_index_hardened = Some(match marker {
                     "" => false,
                     "'" | "h" | "H" => true,
                     _ => panic!("the path template {template} marks its index with {marker}"),
@@ -104,10 +109,10 @@ impl PathTemplate {
             let child = parse_component(part, component).unwrap_or_else(|error| {
                 panic!("the path template {template} is malformed: {error}")
             });
-            if varying.is_some() { suffix.push(child) } else { prefix.push(child) }
+            if is_index_hardened.is_some() { suffix.push(child) } else { prefix.push(child) }
         }
-        let is_index_hardened =
-            varying.unwrap_or_else(|| panic!("the path template {template} names no index"));
+        let is_index_hardened = is_index_hardened
+            .unwrap_or_else(|| panic!("the path template {template} names no index"));
         Self { prefix, is_index_hardened, suffix }
     }
 
@@ -124,7 +129,7 @@ impl PathTemplate {
         }
     }
 
-    pub fn path_at(&self, index: u32) -> Result<bip32::DerivationPath, KeyError> {
+    pub fn path_at(&self, index: u32) -> Result<Bip32Path, KeyError> {
         let varying = if self.is_index_hardened {
             ChildNumber::from_hardened_idx(index)
         } else {
@@ -140,7 +145,7 @@ impl PathTemplate {
             .collect())
     }
 
-    pub fn index_of(&self, path: &bip32::DerivationPath) -> Option<u32> {
+    pub fn index_of(&self, path: &Bip32Path) -> Option<u32> {
         let rest = path.as_ref().strip_prefix(self.prefix.as_slice())?;
         let (varying, tail) = rest.split_first()?;
         if varying.is_hardened() != self.is_index_hardened || tail != self.suffix.as_slice() {

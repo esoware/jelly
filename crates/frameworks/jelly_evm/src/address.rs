@@ -1,6 +1,5 @@
 use alloy::primitives::Address as EvmAddress;
 use jelly_core::{Address, AddressCodec, AddressError, ChainId};
-use jelly_keypair::keccak_address_bytes;
 
 use crate::error::EvmError;
 
@@ -56,12 +55,6 @@ pub(crate) fn evm_address_bytes(chain: ChainId, value: &str) -> Result<[u8; 20],
 
 pub(crate) fn parse(chain: ChainId, text: &str) -> Result<EvmAddress, EvmError> {
     Ok(EvmAddress::from(evm_address_bytes(chain, text).map_err(EvmError::InvalidAddress)?))
-}
-
-/// Uses the same derivation as the address the wallet shows, so signing checks the key
-/// against that address.
-pub(crate) fn of_public_key(public_uncompressed: &[u8]) -> Result<EvmAddress, EvmError> {
-    Ok(EvmAddress::from(keccak_address_bytes(public_uncompressed).map_err(EvmError::Signing)?))
 }
 
 #[cfg(test)]

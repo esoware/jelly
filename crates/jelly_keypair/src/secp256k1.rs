@@ -5,6 +5,8 @@ use jelly_core::{KeyError, KeyKind, KeyMaterial};
 use secp256k1::{Message, PublicKey, Secp256k1, SecretKey, SignOnly, VerifyOnly};
 use zeroize::Zeroizing;
 
+use crate::keccak::keccak256;
+
 pub fn signing_context() -> &'static Secp256k1<SignOnly> {
     static CONTEXT: OnceLock<Secp256k1<SignOnly>> = OnceLock::new();
     CONTEXT.get_or_init(Secp256k1::signing_only)
@@ -30,16 +32,6 @@ impl Secp256k1Key {
         Ok(Self { secret, public })
     }
 
-    pub fn from_key_material(material: &KeyMaterial) -> Result<Self, KeyError> {
-        if material.kind() != KeyKind::Secp256k1 {
-            return Err(KeyError::InvalidSecretKey);
-        }
-        material.with_bytes(|bytes| {
-            let secret = <&[u8; 32]>::try_from(bytes).map_err(|_| KeyError::InvalidSecretKey)?;
-            Self::from_secret_bytes(secret)
-        })
-    }
-
     pub fn with_secret_bytes<R>(&self, read: impl FnOnce(&[u8; 32]) -> R) -> R {
         read(&self.secret)
     }
@@ -54,6 +46,14 @@ impl Secp256k1Key {
 
     pub fn public_uncompressed(&self) -> [u8; 65] {
         self.public.serialize_uncompressed()
+    }
+
+    pub fn keccak_address(&self) -> [u8; 20] {
+        let [_, xy @ ..] = self.public_uncompressed();
+        let digest = keccak256(&xy);
+        let mut address = [0u8; 20];
+        address.copy_from_slice(&digest[12..]);
+        address
     }
 
     /// `r || s || recid` with a raw recovery id in `0..=3`. Ethereum's offsets are the
@@ -84,6 +84,20 @@ impl Secp256k1Key {
         let result = run(&secret);
         secret.non_secure_erase();
         result
+    }
+}
+
+impl TryFrom<&KeyMaterial> for Secp256k1Key {
+    type Error = KeyError;
+
+    fn try_from(material: &KeyMaterial) -> Result<Self, KeyError> {
+        if material.kind() != KeyKind::Secp256k1 {
+            return Err(KeyError::InvalidSecretKey);
+        }
+        material.with_bytes(|bytes| {
+            let secret = <&[u8; 32]>::try_from(bytes).map_err(|_| KeyError::InvalidSecretKey)?;
+            Self::from_secret_bytes(secret)
+        })
     }
 }
 

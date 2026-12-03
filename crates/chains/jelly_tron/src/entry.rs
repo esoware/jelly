@@ -77,7 +77,7 @@ impl ChainEntry for TronEntry {
         if key.kind() != KeyKind::Secp256k1 {
             return Err(KeyError::WrongKeyKind { chain: CHAIN });
         }
-        address::from_pubkey(&Secp256k1Key::from_key_material(key)?.public_uncompressed())
+        Ok(address::from_key(&Secp256k1Key::try_from(key)?))
     }
 
     fn recognize_key(&self, input: &str) -> Option<&'static str> {

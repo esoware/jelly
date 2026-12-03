@@ -128,7 +128,7 @@ async fn watch_set(
                 let is_ed25519 = session.entry(row.chain).spec().key_kind == KeyKind::Ed25519Seed;
                 let pubkey = if is_ed25519 {
                     let key = derive::resolve_key(&session, &row)?;
-                    Some(Ed25519Key::from_key_material(&key)?.public_bytes())
+                    Some(Ed25519Key::try_from(&key)?.public_bytes())
                 } else {
                     None
                 };

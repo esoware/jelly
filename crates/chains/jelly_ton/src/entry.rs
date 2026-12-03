@@ -75,7 +75,7 @@ impl ChainEntry for TonEntry {
 
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
         let script = script.ok_or(KeyError::internal("script kind unresolved"))?;
-        let pubkey = Ed25519Key::from_key_material(key)?.public_bytes();
+        let pubkey = Ed25519Key::try_from(key)?.public_bytes();
         Ok(wallet_address(&pubkey, Version::try_from(script)?))
     }
 
@@ -104,6 +104,6 @@ impl ChainEntry for TonEntry {
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(Ed25519Key::from_key_material(key)?.with_secret_bytes(encode_secret_hex))
+        Ok(Ed25519Key::try_from(key)?.with_secret_bytes(encode_secret_hex))
     }
 }

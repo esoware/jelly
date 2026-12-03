@@ -1,12 +1,13 @@
 use std::fmt;
 
-use bitcoin::bip32::{self, ChildNumber};
+use bitcoin::bip32::ChildNumber;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use jelly_core::KeyError;
 use sha2::Sha512;
 use zeroize::Zeroizing;
 
 use crate::ed25519::Ed25519Key;
+use crate::path::Bip32Path;
 
 const ED25519_CURVE: &[u8] = b"ed25519 seed";
 
@@ -47,7 +48,7 @@ impl Slip10Node {
         Self::split(&Zeroizing::new(mac.finalize().into_bytes().into()))
     }
 
-    pub(crate) fn derive(self, path: &bip32::DerivationPath) -> Result<Self, KeyError> {
+    pub(crate) fn derive(self, path: &Bip32Path) -> Result<Self, KeyError> {
         let mut node = self;
         for (component, child) in path.into_iter().enumerate() {
             if !child.is_hardened() {

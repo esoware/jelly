@@ -93,7 +93,7 @@ impl ChainEntry for ZcashEntry {
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
         match script {
             Some(ScriptKind::P2pkh) => {
-                pubkey_address(&Secp256k1Key::from_key_material(key)?.public_compressed())
+                pubkey_address(&Secp256k1Key::try_from(key)?.public_compressed())
             }
             Some(
                 script @ (ScriptKind::P2tr
@@ -137,7 +137,6 @@ impl ChainEntry for ZcashEntry {
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(Secp256k1Key::from_key_material(key)?
-            .with_secret_bytes(|secret| wif_encode(secret, WIF_VERSION)))
+        Ok(Secp256k1Key::try_from(key)?.with_secret_bytes(|secret| wif_encode(secret, WIF_VERSION)))
     }
 }

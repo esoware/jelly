@@ -113,8 +113,7 @@ impl State {
     }
 
     fn sender_account(&self, sync_utime: i64) -> Value {
-        let pubkey =
-            Ed25519Key::from_key_material(&key()).expect("the key is ed25519").public_bytes();
+        let pubkey = Ed25519Key::try_from(&key()).expect("the key is ed25519").public_bytes();
         let wallet_of = |version| {
             TonWallet::new(version, KeyPair { public_key: pubkey.to_vec(), secret_key: Vec::new() })
                 .expect("a 32-byte key builds a wallet")
@@ -359,8 +358,7 @@ pub(crate) fn watched_as(secret: &str, version: ScriptKind) -> WatchedAddress {
     let key = key_of(secret);
     let address = ENTRY.address(&key, Some(version)).expect("every TON version has an address");
     let mut watched = WatchedAddressBuilder::new(1, ChainId::Ton, &address).build();
-    watched.pubkey =
-        Some(Ed25519Key::from_key_material(&key).expect("the key is ed25519").public_bytes());
+    watched.pubkey = Some(Ed25519Key::try_from(&key).expect("the key is ed25519").public_bytes());
     watched
 }
 
