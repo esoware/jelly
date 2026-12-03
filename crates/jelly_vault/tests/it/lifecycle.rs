@@ -383,6 +383,23 @@ fn destroying_the_vault_removes_the_file_and_the_master_key() {
 }
 
 #[test]
+fn only_a_file_sealed_under_its_master_key_authorizes_destruction() {
+    let fixture = TempVault::new(WALLET_ID);
+    fixture.create().expect("create").lock();
+    fixture.vault().authorize_destruction().expect("the file and its key are enough");
+
+    let master = fixture.master_key();
+    fixture.store().put(WALLET_ID, &MasterKey::from_bytes([0xab; 32])).expect("swap the key");
+    assert!(matches!(fixture.vault().authorize_destruction(), Err(VaultError::Corrupt { .. })));
+    fixture.store().put(WALLET_ID, &master).expect("restore the key");
+
+    let moved = fixture.path().with_extension("moved");
+    fs::rename(fixture.path(), &moved).expect("move the file aside");
+    assert!(matches!(fixture.vault().authorize_destruction(), Err(VaultError::FileNotFound(_))));
+    assert!(fixture.store().contains(WALLET_ID));
+}
+
+#[test]
 fn a_weaker_file_is_upgraded_on_unlock_and_a_stronger_one_is_left_alone() {
     let fixture = TempVault::new(WALLET_ID);
     let mut vault = fixture.create().expect("create");

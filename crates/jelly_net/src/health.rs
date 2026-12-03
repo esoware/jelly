@@ -222,7 +222,7 @@ impl HealthTracker {
             url: url.to_owned(),
             class: record.map_or(HealthClass::Unknown, |record| self.class_of(record)),
             is_touched: record.is_some_and(|record| record.is_touched),
-            health: record.map(|record| record.health.clone()).unwrap_or_default(),
+            health: record.map_or_default(|record| record.health.clone()),
         }
     }
 

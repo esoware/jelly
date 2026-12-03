@@ -1,26 +1,26 @@
 {
-  "chain": "solana",
-  "note": "Free public Solana mainnet-beta RPC, verified with getGenesisHash against the mainnet genesis. Keyless public Solana RPC is scarce, so a provider key added in the endpoint settings is the recommended upgrade. The websocket rows carry accountSubscribe on each owner and its associated token accounts, which wakes a sync pass when a watched balance moves, and each was verified by subscribing and receiving a push. Without a personal token, PublicNode refuses getTokenAccountsByOwner and any batch with more than one getTransaction, and never answers logsSubscribe, so the adapter reads token accounts by address and fetches each transaction in its own request.",
-  "endpoints": [
-    {
-      "url": "https://solana-rpc.publicnode.com",
-      "transport": "http_jsonrpc",
-      "note": "PublicNode, no key, best free option"
-    },
-    {
-      "url": "https://api.mainnet-beta.solana.com",
-      "transport": "http_jsonrpc",
-      "note": "Official Solana RPC, heavily rate limited"
-    },
-    {
-      "url": "wss://solana-rpc.publicnode.com",
-      "transport": "ws_jsonrpc",
-      "note": "PublicNode websocket"
-    },
-    {
-      "url": "wss://api.mainnet-beta.solana.com",
-      "transport": "ws_jsonrpc",
-      "note": "Official Solana websocket, heavily rate limited"
-    }
-  ]
+    "chain": "solana",
+    "note": "Free public Solana mainnet-beta RPC, verified with getGenesisHash against the mainnet genesis. Keyless public Solana RPC is scarce, so a provider key added in the endpoint settings is the recommended upgrade. The websocket rows carry accountSubscribe on each owner and its associated token accounts, which wakes a sync pass when a watched balance moves, and each was verified by subscribing and receiving a push. Without a personal token, PublicNode refuses getTokenAccountsByOwner and any batch with more than one getTransaction, and never answers logsSubscribe, so the adapter reads token accounts by address and fetches each transaction in its own request.",
+    "endpoints": [
+        {
+            "url": "https://solana-rpc.publicnode.com",
+            "transport": "http_jsonrpc",
+            "note": "PublicNode, no key, best free option"
+        },
+        {
+            "url": "https://api.mainnet-beta.solana.com",
+            "transport": "http_jsonrpc",
+            "note": "Official Solana RPC, heavily rate limited"
+        },
+        {
+            "url": "wss://solana-rpc.publicnode.com",
+            "transport": "ws_jsonrpc",
+            "note": "PublicNode websocket"
+        },
+        {
+            "url": "wss://api.mainnet-beta.solana.com",
+            "transport": "ws_jsonrpc",
+            "note": "Official Solana websocket, heavily rate limited"
+        }
+    ]
 }

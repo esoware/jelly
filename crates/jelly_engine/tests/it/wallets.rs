@@ -204,21 +204,20 @@ async fn a_wallet_name_is_trimmed_and_never_blank() {
 }
 
 #[tokio::test]
-async fn deleting_needs_the_name_and_the_password() {
+async fn deleting_the_open_wallet_needs_its_name_and_locks_it() {
     let harness = harness().await;
     let created = harness.seed_wallet("doomed").await;
     let id = created.wallet.id;
 
-    let refused = harness.engine.delete_wallet(id, secret(PASSWORD), "wrong").await;
+    let refused = harness.engine.delete_wallet(id, "wrong").await;
     assert!(matches!(refused, Err(CoreError::ConfirmationRequired { .. })), "{refused:?}");
+    assert!(harness.engine.lock_state_now().is_unlocked());
 
-    let refused = harness.engine.delete_wallet(id, secret(OTHER_PASSWORD), "doomed").await;
-    assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
-    assert_eq!(harness.engine.list_wallets().await.unwrap().len(), 1);
-
-    harness.engine.delete_wallet(id, secret(PASSWORD), "doomed").await.unwrap();
+    harness.engine.delete_wallet(id, "doomed").await.unwrap();
     assert!(harness.engine.list_wallets().await.unwrap().is_empty());
     assert!(!harness.engine.lock_state_now().is_unlocked());
+    assert!(!test_util::vault_path(harness.scratch.path(), id).exists());
+    assert!(!harness.keystore.contains(&id.to_string()));
 }
 
 #[tokio::test]
@@ -228,10 +227,8 @@ async fn a_closed_wallet_is_deleted_without_touching_the_session() {
     harness.engine.lock_wallet().await;
     let open = harness.seed_wallet("open").await;
 
-    let refused = harness.engine.delete_wallet(doomed.wallet.id, secret("nope"), "doomed").await;
-    assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
-
-    harness.engine.delete_wallet(doomed.wallet.id, secret(PASSWORD), "doomed").await.unwrap();
+    harness.engine.delete_wallet(doomed.wallet.id, "doomed").await.unwrap();
+    assert!(!harness.keystore.contains(&doomed.wallet.id.to_string()));
     assert_eq!(harness.engine.list_wallets().await.unwrap().len(), 1);
     assert_eq!(
         harness.engine.lock_state_now(),
@@ -371,7 +368,7 @@ async fn a_wallet_delete_can_finish_after_database_cleanup_failed() {
     let path = test_util::vault_path(harness.scratch.path(), wallet.id);
     harness.clock.set_broken(true);
 
-    let refused = harness.engine.delete_wallet(wallet.id, secret(PASSWORD), "doomed").await;
+    let refused = harness.engine.delete_wallet(wallet.id, "doomed").await;
     assert!(refused.is_err(), "the database could not read the clock for the delete");
     assert!(!path.exists());
     assert!(!harness.keystore.contains(&wallet.id.to_string()));
@@ -379,9 +376,9 @@ async fn a_wallet_delete_can_finish_after_database_cleanup_failed() {
     assert!(!harness.engine.lock_state_now().is_unlocked());
 
     harness.clock.set_broken(false);
-    let refused = harness.engine.delete_wallet(wallet.id, secret(PASSWORD), "wrong name").await;
+    let refused = harness.engine.delete_wallet(wallet.id, "wrong name").await;
     assert!(matches!(refused, Err(CoreError::ConfirmationRequired { .. })), "{refused:?}");
-    harness.engine.delete_wallet(wallet.id, secret(""), "doomed").await.unwrap();
+    harness.engine.delete_wallet(wallet.id, "doomed").await.unwrap();
     assert!(harness.engine.list_wallets().await.unwrap().is_empty());
 }
 
@@ -389,7 +386,6 @@ async fn a_wallet_delete_can_finish_after_database_cleanup_failed() {
 async fn missing_vault_cleanup_preserves_a_moved_vaults_master_key() {
     let harness = harness().await;
     let wallet = harness.seed_wallet("keep").await.wallet;
-    harness.engine.lock_wallet().await;
     let path = test_util::vault_path(harness.scratch.path(), wallet.id);
     let backup = path.with_extension("backup");
     fs::rename(&path, &backup).unwrap();
@@ -399,18 +395,16 @@ async fn missing_vault_cleanup_preserves_a_moved_vaults_master_key() {
         Arc::<MemoryKeyStore>::clone(&harness.keystore),
         Argon2Params::MINIMUM,
     );
+
+    let refused = harness.engine.delete_wallet(wallet.id, "keep").await;
+    assert!(refused.is_err(), "a missing vault authorizes nothing");
+    assert!(harness.keystore.contains(&wallet.id.to_string()));
+    assert_eq!(harness.engine.list_wallets().await.unwrap(), vec![wallet.clone()]);
+    assert!(harness.engine.lock_state_now().is_unlocked(), "a refused delete leaves it open");
     moved.unlock(&password(PASSWORD)).unwrap().lock();
 
-    for supplied in [secret("wrong password"), secret(PASSWORD)] {
-        let refused = harness.engine.delete_wallet(wallet.id, supplied, "keep").await;
-        assert!(refused.is_err(), "a missing vault authorizes nothing");
-        assert!(harness.keystore.contains(&wallet.id.to_string()));
-        assert_eq!(harness.engine.list_wallets().await.unwrap(), vec![wallet.clone()]);
-        moved.unlock(&password(PASSWORD)).unwrap().lock();
-    }
-
     fs::rename(backup, path).unwrap();
-    harness.engine.delete_wallet(wallet.id, secret(PASSWORD), "keep").await.unwrap();
+    harness.engine.delete_wallet(wallet.id, "keep").await.unwrap();
     assert!(!harness.keystore.contains(&wallet.id.to_string()));
     assert!(harness.engine.list_wallets().await.unwrap().is_empty());
 }
@@ -425,14 +419,14 @@ async fn an_unreadable_vault_does_not_authorize_cleanup() {
     fs::rename(&path, &backup).unwrap();
     fs::create_dir(&path).unwrap();
 
-    let refused = harness.engine.delete_wallet(wallet.id, secret(PASSWORD), "keep").await;
+    let refused = harness.engine.delete_wallet(wallet.id, "keep").await;
     assert!(refused.is_err(), "a directory is not a vault");
     assert!(harness.keystore.contains(&wallet.id.to_string()));
     assert_eq!(harness.engine.list_wallets().await.unwrap(), vec![wallet.clone()]);
 
     fs::remove_dir(&path).unwrap();
     fs::write(&path, b"not a vault").unwrap();
-    let refused = harness.engine.delete_wallet(wallet.id, secret(PASSWORD), "keep").await;
+    let refused = harness.engine.delete_wallet(wallet.id, "keep").await;
     assert!(refused.is_err(), "a file that does not parse is not a vault");
     assert!(harness.keystore.contains(&wallet.id.to_string()));
     fs::remove_file(&path).unwrap();
@@ -517,7 +511,7 @@ async fn a_wallet_delete_can_retry_after_a_transient_master_key_deletion_failure
     let path = test_util::vault_path(harness.scratch.path(), wallet.id);
     keystore.should_fail_delete.store(true, Ordering::SeqCst);
 
-    let error = harness.engine.delete_wallet(wallet.id, secret(PASSWORD), "doomed").await;
+    let error = harness.engine.delete_wallet(wallet.id, "doomed").await;
     assert!(matches!(error, Err(CoreError::Keychain { .. })), "{error:?}");
     assert!(!keystore.should_fail_delete.load(Ordering::SeqCst));
     assert!(keystore.store.contains(&wallet.id.to_string()));
@@ -528,7 +522,7 @@ async fn a_wallet_delete_can_retry_after_a_transient_master_key_deletion_failure
     let harness = harness_in(test_util::config(), scratch, Arc::clone(&keystore)).await;
     harness
         .engine
-        .delete_wallet(wallet.id, secret(PASSWORD), "doomed")
+        .delete_wallet(wallet.id, "doomed")
         .await
         .expect("retrying an authorized deletion must finish after the keychain recovers");
     assert!(!path.exists());

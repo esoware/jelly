@@ -1,17 +1,27 @@
 packages:
-  - "apps/*"
-  - "packages/*"
+    - "apps/*"
+    - "packages/*"
 
 catalog:
-  "@types/node": 26.6.5
-  "@types/react": 19.3.0
-  "@types/react-dom": 19.3.0
-  react: 19.3.1
-  react-dom: 19.3.1
-  typescript: 7.0.2
+    "@types/node": 26.6.11
+    "@types/react": 19.3.3
+    "@types/react-dom": 19.3.0
+    react: 19.3.1
+    react-dom: 19.3.1
+    typescript: 7.0.2
+    vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
+    vite-plus: 1.8.0
+
+# Every vite in the graph, plugin peers included, resolves to the one Vite+ bundles.
+overrides:
+    vite@*: "catalog:"
 
 minimumReleaseAge: 1440
 # Lets pnpm install a younger version when nothing older satisfies the range, such as the
 # fixed version in a Renovate security PR.
 minimumReleaseAgeStrict: false
 trustPolicy: no-downgrade
+# Every tsrs release reads as a downgrade from its staged bootstrap placeholder
+# (oxc-project/tsrs#945). vp migrate moves this pin when Vite+ moves to another tsrs.
+trustPolicyExclude:
+    - tsrs@7.1.0-beta.tsrs4

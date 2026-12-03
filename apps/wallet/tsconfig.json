@@ -1,10 +1,10 @@
 {
-  "extends": "../../tsconfig.base.json",
-  "compilerOptions": {
-    "lib": ["ESNext", "DOM", "DOM.Iterable"],
-    "jsx": "react-jsx",
-    "paths": { "@/*": ["./src/*"] },
-    "types": ["vite/client", "node"]
-  },
-  "include": ["src", "notices.ts", "vite.config.ts"]
+    "extends": "../../tsconfig.base.json",
+    "compilerOptions": {
+        "lib": ["ESNext", "DOM", "DOM.Iterable"],
+        "jsx": "react-jsx",
+        "paths": { "@/*": ["./src/*"] },
+        "types": ["vite-plus/client", "node"]
+    },
+    "include": ["src", "notices.ts", "vite.config.ts"]
 }

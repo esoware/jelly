@@ -1,105 +1,105 @@
 @font-face {
-  font-family: "Clarity City";
-  src: url("../assets/fonts/clarity-city.woff2");
-  font-weight: 400 600;
+    font-family: "Clarity City";
+    src: url("../assets/fonts/clarity-city.woff2");
+    font-weight: 400 600;
 }
 
 @font-face {
-  font-family: "Clarity City";
-  src: url("../assets/fonts/clarity-city-italic.woff2");
-  font-style: italic;
-  font-weight: 400 600;
+    font-family: "Clarity City";
+    src: url("../assets/fonts/clarity-city-italic.woff2");
+    font-style: italic;
+    font-weight: 400 600;
 }
 
 @font-face {
-  font-family: "Cascadia Mono";
-  src: url("../assets/fonts/cascadia-mono.woff2");
-  font-weight: 200 700;
+    font-family: "Cascadia Mono";
+    src: url("../assets/fonts/cascadia-mono.woff2");
+    font-weight: 200 700;
 }
 
 @layer base {
-  :root {
-    color-scheme: only dark;
-    forced-color-adjust: none;
-  }
+    :root {
+        color-scheme: only dark;
+        forced-color-adjust: none;
+    }
 
-  html,
-  body,
-  #root {
-    height: 100%;
-  }
+    html,
+    body,
+    #root {
+        height: 100%;
+    }
 
-  * {
-    -webkit-user-drag: none;
-  }
+    * {
+        -webkit-user-drag: none;
+    }
 
-  body {
-    overflow: hidden;
-    background-color: var(--color-canvas);
-    color: var(--color-fg);
-    font-size: var(--text-body);
-    line-height: var(--text-body--line-height);
-    font-synthesis: none;
-    cursor: default;
-    user-select: none;
-    transform: translateZ(0);
-    will-change: transform;
-  }
+    body {
+        overflow: hidden;
+        background-color: var(--color-canvas);
+        color: var(--color-fg);
+        font-size: var(--text-body);
+        line-height: var(--text-body--line-height);
+        font-synthesis: none;
+        cursor: default;
+        user-select: none;
+        transform: translateZ(0);
+        will-change: transform;
+    }
 
-  [data-backdrop="composed"] body {
-    background-color: transparent;
-  }
+    [data-backdrop="composed"] body {
+        background-color: transparent;
+    }
 
-  #root {
-    isolation: isolate;
-    will-change: filter;
-  }
+    #root {
+        isolation: isolate;
+        will-change: filter;
+    }
 
-  a {
-    cursor: default;
-  }
+    a {
+        cursor: default;
+    }
 
-  input,
-  textarea {
-    outline: 2px solid transparent;
-    user-select: text;
-  }
+    input,
+    textarea {
+        outline: 2px solid transparent;
+        user-select: text;
+    }
 
-  input::-ms-reveal {
-    display: none;
-  }
+    input::-ms-reveal {
+        display: none;
+    }
 
-  :focus-visible {
-    outline: 2px solid var(--color-fg-muted);
-    outline-offset: 2px;
-  }
+    :focus-visible {
+        outline: 2px solid var(--color-fg-muted);
+        outline-offset: 2px;
+    }
 
-  ::selection {
-    background-color: --alpha(var(--color-fg) / 24%);
-  }
+    ::selection {
+        background-color: --alpha(var(--color-fg) / 24%);
+    }
 
-  ::-webkit-scrollbar {
-    width: var(--spacing-scrollbar);
-    height: var(--spacing-scrollbar);
-  }
+    ::-webkit-scrollbar {
+        width: var(--spacing-scrollbar);
+        height: var(--spacing-scrollbar);
+    }
 
-  ::-webkit-scrollbar-thumb {
-    border: 2px solid transparent;
-    border-radius: calc(infinity * 1px);
-    background-color: var(--color-active);
-    background-clip: padding-box;
-  }
+    ::-webkit-scrollbar-thumb {
+        border: 2px solid transparent;
+        border-radius: calc(infinity * 1px);
+        background-color: var(--color-active);
+        background-clip: padding-box;
+    }
 
-  ::-webkit-scrollbar-thumb:hover {
-    background-color: --alpha(var(--color-fg) / 24%);
-  }
+    ::-webkit-scrollbar-thumb:hover {
+        background-color: --alpha(var(--color-fg) / 24%);
+    }
 
-  ::-webkit-scrollbar-button {
-    display: none;
-  }
+    ::-webkit-scrollbar-button {
+        display: none;
+    }
 
-  ::-webkit-scrollbar-track,
-  ::-webkit-scrollbar-corner {
-    background-color: transparent;
-  }
+    ::-webkit-scrollbar-track,
+    ::-webkit-scrollbar-corner {
+        background-color: transparent;
+    }
 }

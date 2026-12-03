@@ -105,7 +105,7 @@ async fn every_error_code_has_a_producer() {
             .await
             .expect_err("no such pending transaction"),
         engine
-            .delete_wallet(created.wallet.id, secret(PASSWORD), "not the name")
+            .delete_wallet(created.wallet.id, "not the name")
             .await
             .expect_err("the confirmation is wrong"),
         engine

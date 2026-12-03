@@ -14,7 +14,7 @@ export const commands = {
 	changePassword: (currentPassword: string, newPassword: string) => typedError<null, IpcError>(__TAURI_INVOKE("change_password", { currentPassword, newPassword })),
 	updateWallet: (walletId: number, name: string, color: WalletColor) => typedError<null, IpcError>(__TAURI_INVOKE("update_wallet", { walletId, name, color })),
 	/**  Irreversible. `confirmation` is the wallet's own name. */
-	deleteWallet: (walletId: number, password: string, confirmation: string) => typedError<null, IpcError>(__TAURI_INVOKE("delete_wallet", { walletId, password, confirmation })),
+	deleteWallet: (walletId: number, confirmation: string) => typedError<null, IpcError>(__TAURI_INVOKE("delete_wallet", { walletId, confirmation })),
 	/**  Advisory only. Anything irreversible checks the real state itself. */
 	getLockState: () => typedError<LockState, IpcError>(__TAURI_INVOKE("get_lock_state")),
 	/**

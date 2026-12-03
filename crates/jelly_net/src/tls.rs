@@ -193,8 +193,7 @@ impl ServerCertVerifier for TofuVerifier {
         else {
             let signature_algorithm_id = candidates
                 .first()
-                .map(|candidate| candidate.signature_alg_id().as_ref().to_vec())
-                .unwrap_or_default();
+                .map_or_default(|candidate| candidate.signature_alg_id().as_ref().to_vec());
             return Err(CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext {
                 signature_algorithm_id,
                 public_key_algorithm_id: algorithm_id.to_vec(),

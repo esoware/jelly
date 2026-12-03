@@ -1,11 +1,9 @@
 /target/
 node_modules/
 dist/
-dist-ssr/
 *.local
 .env
 *.log
-*.tsbuildinfo
 .vscode/*
 !.vscode/extensions.json
 .idea/

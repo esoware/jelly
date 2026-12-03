@@ -213,11 +213,7 @@ impl States {
     }
 
     pub(crate) fn cursor(&self, address_id: i64, stream: Stream) -> StreamCursor {
-        self.map
-            .lock()
-            .get(&address_id)
-            .map(|state| state.cursor(stream).clone())
-            .unwrap_or_default()
+        self.map.lock().get(&address_id).map_or_default(|state| state.cursor(stream).clone())
     }
 
     /// True once every stream of the address has been walked all the way back.

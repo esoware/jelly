@@ -42,153 +42,157 @@ import { appendClassName } from "@/lib/class-name.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 
 interface Brand {
-  readonly color: string
-  readonly logo: string
-  readonly gradient?: readonly [string, string] | undefined
+    readonly color: string
+    readonly logo: string
+    readonly gradient?: readonly [string, string] | undefined
 }
 
 const COIN_BRANDS: Record<Coin, Brand> = {
-  btc: { color: "#f7931a", logo: bitcoinLogo },
-  ltc: { color: "#345d9d", logo: litecoinLogo },
-  doge: { color: "#c2a633", logo: dogecoinLogo },
-  bch: { color: "#0ac18e", logo: bitcoinCashLogo },
-  zec: { color: "#f4b728", logo: zcashLogo },
-  eth: { color: "#627eea", logo: ethereumLogo },
-  bnb: { color: "#f0b90b", logo: bnbSmartChainLogo },
-  pol: { color: "#670de5", logo: polygonLogo },
-  avax: { color: "#e6212f", logo: avalancheLogo },
-  sol: { color: "#9945ff", logo: solanaLogo, gradient: ["#9945ff", "#19fb9b"] },
-  trx: { color: "#ea0029", logo: tronLogo },
-  xrp: { color: "#141414", logo: xrpLogo },
-  gram: { color: "#30a1f5", logo: gramLogo },
-  xmr: { color: "#f26822", logo: moneroLogo },
-  link: { color: "#2a5ada", logo: chainlinkLogo },
-  wbtc: { color: "#f09242", logo: wrappedBitcoinLogo },
-  weth: { color: "#ec1c79", logo: wrappedEtherLogo },
-  uni: { color: "#ff007a", logo: uniswapLogo },
-  shib: { color: "#ffa409", logo: shibaInuLogo },
-  ena: { color: "#8c919c", logo: ethenaLogo, gradient: ["#626874", "#c1c5cd"] },
-  aave: { color: "#9391f7", logo: aaveLogo },
-  ondo: { color: "#4d78a8", logo: ondoLogo, gradient: ["#345477", "#8cafd4"] },
-  pepe: { color: "#3d8130", logo: pepeLogo },
-  arb: { color: "#1b4add", logo: arbitrumLogo },
-  op: { color: "#ff0421", logo: optimismLogo },
-  pump: { color: "#54d38e", logo: pumpFunLogo },
-  jup: { color: "#c6f462", logo: jupiterLogo, gradient: ["#33d9ff", "#c6f462"] },
-  usdt: { color: "#009393", logo: tetherUsdLogo },
-  usdc: { color: "#0b53bf", logo: usdCoinLogo },
-  usds: { color: "#ff9b50", logo: usdsLogo },
-  dai: { color: "#f5ac37", logo: daiLogo },
-  usdg: { color: "#c7e36c", logo: globalDollarLogo },
-  pyusd: { color: "#0079c1", logo: paypalUsdLogo },
-  xaut: { color: "#d3b25a", logo: tetherGoldLogo },
-  paxg: { color: "#dbba08", logo: paxGoldLogo },
+    btc: { color: "#f7931a", logo: bitcoinLogo },
+    ltc: { color: "#345d9d", logo: litecoinLogo },
+    doge: { color: "#c2a633", logo: dogecoinLogo },
+    bch: { color: "#0ac18e", logo: bitcoinCashLogo },
+    zec: { color: "#f4b728", logo: zcashLogo },
+    eth: { color: "#627eea", logo: ethereumLogo },
+    bnb: { color: "#f0b90b", logo: bnbSmartChainLogo },
+    pol: { color: "#670de5", logo: polygonLogo },
+    avax: { color: "#e6212f", logo: avalancheLogo },
+    sol: { color: "#9945ff", logo: solanaLogo, gradient: ["#9945ff", "#19fb9b"] },
+    trx: { color: "#ea0029", logo: tronLogo },
+    xrp: { color: "#141414", logo: xrpLogo },
+    gram: { color: "#30a1f5", logo: gramLogo },
+    xmr: { color: "#f26822", logo: moneroLogo },
+    link: { color: "#2a5ada", logo: chainlinkLogo },
+    wbtc: { color: "#f09242", logo: wrappedBitcoinLogo },
+    weth: { color: "#ec1c79", logo: wrappedEtherLogo },
+    uni: { color: "#ff007a", logo: uniswapLogo },
+    shib: { color: "#ffa409", logo: shibaInuLogo },
+    ena: { color: "#8c919c", logo: ethenaLogo, gradient: ["#626874", "#c1c5cd"] },
+    aave: { color: "#9391f7", logo: aaveLogo },
+    ondo: { color: "#4d78a8", logo: ondoLogo, gradient: ["#345477", "#8cafd4"] },
+    pepe: { color: "#3d8130", logo: pepeLogo },
+    arb: { color: "#1b4add", logo: arbitrumLogo },
+    op: { color: "#ff0421", logo: optimismLogo },
+    pump: { color: "#54d38e", logo: pumpFunLogo },
+    jup: { color: "#c6f462", logo: jupiterLogo, gradient: ["#33d9ff", "#c6f462"] },
+    usdt: { color: "#009393", logo: tetherUsdLogo },
+    usdc: { color: "#0b53bf", logo: usdCoinLogo },
+    usds: { color: "#ff9b50", logo: usdsLogo },
+    dai: { color: "#f5ac37", logo: daiLogo },
+    usdg: { color: "#c7e36c", logo: globalDollarLogo },
+    pyusd: { color: "#0079c1", logo: paypalUsdLogo },
+    xaut: { color: "#d3b25a", logo: tetherGoldLogo },
+    paxg: { color: "#dbba08", logo: paxGoldLogo },
 }
 
 export const CHAIN_BRANDS: Record<ChainId, Brand> = {
-  bitcoin: COIN_BRANDS.btc,
-  litecoin: COIN_BRANDS.ltc,
-  dogecoin: COIN_BRANDS.doge,
-  bitcoin_cash: COIN_BRANDS.bch,
-  zcash: COIN_BRANDS.zec,
-  ethereum: COIN_BRANDS.eth,
-  arbitrum: COIN_BRANDS.arb,
-  base: { color: "#0000ff", logo: baseLogo },
-  optimism: COIN_BRANDS.op,
-  bsc: COIN_BRANDS.bnb,
-  polygon: COIN_BRANDS.pol,
-  avalanche: COIN_BRANDS.avax,
-  solana: COIN_BRANDS.sol,
-  tron: COIN_BRANDS.trx,
-  xrp: COIN_BRANDS.xrp,
-  ton: COIN_BRANDS.gram,
-  monero: COIN_BRANDS.xmr,
+    bitcoin: COIN_BRANDS.btc,
+    litecoin: COIN_BRANDS.ltc,
+    dogecoin: COIN_BRANDS.doge,
+    bitcoin_cash: COIN_BRANDS.bch,
+    zcash: COIN_BRANDS.zec,
+    ethereum: COIN_BRANDS.eth,
+    arbitrum: COIN_BRANDS.arb,
+    base: { color: "#0000ff", logo: baseLogo },
+    optimism: COIN_BRANDS.op,
+    bsc: COIN_BRANDS.bnb,
+    polygon: COIN_BRANDS.pol,
+    avalanche: COIN_BRANDS.avax,
+    solana: COIN_BRANDS.sol,
+    tron: COIN_BRANDS.trx,
+    xrp: COIN_BRANDS.xrp,
+    ton: COIN_BRANDS.gram,
+    monero: COIN_BRANDS.xmr,
 }
 
 export function assetBrand(asset: AssetId): Brand {
-  return COIN_BRANDS[assetMeta(asset).coin]
+    return COIN_BRANDS[assetMeta(asset).coin]
 }
 
 interface BrandLogoProps {
-  brand: Brand
-  className?: string | undefined
+    brand: Brand
+    className?: string | undefined
 }
 
 function BrandLogo({ brand, className }: BrandLogoProps) {
-  return (
-    <img src={brand.logo} alt="" className={appendClassName("size-icon-lg shrink-0", className)} />
-  )
+    return (
+        <img
+            src={brand.logo}
+            alt=""
+            className={appendClassName("size-icon-lg shrink-0", className)}
+        />
+    )
 }
 
 interface ChainLogoProps {
-  chain: ChainId
-  className?: string | undefined
+    chain: ChainId
+    className?: string | undefined
 }
 
 export function ChainLogo({ chain, className }: ChainLogoProps) {
-  return <BrandLogo brand={CHAIN_BRANDS[chain]} className={className} />
+    return <BrandLogo brand={CHAIN_BRANDS[chain]} className={className} />
 }
 
 interface AssetLogoProps {
-  asset: AssetId
-  shouldShowChain?: boolean | undefined
-  className?: string | undefined
+    asset: AssetId
+    shouldShowChain?: boolean | undefined
+    className?: string | undefined
 }
 
 export function AssetLogo({ asset, shouldShowChain = false, className }: AssetLogoProps) {
-  const brand = assetBrand(asset)
-  const chain = assetChain(asset)
-  if (!shouldShowChain || (asset.kind === "native" && brand === CHAIN_BRANDS[chain])) {
-    return <BrandLogo brand={brand} className={className} />
-  }
+    const brand = assetBrand(asset)
+    const chain = assetChain(asset)
+    if (!shouldShowChain || (asset.kind === "native" && brand === CHAIN_BRANDS[chain])) {
+        return <BrandLogo brand={brand} className={className} />
+    }
 
-  return (
-    <span className={appendClassName("relative inline-flex size-icon-lg shrink-0", className)}>
-      <BrandLogo brand={brand} className="size-full" />
-      <ChainLogo chain={chain} className="absolute -right-1/8 -bottom-1/8 size-1/2" />
-    </span>
-  )
+    return (
+        <span className={appendClassName("relative inline-flex size-icon-lg shrink-0", className)}>
+            <BrandLogo brand={brand} className="size-full" />
+            <ChainLogo chain={chain} className="absolute -right-1/8 -bottom-1/8 size-1/2" />
+        </span>
+    )
 }
 
 const FLAGS: Record<FiatCurrency, typeof US> = {
-  usd: US,
-  eur: EU,
-  gbp: GB,
-  aud: AU,
-  cad: CA,
-  jpy: JP,
-  chf: CH,
+    usd: US,
+    eur: EU,
+    gbp: GB,
+    aud: AU,
+    cad: CA,
+    jpy: JP,
+    chf: CH,
 }
 
 interface CurrencyFlagProps {
-  currency: FiatCurrency
+    currency: FiatCurrency
 }
 
 export function CurrencyFlag({ currency }: CurrencyFlagProps) {
-  const Flag = FLAGS[currency]
-  return <Flag className="size-icon-lg shrink-0 overflow-hidden rounded-full" />
+    const Flag = FLAGS[currency]
+    return <Flag className="size-icon-lg shrink-0 overflow-hidden rounded-full" />
 }
 
 export const DEFAULT_WALLET_COLOR = "#71717a"
 
 export function walletBadges(wallet: WalletRecord): string[] | undefined {
-  return wallet.passphrasePolicy === "prompt" ? ["Passphrase"] : undefined
+    return wallet.passphrasePolicy === "prompt" ? ["Passphrase"] : undefined
 }
 
 interface WalletAvatarProps {
-  color?: string | undefined
+    color?: string | undefined
 }
 
 export function WalletAvatar({ color = DEFAULT_WALLET_COLOR }: WalletAvatarProps) {
-  return (
-    <span
-      style={accentStyle(color)}
-      className="inline-flex size-icon-lg shrink-0 overflow-hidden rounded-full bg-[oklch(from_var(--color-accent)_clamp(0.5,l,0.72)_min(c,0.16)_h)] bg-linear-to-t from-avatar-shade to-transparent"
-    >
-      <svg viewBox="0 0 32 32" className="size-full fill-avatar-glyph">
-        <circle cx="16" cy="12.5" r="5.5" />
-        <path d="M6.2 28.6C7.8 23.4 11.6 20.4 16 20.4s8.2 3 9.8 8.2A16 16 0 0 1 6.2 28.6Z" />
-      </svg>
-    </span>
-  )
+    return (
+        <span
+            style={accentStyle(color)}
+            className="inline-flex size-icon-lg shrink-0 overflow-hidden rounded-full bg-[oklch(from_var(--color-accent)_clamp(0.5,l,0.72)_min(c,0.16)_h)] bg-linear-to-t from-avatar-shade to-transparent"
+        >
+            <svg viewBox="0 0 32 32" className="size-full fill-avatar-glyph">
+                <circle cx="16" cy="12.5" r="5.5" />
+                <path d="M6.2 28.6C7.8 23.4 11.6 20.4 16 20.4s8.2 3 9.8 8.2A16 16 0 0 1 6.2 28.6Z" />
+            </svg>
+        </span>
+    )
 }

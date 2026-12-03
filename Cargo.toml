@@ -20,9 +20,8 @@ members = [
 [workspace.package]
 version      = "0.1.0"
 edition      = "2024"
-rust-version = "1.99.0"
+rust-version = "1.100.1"
 license      = "MIT"
-publish      = false
 
 [workspace.dependencies]
 jelly_core             = { path = "crates/jelly_core" }
@@ -169,12 +168,12 @@ monero-ed25519    = { version = "=0.1.0", default-features = false, features = [
 # rand_core 0.6 with monero-wallet.
 monero-seed       = { git = "https://github.com/monero-oxide/monero-wallet-util", rev = "011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1" }
 
-tauri                         = "2.12.1"
-tauri-build                   = "2.7.1"
+tauri                         = "2.13.0"
+tauri-build                   = "2.8.0"
 tauri-plugin-clipboard-manager = "2.5.0"
-tauri-plugin-opener            = "2.7.0"
+tauri-plugin-opener            = "2.7.3"
 tauri-plugin-prevent-default  = "6.0.1"
-tauri-plugin-single-instance  = "2.5.2"
+tauri-plugin-single-instance  = "2.5.5"
 specta                        = { version = "=2.0.0-rc.25", features = ["derive"] }
 specta-typescript             = "=0.0.12"
 tauri-specta                  = { version = "=2.0.0-rc.25", features = ["derive", "typescript"] }

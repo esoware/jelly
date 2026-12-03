@@ -19,9 +19,7 @@ fn network() -> Arc<Network> {
 fn request(account_key: Option<KeyMaterial>) -> BuildRequest {
     BuildRequest {
         restore_heights: BTreeMap::from([(CHAIN, 3_000_000)]),
-        account_keys: account_key
-            .map(|key| BTreeMap::from([(CHAIN, Arc::new(key))]))
-            .unwrap_or_default(),
+        account_keys: account_key.map_or_default(|key| BTreeMap::from([(CHAIN, Arc::new(key))])),
         ..build_request(&[CHAIN])
     }
 }

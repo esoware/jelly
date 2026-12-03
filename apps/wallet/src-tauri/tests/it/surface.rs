@@ -149,7 +149,7 @@ fn the_interface_is_built_by_name_rather_than_by_path() {
             .pointer(&format!("/build/{hook}"))
             .and_then(Value::as_str)
             .unwrap_or_else(|| panic!("{hook} is not configured"));
-        assert!(script.contains(&format!("--filter {name}")), "{hook} is `{script}`");
+        assert!(script.contains(&format!("vp run {name}#")), "{hook} is `{script}`");
     }
 }
 

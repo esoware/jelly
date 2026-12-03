@@ -132,14 +132,10 @@ pub(crate) async fn update_wallet(
 pub(crate) async fn delete_wallet(
     state: State<'_, AppState>,
     wallet_id: i64,
-    password: String,
     confirmation: String,
 ) -> Result<(), IpcError> {
-    let password = SecretString::from(password);
-    with_engine(&state, async move |engine| {
-        engine.delete_wallet(wallet_id, password, &confirmation).await
-    })
-    .await
+    with_engine(&state, async move |engine| engine.delete_wallet(wallet_id, &confirmation).await)
+        .await
 }
 
 /// Advisory only. Anything irreversible checks the real state itself.

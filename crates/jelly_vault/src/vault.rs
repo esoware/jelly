@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use jelly_core::KeyMaterial;
 use parking_lot::Mutex;
-use secrecy::ExposeSecret as _;
+use secrecy::{ExposeSecret as _, SecretBox};
 
 use crate::disk;
 use crate::entry::{BlobKind, EntryId, SecretBlob};
 use crate::error::VaultError;
 use crate::kdf::{Argon2Params, VaultPassword};
 use crate::keychain::{MasterKey, MasterKeyStore};
-use crate::keys::{SessionKeys, header_mac_key};
+use crate::keys::{KEY_LEN, SessionKeys, header_mac_key};
 use crate::payload;
 use crate::vault_file::VaultFile;
 
@@ -94,23 +94,8 @@ impl Vault {
     /// Any KDF parameter below the handle's is raised to it, and none is ever lowered. A
     /// failed upgrade doesn't fail an otherwise valid unlock.
     pub fn unlock(&self, password: &VaultPassword) -> Result<UnlockedVault, VaultError> {
-        let bytes = fs::read(&self.path).map_err(|error| {
-            if error.kind() == ErrorKind::NotFound {
-                VaultError::FileNotFound(self.path.clone())
-            } else {
-                VaultError::io(&self.path, error)
-            }
-        })?;
-        let file = VaultFile::parse(&bytes)?;
-        if file.wallet_id != self.wallet_id {
-            return Err(VaultError::corrupt("the file belongs to a different wallet"));
-        }
-
-        let master = self.master()?;
+        let (file, master, mac_key) = self.read_authentic()?;
         let derivation = file.derivation();
-        let mac_key = header_mac_key(&master, &derivation.hkdf_salt, &self.wallet_id);
-        file.verify_integrity(mac_key.expose_secret())?;
-
         let password_keys = derivation.password_keys(&master, password, &self.wallet_id)?;
         drop(master);
         password_keys.check_commitment(&file.commitment)?;
@@ -131,26 +116,42 @@ impl Vault {
         Ok(session)
     }
 
-    /// Checks `password` before [`Vault::destroy`]. If an interrupted destroy already
-    /// removed the file, the staged copy checks it instead, and once the master key is
-    /// gone too, only cleanup remains. A missing file alone never authorizes deleting a key
-    /// that could belong to a moved vault.
-    pub fn authorize_destruction(&self, password: &VaultPassword) -> Result<(), VaultError> {
-        let refusal = match self.unlock(password) {
-            Ok(vault) => {
-                vault.lock();
-                return Ok(());
+    /// Steps 1 to 3 of [`Vault::unlock`], which need no password.
+    fn read_authentic(
+        &self,
+    ) -> Result<(VaultFile, MasterKey, SecretBox<[u8; KEY_LEN]>), VaultError> {
+        let bytes = fs::read(&self.path).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                VaultError::FileNotFound(self.path.clone())
+            } else {
+                VaultError::io(&self.path, error)
             }
+        })?;
+        let file = VaultFile::parse(&bytes)?;
+        if file.wallet_id != self.wallet_id {
+            return Err(VaultError::corrupt("the file belongs to a different wallet"));
+        }
+
+        let master = self.master()?;
+        let mac_key = header_mac_key(&master, &file.derivation().hkdf_salt, &self.wallet_id);
+        file.verify_integrity(mac_key.expose_secret())?;
+        Ok((file, master, mac_key))
+    }
+
+    /// Checks before [`Vault::destroy`] that the file is this wallet's, sealed under its
+    /// keychain master key. If an interrupted destroy already removed the file, the staged
+    /// copy is checked instead, and once the master key is gone too, only cleanup remains.
+    /// A missing or foreign file never authorizes deleting a key that could belong to a
+    /// moved vault.
+    pub fn authorize_destruction(&self) -> Result<(), VaultError> {
+        let refusal = match self.read_authentic() {
+            Ok(_) => return Ok(()),
             Err(error @ (VaultError::FileNotFound(_) | VaultError::KeychainMissing)) => error,
             Err(error) => return Err(error),
         };
         let staged = Self { path: self.staged_path(), ..self.clone() };
-        match staged.unlock(password) {
-            Ok(vault) => {
-                vault.lock();
-                Ok(())
-            }
-            Err(VaultError::KeychainMissing) => Ok(()),
+        match staged.read_authentic() {
+            Ok(_) | Err(VaultError::KeychainMissing) => Ok(()),
             Err(VaultError::FileNotFound(_)) => {
                 if self.is_claimed()? {
                     Err(refusal)
@@ -163,9 +164,9 @@ impl Vault {
     }
 
     /// Removes the vault file and its keychain master key. The caller must first pass
-    /// [`Vault::authorize_destruction`] or [`UnlockedVault::verify_password`], unless it's
-    /// rolling back an unfinished creation. A synced staged copy outlives both removals, so
-    /// a failure partway through leaves something to authorize the retry.
+    /// [`Vault::authorize_destruction`], unless it's rolling back an unfinished creation. A
+    /// synced staged copy outlives both removals, so a failure partway through leaves
+    /// something to authorize the retry.
     pub fn destroy(&self) -> Result<(), VaultError> {
         let staged = self.staged_path();
         match fs::read(&self.path) {

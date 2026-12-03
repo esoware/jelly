@@ -5,13 +5,13 @@ import { useEffect, useRef, useState } from "react"
 import { ActivityPanel } from "@/features/wallet/activity.tsx"
 import { AddressesPanel } from "@/features/wallet/addresses.tsx"
 import {
-  HeroFigure,
-  HeroLogo,
-  HeroPanel,
-  HeroPanelFigures,
-  HeroPanelTop,
-  useHoldings,
-  useSetShownAsset,
+    HeroFigure,
+    HeroLogo,
+    HeroPanel,
+    HeroPanelFigures,
+    HeroPanelTop,
+    useHoldings,
+    useSetShownAsset,
 } from "@/features/wallet/layout.tsx"
 import { CHART_RANGES } from "@/features/wallet/price-scale.ts"
 import type { ChartRange } from "@/features/wallet/price-scale.ts"
@@ -37,182 +37,188 @@ const LONG_FIGURE_CHARS = 11
 const CHART_PREFETCH_CONCURRENCY = 4
 
 interface BalancePanelProps {
-  holdings: Holdings
-  asset: AssetId
-  onAssetChange: (asset: AssetId) => void
-  onAssetMenuOpenChange: (isOpen: boolean) => void
-  onSend: () => void
-  onReceive: () => void
+    holdings: Holdings
+    asset: AssetId
+    onAssetChange: (asset: AssetId) => void
+    onAssetMenuOpenChange: (isOpen: boolean) => void
+    onSend: () => void
+    onReceive: () => void
 }
 
 function BalancePanel({
-  holdings,
-  asset,
-  onAssetChange,
-  onAssetMenuOpenChange,
-  onSend,
-  onReceive,
+    holdings,
+    asset,
+    onAssetChange,
+    onAssetMenuOpenChange,
+    onSend,
+    onReceive,
 }: BalancePanelProps) {
-  const assets = assetsForChain(holdings.chain)
-  const position = positionOf(holdings, asset)
-  const text = formatAmount(position.amount, position.decimals)
+    const assets = assetsForChain(holdings.chain)
+    const position = positionOf(holdings, asset)
+    const text = formatAmount(position.amount, position.decimals)
 
-  return (
-    <HeroPanel style={accentStyle(assetBrand(asset).color)} className="transition-colors">
-      <HeroPanelTop>
-        <HeroLogo chain={holdings.chain}>
-          <AssetLogo asset={asset} className="size-8" />
-        </HeroLogo>
-        <div className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate text-title">{assetName(asset)}</span>
-          <span className="flex min-w-0 items-center gap-1 text-caption text-fg-muted">
-            On
-            <ChainLogo chain={holdings.chain} className="size-icon-sm" />
-            <span className="truncate">{chainName(holdings.chain)}</span>
-          </span>
-        </div>
-        {assets.length > 1 ? (
-          <AssetMenu
-            assets={assets}
-            asset={asset}
-            onAssetChange={onAssetChange}
-            onOpenChange={onAssetMenuOpenChange}
-            amountFor={(option) => positionOf(holdings, option).amount}
-            trigger={
-              <Button variant="ghost" size="icon-sm">
-                <Icon name="switch" />
-              </Button>
-            }
-          />
-        ) : null}
-      </HeroPanelTop>
+    return (
+        <HeroPanel style={accentStyle(assetBrand(asset).color)} className="transition-colors">
+            <HeroPanelTop>
+                <HeroLogo chain={holdings.chain}>
+                    <AssetLogo asset={asset} className="size-8" />
+                </HeroLogo>
+                <div className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate text-title">{assetName(asset)}</span>
+                    <span className="flex min-w-0 items-center gap-1 text-caption text-fg-muted">
+                        On
+                        <ChainLogo chain={holdings.chain} className="size-icon-sm" />
+                        <span className="truncate">{chainName(holdings.chain)}</span>
+                    </span>
+                </div>
+                {assets.length > 1 ? (
+                    <AssetMenu
+                        assets={assets}
+                        asset={asset}
+                        onAssetChange={onAssetChange}
+                        onOpenChange={onAssetMenuOpenChange}
+                        amountFor={(option) => positionOf(holdings, option).amount}
+                        trigger={
+                            <Button variant="ghost" size="icon-sm">
+                                <Icon name="switch" />
+                            </Button>
+                        }
+                    />
+                ) : null}
+            </HeroPanelTop>
 
-      <HeroPanelFigures>
-        <p className="flex min-w-0 items-baseline gap-2">
-          <HeroFigure isLong={text.length > LONG_FIGURE_CHARS}>{text}</HeroFigure>
-          <span className="text-body text-fg-muted">{assetSymbol(asset)}</span>
-        </p>
-        <FiatAmount amount={position.amount} asset={asset} className="text-body text-fg-muted" />
-      </HeroPanelFigures>
+            <HeroPanelFigures>
+                <p className="flex min-w-0 items-baseline gap-2">
+                    <HeroFigure isLong={text.length > LONG_FIGURE_CHARS}>{text}</HeroFigure>
+                    <span className="text-body text-fg-muted">{assetSymbol(asset)}</span>
+                </p>
+                <FiatAmount
+                    amount={position.amount}
+                    asset={asset}
+                    className="text-body text-fg-muted"
+                />
+            </HeroPanelFigures>
 
-      <div className="flex gap-2">
-        <Button variant="secondary" className="flex-1" onClick={onReceive}>
-          <Icon name="receive" />
-          Receive
-        </Button>
-        <Button className="flex-1" onClick={onSend}>
-          <Icon name="send" />
-          Send
-        </Button>
-      </div>
-    </HeroPanel>
-  )
+            <div className="flex gap-2">
+                <Button variant="secondary" className="flex-1" onClick={onReceive}>
+                    <Icon name="receive" />
+                    Receive
+                </Button>
+                <Button className="flex-1" onClick={onSend}>
+                    <Icon name="send" />
+                    Send
+                </Button>
+            </div>
+        </HeroPanel>
+    )
 }
 
 type Action = "send" | "receive" | null
 
 export function ChainView() {
-  const { chain } = useParams({ from: "/_unlocked/wallet/$chain" })
-  const holdings = useHoldings().find((entry) => entry.chain === chain)
-  const settings = useSuspenseQuery(settingQueries.all())
-  const client = useQueryClient()
-  const currency = useFiatCurrency()
-  const [action, setAction] = useState<Action>(null)
-  const [range, setRange] = useState<ChartRange>("1d")
-  const prefetchQueue = useRef<(() => Promise<unknown>)[]>([])
-  const prefetchWorkerCount = useRef(0)
+    const { chain } = useParams({ from: "/_unlocked/wallet/$chain" })
+    const holdings = useHoldings().find((entry) => entry.chain === chain)
+    const settings = useSuspenseQuery(settingQueries.all())
+    const client = useQueryClient()
+    const currency = useFiatCurrency()
+    const [action, setAction] = useState<Action>(null)
+    const [range, setRange] = useState<ChartRange>("1d")
+    const prefetchQueue = useRef<(() => Promise<unknown>)[]>([])
+    const prefetchWorkerCount = useRef(0)
 
-  useEffect(
-    () => () => {
-      prefetchQueue.current = []
-    },
-    [chain],
-  )
-
-  const saveShownAsset = useSetShownAsset()
-
-  if (holdings === undefined) {
-    return null
-  }
-
-  const asset = shownAsset(chain, settings.data.shownTokens)
-  const isChartShown = settings.data.isPriceFeedEnabled && settings.data.isPriceChartEnabled
-
-  async function drainPrefetch(): Promise<void> {
-    const next = prefetchQueue.current.shift()
-    if (next === undefined) {
-      prefetchWorkerCount.current -= 1
-      return
-    }
-    try {
-      await next()
-    } catch {}
-    await drainPrefetch()
-  }
-
-  function handleAssetMenuOpenChange(isMenuOpen: boolean): void {
-    if (!isMenuOpen || !isChartShown) {
-      return
-    }
-    const { interval } = CHART_RANGES[range]
-    prefetchQueue.current = assetsForChain(chain).map(
-      (option) => () =>
-        client.query({
-          ...moneyQueries.priceChart(option, interval, currency),
-          gcTime: PRICE_CHART_REFRESH_MS,
-          retry: false,
-        }),
+    useEffect(
+        () => () => {
+            prefetchQueue.current = []
+        },
+        [chain],
     )
-    while (prefetchWorkerCount.current < CHART_PREFETCH_CONCURRENCY) {
-      prefetchWorkerCount.current += 1
-      void drainPrefetch()
+
+    const saveShownAsset = useSetShownAsset()
+
+    if (holdings === undefined) {
+        return null
     }
-  }
 
-  function handleReceive(): void {
-    setAction("receive")
-  }
+    const asset = shownAsset(chain, settings.data.shownTokens)
+    const isChartShown = settings.data.isPriceFeedEnabled && settings.data.isPriceChartEnabled
 
-  function handleOpenChange(isOpen: boolean): void {
-    if (!isOpen) {
-      setAction(null)
+    async function drainPrefetch(): Promise<void> {
+        const next = prefetchQueue.current.shift()
+        if (next === undefined) {
+            prefetchWorkerCount.current -= 1
+            return
+        }
+        try {
+            await next()
+        } catch {}
+        await drainPrefetch()
     }
-  }
 
-  return (
-    <>
-      <div className="flex w-72 shrink-0 flex-col gap-3">
-        <BalancePanel
-          holdings={holdings}
-          asset={asset}
-          onAssetChange={(next) => {
-            saveShownAsset.mutate(next)
-          }}
-          onAssetMenuOpenChange={handleAssetMenuOpenChange}
-          onSend={() => {
-            setAction("send")
-          }}
-          onReceive={handleReceive}
-        />
-        <AddressesPanel chain={chain} asset={asset} />
-      </div>
-      <div className="flex min-w-0 flex-1 flex-col gap-3">
-        <ActivityPanel chain={chain} onReceive={handleReceive} />
-        {isChartShown ? <PricePanel asset={asset} range={range} onRangeChange={setRange} /> : null}
-      </div>
+    function handleAssetMenuOpenChange(isMenuOpen: boolean): void {
+        if (!isMenuOpen || !isChartShown) {
+            return
+        }
+        const { interval } = CHART_RANGES[range]
+        prefetchQueue.current = assetsForChain(chain).map(
+            (option) => () =>
+                client.query({
+                    ...moneyQueries.priceChart(option, interval, currency),
+                    gcTime: PRICE_CHART_REFRESH_MS,
+                    retry: false,
+                }),
+        )
+        while (prefetchWorkerCount.current < CHART_PREFETCH_CONCURRENCY) {
+            prefetchWorkerCount.current += 1
+            void drainPrefetch()
+        }
+    }
 
-      <SendDialog
-        chain={chain}
-        asset={asset}
-        open={action === "send"}
-        onOpenChange={handleOpenChange}
-      />
-      <ReceiveDialog
-        chain={chain}
-        asset={asset}
-        open={action === "receive"}
-        onOpenChange={handleOpenChange}
-      />
-    </>
-  )
+    function handleReceive(): void {
+        setAction("receive")
+    }
+
+    function handleOpenChange(isOpen: boolean): void {
+        if (!isOpen) {
+            setAction(null)
+        }
+    }
+
+    return (
+        <>
+            <div className="flex w-72 shrink-0 flex-col gap-3">
+                <BalancePanel
+                    holdings={holdings}
+                    asset={asset}
+                    onAssetChange={(next) => {
+                        saveShownAsset.mutate(next)
+                    }}
+                    onAssetMenuOpenChange={handleAssetMenuOpenChange}
+                    onSend={() => {
+                        setAction("send")
+                    }}
+                    onReceive={handleReceive}
+                />
+                <AddressesPanel chain={chain} asset={asset} />
+            </div>
+            <div className="flex min-w-0 flex-1 flex-col gap-3">
+                <ActivityPanel chain={chain} onReceive={handleReceive} />
+                {isChartShown ? (
+                    <PricePanel asset={asset} range={range} onRangeChange={setRange} />
+                ) : null}
+            </div>
+
+            <SendDialog
+                chain={chain}
+                asset={asset}
+                open={action === "send"}
+                onOpenChange={handleOpenChange}
+            />
+            <ReceiveDialog
+                chain={chain}
+                asset={asset}
+                open={action === "receive"}
+                onOpenChange={handleOpenChange}
+            />
+        </>
+    )
 }

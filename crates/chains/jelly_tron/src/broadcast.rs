@@ -142,7 +142,7 @@ impl BroadcastCode {
     /// The full rejection, with the node's own wording kept for diagnostics.
     fn into_rejection(self, message: Option<&str>) -> Rejection {
         let mut detail = format!("{}: {}", self.as_str(), self.explain());
-        let words = message.map(read_message).unwrap_or_default();
+        let words = message.map_or_default(read_message);
         if !words.is_empty() {
             detail.push_str(" (");
             detail.push_str(&words);

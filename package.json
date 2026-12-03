@@ -1,18 +1,10 @@
 {
-  "name": "jelly",
-  "private": true,
-  "scripts": {
-    "fmt": "oxfmt",
-    "lint": "oxlint --type-aware",
-    "lint:fix": "oxlint --type-aware --fix --fix-suggestions",
-    "knip": "knip"
-  },
-  "devDependencies": {
-    "eslint-plugin-better-tailwindcss": "4.9.1",
-    "knip": "6.41.0",
-    "oxfmt": "0.73.0",
-    "oxlint": "1.88.0",
-    "oxlint-tsgolint": "7.0.2004"
-  },
-  "packageManager": "pnpm@12.9.1"
+    "name": "jelly",
+    "private": true,
+    "devDependencies": {
+        "eslint-plugin-better-tailwindcss": "4.11.0",
+        "knip": "6.49.0",
+        "vite-plus": "catalog:"
+    },
+    "packageManager": "pnpm@12.9.1"
 }

@@ -198,28 +198,18 @@ impl WalletEngine {
     }
 
     /// Erases a wallet's vault file, keychain master key, and every row. The
-    /// confirmation is the wallet's own name.
-    pub async fn delete_wallet(
-        &self,
-        wallet_id: i64,
-        password: SecretString,
-        confirmation: &str,
-    ) -> Result<(), CoreError> {
+    /// confirmation is the wallet's own name, and no password is asked, so a forgotten
+    /// one doesn't strand the wallet.
+    pub async fn delete_wallet(&self, wallet_id: i64, confirmation: &str) -> Result<(), CoreError> {
         let _transition = self.begin_transition().await?;
         let row = self.inner.store.get_wallet(wallet_id).await?;
         if confirmation != row.name {
             return Err(CoreError::ConfirmationRequired { expected: row.name });
         }
-        let open_session =
-            self.inner.session.current().filter(|session| session.wallet_id() == wallet_id);
-        if let Some(session) = open_session {
-            session.verify_password(password).await?;
-            drop(session);
+        let handle = self.vault_handle(wallet_id);
+        blocking(move || handle.authorize_destruction()).await?;
+        if self.inner.session.current().is_some_and(|session| session.wallet_id() == wallet_id) {
             self.lock_inner(LockReason::Requested).await;
-        } else {
-            let handle = self.vault_handle(wallet_id);
-            let password = VaultPassword::new(password);
-            blocking(move || handle.authorize_destruction(&password)).await?;
         }
         let handle = self.vault_handle(wallet_id);
         blocking(move || handle.destroy()).await?;
