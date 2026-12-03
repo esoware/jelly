@@ -167,7 +167,10 @@ export function ChainView() {
                     retry: false,
                 }),
         )
-        while (prefetchWorkerCount.current < CHART_PREFETCH_CONCURRENCY) {
+        while (
+            prefetchWorkerCount.current < CHART_PREFETCH_CONCURRENCY &&
+            prefetchQueue.current.length > 0
+        ) {
             prefetchWorkerCount.current += 1
             void drainPrefetch()
         }
