@@ -10,7 +10,7 @@ wire_enum! {
 
 /// Drops list numbers such as `1.` or `12)` from a numbered backup. No word in any list
 /// contains a digit or this punctuation.
-pub fn phrase_words(phrase: &str) -> impl Iterator<Item = &str> {
+pub fn phrase_words(phrase: &str) -> impl Iterator<Item = &str> + Clone {
     phrase
         .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
         .map(|token| {
