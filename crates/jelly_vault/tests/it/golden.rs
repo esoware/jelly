@@ -10,11 +10,11 @@ use std::path::PathBuf;
 use jelly_core::KeyKind;
 use jelly_vault::{
     Argon2Params, BlobContent, BlobKind, MasterKey, MasterKeyStore as _, VaultError,
-    test_util::{TempVault, password},
+    test_util::password,
 };
 use serde_json::Value;
 
-use crate::common::{blob, ids_of_kind};
+use crate::common::{TempVault, blob, ids_of_kind};
 
 /// Test material that protects nothing.
 const WALLET_ID: &str = "jelly-golden-wallet";
@@ -60,7 +60,7 @@ fn regenerate_golden() {
     for (_, content, byte, length) in CONTENTS {
         vault.insert(blob(content, byte, length)).expect("insert");
     }
-    vault.lock();
+    drop(vault);
 
     let key = fixture.store().key_bytes(WALLET_ID).expect("the store holds the master key");
     fs::create_dir_all(golden("v3.vault").parent().expect("parent"))
@@ -138,7 +138,7 @@ fn the_committed_vault_can_be_rewritten_and_reopened() {
     let added = unlocked
         .insert(blob(BlobContent::PrivateKey(KeyKind::MoneroSpend), 0x66, 32))
         .expect("insert");
-    unlocked.lock();
+    drop(unlocked);
     assert_ne!(fixture.read_file(), before);
 
     let reopened = fixture.vault().unlock(&password(PASSWORD)).expect("reopen");

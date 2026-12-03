@@ -6,14 +6,12 @@ use jelly_core::KeyKind;
 use jelly_vault::{
     Argon2Params, BlobContent, BlobKind, MasterKey, MasterKeyStore as _, SecretBlob, Vault,
     VaultError, VaultPassword,
-    test_util::{
-        FailingKeyStore, MemoryKeyStore, TEST_PASSWORD, TempVault, missing_entry_id, password,
-    },
+    test_util::{FailingKeyStore, MemoryKeyStore, password},
 };
 use secrecy::SecretString;
 use zeroize::Zeroizing;
 
-use crate::common::WALLET_ID;
+use crate::common::{TEST_PASSWORD, TempVault, WALLET_ID, missing_entry_id};
 
 const SECRET: &[u8] = b"peculiar-vault-secret-material-0123456789";
 const PASSWORD: &str = "distinctive-password-not-in-any-message";
