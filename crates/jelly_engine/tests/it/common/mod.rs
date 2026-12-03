@@ -315,7 +315,7 @@ impl ChainAdapter for FakeAdapter {
             events.emit(WalletEvent::TxDetected(record)).await;
         }
         self.state.syncs.fetch_add(1, Ordering::SeqCst);
-        Ok(ChainSyncProgress::new(self.chain).with_heights(Some(tip), Some(tip)))
+        Ok(ChainSyncProgress { chain: self.chain, synced_height: Some(tip), tip_height: Some(tip) })
     }
 
     async fn quote_fee(&self, _request: &TxRequest) -> Result<FeeQuote, ChainError> {
@@ -656,7 +656,8 @@ pub(crate) async fn settled(engine: &WalletEngine) {
     let sink = test_util::event_sink(engine);
     let mut events = engine.subscribe();
     for tip in [1, 2] {
-        let marker = ChainSyncProgress::new(MARKER_CHAIN).with_heights(None, Some(tip));
+        let marker =
+            ChainSyncProgress { chain: MARKER_CHAIN, synced_height: None, tip_height: Some(tip) };
         sink.emit(WalletEvent::SyncProgress(marker)).await;
         while events.recv().await.expect("an event") != WalletEvent::SyncProgress(marker) {}
     }

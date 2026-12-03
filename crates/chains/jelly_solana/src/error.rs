@@ -419,7 +419,7 @@ mod tests {
     fn a_failure_reaches_the_engine_in_the_class_that_describes_it() {
         assert!(matches!(
             ChainError::from(SolanaError::PayerNotWatched),
-            ChainError::InvalidInput(..)
+            ChainError::InvalidInput { .. }
         ));
         assert!(matches!(ChainError::from(unreadable(Method::GetSlot, 1, 1)), ChainError::Rpc(_)));
         assert!(matches!(

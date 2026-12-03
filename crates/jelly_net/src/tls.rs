@@ -94,7 +94,7 @@ fn verdict<'a>(
 ) -> Verdict<'a> {
     match recorded {
         None => Verdict::Record,
-        Some(pin) if pin.sha256() == presented => Verdict::Known,
+        Some(pin) if pin.sha256 == *presented => Verdict::Known,
         Some(_) if is_ca_valid => Verdict::Record,
         Some(pin) => Verdict::Refused(pin),
     }
@@ -133,8 +133,9 @@ impl ServerCertVerifier for TofuVerifier {
             Verdict::Known => Ok(ServerCertVerified::assertion()),
             Verdict::Record => {
                 let first_seen = self.clock.now_secs().unwrap_or_default();
+                let pin = SpkiPin { sha256: presented, first_seen_unix_secs: first_seen };
                 self.pins
-                    .put(self.chain, &host, SpkiPin::new(presented, first_seen))
+                    .put(self.chain, &host, pin)
                     .map_err(|_| rustls::Error::General("pin store unavailable".to_owned()))?;
                 Ok(ServerCertVerified::assertion())
             }
@@ -214,7 +215,7 @@ mod tests {
     const SECOND: [u8; 32] = [9u8; 32];
 
     fn pinned(key: [u8; 32]) -> SpkiPin {
-        SpkiPin::new(key, 1_700_000_000)
+        SpkiPin { sha256: key, first_seen_unix_secs: 1_700_000_000 }
     }
 
     #[test]

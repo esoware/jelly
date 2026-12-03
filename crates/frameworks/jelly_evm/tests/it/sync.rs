@@ -40,9 +40,9 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
     harness.node.always(Method::Call, Answer::ok(&aggregate(&balances)));
 
     let progress = harness.sync().await.unwrap();
-    assert_eq!(progress.chain(), ChainId::Ethereum);
-    assert_eq!(progress.tip_height(), Some(TIP));
-    assert_eq!(progress.synced_height(), Some(TIP));
+    assert_eq!(progress.chain, ChainId::Ethereum);
+    assert_eq!(progress.tip_height, Some(TIP));
+    assert_eq!(progress.synced_height, Some(TIP));
 
     let drained = harness.drain();
     let balances: Vec<_> = drained
@@ -494,7 +494,7 @@ async fn the_synced_height_is_absent_while_one_address_has_never_been_scanned() 
     harness.watch(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     let first = harness.sync().await.unwrap();
-    assert_eq!(first.synced_height(), Some(TIP));
+    assert_eq!(first.synced_height, Some(TIP));
 
     // The fresh group sorts first and gets the refusal. The caught-up one has nothing
     // to ask for.
@@ -505,11 +505,10 @@ async fn the_synced_height_is_absent_while_one_address_has_never_been_scanned() 
     harness.node.on(Method::GetLogs, Answer::refused("block range is too large"));
     let joined = harness.sync().await.unwrap();
     assert_eq!(
-        joined.synced_height(),
-        None,
+        joined.synced_height, None,
         "a wallet is not synced to a height one of its addresses has not reached"
     );
-    assert_eq!(joined.tip_height(), Some(TIP), "the tip is still known");
+    assert_eq!(joined.tip_height, Some(TIP), "the tip is still known");
 }
 
 #[tokio::test]
@@ -539,8 +538,8 @@ async fn a_pass_that_moves_nothing_writes_no_cursor() {
 async fn a_pass_over_no_addresses_reports_no_heights_without_a_round_trip() {
     let harness = Harness::ethereum();
     let progress = harness.sync().await.unwrap();
-    assert_eq!(progress.synced_height(), None);
-    assert_eq!(progress.tip_height(), None);
+    assert_eq!(progress.synced_height, None);
+    assert_eq!(progress.tip_height, None);
     assert!(harness.node.calls().is_empty());
 }
 
@@ -612,7 +611,7 @@ async fn a_window_no_endpoint_will_serve_leaves_the_cursor_alone_and_the_balance
     harness.node.always(Method::GetLogs, Answer::refused("block range is too large"));
 
     let progress = harness.sync().await.unwrap();
-    assert_eq!(progress.tip_height(), Some(TIP));
+    assert_eq!(progress.tip_height, Some(TIP));
     let balances = harness
         .drain()
         .into_iter()
@@ -635,7 +634,7 @@ async fn a_pass_whose_budget_has_run_out_walks_no_windows() {
     harness.node.quiet(&sheet(ETH));
 
     let progress = harness.sync_expired().await.unwrap();
-    assert_eq!(progress.tip_height(), Some(TIP));
+    assert_eq!(progress.tip_height, Some(TIP));
     assert!(harness.node.calls_to(Method::GetLogs).is_empty(), "no window was asked for");
     let cursor = harness.stored_cursor().await;
     assert_eq!(cursor.get("forwardTo").and_then(Value::as_u64), None, "nothing was scanned");

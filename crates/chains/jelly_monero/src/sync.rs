@@ -319,7 +319,7 @@ fn links_of(blocks: &[ScannableBlock], from: u64) -> Result<Vec<BlockLink>, Mone
 }
 
 fn progress_of(synced: u64, tip: u64) -> ChainSyncProgress {
-    ChainSyncProgress::new(CHAIN).with_heights(Some(synced.min(tip)), Some(tip))
+    ChainSyncProgress { chain: CHAIN, synced_height: Some(synced.min(tip)), tip_height: Some(tip) }
 }
 
 #[cfg(test)]
@@ -334,16 +334,16 @@ mod tests {
     #[test]
     fn progress_reports_the_synced_height_no_higher_than_the_tip() {
         let full = progress_of(1_100, 1_100);
-        assert_eq!(full.synced_height(), Some(1_100));
-        assert_eq!(full.tip_height(), Some(1_100));
+        assert_eq!(full.synced_height, Some(1_100));
+        assert_eq!(full.tip_height, Some(1_100));
 
         let partial = progress_of(600, 1_100);
-        assert_eq!(partial.synced_height(), Some(600));
-        assert_eq!(partial.tip_height(), Some(1_100));
+        assert_eq!(partial.synced_height, Some(600));
+        assert_eq!(partial.tip_height, Some(1_100));
 
         let ahead = progress_of(1_200, 1_100);
-        assert_eq!(ahead.synced_height(), Some(1_100), "a node that's behind caps the claim");
-        assert_eq!(ahead.tip_height(), Some(1_100));
+        assert_eq!(ahead.synced_height, Some(1_100), "a node that's behind caps the claim");
+        assert_eq!(ahead.tip_height, Some(1_100));
     }
 
     fn block_at_hardfork(version: u8) -> ScannableBlock {

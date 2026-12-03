@@ -178,7 +178,7 @@ async fn a_priority_fee_that_is_not_whole_lamports_or_above_one_sol_is_refused()
         let mut request = request(PEER, native(), 1_000);
         request.fee = FeeSelection::Solana { priority_fee_lamports: text.to_owned() };
         let error = harness.adapter.quote_fee(&request).await.expect_err("an unusable fee");
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{error}");
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
         assert_eq!(error.to_string(), message);
     }
 }

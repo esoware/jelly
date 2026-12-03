@@ -198,8 +198,8 @@ async fn one_pass_reports_the_balance_the_history_and_the_cursor() {
         harness.watch(&[wallet.address()]).await.unwrap();
 
         let progress = harness.sync().await.unwrap();
-        assert_eq!(progress.chain(), params.chain);
-        assert_eq!(progress.tip_height(), Some(u64::from(TIP)));
+        assert_eq!(progress.chain, params.chain);
+        assert_eq!(progress.tip_height, Some(u64::from(TIP)));
         assert!(progress.is_complete());
 
         let emitted = harness.drain();
@@ -580,7 +580,7 @@ async fn an_address_the_watch_set_lost_can_no_longer_send() {
             .await
             .expect_err("the address is no longer watched");
         assert!(
-            matches!(error, ChainError::InvalidInput(ref message, _)
+            matches!(error, ChainError::InvalidInput { detail: ref message, .. }
                 if message == "This address is no longer available in this wallet."),
             "{}: {error}",
             params.chain

@@ -107,7 +107,7 @@ async fn every_vocabulary_is_stored_as_the_string_the_workspace_speaks() {
         .put_pin(PinRow {
             chain: ChainId::Ethereum,
             host: String::from("RPC.Example.COM"),
-            pin: SpkiPin::new([7u8; 32], 1_700_000_000),
+            pin: SpkiPin { sha256: [7u8; 32], first_seen_unix_secs: 1_700_000_000 },
         })
         .await
         .unwrap();

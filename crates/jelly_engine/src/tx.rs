@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use jelly_core::{
-    ChainAdapter, ChainError, ChainId, CoreError, FeeQuote, FeeSelection, PendingTxId, RetryPolicy,
-    SignedTx, TxDetection, TxDirection, TxId, TxOutcome, TxPreview, TxRecord, TxRequest,
-    UnsignedTx, random_bytes,
+    Amount, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeQuote, FeeSelection,
+    PendingTxId, RetryPolicy, SignedTx, TxDetection, TxDirection, TxId, TxOutcome, TxPreview,
+    TxRecord, TxRequest, TxWarning, TxWarningKind, UnsignedTx, random_bytes,
 };
 use jelly_store::{AddressRow, StoreError, SyncBatch, TxFilter, TxWrite};
 use secrecy::SecretString;
@@ -221,7 +221,7 @@ impl WalletEngine {
                 "the adapter built a transaction for another chain",
             ));
         }
-        let fee_warning = self.inner.table.spec(chain).high_fee_warning(unsigned.preview.fee);
+        let fee_warning = high_fee_warning(self.inner.table.spec(chain), unsigned.preview.fee);
         let now_millis = self.inner.clock.elapsed_millis();
         let id = PendingTxId::from_bytes(*random_bytes::<{ PendingTxId::LEN }>()?);
         let pending = PendingTx::new(signers, unsigned, fee_warning, adapter, now_millis);
@@ -378,6 +378,22 @@ fn signers_of(
         .collect()
 }
 
+/// Applies even when the adapter already warns. The adapter judges the fee against its
+/// market, and this judges its size.
+fn high_fee_warning(spec: &ChainSpec, fee: Amount) -> Option<TxWarning> {
+    if fee <= spec.high_fee {
+        return None;
+    }
+    Some(TxWarning::new(
+        TxWarningKind::HighFee,
+        format!(
+            "The {} fee is more than {}. Make sure you mean to pay this much.",
+            spec.chain.format_amount(fee),
+            spec.chain.format_amount(spec.high_fee)
+        ),
+    ))
+}
+
 /// Built from the approved preview, not the request. Filed under the first source, which
 /// the transaction always spends from, so the sync pass that sees it rewrites the row with
 /// that address's own share.
@@ -486,4 +502,22 @@ const fn no_replacement() -> CoreError {
 
 const fn no_cancel() -> CoreError {
     CoreError::Unsupported("this chain cannot cancel a transaction")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fee_above_the_chains_limit_is_flagged_with_both_amounts() {
+        let bitcoin = jelly_chains::chains().spec(ChainId::Bitcoin);
+        let spec = ChainSpec { high_fee: Amount::from_base_units(1_000_000), ..bitcoin.clone() };
+        assert_eq!(high_fee_warning(&spec, Amount::from_base_units(1_000_000)), None);
+        let expected =
+            "The 0.01000001 BTC fee is more than 0.01 BTC. Make sure you mean to pay this much.";
+        assert_eq!(
+            high_fee_warning(&spec, Amount::from_base_units(1_000_001)),
+            Some(TxWarning::new(TxWarningKind::HighFee, expected))
+        );
+    }
 }

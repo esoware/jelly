@@ -33,7 +33,10 @@ fn map(row: &Row<'_>) -> Result<PinRow, StoreError> {
     Ok(PinRow {
         chain: codec::wire(row, CHAIN, ChainId::parse)?,
         host: row.get("host")?,
-        pin: SpkiPin::new(codec::sha256(row, SPKI_SHA256)?, row.get("first_seen")?),
+        pin: SpkiPin {
+            sha256: codec::sha256(row, SPKI_SHA256)?,
+            first_seen_unix_secs: row.get("first_seen")?,
+        },
     })
 }
 
@@ -52,8 +55,8 @@ impl Writer<'_> {
             params![
                 chain.as_str(),
                 host.trim().to_ascii_lowercase(),
-                pin.sha256().as_slice(),
-                pin.first_seen_unix_secs(),
+                pin.sha256.as_slice(),
+                pin.first_seen_unix_secs,
             ],
         )?;
         Ok(())

@@ -90,7 +90,7 @@ pub(crate) async fn run(
 ) -> Result<ChainSyncProgress, EvmError> {
     let chain = inputs.params.chain;
     if watched.is_empty() {
-        return Ok(ChainSyncProgress::new(chain));
+        return Ok(ChainSyncProgress { chain, synced_height: None, tip_height: None });
     }
 
     let tip = inputs.client.block_number().await?;
@@ -161,7 +161,11 @@ fn progress(
             None => every_address_scanned = false,
         }
     }
-    ChainSyncProgress::new(chain).with_heights(lowest.filter(|_| every_address_scanned), Some(tip))
+    ChainSyncProgress {
+        chain,
+        synced_height: lowest.filter(|_| every_address_scanned),
+        tip_height: Some(tip),
+    }
 }
 
 pub(crate) async fn load_cursors(

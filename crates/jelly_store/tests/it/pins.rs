@@ -11,7 +11,7 @@ async fn a_host_keeps_one_pin_and_a_recorded_key_replaces_it() {
         .put_pin(PinRow {
             chain: ChainId::Bitcoin,
             host: String::from("Electrum.Example.COM"),
-            pin: SpkiPin::new([1u8; 32], 1_700_000_000),
+            pin: SpkiPin { sha256: [1u8; 32], first_seen_unix_secs: 1_700_000_000 },
         })
         .await
         .unwrap();
@@ -20,7 +20,7 @@ async fn a_host_keeps_one_pin_and_a_recorded_key_replaces_it() {
         .put_pin(PinRow {
             chain: ChainId::Bitcoin,
             host: String::from("electrum.example.com"),
-            pin: SpkiPin::new([2u8; 32], 1_700_000_900),
+            pin: SpkiPin { sha256: [2u8; 32], first_seen_unix_secs: 1_700_000_900 },
         })
         .await
         .unwrap();
@@ -29,7 +29,7 @@ async fn a_host_keeps_one_pin_and_a_recorded_key_replaces_it() {
     assert_eq!(rows.len(), 1);
     let row = rows.first().expect("one row");
     assert_eq!(row.host, "electrum.example.com");
-    assert_eq!(row.pin, SpkiPin::new([2u8; 32], 1_700_000_900));
+    assert_eq!(row.pin, SpkiPin { sha256: [2u8; 32], first_seen_unix_secs: 1_700_000_900 });
     assert_eq!(row.chain, ChainId::Bitcoin);
 }
 
@@ -41,7 +41,7 @@ async fn pins_on_every_chain_are_listed_together_in_chain_order() {
         .put_pin(PinRow {
             chain: ChainId::Litecoin,
             host: String::from("two.example.com"),
-            pin: SpkiPin::new([4u8; 32], 2),
+            pin: SpkiPin { sha256: [4u8; 32], first_seen_unix_secs: 2 },
         })
         .await
         .unwrap();
@@ -50,7 +50,7 @@ async fn pins_on_every_chain_are_listed_together_in_chain_order() {
         .put_pin(PinRow {
             chain: ChainId::Bitcoin,
             host: String::from("one.example.com"),
-            pin: SpkiPin::new([3u8; 32], 1),
+            pin: SpkiPin { sha256: [3u8; 32], first_seen_unix_secs: 1 },
         })
         .await
         .unwrap();

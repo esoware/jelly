@@ -109,7 +109,7 @@ async fn a_payload_from_another_chain_or_from_nowhere_is_refused() {
             payload: TxPayload::from_bytes(unsigned.payload.as_bytes().to_vec()),
         };
         let error = harness.adapter.sign_tx(&foreign, &keys).expect_err("another chain's payload");
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{}: {error}", params.chain);
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{}: {error}", params.chain);
 
         let nonsense = UnsignedTx {
             preview: unsigned.preview,

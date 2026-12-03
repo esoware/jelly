@@ -41,7 +41,9 @@ pub(crate) async fn run(
 ) -> Result<ChainSyncProgress, ZcashError> {
     states.ensure_readable()?;
     let tip = client.tip().await?;
-    let progress = ChainSyncProgress::new(CHAIN).with_heights(None, Some(u64::from(tip.height)));
+    let tip_height = u64::from(tip.height);
+    let progress =
+        ChainSyncProgress { chain: CHAIN, synced_height: None, tip_height: Some(tip_height) };
     let own: Vec<&str> = watched.iter().map(|entry| entry.address.as_str()).collect();
     let mut pass = Pass {
         client,
@@ -62,7 +64,7 @@ pub(crate) async fn run(
         }
     }
     pass.fetched_previous_outputs.clear();
-    Ok(progress.with_heights(Some(u64::from(tip.height)), Some(u64::from(tip.height))))
+    Ok(ChainSyncProgress { synced_height: Some(tip_height), ..progress })
 }
 
 impl Pass<'_> {

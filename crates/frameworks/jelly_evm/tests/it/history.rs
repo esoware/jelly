@@ -178,7 +178,7 @@ async fn a_history_service_that_fails_leaves_the_balances_standing() {
         events.iter().filter(|event| matches!(event, WalletEvent::BalanceChanged(_))).count();
     assert_eq!(balances, SHEET_ENTRIES);
     assert!(!events.iter().any(|event| matches!(event, WalletEvent::TxDetected(_))));
-    assert!(progress.synced_height().is_none(), "history nobody read is not synced");
+    assert!(progress.synced_height.is_none(), "history nobody read is not synced");
 }
 
 #[tokio::test]

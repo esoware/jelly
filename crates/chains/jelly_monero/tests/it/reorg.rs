@@ -39,7 +39,7 @@ async fn a_shallow_reorganization_is_located_without_rescanning_the_wallet() {
 
     let before = harness.node.block_calls();
     let (progress, events) = harness.sync().await;
-    assert_eq!(progress.synced_height(), Some(tip));
+    assert_eq!(progress.synced_height, Some(tip));
     assert!(progress.is_complete());
     assert_eq!(
         account_balance(&harness.adapter, 0).total(),
@@ -65,7 +65,7 @@ async fn a_fork_below_the_first_probe_is_found_by_widening_it() {
 
     let before = harness.node.block_calls();
     let (progress, _) = harness.sync().await;
-    assert_eq!(progress.synced_height(), Some(tip));
+    assert_eq!(progress.synced_height, Some(tip));
     assert_eq!(account_balance(&harness.adapter, 0).total(), held);
     let spent = harness.node.block_calls() - before;
     assert!(spent >= 3, "the overlap had to widen more than once, and did: {spent}");
@@ -82,7 +82,7 @@ async fn a_payment_a_reorganization_removed_stops_counting() {
 
     let (gave_up, _) = harness.sync().await;
     assert_eq!(
-        gave_up.synced_height(),
+        gave_up.synced_height,
         Some(harness.height),
         "a fork it cannot locate rewinds to the wallet birthday"
     );
@@ -93,7 +93,7 @@ async fn a_payment_a_reorganization_removed_stops_counting() {
     );
 
     let (rescanned, events) = harness.sync().await;
-    assert_eq!(rescanned.synced_height(), Some(tip));
+    assert_eq!(rescanned.synced_height, Some(tip));
     assert!(records(&events).is_empty(), "there is no payment on this chain");
     assert_eq!(account_balance(&harness.adapter, 0).total(), Amount::ZERO);
 }
@@ -111,8 +111,8 @@ async fn a_chain_that_shrank_resumes_from_its_new_tip() {
     );
 
     let (progress, _) = harness.sync().await;
-    assert_eq!(progress.synced_height(), Some(shorter));
-    assert_eq!(progress.tip_height(), Some(shorter));
+    assert_eq!(progress.synced_height, Some(shorter));
+    assert_eq!(progress.tip_height, Some(shorter));
     assert!(
         account_balance(&harness.adapter, 0).total() > Amount::ZERO,
         "the payment is still where it was"

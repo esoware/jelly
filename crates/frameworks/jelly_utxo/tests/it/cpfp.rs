@@ -128,7 +128,7 @@ async fn a_send_with_no_change_cannot_be_sped_up() {
     assert_eq!(sent.tx.output.len(), 1, "a send-max pays out everything");
     let error = sent.bump(&sent.signed.txid, &at(HIGHER)).await.unwrap_err();
     assert!(
-        matches!(&error, ChainError::InvalidInput(text, _) if text.contains("has no change output")),
+        matches!(&error, ChainError::InvalidInput { detail: text, .. } if text.contains("has no change output")),
         "{error:?}"
     );
 }
@@ -153,7 +153,7 @@ async fn a_child_at_a_level_pays_at_least_just_above_the_package() {
     assert!(chosen.sat_per_kwu() * 4 > parent_rate, "{chosen:?}");
     let refused =
         sent.bump(&sent.signed.txid, &at(FeeRate::from_sat_per_kwu(500))).await.unwrap_err();
-    assert!(matches!(refused, ChainError::InvalidInput(..)), "{refused:?}");
+    assert!(matches!(refused, ChainError::InvalidInput { .. }), "{refused:?}");
 }
 
 #[tokio::test]
@@ -212,7 +212,7 @@ async fn a_change_a_child_already_spends_names_the_transaction_to_speed_up_inste
     sent.harness.sync().await.unwrap();
     let error = sent.bump(&sent.signed.txid, &at(HIGHER)).await.unwrap_err();
     assert!(
-        matches!(&error, ChainError::InvalidInput(text, _) if text.contains("already spent")),
+        matches!(&error, ChainError::InvalidInput { detail: text, .. } if text.contains("already spent")),
         "{error:?}"
     );
 }

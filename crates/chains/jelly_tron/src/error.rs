@@ -145,7 +145,7 @@ mod tests {
     fn a_failure_reaches_the_engine_in_the_class_that_describes_it() {
         assert!(matches!(
             ChainError::from(TronError::OwnerNotWatched),
-            ChainError::InvalidInput(..)
+            ChainError::InvalidInput { .. }
         ));
         let unreadable =
             TronError::Answer { endpoint: endpoint(), route: Route::Account, line: 1, column: 1 };

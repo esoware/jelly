@@ -404,7 +404,7 @@ async fn a_malformed_custom_value_is_refused_before_the_node_is_asked_anything()
         request.fee = fee;
         request.data = Some(data.to_owned());
         let quoted = harness.adapter.quote_fee(&request).await.expect_err("it is malformed");
-        assert!(matches!(quoted, ChainError::InvalidInput(..)), "{quoted:?}");
+        assert!(matches!(quoted, ChainError::InvalidInput { .. }), "{quoted:?}");
         assert!(quoted.to_string().contains(message), "{quoted}");
         let built = build(&harness, &request).await.expect_err("it is malformed");
         assert_eq!(built.to_string(), quoted.to_string());
@@ -511,7 +511,7 @@ async fn reusing_a_nonce_is_a_replacement_and_has_to_outbid_what_it_replaces() {
     let mut same = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
     same.nonce = Some(5);
     let error = build(&harness, &same).await.expect_err("a replacement has to pay more");
-    let ChainError::InvalidInput(ref text, _) = error else {
+    let ChainError::InvalidInput { detail: ref text, .. } = error else {
         panic!("unexpected {error:?}");
     };
     assert!(text.contains("nonce 5"), "{text}");
@@ -540,7 +540,7 @@ async fn a_replacement_that_raises_only_one_half_is_refused() {
     let mut cap_only = pinned(PEER, ETHEREUM.native(), ETH, 99 * GWEI, GWEI, 21_000);
     cap_only.nonce = Some(5);
     let error = build(&harness, &cap_only).await.expect_err("the tip did not rise");
-    assert!(matches!(error, ChainError::InvalidInput(..)), "{error:?}");
+    assert!(matches!(error, ChainError::InvalidInput { .. }), "{error:?}");
 }
 
 #[tokio::test]

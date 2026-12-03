@@ -111,7 +111,7 @@ impl From<CoreError> for IpcError {
     fn from(error: CoreError) -> Self {
         let code = IpcErrorCode::from(error.code());
         let detail = match error {
-            CoreError::Chain(ChainError::InvalidInput(message, _))
+            CoreError::Chain(ChainError::InvalidInput { detail: message, .. })
             | CoreError::InvalidInput { detail: message, .. } => {
                 return Self { code, message, detail: None };
             }

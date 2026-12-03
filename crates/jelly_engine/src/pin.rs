@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn a_pin_is_answered_per_chain_and_host() {
         let (store, _incoming) = pins();
-        let pin = SpkiPin::new([7u8; 32], 1);
+        let pin = SpkiPin { sha256: [7u8; 32], first_seen_unix_secs: 1 };
         store.put(ChainId::Bitcoin, "one.example", pin).expect("the map accepts a pin");
 
         assert_eq!(store.get(ChainId::Bitcoin, "one.example").expect("a read"), Some(pin));
@@ -120,7 +120,7 @@ mod tests {
     #[test]
     fn a_recorded_pin_is_queued_once() {
         let (store, mut incoming) = pins();
-        let pin = SpkiPin::new([1u8; 32], 2);
+        let pin = SpkiPin { sha256: [1u8; 32], first_seen_unix_secs: 2 };
         store.put(ChainId::Monero, "node.example", pin).expect("the map accepts a pin");
 
         let row = incoming.try_recv().expect("the write was queued");
@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn a_full_queue_still_records_the_pin_in_memory() {
         let (store, _incoming) = pins();
-        let pin = SpkiPin::new([2u8; 32], 3);
+        let pin = SpkiPin { sha256: [2u8; 32], first_seen_unix_secs: 3 };
         for n in 0..QUEUE_DEPTH + 4 {
             let host = format!("host-{n}.example");
             store.put(ChainId::Ethereum, &host, pin).expect("a full queue is not a failure");
@@ -145,7 +145,7 @@ mod tests {
     #[tokio::test]
     async fn a_recorded_pin_is_answered_again_by_the_next_engine() {
         let directory = tempfile::tempdir().expect("a scratch directory");
-        let pin = SpkiPin::new([3u8; 32], 4);
+        let pin = SpkiPin { sha256: [3u8; 32], first_seen_unix_secs: 4 };
 
         let engine = engine_on(directory.path()).await;
         engine.pin_store().put(ChainId::Bitcoin, "node.example", pin).expect("the map accepts it");
@@ -179,7 +179,7 @@ mod tests {
         let row = PinRow {
             chain: ChainId::Bitcoin,
             host: "node.example".to_owned(),
-            pin: SpkiPin::new([5u8; 32], 6),
+            pin: SpkiPin { sha256: [5u8; 32], first_seen_unix_secs: 6 },
         };
         writes.try_send(row.clone()).expect("the queue has room");
         let cancel = CancellationToken::new();

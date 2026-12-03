@@ -208,7 +208,7 @@ async fn a_fee_rate_that_does_not_parse_is_refused_in_the_chains_own_unit() {
             .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "fast"))
             .await
             .expect_err("a rate that is not a number is refused");
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{error}");
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
         assert_eq!(error.to_string(), copy);
     }
 }

@@ -69,7 +69,7 @@ async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
     assert_eq!(bundle.vout[1].script_pubkey().0.0, owner_script, "change goes to the first");
 
     let swapped = adapter.sign_tx(&unsigned, &[second_key(), key()]);
-    assert!(matches!(swapped, Err(ChainError::InvalidInput(..))), "{swapped:?}");
+    assert!(matches!(swapped, Err(ChainError::InvalidInput { .. })), "{swapped:?}");
 
     assert_eq!(adapter.broadcast(&signed).await.unwrap(), signed.txid);
     let raw_hex = hex::encode(signed.raw.as_bytes());
@@ -134,6 +134,6 @@ async fn a_payment_from_no_source_or_an_unwatched_one_is_refused() {
     let (_node, adapter, _second) = two_sources().await;
     for sources in [&[][..], &[1, 99][..]] {
         let error = adapter.quote_fee(&pooled(sources, 500_000)).await.unwrap_err();
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{sources:?}: {error:?}");
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{sources:?}: {error:?}");
     }
 }

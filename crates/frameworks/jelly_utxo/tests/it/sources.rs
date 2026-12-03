@@ -218,7 +218,7 @@ async fn a_send_with_no_source_or_an_unwatched_one_is_refused() {
             .build_tx(&wallet.send(sources, PAYMENT_SAT))
             .await
             .expect_err("no usable source");
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{sources:?}: {error}");
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{sources:?}: {error}");
     }
 }
 

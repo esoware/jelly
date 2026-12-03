@@ -122,14 +122,15 @@ mod events {
 
     #[test]
     fn sync_progress_is_complete_only_once_synced_to_the_tip() {
-        let progress = ChainSyncProgress::new(ChainId::Monero).with_heights(Some(10), Some(20));
-        assert_eq!(progress.chain(), ChainId::Monero);
-        assert_eq!(progress.synced_height(), Some(10));
-        assert_eq!(progress.tip_height(), Some(20));
-        assert!(!progress.is_complete());
-        assert!(progress.with_heights(Some(20), Some(20)).is_complete());
-        assert!(!progress.with_heights(None, Some(20)).is_complete());
-        assert!(!ChainSyncProgress::new(ChainId::Monero).is_complete());
+        let progress = |synced_height, tip_height| ChainSyncProgress {
+            chain: ChainId::Monero,
+            synced_height,
+            tip_height,
+        };
+        assert!(!progress(Some(10), Some(20)).is_complete());
+        assert!(progress(Some(20), Some(20)).is_complete());
+        assert!(!progress(None, Some(20)).is_complete());
+        assert!(!progress(None, None).is_complete());
     }
 }
 
@@ -257,7 +258,7 @@ mod pins {
 
     #[test]
     fn a_pin_renders_as_its_hex_fingerprint() {
-        let pin = SpkiPin::new([0xab; 32], 42);
+        let pin = SpkiPin { sha256: [0xab; 32], first_seen_unix_secs: 42 };
         assert_eq!(pin.to_string(), "ab".repeat(32));
     }
 }

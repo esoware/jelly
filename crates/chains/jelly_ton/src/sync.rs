@@ -45,7 +45,11 @@ pub(crate) async fn run(
             is_complete = false;
         }
     }
-    Ok(ChainSyncProgress::new(CHAIN).with_heights(is_complete.then_some(tip), Some(tip)))
+    Ok(ChainSyncProgress {
+        chain: CHAIN,
+        synced_height: is_complete.then_some(tip),
+        tip_height: Some(tip),
+    })
 }
 
 impl Pass<'_> {

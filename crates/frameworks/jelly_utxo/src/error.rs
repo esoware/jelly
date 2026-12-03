@@ -426,7 +426,7 @@ mod tests {
         for (error, copy) in cases {
             assert_eq!(error.to_string(), copy);
             assert!(
-                matches!(error.into_chain_error(ChainId::Bitcoin), ChainError::InvalidInput(..)),
+                matches!(error.into_chain_error(ChainId::Bitcoin), ChainError::InvalidInput { .. }),
                 "{copy}"
             );
         }

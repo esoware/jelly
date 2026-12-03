@@ -39,7 +39,7 @@ async fn an_account_without_history_syncs_its_balances_and_reads_no_history() {
     let progress =
         adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     assert!(progress.is_complete());
-    assert_eq!(progress.tip_height(), Some(100));
+    assert_eq!(progress.tip_height, Some(100));
     let drained = events.drain();
     assert!(drained.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(balance) if balance.balance.base_units() == 5_000_000_000)));
     for token in [TokenId::EnaJetton, TokenId::UsdtJetton, TokenId::XautJetton] {

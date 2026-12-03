@@ -37,7 +37,7 @@ async fn a_wallet_syncs_through_merge_mined_headers() {
     harness.watch(&[wallet.address()]).await.unwrap();
 
     let progress = harness.sync().await.unwrap();
-    assert_eq!(progress.tip_height(), Some(u64::from(TIP)));
+    assert_eq!(progress.tip_height, Some(u64::from(TIP)));
     let emitted = harness.drain();
     let record = records(&emitted).into_iter().next().expect("the payment is recorded");
     assert_eq!(record.amount, sats(FUNDING_KOINU));

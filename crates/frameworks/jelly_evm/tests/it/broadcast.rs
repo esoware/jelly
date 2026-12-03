@@ -84,7 +84,7 @@ async fn discarded_signed_bytes_cannot_be_sent_after_the_nonce_is_reused() {
     assert_eq!(detail(&next.preview.details, "Nonce"), "7");
 
     let error = harness.adapter.broadcast(&signed).await.expect_err("the reservation was released");
-    assert!(matches!(error, ChainError::InvalidInput(..)), "{error}");
+    assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
     assert!(harness.node.calls_to(Method::SendRawTransaction).is_empty());
 }
 
@@ -314,5 +314,5 @@ async fn a_transaction_id_that_is_not_thirty_two_bytes_is_refused() {
     let malformed =
         SignedTx { raw: RawTx::from_bytes(vec![0x02]), txid: TxId::new(ChainId::Ethereum, "0xab") };
     let error = harness.adapter.broadcast(&malformed).await.expect_err("not an id");
-    assert!(matches!(error, ChainError::InvalidInput(..)), "{error:?}");
+    assert!(matches!(error, ChainError::InvalidInput { .. }), "{error:?}");
 }

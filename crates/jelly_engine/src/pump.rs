@@ -163,7 +163,7 @@ impl Flush {
                 self.balances.insert((update.address_id, update.asset), update.balance);
             }
             WalletEvent::SyncProgress(progress) => {
-                self.progress.insert(progress.chain(), progress);
+                self.progress.insert(progress.chain, progress);
             }
             // Which of the two goes out is the store's answer, not the sender's.
             WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) => {
@@ -655,6 +655,10 @@ mod tests {
         assert!(!flush.is_empty());
     }
 
+    fn progress_at(tip: u64) -> ChainSyncProgress {
+        ChainSyncProgress { chain: ChainId::Bitcoin, synced_height: None, tip_height: Some(tip) }
+    }
+
     async fn attempted(
         published: &mut broadcast::Receiver<WalletEvent>,
         marker: ChainSyncProgress,
@@ -695,7 +699,7 @@ mod tests {
             row.address_id = address_id;
             sink.emit(WalletEvent::TxDetected(row)).await;
         }
-        let refused = ChainSyncProgress::new(ChainId::Bitcoin).with_heights(None, Some(1));
+        let refused = progress_at(1);
         sink.emit(WalletEvent::SyncProgress(refused)).await;
         attempted(&mut published, refused).await;
 
@@ -703,7 +707,7 @@ mod tests {
         let scope = CursorScope::Address(address_id);
         cursors.advance(scope, stream, CursorBytes::copied(b"past r3")).await.unwrap();
         clock.set_broken(false);
-        let recovered = ChainSyncProgress::new(ChainId::Bitcoin).with_heights(None, Some(2));
+        let recovered = progress_at(2);
         sink.emit(WalletEvent::SyncProgress(recovered)).await;
         attempted(&mut published, recovered).await;
 
@@ -740,7 +744,7 @@ mod tests {
         engine.inner.events.record_loss();
 
         cursors.advance(scope, stream, CursorBytes::copied(b"unread")).await.unwrap();
-        let refused = ChainSyncProgress::new(ChainId::Bitcoin).with_heights(None, Some(1));
+        let refused = progress_at(1);
         sink.emit(WalletEvent::SyncProgress(refused)).await;
         attempted(&mut published, refused).await;
         let stored = engine.inner.store.load_scans(vec![scope], vec![stream]).await.unwrap();
@@ -748,7 +752,7 @@ mod tests {
 
         cursors.load_scans(&[scope], &[stream]).await.unwrap();
         cursors.advance(scope, stream, CursorBytes::copied(b"reread")).await.unwrap();
-        let accepted = ChainSyncProgress::new(ChainId::Bitcoin).with_heights(None, Some(2));
+        let accepted = progress_at(2);
         sink.emit(WalletEvent::SyncProgress(accepted)).await;
         attempted(&mut published, accepted).await;
         let stored = engine.inner.store.load_scans(vec![scope], vec![stream]).await.unwrap();

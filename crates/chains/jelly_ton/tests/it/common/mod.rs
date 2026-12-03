@@ -377,7 +377,7 @@ pub(crate) fn history_watched() -> WatchedAddress {
 #[track_caller]
 pub(crate) fn assert_refused(error: &ChainError, message: &str) {
     assert!(
-        matches!(error, ChainError::InvalidInput(text, _) if text == message),
+        matches!(error, ChainError::InvalidInput { detail: text, .. } if text == message),
         "expected {message:?}, got {error:?}"
     );
 }

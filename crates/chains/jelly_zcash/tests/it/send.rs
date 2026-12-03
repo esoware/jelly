@@ -184,7 +184,7 @@ async fn an_amount_below_the_output_minimum_is_refused_without_asking_for_a_rebu
     let mut request = request();
     request.amount = SendAmount::Exact { value: Amount::from_base_units(1) };
     let error = adapter.quote_fee(&request).await.unwrap_err();
-    let ChainError::InvalidInput(message, _) = &error else {
+    let ChainError::InvalidInput { detail: message, .. } = &error else {
         panic!("expected an invalid input refusal for a one zatoshi payment, got {error:?}");
     };
     assert!(

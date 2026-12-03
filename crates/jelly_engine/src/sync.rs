@@ -102,7 +102,7 @@ impl ChainLoop {
                 // Straight out, because the pump would deliver it after the status this pass
                 // just recorded.
                 inner.events.publish(WalletEvent::SyncProgress(progress));
-                if let Some(tip) = progress.tip_height() {
+                if let Some(tip) = progress.tip_height {
                     let prior_tip = self.slot.announce_tip(tip);
                     announce_confirmations(inner, session.wallet_id(), chain, prior_tip, tip).await;
                 }
@@ -190,11 +190,11 @@ async fn announce_confirmations(
 }
 
 async fn persist_height(inner: &Inner, wallet_id: i64, progress: ChainSyncProgress) {
-    let Some(height) = progress.synced_height() else {
+    let Some(height) = progress.synced_height else {
         return;
     };
     let patch = ChainStatePatch { synced_height: Patch::Set(height), ..ChainStatePatch::default() };
-    if let Err(error) = inner.store.set_chain_state(wallet_id, progress.chain(), patch).await {
+    if let Err(error) = inner.store.set_chain_state(wallet_id, progress.chain, patch).await {
         tracing::warn!(
             target: TARGET,
             %error,

@@ -341,7 +341,7 @@ async fn a_rate_finer_than_a_rate_can_carry_or_another_chains_fee_is_refused() {
             .build_tx(&payment(&wallet, &params, precise))
             .await
             .expect_err("more precision than a rate can carry is refused rather than rounded");
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{error}");
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
         assert_eq!(error.to_string(), format!("Enter a fee rate in {}.", params.fee_rate_unit));
 
         let solana = FeeSelection::Solana { priority_fee_lamports: "5000".to_owned() };

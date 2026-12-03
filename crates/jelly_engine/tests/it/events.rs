@@ -163,9 +163,11 @@ async fn an_evm_reorg_confirmation_clears_the_mined_position_from_history() {
         )
         .confirmed_at(100, Some(1_700_000_000), 110)
         .build();
-        sink.emit(WalletEvent::SyncProgress(
-            ChainSyncProgress::new(chain).with_heights(Some(110), Some(110)),
-        ))
+        sink.emit(WalletEvent::SyncProgress(ChainSyncProgress {
+            chain,
+            synced_height: Some(110),
+            tip_height: Some(110),
+        }))
         .await;
         let first_stored = harness.clock.now_secs().unwrap();
         sink.emit(WalletEvent::TxDetected(mined)).await;
