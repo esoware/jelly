@@ -88,7 +88,7 @@ chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["
 bs58             = { version = "0.5.1", default-features = false, features = ["std", "check"] }
 hex              = "0.4.3"
 base64           = "0.23.1"
-url              = "2.5.8"
+url              = "2.5.9"
 percent-encoding = "2.3.2"
 
 unicode-normalization = { version = "0.1.25", default-features = false, features = ["std"] }
@@ -106,7 +106,7 @@ webpki-roots  = "1.0.9"
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 futures-util      = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 tempfile = "3.27.0"
 keyring  = { version = "4.2.0", default-features = false, features = ["v1"] }
 
@@ -154,7 +154,7 @@ monero-interface  = "=0.2.0"
 monero-address    = "=0.1.0"
 monero-daemon-rpc = "=0.2.0"
 rand_core_06      = { package = "rand_core", version = "0.6.4", features = ["getrandom"] }
-curve25519-dalek  = { version = "5.0.0", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
+curve25519-dalek  = { version = "5.1.0", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
 monero-ed25519    = { version = "=0.1.0", default-features = false, features = ["std"] }
 # The crates.io monero-seed is an empty placeholder. This rev matches monero-wallet's
 # curve25519-dalek 4 and rand_core 0.6.
