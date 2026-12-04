@@ -9,7 +9,8 @@ use zcash_protocol::consensus::BranchId;
 use zcash_transparent::bundle::OutPoint;
 
 use super::common::{
-    HEIGHT, Node, OWNER, RECIPIENT, document, key, pay_to_owner_pubkey, request, transaction,
+    HEIGHT, Node, OWNER, RECIPIENT, SCRIPT_HASH, document, key, pay_to_owner_pubkey, request,
+    transaction,
 };
 
 #[tokio::test]
@@ -44,7 +45,7 @@ async fn send_max_p2sh_and_dust_change_use_conventional_fees() {
     let adapter = node.adapter().await;
     let mut request = request();
     request.amount = SendAmount::Max;
-    request.to = String::from("t3RD6RFKhWSotNbPEY4Vw7Ku9QCfKkzrbBL");
+    request.to = String::from(SCRIPT_HASH);
     assert_eq!(
         adapter.quote_fee(&request).await.unwrap().max_amount.unwrap().base_units(),
         990_000

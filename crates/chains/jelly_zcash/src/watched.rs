@@ -5,7 +5,7 @@ use crate::config::CHAIN;
 use crate::entry::ENTRY;
 use crate::error::ZcashError;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Watched {
     pub(crate) address_id: i64,
     pub(crate) address: String,

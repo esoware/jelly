@@ -71,33 +71,26 @@ pub(crate) fn decode(raw: &[u8]) -> Result<Transaction, ZcashError> {
     Ok(tx)
 }
 
-pub(crate) fn validate_signed(payment: &Payment, raw: &[u8]) -> Result<Transaction, ZcashError> {
-    payment.validate()?;
-    let tx = decode(raw)?;
-    if tx.version() != TxVersion::V5
-        || tx.consensus_branch_id() != payment.branch()
-        || tx.lock_time() != 0
-        || u32::from(tx.expiry_height()) != payment.expiry_height
-        || tx.sprout_bundle().is_some()
-        || tx.sapling_bundle().is_some()
-        || tx.orchard_bundle().is_some()
-        || tx.ironwood_bundle().is_some()
-    {
-        return Err(ZcashError::Protocol);
-    }
-    let bundle = tx.transparent_bundle().ok_or(ZcashError::Protocol)?;
-    if bundle.vin.len() != payment.inputs.len() || bundle.vout != payment.outputs() {
-        return Err(ZcashError::Protocol);
-    }
-    for (input, coin) in bundle.vin.iter().zip(&payment.inputs) {
-        if *input.prevout() != coin.outpoint()
-            || input.sequence() != u32::MAX
-            || input.script_sig().0.0.is_empty()
-        {
-            return Err(ZcashError::Protocol);
-        }
-    }
-    Ok(tx)
+/// `payment` must have passed `Payment::validate`.
+pub(crate) fn matches_payment(tx: &Transaction, payment: &Payment) -> bool {
+    let Some(bundle) = tx.transparent_bundle() else {
+        return false;
+    };
+    tx.version() == TxVersion::V5
+        && tx.consensus_branch_id() == payment.branch()
+        && tx.lock_time() == 0
+        && u32::from(tx.expiry_height()) == payment.expiry_height
+        && tx.sprout_bundle().is_none()
+        && tx.sapling_bundle().is_none()
+        && tx.orchard_bundle().is_none()
+        && tx.ironwood_bundle().is_none()
+        && bundle.vin.len() == payment.inputs.len()
+        && bundle.vout == payment.outputs()
+        && bundle.vin.iter().zip(&payment.inputs).all(|(input, coin)| {
+            *input.prevout() == coin.outpoint()
+                && input.sequence() == u32::MAX
+                && !input.script_sig().0.0.is_empty()
+        })
 }
 
 struct Signer {

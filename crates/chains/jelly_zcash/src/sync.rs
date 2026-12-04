@@ -12,7 +12,6 @@ use crate::config::CHAIN;
 use crate::cursor::Cursor;
 use crate::entry::SPEC;
 use crate::error::ZcashError;
-use crate::pending;
 use crate::record::{self, Record};
 use crate::state::States;
 use crate::watched::Watched;
@@ -134,7 +133,7 @@ impl Pass<'_> {
             unverified.clear();
         }
         let cursor = Cursor::new(tip.height, tip.hash.clone(), records, unverified, is_complete);
-        self.commit(entry, &cursor, &previous, history.balance_zat()?).await?;
+        self.commit(entry, &cursor, &previous, history.balance_zat).await?;
         Ok(is_complete)
     }
 
@@ -226,12 +225,65 @@ impl Pass<'_> {
                 )))
                 .await;
         }
-        pending::follow(self.states, entry, cursor, events).await?;
+        self.follow_up(entry, cursor).await?;
         events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
             address_id: entry.address_id,
             asset: AssetId::Native(CHAIN),
             balance: Amount::from(balance_zat),
         }));
         self.states.advance(entry.address_id, cursor).await
+    }
+
+    /// A multi-source send is reported only by its first source, which the engine recorded it
+    /// under. Each source releases its own copy.
+    async fn follow_up(&self, entry: &Watched, cursor: &Cursor) -> Result<(), ZcashError> {
+        let events = self.events;
+        let tip_height = cursor.tip_height;
+        let mut finished = Vec::new();
+        for send in self.states.held(entry.address_id) {
+            let is_reporter = send.payment.sources[0].address_id == entry.address_id;
+            if let Some(signed) = send.signed() {
+                let listed = cursor.records.get(&signed.txid);
+                let is_confirmed = listed.is_some_and(|record| record.height.is_some());
+                let is_expired = cursor.is_complete
+                    && tip_height > send.payment.expiry_height
+                    && listed.is_none();
+                let should_report = send.is_sent() && is_reporter;
+                if is_expired && should_report {
+                    let mut failed = Record::from_payment(&send.payment, &signed.txid).tx_record(
+                        entry.address_id,
+                        tip_height,
+                        TxOutcome::Failed,
+                    );
+                    failed.amount = Amount::ZERO;
+                    failed.fee = Some(Amount::ZERO);
+                    events
+                        .emit(WalletEvent::TxConfirmed(TxConfirmation {
+                            txid: TxId::new(CHAIN, &signed.txid),
+                            confirmations: 0,
+                        }))
+                        .await;
+                    events.emit(WalletEvent::TxDetected(failed)).await;
+                }
+                if is_confirmed || is_expired {
+                    finished.push(send.payment);
+                } else if should_report && listed.is_none() {
+                    let unresolved = Record::from_payment(&send.payment, &signed.txid);
+                    events
+                        .emit(WalletEvent::TxDetected(unresolved.tx_record(
+                            entry.address_id,
+                            tip_height,
+                            TxOutcome::Unknown,
+                        )))
+                        .await;
+                }
+            } else if tip_height > send.payment.expiry_height {
+                finished.push(send.payment);
+            }
+        }
+        if !finished.is_empty() {
+            self.states.settle(entry.address_id, &finished).await?;
+        }
+        Ok(())
     }
 }

@@ -23,15 +23,15 @@ use zcash_transparent::{
 };
 
 pub(crate) const CHAIN: ChainId = ChainId::Zcash;
+/// Trust Wallet's Zcash key vector, whose P2PKH address is `OWNER`.
+pub(crate) const SECRET: &str = "2d8f68944bdbfbc0769542fba8fc2d2a3de67393334471624364c7006da2aa54";
 pub(crate) const OWNER: &str = "t1Wg9uPPAfwhBWeRjtDPa5ZHNzyBx9rJVKY";
 pub(crate) const RECIPIENT: &str = "t1VmmGiyjVNeCjxDZzg7vZmd99WyzVby9yC";
+pub(crate) const SCRIPT_HASH: &str = "t3RD6RFKhWSotNbPEY4Vw7Ku9QCfKkzrbBL";
 pub(crate) const HEIGHT: u32 = 3_514_158;
 
 pub(crate) fn key() -> KeyMaterial {
-    ENTRY
-        .import_key("2d8f68944bdbfbc0769542fba8fc2d2a3de67393334471624364c7006da2aa54", None)
-        .expect("the fixture key imports")
-        .material
+    ENTRY.import_key(SECRET, None).expect("the fixture key imports").material
 }
 
 fn spending(inputs: Vec<OutPoint>, script: Vec<u8>, value_zat: u64) -> Transaction {

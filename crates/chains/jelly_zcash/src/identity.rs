@@ -9,7 +9,7 @@ use crate::route::Route;
 const MAINNET_GENESIS_HASH: &str =
     "00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08";
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct ZcashIdentity;
 
 #[async_trait]
