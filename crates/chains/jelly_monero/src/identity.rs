@@ -46,8 +46,9 @@ fn verdict(endpoint: &EndpointLabel, info: &Info) -> Result<Identity, NetError> 
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::test_util::endpoint;
+
     use super::*;
-    use crate::fixtures::label;
 
     fn info(json: &str) -> Info {
         serde_json::from_str(json).expect("the fixture parses")
@@ -56,12 +57,13 @@ mod tests {
     #[test]
     fn a_mainnet_daemon_is_confirmed_and_any_other_network_is_named() {
         assert_eq!(
-            verdict(&label(), &info(r#"{"status":"OK","nettype":"mainnet","height":3000000}"#))
+            verdict(&endpoint(), &info(r#"{"status":"OK","nettype":"mainnet","height":3000000}"#))
                 .unwrap(),
             Identity::confirmed("monero mainnet at height 3000000")
         );
         assert_eq!(
-            verdict(&label(), &info(r#"{"status":"OK","nettype":"stagenet","height":1}"#)).unwrap(),
+            verdict(&endpoint(), &info(r#"{"status":"OK","nettype":"stagenet","height":1}"#))
+                .unwrap(),
             Identity::Mismatch { expected: "mainnet".to_owned(), found: "stagenet".to_owned() }
         );
     }
@@ -70,7 +72,7 @@ mod tests {
     fn a_daemon_that_names_no_network_fails_rather_than_confirming_or_mismatching() {
         for body in [r#"{"status":"OK"}"#, r#"{"status":"OK","nettype":null,"height":3000000}"#] {
             let error =
-                verdict(&label(), &info(body)).expect_err("a missing network proves nothing");
+                verdict(&endpoint(), &info(body)).expect_err("a missing network proves nothing");
             assert!(
                 matches!(
                     error,
@@ -83,7 +85,7 @@ mod tests {
 
     #[test]
     fn a_daemon_that_does_not_report_ok_fails_rather_than_confirming() {
-        let error = verdict(&label(), &info(r#"{"status":"BUSY","nettype":"mainnet"}"#))
+        let error = verdict(&endpoint(), &info(r#"{"status":"BUSY","nettype":"mainnet"}"#))
             .expect_err("a busy daemon proves nothing");
         assert!(matches!(error, NetError::Protocol { .. }), "{error}");
     }

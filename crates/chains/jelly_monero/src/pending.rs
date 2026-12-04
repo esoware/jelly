@@ -119,7 +119,7 @@ pub(crate) async fn follow_up(
     tip: u64,
     has_acknowledged: bool,
 ) -> Result<(), MoneroError> {
-    let waiting_sends: Vec<InFlight> = pass.state.lock().in_flight_sends().cloned().collect();
+    let waiting_sends: Vec<InFlight> = pass.state.lock().sends().in_flight().cloned().collect();
     for send in waiting_sends {
         // A guard in the match scrutinee would live through the arms, which lock the
         // state again.
@@ -167,7 +167,7 @@ pub(crate) async fn follow_up(
     let terminal = {
         let mut state = pass.state.lock();
         state.mark_landed_terminal_sends();
-        state.terminal_sends().to_vec()
+        state.sends().terminal().to_vec()
     };
     let has_pruned = pass.state.lock().prune_rings();
     if has_acknowledged || has_pruned || !terminal.is_empty() {

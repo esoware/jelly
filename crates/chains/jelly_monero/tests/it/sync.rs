@@ -8,18 +8,15 @@ use jelly_core::{
     CursorStore as _, ErrorCode, ScanStream, TxDirection, TxOutcome,
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, records},
 };
-use jelly_monero::{
-    MoneroAdapter, MoneroConfig,
-    test_util::{account_balance, stored_scan},
-};
+use jelly_monero::{MoneroAdapter, MoneroConfig, test_util::account_balance};
 use tokio::sync::Notify;
 use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
 use crate::common::{
-    CHAIN_BLOCKS, ChainBuilder, FakeNode, Harness, HookedNode, NullCursorStore, PRIMARY_ID,
-    account, balance_event_count, balances_announced, base_chain, config, fixture_adapter,
-    progress_event_count, recorded, recorded_block, recorded_height, watched,
+    CHAIN_BLOCKS, ChainBuilder, FakeNode, Harness, NullCursorStore, PRIMARY_ID, account,
+    balance_event_count, balances_announced, base_chain, config, fixture_adapter,
+    progress_event_count, recorded, recorded_block, recorded_height, stored_scan, watched,
 };
 
 #[tokio::test]
@@ -352,7 +349,7 @@ async fn a_pass_its_deadline_stops_returns_the_progress_it_made() {
     // Each batch advances the adapter's clock and tokio's paused one alike, so a timeout
     // around the pass would fire at the deadline too.
     let clock = Arc::new(FakeClock::default());
-    let node = HookedNode::new(fake, {
+    fake.hook_blocks({
         let clock = Arc::clone(&clock);
         move |_| {
             clock.advance(Duration::from_millis(100));
@@ -360,7 +357,7 @@ async fn a_pass_its_deadline_stops_returns_the_progress_it_made() {
         }
     });
     let adapter = fixture_adapter(
-        Arc::new(node),
+        fake,
         Arc::new(NullCursorStore),
         Arc::<FakeClock>::clone(&clock),
         MoneroConfig { batch_blocks: 100, ..config() },
@@ -389,7 +386,7 @@ async fn a_window_widened_during_a_pass_loses_no_payment_below_the_frontier() {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let is_armed = Arc::new(AtomicBool::new(false));
-    let node = HookedNode::new(Arc::clone(&fake), {
+    fake.hook_blocks({
         let entered = Arc::clone(&entered);
         let release = Arc::clone(&release);
         let is_armed = Arc::clone(&is_armed);
@@ -407,7 +404,7 @@ async fn a_window_widened_during_a_pass_loses_no_payment_below_the_frontier() {
     });
     let clock = Arc::new(FakeClock::default());
     let adapter = fixture_adapter(
-        Arc::new(node),
+        Arc::<FakeNode>::clone(&fake),
         Arc::new(NullCursorStore),
         Arc::<FakeClock>::clone(&clock),
         config(),
@@ -470,7 +467,7 @@ async fn a_pass_that_fails_leaves_no_block_fetch_running() {
 
     let is_stalled = Arc::new(AtomicBool::new(false));
     let is_dropped = Arc::new(AtomicBool::new(false));
-    let node = HookedNode::new(fake, {
+    fake.hook_blocks({
         let is_stalled = Arc::clone(&is_stalled);
         let is_dropped = Arc::clone(&is_dropped);
         move |range| {
@@ -486,13 +483,9 @@ async fn a_pass_that_fails_leaves_no_block_fetch_running() {
         }
     });
     let clock = Arc::new(FakeClock::default());
-    let adapter = fixture_adapter(
-        Arc::new(node),
-        Arc::new(NullCursorStore),
-        Arc::<FakeClock>::clone(&clock),
-        config(),
-    )
-    .await;
+    let adapter =
+        fixture_adapter(fake, Arc::new(NullCursorStore), Arc::<FakeClock>::clone(&clock), config())
+            .await;
 
     let events = FakeEventSink::new();
     let error = timeout(

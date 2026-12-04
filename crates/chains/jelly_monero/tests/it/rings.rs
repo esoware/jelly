@@ -1,8 +1,7 @@
 use jelly_core::{ChainAdapter as _, SignedTx};
-use jelly_monero::test_util::stored_sends;
 use monero_wallet::WalletOutput;
 
-use crate::common::{Harness, config, reopen, rings_in};
+use crate::common::{Harness, config, reopen, rings_in, stored_sends};
 
 async fn abandoned(harness: &Harness, amount: u64) -> SignedTx {
     let unsigned =

@@ -208,12 +208,14 @@ fn classify_broadcast(error: &NetError) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, Clock, Transport, test_util::FakeClock};
+    use jelly_core::{
+        ChainId, Clock, Transport,
+        test_util::{FakeClock, endpoint},
+    };
     use jelly_net::{Connect, Endpoint, Identity, NetRuntime};
 
     use super::*;
     use crate::broadcast::BroadcastRefusal;
-    use crate::fixtures::label;
 
     #[derive(Debug)]
     struct NeverDials;
@@ -260,7 +262,7 @@ mod tests {
         assert_eq!(classify_broadcast(&carried), Outcome::Accept);
         assert_eq!(classify(&carried), Outcome::Rotate);
 
-        let answered = MoneroError::answer(&label(), "the node quoted no fee");
+        let answered = MoneroError::answer(&endpoint(), "the node quoted no fee");
         let carried = NetError::from(answered);
         assert_eq!(classify_broadcast(&carried), Outcome::Rotate);
         assert!(matches!(MoneroError::from(carried), MoneroError::Answer { .. }));

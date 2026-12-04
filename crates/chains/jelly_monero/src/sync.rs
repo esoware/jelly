@@ -20,7 +20,7 @@ use crate::node::MoneroNode;
 use crate::params::{ASSET, CHAIN, REORG_WINDOW};
 use crate::pending::follow_up;
 use crate::record::{Scanned, record_block, spends_in};
-use crate::state::{BlockLink, BlockRef, ScanState, timelock_now_secs};
+use crate::state::{BlockLink, BlockRef, OwnedOutput, ScanState, timelock_now_secs};
 use crate::subaddress::Subaddress;
 use crate::watched::Watched;
 
@@ -252,8 +252,8 @@ fn scan_blocks(
         };
         let mut outputs = Vec::with_capacity(found.len());
         for output in found {
-            let image = account.key_image(&output);
-            outputs.push((output, image));
+            let key_image = account.key_image(&output);
+            outputs.push(OwnedOutput::new(output, height, timestamp_secs, key_image, None));
         }
         scanned.push(Scanned { block: BlockRef { height, hash }, timestamp_secs, outputs, spends });
     }

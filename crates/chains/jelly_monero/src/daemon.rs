@@ -14,15 +14,15 @@ use monero_interface::{
 use monero_wallet::ed25519::Point;
 use monero_wallet::transaction::Transaction;
 use parking_lot::Mutex;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::join;
 
-use crate::broadcast::{BroadcastReply, SendRawAnswer};
+use crate::broadcast::BroadcastReply;
 use crate::error::MoneroError;
-use crate::fee::{self, FeeLadder, MAX_PICONERO_PER_WEIGHT, MoneroPriority};
+use crate::fee::{self, FeeLadder, MoneroPriority};
 use crate::identity;
+use crate::rpc::{FeeEstimateAnswer, HeadersAnswer, InfoAnswer, PoolStatsAnswer, SendRawAnswer};
 
 const TARGET: &str = "jelly::monero::daemon";
 
@@ -33,9 +33,6 @@ const FEE_GRACE_BLOCKS: u32 = 10;
 const SMALL_ANSWER_BYTES: usize = 4096;
 
 const HEADERS_ANSWER_BYTES: usize = 16_384;
-
-/// From wallet2's `get_fee_multiplier`.
-const LEGACY_MULTIPLIERS: [u64; 3] = [1, 5, 25];
 
 #[derive(Debug, Clone)]
 struct JellyTransport {
@@ -175,7 +172,7 @@ impl DaemonEndpoint {
 
     pub(crate) async fn fee_ladder(&self) -> Result<FeeLadder, NetError> {
         let params = json!({ "grace_blocks": FEE_GRACE_BLOCKS });
-        let estimate: FeeEstimate =
+        let estimate: FeeEstimateAnswer =
             self.json_rpc("get_fee_estimate", &params, SMALL_ANSWER_BYTES).await?;
         let ladder = estimate.ladder(self.label())?;
         // wallet2 falls back to the slow priority. A Monero fee can't be bumped, so this
@@ -331,161 +328,5 @@ impl Connect<DaemonEndpoint> for MoneroConnector {
         _connection: &DaemonEndpoint,
     ) -> Result<Identity, NetError> {
         identity::identify(&self.client, endpoint).await
-    }
-}
-
-/// Older daemons send only the base rate `fee`, with no `fees` table. A daemon that
-/// omits `quantization_mask` quantizes by one.
-#[derive(Debug, Deserialize)]
-struct FeeEstimate {
-    status: String,
-    fees: Option<Vec<u64>>,
-    #[serde(default)]
-    fee: u64,
-    #[serde(default = "one")]
-    quantization_mask: u64,
-}
-
-const fn one() -> u64 {
-    1
-}
-
-impl FeeEstimate {
-    fn ladder(&self, endpoint: &EndpointLabel) -> Result<FeeLadder, MoneroError> {
-        if self.status != "OK" {
-            return Err(MoneroError::answer(endpoint, "the node reported no fee estimate"));
-        }
-        // The fourth tier is wallet2's priority tier, which no level pays.
-        let per_weight = match self.fees.as_deref() {
-            Some([unimportant, normal, elevated, ..]) => [*unimportant, *normal, *elevated],
-            Some(_) => {
-                return Err(MoneroError::answer(
-                    endpoint,
-                    "the node quoted fewer than three fee tiers",
-                ));
-            }
-            None => {
-                let [unimportant, normal, elevated] = LEGACY_MULTIPLIERS;
-                let scale = |multiplier: u64| {
-                    self.fee.checked_mul(multiplier).ok_or_else(|| {
-                        MoneroError::answer(endpoint, "the quoted base fee overflows")
-                    })
-                };
-                [scale(unimportant)?, scale(normal)?, scale(elevated)?]
-            }
-        };
-        let ladder = FeeLadder::new(per_weight, self.quantization_mask)
-            .ok_or_else(|| MoneroError::answer(endpoint, "the node quoted a zero fee"))?;
-        for rate in ladder.rates() {
-            if rate.per_weight() > MAX_PICONERO_PER_WEIGHT {
-                return Err(MoneroError::FeeCeiling {
-                    endpoint: endpoint.clone(),
-                    piconero_per_weight: rate.per_weight(),
-                    ceiling_piconero_per_weight: MAX_PICONERO_PER_WEIGHT,
-                });
-            }
-        }
-        Ok(ladder)
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct InfoAnswer {
-    status: String,
-    height: u64,
-    block_weight_limit: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct PoolStatsAnswer {
-    status: String,
-    pool_stats: PoolStats,
-}
-
-#[derive(Debug, Deserialize)]
-struct PoolStats {
-    /// monerod sums transaction weights here, not bytes.
-    bytes_total: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct HeadersAnswer {
-    status: String,
-    headers: Vec<HeaderWeight>,
-}
-
-#[derive(Debug, Deserialize)]
-struct HeaderWeight {
-    block_weight: u64,
-}
-
-#[cfg(test)]
-mod tests {
-    use monero_interface::FeeRate;
-
-    use super::*;
-    use crate::fixtures::label;
-
-    fn estimate(json: &str) -> FeeEstimate {
-        serde_json::from_str(json).expect("the fixture parses")
-    }
-
-    #[test]
-    fn a_modern_daemon_quotes_every_tier_in_one_answer() {
-        let answer = estimate(
-            r#"{"status":"OK","fees":[20000,80000,320000,4000000],"fee":20000,
-                "quantization_mask":10000}"#,
-        );
-        let ladder = answer.ladder(&label()).expect("a ladder");
-        assert_eq!(ladder.rate(MoneroPriority::Unimportant).per_weight(), 20_000);
-        assert_eq!(ladder.rate(MoneroPriority::Normal).per_weight(), 80_000);
-        assert_eq!(ladder.rate(MoneroPriority::Elevated).per_weight(), 320_000);
-        assert_eq!(
-            ladder.rate(MoneroPriority::Unimportant),
-            FeeRate::new(20_000, 10_000).expect("a rate"),
-            "every rate carries the daemon's quantization mask"
-        );
-    }
-
-    #[test]
-    fn a_daemon_without_a_per_priority_table_is_scaled_the_way_wallet2_scales_it() {
-        let answer = estimate(r#"{"status":"OK","fee":300,"quantization_mask":1}"#);
-        let ladder = answer.ladder(&label()).expect("a ladder");
-        let seen: Vec<u64> = ladder.rates().iter().map(FeeRate::per_weight).collect();
-        assert_eq!(seen, vec![300, 1_500, 7_500]);
-    }
-
-    #[test]
-    fn the_pool_weight_is_read_off_the_pool_statistics() {
-        let answer: PoolStatsAnswer = serde_json::from_str(
-            r#"{"status":"OK","untrusted":false,"pool_stats":{"bytes_total":412345,
-                "bytes_min":1500,"bytes_max":40000,"bytes_med":2200,"fee_total":91000000,
-                "oldest":1700000000,"txs_total":120,"num_failing":0,"num_10m":3,
-                "num_not_relayed":0,"histo_98pc":0,"histo":[{"txs":3,"bytes":6000}],
-                "num_double_spends":0}}"#,
-        )
-        .expect("the fixture parses");
-        assert_eq!(answer.status, "OK");
-        assert_eq!(answer.pool_stats.bytes_total, 412_345);
-    }
-
-    #[test]
-    fn a_quote_above_the_ceiling_a_zero_rate_a_short_table_or_a_failed_status_is_refused() {
-        let cases = [
-            r#"{"status":"OK","fees":[1,2,999999999999,4],"fee":1,"quantization_mask":1}"#,
-            r#"{"status":"OK","fees":[0,2,3,4],"fee":1,"quantization_mask":1}"#,
-            r#"{"status":"OK","fees":[1,2],"fee":1,"quantization_mask":1}"#,
-            r#"{"status":"Failed","fee":1,"quantization_mask":1}"#,
-        ];
-        let seen: Vec<MoneroError> = cases
-            .into_iter()
-            .map(|case| {
-                estimate(case).ladder(&label()).expect_err("every one of these is unusable")
-            })
-            .collect();
-        assert!(matches!(seen[0], MoneroError::FeeCeiling { .. }), "{seen:?}");
-        for rest in &seen[1..] {
-            assert!(matches!(rest, MoneroError::Answer { .. }), "{rest:?}");
-        }
     }
 }
