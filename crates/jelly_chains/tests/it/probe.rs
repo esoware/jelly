@@ -1,5 +1,5 @@
-//! Electrum and websocket probes need TLS or a websocket handshake, so `jelly_electrum` and
-//! the chain crates test them.
+//! Electrum and websocket probes need TLS or a websocket handshake, so `jelly_electrum`,
+//! `jelly_evm`, and `jelly_solana` test them.
 
 use jelly_chains::probe;
 use jelly_core::{ChainId, Transport};
@@ -35,7 +35,7 @@ async fn a_bsc_node_answering_for_bsc_is_verified() {
 }
 
 #[tokio::test]
-async fn xrp_nodes_must_report_mainnet_and_cannot_omit_the_network_id() {
+async fn an_xrp_node_is_held_to_mainnets_network_id_and_cannot_omit_it() {
     let network = direct_network();
     let cases = [
         (r#"{"result":{"info":{"network_id":0}}}"#, ProbeReport::Verified { latency_ms: 0 }),
@@ -56,7 +56,7 @@ async fn xrp_nodes_must_report_mainnet_and_cannot_omit_the_network_id() {
 }
 
 #[tokio::test]
-async fn ton_nodes_must_match_both_mainnet_genesis_hashes() {
+async fn a_ton_node_is_held_to_both_mainnet_genesis_hashes() {
     let network = direct_network();
     let cases = [
         (
@@ -83,7 +83,7 @@ async fn ton_nodes_must_match_both_mainnet_genesis_hashes() {
 }
 
 #[tokio::test]
-async fn zcash_blockbook_endpoints_must_match_mainnet_and_its_genesis() {
+async fn a_zcash_blockbook_is_held_to_mainnet_and_its_genesis() {
     let network = direct_network();
     let mainnet = r#"{"blockbook":{"coin":"Zcash"},"backend":{"chain":"main"}}"#;
     let genesis =

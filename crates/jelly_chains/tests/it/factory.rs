@@ -55,8 +55,12 @@ impl Harness {
         self.factory.build(&self.request(chains)).await
     }
 
-    /// `load_overrides` replaces every chain's overrides, so all rows go in one call.
-    fn disable(&self, chains: &[ChainId], should_disable: impl Fn(Transport) -> bool) {
+    /// `load_overrides` replaces every chain's overrides, so a test loads all its rows at once.
+    fn disabled_defaults(
+        &self,
+        chains: &[ChainId],
+        should_disable: impl Fn(Transport) -> bool,
+    ) -> Vec<(ChainId, EndpointOverride)> {
         let registry = self.network.registry();
         let mut rows = Vec::new();
         for &chain in chains {
@@ -70,7 +74,7 @@ impl Harness {
                 }
             }
         }
-        registry.load_overrides(rows);
+        rows
     }
 }
 
@@ -147,7 +151,7 @@ async fn monero_is_the_only_chain_that_cannot_be_built_without_account_keys() {
 #[tokio::test]
 async fn a_chain_with_every_endpoint_disabled_is_skipped_for_having_no_endpoints() {
     let harness = Harness::new();
-    harness.disable(&ChainId::ALL, |_| true);
+    harness.network.registry().load_overrides(harness.disabled_defaults(&ChainId::ALL, |_| true));
     let set = harness.build(&ChainId::ALL).await;
 
     assert!(set.built().is_empty());
@@ -158,9 +162,10 @@ async fn a_chain_with_every_endpoint_disabled_is_skipped_for_having_no_endpoints
 async fn a_chain_keeps_its_adapter_when_only_its_optional_service_is_gone() {
     let harness = Harness::new();
     let chains = [ChainId::Bitcoin, ChainId::Litecoin, ChainId::Ethereum, ChainId::Bsc];
-    harness.disable(&chains, |transport| {
+    let rows = harness.disabled_defaults(&chains, |transport| {
         matches!(transport, Transport::FeeApi | Transport::HistoryApi)
     });
+    harness.network.registry().load_overrides(rows);
     let request =
         BuildRequest { api_keys: api_keys("test-key", ""), ..harness.request(&ChainId::ALL) };
 
@@ -302,19 +307,9 @@ async fn the_trongrid_key_reaches_no_other_tron_node() {
     let server = serve(vec![("200 OK", MAINNET_BLOCK_ZERO), ("200 OK", NOW_BLOCK)]).await;
 
     let harness = Harness::new();
-    let registry = harness.network.registry();
-    let mut rows: Vec<(ChainId, EndpointOverride)> = registry
-        .defaults(ChainId::Tron)
-        .unwrap()
-        .endpoints
-        .iter()
-        .map(|entry| {
-            let row = EndpointOverride { is_enabled: false, ..EndpointOverride::new(&entry.url) };
-            (ChainId::Tron, row)
-        })
-        .collect();
+    let mut rows = harness.disabled_defaults(&[ChainId::Tron], |_| true);
     rows.push((ChainId::Tron, EndpointOverride::new(server.url())));
-    registry.load_overrides(rows);
+    harness.network.registry().load_overrides(rows);
 
     let request = BuildRequest {
         api_keys: BTreeMap::from([(
