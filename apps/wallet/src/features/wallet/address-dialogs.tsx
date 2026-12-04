@@ -29,6 +29,7 @@ import {
     DialogHeader,
     DialogPopup,
     DialogTitle,
+    FormDialog,
 } from "@/ui/dialog.tsx"
 import type { DialogStateProps } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
@@ -40,7 +41,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Textarea } from "@/ui/textarea.tsx"
 import { DetailList, MonoWithCopy } from "@/widgets/copyable.tsx"
 import type { DetailRow } from "@/widgets/copyable.tsx"
-import { FormDialog, TypedConfirmDialog } from "@/widgets/dialogs.tsx"
+import { TypedConfirmDialog } from "@/widgets/dialogs.tsx"
 
 const ADDRESS_CHANGE_KEYS = [addressKeys.root, moneyKeys.root, txKeys.root]
 

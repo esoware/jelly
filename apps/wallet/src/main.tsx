@@ -12,7 +12,6 @@ import { describeFailure } from "@/lib/failure.ts"
 import { makeRouter } from "@/router.tsx"
 import { startSession } from "@/session.ts"
 import { BootFailed } from "@/shell/shell.tsx"
-import { toastManager } from "@/store.ts"
 import { ToastProvider } from "@/ui/toast.tsx"
 import { TooltipProvider } from "@/ui/tooltip.tsx"
 
@@ -82,7 +81,7 @@ function Providers({ children }: ProvidersProps) {
         <StrictMode>
             <QueryClientProvider client={queryClient}>
                 <TooltipProvider>
-                    <ToastProvider toastManager={toastManager}>{children}</ToastProvider>
+                    <ToastProvider>{children}</ToastProvider>
                 </TooltipProvider>
             </QueryClientProvider>
         </StrictMode>

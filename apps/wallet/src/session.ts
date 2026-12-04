@@ -18,12 +18,12 @@ import { txKeys, txPageQuery, txQueries } from "@/query/tx.ts"
 import { ensureLockState, walletKeys, walletQueries } from "@/query/wallet.ts"
 import {
     currentPrices,
-    notify,
     recordStartupStatus,
     resetPrices,
     setPriceHistory,
     setPrices,
 } from "@/store.ts"
+import { notify } from "@/ui/toast.tsx"
 
 async function prefetchSession(client: QueryClient): Promise<void> {
     void Promise.allSettled([

@@ -1,5 +1,5 @@
 import { useState } from "react"
-import type { ComponentProps, ReactNode } from "react"
+import type { ReactNode } from "react"
 
 import type { WalletRecord } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
@@ -7,103 +7,12 @@ import type { IpcError } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { walletKeys, walletQueries } from "@/query/wallet.ts"
-import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
-import {
-    Dialog,
-    DialogBody,
-    DialogClose,
-    DialogDescription,
-    DialogFooter,
-    DialogForm,
-    DialogHeader,
-    DialogPopup,
-    DialogTitle,
-} from "@/ui/dialog.tsx"
+import { FormDialog } from "@/ui/dialog.tsx"
 import type { DialogStateProps } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
 import { Input } from "@/ui/input.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
-
-interface FormDialogProps {
-    open: boolean
-    onOpenChange: (open: boolean) => void
-    onOpenChangeComplete?: ((open: boolean) => void) | undefined
-    title: string
-    description?: ReactNode | undefined
-    size?: ComponentProps<typeof DialogPopup>["size"]
-    submitLabel: string
-    isSubmitDisabled?: boolean | undefined
-    isDestructive?: boolean | undefined
-    isBusy: boolean
-    error?: string | null | undefined
-    onSubmit: () => void
-    children: ReactNode
-}
-
-export function FormDialog({
-    open,
-    onOpenChange,
-    onOpenChangeComplete,
-    title,
-    description,
-    size,
-    submitLabel,
-    isSubmitDisabled,
-    isDestructive = false,
-    isBusy,
-    error,
-    onSubmit,
-    children,
-}: FormDialogProps) {
-    return (
-        <Dialog
-            open={open}
-            disablePointerDismissal={isDestructive}
-            isLocked={isBusy}
-            onOpenChange={onOpenChange}
-            onOpenChangeComplete={onOpenChangeComplete}
-        >
-            <DialogPopup size={size} hasCloseButton={!isBusy && !isDestructive}>
-                <DialogForm
-                    onSubmit={() => {
-                        if (!isBusy && isSubmitDisabled !== true) {
-                            onSubmit()
-                        }
-                    }}
-                >
-                    <DialogHeader>
-                        <DialogTitle>{title}</DialogTitle>
-                        {description === undefined ? null : (
-                            <DialogDescription>{description}</DialogDescription>
-                        )}
-                    </DialogHeader>
-                    <DialogBody>
-                        {children}
-                        {error === undefined || error === null ? null : (
-                            <Callout tone="danger" heading="Could not complete the request">
-                                {error}
-                            </Callout>
-                        )}
-                    </DialogBody>
-                    <DialogFooter>
-                        <DialogClose render={<Button variant="secondary" disabled={isBusy} />}>
-                            Cancel
-                        </DialogClose>
-                        <Button
-                            type="submit"
-                            variant={isDestructive ? "danger" : "primary"}
-                            isLoading={isBusy}
-                            disabled={isSubmitDisabled}
-                        >
-                            {submitLabel}
-                        </Button>
-                    </DialogFooter>
-                </DialogForm>
-            </DialogPopup>
-        </Dialog>
-    )
-}
 
 interface TypedConfirmDialogProps extends DialogStateProps {
     title: string

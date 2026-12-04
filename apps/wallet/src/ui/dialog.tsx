@@ -3,6 +3,7 @@ import { createContext, use, useEffect, useLayoutEffect, useRef, useState } from
 import type { ComponentProps, ReactElement, ReactNode, RefObject, TransitionEvent } from "react"
 
 import { Button } from "@/ui/button.tsx"
+import { Callout } from "@/ui/callout.tsx"
 import { frost } from "@/ui/frost.ts"
 import { Icon } from "@/ui/icon.tsx"
 import { keepCenteredOnDevicePixels } from "@/ui/pixels.ts"
@@ -321,5 +322,85 @@ export function DialogDescription({ render, children }: DialogDescriptionProps) 
         <BaseDialog.Description className="text-body text-fg-muted" render={render}>
             {children}
         </BaseDialog.Description>
+    )
+}
+
+interface FormDialogProps {
+    open: boolean
+    onOpenChange: (open: boolean) => void
+    onOpenChangeComplete?: ((open: boolean) => void) | undefined
+    title: string
+    description?: ReactNode | undefined
+    size?: DialogPopupProps["size"]
+    submitLabel: string
+    isSubmitDisabled?: boolean | undefined
+    isDestructive?: boolean | undefined
+    isBusy: boolean
+    error?: string | null | undefined
+    onSubmit: () => void
+    children: ReactNode
+}
+
+export function FormDialog({
+    open,
+    onOpenChange,
+    onOpenChangeComplete,
+    title,
+    description,
+    size,
+    submitLabel,
+    isSubmitDisabled,
+    isDestructive = false,
+    isBusy,
+    error,
+    onSubmit,
+    children,
+}: FormDialogProps) {
+    return (
+        <Dialog
+            open={open}
+            disablePointerDismissal={isDestructive}
+            isLocked={isBusy}
+            onOpenChange={onOpenChange}
+            onOpenChangeComplete={onOpenChangeComplete}
+        >
+            <DialogPopup size={size} hasCloseButton={!isBusy && !isDestructive}>
+                <DialogForm
+                    onSubmit={() => {
+                        if (!isBusy && isSubmitDisabled !== true) {
+                            onSubmit()
+                        }
+                    }}
+                >
+                    <DialogHeader>
+                        <DialogTitle>{title}</DialogTitle>
+                        {description === undefined ? null : (
+                            <DialogDescription>{description}</DialogDescription>
+                        )}
+                    </DialogHeader>
+                    <DialogBody>
+                        {children}
+                        {error === undefined || error === null ? null : (
+                            <Callout tone="danger" heading="Could not complete the request">
+                                {error}
+                            </Callout>
+                        )}
+                    </DialogBody>
+                    <DialogFooter>
+                        <DialogClose render={<Button variant="secondary" disabled={isBusy} />}>
+                            Cancel
+                        </DialogClose>
+                        <Button
+                            type="submit"
+                            variant={isDestructive ? "danger" : "primary"}
+                            isLoading={isBusy}
+                            disabled={isSubmitDisabled}
+                        >
+                            {submitLabel}
+                        </Button>
+                    </DialogFooter>
+                </DialogForm>
+            </DialogPopup>
+        </Dialog>
     )
 }

@@ -119,9 +119,8 @@ export function SecretRevealDialog({
             setSecret(value)
         } catch (error) {
             setErrorMessage(describeFailure(error))
-        } finally {
-            setIsBusy(false)
         }
+        setIsBusy(false)
     }
 
     const words = secret === null || isWordGrid !== true ? [] : phraseWords(secret)

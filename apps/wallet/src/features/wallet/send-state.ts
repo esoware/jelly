@@ -21,7 +21,7 @@ import type { Parsed } from "@/lib/format.ts"
 import { moneyKeys } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { txKeys } from "@/query/tx.ts"
-import { notify } from "@/store.ts"
+import { notify } from "@/ui/toast.tsx"
 
 const HEX_BODY = /^[0-9a-fA-F]*$/u
 

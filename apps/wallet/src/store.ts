@@ -1,4 +1,3 @@
-import { Toast } from "@base-ui/react/toast"
 import { useRef, useSyncExternalStore } from "react"
 
 import type {
@@ -81,26 +80,6 @@ function useSignalSelector<T, S>(signal: Signal<T>, select: (value: T) => S): S 
     }
 
     return useSyncExternalStore(signal.subscribe, read, read)
-}
-
-export const toastManager = Toast.createToastManager()
-
-const SUCCESS_TIMEOUT_MS = 4000
-const WARNING_TIMEOUT_MS = 6000
-const FAILURE_TIMEOUT_MS = 8000
-
-export const notify = {
-    success: (title: string, description?: string): void => {
-        toastManager.add({ title, description, type: "success", timeout: SUCCESS_TIMEOUT_MS })
-    },
-
-    warning: (title: string, description?: string): void => {
-        toastManager.add({ title, description, type: "warning", timeout: WARNING_TIMEOUT_MS })
-    },
-
-    failure: (title: string, description: string): void => {
-        toastManager.add({ title, description, type: "error", timeout: FAILURE_TIMEOUT_MS })
-    },
 }
 
 const startupState = createSignal<StartupStatus | null>(null)
