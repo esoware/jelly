@@ -75,12 +75,12 @@ pub(crate) fn spawn_pumps(handle: &AppHandle, services: &Services) {
         return;
     };
 
-    services.spawn(wallet_events(handle.clone(), engine.subscribe()));
-    services.spawn(bridge(handle.clone(), engine.lock_state(), LockChanged));
-    services.spawn(bridge(handle.clone(), services.prices().subscribe(), |book| {
+    services.spawn(wallet_event_pump(handle.clone(), engine.subscribe()));
+    services.spawn(watch_pump(handle.clone(), engine.lock_state(), LockChanged));
+    services.spawn(watch_pump(handle.clone(), services.prices().subscribe(), |book| {
         PricesChanged(book.snapshot())
     }));
-    services.spawn(bridge(
+    services.spawn(watch_pump(
         handle.clone(),
         services.price_history().subscribe(),
         PriceHistoryChanged,
@@ -88,7 +88,7 @@ pub(crate) fn spawn_pumps(handle: &AppHandle, services: &Services) {
 }
 
 /// Sends empty values too, so the frontend clears stale state.
-async fn bridge<T, E>(
+async fn watch_pump<T, E>(
     handle: AppHandle,
     mut values: watch::Receiver<T>,
     wrap: impl Fn(T) -> E + Send,
@@ -107,7 +107,7 @@ async fn bridge<T, E>(
 
 /// Falling behind loses refresh hints instead of blocking sync, and the store stays
 /// authoritative.
-async fn wallet_events(handle: AppHandle, mut events: broadcast::Receiver<WalletEvent>) {
+async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<WalletEvent>) {
     loop {
         match events.recv().await {
             Ok(WalletEvent::BalanceChanged(_)) => emit(&handle, &BalanceChanged),

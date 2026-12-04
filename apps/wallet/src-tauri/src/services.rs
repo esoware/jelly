@@ -3,11 +3,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use jelly_chains::AdapterFactory;
-use jelly_core::{AdapterBuilder, AssetId, Clock, CoreError, FiatCurrency, ProxySetting};
+use jelly_core::{
+    AdapterBuilder, AssetId, Clock, CoreError, EndpointHealthRecord, FiatCurrency, ProxySetting,
+};
 use jelly_engine::{
     DatabaseRebuilt, EngineConfig, EngineDeps, StartFailure, Started, StartupError, WalletEngine,
 };
-use jelly_net::{NetError, Network};
+use jelly_net::{EndpointRegistry, NetError, Network};
 use jelly_prices::{
     CandleInterval, Fetch, PriceChart, PriceCharts, PriceFeed, PriceFeedConfig, PriceHistoryFeed,
 };
@@ -18,7 +20,6 @@ use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::endpoints::{load_endpoint_overrides, restore_endpoint_health};
 use crate::error::IpcError;
 
 const TARGET: &str = "jelly::app::services";
@@ -76,8 +77,8 @@ impl Services {
         let clock = Arc::clone(&deps.clock);
         let adapters = Arc::new(AdapterFactory::new());
         // A platform credential store can block.
-        let probe = Arc::clone(&deps.keystore);
-        spawn_blocking(move || probe.check_available())
+        let keystore = Arc::clone(&deps.keystore);
+        spawn_blocking(move || keystore.check_available())
             .await
             .map_err(|source| StartupError::Failed {
                 context: "checking the credential store",
@@ -109,7 +110,10 @@ impl Services {
             adapters.attach(Arc::clone(&network));
 
             load_endpoint_overrides(&engine, network.registry()).await.map_err(unreadable)?;
-            restore_endpoint_health(&engine, network.health()).await.map_err(unreadable)?;
+            let health_records = engine.list_endpoint_health().await.map_err(unreadable)?;
+            for EndpointHealthRecord { chain, url, health } in health_records {
+                network.health().restore(chain, url, health);
+            }
             Ok::<_, StartupError>((settings, network))
         }
         .await;
@@ -155,7 +159,7 @@ impl Services {
     }
 
     pub fn engine(&self) -> Result<WalletEngine, IpcError> {
-        self.engine.lock().clone().ok_or_else(|| IpcError::internal("Jelly is shutting down."))
+        self.engine.lock().clone().ok_or_else(IpcError::shutting_down)
     }
 
     pub fn network(&self) -> &Network {
@@ -234,6 +238,41 @@ impl Services {
             tracing::warn!(target: TARGET, %error, "shutdown didn't complete");
         }
     }
+}
+
+/// Deletes a stored row the registry can't parse, since the endpoint list can't show it for
+/// the user to delete.
+async fn load_endpoint_overrides(
+    engine: &WalletEngine,
+    registry: &EndpointRegistry,
+) -> Result<(), CoreError> {
+    let mut overrides = Vec::new();
+    for (chain, endpoint) in engine.list_endpoints().await? {
+        let Err(validation) = registry.parse_stored(chain, &endpoint.url) else {
+            overrides.push((chain, endpoint));
+            continue;
+        };
+        let transport = jelly_chains::chains().spec(chain).transport_for(&endpoint.url);
+        match engine.delete_endpoint(chain, endpoint.url).await {
+            Ok(()) => tracing::warn!(
+                target: TARGET,
+                chain = chain.as_str(),
+                transport = transport.as_str(),
+                %validation,
+                "an unusable stored endpoint was deleted"
+            ),
+            Err(error) => tracing::warn!(
+                target: TARGET,
+                chain = chain.as_str(),
+                transport = transport.as_str(),
+                %validation,
+                %error,
+                "an unusable stored endpoint couldn't be deleted"
+            ),
+        }
+    }
+    registry.load_overrides(overrides);
+    Ok(())
 }
 
 fn unreadable(source: CoreError) -> StartupError {
