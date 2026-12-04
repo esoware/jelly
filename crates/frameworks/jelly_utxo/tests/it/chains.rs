@@ -5,10 +5,13 @@ use bitcoin::consensus::deserialize;
 use bitcoin::constants::genesis_block;
 use bitcoin::hashes::Hash as _;
 use bitcoin::{BlockHash, CompactTarget, Network, Sequence, TxMerkleNode, Weight};
-use jelly_core::{Amount, ChainId, CustomFee, FeeRate, ScriptKind, TxWarningKind};
+use jelly_core::{
+    Amount, ChainId, CustomFee, FeeRate, KeyKind, ScriptKind, Transport, TxWarningKind,
+};
+use jelly_keypair::PathTemplate;
 use jelly_utxo::{
     BumpMethod, DustRule, FeeMarket, Replacement, UtxoError, UtxoParams,
-    test_util::{auction, kwu},
+    test_util::{self, auction, kwu},
 };
 
 use crate::common::{
@@ -157,6 +160,54 @@ fn each_table_has_segwit_exactly_when_its_metadata_says_so() {
         assert_eq!(params.script_kinds, metadata.script_kinds, "{}", params.chain);
         assert_eq!(Some(params.fee_rate_unit), metadata.fee_rate_unit, "{}", params.chain);
         assert_eq!(params.codec.chain(), params.chain);
+    }
+}
+
+#[test]
+fn each_spec_asks_for_only_the_keys_and_transports_the_framework_serves() {
+    for params in TABLES {
+        let metadata = spec(&params);
+        assert_eq!(metadata.chain, params.chain);
+        assert_eq!(metadata.key_kind, KeyKind::Secp256k1, "{}", params.chain);
+        assert_eq!(metadata.primary_transport, Transport::ElectrumSsl, "{}", params.chain);
+        assert_eq!(
+            metadata.transports.first(),
+            Some(&metadata.primary_transport),
+            "{}",
+            params.chain
+        );
+        assert!(!metadata.has_subaddresses && !metadata.needs_account_key, "{}", params.chain);
+    }
+}
+
+#[test]
+fn each_default_path_derives_the_default_flavor_at_the_chains_coin_type() {
+    for params in TABLES {
+        let metadata = spec(&params);
+        let default_script = metadata.default_script.unwrap();
+        assert!(metadata.script_kinds.contains(&default_script), "{}", params.chain);
+        assert_eq!(
+            PathTemplate::parse(metadata.default_path).path_at(0).unwrap(),
+            PathTemplate::bip44(default_script.purpose().unwrap(), metadata.slip44)
+                .path_at(0)
+                .unwrap(),
+            "{}",
+            params.chain
+        );
+    }
+}
+
+#[test]
+fn each_table_matches_its_copy_in_test_util() {
+    // The copy can't hold the `CashAddr` codec, which lives in the chain crate.
+    let bitcoin_cash = UtxoParams { codec: BITCOIN_CASH.codec, ..test_util::BITCOIN_CASH };
+    for (table, copy) in [
+        (BITCOIN, test_util::BITCOIN),
+        (LITECOIN, test_util::LITECOIN),
+        (BITCOIN_CASH, bitcoin_cash),
+        (DOGECOIN, test_util::DOGECOIN),
+    ] {
+        assert_eq!(format!("{table:?}"), format!("{copy:?}"), "{}", table.chain);
     }
 }
 

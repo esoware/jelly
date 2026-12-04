@@ -1,8 +1,8 @@
 //! The four tables copy the chain crates' own, since this crate's unit tests can't name
 //! a chain crate.
 //!
-//! Each chain crate's tests check its copy. Bitcoin Cash's copy reads only legacy
-//! addresses, because `CashAddr` lives in its chain crate.
+//! The integration tests check each copy against its chain crate's table. Bitcoin Cash's
+//! copy reads only legacy addresses, because `CashAddr` lives in its chain crate.
 
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::serialize;

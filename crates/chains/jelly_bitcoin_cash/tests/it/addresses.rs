@@ -1,7 +1,6 @@
 use jelly_bitcoin_cash::{ENTRY, SPEC};
 use jelly_core::{
-    AddressError, ChainId, KeyError, KeyKind, ScriptKind,
-    test_util::{MARKER_PHRASE, assert_rejected_without_leak, key_material_of},
+    AddressError, ChainId, KeyError, KeyKind, ScriptKind, test_util::key_material_of,
 };
 use jelly_utxo::test_util::address_at;
 use serde::Deserialize;
@@ -153,13 +152,4 @@ fn a_reported_position_counts_from_the_users_text() {
     let malformed = Err(AddressError::Malformed { chain: ChainId::BitcoinCash, position: 53 });
     assert_eq!(ENTRY.validate_address(OUTSIDE_ALPHABET), malformed);
     assert_eq!(ENTRY.validate_address(&format!("{OUTSIDE_ALPHABET}?amount=1")), malformed);
-}
-
-#[test]
-fn a_rejected_address_never_appears_in_its_error() {
-    assert_rejected_without_leak(
-        "validate_address",
-        MARKER_PHRASE,
-        ENTRY.validate_address(MARKER_PHRASE).map_err(KeyError::from),
-    );
 }

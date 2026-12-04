@@ -11,7 +11,7 @@ async fn the_shipped_endpoints_build_an_adapter_with_the_specs_fee_bump() {
 }
 
 #[tokio::test]
-async fn a_chain_without_an_electrum_endpoint_returns_no_endpoints_for_its_transport() {
+async fn a_chain_without_an_electrum_server_does_not_build() {
     let network = direct_network(&[ENTRY]);
     let registry = network.registry();
     let servers = registry.enabled(ChainId::Dogecoin, Transport::ElectrumSsl).unwrap();
