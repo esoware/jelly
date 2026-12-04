@@ -55,12 +55,12 @@ pub struct PriceHistory {
 }
 
 #[derive(Debug, Clone)]
-pub struct PriceHistoryFeed {
+pub(crate) struct PriceHistoryFeed {
     history: watch::Sender<PriceHistory>,
 }
 
 impl PriceHistoryFeed {
-    pub fn new(
+    pub(crate) fn new(
         config: &PriceFeedConfig,
         fetch: Arc<dyn Fetch>,
         clock: Arc<dyn Clock>,
@@ -75,17 +75,17 @@ impl PriceHistoryFeed {
         (feed, loader)
     }
 
-    pub fn snapshot(&self) -> PriceHistory {
+    pub(crate) fn snapshot(&self) -> PriceHistory {
         self.history.borrow().clone()
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<PriceHistory> {
+    pub(crate) fn subscribe(&self) -> watch::Receiver<PriceHistory> {
         self.history.subscribe()
     }
 }
 
 #[derive(Debug)]
-pub struct PriceHistoryLoader {
+pub(crate) struct PriceHistoryLoader {
     feed: PriceHistoryFeed,
     requests: Vec<CandleRequest>,
     fetch: Arc<dyn Fetch>,
@@ -93,7 +93,7 @@ pub struct PriceHistoryLoader {
 }
 
 impl PriceHistoryLoader {
-    pub async fn run(self, mut enabled: watch::Receiver<bool>) {
+    pub(crate) async fn run(self, mut enabled: watch::Receiver<bool>) {
         loop {
             if !wait_until_enabled(&mut enabled).await {
                 return;

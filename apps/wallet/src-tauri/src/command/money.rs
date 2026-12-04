@@ -36,7 +36,7 @@ pub(crate) async fn list_prices(state: State<'_, AppState>) -> Result<PriceSnaps
 pub(crate) async fn list_price_history(
     state: State<'_, AppState>,
 ) -> Result<PriceHistory, IpcError> {
-    with_services(&state, async move |services| Ok(services.price_history().snapshot())).await
+    with_services(&state, async move |services| Ok(services.prices().history())).await
 }
 
 /// Fetched on first request and reused while fresh. Fails while prices are off.
@@ -47,5 +47,8 @@ pub(crate) async fn get_price_chart(
     asset: AssetId,
     interval: CandleInterval,
 ) -> Result<PriceChart, IpcError> {
-    with_services(&state, async move |services| services.price_chart(asset, interval).await).await
+    with_services(&state, async move |services| {
+        services.prices().chart(asset, interval).await.ok_or_else(IpcError::prices_unavailable)
+    })
+    .await
 }

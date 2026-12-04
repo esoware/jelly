@@ -82,7 +82,7 @@ pub(crate) fn spawn_pumps(handle: &AppHandle, services: &Services) {
     }));
     services.spawn(watch_pump(
         handle.clone(),
-        services.price_history().subscribe(),
+        services.prices().subscribe_history(),
         PriceHistoryChanged,
     ));
 }

@@ -4,18 +4,19 @@ use std::sync::Arc;
 
 use jelly_chains::AdapterFactory;
 use jelly_core::{
-    AdapterBuilder, AssetId, Clock, CoreError, EndpointHealthRecord, FiatCurrency, ProxySetting,
+    AdapterBuilder, ChainError, ChainId, Clock, CoreError, EndpointHealthRecord, ErrorCode,
+    FiatCurrency, ProxySetting,
 };
 use jelly_engine::{
     DatabaseRebuilt, EngineConfig, EngineDeps, StartFailure, Started, StartupError, WalletEngine,
 };
-use jelly_net::{EndpointRegistry, NetError, Network};
-use jelly_prices::{
-    CandleInterval, Fetch, PriceChart, PriceCharts, PriceFeed, PriceFeedConfig, PriceHistoryFeed,
+use jelly_net::{
+    Endpoint, EndpointRegistry, EndpointStatus, NetError, Network, PlaintextPolicy, ProbeReport,
 };
+use jelly_prices::{PriceFeedConfig, Prices};
 use jelly_vault::MasterKeyStore;
 use parking_lot::Mutex;
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -52,10 +53,7 @@ pub struct Services {
     /// Held from a reload's table read to its registry write, so a stale reload can't land
     /// after a newer one.
     endpoint_reload: AsyncMutex<()>,
-    prices: PriceFeed,
-    price_history: PriceHistoryFeed,
-    price_charts: PriceCharts,
-    price_feed_switch: watch::Sender<bool>,
+    prices: Prices,
     rebuilt: Option<DatabaseRebuilt>,
     tasks: TaskTracker,
     cancel: CancellationToken,
@@ -109,8 +107,11 @@ impl Services {
             .map_err(|source| StartupError::NetworkSettings { source: Box::new(source) })?;
             adapters.attach(Arc::clone(&network));
 
-            load_endpoint_overrides(&engine, network.registry()).await.map_err(unreadable)?;
-            let health_records = engine.list_endpoint_health().await.map_err(unreadable)?;
+            load_endpoint_overrides(&engine, network.registry())
+                .await
+                .map_err(unreadable_database)?;
+            let health_records =
+                engine.list_endpoint_health().await.map_err(unreadable_database)?;
             for EndpointHealthRecord { chain, url, health } in health_records {
                 network.health().restore(chain, url, health);
             }
@@ -129,12 +130,13 @@ impl Services {
             }
         };
 
-        let fetch: Arc<dyn Fetch> = Arc::<Network>::clone(&network);
-        let (price_history, history_loader) =
-            PriceHistoryFeed::new(&config.prices, Arc::clone(&fetch), Arc::clone(&clock));
-        let price_charts = PriceCharts::new(&config.prices, Arc::clone(&fetch), Arc::clone(&clock));
-        let (prices, poller) = PriceFeed::new(&config.prices, settings.fiat_currency, fetch, clock);
-        let (price_feed_switch, enabled) = watch::channel(settings.is_price_feed_enabled);
+        let (prices, price_loops) = Prices::new(
+            &config.prices,
+            settings.fiat_currency,
+            settings.is_price_feed_enabled,
+            Arc::<Network>::clone(&network),
+            clock,
+        );
 
         let services = Arc::new(Self {
             engine: Mutex::new(Some(engine)),
@@ -142,15 +144,13 @@ impl Services {
             proxy_write: AsyncMutex::new(()),
             endpoint_reload: AsyncMutex::new(()),
             prices,
-            price_history,
-            price_charts,
-            price_feed_switch,
             rebuilt,
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
         });
-        services.spawn(history_loader.run(enabled.clone()));
-        services.spawn(poller.run(enabled));
+        for price_loop in price_loops {
+            services.spawn(price_loop);
+        }
         Ok(services)
     }
 
@@ -162,35 +162,18 @@ impl Services {
         self.engine.lock().clone().ok_or_else(IpcError::shutting_down)
     }
 
+    #[cfg(feature = "test-util")]
     pub fn network(&self) -> &Network {
         &self.network
     }
 
-    pub const fn prices(&self) -> &PriceFeed {
+    pub const fn prices(&self) -> &Prices {
         &self.prices
-    }
-
-    pub(crate) const fn price_history(&self) -> &PriceHistoryFeed {
-        &self.price_history
-    }
-
-    pub(crate) async fn price_chart(
-        &self,
-        asset: AssetId,
-        interval: CandleInterval,
-    ) -> Result<PriceChart, IpcError> {
-        if !*self.price_feed_switch.borrow() {
-            return Err(IpcError::prices_unavailable());
-        }
-        self.price_charts.chart(asset, interval, self.prices.currency()).await.map_err(|error| {
-            tracing::warn!(target: TARGET, %error, "a price chart wasn't loaded");
-            IpcError::prices_unavailable()
-        })
     }
 
     pub(crate) async fn set_price_feed_enabled(&self, is_enabled: bool) -> Result<(), IpcError> {
         self.engine()?.set_price_feed_enabled(is_enabled).await?;
-        self.price_feed_switch.send_replace(is_enabled);
+        self.prices.set_enabled(is_enabled);
         Ok(())
     }
 
@@ -216,6 +199,79 @@ impl Services {
         load_endpoint_overrides(&engine, self.network.registry()).await?;
         engine.endpoints_changed();
         Ok(())
+    }
+
+    pub(crate) fn configured_endpoints(
+        &self,
+        chain: ChainId,
+    ) -> Result<Vec<EndpointStatus>, IpcError> {
+        self.network.registry().configured(chain).map_err(unreadable_registry)
+    }
+
+    pub(crate) async fn add_endpoint(
+        &self,
+        chain: ChainId,
+        url: &str,
+        plaintext: PlaintextPolicy,
+    ) -> Result<(), IpcError> {
+        let endpoint =
+            self.network.registry().resolve(chain, url, plaintext).map_err(url_failure)?;
+        let canonical_url = endpoint.url().to_owned();
+        let display = endpoint.input().to_owned();
+        self.engine()?.add_endpoint(chain, canonical_url, display).await?;
+        self.endpoints_changed().await
+    }
+
+    pub(crate) async fn delete_endpoint_override(
+        &self,
+        chain: ChainId,
+        url: &str,
+    ) -> Result<(), IpcError> {
+        let canonical_url = self.find_listed(chain, url)?.url().to_owned();
+        self.engine()?.delete_endpoint(chain, canonical_url).await?;
+        self.endpoints_changed().await
+    }
+
+    pub(crate) async fn set_endpoint_enabled(
+        &self,
+        chain: ChainId,
+        url: &str,
+        is_enabled: bool,
+    ) -> Result<(), IpcError> {
+        let canonical_url = self.find_listed(chain, url)?.url().to_owned();
+        self.engine()?.set_endpoint_enabled(chain, canonical_url, is_enabled).await?;
+        self.endpoints_changed().await
+    }
+
+    pub(crate) async fn set_endpoint_pinned(
+        &self,
+        chain: ChainId,
+        url: &str,
+        is_pinned: bool,
+    ) -> Result<(), IpcError> {
+        let canonical_url = self.find_listed(chain, url)?.url().to_owned();
+        self.engine()?.set_endpoint_pinned(chain, canonical_url, is_pinned).await?;
+        self.endpoints_changed().await
+    }
+
+    pub(crate) async fn probe_endpoint(
+        &self,
+        chain: ChainId,
+        url: &str,
+    ) -> Result<ProbeReport, IpcError> {
+        // The network outlives shutdown, so only the engine handle tells whether Jelly is
+        // shutting down.
+        self.engine()?;
+        let endpoint = self.find_listed(chain, url)?;
+        Ok(jelly_chains::probe(&self.network, &endpoint).await)
+    }
+
+    /// Refuses an unlisted URL, so a script in the page can't probe any host, or add one
+    /// through the enable and pin upserts and skip the checks in `add_endpoint`.
+    fn find_listed(&self, chain: ChainId, url: &str) -> Result<Endpoint, IpcError> {
+        self.network.registry().find(chain, url).map_err(unreadable_registry)?.ok_or_else(|| {
+            IpcError::new(ErrorCode::NotFound.into(), "That endpoint is not in the list.")
+        })
     }
 
     /// Shutdown drops the task at whatever await it's parked on.
@@ -275,11 +331,47 @@ async fn load_endpoint_overrides(
     Ok(())
 }
 
-fn unreadable(source: CoreError) -> StartupError {
+fn unreadable_database(source: CoreError) -> StartupError {
     StartupError::Failed { context: "reading the wallet database", source: Box::new(source) }
+}
+
+fn url_failure(error: NetError) -> IpcError {
+    if let NetError::InvalidUrl { reason } = error {
+        IpcError::invalid_input(reason.message())
+    } else {
+        unreadable_registry(error)
+    }
+}
+
+fn unreadable_registry(error: NetError) -> IpcError {
+    tracing::error!(target: TARGET, %error, "the endpoint registry couldn't be read");
+    IpcError::from(ChainError::from(error))
 }
 
 pub(crate) fn proxy_refused(error: &NetError) -> IpcError {
     tracing::warn!(target: TARGET, %error, "the outbound route was refused");
     IpcError::invalid_input("That proxy address cannot be used.")
+}
+
+#[cfg(test)]
+mod tests {
+    use jelly_net::UrlRejection;
+
+    use super::*;
+
+    #[test]
+    fn a_rejected_url_is_invalid_input_and_a_broken_list_is_internal() {
+        for reason in UrlRejection::ALL {
+            let refused = url_failure(NetError::InvalidUrl { reason });
+            assert_eq!(refused.code, ErrorCode::InvalidInput.into(), "{reason:?}");
+            assert_eq!(refused.message, reason.message(), "{reason:?}");
+        }
+
+        let broken = url_failure(NetError::Defaults {
+            chain: ChainId::Bitcoin,
+            detail: "expected an array at line 3",
+        });
+        assert_eq!(broken.code, ErrorCode::Internal.into());
+        assert!(!broken.message.contains("line 3"), "the parser's words reached the user");
+    }
 }

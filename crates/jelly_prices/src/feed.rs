@@ -15,12 +15,12 @@ use crate::switch::{wait_until_disabled, wait_until_enabled};
 const TARGET: &str = "jelly::prices::feed";
 
 #[derive(Debug, Clone)]
-pub struct PriceFeed {
+pub(crate) struct PriceFeed {
     book: watch::Sender<PriceBook>,
 }
 
 impl PriceFeed {
-    pub fn new(
+    pub(crate) fn new(
         config: &PriceFeedConfig,
         currency: FiatCurrency,
         fetch: Arc<dyn Fetch>,
@@ -40,19 +40,19 @@ impl PriceFeed {
         (feed, poller)
     }
 
-    pub fn snapshot(&self) -> PriceSnapshot {
+    pub(crate) fn snapshot(&self) -> PriceSnapshot {
         self.book.borrow().snapshot()
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<PriceBook> {
+    pub(crate) fn subscribe(&self) -> watch::Receiver<PriceBook> {
         self.book.subscribe()
     }
 
-    pub fn currency(&self) -> FiatCurrency {
+    pub(crate) fn currency(&self) -> FiatCurrency {
         self.book.borrow().currency()
     }
 
-    pub fn set_currency(&self, currency: FiatCurrency) {
+    pub(crate) fn set_currency(&self, currency: FiatCurrency) {
         self.book.send_if_modified(|book| book.set_currency(currency));
     }
 
@@ -113,7 +113,7 @@ impl PassReport {
 }
 
 #[derive(Debug)]
-pub struct PricePoller {
+pub(crate) struct PricePoller {
     feed: PriceFeed,
     request: Option<QuoteRequest>,
     fetch: Arc<dyn Fetch>,
@@ -123,7 +123,7 @@ pub struct PricePoller {
 }
 
 impl PricePoller {
-    pub async fn run(mut self, mut enabled: watch::Receiver<bool>) {
+    pub(crate) async fn run(mut self, mut enabled: watch::Receiver<bool>) {
         loop {
             if !*enabled.borrow_and_update() {
                 self.feed.clear();

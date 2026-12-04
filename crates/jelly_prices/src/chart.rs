@@ -25,7 +25,7 @@ pub struct PriceChart {
 type Slot = Arc<Mutex<Option<Held>>>;
 
 #[derive(Debug)]
-pub struct PriceCharts {
+pub(crate) struct PriceCharts {
     tickers: BTreeSet<Ticker>,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
@@ -39,11 +39,15 @@ struct Held {
 }
 
 impl PriceCharts {
-    pub fn new(config: &PriceFeedConfig, fetch: Arc<dyn Fetch>, clock: Arc<dyn Clock>) -> Self {
+    pub(crate) fn new(
+        config: &PriceFeedConfig,
+        fetch: Arc<dyn Fetch>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self { tickers: config.tickers.clone(), fetch, clock, slots: Mutex::default() }
     }
 
-    pub async fn chart(
+    pub(crate) async fn chart(
         &self,
         asset: AssetId,
         interval: CandleInterval,
