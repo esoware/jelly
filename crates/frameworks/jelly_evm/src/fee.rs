@@ -1,7 +1,6 @@
 use alloy::primitives::Bytes;
 use jelly_core::{FeeLevel, FeeSelection, TxRequest};
 
-use crate::config::EvmConfig;
 use crate::error::EvmError;
 use crate::params::EvmParams;
 use crate::rpc::FeeHistory;
@@ -177,6 +176,11 @@ const TRANSFER_GAS: u64 = 21_000;
 /// EIP-7825's per-transaction cap, live on Ethereum since Fusaka.
 const MAX_TX_GAS: u64 = 16_777_216;
 
+/// The estimate reflects state now, not at inclusion. An ERC-20 transfer to an address
+/// whose balance empties in between writes a fresh storage slot and costs about 20k more
+/// gas.
+const GAS_PADDING_PCT: u64 = 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GasLimit {
     limit: u64,
@@ -194,9 +198,9 @@ impl GasLimit {
     }
 
     /// A 21000 estimate is a plain transfer, which always uses exactly that.
-    pub(crate) fn estimated(estimate: u64, config: &EvmConfig) -> Result<Self, EvmError> {
+    pub(crate) fn estimated(estimate: u64) -> Result<Self, EvmError> {
         let gas = Self::new(estimate, GasSource::Estimated)?;
-        let padding_pct = if estimate <= TRANSFER_GAS { 0 } else { config.gas_padding_pct };
+        let padding_pct = if estimate <= TRANSFER_GAS { 0 } else { GAS_PADDING_PCT };
         let padded = estimate * (100 + padding_pct) / 100;
         Ok(Self { limit: padded.min(MAX_TX_GAS), ..gas })
     }
@@ -480,13 +484,12 @@ mod tests {
 
     #[test]
     fn a_gas_limit_is_padded_and_capped_at_the_eip_7825_ceiling() {
-        let config = EvmConfig::default();
-        let gas = GasLimit::estimated(65_000, &config).expect("a limit");
+        let gas = GasLimit::estimated(65_000).expect("a limit");
         assert_eq!(gas.limit(), 78_000);
         assert_eq!(gas.expected(), 65_000, "the fee to expect is priced on the estimate");
         assert_eq!(gas.source(), GasSource::Estimated);
 
-        let transfer = GasLimit::estimated(21_000, &config).expect("a limit");
+        let transfer = GasLimit::estimated(21_000).expect("a limit");
         assert_eq!(transfer.limit(), 21_000, "a transfer that runs no code is never padded");
         assert_eq!(transfer.expected(), 21_000);
 
@@ -496,18 +499,15 @@ mod tests {
             Err(EvmError::GasAboveCap { cap_gas, .. }) if cap_gas == MAX_TX_GAS
         ));
         for estimate in [MAX_TX_GAS - 1, MAX_TX_GAS] {
-            let capped = GasLimit::estimated(estimate, &config).expect("a valid estimate");
+            let capped = GasLimit::estimated(estimate).expect("a valid estimate");
             assert_eq!(capped.limit(), MAX_TX_GAS, "only the padding is capped");
             assert_eq!(capped.expected(), estimate);
         }
         assert!(matches!(
-            GasLimit::estimated(MAX_TX_GAS + 1, &config),
+            GasLimit::estimated(MAX_TX_GAS + 1),
             Err(EvmError::GasAboveCap { cap_gas, .. }) if cap_gas == MAX_TX_GAS
         ));
-        assert!(matches!(
-            GasLimit::estimated(u64::MAX, &config),
-            Err(EvmError::GasAboveCap { .. })
-        ));
+        assert!(matches!(GasLimit::estimated(u64::MAX), Err(EvmError::GasAboveCap { .. })));
     }
 
     #[test]

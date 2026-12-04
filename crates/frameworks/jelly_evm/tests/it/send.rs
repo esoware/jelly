@@ -636,6 +636,18 @@ async fn a_recipient_that_is_not_an_address_is_refused_without_a_read() {
 }
 
 #[tokio::test]
+async fn an_unknown_sender_is_named_before_a_recipient_that_is_not_an_address() {
+    let harness = Harness::ethereum();
+    let error = build(&harness, &pinned("0x1234", ETHEREUM.native(), 1, GWEI, 1, 21_000))
+        .await
+        .expect_err("neither the sender nor the recipient is usable");
+    assert!(
+        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("no longer available in this wallet")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn an_op_stack_preview_names_the_l1_data_fee_and_counts_it_in_both_fees() {
     let harness = Harness::new(common::Setup::on(BASE));
     harness.watch(&[watched(7, ChainId::Base, OWNER)]).await.unwrap();

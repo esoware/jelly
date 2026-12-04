@@ -2,9 +2,10 @@ use alloy::primitives::{Address, B256, Bytes, keccak256};
 use jelly_core::{Amount, AssetId, ChainId};
 
 use crate::fee::FeePair;
-use crate::ledger::{Envelope, Ledger, Tracked};
+use crate::ledger::{Ledger, Tracked};
 use crate::params::EvmParams;
 use crate::payload::Intent;
+use crate::sign::Envelope;
 use crate::token::TokenTable;
 use crate::watched::Watched;
 

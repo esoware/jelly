@@ -96,6 +96,14 @@ impl FakeHistory {
         }
         Ok(())
     }
+
+    fn page<T>(&self, rows: Vec<T>) -> HistoryPage<T> {
+        if self.is_truncated.load(Ordering::SeqCst) {
+            HistoryPage::truncated(rows)
+        } else {
+            HistoryPage::complete(rows)
+        }
+    }
 }
 
 #[async_trait]
@@ -106,7 +114,7 @@ impl HistoryApi for FakeHistory {
         start_block: u64,
     ) -> Result<HistoryPage<NativeRow>, EvmError> {
         self.read(address, start_block)?;
-        Ok(HistoryPage::of(self.native.lock().clone(), self.is_truncated.load(Ordering::SeqCst)))
+        Ok(self.page(self.native.lock().clone()))
     }
 
     async fn tokens(
@@ -115,7 +123,7 @@ impl HistoryApi for FakeHistory {
         start_block: u64,
     ) -> Result<HistoryPage<TokenRow>, EvmError> {
         self.read(address, start_block)?;
-        Ok(HistoryPage::of(self.tokens.lock().clone(), self.is_truncated.load(Ordering::SeqCst)))
+        Ok(self.page(self.tokens.lock().clone()))
     }
 
     async fn internal(
@@ -125,6 +133,6 @@ impl HistoryApi for FakeHistory {
     ) -> Result<HistoryPage<InternalRow>, EvmError> {
         self.internal_reads.lock().push((address, start_block));
         self.answer()?;
-        Ok(HistoryPage::of(self.internal.lock().clone(), false))
+        Ok(HistoryPage::complete(self.internal.lock().clone()))
     }
 }

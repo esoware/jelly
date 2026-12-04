@@ -6,7 +6,8 @@ use jelly_core::{AssetId, Clock, Deadline, TxRecord, WalletEvent};
 use super::balances::{Explained, Sheet};
 use super::{PassInputs, TARGET};
 use crate::cursor::{Frontier, ScanCursor, Window};
-use crate::error::{EvmError, HistoryRefusal};
+use crate::error::EvmError;
+use crate::etherscan::HistoryRefusal;
 use crate::history::{HistoryApi, HistoryPage, HistoryRow, InternalRow, NativeRow, TokenRow};
 use crate::record;
 use crate::watched::Watched;
@@ -90,7 +91,9 @@ pub(super) async fn indexed_history(
             let native = api.native(entry.owner, start).await?;
             let internal = api.internal(entry.owner, start).await?;
             let tokens = api.tokens(entry.owner, start).await?;
-            let records = records_of(inputs, entry, &native, &internal, &tokens, tip).await?;
+            let records =
+                records_of(inputs, entry, native.rows(), internal.rows(), tokens.rows(), tip)
+                    .await?;
             Ok::<_, EvmError>((native, internal, tokens, records))
         };
         let (native, internal, tokens, records) = match read.await {
@@ -162,19 +165,15 @@ const RECEIPT_BATCH: usize = 20;
 async fn records_of(
     inputs: &PassInputs<'_>,
     entry: &Watched,
-    native: &HistoryPage<NativeRow>,
-    internal: &HistoryPage<InternalRow>,
-    tokens: &HistoryPage<TokenRow>,
+    native: &[NativeRow],
+    internal: &[InternalRow],
+    tokens: &[TokenRow],
     tip: u64,
 ) -> Result<Vec<TxRecord>, EvmError> {
     let mut receipt_fee_wei = HashMap::new();
     if inputs.params.has_l1_data_fee {
-        let mut sent: Vec<B256> = native
-            .rows()
-            .iter()
-            .filter(|row| row.from == entry.owner)
-            .map(|row| row.hash)
-            .collect();
+        let mut sent: Vec<B256> =
+            native.iter().filter(|row| row.from == entry.owner).map(|row| row.hash).collect();
         sent.sort_unstable();
         sent.dedup();
         for batch in sent.chunks(RECEIPT_BATCH) {
@@ -186,7 +185,6 @@ async fn records_of(
             }
         }
     }
-    let (native, internal, tokens) = (native.rows(), internal.rows(), tokens.rows());
     let coin = inputs.params.native();
     let mut records = record::of_native(coin, entry, native, internal, &receipt_fee_wei, tip);
     records.extend(record::of_tokens(inputs.tokens, entry, tokens, native, &receipt_fee_wei, tip));
@@ -211,7 +209,7 @@ mod tests {
 
     #[test]
     fn a_complete_indexed_read_claims_only_what_the_service_has_surely_indexed() {
-        let empty = HistoryPage::<NativeRow>::of(Vec::new(), false);
+        let empty = HistoryPage::<NativeRow>::complete(Vec::new());
         assert_eq!(covered_to(&empty, 10, 90), 90, "short of the tip by the lag allowance");
         assert_eq!(covered_to(&empty, 95, 90), 95, "never behind where the read started");
 
@@ -226,10 +224,10 @@ mod tests {
             gas_price: Some(0),
             is_failed: false,
         };
-        let reaching = HistoryPage::of(vec![row.clone()], false);
+        let reaching = HistoryPage::complete(vec![row.clone()]);
         assert_eq!(covered_to(&reaching, 10, 90), 97, "a row proves the service got that far");
 
-        let truncated = HistoryPage::of(vec![row], true);
+        let truncated = HistoryPage::truncated(vec![row]);
         assert_eq!(covered_to(&truncated, 10, 90), 96, "a truncated read stops below its last row");
     }
 }

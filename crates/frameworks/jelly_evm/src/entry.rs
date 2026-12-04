@@ -1,5 +1,6 @@
 use std::fmt;
 
+use alloy::primitives::Address as EvmAddress;
 use jelly_core::{
     Address, AddressCodec, AddressError, ChainEntry, ChainSpec, ImportedKey, KeyError, KeyKind,
     KeyMaterial, PaymentUri, ScriptKind, SecretText, payment_uri,
@@ -7,7 +8,7 @@ use jelly_core::{
 use jelly_keypair::{Secp256k1Key, export_web3_key, import_web3_key, recognize_web3_key};
 use zeroize::Zeroizing;
 
-use crate::address::{EvmCodec, checksummed};
+use crate::address::EvmCodec;
 use crate::params::EvmParams;
 
 pub struct EvmEntry {
@@ -57,7 +58,7 @@ impl ChainEntry for EvmEntry {
         if key.kind() != KeyKind::Secp256k1 {
             return Err(KeyError::WrongKeyKind { chain });
         }
-        Ok(checksummed(Secp256k1Key::try_from(key)?.keccak_address()))
+        Ok(EvmAddress::from(Secp256k1Key::try_from(key)?.keccak_address()).to_checksum(None))
     }
 
     fn recognize_key(&self, input: &str) -> Option<&'static str> {

@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
-use crate::error::{EvmError, HistoryRefusal};
+use crate::error::EvmError;
 use crate::history::{HistoryApi, HistoryPage, InternalRow, NativeRow, TokenRow};
 use crate::params::EvmParams;
 
@@ -80,6 +80,21 @@ pub(crate) fn read_page<T: DeserializeOwned>(body: &str) -> Result<Page<T>, EvmE
         "{} {detail}",
         response.message
     ))))
+}
+
+/// A closed set instead of the service's text, so no third-party text is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum HistoryRefusal {
+    #[error("the api key was rejected")]
+    InvalidKey,
+    #[error("the api key's plan does not cover this network")]
+    ChainNotCovered,
+    #[error("the api key is over its rate limit")]
+    RateLimited,
+    #[error("the service refused the query")]
+    BadQuery,
+    #[error("the service reported a failure it did not explain")]
+    Unclassified,
 }
 
 impl HistoryRefusal {
@@ -176,7 +191,6 @@ impl EtherscanHistory {
         start_block: u64,
     ) -> Result<HistoryPage<T>, EvmError> {
         let mut rows: Vec<T> = Vec::new();
-        let mut is_truncated = false;
         let mut page = 1;
         loop {
             let body = self.fetch(action, address, start_block, page).await?;
@@ -184,15 +198,11 @@ impl EtherscanHistory {
             let step = page_step(found.served, page);
             rows.extend(found.rows);
             match step {
-                PageStep::Done => break,
-                PageStep::Truncated => {
-                    is_truncated = true;
-                    break;
-                }
+                PageStep::Done => return Ok(HistoryPage::complete(rows)),
+                PageStep::Truncated => return Ok(HistoryPage::truncated(rows)),
                 PageStep::More => page += 1,
             }
         }
-        Ok(HistoryPage::of(rows, is_truncated))
     }
 
     async fn fetch(
@@ -338,10 +348,10 @@ mod tests {
         assert!(failed.is_failed, "the service marks it with isError 1");
         assert_eq!(failed.block_number, 18_000_005);
 
-        let page = HistoryPage::of(rows, true);
+        let page = HistoryPage::truncated(rows);
         assert_eq!(page.highest_block(), Some(18_000_005), "the highest row the read returned");
         assert!(page.is_truncated());
-        assert_eq!(HistoryPage::<NativeRow>::of(Vec::new(), false).highest_block(), None);
+        assert_eq!(HistoryPage::<NativeRow>::complete(Vec::new()).highest_block(), None);
     }
 
     #[test]

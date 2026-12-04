@@ -7,6 +7,7 @@ use crate::error::EvmError;
 use crate::fee::FeePair;
 use crate::payload::Intent;
 use crate::rpc::{Landing, Receipt};
+use crate::sign::Envelope;
 
 const TARGET: &str = "jelly::evm::ledger";
 
@@ -20,12 +21,6 @@ pub(crate) enum State {
         envelope: Envelope,
         is_sent: bool,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Envelope {
-    pub(crate) txid: B256,
-    pub(crate) raw: Bytes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

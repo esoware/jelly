@@ -11,7 +11,7 @@ use crate::fee;
 use crate::method::Method;
 use crate::node::{Answered, EvmNode, RpcCall};
 use crate::rpc::{BlockTag, CallObject, FeeHistory, LogEntry, LogFilter, Receipt};
-use crate::token::TokenMeta;
+use crate::token::{TokenHolding, TokenMeta};
 use crate::units;
 
 const TARGET: &str = "jelly::evm::client";
@@ -81,7 +81,7 @@ pub(crate) struct Sighting {
 pub(crate) struct Preflight {
     pub(crate) nonce: u64,
     pub(crate) native_balance_wei: u128,
-    pub(crate) token_balance: Option<u128>,
+    pub(crate) token: Option<TokenHolding>,
     pub(crate) fees: Option<FeeHistory>,
 }
 
@@ -275,12 +275,12 @@ impl EvmClient {
         fee_history_blocks: Option<u64>,
     ) -> Result<Preflight, EvmError> {
         let native_read = BalanceRead::Native { owner };
-        let token_read = token.map(|token| BalanceRead::Token { owner, token });
+        let token_read = token.map(|token| (token, BalanceRead::Token { owner, token }));
         let mut calls = vec![
             RpcCall::new(Method::GetTransactionCount, &(owner, BlockTag::Pending)),
             native_read.call(),
         ];
-        if let Some(read) = token_read {
+        if let Some((_, read)) = token_read {
             calls.push(read.call());
         }
         if let Some(blocks) = fee_history_blocks {
@@ -292,11 +292,11 @@ impl EvmClient {
         let nonce: U256 = answered.decode_at(0, Method::GetTransactionCount)?;
         let native = native_read.decode(&answered, 1)?;
         let mut next = 2;
-        let token_balance = match token_read {
-            Some(read) => {
+        let holding = match token_read {
+            Some((token, read)) => {
                 let balance = read.decode(&answered, next)?;
                 next += 1;
-                Some(units::to_u128("token balance", balance)?)
+                Some(TokenHolding { token, balance: units::to_u128("token balance", balance)? })
             }
             None => None,
         };
@@ -305,7 +305,7 @@ impl EvmClient {
         Ok(Preflight {
             nonce: units::to_u64("nonce", nonce)?,
             native_balance_wei: units::to_u128("native balance", native)?,
-            token_balance,
+            token: holding,
             fees: history,
         })
     }
