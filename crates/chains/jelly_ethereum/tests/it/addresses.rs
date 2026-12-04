@@ -1,4 +1,4 @@
-use jelly_core::{AddressError, ChainId, KeyError, ScriptKind};
+use jelly_core::{AddressError, ChainId};
 use jelly_ethereum::{ENTRY, SPEC};
 use jelly_evm::test_util::PAYEE;
 use jelly_keypair::{
@@ -23,22 +23,6 @@ fn the_default_path_at_index_zero_derives_its_vector_address() {
     let suite = vectors();
     let row = suite.derived.iter().find(|row| row.path == first.as_str()).unwrap();
     assert_eq!(ENTRY.address(&key_at(first.as_str()), None).unwrap(), row.address);
-}
-
-#[test]
-fn an_address_has_no_script_type() {
-    let key = key_at(&vectors().secret_path);
-    assert!(matches!(
-        ENTRY.address(&key, Some(ScriptKind::P2wpkh)),
-        Err(KeyError::ScriptNotApplicable { chain: ChainId::Ethereum })
-    ));
-    let codec = ENTRY.codec();
-    assert_eq!(codec.chain(), ChainId::Ethereum);
-    assert_eq!(
-        codec.script_pubkey(PAYEE),
-        Err(AddressError::NoScript { chain: ChainId::Ethereum })
-    );
-    assert_eq!(codec.script_kind(PAYEE), None);
 }
 
 #[test]

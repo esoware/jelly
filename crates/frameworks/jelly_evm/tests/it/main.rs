@@ -11,5 +11,6 @@ mod network;
 mod pending;
 mod send;
 mod sign;
+mod spec;
 mod sync;
 mod watch;

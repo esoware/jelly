@@ -1,6 +1,5 @@
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use alloy::primitives::Address;
 use async_trait::async_trait;
@@ -13,6 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::error::EvmError;
 use crate::history::{HistoryApi, HistoryPage, InternalRow, NativeRow, TokenRow};
+use crate::node::REQUEST_TIMEOUT;
 use crate::params::EvmParams;
 
 const TARGET: &str = "jelly::evm::history";
@@ -148,7 +148,6 @@ pub struct EtherscanHistory {
     pool: Arc<Pool<HttpEndpoint>>,
     api_key: Option<SecretText>,
     chain_id: u64,
-    timeout: Duration,
 }
 
 /// The key is never printed.
@@ -176,12 +175,11 @@ impl EtherscanHistory {
             pool,
             api_key: Some(SecretText::new(api_key.to_owned())),
             chain_id: params.chain_id,
-            timeout: params.request_timeout,
         })
     }
 
     pub const fn keyless(pool: Arc<Pool<HttpEndpoint>>, params: &EvmParams) -> Self {
-        Self { pool, api_key: None, chain_id: params.chain_id, timeout: params.request_timeout }
+        Self { pool, api_key: None, chain_id: params.chain_id }
     }
 
     async fn paged<T: DeserializeOwned>(
@@ -222,7 +220,6 @@ impl EtherscanHistory {
             query.push_str("&apikey=");
             api_key.with_str(|key| query.push_str(key));
         }
-        let timeout = self.timeout;
         self.pool
             .call(action.as_str(), classify, move |endpoint| {
                 let query = query.clone();
@@ -231,7 +228,7 @@ impl EtherscanHistory {
                         .send_query(
                             "",
                             &query,
-                            HttpRequest::get(timeout).with_max_bytes(MAX_PAGE_BYTES),
+                            HttpRequest::get(REQUEST_TIMEOUT).with_max_bytes(MAX_PAGE_BYTES),
                         )
                         .await?
                         .into_body()

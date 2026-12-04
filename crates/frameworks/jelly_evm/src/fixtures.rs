@@ -25,7 +25,6 @@ const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
     let jelly_evm::EvmParams {
         chain,
         chain_id,
-        request_timeout,
         tokens,
         token_standard,
         block_millis,
@@ -43,7 +42,6 @@ const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
     EvmParams {
         chain,
         chain_id,
-        request_timeout,
         tokens,
         token_standard,
         block_millis,

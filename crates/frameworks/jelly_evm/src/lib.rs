@@ -25,6 +25,7 @@ mod rpc;
 mod send;
 mod sent_set;
 mod sign;
+mod spec;
 mod sync;
 #[cfg(feature = "test-util")]
 pub mod test_util;
@@ -43,4 +44,5 @@ pub use crate::history::{HistoryApi, HistoryPage, InternalRow, NativeRow, TokenR
 pub use crate::method::Method;
 pub use crate::node::{Answered, EvmNode, PooledNode, RpcCall};
 pub use crate::params::EvmParams;
+pub use crate::spec::{EvmSpec, chain_spec};
 pub use crate::wiring::{build, probe};
