@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use jelly_core::{
@@ -203,7 +204,7 @@ async fn a_refused_window_advances_no_cursor() {
 #[tokio::test]
 async fn a_dropped_window_keeps_critical_checkpoints_and_reservations() {
     let config = EngineConfig {
-        write_attempts: 1,
+        write_attempts: NonZeroU32::MIN,
         retry_delay: Duration::from_millis(10),
         event_flush: Duration::from_millis(10),
         ..test_util::config()
@@ -246,7 +247,7 @@ async fn a_dropped_window_keeps_critical_checkpoints_and_reservations() {
 #[tokio::test]
 async fn a_loss_on_another_chain_refuses_a_secret_cursor_until_its_scope_is_read_again() {
     let config = EngineConfig {
-        write_attempts: 1,
+        write_attempts: NonZeroU32::MIN,
         event_flush: Duration::from_millis(10),
         retry_delay: Duration::from_millis(10),
         ..test_util::config()

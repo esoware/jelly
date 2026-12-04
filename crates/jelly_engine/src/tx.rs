@@ -21,6 +21,8 @@ use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::tx";
 
+const SOURCES: &str = "fromAddressIds";
+
 impl WalletEngine {
     pub async fn quote_fees(&self, request: TxRequest) -> Result<FeeQuote, CoreError> {
         let (session, _sending) = self.begin_send().await?;
@@ -203,7 +205,7 @@ impl WalletEngine {
         let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         let signers = signers_of(&unsigned.preview, &rows)?;
         // These rows' keys sign the replacement, so verify them like a fresh send's.
-        let signers = derive::verify_rows(Arc::clone(session), signers).await?;
+        let signers = derive::verify_rows(session, signers).await?;
         self.hold(chain, signers, adapter, unsigned)
     }
 
@@ -247,7 +249,7 @@ impl WalletEngine {
         let weak = Arc::downgrade(&self.inner);
         let cancel = self.inner.cancel.clone();
         let delay = self.inner.config.retry_delay;
-        let attempts = self.inner.config.attempts() - 1;
+        let attempts = self.inner.config.write_attempts.get() - 1;
         self.inner.tasks.spawn(async move {
             for _ in 0..attempts {
                 tokio::select! {
@@ -306,7 +308,7 @@ impl WalletEngine {
         if !chain.is_utxo() && rows.len() != 1 {
             return Err(CoreError::invalid_input(SOURCES, "Choose one address to send from."));
         }
-        let rows = derive::verify_rows(Arc::clone(session), rows).await?;
+        let rows = derive::verify_rows(session, rows).await?;
         let spec = self.inner.table.spec(chain);
         if request.destination_tag.is_some() && !spec.has_destination_tags {
             return Err(CoreError::invalid_input(
@@ -351,8 +353,6 @@ impl WalletEngine {
         Err(CoreError::not_found("transaction", txid.value()))
     }
 }
-
-const SOURCES: &str = "fromAddressIds";
 
 /// An adapter that names an address the request didn't offer is refused, so it can't
 /// sign with a key the user didn't choose.

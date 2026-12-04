@@ -13,7 +13,6 @@ use tokio_util::sync::CancellationToken;
 use crate::chains::ChainSlot;
 use crate::derive;
 use crate::engine::Inner;
-use crate::error::blocking;
 use crate::session::Session;
 
 const TARGET: &str = "jelly::engine::sync";
@@ -90,7 +89,7 @@ impl ChainLoop {
         if rows.is_empty() {
             return Ok(());
         }
-        self.adapter.set_watch_set(&watch_set(Arc::clone(&session), rows).await?).await?;
+        self.adapter.set_watch_set(&watch_set(&session, rows).await?).await?;
 
         let sink = inner.events.sink();
         let deadline = inner.clock.deadline_in(inner.config.pass_budget);
@@ -116,32 +115,33 @@ impl ChainLoop {
     }
 }
 
-/// Each ed25519 row's public key costs a SLIP-10 derivation or a vault read, too much for
-/// a runtime worker.
+/// Each ed25519 row's public key costs a SLIP-10 derivation or a vault read.
 async fn watch_set(
-    session: Arc<Session>,
+    session: &Arc<Session>,
     rows: Vec<AddressRow>,
 ) -> Result<Vec<WatchedAddress>, CoreError> {
-    blocking(move || {
-        rows.into_iter()
-            .map(|row| {
-                let is_ed25519 = session.entry(row.chain).spec().key_kind == KeyKind::Ed25519Seed;
-                let pubkey = if is_ed25519 {
-                    let key = derive::resolve_key(&session, &row)?;
-                    Some(Ed25519Key::try_from(&key)?.public_bytes())
-                } else {
-                    None
-                };
-                Ok(WatchedAddress {
-                    id: row.id,
-                    address: Address::assume_canonical(row.chain, row.address),
-                    source: row.source,
-                    pubkey,
+    session
+        .derive(move |session| {
+            rows.into_iter()
+                .map(|row| {
+                    let is_ed25519 =
+                        session.entry(row.chain).spec().key_kind == KeyKind::Ed25519Seed;
+                    let pubkey = if is_ed25519 {
+                        let key = derive::resolve_key(session, &row)?;
+                        Some(Ed25519Key::try_from(&key)?.public_bytes())
+                    } else {
+                        None
+                    };
+                    Ok(WatchedAddress {
+                        id: row.id,
+                        address: Address::assume_canonical(row.chain, row.address),
+                        source: row.source,
+                        pubkey,
+                    })
                 })
-            })
-            .collect::<Result<_, CoreError>>()
-    })
-    .await
+                .collect::<Result<_, CoreError>>()
+        })
+        .await
 }
 
 /// Unchanged history would otherwise leave the interface's counts stale.

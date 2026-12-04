@@ -333,8 +333,8 @@ pub(crate) async fn run(
     config: EngineConfig,
     cancel: CancellationToken,
 ) {
-    let capacity = config.channel_capacity();
-    let attempts = config.attempts();
+    let capacity = config.event_capacity.get();
+    let attempts = config.write_attempts.get();
     let mut buffer: Vec<Inbound> = Vec::with_capacity(capacity);
     let mut carry = Carry::default();
     let mut failures: u32 = 0;
@@ -402,6 +402,7 @@ pub(crate) async fn run(
 
 #[cfg(test)]
 mod tests {
+    use std::num::{NonZeroU32, NonZeroUsize};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -677,9 +678,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let clock = Arc::new(BreakableClock::default());
         let config = EngineConfig {
-            event_capacity: 3,
+            event_capacity: NonZeroUsize::new(3).unwrap(),
             event_flush: Duration::from_millis(1),
-            write_attempts: u32::MAX,
+            write_attempts: NonZeroU32::MAX,
             retry_delay: Duration::from_millis(1),
             ..config()
         };

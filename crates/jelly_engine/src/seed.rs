@@ -156,21 +156,21 @@ pub(crate) fn passphrase_text(bytes: &[u8]) -> Result<Zeroizing<String>, CoreErr
 /// BIP-39 can't detect a wrong passphrase, since every passphrase yields a valid seed for
 /// a different wallet. The seed carries the passphrase, so a tag that verifies proves the
 /// same one was supplied.
-fn verifier_tag(seed: &Seed) -> Zeroizing<Vec<u8>> {
+fn verifier_mac(seed: &Seed) -> Hmac<Sha256> {
     let mut mac = seed
         .with_bytes(|bytes| Hmac::<Sha256>::new_from_slice(bytes))
         .expect("HMAC takes a key of any length");
     mac.update(VERIFIER_LABEL);
-    Zeroizing::new(mac.finalize().into_bytes().to_vec())
+    mac
+}
+
+fn verifier_tag(seed: &Seed) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(verifier_mac(seed).finalize().into_bytes().to_vec())
 }
 
 /// `verify_slice` compares in constant time.
 pub(crate) fn is_verifier_match(seed: &Seed, tag: &[u8]) -> bool {
-    let mut mac = seed
-        .with_bytes(|bytes| Hmac::<Sha256>::new_from_slice(bytes))
-        .expect("HMAC takes a key of any length");
-    mac.update(VERIFIER_LABEL);
-    mac.verify_slice(tag).is_ok()
+    verifier_mac(seed).verify_slice(tag).is_ok()
 }
 
 #[cfg(test)]

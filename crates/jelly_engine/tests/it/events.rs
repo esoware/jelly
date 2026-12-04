@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use jelly_core::{
@@ -258,7 +259,7 @@ async fn a_zcash_reorg_clears_the_orphaned_mined_position_from_history() {
 #[tokio::test]
 async fn a_full_sink_drops_and_counts() {
     let tiny = EngineConfig {
-        event_capacity: 1,
+        event_capacity: NonZeroUsize::MIN,
         event_flush: Duration::from_secs(30),
         ..test_util::config()
     };
