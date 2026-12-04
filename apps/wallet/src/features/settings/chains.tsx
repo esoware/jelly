@@ -1,10 +1,11 @@
 import { useState } from "react"
 
 import type { ChainId, WalletRecord } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { allChains, assetSymbol, chainName, nativeAsset } from "@/lib/chain.ts"
 import { MAX_U32, parseOptionalWhole } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
-import { chainCommands, chainKeys } from "@/query/chain.ts"
+import { chainKeys } from "@/query/chain.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { txKeys } from "@/query/tx.ts"
 import { patchWallet, useActiveWallet, walletKeys } from "@/query/wallet.ts"
@@ -36,7 +37,7 @@ function ChainRow({ chain, isEnabled, onEnabledChange }: ChainRowProps) {
             ? { isOk: false, error: "Enter at least one second." }
             : parsedDraft
     const savePoll = useIpcMutation<null, SavePollInterval>({
-        mutationFn: (variables) => chainCommands.setPollInterval(chain, variables.pollSecs),
+        mutationFn: (variables) => ipc.setPollInterval(chain, variables.pollSecs),
         successToast: (_data, variables) =>
             `${chainName(chain)} poll interval ${variables.pollSecs === null ? "reset" : "saved"}`,
         errorTitle: "Could not save the poll interval",
@@ -115,8 +116,7 @@ function RestoreHeightForm({ wallet }: RestoreHeightFormProps) {
     const parsed = parseOptionalWhole(value, Number.MAX_SAFE_INTEGER, "Enter a whole block height.")
 
     const save = useIpcMutation<null, SaveRestoreHeight>({
-        mutationFn: (variables) =>
-            chainCommands.setRestoreHeight(RESTORE_HEIGHT_CHAIN, variables.height),
+        mutationFn: (variables) => ipc.setRestoreHeight(RESTORE_HEIGHT_CHAIN, variables.height),
         invalidates: [walletKeys.root],
         optimistic: (client, variables) => {
             patchWallet(client, wallet?.id ?? null, (row) => {
@@ -195,7 +195,7 @@ export function ChainsView() {
     const { wallet } = useActiveWallet()
 
     const toggle = useIpcMutation<null, ChainToggle>({
-        mutationFn: (variables) => chainCommands.setEnabled(variables.chain, variables.isEnabled),
+        mutationFn: (variables) => ipc.setChainEnabled(variables.chain, variables.isEnabled),
         invalidates: [chainKeys.root, walletKeys.root, txKeys.root],
         optimistic: (client, variables) => {
             patchWallet(client, wallet?.id ?? null, (row) => {

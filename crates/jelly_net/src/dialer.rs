@@ -2,23 +2,28 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{ChainId, Clock, FailureKind, PinStore, ProxySetting};
-use rustls::pki_types::ServerName;
+use jelly_core::{ChainId, Clock, PinStore, ProxySetting};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 
 use crate::endpoint::Endpoint;
 use crate::error::{NetError, within};
 use crate::proxy;
-use crate::tls;
+use crate::tls::{self, PinnedTls};
 
 pub trait Socket: AsyncRead + AsyncWrite + Send + Unpin + fmt::Debug + 'static {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + fmt::Debug + 'static> Socket for T {}
 
 #[derive(Clone)]
+enum Trust {
+    CaValidated(TlsConnector),
+    Pinned(Arc<PinnedTls>),
+}
+
+#[derive(Clone)]
 pub struct Dialer {
-    connector: TlsConnector,
+    trust: Trust,
     proxy: Option<ProxySetting>,
     connect_timeout: Duration,
 }
@@ -40,16 +45,16 @@ impl Dialer {
         proxy: Option<ProxySetting>,
         connect_timeout: Duration,
     ) -> Result<Self, NetError> {
-        let config = tls::pinned_client_config(pins, clock, chain)?;
-        Ok(Self { connector: TlsConnector::from(config), proxy, connect_timeout })
+        let trust = Trust::Pinned(Arc::new(PinnedTls::new(pins, clock, chain)?));
+        Ok(Self { trust, proxy, connect_timeout })
     }
 
     pub(crate) fn ca_validated(
         proxy: Option<ProxySetting>,
         connect_timeout: Duration,
     ) -> Result<Self, NetError> {
-        let config = tls::ca_validated_client_config()?;
-        Ok(Self { connector: TlsConnector::from(config), proxy, connect_timeout })
+        let trust = Trust::CaValidated(TlsConnector::from(tls::ca_validated_client_config()?));
+        Ok(Self { trust, proxy, connect_timeout })
     }
 
     pub async fn connect(&self, endpoint: &Endpoint) -> Result<Box<dyn Socket>, NetError> {
@@ -59,18 +64,15 @@ impl Dialer {
     async fn open(&self, endpoint: &Endpoint) -> Result<Box<dyn Socket>, NetError> {
         let label = endpoint.label();
         let (host, port) = endpoint.host_port();
-        let tunnel = proxy::route_socket(self.proxy.as_ref(), label, host, port).await?;
+        let tunnel = proxy::route_socket(self.proxy.as_ref(), endpoint).await?;
         if endpoint.is_plaintext() {
             return Ok(tunnel);
         }
-        let name = ServerName::try_from(host.to_owned())
-            .map_err(|source| NetError::endpoint(label, FailureKind::Tls, source))?;
-        let stream = self
-            .connector
-            .connect(name, tunnel)
-            .await
-            .map_err(|source| NetError::endpoint(label, FailureKind::Tls, source))?;
-        Ok(Box::new(stream))
+        let connector = match &self.trust {
+            Trust::CaValidated(connector) => connector.clone(),
+            Trust::Pinned(pinned) => TlsConnector::from(pinned.client_config(port)),
+        };
+        Ok(Box::new(tls::handshake(&connector, label, host, tunnel).await?))
     }
 }
 

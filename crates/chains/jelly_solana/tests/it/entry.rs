@@ -251,8 +251,9 @@ fn the_vault_bytes_reimport_as_hex() {
 #[test]
 fn every_keypair_encoding_imports_the_documented_address() {
     let key = test_seed().ed25519_at(&default_path(0)).expect("a key");
-    let keypair = key.to_keypair_bytes();
-    let encoded = hex::encode(keypair.as_slice());
+    let mut keypair = key.with_secret_bytes(|seed| seed.to_vec());
+    keypair.extend_from_slice(&key.public_bytes());
+    let encoded = hex::encode(&keypair);
     let json = format!("[{}]", keypair.iter().map(u8::to_string).collect::<Vec<_>>().join(","));
     let exported = ENTRY.export_key(&key.key_material()).expect("export");
     for (input, format) in [

@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
@@ -44,7 +44,7 @@ const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[async_trait]
 pub(crate) trait WsSockets: Send + Sync + fmt::Debug {
-    fn endpoint(&self) -> &EndpointLabel;
+    fn label(&self) -> &EndpointLabel;
 
     fn url(&self) -> &str;
 
@@ -66,7 +66,7 @@ impl WsSubscription {
 /// Pushes are counted, never read. A push only wakes sync, so a bad backend can cause
 /// spurious wakes but never supply wallet data.
 pub struct WsClient {
-    sockets: Arc<dyn WsSockets>,
+    sockets: Box<dyn WsSockets>,
     clock: Arc<dyn Clock>,
     connection: AsyncMutex<Option<Arc<WsConnection>>>,
     watching: AsyncMutex<Option<WatchState>>,
@@ -85,7 +85,7 @@ struct WatchState {
 impl fmt::Debug for WsClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WsClient")
-            .field("endpoint", self.endpoint())
+            .field("label", self.label())
             .field("sockets_opened", &self.sockets_opened.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -93,7 +93,7 @@ impl fmt::Debug for WsClient {
 
 impl WsClient {
     pub(crate) async fn open(
-        sockets: Arc<dyn WsSockets>,
+        sockets: Box<dyn WsSockets>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, NetError> {
         let connection = WsConnection::open(sockets.as_ref()).await?;
@@ -107,8 +107,8 @@ impl WsClient {
         })
     }
 
-    pub fn endpoint(&self) -> &EndpointLabel {
-        self.sockets.endpoint()
+    pub fn label(&self) -> &EndpointLabel {
+        self.sockets.label()
     }
 
     pub async fn call<P: Serialize + Sync, T: DeserializeOwned>(
@@ -118,7 +118,7 @@ impl WsClient {
     ) -> Result<T, NetError> {
         let connection = self.connection().await?;
         let raw = connection.call(method, params).await?;
-        decode_result(self.endpoint(), &raw)
+        decode_result(self.label(), &raw)
     }
 
     pub async fn register(&self, subscriptions: &[WsSubscription]) -> Result<(), NetError> {
@@ -128,8 +128,7 @@ impl WsClient {
             Some(state) if Arc::ptr_eq(&state.connection, &connection) => {
                 for subscription in subscriptions {
                     if !state.registered.contains(subscription) {
-                        let _: Box<RawValue> =
-                            connection.call(&subscription.method, &subscription.params).await?;
+                        connection.subscribe(subscription).await?;
                         state.registered.push(subscription.clone());
                     }
                 }
@@ -137,8 +136,7 @@ impl WsClient {
             _ => {
                 let mut registered = Vec::with_capacity(subscriptions.len());
                 for subscription in subscriptions {
-                    let _: Box<RawValue> =
-                        connection.call(&subscription.method, &subscription.params).await?;
+                    connection.subscribe(subscription).await?;
                     registered.push(subscription.clone());
                 }
                 let seen = *connection.notices().borrow();
@@ -164,7 +162,7 @@ impl WsClient {
                 let guard = self.watching.lock().await;
                 let Some(state) = guard.as_ref() else {
                     return Err(NetError::protocol(
-                        self.endpoint(),
+                        self.label(),
                         "nothing is registered to wait on",
                     ));
                 };
@@ -173,7 +171,7 @@ impl WsClient {
             if !is_fresh {
                 let mut notices = connection.notices();
                 if *notices.borrow() == seen && notices.changed().await.is_err() {
-                    return Err(closed(self.endpoint()));
+                    return Err(closed(self.label()));
                 }
             }
 
@@ -193,7 +191,7 @@ impl WsClient {
             state.is_fresh = false;
             state.seen = *connection.notices().borrow();
             state.last_wake_millis = self.clock.elapsed_millis();
-            return if connection.is_live() { Ok(()) } else { Err(closed(self.endpoint())) };
+            return if connection.is_live() { Ok(()) } else { Err(closed(self.label())) };
         }
     }
 
@@ -210,7 +208,7 @@ impl WsClient {
         self.sockets_opened.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(
             target: TARGET,
-            endpoint = %self.endpoint(),
+            endpoint = %self.label(),
             sockets = self.sockets_opened.load(Ordering::Relaxed),
             "websocket opened"
         );
@@ -251,19 +249,19 @@ const fn rotate_on_any_failure(_: &NetError) -> Outcome {
     Outcome::Rotate
 }
 
-fn closed(endpoint: &EndpointLabel) -> NetError {
-    NetError::protocol(endpoint, "the websocket closed")
+fn closed(label: &EndpointLabel) -> NetError {
+    NetError::protocol(label, "the websocket closed")
 }
 
 /// Reparsed because the canonical form drops an empty path's slash, which the request
 /// target needs. tungstenite ignores userinfo, so it goes out as basic credentials.
-fn handshake_request(endpoint: &EndpointLabel, url: &str) -> Result<Request, NetError> {
+fn handshake_request(label: &EndpointLabel, url: &str) -> Result<Request, NetError> {
     let mut parsed = Url::parse(url).map_err(|_| UrlRejection::Unparsable)?;
     let credentials = Credentials::of(&parsed);
     parsed.set_username("").expect("an endpoint has a host");
     parsed.set_password(None).expect("an endpoint has a host");
 
-    let refused = |source| NetError::endpoint(endpoint, FailureKind::Protocol, source);
+    let refused = |source| NetError::endpoint(label, FailureKind::Protocol, source);
     let mut request = parsed.as_str().into_client_request().map_err(refused)?;
     if let Some(credentials) = credentials {
         let mut value =
@@ -275,25 +273,18 @@ fn handshake_request(endpoint: &EndpointLabel, url: &str) -> Result<Request, Net
 }
 
 struct WsConnection {
+    /// First, so a drop aborts both loops before closing `outgoing` could end the write loop
+    /// with a close frame.
+    _tasks: JoinSet<()>,
     inner: Arc<Inner>,
     outgoing: mpsc::Sender<Message>,
     next_id: AtomicU64,
-    tasks: [JoinHandle<()>; 2],
-}
-
-impl Drop for WsConnection {
-    fn drop(&mut self) {
-        self.inner.close();
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
 }
 
 impl fmt::Debug for WsConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WsConnection")
-            .field("endpoint", &self.inner.endpoint)
+            .field("label", &self.inner.label)
             .field("is_live", &self.is_live())
             .finish_non_exhaustive()
     }
@@ -304,8 +295,8 @@ type Answer = Result<Box<RawValue>, NetError>;
 
 impl WsConnection {
     async fn open(sockets: &dyn WsSockets) -> Result<Self, NetError> {
-        let endpoint = sockets.endpoint().clone();
-        let request = handshake_request(&endpoint, sockets.url())?;
+        let label = sockets.label().clone();
+        let request = handshake_request(&label, sockets.url())?;
         let io = sockets.open().await?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_BYTES))
@@ -313,22 +304,21 @@ impl WsConnection {
         let (stream, _response) =
             tokio_tungstenite::client_async_with_config(request, io, Some(config))
                 .await
-                .map_err(|source| NetError::endpoint(&endpoint, FailureKind::Protocol, source))?;
+                .map_err(|source| NetError::endpoint(&label, FailureKind::Protocol, source))?;
         let (sink, reader) = stream.split();
 
         let (outgoing, queue) = mpsc::channel(QUEUE_DEPTH);
         let (notices, _) = watch::channel(0u64);
         let inner = Arc::new(Inner {
-            endpoint,
+            label,
             is_live: AtomicBool::new(true),
             waiters: Mutex::default(),
             notices,
         });
-        let tasks = [
-            tokio::spawn(read_loop(reader, Arc::clone(&inner), outgoing.clone())),
-            tokio::spawn(write_loop(sink, queue, Arc::clone(&inner))),
-        ];
-        Ok(Self { inner, outgoing, next_id: AtomicU64::new(1), tasks })
+        let mut tasks = JoinSet::new();
+        tasks.spawn(read_loop(reader, Arc::clone(&inner), outgoing.clone()));
+        tasks.spawn(write_loop(sink, queue, Arc::clone(&inner)));
+        Ok(Self { _tasks: tasks, inner, outgoing, next_id: AtomicU64::new(1) })
     }
 
     fn is_live(&self) -> bool {
@@ -337,6 +327,10 @@ impl WsConnection {
 
     fn notices(&self) -> watch::Receiver<u64> {
         self.inner.notices.subscribe()
+    }
+
+    async fn subscribe(&self, subscription: &WsSubscription) -> Result<(), NetError> {
+        self.call(&subscription.method, &subscription.params).await.map(drop)
     }
 
     /// Registers the waiter before sending, so a fast reply has somewhere to go.
@@ -350,22 +344,22 @@ impl WsConnection {
         let wait = self.inner.register(id)?;
         if self.outgoing.send(Message::text(request.as_str())).await.is_err() {
             self.inner.abandon(id);
-            return Err(closed(&self.inner.endpoint));
+            return Err(closed(&self.inner.label));
         }
         match timeout(REQUEST_TIMEOUT, wait).await {
             Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(closed(&self.inner.endpoint)),
+            Ok(Err(_)) => Err(closed(&self.inner.label)),
             Err(_) => {
                 self.inner.abandon(id);
                 self.inner.close();
-                Err(NetError::timed_out(&self.inner.endpoint, REQUEST_TIMEOUT))
+                Err(NetError::timed_out(&self.inner.label, REQUEST_TIMEOUT))
             }
         }
     }
 }
 
 struct Inner {
-    endpoint: EndpointLabel,
+    label: EndpointLabel,
     is_live: AtomicBool,
     /// `register` checks `is_live` under this lock and `close` drains it after clearing
     /// `is_live`, so no waiter lands after the drain.
@@ -377,7 +371,7 @@ impl Inner {
     fn register(&self, id: u64) -> Result<oneshot::Receiver<Answer>, NetError> {
         let mut waiters = self.waiters.lock();
         if !self.is_live.load(Ordering::Acquire) {
-            return Err(closed(&self.endpoint));
+            return Err(closed(&self.label));
         }
         let (reply, wait) = oneshot::channel();
         waiters.insert(id, reply);
@@ -394,7 +388,7 @@ impl Inner {
         }
         let waiters = take(&mut *self.waiters.lock());
         for reply in waiters.into_values() {
-            let _ = reply.send(Err(closed(&self.endpoint)));
+            let _ = reply.send(Err(closed(&self.label)));
         }
         self.notices.send_modify(|count| *count += 1);
     }
@@ -409,7 +403,7 @@ impl Inner {
         };
         let waiter = self.waiters.lock().remove(&id);
         if let Some(reply) = waiter {
-            let _ = reply.send(envelope_result(&self.endpoint, envelope));
+            let _ = reply.send(envelope_result(&self.label, envelope));
         }
         true
     }
@@ -478,7 +472,7 @@ struct DialedSockets {
 
 #[async_trait]
 impl WsSockets for DialedSockets {
-    fn endpoint(&self) -> &EndpointLabel {
+    fn label(&self) -> &EndpointLabel {
         self.endpoint.label()
     }
 
@@ -512,7 +506,7 @@ impl WsConnector {
 impl Connect<WsClient> for WsConnector {
     async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<WsClient>, NetError> {
         let sockets =
-            Arc::new(DialedSockets { dialer: self.dialer.clone(), endpoint: endpoint.clone() });
+            Box::new(DialedSockets { dialer: self.dialer.clone(), endpoint: endpoint.clone() });
         let client = WsClient::open(sockets, Arc::clone(&self.clock)).await?;
         Ok(Arc::new(client))
     }

@@ -13,6 +13,8 @@ use crate::error::{self, EvmError};
 use crate::method::Method;
 use crate::params::EvmParams;
 
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Debug)]
 pub struct RpcCall {
     method: Method,
@@ -105,7 +107,6 @@ pub trait EvmNode: Send + Sync + fmt::Debug {
 
 pub struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
-    timeout: Duration,
 }
 
 impl fmt::Debug for PooledNode {
@@ -126,7 +127,7 @@ impl PooledNode {
         if pool.endpoints().is_empty() {
             return Err(EvmError::Net(NetError::NoEndpoints { chain }));
         }
-        Ok(Self { pool, timeout: params.request_timeout })
+        Ok(Self { pool })
     }
 
     const fn classifier(method: Method) -> fn(&NetError) -> Outcome {
@@ -148,12 +149,11 @@ impl PooledNode {
     async fn one(&self, call: &RpcCall, attempts: Attempts) -> Result<Answered, EvmError> {
         let method = call.method();
         let request = document(1, call)?;
-        let timeout = self.timeout;
         let classify = Self::classifier(method);
         let run = move |endpoint: Arc<HttpEndpoint>| {
             let request = request.clone();
             async move {
-                let result = endpoint.rpc::<Box<RawValue>>(&request, timeout).await?;
+                let result = endpoint.rpc::<Box<RawValue>>(&request, REQUEST_TIMEOUT).await?;
                 Ok(Answered::new(endpoint.label().clone(), vec![result]))
             }
         };
@@ -184,14 +184,13 @@ impl EvmNode for PooledNode {
             items.push(document(id, call)?);
         }
         let batch = JsonRpcBatch::new(&items);
-        let timeout = self.timeout;
         // A batch never holds a broadcast, so it fails over like an ordinary read.
         let method = calls[0].method();
         self.pool
             .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
                 let batch = batch.clone();
                 async move {
-                    let results = endpoint.rpc_batch(&batch, timeout).await?;
+                    let results = endpoint.rpc_batch(&batch, REQUEST_TIMEOUT).await?;
                     Ok(Answered::new(endpoint.label().clone(), results))
                 }
             })
@@ -211,10 +210,10 @@ fn document(id: u64, call: &RpcCall) -> Result<JsonRpcRequest, EvmError> {
 #[cfg(test)]
 mod tests {
     use alloy::primitives::U256;
+    use jelly_core::test_util::endpoint;
 
     use super::*;
     use crate::rpc::BlockTag;
-    use crate::test_util::endpoint;
 
     #[test]
     fn a_call_serializes_its_parameter_list_once_and_keeps_its_method() {

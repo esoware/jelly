@@ -7,10 +7,11 @@ use jelly_core::{
     test_util::{TxRequestBuilder, records},
 };
 use jelly_electrum::Method;
+use jelly_utxo::test_util::{TIP, units};
 
 use crate::common::{
-    CHANGE_VOUT, DOGECOIN, Harness, Ledger, Setup, TIP, Wallet, coinbase_paying, decode,
-    header_vector, payload, quoted, sats, synced, watched,
+    CHANGE_VOUT, DOGECOIN, Harness, Ledger, Setup, Wallet, coinbase_paying, decode, header_vector,
+    payload, quoted, synced, watched,
 };
 
 const FUNDING_KOINU: u64 = 1_000_000_000;
@@ -37,10 +38,10 @@ async fn a_wallet_syncs_through_merge_mined_headers() {
     harness.watch(&[wallet.address()]).await.unwrap();
 
     let progress = harness.sync().await.unwrap();
-    assert_eq!(progress.tip_height(), Some(u64::from(TIP)));
+    assert_eq!(progress.tip_height, Some(u64::from(TIP)));
     let emitted = harness.drain();
     let record = records(&emitted).into_iter().next().expect("the payment is recorded");
-    assert_eq!(record.amount, sats(FUNDING_KOINU));
+    assert_eq!(record.amount, units(FUNDING_KOINU));
     assert_eq!(record.timestamp, Some(1_702_188_235), "the time the merge-mined header carries");
 }
 
@@ -55,7 +56,7 @@ async fn the_normal_level_pays_the_recommended_rate_without_asking_a_server() {
         7,
         wallet.theirs.address(),
         AssetId::Native(DOGECOIN.chain),
-        sats(PAYMENT_KOINU),
+        units(PAYMENT_KOINU),
     )
     .fee(FeeSelection::NORMAL)
     .build();
@@ -68,7 +69,7 @@ async fn the_normal_level_pays_the_recommended_rate_without_asking_a_server() {
     let unsigned = harness.adapter.build_tx(&request).await.unwrap();
     let payload = payload(&unsigned);
     assert_eq!(unsigned.preview.fee, payload.fee);
-    assert_eq!(payload.fee, sats(FEE_KOINU));
+    assert_eq!(payload.fee, units(FEE_KOINU));
     let detail = |label: &str| {
         unsigned.preview.details.iter().find(|row| row.label == label).map(|row| row.value.as_str())
     };
@@ -164,10 +165,10 @@ async fn a_dogecoin_payment_can_be_replaced_at_a_higher_rate() {
     let before = payload(&unsigned);
     assert_eq!(after.replaces.map(|txid| txid.to_string()).as_deref(), Some(signed.txid.value()));
     assert_eq!(after.to, wallet.theirs.address());
-    assert_eq!(replacement.preview.amount, sats(PAYMENT_KOINU));
+    assert_eq!(replacement.preview.amount, units(PAYMENT_KOINU));
     assert!(after.fee > before.fee);
     assert!(after.tx.output.get(CHANGE_VOUT as usize).is_some());
-    assert!(after.fee >= sats(FEE_KOINU), "{}", after.fee);
+    assert!(after.fee >= units(FEE_KOINU), "{}", after.fee);
 }
 
 #[tokio::test]

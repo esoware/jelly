@@ -109,7 +109,7 @@ mod tests {
             let (writer, readers, _) = db::open(scratch.path(), &FakeClock::default()).unwrap();
             db::close(&writer, &readers).unwrap();
         }
-        let connection = Connection::open(scratch.path().join("jelly.sqlite")).unwrap();
+        let connection = Connection::open(scratch.path().join(db::DB_FILE)).unwrap();
         (scratch, connection)
     }
 

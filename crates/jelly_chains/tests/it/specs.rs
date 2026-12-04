@@ -104,7 +104,7 @@ fn script_flavors_and_defaults_match_what_each_chain_supports() {
 
 /// Zcash prices logical actions, not bytes.
 #[test]
-fn byte_priced_chains_name_a_fee_rate_unit() {
+fn exactly_the_byte_priced_chains_name_a_fee_rate_unit_and_take_a_custom_rate() {
     for chain in ChainId::ALL {
         let spec = chains().spec(chain);
         let is_byte_priced =

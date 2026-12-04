@@ -145,10 +145,13 @@ fn a_restored_record_is_touched_only_once_an_outcome_reaches_it() {
     let fixture = fixture();
     let stored = EndpointHealth { successes: 4, ..EndpointHealth::default() };
     fixture.tracker.restore(ChainId::Ethereum, ENDPOINT_A, stored);
-    assert!(!fixture.entry().is_touched);
+    assert_eq!(fixture.tracker.touched(), Vec::new());
 
     fixture.answer(Duration::from_millis(10));
-    assert!(fixture.entry().is_touched);
+    let touched = fixture.tracker.touched();
+    let urls: Vec<&str> = touched.iter().map(|record| record.url.as_str()).collect();
+    assert_eq!(urls, [ENDPOINT_A]);
+    assert_eq!(touched[0].health, fixture.entry().health);
 }
 
 #[test]

@@ -1,10 +1,11 @@
 import { useSuspenseQuery } from "@tanstack/react-query"
 
 import type { FiatCurrency } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { CURRENCIES } from "@/lib/fiat.ts"
 import { loadPrices } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { patchSettings, settingCommands, settingKeys, settingQueries } from "@/query/setting.ts"
+import { patchSettings, settingKeys, settingQueries } from "@/query/setting.ts"
 import { resetPrices } from "@/store.ts"
 import { Field } from "@/ui/field.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
@@ -12,12 +13,12 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Switch } from "@/ui/switch.tsx"
 import { CurrencyFlag } from "@/widgets/logos.tsx"
 
-function PriceFeedToggle() {
+function PriceFeedSettings() {
     const settings = useSuspenseQuery(settingQueries.all())
     const { isPriceFeedEnabled, isPriceChartEnabled } = settings.data
 
-    const save = useIpcMutation<null, boolean>({
-        mutationFn: settingCommands.setPriceFeedEnabled,
+    const saveFeed = useIpcMutation<null, boolean>({
+        mutationFn: ipc.setPriceFeedEnabled,
         invalidates: [settingKeys.root],
         optimistic: (client, isEnabled) => {
             patchSettings(client, {
@@ -36,7 +37,7 @@ function PriceFeedToggle() {
     })
 
     const saveCharts = useIpcMutation<null, boolean>({
-        mutationFn: settingCommands.setPriceChartEnabled,
+        mutationFn: ipc.setPriceChartEnabled,
         invalidates: [settingKeys.root],
         optimistic: (client, isEnabled) => {
             patchSettings(client, { isPriceChartEnabled: isEnabled })
@@ -56,7 +57,7 @@ function PriceFeedToggle() {
                 <Switch
                     checked={isPriceFeedEnabled}
                     onCheckedChange={(isEnabled) => {
-                        save.mutate(isEnabled)
+                        saveFeed.mutate(isEnabled)
                     }}
                 />
                 Show fiat values
@@ -96,7 +97,7 @@ export function CurrencyView() {
     const selected = settings.data.fiatCurrency
 
     const save = useIpcMutation<null, FiatCurrency>({
-        mutationFn: settingCommands.setFiatCurrency,
+        mutationFn: ipc.setFiatCurrency,
         invalidates: [settingKeys.root],
         optimistic: (client, fiatCurrency) => {
             patchSettings(client, { fiatCurrency })
@@ -143,7 +144,7 @@ export function CurrencyView() {
                     </Select>
                 </Field>
 
-                <PriceFeedToggle />
+                <PriceFeedSettings />
             </div>
         </>
     )

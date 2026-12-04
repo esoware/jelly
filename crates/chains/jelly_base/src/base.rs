@@ -3,46 +3,26 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    FeeLevel, KeyKind, TokenId, Transport,
+    TokenId,
 };
-use jelly_evm::{EvmCodec, EvmEntry, EvmParams};
+use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
 
-pub const SPEC: ChainSpec = ChainSpec {
+pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
     chain: ChainId::Base,
-    slip44: 60,
-    key_kind: KeyKind::Secp256k1,
-    default_path: "m/44'/60'/0'/0/{index}",
-    script_kinds: &[],
-    default_script: None,
     // A sequencer block stands unless its batch fails to post to Ethereum.
     settled_confirmations: 1,
     poll_secs: 8,
-    fee_rate_unit: None,
-    fee_levels: &FeeLevel::ALL,
-    custom_fee: Some(CustomFee::FeeCap),
+    custom_fee: CustomFee::FeeCap,
     // About $2.
     high_fee: Amount::from_base_units(900_000_000_000_000),
-    can_pin_nonce: true,
-    can_carry_data: true,
-    uri_scheme: "ethereum",
-    explorer_tx_url: Some("https://basescan.org/tx/{txid}"),
-    explorer_address_url: Some("https://basescan.org/address/{address}"),
-    transports: &[Transport::HttpJsonrpc, Transport::WsJsonrpc, Transport::HistoryApi],
-    primary_transport: Transport::HttpJsonrpc,
-    can_bump_fee: true,
-    can_cancel: true,
-    can_delete_account: false,
-    has_destination_tags: false,
-    has_comments: false,
-    has_subaddresses: false,
-    needs_account_key: false,
-};
+    explorer_tx_url: "https://basescan.org/tx/{txid}",
+    explorer_address_url: "https://basescan.org/address/{address}",
+});
 
 pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 8_453,
-    request_timeout: Duration::from_secs(10),
     // Issuer deployments, not the bridged USDbC. WETH is the OP Stack predeploy.
     tokens: &[
         TokenId::LinkBase,

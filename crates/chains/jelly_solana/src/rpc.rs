@@ -108,16 +108,9 @@ pub(crate) struct BlockhashInfo {
 pub(crate) struct RawAccount {
     #[serde(deserialize_with = "base58_pubkey")]
     pub(crate) owner: Pubkey,
-    pub(crate) data: (String, Encoding),
-}
-
-impl RawAccount {
-    pub(crate) fn bytes(&self) -> Option<Vec<u8>> {
-        if self.data.1 != Encoding::Base64 {
-            return None;
-        }
-        BASE64.decode(&self.data.0).ok()
-    }
+    /// `None` unless it arrived as valid base64.
+    #[serde(deserialize_with = "base64_data")]
+    pub(crate) data: Option<Vec<u8>>,
 }
 
 /// The node's `decimals` stays unread. The scale comes from the compiled registry.
@@ -337,6 +330,14 @@ fn base58_pubkey<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Pubkey, D
         .map_err(|_| D::Error::custom("an account owner is not an address"))
 }
 
+fn base64_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error> {
+    let (text, encoding) = <(Cow<'de, str>, Encoding)>::deserialize(deserializer)?;
+    if encoding != Encoding::Base64 {
+        return Ok(None);
+    }
+    Ok(BASE64.decode(text.as_bytes()).ok())
+}
+
 fn base58_hash<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Hash, D::Error> {
     let text = Cow::<'de, str>::deserialize(deserializer)?;
     text.parse().map_err(|_| D::Error::custom("a blockhash is not a hash"))
@@ -484,13 +485,20 @@ mod tests {
     fn an_account_hands_over_its_data_only_when_it_arrived_as_base64() {
         let account: RawAccount =
             parse(r#"{"data":["AQID","base64"],"owner":"11111111111111111111111111111111"}"#);
-        assert_eq!(account.bytes(), Some(vec![1, 2, 3]));
+        assert_eq!(account.data, Some(vec![1, 2, 3]));
         let parsed: RawAccount =
             parse(r#"{"data":["AQID","jsonParsed"],"owner":"11111111111111111111111111111111"}"#);
-        assert_eq!(parsed.bytes(), None, "only base64 is read as bytes");
+        assert_eq!(parsed.data, None, "only base64 is read as bytes");
         let broken: RawAccount =
             parse(r#"{"data":["not base64","base64"],"owner":"11111111111111111111111111111111"}"#);
-        assert_eq!(broken.bytes(), None);
+        assert_eq!(broken.data, None);
+        let escaped: RawAccount =
+            parse(r#"{"data":["\u0041QID","base64"],"owner":"11111111111111111111111111111111"}"#);
+        assert_eq!(escaped.data, Some(vec![1, 2, 3]));
+        serde_json::from_str::<RawAccount>(
+            r#"{"data":["AQID","base58"],"owner":"11111111111111111111111111111111"}"#,
+        )
+        .expect_err("an encoding this build never asks for is no account");
     }
 
     #[test]

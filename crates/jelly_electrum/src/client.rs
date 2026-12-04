@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bitcoin::{ScriptBuf, Transaction, Txid, block};
-use jelly_core::EndpointLabel;
+use jelly_core::{EndpointLabel, FeeRate};
 use jelly_net::Identity;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -11,7 +11,7 @@ use crate::chain::ElectrumChain;
 use crate::connection::Connection;
 use crate::connector::SocketSource;
 use crate::error::ElectrumError;
-use crate::fee::{EstimationMode, FeeReading, HistogramBucket, MempoolInfo};
+use crate::fee::{EstimationMode, HistogramBucket, MempoolInfo};
 use crate::history::HistoryEntry;
 use crate::tx::ServedTx;
 use crate::unspent::Unspent;
@@ -35,7 +35,7 @@ struct Cached {
 impl fmt::Debug for ElectrumClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ElectrumClient")
-            .field("endpoint", self.endpoint())
+            .field("label", self.label())
             .field("sockets_opened", &self.sockets_opened.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -57,8 +57,8 @@ impl ElectrumClient {
         })
     }
 
-    pub fn endpoint(&self) -> &EndpointLabel {
-        self.sockets.endpoint()
+    pub fn label(&self) -> &EndpointLabel {
+        self.sockets.label()
     }
 
     #[cfg(feature = "test-util")]
@@ -114,11 +114,12 @@ impl ElectrumClient {
         self.read(async |connection| connection.txs(txids).await).await
     }
 
+    /// `None` when the server has no estimate, which it signals with a negative number.
     pub async fn estimate_fee(
         &self,
         target_blocks: u16,
         mode: EstimationMode,
-    ) -> Result<FeeReading, ElectrumError> {
+    ) -> Result<Option<FeeRate>, ElectrumError> {
         self.read(async |connection| connection.estimate_fee(target_blocks, mode).await).await
     }
 
@@ -171,7 +172,7 @@ impl ElectrumClient {
 
         tracing::debug!(
             target: TARGET,
-            endpoint = %self.endpoint(),
+            endpoint = %self.label(),
             protocol = %connection.protocol(),
             sockets = self.sockets_opened.load(Ordering::Relaxed),
             "electrum socket opened"

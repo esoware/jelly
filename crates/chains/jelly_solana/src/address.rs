@@ -16,18 +16,12 @@ impl AddressCodec for SolanaCodec {
     }
 
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        let trimmed = value.trim();
-        address_bytes(trimmed)?;
-        Ok(Address::assume_canonical(CHAIN, trimmed))
+        address_bytes(value)?;
+        Ok(Address::assume_canonical(CHAIN, value.trim()))
     }
 }
 
-/// Program-derived addresses are off the curve by design, so neither this nor
-/// [`address_bytes`] checks the curve.
-pub(crate) fn encode(pubkey: &[u8; 32]) -> String {
-    bs58::encode(pubkey).into_string()
-}
-
+/// Program-derived addresses are off the curve by design, so this doesn't check the curve.
 fn address_bytes(value: &str) -> Result<[u8; 32], AddressError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -73,11 +67,8 @@ mod tests {
     }
 
     #[test]
-    fn an_encoded_key_decodes_to_the_same_bytes() {
-        let pubkey = OWNER.to_bytes();
-        let address = encode(&pubkey);
-        assert_eq!(address, OWNER.to_string());
-        assert_eq!(address_bytes(&address).expect("bytes"), pubkey);
+    fn an_address_decodes_to_the_bytes_of_its_key() {
+        assert_eq!(address_bytes(&OWNER.to_string()).expect("bytes"), OWNER.to_bytes());
     }
 
     #[test]

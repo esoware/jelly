@@ -469,7 +469,7 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
     let reported: Vec<String> =
         records(&first.drain()).into_iter().map(|record| record.txid.value().to_owned()).collect();
     assert_eq!(reported, vec![p2.txid.clone(), p1.txid.clone(), p0.txid.clone()]);
-    assert_eq!(progress.synced_height(), Some(85_304_913), "every stream is walked back");
+    assert_eq!(progress.synced_height, Some(85_304_913), "every stream is walked back");
 
     fake.always(Route::Account, account(TRX_OWNER, 10_000_000))
         .always(

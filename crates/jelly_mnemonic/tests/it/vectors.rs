@@ -1,6 +1,8 @@
 use bip39::Language;
-use bitcoin::bip32::{Xpriv, Xpub};
-use bitcoin::secp256k1::Secp256k1;
+use bitcoin::{
+    bip32::{Xpriv, Xpub},
+    secp256k1::Secp256k1,
+};
 use jelly_keypair::parse_path;
 use jelly_mnemonic::Mnemonic;
 use serde::Deserialize;

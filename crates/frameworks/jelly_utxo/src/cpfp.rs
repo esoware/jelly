@@ -128,7 +128,7 @@ pub(crate) fn build_child(
     let tx = assemble(
         params.replacement.input_sequence(),
         &inputs,
-        vec![tx_out(value, to.script.script_buf().clone())?],
+        vec![tx_out(value, to.script.script_pubkey().to_owned())?],
         request.tip_height,
     )?;
     let payload = UtxoPayload::assemble(
@@ -165,13 +165,12 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{
-        FLOOR_QUOTE, ONE_PER_VB, Scene, TEN_PER_VB, TIP, confirmed, kwu, litecoin_scene,
-        sent_original,
+        FLOOR_QUOTE, ONE_PER_VB, Scene, TEN_PER_VB, confirmed, litecoin_scene, sent_original,
     };
     use crate::preview::preview;
     use crate::sign::sign_tx;
-    use crate::test_util::fixture_txid;
-    use crate::utxo::{Origin, units};
+    use crate::test_util::{TIP, fixture_txid, kwu, units};
+    use crate::utxo::Origin;
 
     fn pending(seed: usize, fee: u64, vsize: u64) -> Unconfirmed {
         Unconfirmed {

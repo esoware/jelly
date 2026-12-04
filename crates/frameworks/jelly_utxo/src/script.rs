@@ -1,5 +1,6 @@
-use bitcoin::{Script, ScriptBuf};
+use bitcoin::{CompressedPublicKey, Script, ScriptBuf};
 use jelly_core::ScriptKind;
+use jelly_keypair::verification_context;
 
 use crate::error::UtxoError;
 
@@ -24,6 +25,18 @@ impl UtxoScript {
             ScriptKind::P2shP2wpkh => Some(Self::P2shP2wpkh),
             ScriptKind::P2pkh => Some(Self::P2pkh),
             ScriptKind::TonV5r1 | ScriptKind::TonV4r2 | ScriptKind::TonV3r2 => None,
+        }
+    }
+
+    /// P2TR is the BIP-86 key-path-only output, tweaked with no script tree.
+    pub(crate) fn script_pubkey(self, pubkey: &CompressedPublicKey) -> ScriptBuf {
+        match self {
+            Self::P2tr => ScriptBuf::new_p2tr(verification_context(), (*pubkey).into(), None),
+            Self::P2wpkh => ScriptBuf::new_p2wpkh(&pubkey.wpubkey_hash()),
+            Self::P2shP2wpkh => {
+                ScriptBuf::new_p2sh(&ScriptBuf::new_p2wpkh(&pubkey.wpubkey_hash()).script_hash())
+            }
+            Self::P2pkh => ScriptBuf::new_p2pkh(&pubkey.pubkey_hash()),
         }
     }
 }
@@ -54,10 +67,6 @@ impl SpendableScript {
 
     pub(crate) fn script_pubkey(&self) -> &Script {
         self.script_pubkey.as_script()
-    }
-
-    pub(crate) const fn script_buf(&self) -> &ScriptBuf {
-        &self.script_pubkey
     }
 
     pub(crate) const fn kind(&self) -> UtxoScript {

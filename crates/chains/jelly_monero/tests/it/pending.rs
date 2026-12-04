@@ -14,17 +14,15 @@ use jelly_core::{
 };
 use jelly_monero::{
     MoneroAdapter, MoneroConfig,
-    test_util::{
-        account_balance, in_flight, key_images, replace_scan, replace_sends, stored_scan,
-        stored_sends,
-    },
+    test_util::{account_balance, in_flight, key_images},
 };
 use monero_address::SubaddressIndex;
 use tokio::sync::Notify;
 
 use crate::common::{
     ENDPOINT, FakeNode, Harness, PRIMARY_ID, base_chain, bytes32, config, fixture_adapter,
-    owned_in, payment, reopen, stranger, watched,
+    owned_in, payment, reopen, replace_scan, replace_sends, stored_scan, stored_sends, stranger,
+    watched,
 };
 
 #[derive(Debug)]
@@ -74,6 +72,10 @@ impl CursorStore for PausedScans {
         payload: CursorBytes,
     ) -> Result<(), CoreError> {
         self.inner.reserve(scope, slot, payload).await
+    }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        self.inner.reserve_all(reservations).await
     }
 }
 

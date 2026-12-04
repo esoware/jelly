@@ -91,7 +91,7 @@ async fn a_rest_service_that_answers_at_all_is_reachable() {
 }
 
 #[tokio::test]
-async fn a_rest_service_with_an_oversized_body_is_refused() {
+async fn a_rest_service_with_an_oversized_body_is_a_bad_answer() {
     let server =
         LoopbackHttp::start(|_| ("200 OK", "a".repeat(65_537))).await.expect("a loopback server");
     let endpoint =

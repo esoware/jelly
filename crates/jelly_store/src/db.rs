@@ -13,7 +13,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use crate::error::StoreError;
 use crate::schema;
 
-const DB_FILE: &str = "jelly.sqlite";
+pub(crate) const DB_FILE: &str = "jelly.sqlite";
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
@@ -44,7 +44,7 @@ impl ReadPool {
             Some(connection) => connection,
             None => open_reader(&self.path)?,
         };
-        // Read scopes never write, so the rollback on drop is fine.
+        // A read never writes, so the rollback on drop is fine.
         let outcome = connection
             .unchecked_transaction()
             .map_err(StoreError::from)
@@ -57,8 +57,8 @@ impl ReadPool {
     }
 }
 
-/// Takes the write lock up front, so a scope that reads first waits out `BUSY_TIMEOUT`
-/// instead of failing to upgrade its read lock.
+/// Takes the write lock up front, so a transaction that reads first waits out
+/// `BUSY_TIMEOUT` instead of failing to upgrade its read lock.
 pub(crate) fn write<T>(
     writer: &mut Connection,
     work: impl FnOnce(&Connection) -> Result<T, StoreError>,

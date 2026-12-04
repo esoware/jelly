@@ -6,7 +6,7 @@ use jelly_core::{Amount, TxDirection};
 use jelly_electrum::{HistoryDigest, HistoryEntry};
 
 use crate::script::SpendableScript;
-use crate::utxo::{Origin, Utxo, to_u64, units};
+use crate::utxo::{Origin, Utxo, to_u64};
 
 /// Any other version decodes as unreadable state, not as a missing cursor.
 const CURSOR_VERSION: u32 = 6;
@@ -225,7 +225,7 @@ impl SyncCursor {
             };
             let txid = Txid::from_byte_array(reader.take::<32>()?);
             let vout = u32::from_le_bytes(reader.take::<4>()?);
-            let value = units(u64::from_le_bytes(reader.take::<8>()?));
+            let value = Amount::from(u64::from_le_bytes(reader.take::<8>()?));
             let height = u32::from_le_bytes(reader.take::<4>()?);
             coins.push(CursorUtxo {
                 outpoint: OutPoint { txid, vout },
@@ -301,11 +301,11 @@ mod tests {
     use jelly_electrum::Confirmation;
 
     use super::*;
-    use crate::fixtures::{TIP, confirmed, incoming, unconfirmed};
-    use crate::test_util::{BITCOIN, LITECOIN, fixture_txid, test_key};
+    use crate::fixtures::{confirmed, incoming, unconfirmed};
+    use crate::test_util::{BITCOIN, LITECOIN, TIP, fixture_txid, test_key, units};
 
     fn entry(seed: usize, confirmation: Confirmation) -> HistoryEntry {
-        HistoryEntry { txid: fixture_txid(seed), confirmation, fee: None }
+        HistoryEntry { txid: fixture_txid(seed), confirmation }
     }
 
     #[test]

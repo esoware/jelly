@@ -4,7 +4,7 @@ use crate::address::{XrpDestination, classic_address};
 use crate::config::CHAIN;
 use crate::error::XrpError;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Watched {
     pub(crate) address_id: i64,
     pub(crate) address: String,
@@ -25,8 +25,7 @@ pub(crate) fn resolve(addresses: &[WatchedAddress]) -> Result<Vec<Watched>, XrpE
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::ChainId;
-    use jelly_core::test_util::WatchedAddressBuilder;
+    use jelly_core::{ChainId, test_util::WatchedAddressBuilder};
 
     use super::*;
     use crate::address::CODEC;

@@ -13,8 +13,11 @@ fn curated_url(registry: &EndpointRegistry, chain: ChainId) -> String {
     registry.defaults(chain).expect("shipped defaults").endpoints[0].url.clone()
 }
 
-fn overrides(chain: ChainId, rows: Vec<EndpointOverride>) -> Vec<(ChainId, EndpointOverride)> {
-    rows.into_iter().map(|row| (chain, row)).collect()
+fn overrides(
+    chain: ChainId,
+    rows: impl IntoIterator<Item = EndpointOverride>,
+) -> impl Iterator<Item = (ChainId, EndpointOverride)> {
+    rows.into_iter().map(move |row| (chain, row))
 }
 
 #[test]
@@ -45,7 +48,7 @@ fn a_websocket_address_resolves_to_its_own_transport_beside_the_http_row() {
     let plain = registry.resolve(CHAIN, &curated, PlaintextPolicy::LoopbackOnly).unwrap();
     assert_eq!(plain.transport(), Transport::HttpJsonrpc);
 
-    registry.load_overrides(overrides(CHAIN, vec![EndpointOverride::new(ws_spelling.clone())]));
+    registry.load_overrides(overrides(CHAIN, [EndpointOverride::new(ws_spelling.clone())]));
     let listed = registry.configured(CHAIN).unwrap();
     let row = listed.iter().find(|row| row.endpoint.url() == ws_spelling).unwrap();
     assert_eq!(row.endpoint.transport(), Transport::WsJsonrpc);
@@ -59,7 +62,7 @@ fn an_override_on_a_curated_url_adjusts_it_instead_of_duplicating_it() {
 
     registry.load_overrides(overrides(
         CHAIN,
-        vec![EndpointOverride { is_enabled: false, ..EndpointOverride::new(url.clone()) }],
+        [EndpointOverride { is_enabled: false, ..EndpointOverride::new(url.clone()) }],
     ));
 
     let configured = registry.configured(CHAIN).unwrap();
@@ -79,7 +82,7 @@ fn pinning_a_curated_default_moves_it_to_the_front() {
 
     registry.load_overrides(overrides(
         CHAIN,
-        vec![EndpointOverride { is_pinned: true, ..EndpointOverride::new(last.clone()) }],
+        [EndpointOverride { is_pinned: true, ..EndpointOverride::new(last.clone()) }],
     ));
 
     let configured = registry.configured(CHAIN).unwrap();
@@ -91,7 +94,7 @@ fn pinning_a_curated_default_moves_it_to_the_front() {
 #[test]
 fn a_user_endpoint_sorts_ahead_of_the_curated_defaults() {
     let registry = registry();
-    registry.load_overrides(overrides(CHAIN, vec![EndpointOverride::new(MINE)]));
+    registry.load_overrides(overrides(CHAIN, [EndpointOverride::new(MINE)]));
 
     let configured = registry.configured(CHAIN).unwrap();
     let first = configured.first().unwrap();
@@ -120,7 +123,7 @@ fn a_pool_is_given_only_the_enabled_endpoints_of_its_own_transport() {
 
     registry.load_overrides(overrides(
         CHAIN,
-        vec![EndpointOverride { is_pinned: true, ..EndpointOverride::new(MINE) }],
+        [EndpointOverride { is_pinned: true, ..EndpointOverride::new(MINE) }],
     ));
     let walked = registry.enabled(CHAIN, Transport::HttpJsonrpc).unwrap();
     assert_eq!(walked.first().map(Endpoint::url), Some(MINE));
@@ -168,7 +171,7 @@ fn find_names_only_configured_endpoints_disabled_ones_included() {
     let curated = curated_url(&registry, CHAIN);
     registry.load_overrides(overrides(
         CHAIN,
-        vec![EndpointOverride { is_enabled: false, ..EndpointOverride::new(MINE) }],
+        [EndpointOverride { is_enabled: false, ..EndpointOverride::new(MINE) }],
     ));
 
     let found = registry.find(CHAIN, &curated.to_uppercase()).unwrap();
@@ -189,7 +192,7 @@ fn a_malformed_override_does_not_hide_valid_or_disabled_endpoints() {
     let curated = curated_url(&registry, CHAIN);
     registry.load_overrides(overrides(
         CHAIN,
-        vec![
+        [
             EndpointOverride::new("https://"),
             EndpointOverride::new(MINE),
             EndpointOverride { is_enabled: false, ..EndpointOverride::new(curated.clone()) },
@@ -208,13 +211,13 @@ fn a_malformed_override_does_not_hide_valid_or_disabled_endpoints() {
 fn load_overrides_replaces_every_chain_at_once() {
     let registry = registry();
     let electrum = "ssl://x.example:50002";
-    registry.load_overrides(overrides(ChainId::Bitcoin, vec![EndpointOverride::new(electrum)]));
+    registry.load_overrides(overrides(ChainId::Bitcoin, [EndpointOverride::new(electrum)]));
     let listed = |chain: ChainId, url: &str| {
         registry.configured(chain).unwrap().iter().any(|row| row.endpoint.url() == url)
     };
     assert!(listed(ChainId::Bitcoin, electrum));
 
-    registry.load_overrides(overrides(CHAIN, vec![EndpointOverride::new(MINE)]));
+    registry.load_overrides(overrides(CHAIN, [EndpointOverride::new(MINE)]));
     assert!(!listed(ChainId::Bitcoin, electrum));
     assert!(listed(CHAIN, MINE));
 }

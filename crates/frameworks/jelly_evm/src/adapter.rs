@@ -6,11 +6,11 @@ use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use alloy::primitives::{Address, B256, Bytes};
+use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
-    FeeBump, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TxCancel, TxId, TxRequest,
+    FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx, TxCancel, TxId, TxRequest,
     UnsignedTx, WatchedAddress, sole_key,
 };
 use jelly_net::{Pool, WsClient, WsSubscription};
@@ -23,7 +23,7 @@ use crate::client::EvmClient;
 use crate::config::EvmConfig;
 use crate::error::EvmError;
 use crate::history::HistoryApi;
-use crate::ledger::{Envelope, Ledger, Tracked};
+use crate::ledger::{Ledger, Tracked};
 use crate::node::EvmNode;
 use crate::params::EvmParams;
 use crate::sync::{self, Carried, PassInputs};
@@ -118,6 +118,7 @@ impl EvmAdapter {
             return Ok(());
         }
         let cursors = self.cursors.as_ref();
+        // Read only to prove they still decode.
         sync::load_cursors(cursors, &missing)
             .await
             .inspect_err(|error| self.block_if_unreadable(error))?;
@@ -257,11 +258,11 @@ impl ChainAdapter for EvmAdapter {
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
-        Ok(self.resolve(&Draft::of(request)?).await?.quote()?)
+        Ok(self.resolve(&Draft::of(request, self.params.chain)?).await?.quote()?)
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        Ok(self.prepare(&Draft::of(request)?).await?)
+        Ok(self.prepare(&Draft::of(request, self.params.chain)?).await?)
     }
 
     /// Signing is the only step that knows both the txid and the sender, so the nonce
@@ -273,10 +274,10 @@ impl ChainAdapter for EvmAdapter {
         if !self.watch_set().iter().any(|entry| entry.owner == payload.from()) {
             return Err(EvmError::UnwatchedSigner.into());
         }
-        let signed = sign::sign(self.params, &payload, key)?;
-        let envelope = Envelope {
-            txid: txid_of(&signed.txid)?,
-            raw: Bytes::copy_from_slice(signed.raw.as_bytes()),
+        let envelope = sign::sign(&payload, key)?;
+        let signed = SignedTx {
+            raw: RawTx::from_bytes(envelope.raw.to_vec()),
+            txid: TxId::new(self.params.chain, envelope.txid.to_string()),
         };
         let tracked = Tracked::signed(
             payload.intent(),

@@ -12,7 +12,7 @@ use crate::params::ChainParams;
 use crate::payload::TronPayload;
 use crate::preview;
 use crate::raw::{self, Header};
-use crate::shape::Resources;
+use crate::rpc::Resources;
 use crate::token::asset_token;
 use crate::watched::Watched;
 
@@ -120,15 +120,18 @@ async fn native_transfer(
     let built = match common.amount {
         SendAmount::Max => settle_send_max(common, &header, &charge)?,
         SendAmount::Exact { value } => {
-            let amount = requested_amount(value)?;
-            let sun = u64::try_from(amount).map_err(|_| TronError::AmountTooLarge)?;
-            let raw = raw::transfer(&header, &common.from, &common.to, sun)?;
+            if value.is_zero() {
+                return Err(TronError::AmountZero);
+            }
+            let amount_sun =
+                u64::try_from(value.base_units()).map_err(|_| TronError::AmountTooLarge)?;
+            let raw = raw::transfer(&header, &common.from, &common.to, amount_sun)?;
             let cost = charge.of(&raw)?;
-            Built { amount, raw, cost }
+            Built { amount_sun, raw, cost }
         }
     };
 
-    let needed = built.amount + u128::from(built.cost.burn_sun);
+    let needed = u128::from(built.amount_sun) + u128::from(built.cost.burn_sun);
     if needed > u128::from(common.trx_balance_sun) {
         return Err(TronError::InsufficientFunds {
             asset: common.asset,
@@ -136,7 +139,7 @@ async fn native_transfer(
             available: Amount::from(common.trx_balance_sun),
         });
     }
-    Ok(plan(common, built))
+    Ok(Plan { params: common.params, cost: built.cost, payload: TronPayload::new(built.raw) })
 }
 
 async fn token_transfer(
@@ -148,16 +151,16 @@ async fn token_transfer(
     let held = client.token_balance(&common.from, token).await?;
     let amount = match common.amount {
         SendAmount::Max => held,
-        SendAmount::Exact { value } => requested_amount(value)?,
+        SendAmount::Exact { value } => value,
     };
-    if amount == 0 {
+    if amount.is_zero() {
         return Err(TronError::AmountZero);
     }
     if amount > held {
         return Err(TronError::InsufficientFunds {
             asset: common.asset,
-            needed: Amount::from_base_units(amount),
-            available: Amount::from_base_units(held),
+            needed: amount,
+            available: held,
         });
     }
 
@@ -184,7 +187,7 @@ async fn token_transfer(
         params: common.params,
         resources: common.resources,
     };
-    let calldata = abi::encode_transfer(&common.to, amount);
+    let calldata = abi::encode_transfer(&common.to, amount.base_units());
     let raw = raw::trigger(
         &header,
         &common.from,
@@ -201,24 +204,12 @@ async fn token_transfer(
             available: Amount::from(common.trx_balance_sun),
         });
     }
-    Ok(plan(common, Built { amount, raw, cost }))
-}
-
-fn plan(common: &Common, built: Built) -> Plan {
-    Plan { params: common.params, cost: built.cost, payload: TronPayload::new(built.raw) }
-}
-
-const fn requested_amount(amount: Amount) -> Result<u128, TronError> {
-    let amount = amount.base_units();
-    if amount == 0 {
-        return Err(TronError::AmountZero);
-    }
-    Ok(amount)
+    Ok(Plan { params: common.params, cost, payload: TronPayload::new(raw) })
 }
 
 #[derive(Debug)]
 struct Built {
-    amount: u128,
+    amount_sun: u64,
     raw: Vec<u8>,
     cost: TxCost,
 }
@@ -229,10 +220,10 @@ struct Built {
 /// a wider one to burn in full.
 fn settle_send_max(common: &Common, header: &Header, charge: &Charge) -> Result<Built, TronError> {
     let balance = common.trx_balance_sun;
-    let build = |amount: u64| -> Result<Built, TronError> {
-        let raw = raw::transfer(header, &common.from, &common.to, amount)?;
+    let build = |amount_sun: u64| -> Result<Built, TronError> {
+        let raw = raw::transfer(header, &common.from, &common.to, amount_sun)?;
         let cost = charge.of(&raw)?;
-        Ok(Built { amount: u128::from(amount), raw, cost })
+        Ok(Built { amount_sun, raw, cost })
     };
 
     let mut widest = balance;
@@ -285,7 +276,7 @@ mod tests {
             settle_send_max(&common, &header(), &charge(&common, false)).expect("it settles");
         assert_eq!(settled.cost.bandwidth.source, BandwidthSource::Free);
         assert_eq!(settled.cost.burn_sun, 0);
-        assert_eq!(settled.amount, 100_000_000, "nothing burns, so nothing is held back");
+        assert_eq!(settled.amount_sun, 100_000_000, "nothing burns, so nothing is held back");
     }
 
     #[test]
@@ -295,7 +286,7 @@ mod tests {
         let settled =
             settle_send_max(&common, &header(), &charge(&common, false)).expect("it settles");
         assert_eq!(settled.cost.bandwidth.source, BandwidthSource::Burned);
-        let spent = settled.amount + u128::from(settled.cost.burn_sun);
+        let spent = u128::from(settled.amount_sun) + u128::from(settled.cost.burn_sun);
         assert_eq!(spent, 100_000_000, "the settled amount plus the burn is the whole balance");
         assert_eq!(
             raw::bandwidth_points(&settled.raw).expect("points"),
@@ -321,7 +312,7 @@ mod tests {
             let common = common(balance, resources(600, 0, 0));
             let settled =
                 settle_send_max(&common, &header(), &charge(&common, false)).expect("it settles");
-            let spent = settled.amount + u128::from(settled.cost.burn_sun);
+            let spent = u128::from(settled.amount_sun) + u128::from(settled.cost.burn_sun);
             assert!(spent <= u128::from(balance), "overspent at {balance}");
             let left = u128::from(balance) - spent;
             assert!(left <= u128::from(price), "left {left} behind at {balance}");
@@ -352,7 +343,7 @@ mod tests {
 
         let settled =
             settle_send_max(&common, &header(), &charge(&common, false)).expect("it settles");
-        let spent = settled.amount + u128::from(settled.cost.burn_sun);
+        let spent = u128::from(settled.amount_sun) + u128::from(settled.cost.burn_sun);
         let left = u128::from(balance) - spent;
         let price = u128::from(ChainParams::FALLBACK.bandwidth_price_sun);
         assert!(
@@ -361,7 +352,7 @@ mod tests {
              because {} sun fits the free allowance and costs nothing, but it sent {} sun with a \
              {} sun burn and left {left} sun behind",
             BOUNDARY - 1,
-            settled.amount,
+            settled.amount_sun,
             settled.cost.burn_sun
         );
     }
@@ -372,6 +363,6 @@ mod tests {
         let settled =
             settle_send_max(&common, &header(), &charge(&common, true)).expect("it settles");
         assert_eq!(settled.cost.burn_sun, 1_100_000);
-        assert_eq!(settled.amount, 98_900_000);
+        assert_eq!(settled.amount_sun, 98_900_000);
     }
 }

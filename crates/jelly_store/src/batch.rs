@@ -13,7 +13,7 @@ use crate::tx::TxWrite;
 /// Reservations skip the batch because `Store::reserve` must persist them before broadcast.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncBatch {
-    /// The store ignores confirmation counts and derives them from the tip at read time.
+    /// Confirmation counts aren't stored, because they come from the tip at read time.
     pub txs: Vec<TxRecord>,
     pub balances: Vec<BalanceUpdate>,
     pub scans: Vec<ScanAdvance>,
@@ -26,7 +26,7 @@ impl SyncBatch {
 }
 
 impl Writer<'_> {
-    /// Returning its error from the write scope rolls back the whole batch.
+    /// Returning its error from the transaction rolls back the whole batch.
     pub fn apply_sync_batch(&self, batch: &SyncBatch) -> Result<Vec<TxWrite>, StoreError> {
         let SyncBatch { txs, balances, scans } = batch;
         let mut owners: HashMap<i64, AddressOwner> = HashMap::new();

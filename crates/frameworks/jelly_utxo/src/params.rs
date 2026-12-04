@@ -6,7 +6,6 @@ use jelly_core::{
 };
 use jelly_electrum::{Checkpoint, ElectrumChain};
 
-use crate::address::key_script;
 use crate::error::UtxoError;
 use crate::script::{SpendableScript, UtxoScript};
 use crate::token;
@@ -134,16 +133,6 @@ pub(crate) struct Locking<'a> {
 }
 
 impl UtxoParams {
-    #[must_use]
-    pub(crate) const fn with_incremental_relay_fee(mut self, observed: Option<FeeRate>) -> Self {
-        if let Some(rate) = observed
-            && rate.sat_per_kwu() > self.incremental_relay_fee.sat_per_kwu()
-        {
-            self.incremental_relay_fee = rate;
-        }
-        self
-    }
-
     pub const fn fee_levels(&self) -> &'static [FeeLevel] {
         match self.fee_market {
             FeeMarket::Auction(_) => &FeeLevel::ALL,
@@ -199,13 +188,13 @@ impl UtxoParams {
     }
 
     pub fn key_address(&self, script: ScriptKind, pubkey: &[u8]) -> Result<String, KeyError> {
-        let output = UtxoScript::of(script)
+        let kind = UtxoScript::of(script)
             .filter(|_| self.script_kinds.contains(&script))
             .ok_or(KeyError::ScriptUnsupported { chain: self.chain, script })?;
         let key =
             CompressedPublicKey::from_slice(pubkey).map_err(|_| KeyError::InvalidPublicKey)?;
         self.codec
-            .address_of(key_script(output, &key).as_bytes())
+            .address_of(kind.script_pubkey(&key).as_bytes())
             .ok_or(KeyError::internal("a derived script has no address"))
     }
 
@@ -229,6 +218,10 @@ impl UtxoParams {
 
     pub(crate) fn relay_floor(&self, observed: Option<FeeRate>) -> FeeRate {
         observed.map_or(self.min_relay_fee, |rate| rate.max(self.min_relay_fee))
+    }
+
+    pub(crate) fn incremental_relay_floor(&self, observed: Option<FeeRate>) -> FeeRate {
+        observed.map_or(self.incremental_relay_fee, |rate| rate.max(self.incremental_relay_fee))
     }
 
     pub fn format_rate(&self, rate: FeeRate) -> String {
@@ -256,8 +249,7 @@ fn display_hash(display: [u8; 32]) -> BlockHash {
 
 #[cfg(test)]
 mod tests {
-    use crate::fixtures::kwu;
-    use crate::test_util::{BITCOIN, DOGECOIN, LITECOIN};
+    use crate::test_util::{BITCOIN, DOGECOIN, LITECOIN, kwu};
 
     #[test]
     fn the_relay_floor_never_drops_below_the_chains_own_minimum() {
@@ -268,23 +260,18 @@ mod tests {
 
     #[test]
     fn a_reported_incremental_fee_below_the_compiled_floor_never_lowers_it() {
-        let lowered = BITCOIN.with_incremental_relay_fee(Some(kwu(1)));
-        assert_eq!(lowered.incremental_relay_fee, BITCOIN.incremental_relay_fee);
+        assert_eq!(BITCOIN.incremental_relay_floor(Some(kwu(1))), BITCOIN.incremental_relay_fee);
     }
 
     #[test]
-    fn a_reported_incremental_fee_is_the_only_figure_a_reading_folds_in() {
+    fn a_reported_incremental_fee_above_the_compiled_floor_raises_it() {
         for table in [BITCOIN, LITECOIN] {
-            let unreported = table.with_incremental_relay_fee(None);
             assert_eq!(
-                unreported.incremental_relay_fee, table.incremental_relay_fee,
+                table.incremental_relay_floor(None),
+                table.incremental_relay_fee,
                 "no report leaves the compiled floor alone"
             );
-            assert_eq!(unreported.dust, table.dust, "a reading never touches the dust figure");
-
-            let busy = table.with_incremental_relay_fee(Some(kwu(1_000)));
-            assert_eq!(busy.incremental_relay_fee, kwu(1_000));
-            assert_eq!(busy.dust, table.dust, "a reading never touches the dust figure");
+            assert_eq!(table.incremental_relay_floor(Some(kwu(1_000))), kwu(1_000));
         }
     }
 

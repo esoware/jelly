@@ -1,9 +1,10 @@
 import { useSuspenseQuery } from "@tanstack/react-query"
 
 import type { BackdropSetting } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { appQueries } from "@/query/app.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { patchSettings, settingCommands, settingKeys, settingQueries } from "@/query/setting.ts"
+import { patchSettings, settingKeys, settingQueries } from "@/query/setting.ts"
 import { Field } from "@/ui/field.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
 import { Switch } from "@/ui/switch.tsx"
@@ -13,7 +14,7 @@ export function AppearanceView() {
     const windowBackdrop = useSuspenseQuery(appQueries.windowBackdrop())
 
     const saveBackdrop = useIpcMutation<null, BackdropSetting>({
-        mutationFn: settingCommands.setBackdrop,
+        mutationFn: ipc.setBackdrop,
         invalidates: [settingKeys.root],
         optimistic: (client, backdrop) => {
             patchSettings(client, { backdrop })

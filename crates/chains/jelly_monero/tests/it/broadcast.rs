@@ -8,12 +8,12 @@ use jelly_core::{
     ScanStream, SignedTx,
     test_util::{FakeClock, MemoryCursorStore},
 };
-use jelly_monero::test_util::{
-    account_balance, in_flight, key_images, refusal, stored_scan, stored_sends,
-};
+use jelly_monero::test_util::{account_balance, in_flight, key_images, refusal};
 use parking_lot::Mutex;
 
-use crate::common::{ENDPOINT, FakeNode, Harness, config, fixture_adapter};
+use crate::common::{
+    ENDPOINT, FakeNode, Harness, config, fixture_adapter, stored_scan, stored_sends,
+};
 
 #[tokio::test]
 async fn a_broadcast_reserves_its_inputs_and_persists_before_the_bytes_go_out() {
@@ -154,6 +154,10 @@ impl CursorStore for FailOnceReservationStore {
             *self.reserved_before_broadcast.lock() = Some(payload);
         }
         Ok(())
+    }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        self.stored.reserve_all(reservations).await
     }
 }
 

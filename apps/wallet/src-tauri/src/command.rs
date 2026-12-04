@@ -87,23 +87,21 @@ async fn open_explorer(url: String) -> Result<(), IpcError> {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::test_util::{MARKER, MARKER_PHRASE};
     use zeroize::Zeroizing;
 
     use super::RevealedSecret;
 
-    const PHRASE: &str =
-        "legal winner thank year wave sausage worth useful legal winner thank yellow";
-
     #[test]
     fn debug_of_a_revealed_secret_leaves_out_the_secret() {
-        let revealed = RevealedSecret::from(Zeroizing::new(String::from(PHRASE)));
+        let revealed = RevealedSecret::from(Zeroizing::new(String::from(MARKER_PHRASE)));
         let rendered = format!("{revealed:?}");
-        assert!(!rendered.contains("sausage"), "the revealed secret reached a debug rendering");
+        assert!(!rendered.contains(MARKER), "the revealed secret reached a debug rendering");
     }
 
     #[test]
     fn a_revealed_secret_serializes_as_its_bare_text() {
-        let revealed = RevealedSecret::from(Zeroizing::new(String::from(PHRASE)));
-        assert_eq!(serde_json::to_value(&revealed).unwrap(), PHRASE);
+        let revealed = RevealedSecret::from(Zeroizing::new(String::from(MARKER_PHRASE)));
+        assert_eq!(serde_json::to_value(&revealed).unwrap(), MARKER_PHRASE);
     }
 }

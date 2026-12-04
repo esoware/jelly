@@ -7,7 +7,7 @@ use crate::defaults::DefaultEndpoints;
 use crate::endpoint::{Endpoint, EndpointOrigin, PlaintextPolicy, UrlRejection, canonicalize};
 use crate::error::NetError;
 
-pub type ChainEntries = &'static [&'static dyn ChainEntry];
+pub(crate) type ChainEntries = &'static [&'static dyn ChainEntry];
 
 const TARGET: &str = "jelly::net::registry";
 
@@ -18,10 +18,16 @@ pub struct EndpointStatus {
 }
 
 #[derive(Debug)]
+struct LoadedOverride {
+    row: EndpointOverride,
+    endpoint: Endpoint,
+}
+
+#[derive(Debug)]
 pub struct EndpointRegistry {
     chains: ChainEntries,
     defaults: HashMap<ChainId, Result<DefaultEndpoints, &'static str>>,
-    overrides: RwLock<HashMap<ChainId, Vec<EndpointOverride>>>,
+    overrides: RwLock<HashMap<ChainId, Vec<LoadedOverride>>>,
 }
 
 impl EndpointRegistry {
@@ -72,37 +78,50 @@ impl EndpointRegistry {
     }
 
     pub fn load_overrides(&self, rows: impl IntoIterator<Item = (ChainId, EndpointOverride)>) {
-        let mut by_chain: HashMap<ChainId, Vec<EndpointOverride>> = HashMap::new();
+        let mut by_chain: HashMap<ChainId, Vec<LoadedOverride>> = HashMap::new();
         for (chain, row) in rows {
-            if self.is_usable(chain, &row) {
-                by_chain.entry(chain).or_default().push(row);
+            if let Some(loaded) = self.load(chain, row) {
+                by_chain.entry(chain).or_default().push(loaded);
             }
         }
         *self.overrides.write() = by_chain;
+    }
+
+    fn load(&self, chain: ChainId, row: EndpointOverride) -> Option<LoadedOverride> {
+        let parsed = match self.parse_stored(chain, &row.url) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                tracing::warn!(
+                    target: TARGET,
+                    chain = chain.as_str(),
+                    %error,
+                    "an unusable stored endpoint was skipped"
+                );
+                return None;
+            }
+        };
+        let origin = if row.is_pinned { EndpointOrigin::Pinned } else { EndpointOrigin::User };
+        let endpoint = parsed.with_input(&row.display).with_origin(origin);
+        Some(LoadedOverride { row, endpoint })
     }
 
     pub fn configured(&self, chain: ChainId) -> Result<Vec<EndpointStatus>, NetError> {
         let overrides = self.overrides.read();
         let rows = overrides.get(&chain).map_or(&[][..], Vec::as_slice);
         let by_url: HashMap<&str, &EndpointOverride> =
-            rows.iter().map(|row| (row.url.as_str(), row)).collect();
+            rows.iter().map(|loaded| (loaded.row.url.as_str(), &loaded.row)).collect();
         let curated = &self.defaults(chain)?.endpoints;
         let curated_urls: HashSet<&str> = curated.iter().map(|entry| entry.url.as_str()).collect();
 
         let mut ordered: Vec<(EndpointOrigin, usize, EndpointStatus)> =
             Vec::with_capacity(rows.len() + curated.len());
 
-        for (index, row) in rows.iter().enumerate() {
+        for (index, LoadedOverride { row, endpoint }) in rows.iter().enumerate() {
             if curated_urls.contains(row.url.as_str()) {
                 continue;
             }
-            let origin = if row.is_pinned { EndpointOrigin::Pinned } else { EndpointOrigin::User };
-            let endpoint = self
-                .parse_stored(chain, &row.url)
-                .expect("load_overrides kept only rows that parse")
-                .with_input(&row.display)
-                .with_origin(origin);
-            ordered.push((origin, index, EndpointStatus { endpoint, is_enabled: row.is_enabled }));
+            let status = EndpointStatus { endpoint: endpoint.clone(), is_enabled: row.is_enabled };
+            ordered.push((endpoint.origin(), index, status));
         }
 
         for (index, entry) in curated.iter().enumerate() {
@@ -160,18 +179,5 @@ impl EndpointRegistry {
             }
         }
         Ok(None)
-    }
-
-    fn is_usable(&self, chain: ChainId, row: &EndpointOverride) -> bool {
-        let Err(error) = self.parse_stored(chain, &row.url) else {
-            return true;
-        };
-        tracing::warn!(
-            target: TARGET,
-            chain = chain.as_str(),
-            %error,
-            "an unusable stored endpoint was skipped"
-        );
-        false
     }
 }

@@ -9,11 +9,11 @@ import type {
     PhraseLength,
     WalletColor,
 } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { phraseWords } from "@/lib/format.ts"
-import { useSecretScreen } from "@/query/export.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { useActiveWallet, walletCommands, walletQueries } from "@/query/wallet.ts"
+import { useActiveWallet, walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Checkbox } from "@/ui/checkbox.tsx"
@@ -28,25 +28,34 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Textarea } from "@/ui/textarea.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
 import { DEFAULT_WALLET_COLOR, WalletAvatar } from "@/widgets/logos.tsx"
-import { WordGrid } from "@/widgets/secret-reveal.tsx"
+import { WordGrid, useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
 const PHRASE_LENGTHS: ReadonlySet<number> = new Set([12, 15, 18, 21, 24])
 
 type SetupFlow = "create" | "restore"
 
-const FLOWS: readonly { value: SetupFlow; label: string; hint: string }[] = [
-    { value: "create", label: "Create", hint: "Generate a new seed phrase." },
-    { value: "restore", label: "Restore", hint: "Use an existing seed phrase." },
-]
-
-const SUBMIT_LABELS: Record<SetupFlow, string> = {
-    create: "Create wallet",
-    restore: "Restore wallet",
+interface FlowCopy {
+    label: string
+    hint: string
+    submitLabel: string
+    failureTitle: string
 }
 
-const FAILURE_TITLES: Record<SetupFlow, string> = {
-    create: "Could not create the wallet",
-    restore: "Could not restore the wallet",
+const FLOWS: readonly SetupFlow[] = ["create", "restore"]
+
+const FLOW_COPY: Record<SetupFlow, FlowCopy> = {
+    create: {
+        label: "Create",
+        hint: "Generate a new seed phrase.",
+        submitLabel: "Create wallet",
+        failureTitle: "Could not create the wallet",
+    },
+    restore: {
+        label: "Restore",
+        hint: "Use an existing seed phrase.",
+        submitLabel: "Restore wallet",
+        failureTitle: "Could not restore the wallet",
+    },
 }
 
 interface WalletFormState {
@@ -319,14 +328,14 @@ function SetupForm({ onCreated }: SetupFormProps) {
 
     const restoreWallet = useIpcMutation({
         mutationFn: () =>
-            walletCommands.importSeed(
+            ipc.importSeedWallet(
                 form.name.trim(),
                 form.color,
                 form.password,
                 phraseWords(form.phrase).join(" "),
                 toPassphraseInput(form),
             ),
-        errorTitle: FAILURE_TITLES.restore,
+        errorTitle: FLOW_COPY.restore.failureTitle,
         onDone: () => {
             void navigate({ to: "/wallet", replace: true })
         },
@@ -335,7 +344,7 @@ function SetupForm({ onCreated }: SetupFormProps) {
     async function createWallet(): Promise<void> {
         setCreateAttempt({ kind: "creating" })
         try {
-            const created = await walletCommands.createSeed(
+            const created = await ipc.createSeedWallet(
                 form.name.trim(),
                 form.color,
                 form.password,
@@ -349,7 +358,8 @@ function SetupForm({ onCreated }: SetupFormProps) {
     }
 
     const hasWallets = (wallets.data?.length ?? 0) > 0
-    const errors = hasAttempted ? validateWalletForm(form, flow) : NO_ERRORS
+    const validationErrors = validateWalletForm(form, flow)
+    const errors = hasAttempted ? validationErrors : NO_ERRORS
     const isBusy = createAttempt.kind === "creating" || restoreWallet.isPending
     const createFailure = createAttempt.kind === "failed" ? createAttempt.message : null
     const restoreFailure =
@@ -358,10 +368,7 @@ function SetupForm({ onCreated }: SetupFormProps) {
 
     function handleSubmit(): void {
         setHasAttempted(true)
-        if (isBusy) {
-            return
-        }
-        if (Object.keys(validateWalletForm(form, flow)).length > 0) {
+        if (isBusy || Object.keys(validationErrors).length > 0) {
             return
         }
 
@@ -388,12 +395,16 @@ function SetupForm({ onCreated }: SetupFormProps) {
                         setFlow(next)
                         setHasAttempted(false)
                     }}
-                    items={FLOWS.map((entry) => ({
-                        value: entry.value,
+                    items={FLOWS.map((value) => ({
+                        value,
                         label: (
                             <>
-                                <span className="text-body font-medium">{entry.label}</span>
-                                <span className="text-caption text-fg-faint">{entry.hint}</span>
+                                <span className="text-body font-medium">
+                                    {FLOW_COPY[value].label}
+                                </span>
+                                <span className="text-caption text-fg-faint">
+                                    {FLOW_COPY[value].hint}
+                                </span>
                             </>
                         ),
                     }))}
@@ -439,7 +450,7 @@ function SetupForm({ onCreated }: SetupFormProps) {
                             />
 
                             {failure === null ? null : (
-                                <Callout tone="danger" heading={FAILURE_TITLES[flow]}>
+                                <Callout tone="danger" heading={FLOW_COPY[flow].failureTitle}>
                                     {failure}
                                 </Callout>
                             )}
@@ -448,7 +459,7 @@ function SetupForm({ onCreated }: SetupFormProps) {
 
                     <div className="flex shrink-0 justify-end p-3">
                         <Button type="submit" isLoading={isBusy}>
-                            {SUBMIT_LABELS[flow]}
+                            {FLOW_COPY[flow].submitLabel}
                         </Button>
                     </div>
                 </form>

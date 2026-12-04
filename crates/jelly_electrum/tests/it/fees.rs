@@ -1,6 +1,6 @@
 use jelly_core::FeeRate;
 use jelly_electrum::{
-    ElectrumError, EstimationMode, FeeReading, Method, ProtocolVersion,
+    ElectrumError, EstimationMode, Method, ProtocolVersion,
     test_util::{Answer, FakeElectrum},
 };
 
@@ -16,15 +16,15 @@ async fn every_recorded_estimate_converts_to_base_units_per_kwu() {
         fake.always(Method::EstimateFee, answer_of(&case));
         let client = fake.client().await.expect("the fake negotiates");
         let target_blocks = u16::try_from(number_at(&case, "/target")).expect("a target");
-        let reading = client
+        let estimate = client
             .estimate_fee(target_blocks, EstimationMode::Conservative)
             .await
             .expect("an estimate");
         let wanted = case
             .get("sat_per_kwu")
             .and_then(serde_json::Value::as_u64)
-            .map_or(FeeReading::Absent, |rate| FeeReading::Rate(FeeRate::from_sat_per_kwu(rate)));
-        assert_eq!(reading, wanted, "target {target_blocks}");
+            .map(FeeRate::from_sat_per_kwu);
+        assert_eq!(estimate, wanted, "target {target_blocks}");
     }
 }
 

@@ -9,12 +9,14 @@ use jelly_core::{
 use jelly_electrum::Method;
 use jelly_utxo::{
     UtxoParams,
-    test_util::{TestKey, test_key, tx_paying, tx_spending},
+    test_util::{
+        BLOCK_UNIX_SECONDS, MINED_AT, TIP, TestKey, test_key, tx_paying, tx_spending, units,
+    },
 };
 
 use crate::common::{
-    BITCOIN, BITCOIN_CASH, BLOCK_UNIX_SECONDS, FakeFeeApi, Harness, Ledger, MINED_AT, Setup, TIP,
-    checkpoint_header, decode, drain, every_level_at, payload, sats, synced, watched,
+    BITCOIN, BITCOIN_CASH, FakeFeeApi, Harness, Ledger, Setup, checkpoint_header, decode, drain,
+    every_level_at, payload, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -79,13 +81,13 @@ async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent
         holding(Arc::new(MemoryCursorStore::new())).await;
     harness.sync().await.unwrap();
     let emitted = harness.drain();
-    assert_eq!(balances(&emitted), [sats(FUNDING_SAT + TOKEN_DUST_SAT)]);
+    assert_eq!(balances(&emitted), [units(FUNDING_SAT + TOKEN_DUST_SAT)]);
     let record = records(&emitted).into_iter().next().expect("the payment is recorded");
     assert_eq!(record.txid.value(), payment.compute_txid().to_string());
     assert_eq!(record.direction, TxDirection::Incoming);
     assert_eq!(
         record.amount,
-        sats(FUNDING_SAT + TOKEN_DUST_SAT),
+        units(FUNDING_SAT + TOKEN_DUST_SAT),
         "the history adds up to the balance"
     );
 
@@ -101,7 +103,7 @@ async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent
     let decoded = payload(&unsigned);
     assert_eq!(decoded.tx.input.len(), 1);
     assert_eq!(decoded.tx.input[0].previous_output.vout, 0, "only the plain coin leaves");
-    assert_eq!(unsigned.preview.amount.checked_add(unsigned.preview.fee), Some(sats(FUNDING_SAT)));
+    assert_eq!(unsigned.preview.amount.checked_add(unsigned.preview.fee), Some(units(FUNDING_SAT)));
 
     let error = harness
         .adapter
@@ -158,7 +160,7 @@ async fn a_token_prefix_means_nothing_on_a_chain_without_tokens() {
         .serve(&harness);
     harness.watch(&[watched(&BITCOIN, 7, ours.address())]).await.unwrap();
     harness.sync().await.unwrap();
-    assert_eq!(balances(&harness.drain()), [sats(FUNDING_SAT)]);
+    assert_eq!(balances(&harness.drain()), [units(FUNDING_SAT)]);
 }
 
 /// A well-formed message writes `quantity` in eight bytes.
@@ -213,12 +215,12 @@ async fn a_coin_an_slp_message_names_counts_toward_the_balance_and_is_never_spen
     let holding = slp_holding(&BITCOIN_CASH, slp_send(&100u64.to_be_bytes())).await;
     holding.harness.sync().await.unwrap();
     let emitted = holding.harness.drain();
-    assert_eq!(balances(&emitted), [sats(FUNDING_SAT + TOKEN_DUST_SAT)]);
+    assert_eq!(balances(&emitted), [units(FUNDING_SAT + TOKEN_DUST_SAT)]);
     let record = records(&emitted).into_iter().next().expect("the payment is recorded");
     assert_eq!(record.txid.value(), holding.payment.compute_txid().to_string());
     assert_eq!(
         record.amount,
-        sats(FUNDING_SAT + TOKEN_DUST_SAT),
+        units(FUNDING_SAT + TOKEN_DUST_SAT),
         "the history adds up to the balance"
     );
     assert_eq!(drained_vouts(&holding, &BITCOIN_CASH).await, [2], "only the plain coin leaves");
@@ -336,7 +338,7 @@ async fn the_normal_level_pays_the_floor_without_asking_anyone() {
                 7,
                 wallet.theirs.address(),
                 AssetId::Native(BITCOIN_CASH.chain),
-                sats(PAYMENT_SAT),
+                units(PAYMENT_SAT),
             )
             .fee(FeeSelection::NORMAL)
             .build(),

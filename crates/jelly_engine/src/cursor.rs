@@ -132,6 +132,18 @@ impl CursorStore for CursorRouter {
         }
         Ok(inner.store.reserve(scope, slot, payload).await?)
     }
+
+    /// The vault persists each entry on its own, so a secret slot can't be part of an
+    /// all-or-nothing write.
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        let inner = self.engine()?;
+        if reservations.iter().any(|row| is_secret_slot(row.slot)) {
+            return Err(CoreError::internal_without_source(
+                "secret reservations can't be written together",
+            ));
+        }
+        Ok(inner.store.reserve_all(reservations).await?)
+    }
 }
 
 impl WalletEngine {

@@ -1,7 +1,7 @@
 use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId, UnsignedTx};
 use jelly_keypair::Secp256k1Key;
 
-use crate::address;
+use crate::address::Body;
 use crate::config::CHAIN;
 use crate::error::TronError;
 use crate::payload::{Facts, TronPayload};
@@ -18,8 +18,8 @@ pub(crate) fn sign(
     let facts = payload.facts()?;
     matches_preview(unsigned, &facts)?;
 
-    let signer = Secp256k1Key::from_key_material(key)?;
-    if address::from_pubkey(&signer.public_uncompressed())? != facts.owner {
+    let signer = Secp256k1Key::try_from(key)?;
+    if Body::from_key(&signer) != facts.owner {
         return Err(TronError::KeyNotOwner);
     }
 
@@ -37,8 +37,8 @@ fn matches_preview(unsigned: &UnsignedTx, facts: &Facts) -> Result<(), TronError
     if preview.chain != CHAIN {
         return Err(TronError::ForeignChain { chain: preview.chain });
     }
-    if preview.from != [facts.owner.as_str()]
-        || preview.to != facts.recipient
+    if preview.from != [facts.owner.to_string()]
+        || preview.to != facts.recipient.to_string()
         || preview.amount != facts.amount
         || preview.asset != facts.asset
     {
@@ -75,8 +75,8 @@ mod tests {
         let preview = TxPreview {
             chain: ChainId::Tron,
             asset: facts.asset,
-            from: vec![facts.owner.clone()],
-            to: facts.recipient.clone(),
+            from: vec![facts.owner.to_string()],
+            to: facts.recipient.to_string(),
             destination_tag: None,
             amount: facts.amount,
             fee: Amount::ZERO,

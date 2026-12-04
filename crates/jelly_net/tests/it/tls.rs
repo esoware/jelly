@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    ChainId, Clock, FailureKind, PinStore, Transport,
+    ChainId, Clock, FailureKind, PinStore, SpkiPin, Transport,
     test_util::{FakeClock, MemoryPinStore},
 };
 use jelly_net::{Dialer, Endpoint, NetError};
@@ -97,6 +97,47 @@ async fn a_self_signed_version_1_certificate_completes_a_tls_1_2_handshake() {
     server.abort();
 
     assert!(connected.is_ok(), "{connected:?}");
+}
+
+#[tokio::test]
+async fn a_pin_holds_only_for_the_port_it_was_recorded_on() {
+    let (pinned_port, pinned_server) =
+        signing_server(V1_KEY, DEFAULT_VERSIONS).await.expect("a loopback tls server");
+    let (other_port, other_server) =
+        signing_server(V1_KEY, DEFAULT_VERSIONS).await.expect("a loopback tls server");
+    let pins = Arc::new(MemoryPinStore::new());
+    let elsewhere = SpkiPin { sha256: [9u8; 32], first_seen_unix_secs: 1 };
+    pins.put(ChainId::Bitcoin, "127.0.0.1", pinned_port, elsewhere).unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
+    let dialer = Dialer::pinned(
+        Arc::<MemoryPinStore>::clone(&pins),
+        clock,
+        ChainId::Bitcoin,
+        None,
+        Duration::from_secs(5),
+    )
+    .expect("a pinned dialer");
+    let loopback = |port: u16| {
+        Endpoint::parse(
+            ChainId::Bitcoin,
+            Transport::ElectrumSsl,
+            &format!("ssl://127.0.0.1:{port}"),
+        )
+        .expect("a loopback electrum endpoint")
+    };
+
+    let refused = dialer.connect(&loopback(pinned_port)).await.map(drop);
+    let connected = dialer.connect(&loopback(other_port)).await.map(drop);
+    pinned_server.abort();
+    other_server.abort();
+
+    assert!(
+        matches!(refused, Err(NetError::Endpoint { kind: FailureKind::Tls, .. })),
+        "{refused:?}"
+    );
+    assert!(connected.is_ok(), "another port of the host is a first use: {connected:?}");
+    assert_eq!(pins.get(ChainId::Bitcoin, "127.0.0.1", pinned_port).unwrap(), Some(elsewhere));
+    assert!(pins.get(ChainId::Bitcoin, "127.0.0.1", other_port).unwrap().is_some());
 }
 
 #[tokio::test]

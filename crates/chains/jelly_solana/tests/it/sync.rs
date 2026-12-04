@@ -25,10 +25,10 @@ mod balances {
         harness.watch(&[watched(7, OWNER), watched(8, RECORDED)]).await.unwrap();
         let progress = harness.sync().await.unwrap();
 
-        assert_eq!(progress.chain(), ChainId::Solana);
-        assert_eq!(progress.tip_height(), Some(common::SLOT));
+        assert_eq!(progress.chain, ChainId::Solana);
+        assert_eq!(progress.tip_height, Some(common::SLOT));
         assert!(progress.is_complete());
-        assert_eq!(progress.synced_height(), Some(common::SLOT));
+        assert_eq!(progress.synced_height, Some(common::SLOT));
 
         let balances = harness.balances();
         assert_eq!(
@@ -647,9 +647,9 @@ mod walking {
 
             let first =
                 restarted.sync().await.expect("the missing frontier does not fail the pass");
-            assert_eq!(first.synced_height(), None, "catch-up exceeds the page budget");
+            assert_eq!(first.synced_height, None, "catch-up exceeds the page budget");
             let last = restarted.sync().await.expect("catch-up resumes across passes");
-            assert_eq!(last.synced_height(), Some(common::SLOT));
+            assert_eq!(last.synced_height, Some(common::SLOT));
             let fetched: Vec<String> = restarted
                 .node
                 .calls_to(Method::GetTransaction)
@@ -684,12 +684,12 @@ mod walking {
 
             let mut progress = harness.sync().await.unwrap();
             for _ in 0..3 {
-                if progress.synced_height().is_some() {
+                if progress.synced_height.is_some() {
                     break;
                 }
                 progress = harness.sync().await.unwrap();
             }
-            assert_eq!(progress.synced_height(), Some(common::SLOT));
+            assert_eq!(progress.synced_height, Some(common::SLOT));
             let fetched: Vec<String> = harness
                 .node
                 .calls_to(Method::GetTransaction)
@@ -840,7 +840,7 @@ mod walking {
         harness.watch(&[watched(7, OWNER), watched(8, RECORDED)]).await.unwrap();
 
         let first = harness.sync().await.unwrap();
-        assert_eq!(first.synced_height(), None, "the other has not, so this wallet is not synced");
+        assert_eq!(first.synced_height, None, "the other has not, so this wallet is not synced");
 
         let mut last = first;
         for _ in 0..20 {
@@ -851,7 +851,7 @@ mod walking {
             }
         }
         assert!(last.is_complete());
-        assert_eq!(last.synced_height(), Some(common::SLOT), "now every history is covered");
+        assert_eq!(last.synced_height, Some(common::SLOT), "now every history is covered");
     }
 }
 
@@ -950,7 +950,7 @@ mod budget {
             .sync(deadline, &events)
             .await
             .expect("a pass that ran out of time stops with what it has");
-        assert_eq!(progress.synced_height(), None, "the history is not covered yet");
+        assert_eq!(progress.synced_height, None, "the history is not covered yet");
         assert!(cursors.advance_count() > 0, "the walk the pass made is kept for the next one");
     }
 

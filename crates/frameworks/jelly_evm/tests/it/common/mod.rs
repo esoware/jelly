@@ -14,12 +14,12 @@ use jelly_core::{
     TxRequest, WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-        key_material_of,
+        endpoint, key_material_of,
     },
 };
 use jelly_evm::{
     Answered, EvmAdapter, EvmConfig, EvmError, EvmNode, EvmParams, HistoryApi, Method, RpcCall,
-    test_util::{FakeHistory, endpoint},
+    test_util::FakeHistory,
 };
 use jelly_net::{
     Endpoint, HttpClient, HttpConnector, HttpEndpoint, NetError, NetRuntime, NoIdentity,

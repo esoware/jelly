@@ -1,9 +1,9 @@
-use jelly_core::{AssetId, Clock, FeeSelection, SendAmount, TxRequest};
+use jelly_core::{Clock, FeeSelection, SendAmount, TxRequest};
 
 use crate::address::{XrpDestination, classic_address};
 use crate::client::{AccountRoot, Ledger, NetworkFee, XrpClient};
 use crate::config::{
-    CHAIN, MAX_DELETION_FEE_DROPS, MAX_FEE_DROPS, RIPPLE_EPOCH_UNIX_SECONDS, VALIDITY_LEDGERS,
+    MAX_DELETION_FEE_DROPS, MAX_FEE_DROPS, RIPPLE_EPOCH_UNIX_SECONDS, VALIDITY_LEDGERS, XRP,
 };
 use crate::error::XrpError;
 use crate::payload::{Payment, SendKind};
@@ -63,7 +63,7 @@ pub(crate) async fn resolve(
 ) -> Result<Resolved, XrpError> {
     let Inputs { client, states, clock, watched } = *inputs;
     states.ensure_readable()?;
-    if request.asset != AssetId::Native(CHAIN) {
+    if request.asset != XRP {
         return Err(XrpError::Invalid("Choose XRP."));
     }
     let chosen_drops = chosen_fee_drops(&request.fee)?;

@@ -4,7 +4,7 @@ import type { QueryClient, QueryKey, UseMutationResult } from "@tanstack/react-q
 import { hasCode } from "@/ipc/client.ts"
 import type { IpcError } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { notify } from "@/store.ts"
+import { notify } from "@/ui/toast.tsx"
 
 interface IpcMutationOptions<TData, TVariables> {
     mutationFn: (variables: TVariables) => Promise<TData>

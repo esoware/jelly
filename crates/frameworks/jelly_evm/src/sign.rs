@@ -1,24 +1,22 @@
 use alloy::consensus::{SignableTransaction as _, Signed};
 use alloy::eips::eip2718::Encodable2718 as _;
-use alloy::primitives::Signature;
-use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId};
+use alloy::primitives::{Address, B256, Bytes, Signature};
+use jelly_core::{KeyKind, KeyMaterial};
 use jelly_keypair::Secp256k1Key;
 
-use crate::address;
 use crate::error::EvmError;
-use crate::params::EvmParams;
 use crate::payload::EvmPayload;
 
-pub(crate) fn sign(
-    params: &EvmParams,
-    payload: &EvmPayload,
-    key: &KeyMaterial,
-) -> Result<SignedTx, EvmError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Envelope {
+    pub(crate) txid: B256,
+    pub(crate) raw: Bytes,
+}
+
+/// The caller has already checked `payload`'s chain id against the network's.
+pub(crate) fn sign(payload: &EvmPayload, key: &KeyMaterial) -> Result<Envelope, EvmError> {
     if key.kind() != KeyKind::Secp256k1 {
         return Err(EvmError::WrongKeyKind { got: key.kind() });
-    }
-    if payload.chain_id() != params.chain_id {
-        return Err(EvmError::ForeignChainId { chain_id: payload.chain_id() });
     }
     let digest = payload.signature_hash();
 
@@ -27,18 +25,15 @@ pub(crate) fn sign(
             .map_err(|_| EvmError::WrongKeyLength { got: bytes.len() })?;
         Secp256k1Key::from_secret_bytes(secret).map_err(EvmError::Signing)
     })?;
-    let owner = address::of_public_key(&signing.public_uncompressed())?;
-    if owner != payload.from() {
+    // The same derivation as the address the wallet shows.
+    if Address::from(signing.keccak_address()) != payload.from() {
         return Err(EvmError::KeyNotOwner);
     }
 
     let compact = signing.sign_prehash_recoverable(&digest.0);
     let signature = signature_from_compact(&compact)?;
     let signed: Signed<_> = payload.tx().clone().into_signed(signature);
-    Ok(SignedTx {
-        raw: RawTx::from_bytes(signed.encoded_2718()),
-        txid: TxId::new(params.chain, signed.hash().to_string()),
-    })
+    Ok(Envelope { txid: *signed.hash(), raw: Bytes::from(signed.encoded_2718()) })
 }
 
 /// Recovery ids two and three need R's x-coordinate at or above the curve order, with
@@ -59,14 +54,13 @@ mod tests {
     use alloy::consensus::TxEip1559;
     use alloy::eips::eip2930::AccessList;
     use alloy::hex;
-    use alloy::primitives::{Address, Bytes, TxKind, U256};
+    use alloy::primitives::{TxKind, U256};
     use jelly_core::{Amount, AssetId};
     use zeroize::Zeroizing;
 
     use super::*;
-    use crate::fee::FeePair;
-    use crate::fixtures::{ETHEREUM, POLYGON, address};
-    use crate::payload::{self, Intent, Shape};
+    use crate::fixtures::POLYGON;
+    use crate::payload::Intent;
 
     #[test]
     fn a_recovery_id_above_one_is_refused_rather_than_folded() {
@@ -116,37 +110,16 @@ mod tests {
             amount: Amount::from_base_units(value),
         };
         let key = KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(secret));
-        let signed = sign(&POLYGON, &EvmPayload::new(tx, intent), &key).expect("signed");
+        let signed = sign(&EvmPayload::new(tx, intent), &key).expect("signed");
         assert_eq!(
-            hex::encode(signed.raw.as_bytes()),
+            hex::encode(&signed.raw),
             "02f87a81890185085e42c7c0858fbcc8fcd88301c52094fd225c9e6601c9d38d8f98d8731bf59efcf8c0\
              e3880de0b6b3a764000084c78cf1a0c001a04bcf92394d53d4908130cc6d4f7b2491967f9d6c59292b84\
              c1f56adc49f6c458a073e09f45d64078c41a7946ffdb1dee8e604eb76f318088490f8f661bb7ddfc54"
         );
         assert_eq!(
-            signed.txid.value(),
+            signed.txid.to_string(),
             "0x0f6c4f7a893c3f08be30d2ea24479d7ed4bdba40875d07cfd607cf97980b7cf0"
         );
-        assert_eq!(signed.chain(), POLYGON.chain);
-    }
-
-    #[test]
-    fn a_payload_for_another_chain_id_is_named_rather_than_signed() {
-        let shape = Shape::of(None, address(2), 1, None);
-        let fee = FeePair::new(30, 1).expect("a pair");
-        let payload = EvmPayload::new(
-            payload::transaction(&POLYGON, 7, 21_000, fee, &shape),
-            Intent {
-                from: Address::ZERO,
-                asset: AssetId::Native(ETHEREUM.chain),
-                to: address(2),
-                amount: Amount::from_base_units(1),
-            },
-        );
-        let key = KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(vec![0x46; 32]));
-        assert!(matches!(
-            sign(&ETHEREUM, &payload, &key),
-            Err(EvmError::ForeignChainId { chain_id: 137 })
-        ));
     }
 }

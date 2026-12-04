@@ -209,10 +209,8 @@ mod overlapping_pass {
     use std::sync::atomic::AtomicBool;
 
     use async_trait::async_trait;
-    use jelly_core::test_util::MemoryCursorStore;
-    use jelly_solana::{
-        Answered, BroadcastReply, RpcCall, SolanaError, SolanaNode, test_util::endpoint,
-    };
+    use jelly_core::test_util::{MemoryCursorStore, endpoint};
+    use jelly_solana::{Answered, BroadcastReply, RpcCall, SolanaError, SolanaNode};
     use tokio::sync::Notify;
 
     use super::*;

@@ -1,7 +1,7 @@
 use crate::error::TronError;
 use crate::params::ChainParams;
 use crate::raw;
-use crate::shape::Resources;
+use crate::rpc::Resources;
 
 /// The dynamic-energy surcharge can rise before execution.
 const ENERGY_MARGIN_PERCENT: u64 = 20;

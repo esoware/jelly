@@ -6,12 +6,12 @@ use std::thread;
 use jelly_core::KeyKind;
 use jelly_vault::{
     Argon2Params, BlobContent, BlobKind, EntryId, MasterKey, MasterKeyStore, Vault, VaultError,
-    test_util::{
-        FailingKeyStore, MemoryKeyStore, TEST_PASSWORD, TempVault, missing_entry_id, password,
-    },
+    test_util::{FailingKeyStore, MemoryKeyStore, password},
 };
 
-use crate::common::{WALLET_ID, blob, ids_of_kind, key, seed};
+use crate::common::{
+    TEST_PASSWORD, TempVault, WALLET_ID, blob, ids_of_kind, key, missing_entry_id, seed,
+};
 
 #[test]
 fn the_full_entry_lifecycle_survives_a_lock_and_unlock() {
@@ -33,7 +33,7 @@ fn the_full_entry_lifecycle_survives_a_lock_and_unlock() {
         .expect("replace scan state");
     vault.remove(key_id).expect("remove key");
     assert!(matches!(vault.read(key_id), Err(VaultError::EntryNotFound(_))));
-    vault.lock();
+    drop(vault);
 
     let reopened = fixture.unlock().expect("unlock");
     assert_eq!(reopened.entry_count(), 2);
@@ -59,7 +59,7 @@ fn every_blob_content_survives_a_reopen() {
     .chain(KeyKind::ALL.map(BlobContent::PrivateKey))
     .map(|content| (vault.insert(blob(content, 0x77, 32)).expect("insert"), content))
     .collect();
-    vault.lock();
+    drop(vault);
 
     let reopened = fixture.unlock().expect("unlock");
     for (id, content) in entries {
@@ -105,7 +105,7 @@ fn read_first_finds_the_single_entry_of_a_kind() {
 #[test]
 fn creating_over_an_existing_vault_is_refused() {
     let fixture = TempVault::new(WALLET_ID);
-    fixture.create().expect("create").lock();
+    fixture.create().expect("create");
     assert!(matches!(fixture.create(), Err(VaultError::AlreadyExists(_))));
 }
 
@@ -139,15 +139,15 @@ fn concurrent_creations_preserve_the_winning_vault_and_master_key() {
         });
         match outcomes {
             (Ok(winner), Err(VaultError::AlreadyExists(_) | VaultError::KeychainOccupied)) => {
-                winner.lock();
-                fixture.vault().unlock(&password("first password")).unwrap().lock();
+                drop(winner);
+                fixture.vault().unlock(&password("first password")).unwrap();
                 if !is_same_path {
                     assert!(!second_path.exists());
                 }
             }
             (Err(VaultError::AlreadyExists(_) | VaultError::KeychainOccupied), Ok(winner)) => {
-                winner.lock();
-                second.unlock(&password("second password")).unwrap().lock();
+                drop(winner);
+                second.unlock(&password("second password")).unwrap();
                 if !is_same_path {
                     assert!(!fixture.path().exists());
                 }
@@ -204,9 +204,9 @@ fn unlock_tells_a_missing_file_from_a_missing_master_key() {
     assert!(!fixture.path().exists());
     assert!(matches!(fixture.unlock(), Err(VaultError::FileNotFound(_))));
 
-    fixture.create().expect("create").lock();
+    fixture.create().expect("create");
     assert!(fixture.path().exists());
-    fixture.unlock().expect("both factors are present").lock();
+    fixture.unlock().expect("both factors are present");
 
     fixture.store().delete(WALLET_ID).expect("delete the master key");
     assert!(fixture.path().exists(), "the file is still there");
@@ -216,7 +216,7 @@ fn unlock_tells_a_missing_file_from_a_missing_master_key() {
 #[test]
 fn a_wrong_password_is_reported_as_such_and_costs_nothing_else() {
     let fixture = TempVault::new(WALLET_ID);
-    fixture.create().expect("create").lock();
+    fixture.create().expect("create");
     let before = fixture.read_file();
 
     for _ in 0..4 {
@@ -226,7 +226,7 @@ fn a_wrong_password_is_reported_as_such_and_costs_nothing_else() {
         ));
     }
     assert_eq!(fixture.read_file(), before, "a failed unlock writes nothing");
-    fixture.unlock().expect("unlock right away").lock();
+    fixture.unlock().expect("unlock right away");
 }
 
 #[test]
@@ -238,7 +238,7 @@ fn a_keychain_failure_is_not_a_missing_master_key() {
     assert!(matches!(vault.create(&password(TEST_PASSWORD)), Err(VaultError::Keychain(_))));
     assert!(!fixture.path().exists(), "a failed create must not leave a file behind");
 
-    fixture.create().expect("create").lock();
+    fixture.create().expect("create");
     assert!(matches!(vault.unlock(&password(TEST_PASSWORD)), Err(VaultError::Keychain(_))));
 }
 
@@ -247,7 +247,7 @@ fn creating_a_vault_never_overwrites_an_existing_master_key() {
     let fixture = TempVault::new(WALLET_ID);
     let mut vault = fixture.create().expect("create");
     let seed_id = vault.insert(seed()).expect("insert");
-    vault.lock();
+    drop(vault);
 
     let moved = fixture.path().with_file_name("moved-aside.vault");
     fs::rename(fixture.path(), &moved).expect("move the vault aside");
@@ -315,7 +315,7 @@ fn changing_the_password_rewrites_every_derived_value() {
         Err(VaultError::WrongPassword)
     ));
     vault.change_password(&password(TEST_PASSWORD), &new_password).expect("change password");
-    vault.lock();
+    drop(vault);
 
     let after = fixture.forge();
     for field in
@@ -332,13 +332,13 @@ fn changing_the_password_rewrites_every_derived_value() {
 #[test]
 fn any_password_creates_and_rotates() {
     let fixture = TempVault::new(WALLET_ID);
-    fixture.vault().create(&password("J")).expect("create with a 1-char password").lock();
+    fixture.vault().create(&password("J")).expect("create with a 1-char password");
     assert!(fixture.path().exists());
 
     let mut vault = fixture.vault().unlock(&password("J")).expect("unlock");
     vault.change_password(&password("J"), &password("")).expect("rotate to an empty password");
-    vault.lock();
-    fixture.vault().unlock(&password("")).expect("unlock under the empty password").lock();
+    drop(vault);
+    fixture.vault().unlock(&password("")).expect("unlock under the empty password");
 }
 
 #[test]
@@ -370,7 +370,7 @@ fn an_export_checks_the_password_before_it_looks_up_the_entry() {
 #[test]
 fn destroying_the_vault_removes_the_file_and_the_master_key() {
     let fixture = TempVault::new(WALLET_ID);
-    fixture.create().expect("create").lock();
+    fixture.create().expect("create");
     assert!(fixture.store().contains(WALLET_ID));
 
     fixture.vault().destroy().expect("destroy");
@@ -382,7 +382,7 @@ fn destroying_the_vault_removes_the_file_and_the_master_key() {
 #[test]
 fn only_a_file_sealed_under_its_master_key_authorizes_destruction() {
     let fixture = TempVault::new(WALLET_ID);
-    fixture.create().expect("create").lock();
+    fixture.create().expect("create");
     fixture.vault().authorize_destruction().expect("the file and its key are enough");
 
     let master = fixture.master_key();
@@ -401,7 +401,7 @@ fn a_weaker_file_is_upgraded_on_unlock_and_a_stronger_one_is_left_alone() {
     let fixture = TempVault::new(WALLET_ID);
     let mut vault = fixture.create().expect("create");
     let seed_id = vault.insert(seed()).expect("insert");
-    vault.lock();
+    drop(vault);
     let floor = Argon2Params::MINIMUM;
     assert_eq!(fixture.forge().get("/kdf/t_cost"), &serde_json::Value::from(floor.t_cost()));
 
@@ -410,7 +410,7 @@ fn a_weaker_file_is_upgraded_on_unlock_and_a_stronger_one_is_left_alone() {
     let upgraded = handle.unlock(&password(TEST_PASSWORD)).expect("unlock");
     assert_eq!(upgraded.kdf_params(), stronger);
     upgraded.read(seed_id).expect("the payload survived the rekey");
-    upgraded.lock();
+    drop(upgraded);
 
     let opened = fixture.unlock().expect("unlock under the weaker handle");
     assert_eq!(opened.kdf_params(), stronger, "an unlock must never downgrade a file");
@@ -426,13 +426,13 @@ fn an_upgrade_never_lowers_an_axis_the_file_is_stronger_on() {
     let mut vault =
         fixture.handle(WALLET_ID, file).create(&password(TEST_PASSWORD)).expect("create");
     let seed_id = vault.insert(seed()).expect("insert");
-    vault.lock();
+    drop(vault);
 
     let opened =
         fixture.handle(WALLET_ID, handle).unlock(&password(TEST_PASSWORD)).expect("unlock");
     assert_eq!(opened.kdf_params(), Argon2Params::new(file.m_cost_kib(), 3, 1));
     opened.read(seed_id).expect("the payload survived the rekey");
-    opened.lock();
+    drop(opened);
 
     let reopened = fixture.unlock().expect("reopen");
     assert_eq!(reopened.kdf_params(), Argon2Params::new(file.m_cost_kib(), 3, 1));
@@ -442,14 +442,14 @@ fn an_upgrade_never_lowers_an_axis_the_file_is_stronger_on() {
 fn changing_the_password_never_weakens_the_file() {
     let strong = Argon2Params::new(Argon2Params::MINIMUM.m_cost_kib() * 2, 3, 1);
     let fixture = TempVault::new(WALLET_ID);
-    fixture.handle(WALLET_ID, strong).create(&password(TEST_PASSWORD)).expect("create").lock();
+    fixture.handle(WALLET_ID, strong).create(&password(TEST_PASSWORD)).expect("create");
 
     // The fixture's own handle asks for the weaker floor.
     let mut vault = fixture.unlock().expect("unlock");
     assert_eq!(vault.kdf_params(), strong);
     vault.change_password(&password(TEST_PASSWORD), &password("a new one")).expect("rotate");
     assert_eq!(vault.kdf_params(), strong);
-    vault.lock();
+    drop(vault);
 
     let reopened = fixture.vault().unlock(&password("a new one")).expect("reopen");
     assert_eq!(reopened.kdf_params(), strong);
@@ -467,7 +467,7 @@ fn a_large_vault_round_trips() {
                 .expect("insert"),
         );
     }
-    vault.lock();
+    drop(vault);
 
     let reopened = fixture.unlock().expect("unlock");
     assert_eq!(reopened.entry_count(), 200);

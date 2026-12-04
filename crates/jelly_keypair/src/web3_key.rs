@@ -33,5 +33,5 @@ pub fn export_web3_key(key: &KeyMaterial, chain: ChainId) -> Result<Zeroizing<St
     if key.kind() != KeyKind::Secp256k1 {
         return Err(KeyError::WrongKeyKind { chain });
     }
-    Ok(Secp256k1Key::from_key_material(key)?.with_secret_bytes(encode_secret_hex))
+    Ok(Secp256k1Key::try_from(key)?.with_secret_bytes(encode_secret_hex))
 }

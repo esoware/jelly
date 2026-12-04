@@ -2,7 +2,6 @@
 //! and queued answers go out in order, then the last one repeats.
 
 use std::collections::VecDeque;
-use std::fs;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,16 +9,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, ChainSyncProgress, Clock as _, Deadline,
-    FailureKind, FeeSelection, KeyKind, KeyMaterial, SendAmount, TokenId, TxDetail, TxPreview,
-    TxRequest, TxWarningKind, UnsignedTx, WalletEvent, WatchedAddress,
+    FailureKind, KeyKind, KeyMaterial, TokenId, TxDetail, TxPreview, TxRequest, TxWarningKind,
+    UnsignedTx, WalletEvent, WatchedAddress,
     test_util::{
-        FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, key_material_of,
+        FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
+        endpoint, key_material_of,
     },
 };
 use jelly_net::NetError;
 use jelly_tron::{
     Answered, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
-    test_util::{OWNER, RECIPIENT, TRX_OWNER, account_resource, endpoint},
+    test_util::{OWNER, RECIPIENT, TRX_OWNER, account_resource},
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -31,7 +31,7 @@ pub(crate) const TOKEN_HISTORY: &str = "TBdQCi6AvGhCNk17Pmhqx9eoXMRFqEBiqo";
 
 pub(crate) const USDT_ORIGIN: &str = "THPvaUhoh2Qn2y9THCZML3H815hhFhn5YC";
 
-pub(crate) const BODY_BYTES: usize = 21;
+const BODY_BYTES: usize = 21;
 
 /// Encoded by `bs58`, not by the code under test.
 pub(crate) fn canonical(value: &str) -> String {
@@ -66,12 +66,6 @@ macro_rules! fixture {
     };
 }
 pub(crate) use fixture;
-
-pub(crate) fn vector(name: &str) -> Value {
-    let path = format!("{}/tests/vectors/{name}.json", env!("CARGO_MANIFEST_DIR"));
-    let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("reading {path}: {error}"));
-    serde_json::from_str(&text).unwrap_or_else(|error| panic!("parsing {path}: {error}"))
-}
 
 pub(crate) fn text(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(ToOwned::to_owned)
@@ -144,22 +138,11 @@ pub(crate) fn watched(id: i64, address: &str) -> WatchedAddress {
 }
 
 pub(crate) fn request(asset: AssetId, to: &str, amount: u128) -> TxRequest {
-    TxRequest {
-        from_address_ids: vec![1],
-        to: to.to_owned(),
-        destination_tag: None,
-        comment: None,
-        should_delete_account: false,
-        asset,
-        amount: SendAmount::Exact { value: Amount::from_base_units(amount) },
-        fee: FeeSelection::NORMAL,
-        nonce: None,
-        data: None,
-    }
+    TxRequestBuilder::new(1, to, asset, Amount::from_base_units(amount)).build()
 }
 
 pub(crate) fn send_max(asset: AssetId, to: &str) -> TxRequest {
-    TxRequest { amount: SendAmount::Max, ..request(asset, to, 0) }
+    TxRequestBuilder::new(1, to, asset, Amount::ZERO).send_max().build()
 }
 
 #[derive(Debug, Clone)]

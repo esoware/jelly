@@ -9,7 +9,8 @@ pub(crate) type Migration = fn(&Connection) -> rusqlite::Result<()>;
 /// A shipped step never changes. A schema change appends one, and `tests/golden` records
 /// the schema each version builds. Steps run with foreign keys off, so a step that deletes
 /// a row must delete its children too.
-pub(crate) const MIGRATIONS: &[Migration] = &[|connection| connection.execute_batch(V1)];
+pub(crate) const MIGRATIONS: &[Migration] =
+    &[|connection| connection.execute_batch(V1), |connection| connection.execute_batch(V2)];
 
 const V1: &str = "
 CREATE TABLE wallets (
@@ -147,6 +148,26 @@ CREATE TABLE contacts (
   created_at INTEGER NOT NULL,
   UNIQUE (wallet_id, chain, address)
 ) STRICT;
+";
+
+/// Keys TLS pins by port. A pin from before keeps port 0, which no connection dials, and still
+/// covers every port of its host that has no pin of its own.
+const V2: &str = "
+ALTER TABLE tls_pins RENAME TO tls_pins_v1;
+
+CREATE TABLE tls_pins (
+  chain       TEXT    NOT NULL,
+  host        TEXT    NOT NULL,
+  port        INTEGER NOT NULL CHECK (port BETWEEN 0 AND 65535),
+  spki_sha256 BLOB    NOT NULL CHECK (length(spki_sha256) = 32),
+  first_seen  INTEGER NOT NULL,
+  PRIMARY KEY (chain, host, port)
+) STRICT, WITHOUT ROWID;
+
+INSERT INTO tls_pins (chain, host, port, spki_sha256, first_seen)
+  SELECT chain, host, 0, spki_sha256, first_seen FROM tls_pins_v1;
+
+DROP TABLE tls_pins_v1;
 ";
 
 /// `user_version` sits in the file header, so reading it parses no schema.

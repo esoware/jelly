@@ -167,14 +167,14 @@ impl ChainAdapter for TronAdapter {
         let address_id = self
             .watch_set()
             .iter()
-            .find(|entry| entry.address == facts.owner)
+            .find(|entry| entry.body == facts.owner)
             .map(|entry| entry.address_id)
             .ok_or(TronError::OwnerNotWatched)?;
         self.states.track(Tracked {
             txid: signed.txid.value().to_owned(),
             address_id,
-            owner: facts.owner,
-            recipient: facts.recipient,
+            owner: facts.owner.to_string(),
+            recipient: facts.recipient.to_string(),
             asset: facts.asset,
             amount: facts.amount,
             expiration_millis: facts.header.expiration_millis,

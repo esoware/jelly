@@ -6,7 +6,7 @@ use crate::error::EvmError;
 use crate::fee::{FeeMarket, FeePair, GasLimit};
 use crate::params::EvmParams;
 use crate::payload::{self, EvmPayload, Intent, Shape};
-use crate::token::{TokenMeta, TokenTable};
+use crate::token::{TokenHolding, TokenTable};
 use crate::{preview, units};
 
 const TARGET: &str = "jelly::evm::send";
@@ -17,7 +17,7 @@ pub(crate) struct Plan {
     pub(crate) from: Address,
     pub(crate) to: Address,
     pub(crate) asset: AssetId,
-    pub(crate) token: Option<TokenMeta>,
+    pub(crate) token: Option<TokenHolding>,
     pub(crate) amount: Amount,
     pub(crate) should_send_max: bool,
     pub(crate) nonce: u64,
@@ -27,7 +27,6 @@ pub(crate) struct Plan {
     pub(crate) gas: GasLimit,
     pub(crate) calldata: Option<Bytes>,
     pub(crate) native_balance_wei: u128,
-    pub(crate) token_balance: Option<u128>,
     /// The floor to clear when this build reuses a nonce slot.
     pub(crate) replaces: Option<FeePair>,
     pub(crate) is_cancel: bool,
@@ -94,23 +93,19 @@ impl Plan {
 pub(crate) fn send_max_amount(
     asset: AssetId,
     native_balance_wei: u128,
-    token_balance: Option<u128>,
+    token: Option<TokenHolding>,
     fee: FeePair,
     gas_limit: u64,
     data_fee_wei: u128,
 ) -> Result<Amount, EvmError> {
-    match asset {
-        AssetId::Token(_) => Ok(Amount::from_base_units(
-            token_balance.expect("a token send reads its token balance"),
-        )),
-        AssetId::Native(_) => {
-            let reserved = reserved_wei(fee, gas_limit, data_fee_wei)?;
-            native_balance_wei
-                .checked_sub(reserved)
-                .map(Amount::from_base_units)
-                .ok_or_else(|| insufficient(asset, reserved, native_balance_wei))
-        }
+    if let Some(holding) = token {
+        return Ok(Amount::from_base_units(holding.balance));
     }
+    let reserved = reserved_wei(fee, gas_limit, data_fee_wei)?;
+    native_balance_wei
+        .checked_sub(reserved)
+        .map(Amount::from_base_units)
+        .ok_or_else(|| insufficient(asset, reserved, native_balance_wei))
 }
 
 /// L1 prices can rise between the oracle read and inclusion.
@@ -129,7 +124,8 @@ pub(crate) fn build(plan: &Plan, tokens: &TokenTable) -> Result<UnsignedTx, EvmE
     let worst_case_fee_wei = plan.worst_case_fee_wei()?;
     check_funding(plan, worst_case_fee_wei)?;
 
-    let shape = Shape::of(plan.token, plan.to, plan.amount.base_units(), plan.calldata.as_ref());
+    let token = plan.token.map(|holding| holding.token);
+    let shape = Shape::of(token, plan.to, plan.amount.base_units(), plan.calldata.as_ref());
     let tx = payload::transaction(plan.params, plan.nonce, plan.gas.limit(), plan.fee, &shape);
     let built = EvmPayload::new(tx, plan.intent());
     let preview = preview::of(plan, &built, tokens, worst_case_fee_wei)?;
@@ -137,11 +133,10 @@ pub(crate) fn build(plan: &Plan, tokens: &TokenTable) -> Result<UnsignedTx, EvmE
 }
 
 fn check_funding(plan: &Plan, worst_case_fee_wei: u128) -> Result<(), EvmError> {
-    if plan.token.is_some() {
-        let held = plan.token_balance.expect("a token send reads its token balance");
+    if let Some(holding) = plan.token {
         let wanted = plan.amount.base_units();
-        if wanted > held {
-            return Err(insufficient(plan.asset, wanted, held));
+        if wanted > holding.balance {
+            return Err(insufficient(plan.asset, wanted, holding.balance));
         }
         if worst_case_fee_wei > plan.native_balance_wei {
             return Err(insufficient(
@@ -227,7 +222,6 @@ mod tests {
             gas: GasLimit::new(21_000, GasSource::UserOverride).expect("a limit"),
             calldata: None,
             native_balance_wei: 5 * GWEI,
-            token_balance: None,
             replaces: None,
             is_cancel: false,
             data_fee_wei: 0,

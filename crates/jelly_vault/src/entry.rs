@@ -139,8 +139,9 @@ impl SecretBlob {
         read(&self.bytes)
     }
 
-    pub(crate) fn into_key_material(self) -> Option<KeyMaterial> {
-        self.content.key_kind().map(|kind| KeyMaterial::new(kind, self.bytes))
+    pub(crate) fn key_material(&self) -> Option<KeyMaterial> {
+        let kind = self.key_kind()?;
+        Some(KeyMaterial::new(kind, Zeroizing::new(self.bytes.to_vec())))
     }
 
     pub(crate) fn duplicate(&self) -> Self {
@@ -200,11 +201,11 @@ mod tests {
             Zeroizing::new(vec![9u8; 32]),
         );
         assert_eq!(key.kind(), BlobKind::PrivateKey);
-        let material = key.into_key_material().unwrap();
+        let material = key.key_material().unwrap();
         assert_eq!(material.kind(), KeyKind::Secp256k1);
 
         let seed = SecretBlob::new(BlobContent::SeedEntropy, Zeroizing::new(vec![1u8; 32]));
-        assert!(seed.into_key_material().is_none());
+        assert!(seed.key_material().is_none());
     }
 
     #[test]

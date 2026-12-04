@@ -18,7 +18,7 @@ use crate::pending::PendingTxs;
 use crate::pin::{self, PinCache};
 use crate::pump;
 use crate::session::{LockReason, SessionSlot};
-use crate::settings::{Settings, auto_lock_duration};
+use crate::settings::{Settings, StoredSettings};
 
 #[derive(Debug, Clone)]
 pub struct EngineDeps {
@@ -120,8 +120,8 @@ impl WalletEngine {
             Ok(loaded) => loaded,
             Err(error) => return Err(StartFailure { error, rebuilt }),
         };
-        let auto_lock = auto_lock_duration(settings.get().await.auto_lock_minutes);
-        let (events, inbound) = Events::new(config.channel_capacity());
+        let auto_lock = settings.read(StoredSettings::auto_lock).await;
+        let (events, inbound) = Events::new(config.event_capacity.get());
 
         let inner = Arc::new(Inner {
             store,

@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use jelly_core::{
@@ -163,9 +164,11 @@ async fn an_evm_reorg_confirmation_clears_the_mined_position_from_history() {
         )
         .confirmed_at(100, Some(1_700_000_000), 110)
         .build();
-        sink.emit(WalletEvent::SyncProgress(
-            ChainSyncProgress::new(chain).with_heights(Some(110), Some(110)),
-        ))
+        sink.emit(WalletEvent::SyncProgress(ChainSyncProgress {
+            chain,
+            synced_height: Some(110),
+            tip_height: Some(110),
+        }))
         .await;
         let first_stored = harness.clock.now_secs().unwrap();
         sink.emit(WalletEvent::TxDetected(mined)).await;
@@ -256,7 +259,7 @@ async fn a_zcash_reorg_clears_the_orphaned_mined_position_from_history() {
 #[tokio::test]
 async fn a_full_sink_drops_and_counts() {
     let tiny = EngineConfig {
-        event_capacity: 1,
+        event_capacity: NonZeroUsize::MIN,
         event_flush: Duration::from_secs(30),
         ..test_util::config()
     };

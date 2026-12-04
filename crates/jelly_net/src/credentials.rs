@@ -1,6 +1,7 @@
 use std::fmt;
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
+use hyper_util::client::proxy::matcher::Intercept;
 use percent_encoding::percent_decode_str;
 use url::Url;
 
@@ -25,6 +26,18 @@ impl Credentials {
             username: decoded(url.username()),
             password: decoded(url.password().unwrap_or_default()),
         })
+    }
+
+    /// hyper-util hands SOCKS credentials back as they are, and HTTP ones only as the
+    /// `Basic` header it built from them.
+    pub(crate) fn intercepted(intercept: &Intercept) -> Option<Self> {
+        if let Some((username, password)) = intercept.raw_auth() {
+            return Some(Self { username: username.to_owned(), password: password.to_owned() });
+        }
+        let header = intercept.basic_auth()?.to_str().ok()?;
+        let pair = BASE64_STANDARD.decode(header.strip_prefix("Basic ")?).ok()?;
+        let (username, password) = str::from_utf8(&pair).ok()?.split_once(':')?;
+        Some(Self { username: username.to_owned(), password: password.to_owned() })
     }
 
     pub(crate) fn basic(&self) -> String {

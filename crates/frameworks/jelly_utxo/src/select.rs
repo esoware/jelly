@@ -516,8 +516,7 @@ mod tests {
     };
     use crate::script::UtxoScript;
     use crate::select::Strategy;
-    use crate::test_util::BITCOIN;
-    use crate::utxo::units;
+    use crate::test_util::{BITCOIN, units};
     use crate::weight::{input_weight, predict_weight};
 
     const PROPERTY_SEED: u64 = 20_261_021;

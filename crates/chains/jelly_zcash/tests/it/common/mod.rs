@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorScope, CursorStore,
-    KeyMaterial, ReservationSlot, TxRequest, WatchedAddress,
+    Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CursorScope, CursorStore, KeyMaterial,
+    ReservationSlot, TxRequest, WatchedAddress,
     test_util::{FakeClock, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
@@ -23,15 +23,15 @@ use zcash_transparent::{
 };
 
 pub(crate) const CHAIN: ChainId = ChainId::Zcash;
+/// Trust Wallet's Zcash key vector, whose P2PKH address is `OWNER`.
+pub(crate) const SECRET: &str = "2d8f68944bdbfbc0769542fba8fc2d2a3de67393334471624364c7006da2aa54";
 pub(crate) const OWNER: &str = "t1Wg9uPPAfwhBWeRjtDPa5ZHNzyBx9rJVKY";
 pub(crate) const RECIPIENT: &str = "t1VmmGiyjVNeCjxDZzg7vZmd99WyzVby9yC";
+pub(crate) const SCRIPT_HASH: &str = "t3RD6RFKhWSotNbPEY4Vw7Ku9QCfKkzrbBL";
 pub(crate) const HEIGHT: u32 = 3_514_158;
 
 pub(crate) fn key() -> KeyMaterial {
-    ENTRY
-        .import_key("2d8f68944bdbfbc0769542fba8fc2d2a3de67393334471624364c7006da2aa54", None)
-        .expect("the fixture key imports")
-        .material
+    ENTRY.import_key(SECRET, None).expect("the fixture key imports").material
 }
 
 fn spending(inputs: Vec<OutPoint>, script: Vec<u8>, value_zat: u64) -> Transaction {
@@ -69,7 +69,7 @@ pub(crate) fn consolidation(inputs: Vec<OutPoint>, address: &str, value_zat: u64
 }
 
 pub(crate) fn pay_to_owner_pubkey(input: OutPoint, value_zat: u64) -> Transaction {
-    let pubkey = Secp256k1Key::from_key_material(&key())
+    let pubkey = Secp256k1Key::try_from(&key())
         .expect("the fixture key is a secp256k1 key")
         .public_compressed();
     let mut script = vec![33];
@@ -226,14 +226,6 @@ impl ZcashNode for Node {
         }
         if state.has_wrong_txid { Ok("00".repeat(32)) } else { Ok(tx.txid().to_string()) }
     }
-}
-
-#[track_caller]
-pub(crate) fn assert_refused(error: &ChainError, message: &str) {
-    assert!(
-        matches!(error, ChainError::InvalidInput(text, _) if text == message),
-        "expected {message:?}, got {error:?}"
-    );
 }
 
 pub(crate) fn watched() -> WatchedAddress {

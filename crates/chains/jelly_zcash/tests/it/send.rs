@@ -1,6 +1,6 @@
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount, TxPayload,
-    TxWarningKind,
+    TxWarningKind, test_util::assert_refused,
 };
 use jelly_keypair::Secp256k1Key;
 use serde_json::json;
@@ -9,7 +9,7 @@ use zcash_protocol::consensus::BranchId;
 use zcash_transparent::bundle::OutPoint;
 
 use super::common::{
-    HEIGHT, Node, OWNER, RECIPIENT, assert_refused, document, key, pay_to_owner_pubkey, request,
+    HEIGHT, Node, OWNER, RECIPIENT, SCRIPT_HASH, document, key, pay_to_owner_pubkey, request,
     transaction,
 };
 
@@ -45,7 +45,7 @@ async fn send_max_p2sh_and_dust_change_use_conventional_fees() {
     let adapter = node.adapter().await;
     let mut request = request();
     request.amount = SendAmount::Max;
-    request.to = String::from("t3RD6RFKhWSotNbPEY4Vw7Ku9QCfKkzrbBL");
+    request.to = String::from(SCRIPT_HASH);
     assert_eq!(
         adapter.quote_fee(&request).await.unwrap().max_amount.unwrap().base_units(),
         990_000
@@ -184,7 +184,7 @@ async fn an_amount_below_the_output_minimum_is_refused_without_asking_for_a_rebu
     let mut request = request();
     request.amount = SendAmount::Exact { value: Amount::from_base_units(1) };
     let error = adapter.quote_fee(&request).await.unwrap_err();
-    let ChainError::InvalidInput(message, _) = &error else {
+    let ChainError::InvalidInput { detail: message, .. } = &error else {
         panic!("expected an invalid input refusal for a one zatoshi payment, got {error:?}");
     };
     assert!(

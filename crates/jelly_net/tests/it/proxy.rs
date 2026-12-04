@@ -330,12 +330,12 @@ async fn an_http_proxy_with_an_unusable_scheme_is_never_bypassed_by_the_http_cli
     let (target_address, target) = listener().await.expect("a loopback port");
     let (proxy_address, proxy_task) =
         loopback_server(async |stream| drop(stream)).await.expect("a loopback proxy");
-    let reached = Arc::new(AtomicBool::new(false));
+    let is_target_reached = Arc::new(AtomicBool::new(false));
     let target_task = tokio::spawn({
-        let reached = Arc::clone(&reached);
+        let is_target_reached = Arc::clone(&is_target_reached);
         async move {
             let (mut stream, _) = target.accept().await?;
-            reached.store(true, Ordering::SeqCst);
+            is_target_reached.store(true, Ordering::SeqCst);
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
                 .await
@@ -352,7 +352,7 @@ async fn an_http_proxy_with_an_unusable_scheme_is_never_bypassed_by_the_http_cli
     proxy_task.abort();
 
     assert!(
-        !reached.load(Ordering::SeqCst),
+        !is_target_reached.load(Ordering::SeqCst),
         "with a proxy configured, the request should go through it or fail, but it went \
          straight to the endpoint"
     );

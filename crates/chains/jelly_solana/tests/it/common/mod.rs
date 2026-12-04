@@ -11,14 +11,14 @@ use jelly_core::{
     TxWarning, TxWarningKind, WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-        key_material,
+        endpoint, key_material,
     },
 };
 use jelly_net::NetError;
 use jelly_solana::{
     Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaConfig, SolanaError,
     SolanaNode,
-    test_util::{TokenState, endpoint, token_account_data},
+    test_util::{TokenState, token_account_data},
 };
 use parking_lot::Mutex;
 use serde_json::value::RawValue;

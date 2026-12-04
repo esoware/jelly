@@ -156,6 +156,9 @@ pub trait CursorStore: Send + Sync + fmt::Debug {
         payload: CursorBytes,
     ) -> Result<(), CoreError>;
 
+    /// [`Self::reserve`] for several rows at once, where every row lands or none does.
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError>;
+
     async fn load_scan(
         &self,
         scope: CursorScope,

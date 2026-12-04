@@ -1,7 +1,7 @@
-use jelly_core::{Amount, AssetId, ChainError, ClockError, CoreError, KeyError};
+use jelly_core::{Amount, ChainError, ClockError, CoreError, KeyError};
 use jelly_net::NetError;
 
-use crate::config::{CHAIN, MAX_FEE_DROPS};
+use crate::config::{MAX_FEE_DROPS, XRP};
 use crate::preview::xrp_text;
 
 #[derive(Debug, thiserror::Error)]
@@ -44,7 +44,7 @@ impl From<XrpError> for ChainError {
             | XrpError::FeeAboveMaximum) => Self::invalid_input(error),
             error @ XrpError::Protocol => Self::rpc(error),
             XrpError::Funds { needed_drops, available_drops } => Self::InsufficientFunds {
-                asset: AssetId::Native(CHAIN),
+                asset: XRP,
                 needed: Amount::from(needed_drops),
                 available: Amount::from(available_drops),
             },

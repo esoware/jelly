@@ -10,7 +10,6 @@ import {
     HeroPanel,
     HeroPanelFigures,
     HeroPanelTop,
-    useHoldings,
     useSetShownAsset,
 } from "@/features/wallet/layout.tsx"
 import { TxDetailDialog } from "@/features/wallet/tx-detail.tsx"
@@ -20,6 +19,7 @@ import { formatFiat } from "@/lib/fiat.ts"
 import { NONE } from "@/lib/format.ts"
 import { allocate, formatShare } from "@/lib/portfolio.ts"
 import type { Allocation, AssetValue } from "@/lib/portfolio.ts"
+import { useHoldings } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
 import { txPageQuery, txQueries } from "@/query/tx.ts"
 import { usePrices } from "@/store.ts"

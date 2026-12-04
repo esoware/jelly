@@ -153,14 +153,14 @@ pub(crate) async fn touch_session(state: State<'_, AppState>) -> Result<(), IpcE
 mod tests {
     use std::collections::BTreeMap;
 
-    use jelly_core::{PassphrasePolicy, WalletColor};
+    use jelly_core::{
+        PassphrasePolicy, WalletColor,
+        test_util::{MARKER, MARKER_PHRASE},
+    };
     use jelly_engine::WalletRecord;
     use zeroize::Zeroizing;
 
     use super::CreatedWallet;
-
-    const PHRASE: &str =
-        "legal winner thank year wave sausage worth useful legal winner thank yellow";
 
     fn created() -> jelly_engine::CreatedWallet {
         jelly_engine::CreatedWallet {
@@ -173,7 +173,7 @@ mod tests {
                 restore_heights: BTreeMap::new(),
                 enabled_chains: Vec::new(),
             },
-            phrase: Zeroizing::new(String::from(PHRASE)),
+            phrase: Zeroizing::new(String::from(MARKER_PHRASE)),
         }
     }
 
@@ -181,7 +181,7 @@ mod tests {
     fn debug_of_a_created_wallet_leaves_out_its_phrase() {
         let rendered = format!("{:?}", CreatedWallet::from(created()));
         assert!(rendered.contains("first"), "the wallet is still shown");
-        assert!(!rendered.contains("sausage"), "the seed phrase reached a debug rendering");
+        assert!(!rendered.contains(MARKER), "the seed phrase reached a debug rendering");
     }
 
     #[test]
@@ -191,7 +191,7 @@ mod tests {
         let created = CreatedWallet::from(created);
         assert_eq!(created.phrase.0.as_ptr(), allocation, "the phrase allocation is moved");
         let serialized = serde_json::to_value(&created).unwrap();
-        assert_eq!(serialized["phrase"], PHRASE);
+        assert_eq!(serialized["phrase"], MARKER_PHRASE);
         assert_eq!(serialized["wallet"]["name"], "first");
     }
 }

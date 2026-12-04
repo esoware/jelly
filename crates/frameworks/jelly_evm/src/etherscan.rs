@@ -1,6 +1,5 @@
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use alloy::primitives::Address;
 use async_trait::async_trait;
@@ -11,8 +10,9 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
-use crate::error::{EvmError, HistoryRefusal};
+use crate::error::EvmError;
 use crate::history::{HistoryApi, HistoryPage, InternalRow, NativeRow, TokenRow};
+use crate::node::REQUEST_TIMEOUT;
 use crate::params::EvmParams;
 
 const TARGET: &str = "jelly::evm::history";
@@ -82,6 +82,21 @@ pub(crate) fn read_page<T: DeserializeOwned>(body: &str) -> Result<Page<T>, EvmE
     ))))
 }
 
+/// A closed set instead of the service's text, so no third-party text is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum HistoryRefusal {
+    #[error("the api key was rejected")]
+    InvalidKey,
+    #[error("the api key's plan does not cover this network")]
+    ChainNotCovered,
+    #[error("the api key is over its rate limit")]
+    RateLimited,
+    #[error("the service refused the query")]
+    BadQuery,
+    #[error("the service reported a failure it did not explain")]
+    Unclassified,
+}
+
 impl HistoryRefusal {
     /// Key checks come first, because a message naming the key is about the key even
     /// when it mentions a rate.
@@ -133,7 +148,6 @@ pub struct EtherscanHistory {
     pool: Arc<Pool<HttpEndpoint>>,
     api_key: Option<SecretText>,
     chain_id: u64,
-    timeout: Duration,
 }
 
 /// The key is never printed.
@@ -161,12 +175,11 @@ impl EtherscanHistory {
             pool,
             api_key: Some(SecretText::new(api_key.to_owned())),
             chain_id: params.chain_id,
-            timeout: params.request_timeout,
         })
     }
 
     pub const fn keyless(pool: Arc<Pool<HttpEndpoint>>, params: &EvmParams) -> Self {
-        Self { pool, api_key: None, chain_id: params.chain_id, timeout: params.request_timeout }
+        Self { pool, api_key: None, chain_id: params.chain_id }
     }
 
     async fn paged<T: DeserializeOwned>(
@@ -176,7 +189,6 @@ impl EtherscanHistory {
         start_block: u64,
     ) -> Result<HistoryPage<T>, EvmError> {
         let mut rows: Vec<T> = Vec::new();
-        let mut is_truncated = false;
         let mut page = 1;
         loop {
             let body = self.fetch(action, address, start_block, page).await?;
@@ -184,15 +196,11 @@ impl EtherscanHistory {
             let step = page_step(found.served, page);
             rows.extend(found.rows);
             match step {
-                PageStep::Done => break,
-                PageStep::Truncated => {
-                    is_truncated = true;
-                    break;
-                }
+                PageStep::Done => return Ok(HistoryPage::complete(rows)),
+                PageStep::Truncated => return Ok(HistoryPage::truncated(rows)),
                 PageStep::More => page += 1,
             }
         }
-        Ok(HistoryPage::of(rows, is_truncated))
     }
 
     async fn fetch(
@@ -212,7 +220,6 @@ impl EtherscanHistory {
             query.push_str("&apikey=");
             api_key.with_str(|key| query.push_str(key));
         }
-        let timeout = self.timeout;
         self.pool
             .call(action.as_str(), classify, move |endpoint| {
                 let query = query.clone();
@@ -221,7 +228,7 @@ impl EtherscanHistory {
                         .send_query(
                             "",
                             &query,
-                            HttpRequest::get(timeout).with_max_bytes(MAX_PAGE_BYTES),
+                            HttpRequest::get(REQUEST_TIMEOUT).with_max_bytes(MAX_PAGE_BYTES),
                         )
                         .await?
                         .into_body()
@@ -281,8 +288,9 @@ const fn classify(error: &NetError) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::test_util::endpoint;
+
     use super::*;
-    use crate::test_util::endpoint;
 
     const RECORDED: &str = include_str!("../tests/fixtures/etherscan.json");
     const ETH: u128 = 1_000_000_000_000_000_000;
@@ -338,10 +346,10 @@ mod tests {
         assert!(failed.is_failed, "the service marks it with isError 1");
         assert_eq!(failed.block_number, 18_000_005);
 
-        let page = HistoryPage::of(rows, true);
+        let page = HistoryPage::truncated(rows);
         assert_eq!(page.highest_block(), Some(18_000_005), "the highest row the read returned");
         assert!(page.is_truncated());
-        assert_eq!(HistoryPage::<NativeRow>::of(Vec::new(), false).highest_block(), None);
+        assert_eq!(HistoryPage::<NativeRow>::complete(Vec::new()).highest_block(), None);
     }
 
     #[test]

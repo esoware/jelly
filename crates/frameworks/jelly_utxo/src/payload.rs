@@ -9,7 +9,7 @@ use jelly_core::Amount;
 use crate::error::UtxoError;
 use crate::script::SpendableScript;
 use crate::select::Strategy;
-use crate::utxo::{Utxo, sum, to_u64, tx_out, units, value_of};
+use crate::utxo::{Utxo, sum, to_u64, tx_out, value_of};
 use crate::weight;
 
 const PREFIX: &[u8] = b"jelly";
@@ -60,7 +60,7 @@ pub(crate) struct SpentOutput {
 
 impl SpentOutput {
     pub(crate) fn tx_out(&self) -> TxOut {
-        tx_out(self.value, self.script.script_buf().clone())
+        tx_out(self.value, self.script.script_pubkey().to_owned())
             .expect("a spent output holds one output's value")
     }
 }
@@ -290,7 +290,7 @@ fn text(psbt: &Psbt, subtype: u8, what: &'static str) -> Result<String, UtxoErro
 fn amount(bytes: &[u8]) -> Result<Amount, UtxoError> {
     let raw: [u8; 8] =
         bytes.try_into().map_err(|_| UtxoError::payload("an amount field is not eight bytes"))?;
-    Ok(units(u64::from_le_bytes(raw)))
+    Ok(Amount::from(u64::from_le_bytes(raw)))
 }
 
 #[cfg(test)]

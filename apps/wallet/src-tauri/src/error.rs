@@ -1,4 +1,4 @@
-use std::{fmt, io};
+use std::io;
 
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, CoreError, EndpointAttempt, ErrorCode, Rejection,
@@ -50,15 +50,6 @@ impl From<ErrorCode> for IpcErrorCode {
     }
 }
 
-impl fmt::Display for IpcErrorCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Domain(code) => code.fmt(f),
-            Self::Shell(code) => code.fmt(f),
-        }
-    }
-}
-
 /// `NoAdapter` has no reason when the chain is off or the adapters aren't built yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -72,8 +63,7 @@ pub enum IpcErrorDetail {
 }
 
 /// The frontend branches on `code` and `detail`, never on the wording.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type, thiserror::Error)]
-#[error("{code}: {message}")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct IpcError {
     pub code: IpcErrorCode,
@@ -105,13 +95,17 @@ impl IpcError {
     pub(crate) fn internal(message: &'static str) -> Self {
         Self::new(ErrorCode::Internal.into(), message)
     }
+
+    pub(crate) fn shutting_down() -> Self {
+        Self::internal("Jelly is shutting down.")
+    }
 }
 
 impl From<CoreError> for IpcError {
     fn from(error: CoreError) -> Self {
         let code = IpcErrorCode::from(error.code());
         let detail = match error {
-            CoreError::Chain(ChainError::InvalidInput(message, _))
+            CoreError::Chain(ChainError::InvalidInput { detail: message, .. })
             | CoreError::InvalidInput { detail: message, .. } => {
                 return Self { code, message, detail: None };
             }

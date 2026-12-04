@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 default = []
-test-util = []
+test-util = ["jelly_core/test-util"]
 
 [dependencies]
 jelly_core    = { workspace = true }

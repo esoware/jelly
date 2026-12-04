@@ -17,10 +17,11 @@ use crate::config::CHAIN;
 use crate::error::ZcashError;
 use crate::node::ZcashNode;
 use crate::payload::Payment;
+use crate::pending::SignedHex;
 use crate::preview;
 use crate::send::{self, Inputs, Resolved};
 use crate::sign;
-use crate::state::{SignedHex, States};
+use crate::state::States;
 use crate::sync;
 use crate::watched::{self, Watched};
 
@@ -79,11 +80,7 @@ impl ChainAdapter for ZcashAdapter {
         let current = self.watch_set();
         let admitted: Vec<i64> = resolved
             .iter()
-            .filter(|entry| {
-                !current.iter().any(|known| {
-                    known.address_id == entry.address_id && known.address == entry.address
-                })
-            })
+            .filter(|entry| !current.contains(entry))
             .map(|entry| entry.address_id)
             .collect();
         self.states.load(&address_ids, &admitted).await?;
@@ -153,20 +150,18 @@ impl ChainAdapter for ZcashAdapter {
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let _guard = self.gate.lock().await;
         self.states.ensure_readable()?;
-        if tx.chain() != CHAIN
-            || !sign::decode(tx.raw.as_bytes())
-                .is_ok_and(|decoded| decoded.txid().to_string() == tx.txid.value())
-        {
-            return Err(
-                ZcashError::Internal("a signed Zcash transaction does not match its txid").into()
-            );
-        }
+        let decoded = sign::decode(tx.raw.as_bytes())
+            .ok()
+            .filter(|decoded| tx.chain() == CHAIN && decoded.txid().to_string() == tx.txid.value())
+            .ok_or(ZcashError::Internal("a signed Zcash transaction does not match its txid"))?;
         let presented = SignedHex::from(tx);
         let payment = self.states.signed_payment(&presented)?;
         let checked = async {
-            sign::validate_signed(&payment, tx.raw.as_bytes()).map_err(|_| {
-                ZcashError::Internal("a signed Zcash transaction does not match its payment")
-            })?;
+            if !sign::matches_payment(&decoded, &payment) {
+                return Err(ZcashError::Internal(
+                    "a signed Zcash transaction does not match its payment",
+                ));
+            }
             let tip = self.client.fresh_tip(self.clock.as_ref()).await?;
             if tip.height >= payment.expiry_height || tip.branch != payment.branch() {
                 return Err(ZcashError::Invalid("This Zcash payment has expired. Build it again."));

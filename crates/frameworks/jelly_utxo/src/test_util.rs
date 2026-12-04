@@ -1,8 +1,8 @@
 //! The four tables copy the chain crates' own, since this crate's unit tests can't name
 //! a chain crate.
 //!
-//! Each chain crate's tests check its copy. Bitcoin Cash's copy reads only legacy
-//! addresses, because `CashAddr` lives in its chain crate.
+//! The integration tests check each copy against its chain crate's table. Bitcoin Cash's
+//! copy reads only legacy addresses, because `CashAddr` lives in its chain crate.
 
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::serialize;
@@ -31,6 +31,28 @@ use crate::params::{
 };
 use crate::payload::UtxoPayload;
 use crate::script::SpendableScript;
+
+pub const TIP: u32 = 800_000;
+
+/// Below [`TIP`] by more than the confirmation watch depth.
+pub const MINED_AT: u32 = 799_900;
+
+pub const BLOCK_UNIX_SECONDS: u32 = 1_700_000_000;
+
+pub fn units(value: u64) -> Amount {
+    Amount::from(value)
+}
+
+pub const fn kwu(value: u64) -> FeeRate {
+    FeeRate::from_sat_per_kwu(value)
+}
+
+pub fn auction(params: &UtxoParams) -> Auction {
+    match params.fee_market {
+        FeeMarket::Auction(auction) => auction,
+        FeeMarket::Flat => panic!("{} has a flat fee market", params.chain),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct Vectors {
@@ -118,7 +140,7 @@ impl TestKey {
     }
 
     pub fn script_pubkey(&self) -> ScriptBuf {
-        self.script.script_buf().clone()
+        self.script.script_pubkey().to_owned()
     }
 }
 

@@ -42,7 +42,7 @@ impl Mnemonic {
     }
 
     pub fn phrase(&self) -> Zeroizing<String> {
-        join_words(|| self.0.words().map(str::chars))
+        join_words(self.0.words().map(str::chars))
     }
 
     pub fn with_entropy<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
@@ -55,7 +55,7 @@ impl Mnemonic {
     /// of failing.
     pub fn to_seed(&self, passphrase: &str) -> Seed {
         let phrase = self.phrase();
-        let salt = collect_exact(|| SEED_SALT_PREFIX.chars().chain(passphrase.nfkd()));
+        let salt = collect_exact(SEED_SALT_PREFIX.chars().chain(passphrase.nfkd()));
         let mut seed = Box::new([0u8; Seed::LEN]);
         pbkdf2::pbkdf2_hmac::<Sha512>(
             phrase.as_bytes(),
@@ -88,24 +88,20 @@ fn key_error(error: bip39::Error) -> KeyError {
 /// BIP-39 requires only NFKD. The rest lets a phrase pasted with odd spacing, capitals, or
 /// list numbers parse, since the library matches words exactly.
 fn normalize_phrase(phrase: &str) -> Zeroizing<String> {
-    join_words(|| phrase_words(phrase).map(|word| word.chars().flat_map(char::to_lowercase).nfkd()))
+    join_words(phrase_words(phrase).map(|word| word.chars().flat_map(char::to_lowercase).nfkd()))
 }
 
-fn join_words<W>(words: impl Fn() -> W) -> Zeroizing<String>
-where
-    W: Iterator<Item: Iterator<Item = char>>,
-{
-    collect_exact(|| words().flat_map(|word| iter::once(' ').chain(word)).skip(1))
+fn join_words(
+    words: impl Iterator<Item: Iterator<Item = char> + Clone> + Clone,
+) -> Zeroizing<String> {
+    collect_exact(words.flat_map(|word| iter::once(' ').chain(word)).skip(1))
 }
 
-/// `chars` must yield the same text on every call. Sizing the buffer up front means it
-/// never reallocates and leaves an unwiped copy.
-fn collect_exact<C>(chars: impl Fn() -> C) -> Zeroizing<String>
-where
-    C: Iterator<Item = char>,
-{
-    let mut collected = Zeroizing::new(String::with_capacity(chars().map(char::len_utf8).sum()));
-    collected.extend(chars());
+/// Sizing the buffer up front means it never reallocates and leaves an unwiped copy.
+fn collect_exact(chars: impl Iterator<Item = char> + Clone) -> Zeroizing<String> {
+    let mut collected =
+        Zeroizing::new(String::with_capacity(chars.clone().map(char::len_utf8).sum()));
+    collected.extend(chars);
     collected
 }
 

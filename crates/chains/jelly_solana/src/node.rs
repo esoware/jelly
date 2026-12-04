@@ -98,7 +98,7 @@ pub trait SolanaNode: Send + Sync + fmt::Debug {
     async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError>;
 }
 
-pub struct PooledNode {
+pub(crate) struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
     next_id: AtomicU64,
     is_batching: AtomicBool,
@@ -115,7 +115,7 @@ impl fmt::Debug for PooledNode {
 }
 
 impl PooledNode {
-    pub fn new(pool: Arc<Pool<HttpEndpoint>>) -> Result<Self, SolanaError> {
+    pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>) -> Result<Self, SolanaError> {
         let chain = pool.chain();
         if chain != CHAIN {
             return Err(SolanaError::ForeignChain { chain });
@@ -124,11 +124,6 @@ impl PooledNode {
             return Err(SolanaError::Net(NetError::NoEndpoints { chain }));
         }
         Ok(Self { pool, next_id: AtomicU64::new(1), is_batching: AtomicBool::new(true) })
-    }
-
-    #[cfg(feature = "test-util")]
-    pub fn is_batching(&self) -> bool {
-        self.is_batching.load(Ordering::SeqCst)
     }
 
     fn next_id(&self) -> u64 {
@@ -288,11 +283,55 @@ fn should_retry_singly(error: &SolanaError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, EndpointAttempt};
+    use jelly_core::{
+        ChainId, Clock, EndpointAttempt, Transport,
+        test_util::{FakeClock, endpoint},
+    };
+    use jelly_net::{Endpoint, HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy};
 
     use super::*;
     use crate::rpc::{Commitment, CommitmentQuery};
-    use crate::test_util::endpoint;
+
+    /// Building a pool opens no socket, so nothing is identified.
+    fn pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
+        let http = HttpClient::new(None).expect("an http client");
+        let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
+        let connector = HttpConnector::new(http, Arc::new(NoIdentity));
+        let endpoints = urls
+            .iter()
+            .map(|url| {
+                Endpoint::parse(chain, Transport::HttpJsonrpc, url).expect("an endpoint url")
+            })
+            .collect();
+        Arc::new(runtime.pool(chain, Transport::HttpJsonrpc, Arc::new(connector), endpoints))
+    }
+
+    #[test]
+    fn a_pool_on_another_chain_is_refused_at_construction() {
+        let error = PooledNode::new(pool(ChainId::Ethereum, &["https://node.invalid"]))
+            .expect_err("another chain");
+        assert!(
+            matches!(error, SolanaError::ForeignChain { chain: ChainId::Ethereum }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_pool_with_no_endpoints_is_refused_at_construction() {
+        let error = PooledNode::new(pool(ChainId::Solana, &[])).expect_err("no endpoints");
+        assert!(
+            matches!(error, SolanaError::Net(NetError::NoEndpoints { chain: ChainId::Solana })),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_pool_on_solana_builds_a_node_that_starts_out_batching() {
+        let node = PooledNode::new(pool(ChainId::Solana, &["https://node.invalid"])).unwrap();
+        assert!(node.is_batching.load(Ordering::SeqCst));
+        assert!(format!("{node:?}").contains("Solana"), "{node:?}");
+    }
 
     fn answered(results: &[&str]) -> Answered {
         Answered::new(

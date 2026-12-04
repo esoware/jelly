@@ -77,11 +77,7 @@ impl ChainAdapter for TonAdapter {
         let current = self.watch_set();
         let admitted: Vec<i64> = resolved
             .iter()
-            .filter(|entry| {
-                !current.iter().any(|known| {
-                    known.address_id == entry.address_id && known.address == entry.address
-                })
-            })
+            .filter(|entry| !current.contains(entry))
             .map(|entry| entry.address_id)
             .collect();
         self.states.load(&address_ids, &admitted).await?;
@@ -178,7 +174,7 @@ impl ScriptProbe for TonAdapter {
                 if is_used {
                     break;
                 }
-                match self.client.jetton_wallet(jetton.token, &owner, None).await {
+                match self.client.jetton_wallet_address(jetton.token, &owner, None).await {
                     Ok(wallet) => is_used = self.client.is_used(&wallet).await?,
                     Err(error) => failed_lookup = Some(error),
                 }

@@ -1,6 +1,8 @@
-use bitcoin::bip32::{self, ChildNumber};
+use bitcoin::bip32::ChildNumber;
 use jelly_core::{DerivationPath, KeyError, KeyKind};
-use jelly_keypair::{PathTemplate, account_prefix, parse_path, stored_path, test_util::test_seed};
+use jelly_keypair::{
+    Bip32Path, PathTemplate, account_prefix, parse_path, stored_path, test_util::test_seed,
+};
 use proptest::prelude::*;
 
 /// The path Phantom and Solflare use.
@@ -14,7 +16,7 @@ fn stored(items: &[&str]) -> Vec<DerivationPath> {
     items.iter().map(|text| DerivationPath::new(*text)).collect()
 }
 
-fn rendered(path: &bip32::DerivationPath) -> String {
+fn rendered(path: &Bip32Path) -> String {
     stored_path(path).to_string()
 }
 
@@ -44,7 +46,7 @@ fn the_account_prefix_ends_at_the_last_hardened_component() {
 }
 
 #[test]
-fn a_family_recognizes_only_its_own_instances() {
+fn a_template_recognizes_only_its_own_paths() {
     let template = solana();
     assert_eq!(template.index_of(&parse_path("m/44'/501'/7'/0'").unwrap()), Some(7));
     assert_eq!(template.index_of(&parse_path("m/44'/501'/7'/0").unwrap()), None);
@@ -55,7 +57,7 @@ fn a_family_recognizes_only_its_own_instances() {
 
 #[test]
 fn every_hardened_marker_parses() {
-    let expected = bip32::DerivationPath::from(vec![
+    let expected = Bip32Path::from(vec![
         ChildNumber::Hardened { index: 86 },
         ChildNumber::Hardened { index: 0 },
         ChildNumber::Hardened { index: 0 },
@@ -174,11 +176,11 @@ fn an_index_past_the_bip32_limit_is_refused() {
 }
 
 #[test]
-fn a_bip44_family_renders_its_purpose_and_coin() {
+fn a_bip44_template_renders_its_purpose_and_coin() {
     for purpose in [44u32, 49, 84, 86] {
-        let family = PathTemplate::bip44(purpose, 0).path_at(0).expect("a path");
-        assert_eq!(rendered(&family), format!("m/{purpose}'/0'/0'/0/0"));
-        assert_eq!(family.as_ref().first(), Some(&ChildNumber::Hardened { index: purpose }));
+        let first = PathTemplate::bip44(purpose, 0).path_at(0).expect("a path");
+        assert_eq!(rendered(&first), format!("m/{purpose}'/0'/0'/0/0"));
+        assert_eq!(first.as_ref().first(), Some(&ChildNumber::Hardened { index: purpose }));
     }
     assert_eq!(
         rendered(&PathTemplate::bip44(84, 2).path_at(9).expect("a path")),
@@ -219,7 +221,7 @@ proptest! {
     fn parsing_a_rendered_path_returns_it(
         components in prop::collection::vec((0u32..0x8000_0000, any::<bool>()), 0..12)
     ) {
-        let original: bip32::DerivationPath = components
+        let original: Bip32Path = components
             .into_iter()
             .map(|(index, is_hardened)| {
                 if is_hardened {

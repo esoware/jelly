@@ -23,7 +23,8 @@ pub(crate) fn resolve(
         }
         watched.push(Watched {
             address_id: entry.id,
-            owner: address::parse(chain, entry.address.value())?,
+            owner: address::parse(chain, entry.address.value())
+                .map_err(EvmError::InvalidAddress)?,
         });
     }
     Ok(watched)

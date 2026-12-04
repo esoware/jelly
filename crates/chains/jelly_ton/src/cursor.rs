@@ -4,7 +4,7 @@ use tonlib_core::types::TonAddress;
 
 use crate::client::Position;
 use crate::error::TonError;
-use crate::history::{Held, Returns};
+use crate::history::{JettonWallet, Returns};
 
 const SCAN_VERSION: u8 = 2;
 
@@ -78,8 +78,8 @@ impl JettonCursor {
             .map_err(|_| TonError::Internal("a stored jetton wallet does not parse"))
     }
 
-    pub(crate) fn held(&self) -> Result<Held, TonError> {
-        Ok(Held { token: self.token, wallet: self.address()? })
+    pub(crate) fn jetton_wallet(&self) -> Result<JettonWallet, TonError> {
+        Ok(JettonWallet { token: self.token, address: self.address()? })
     }
 
     pub(crate) const fn balance(&self) -> Amount {
@@ -143,8 +143,8 @@ impl Cursor {
         CursorBytes::new(serde_json::to_vec(self).expect("a cursor serializes"))
     }
 
-    pub(crate) fn held(&self) -> Result<Vec<Held>, TonError> {
-        self.jettons.iter().map(JettonCursor::held).collect()
+    pub(crate) fn jetton_wallets(&self) -> Result<Vec<JettonWallet>, TonError> {
+        self.jettons.iter().map(JettonCursor::jetton_wallet).collect()
     }
 
     pub(crate) fn walk_mut(&mut self, stream: Stream) -> &mut Walk {

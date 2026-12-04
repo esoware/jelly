@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{ChainId, Clock, EndpointHealth, duration_millis};
+use jelly_core::{ChainId, Clock, EndpointHealth, EndpointHealthRecord, duration_millis};
 use parking_lot::Mutex;
 
 use crate::endpoint::Endpoint;
@@ -59,13 +59,11 @@ fn decayed(mut health: EndpointHealth, age_secs: i64) -> EndpointHealth {
     health
 }
 
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthEntry {
     pub url: String,
     pub class: HealthClass,
-    /// A restored record is aged but keeps its timestamps, so writing it back untouched
-    /// would age it twice.
-    pub is_touched: bool,
     pub health: EndpointHealth,
 }
 
@@ -157,10 +155,39 @@ impl HealthTracker {
         }
     }
 
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn entry(&self, chain: ChainId, url: &str) -> HealthEntry {
+    pub fn restore(&self, chain: ChainId, url: impl Into<String>, health: EndpointHealth) {
+        let now_unix_secs = self.clock.now_secs().unwrap_or_default();
+        let age_secs =
+            last_seen_unix_secs(&health).map_or(0, |seen| now_unix_secs.saturating_sub(seen));
+        let aged = decayed(health, age_secs);
+        self.records.lock().entry(chain).or_default().insert(
+            url.into(),
+            Record { health: aged, quarantine_until_millis: None, is_touched: false },
+        );
+    }
+
+    /// Leaves out a record that was only restored. It is aged but keeps its timestamps, so
+    /// writing it back would age it again on the next restore.
+    pub fn touched(&self) -> Vec<EndpointHealthRecord> {
         let records = self.records.lock();
-        self.entry_of(url, records.get(&chain).and_then(|urls| urls.get(url)))
+        ChainId::ALL
+            .into_iter()
+            .flat_map(|chain| {
+                let mut rows: Vec<EndpointHealthRecord> = records
+                    .get(&chain)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, record)| record.is_touched)
+                    .map(|(url, record)| EndpointHealthRecord {
+                        chain,
+                        url: url.clone(),
+                        health: record.health.clone(),
+                    })
+                    .collect();
+                rows.sort_by(|a, b| a.url.cmp(&b.url));
+                rows
+            })
+            .collect()
     }
 
     pub(crate) fn rank(&self, chain: ChainId, url: &str) -> (HealthClass, u8) {
@@ -169,39 +196,6 @@ impl HealthTracker {
             || (HealthClass::Unknown, latency_tier(&EndpointHealth::default())),
             |record| (self.class_of(record), latency_tier(&record.health)),
         )
-    }
-
-    pub fn snapshot(&self, chain: ChainId) -> Vec<HealthEntry> {
-        let mut rows: Vec<HealthEntry> = self
-            .records
-            .lock()
-            .get(&chain)
-            .into_iter()
-            .flatten()
-            .map(|(url, record)| self.entry_of(url, Some(record)))
-            .collect();
-        rows.sort_by(|a, b| a.url.cmp(&b.url));
-        rows
-    }
-
-    pub fn restore(&self, chain: ChainId, url: impl Into<String>, health: EndpointHealth) {
-        let now_unix_secs = self.clock.now_secs().unwrap_or_default();
-        let age_secs =
-            last_seen_unix_secs(&health).map_or(0, |seen| now_unix_secs.saturating_sub(seen));
-        let health = decayed(health, age_secs);
-        self.records.lock().entry(chain).or_default().insert(
-            url.into(),
-            Record { health, quarantine_until_millis: None, is_touched: false },
-        );
-    }
-
-    fn entry_of(&self, url: &str, record: Option<&Record>) -> HealthEntry {
-        HealthEntry {
-            url: url.to_owned(),
-            class: record.map_or(HealthClass::Unknown, |record| self.class_of(record)),
-            is_touched: record.is_some_and(|record| record.is_touched),
-            health: record.map_or_default(|record| record.health.clone()),
-        }
     }
 
     fn class_of(&self, record: &Record) -> HealthClass {
@@ -215,6 +209,35 @@ impl HealthTracker {
             HealthClass::Healthy
         } else {
             HealthClass::Degraded
+        }
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn entry(&self, chain: ChainId, url: &str) -> HealthEntry {
+        let records = self.records.lock();
+        self.entry_of(url, records.get(&chain).and_then(|urls| urls.get(url)))
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn snapshot(&self, chain: ChainId) -> Vec<HealthEntry> {
+        let mut rows: Vec<HealthEntry> = self
+            .records
+            .lock()
+            .get(&chain)
+            .into_iter()
+            .flatten()
+            .map(|(url, record)| self.entry_of(url, Some(record)))
+            .collect();
+        rows.sort_by(|a, b| a.url.cmp(&b.url));
+        rows
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn entry_of(&self, url: &str, record: Option<&Record>) -> HealthEntry {
+        HealthEntry {
+            url: url.to_owned(),
+            class: record.map_or(HealthClass::Unknown, |record| self.class_of(record)),
+            health: record.map_or_default(|record| record.health.clone()),
         }
     }
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, Clock as _, CoreError, FeeSelection, PendingTxId,
     RejectionKind, RetryPolicy, SendAmount, TxDirection, TxId, TxOutcome, TxRecord, TxRequest,
-    TxWarningKind, WalletEvent,
+    TxWarningKind, WalletEvent, test_util::TxRequestBuilder,
 };
 use jelly_engine::{PreviewDigest, TxQuery, test_util};
 
@@ -49,18 +49,8 @@ fn rate(sat_per_vb: &str) -> FeeSelection {
 }
 
 fn request(from: i64) -> TxRequest {
-    TxRequest {
-        from_address_ids: vec![from],
-        to: RECIPIENT.to_owned(),
-        destination_tag: None,
-        comment: None,
-        should_delete_account: false,
-        asset: AssetId::Native(CHAIN),
-        amount: SendAmount::Exact { value: Amount::from_base_units(10_000) },
-        fee: FeeSelection::NORMAL,
-        nonce: None,
-        data: None,
-    }
+    TxRequestBuilder::new(from, RECIPIENT, AssetId::Native(CHAIN), Amount::from_base_units(10_000))
+        .build()
 }
 
 #[tokio::test]

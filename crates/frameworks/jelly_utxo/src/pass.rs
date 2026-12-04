@@ -113,7 +113,7 @@ impl PassOutcome {
     /// The engine publishes this. Adapters emit only intermediate progress.
     pub(crate) fn progress(&self, params: &UtxoParams) -> ChainSyncProgress {
         let tip = u64::from(self.tip_height);
-        ChainSyncProgress::new(params.chain).with_heights(Some(tip), Some(tip))
+        ChainSyncProgress { chain: params.chain, synced_height: Some(tip), tip_height: Some(tip) }
     }
 
     pub(crate) fn live_outpoints(&self) -> Vec<OutPoint> {
@@ -151,7 +151,7 @@ impl ServerView {
     ) -> Result<Self, UtxoError> {
         let tip_height = client.tip_height().await?;
         let scripts: Vec<ScriptBuf> =
-            watched.iter().map(|entry| entry.script.script_buf().clone()).collect();
+            watched.iter().map(|entry| entry.script.script_pubkey().to_owned()).collect();
         let histories = client.histories(&scripts).await?;
 
         // A replacement has to know every pending transaction it evicts.
@@ -176,7 +176,7 @@ impl ServerView {
         // Unspents go before transactions, so a coin funded after the history read still
         // gets verified this pass.
         let changed_scripts: Vec<ScriptBuf> =
-            changed.iter().map(|&index| watched[index].script.script_buf().clone()).collect();
+            changed.iter().map(|&index| watched[index].script.script_pubkey().to_owned()).collect();
         let listed = client.unspents(&changed_scripts).await?;
         let unspents: BTreeMap<usize, Vec<Unspent>> = changed.into_iter().zip(listed).collect();
 
@@ -223,8 +223,11 @@ fn reconcile(
     };
     let read = Read { view: &view, funding: &funding, replaced: &replaced, heights: &heights };
     if !watched.is_empty() {
-        let progress = ChainSyncProgress::new(params.chain)
-            .with_heights(None, Some(u64::from(view.tip_height)));
+        let progress = ChainSyncProgress {
+            chain: params.chain,
+            synced_height: None,
+            tip_height: Some(u64::from(view.tip_height)),
+        };
         events.try_emit(WalletEvent::SyncProgress(progress));
     }
     for ((index, entry), history) in watched.iter().enumerate().zip(histories) {
@@ -471,11 +474,12 @@ mod tests {
     use jelly_electrum::{Confirmation, ElectrumError, Method, test_util::Answer};
 
     use super::*;
-    use crate::fixtures::{FUNDED_SAT, MINED_AT, RECEIVED_SAT, Received, TIP, received};
-    use crate::test_util::{BITCOIN, FakeChain, TestKey, test_key, tx_paying, tx_spending};
-    use crate::utxo::units;
+    use crate::fixtures::{FUNDED_SAT, RECEIVED_SAT, Received, received};
+    use crate::test_util::{
+        BITCOIN, BLOCK_UNIX_SECONDS, FakeChain, MINED_AT, TIP, TestKey, test_key, tx_paying,
+        tx_spending, units,
+    };
 
-    const BLOCK_UNIX_SECONDS: u32 = 1_700_000_000;
     const SENT_SAT: u64 = 50_000;
     const CHANGE_SAT: u64 = 120_000;
     const RETURNED_SAT: u64 = 110_000;
@@ -571,15 +575,18 @@ mod tests {
         }
         let outcome = run(&BITCOIN, &client, &watched, &events).await.unwrap();
 
-        let in_flight =
-            ChainSyncProgress::new(BITCOIN.chain).with_heights(None, Some(u64::from(TIP)));
+        let in_flight = ChainSyncProgress {
+            chain: BITCOIN.chain,
+            synced_height: None,
+            tip_height: Some(u64::from(TIP)),
+        };
         assert_eq!(
             events.drain(),
             vec![WalletEvent::SyncProgress(in_flight)],
             "one report for every address, with the tip and nothing yet synced"
         );
         assert!(outcome.progress(&BITCOIN).is_complete());
-        assert_eq!(outcome.progress(&BITCOIN).synced_height(), Some(u64::from(TIP)));
+        assert_eq!(outcome.progress(&BITCOIN).synced_height, Some(u64::from(TIP)));
     }
 
     #[tokio::test]
@@ -693,7 +700,6 @@ mod tests {
         let mined = HistoryEntry {
             txid: replacement.compute_txid(),
             confirmation: Confirmation::Confirmed { height: MINED_AT },
-            fee: None,
         };
         let histories = [vec![mined], Vec::new()];
 

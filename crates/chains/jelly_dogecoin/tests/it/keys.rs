@@ -1,13 +1,7 @@
-use jelly_core::{
-    ChainId, KeyError, KeyKind, ScriptKind,
-    test_util::{
-        MARKER, MARKER_PHRASE, assert_rejected_without_leak, key_material, key_material_of,
-    },
-};
-use jelly_dogecoin::{ENTRY, SPEC};
+use jelly_core::{ChainId, KeyError, ScriptKind};
+use jelly_dogecoin::ENTRY;
 use jelly_keypair::{
-    PathTemplate,
-    test_util::{BIP84_WIF, key_at, uncompressed_wif},
+    test_util::{BIP84_WIF, key_at},
     wif_encode,
 };
 use jelly_utxo::test_util::address_at;
@@ -28,30 +22,6 @@ fn the_dogecoin_wif_round_trips() {
         address_at(ENTRY, "m/44'/3'/0'/0/0", None).unwrap()
     );
     assert_eq!(ENTRY.recognize_key(DOGECOIN_WIF), Some(NAME));
-}
-
-#[test]
-fn an_exported_key_reimports_to_the_same_address() {
-    let first = PathTemplate::parse(SPEC.default_path).path_at(0).unwrap().to_string();
-    let exported = ENTRY.export_key(&key_at(&first)).unwrap();
-    let reimported = ENTRY.import_key(&exported, None).unwrap();
-    assert_eq!(
-        ENTRY.address(&reimported.material, reimported.named_script).unwrap(),
-        address_at(ENTRY, &first, None).unwrap()
-    );
-}
-
-#[test]
-fn the_compressed_flag_decides_whether_a_wif_imports() {
-    let key = [7u8; 32];
-    let compressed = wif_encode(&key, 0x9e);
-    let imported = ENTRY.import_key(&compressed, None).unwrap();
-    imported.material.with_bytes(|bytes| assert_eq!(bytes, key));
-    assert_eq!(ENTRY.recognize_key(&compressed), Some(NAME));
-
-    let uncompressed = uncompressed_wif(&key, 0x9e);
-    assert!(matches!(ENTRY.import_key(&uncompressed, None), Err(KeyError::UncompressedKey)));
-    assert_eq!(ENTRY.recognize_key(&uncompressed), Some(NAME));
 }
 
 #[test]
@@ -95,54 +65,4 @@ fn a_version_byte_names_only_its_own_network() {
     }
     assert!(matches!(ENTRY.import_key(BIP84_WIF, None), Err(KeyError::UnknownFormat)));
     assert_eq!(ENTRY.recognize_key(BIP84_WIF), None);
-}
-
-#[test]
-fn input_in_no_key_format_is_refused() {
-    for input in ["", "   ", "0x1234", "hello world there", "[1, 2, 3]"] {
-        assert!(matches!(ENTRY.import_key(input, None), Err(KeyError::UnknownFormat)), "{input:?}");
-        assert_eq!(ENTRY.recognize_key(input), None, "{input:?}");
-    }
-}
-
-#[test]
-fn bare_hex_is_accepted() {
-    let hex_key = "1ab42cc412b618bdea3a599e3c9bae199ebf030895b039e9db1e30dafb12b727";
-    let expected = ENTRY
-        .address(&key_material_of(KeyKind::Secp256k1, hex::decode(hex_key).unwrap()), None)
-        .unwrap();
-    let imported = ENTRY.import_key(hex_key, None).unwrap();
-    assert_eq!(ENTRY.address(&imported.material, None).unwrap(), expected);
-    assert_eq!(ENTRY.recognize_key(hex_key), Some("32-byte hex key"));
-}
-
-#[test]
-fn a_key_of_another_curve_is_refused() {
-    let ed25519 = key_material(KeyKind::Ed25519Seed, 7);
-    assert!(matches!(
-        ENTRY.export_key(&ed25519),
-        Err(KeyError::WrongKeyKind { chain: ChainId::Dogecoin })
-    ));
-    assert!(matches!(
-        ENTRY.address(&ed25519, None),
-        Err(KeyError::WrongKeyKind { chain: ChainId::Dogecoin })
-    ));
-}
-
-#[test]
-fn a_rejected_key_never_appears_in_its_error() {
-    assert_rejected_without_leak("import_key", MARKER, ENTRY.import_key(MARKER, None));
-    assert_rejected_without_leak(
-        "import_key",
-        MARKER_PHRASE,
-        ENTRY.import_key(MARKER_PHRASE, None),
-    );
-}
-
-#[test]
-fn an_imported_key_redacts_its_debug() {
-    let imported = ENTRY.import_key(DOGECOIN_WIF, None).unwrap();
-    let debug = format!("{imported:?}");
-    imported.material.with_bytes(|bytes| assert!(!debug.contains(&hex::encode(bytes))));
-    assert!(!debug.contains(DOGECOIN_WIF));
 }

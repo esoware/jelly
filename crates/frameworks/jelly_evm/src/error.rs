@@ -7,6 +7,7 @@ use jelly_core::{
 use jelly_net::{NetError, Outcome, json_rpc_outcome};
 
 use crate::broadcast::BroadcastRefusal;
+use crate::etherscan::HistoryRefusal;
 use crate::method::Method;
 
 /// No variant carries key material, a URL or a query string, so `Debug` output is
@@ -121,21 +122,6 @@ pub enum EvmError {
     Signing(#[source] KeyError),
     #[error("the signature carries recovery id {got}, which no typed transaction can encode")]
     UnencodableRecovery { got: u8 },
-}
-
-/// A closed set instead of the service's text, so no third-party text is kept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
-pub enum HistoryRefusal {
-    #[error("the api key was rejected")]
-    InvalidKey,
-    #[error("the api key's plan does not cover this network")]
-    ChainNotCovered,
-    #[error("the api key is over its rate limit")]
-    RateLimited,
-    #[error("the service refused the query")]
-    BadQuery,
-    #[error("the service reported a failure it did not explain")]
-    Unclassified,
 }
 
 impl EvmError {
@@ -424,8 +410,9 @@ const GETH_REVERT_CODE: i64 = 3;
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::test_util::endpoint;
+
     use super::*;
-    use crate::test_util::endpoint;
 
     fn rpc(code: i64, message: &str) -> NetError {
         NetError::Rpc { endpoint: endpoint(), code, message: message.to_owned() }

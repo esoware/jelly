@@ -47,20 +47,20 @@ impl StatusBoard {
 
     pub(crate) fn record_success(&self, chain: ChainId, progress: ChainSyncProgress) {
         self.update(chain, |heights| {
-            heights.synced_height = progress.synced_height();
-            heights.tip_height = progress.tip_height();
+            heights.synced_height = progress.synced_height;
+            heights.tip_height = progress.tip_height;
         });
     }
 
     /// A missing height means the adapter didn't observe one, not that it's cleared, so
     /// the previous one stays.
     pub(crate) fn record_progress(&self, progress: ChainSyncProgress) {
-        self.update(progress.chain(), |heights| {
-            if progress.synced_height().is_some() {
-                heights.synced_height = progress.synced_height();
+        self.update(progress.chain, |heights| {
+            if progress.synced_height.is_some() {
+                heights.synced_height = progress.synced_height;
             }
-            if progress.tip_height().is_some() {
-                heights.tip_height = progress.tip_height();
+            if progress.tip_height.is_some() {
+                heights.tip_height = progress.tip_height;
             }
         });
     }
@@ -77,7 +77,11 @@ mod tests {
     #[test]
     fn a_success_sets_the_tip_history_counts_from() {
         let board = StatusBoard::default();
-        let progress = ChainSyncProgress::new(ChainId::Bitcoin).with_heights(Some(10), Some(12));
+        let progress = ChainSyncProgress {
+            chain: ChainId::Bitcoin,
+            synced_height: Some(10),
+            tip_height: Some(12),
+        };
         board.record_success(ChainId::Bitcoin, progress);
         assert_eq!(board.tips().get(&ChainId::Bitcoin).copied(), Some(12));
     }
@@ -88,7 +92,11 @@ mod tests {
         board.preload_height(ChainId::Bitcoin, 90);
         assert_eq!(board.tips().get(&ChainId::Bitcoin).copied(), Some(90));
 
-        let progress = ChainSyncProgress::new(ChainId::Bitcoin).with_heights(Some(95), Some(96));
+        let progress = ChainSyncProgress {
+            chain: ChainId::Bitcoin,
+            synced_height: Some(95),
+            tip_height: Some(96),
+        };
         board.record_success(ChainId::Bitcoin, progress);
         assert_eq!(board.tips().get(&ChainId::Bitcoin).copied(), Some(96));
     }
@@ -99,7 +107,11 @@ mod tests {
         let board = StatusBoard::default();
         board.preload_height(ChainId::Bitcoin, 800_000);
 
-        let partway = ChainSyncProgress::new(ChainId::Bitcoin).with_heights(None, Some(800_010));
+        let partway = ChainSyncProgress {
+            chain: ChainId::Bitcoin,
+            synced_height: None,
+            tip_height: Some(800_010),
+        };
         board.record_progress(partway);
 
         let found = board.heights(ChainId::Bitcoin).expect("the heights");
@@ -108,9 +120,11 @@ mod tests {
 
         // A stated height still wins, even going down, since a rescan from a birthday
         // restarts lower.
-        board.record_progress(
-            ChainSyncProgress::new(ChainId::Bitcoin).with_heights(Some(700_000), Some(800_011)),
-        );
+        board.record_progress(ChainSyncProgress {
+            chain: ChainId::Bitcoin,
+            synced_height: Some(700_000),
+            tip_height: Some(800_011),
+        });
         let found = board.heights(ChainId::Bitcoin).expect("the heights");
         assert_eq!(found.synced_height, Some(700_000));
         assert_eq!(found.tip_height, Some(800_011));

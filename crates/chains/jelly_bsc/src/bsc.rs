@@ -3,47 +3,26 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    FeeLevel, KeyKind, TokenId, Transport,
+    TokenId,
 };
-use jelly_evm::{EvmCodec, EvmEntry, EvmParams};
+use jelly_evm::{EvmCodec, EvmEntry, EvmParams, EvmSpec};
 use jelly_net::{Endpoint, Network, ProbeReport};
 
-pub const SPEC: ChainSpec = ChainSpec {
+pub const SPEC: ChainSpec = jelly_evm::chain_spec(EvmSpec {
     chain: ChainId::Bsc,
-    // Ethereum's coin type, not BNB's, so a seed gives the same address as on Ethereum.
-    slip44: 60,
-    key_kind: KeyKind::Secp256k1,
-    default_path: "m/44'/60'/0'/0/{index}",
-    script_kinds: &[],
-    default_script: None,
     // Fast finality makes a block final once the next two carry validator votes.
     settled_confirmations: 3,
     poll_secs: 8,
-    fee_rate_unit: None,
-    fee_levels: &FeeLevel::ALL,
-    custom_fee: Some(CustomFee::GasPrice),
+    custom_fee: CustomFee::GasPrice,
     // About $2.
     high_fee: Amount::from_base_units(2_700_000_000_000_000),
-    can_pin_nonce: true,
-    can_carry_data: true,
-    uri_scheme: "ethereum",
-    explorer_tx_url: Some("https://bscscan.com/tx/{txid}"),
-    explorer_address_url: Some("https://bscscan.com/address/{address}"),
-    transports: &[Transport::HttpJsonrpc, Transport::WsJsonrpc, Transport::HistoryApi],
-    primary_transport: Transport::HttpJsonrpc,
-    can_bump_fee: true,
-    can_cancel: true,
-    can_delete_account: false,
-    has_destination_tags: false,
-    has_comments: false,
-    has_subaddresses: false,
-    needs_account_key: false,
-};
+    explorer_tx_url: "https://bscscan.com/tx/{txid}",
+    explorer_address_url: "https://bscscan.com/address/{address}",
+});
 
 pub const PARAMS: EvmParams = EvmParams {
     chain: SPEC.chain,
     chain_id: 56,
-    request_timeout: Duration::from_secs(10),
     // LINK and WETH are Binance's own copies, which exchanges trade, not the ERC-677 LINK
     // from Chainlink's PegSwap.
     tokens: &[

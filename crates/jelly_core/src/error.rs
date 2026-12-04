@@ -31,9 +31,13 @@ pub enum ChainError {
     Signing(#[source] BoxedSource),
     #[error("unsupported: {0}")]
     Unsupported(#[source] BoxedSource),
-    /// Shown verbatim, so it's copy.
-    #[error("{0}")]
-    InvalidInput(String, #[source] BoxedSource),
+    /// The shell shows `detail` verbatim, so it's copy.
+    #[error("{detail}")]
+    InvalidInput {
+        detail: String,
+        #[source]
+        source: BoxedSource,
+    },
     #[error("{} speaks protocol v{version}, which is newer than this build", chain.display_name())]
     ProtocolTooNew { chain: ChainId, version: String },
     #[error("internal: {context}")]
@@ -63,7 +67,7 @@ impl ChainError {
 
     pub fn invalid_input(source: impl Into<BoxedSource>) -> Self {
         let source = source.into();
-        Self::InvalidInput(source.to_string(), source)
+        Self::InvalidInput { detail: source.to_string(), source }
     }
 
     pub fn protocol_too_new(chain: ChainId, version: impl Into<String>) -> Self {
@@ -95,7 +99,7 @@ impl ChainError {
             Self::InsufficientFunds { .. } => ErrorCode::InsufficientFunds,
             Self::Signing(_) => ErrorCode::Signing,
             Self::Unsupported(_) => ErrorCode::Unsupported,
-            Self::InvalidInput(..) => ErrorCode::InvalidInput,
+            Self::InvalidInput { .. } => ErrorCode::InvalidInput,
             Self::ProtocolTooNew { .. } => ErrorCode::ProtocolTooNew,
             Self::Internal { .. } => ErrorCode::Internal,
         }

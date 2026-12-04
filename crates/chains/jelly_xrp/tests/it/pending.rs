@@ -5,10 +5,10 @@ use std::sync::atomic::Ordering;
 use jelly_core::{
     Amount, ChainAdapter as _, CursorBytes, CursorScope, CursorStore as _, Deadline,
     ReservationSlot, ScanStream, TxOutcome, WalletEvent,
-    test_util::{ControlledCursorStore, FakeEventSink},
+    test_util::{ControlledCursorStore, FakeEventSink, assert_refused},
 };
 
-use super::common::{BUSY, Node, assert_refused, key, request, transaction, watched};
+use super::common::{BUSY, Node, key, request, transaction, watched};
 
 #[tokio::test]
 async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {

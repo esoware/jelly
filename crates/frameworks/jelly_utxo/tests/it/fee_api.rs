@@ -6,10 +6,10 @@ use jelly_net::{
     Endpoint, HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy,
     test_util::LoopbackHttp,
 };
-use jelly_utxo::{Auction, FeeApi as _, MempoolFeeApi, UtxoParams};
+use jelly_utxo::{Auction, FeeApi as _, MempoolFeeApi, UtxoParams, test_util::auction};
 use tokio::time::timeout;
 
-use crate::common::{BITCOIN, auction};
+use crate::common::BITCOIN;
 
 const WHOLE_NUMBER_ROUTE: &str = "/v1/fees/recommended";
 
