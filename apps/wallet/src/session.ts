@@ -4,11 +4,11 @@ import type { RegisteredRouter } from "@tanstack/react-router"
 
 import { events } from "@/ipc/bindings.gen.ts"
 import type { ChainId, LockState, StartupStatus, TxDetected } from "@/ipc/bindings.gen.ts"
-import { onSessionLost, subscribe } from "@/ipc/client.ts"
+import { ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
 import { allChains } from "@/lib/chain.ts"
 import { describeIncomingTx } from "@/lib/tx.ts"
 import { addressQueries } from "@/query/address.ts"
-import { appCommands, appQueries } from "@/query/app.ts"
+import { appQueries } from "@/query/app.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { contactQueries } from "@/query/contact.ts"
 import { endpointQueries } from "@/query/endpoint.ts"
@@ -17,20 +17,13 @@ import { settingQueries } from "@/query/setting.ts"
 import { txKeys, txPageQuery, txQueries } from "@/query/tx.ts"
 import { ensureLockState, walletKeys, walletQueries } from "@/query/wallet.ts"
 import {
+    currentPrices,
     notify,
-    priceSignal,
     recordStartupStatus,
     resetPrices,
     setPriceHistory,
     setPrices,
 } from "@/store.ts"
-
-function prefetchAppQueries(client: QueryClient): void {
-    void Promise.allSettled([
-        client.query(appQueries.version()),
-        client.query(appQueries.dataDir()),
-    ])
-}
 
 async function prefetchSession(client: QueryClient): Promise<void> {
     void Promise.allSettled([
@@ -63,24 +56,6 @@ const KEPT_ON_LOCK_HASHES = new Set([
     hashKey(appQueries.dataDir().queryKey),
 ])
 
-function createInvalidator(client: QueryClient): (key: QueryKey) => void {
-    const scheduledHashes = new Set<string>()
-
-    function schedule(key: QueryKey): void {
-        const hash = hashKey(key)
-        if (scheduledHashes.has(hash)) {
-            return
-        }
-        scheduledHashes.add(hash)
-        setTimeout(() => {
-            scheduledHashes.delete(hash)
-            void client.invalidateQueries({ queryKey: key })
-        }, INVALIDATE_DEBOUNCE_MS)
-    }
-
-    return schedule
-}
-
 async function announceIncoming(client: QueryClient, detected: TxDetected): Promise<void> {
     const lock = client.getQueryData(walletQueries.lockState().queryKey)
     if (lock?.kind !== "unlocked") {
@@ -95,24 +70,20 @@ async function announceIncoming(client: QueryClient, detected: TxDetected): Prom
         const page = await client.query({ ...txQueries.page(query), staleTime: 0, retry: false })
         const entry = page.rows.at(0)
         if (entry?.direction === "incoming") {
-            notify.success("Incoming transaction", describeIncomingTx(entry, priceSignal.get()))
+            notify.success("Incoming transaction", describeIncomingTx(entry, currentPrices()))
         }
     } catch {}
 }
 
-async function readStartupStatus(): Promise<StartupStatus | null> {
-    try {
-        const status = await appCommands.startupStatus()
-        recordStartupStatus(status)
-        return status
-    } catch {
-        return null
-    }
-}
-
 async function loadStartupStatus(client: QueryClient): Promise<void> {
-    const status = await readStartupStatus()
-    if (status?.kind !== "starting") {
+    let status: StartupStatus
+    try {
+        status = await ipc.getStartupStatus()
+        recordStartupStatus(status)
+    } catch {
+        return
+    }
+    if (status.kind !== "starting") {
         return
     }
     try {
@@ -184,7 +155,19 @@ async function resumeSession(client: QueryClient): Promise<void> {
 }
 
 export function startSession(client: QueryClient, router: RegisteredRouter): void {
-    const scheduleInvalidation = createInvalidator(client)
+    const scheduledHashes = new Set<string>()
+
+    function scheduleInvalidation(key: QueryKey): void {
+        const hash = hashKey(key)
+        if (scheduledHashes.has(hash)) {
+            return
+        }
+        scheduledHashes.add(hash)
+        setTimeout(() => {
+            scheduledHashes.delete(hash)
+            void client.invalidateQueries({ queryKey: key })
+        }, INVALIDATE_DEBOUNCE_MS)
+    }
 
     subscribe(events.balanceChanged, () => {
         scheduleInvalidation(moneyKeys.root)
@@ -218,7 +201,10 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
         void resyncLockState(client, router)
     })
 
-    prefetchAppQueries(client)
+    void Promise.allSettled([
+        client.query(appQueries.version()),
+        client.query(appQueries.dataDir()),
+    ])
     void loadStartupStatus(client)
     void resumeSession(client)
 }

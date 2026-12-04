@@ -3,10 +3,10 @@ import { Navigate, useNavigate, useSearch } from "@tanstack/react-router"
 import { useState } from "react"
 
 import type { WalletRecord } from "@/ipc/bindings.gen.ts"
-import { hasCode } from "@/ipc/client.ts"
+import { hasCode, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { walletCommands, walletQueries } from "@/query/wallet.ts"
+import { walletQueries } from "@/query/wallet.ts"
 import { Splash } from "@/shell/startup.tsx"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
@@ -41,7 +41,7 @@ export function UnlockView() {
 
     const unlock = useIpcMutation<null, UnlockWallet>({
         mutationFn: (variables) =>
-            walletCommands.unlock(variables.walletId, variables.password, variables.passphrase),
+            ipc.unlockWallet(variables.walletId, variables.password, variables.passphrase),
         errorTitle: UNLOCK_FAILURE_TITLE,
         onDone: () => {
             void navigate({ to: "/wallet", replace: true })

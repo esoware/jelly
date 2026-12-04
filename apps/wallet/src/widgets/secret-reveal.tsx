@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react"
 
+import { attempt, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { MS_PER_SECOND, phraseWords } from "@/lib/format.ts"
-import { useSecretScreen } from "@/query/export.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Card } from "@/ui/card.tsx"
@@ -22,6 +22,19 @@ import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
+
+function setSecretScreen(isProtected: boolean): void {
+    attempt("Secret screen protection", () => ipc.setSecretScreen(isProtected))
+}
+
+export function useSecretScreen(): void {
+    useEffect(() => {
+        setSecretScreen(true)
+        return () => {
+            setSecretScreen(false)
+        }
+    }, [])
+}
 
 interface WordGridProps {
     words: readonly string[]

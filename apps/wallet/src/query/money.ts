@@ -1,8 +1,7 @@
 import { queryOptions } from "@tanstack/react-query"
 
-import { commands } from "@/ipc/bindings.gen.ts"
 import type { AssetId, CandleInterval, FiatCurrency } from "@/ipc/bindings.gen.ts"
-import { unwrap } from "@/ipc/client.ts"
+import { ipc } from "@/ipc/client.ts"
 import { assetKey } from "@/lib/chain.ts"
 import { setPriceHistory, setPrices } from "@/store.ts"
 
@@ -16,19 +15,19 @@ export const moneyQueries = {
     balances: () =>
         queryOptions({
             queryKey: [...moneyKeys.root, "balances"] as const,
-            queryFn: () => unwrap(commands.listBalances()),
+            queryFn: () => ipc.listBalances(),
         }),
 
     totals: () =>
         queryOptions({
             queryKey: [...moneyKeys.root, "totals"] as const,
-            queryFn: () => unwrap(commands.listBalanceTotals()),
+            queryFn: () => ipc.listBalanceTotals(),
         }),
 
     priceChart: (asset: AssetId, interval: CandleInterval, currency: FiatCurrency) =>
         queryOptions({
             queryKey: ["price-chart", assetKey(asset), interval, currency] as const,
-            queryFn: () => unwrap(commands.getPriceChart(asset, interval)),
+            queryFn: () => ipc.getPriceChart(asset, interval),
             staleTime: PRICE_CHART_REFRESH_MS,
             refetchInterval: PRICE_CHART_REFRESH_MS,
         }),
@@ -37,8 +36,8 @@ export const moneyQueries = {
 export async function loadPrices(): Promise<void> {
     try {
         await Promise.all([
-            unwrap(commands.listPrices()).then(setPrices),
-            unwrap(commands.listPriceHistory()).then(setPriceHistory),
+            ipc.listPrices().then(setPrices),
+            ipc.listPriceHistory().then(setPriceHistory),
         ])
     } catch {}
 }

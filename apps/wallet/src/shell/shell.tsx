@@ -6,7 +6,9 @@ import type { ComponentPropsWithoutRef, ReactNode } from "react"
 
 import type { LockState } from "@/ipc/bindings.gen.ts"
 import {
+    attempt,
     closeWindow,
+    ipc,
     minimizeWindow,
     setWindowTitle,
     startWindowDrag,
@@ -14,7 +16,7 @@ import {
     watchWindowState,
 } from "@/ipc/client.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { useActiveWallet, walletCommands, walletQueries } from "@/query/wallet.ts"
+import { useActiveWallet, walletQueries } from "@/query/wallet.ts"
 import { StartupFailed, StartupGate } from "@/shell/startup.tsx"
 import { Button } from "@/ui/button.tsx"
 import { Icon } from "@/ui/icon.tsx"
@@ -37,7 +39,7 @@ export function useLockWallet(): (preselectedId: number | null) => void {
     const navigate = useNavigate()
 
     const lock = useIpcMutation({
-        mutationFn: walletCommands.lock,
+        mutationFn: ipc.lockWallet,
         errorTitle: "Could not lock the wallet",
     })
 
@@ -76,7 +78,7 @@ function useSessionActivity(isUnlocked: boolean): void {
                 return
             }
             lastTouchMs = nowMs
-            walletCommands.touch()
+            attempt("Session touch", () => ipc.touchSession())
         }
 
         const options = { passive: true } as const

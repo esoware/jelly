@@ -3,9 +3,9 @@ import { useState } from "react"
 import type { ReactNode } from "react"
 
 import type { DatabaseRebuilt, ProxySetting } from "@/ipc/bindings.gen.ts"
-import { closeWindow, errorFromPayload } from "@/ipc/client.ts"
+import { closeWindow, errorFromPayload, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { appCommands, appQueries } from "@/query/app.ts"
+import { appQueries } from "@/query/app.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { useStartupStatus } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
@@ -116,7 +116,7 @@ const INITIAL_PROXY: ProxySetting = { kind: "socks5h", url: "" }
 
 function ProxyRepair() {
     const save = useIpcMutation<null, ProxySetting | null>({
-        mutationFn: appCommands.repairProxy,
+        mutationFn: ipc.repairProxy,
         errorTitle: "Could not save the proxy settings",
     })
     const isSaved = save.isSuccess

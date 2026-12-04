@@ -2,10 +2,11 @@ import { useState } from "react"
 import type { ComponentProps, ReactNode } from "react"
 
 import type { WalletRecord } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import type { IpcError } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { walletCommands, walletKeys, walletQueries } from "@/query/wallet.ts"
+import { walletKeys, walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import {
@@ -209,7 +210,7 @@ export function DeleteWalletDialog({
     onDeleted,
 }: DeleteWalletDialogProps) {
     const destroy = useIpcMutation<null, DeleteWallet>({
-        mutationFn: (variables) => walletCommands.destroy(variables.id, variables.confirmation),
+        mutationFn: (variables) => ipc.deleteWallet(variables.id, variables.confirmation),
         invalidates: [walletKeys.root, walletQueries.lockState().queryKey],
         shouldRefreshOnError: true,
         successToast: "Wallet deleted",

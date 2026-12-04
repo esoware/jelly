@@ -9,11 +9,11 @@ import type {
     PhraseLength,
     WalletColor,
 } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { phraseWords } from "@/lib/format.ts"
-import { useSecretScreen } from "@/query/export.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { useActiveWallet, walletCommands, walletQueries } from "@/query/wallet.ts"
+import { useActiveWallet, walletQueries } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { Checkbox } from "@/ui/checkbox.tsx"
@@ -28,7 +28,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Textarea } from "@/ui/textarea.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
 import { DEFAULT_WALLET_COLOR, WalletAvatar } from "@/widgets/logos.tsx"
-import { WordGrid } from "@/widgets/secret-reveal.tsx"
+import { WordGrid, useSecretScreen } from "@/widgets/secret-reveal.tsx"
 
 const PHRASE_LENGTHS: ReadonlySet<number> = new Set([12, 15, 18, 21, 24])
 
@@ -319,7 +319,7 @@ function SetupForm({ onCreated }: SetupFormProps) {
 
     const restoreWallet = useIpcMutation({
         mutationFn: () =>
-            walletCommands.importSeed(
+            ipc.importSeedWallet(
                 form.name.trim(),
                 form.color,
                 form.password,
@@ -335,7 +335,7 @@ function SetupForm({ onCreated }: SetupFormProps) {
     async function createWallet(): Promise<void> {
         setCreateAttempt({ kind: "creating" })
         try {
-            const created = await walletCommands.createSeed(
+            const created = await ipc.createSeedWallet(
                 form.name.trim(),
                 form.color,
                 form.password,

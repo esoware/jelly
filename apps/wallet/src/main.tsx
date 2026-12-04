@@ -5,10 +5,10 @@ import type { ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import type { Root } from "react-dom/client"
 
-import { hasCode } from "@/ipc/client.ts"
+import { hasCode, ipc } from "@/ipc/client.ts"
 import type { IpcError } from "@/ipc/client.ts"
+import { installCatalog } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { appCommands, loadCatalog } from "@/query/app.ts"
 import { makeRouter } from "@/router.tsx"
 import { startSession } from "@/session.ts"
 import { BootFailed } from "@/shell/shell.tsx"
@@ -109,7 +109,12 @@ function logRenderFailure(
 
 async function boot(root: Root): Promise<void> {
     try {
-        await loadCatalog()
+        const [chains, coins, assets] = await Promise.all([
+            ipc.listChainMetadata(),
+            ipc.listCoinMetadata(),
+            ipc.listAssetMetadata(),
+        ])
+        installCatalog(chains, coins, assets)
     } catch (error) {
         root.render(
             <Providers>
@@ -130,9 +135,9 @@ async function boot(root: Root): Promise<void> {
 
 refuseBrowserInput()
 await Promise.all([
-    setRootData("backdrop", appCommands.windowBackdrop()),
-    setRootData("windowControls", appCommands.windowControls()),
-    setRootData("platform", appCommands.platform()),
+    setRootData("backdrop", ipc.getWindowBackdrop()),
+    setRootData("windowControls", ipc.getWindowControls()),
+    setRootData("platform", ipc.getPlatform()),
 ])
 
 const container = document.querySelector("#root")

@@ -2,10 +2,10 @@ import { Dialog as BaseDialog } from "@base-ui/react/dialog"
 import { createContext, use, useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { ComponentProps, ReactElement, ReactNode, RefObject, TransitionEvent } from "react"
 
-import { keepCenteredOnDevicePixels } from "@/lib/pixels.ts"
 import { Button } from "@/ui/button.tsx"
 import { frost } from "@/ui/frost.ts"
 import { Icon } from "@/ui/icon.tsx"
+import { keepCenteredOnDevicePixels } from "@/ui/pixels.ts"
 import { StepTransition } from "@/ui/step-transition.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
 

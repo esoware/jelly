@@ -22,13 +22,10 @@ import {
 import type { Prices, Quote } from "@/lib/fiat.ts"
 import { MS_PER_SECOND, SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 
-interface ReadonlySignal<T> {
+interface Signal<T> {
     get: () => T
-    subscribe: (listener: () => void) => () => void
-}
-
-interface Signal<T> extends ReadonlySignal<T> {
     set: (next: T) => void
+    subscribe: (listener: () => void) => () => void
 }
 
 function createSignal<T>(initial: T): Signal<T> {
@@ -55,7 +52,7 @@ function createSignal<T>(initial: T): Signal<T> {
     }
 }
 
-function useSignal<T>(signal: ReadonlySignal<T>): T {
+function useSignal<T>(signal: Signal<T>): T {
     return useSyncExternalStore(signal.subscribe, signal.get, signal.get)
 }
 
@@ -65,7 +62,7 @@ interface Selection<T, S> {
     value: S
 }
 
-function useSignalSelector<T, S>(signal: ReadonlySignal<T>, select: (value: T) => S): S {
+function useSignalSelector<T, S>(signal: Signal<T>, select: (value: T) => S): S {
     const cached = useRef<Selection<T, S> | null>(null)
 
     function read(): S {
@@ -124,7 +121,9 @@ const NO_PRICES: Prices = { currency: "usd", quotes: {}, judgedAtUnixSecs: 0 }
 
 const priceState = createSignal<Prices>(NO_PRICES)
 
-export const priceSignal: ReadonlySignal<Prices> = priceState
+export function currentPrices(): Prices {
+    return priceState.get()
+}
 
 let staleTimer: ReturnType<typeof setTimeout> | null = null
 

@@ -1,16 +1,8 @@
 import { queryOptions, useQuery } from "@tanstack/react-query"
 import type { QueryClient } from "@tanstack/react-query"
 
-import { commands } from "@/ipc/bindings.gen.ts"
-import type {
-    CreatedWallet,
-    LockState,
-    PassphraseInput,
-    PhraseLength,
-    WalletColor,
-    WalletRecord,
-} from "@/ipc/bindings.gen.ts"
-import { attempt, unwrap } from "@/ipc/client.ts"
+import type { LockState, WalletRecord } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 
 export const walletKeys = {
     root: ["wallets"] as const,
@@ -20,13 +12,13 @@ export const walletQueries = {
     all: () =>
         queryOptions({
             queryKey: walletKeys.root,
-            queryFn: () => unwrap(commands.listWallets()),
+            queryFn: () => ipc.listWallets(),
         }),
 
     lockState: () =>
         queryOptions({
             queryKey: ["session", "lock"] as const,
-            queryFn: () => unwrap(commands.getLockState()),
+            queryFn: () => ipc.getLockState(),
         }),
 }
 
@@ -48,50 +40,9 @@ export function patchWallet(
     )
 }
 
-export const walletCommands = {
-    createSeed: (
-        name: string,
-        color: WalletColor,
-        password: string,
-        words: PhraseLength,
-        passphrase: PassphraseInput,
-    ): Promise<CreatedWallet> =>
-        unwrap(commands.createSeedWallet(name, color, password, words, passphrase)),
-
-    importSeed: (
-        name: string,
-        color: WalletColor,
-        password: string,
-        phrase: string,
-        passphrase: PassphraseInput,
-    ): Promise<null> =>
-        unwrap(commands.importSeedWallet(name, color, password, phrase, passphrase)),
-
-    unlock: (walletId: number, password: string, passphrase: string | null): Promise<null> =>
-        unwrap(commands.unlockWallet(walletId, password, passphrase)),
-
-    lock: (): Promise<null> => unwrap(commands.lockWallet()),
-
-    changePassword: (currentPassword: string, newPassword: string): Promise<null> =>
-        unwrap(commands.changePassword(currentPassword, newPassword)),
-
-    update: (walletId: number, name: string, color: WalletColor): Promise<null> =>
-        unwrap(commands.updateWallet(walletId, name, color)),
-
-    destroy: (walletId: number, confirmation: string): Promise<null> =>
-        unwrap(commands.deleteWallet(walletId, confirmation)),
-
-    touch: (): void => {
-        attempt("Session touch", () => unwrap(commands.touchSession()))
-    },
-}
-
-interface ActiveWallet {
-    wallet: WalletRecord | null
-    walletId: number | null
-    walletName: string | null
-    isUnlocked: boolean
-}
+type ActiveWallet =
+    | { isUnlocked: false; wallet: null; walletId: null; walletName: null }
+    | { isUnlocked: true; wallet: WalletRecord | null; walletId: number; walletName: string }
 
 export function useActiveWallet(): ActiveWallet {
     const lock = useQuery(walletQueries.lockState())
@@ -102,10 +53,13 @@ export function useActiveWallet(): ActiveWallet {
         select: (rows: WalletRecord[]) => rows.find((row) => row.id === walletId) ?? null,
     })
 
+    if (unlocked === null) {
+        return { isUnlocked: false, wallet: null, walletId: null, walletName: null }
+    }
     return {
+        isUnlocked: true,
         wallet: wallets.data ?? null,
-        walletId,
-        walletName: unlocked?.walletName ?? null,
-        isUnlocked: unlocked !== null,
+        walletId: unlocked.walletId,
+        walletName: unlocked.walletName,
     }
 }

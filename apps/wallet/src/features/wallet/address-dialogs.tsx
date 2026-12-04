@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
 import type { AddressRecord, ChainId, KeySource, ScriptKind } from "@/ipc/bindings.gen.ts"
-import { hasCode } from "@/ipc/client.ts"
+import { hasCode, ipc } from "@/ipc/client.ts"
 import {
     SCRIPT_LABELS,
     chainMeta,
@@ -14,7 +14,7 @@ import {
 import { describeFailure } from "@/lib/failure.ts"
 import { trimmedOrNull } from "@/lib/format.ts"
 import { holdsFunds } from "@/lib/portfolio.ts"
-import { addressCommands, addressKeys } from "@/query/address.ts"
+import { addressKeys } from "@/query/address.ts"
 import { moneyKeys, moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { txKeys } from "@/query/tx.ts"
@@ -128,7 +128,7 @@ export function NewAddressDialog({
     const isSubaddress = chainMeta(chain).hasSubaddresses
 
     const add = useIpcMutation<null>({
-        mutationFn: () => addressCommands.add(chain, script, trimmedOrNull(label)),
+        mutationFn: () => ipc.addAddress(chain, script, trimmedOrNull(label)),
         errorTitle: "Could not add the address",
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Address added",
@@ -178,7 +178,7 @@ export function CustomPathDialog({
     const trimmedPath = path.trim()
 
     const add = useIpcMutation<null>({
-        mutationFn: () => addressCommands.addAt(chain, trimmedPath, script, trimmedOrNull(label)),
+        mutationFn: () => ipc.addAddressAt(chain, trimmedPath, script, trimmedOrNull(label)),
         errorTitle: "Could not add the address",
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Address added",
@@ -251,7 +251,7 @@ export function GenerateKeyDialog({
     const [script, setScript] = useState<ScriptKind | null>(null)
 
     const generate = useIpcMutation<null>({
-        mutationFn: () => addressCommands.generate(chain, script, trimmedOrNull(label)),
+        mutationFn: () => ipc.createImportedAddress(chain, script, trimmedOrNull(label)),
         errorTitle: "Could not generate the key",
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Key generated",
@@ -316,7 +316,7 @@ export function ImportKeyDialog({
 
     const importKey = useIpcMutation<null>({
         mutationFn: () =>
-            addressCommands.importPrivateKey(
+            ipc.importPrivateKey(
                 chain,
                 trimmedMaterial,
                 hasPasswordField && keyPassword !== "" ? keyPassword : null,
@@ -435,7 +435,7 @@ export function RemoveAddressDialog({
     const removal = removalOf(row.source)
 
     const remove = useIpcMutation<null, number>({
-        mutationFn: addressCommands.remove,
+        mutationFn: ipc.deleteAddress,
         errorTitle: "Could not remove the address",
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Address removed",
@@ -513,11 +513,7 @@ export function DeleteKeyDialog({
     const balances = useQuery(moneyQueries.balances())
     const deleteKey = useIpcMutation<null, DeleteKey>({
         mutationFn: (variables) =>
-            addressCommands.deleteKey(
-                variables.addressId,
-                variables.password,
-                variables.confirmation,
-            ),
+            ipc.deleteKey(variables.addressId, variables.password, variables.confirmation),
         invalidates: ADDRESS_CHANGE_KEYS,
         shouldRefreshOnError: true,
         errorTitle: "Could not delete the key",

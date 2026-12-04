@@ -7,7 +7,7 @@ import type {
     FiatCurrency,
 } from "@/ipc/bindings.gen.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
-import { assetChain, assetDecimals, assetKey, nativeAsset } from "@/lib/chain.ts"
+import { assetChain, assetDecimals, isSameAsset, nativeAsset } from "@/lib/chain.ts"
 import { fiatValue, isPriceStale, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 
@@ -30,8 +30,7 @@ export interface Holdings extends Position {
 
 export function holdingsFor(chain: ChainId, totals: readonly AssetTotal[]): Holdings {
     const asset = nativeAsset(chain)
-    const native =
-        totals.find((row) => row.asset.kind === "native" && row.asset.value === chain) ?? null
+    const native = totals.find((row) => isSameAsset(row.asset, asset)) ?? null
     return {
         chain,
         asset,
@@ -48,8 +47,9 @@ export function holdingsFor(chain: ChainId, totals: readonly AssetTotal[]): Hold
 }
 
 export function positionOf(holdings: Holdings, asset: AssetId): Position {
-    const key = assetKey(asset)
-    const held = [holdings, ...holdings.tokens].find((position) => assetKey(position.asset) === key)
+    const held = [holdings, ...holdings.tokens].find((position) =>
+        isSameAsset(position.asset, asset),
+    )
     return held ?? { asset, amount: "0", decimals: assetDecimals(asset) }
 }
 
@@ -58,8 +58,7 @@ export function addressBalance(
     addressId: number,
     asset: AssetId,
 ): BalanceRecord | undefined {
-    const key = assetKey(asset)
-    return balances.find((row) => row.addressId === addressId && assetKey(row.asset) === key)
+    return balances.find((row) => row.addressId === addressId && isSameAsset(row.asset, asset))
 }
 
 export function holdsFunds(

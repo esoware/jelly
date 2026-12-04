@@ -5,14 +5,15 @@ import type { ComponentProps, ReactNode } from "react"
 
 import { AllocationMark } from "@/features/wallet/donut.tsx"
 import type { AssetId, ChainId } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { chainName, withShownAsset } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
 import { allocate, holdingsFor } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
-import { chainCommands, chainQueries } from "@/query/chain.ts"
+import { chainQueries } from "@/query/chain.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { patchSettings, settingCommands, settingKeys } from "@/query/setting.ts"
+import { patchSettings, settingKeys } from "@/query/setting.ts"
 import { usePrices } from "@/store.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 import { Carousel } from "@/ui/carousel.tsx"
@@ -42,7 +43,7 @@ export function useHoldings(): readonly Holdings[] {
 
 export function useSetShownAsset() {
     return useIpcMutation<null, AssetId>({
-        mutationFn: settingCommands.setShownAsset,
+        mutationFn: ipc.setShownAsset,
         invalidates: [settingKeys.root],
         optimistic: (client, next) => {
             patchSettings(client, (settings) => ({
@@ -70,7 +71,7 @@ interface HeroLogoProps {
 export function HeroLogo({ chain, children }: HeroLogoProps) {
     const [isSpinning, setIsSpinning] = useState(false)
     const sync = useIpcMutation<ChainId[], ChainId | null>({
-        mutationFn: chainCommands.syncNow,
+        mutationFn: ipc.syncNow,
         errorTitle: "Could not start a sync",
         successToast: (chains) => (chains.length === 0 ? "No chain to sync" : "Syncing now"),
     })

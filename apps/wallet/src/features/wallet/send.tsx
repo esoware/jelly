@@ -21,6 +21,7 @@ import type {
     FeeSelection,
     TxRequest,
 } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { ZERO_AMOUNT, addAmounts, toBaseUnits } from "@/lib/amount.ts"
 import { assetDecimals, assetLabel, chainMeta } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
@@ -30,8 +31,7 @@ import { addressBalance } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { patchSettings, settingCommands, settingKeys, settingQueries } from "@/query/setting.ts"
-import { txCommands } from "@/query/tx.ts"
+import { patchSettings, settingKeys, settingQueries } from "@/query/setting.ts"
 import type { QuoteTarget } from "@/query/tx.ts"
 import { useFiatCurrency, usePrice } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
@@ -127,7 +127,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const [formErrors, setFormErrors] = useState<SendFormErrors>({})
 
     const saveEntry = useIpcMutation<null, AmountEntry>({
-        mutationFn: settingCommands.setAmountEntry,
+        mutationFn: ipc.setAmountEntry,
         invalidates: [settingKeys.root],
         optimistic: (client, amountEntry) => {
             patchSettings(client, { amountEntry })
@@ -205,7 +205,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const sendBuilt = requestFor(trimmedTo, parsedAmount, fee)
 
     const flow = useSend<TxRequest>({
-        prepare: txCommands.prepare,
+        prepare: ipc.prepareTx,
         prepareErrorTitle: "Could not build the transaction",
         onSubmitted: onSent,
     })

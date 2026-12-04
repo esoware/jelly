@@ -12,15 +12,15 @@ import type {
     TxPreview,
     TxRequest,
 } from "@/ipc/bindings.gen.ts"
-import { hasCode } from "@/ipc/client.ts"
+import { hasCode, ipc } from "@/ipc/client.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
-import { chainMeta } from "@/lib/chain.ts"
+import { chainMeta, isSameAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { MAX_U32, WHOLE_NUMBER } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { moneyKeys } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { txCommands, txKeys } from "@/query/tx.ts"
+import { txKeys } from "@/query/tx.ts"
 import { notify } from "@/store.ts"
 
 const HEX_BODY = /^[0-9a-fA-F]*$/u
@@ -188,8 +188,7 @@ function discardableOf(state: SendState): PreparedTx | null {
 function previewsEquivalent(a: TxPreview, b: TxPreview): boolean {
     return (
         a.chain === b.chain &&
-        a.asset.kind === b.asset.kind &&
-        a.asset.value === b.asset.value &&
+        isSameAsset(a.asset, b.asset) &&
         a.from.length === b.from.length &&
         a.from.every((address, i) => address === b.from.at(i)) &&
         a.to === b.to &&
@@ -286,7 +285,7 @@ interface SubmitVariables<TIntent> {
 
 async function discardPending(pendingId: PendingTxId): Promise<void> {
     try {
-        await txCommands.discard(pendingId)
+        await ipc.deletePendingTx(pendingId)
     } catch {}
 }
 
@@ -337,7 +336,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         rebuildCount: number,
     ): Promise<TxId | null> {
         try {
-            return await txCommands.submit(prepared.id, variables.password, prepared.previewDigest)
+            return await ipc.submitTx(prepared.id, variables.password, prepared.previewDigest)
         } catch (error) {
             if (!hasCode(error, "rebuild_required")) {
                 throw error
