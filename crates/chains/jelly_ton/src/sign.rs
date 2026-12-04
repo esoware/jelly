@@ -13,8 +13,8 @@ use crate::config::CHAIN;
 use crate::error::TonError;
 use crate::message;
 use crate::payload::Payment;
+use crate::pending::SignedBoc;
 use crate::preview;
-use crate::state::SignedBoc;
 use crate::wallet::{Version, ton_wallet};
 
 const MISMATCH: TonError = TonError::Internal("a TON send does not match its signed message");

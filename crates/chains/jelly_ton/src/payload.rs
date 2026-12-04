@@ -8,7 +8,7 @@ use crate::error::TonError;
 use crate::jetton::jetton;
 use crate::wallet::{Version, ton_wallet};
 
-pub(crate) const INVALID_PAYMENT: TonError =
+const INVALID_PAYMENT: TonError =
     TonError::Invalid("The TON payment is not valid. Build it again.");
 
 /// Stored in the `ton.sends` reservation, so the field names are a disk format.
@@ -108,8 +108,8 @@ impl Payment {
                 }
             }
             Transfer::Jetton { token, ref wallet, amount, attached_nanogram, .. } => {
-                let held = jetton(token).ok_or(INVALID_PAYMENT)?;
-                if held.attached_nanogram != attached_nanogram
+                let registered = jetton(token).ok_or(INVALID_PAYMENT)?;
+                if registered.attached_nanogram != attached_nanogram
                     || amount.is_zero()
                     || TonAddress::from_hex_str(wallet).is_err()
                 {

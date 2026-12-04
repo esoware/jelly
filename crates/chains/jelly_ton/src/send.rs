@@ -25,7 +25,7 @@ pub(crate) struct Inputs<'a> {
 }
 
 struct Sender<'a> {
-    watched: &'a Watched,
+    source: &'a Watched,
     balance_nanogram: u64,
     before_lt: u64,
     seqno: u32,
@@ -43,10 +43,10 @@ impl Sender<'_> {
         transfer: Transfer,
     ) -> Result<Payment, TonError> {
         let mut payment = Payment {
-            from: non_bounceable(&self.watched.address),
+            from: non_bounceable(&self.source.address),
             to,
-            pubkey: self.watched.pubkey,
-            version: self.watched.version,
+            pubkey: self.source.pubkey,
+            version: self.source.version,
             fee_nanogram: 1,
             seqno: self.seqno,
             before_lt: self.before_lt,
@@ -120,7 +120,7 @@ pub(crate) async fn resolve(
         .and_then(|seconds| seconds.checked_add(VALIDITY_SECONDS))
         .ok_or(TonError::Clock(ClockError::OutOfRange))?;
     let sender = Sender {
-        watched: source,
+        source,
         balance_nanogram,
         before_lt: account.last_transaction_id.lt,
         seqno,
@@ -158,14 +158,14 @@ async fn native_payment(
     if amount_nanogram == 0 || amount_nanogram > balance_nanogram {
         return Err(funds(amount_nanogram.max(1)));
     }
-    let TonDestination { address: recipient, is_bounceable, comment } = destination;
+    let TonDestination { address: recipient, is_bounceable: bounce_flag, comment } = destination;
     // A raw address has no bounce flag, so bounce only to a deployed contract. An undeployed
     // account must keep the payment.
-    let is_bounceable = if is_bounceable == Some(false) {
+    let is_bounceable = if bounce_flag == Some(false) {
         false
     } else {
         let is_active = client.account(&recipient, sender.tip).await?.state == AccountState::Active;
-        if is_bounceable == Some(true) && !is_active {
+        if bounce_flag == Some(true) && !is_active {
             return Err(TonError::Invalid(
                 "This recipient is not active. Ask for its non-bounceable address before sending.",
             ));
@@ -207,11 +207,11 @@ async fn jetton_payment(
     destination: TonDestination,
     jetton: Jetton,
 ) -> Result<Payment, TonError> {
-    let owner = &sender.watched.address;
-    let cursor = states.cursor(sender.watched.address_id).await?;
+    let owner = &sender.source.address;
+    let cursor = states.cursor(sender.source.address_id).await?;
     let wallet = match cursor.jettons.iter().find(|known| known.token == jetton.token) {
         Some(known) => known.address()?,
-        None => client.jetton_wallet(jetton.token, owner, Some(sender.tip)).await?,
+        None => client.jetton_wallet_address(jetton.token, owner, Some(sender.tip)).await?,
     };
     let balance = if client.account(&wallet, sender.tip).await?.state == AccountState::Active {
         client.jetton_balance(&wallet, owner, jetton.token, sender.tip).await?

@@ -52,32 +52,32 @@ pub(crate) fn decode_ton_seed(
     let is_basic = seed_version_byte(&passless, SEED_VERSION_SALT, SEED_VERSION_ROUNDS) == 0;
     let is_password_seed =
         seed_version_byte(&passless, FAST_SEED_VERSION_SALT, FAST_SEED_VERSION_ROUNDS) == 1;
-    let password = Zeroizing::new(
-        password.map_or_else(String::new, |password| password.with_str(str::to_owned)),
-    );
-    let entropy = if password.is_empty() {
-        if !is_basic {
-            return Err(if is_password_seed {
-                KeyError::PasswordRequired
-            } else {
-                KeyError::PhraseChecksum
-            });
+    let entropy = match password.filter(|password| !password.with_str(str::is_empty)) {
+        None => {
+            if !is_basic {
+                return Err(if is_password_seed {
+                    KeyError::PasswordRequired
+                } else {
+                    KeyError::PhraseChecksum
+                });
+            }
+            passless
         }
-        passless
-    } else {
-        if is_basic {
-            return Err(KeyError::WrongPassword);
+        Some(password) => {
+            if is_basic {
+                return Err(KeyError::WrongPassword);
+            }
+            if !is_password_seed {
+                return Err(KeyError::PhraseChecksum);
+            }
+            let mut mac = mac;
+            password.with_str(|text| mac.update(text.as_bytes()));
+            let entropy = Zeroizing::new(<[u8; 64]>::from(mac.finalize().into_bytes()));
+            if seed_version_byte(&entropy, SEED_VERSION_SALT, SEED_VERSION_ROUNDS) != 0 {
+                return Err(KeyError::WrongPassword);
+            }
+            entropy
         }
-        if !is_password_seed {
-            return Err(KeyError::PhraseChecksum);
-        }
-        let mut mac = mac;
-        mac.update(password.as_bytes());
-        let entropy = Zeroizing::new(<[u8; 64]>::from(mac.finalize().into_bytes()));
-        if seed_version_byte(&entropy, SEED_VERSION_SALT, SEED_VERSION_ROUNDS) != 0 {
-            return Err(KeyError::WrongPassword);
-        }
-        entropy
     };
     let mut expanded = Zeroizing::new([0; 64]);
     pbkdf2::pbkdf2_hmac::<Sha512>(

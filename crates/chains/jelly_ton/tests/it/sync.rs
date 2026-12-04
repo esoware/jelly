@@ -79,7 +79,7 @@ async fn jetton_wallets_are_resolved_once_and_read_only_when_they_change() {
 }
 
 #[tokio::test]
-async fn a_failed_jetton_lookup_holds_back_only_its_addresss_history() {
+async fn a_failed_jetton_lookup_holds_back_only_the_history_of_its_address() {
     let node = Node::new();
     let xaut = node.state.lock().jettons.remove(1);
     assert_eq!(xaut.token, TokenId::XautJetton);

@@ -1,5 +1,6 @@
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxDirection,
+    TxId, TxOutcome, TxRecord, WalletEvent,
 };
 
 use crate::client::{AccountState, Position, TonClient};
@@ -8,7 +9,7 @@ use crate::cursor::{Cursor, JettonCursor, Stream};
 use crate::error::TonError;
 use crate::history::Reader;
 use crate::jetton::JETTONS;
-use crate::pending;
+use crate::pending::{Pending, Stage};
 use crate::state::States;
 use crate::watched::Watched;
 
@@ -67,7 +68,7 @@ impl Pass<'_> {
             if cursor.jettons.iter().any(|known| known.token == jetton.token) {
                 continue;
             }
-            match self.client.jetton_wallet(jetton.token, &entry.address, Some(tip)).await {
+            match self.client.jetton_wallet_address(jetton.token, &entry.address, Some(tip)).await {
                 Ok(wallet) => {
                     cursor.jettons.push(JettonCursor::named(jetton.token, &wallet));
                     self.states.advance(entry.address_id, &cursor).await?;
@@ -88,11 +89,11 @@ impl Pass<'_> {
         if !is_resolved {
             return Ok(false);
         }
-        let held = cursor.held()?;
+        let jetton_wallets = cursor.jetton_wallets()?;
         let reader = Reader {
             address_id: entry.address_id,
             owner: &entry.address,
-            held: &held,
+            jetton_wallets: &jetton_wallets,
             tip,
             sync_utime: account.sync_utime,
         };
@@ -107,7 +108,7 @@ impl Pass<'_> {
             self.events.emit(WalletEvent::TxDetected(record)).await;
         }
         self.states.advance(entry.address_id, &cursor).await?;
-        pending::follow(self.client, self.states, entry, account.sync_utime, self.events).await?;
+        self.follow_up(account.sync_utime).await?;
         let mut is_read = true;
         for index in 0..cursor.jettons.len() {
             if self.deadline.is_expired(self.clock) {
@@ -118,6 +119,35 @@ impl Pass<'_> {
             }
         }
         Ok(is_read)
+    }
+
+    async fn follow_up(&self, sync_utime: u32) -> Result<(), TonError> {
+        let address_id = self.entry.address_id;
+        let Some(Pending { payment, stage }) = self.states.held(address_id) else {
+            return Ok(());
+        };
+        if sync_utime > payment.valid_until {
+            if let Stage::Sent(signed) = &stage {
+                // An expired external message never executed, so it charged no fee.
+                let record = TxRecord::builder(
+                    payment.asset(),
+                    address_id,
+                    TxId::new(CHAIN, &signed.hash),
+                    TxDirection::Outgoing,
+                    Amount::ZERO,
+                )
+                .counterparty(&payment.to)
+                .outcome(TxOutcome::Failed)
+                .fee(Amount::ZERO)
+                .build();
+                self.events.emit(WalletEvent::TxDetected(record)).await;
+            }
+            self.states.settle(address_id).await?;
+        } else if let Stage::Sent(signed) = &stage {
+            self.states.persist_sent(address_id, &payment, signed).await?;
+            let _ = self.client.broadcast(&signed.boc).await;
+        }
+        Ok(())
     }
 
     async fn sync_jetton(
@@ -160,11 +190,11 @@ impl Pass<'_> {
         head: &Position,
         floor: Option<u64>,
     ) -> Result<bool, TonError> {
-        let held = match stream {
+        let jetton_wallet = match stream {
             Stream::Wallet => None,
-            Stream::Jetton(index) => Some(cursor.jettons[index].held()?),
+            Stream::Jetton(index) => Some(cursor.jettons[index].jetton_wallet()?),
         };
-        let address = held.as_ref().map_or(&self.entry.address, |held| &held.wallet);
+        let address = jetton_wallet.as_ref().map_or(&self.entry.address, |wallet| &wallet.address);
         cursor.walk_mut(stream).begin(head, floor);
         for _ in 0..PAGES_PER_PASS {
             if self.deadline.is_expired(self.clock) {
@@ -181,12 +211,12 @@ impl Pass<'_> {
                     return Err(TonError::Protocol);
                 }
                 let tx = row.read(address)?;
-                let records = match held {
+                let records = match jetton_wallet {
                     None => reader.wallet_tx(&tx, &mut cursor.returns)?,
-                    Some(ref held) => reader.jetton_tx(&tx, held, &mut cursor.returns)?,
+                    Some(ref wallet) => reader.jetton_tx(&tx, wallet, &mut cursor.returns)?,
                 };
                 for record in records {
-                    let should_settle = held.is_none()
+                    let should_settle = jetton_wallet.is_none()
                         && self.states.is_settled_by(self.entry.address_id, record.txid.value());
                     self.events.emit(WalletEvent::TxDetected(record)).await;
                     if should_settle {
