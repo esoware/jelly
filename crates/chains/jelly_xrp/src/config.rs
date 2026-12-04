@@ -1,6 +1,7 @@
-use jelly_core::ChainId;
+use jelly_core::{AssetId, ChainId};
 
 pub(crate) const CHAIN: ChainId = ChainId::Xrp;
+pub(crate) const XRP: AssetId = AssetId::Native(CHAIN);
 pub(crate) const MAX_DROPS: u64 = 100_000_000_000_000_000;
 pub(crate) const MAX_FEE_DROPS: u64 = 100_000;
 // The owner reserve, which a deletion pays as its fee, has never exceeded 5 XRP.

@@ -71,14 +71,14 @@ pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, Signe
     if key.kind() != KeyKind::Secp256k1 {
         return Err(not_owner);
     }
-    let key = Secp256k1Key::try_from(key)?;
-    let pubkey = key.public_compressed();
+    let signer = Secp256k1Key::try_from(key)?;
+    let pubkey = signer.public_compressed();
     if pubkey_address(&pubkey) != payment.from {
         return Err(not_owner);
     }
     let unsigned = serialize(&payment, &pubkey, None);
     let digest = sha512_half(SIGNING_PREFIX, &unsigned);
-    let signature = key.sign_prehash_der(&digest);
+    let signature = signer.sign_prehash_der(&digest);
     let bytes = serialize(&payment, &pubkey, Some(&signature));
     let txid = TxId::new(CHAIN, txid(&bytes));
     Ok((payment, SignedTx { raw: RawTx::from_bytes(bytes), txid }))
@@ -86,8 +86,7 @@ pub(crate) fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Payment, Signe
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::Amount;
-    use jelly_core::test_util::key_material_of;
+    use jelly_core::{Amount, test_util::key_material_of};
     use serde::Deserialize;
 
     use super::*;

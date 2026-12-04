@@ -20,7 +20,7 @@ use crate::cursor::{
     ScanStream,
 };
 use crate::endpoint::EndpointLabel;
-use crate::error::{CoreError, KeyError};
+use crate::error::{ChainError, CoreError, KeyError};
 use crate::event::{EventSink, WalletEvent};
 use crate::fee::FeeSelection;
 use crate::pin::{PinStore, SpkiPin};
@@ -48,6 +48,14 @@ pub fn assert_redacted(what: &str, input: &str, error: &(impl fmt::Display + fmt
 pub fn assert_rejected_without_leak<T>(what: &str, input: &str, result: Result<T, KeyError>) {
     let Err(error) = result else { panic!("{what}: expected a rejection") };
     assert_redacted(what, input, &error);
+}
+
+#[track_caller]
+pub fn assert_refused(error: &ChainError, message: &str) {
+    assert!(
+        matches!(error, ChainError::InvalidInput { detail: text, .. } if text == message),
+        "expected {message:?}, got {error:?}"
+    );
 }
 
 pub fn endpoint() -> EndpointLabel {

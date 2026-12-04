@@ -5,11 +5,11 @@ use std::sync::atomic::Ordering;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
     ReservationSlot, RetryPolicy, ScanStream, SendAmount, TxOutcome, WalletEvent,
-    test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore},
+    test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use zcash_protocol::consensus::{MAIN_NETWORK, NetworkUpgrade, Parameters as _};
 
-use super::common::{Node, assert_refused, key, request, watched};
+use super::common::{Node, key, request, watched};
 
 fn assert_held(error: &ChainError) {
     assert!(

@@ -3,15 +3,15 @@ use std::time::Duration;
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, ScanStream, ScriptKind, TokenId, TxDirection, TxRecord, WalletEvent,
-    test_util::FakeEventSink,
+    test_util::{FakeEventSink, assert_refused},
 };
 use jelly_ton::Method;
 use serde_json::{Value, json};
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    Node, SECRET, USDT_OWNER, USDT_SECRET, USDT_WALLET, ZERO_HASH, assert_refused, history_watched,
-    watched, watched_as,
+    Node, SECRET, USDT_OWNER, USDT_SECRET, USDT_WALLET, ZERO_HASH, history_watched, watched,
+    watched_as,
 };
 
 fn usdt_balances(events: &FakeEventSink) -> Vec<u128> {

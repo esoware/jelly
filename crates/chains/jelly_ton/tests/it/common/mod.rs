@@ -372,14 +372,6 @@ pub(crate) fn history_watched() -> WatchedAddress {
     watched
 }
 
-#[track_caller]
-pub(crate) fn assert_refused(error: &ChainError, message: &str) {
-    assert!(
-        matches!(error, ChainError::InvalidInput { detail: text, .. } if text == message),
-        "expected {message:?}, got {error:?}"
-    );
-}
-
 pub(crate) fn request() -> TxRequest {
     TxRequest {
         from_address_ids: vec![1],

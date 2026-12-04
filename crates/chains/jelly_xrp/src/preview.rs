@@ -1,6 +1,6 @@
-use jelly_core::{Amount, AssetId, TxDetail, TxPreview, TxWarning, TxWarningKind};
+use jelly_core::{Amount, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
-use crate::config::CHAIN;
+use crate::config::{CHAIN, XRP};
 use crate::payload::{Payment, SendKind};
 
 pub(crate) fn xrp_text(drops: u64) -> String {
@@ -55,7 +55,7 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
     }
     TxPreview {
         chain: CHAIN,
-        asset: AssetId::Native(CHAIN),
+        asset: XRP,
         from: vec![payment.from.clone()],
         to: payment.to.clone(),
         destination_tag: payment.destination_tag,

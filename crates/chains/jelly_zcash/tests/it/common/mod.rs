@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorScope, CursorStore,
-    KeyMaterial, ReservationSlot, TxRequest, WatchedAddress,
+    Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CursorScope, CursorStore, KeyMaterial,
+    ReservationSlot, TxRequest, WatchedAddress,
     test_util::{FakeClock, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
@@ -226,14 +226,6 @@ impl ZcashNode for Node {
         }
         if state.has_wrong_txid { Ok("00".repeat(32)) } else { Ok(tx.txid().to_string()) }
     }
-}
-
-#[track_caller]
-pub(crate) fn assert_refused(error: &ChainError, message: &str) {
-    assert!(
-        matches!(error, ChainError::InvalidInput { detail: text, .. } if text == message),
-        "expected {message:?}, got {error:?}"
-    );
 }
 
 pub(crate) fn watched() -> WatchedAddress {

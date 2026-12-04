@@ -1,6 +1,6 @@
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount, TxPayload,
-    TxWarningKind,
+    TxWarningKind, test_util::assert_refused,
 };
 use jelly_keypair::Secp256k1Key;
 use serde_json::json;
@@ -9,8 +9,7 @@ use zcash_protocol::consensus::BranchId;
 use zcash_transparent::bundle::OutPoint;
 
 use super::common::{
-    HEIGHT, Node, OWNER, RECIPIENT, assert_refused, document, key, pay_to_owner_pubkey, request,
-    transaction,
+    HEIGHT, Node, OWNER, RECIPIENT, document, key, pay_to_owner_pubkey, request, transaction,
 };
 
 #[tokio::test]

@@ -2,7 +2,8 @@ use std::slice::from_ref;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, KeyKind, ScriptKind, SendAmount,
-    TokenId, TxWarningKind, test_util::key_material_of,
+    TokenId, TxWarningKind,
+    test_util::{assert_refused, key_material_of},
 };
 use jelly_ton::Method;
 use serde_json::{Value, json};
@@ -16,9 +17,7 @@ use tonlib_core::wallet::versioned::v3::WalletExtMsgBodyV3;
 use tonlib_core::wallet::versioned::v4::WalletExtMsgBodyV4;
 use tonlib_core::wallet::versioned::v5::WalletExtMsgBodyV5;
 
-use super::common::{
-    Node, RECIPIENT, SECRET, ZERO_HASH, assert_refused, jetton_request, key, request, watched_as,
-};
+use super::common::{Node, RECIPIENT, SECRET, ZERO_HASH, jetton_request, key, request, watched_as};
 
 const MISMATCH: &str = "The TON payment does not match the approved preview or signing key.";
 const USDT_ATTACHED_NANOGRAM: u128 = 18_000_000;
