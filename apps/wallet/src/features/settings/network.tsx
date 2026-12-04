@@ -46,63 +46,56 @@ const TRANSPORT_LABELS: Record<Transport, string> = {
     history_api: "History API",
 }
 
-const PROBE_FAILURE_TEXTS: Record<ProbeFailure, string> = {
-    timed_out: "The endpoint did not answer in time.",
-    no_connection: "Jelly could not connect to the endpoint.",
-    tls: "The endpoint's secure connection could not be verified.",
-    dropped: "The connection closed before the endpoint answered.",
-    http_status: "The endpoint answered with an error.",
-    rate_limited: "The endpoint is limiting requests. Try again later.",
-    bad_answer: "The endpoint answered with something Jelly cannot read.",
-    not_probed: "Jelly cannot check this kind of endpoint on this network.",
-}
-
-interface ProbeVerdict {
-    heading: string
+interface ProbeOutcome {
     tone: "info" | "danger"
+    heading: string
+    detail: string
 }
 
-const NO_ANSWER: ProbeVerdict = { heading: "Endpoint did not answer", tone: "danger" }
+const NO_ANSWER = { tone: "danger", heading: "Endpoint did not answer" } as const
 
-const UNUSABLE_ANSWER: ProbeVerdict = { heading: "Endpoint gave no usable answer", tone: "danger" }
+const UNUSABLE_ANSWER = { tone: "danger", heading: "Endpoint gave no usable answer" } as const
 
-const PROBE_FAILURE_VERDICTS: Record<ProbeFailure, ProbeVerdict> = {
-    timed_out: NO_ANSWER,
-    no_connection: NO_ANSWER,
-    tls: NO_ANSWER,
-    dropped: NO_ANSWER,
-    http_status: UNUSABLE_ANSWER,
-    rate_limited: UNUSABLE_ANSWER,
-    bad_answer: UNUSABLE_ANSWER,
-    not_probed: { heading: "Endpoint not checked", tone: "info" },
+const PROBE_FAILURE_OUTCOMES: Record<ProbeFailure, ProbeOutcome> = {
+    timed_out: { ...NO_ANSWER, detail: "The endpoint did not answer in time." },
+    no_connection: { ...NO_ANSWER, detail: "Jelly could not connect to the endpoint." },
+    tls: { ...NO_ANSWER, detail: "The endpoint's secure connection could not be verified." },
+    dropped: { ...NO_ANSWER, detail: "The connection closed before the endpoint answered." },
+    http_status: { ...UNUSABLE_ANSWER, detail: "The endpoint answered with an error." },
+    rate_limited: {
+        ...UNUSABLE_ANSWER,
+        detail: "The endpoint is limiting requests. Try again later.",
+    },
+    bad_answer: {
+        ...UNUSABLE_ANSWER,
+        detail: "The endpoint answered with something Jelly cannot read.",
+    },
+    not_probed: {
+        tone: "info",
+        heading: "Endpoint not checked",
+        detail: "Jelly cannot check this kind of endpoint on this network.",
+    },
 }
 
-function probeVerdict(report: ProbeReport): ProbeVerdict {
+function describeProbe(report: ProbeReport): ProbeOutcome {
     switch (report.kind) {
         case "verified":
         case "reachable": {
-            return { heading: "Endpoint answered", tone: "info" }
+            return {
+                tone: "info",
+                heading: "Endpoint answered",
+                detail: `The round trip took ${String(Math.round(report.latencyMs))} ms.`,
+            }
         }
         case "wrong_network": {
-            return { heading: "Endpoint is on another network", tone: "danger" }
+            return {
+                tone: "danger",
+                heading: "Endpoint is on another network",
+                detail: "This endpoint serves a different network.",
+            }
         }
         case "unreachable": {
-            return PROBE_FAILURE_VERDICTS[report.failure]
-        }
-    }
-}
-
-function probeDetail(report: ProbeReport): string {
-    switch (report.kind) {
-        case "verified":
-        case "reachable": {
-            return `The round trip took ${String(Math.round(report.latencyMs))} ms.`
-        }
-        case "wrong_network": {
-            return "This endpoint serves a different network."
-        }
-        case "unreachable": {
-            return PROBE_FAILURE_TEXTS[report.failure]
+            return PROBE_FAILURE_OUTCOMES[report.failure]
         }
     }
 }
@@ -320,9 +313,10 @@ function ChainEndpoints() {
     })
 
     const rows = endpoints.data ?? []
-    const probed = probe.variables?.chain === chain ? probe.data : undefined
-    const probingUrl =
-        probe.isPending && probe.variables.chain === chain ? probe.variables.url : null
+    const probedUrl = probe.variables?.chain === chain ? probe.variables.url : null
+    const probingUrl = probe.isPending ? probedUrl : null
+    const outcome =
+        probedUrl === null || probe.data === undefined ? null : describeProbe(probe.data)
 
     return (
         <div className="space-y-3">
@@ -375,8 +369,10 @@ function ChainEndpoints() {
                                     remove.mutate({ chain, url: endpoint.url })
                                 }}
                             />
-                            {probed !== undefined && probe.variables?.url === endpoint.url ? (
-                                <Callout {...probeVerdict(probed)}>{probeDetail(probed)}</Callout>
+                            {outcome !== null && probedUrl === endpoint.url ? (
+                                <Callout tone={outcome.tone} heading={outcome.heading}>
+                                    {outcome.detail}
+                                </Callout>
                             ) : null}
                         </Fragment>
                     ))}

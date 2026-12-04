@@ -13,11 +13,11 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Switch } from "@/ui/switch.tsx"
 import { CurrencyFlag } from "@/widgets/logos.tsx"
 
-function PriceFeedToggle() {
+function PriceFeedSettings() {
     const settings = useSuspenseQuery(settingQueries.all())
     const { isPriceFeedEnabled, isPriceChartEnabled } = settings.data
 
-    const save = useIpcMutation<null, boolean>({
+    const saveFeed = useIpcMutation<null, boolean>({
         mutationFn: ipc.setPriceFeedEnabled,
         invalidates: [settingKeys.root],
         optimistic: (client, isEnabled) => {
@@ -57,7 +57,7 @@ function PriceFeedToggle() {
                 <Switch
                     checked={isPriceFeedEnabled}
                     onCheckedChange={(isEnabled) => {
-                        save.mutate(isEnabled)
+                        saveFeed.mutate(isEnabled)
                     }}
                 />
                 Show fiat values
@@ -144,7 +144,7 @@ export function CurrencyView() {
                     </Select>
                 </Field>
 
-                <PriceFeedToggle />
+                <PriceFeedSettings />
             </div>
         </>
     )

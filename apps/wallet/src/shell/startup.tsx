@@ -20,18 +20,9 @@ import {
     DialogTitle,
 } from "@/ui/dialog.tsx"
 import { EmptyState } from "@/ui/empty-state.tsx"
-import { Spinner } from "@/ui/spinner.tsx"
 import { MonoWithCopy } from "@/widgets/copyable.tsx"
 import { ProxyEditor } from "@/widgets/proxy-editor.tsx"
-
-export function Splash() {
-    return (
-        <div className="flex h-full items-center justify-center gap-2 text-body text-fg-muted">
-            <Spinner />
-            Opening Jelly...
-        </div>
-    )
-}
+import { Splash } from "@/widgets/splash.tsx"
 
 interface FileLocationProps {
     label: string

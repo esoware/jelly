@@ -4,7 +4,7 @@ import { Outlet, useMatches, useNavigate } from "@tanstack/react-router"
 import { useEffect, useRef, useState } from "react"
 import type { ComponentPropsWithoutRef, ReactNode } from "react"
 
-import type { LockState } from "@/ipc/bindings.gen.ts"
+import type { LockState, WalletRecord } from "@/ipc/bindings.gen.ts"
 import {
     attempt,
     closeWindow,
@@ -174,12 +174,12 @@ function isCoveredDragPress(bar: HTMLElement, event: MouseEvent): boolean {
 }
 
 interface TitlebarProps {
-    title?: string | null | undefined
+    windowTitle?: string | null | undefined
     center?: ReactNode | undefined
     right?: ReactNode | undefined
 }
 
-function Titlebar({ title, center, right }: TitlebarProps) {
+function Titlebar({ windowTitle, center, right }: TitlebarProps) {
     const [isMaximized, setIsMaximized] = useState(false)
     const [isFullscreen, setIsFullscreen] = useState(false)
     const barRef = useRef<HTMLElement>(null)
@@ -219,7 +219,8 @@ function Titlebar({ title, center, right }: TitlebarProps) {
         }
     }, [])
 
-    const osTitle = title === null || title === undefined ? "Jelly" : `Jelly - ${title}`
+    const osTitle =
+        windowTitle === null || windowTitle === undefined ? "Jelly" : `Jelly - ${windowTitle}`
 
     useEffect(() => {
         setWindowTitle(osTitle)
@@ -288,28 +289,31 @@ function TitlebarActions({ isSettings }: TitlebarActionsProps) {
     )
 }
 
-function WalletMenu() {
+interface WalletMenuProps {
+    wallet: WalletRecord | null
+    walletId: number
+    walletName: string
+}
+
+function WalletMenu({ wallet, walletId, walletName }: WalletMenuProps) {
     const navigate = useNavigate()
     const lockWallet = useLockWallet()
-    const { wallet, walletId, walletName } = useActiveWallet()
     const wallets = useQuery(walletQueries.all())
 
     const rows = wallets.data ?? []
-    const label = wallet?.name ?? walletName ?? "Wallet"
-    const current = walletId === null ? "" : String(walletId)
 
     return (
         <Menu>
             <MenuTrigger className="flex h-control-sm items-center gap-2 rounded-md px-2 text-left transition-colors hover:bg-hover data-popup-open:bg-active">
                 <WalletAvatar color={wallet?.color} />
-                <span className="max-w-36 truncate">{label}</span>
+                <span className="max-w-36 truncate">{wallet?.name ?? walletName}</span>
                 <Icon name="caret" className="size-icon-sm shrink-0 text-fg-faint" />
             </MenuTrigger>
 
             <MenuPopup align="center">
                 <MenuRadioGroup
                     label="Wallets"
-                    value={current}
+                    value={String(walletId)}
                     onValueChange={(next) => {
                         lockWallet(Number(next))
                     }}
@@ -360,17 +364,27 @@ export function Shell() {
             matches.findLast((match) => match.staticData.shell !== undefined)?.staticData.shell ??
             null,
     })
-    const { walletName, isUnlocked } = useActiveWallet()
+    const active = useActiveWallet()
 
-    useSessionActivity(isUnlocked)
+    useSessionActivity(active.isUnlocked)
 
-    const isInShell = isUnlocked && shellKind !== null
+    const isInShell = active.isUnlocked && shellKind !== null
 
     return (
         <div className="flex h-full flex-col">
             <Titlebar
-                title={title ?? walletName}
-                center={isInShell ? <WalletMenu /> : title}
+                windowTitle={title ?? active.walletName}
+                center={
+                    isInShell ? (
+                        <WalletMenu
+                            wallet={active.wallet}
+                            walletId={active.walletId}
+                            walletName={active.walletName}
+                        />
+                    ) : (
+                        title
+                    )
+                }
                 right={isInShell ? <TitlebarActions isSettings={shellKind === "settings"} /> : null}
             />
             <div className="min-h-0 flex-1">

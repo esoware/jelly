@@ -30,7 +30,7 @@ import { settingQueries } from "@/query/setting.ts"
 import { ensureLockState, walletQueries } from "@/query/wallet.ts"
 import { ErrorScreen, NotFound } from "@/shell/error-screen.tsx"
 import { Shell } from "@/shell/shell.tsx"
-import { Splash } from "@/shell/startup.tsx"
+import { Splash } from "@/widgets/splash.tsx"
 
 type ShellKind = "wallet" | "settings"
 
