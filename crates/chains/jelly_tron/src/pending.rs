@@ -7,7 +7,7 @@ use jelly_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::entry::SPEC;
-use crate::shape::{BlockRef, ContractResult, TransactionInfo};
+use crate::rpc::{BlockRef, ContractResult, TransactionInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -283,12 +283,14 @@ fn should_retry_singly(error: &SolanaError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, Clock, EndpointAttempt, Transport, test_util::FakeClock};
+    use jelly_core::{
+        ChainId, Clock, EndpointAttempt, Transport,
+        test_util::{FakeClock, endpoint},
+    };
     use jelly_net::{Endpoint, HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy};
 
     use super::*;
     use crate::rpc::{Commitment, CommitmentQuery};
-    use crate::test_util::endpoint;
 
     /// Building a pool opens no socket, so nothing is identified.
     fn pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {

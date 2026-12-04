@@ -65,6 +65,10 @@ impl Body {
         Self(body)
     }
 
+    pub(crate) fn from_key(key: &Secp256k1Key) -> Self {
+        Self::from_tail(&key.keccak_address())
+    }
+
     pub(crate) const fn tail(&self) -> [u8; TAIL_BYTES] {
         let [_, tail @ ..] = self.0;
         tail
@@ -81,8 +85,7 @@ impl fmt::Display for Body {
     }
 }
 
-fn decode_base58(value: &str) -> Result<Body, AddressError> {
-    let trimmed = value.trim();
+fn decode_base58(trimmed: &str) -> Result<Body, AddressError> {
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
     }
@@ -96,10 +99,6 @@ fn decode_base58(value: &str) -> Result<Body, AddressError> {
         return Err(AddressError::WrongNetwork { chain: CHAIN });
     }
     Ok(Body(body))
-}
-
-pub(crate) fn from_key(key: &Secp256k1Key) -> String {
-    Body::from_tail(&key.keccak_address()).to_string()
 }
 
 #[cfg(test)]
@@ -178,7 +177,7 @@ mod tests {
         let short = bs58::encode([PREFIX; 20]).with_check().into_string();
         assert_eq!(decode_base58(&short), Err(AddressError::WrongLength { chain: CHAIN }));
         assert_eq!(decode_base58("1"), Err(AddressError::Checksum { chain: CHAIN }));
-        assert_eq!(decode_base58(" "), Err(AddressError::Empty { chain: CHAIN }));
+        assert_eq!(decode_base58(""), Err(AddressError::Empty { chain: CHAIN }));
     }
 
     #[test]
@@ -191,7 +190,7 @@ mod tests {
     #[test]
     fn the_eip155_example_key_holds_the_address_this_suite_signs_with() {
         let key = Secp256k1Key::from_secret_bytes(&OWNER_KEY).expect("the example key");
-        assert_eq!(from_key(&key), OWNER);
+        assert_eq!(Body::from_key(&key).to_string(), OWNER);
         assert_eq!(
             Body::parse("address", "0x419d8a62f656a8d1615c1294fd71e9cfb3e4855a4f")
                 .expect("a body")

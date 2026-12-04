@@ -47,7 +47,10 @@ fn verdict(params: &EvmParams, endpoint: &EndpointLabel, hex: &str) -> Result<Id
 mod tests {
     use std::sync::Arc;
 
-    use jelly_core::{Clock, Transport, test_util::FakeClock};
+    use jelly_core::{
+        Clock, Transport,
+        test_util::{FakeClock, endpoint},
+    };
     use jelly_net::{
         ProbeReport, probe,
         test_util::{FakeWs, WsAnswer},
@@ -55,7 +58,6 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{ARBITRUM, AVALANCHE, BASE, BSC, ETHEREUM, OPTIMISM, POLYGON};
-    use crate::test_util::endpoint;
 
     #[test]
     fn each_network_admits_its_own_chain_id_and_names_any_other() {

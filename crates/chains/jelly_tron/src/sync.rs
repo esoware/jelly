@@ -10,7 +10,7 @@ use crate::config::{CHAIN, TRX, TronConfig};
 use crate::error::TronError;
 use crate::gate::Gate;
 use crate::pending::{self, Tracked, Verdict, millis_to_secs};
-use crate::shape::BlockRef;
+use crate::rpc::BlockRef;
 use crate::state::States;
 use crate::token::TOKENS;
 use crate::walk;
@@ -75,9 +75,9 @@ async fn balances(
     inputs: &PassInputs<'_>,
     entry: &Watched,
     events: &dyn EventSink,
-) -> Vec<(AssetId, u128)> {
-    let balance_sun = match inputs.client.account(&entry.address).await {
-        Ok(account) => u128::from(account.balance_sun()),
+) -> Vec<(AssetId, Amount)> {
+    let trx_balance = match inputs.client.account(&entry.address).await {
+        Ok(account) => Amount::from(account.balance_sun()),
         Err(error) => {
             tracing::warn!(
                 target: TARGET,
@@ -88,8 +88,8 @@ async fn balances(
             return Vec::new();
         }
     };
-    emit_balance(events, entry.address_id, TRX, balance_sun);
-    let mut balances = vec![(TRX, balance_sun)];
+    emit_balance(events, entry.address_id, TRX, trx_balance);
+    let mut balances = vec![(TRX, trx_balance)];
     for token in TOKENS {
         match inputs.client.token_balance(&entry.body, token).await {
             Ok(balance) => {
@@ -108,12 +108,8 @@ async fn balances(
     balances
 }
 
-fn emit_balance(events: &dyn EventSink, address_id: i64, asset: AssetId, balance: u128) {
-    events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-        address_id,
-        asset,
-        balance: Amount::from_base_units(balance),
-    }));
+fn emit_balance(events: &dyn EventSink, address_id: i64, asset: AssetId, balance: Amount) {
+    events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate { address_id, asset, balance }));
 }
 
 async fn follow_up(
@@ -122,12 +118,8 @@ async fn follow_up(
     events: &dyn EventSink,
 ) -> Result<HashSet<i64>, TronError> {
     let mut reported_ids = HashSet::new();
-    let sends = inputs.states.pending();
-    if sends.is_empty() {
-        return Ok(reported_ids);
-    }
     let mut touched_ids = BTreeSet::new();
-    for entry in sends {
+    for entry in inputs.states.pending() {
         match follow_up_send(inputs, &entry, tip, events).await {
             Ok(FollowedUp::Waiting) => {}
             Ok(FollowedUp::Reported { forgotten }) => {

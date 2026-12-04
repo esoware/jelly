@@ -210,10 +210,10 @@ fn document(id: u64, call: &RpcCall) -> Result<JsonRpcRequest, EvmError> {
 #[cfg(test)]
 mod tests {
     use alloy::primitives::U256;
+    use jelly_core::test_util::endpoint;
 
     use super::*;
     use crate::rpc::BlockTag;
-    use crate::test_util::endpoint;
 
     #[test]
     fn a_call_serializes_its_parameter_list_once_and_keeps_its_method() {

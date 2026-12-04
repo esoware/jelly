@@ -288,8 +288,9 @@ const fn classify(error: &NetError) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::test_util::endpoint;
+
     use super::*;
-    use crate::test_util::endpoint;
 
     const RECORDED: &str = include_str!("../tests/fixtures/etherscan.json");
     const ETH: u128 = 1_000_000_000_000_000_000;

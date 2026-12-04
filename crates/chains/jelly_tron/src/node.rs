@@ -209,13 +209,15 @@ impl TronNode for PooledNode {
 mod tests {
     use std::io;
 
-    use jelly_core::{ChainId, Clock, FailureKind, SystemClock, Transport};
+    use jelly_core::{
+        ChainId, Clock, FailureKind, Transport,
+        test_util::{FakeClock, endpoint},
+    };
     use jelly_net::{Connect, Identity, NetRuntime};
 
     use super::*;
     use crate::fixtures::answered;
-    use crate::shape::NowBlock;
-    use crate::test_util::endpoint;
+    use crate::rpc::NowBlock;
 
     #[derive(Debug)]
     struct NeverDials;
@@ -236,7 +238,7 @@ mod tests {
     }
 
     fn pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
         let runtime = NetRuntime::new(clock);
         let endpoints = urls
             .iter()

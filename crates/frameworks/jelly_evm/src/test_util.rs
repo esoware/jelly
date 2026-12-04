@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use alloy::primitives::Address;
 use async_trait::async_trait;
 use jelly_core::{
-    BuildRequest, ChainId, EndpointLabel, KeyService, SecretText, test_util::build_request,
+    BuildRequest, ChainId, KeyService, SecretText,
+    test_util::{build_request, endpoint},
 };
 use jelly_net::NetError;
 use parking_lot::Mutex;
@@ -30,10 +31,6 @@ pub struct Vectors {
 pub struct Derived {
     pub path: String,
     pub address: String,
-}
-
-pub fn endpoint() -> EndpointLabel {
-    EndpointLabel::new("https", "node.invalid", None)
 }
 
 pub fn build_request_with_key(chain: ChainId, etherscan_key: &str) -> BuildRequest {

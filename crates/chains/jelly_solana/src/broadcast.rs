@@ -216,10 +216,10 @@ pub(crate) async fn deliver(
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::test_util::endpoint;
     use jelly_net::Outcome;
 
     use super::*;
-    use crate::test_util::endpoint;
 
     fn preflight(name: &str, logs: &[&str]) -> Preflight {
         Preflight {

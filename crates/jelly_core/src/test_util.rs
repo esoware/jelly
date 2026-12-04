@@ -19,6 +19,7 @@ use crate::cursor::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,
     ScanStream,
 };
+use crate::endpoint::EndpointLabel;
 use crate::error::{CoreError, KeyError};
 use crate::event::{EventSink, WalletEvent};
 use crate::fee::FeeSelection;
@@ -47,6 +48,10 @@ pub fn assert_redacted(what: &str, input: &str, error: &(impl fmt::Display + fmt
 pub fn assert_rejected_without_leak<T>(what: &str, input: &str, result: Result<T, KeyError>) {
     let Err(error) = result else { panic!("{what}: expected a rejection") };
     assert_redacted(what, input, &error);
+}
+
+pub fn endpoint() -> EndpointLabel {
+    EndpointLabel::new("https", "node.invalid", None)
 }
 
 pub fn records(events: &[WalletEvent]) -> Vec<TxRecord> {

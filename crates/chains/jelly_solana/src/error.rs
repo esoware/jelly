@@ -393,8 +393,9 @@ impl From<SolanaError> for NetError {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::test_util::endpoint;
+
     use super::*;
-    use crate::test_util::endpoint;
 
     fn rpc(code: i64, message: &str) -> NetError {
         NetError::Rpc { endpoint: endpoint(), code, message: message.to_owned() }
