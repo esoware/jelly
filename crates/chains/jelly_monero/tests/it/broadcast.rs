@@ -155,6 +155,10 @@ impl CursorStore for FailOnceReservationStore {
         }
         Ok(())
     }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        self.stored.reserve_all(reservations).await
+    }
 }
 
 #[tokio::test]

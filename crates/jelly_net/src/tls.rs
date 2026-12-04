@@ -6,8 +6,8 @@ use rustls::client::{VerifierBuilderError, WebPkiServerVerifier};
 use rustls::crypto::{CryptoProvider, ring, verify_tls13_signature_with_raw_key};
 use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, PeerMisbehaved, RootCertStore,
-    SignatureScheme,
+    CertificateError, ClientConfig, ConfigBuilder, DigitallySignedStruct, PeerMisbehaved,
+    RootCertStore, SignatureScheme, WantsVerifier,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
@@ -60,25 +60,46 @@ pub(crate) fn ca_validated_client_config() -> Result<Arc<ClientConfig>, NetError
 }
 
 /// Trust on first use, because most public Electrum servers are self-signed.
-pub(crate) fn pinned_client_config(
+///
+/// A verifier sees the host but not the port, so each port gets a config of its own.
+#[derive(Debug)]
+pub(crate) struct PinnedTls {
+    builder: ConfigBuilder<ClientConfig, WantsVerifier>,
+    ca: Arc<WebPkiServerVerifier>,
     pins: Arc<dyn PinStore>,
     clock: Arc<dyn Clock>,
     chain: ChainId,
-) -> Result<Arc<ClientConfig>, NetError> {
-    let verifier = TofuVerifier {
-        ca: ca_verifier()?,
-        provider: Arc::clone(crypto_provider()),
-        pins,
-        clock,
-        chain,
-    };
-    let config = ClientConfig::builder_with_provider(Arc::clone(crypto_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|source| NetError::config(NO_PROTOCOL_VERSION, source))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
-    Ok(Arc::new(config))
+}
+
+impl PinnedTls {
+    pub(crate) fn new(
+        pins: Arc<dyn PinStore>,
+        clock: Arc<dyn Clock>,
+        chain: ChainId,
+    ) -> Result<Self, NetError> {
+        let builder = ClientConfig::builder_with_provider(Arc::clone(crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|source| NetError::config(NO_PROTOCOL_VERSION, source))?;
+        Ok(Self { builder, ca: ca_verifier()?, pins, clock, chain })
+    }
+
+    pub(crate) fn client_config(&self, port: u16) -> Arc<ClientConfig> {
+        let verifier = TofuVerifier {
+            ca: Arc::clone(&self.ca),
+            provider: Arc::clone(crypto_provider()),
+            pins: Arc::clone(&self.pins),
+            clock: Arc::clone(&self.clock),
+            chain: self.chain,
+            port,
+        };
+        let config = self
+            .builder
+            .clone()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth();
+        Arc::new(config)
+    }
 }
 
 pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
@@ -124,6 +145,7 @@ struct TofuVerifier {
     pins: Arc<dyn PinStore>,
     clock: Arc<dyn Clock>,
     chain: ChainId,
+    port: u16,
 }
 
 impl ServerCertVerifier for TofuVerifier {
@@ -143,7 +165,7 @@ impl ServerCertVerifier for TofuVerifier {
             .is_ok();
         let recorded = self
             .pins
-            .get(self.chain, &host)
+            .get(self.chain, &host, self.port)
             .map_err(|_| rustls::Error::General("pin store unavailable".to_owned()))?;
 
         match verdict(recorded.as_ref(), &presented, is_ca_valid) {
@@ -152,7 +174,7 @@ impl ServerCertVerifier for TofuVerifier {
                 let first_seen = self.clock.now_secs().unwrap_or_default();
                 let pin = SpkiPin { sha256: presented, first_seen_unix_secs: first_seen };
                 self.pins
-                    .put(self.chain, &host, pin)
+                    .put(self.chain, &host, self.port, pin)
                     .map_err(|_| rustls::Error::General("pin store unavailable".to_owned()))?;
                 Ok(ServerCertVerified::assertion())
             }

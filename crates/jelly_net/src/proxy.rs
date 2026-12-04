@@ -1,7 +1,7 @@
-use std::env;
 use std::io;
 use std::net::Ipv6Addr;
 
+use hyper_util::client::proxy::matcher::Matcher;
 use jelly_core::{EndpointLabel, FailureKind, ProxySetting};
 use reqwest::ClientBuilder;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -11,12 +11,13 @@ use url::Url;
 
 use crate::credentials::Credentials;
 use crate::dialer::Socket;
+use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::tls;
 
 const UNUSABLE: &str = "the proxy address is not usable";
 
-const SYSTEM_PROXY_VARS: [&str; 2] = ["ALL_PROXY", "all_proxy"];
+const UNMATCHABLE: &str = "the endpoint can't be checked against the system proxy";
 
 const MAX_CONNECT_HEAD_BYTES: usize = 8 * 1024;
 
@@ -69,12 +70,12 @@ fn named_url(proxy: &ProxySetting) -> Result<Option<Url>, NetError> {
 
 pub(crate) async fn route_socket(
     proxy: Option<&ProxySetting>,
-    label: &EndpointLabel,
-    host: &str,
-    port: u16,
+    endpoint: &Endpoint,
 ) -> Result<Box<dyn Socket>, NetError> {
+    let label = endpoint.label();
+    let (host, port) = endpoint.host_port();
     let route = match proxy {
-        Some(proxy) => proxy_route(proxy)?,
+        Some(proxy) => proxy_route(proxy, endpoint)?,
         None => None,
     };
     let Some(route) = route else {
@@ -125,21 +126,39 @@ struct ProxyRoute {
     credentials: Option<Credentials>,
 }
 
-fn proxy_route(proxy: &ProxySetting) -> Result<Option<ProxyRoute>, NetError> {
+fn proxy_route(proxy: &ProxySetting, endpoint: &Endpoint) -> Result<Option<ProxyRoute>, NetError> {
     let Some(url) = named_url(proxy)? else {
-        return Ok(system_proxy());
+        return system_route(&Matcher::from_system(), endpoint);
     };
     Ok(Some(route_of(&url).expect("named_url passes only a host and a scheme route_of speaks")))
 }
 
-/// Reads only `ALL_PROXY`, though reqwest also reads `HTTP_PROXY` and `HTTPS_PROXY`.
-fn system_proxy() -> Option<ProxyRoute> {
-    let value = SYSTEM_PROXY_VARS.into_iter().find_map(|name| env::var(name).ok())?;
-    parse_system_proxy(&value)
+/// Asks the matcher reqwest's system proxy uses, as `https` for TLS and `http` for plaintext.
+///
+/// A route this dialer can't speak is refused, because connecting directly would bypass the
+/// proxy.
+fn system_route(matcher: &Matcher, endpoint: &Endpoint) -> Result<Option<ProxyRoute>, NetError> {
+    let (host, port) = endpoint.host_port();
+    let scheme = if endpoint.is_plaintext() { "http" } else { "https" };
+    let destination = format!("{scheme}://{}/", authority(host, port))
+        .parse()
+        .map_err(|source| NetError::config(UNMATCHABLE, source))?;
+    let Some(intercept) = matcher.intercept(&destination) else {
+        return Ok(None);
+    };
+    let url = Url::parse(&intercept.uri().to_string())
+        .map_err(|source| NetError::config(UNUSABLE, source))?;
+    let route = route_of(&url)
+        .ok_or_else(|| NetError::config(UNUSABLE, io::Error::from(io::ErrorKind::Unsupported)))?;
+    Ok(Some(ProxyRoute { credentials: Credentials::intercepted(&intercept), ..route }))
 }
 
-fn parse_system_proxy(value: &str) -> Option<ProxyRoute> {
-    http_address(value).ok().as_ref().and_then(route_of)
+fn authority(host: &str, port: u16) -> String {
+    if host.parse::<Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 /// reqwest reads a proxy address with no scheme as `http`.
@@ -270,11 +289,7 @@ async fn http_connect(
     port: u16,
     credentials: Option<&Credentials>,
 ) -> Result<(), NetError> {
-    let authority = if host.parse::<Ipv6Addr>().is_ok() {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
+    let authority = authority(host, port);
     let authorization = credentials.map_or_else(String::new, |credentials| {
         format!("Proxy-Authorization: {}\r\n", credentials.basic())
     });
@@ -336,94 +351,167 @@ async fn read_exact(
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::{ChainId, Transport};
+
     use super::*;
 
     fn route(host: &str, port: u16, protocol: ProxyProtocol) -> ProxyRoute {
         ProxyRoute { host: host.to_owned(), port, protocol, credentials: None }
     }
 
+    fn tls_endpoint() -> Endpoint {
+        Endpoint::parse(ChainId::Bitcoin, Transport::ElectrumSsl, "ssl://node.example:50002")
+            .expect("an electrum endpoint")
+    }
+
+    fn plaintext_endpoint() -> Endpoint {
+        Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, "ws://127.0.0.1:8546")
+            .expect("a loopback websocket endpoint")
+    }
+
+    fn system(all_proxy: &str) -> Result<Option<ProxyRoute>, NetError> {
+        system_route(&Matcher::builder().all(all_proxy).build(), &tls_endpoint())
+    }
+
     #[test]
     fn a_system_proxy_variable_is_read_as_the_route_it_names() {
+        for value in ["socks5h://127.0.0.1:9050", "socks5://127.0.0.1:9050"] {
+            assert_eq!(
+                system(value).expect(value),
+                Some(route("127.0.0.1", 9050, ProxyProtocol::Socks5))
+            );
+        }
         assert_eq!(
-            parse_system_proxy("socks5h://127.0.0.1:9050"),
-            Some(route("127.0.0.1", 9050, ProxyProtocol::Socks5))
-        );
-        assert_eq!(
-            parse_system_proxy("socks5://127.0.0.1:9050"),
-            Some(route("127.0.0.1", 9050, ProxyProtocol::Socks5))
-        );
-        assert_eq!(
-            parse_system_proxy("  http://proxy.example:8080  "),
+            system("http://proxy.example:8080").expect("an http proxy"),
             Some(route("proxy.example", 8080, ProxyProtocol::HttpConnect))
         );
     }
 
     #[test]
     fn a_system_proxy_without_a_scheme_is_an_http_route() {
-        for value in ["proxy.example:8080", "  proxy.example:8080  "] {
-            assert_eq!(
-                parse_system_proxy(value),
-                Some(route("proxy.example", 8080, ProxyProtocol::HttpConnect))
-            );
-        }
         assert_eq!(
-            parse_system_proxy("[::1]:8080"),
+            system("proxy.example:8080").expect("an http proxy"),
+            Some(route("proxy.example", 8080, ProxyProtocol::HttpConnect))
+        );
+        assert_eq!(
+            system("[::1]:8080").expect("an ipv6 proxy"),
             Some(route("::1", 8080, ProxyProtocol::HttpConnect))
         );
     }
 
     #[test]
-    fn a_variable_naming_nothing_this_dialer_speaks_is_no_route() {
-        for value in ["", "   ", "ftp://proxy.example", "socks4://p:1080"] {
-            assert_eq!(parse_system_proxy(value), None, "{value}");
+    fn a_variable_naming_no_proxy_is_no_route() {
+        for value in ["", "ftp://proxy.example"] {
+            assert_eq!(system(value).expect(value), None, "{value}");
         }
+    }
+
+    #[test]
+    fn a_system_proxy_this_dialer_cant_speak_is_refused_rather_than_bypassed() {
+        let refused = system("socks4://proxy.example:1080");
+        assert!(matches!(refused, Err(NetError::Config { context: UNUSABLE, .. })), "{refused:?}");
+    }
+
+    #[test]
+    fn a_tls_endpoint_takes_the_https_proxy_and_a_plaintext_one_the_http_proxy() {
+        let matcher = Matcher::builder()
+            .https("http://secure.example:3128")
+            .http("http://plain.example:3128")
+            .all("socks5h://everything.example:1080")
+            .build();
+        assert_eq!(
+            system_route(&matcher, &tls_endpoint()).expect("an https proxy"),
+            Some(route("secure.example", 3128, ProxyProtocol::HttpConnect))
+        );
+        assert_eq!(
+            system_route(&matcher, &plaintext_endpoint()).expect("an http proxy"),
+            Some(route("plain.example", 3128, ProxyProtocol::HttpConnect))
+        );
+    }
+
+    #[test]
+    fn all_proxy_covers_a_scheme_without_a_proxy_of_its_own() {
+        let matcher = Matcher::builder()
+            .https("http://secure.example:3128")
+            .all("socks5h://everything.example:1080")
+            .build();
+        assert_eq!(
+            system_route(&matcher, &plaintext_endpoint()).expect("a socks proxy"),
+            Some(route("everything.example", 1080, ProxyProtocol::Socks5))
+        );
+    }
+
+    #[test]
+    fn no_proxy_sends_a_listed_host_direct() {
+        let matcher =
+            Matcher::builder().all("socks5h://127.0.0.1:9050").no("example, 127.0.0.0/8").build();
+        assert_eq!(system_route(&matcher, &tls_endpoint()).expect("no proxy"), None);
+        assert_eq!(system_route(&matcher, &plaintext_endpoint()).expect("no proxy"), None);
+
+        let elsewhere =
+            Endpoint::parse(ChainId::Bitcoin, Transport::ElectrumSsl, "ssl://node.invalid:50002")
+                .expect("an electrum endpoint");
+        assert_eq!(
+            system_route(&matcher, &elsewhere).expect("a socks proxy"),
+            Some(route("127.0.0.1", 9050, ProxyProtocol::Socks5))
+        );
     }
 
     #[test]
     fn a_named_proxy_without_a_port_takes_its_protocols_default() {
         let socks = ProxySetting::Socks5h { url: "socks5h://tor.example".to_owned() };
         assert_eq!(
-            proxy_route(&socks).expect("a socks proxy"),
+            proxy_route(&socks, &tls_endpoint()).expect("a socks proxy"),
             Some(route("tor.example", 1080, ProxyProtocol::Socks5))
         );
 
         let http = ProxySetting::Http { url: "http://proxy.example".to_owned() };
         assert_eq!(
-            proxy_route(&http).expect("an http proxy"),
+            proxy_route(&http, &tls_endpoint()).expect("an http proxy"),
             Some(route("proxy.example", 80, ProxyProtocol::HttpConnect))
         );
 
         let bracketed = ProxySetting::Socks5h { url: "socks5h://[::1]:9050".to_owned() };
         assert_eq!(
-            proxy_route(&bracketed).expect("an ipv6 proxy"),
+            proxy_route(&bracketed, &tls_endpoint()).expect("an ipv6 proxy"),
             Some(route("::1", 9050, ProxyProtocol::Socks5))
         );
     }
 
     #[test]
     fn credentials_in_a_proxy_address_are_decoded_and_never_printed() {
-        let keyed =
-            ProxySetting::Http { url: "http://us%40er:p%3Ass@proxy.example:8080".to_owned() };
-        let route = proxy_route(&keyed).expect("an http proxy").expect("a named route");
-        assert_eq!(
-            route.credentials,
-            Some(Credentials { username: "us@er".to_owned(), password: "p:ss".to_owned() })
-        );
-        let printed = format!("{route:?}");
-        assert!(!printed.contains("us@er") && !printed.contains("p:ss"), "{printed}");
+        let keyed = "http://us%40er:p%3Ass@proxy.example:8080";
+        let named = ProxySetting::Http { url: keyed.to_owned() };
+        for route in [
+            proxy_route(&named, &tls_endpoint()).expect("an http proxy"),
+            system(keyed).expect("an http proxy"),
+        ] {
+            let route = route.expect("a route");
+            assert_eq!(
+                route.credentials,
+                Some(Credentials { username: "us@er".to_owned(), password: "p:ss".to_owned() })
+            );
+            let printed = format!("{route:?}");
+            assert!(!printed.contains("us@er") && !printed.contains("p:ss"), "{printed}");
+        }
 
-        let named = ProxySetting::Socks5h { url: "socks5h://tor@127.0.0.1:9050".to_owned() };
-        let route = proxy_route(&named).expect("a socks proxy").expect("a named route");
-        assert_eq!(
-            route.credentials,
-            Some(Credentials { username: "tor".to_owned(), password: String::new() })
-        );
+        let named_only = "socks5h://tor@127.0.0.1:9050";
+        let named = ProxySetting::Socks5h { url: named_only.to_owned() };
+        for route in [
+            proxy_route(&named, &tls_endpoint()).expect("a socks proxy"),
+            system(named_only).expect("a socks proxy"),
+        ] {
+            assert_eq!(
+                route.expect("a route").credentials,
+                Some(Credentials { username: "tor".to_owned(), password: String::new() })
+            );
+        }
     }
 
     #[test]
     fn an_unusable_named_proxy_is_refused_rather_than_bypassed() {
         let broken = ProxySetting::Socks5h { url: "not a url".to_owned() };
-        let refused = proxy_route(&broken);
+        let refused = proxy_route(&broken, &tls_endpoint());
         assert!(matches!(refused, Err(NetError::Config { context: UNUSABLE, .. })), "{refused:?}");
     }
 
@@ -431,13 +519,13 @@ mod tests {
     fn a_named_address_without_a_scheme_takes_its_routes_own() {
         let socks = ProxySetting::Socks5h { url: "127.0.0.1:9050".to_owned() };
         assert_eq!(
-            proxy_route(&socks).expect("a socks proxy"),
+            proxy_route(&socks, &tls_endpoint()).expect("a socks proxy"),
             Some(route("127.0.0.1", 9050, ProxyProtocol::Socks5))
         );
 
         let http = ProxySetting::Http { url: "proxy.example:8080".to_owned() };
         assert_eq!(
-            proxy_route(&http).expect("an http proxy"),
+            proxy_route(&http, &tls_endpoint()).expect("an http proxy"),
             Some(route("proxy.example", 8080, ProxyProtocol::HttpConnect))
         );
     }
@@ -446,11 +534,11 @@ mod tests {
     fn an_https_proxy_address_is_reached_over_tls() {
         let named = ProxySetting::Http { url: "https://proxy.example".to_owned() };
         assert_eq!(
-            proxy_route(&named).expect("an https proxy"),
+            proxy_route(&named, &tls_endpoint()).expect("an https proxy"),
             Some(route("proxy.example", 443, ProxyProtocol::HttpsConnect))
         );
         assert_eq!(
-            parse_system_proxy("https://proxy.example:8443"),
+            system("https://proxy.example:8443").expect("an https proxy"),
             Some(route("proxy.example", 8443, ProxyProtocol::HttpsConnect))
         );
     }
@@ -459,7 +547,7 @@ mod tests {
     fn an_http_proxy_naming_another_scheme_is_refused_for_sockets_and_the_http_client() {
         for url in ["htpp://proxy.example", "socks5://proxy.example:1080", "ftp://proxy.example"] {
             let named = ProxySetting::Http { url: url.to_owned() };
-            proxy_route(&named).expect_err(url);
+            proxy_route(&named, &tls_endpoint()).expect_err(url);
             route_client(ClientBuilder::new(), Some(&named)).expect_err(url);
         }
     }

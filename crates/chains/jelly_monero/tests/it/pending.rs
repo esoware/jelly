@@ -73,6 +73,10 @@ impl CursorStore for PausedScans {
     ) -> Result<(), CoreError> {
         self.inner.reserve(scope, slot, payload).await
     }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        self.inner.reserve_all(reservations).await
+    }
 }
 
 #[tokio::test]

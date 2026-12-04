@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{AssetId, Clock, FiatCurrency};
+use jelly_core::{AssetId, Clock, FiatCurrency, random_bytes};
 use serde::Serialize;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -14,6 +14,7 @@ use crate::error::PriceError;
 use crate::fetch::Fetch;
 use crate::kraken::RatePair;
 use crate::price::Price;
+use crate::schedule::Schedule;
 use crate::switch::{wait_until_disabled, wait_until_enabled};
 use crate::ticker::Ticker;
 
@@ -22,7 +23,9 @@ const TARGET: &str = "jelly::prices::history";
 const DAY_SECS: i64 = CandleInterval::Day.secs();
 /// Kraken's OHLC endpoint returns at most 720 candles.
 const HISTORY_SECS: i64 = 720 * DAY_SECS;
-const RETRY_DELAY: Duration = Duration::from_mins(5);
+/// Kraken closes a day by its own clock, so a local clock running a little fast would
+/// otherwise read a day that hasn't closed.
+const CLOSE_MARGIN: Duration = Duration::from_mins(1);
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -66,11 +69,14 @@ impl PriceHistoryFeed {
         clock: Arc<dyn Clock>,
     ) -> (Self, PriceHistoryLoader) {
         let feed = Self { history: watch::Sender::new(PriceHistory::default()) };
+        let seed = random_bytes::<8>()
+            .map_or_else(|_| clock.now_millis().unwrap_or(0), |bytes| u64::from_le_bytes(*bytes));
         let loader = PriceHistoryLoader {
             feed: feed.clone(),
             requests: daily_requests(&config.tickers),
             fetch,
             clock,
+            seed,
         };
         (feed, loader)
     }
@@ -90,6 +96,7 @@ pub(crate) struct PriceHistoryLoader {
     requests: Vec<CandleRequest>,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
+    seed: u64,
 }
 
 impl PriceHistoryLoader {
@@ -99,7 +106,7 @@ impl PriceHistoryLoader {
                 return;
             }
             let is_running = tokio::select! {
-                () = self.load_all() => wait_until_disabled(&mut enabled).await,
+                () = self.load_daily() => wait_until_disabled(&mut enabled).await,
                 is_running = wait_until_disabled(&mut enabled) => is_running,
             };
             if !is_running {
@@ -113,14 +120,32 @@ impl PriceHistoryLoader {
         }
     }
 
+    /// A load keeps only finished days, so every series is loaded again after each UTC
+    /// midnight, including one that passed while a load was still retrying.
+    async fn load_daily(&self) {
+        loop {
+            let started_unix_secs = self.clock.now_secs();
+            self.load_all().await;
+            let (Ok(started_unix_secs), Ok(now_unix_secs)) =
+                (started_unix_secs, self.clock.now_secs())
+            else {
+                return;
+            };
+            let next_day_unix_secs = (started_unix_secs / DAY_SECS + 1) * DAY_SECS;
+            let until_next_day = u64::try_from(next_day_unix_secs - now_unix_secs).unwrap_or(0);
+            sleep(Duration::from_secs(until_next_day) + CLOSE_MARGIN).await;
+        }
+    }
+
     async fn load_all(&self) {
         let mut missing = self.requests.clone();
+        let mut schedule = Schedule::new(self.seed);
         loop {
             let retry_after = self.load(&mut missing).await;
             if missing.is_empty() {
                 return;
             }
-            sleep(retry_after.map_or(RETRY_DELAY, |asked| asked.max(RETRY_DELAY))).await;
+            sleep(schedule.backoff(retry_after)).await;
         }
     }
 
@@ -163,10 +188,12 @@ impl PriceHistoryLoader {
                 for (market, prices) in loaded {
                     match market {
                         Market::Asset(ticker) => {
-                            let assets = ticker.assets().collect();
+                            let assets: Vec<AssetId> = ticker.assets().collect();
+                            history.prices.retain(|series| series.assets != assets);
                             history.prices.push(AssetHistory { assets, prices });
                         }
                         Market::Rate(currency) => {
+                            history.rates.retain(|series| series.currency != currency);
                             history.rates.push(RateHistory { currency, prices });
                         }
                     }
@@ -410,7 +437,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn history_waits_until_switched_on_and_loads_only_once() {
+    async fn history_waits_until_switched_on_and_loads_once_a_day() {
         let fetch = Arc::new(HistoryFetch::default());
         let (feed, loader) = loader_on(&fetch);
         let mut changes = feed.subscribe();
@@ -421,7 +448,7 @@ mod tests {
         switch.send_replace(true);
         timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
 
-        sleep(RETRY_DELAY * 4).await;
+        sleep(Duration::from_mins(20)).await;
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count());
         drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
@@ -436,13 +463,70 @@ mod tests {
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
 
-        let waited = RETRY_DELAY * 3;
+        let waited = Duration::from_mins(15);
         timeout(waited, changes.wait_for(is_complete)).await.unwrap().unwrap();
         assert_eq!(
             fetch.call_count.load(Ordering::SeqCst),
             market_count() + 2,
             "only the series that failed was asked for again"
         );
+        drop(switch);
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_series_that_keeps_failing_is_asked_for_less_often_up_to_a_ceiling() {
+        let fetch = Arc::new(HistoryFetch {
+            btc_refusals: AtomicUsize::new(usize::MAX),
+            ..HistoryFetch::default()
+        });
+        let (_feed, mut loader) = loader_on(&fetch);
+        loader.seed = 7;
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(loader.run(enabled));
+
+        let mut asked_by_minute = Vec::new();
+        for _ in 0..360 {
+            sleep(Duration::from_mins(1)).await;
+            let asked = fetch.call_count.load(Ordering::SeqCst) - (market_count() - 1);
+            asked_by_minute.push(asked);
+        }
+        assert!(asked_by_minute[0] >= 2, "the first retry comes within a minute");
+        let quiet_minutes: Vec<usize> =
+            asked_by_minute.chunk_by(|left, right| left == right).map(<[usize]>::len).collect();
+        assert!(quiet_minutes.iter().all(|&minutes| minutes <= 15), "{quiet_minutes:?}");
+        assert!(quiet_minutes.iter().any(|&minutes| minutes >= 10), "{quiet_minutes:?}");
+        drop(switch);
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_day_a_utc_midnight_ends_is_loaded_after_it() {
+        let fetch = Arc::new(HistoryFetch::default());
+        let clock = Arc::new(FakeClock::default());
+        let (feed, loader) = PriceHistoryFeed::new(
+            &PriceFeedConfig::default(),
+            Arc::<HistoryFetch>::clone(&fetch),
+            Arc::<FakeClock>::clone(&clock),
+        );
+        let mut changes = feed.subscribe();
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(loader.run(enabled));
+        timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
+        let has_today = |history: &PriceHistory| {
+            let assets = history.prices.iter().map(|series| &series.prices);
+            let mut series = assets.chain(history.rates.iter().map(|series| &series.prices));
+            is_complete(history)
+                && series
+                    .all(|prices| prices.iter().any(|day| day.day_unix_secs == TODAY_UNIX_SECS))
+        };
+        assert!(!has_today(&feed.snapshot()), "the day has not ended yet");
+
+        sleep(Duration::from_hours(23)).await;
+        assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count());
+        clock.advance(Duration::from_hours(24));
+        timeout(Duration::from_hours(2), changes.wait_for(has_today)).await.unwrap().unwrap();
+        assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count() * 2);
         drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
     }

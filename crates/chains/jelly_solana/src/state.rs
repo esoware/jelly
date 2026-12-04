@@ -473,6 +473,11 @@ mod tests {
             let _writing = self.writes.lock().await;
             self.stored.reserve(scope, slot, payload).await
         }
+
+        async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+            let _writing = self.writes.lock().await;
+            self.stored.reserve_all(reservations).await
+        }
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes,
-    CursorScope, ReservationSlot, ScanStream, WalletEvent,
+    CursorScope, HeldReservation, ReservationSlot, ScanStream, WalletEvent,
 };
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 
@@ -147,6 +147,40 @@ async fn a_reservation_is_durable_before_it_returns() {
     let refused =
         cursors.reserve(CursorScope::Address(987_654), PLAIN_SLOT, CursorBytes::copied(b"x")).await;
     assert!(matches!(refused, Err(CoreError::NotFound { entity: "address", .. })), "{refused:?}");
+}
+
+#[tokio::test]
+async fn reservations_written_together_all_land_or_none_do() {
+    let harness = harness().await;
+    harness.seed_wallet("scanning").await;
+    let first = harness.engine.add_address(ChainId::Zcash, None, None).await.unwrap();
+    let second = harness.engine.add_address(ChainId::Zcash, None, None).await.unwrap();
+    let scopes = [CursorScope::Address(first.id), CursorScope::Address(second.id)];
+    let slot = ReservationSlot::ZcashSends;
+    let row = |scope, payload: &[u8]| HeldReservation {
+        scope,
+        slot,
+        payload: CursorBytes::copied(payload),
+    };
+    let cursors = harness.builder.cursors();
+
+    let refused = cursors
+        .reserve_all(vec![row(scopes[0], b"sent"), row(CursorScope::Address(987_654), b"sent")])
+        .await;
+    assert!(matches!(refused, Err(CoreError::NotFound { entity: "address", .. })), "{refused:?}");
+    assert!(test_util::stored_reservations(&harness.engine, &scopes, &[slot]).await.is_empty());
+
+    cursors.reserve_all(vec![row(scopes[0], b"one"), row(scopes[1], b"two")]).await.unwrap();
+    let rows = test_util::stored_reservations(&harness.engine, &scopes, &[slot]).await;
+    assert_eq!(rows.len(), 2, "both rows are durable before the call returns");
+
+    let secret = HeldReservation {
+        scope: WALLET,
+        slot: SECRET_SLOT,
+        payload: CursorBytes::copied(b"key images"),
+    };
+    cursors.reserve_all(vec![secret]).await.unwrap_err();
+    assert_eq!(cursors.load_reservation(WALLET, SECRET_SLOT).await.unwrap(), None);
 }
 
 #[tokio::test]

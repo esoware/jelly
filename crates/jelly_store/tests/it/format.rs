@@ -107,6 +107,7 @@ async fn every_vocabulary_is_stored_as_the_string_the_workspace_speaks() {
         .put_pin(PinRow {
             chain: ChainId::Ethereum,
             host: String::from("RPC.Example.COM"),
+            port: Some(443),
             pin: SpkiPin { sha256: [7u8; 32], first_seen_unix_secs: 1_700_000_000 },
         })
         .await
@@ -139,6 +140,7 @@ async fn every_vocabulary_is_stored_as_the_string_the_workspace_speaks() {
         "evm.nonces"
     );
     assert_eq!(column::<String>(&connection, "SELECT host FROM tls_pins"), "rpc.example.com");
+    assert_eq!(column::<i64>(&connection, "SELECT port FROM tls_pins"), 443);
     let pin: Vec<u8> = column(&connection, "SELECT spki_sha256 FROM tls_pins");
     assert_eq!(pin, vec![7u8; 32]);
 }

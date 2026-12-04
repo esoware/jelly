@@ -272,11 +272,15 @@ impl CursorStore for ControlledCursorStore {
     ) -> Result<(), CoreError> {
         self.committed.reserve(scope, slot, payload).await
     }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        self.committed.reserve_all(reservations).await
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct MemoryPinStore {
-    pins: Mutex<HashMap<(ChainId, String), SpkiPin>>,
+    pins: Mutex<HashMap<(ChainId, String, u16), SpkiPin>>,
 }
 
 impl MemoryPinStore {
@@ -286,12 +290,12 @@ impl MemoryPinStore {
 }
 
 impl PinStore for MemoryPinStore {
-    fn get(&self, chain: ChainId, host: &str) -> Result<Option<SpkiPin>, CoreError> {
-        Ok(self.pins.lock().get(&(chain, host.to_owned())).copied())
+    fn get(&self, chain: ChainId, host: &str, port: u16) -> Result<Option<SpkiPin>, CoreError> {
+        Ok(self.pins.lock().get(&(chain, host.to_owned(), port)).copied())
     }
 
-    fn put(&self, chain: ChainId, host: &str, pin: SpkiPin) -> Result<(), CoreError> {
-        self.pins.lock().insert((chain, host.to_owned()), pin);
+    fn put(&self, chain: ChainId, host: &str, port: u16, pin: SpkiPin) -> Result<(), CoreError> {
+        self.pins.lock().insert((chain, host.to_owned(), port), pin);
         Ok(())
     }
 }
@@ -383,6 +387,15 @@ impl CursorStore for MemoryCursorStore {
         self.reservations.lock().insert((scope, slot), payload);
         Ok(())
     }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        self.reserve_count.fetch_add(1, Ordering::SeqCst);
+        let mut held = self.reservations.lock();
+        for HeldReservation { scope, slot, payload } in reservations {
+            held.insert((scope, slot), payload);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -445,6 +458,11 @@ impl CursorStore for RefusingCursorStore {
     ) -> Result<(), CoreError> {
         Self::refuse_if(&self.is_refusing_reservations)?;
         self.stored.reserve(scope, slot, payload).await
+    }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        Self::refuse_if(&self.is_refusing_reservations)?;
+        self.stored.reserve_all(reservations).await
     }
 }
 

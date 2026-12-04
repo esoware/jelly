@@ -185,8 +185,8 @@ async fn the_shipped_schema_enforces_its_checks() {
 
     let short_pin = connection
         .execute(
-            "INSERT INTO tls_pins (chain, host, spki_sha256, first_seen) \
-             VALUES ('bitcoin', 'h', x'0001', 0)",
+            "INSERT INTO tls_pins (chain, host, port, spki_sha256, first_seen) \
+             VALUES ('bitcoin', 'h', 50002, x'0001', 0)",
             [],
         )
         .expect_err("tls_pins.spki_sha256 accepted a blob that is not 32 bytes");
@@ -194,6 +194,19 @@ async fn the_shipped_schema_enforces_its_checks() {
         short_pin.sqlite_extended_error_code(),
         Some(ffi::SQLITE_CONSTRAINT_CHECK),
         "{short_pin}"
+    );
+
+    let no_such_port = connection
+        .execute(
+            "INSERT INTO tls_pins (chain, host, port, spki_sha256, first_seen) \
+             VALUES ('bitcoin', 'h', 65536, zeroblob(32), 0)",
+            [],
+        )
+        .expect_err("tls_pins.port accepted a number that is not a port");
+    assert_eq!(
+        no_such_port.sqlite_extended_error_code(),
+        Some(ffi::SQLITE_CONSTRAINT_CHECK),
+        "{no_such_port}"
     );
 }
 

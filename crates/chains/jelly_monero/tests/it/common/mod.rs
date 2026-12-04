@@ -734,6 +734,10 @@ impl CursorStore for NullCursorStore {
     ) -> Result<(), CoreError> {
         Ok(())
     }
+
+    async fn reserve_all(&self, _reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 pub(crate) async fn stored_scan(

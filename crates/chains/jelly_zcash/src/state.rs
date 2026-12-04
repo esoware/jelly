@@ -200,6 +200,7 @@ impl States {
     /// Stores before marking, so a failed write keeps the payment from being broadcast.
     pub(crate) async fn mark_sent(&self, payment: &Payment) -> Result<(), ZcashError> {
         self.ensure_readable()?;
+        let mut reservations = Vec::with_capacity(payment.sources.len());
         for source in &payment.sources {
             let sends = self
                 .held(source.address_id)
@@ -207,8 +208,13 @@ impl States {
                 .filter(|send| send.is_sent() || send.payment == *payment)
                 .map(|send| StoredSend::of(send).ok_or(NOT_SIGNED))
                 .collect::<Result<Vec<_>, _>>()?;
-            self.persist(source.address_id, sends).await?;
+            reservations.push(HeldReservation {
+                scope: CursorScope::Address(source.address_id),
+                slot: ReservationSlot::ZcashSends,
+                payload: Sends::encode(sends),
+            });
         }
+        self.cursors.reserve_all(reservations).await?;
         self.update(payment, |send| {
             let signed = send.signed().cloned().ok_or(NOT_SIGNED)?;
             send.stage = Stage::Sent(signed);

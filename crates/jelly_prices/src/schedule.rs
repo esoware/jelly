@@ -25,13 +25,17 @@ impl Schedule {
 
     pub(crate) fn next_delay(&mut self, report: PassReport) -> Duration {
         if report.is_failure() {
-            self.failures += 1;
-            let span = self.backoff_span();
-            let jittered = BACKOFF_FLOOR + self.uniform(span);
-            return report.retry_after.map_or(jittered, |asked| asked.max(jittered));
+            return self.backoff(report.retry_after);
         }
         self.failures = 0;
         POLL_INTERVAL + self.uniform(POLL_INTERVAL / 4)
+    }
+
+    pub(crate) fn backoff(&mut self, retry_after: Option<Duration>) -> Duration {
+        self.failures += 1;
+        let span = self.backoff_span();
+        let jittered = BACKOFF_FLOOR + self.uniform(span);
+        retry_after.map_or(jittered, |asked| asked.max(jittered))
     }
 
     fn backoff_span(&self) -> Duration {

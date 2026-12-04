@@ -68,8 +68,8 @@ async fn shutdown_checkpoints_the_database_while_its_ports_live_on() {
     assert_eq!(remaining, 0, "the log was left for the next open to replay");
 
     let pin = SpkiPin { sha256: [5u8; 32], first_seen_unix_secs: 6 };
-    pins.put(ChainId::Bitcoin, "node.example", pin).unwrap();
-    assert_eq!(pins.get(ChainId::Bitcoin, "node.example").unwrap(), Some(pin));
+    pins.put(ChainId::Bitcoin, "node.example", 50002, pin).unwrap();
+    assert_eq!(pins.get(ChainId::Bitcoin, "node.example", 50002).unwrap(), Some(pin));
     let refused = cursors.load_scan(CursorScope::Wallet, ScanStream::BitcoinElectrumStatus).await;
     assert!(matches!(refused, Err(CoreError::Locked)), "{refused:?}");
 }

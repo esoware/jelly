@@ -1,10 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use async_trait::async_trait;
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, CursorScope, CursorStore as _, KeyMaterial,
-    ReservationSlot, ScriptKind, SendAmount, TxRequest,
-    test_util::{RefusingCursorStore, WatchedAddressBuilder},
+    Amount, ChainAdapter as _, ChainError, CoreError, CursorBytes, CursorScope, CursorStore,
+    HeldReservation, KeyMaterial, ReservationSlot, ScanAdvance, ScanStream, ScriptKind, SendAmount,
+    TxRequest,
+    test_util::{MemoryCursorStore, RefusingCursorStore, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
 use jelly_zcash::{ENTRY, ZcashAdapter};
@@ -127,6 +129,85 @@ async fn a_failed_send_write_leaves_every_source_releasable() {
     adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     cursors.reservation_refusal().store(false, Ordering::SeqCst);
     adapter.build_tx(&request).await.unwrap();
+}
+
+#[derive(Debug, Default)]
+struct RefusingSecondSource {
+    stored: MemoryCursorStore,
+}
+
+const fn refused() -> CoreError {
+    CoreError::internal_without_source("the store refused the second source")
+}
+
+#[async_trait]
+impl CursorStore for RefusingSecondSource {
+    async fn load_scans(
+        &self,
+        scopes: &[CursorScope],
+        streams: &[ScanStream],
+    ) -> Result<Vec<ScanAdvance>, CoreError> {
+        self.stored.load_scans(scopes, streams).await
+    }
+
+    async fn load_reservations(
+        &self,
+        scopes: &[CursorScope],
+        slots: &[ReservationSlot],
+    ) -> Result<Vec<HeldReservation>, CoreError> {
+        self.stored.load_reservations(scopes, slots).await
+    }
+
+    async fn advance(
+        &self,
+        scope: CursorScope,
+        stream: ScanStream,
+        cursor: CursorBytes,
+    ) -> Result<(), CoreError> {
+        self.stored.advance(scope, stream, cursor).await
+    }
+
+    async fn reserve(
+        &self,
+        scope: CursorScope,
+        slot: ReservationSlot,
+        payload: CursorBytes,
+    ) -> Result<(), CoreError> {
+        if scope == CursorScope::Address(SECOND_ID) {
+            return Err(refused());
+        }
+        self.stored.reserve(scope, slot, payload).await
+    }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        if reservations.iter().any(|row| row.scope == CursorScope::Address(SECOND_ID)) {
+            return Err(refused());
+        }
+        self.stored.reserve_all(reservations).await
+    }
+}
+
+#[tokio::test]
+async fn a_send_write_that_fails_for_a_later_source_is_stored_for_none() {
+    let (node, _, second) = two_sources().await;
+    let cursors = Arc::new(RefusingSecondSource::default());
+    let adapter = node.adapter_over(Arc::<RefusingSecondSource>::clone(&cursors));
+    adapter
+        .set_watch_set(&[watched(), WatchedAddressBuilder::new(SECOND_ID, CHAIN, &second).build()])
+        .await
+        .unwrap();
+    let unsigned = adapter.build_tx(&pooled(&[1, SECOND_ID], 1_200_000)).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key(), second_key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap_err();
+    assert!(node.state.lock().submissions.is_empty());
+    let stored = cursors
+        .load_reservations(
+            &[CursorScope::Address(1), CursorScope::Address(SECOND_ID)],
+            &[ReservationSlot::ZcashSends],
+        )
+        .await
+        .unwrap();
+    assert!(stored.is_empty(), "no source may hold a send that was never broadcast");
 }
 
 #[tokio::test]

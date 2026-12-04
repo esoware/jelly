@@ -19,7 +19,7 @@ impl fmt::Display for SpkiPin {
 /// The certificate verifier calls it synchronously, so answer from memory without blocking
 /// I/O. Callers lowercase hosts, and `put` replaces any existing pin.
 pub trait PinStore: Send + Sync + fmt::Debug {
-    fn get(&self, chain: ChainId, host: &str) -> Result<Option<SpkiPin>, CoreError>;
+    fn get(&self, chain: ChainId, host: &str, port: u16) -> Result<Option<SpkiPin>, CoreError>;
 
-    fn put(&self, chain: ChainId, host: &str, pin: SpkiPin) -> Result<(), CoreError>;
+    fn put(&self, chain: ChainId, host: &str, port: u16, pin: SpkiPin) -> Result<(), CoreError>;
 }

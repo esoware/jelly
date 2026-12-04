@@ -109,6 +109,9 @@ forward! { transact =>
 
     fn reserve(scope: CursorScope, slot: ReservationSlot, payload: CursorBytes) -> () =
         |writer| writer.reserve(scope, slot, &payload);
+    fn reserve_all(reservations: Vec<HeldReservation>) -> () = |writer| {
+        reservations.iter().try_for_each(|row| writer.reserve(row.scope, row.slot, &row.payload))
+    };
     fn forget_reconstructible_scans(address_ids: Vec<i64>) -> () =
         |writer| writer.forget_reconstructible_scans(&address_ids);
 

@@ -225,9 +225,11 @@ impl States {
         self.addresses.lock().values().map(|state| state.pending.len()).sum()
     }
 
-    pub(crate) fn track(&self, entry: Tracked) {
+    /// Keeps an earlier entry's sent mark, so re-signing never undoes a durable record.
+    pub(crate) fn track(&self, mut entry: Tracked) {
         let mut addresses = self.addresses.lock();
         let state = addresses.entry(entry.address_id).or_default();
+        entry.is_sent |= state.pending.iter().any(|held| held.txid == entry.txid && held.is_sent);
         state.pending.retain(|held| held.txid != entry.txid);
         state.pending.push(entry);
     }
@@ -458,6 +460,26 @@ mod tests {
         states.track(Tracked { is_sent: true, ..tracked("one", 7) });
         assert_eq!(states.pending_count(), 1);
         assert!(states.pending().iter().all(|entry| entry.is_sent));
+    }
+
+    #[tokio::test]
+    async fn resigning_a_sent_txid_preserves_its_durable_tracking() {
+        let (states, store) = states();
+        states.track(tracked("one", 7));
+        assert_eq!(states.mark_sent("one").await.unwrap(), Some(7));
+
+        states.track(tracked("one", 7));
+        states.forget_unsent("one");
+        states.persist_sends(7).await.unwrap();
+
+        assert_eq!(states.pending(), vec![Tracked { is_sent: true, ..tracked("one", 7) }]);
+        let fresh = States::new(store);
+        fresh.load(&[7]).await.unwrap();
+        assert_eq!(
+            fresh.pending(),
+            vec![Tracked { is_sent: true, ..tracked("one", 7) }],
+            "signing identical bytes again must not erase an already-sent reservation"
+        );
     }
 
     #[tokio::test]
