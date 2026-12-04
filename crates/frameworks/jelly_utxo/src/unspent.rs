@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use bitcoin::{OutPoint, Script, Transaction, Txid};
+use jelly_core::Amount;
 use jelly_electrum::Unspent;
 
 use crate::cursor::CursorUtxo;
@@ -9,7 +10,7 @@ use crate::params::UtxoParams;
 use crate::prevout::PrevoutMap;
 use crate::script::SpendableScript;
 use crate::slp;
-use crate::utxo::{Origin, Utxo, units, value_of};
+use crate::utxo::{Origin, Utxo, value_of};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnspentRefusal {
@@ -89,7 +90,7 @@ pub(crate) fn verified_unspents(
             continue;
         }
         if let Some(known) = verified.iter().find(|coin| coin.outpoint == outpoint) {
-            if units(entry.value.to_sat()) == known.value {
+            if Amount::from(entry.value.to_sat()) == known.value {
                 coins.push(
                     Utxo::new(outpoint, known.value, script.clone(), height, known.origin)
                         .holding_tokens(known.has_tokens),
@@ -146,8 +147,10 @@ mod tests {
 
     use super::*;
     use crate::cursor::SyncCursor;
-    use crate::fixtures::{FUNDED_SAT, MINED_AT, RECEIVED_SAT, received};
-    use crate::test_util::{BITCOIN, BITCOIN_CASH, TestKey, fixture_txid, tx_paying, tx_spending};
+    use crate::fixtures::{FUNDED_SAT, RECEIVED_SAT, received};
+    use crate::test_util::{
+        BITCOIN, BITCOIN_CASH, MINED_AT, TestKey, fixture_txid, tx_paying, tx_spending, units,
+    };
 
     const SENT_SAT: u64 = 50_000;
     const CHANGE_SAT: u64 = 120_000;
@@ -373,7 +376,11 @@ mod tests {
         let tx: Transaction = deserialize(&hex::decode(&send.tx).unwrap()).unwrap();
         let txid = tx.compute_txid();
         let script = SpendableScript::new(tx.output[2].script_pubkey.clone()).unwrap();
-        assert_eq!(tx.output[3].script_pubkey, *script.script_buf(), "both pay one address");
+        assert_eq!(
+            tx.output[3].script_pubkey.as_script(),
+            script.script_pubkey(),
+            "both pay one address"
+        );
         let listed: Vec<Unspent> = [2u32, 3]
             .into_iter()
             .map(|vout| Unspent {

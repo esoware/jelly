@@ -393,7 +393,7 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utxo::units;
+    use crate::test_util::units;
 
     #[test]
     fn money_in_a_refusal_is_shown_in_the_chains_coin_rather_than_base_units() {

@@ -85,7 +85,7 @@ mod tests {
     use super::*;
     use crate::fee::rate_for;
     use crate::fixtures::{ONE_PER_VB, bitcoin_scene, sent_original};
-    use crate::utxo::units;
+    use crate::test_util::units;
 
     const FUNDED_SAT: u64 = 500_000;
     const PAID_SAT: u64 = 100_000;

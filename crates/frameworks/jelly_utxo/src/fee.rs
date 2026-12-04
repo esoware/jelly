@@ -85,11 +85,11 @@ pub(crate) fn change_floor(
 
 /// The absolute fee floor under BIP-125 rules 3 and 4.
 pub(crate) fn replacement_floor(
-    params: &UtxoParams,
+    incremental_relay_fee: FeeRate,
     evicted_fee: Amount,
     replacement_weight: Weight,
 ) -> Amount {
-    sum([evicted_fee, fee_for(params.incremental_relay_fee, replacement_weight)])
+    sum([evicted_fee, fee_for(incremental_relay_fee, replacement_weight)])
 }
 
 pub(crate) fn check_fee_ceiling(params: &UtxoParams, fee: Amount) -> Result<(), UtxoError> {
@@ -119,21 +119,12 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::fixtures::{ONE_PER_VB, TEN_PER_VB, bitcoin_scene, kwu, litecoin_scene};
-    use crate::params::FeeMarket;
+    use crate::fixtures::{ONE_PER_VB, TEN_PER_VB, bitcoin_scene, litecoin_scene};
     use crate::script::UtxoScript;
-    use crate::test_util::{BITCOIN, LITECOIN};
-    use crate::utxo::units;
+    use crate::test_util::{BITCOIN, LITECOIN, auction, kwu, units};
     use crate::weight::{input_weight, output_weight, predict_weight, vsize};
 
     const LITECOIN_FEE_RATES: &str = include_str!("../tests/vectors/litecoin/fee_rates.json");
-
-    fn auction(params: &UtxoParams) -> Auction {
-        match params.fee_market {
-            FeeMarket::Auction(auction) => auction,
-            FeeMarket::Flat => panic!("{} has a flat fee market", params.chain),
-        }
-    }
 
     fn normal_rate(params: &UtxoParams, buckets: &[HistogramBucket]) -> Option<FeeRate> {
         let market = auction(params);
@@ -280,12 +271,11 @@ mod tests {
     #[test]
     fn the_replacement_floor_follows_rule_four() {
         let weight = Weight::from_wu(564);
-        let floor = replacement_floor(&BITCOIN, units(1_000), weight);
+        let floor = replacement_floor(BITCOIN.incremental_relay_fee, units(1_000), weight);
         assert_eq!(floor, units(1_000 + 15));
         assert!(floor > units(1_000), "rule 4 needs a strictly higher fee");
 
-        let raised = BITCOIN.with_incremental_relay_fee(Some(kwu(2_500)));
-        assert_eq!(replacement_floor(&raised, units(1_000), weight), units(1_000 + 1_410));
+        assert_eq!(replacement_floor(kwu(2_500), units(1_000), weight), units(1_000 + 1_410));
     }
 
     #[test]

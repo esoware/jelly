@@ -329,11 +329,11 @@ mod tests {
     use crate::build::build_tx;
     use crate::fee::change_floor;
     use crate::fixtures::{
-        FLOOR_QUOTE, ONE_PER_VB, TEN_PER_VB, TIP, bitcoin_cash_scene, bitcoin_scene, incoming,
+        FLOOR_QUOTE, ONE_PER_VB, TEN_PER_VB, bitcoin_cash_scene, bitcoin_scene, incoming,
         litecoin_scene,
     };
-    use crate::test_util::test_key;
-    use crate::utxo::{sum, units};
+    use crate::test_util::{TIP, test_key, units};
+    use crate::utxo::sum;
 
     fn kinds(warnings: &[TxWarning]) -> Vec<TxWarningKind> {
         warnings.iter().map(|warning| warning.kind).collect()

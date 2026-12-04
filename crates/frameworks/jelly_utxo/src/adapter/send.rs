@@ -6,7 +6,7 @@ use jelly_core::{
 };
 
 use crate::adapter::client::UtxoClient;
-use crate::adapter::fee::FeeContext;
+use crate::adapter::market::FeeContext;
 use crate::adapter::watched::{Watched, sources_of};
 use crate::build::{BuildRequest, BuiltTx, build_tx};
 use crate::error::UtxoError;
@@ -19,8 +19,8 @@ use crate::utxo::Utxo;
 
 #[derive(Debug, Clone)]
 pub(super) struct Plan {
+    /// Never empty. Change goes to the first.
     sources: Vec<Watched>,
-    change_script: SpendableScript,
     to: String,
     to_script: ScriptBuf,
     amount: SendAmount,
@@ -37,19 +37,10 @@ impl Plan {
         known_tip: Option<u32>,
         request: &TxRequest,
     ) -> Result<Self, UtxoError> {
-        let change_script = sources[0].script.clone();
         let to = params.canonical(&request.to)?;
         let to_script = params.script_pubkey(&to)?;
         let tip_height = tip_height(client, known_tip).await?;
-        Ok(Self {
-            sources,
-            change_script,
-            to,
-            to_script,
-            amount: request.amount,
-            coins,
-            tip_height,
-        })
+        Ok(Self { sources, to, to_script, amount: request.amount, coins, tip_height })
     }
 
     pub(super) fn to_script(&self) -> &Script {
@@ -60,8 +51,8 @@ impl Plan {
         matches!(self.amount, SendAmount::Max)
     }
 
-    pub(super) const fn change_script(&self) -> &SpendableScript {
-        &self.change_script
+    pub(super) fn change_script(&self) -> &SpendableScript {
+        &self.sources[0].script
     }
 }
 
@@ -73,6 +64,7 @@ pub(super) async fn tip_height(client: &UtxoClient, known: Option<u32>) -> Resul
 }
 
 pub(super) fn build(
+    params: &UtxoParams,
     fee_context: &FeeContext,
     plan: &Plan,
     rate: FeeRate,
@@ -87,12 +79,13 @@ pub(super) fn build(
         tip_height: plan.tip_height,
         relay_floor: fee_context.relay_floor,
     };
-    build_tx(&fee_context.params, &request)
+    build_tx(params, &request)
 }
 
 /// The preview comes from the payload the signer consumes, so the user approves
 /// exactly what gets signed.
 pub(super) fn unsigned(
+    params: &UtxoParams,
     built: &BuiltTx,
     fee_context: &FeeContext,
     evicted: usize,
@@ -104,7 +97,7 @@ pub(super) fn unsigned(
         evicted,
         left_out: built.selection.left_out,
     };
-    let preview = preview(&fee_context.params, &built.payload, quote)?;
+    let preview = preview(params, &built.payload, quote)?;
     Ok(UnsignedTx { preview, payload: TxPayload::from_bytes(built.payload.encode()) })
 }
 

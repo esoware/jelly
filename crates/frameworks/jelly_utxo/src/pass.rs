@@ -151,7 +151,7 @@ impl ServerView {
     ) -> Result<Self, UtxoError> {
         let tip_height = client.tip_height().await?;
         let scripts: Vec<ScriptBuf> =
-            watched.iter().map(|entry| entry.script.script_buf().clone()).collect();
+            watched.iter().map(|entry| entry.script.script_pubkey().to_owned()).collect();
         let histories = client.histories(&scripts).await?;
 
         // A replacement has to know every pending transaction it evicts.
@@ -176,7 +176,7 @@ impl ServerView {
         // Unspents go before transactions, so a coin funded after the history read still
         // gets verified this pass.
         let changed_scripts: Vec<ScriptBuf> =
-            changed.iter().map(|&index| watched[index].script.script_buf().clone()).collect();
+            changed.iter().map(|&index| watched[index].script.script_pubkey().to_owned()).collect();
         let listed = client.unspents(&changed_scripts).await?;
         let unspents: BTreeMap<usize, Vec<Unspent>> = changed.into_iter().zip(listed).collect();
 
@@ -474,11 +474,12 @@ mod tests {
     use jelly_electrum::{Confirmation, ElectrumError, Method, test_util::Answer};
 
     use super::*;
-    use crate::fixtures::{FUNDED_SAT, MINED_AT, RECEIVED_SAT, Received, TIP, received};
-    use crate::test_util::{BITCOIN, FakeChain, TestKey, test_key, tx_paying, tx_spending};
-    use crate::utxo::units;
+    use crate::fixtures::{FUNDED_SAT, RECEIVED_SAT, Received, received};
+    use crate::test_util::{
+        BITCOIN, BLOCK_UNIX_SECONDS, FakeChain, MINED_AT, TIP, TestKey, test_key, tx_paying,
+        tx_spending, units,
+    };
 
-    const BLOCK_UNIX_SECONDS: u32 = 1_700_000_000;
     const SENT_SAT: u64 = 50_000;
     const CHANGE_SAT: u64 = 120_000;
     const RETURNED_SAT: u64 = 110_000;

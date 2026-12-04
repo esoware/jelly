@@ -25,6 +25,7 @@ pub(crate) struct ReplacementRequest<'a> {
     pub(crate) extras: &'a [Utxo],
     pub(crate) tip_height: u32,
     pub(crate) descendant_fee: Amount,
+    pub(crate) incremental_relay_fee: FeeRate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +85,6 @@ fn plan_replacement(
             .collect();
 
     let planner = Planner {
-        params,
         request,
         original,
         evicted_fee: original.evicted_fee(request.descendant_fee),
@@ -142,12 +142,15 @@ pub(crate) fn build_replacement(
 /// Assumes the replacement weighs the same as the original. Uses
 /// [`fee::rate_that_pays`] because a rounded-down division wouldn't pay the floor back.
 pub(crate) fn min_replacement_rate(
-    params: &UtxoParams,
+    incremental_relay_fee: FeeRate,
     original: &Original,
     descendant_fee: Amount,
 ) -> Result<FeeRate, UtxoError> {
-    let floor =
-        fee::replacement_floor(params, original.evicted_fee(descendant_fee), original.weight());
+    let floor = fee::replacement_floor(
+        incremental_relay_fee,
+        original.evicted_fee(descendant_fee),
+        original.weight(),
+    );
     let by_floor = fee::rate_that_pays(floor, original.weight())?;
     let above_old = FeeRate::from_sat_per_kwu(original.rate().sat_per_kwu().saturating_add(1));
     Ok(by_floor.max(above_old))
@@ -185,7 +188,6 @@ fn fixed_outputs(tx: &Transaction, layout: Layout) -> Vec<(usize, &TxOut)> {
 }
 
 struct Planner<'a> {
-    params: &'a UtxoParams,
     request: &'a ReplacementRequest<'a>,
     original: &'a Original,
     evicted_fee: Amount,
@@ -278,7 +280,8 @@ impl Planner<'_> {
             .chain(has_change.then(|| self.own.script_pubkey()));
         let weight = weight::predict_weight(inputs.iter().map(Utxo::kind), scripts);
         let by_rate = fee::fee_for(self.request.fee_rate, weight);
-        let by_rule_four = fee::replacement_floor(self.params, self.evicted_fee, weight);
+        let by_rule_four =
+            fee::replacement_floor(self.request.incremental_relay_fee, self.evicted_fee, weight);
         (weight, by_rate.max(by_rule_four))
     }
 
@@ -290,7 +293,7 @@ impl Planner<'_> {
                 outputs.push(tx_out(priced.payment, self.payment.script_pubkey.clone())?);
             } else if Some(index) == self.layout.change {
                 if let Some(value) = priced.change {
-                    outputs.push(tx_out(value, self.own.script_buf().clone())?);
+                    outputs.push(tx_out(value, self.own.script_pubkey().to_owned())?);
                 }
             } else if let Some(&(_, txout)) =
                 self.fixed.iter().find(|&&(position, _)| position == index)
@@ -301,7 +304,7 @@ impl Planner<'_> {
         if self.layout.change.is_none()
             && let Some(value) = priced.change
         {
-            outputs.push(tx_out(value, self.own.script_buf().clone())?);
+            outputs.push(tx_out(value, self.own.script_pubkey().to_owned())?);
         }
         Ok(PlannedReplacement { inputs, outputs, priced })
     }
@@ -315,14 +318,13 @@ mod tests {
     use super::*;
     use crate::fee::{fee_for, rate_that_pays, replacement_floor};
     use crate::fixtures::{
-        FLOOR_QUOTE, ONE_PER_VB, Scene, TEN_PER_VB, TIP, bitcoin_scene, confirmed, kwu,
-        sent_original, unconfirmed,
+        FLOOR_QUOTE, ONE_PER_VB, Scene, TEN_PER_VB, bitcoin_scene, confirmed, sent_original,
+        unconfirmed,
     };
     use crate::preview::preview;
     use crate::script::UtxoScript;
     use crate::sign::sign_tx;
-    use crate::test_util::test_key;
-    use crate::utxo::units;
+    use crate::test_util::{TIP, kwu, test_key, units};
     use crate::weight::predict_weight;
 
     const FUNDED_SAT: u64 = 500_000;
@@ -350,6 +352,7 @@ mod tests {
                 extras,
                 tip_height: TIP,
                 descendant_fee: Amount::ZERO,
+                incremental_relay_fee: self.scene.params.incremental_relay_fee,
             }
         }
 
@@ -389,8 +392,11 @@ mod tests {
         let story = story(Some(PAID_SAT), TEN_PER_VB, FUNDED_SAT);
         let barely = kwu(story.original.rate().sat_per_kwu() + 1);
         let plan = story.plan(barely).unwrap();
-        let floor =
-            replacement_floor(&story.scene.params, story.original.fee(), plan.priced.weight);
+        let floor = replacement_floor(
+            story.scene.params.incremental_relay_fee,
+            story.original.fee(),
+            plan.priced.weight,
+        );
         assert!(plan.priced.fee >= floor, "{} must reach {floor}", plan.priced.fee);
         assert!(plan.priced.fee > fee_for(barely, plan.priced.weight));
     }
@@ -558,38 +564,35 @@ mod tests {
     #[test]
     fn the_lowest_rate_the_network_will_take_clears_rule_four() {
         let story = story(Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
-        let minimum =
-            min_replacement_rate(&story.scene.params, &story.original, Amount::ZERO).unwrap();
+        let compiled = story.scene.params.incremental_relay_fee;
+        let minimum = min_replacement_rate(compiled, &story.original, Amount::ZERO).unwrap();
         assert!(
             minimum > story.original.rate(),
             "{minimum:?} must beat {:?}",
             story.original.rate()
         );
 
-        let floor =
-            replacement_floor(&story.scene.params, story.original.fee(), story.original.weight());
+        let floor = replacement_floor(compiled, story.original.fee(), story.original.weight());
         assert!(fee_for(minimum, story.original.weight()) >= floor);
         assert!(story.plan(minimum).is_ok(), "the minimum has to be plannable");
 
-        let charged = story.scene.params.with_incremental_relay_fee(Some(kwu(2_500)));
-        let raised = min_replacement_rate(&charged, &story.original, Amount::ZERO).unwrap();
+        let raised = min_replacement_rate(kwu(2_500), &story.original, Amount::ZERO).unwrap();
         assert!(raised > minimum, "{raised:?} must exceed {minimum:?}");
     }
 
     #[test]
     fn what_the_descendants_paid_raises_the_floor() {
         let story = story(Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
+        let compiled = story.scene.params.incremental_relay_fee;
         let descendant_fee = units(50_000);
         let request = ReplacementRequest { descendant_fee, ..story.request(TEN_PER_VB, &[]) };
         let plan = plan_replacement(&story.scene.params, &story.original, &request).unwrap();
         let evicted = sum([story.original.fee(), descendant_fee]);
-        let floor = replacement_floor(&story.scene.params, evicted, plan.priced.weight);
+        let floor = replacement_floor(compiled, evicted, plan.priced.weight);
         assert!(plan.priced.fee >= floor, "{} must reach {floor}", plan.priced.fee);
 
-        let alone =
-            min_replacement_rate(&story.scene.params, &story.original, Amount::ZERO).unwrap();
-        let evicting =
-            min_replacement_rate(&story.scene.params, &story.original, descendant_fee).unwrap();
+        let alone = min_replacement_rate(compiled, &story.original, Amount::ZERO).unwrap();
+        let evicting = min_replacement_rate(compiled, &story.original, descendant_fee).unwrap();
         assert!(evicting > alone, "{evicting:?} must exceed {alone:?}");
     }
 

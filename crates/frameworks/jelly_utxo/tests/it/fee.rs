@@ -6,11 +6,14 @@ use jelly_core::{
     ScriptKind, TxRequest, test_util::TxRequestBuilder,
 };
 use jelly_electrum::{Method, test_util::Answer};
-use jelly_utxo::{BumpMethod, RecommendedFees, UtxoParams};
+use jelly_utxo::{
+    BumpMethod, RecommendedFees, UtxoParams,
+    test_util::{BLOCK_UNIX_SECONDS, TIP, kwu, units},
+};
 
 use crate::common::{
-    AUCTIONED, BITCOIN, BLOCK_UNIX_SECONDS, FakeFeeApi, Harness, Setup, TIP, Wallet, drain,
-    every_level_at, fee_rate_vectors, kwu, number, quoted_rate, sats, synced, text,
+    AUCTIONED, BITCOIN, FakeFeeApi, Harness, Setup, Wallet, drain, every_level_at,
+    fee_rate_vectors, number, quoted_rate, synced, text,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -30,7 +33,7 @@ const fn native(params: &UtxoParams) -> AssetId {
 }
 
 fn payment(wallet: &Wallet, params: &UtxoParams, fee: FeeSelection) -> TxRequest {
-    TxRequestBuilder::new(7, wallet.theirs.address(), native(params), sats(100_000))
+    TxRequestBuilder::new(7, wallet.theirs.address(), native(params), units(100_000))
         .fee(fee)
         .build()
 }
@@ -251,7 +254,7 @@ async fn a_send_max_quote_names_what_the_build_moves() {
                 .await
                 .unwrap();
             assert_eq!(quote.max_amount, Some(built.preview.amount));
-            assert_eq!(built.preview.amount.checked_add(quote.fee), Some(sats(wallet.total())));
+            assert_eq!(built.preview.amount.checked_add(quote.fee), Some(units(wallet.total())));
             tracker.discard(&built).await.unwrap();
         }
     }
@@ -290,7 +293,7 @@ async fn a_send_max_before_this_sessions_first_pass_spends_the_stored_coins() {
             .await
             .unwrap();
         let moved = quote.max_amount.expect("a send-max moves something");
-        assert_eq!(moved.checked_add(quote.fee), Some(sats(wallet.total())));
+        assert_eq!(moved.checked_add(quote.fee), Some(units(wallet.total())));
     }
 }
 
@@ -312,11 +315,11 @@ async fn a_quote_preserves_dust_weight_and_fee_ceiling_refusals() {
         let (harness, wallet) =
             synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
         let request =
-            TxRequestBuilder::new(7, wallet.theirs.address(), native(&params), sats(1)).build();
+            TxRequestBuilder::new(7, wallet.theirs.address(), native(&params), units(1)).build();
         let error = harness.adapter.quote_fee(&request).await.expect_err("the payment is dust");
         assert!(error.to_string().contains("network minimum"), "{error}");
 
-        let limited = UtxoParams { fee_ceiling: sats(1), ..params };
+        let limited = UtxoParams { fee_ceiling: units(1), ..params };
         let (harness, wallet) =
             synced(Setup::on(&limited), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
         let error = quote_over(&harness, &wallet).await.expect_err("the fee exceeds the ceiling");

@@ -3,11 +3,10 @@ use jelly_core::{
     Amount, ChainAdapter as _, ChainError, FeeRate, FeeSelection, ScriptKind, SignedTx, TxId,
     TxWarningKind, UnsignedTx,
 };
-use jelly_utxo::test_util::tx_spending;
+use jelly_utxo::test_util::{MINED_AT, tx_spending, units};
 
 use crate::common::{
-    CHANGE_VOUT, Harness, LITECOIN, Ledger, MINED_AT, Setup, Wallet, at, decode, drain, payload,
-    sats, synced,
+    CHANGE_VOUT, Harness, LITECOIN, Ledger, Setup, Wallet, at, decode, drain, payload, synced,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -64,7 +63,7 @@ impl Sent {
 fn package_fee(members: &[(u64, u64)], child_vsize: u64) -> Amount {
     let vsize = members.iter().map(|(_, vsize)| vsize).sum::<u64>() + child_vsize;
     let paid: u64 = members.iter().map(|(fee, _)| fee).sum();
-    sats(vsize * HIGHER_PER_VB - paid)
+    units(vsize * HIGHER_PER_VB - paid)
 }
 
 fn priced_vsize(child: &UnsignedTx) -> u64 {

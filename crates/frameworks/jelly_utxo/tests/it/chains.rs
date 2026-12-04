@@ -6,11 +6,14 @@ use bitcoin::constants::genesis_block;
 use bitcoin::hashes::Hash as _;
 use bitcoin::{BlockHash, CompactTarget, Network, Sequence, TxMerkleNode, Weight};
 use jelly_core::{Amount, ChainId, CustomFee, FeeRate, ScriptKind, TxWarningKind};
-use jelly_utxo::{BumpMethod, DustRule, FeeMarket, Replacement, UtxoError, UtxoParams};
+use jelly_utxo::{
+    BumpMethod, DustRule, FeeMarket, Replacement, UtxoError, UtxoParams,
+    test_util::{auction, kwu},
+};
 
 use crate::common::{
-    BITCOIN, BITCOIN_CASH, DOGECOIN, LITECOIN, LITECOIN_BLOCK_ZERO_HEADER, TABLES, auction,
-    checkpoint_header, genesis_header, header_vector, kwu, spec,
+    BITCOIN, BITCOIN_CASH, DOGECOIN, LITECOIN, LITECOIN_BLOCK_ZERO_HEADER, TABLES,
+    checkpoint_header, genesis_header, header_vector, spec,
 };
 
 const fn relay_dust(params: &UtxoParams) -> Option<FeeRate> {
