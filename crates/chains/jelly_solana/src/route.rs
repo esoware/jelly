@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn usdg_uses_its_own_program_and_a_signed_zero_transfer_fee() {
-        let token = SolanaToken::of(TokenId::UsdgSpl).unwrap();
+        let token = SolanaToken::try_from(TokenId::UsdgSpl).unwrap();
         let mut route = Route::token(OWNER, PEER, token);
         assert_eq!(
             route.shape(),

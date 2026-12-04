@@ -85,7 +85,7 @@ impl SendsWire {
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
-    map: Mutex<BTreeMap<i64, AddressState>>,
+    addresses: Mutex<BTreeMap<i64, AddressState>>,
     /// Held from composing the send blob through writing it, so writes can't land out of order.
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
@@ -95,7 +95,7 @@ impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>) -> Self {
         Self {
             cursors,
-            map: Mutex::new(BTreeMap::new()),
+            addresses: Mutex::new(BTreeMap::new()),
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
         }
@@ -114,11 +114,11 @@ impl States {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
         let missing: Vec<CursorScope> = {
-            let map = self.map.lock();
+            let addresses = self.addresses.lock();
             address_ids
                 .iter()
                 .copied()
-                .filter(|id| !map.contains_key(id))
+                .filter(|id| !addresses.contains_key(id))
                 .map(CursorScope::Address)
                 .collect()
         };
@@ -159,9 +159,9 @@ impl States {
             }
             loaded.insert(address_id, state);
         }
-        let mut map = self.map.lock();
+        let mut addresses = self.addresses.lock();
         for (address_id, state) in loaded {
-            match map.entry(address_id) {
+            match addresses.entry(address_id) {
                 Entry::Occupied(mut held) => {
                     let current = held.get_mut();
                     current.scan = state.scan;
@@ -177,8 +177,8 @@ impl States {
     }
 
     pub(crate) fn scan(&self, address_id: i64, token: Option<SolanaToken>) -> SignatureCursor {
-        let map = self.map.lock();
-        let Some(state) = map.get(&address_id) else { return SignatureCursor::default() };
+        let addresses = self.addresses.lock();
+        let Some(state) = addresses.get(&address_id) else { return SignatureCursor::default() };
         match token {
             None => state.scan.clone(),
             Some(token) => state.token_scans.get(&token.asset().key()).cloned().unwrap_or_default(),
@@ -191,8 +191,8 @@ impl States {
         token: Option<SolanaToken>,
         scan: SignatureCursor,
     ) {
-        let mut map = self.map.lock();
-        let state = map.entry(address_id).or_default();
+        let mut addresses = self.addresses.lock();
+        let state = addresses.entry(address_id).or_default();
         state.is_scan_dirty = true;
         match token {
             None => state.scan = scan,
@@ -210,7 +210,7 @@ impl States {
     /// Skips a send whose first attempt is still out, since a resend would make that attempt's
     /// refusal meaningless.
     pub(crate) fn pending(&self) -> Vec<Tracked> {
-        self.map
+        self.addresses
             .lock()
             .values()
             .flat_map(|state| {
@@ -224,13 +224,13 @@ impl States {
     }
 
     pub(crate) fn pending_count(&self) -> usize {
-        self.map.lock().values().map(|state| state.pending.len()).sum()
+        self.addresses.lock().values().map(|state| state.pending.len()).sum()
     }
 
     /// Keeps an earlier entry's sent mark, so re-signing never undoes a durable record.
     pub(crate) fn track(&self, mut entry: Tracked) {
-        let mut map = self.map.lock();
-        let state = map.entry(entry.address_id).or_default();
+        let mut addresses = self.addresses.lock();
+        let state = addresses.entry(entry.address_id).or_default();
         entry.is_sent |=
             state.pending.iter().any(|held| held.signature == entry.signature && held.is_sent);
         state.is_sends_dirty |= entry.is_sent;
@@ -244,7 +244,7 @@ impl States {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
         let composed = self
-            .map
+            .addresses
             .lock()
             .iter()
             .find(|(_, state)| state.pending.iter().any(|held| held.signature == signature))
@@ -254,7 +254,7 @@ impl States {
             .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes))
             .await
             .map_err(SolanaError::Cursor)?;
-        if let Some(state) = self.map.lock().get_mut(&address_id) {
+        if let Some(state) = self.addresses.lock().get_mut(&address_id) {
             for held in &mut state.pending {
                 if held.signature == signature {
                     held.is_sent = true;
@@ -265,8 +265,8 @@ impl States {
     }
 
     pub(crate) fn first_attempt(&self, signature: &str) -> FirstAttempt<'_> {
-        let mut map = self.map.lock();
-        let followed = map.iter_mut().find_map(|(id, state)| {
+        let mut addresses = self.addresses.lock();
+        let followed = addresses.iter_mut().find_map(|(id, state)| {
             let is_already_sent =
                 state.pending.iter().find(|held| held.signature == signature)?.is_sent;
             Some((*id, is_already_sent, state))
@@ -288,8 +288,8 @@ impl States {
     /// stays followed.
     pub(crate) fn forget_refused(&self, attempt: &FirstAttempt<'_>) -> Option<i64> {
         let address_id = attempt.address_id.filter(|_| attempt.is_alone)?;
-        let mut map = self.map.lock();
-        let state = map.get_mut(&address_id)?;
+        let mut addresses = self.addresses.lock();
+        let state = addresses.get_mut(&address_id)?;
         if state.first_attempts.get(&attempt.signature).is_some_and(|held| held.is_overlapped) {
             return None;
         }
@@ -303,8 +303,8 @@ impl States {
     }
 
     pub(crate) fn forget(&self, signature: &str) -> Option<i64> {
-        let mut map = self.map.lock();
-        for (id, state) in map.iter_mut() {
+        let mut addresses = self.addresses.lock();
+        for (id, state) in addresses.iter_mut() {
             let before = state.pending.len();
             state.pending.retain(|held| held.signature != signature);
             if state.pending.len() != before {
@@ -317,18 +317,18 @@ impl States {
 
     /// Marks nothing dirty, since an unsent build was never persisted.
     pub(crate) fn forget_unsent(&self, is_abandoned: impl Fn(&Tracked) -> bool) {
-        for state in self.map.lock().values_mut() {
+        for state in self.addresses.lock().values_mut() {
             state.pending.retain(|held| held.is_sent || !is_abandoned(held));
         }
     }
 
     pub(crate) fn retain(&self, watched: &[i64]) {
-        self.map.lock().retain(|id, _| watched.contains(id));
+        self.addresses.lock().retain(|id, _| watched.contains(id));
     }
 
     pub(crate) async fn persist_dirty(&self) -> Result<(), SolanaError> {
         let dirty: Vec<_> = self
-            .map
+            .addresses
             .lock()
             .iter()
             .filter(|(_, state)| state.is_scan_dirty || state.is_sends_dirty)
@@ -347,7 +347,7 @@ impl States {
 
     /// Durable only when the transaction carrying this pass's rows commits, not on return.
     pub(crate) async fn persist_scan(&self, address_id: i64) -> Result<(), SolanaError> {
-        let Some(snapshot) = self.map.lock().get(&address_id).map(|state| ScanWire {
+        let Some(snapshot) = self.addresses.lock().get(&address_id).map(|state| ScanWire {
             version: SCAN_VERSION,
             scan: state.scan.clone(),
             tokens: state.token_scans.clone(),
@@ -359,7 +359,7 @@ impl States {
             .advance(CursorScope::Address(address_id), SCAN_STREAM, CursorBytes::new(bytes))
             .await
             .map_err(SolanaError::Cursor)?;
-        if let Some(state) = self.map.lock().get_mut(&address_id)
+        if let Some(state) = self.addresses.lock().get_mut(&address_id)
             && state.scan == snapshot.scan
             && state.token_scans == snapshot.tokens
         {
@@ -372,7 +372,8 @@ impl States {
     pub(crate) async fn persist_sends(&self, address_id: i64) -> Result<(), SolanaError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
-        let Some(snapshot) = self.map.lock().get(&address_id).map(|state| state.pending.clone())
+        let Some(snapshot) =
+            self.addresses.lock().get(&address_id).map(|state| state.pending.clone())
         else {
             return Ok(());
         };
@@ -381,7 +382,7 @@ impl States {
             .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes))
             .await
             .map_err(SolanaError::Cursor)?;
-        if let Some(state) = self.map.lock().get_mut(&address_id)
+        if let Some(state) = self.addresses.lock().get_mut(&address_id)
             && state.pending == snapshot
         {
             state.is_sends_dirty = false;
@@ -407,8 +408,8 @@ pub(crate) struct FirstAttempt<'a> {
 impl Drop for FirstAttempt<'_> {
     fn drop(&mut self) {
         let Some(address_id) = self.address_id else { return };
-        let mut map = self.states.map.lock();
-        let Some(state) = map.get_mut(&address_id) else { return };
+        let mut addresses = self.states.addresses.lock();
+        let Some(state) = addresses.get_mut(&address_id) else { return };
         let Some(attempts) = state.first_attempts.get_mut(&self.signature) else { return };
         attempts.outstanding -= 1;
         if attempts.outstanding == 0 {
@@ -588,7 +589,7 @@ mod tests {
         fresh.load(&[7]).await.unwrap();
         assert_eq!(fresh.scan(7, None), complete);
         assert!(!fresh.is_complete(7));
-        let paxg = SolanaToken::of(TokenId::PaxgSpl).unwrap();
+        let paxg = SolanaToken::try_from(TokenId::PaxgSpl).unwrap();
         assert_eq!(fresh.scan(7, Some(paxg)), SignatureCursor::default());
         fresh.set_scan(7, Some(paxg), complete);
         assert!(fresh.is_complete(7));
@@ -643,7 +644,7 @@ mod tests {
             let (first, second) = tokio::join!(states.load(&[1, 7]), states.load(&[1, 7]));
             assert!(first.is_err());
             assert!(second.is_err());
-            assert!(states.map.lock().is_empty());
+            assert!(states.addresses.lock().is_empty());
             states.retain(&[]);
             states.track(tracked("new", 7));
             assert!(states.ensure_readable().is_err());

@@ -110,8 +110,8 @@ impl BroadcastRefusal {
         }
     }
 
-    fn into_rejection(self, detail: &str) -> Rejection {
-        let trimmed = detail.trim();
+    fn into_rejection(self, wording: &str) -> Rejection {
+        let trimmed = wording.trim();
         let detail =
             if trimmed.is_empty() { self.explain().to_owned() } else { trimmed.to_owned() };
         Rejection::new(self.kind(), self.retry(), detail)

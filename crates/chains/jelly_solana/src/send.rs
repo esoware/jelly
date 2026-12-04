@@ -12,7 +12,7 @@ use crate::payload::SolanaPayload;
 use crate::rent::{RentCache, RentQuote};
 use crate::route::{Leg, Route};
 use crate::state::States;
-use crate::token::{self, SolanaToken};
+use crate::token;
 use crate::watched::Watched;
 use crate::{address, preview, sign};
 
@@ -82,7 +82,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
             route.has_destination_account = found.is_open;
         }
         (Leg::Native | Leg::Token { .. }, _) => {
-            route.has_destination_account = reads.recipient_owner.is_some();
+            route.has_destination_account = reads.recipient_program.is_some();
         }
     }
     // A recipient that is itself the token account to credit wasn't in the fee sample.
@@ -98,7 +98,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         inputs.rent.quote(token.account_bytes(), optional.token_account_rent_lamports)
     });
 
-    let probe = probe_amount(request, &balances, token);
+    let probe = probe_amount(request, balances.spendable);
     let units = compute_units(inputs, &route, probe).await?;
     let market = FeeLevel::ALL.map(|level| {
         Pricing::sampled(
@@ -131,7 +131,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         balances,
         account_rent,
         token_account_rent,
-        recipient_program: reads.recipient_owner,
+        recipient_program: reads.recipient_program,
     })
 }
 
@@ -144,7 +144,7 @@ fn send_max_amount(
     units: ComputeUnits,
 ) -> Result<u64, SolanaError> {
     if let Leg::Token { .. } = leg {
-        return Ok(balances.token_spendable.expect("a token route reads its spendable balance"));
+        return Ok(balances.spendable);
     }
     let fee = pricing.fee(units)?;
     balances.lamports.checked_sub(fee).ok_or_else(|| SolanaError::InsufficientFunds {
@@ -207,16 +207,12 @@ async fn compute_units(
 
 /// Clamped to the balance, because simulating an overdraft fails and loses the
 /// measurement.
-fn probe_amount(request: &TxRequest, balances: &Balances, token: Option<SolanaToken>) -> u64 {
-    let held = match token {
-        Some(_) => balances.token_spendable.expect("a token route reads its spendable balance"),
-        None => balances.lamports,
-    };
+fn probe_amount(request: &TxRequest, spendable: u64) -> u64 {
     let wanted = match request.amount {
         SendAmount::Exact { value } => u64::try_from(value.base_units()).unwrap_or(u64::MAX),
         SendAmount::Max => 1,
     };
-    wanted.min(held).max(1)
+    wanted.min(spendable).max(1)
 }
 
 #[derive(Debug, Clone)]
@@ -308,8 +304,7 @@ fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
         return Err(SolanaError::AmountZero);
     }
     if let Leg::Token { token, .. } = plan.route.leg {
-        let held =
-            plan.balances.token_spendable.expect("a token route reads its spendable balance");
+        let held = plan.balances.spendable;
         if plan.amount > held {
             return Err(SolanaError::InsufficientFunds {
                 asset: token.asset(),
