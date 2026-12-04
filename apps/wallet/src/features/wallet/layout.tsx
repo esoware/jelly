@@ -1,4 +1,3 @@
-import { useSuspenseQuery } from "@tanstack/react-query"
 import { Outlet, useMatch, useNavigate, useParams } from "@tanstack/react-router"
 import { useState } from "react"
 import type { ComponentProps, ReactNode } from "react"
@@ -8,10 +7,9 @@ import type { AssetId, ChainId } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { chainName, withShownAsset } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
-import { allocate, holdingsFor } from "@/lib/portfolio.ts"
+import { allocate } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
-import { chainQueries } from "@/query/chain.ts"
-import { moneyQueries } from "@/query/money.ts"
+import { useHoldings } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { patchSettings, settingKeys } from "@/query/setting.ts"
 import { usePrices } from "@/store.ts"
@@ -33,12 +31,6 @@ type WalletView = ChainId | typeof PORTFOLIO | typeof CONTACTS
 
 function walletViews(holdings: readonly Holdings[]): WalletView[] {
     return [PORTFOLIO, CONTACTS, ...holdings.map((entry) => entry.chain)]
-}
-
-export function useHoldings(): readonly Holdings[] {
-    const chains = useSuspenseQuery(chainQueries.enabled())
-    const totals = useSuspenseQuery(moneyQueries.totals())
-    return chains.data.map((chain) => holdingsFor(chain, totals.data))
 }
 
 export function useSetShownAsset() {
@@ -212,7 +204,7 @@ export function WalletLayout() {
     return (
         <div
             style={chain === undefined ? undefined : accentStyle(CHAIN_BRANDS[chain].color)}
-            className="flex h-full flex-col gap-3 px-3 pt-1 pb-3 [transition:--color-accent_var(--transition-duration-base)_var(--ease-enter)]"
+            className="flex h-full flex-col gap-3 px-3 pt-1 pb-3 transition-[--color-accent] duration-base ease-enter"
         >
             <WalletNav holdings={holdings} view={view} />
             <StepTransition

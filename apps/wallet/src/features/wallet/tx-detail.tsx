@@ -520,17 +520,7 @@ function TxDetailContent({ row, title, onClose }: TxDetailContentProps) {
     )
     if (flow.hasPreview) {
         step = "review"
-        content = (
-            <ReviewStep
-                state={flow.state}
-                onBack={() => {
-                    flow.reset()
-                }}
-                onConfirm={(password) => {
-                    flow.confirm(password)
-                }}
-            />
-        )
+        content = <ReviewStep flow={flow} />
     } else if (replacement !== null) {
         step = "fee"
         content = (

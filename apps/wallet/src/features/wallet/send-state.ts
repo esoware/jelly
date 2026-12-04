@@ -12,7 +12,7 @@ import type {
     TxPreview,
     TxRequest,
 } from "@/ipc/bindings.gen.ts"
-import { hasCode, ipc } from "@/ipc/client.ts"
+import { attempt, hasCode, ipc } from "@/ipc/client.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
 import { chainMeta, isSameAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
@@ -139,7 +139,7 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
     }
 }
 
-export type SendState =
+type SendState =
     | { status: "idle" }
     | { status: "preparing" }
     | { status: "preview"; prepared: PreparedTx; hasChanged: boolean; passwordError: string | null }
@@ -177,7 +177,7 @@ export function preparedOf(state: SendState): PreparedTx | null {
     }
 }
 
-export function isSubmitting(state: SendState): boolean {
+function isSubmitting(state: SendState): boolean {
     return state.status === "submitting" || state.status === "rebuilding"
 }
 
@@ -283,13 +283,11 @@ interface SubmitVariables<TIntent> {
     password: string
 }
 
-async function discardPending(pendingId: PendingTxId): Promise<void> {
-    try {
-        await ipc.deletePendingTx(pendingId)
-    } catch {}
+function discardPending(pendingId: PendingTxId): void {
+    attempt("Pending transaction release", () => ipc.deletePendingTx(pendingId))
 }
 
-interface SendController<TIntent> {
+export interface SendController<TIntent> {
     state: SendState
     isBusy: boolean
     isSubmitting: boolean
@@ -319,7 +317,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
     useEffect(
         () => () => {
             if (discardableRef.current !== null) {
-                void discardPending(discardableRef.current.id)
+                discardPending(discardableRef.current.id)
             }
         },
         [],
@@ -345,7 +343,6 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
                 dispatch({ type: "failed", message: EXHAUSTED_ERROR })
                 return null
             }
-            const attempt = rebuildCount + 1
             dispatch({ type: "expired" })
             notify.warning("The transaction expired", "Nothing was sent. Preparing it again.")
             const rebuilt = await options.prepare(variables.intent)
@@ -355,7 +352,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
                 notify.warning("The transaction changed", "Review it and confirm again.")
                 return null
             }
-            return attemptSubmit(variables, rebuilt, attempt)
+            return attemptSubmit(variables, rebuilt, rebuildCount + 1)
         }
     }
 
@@ -375,7 +372,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         try {
             const prepared = await prepare.mutateAsync(next)
             if (startedGeneration !== generationRef.current) {
-                void discardPending(prepared.id)
+                discardPending(prepared.id)
                 return
             }
             dispatch({ type: "prepared", prepared })
@@ -404,7 +401,7 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
     function discardHeld(): void {
         const held = discardableOf(state)
         if (held !== null) {
-            void discardPending(held.id)
+            discardPending(held.id)
         }
     }
 

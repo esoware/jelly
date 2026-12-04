@@ -5,8 +5,11 @@ import type { ReactNode } from "react"
 import { NORMAL_FEE, withEstimatedGas } from "@/features/wallet/fee-form.ts"
 import { FeeSection, quoteOf, useFeeQuote } from "@/features/wallet/fee.tsx"
 import {
+    AccountDeletionField,
     AdvancedFields,
     AmountField,
+    CommentField,
+    DestinationTagField,
     RecipientField,
     SourceFields,
 } from "@/features/wallet/send-fields.tsx"
@@ -23,7 +26,7 @@ import type {
 } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { ZERO_AMOUNT, addAmounts, toBaseUnits } from "@/lib/amount.ts"
-import { assetDecimals, assetLabel, chainMeta } from "@/lib/chain.ts"
+import { assetDecimals, assetLabel } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { fiatToBaseUnits } from "@/lib/fiat.ts"
 import type { Parsed } from "@/lib/format.ts"
@@ -48,10 +51,7 @@ import {
     DialogTransition,
 } from "@/ui/dialog.tsx"
 import { EmptyState } from "@/ui/empty-state.tsx"
-import { Field } from "@/ui/field.tsx"
-import { Input } from "@/ui/input.tsx"
 import { Skeleton } from "@/ui/skeleton.tsx"
-import { Switch } from "@/ui/switch.tsx"
 import type { ListState } from "@/widgets/list-status.tsx"
 
 interface SourceGateProps {
@@ -215,15 +215,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     return (
         <DialogTransition step={flow.hasPreview ? 1 : 0} isLocked={flow.isSubmitting}>
             {flow.hasPreview ? (
-                <ReviewStep
-                    state={flow.state}
-                    onBack={() => {
-                        flow.reset()
-                    }}
-                    onConfirm={(password) => {
-                        flow.confirm(password)
-                    }}
-                />
+                <ReviewStep flow={flow} />
             ) : (
                 <DialogForm
                     onSubmit={() => {
@@ -273,56 +265,28 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                 error={recipientError ?? formErrors.to}
                             />
 
-                            {chainMeta(chain).hasDestinationTags ? (
-                                <Field
-                                    label="Destination tag"
-                                    error={formErrors.destinationTag}
-                                    hint="Use the tag supplied by the recipient. Leave blank if none is required or the X-address already includes it."
-                                >
-                                    <Input
-                                        inputMode="numeric"
-                                        autoComplete="off"
-                                        value={destinationTag}
-                                        onChange={(e) => {
-                                            setDestinationTag(e.target.value)
-                                        }}
-                                    />
-                                </Field>
-                            ) : null}
+                            <DestinationTagField
+                                chain={chain}
+                                value={destinationTag}
+                                error={formErrors.destinationTag}
+                                onValueChange={setDestinationTag}
+                            />
 
-                            {chainMeta(chain).canDeleteAccount ? (
-                                <Field
-                                    label="Account deletion"
-                                    hint="Sends the whole balance, reserve included, and removes this account from the ledger. The deletion fee is the network's owner reserve."
-                                >
-                                    <label className="flex items-center gap-2 text-body">
-                                        <Switch
-                                            checked={shouldDeleteAccount}
-                                            onCheckedChange={(isDeleting) => {
-                                                setShouldDeleteAccount(isDeleting)
-                                                setShouldSendMax(isDeleting)
-                                                setAmountInput({ entry, text: "" })
-                                            }}
-                                        />
-                                        Delete account
-                                    </label>
-                                </Field>
-                            ) : null}
+                            <AccountDeletionField
+                                chain={chain}
+                                shouldDelete={shouldDeleteAccount}
+                                onShouldDeleteChange={(shouldDelete) => {
+                                    setShouldDeleteAccount(shouldDelete)
+                                    setShouldSendMax(shouldDelete)
+                                    setAmountInput({ entry, text: "" })
+                                }}
+                            />
 
-                            {chainMeta(chain).hasComments ? (
-                                <Field
-                                    label="Comment"
-                                    hint="Use the comment supplied by the recipient. Leave blank if none is required or the payment request already includes it."
-                                >
-                                    <Input
-                                        autoComplete="off"
-                                        value={comment}
-                                        onChange={(e) => {
-                                            setComment(e.target.value)
-                                        }}
-                                    />
-                                </Field>
-                            ) : null}
+                            <CommentField
+                                chain={chain}
+                                value={comment}
+                                onValueChange={setComment}
+                            />
 
                             <AmountField
                                 asset={asset}

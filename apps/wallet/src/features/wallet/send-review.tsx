@@ -1,8 +1,8 @@
 import { useState } from "react"
 import type { ComponentProps, ReactNode } from "react"
 
-import { isSubmitting, preparedOf } from "@/features/wallet/send-state.ts"
-import type { SendState } from "@/features/wallet/send-state.ts"
+import { preparedOf } from "@/features/wallet/send-state.ts"
+import type { SendController } from "@/features/wallet/send-state.ts"
 import type { PendingTxId, TxPreview, TxWarningKind } from "@/ipc/bindings.gen.ts"
 import { ZERO_AMOUNT, addAmounts } from "@/lib/amount.ts"
 import { chainMeta, chainName, nativeAsset } from "@/lib/chain.ts"
@@ -161,12 +161,11 @@ const WARNING_CALLOUTS = {
 } satisfies Record<TxWarningKind, Pick<ComponentProps<typeof Callout>, "tone" | "heading">>
 
 interface ReviewStepProps {
-    state: SendState
-    onBack: () => void
-    onConfirm: (password: string) => void
+    flow: Pick<SendController<unknown>, "state" | "isSubmitting" | "reset" | "confirm">
 }
 
-export function ReviewStep({ state, onBack, onConfirm }: ReviewStepProps) {
+export function ReviewStep({ flow }: ReviewStepProps) {
+    const { state } = flow
     const [password, setPassword] = useState("")
     const [isDetailsOpen, setIsDetailsOpen] = useState(false)
     const changedId = state.status === "preview" && state.hasChanged ? state.prepared.id : null
@@ -180,14 +179,14 @@ export function ReviewStep({ state, onBack, onConfirm }: ReviewStepProps) {
         preview = state.approved
     }
     const passwordError = state.status === "preview" ? state.passwordError : null
-    const isSending = isSubmitting(state)
+    const isSending = flow.isSubmitting
     const canConfirm = preview !== null && password !== "" && !isSending
 
     return (
         <DialogForm
             onSubmit={() => {
                 if (canConfirm) {
-                    onConfirm(password)
+                    flow.confirm(password)
                 }
             }}
         >
@@ -306,7 +305,13 @@ export function ReviewStep({ state, onBack, onConfirm }: ReviewStepProps) {
                         The transaction changed after it expired. Review it and confirm again.
                     </DialogFooterNote>
                 )}
-                <Button variant="secondary" disabled={isSending} onClick={onBack}>
+                <Button
+                    variant="secondary"
+                    disabled={isSending}
+                    onClick={() => {
+                        flow.reset()
+                    }}
+                >
                     Back
                 </Button>
                 <Button type="submit" isLoading={isSending} disabled={!canConfirm}>

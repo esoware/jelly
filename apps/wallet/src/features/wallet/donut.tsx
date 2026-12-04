@@ -132,28 +132,28 @@ function blendSectors(
     from: readonly Sector[],
     to: readonly Sector[],
 ): (progress: number) => Sector[] {
-    const shownFrom = from.filter((sector) => sector.end > sector.start)
-    const fromIndex = new Map(shownFrom.map((sector, i) => [sector.key, i]))
+    const shownFromSectors = from.filter((sector) => sector.end > sector.start)
+    const fromIndexes = new Map(shownFromSectors.map((sector, i) => [sector.key, i]))
     const runs: Run[] = []
-    let matched: readonly string[] = []
+    let longestRunKeys: readonly string[] = []
     for (const sector of to) {
-        const at = fromIndex.get(sector.key)
+        const at = fromIndexes.get(sector.key)
         if (at !== undefined) {
-            let longest: readonly string[] = []
+            let longestEarlierKeys: readonly string[] = []
             for (const run of runs) {
-                if (run.at < at && run.keys.length > longest.length) {
-                    longest = run.keys
+                if (run.at < at && run.keys.length > longestEarlierKeys.length) {
+                    longestEarlierKeys = run.keys
                 }
             }
-            const keys = [...longest, sector.key]
+            const keys = [...longestEarlierKeys, sector.key]
             runs.push({ at, keys })
-            if (keys.length > matched.length) {
-                matched = keys
+            if (keys.length > longestRunKeys.length) {
+                longestRunKeys = keys
             }
         }
     }
 
-    const matchedKeys = new Set(matched)
+    const matchedKeys = new Set(longestRunKeys)
     const takenKeys = new Set(to.map((sector) => sector.key))
     const pairs: SectorPair[] = []
     function leave(sectors: readonly Sector[]): void {
@@ -174,10 +174,10 @@ function blendSectors(
     }
     let passed = 0
     for (const sector of to) {
-        const at = matchedKeys.has(sector.key) ? fromIndex.get(sector.key) : undefined
-        const match = at === undefined ? undefined : shownFrom[at]
+        const at = matchedKeys.has(sector.key) ? fromIndexes.get(sector.key) : undefined
+        const match = at === undefined ? undefined : shownFromSectors[at]
         if (at !== undefined) {
-            leave(shownFrom.slice(passed, at))
+            leave(shownFromSectors.slice(passed, at))
             passed = at + 1
         }
         pairs.push({
@@ -188,7 +188,7 @@ function blendSectors(
             toSweep: sector.end - sector.start,
         })
     }
-    leave(shownFrom.slice(passed))
+    leave(shownFromSectors.slice(passed))
 
     function frame(progress: number): Sector[] {
         const sectors: Sector[] = []

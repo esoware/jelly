@@ -1,11 +1,17 @@
-import { queryOptions } from "@tanstack/react-query"
+import { queryOptions, useQueryClient, useSuspenseQuery } from "@tanstack/react-query"
+import { useEffect, useRef } from "react"
 
-import type { AssetId, CandleInterval, FiatCurrency } from "@/ipc/bindings.gen.ts"
+import type { AssetId, CandleInterval, ChainId, FiatCurrency } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
-import { assetKey } from "@/lib/chain.ts"
-import { setPriceHistory, setPrices } from "@/store.ts"
+import { assetKey, assetsForChain } from "@/lib/chain.ts"
+import { holdingsFor } from "@/lib/portfolio.ts"
+import type { Holdings } from "@/lib/portfolio.ts"
+import { chainQueries } from "@/query/chain.ts"
+import { setPriceHistory, setPrices, useFiatCurrency } from "@/store.ts"
 
-export const PRICE_CHART_REFRESH_MS = 300_000
+const PRICE_CHART_REFRESH_MS = 300_000
+
+const CHART_PREFETCH_CONCURRENCY = 4
 
 export const moneyKeys = {
     root: ["money"] as const,
@@ -31,6 +37,53 @@ export const moneyQueries = {
             staleTime: PRICE_CHART_REFRESH_MS,
             refetchInterval: PRICE_CHART_REFRESH_MS,
         }),
+}
+
+export function useHoldings(): readonly Holdings[] {
+    const chains = useSuspenseQuery(chainQueries.enabled())
+    const totals = useSuspenseQuery(moneyQueries.totals())
+    return chains.data.map((chain) => holdingsFor(chain, totals.data))
+}
+
+export function usePriceChartPrefetch(chain: ChainId): (interval: CandleInterval) => void {
+    const client = useQueryClient()
+    const currency = useFiatCurrency()
+    const queueRef = useRef<(() => Promise<unknown>)[]>([])
+    const workerCountRef = useRef(0)
+
+    useEffect(
+        () => () => {
+            queueRef.current = []
+        },
+        [chain],
+    )
+
+    async function drain(): Promise<void> {
+        const next = queueRef.current.shift()
+        if (next === undefined) {
+            workerCountRef.current -= 1
+            return
+        }
+        try {
+            await next()
+        } catch {}
+        await drain()
+    }
+
+    return (interval) => {
+        queueRef.current = assetsForChain(chain).map(
+            (asset) => () =>
+                client.query({
+                    ...moneyQueries.priceChart(asset, interval, currency),
+                    gcTime: PRICE_CHART_REFRESH_MS,
+                    retry: false,
+                }),
+        )
+        while (workerCountRef.current < CHART_PREFETCH_CONCURRENCY && queueRef.current.length > 0) {
+            workerCountRef.current += 1
+            void drain()
+        }
+    }
 }
 
 export async function loadPrices(): Promise<void> {

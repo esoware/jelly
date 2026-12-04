@@ -131,19 +131,21 @@ function FilterGroup({ label, anyLabel, value, choices, onValueChange }: FilterG
 
 interface FilterMenuProps {
     chain: ChainId
+    addresses: readonly AddressRecord[]
     filter: TxFilter
     onFilterChange: (filter: TxFilter) => void
 }
 
-function FilterMenu({ chain, filter, onFilterChange }: FilterMenuProps) {
-    const addresses = useQuery(addressQueries.list(chain))
-    const rows = addresses.data ?? []
+function FilterMenu({ chain, addresses, filter, onFilterChange }: FilterMenuProps) {
     const assetChoices = assetsForChain(chain).map((asset) => ({
         value: assetKey(asset),
         label: assetSymbol(asset),
     }))
-    const addressChoices = rows.map((row) => ({ value: String(row.id), label: addressName(row) }))
-    const chosenAddress = rows.find((row) => row.id === filter.addressId) ?? null
+    const addressChoices = addresses.map((row) => ({
+        value: String(row.id),
+        label: addressName(row),
+    }))
+    const chosenAddress = addresses.find((row) => row.id === filter.addressId) ?? null
 
     function update(patch: Partial<TxFilter>): void {
         onFilterChange({ ...filter, ...patch })
@@ -216,7 +218,8 @@ function FilterMenu({ chain, filter, onFilterChange }: FilterMenuProps) {
                             onValueChange={(next) => {
                                 update({
                                     addressId:
-                                        rows.find((row) => String(row.id) === next)?.id ?? null,
+                                        addresses.find((row) => String(row.id) === next)?.id ??
+                                        null,
                                 })
                             }}
                         />
@@ -433,7 +436,12 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
             <PanelHeader
                 title="Activity"
                 actions={
-                    <FilterMenu chain={chain} filter={filter} onFilterChange={setChosenFilter} />
+                    <FilterMenu
+                        chain={chain}
+                        addresses={addresses.data ?? []}
+                        filter={filter}
+                        onFilterChange={setChosenFilter}
+                    />
                 }
             />
 
