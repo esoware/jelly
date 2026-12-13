@@ -78,7 +78,7 @@ fn every_chain_error_maps_to_its_code() {
                 | ChainError::InvalidAddress(_)
                 | ChainError::Signing(_)
                 | ChainError::Unsupported(_)
-                | ChainError::InvalidInput(..)
+                | ChainError::InvalidInput { .. }
         ) {
             assert!(error.source().expect("a cause").is::<io::Error>());
         }

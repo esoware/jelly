@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    Address, ChainId, ChainSpec, ChainTable, CoreError, DerivationPath, ImportedKey, KeyError,
-    KeyKind, KeyMaterial, KeySource, ScriptKind, SecretText,
+    Address, ChainEntry, ChainId, ChainSpec, ChainTable, CoreError, DerivationPath, ImportedKey,
+    KeyError, KeyKind, KeyMaterial, KeySource, ScriptKind, SecretText,
 };
 use jelly_keypair::{
     Bip32Path, PathTemplate, account_prefix, child_index, generate_key, parse_path, purpose_of,
@@ -18,7 +18,6 @@ use serde::Serialize;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
-use crate::error::blocking;
 use crate::session::Session;
 use crate::{WalletEngine, derive};
 
@@ -57,6 +56,24 @@ impl From<AddressRow> for AddressRecord {
     }
 }
 
+struct StandaloneKey {
+    material: KeyMaterial,
+    script_kind: Option<ScriptKind>,
+    address: String,
+}
+
+impl StandaloneKey {
+    fn new(
+        entry: &dyn ChainEntry,
+        material: KeyMaterial,
+        script: Option<ScriptKind>,
+    ) -> Result<Self, CoreError> {
+        let script_kind = entry.spec().resolve_script(None, script)?;
+        let address = entry.address(&material, script_kind)?;
+        Ok(Self { material, script_kind, address })
+    }
+}
+
 impl WalletEngine {
     pub async fn list_addresses(
         &self,
@@ -64,7 +81,7 @@ impl WalletEngine {
     ) -> Result<Vec<AddressRecord>, CoreError> {
         let session = self.require_session().await?;
         let rows = self.inner.store.list_addresses(session.wallet_id(), chain).await?;
-        let rows = derive::verify_rows(Arc::clone(&session), rows).await?;
+        let rows = derive::verify_rows(&session, rows).await?;
         Ok(rows.into_iter().map(AddressRecord::from).collect())
     }
 
@@ -95,7 +112,7 @@ impl WalletEngine {
                     }
                 });
             let path = family.path_at(family.next_index(used_paths))?;
-            let outcome = self.insert_derived(&session, chain, &path, script, label.clone()).await;
+            let outcome = self.insert_derived(&session, chain, path, script, label.clone()).await;
             match outcome {
                 Err(CoreError::AlreadyExists { .. }) if attempt < ALLOCATION_ATTEMPTS => {}
                 Ok(added) => {
@@ -121,7 +138,7 @@ impl WalletEngine {
             ));
         }
         let bip32_path = parse_path(path.as_str())?;
-        let added = self.insert_derived(&session, chain, &bip32_path, script, label).await?;
+        let added = self.insert_derived(&session, chain, bip32_path, script, label).await?;
         self.adopt_used_scripts(&session, &added).await;
         Ok(added)
     }
@@ -129,22 +146,26 @@ impl WalletEngine {
     /// `(0, 0)` is the account's primary address, so the first call hands that out.
     async fn add_subaddress_for(
         &self,
-        session: &Session,
+        session: &Arc<Session>,
         chain: ChainId,
         script: Option<ScriptKind>,
         label: Option<String>,
     ) -> Result<AddressRecord, CoreError> {
-        let entry = session.entry(chain);
-        let account = session.account_key(chain)?;
+        session.account_key(chain)?;
         // Only refuses a requested flavor, since a subaddress chain has none.
-        entry.spec().resolve_script(None, script)?;
+        session.entry(chain).spec().resolve_script(None, script)?;
         let major = session.account();
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
             let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
             let minor = next_minor(&rows, major);
-            let address = entry.subaddress(account, major, minor)?;
+            let address = session
+                .derive(move |session| {
+                    let account = session.account_key(chain)?;
+                    Ok::<_, CoreError>(session.entry(chain).subaddress(account, major, minor)?)
+                })
+                .await?;
             let new = NewAddress {
                 wallet_id: session.wallet_id(),
                 chain,
@@ -154,7 +175,7 @@ impl WalletEngine {
                 derivation_index: Some(minor),
                 label: label.clone(),
             };
-            match self.insert(new).await {
+            match self.insert_address(new).await {
                 Err(CoreError::AlreadyExists { .. }) if attempt < ALLOCATION_ATTEMPTS => {}
                 Ok(added) => {
                     self.register_subaddress(chain, major, minor).await;
@@ -172,10 +193,14 @@ impl WalletEngine {
         label: Option<String>,
     ) -> Result<AddressRecord, CoreError> {
         let session = self.require_session().await?;
-        let spec = self.inner.table.spec(chain);
-        require_standalone_keys(spec)?;
-        let material = generate_key(spec.key_kind)?;
-        self.store_imported(&session, chain, material, script, label).await
+        require_standalone_keys(self.inner.table.spec(chain))?;
+        let key = session
+            .derive(move |session| {
+                let entry = session.entry(chain);
+                StandaloneKey::new(entry, generate_key(entry.spec().key_kind)?, script)
+            })
+            .await?;
+        self.store_imported(&session, chain, key, label).await
     }
 
     /// `key_password` unlocks a keystore-v3 file and is ignored otherwise.
@@ -195,14 +220,15 @@ impl WalletEngine {
         let password =
             key_password.map(|password| SecretText::new(password.expose_secret().to_owned()));
         let table = self.inner.table;
-        // A keystore file's KDF can run for a second, too long for a runtime worker.
-        let imported = blocking(move || {
-            input.with_str(|input| import_key(table, chain, input, password.as_ref()))
-        })
-        .await?;
-        let ImportedKey { material, named_script } = imported;
-        let added =
-            self.store_imported(&session, chain, material, script.or(named_script), label).await?;
+        // A keystore file's KDF can run for a second.
+        let key = session
+            .derive(move |session| {
+                let ImportedKey { material, named_script } =
+                    input.with_str(|input| import_key(table, chain, input, password.as_ref()))?;
+                StandaloneKey::new(session.entry(chain), material, script.or(named_script))
+            })
+            .await?;
+        let added = self.store_imported(&session, chain, key, label).await?;
         self.adopt_used_scripts(&session, &added).await;
         Ok(added)
     }
@@ -258,7 +284,7 @@ impl WalletEngine {
     pub async fn get_xpub(&self, path: &DerivationPath) -> Result<String, CoreError> {
         let session = self.require_session().await?;
         let bip32_path = parse_path(path.as_str())?;
-        Ok(session.seed().xpub_at(&bip32_path)?)
+        session.derive(move |session| session.seed().xpub_at(&bip32_path)).await
     }
 
     pub async fn get_xpub_for_address(&self, address_id: i64) -> Result<Option<String>, CoreError> {
@@ -274,7 +300,7 @@ impl WalletEngine {
         let Some(account) = account_prefix(&bip32_path) else {
             return Ok(None);
         };
-        Ok(Some(session.seed().xpub_at(&account)?))
+        Ok(Some(session.derive(move |session| session.seed().xpub_at(&account)).await?))
     }
 
     async fn key_holders(
@@ -288,7 +314,7 @@ impl WalletEngine {
 
     /// Adds the key's other script flavors that the chain shows in use, so funds another
     /// wallet put there show up.
-    async fn adopt_used_scripts(&self, session: &Session, added: &AddressRecord) {
+    async fn adopt_used_scripts(&self, session: &Arc<Session>, added: &AddressRecord) {
         let adopting = timeout(SCRIPT_PROBE_TIMEOUT, self.try_adopt_used_scripts(session, added));
         match adopting.await {
             Ok(Ok(())) => {}
@@ -308,7 +334,7 @@ impl WalletEngine {
 
     async fn try_adopt_used_scripts(
         &self,
-        session: &Session,
+        session: &Arc<Session>,
         added: &AddressRecord,
     ) -> Result<(), CoreError> {
         let Ok(adapter) = self.adapter(added.chain) else {
@@ -317,25 +343,31 @@ impl WalletEngine {
         let Some(probe) = adapter.script_probe() else {
             return Ok(());
         };
-        let entry = session.entry(added.chain);
+        let chain = added.chain;
         let row = self.require_row(session.wallet_id(), added.id).await?;
-        let key = derive::resolve_key(session, &row)?;
-        let rows = self.inner.store.list_addresses(session.wallet_id(), Some(added.chain)).await?;
-        let mut scripts = Vec::new();
-        let mut addresses = Vec::new();
-        for &script in entry.spec().script_kinds {
-            if row.script_kind == Some(script) {
-                continue;
-            }
-            let address = entry.address(&key, Some(script))?;
-            if rows.iter().all(|known| known.address != address) {
-                scripts.push(script);
-                addresses.push(Address::assume_canonical(added.chain, address));
-            }
-        }
-        if addresses.is_empty() {
+        let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
+        let (source, derivation_index) = (row.source.clone(), row.derivation_index);
+        let unheld = session
+            .derive(move |session| {
+                let entry = session.entry(chain);
+                let key = derive::resolve_key(session, &row)?;
+                let mut unheld = Vec::new();
+                for &script in entry.spec().script_kinds {
+                    if row.script_kind == Some(script) {
+                        continue;
+                    }
+                    let address = entry.address(&key, Some(script))?;
+                    if rows.iter().all(|known| known.address != address) {
+                        unheld.push((script, Address::assume_canonical(chain, address)));
+                    }
+                }
+                Ok::<_, CoreError>(unheld)
+            })
+            .await?;
+        if unheld.is_empty() {
             return Ok(());
         }
+        let (scripts, addresses): (Vec<ScriptKind>, Vec<Address>) = unheld.into_iter().unzip();
         let used = probe.used(&addresses).await?;
         for (script, address) in scripts.into_iter().zip(addresses) {
             if !used.contains(&address) {
@@ -343,14 +375,14 @@ impl WalletEngine {
             }
             let new = NewAddress {
                 wallet_id: session.wallet_id(),
-                chain: added.chain,
+                chain,
                 address: address.into_value(),
-                source: row.source.clone(),
+                source: source.clone(),
                 script_kind: Some(script),
-                derivation_index: row.derivation_index,
+                derivation_index,
                 label: None,
             };
-            match self.insert(new).await {
+            match self.insert_address(new).await {
                 Ok(_) | Err(CoreError::AlreadyExists { .. }) => {}
                 Err(error) => return Err(error),
             }
@@ -373,45 +405,46 @@ impl WalletEngine {
 
     async fn insert_derived(
         &self,
-        session: &Session,
+        session: &Arc<Session>,
         chain: ChainId,
-        path: &Bip32Path,
+        path: Bip32Path,
         script: Option<ScriptKind>,
         label: Option<String>,
     ) -> Result<AddressRecord, CoreError> {
-        let entry = session.entry(chain);
-        let spec = entry.spec();
-        let script_kind = spec.resolve_script(purpose_of(path), script)?;
-        let key = session.seed().key_material_at(spec.key_kind, path)?;
-        let address = entry.address(&key, script_kind)?;
-        // Solana's family varies a middle component. A path outside the family falls back
-        // to its last component.
-        let derivation_index = family_for(spec, script_kind)?
-            .index_of(path)
-            .or_else(|| path.as_ref().last().copied().map(child_index));
-        let new = NewAddress {
-            wallet_id: session.wallet_id(),
-            chain,
-            address,
-            source: KeySource::Derived { path: stored_path(path) },
-            script_kind,
-            derivation_index,
-            label,
-        };
-        self.insert(new).await
+        let new = session
+            .derive(move |session| {
+                let entry = session.entry(chain);
+                let spec = entry.spec();
+                let script_kind = spec.resolve_script(purpose_of(&path), script)?;
+                let key = session.seed().key_material_at(spec.key_kind, &path)?;
+                let address = entry.address(&key, script_kind)?;
+                // Solana's family varies a middle component. A path outside the family falls
+                // back to its last component.
+                let derivation_index = family_for(spec, script_kind)?
+                    .index_of(&path)
+                    .or_else(|| path.as_ref().last().copied().map(child_index));
+                Ok::<_, CoreError>(NewAddress {
+                    wallet_id: session.wallet_id(),
+                    chain,
+                    address,
+                    source: KeySource::Derived { path: stored_path(&path) },
+                    script_kind,
+                    derivation_index,
+                    label,
+                })
+            })
+            .await?;
+        self.insert_address(new).await
     }
 
     async fn store_imported(
         &self,
         session: &Session,
         chain: ChainId,
-        material: KeyMaterial,
-        script: Option<ScriptKind>,
+        key: StandaloneKey,
         label: Option<String>,
     ) -> Result<AddressRecord, CoreError> {
-        let entry = session.entry(chain);
-        let script_kind = entry.spec().resolve_script(None, script)?;
-        let address = entry.address(&material, script_kind)?;
+        let StandaloneKey { material, script_kind, address } = key;
         // Checked before the vault write, which rewrites the whole file.
         let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         if rows.iter().any(|row| row.address == address) {
@@ -433,7 +466,7 @@ impl WalletEngine {
             derivation_index: None,
             label,
         };
-        match self.insert(new).await {
+        match self.insert_address(new).await {
             Ok(added) => Ok(added),
             Err(error) => {
                 session.vault_write(move |vault| vault.remove(vault_entry)).await?;
@@ -442,7 +475,7 @@ impl WalletEngine {
         }
     }
 
-    async fn insert(&self, new: NewAddress) -> Result<AddressRecord, CoreError> {
+    async fn insert_address(&self, new: NewAddress) -> Result<AddressRecord, CoreError> {
         let row = self.inner.store.insert_address(new).await?;
         Ok(AddressRecord::from(row))
     }

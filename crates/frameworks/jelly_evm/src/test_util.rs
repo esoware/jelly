@@ -1,9 +1,13 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloy::primitives::Address;
 use async_trait::async_trait;
-use jelly_core::EndpointLabel;
+use jelly_core::{
+    BuildRequest, ChainId, KeyService, SecretText,
+    test_util::{build_request, endpoint},
+};
 use jelly_net::NetError;
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -29,8 +33,14 @@ pub struct Derived {
     pub address: String,
 }
 
-pub fn endpoint() -> EndpointLabel {
-    EndpointLabel::new("https", "node.invalid", None)
+pub fn build_request_with_key(chain: ChainId, etherscan_key: &str) -> BuildRequest {
+    BuildRequest {
+        api_keys: BTreeMap::from([(
+            KeyService::Etherscan,
+            SecretText::new(etherscan_key.to_owned()),
+        )]),
+        ..build_request(&[chain])
+    }
 }
 
 #[derive(Debug, Default)]
@@ -96,6 +106,14 @@ impl FakeHistory {
         }
         Ok(())
     }
+
+    fn page<T>(&self, rows: Vec<T>) -> HistoryPage<T> {
+        if self.is_truncated.load(Ordering::SeqCst) {
+            HistoryPage::truncated(rows)
+        } else {
+            HistoryPage::complete(rows)
+        }
+    }
 }
 
 #[async_trait]
@@ -106,7 +124,7 @@ impl HistoryApi for FakeHistory {
         start_block: u64,
     ) -> Result<HistoryPage<NativeRow>, EvmError> {
         self.read(address, start_block)?;
-        Ok(HistoryPage::of(self.native.lock().clone(), self.is_truncated.load(Ordering::SeqCst)))
+        Ok(self.page(self.native.lock().clone()))
     }
 
     async fn tokens(
@@ -115,7 +133,7 @@ impl HistoryApi for FakeHistory {
         start_block: u64,
     ) -> Result<HistoryPage<TokenRow>, EvmError> {
         self.read(address, start_block)?;
-        Ok(HistoryPage::of(self.tokens.lock().clone(), self.is_truncated.load(Ordering::SeqCst)))
+        Ok(self.page(self.tokens.lock().clone()))
     }
 
     async fn internal(
@@ -125,6 +143,6 @@ impl HistoryApi for FakeHistory {
     ) -> Result<HistoryPage<InternalRow>, EvmError> {
         self.internal_reads.lock().push((address, start_block));
         self.answer()?;
-        Ok(HistoryPage::of(self.internal.lock().clone(), false))
+        Ok(HistoryPage::complete(self.internal.lock().clone()))
     }
 }

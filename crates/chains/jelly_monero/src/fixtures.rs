@@ -1,4 +1,4 @@
-use jelly_core::{EndpointLabel, KeyKind, KeyMaterial};
+use jelly_core::{KeyKind, KeyMaterial};
 use jelly_keypair::{PathTemplate, test_util::test_seed};
 use monero_interface::ScannableBlock;
 use monero_wallet::Scanner;
@@ -26,10 +26,6 @@ pub(crate) const PUBLIC_SPEND: [u8; 32] = [0x11; 32];
 
 pub(crate) fn account() -> MoneroAccount {
     MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&SPEND_KEY)).expect("the keys are usable")
-}
-
-pub(crate) fn label() -> EndpointLabel {
-    EndpointLabel::new("https", "node.invalid", Some(18_081))
 }
 
 #[derive(Deserialize)]

@@ -1,6 +1,7 @@
 //! TRON mainnet.
 
 #![deny(clippy::float_arithmetic)]
+
 mod abi;
 mod adapter;
 mod address;
@@ -24,8 +25,8 @@ mod preview;
 mod proto;
 mod raw;
 mod route;
+mod rpc;
 mod send;
-mod shape;
 mod sign;
 mod state;
 mod sync;

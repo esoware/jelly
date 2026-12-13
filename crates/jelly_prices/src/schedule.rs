@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use jelly_core::duration_millis;
 
-use crate::poll::PassReport;
+use crate::feed::PassReport;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -25,13 +25,17 @@ impl Schedule {
 
     pub(crate) fn next_delay(&mut self, report: PassReport) -> Duration {
         if report.is_failure() {
-            self.failures += 1;
-            let span = self.backoff_span();
-            let jittered = BACKOFF_FLOOR + self.uniform(span);
-            return report.retry_after.map_or(jittered, |asked| asked.max(jittered));
+            return self.backoff(report.retry_after);
         }
         self.failures = 0;
         POLL_INTERVAL + self.uniform(POLL_INTERVAL / 4)
+    }
+
+    pub(crate) fn backoff(&mut self, retry_after: Option<Duration>) -> Duration {
+        self.failures += 1;
+        let span = self.backoff_span();
+        let jittered = BACKOFF_FLOOR + self.uniform(span);
+        retry_after.map_or(jittered, |asked| asked.max(jittered))
     }
 
     fn backoff_span(&self) -> Duration {
@@ -58,7 +62,7 @@ mod tests {
     use std::iter::repeat_with;
 
     use super::*;
-    use crate::poll::PassOutcome;
+    use crate::feed::PassOutcome;
 
     fn answered() -> PassReport {
         PassReport { outcome: PassOutcome::Answered, quoted: 9, moved: 15, ..PassReport::default() }

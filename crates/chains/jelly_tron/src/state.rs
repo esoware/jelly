@@ -25,10 +25,15 @@ const SENDS_VERSION: u8 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AddressState {
+    streams: StreamCursors,
+    pending: Vec<Tracked>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StreamCursors {
     native: StreamCursor,
     token: StreamCursor,
     internal: StreamCursor,
-    pending: Vec<Tracked>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -48,19 +53,23 @@ struct SendsWire {
 }
 
 impl ScanWire {
-    fn encode(state: &AddressState) -> Vec<u8> {
+    fn encode(streams: &StreamCursors) -> Vec<u8> {
         let wire = Self {
             version: SCAN_VERSION,
-            native: state.native.clone(),
-            token: state.token.clone(),
-            internal: state.internal.clone(),
+            native: streams.native.clone(),
+            token: streams.token.clone(),
+            internal: streams.internal.clone(),
         };
         serde_json::to_vec(&wire).expect("the history cursors always serialize")
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    fn decode(bytes: &[u8]) -> Option<StreamCursors> {
         let wire: Self = serde_json::from_slice(bytes).ok()?;
-        (wire.version == SCAN_VERSION).then_some(wire)
+        (wire.version == SCAN_VERSION).then_some(StreamCursors {
+            native: wire.native,
+            token: wire.token,
+            internal: wire.internal,
+        })
     }
 }
 
@@ -84,8 +93,8 @@ impl SendsWire {
     }
 }
 
-impl AddressState {
-    const fn cursor(&self, stream: Stream) -> &StreamCursor {
+impl StreamCursors {
+    const fn get(&self, stream: Stream) -> &StreamCursor {
         match stream {
             Stream::Native => &self.native,
             Stream::Token => &self.token,
@@ -93,7 +102,7 @@ impl AddressState {
         }
     }
 
-    const fn cursor_mut(&mut self, stream: Stream) -> &mut StreamCursor {
+    const fn get_mut(&mut self, stream: Stream) -> &mut StreamCursor {
         match stream {
             Stream::Native => &mut self.native,
             Stream::Token => &mut self.token,
@@ -109,7 +118,7 @@ impl AddressState {
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
-    map: Mutex<BTreeMap<i64, AddressState>>,
+    addresses: Mutex<BTreeMap<i64, AddressState>>,
     /// Held from composing a send blob through writing it, so writes land in order.
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
@@ -119,7 +128,7 @@ impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>) -> Self {
         Self {
             cursors,
-            map: Mutex::new(BTreeMap::new()),
+            addresses: Mutex::new(BTreeMap::new()),
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
         }
@@ -137,11 +146,11 @@ impl States {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
         let missing: Vec<CursorScope> = {
-            let map = self.map.lock();
+            let addresses = self.addresses.lock();
             address_ids
                 .iter()
                 .copied()
-                .filter(|id| !map.contains_key(id))
+                .filter(|id| !addresses.contains_key(id))
                 .map(CursorScope::Address)
                 .collect()
         };
@@ -159,10 +168,8 @@ impl States {
             let scope = CursorScope::Address(address_id);
             let mut state = AddressState::default();
             if let Some(row) = scans.iter().find(|row| row.scope == scope) {
-                if let Some(wire) = row.cursor.with_bytes(ScanWire::decode) {
-                    state.native = wire.native;
-                    state.token = wire.token;
-                    state.internal = wire.internal;
+                if let Some(streams) = row.cursor.with_bytes(ScanWire::decode) {
+                    state.streams = streams;
                 } else {
                     tracing::warn!(
                         target: TARGET,
@@ -183,15 +190,10 @@ impl States {
             }
             loaded.insert(address_id, state);
         }
-        let mut map = self.map.lock();
+        let mut addresses = self.addresses.lock();
         for (address_id, state) in loaded {
-            match map.entry(address_id) {
-                Entry::Occupied(mut held) => {
-                    let held = held.get_mut();
-                    held.native = state.native;
-                    held.token = state.token;
-                    held.internal = state.internal;
-                }
+            match addresses.entry(address_id) {
+                Entry::Occupied(mut held) => held.get_mut().streams = state.streams,
                 Entry::Vacant(slot) => {
                     slot.insert(state);
                 }
@@ -201,28 +203,33 @@ impl States {
     }
 
     pub(crate) fn cursor(&self, address_id: i64, stream: Stream) -> StreamCursor {
-        self.map.lock().get(&address_id).map_or_default(|state| state.cursor(stream).clone())
+        self.addresses
+            .lock()
+            .get(&address_id)
+            .map_or_default(|state| state.streams.get(stream).clone())
     }
 
     pub(crate) fn is_complete(&self, address_id: i64) -> bool {
-        self.map.lock().get(&address_id).is_some_and(AddressState::is_complete)
+        self.addresses.lock().get(&address_id).is_some_and(|state| state.streams.is_complete())
     }
 
     pub(crate) fn set_cursor(&self, address_id: i64, stream: Stream, cursor: StreamCursor) {
-        *self.map.lock().entry(address_id).or_default().cursor_mut(stream) = cursor;
+        *self.addresses.lock().entry(address_id).or_default().streams.get_mut(stream) = cursor;
     }
 
     pub(crate) fn pending(&self) -> Vec<Tracked> {
-        self.map.lock().values().flat_map(|state| state.pending.iter().cloned()).collect()
+        self.addresses.lock().values().flat_map(|state| state.pending.iter().cloned()).collect()
     }
 
     pub(crate) fn pending_count(&self) -> usize {
-        self.map.lock().values().map(|state| state.pending.len()).sum()
+        self.addresses.lock().values().map(|state| state.pending.len()).sum()
     }
 
-    pub(crate) fn track(&self, entry: Tracked) {
-        let mut map = self.map.lock();
-        let state = map.entry(entry.address_id).or_default();
+    /// Keeps an earlier entry's sent mark, so re-signing never undoes a durable record.
+    pub(crate) fn track(&self, mut entry: Tracked) {
+        let mut addresses = self.addresses.lock();
+        let state = addresses.entry(entry.address_id).or_default();
+        entry.is_sent |= state.pending.iter().any(|held| held.txid == entry.txid && held.is_sent);
         state.pending.retain(|held| held.txid != entry.txid);
         state.pending.push(entry);
     }
@@ -231,7 +238,7 @@ impl States {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
         let found = self
-            .map
+            .addresses
             .lock()
             .iter()
             .find(|(_, state)| state.pending.iter().any(|held| held.txid == txid))
@@ -243,7 +250,7 @@ impl States {
             .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes))
             .await
             .map_err(TronError::Cursor)?;
-        if let Some(state) = self.map.lock().get_mut(&address_id) {
+        if let Some(state) = self.addresses.lock().get_mut(&address_id) {
             for held in state.pending.iter_mut().filter(|held| held.txid == txid) {
                 held.is_sent = true;
             }
@@ -252,8 +259,8 @@ impl States {
     }
 
     pub(crate) fn forget(&self, txid: &str) -> Option<i64> {
-        let mut map = self.map.lock();
-        for (id, state) in map.iter_mut() {
+        let mut addresses = self.addresses.lock();
+        for (id, state) in addresses.iter_mut() {
             let before = state.pending.len();
             state.pending.retain(|held| held.txid != txid);
             if state.pending.len() != before {
@@ -264,18 +271,20 @@ impl States {
     }
 
     pub(crate) fn forget_unsent(&self, txid: &str) {
-        for state in self.map.lock().values_mut() {
+        for state in self.addresses.lock().values_mut() {
             state.pending.retain(|held| held.is_sent || held.txid != txid);
         }
     }
 
     pub(crate) fn retain(&self, address_ids: &[i64]) {
-        self.map.lock().retain(|id, _| address_ids.contains(id));
+        self.addresses.lock().retain(|id, _| address_ids.contains(id));
     }
 
     /// Durable once the transaction carrying this pass's rows commits, not when this returns.
     pub(crate) async fn persist_scan(&self, address_id: i64) -> Result<(), TronError> {
-        let Some(bytes) = self.map.lock().get(&address_id).map(ScanWire::encode) else {
+        let Some(bytes) =
+            self.addresses.lock().get(&address_id).map(|state| ScanWire::encode(&state.streams))
+        else {
             return Ok(());
         };
         self.cursors
@@ -288,8 +297,11 @@ impl States {
     pub(crate) async fn persist_sends(&self, address_id: i64) -> Result<(), TronError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
-        let Some(bytes) =
-            self.map.lock().get(&address_id).map(|state| SendsWire::encode(&state.pending, None))
+        let Some(bytes) = self
+            .addresses
+            .lock()
+            .get(&address_id)
+            .map(|state| SendsWire::encode(&state.pending, None))
         else {
             return Ok(());
         };
@@ -366,7 +378,7 @@ mod tests {
             let (first, second) = tokio::join!(states.load(&[1, 7]), states.load(&[1, 7]));
             assert!(first.is_err());
             assert!(second.is_err());
-            assert!(states.map.lock().is_empty());
+            assert!(states.addresses.lock().is_empty());
             states.retain(&[]);
             states.track(tracked("new", 7));
             assert!(states.ensure_readable().is_err());
@@ -448,6 +460,26 @@ mod tests {
         states.track(Tracked { is_sent: true, ..tracked("one", 7) });
         assert_eq!(states.pending_count(), 1);
         assert!(states.pending().iter().all(|entry| entry.is_sent));
+    }
+
+    #[tokio::test]
+    async fn resigning_a_sent_txid_preserves_its_durable_tracking() {
+        let (states, store) = states();
+        states.track(tracked("one", 7));
+        assert_eq!(states.mark_sent("one").await.unwrap(), Some(7));
+
+        states.track(tracked("one", 7));
+        states.forget_unsent("one");
+        states.persist_sends(7).await.unwrap();
+
+        assert_eq!(states.pending(), vec![Tracked { is_sent: true, ..tracked("one", 7) }]);
+        let fresh = States::new(store);
+        fresh.load(&[7]).await.unwrap();
+        assert_eq!(
+            fresh.pending(),
+            vec![Tracked { is_sent: true, ..tracked("one", 7) }],
+            "signing identical bytes again must not erase an already-sent reservation"
+        );
     }
 
     #[tokio::test]

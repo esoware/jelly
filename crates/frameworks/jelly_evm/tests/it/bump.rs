@@ -147,7 +147,7 @@ async fn a_replacement_that_does_not_outbid_the_original_is_refused() {
     let underpriced = evm_fee(Some(21_000), Some(20 * GWEI), Some(TIP_WEI));
     let error = sent.quote(&underpriced).await.expect_err("a replacement has to pay more");
     assert!(
-        matches!(error, ChainError::InvalidInput(ref text, _) if text.contains("set at least")),
+        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("set at least")),
         "the quote refuses it before review: {error:?}"
     );
     let error = sent
@@ -339,7 +339,7 @@ async fn a_cancel_that_does_not_outbid_the_original_is_refused() {
         .await
         .expect_err("a cancel has to pay more");
     assert!(
-        matches!(error, ChainError::InvalidInput(ref text, _) if text.contains("set at least"))
+        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("set at least"))
     );
 }
 

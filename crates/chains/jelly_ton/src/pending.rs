@@ -1,41 +1,42 @@
-use jelly_core::{Amount, EventSink, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use jelly_core::SignedTx;
 
-use crate::client::TonClient;
-use crate::config::CHAIN;
-use crate::error::TonError;
-use crate::state::{Stage, States};
-use crate::watched::Watched;
+use crate::payload::Payment;
 
-pub(crate) async fn follow(
-    client: &TonClient,
-    states: &States,
-    entry: &Watched,
-    sync_utime: u32,
-    events: &dyn EventSink,
-) -> Result<(), TonError> {
-    let Some(pending) = states.held(entry.address_id) else {
-        return Ok(());
-    };
-    if sync_utime > pending.payment.valid_until {
-        if let Stage::Sent(signed) = &pending.stage {
-            // An expired external message never executed, so it charged no fee.
-            let record = TxRecord::builder(
-                pending.payment.asset(),
-                entry.address_id,
-                TxId::new(CHAIN, &signed.hash),
-                TxDirection::Outgoing,
-                Amount::ZERO,
-            )
-            .counterparty(&pending.payment.to)
-            .outcome(TxOutcome::Failed)
-            .fee(Amount::ZERO)
-            .build();
-            events.emit(WalletEvent::TxDetected(record)).await;
-        }
-        states.settle(entry.address_id).await?;
-    } else if let Stage::Sent(signed) = &pending.stage {
-        states.persist_sent(entry.address_id, &pending.payment, signed).await?;
-        let _ = client.broadcast(&signed.boc).await;
+#[derive(Debug, Clone)]
+pub(crate) struct Pending {
+    pub(crate) payment: Payment,
+    pub(crate) stage: Stage,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Stage {
+    Built,
+    Signed(SignedBoc),
+    Sent(SignedBoc),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SignedBoc {
+    pub(crate) hash: String,
+    pub(crate) boc: String,
+}
+
+impl From<&SignedTx> for SignedBoc {
+    fn from(tx: &SignedTx) -> Self {
+        Self { hash: tx.txid.value().to_owned(), boc: STANDARD.encode(tx.raw.as_bytes()) }
     }
-    Ok(())
+}
+
+impl Pending {
+    pub(crate) const fn signed(&self) -> Option<&SignedBoc> {
+        match &self.stage {
+            Stage::Built => None,
+            Stage::Signed(signed) | Stage::Sent(signed) => Some(signed),
+        }
+    }
+
+    pub(crate) const fn is_sent(&self) -> bool {
+        matches!(self.stage, Stage::Sent(_))
+    }
 }

@@ -1,7 +1,5 @@
 use alloy_primitives::Address;
-use jelly_keypair::keccak256;
-
-use crate::common::secp256k1_key;
+use jelly_keypair::{Secp256k1Key, keccak256};
 
 /// The RLP signing data of EIP-155's worked example. Hashing it here, not pinning the
 /// digest, also tests [`keccak256`].
@@ -19,6 +17,12 @@ const RECOVERY_ID: u8 = 0;
 /// Half the group order. BIP-146 standardness, EIP-2 consensus, and TRON all require `s`
 /// at or below it.
 const HALF_ORDER: &str = "7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0";
+
+fn secp256k1_key(hex_secret: &str) -> Secp256k1Key {
+    let mut secret = [0u8; 32];
+    hex::decode_to_slice(hex_secret, &mut secret).expect("32 bytes of hex");
+    Secp256k1Key::from_secret_bytes(&secret).expect("a valid scalar")
+}
 
 fn s_half_hex(signature: &[u8; 65]) -> String {
     hex::encode(&signature[32..64])

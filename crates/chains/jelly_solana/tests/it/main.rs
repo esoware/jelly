@@ -4,7 +4,6 @@ mod broadcast;
 mod capabilities;
 mod entry;
 mod fee;
-mod node;
 mod pending;
 mod send;
 mod sign;

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use jelly_core::Amount;
+use jelly_core::{Amount, test_util::endpoint};
 use serde_json::Value;
 
 use crate::address;
@@ -10,8 +10,8 @@ use crate::params::ChainParams;
 use crate::pending::Tracked;
 use crate::raw::Header;
 use crate::route::Route;
-use crate::shape::{BlockRef, Resources};
-use crate::test_util::{account_resource, endpoint};
+use crate::rpc::{BlockRef, Resources};
+use crate::test_util::account_resource;
 
 const CONTRACTS: &str = include_str!("../tests/vectors/contracts.json");
 

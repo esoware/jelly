@@ -110,8 +110,8 @@ impl BroadcastRefusal {
         }
     }
 
-    fn into_rejection(self, detail: &str) -> Rejection {
-        let trimmed = detail.trim();
+    fn into_rejection(self, wording: &str) -> Rejection {
+        let trimmed = wording.trim();
         let detail =
             if trimmed.is_empty() { self.explain().to_owned() } else { trimmed.to_owned() };
         Rejection::new(self.kind(), self.retry(), detail)
@@ -216,10 +216,10 @@ pub(crate) async fn deliver(
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::test_util::endpoint;
     use jelly_net::Outcome;
 
     use super::*;
-    use crate::test_util::endpoint;
 
     fn preflight(name: &str, logs: &[&str]) -> Preflight {
         Preflight {

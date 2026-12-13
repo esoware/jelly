@@ -1,7 +1,7 @@
-use bitcoin::ScriptBuf;
+use bitcoin::{Script, ScriptBuf};
 use jelly_core::{FeeRate, TxDirection};
 
-use crate::adapter::fee::FeeContext;
+use crate::adapter::market::FeeContext;
 use crate::adapter::state::Descendants;
 use crate::adapter::watched::{Watched, sources_led_by, sources_of, spenders};
 use crate::build::BuiltTx;
@@ -31,7 +31,7 @@ impl Replacing {
         descendants: Descendants,
     ) -> Result<Self, UtxoError> {
         let txid = original.txid();
-        let pays = |entry: &Watched, script: &ScriptBuf| entry.script.script_buf() == script;
+        let pays = |entry: &Watched, script: &Script| entry.script.script_pubkey() == script;
         let spenders = spenders(watched, &original)?;
         let outputs = &original.tx().output;
         let recipient_index = outputs
@@ -52,8 +52,12 @@ impl Replacing {
         Ok(Self { original, sources, recipient, recipient_address, descendants })
     }
 
-    pub(super) fn min_rate(&self, params: &UtxoParams) -> Result<FeeRate, UtxoError> {
-        min_replacement_rate(params, &self.original, self.descendants.fee)
+    pub(super) fn min_rate(&self, fee_context: &FeeContext) -> Result<FeeRate, UtxoError> {
+        min_replacement_rate(
+            fee_context.incremental_relay_fee,
+            &self.original,
+            self.descendants.fee,
+        )
     }
 
     pub(super) fn sources(&self) -> &[Watched] {
@@ -77,6 +81,7 @@ impl Replacing {
 
     pub(super) fn build(
         &self,
+        params: &UtxoParams,
         fee_context: &FeeContext,
         extras: &[Utxo],
         tip_height: u32,
@@ -90,7 +95,8 @@ impl Replacing {
             extras,
             tip_height,
             descendant_fee: self.descendants.fee,
+            incremental_relay_fee: fee_context.incremental_relay_fee,
         };
-        build_replacement(&fee_context.params, &self.original, &request)
+        build_replacement(params, &self.original, &request)
     }
 }

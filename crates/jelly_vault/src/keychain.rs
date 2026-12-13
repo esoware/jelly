@@ -27,7 +27,7 @@ impl MasterKey {
 
     fn from_slice(bytes: &[u8]) -> Result<Self, VaultError> {
         <[u8; MASTER_KEY_LEN]>::try_from(bytes)
-            .map(|bytes| Self(Zeroizing::new(bytes)))
+            .map(|key| Self(Zeroizing::new(key)))
             .map_err(|_| VaultError::KeychainMalformed)
     }
 
@@ -68,7 +68,7 @@ pub struct KeyringStore;
 
 impl KeyringStore {
     fn entry(wallet_id: &str) -> Result<keyring::Entry, VaultError> {
-        keyring::Entry::new(KEYCHAIN_SERVICE, wallet_id).map_err(VaultError::Keychain)
+        Ok(keyring::Entry::new(KEYCHAIN_SERVICE, wallet_id)?)
     }
 }
 
@@ -90,7 +90,7 @@ impl MasterKeyStore for KeyringStore {
 
     fn put(&self, wallet_id: &str, key: &MasterKey) -> Result<(), VaultError> {
         let entry = Self::entry(wallet_id)?;
-        key.with_bytes(|bytes| entry.set_secret(bytes)).map_err(VaultError::Keychain)
+        Ok(key.with_bytes(|bytes| entry.set_secret(bytes))?)
     }
 
     fn delete(&self, wallet_id: &str) -> Result<(), VaultError> {

@@ -22,13 +22,13 @@ pub(crate) fn parse_frame(line: &[u8]) -> Result<Frame, serde_json::Error> {
 }
 
 #[derive(Debug)]
-pub(crate) struct FrameReader {
+pub(crate) struct LineReader {
     buffer: Vec<u8>,
     scanned_bytes: usize,
     limit_bytes: usize,
 }
 
-impl FrameReader {
+impl LineReader {
     pub(crate) const fn new(limit_bytes: usize) -> Self {
         Self { buffer: Vec::new(), scanned_bytes: 0, limit_bytes }
     }
@@ -76,7 +76,7 @@ mod tests {
 
     #[test]
     fn a_line_arriving_in_pieces_is_reassembled() {
-        let mut reader = FrameReader::new(64);
+        let mut reader = LineReader::new(64);
         reader.extend(b"{\"id\":1,");
         assert!(reader.take_line().is_none());
         reader.extend(b"\"result\":7}\n{\"id\":2,\"result\":8}\n");
@@ -88,14 +88,14 @@ mod tests {
 
     #[test]
     fn a_carriage_return_before_the_newline_is_dropped() {
-        let mut reader = FrameReader::new(64);
+        let mut reader = LineReader::new(64);
         reader.extend(b"{\"id\":1}\r\n");
         assert_eq!(reader.take_line().as_deref(), Some(&b"{\"id\":1}"[..]));
     }
 
     #[test]
     fn several_complete_lines_at_once_are_not_oversized_but_an_endless_one_is() {
-        let mut reader = FrameReader::new(8);
+        let mut reader = LineReader::new(8);
         reader.extend(b"aaaa\nbbbb\ncccc\n");
         assert!(reader.take_line().is_some());
         while reader.take_line().is_some() {}
@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn a_line_split_across_many_reads_is_found_once_its_newline_arrives() {
-        let mut reader = FrameReader::new(64);
+        let mut reader = LineReader::new(64);
         for piece in [&b"{\"id\""[..], b":1,", b"\"result\"", b":7}"] {
             reader.extend(piece);
             assert!(reader.take_line().is_none());

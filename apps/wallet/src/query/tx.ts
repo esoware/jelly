@@ -1,17 +1,7 @@
 import { infiniteQueryOptions, queryOptions, skipToken } from "@tanstack/react-query"
 
-import { commands } from "@/ipc/bindings.gen.ts"
-import type {
-    FeeSelection,
-    PendingTxId,
-    PreparedTx,
-    PreviewDigest,
-    TxId,
-    TxPage,
-    TxQuery,
-    TxRequest,
-} from "@/ipc/bindings.gen.ts"
-import { unwrap } from "@/ipc/client.ts"
+import type { FeeSelection, TxId, TxPage, TxQuery, TxRequest } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 
 const QUOTE_STALE_MS = 20_000
 const QUOTE_GC_MS = 60_000
@@ -41,16 +31,14 @@ function quoteFn(target: QuoteTarget, fee: FeeSelection | null) {
     }
     switch (target.kind) {
         case "bump": {
-            return () => unwrap(commands.quoteBump(target.txid, fee))
+            return () => ipc.quoteBump(target.txid, fee)
         }
         case "cancel": {
-            return () => unwrap(commands.quoteCancel(target.txid, fee))
+            return () => ipc.quoteCancel(target.txid, fee)
         }
         case "send": {
             const { request } = target
-            return request === null
-                ? skipToken
-                : () => unwrap(commands.quoteFees({ ...request, fee }))
+            return request === null ? skipToken : () => ipc.quoteFees({ ...request, fee })
         }
     }
 }
@@ -64,14 +52,14 @@ export const txQueries = {
     page: (query: TxQuery) =>
         queryOptions({
             queryKey: [...txKeys.root, "page", query] as const,
-            queryFn: () => unwrap(commands.listTxs(query)),
+            queryFn: () => ipc.listTxs(query),
         }),
 
     stream: (query: TxQuery) =>
         infiniteQueryOptions({
             queryKey: [...txKeys.root, "stream", query] as const,
             queryFn: ({ pageParam }: { pageParam: string | null }) =>
-                unwrap(commands.listTxs({ ...query, cursor: pageParam })),
+                ipc.listTxs({ ...query, cursor: pageParam }),
             initialPageParam: null,
             getNextPageParam: (page: TxPage): string | null => page.nextCursor,
         }),
@@ -84,24 +72,4 @@ export const txQueries = {
             staleTime: QUOTE_STALE_MS,
             gcTime: QUOTE_GC_MS,
         }),
-}
-
-export const txCommands = {
-    prepare: (request: TxRequest): Promise<PreparedTx> => unwrap(commands.prepareTx(request)),
-
-    submit: (
-        pendingId: PendingTxId,
-        password: string,
-        previewDigest: PreviewDigest,
-    ): Promise<TxId> => unwrap(commands.submitTx(pendingId, password, previewDigest)),
-
-    discard: (pendingId: PendingTxId): Promise<null> => unwrap(commands.deletePendingTx(pendingId)),
-
-    bumpFee: (txid: TxId, fee: FeeSelection): Promise<PreparedTx> =>
-        unwrap(commands.bumpFee(txid, fee)),
-
-    cancel: (txid: TxId, fee: FeeSelection): Promise<PreparedTx> =>
-        unwrap(commands.cancelTx(txid, fee)),
-
-    openExplorer: (txid: TxId): Promise<null> => unwrap(commands.openTxExplorer(txid)),
 }

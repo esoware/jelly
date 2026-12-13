@@ -1,16 +1,17 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use jelly_core::{
-    ChainId, Clock, CursorBytes, CursorScope, EndpointHealthRecord, EndpointOverride,
-    HeldReservation, ReservationSlot, ScanAdvance, ScanStream, WalletColor,
+    Amount, AssetId, ChainId, Clock, CursorBytes, CursorScope, EndpointHealthRecord,
+    EndpointOverride, HeldReservation, ReservationSlot, ScanAdvance, ScanStream, WalletColor,
 };
 use rusqlite::Connection;
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
 
 use crate::address::{AddressRow, NewAddress};
-use crate::balance::{AssetTotal, BalanceRow};
+use crate::balance::BalanceRow;
 use crate::batch::SyncBatch;
 use crate::contact::{ContactEdit, ContactRow, NewContact};
 use crate::db::{self, ReadPool, Recovered};
@@ -31,41 +32,23 @@ pub struct Store {
 
 #[derive(Debug)]
 pub(crate) struct Reader<'a> {
-    connection: &'a Connection,
-}
-
-impl Reader<'_> {
-    pub(crate) const fn connection(&self) -> &Connection {
-        self.connection
-    }
+    pub(crate) connection: &'a Connection,
 }
 
 #[derive(Debug)]
 pub struct Writer<'a> {
-    connection: &'a Connection,
-    now_unix_secs: i64,
-}
-
-impl Writer<'_> {
-    pub(crate) const fn connection(&self) -> &Connection {
-        self.connection
-    }
-
-    pub(crate) const fn now_unix_secs(&self) -> i64 {
-        self.now_unix_secs
-    }
+    pub(crate) connection: &'a Connection,
+    pub(crate) now_unix_secs: i64,
 }
 
 macro_rules! forward {
     ($via:ident => $(
-        $(#[$meta:meta])*
-        fn $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $out:ty = |$scope:ident| $call:expr;
+        fn $name:ident ( $($arg:ident : $ty:ty),* ) -> $out:ty = |$handle:ident| $call:expr;
     )*) => {
         impl Store {
             $(
-                $(#[$meta])*
                 pub async fn $name(&self, $($arg: $ty),*) -> Result<$out, StoreError> {
-                    self.$via(move |$scope| $call).await
+                    self.$via(move |$handle| $call).await
                 }
             )*
         }
@@ -77,7 +60,8 @@ forward! { read =>
     fn list_wallets() -> Vec<WalletRow> = |reader| reader.list_wallets();
     fn get_wallet_settings(wallet_id: i64) -> WalletSettingsRow =
         |reader| reader.get_wallet_settings(wallet_id);
-    fn list_chain_states(wallet_id: i64) -> Vec<ChainStateRow> = |reader| reader.list_chain_states(wallet_id);
+    fn list_chain_states(wallet_id: i64) -> Vec<ChainStateRow> =
+        |reader| reader.list_chain_states(wallet_id);
 
     fn get_address(address_id: i64) -> AddressRow = |reader| reader.get_address(address_id);
     fn list_addresses(wallet_id: i64, chain: Option<ChainId>) -> Vec<AddressRow> =
@@ -88,10 +72,12 @@ forward! { read =>
     fn list_contacts(wallet_id: i64) -> Vec<ContactRow> = |reader| reader.list_contacts(wallet_id);
 
     fn list_balances(wallet_id: i64) -> Vec<BalanceRow> = |reader| reader.list_balances(wallet_id);
-    fn balance_totals(wallet_id: i64) -> Vec<AssetTotal> = |reader| reader.balance_totals(wallet_id);
+    fn balance_totals(wallet_id: i64) -> BTreeMap<AssetId, Amount> =
+        |reader| reader.balance_totals(wallet_id);
 
     fn list_txs(filter: TxFilter) -> TxPage = |reader| reader.list_txs(filter);
-    fn list_tx_groups(filter: TxGroupFilter) -> TxGroupPage = |reader| reader.list_tx_groups(filter);
+    fn list_tx_groups(filter: TxGroupFilter) -> TxGroupPage =
+        |reader| reader.list_tx_groups(filter);
 
     fn load_scans(scopes: Vec<CursorScope>, streams: Vec<ScanStream>) -> Vec<ScanAdvance> =
         |reader| reader.load_scans(&scopes, &streams);
@@ -103,7 +89,7 @@ forward! { read =>
 }
 
 forward! { transact =>
-    fn create_wallet(new: NewWallet) -> WalletRow = |writer| writer.create_wallet(&new);
+    fn insert_wallet(new: NewWallet) -> WalletRow = |writer| writer.insert_wallet(&new);
     fn update_wallet(wallet_id: i64, name: String, color: WalletColor) -> WalletRow =
         |writer| writer.update_wallet(wallet_id, &name, &color);
     fn delete_wallet(wallet_id: i64) -> () = |writer| writer.delete_wallet(wallet_id);
@@ -123,7 +109,11 @@ forward! { transact =>
 
     fn reserve(scope: CursorScope, slot: ReservationSlot, payload: CursorBytes) -> () =
         |writer| writer.reserve(scope, slot, &payload);
-    fn forget_reconstructible_scans(address_ids: Vec<i64>) -> () = |writer| writer.forget_reconstructible_scans(&address_ids);
+    fn reserve_all(reservations: Vec<HeldReservation>) -> () = |writer| {
+        reservations.iter().try_for_each(|row| writer.reserve(row.scope, row.slot, &row.payload))
+    };
+    fn forget_reconstructible_scans(address_ids: Vec<i64>) -> () =
+        |writer| writer.forget_reconstructible_scans(&address_ids);
 
     fn add_endpoint(chain: ChainId, url: String, display: String) -> () =
         |writer| writer.add_endpoint(chain, &url, &display);
@@ -131,7 +121,8 @@ forward! { transact =>
         |writer| writer.set_endpoint_enabled(chain, &url, is_enabled);
     fn set_endpoint_pinned(chain: ChainId, url: String, is_pinned: bool) -> () =
         |writer| writer.set_endpoint_pinned(chain, &url, is_pinned);
-    fn delete_endpoint(chain: ChainId, url: String) -> () = |writer| writer.delete_endpoint(chain, &url);
+    fn delete_endpoint(chain: ChainId, url: String) -> () =
+        |writer| writer.delete_endpoint(chain, &url);
 
     fn put_pin(row: PinRow) -> () = |writer| writer.put_pin(&row);
 
@@ -173,6 +164,18 @@ impl Store {
             db::write(&mut writer, |connection| work(&Writer { connection, now_unix_secs }))
         })
         .await
+    }
+
+    /// One transaction for the whole set, because this runs on exit and `synchronous = FULL`
+    /// costs an fsync per transaction.
+    pub async fn put_endpoint_health(
+        &self,
+        records: Vec<EndpointHealthRecord>,
+    ) -> Result<(), StoreError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.transact(move |writer| writer.put_endpoint_health(&records)).await
     }
 
     /// Waits for the writer, so a replacement adapter sees reservations whose callers were
@@ -240,7 +243,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_scope_creates_a_wallet_and_its_first_address_under_one_timestamp() {
+    async fn one_transaction_creates_a_wallet_and_its_first_address_under_one_timestamp() {
         let clock = Arc::new(FakeClock::default());
         let (_scratch, store) = opened(&clock).await;
         let now = clock.now_secs().unwrap();
@@ -248,7 +251,7 @@ mod tests {
         let ticking = Arc::clone(&clock);
         let (wallet, address) = store
             .transact(move |writer| {
-                let wallet = writer.create_wallet(&new_wallet("first run"))?;
+                let wallet = writer.insert_wallet(&new_wallet("first run"))?;
                 ticking.advance(Duration::from_secs(60));
                 let address = writer.insert_address(&NewAddress {
                     wallet_id: wallet.id,
@@ -268,7 +271,7 @@ mod tests {
         let address_created_at: i64 = store
             .read(move |reader| {
                 let sql = "SELECT created_at FROM addresses WHERE id = ?1";
-                Ok(reader.connection().query_row(sql, [address_id], |row| row.get(0))?)
+                Ok(reader.connection.query_row(sql, [address_id], |row| row.get(0))?)
             })
             .await
             .unwrap();
@@ -282,16 +285,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_scope_leaves_nothing_behind() {
+    async fn a_failed_transaction_leaves_nothing_behind() {
         let (_scratch, store) = opened(&Arc::new(FakeClock::default())).await;
 
         let outcome: Result<(), StoreError> = store
             .transact(|writer| {
-                let wallet = writer.create_wallet(&new_wallet("half")).unwrap();
+                let wallet = writer.insert_wallet(&new_wallet("half")).unwrap();
                 writer
                     .set_chain_state(wallet.id, ChainId::Bsc, ChainStatePatch::default())
                     .unwrap();
-                Err(StoreError::Internal { context: "the scope failed" })
+                Err(StoreError::Internal { context: "the transaction failed" })
             })
             .await;
         assert!(matches!(outcome, Err(StoreError::Internal { .. })), "{outcome:?}");

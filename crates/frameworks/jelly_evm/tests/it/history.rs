@@ -178,7 +178,7 @@ async fn a_history_service_that_fails_leaves_the_balances_standing() {
         events.iter().filter(|event| matches!(event, WalletEvent::BalanceChanged(_))).count();
     assert_eq!(balances, SHEET_ENTRIES);
     assert!(!events.iter().any(|event| matches!(event, WalletEvent::TxDetected(_))));
-    assert!(progress.synced_height().is_none(), "history nobody read is not synced");
+    assert!(progress.synced_height.is_none(), "history nobody read is not synced");
 }
 
 #[tokio::test]
@@ -327,7 +327,7 @@ impl HistoryApi for Indexer {
             .filter(|row| row.block_number >= start_block && row.block_number <= head)
             .cloned()
             .collect();
-        Ok(HistoryPage::of(rows, false))
+        Ok(HistoryPage::complete(rows))
     }
 
     async fn tokens(
@@ -335,7 +335,7 @@ impl HistoryApi for Indexer {
         _address: Address,
         _start_block: u64,
     ) -> Result<HistoryPage<TokenRow>, EvmError> {
-        Ok(HistoryPage::of(Vec::new(), false))
+        Ok(HistoryPage::complete(Vec::new()))
     }
 
     async fn internal(
@@ -343,7 +343,7 @@ impl HistoryApi for Indexer {
         _address: Address,
         _start_block: u64,
     ) -> Result<HistoryPage<InternalRow>, EvmError> {
-        Ok(HistoryPage::of(Vec::new(), false))
+        Ok(HistoryPage::complete(Vec::new()))
     }
 }
 

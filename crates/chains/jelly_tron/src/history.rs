@@ -16,7 +16,7 @@ use crate::address;
 use crate::config::{CHAIN, TRX};
 use crate::pending::millis_to_secs;
 use crate::raw::Contract;
-use crate::shape::ContractResult;
+use crate::rpc::ContractResult;
 use crate::token::token_at;
 
 const TARGET: &str = "jelly::tron::history";
@@ -272,9 +272,9 @@ impl Recorded for NativeRow {
 
 #[derive(Debug, Default)]
 struct Moved {
-    received: u128,
-    sent: u128,
-    to_self: u128,
+    received_sun: u128,
+    sent_sun: u128,
+    to_self_sun: u128,
     sender: Option<String>,
     recipient: Option<String>,
     is_involved: bool,
@@ -289,18 +289,18 @@ impl Moved {
         sun: u128,
     ) -> Option<()> {
         let total = match (from.as_deref() == Some(watched), to.as_deref() == Some(watched)) {
-            (true, true) => &mut self.to_self,
+            (true, true) => &mut self.to_self_sun,
             (true, false) => {
                 if self.recipient.is_none() {
                     self.recipient = to;
                 }
-                &mut self.sent
+                &mut self.sent_sun
             }
             (false, true) => {
                 if self.sender.is_none() {
                     self.sender = from;
                 }
-                &mut self.received
+                &mut self.received_sun
             }
             (false, false) => return Some(()),
         };
@@ -313,16 +313,17 @@ impl Moved {
         if !self.is_involved {
             return None;
         }
-        match (self.received.cmp(&self.sent), self.sender.as_ref(), self.recipient.as_ref()) {
+        match (self.received_sun.cmp(&self.sent_sun), self.sender.as_ref(), self.recipient.as_ref())
+        {
             (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => {
-                Some((TxDirection::Incoming, self.received - self.sent, sender.cloned()))
+                Some((TxDirection::Incoming, self.received_sun - self.sent_sun, sender.cloned()))
             }
             (Ordering::Less, _, recipient) | (Ordering::Equal, None, recipient @ Some(_)) => {
-                Some((TxDirection::Outgoing, self.sent - self.received, recipient.cloned()))
+                Some((TxDirection::Outgoing, self.sent_sun - self.received_sun, recipient.cloned()))
             }
             (Ordering::Equal, _, _) => Some((
                 TxDirection::SelfTransfer,
-                self.sent.checked_add(self.to_self)?,
+                self.sent_sun.checked_add(self.to_self_sun)?,
                 Some(watched.to_owned()),
             )),
         }

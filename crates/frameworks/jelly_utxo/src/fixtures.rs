@@ -13,14 +13,10 @@ use crate::preview::PreviewQuote;
 use crate::select::{LeftOut, Selection, SelectionRequest, select_coins};
 use crate::sign::sign_tx;
 use crate::test_util::{
-    BITCOIN, BITCOIN_CASH, LITECOIN, TestKey, fixture_txid, test_key, tx_paying, tx_spending,
+    BITCOIN, BITCOIN_CASH, LITECOIN, TIP, TestKey, fixture_txid, test_key, tx_paying, tx_spending,
+    units,
 };
-use crate::utxo::{Origin, Utxo, units};
-
-pub(crate) const TIP: u32 = 800_000;
-
-/// Below [`TIP`] by more than the confirmation watch depth.
-pub(crate) const MINED_AT: u32 = 799_900;
+use crate::utxo::{Origin, Utxo};
 
 pub(crate) const FUNDED_SAT: u64 = 200_000;
 pub(crate) const RECEIVED_SAT: u64 = 190_000;
@@ -35,10 +31,6 @@ pub(crate) const FLOOR_QUOTE: PreviewQuote = PreviewQuote {
     evicted: 0,
     left_out: LeftOut { unconfirmed: Amount::ZERO, overflow_count: 0, overflow: Amount::ZERO },
 };
-
-pub(crate) const fn kwu(value: u64) -> FeeRate {
-    FeeRate::from_sat_per_kwu(value)
-}
 
 fn utxo(key: &TestKey, seed: u8, value: u64, height: Option<u32>, origin: Origin) -> Utxo {
     Utxo::new(

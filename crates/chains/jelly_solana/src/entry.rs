@@ -3,9 +3,10 @@ use jelly_core::{
     ImportedKey, KeyError, KeyKind, KeyMaterial, ScriptKind, SecretText, Transport, payment_uri,
 };
 use jelly_keypair::Ed25519Key;
+use solana_pubkey::Pubkey;
 use zeroize::Zeroizing;
 
-use crate::address::{self, CODEC};
+use crate::address::CODEC;
 use crate::config::CHAIN;
 use crate::keypair::{self, KeyFormat};
 
@@ -80,7 +81,7 @@ impl ChainEntry for SolanaEntry {
         if key.kind() != KeyKind::Ed25519Seed {
             return Err(KeyError::WrongKeyKind { chain: CHAIN });
         }
-        Ok(address::encode(&Ed25519Key::from_key_material(key)?.public_bytes()))
+        Ok(Pubkey::from(Ed25519Key::try_from(key)?.public_bytes()).to_string())
     }
 
     fn recognize_key(&self, input: &str) -> Option<&'static str> {

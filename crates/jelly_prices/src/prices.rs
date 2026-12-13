@@ -1,0 +1,132 @@
+use std::pin::Pin;
+use std::sync::Arc;
+
+use jelly_core::{AssetId, Clock, FiatCurrency};
+use tokio::sync::watch;
+
+use crate::book::{PriceBook, PriceSnapshot};
+use crate::candle::CandleInterval;
+use crate::chart::{PriceChart, PriceCharts};
+use crate::config::PriceFeedConfig;
+use crate::feed::PriceFeed;
+use crate::fetch::Fetch;
+use crate::history::{PriceHistory, PriceHistoryFeed};
+
+const TARGET: &str = "jelly::prices";
+
+type PriceLoop = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The loops `new` returns end once this drops.
+#[derive(Debug)]
+pub struct Prices {
+    quotes: PriceFeed,
+    history: PriceHistoryFeed,
+    charts: PriceCharts,
+    switch: watch::Sender<bool>,
+}
+
+impl Prices {
+    pub fn new(
+        config: &PriceFeedConfig,
+        currency: FiatCurrency,
+        is_enabled: bool,
+        fetch: Arc<dyn Fetch>,
+        clock: Arc<dyn Clock>,
+    ) -> (Self, [PriceLoop; 2]) {
+        let (history, history_loader) =
+            PriceHistoryFeed::new(config, Arc::clone(&fetch), Arc::clone(&clock));
+        let charts = PriceCharts::new(config, Arc::clone(&fetch), Arc::clone(&clock));
+        let (quotes, poller) = PriceFeed::new(config, currency, fetch, clock);
+        let (switch, enabled) = watch::channel(is_enabled);
+        let loops: [PriceLoop; 2] =
+            [Box::pin(history_loader.run(enabled.clone())), Box::pin(poller.run(enabled))];
+        (Self { quotes, history, charts, switch }, loops)
+    }
+
+    pub fn snapshot(&self) -> PriceSnapshot {
+        self.quotes.snapshot()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<PriceBook> {
+        self.quotes.subscribe()
+    }
+
+    pub fn history(&self) -> PriceHistory {
+        self.history.snapshot()
+    }
+
+    pub fn subscribe_history(&self) -> watch::Receiver<PriceHistory> {
+        self.history.subscribe()
+    }
+
+    pub async fn chart(&self, asset: AssetId, interval: CandleInterval) -> Option<PriceChart> {
+        if !*self.switch.borrow() {
+            return None;
+        }
+        match self.charts.chart(asset, interval, self.quotes.currency()).await {
+            Ok(chart) => Some(chart),
+            Err(error) => {
+                tracing::warn!(target: TARGET, %error, "a price chart wasn't loaded");
+                None
+            }
+        }
+    }
+
+    pub fn set_enabled(&self, is_enabled: bool) {
+        self.switch.send_replace(is_enabled);
+    }
+
+    pub fn set_currency(&self, currency: FiatCurrency) {
+        self.quotes.set_currency(currency);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use jelly_core::{ChainId, test_util::FakeClock};
+
+    use super::*;
+    use crate::candle::CandleRequest;
+    use crate::error::PriceError;
+    use crate::quote::QuoteRequest;
+
+    const BTC: AssetId = AssetId::Native(ChainId::Bitcoin);
+
+    #[derive(Debug, Default)]
+    struct RefusingFetch {
+        candle_requests: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Fetch for RefusingFetch {
+        async fn fetch_quotes(&self, _request: &QuoteRequest) -> Result<String, PriceError> {
+            Err(PriceError::Refused)
+        }
+
+        async fn fetch_candles(&self, _request: &CandleRequest) -> Result<String, PriceError> {
+            self.candle_requests.fetch_add(1, Ordering::SeqCst);
+            Err(PriceError::Refused)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chart_is_fetched_only_while_the_feed_is_on() {
+        let fetch = Arc::new(RefusingFetch::default());
+        let (prices, _loops) = Prices::new(
+            &PriceFeedConfig::default(),
+            FiatCurrency::Usd,
+            false,
+            Arc::<RefusingFetch>::clone(&fetch),
+            Arc::new(FakeClock::default()),
+        );
+        assert!(prices.chart(BTC, CandleInterval::Day).await.is_none());
+        assert_eq!(fetch.candle_requests.load(Ordering::SeqCst), 0, "fetched while off");
+
+        prices.set_enabled(true);
+        assert!(prices.chart(BTC, CandleInterval::Day).await.is_none(), "a refusal is no chart");
+        assert_eq!(fetch.candle_requests.load(Ordering::SeqCst), 1);
+    }
+}

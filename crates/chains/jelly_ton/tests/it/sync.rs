@@ -3,15 +3,15 @@ use std::time::Duration;
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, ScanStream, ScriptKind, TokenId, TxDirection, TxRecord, WalletEvent,
-    test_util::FakeEventSink,
+    test_util::{FakeEventSink, assert_refused},
 };
 use jelly_ton::Method;
 use serde_json::{Value, json};
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    Node, SECRET, USDT_OWNER, USDT_SECRET, USDT_WALLET, ZERO_HASH, assert_refused, history_watched,
-    watched, watched_as,
+    Node, SECRET, USDT_OWNER, USDT_SECRET, USDT_WALLET, ZERO_HASH, history_watched, watched,
+    watched_as,
 };
 
 fn usdt_balances(events: &FakeEventSink) -> Vec<u128> {
@@ -39,7 +39,7 @@ async fn an_account_without_history_syncs_its_balances_and_reads_no_history() {
     let progress =
         adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     assert!(progress.is_complete());
-    assert_eq!(progress.tip_height(), Some(100));
+    assert_eq!(progress.tip_height, Some(100));
     let drained = events.drain();
     assert!(drained.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(balance) if balance.balance.base_units() == 5_000_000_000)));
     for token in [TokenId::EnaJetton, TokenId::UsdtJetton, TokenId::XautJetton] {
@@ -79,7 +79,7 @@ async fn jetton_wallets_are_resolved_once_and_read_only_when_they_change() {
 }
 
 #[tokio::test]
-async fn a_failed_jetton_lookup_holds_back_only_its_addresss_history() {
+async fn a_failed_jetton_lookup_holds_back_only_the_history_of_its_address() {
     let node = Node::new();
     let xaut = node.state.lock().jettons.remove(1);
     assert_eq!(xaut.token, TokenId::XautJetton);

@@ -31,10 +31,10 @@ pub enum VaultError {
     KeychainUnavailable,
 
     #[error("the platform credential store refused the operation")]
-    Keychain(#[source] keyring::Error),
+    Keychain(#[from] keyring::Error),
 
     #[error("the vault file isn't readable as a vault")]
-    Malformed(#[source] serde_json::Error),
+    Malformed(#[from] serde_json::Error),
 
     #[error("the vault file is corrupt or has been tampered with: {reason}")]
     Corrupt { reason: &'static str },

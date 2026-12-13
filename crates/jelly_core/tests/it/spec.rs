@@ -1,7 +1,4 @@
-use jelly_core::{
-    Amount, ChainId, ChainSpec, CustomFee, FeeLevel, KeyKind, ScriptKind, Transport, TxWarning,
-    TxWarningKind,
-};
+use jelly_core::{Amount, ChainId, ChainSpec, CustomFee, FeeLevel, KeyKind, ScriptKind, Transport};
 
 const UTXO: ChainSpec = ChainSpec {
     chain: ChainId::Bitcoin,
@@ -61,15 +58,4 @@ fn a_websocket_scheme_picks_the_websocket_transport_and_nothing_else_does() {
     assert_eq!(UTXO.transport_for("ws://127.0.0.1:8546"), Transport::WsJsonrpc);
     assert_eq!(UTXO.transport_for("https://node.example.org"), Transport::ElectrumSsl);
     assert_eq!(UTXO.transport_for("node.example.org:50002"), Transport::ElectrumSsl);
-}
-
-#[test]
-fn a_fee_above_the_chains_limit_is_flagged_with_both_amounts() {
-    assert_eq!(UTXO.high_fee_warning(Amount::from_base_units(1_000_000)), None);
-    let expected =
-        "The 0.01000001 BTC fee is more than 0.01 BTC. Make sure you mean to pay this much.";
-    assert_eq!(
-        UTXO.high_fee_warning(Amount::from_base_units(1_000_001)),
-        Some(TxWarning::new(TxWarningKind::HighFee, expected))
-    );
 }

@@ -127,7 +127,7 @@ async fn a_late_batch_for_a_deleted_address_never_lands_on_a_later_address() {
 }
 
 #[tokio::test]
-async fn a_failed_scope_rolls_back_a_batch_applied_inside_it() {
+async fn a_failed_transaction_rolls_back_a_batch_applied_inside_it() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "crash").await;
     let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qcrash").await;

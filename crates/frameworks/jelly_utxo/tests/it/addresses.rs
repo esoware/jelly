@@ -165,7 +165,7 @@ async fn the_form_litecoin_will_not_pay_is_refused_by_name() {
                 .err()
                 .ok_or_else(|| format!("{spelling} was accepted but {note}"))
                 .unwrap();
-            assert!(matches!(error, ChainError::InvalidInput(..)), "{error}");
+            assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
             assert!(error.to_string().contains("MWEB"), "{error}");
         }
     }
@@ -278,7 +278,7 @@ async fn a_watch_set_row_that_does_not_resolve_fails_the_whole_set() {
             .watch(&[watched(&other, 8, foreign.address())])
             .await
             .expect_err("another chain is refused");
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{chain}: {error}");
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{chain}: {error}");
 
         for row in &rows(&address_vectors(&params), "/invalid") {
             let address = text(row, "address");
@@ -310,7 +310,7 @@ async fn an_address_litecoin_refuses_by_name_cannot_be_watched_either() {
     let file = address_vectors(&LITECOIN);
     let mweb = text(&rows(&file, "/refused")[0], "address");
     let error = harness.watch(&[watched(&LITECOIN, 10, &mweb)]).await.expect_err("mweb is refused");
-    assert!(matches!(error, ChainError::InvalidInput(..)), "{error}");
+    assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
     assert!(
         harness.watch(&[watched(&LITECOIN, 10, &mweb.to_uppercase())]).await.is_err(),
         "bech32 permits an all-uppercase spelling"

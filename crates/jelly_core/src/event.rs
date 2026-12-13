@@ -10,35 +10,12 @@ use crate::txid::TxId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainSyncProgress {
-    chain: ChainId,
-    synced_height: Option<u64>,
-    tip_height: Option<u64>,
+    pub chain: ChainId,
+    pub synced_height: Option<u64>,
+    pub tip_height: Option<u64>,
 }
 
 impl ChainSyncProgress {
-    pub const fn new(chain: ChainId) -> Self {
-        Self { chain, synced_height: None, tip_height: None }
-    }
-
-    #[must_use]
-    pub const fn with_heights(mut self, synced: Option<u64>, tip: Option<u64>) -> Self {
-        self.synced_height = synced;
-        self.tip_height = tip;
-        self
-    }
-
-    pub const fn chain(self) -> ChainId {
-        self.chain
-    }
-
-    pub const fn synced_height(self) -> Option<u64> {
-        self.synced_height
-    }
-
-    pub const fn tip_height(self) -> Option<u64> {
-        self.tip_height
-    }
-
     #[cfg(feature = "test-util")]
     pub const fn is_complete(self) -> bool {
         matches!((self.synced_height, self.tip_height), (Some(synced), Some(tip)) if synced == tip)

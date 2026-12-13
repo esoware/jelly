@@ -10,9 +10,7 @@ use jelly_keypair::{
 use jelly_zcash::{ENTRY, SPEC};
 use zeroize::Zeroizing;
 
-use crate::common::{CHAIN, OWNER, RECIPIENT};
-
-const SECRET: &str = "2d8f68944bdbfbc0769542fba8fc2d2a3de67393334471624364c7006da2aa54";
+use crate::common::{CHAIN, OWNER, RECIPIENT, SCRIPT_HASH, SECRET};
 
 const P2PKH: Option<ScriptKind> = Some(ScriptKind::P2pkh);
 
@@ -58,11 +56,10 @@ fn transparent_p2pkh_p2sh_and_tex_have_the_right_scripts() {
     assert_eq!(hex::encode(&script), "76a9148c6f453157897ce2e6de413f329d995fe0d8f90288ac");
     assert_eq!(codec.address_of(&script).as_deref(), Some(OWNER));
     assert_eq!(codec.script_kind(OWNER), Some(ScriptKind::P2pkh));
-    let multisig = "t3RD6RFKhWSotNbPEY4Vw7Ku9QCfKkzrbBL";
-    let script = codec.script_pubkey(multisig).unwrap();
+    let script = codec.script_pubkey(SCRIPT_HASH).unwrap();
     assert_eq!(script.len(), 23);
-    assert_eq!(codec.address_of(&script).as_deref(), Some(multisig));
-    assert_eq!(codec.script_kind(multisig), None);
+    assert_eq!(codec.address_of(&script).as_deref(), Some(SCRIPT_HASH));
+    assert_eq!(codec.script_kind(SCRIPT_HASH), None);
     let tex = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
     assert_eq!(ENTRY.validate_address(tex).unwrap().value(), RECIPIENT);
     assert_eq!(ENTRY.validate_address(&tex.to_uppercase()).unwrap().value(), RECIPIENT);

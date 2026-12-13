@@ -7,7 +7,6 @@ use jelly_net::{Connect, Dialer, Endpoint, Identity, NetError, Socket};
 
 use crate::chain::ElectrumChain;
 use crate::client::ElectrumClient;
-use crate::error::ElectrumError;
 
 #[derive(Debug, Clone)]
 pub struct ElectrumConnector {
@@ -25,7 +24,7 @@ impl ElectrumConnector {
 impl Connect<ElectrumClient> for ElectrumConnector {
     async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<ElectrumClient>, NetError> {
         let sockets =
-            Box::new(TlsSockets { dialer: self.dialer.clone(), endpoint: endpoint.clone() });
+            Box::new(DialedSockets { dialer: self.dialer.clone(), endpoint: endpoint.clone() });
         let client = ElectrumClient::open(sockets, self.chain).await?;
         Ok(Arc::new(client))
     }
@@ -41,24 +40,24 @@ impl Connect<ElectrumClient> for ElectrumConnector {
 
 #[async_trait]
 pub(crate) trait SocketSource: Send + Sync + fmt::Debug {
-    fn endpoint(&self) -> &EndpointLabel;
+    fn label(&self) -> &EndpointLabel;
 
-    async fn open(&self) -> Result<Box<dyn Socket>, ElectrumError>;
+    async fn open(&self) -> Result<Box<dyn Socket>, NetError>;
 }
 
 #[derive(Debug)]
-struct TlsSockets {
+struct DialedSockets {
     dialer: Dialer,
     endpoint: Endpoint,
 }
 
 #[async_trait]
-impl SocketSource for TlsSockets {
-    fn endpoint(&self) -> &EndpointLabel {
+impl SocketSource for DialedSockets {
+    fn label(&self) -> &EndpointLabel {
         self.endpoint.label()
     }
 
-    async fn open(&self) -> Result<Box<dyn Socket>, ElectrumError> {
-        Ok(self.dialer.connect(&self.endpoint).await?)
+    async fn open(&self) -> Result<Box<dyn Socket>, NetError> {
+        self.dialer.connect(&self.endpoint).await
     }
 }

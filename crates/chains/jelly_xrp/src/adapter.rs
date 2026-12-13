@@ -75,11 +75,7 @@ impl ChainAdapter for XrpAdapter {
         let current = self.watch_set();
         let admitted: Vec<i64> = resolved
             .iter()
-            .filter(|entry| {
-                !current.iter().any(|known| {
-                    known.address_id == entry.address_id && known.address == entry.address
-                })
-            })
+            .filter(|entry| !current.contains(entry))
             .map(|entry| entry.address_id)
             .collect();
         self.states.load(&address_ids, &admitted).await?;

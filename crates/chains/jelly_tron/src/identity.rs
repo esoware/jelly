@@ -52,8 +52,9 @@ fn verdict(endpoint: &EndpointLabel, body: &str) -> Result<Identity, NetError> {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::test_util::endpoint;
+
     use super::*;
-    use crate::test_util::endpoint;
 
     #[test]
     fn only_mainnets_block_zero_is_admitted() {

@@ -4,19 +4,23 @@
 //! Algorithm names are checked though only one value is ever written, so a later version can
 //! add another.
 
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use jelly_core::random_bytes;
 use secrecy::ExposeSecret as _;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::error::VaultError;
 use crate::kdf::{ARGON2_VERSION, Argon2Params, KDF_SALT_LEN};
 use crate::keys::{
-    COMMITMENT_LEN, Derivation, HKDF_SALT_LEN, HeaderMac, KEY_LEN, MAC_LEN, NONCE_LEN,
-    SessionCipher, SessionKeys, TAG_LEN, length_prefix,
+    COMMITMENT_LEN, Derivation, HKDF_SALT_LEN, KEY_LEN, NONCE_LEN, SessionCipher, SessionKeys,
+    TAG_LEN, length_prefix,
 };
 
 const FORMAT_VERSION: u32 = 3;
+
+const MAC_LEN: usize = 32;
 
 const MAGIC: &str = "jelly-vault";
 
@@ -145,40 +149,40 @@ impl VaultFile {
     }
 
     pub(crate) fn stamp(&mut self, mac_key: &[u8; KEY_LEN]) {
-        self.header_tag = self.mac(mac_key).finish();
+        self.header_tag = self.mac(mac_key).finalize().into_bytes().into();
     }
 
+    /// `verify_slice` compares in constant time.
     pub(crate) fn verify_integrity(&self, mac_key: &[u8; KEY_LEN]) -> Result<(), VaultError> {
-        if self.mac(mac_key).verify(&self.header_tag) {
-            Ok(())
-        } else {
-            Err(VaultError::corrupt("the header integrity tag doesn't verify"))
-        }
+        self.mac(mac_key)
+            .verify_slice(&self.header_tag)
+            .map_err(|_| VaultError::corrupt("the header integrity tag doesn't verify"))
     }
 
-    fn mac(&self, mac_key: &[u8; KEY_LEN]) -> HeaderMac {
-        let mut mac = HeaderMac::new(mac_key);
+    fn mac(&self, mac_key: &[u8; KEY_LEN]) -> Hmac<Sha256> {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(mac_key).expect("HMAC takes a key of any length");
         mac.update(MAC_DOMAIN);
-        mac.update_field(self.magic.as_bytes());
+        update_field(&mut mac, self.magic.as_bytes());
         mac.update(&self.format_version.to_le_bytes());
-        mac.update_field(self.wallet_id.as_bytes());
-        mac.update_field(self.kdf.algorithm.as_bytes());
+        update_field(&mut mac, self.wallet_id.as_bytes());
+        update_field(&mut mac, self.kdf.algorithm.as_bytes());
         mac.update(&self.kdf.version.to_le_bytes());
         mac.update(&self.kdf.m_cost_kib.to_le_bytes());
         mac.update(&self.kdf.t_cost.to_le_bytes());
         mac.update(&self.kdf.p_cost.to_le_bytes());
-        mac.update_field(&self.kdf.salt);
-        mac.update_field(self.hkdf.hash.as_bytes());
-        mac.update_field(&self.hkdf.salt);
-        mac.update_field(self.aead.algorithm.as_bytes());
-        mac.update_field(&self.aead.nonce);
-        mac.update_field(&self.commitment);
-        mac.update_field(&self.ciphertext);
+        update_field(&mut mac, &self.kdf.salt);
+        update_field(&mut mac, self.hkdf.hash.as_bytes());
+        update_field(&mut mac, &self.hkdf.salt);
+        update_field(&mut mac, self.aead.algorithm.as_bytes());
+        update_field(&mut mac, &self.aead.nonce);
+        update_field(&mut mac, &self.commitment);
+        update_field(&mut mac, &self.ciphertext);
         mac
     }
 
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, VaultError> {
-        let file: Self = serde_json::from_slice(bytes).map_err(VaultError::Malformed)?;
+        let file: Self = serde_json::from_slice(bytes)?;
 
         if file.magic != MAGIC {
             return Err(VaultError::corrupt("the file magic is wrong"));
@@ -209,6 +213,11 @@ impl VaultFile {
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         serde_json::to_vec_pretty(self).expect("a vault file always serializes")
     }
+}
+
+fn update_field(mac: &mut Hmac<Sha256>, bytes: &[u8]) {
+    mac.update(&length_prefix(bytes.len()));
+    mac.update(bytes);
 }
 
 fn associated_data(wallet_id: &str) -> Vec<u8> {
@@ -322,6 +331,27 @@ mod tests {
             sample().verify_integrity(&[0x8b; KEY_LEN]),
             Err(VaultError::Corrupt { .. })
         ));
+    }
+
+    #[test]
+    fn a_tagged_field_is_its_u64_le_length_then_its_bytes() {
+        let mut framed = Hmac::<Sha256>::new_from_slice(&MAC_KEY).unwrap();
+        update_field(&mut framed, b"field");
+        let mut reference = Hmac::<Sha256>::new_from_slice(&MAC_KEY).unwrap();
+        reference.update(&5u64.to_le_bytes());
+        reference.update(b"field");
+        assert_eq!(framed.finalize().into_bytes(), reference.finalize().into_bytes());
+    }
+
+    #[test]
+    fn adjacent_tagged_fields_cannot_be_confused() {
+        let render = |left: &[u8], right: &[u8]| {
+            let mut mac = Hmac::<Sha256>::new_from_slice(&MAC_KEY).unwrap();
+            update_field(&mut mac, left);
+            update_field(&mut mac, right);
+            mac.finalize().into_bytes()
+        };
+        assert_ne!(render(b"ab", b"c"), render(b"a", b"bc"));
     }
 
     #[test]

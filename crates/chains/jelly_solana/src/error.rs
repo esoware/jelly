@@ -393,8 +393,9 @@ impl From<SolanaError> for NetError {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::test_util::endpoint;
+
     use super::*;
-    use crate::test_util::endpoint;
 
     fn rpc(code: i64, message: &str) -> NetError {
         NetError::Rpc { endpoint: endpoint(), code, message: message.to_owned() }
@@ -419,7 +420,7 @@ mod tests {
     fn a_failure_reaches_the_engine_in_the_class_that_describes_it() {
         assert!(matches!(
             ChainError::from(SolanaError::PayerNotWatched),
-            ChainError::InvalidInput(..)
+            ChainError::InvalidInput { .. }
         ));
         assert!(matches!(ChainError::from(unreadable(Method::GetSlot, 1, 1)), ChainError::Rpc(_)));
         assert!(matches!(

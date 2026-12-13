@@ -143,8 +143,13 @@ impl WalletEngine {
         )
         .await?;
 
-        let session =
-            Session::new(row.id, vault, keys, self.inner.clock.as_ref(), self.inner.table);
+        let session = Arc::new(Session::new(
+            row.id,
+            vault,
+            keys,
+            self.inner.clock.as_ref(),
+            self.inner.table,
+        ));
         // Checked before the session is installed, so a wrong passphrase never opens
         // anything.
         self.verify_passphrase(&session).await?;
@@ -227,7 +232,7 @@ impl WalletEngine {
     async fn allocate_wallet(&self, new: &NewWallet) -> Result<WalletRow, CoreError> {
         let mut skipped: Vec<i64> = Vec::new();
         let outcome = loop {
-            let row = match self.inner.store.create_wallet(new.clone()).await {
+            let row = match self.inner.store.insert_wallet(new.clone()).await {
                 Ok(row) => row,
                 Err(error) => break Err(CoreError::from(error)),
             };
@@ -313,7 +318,7 @@ impl WalletEngine {
         };
         let session =
             Session::new(wallet_id, vault, keys, self.inner.clock.as_ref(), self.inner.table);
-        self.install_session(session, &record);
+        self.install_session(Arc::new(session), &record);
         self.publish_adapters().await;
         Ok(record)
     }
@@ -332,19 +337,23 @@ impl WalletEngine {
 
     /// A wrong passphrase opens a different wallet, so the seed is checked against the
     /// first derived address, or against the verifier stored at creation if there's none.
-    async fn verify_passphrase(&self, session: &Session) -> Result<(), CoreError> {
+    async fn verify_passphrase(&self, session: &Arc<Session>) -> Result<(), CoreError> {
         let rows = self.inner.store.list_addresses(session.wallet_id(), None).await?;
-        let derived = rows.iter().find(|row| matches!(row.source, KeySource::Derived { .. }));
-        if let Some(row) = derived {
-            let expected = derive::expected_address(session, row)?;
-            return if expected == row.address { Ok(()) } else { Err(CoreError::WrongPassphrase) };
-        }
-        let stored =
-            session.vault_read(|vault| Ok(vault.read_first(BlobKind::PassphraseVerifier)))?;
-        let Some(stored) = stored else {
-            return Ok(());
+        let derived = rows.into_iter().find(|row| matches!(row.source, KeySource::Derived { .. }));
+        let is_match = if let Some(row) = derived {
+            session
+                .derive(move |session| {
+                    Ok::<_, CoreError>(derive::expected_address(session, &row)? == row.address)
+                })
+                .await?
+        } else {
+            let stored =
+                session.vault_read(|vault| Ok(vault.read_first(BlobKind::PassphraseVerifier)))?;
+            let Some(stored) = stored else {
+                return Ok(());
+            };
+            stored.with_bytes(|tag| seed::is_verifier_match(session.seed(), tag))
         };
-        let is_match = stored.with_bytes(|tag| seed::is_verifier_match(session.seed(), tag));
         if is_match { Ok(()) } else { Err(CoreError::WrongPassphrase) }
     }
 

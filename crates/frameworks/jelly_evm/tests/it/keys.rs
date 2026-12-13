@@ -116,12 +116,17 @@ fn a_hex_key_outside_the_curve_order_is_refused() {
 #[test]
 fn a_script_type_or_another_curve_has_no_evm_address() {
     let secret = &vectors().raw[0].secret;
-    let imported = BSC.import_key(secret, None).unwrap();
-    let bsc = BSC.spec().chain;
-    assert!(matches!(
-        BSC.address(&imported.material, Some(ScriptKind::P2wpkh)),
-        Err(KeyError::ScriptNotApplicable { chain }) if chain == bsc
-    ));
+    for entry in ENTRIES {
+        let imported = entry.import_key(secret, None).unwrap();
+        let network = entry.spec().chain;
+        assert!(
+            matches!(
+                entry.address(&imported.material, Some(ScriptKind::P2wpkh)),
+                Err(KeyError::ScriptNotApplicable { chain }) if chain == network
+            ),
+            "{network}"
+        );
+    }
     let ed25519 = key_material(KeyKind::Ed25519Seed, 0x46);
     let ethereum = ETHEREUM.spec().chain;
     assert!(matches!(

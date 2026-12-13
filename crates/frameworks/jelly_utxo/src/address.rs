@@ -1,11 +1,9 @@
 use bitcoin::bech32::primitives::decode::SegwitHrpstringError;
 use bitcoin::bech32::{Fe32, Hrp, segwit};
-use bitcoin::{CompressedPublicKey, Script, ScriptBuf, WitnessProgram, WitnessVersion};
+use bitcoin::{Script, ScriptBuf, WitnessProgram, WitnessVersion};
 use jelly_core::{Address, AddressCodec, AddressError, ChainId, ScriptKind};
-use jelly_keypair::verification_context;
 
 use crate::legacy::{Base58Versions, Legacy};
-use crate::script::UtxoScript;
 
 /// Above the longest base58 encoding of a 21-byte payload and its checksum.
 const MAX_LEGACY_CHARS: usize = 50;
@@ -156,18 +154,6 @@ fn segwit_error(chain: ChainId, hrp: &str, value: &str) -> Option<AddressError> 
         | SegwitHrpstringError::Checksum(_)
         | _ => AddressError::Checksum { chain },
     })
-}
-
-/// P2TR is the BIP-86 key-path-only output, tweaked with no script tree.
-pub(crate) fn key_script(script: UtxoScript, pubkey: &CompressedPublicKey) -> ScriptBuf {
-    match script {
-        UtxoScript::P2tr => ScriptBuf::new_p2tr(verification_context(), (*pubkey).into(), None),
-        UtxoScript::P2wpkh => ScriptBuf::new_p2wpkh(&pubkey.wpubkey_hash()),
-        UtxoScript::P2shP2wpkh => {
-            ScriptBuf::new_p2sh(&ScriptBuf::new_p2wpkh(&pubkey.wpubkey_hash()).script_hash())
-        }
-        UtxoScript::P2pkh => ScriptBuf::new_p2pkh(&pubkey.pubkey_hash()),
-    }
 }
 
 #[cfg(test)]

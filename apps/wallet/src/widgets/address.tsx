@@ -2,10 +2,10 @@ import type { AddressRecord } from "@/ipc/bindings.gen.ts"
 import { copyToClipboard } from "@/ipc/client.ts"
 import { appendClassName } from "@/lib/class-name.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { notify } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { MiddleTruncate } from "@/ui/middle-truncate.tsx"
+import { notify } from "@/ui/toast.tsx"
 
 interface AddressOptionProps {
     row: AddressRecord

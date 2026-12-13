@@ -11,13 +11,13 @@ use jelly_core::{
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::{
     UtxoParams,
-    test_util::{test_key, tx_paying, tx_spending},
+    test_util::{BLOCK_UNIX_SECONDS, MINED_AT, TIP, test_key, tx_paying, tx_spending, units},
 };
 
 use crate::common::{
-    BITCOIN, BITCOIN_CASH, BLOCK_UNIX_SECONDS, CHAINS, CHANGE_VOUT, DOGECOIN, Harness, LITECOIN,
-    Ledger, MINED_AT, RECIPIENT_VOUT, Setup, TIP, Wallet, coinbase_paying, drain, kind_of, payload,
-    quoted, sats, synced, watched,
+    BITCOIN, BITCOIN_CASH, CHAINS, CHANGE_VOUT, DOGECOIN, Harness, LITECOIN, Ledger,
+    RECIPIENT_VOUT, Setup, Wallet, coinbase_paying, drain, kind_of, payload, quoted, synced,
+    watched,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -35,7 +35,7 @@ async fn every_spendable_script_kind_builds_a_transaction_with_change() {
                 .unwrap();
 
             assert_eq!(unsigned.chain(), params.chain);
-            assert_eq!(unsigned.preview.amount, sats(PAYMENT_SAT));
+            assert_eq!(unsigned.preview.amount, units(PAYMENT_SAT));
             assert_eq!(unsigned.preview.from, [wallet.ours.address()]);
             assert_eq!(unsigned.preview.to, wallet.theirs.address());
 
@@ -80,7 +80,7 @@ async fn a_send_max_drains_the_address_and_leaves_no_change() {
         assert_eq!(payload.input_kinds.len(), 2, "everything spendable leaves the address");
         assert_eq!(
             unsigned.preview.amount.checked_add(unsigned.preview.fee),
-            Some(sats(wallet.total()))
+            Some(units(wallet.total()))
         );
     }
 }
@@ -88,12 +88,12 @@ async fn a_send_max_drains_the_address_and_leaves_no_change() {
 #[tokio::test]
 async fn change_below_the_chains_own_dust_threshold_goes_to_the_miner() {
     let p2wpkh = test_key(&BITCOIN, ScriptKind::P2wpkh, 1).script_pubkey();
-    assert!(BITCOIN.dust_threshold(&p2wpkh) < sats(1_000));
-    assert!(LITECOIN.dust_threshold(&p2wpkh) > sats(1_000));
+    assert!(BITCOIN.dust_threshold(&p2wpkh) < units(1_000));
+    assert!(LITECOIN.dust_threshold(&p2wpkh) > units(1_000));
     for (params, leftover) in [(BITCOIN, 100), (LITECOIN, 1_000)] {
         let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[200_000]).await;
         let dust = params.dust_threshold(&wallet.ours.script_pubkey());
-        assert!(sats(leftover) < dust, "{}", params.chain);
+        assert!(units(leftover) < dust, "{}", params.chain);
 
         let probe = harness
             .adapter
@@ -101,7 +101,7 @@ async fn change_below_the_chains_own_dust_threshold_goes_to_the_miner() {
             .await
             .unwrap();
         let change = payload(&probe).tx.output[CHANGE_VOUT as usize].value.to_sat();
-        assert!(sats(change) > dust);
+        assert!(units(change) > dust);
         harness
             .adapter
             .pending_tracker()
@@ -147,7 +147,7 @@ async fn an_output_below_the_chains_own_dust_threshold_is_refused() {
     ] {
         let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
         let dust = params.dust_threshold(&wallet.theirs.script_pubkey());
-        assert_eq!(dust, sats(expected), "{}", params.chain);
+        assert_eq!(dust, units(expected), "{}", params.chain);
         for value in [100, expected - 1] {
             let error = harness
                 .adapter
@@ -208,7 +208,7 @@ async fn a_fee_rate_that_does_not_parse_is_refused_in_the_chains_own_unit() {
             .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "fast"))
             .await
             .expect_err("a rate that is not a number is refused");
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{error}");
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
         assert_eq!(error.to_string(), copy);
     }
 }
@@ -225,8 +225,8 @@ async fn a_payment_the_address_cannot_cover_is_refused_with_the_shortfall() {
         let ChainError::InsufficientFunds { needed, available, .. } = error else {
             panic!("{error} is not a shortfall");
         };
-        assert_eq!(available, sats(50_000), "{}", params.chain);
-        assert!(needed > sats(500_000), "{needed} covers the payment and a fee");
+        assert_eq!(available, units(50_000), "{}", params.chain);
+        assert!(needed > units(500_000), "{needed} covers the payment and a fee");
     }
 }
 
@@ -309,7 +309,7 @@ async fn an_immature_coinbase_output_is_never_selected() {
             harness.drain().iter().any(|event| matches!(
                 *event,
                 WalletEvent::BalanceChanged(ref update)
-                    if update.address_id == 7 && update.balance == sats(FUNDING_SAT)
+                    if update.address_id == 7 && update.balance == units(FUNDING_SAT)
             )),
             "{}: the sync counted the immature coinbase",
             params.chain
@@ -383,7 +383,7 @@ async fn an_immature_litecoin_pegout_output_is_never_selected() {
         harness.drain().iter().any(|event| matches!(
             *event,
             WalletEvent::BalanceChanged(ref update)
-                if update.address_id == 7 && update.balance == sats(FUNDING_SAT)
+                if update.address_id == 7 && update.balance == units(FUNDING_SAT)
         )),
         "the sync counted the immature pegout"
     );

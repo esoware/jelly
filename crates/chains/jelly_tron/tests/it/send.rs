@@ -164,7 +164,7 @@ async fn an_amount_of_zero_is_refused_whichever_asset_it_is() {
     for asset in [TRX, USDT_ASSET] {
         let error =
             harness.adapter.build_tx(&request(asset, RECIPIENT, 0)).await.expect_err("zero");
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{error:?}");
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{error:?}");
     }
 }
 
@@ -283,7 +283,7 @@ async fn a_trx_transfer_to_the_sending_address_is_refused_before_anything_is_sig
         .await
         .map(|unsigned| (unsigned.preview.to, unsigned.preview.fee));
     assert!(
-        matches!(built, Err(ChainError::InvalidInput(..))),
+        matches!(built, Err(ChainError::InvalidInput { .. })),
         "a TRX transfer from {OWNER} to itself is refused as invalid input before anything is \
          signed, because the network always refuses it: {built:?}"
     );

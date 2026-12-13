@@ -3,7 +3,6 @@ use std::mem;
 
 use jelly_core::{Amount, TxDetection, TxDirection, TxId, TxOutcome, TxRecord};
 use monero_interface::ScannableBlock;
-use monero_wallet::WalletOutput;
 use monero_wallet::transaction::{Pruned, Transaction};
 
 use crate::params::{ASSET, CHAIN};
@@ -17,7 +16,7 @@ const TARGET: &str = "jelly::monero::record";
 pub(crate) struct Scanned {
     pub block: BlockRef,
     pub timestamp_secs: u64,
-    pub outputs: Vec<(WalletOutput, [u8; 32])>,
+    pub outputs: Vec<OwnedOutput>,
     pub spends: Vec<SpendingTx>,
 }
 
@@ -67,21 +66,21 @@ struct Receipts {
 
 fn record_receipts(state: &mut ScanState, block: &mut Scanned) -> Receipts {
     let mut receipts = Receipts::default();
-    for (output, key_image) in mem::take(&mut block.outputs) {
-        let amount = output.commitment().amount;
-        let txid = output.transaction();
-        let owned =
-            OwnedOutput::new(output, block.block.height, block.timestamp_secs, key_image, None);
+    for owned in mem::take(&mut block.outputs) {
+        let amount = owned.amount();
+        let txid = owned.output().transaction();
         let subaddress = owned.subaddress();
         let received_key = (txid, subaddress.major);
         match state.record_output(owned) {
             Recorded::Fresh => {
-                add_to_total(&mut receipts.received_by_txid_and_account, received_key, amount);
+                *receipts.received_by_txid_and_account.entry(received_key).or_default() +=
+                    u128::from(amount);
                 *receipts.payments.entry((txid, subaddress)).or_default() += u128::from(amount);
             }
             // A rescanned block. A spend in it still nets against this output.
             Recorded::Again => {
-                add_to_total(&mut receipts.received_by_txid_and_account, received_key, amount);
+                *receipts.received_by_txid_and_account.entry(received_key).or_default() +=
+                    u128::from(amount);
             }
             Recorded::Burnt => tracing::warn!(
                 target: TARGET,
@@ -150,6 +149,7 @@ fn record_spends(
             continue;
         }
         let subaddress = state
+            .sends()
             .sent_from(&spending.txid)
             .or_else(|| funded_by.map(|(subaddress, _)| subaddress))
             .unwrap_or(Subaddress::PRIMARY);
@@ -189,10 +189,6 @@ fn record_spends(
         );
     }
     records
-}
-
-fn add_to_total(totals: &mut BTreeMap<([u8; 32], u32), u128>, key: ([u8; 32], u32), amount: u64) {
-    *totals.entry(key).or_default() += u128::from(amount);
 }
 
 const fn pruned_fee_of(transaction: &Transaction<Pruned>) -> u64 {

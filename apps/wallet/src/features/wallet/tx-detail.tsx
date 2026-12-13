@@ -16,6 +16,7 @@ import type {
     TxEntry,
     TxId,
 } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { amountToBigInt } from "@/lib/amount.ts"
 import {
     assetChain,
@@ -42,7 +43,6 @@ import {
     txTitle,
 } from "@/lib/tx.ts"
 import { addressQueries } from "@/query/address.ts"
-import { txCommands } from "@/query/tx.ts"
 import type { QuoteTarget } from "@/query/tx.ts"
 import { useHistoricalPrice, usePrices } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
@@ -337,7 +337,7 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
                     {explorer === null ? null : (
                         <ExplorerActions
                             url={explorer}
-                            onOpen={() => txCommands.openExplorer({ chain, value: row.txid })}
+                            onOpen={() => ipc.openTxExplorer({ chain, value: row.txid })}
                         />
                     )}
                     {canBump ? (
@@ -459,10 +459,10 @@ interface ReplacementIntent {
 function prepareReplacement(intent: ReplacementIntent): Promise<PreparedTx> {
     switch (intent.replacement) {
         case "bump": {
-            return txCommands.bumpFee(intent.txid, intent.fee)
+            return ipc.bumpFee(intent.txid, intent.fee)
         }
         case "cancel": {
-            return txCommands.cancel(intent.txid, intent.fee)
+            return ipc.cancelTx(intent.txid, intent.fee)
         }
     }
 }
@@ -520,17 +520,7 @@ function TxDetailContent({ row, title, onClose }: TxDetailContentProps) {
     )
     if (flow.hasPreview) {
         step = "review"
-        content = (
-            <ReviewStep
-                state={flow.state}
-                onBack={() => {
-                    flow.reset()
-                }}
-                onConfirm={(password) => {
-                    flow.confirm(password)
-                }}
-            />
-        )
+        content = <ReviewStep flow={flow} />
     } else if (replacement !== null) {
         step = "fee"
         content = (

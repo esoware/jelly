@@ -47,24 +47,10 @@ impl WalletEngine {
         Ok(self.inner.store.list_endpoint_health().await?)
     }
 
-    /// One transaction, because this runs on exit and `synchronous = FULL` costs an fsync
-    /// per transaction.
     pub async fn put_endpoint_health(
         &self,
         records: Vec<EndpointHealthRecord>,
     ) -> Result<(), CoreError> {
-        if records.is_empty() {
-            return Ok(());
-        }
-        self.inner
-            .store
-            .transact(move |writer| {
-                for record in &records {
-                    writer.put_endpoint_health(record)?;
-                }
-                Ok(())
-            })
-            .await?;
-        Ok(())
+        Ok(self.inner.store.put_endpoint_health(records).await?)
     }
 }

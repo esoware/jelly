@@ -356,7 +356,7 @@ function absentCandle(candle: CandleMark, onto: Plot, view: Relation): CandleMar
         candle.startUnixSecs,
         candle.endUnixSecs,
     ])
-    const inside = line.vertices
+    const insideYs = line.vertices
         .filter(
             (vertex) =>
                 vertex.unixSecs > candle.startUnixSecs && vertex.unixSecs < candle.endUnixSecs,
@@ -368,8 +368,8 @@ function absentCandle(candle: CandleMark, onto: Plot, view: Relation): CandleMar
         width: 0,
         openY,
         closeY,
-        highY: Math.min(openY, closeY, ...inside),
-        lowY: Math.max(openY, closeY, ...inside),
+        highY: Math.min(openY, closeY, ...insideYs),
+        lowY: Math.max(openY, closeY, ...insideYs),
         rise: line.rise,
         opacity: 0,
     }
@@ -394,7 +394,7 @@ function blendCandles({ key, from, to }: CandlePair, pace: Pace): CandleMark {
 function pairCandles(from: Plot, to: Plot, forward: Relation, backward: Relation): CandlePair[] {
     const toKeys = new Set(to.candles.map((candle) => candle.key))
     const fromByKey = new Map(from.candles.map((candle) => [candle.key, candle]))
-    const leaving = from.candles
+    const leavingPairs = from.candles
         .filter((candle) => !toKeys.has(candle.key))
         .map((candle) => ({
             key: candle.key,
@@ -403,7 +403,7 @@ function pairCandles(from: Plot, to: Plot, forward: Relation, backward: Relation
                 to.candles.find((target) => covers(target, candle)) ??
                 absentCandle(candle, to, forward),
         }))
-    const arriving = to.candles.map((candle) => ({
+    const arrivingPairs = to.candles.map((candle) => ({
         key: candle.key,
         from:
             fromByKey.get(candle.key) ??
@@ -411,7 +411,7 @@ function pairCandles(from: Plot, to: Plot, forward: Relation, backward: Relation
             absentCandle(candle, from, backward),
         to: candle,
     }))
-    return [...leaving, ...arriving]
+    return [...leavingPairs, ...arrivingPairs]
 }
 
 function pairTicks(
@@ -422,7 +422,7 @@ function pairTicks(
 ): TickPair[] {
     const toKeys = new Set(to.map((mark) => mark.key))
     const fromByKey = new Map(from.map((mark) => [mark.key, mark]))
-    const leaving = from
+    const leavingPairs = from
         .filter((mark) => !toKeys.has(mark.key))
         .map((mark) => ({
             key: mark.key,
@@ -433,7 +433,7 @@ function pairTicks(
             toOpacity: 0,
             fade: "leaving" as const,
         }))
-    const arriving = to.map((mark) => {
+    const arrivingPairs = to.map((mark) => {
         const shown = fromByKey.get(mark.key)
         return {
             key: mark.key,
@@ -445,7 +445,7 @@ function pairTicks(
             fade: shown === undefined ? ("arriving" as const) : ("staying" as const),
         }
     })
-    return [...leaving, ...arriving]
+    return [...leavingPairs, ...arrivingPairs]
 }
 
 function blendTicks(pairs: readonly TickPair[], reach: number): TickMark[] {

@@ -6,11 +6,11 @@ use std::time::Duration;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope, CursorStore as _,
     Deadline, ReservationSlot, ScanStream, TxOutcome,
-    test_util::{ControlledCursorStore, FakeEventSink},
+    test_util::{ControlledCursorStore, FakeEventSink, assert_refused},
 };
 use serde_json::{Value, json};
 
-use super::common::{Node, assert_refused, key, request, watched};
+use super::common::{Node, key, request, watched};
 
 const BUSY: &str = "Wait for the pending TON payment to finish before sending again.";
 

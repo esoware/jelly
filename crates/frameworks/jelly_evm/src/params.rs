@@ -6,7 +6,6 @@ use jelly_core::{AssetId, ChainId, TokenId};
 pub struct EvmParams {
     pub chain: ChainId,
     pub chain_id: u64,
-    pub request_timeout: Duration,
     pub tokens: &'static [TokenId],
     pub token_standard: &'static str,
     pub block_millis: u64,

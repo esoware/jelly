@@ -1,7 +1,7 @@
-use jelly_core::{Address, AddressCodec, AddressError, ChainId};
+use jelly_core::{Address, AddressCodec, AddressError, ChainId, payment_uri};
 use monero_address::{MoneroAddress, Network};
 
-use crate::entry::ENTRY;
+use crate::entry::SPEC;
 use crate::error::MoneroError;
 use crate::params::CHAIN;
 
@@ -40,6 +40,18 @@ fn parse(value: &str) -> Result<MoneroAddress, AddressError> {
     })
 }
 
+/// The recipient needs a URI's `tx_payment_id` to match the payment, and Jelly can't
+/// send one.
+pub(crate) fn request_target(value: &str) -> Result<&str, AddressError> {
+    let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
+        return Ok(value);
+    };
+    if uri.target.is_empty() || uri.params().any(|(name, _)| name == "tx_payment_id") {
+        return Err(AddressError::UnsupportedRequest { chain: CHAIN });
+    }
+    Ok(uri.target)
+}
+
 #[derive(Debug)]
 pub(crate) struct Recipient {
     address: MoneroAddress,
@@ -48,10 +60,8 @@ pub(crate) struct Recipient {
 
 impl Recipient {
     pub(crate) fn parse(value: &str) -> Result<Self, MoneroError> {
-        let validated = ENTRY.validate_address(value).map_err(MoneroError::Address)?;
-        let canonical = validated.into_value();
-        let address = parse(&canonical).expect("the canonical form came out of the same parser");
-        Ok(Self { address, canonical })
+        let address = request_target(value).and_then(parse).map_err(MoneroError::Address)?;
+        Ok(Self { address, canonical: address.to_string() })
     }
 
     pub(crate) const fn address(&self) -> MoneroAddress {

@@ -27,6 +27,12 @@ impl TokenMeta {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TokenHolding {
+    pub(crate) token: TokenMeta,
+    pub(crate) balance: u128,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TokenTable {
     chain: ChainId,

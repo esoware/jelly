@@ -15,12 +15,14 @@ use jelly_core::{
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, records},
 };
 use jelly_electrum::{Method, test_util::Answer};
-use jelly_utxo::test_util::{claimed, cursor_summary, tx_spending};
+use jelly_utxo::test_util::{
+    BLOCK_UNIX_SECONDS, MINED_AT, TIP, claimed, cursor_summary, tx_spending, units,
+};
 use serde_json::Value;
 
 use crate::common::{
-    BITCOIN, BLOCK_UNIX_SECONDS, CHAINS, Harness, LITECOIN, Ledger, MINED_AT, MINED_LATER, Setup,
-    TIP, Wallet, genesis_header, kind_of, payload, sats, synced, watched,
+    BITCOIN, CHAINS, Harness, LITECOIN, Ledger, MINED_LATER, Setup, Wallet, genesis_header,
+    kind_of, payload, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 190_000;
@@ -107,8 +109,8 @@ async fn replays_a_discarded_replacement(should_confirm: bool) {
     assert!(
         rows.iter().any(|row| row.txid.value() == replacement.compute_txid().to_string()
             && row.height == should_confirm.then_some(u64::from(MINED_LATER))
-            && row.amount == sats(160_000)
-            && row.fee == Some(sats(30_000))),
+            && row.amount == units(160_000)
+            && row.fee == Some(units(30_000))),
         "uncommitted replacement must replay even without wallet change: {rows:?}"
     );
     assert!(
@@ -198,8 +200,8 @@ async fn one_pass_reports_the_balance_the_history_and_the_cursor() {
         harness.watch(&[wallet.address()]).await.unwrap();
 
         let progress = harness.sync().await.unwrap();
-        assert_eq!(progress.chain(), params.chain);
-        assert_eq!(progress.tip_height(), Some(u64::from(TIP)));
+        assert_eq!(progress.chain, params.chain);
+        assert_eq!(progress.tip_height, Some(u64::from(TIP)));
         assert!(progress.is_complete());
 
         let emitted = harness.drain();
@@ -209,10 +211,10 @@ async fn one_pass_reports_the_balance_the_history_and_the_cursor() {
         assert_eq!(record.txid.value(), wallet.payment.compute_txid().to_string());
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.asset, AssetId::Native(params.chain));
-        assert_eq!(record.amount, sats(FUNDING_SAT));
+        assert_eq!(record.amount, units(FUNDING_SAT));
         assert_eq!(
             record.fee,
-            Some(sats(10_000)),
+            Some(units(10_000)),
             "the funding transaction makes the fee knowable"
         );
         assert_eq!(record.detection, TxDetection::Full);
@@ -224,7 +226,7 @@ async fn one_pass_reports_the_balance_the_history_and_the_cursor() {
         assert!(emitted.iter().any(|event| matches!(
             *event,
             WalletEvent::BalanceChanged(ref update)
-                if update.address_id == 7 && update.balance == sats(FUNDING_SAT)
+                if update.address_id == 7 && update.balance == units(FUNDING_SAT)
         )));
         assert!(
             !emitted.iter().any(|event| matches!(*event, WalletEvent::TxConfirmed(_))),
@@ -238,7 +240,7 @@ async fn one_pass_reports_the_balance_the_history_and_the_cursor() {
             .unwrap()
             .expect("a cursor was written for the address");
         let (balance, coins) = stored.with_bytes(cursor_summary).expect("the cursor decodes");
-        assert_eq!(balance, sats(FUNDING_SAT));
+        assert_eq!(balance, units(FUNDING_SAT));
         assert_eq!(coins, 1);
     }
 }
@@ -340,8 +342,8 @@ async fn a_moved_history_downloads_and_reports_only_what_is_new() {
         let record = &records[0];
         assert_eq!(record.txid.value(), spend.compute_txid().to_string());
         assert_eq!(record.direction, TxDirection::Outgoing);
-        assert_eq!(record.amount, sats(50_000));
-        assert_eq!(record.fee, Some(sats(FUNDING_SAT - 50_000 - 130_000)));
+        assert_eq!(record.amount, units(50_000));
+        assert_eq!(record.fee, Some(units(FUNDING_SAT - 50_000 - 130_000)));
     }
 }
 
@@ -381,11 +383,11 @@ async fn a_send_this_session_decoded_confirms_without_a_download() {
         assert_eq!(record.height, Some(u64::from(MINED_LATER)));
         assert_eq!(record.timestamp, Some(i64::from(BLOCK_UNIX_SECONDS)));
         assert_eq!(record.direction, TxDirection::Outgoing);
-        assert_eq!(record.amount, sats(50_000));
-        assert_eq!(record.fee, Some(sats(FUNDING_SAT - 50_000 - 130_000)));
+        assert_eq!(record.amount, units(50_000));
+        assert_eq!(record.fee, Some(units(FUNDING_SAT - 50_000 - 130_000)));
         assert!(emitted.iter().any(|event| matches!(
             *event,
-            WalletEvent::BalanceChanged(ref update) if update.balance == sats(130_000)
+            WalletEvent::BalanceChanged(ref update) if update.balance == units(130_000)
         )));
     }
 }
@@ -580,7 +582,7 @@ async fn an_address_the_watch_set_lost_can_no_longer_send() {
             .await
             .expect_err("the address is no longer watched");
         assert!(
-            matches!(error, ChainError::InvalidInput(ref message, _)
+            matches!(error, ChainError::InvalidInput { detail: ref message, .. }
                 if message == "This address is no longer available in this wallet."),
             "{}: {error}",
             params.chain
@@ -657,7 +659,7 @@ async fn a_pass_cut_after_one_cursor_advanced_never_leaves_a_build_on_spent_coin
             .unwrap();
         assert_eq!(
             stored.with_bytes(cursor_summary).map(|(balance, _)| balance),
-            Some(sats(130_000)),
+            Some(units(130_000)),
             "the first address's cursor already holds the change"
         );
 
@@ -746,7 +748,7 @@ async fn a_balance_update_a_full_queue_dropped_is_sent_again_by_a_later_pass() {
             })
             .collect();
         assert!(
-            balances.contains(&sats(FUNDING_SAT)),
+            balances.contains(&units(FUNDING_SAT)),
             "{}: the address holds {FUNDING_SAT}, but after the first pass's balance update was \
              dropped no later pass reported it again, so the engine keeps a stale balance: \
              {balances:?}",

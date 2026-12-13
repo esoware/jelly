@@ -41,13 +41,13 @@ fn the_interface_code_is_the_domain_code_plus_the_three_shell_states() {
             "the interface's spelling of {code:?} differs from the domain's"
         );
     }
-    let shell_codes: Vec<String> = ShellErrorCode::ALL
+    let shell_codes: Vec<&str> = ShellErrorCode::ALL
         .into_iter()
         .filter(|code| ErrorCode::parse(code.as_str()).is_none())
         .map(|code| {
             let widened = IpcErrorCode::Shell(code);
             assert_eq!(serde_json::to_value(widened).unwrap(), code.as_str());
-            widened.to_string()
+            code.as_str()
         })
         .collect();
     assert_eq!(

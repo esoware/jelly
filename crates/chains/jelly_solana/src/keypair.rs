@@ -51,8 +51,17 @@ pub(crate) fn import(input: &str) -> Result<KeyMaterial, KeyError> {
 
 /// Phantom's export format.
 pub(crate) fn export(key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-    let keypair = Ed25519Key::from_key_material(key)?.to_keypair_bytes();
+    let keypair = keypair_bytes(&Ed25519Key::try_from(key)?);
     Ok(Zeroizing::new(bs58::encode(keypair.as_slice()).into_string()))
+}
+
+/// A keypair file's `secret || public` layout.
+fn keypair_bytes(key: &Ed25519Key) -> Zeroizing<[u8; KEYPAIR_BYTES]> {
+    let mut keypair = Zeroizing::new([0u8; KEYPAIR_BYTES]);
+    let (secret, public) = keypair.split_at_mut(SEED_BYTES);
+    key.with_secret_bytes(|seed| secret.copy_from_slice(seed));
+    public.copy_from_slice(&key.public_bytes());
+    keypair
 }
 
 /// Tries hex before base58, because their alphabets overlap.
@@ -130,7 +139,7 @@ mod tests {
 
     #[test]
     fn every_encoding_of_one_key_imports_the_same_seed() {
-        let keypair = Ed25519Key::from_seed_bytes(&SEED).to_keypair_bytes();
+        let keypair = keypair_bytes(&Ed25519Key::from_seed_bytes(&SEED));
         let exported = export(&material(&SEED)).expect("export");
         let hex_keypair = hex::encode(keypair.as_slice());
         for (input, format) in [
@@ -151,7 +160,7 @@ mod tests {
 
     #[test]
     fn the_keypair_file_format_is_what_solana_keygen_writes() {
-        let keypair = Ed25519Key::from_seed_bytes(&SEED).to_keypair_bytes();
+        let keypair = keypair_bytes(&Ed25519Key::from_seed_bytes(&SEED));
         let json = keypair_json(keypair.as_slice());
         assert_eq!(json.trim_matches(['[', ']']).split(',').count(), 64);
         let spaced =
@@ -170,7 +179,7 @@ mod tests {
 
     #[test]
     fn a_keypair_with_the_wrong_public_half_is_rejected() {
-        let mut bytes = Ed25519Key::from_seed_bytes(&SEED).to_keypair_bytes();
+        let mut bytes = keypair_bytes(&Ed25519Key::from_seed_bytes(&SEED));
         bytes[KEYPAIR_BYTES - 1] ^= 0xff;
         let json = keypair_json(bytes.as_slice());
         assert_eq!(recognize(&json), Some(KeyFormat::KeypairJson), "the shape alone is named");

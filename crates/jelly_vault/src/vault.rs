@@ -19,6 +19,8 @@ use crate::keys::{KEY_LEN, SessionKeys, header_mac_key};
 use crate::payload;
 use crate::vault_file::VaultFile;
 
+const TARGET: &str = "jelly::vault";
+
 /// Methods that touch the file block. Async callers run them in `spawn_blocking`.
 #[derive(Debug, Clone)]
 pub struct Vault {
@@ -69,10 +71,14 @@ impl Vault {
         let unlocked = self.provision(&master, password).inspect_err(|_| {
             // No file was sealed under this key, so nothing needs it.
             if let Err(cleanup_error) = self.store.delete(&self.wallet_id) {
-                tracing::warn!(error = %cleanup_error, "couldn't remove the orphaned master key");
+                tracing::warn!(
+                    target: TARGET,
+                    error = %cleanup_error,
+                    "couldn't remove the orphaned master key"
+                );
             }
         })?;
-        tracing::info!("vault created");
+        tracing::info!(target: TARGET, "vault created");
         Ok(unlocked)
     }
 
@@ -96,8 +102,12 @@ impl Vault {
         let raised = derivation.kdf_params.at_least(self.kdf_params);
         if raised != derivation.kdf_params {
             match session.rekey(password, raised) {
-                Ok(()) => tracing::info!("vault kdf parameters upgraded"),
-                Err(error) => tracing::warn!(%error, "couldn't upgrade the vault kdf parameters"),
+                Ok(()) => tracing::info!(target: TARGET, "vault kdf parameters upgraded"),
+                Err(error) => tracing::warn!(
+                    target: TARGET,
+                    %error,
+                    "couldn't upgrade the vault kdf parameters"
+                ),
             }
         }
         Ok(session)
@@ -159,7 +169,7 @@ impl Vault {
         disk::remove_if_present(&self.path)?;
         self.store.delete(&self.wallet_id)?;
         disk::remove_if_present(&staged)?;
-        tracing::warn!("vault destroyed");
+        tracing::warn!(target: TARGET, "vault destroyed");
         Ok(())
     }
 
@@ -216,10 +226,6 @@ impl UnlockedVault {
         self.entries.get(&id).map(SecretBlob::duplicate).ok_or(VaultError::EntryNotFound(id))
     }
 
-    pub fn lock(self) {
-        drop(self);
-    }
-
     pub fn entries_of_kind(&self, kind: BlobKind) -> impl Iterator<Item = (EntryId, &SecretBlob)> {
         self.entries
             .iter()
@@ -245,7 +251,7 @@ impl UnlockedVault {
     ) -> Result<SecretBlob, VaultError> {
         self.verify_password(password)?;
         let (id, blob) = self.find(kind).ok_or(VaultError::NoEntryOfKind(kind))?;
-        tracing::warn!(entry = %id, ?kind, "vault secret exported");
+        tracing::warn!(target: TARGET, entry = %id, ?kind, "vault secret exported");
         Ok(blob.duplicate())
     }
 
@@ -253,7 +259,7 @@ impl UnlockedVault {
     /// [`UnlockedVault::verify_password`].
     pub fn key_material(&self, id: EntryId) -> Result<KeyMaterial, VaultError> {
         let blob = self.entries.get(&id).ok_or(VaultError::EntryNotFound(id))?;
-        blob.duplicate().into_key_material().ok_or(VaultError::NotKeyMaterial(id))
+        blob.key_material().ok_or(VaultError::NotKeyMaterial(id))
     }
 
     /// Costs a full KDF pass on purpose.
@@ -288,7 +294,7 @@ impl UnlockedVault {
         self.persist().inspect_err(|_| {
             self.entries.insert(id, removed);
         })?;
-        tracing::warn!(entry = %id, "vault entry destroyed");
+        tracing::warn!(target: TARGET, entry = %id, "vault entry destroyed");
         Ok(())
     }
 
@@ -300,7 +306,7 @@ impl UnlockedVault {
     ) -> Result<(), VaultError> {
         self.verify_password(current)?;
         self.rekey(new, self.keys.derivation.kdf_params.at_least(self.handle.kdf_params))?;
-        tracing::info!("vault password changed");
+        tracing::info!(target: TARGET, "vault password changed");
         Ok(())
     }
 
@@ -323,5 +329,102 @@ impl UnlockedVault {
     fn seal(&self) -> Result<Vec<u8>, VaultError> {
         let plaintext = payload::encode(&self.entries)?;
         Ok(VaultFile::seal(&self.handle.wallet_id, &self.keys, plaintext)?.to_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize as _;
+    use serde_json::Value;
+    use tempfile::TempDir;
+    use zeroize::Zeroizing;
+
+    use super::*;
+    use crate::entry::BlobContent;
+    use crate::test_util::{MemoryKeyStore, password};
+
+    const WALLET_ID: &str = "jelly-test-wallet";
+    const PASSWORD: &str = "correct horse battery staple";
+
+    fn sealed(wallet_id: &str, password_text: &str, byte: u8) -> (TempDir, Vault) {
+        let directory = tempfile::tempdir().unwrap();
+        let handle = Vault::new(
+            directory.path().join("wallet.vault"),
+            wallet_id,
+            Arc::new(MemoryKeyStore::new()),
+            Argon2Params::MINIMUM,
+        );
+        let mut vault = handle.create(&password(password_text)).unwrap();
+        vault
+            .insert(SecretBlob::new(BlobContent::SeedEntropy, Zeroizing::new(vec![byte; 32])))
+            .unwrap();
+        (directory, handle)
+    }
+
+    fn header(handle: &Vault) -> Value {
+        serde_json::from_slice(&fs::read(&handle.path).unwrap()).unwrap()
+    }
+
+    fn restamp(handle: &Vault, header: &Value) {
+        let mut file = VaultFile::deserialize(header).unwrap();
+        let master = handle.master().unwrap();
+        let mac_key = header_mac_key(&master, &file.derivation().hkdf_salt, &file.wallet_id);
+        file.stamp(mac_key.expose_secret());
+        fs::write(&handle.path, file.to_bytes()).unwrap();
+    }
+
+    fn transplant(handle: &Vault, donor: &Vault, pointers: &[&str]) {
+        let donated = header(donor);
+        let mut forged = header(handle);
+        for &pointer in pointers {
+            *forged.pointer_mut(pointer).unwrap() = donated.pointer(pointer).unwrap().clone();
+        }
+        restamp(handle, &forged);
+    }
+
+    #[test]
+    fn an_attacker_holding_the_master_key_still_needs_the_password() {
+        let (_directory, handle) = sealed(WALLET_ID, PASSWORD, 0x11);
+        let (_donor_directory, donor) = sealed("other-wallet", "a different password", 0x99);
+        transplant(
+            &handle,
+            &donor,
+            &["/aead/nonce", "/ciphertext", "/kdf/salt", "/hkdf/salt", "/commitment"],
+        );
+
+        // The header verifies, so the refusal comes from the donor's commitment, derived under
+        // another master key and wallet id.
+        assert!(matches!(handle.unlock(&password(PASSWORD)), Err(VaultError::WrongPassword)));
+        assert!(matches!(
+            handle.unlock(&password("a different password")),
+            Err(VaultError::WrongPassword)
+        ));
+    }
+
+    #[test]
+    fn a_transplanted_ciphertext_is_corruption_and_not_a_wrong_password() {
+        let (_directory, handle) = sealed(WALLET_ID, PASSWORD, 0x11);
+        let (_donor_directory, donor) = sealed("donor-wallet", PASSWORD, 0x99);
+        transplant(&handle, &donor, &["/aead/nonce", "/ciphertext"]);
+
+        match handle.unlock(&password(PASSWORD)) {
+            Err(VaultError::Corrupt { .. }) => {}
+            other => panic!("expected corruption, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_downgraded_kdf_is_refused_before_the_kdf_runs() {
+        let (_directory, handle) = sealed(WALLET_ID, PASSWORD, 0x11);
+        let mut forged = header(&handle);
+        forged["kdf"]["m_cost_kib"] = Value::from(8u32);
+        forged["kdf"]["t_cost"] = Value::from(1u32);
+        forged["kdf"]["p_cost"] = Value::from(1u32);
+        restamp(&handle, &forged);
+
+        assert!(matches!(
+            handle.unlock(&password(PASSWORD)),
+            Err(VaultError::WeakKdfParams { field: "m_cost_kib" })
+        ));
     }
 }

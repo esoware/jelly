@@ -1,8 +1,9 @@
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes,
-    CursorScope, ReservationSlot, ScanStream, WalletEvent,
+    CursorScope, HeldReservation, ReservationSlot, ScanStream, WalletEvent,
 };
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 
@@ -149,6 +150,40 @@ async fn a_reservation_is_durable_before_it_returns() {
 }
 
 #[tokio::test]
+async fn reservations_written_together_all_land_or_none_do() {
+    let harness = harness().await;
+    harness.seed_wallet("scanning").await;
+    let first = harness.engine.add_address(ChainId::Zcash, None, None).await.unwrap();
+    let second = harness.engine.add_address(ChainId::Zcash, None, None).await.unwrap();
+    let scopes = [CursorScope::Address(first.id), CursorScope::Address(second.id)];
+    let slot = ReservationSlot::ZcashSends;
+    let row = |scope, payload: &[u8]| HeldReservation {
+        scope,
+        slot,
+        payload: CursorBytes::copied(payload),
+    };
+    let cursors = harness.builder.cursors();
+
+    let refused = cursors
+        .reserve_all(vec![row(scopes[0], b"sent"), row(CursorScope::Address(987_654), b"sent")])
+        .await;
+    assert!(matches!(refused, Err(CoreError::NotFound { entity: "address", .. })), "{refused:?}");
+    assert!(test_util::stored_reservations(&harness.engine, &scopes, &[slot]).await.is_empty());
+
+    cursors.reserve_all(vec![row(scopes[0], b"one"), row(scopes[1], b"two")]).await.unwrap();
+    let rows = test_util::stored_reservations(&harness.engine, &scopes, &[slot]).await;
+    assert_eq!(rows.len(), 2, "both rows are durable before the call returns");
+
+    let secret = HeldReservation {
+        scope: WALLET,
+        slot: SECRET_SLOT,
+        payload: CursorBytes::copied(b"key images"),
+    };
+    cursors.reserve_all(vec![secret]).await.unwrap_err();
+    assert_eq!(cursors.load_reservation(WALLET, SECRET_SLOT).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn progress_commits_with_the_rows_that_justify_it() {
     let harness = harness().await;
     harness.seed_wallet("scanning").await;
@@ -188,7 +223,9 @@ async fn a_refused_window_advances_no_cursor() {
     .await;
     sink.emit(WalletEvent::TxDetected(record(id, "refused"))).await;
     cursors.advance(scope, PLAIN, CursorBytes::copied(b"past refused")).await.unwrap();
-    sink.emit(WalletEvent::SyncProgress(ChainSyncProgress::new(ChainId::Bitcoin))).await;
+    let progress =
+        ChainSyncProgress { chain: ChainId::Bitcoin, synced_height: None, tip_height: None };
+    sink.emit(WalletEvent::SyncProgress(progress)).await;
     while !matches!(events.recv().await.unwrap(), WalletEvent::SyncProgress(_)) {}
 
     assert!(
@@ -201,7 +238,7 @@ async fn a_refused_window_advances_no_cursor() {
 #[tokio::test]
 async fn a_dropped_window_keeps_critical_checkpoints_and_reservations() {
     let config = EngineConfig {
-        write_attempts: 1,
+        write_attempts: NonZeroU32::MIN,
         retry_delay: Duration::from_millis(10),
         event_flush: Duration::from_millis(10),
         ..test_util::config()
@@ -244,7 +281,7 @@ async fn a_dropped_window_keeps_critical_checkpoints_and_reservations() {
 #[tokio::test]
 async fn a_loss_on_another_chain_refuses_a_secret_cursor_until_its_scope_is_read_again() {
     let config = EngineConfig {
-        write_attempts: 1,
+        write_attempts: NonZeroU32::MIN,
         event_flush: Duration::from_millis(10),
         retry_delay: Duration::from_millis(10),
         ..test_util::config()

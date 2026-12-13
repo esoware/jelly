@@ -187,7 +187,7 @@ export function WalletAvatar({ color = DEFAULT_WALLET_COLOR }: WalletAvatarProps
     return (
         <span
             style={accentStyle(color)}
-            className="inline-flex size-icon-lg shrink-0 overflow-hidden rounded-full bg-[oklch(from_var(--color-accent)_clamp(0.5,l,0.72)_min(c,0.16)_h)] bg-linear-to-t from-avatar-shade to-transparent"
+            className="inline-flex size-icon-lg shrink-0 overflow-hidden rounded-full bg-avatar-ground bg-linear-to-t from-avatar-shade to-transparent"
         >
             <svg viewBox="0 0 32 32" className="size-full fill-avatar-glyph">
                 <circle cx="16" cy="12.5" r="5.5" />

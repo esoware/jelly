@@ -16,14 +16,14 @@ wire_enum! {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FeeReading {
+pub(crate) enum FeeReading {
     Rate(FeeRate),
     /// The server answered with a negative number. Never a zero rate.
     Absent,
 }
 
 impl FeeReading {
-    pub const fn rate(self) -> Option<FeeRate> {
+    pub(crate) const fn rate(self) -> Option<FeeRate> {
         match self {
             Self::Rate(rate) => Some(rate),
             Self::Absent => None,
@@ -42,7 +42,7 @@ pub struct HistogramBucket {
 impl<'de> Deserialize<'de> for HistogramBucket {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let (rate, vsize) = <(Box<RawValue>, u64)>::deserialize(deserializer)?;
-        let Some(FeeReading::Rate(fee_rate)) = read_sat_per_vb(rate.get()) else {
+        let Some(fee_rate) = read_sat_per_vb(rate.get()) else {
             return Err(D::Error::custom("a histogram bucket has an unreadable fee rate"));
         };
         Ok(Self { fee_rate, vsize })
@@ -90,18 +90,18 @@ fn read_relay_fee<'de, D: Deserializer<'de>>(
     raw: Option<&RawValue>,
 ) -> Result<Option<FeeRate>, D::Error> {
     let Some(raw) = raw else { return Ok(None) };
-    match read_btc_per_kvb(raw.get()) {
-        Some(reading) => Ok(reading.rate()),
-        None => Err(D::Error::custom("a mempool fee is not a number this build can read")),
-    }
+    read_btc_per_kvb(raw.get())
+        .map(FeeReading::rate)
+        .ok_or_else(|| D::Error::custom("a mempool fee is not a number this build can read"))
 }
 
 pub(crate) fn read_btc_per_kvb(token: &str) -> Option<FeeReading> {
     read_rate(token, BTC_SCALE)
 }
 
-pub fn read_sat_per_vb(token: &str) -> Option<FeeReading> {
-    read_rate(token, VBYTE_SCALE)
+/// `None` for a negative rate as well as an unreadable one.
+pub fn read_sat_per_vb(token: &str) -> Option<FeeRate> {
+    read_rate(token, VBYTE_SCALE).and_then(FeeReading::rate)
 }
 
 /// Not `Amount::parse`, which rejects the exponents Python-based servers send and doesn't
@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn one_unit_per_vbyte_is_two_hundred_and_fifty_per_kwu() {
         assert_eq!(read_btc_per_kvb("0.00001"), Some(rate(250)));
-        assert_eq!(read_sat_per_vb("1"), Some(rate(250)));
+        assert_eq!(read_sat_per_vb("1"), Some(FeeRate::from_sat_per_kwu(250)));
     }
 
     #[test]
@@ -173,8 +173,8 @@ mod tests {
 
     #[test]
     fn a_rate_finer_than_the_stored_unit_rounds_up_never_down() {
-        assert_eq!(read_sat_per_vb("1.002"), Some(rate(251)));
-        assert_eq!(read_sat_per_vb("1.001"), Some(rate(251)));
+        assert_eq!(read_sat_per_vb("1.002"), Some(FeeRate::from_sat_per_kwu(251)));
+        assert_eq!(read_sat_per_vb("1.001"), Some(FeeRate::from_sat_per_kwu(251)));
         assert_eq!(read_btc_per_kvb("0.000000001"), Some(rate(1)));
     }
 
@@ -188,7 +188,7 @@ mod tests {
     fn negative_zero_is_a_zero_rate_not_an_absent_estimate() {
         for token in ["-0", "-0.0", "-0.00000000", "-0e-8", "-0.0E+8"] {
             assert_eq!(read_btc_per_kvb(token), Some(rate(0)), "{token}");
-            assert_eq!(read_sat_per_vb(token), Some(rate(0)), "{token}");
+            assert_eq!(read_sat_per_vb(token), Some(FeeRate::ZERO), "{token}");
         }
         assert_eq!(read_btc_per_kvb("-0.000000001"), Some(FeeReading::Absent));
     }

@@ -213,23 +213,22 @@ impl HttpResponse {
     }
 
     pub fn into_bytes(self) -> Result<Vec<u8>, NetError> {
-        if matches!(self.status, 200..300) {
-            return Ok(self.body);
-        }
-        if matches!(self.status, 429 | 503) {
-            return Err(NetError::RateLimited {
-                endpoint: self.label,
-                retry_after: self.retry_after,
-            });
-        }
-        Err(NetError::Status { endpoint: self.label, status: self.status })
+        self.into_success().map(|(_, body)| body)
     }
 
     pub fn into_body(self) -> Result<String, NetError> {
-        let label = self.label.clone();
-        let bytes = self.into_bytes()?;
-        String::from_utf8(bytes)
-            .map_err(|_| NetError::protocol(&label, "the response is not utf-8"))
+        let (label, body) = self.into_success()?;
+        String::from_utf8(body).map_err(|_| NetError::protocol(&label, "the response is not utf-8"))
+    }
+
+    fn into_success(self) -> Result<(EndpointLabel, Vec<u8>), NetError> {
+        match self.status {
+            200..300 => Ok((self.label, self.body)),
+            429 | 503 => {
+                Err(NetError::RateLimited { endpoint: self.label, retry_after: self.retry_after })
+            }
+            status => Err(NetError::Status { endpoint: self.label, status }),
+        }
     }
 }
 

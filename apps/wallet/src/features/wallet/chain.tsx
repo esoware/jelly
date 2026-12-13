@@ -1,6 +1,6 @@
-import { useQueryClient, useSuspenseQuery } from "@tanstack/react-query"
+import { useSuspenseQuery } from "@tanstack/react-query"
 import { useParams } from "@tanstack/react-router"
-import { useEffect, useRef, useState } from "react"
+import { useState } from "react"
 
 import { ActivityPanel } from "@/features/wallet/activity.tsx"
 import { AddressesPanel } from "@/features/wallet/addresses.tsx"
@@ -10,7 +10,6 @@ import {
     HeroPanel,
     HeroPanelFigures,
     HeroPanelTop,
-    useHoldings,
     useSetShownAsset,
 } from "@/features/wallet/layout.tsx"
 import { CHART_RANGES } from "@/features/wallet/price-scale.ts"
@@ -23,9 +22,8 @@ import { formatAmount } from "@/lib/amount.ts"
 import { assetName, assetSymbol, assetsForChain, chainName, shownAsset } from "@/lib/chain.ts"
 import { positionOf } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
-import { PRICE_CHART_REFRESH_MS, moneyQueries } from "@/query/money.ts"
+import { useHoldings, usePriceChartPrefetch } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
-import { useFiatCurrency } from "@/store.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 import { Button } from "@/ui/button.tsx"
 import { Icon } from "@/ui/icon.tsx"
@@ -34,7 +32,6 @@ import { AssetMenu } from "@/widgets/asset-menu.tsx"
 import { AssetLogo, ChainLogo, assetBrand } from "@/widgets/logos.tsx"
 
 const LONG_FIGURE_CHARS = 11
-const CHART_PREFETCH_CONCURRENCY = 4
 
 interface BalancePanelProps {
     holdings: Holdings
@@ -119,20 +116,9 @@ export function ChainView() {
     const { chain } = useParams({ from: "/_unlocked/wallet/$chain" })
     const holdings = useHoldings().find((entry) => entry.chain === chain)
     const settings = useSuspenseQuery(settingQueries.all())
-    const client = useQueryClient()
-    const currency = useFiatCurrency()
     const [action, setAction] = useState<Action>(null)
     const [range, setRange] = useState<ChartRange>("1d")
-    const prefetchQueue = useRef<(() => Promise<unknown>)[]>([])
-    const prefetchWorkerCount = useRef(0)
-
-    useEffect(
-        () => () => {
-            prefetchQueue.current = []
-        },
-        [chain],
-    )
-
+    const prefetchCharts = usePriceChartPrefetch(chain)
     const saveShownAsset = useSetShownAsset()
 
     if (holdings === undefined) {
@@ -142,37 +128,9 @@ export function ChainView() {
     const asset = shownAsset(chain, settings.data.shownTokens)
     const isChartShown = settings.data.isPriceFeedEnabled && settings.data.isPriceChartEnabled
 
-    async function drainPrefetch(): Promise<void> {
-        const next = prefetchQueue.current.shift()
-        if (next === undefined) {
-            prefetchWorkerCount.current -= 1
-            return
-        }
-        try {
-            await next()
-        } catch {}
-        await drainPrefetch()
-    }
-
     function handleAssetMenuOpenChange(isMenuOpen: boolean): void {
-        if (!isMenuOpen || !isChartShown) {
-            return
-        }
-        const { interval } = CHART_RANGES[range]
-        prefetchQueue.current = assetsForChain(chain).map(
-            (option) => () =>
-                client.query({
-                    ...moneyQueries.priceChart(option, interval, currency),
-                    gcTime: PRICE_CHART_REFRESH_MS,
-                    retry: false,
-                }),
-        )
-        while (
-            prefetchWorkerCount.current < CHART_PREFETCH_CONCURRENCY &&
-            prefetchQueue.current.length > 0
-        ) {
-            prefetchWorkerCount.current += 1
-            void drainPrefetch()
+        if (isMenuOpen && isChartShown) {
+            prefetchCharts(CHART_RANGES[range].interval)
         }
     }
 

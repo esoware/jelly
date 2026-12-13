@@ -1,65 +1,44 @@
-use jelly_core::{Amount, EventSink, TxConfirmation, TxId, TxOutcome, WalletEvent};
+use jelly_core::SignedTx;
 
-use crate::config::CHAIN;
-use crate::cursor::Cursor;
-use crate::error::ZcashError;
-use crate::record::Record;
-use crate::state::States;
-use crate::watched::Watched;
+use crate::payload::Payment;
 
-/// A multi-source send is reported only by its first source, which the engine recorded it
-/// under. Each source releases its own copy.
-pub(crate) async fn follow(
-    states: &States,
-    entry: &Watched,
-    cursor: &Cursor,
-    events: &dyn EventSink,
-) -> Result<(), ZcashError> {
-    let records = &cursor.records;
-    let tip_height = cursor.tip_height;
-    let mut finished = Vec::new();
-    for send in states.held(entry.address_id) {
-        let is_reporter = send.payment.sources[0].address_id == entry.address_id;
-        if let Some(signed) = send.signed() {
-            let listed = records.get(&signed.txid);
-            let is_confirmed = listed.is_some_and(|record| record.height.is_some());
-            let is_expired =
-                cursor.is_complete && tip_height > send.payment.expiry_height && listed.is_none();
-            let should_report = send.is_sent() && is_reporter;
-            if is_expired && should_report {
-                let mut failed = Record::from_payment(&send.payment, &signed.txid).tx_record(
-                    entry.address_id,
-                    tip_height,
-                    TxOutcome::Failed,
-                );
-                failed.amount = Amount::ZERO;
-                failed.fee = Some(Amount::ZERO);
-                events
-                    .emit(WalletEvent::TxConfirmed(TxConfirmation {
-                        txid: TxId::new(CHAIN, &signed.txid),
-                        confirmations: 0,
-                    }))
-                    .await;
-                events.emit(WalletEvent::TxDetected(failed)).await;
-            }
-            if is_confirmed || is_expired {
-                finished.push(send.payment);
-            } else if should_report && listed.is_none() {
-                let unresolved = Record::from_payment(&send.payment, &signed.txid);
-                events
-                    .emit(WalletEvent::TxDetected(unresolved.tx_record(
-                        entry.address_id,
-                        tip_height,
-                        TxOutcome::Unknown,
-                    )))
-                    .await;
-            }
-        } else if tip_height > send.payment.expiry_height {
-            finished.push(send.payment);
+/// A multi-source payment is held under each source, so every source's coins stay
+/// reserved whichever state is read first.
+#[derive(Debug, Clone)]
+pub(crate) struct Pending {
+    pub(crate) payment: Payment,
+    pub(crate) stage: Stage,
+}
+
+/// Only `Sent` is stored.
+#[derive(Debug, Clone)]
+pub(crate) enum Stage {
+    Built,
+    Signed(SignedHex),
+    Sent(SignedHex),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SignedHex {
+    pub(crate) txid: String,
+    pub(crate) raw_hex: String,
+}
+
+impl From<&SignedTx> for SignedHex {
+    fn from(tx: &SignedTx) -> Self {
+        Self { txid: tx.txid.value().to_owned(), raw_hex: hex::encode(tx.raw.as_bytes()) }
+    }
+}
+
+impl Pending {
+    pub(crate) const fn signed(&self) -> Option<&SignedHex> {
+        match &self.stage {
+            Stage::Built => None,
+            Stage::Signed(signed) | Stage::Sent(signed) => Some(signed),
         }
     }
-    if !finished.is_empty() {
-        states.settle(entry.address_id, &finished).await?;
+
+    pub(crate) const fn is_sent(&self) -> bool {
+        matches!(self.stage, Stage::Sent(_))
     }
-    Ok(())
 }

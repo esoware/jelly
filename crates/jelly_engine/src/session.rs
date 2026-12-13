@@ -8,7 +8,7 @@ use std::time::Duration;
 use jelly_core::{ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, wire_enum};
 use jelly_keypair::Seed;
 use jelly_vault::{UnlockedVault, VaultError, VaultPassword};
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::RwLock;
 use secrecy::SecretString;
 use serde::Serialize;
 use tokio::sync::{Mutex, watch};
@@ -129,6 +129,21 @@ impl Session {
         self.keys.account_keys.clone()
     }
 
+    /// Runs `work` on the blocking pool, because key derivation takes too long for a runtime
+    /// worker, milliseconds for a wallet's worth of addresses.
+    pub(crate) async fn derive<T, E>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T, E> + Send + 'static,
+    ) -> Result<T, CoreError>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+        CoreError: From<E>,
+    {
+        let session = Arc::clone(self);
+        blocking(move || work(&session)).await
+    }
+
     /// No crypto or I/O, so it runs inline, but it blocks while a vault write holds the lock.
     pub(crate) fn vault_read<T>(
         &self,
@@ -183,11 +198,22 @@ impl SessionSlot {
 
     /// Skips the expiry check, which background work leaves to the idle watcher.
     pub(crate) fn current(&self) -> Option<Arc<Session>> {
-        self.read().as_ref().map(Arc::clone)
+        self.current.read().as_ref().map(Arc::clone)
     }
 
-    pub(crate) fn read(&self) -> RwLockReadGuard<'_, Option<Arc<Session>>> {
-        self.current.read()
+    /// Holds the slot's read guard while `work` runs, so a concurrent lock can't retire
+    /// `session` between the check and the work.
+    pub(crate) fn while_current<T>(
+        &self,
+        session: &Arc<Session>,
+        work: impl FnOnce() -> T,
+    ) -> Result<T, CoreError> {
+        let current = self.current.read();
+        if current.as_ref().is_some_and(|current| Arc::ptr_eq(current, session)) {
+            Ok(work())
+        } else {
+            Err(CoreError::Locked)
+        }
     }
 
     fn install(&self, session: Arc<Session>) {
@@ -287,9 +313,9 @@ impl WalletEngine {
             .ok_or(CoreError::Locked)
     }
 
-    pub(crate) fn install_session(&self, session: Session, wallet: &WalletRecord) {
+    pub(crate) fn install_session(&self, session: Arc<Session>, wallet: &WalletRecord) {
         let cancel = session.cancel.clone();
-        self.inner.session.install(Arc::new(session));
+        self.inner.session.install(session);
         self.inner.session.publish(LockState::Unlocked {
             wallet_id: wallet.id,
             wallet_name: wallet.name.clone(),

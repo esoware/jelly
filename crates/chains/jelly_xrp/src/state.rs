@@ -13,48 +13,11 @@ use crate::config::CHAIN;
 use crate::cursor::Cursor;
 use crate::error::XrpError;
 use crate::payload::Payment;
+use crate::pending::{Pending, SignedBlob, Stage};
 use crate::sign;
 
 const MISMATCH: XrpError = XrpError::Internal("a stored XRP send does not match its hash");
 const SENDS_VERSION: u8 = 1;
-
-#[derive(Debug, Clone)]
-pub(crate) struct Pending {
-    pub(crate) payment: Payment,
-    pub(crate) stage: Stage,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum Stage {
-    Built,
-    Signed(SignedBlob),
-    Sent(SignedBlob),
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct SignedBlob {
-    pub(crate) hash: String,
-    pub(crate) blob: String,
-}
-
-impl From<&SignedTx> for SignedBlob {
-    fn from(tx: &SignedTx) -> Self {
-        Self { hash: tx.txid.value().to_owned(), blob: hex::encode_upper(tx.raw.as_bytes()) }
-    }
-}
-
-impl Pending {
-    const fn signed(&self) -> Option<&SignedBlob> {
-        match &self.stage {
-            Stage::Built => None,
-            Stage::Signed(signed) | Stage::Sent(signed) => Some(signed),
-        }
-    }
-
-    const fn is_sent(&self) -> bool {
-        matches!(self.stage, Stage::Sent(_))
-    }
-}
 
 /// Stored in the `xrp.sends` reservation, so the field names are a disk format.
 #[derive(Debug, Serialize, Deserialize)]
@@ -71,6 +34,31 @@ struct Sends {
     version: u8,
     #[serde(deserialize_with = "Option::deserialize")]
     pending: Option<StoredSend>,
+}
+
+impl Sends {
+    fn encode(pending: Option<StoredSend>) -> CursorBytes {
+        let bytes = serde_json::to_vec(&Self { version: SENDS_VERSION, pending })
+            .expect("a send serializes");
+        CursorBytes::new(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Option<Pending>, XrpError> {
+        let wire: Self = serde_json::from_slice(bytes)
+            .map_err(|_| XrpError::Internal("a stored XRP send is not readable"))?;
+        if wire.version != SENDS_VERSION {
+            return Err(XrpError::Internal("stored xrp sends have an unsupported format"));
+        }
+        let Some(StoredSend { payment, hash, blob }) = wire.pending else {
+            return Ok(None);
+        };
+        payment.validate()?;
+        let raw = hex::decode(&blob).map_err(|_| MISMATCH)?;
+        if sign::txid(&raw) != hash {
+            return Err(MISMATCH);
+        }
+        Ok(Some(Pending { payment, stage: Stage::Sent(SignedBlob { hash, blob }) }))
+    }
 }
 
 #[derive(Debug)]
@@ -212,15 +200,8 @@ impl States {
 
     async fn persist(&self, address_id: i64, pending: Option<StoredSend>) -> Result<(), XrpError> {
         self.ensure_readable()?;
-        let bytes = serde_json::to_vec(&Sends { version: SENDS_VERSION, pending })
-            .expect("a send serializes");
-        self.cursors
-            .reserve(
-                CursorScope::Address(address_id),
-                ReservationSlot::XrpSends,
-                CursorBytes::new(bytes),
-            )
-            .await?;
+        let scope = CursorScope::Address(address_id);
+        self.cursors.reserve(scope, ReservationSlot::XrpSends, Sends::encode(pending)).await?;
         Ok(())
     }
 
@@ -248,21 +229,8 @@ fn restore(
             .scope
             .address_id()
             .ok_or(XrpError::Internal("a stored XRP send belongs to no address"))?;
-        let wire: Sends = row
-            .payload
-            .with_bytes(|bytes| serde_json::from_slice(bytes))
-            .map_err(|_| XrpError::Internal("a stored XRP send is not readable"))?;
-        if wire.version != SENDS_VERSION {
-            return Err(XrpError::Internal("stored xrp sends have an unsupported format"));
-        }
-        if let Some(StoredSend { payment, hash, blob }) = wire.pending {
-            payment.validate()?;
-            let bytes = hex::decode(&blob).map_err(|_| MISMATCH)?;
-            if sign::txid(&bytes) != hash {
-                return Err(MISMATCH);
-            }
-            let stage = Stage::Sent(SignedBlob { hash, blob });
-            restored.insert(address_id, Pending { payment, stage });
+        if let Some(pending) = row.payload.with_bytes(Sends::decode)? {
+            restored.insert(address_id, pending);
         }
     }
     Ok(restored)

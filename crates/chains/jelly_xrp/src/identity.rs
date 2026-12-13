@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use crate::method::Method;
 use crate::node::request;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct XrpIdentity;
 
 #[async_trait]

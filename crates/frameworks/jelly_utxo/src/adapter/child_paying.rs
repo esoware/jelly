@@ -1,12 +1,13 @@
 use bitcoin::OutPoint;
 use jelly_core::FeeRate;
 
-use crate::adapter::fee::FeeContext;
+use crate::adapter::market::FeeContext;
 use crate::adapter::watched::{Watched, sources_led_by, sources_of, spenders};
 use crate::build::BuiltTx;
 use crate::cpfp::{ChildRequest, Package, Unconfirmed, build_child};
 use crate::error::UtxoError;
 use crate::original::Original;
+use crate::params::UtxoParams;
 use crate::utxo::Utxo;
 
 #[derive(Debug, Clone)]
@@ -54,6 +55,7 @@ impl ChildPaying {
 
     pub(super) fn build(
         &self,
+        params: &UtxoParams,
         fee_context: &FeeContext,
         coins: &[Utxo],
         tip_height: u32,
@@ -71,6 +73,6 @@ impl ChildPaying {
             tip_height,
             relay_floor: fee_context.relay_floor,
         };
-        build_child(&fee_context.params, &self.package, &request)
+        build_child(params, &self.package, &request)
     }
 }

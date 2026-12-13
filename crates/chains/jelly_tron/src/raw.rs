@@ -13,7 +13,7 @@ use sha2::{Digest as _, Sha256};
 use crate::address;
 use crate::error::TronError;
 use crate::proto::protocol;
-use crate::shape::BlockRef;
+use crate::rpc::BlockRef;
 
 /// `r || s || recovery_id`, with a raw `0..=3` recovery id.
 pub(crate) const SIGNATURE_BYTES: usize = 65;

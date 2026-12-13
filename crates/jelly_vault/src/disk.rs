@@ -73,7 +73,7 @@ fn parent_of(path: &Path) -> &Path {
 #[cfg(unix)]
 fn sync_dir(directory: &Path) {
     if let Err(error) = fs::File::open(directory).and_then(|handle| handle.sync_all()) {
-        tracing::warn!(%error, "couldn't fsync the vault directory");
+        tracing::warn!(target: "jelly::vault::disk", %error, "couldn't fsync the vault directory");
     }
 }
 

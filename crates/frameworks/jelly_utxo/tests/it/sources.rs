@@ -3,11 +3,10 @@ use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, FeeRate, FeeSelection, KeyMaterial, ScriptKind,
     TxRequest, UnsignedTx, test_util::TxRequestBuilder,
 };
-use jelly_utxo::test_util::{TestKey, claimed, tx_paying, tx_spending_each};
+use jelly_utxo::test_util::{MINED_AT, TestKey, claimed, tx_paying, tx_spending_each, units};
 
 use crate::common::{
-    BITCOIN, CHANGE_VOUT, Harness, MINED_AT, ScriptLedger, Setup, at, decode, payload, sats,
-    watched,
+    BITCOIN, CHANGE_VOUT, Harness, ScriptLedger, Setup, at, decode, payload, watched,
 };
 
 /// Above Bitcoin's 10 sat/vB long-term rate, so a build adds no coin it doesn't need.
@@ -44,7 +43,7 @@ impl Wallet {
             NATIVE,
             self.theirs.address(),
             AssetId::Native(BITCOIN.chain),
-            sats(amount),
+            units(amount),
         )
         .sources(sources)
         .fee(FeeSelection::Rate { rate: RATE.to_owned() })
@@ -133,7 +132,7 @@ async fn a_send_pools_the_coins_of_its_sources_and_returns_change_to_the_first()
     let payload = payload(&unsigned);
     let change = &payload.tx.output[CHANGE_VOUT as usize];
     assert_eq!(change.script_pubkey, wallet.native.script_pubkey());
-    assert_eq!(unsigned.preview.amount, sats(PAYMENT_SAT));
+    assert_eq!(unsigned.preview.amount, units(PAYMENT_SAT));
 
     let keys = wallet.keys_for(&unsigned);
     let signed = wallet.harness.adapter.sign_tx(&unsigned, &keys).unwrap();
@@ -160,14 +159,14 @@ async fn a_send_max_spends_the_total_of_every_source() {
         NATIVE,
         wallet.theirs.address(),
         AssetId::Native(BITCOIN.chain),
-        sats(0),
+        units(0),
     )
     .sources(&[NATIVE, TAPROOT])
     .send_max()
     .fee(FeeSelection::Rate { rate: RATE.to_owned() })
     .build();
     let quote = wallet.harness.adapter.quote_fee(&request).await.unwrap();
-    let total = sats(60_000 + 70_000 + 50_000);
+    let total = units(60_000 + 70_000 + 50_000);
     assert_eq!(quote.max_amount.and_then(|amount| amount.checked_add(quote.fee)), Some(total));
 
     let unsigned = wallet.harness.adapter.build_tx(&request).await.unwrap();
@@ -198,7 +197,7 @@ async fn the_preview_names_only_the_sources_the_transaction_moves() {
         EMPTY,
         wallet.theirs.address(),
         AssetId::Native(BITCOIN.chain),
-        sats(0),
+        units(0),
     )
     .sources(&[EMPTY, TAPROOT])
     .send_max()
@@ -218,7 +217,7 @@ async fn a_send_with_no_source_or_an_unwatched_one_is_refused() {
             .build_tx(&wallet.send(sources, PAYMENT_SAT))
             .await
             .expect_err("no usable source");
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{sources:?}: {error}");
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{sources:?}: {error}");
     }
 }
 
@@ -246,7 +245,7 @@ async fn a_replacement_keeps_every_input_and_adds_coins_only_from_its_sources() 
         replacement.preview.from,
         [wallet.native.address().to_owned(), wallet.taproot.address().to_owned()]
     );
-    assert_eq!(replacement.preview.amount, sats(PAYMENT_SAT), "the payment is untouched");
+    assert_eq!(replacement.preview.amount, units(PAYMENT_SAT), "the payment is untouched");
     let keys = wallet.keys_for(&replacement);
     wallet.harness.adapter.sign_tx(&replacement, &keys).unwrap();
 }

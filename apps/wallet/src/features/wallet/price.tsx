@@ -24,7 +24,7 @@ import {
 } from "@/features/wallet/price-scale.ts"
 import type { Candle, ChartMode, ChartRange, ChartSeries } from "@/features/wallet/price-scale.ts"
 import type { AssetId, CandleInterval } from "@/ipc/bindings.gen.ts"
-import { assetKey } from "@/lib/chain.ts"
+import { assetKey, isSameAsset } from "@/lib/chain.ts"
 import { formatFiat } from "@/lib/fiat.ts"
 import { NONE, unixSecondsOf } from "@/lib/format.ts"
 import { moneyQueries } from "@/query/money.ts"
@@ -511,7 +511,7 @@ export function PricePanel({ asset, range, onRangeChange }: PricePanelProps) {
     if (
         loaded !== null &&
         (kept === null ||
-            assetKey(kept.asset) !== assetKey(loaded.asset) ||
+            !isSameAsset(kept.asset, loaded.asset) ||
             kept.currency !== loaded.currency ||
             kept.chart !== loaded.chart ||
             kept.range !== loaded.range ||
@@ -520,7 +520,7 @@ export function PricePanel({ asset, range, onRangeChange }: PricePanelProps) {
         setKept(loaded)
     }
     const shown = kept?.currency === currency ? kept : null
-    const isOtherAsset = shown !== null && assetKey(shown.asset) !== assetKey(asset)
+    const isOtherAsset = shown !== null && !isSameAsset(shown.asset, asset)
     const isPending = shown !== null && (isOtherAsset || shown.range !== range)
     const chartAsset = shown?.asset ?? asset
     const chartPrice = usePrice(chartAsset)

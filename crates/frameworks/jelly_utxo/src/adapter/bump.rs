@@ -6,14 +6,14 @@ use jelly_core::{ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxId, Uns
 
 use crate::adapter::UtxoAdapter;
 use crate::adapter::child_paying::ChildPaying;
-use crate::adapter::fee::{self, FeeContext};
+use crate::adapter::market::FeeContext;
 use crate::adapter::replacing::Replacing;
-use crate::adapter::send;
+use crate::adapter::{quote, send};
 use crate::build::BuiltTx;
 use crate::cpfp::Unconfirmed;
 use crate::error::UtxoError;
 use crate::original::Original;
-use crate::params::BumpMethod;
+use crate::params::{BumpMethod, UtxoParams};
 use crate::utxo::Utxo;
 
 /// `DEFAULT_ANCESTOR_LIMIT` in Bitcoin Core and Litecoin Core, less one for the child.
@@ -33,13 +33,13 @@ struct ResolvedBump {
 }
 
 impl ResolvedBump {
-    fn build(&self, rate: FeeRate) -> Result<BuiltTx, UtxoError> {
+    fn build(&self, params: &UtxoParams, rate: FeeRate) -> Result<BuiltTx, UtxoError> {
         match self.bumping {
             Bumping::Replace(ref replacing) => {
-                replacing.build(&self.fee_context, &self.coins, self.tip_height, rate)
+                replacing.build(params, &self.fee_context, &self.coins, self.tip_height, rate)
             }
             Bumping::Child(ref child) => {
-                child.build(&self.fee_context, &self.coins, self.tip_height, rate)
+                child.build(params, &self.fee_context, &self.coins, self.tip_height, rate)
             }
         }
     }
@@ -86,7 +86,7 @@ impl UtxoAdapter {
         let fee_context = self.fee_context().await;
         let (floor, sources) = match bumping {
             Bumping::Replace(ref replacing) => {
-                (replacing.min_rate(&fee_context.params)?, replacing.sources())
+                (replacing.min_rate(&fee_context)?, replacing.sources())
             }
             Bumping::Child(ref child) => (child.min_rate(), child.sources()),
         };
@@ -97,14 +97,14 @@ impl UtxoAdapter {
 
     async fn quote_bump_at(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, UtxoError> {
         let resolved = self.resolve_bump(txid).await?;
-        let rate = fee::bump_rate_of(fee, &resolved.fee_context, resolved.floor)?;
-        let built = resolved.build(rate)?;
-        let levels = fee::level_fees(&resolved.fee_context, |level_rate| {
-            Ok(resolved.build(level_rate.max(resolved.floor))?.selection.fee)
+        let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.floor)?;
+        let built = resolved.build(&self.params, rate)?;
+        let levels = quote::level_fees(&self.params, &resolved.fee_context, |level_rate| {
+            Ok(resolved.build(&self.params, level_rate.max(resolved.floor))?.selection.fee)
         });
         Ok(FeeQuote {
             fee: built.selection.fee,
-            custom: Some(fee::custom(rate)),
+            custom: Some(quote::custom(rate)),
             max_amount: None,
             levels,
         })
@@ -112,8 +112,8 @@ impl UtxoAdapter {
 
     async fn prepare_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, UtxoError> {
         let resolved = self.resolve_bump(txid).await?;
-        let rate = fee::bump_rate_of(fee, &resolved.fee_context, resolved.floor)?;
-        let built = resolved.build(rate)?;
+        let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.floor)?;
+        let built = resolved.build(&self.params, rate)?;
         let payload = &built.payload;
         match resolved.bumping {
             Bumping::Replace(ref replacing) => {
@@ -140,7 +140,7 @@ impl UtxoAdapter {
                 self.claims.claim(payload.unsigned_txid(), &payload.outpoints())?;
             }
         }
-        send::unsigned(&built, &resolved.fee_context, resolved.evicted())
+        send::unsigned(&self.params, &built, &resolved.fee_context, resolved.evicted())
     }
 
     /// Every input's funding paid the wallet, so the last pass knows whether each

@@ -63,17 +63,18 @@ pub(crate) struct Holdings {
     pub(crate) tokens: Vec<TokenHolding>,
 }
 
+/// `spendable` is the sent asset's, so a native send's is its `lamports`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Balances {
     pub(crate) lamports: u64,
-    pub(crate) token_spendable: Option<u64>,
+    pub(crate) spendable: u64,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct BuildReads {
     pub(crate) blockhash: BlockhashInfo,
     pub(crate) balances: Balances,
-    pub(crate) recipient_owner: Option<Pubkey>,
+    pub(crate) recipient_program: Option<Pubkey>,
     pub(crate) destination: Option<Destination>,
 }
 
@@ -157,36 +158,30 @@ impl SolanaClient {
         let blockhash: Contextual<BlockhashInfo> =
             answered.decode_at(0, Method::GetLatestBlockhash)?;
         let lamports: Contextual<u64> = answered.decode_at(1, Method::GetBalance)?;
-        let recipient: Contextual<Option<RawAccount>> =
-            answered.decode_at(2, Method::GetAccountInfo)?;
-        let (token_spendable, destination) = match route.leg {
-            Leg::Native => (None, None),
+        let recipient = account_at(&answered, 2)?;
+        let (spendable, destination) = match route.leg {
+            Leg::Native => (lamports.value, None),
             Leg::Token { token, destination: associated, .. } => {
-                let associated_account: Contextual<Option<RawAccount>> =
-                    answered.decode_at(3, Method::GetAccountInfo)?;
-                let source: Contextual<Option<RawAccount>> =
-                    answered.decode_at(4, Method::GetAccountInfo)?;
+                let associated_account = account_at(&answered, 3)?;
+                let source = account_at(&answered, 4)?;
                 if token.is_token_2022() {
-                    let mint: Contextual<Option<RawAccount>> =
-                        answered.decode_at(5, Method::GetAccountInfo)?;
-                    token.validate_mint(
-                        mint.value.as_ref().ok_or(SolanaError::TokenConfiguration)?,
-                    )?;
+                    let mint = account_at(&answered, 5)?;
+                    token.validate_mint(mint.as_ref().ok_or(SolanaError::TokenConfiguration)?)?;
                 }
-                let spendable = token.spendable_by(&route.payer, source.value.as_ref())?;
+                let spendable = token.spendable_by(&route.payer, source.as_ref())?;
                 let destination = token.destination(
                     route.recipient,
-                    recipient.value.as_ref(),
+                    recipient.as_ref(),
                     associated,
-                    associated_account.value.as_ref(),
+                    associated_account.as_ref(),
                 )?;
-                (Some(spendable), Some(destination))
+                (spendable, Some(destination))
             }
         };
         Ok(BuildReads {
             blockhash: blockhash.value,
-            balances: Balances { lamports: lamports.value, token_spendable },
-            recipient_owner: recipient.value.map(|account| account.owner),
+            balances: Balances { lamports: lamports.value, spendable },
+            recipient_program: recipient.map(|account| account.owner),
             destination,
         })
     }
@@ -376,13 +371,18 @@ fn account_call(account: &Pubkey) -> RpcCall {
     RpcCall::new(Method::GetAccountInfo, &(account.to_string(), ACCOUNT_QUERY))
 }
 
+fn account_at(answered: &Answered, index: usize) -> Result<Option<RawAccount>, SolanaError> {
+    let account: Contextual<Option<RawAccount>> =
+        answered.decode_at(index, Method::GetAccountInfo)?;
+    Ok(account.value)
+}
+
 fn holdings_at(answered: &Answered, owner: &Pubkey, base: usize) -> Result<Holdings, SolanaError> {
     let lamports: Contextual<u64> = answered.decode_at(base, Method::GetBalance)?;
     let mut tokens = Vec::with_capacity(SolanaToken::all().len());
     for (offset, token) in SolanaToken::all().enumerate() {
-        let account: Contextual<Option<RawAccount>> =
-            answered.decode_at(base + offset + 1, Method::GetAccountInfo)?;
-        let balance = token.balance_of(owner, account.value.as_ref())?;
+        let account = account_at(answered, base + offset + 1)?;
+        let balance = token.balance_of(owner, account.as_ref())?;
         tokens.push(TokenHolding { token, balance });
     }
     Ok(Holdings { lamports: lamports.value, tokens })

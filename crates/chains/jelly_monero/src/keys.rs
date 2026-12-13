@@ -23,12 +23,10 @@ pub struct MoneroKeys {
     public_view: EdwardsPoint,
 }
 
-impl MoneroKeys {
-    pub fn from_spend_bytes(bytes: &[u8; 32]) -> Self {
-        Self::from_spend_scalar(Scalar::from_bytes_mod_order(*bytes))
-    }
+impl TryFrom<&KeyMaterial> for MoneroKeys {
+    type Error = KeyError;
 
-    pub(crate) fn from_key_material(material: &KeyMaterial) -> Result<Self, KeyError> {
+    fn try_from(material: &KeyMaterial) -> Result<Self, KeyError> {
         if material.kind() != KeyKind::MoneroSpend {
             return Err(KeyError::WrongKeyKind { chain: CHAIN });
         }
@@ -37,6 +35,12 @@ impl MoneroKeys {
                 .map_err(|_| KeyError::InvalidKeyLength { got: bytes.len() })?;
             Ok(Self::from_spend_bytes(spend))
         })
+    }
+}
+
+impl MoneroKeys {
+    pub fn from_spend_bytes(bytes: &[u8; 32]) -> Self {
+        Self::from_spend_scalar(Scalar::from_bytes_mod_order(*bytes))
     }
 
     pub(crate) fn to_seed_words(&self) -> Zeroizing<String> {
@@ -49,7 +53,7 @@ impl MoneroKeys {
         read(self.spend.as_bytes())
     }
 
-    pub fn with_view_bytes<R>(&self, read: impl FnOnce(&[u8; 32]) -> R) -> R {
+    pub(crate) fn with_view_bytes<R>(&self, read: impl FnOnce(&[u8; 32]) -> R) -> R {
         read(self.view.as_bytes())
     }
 
@@ -57,11 +61,11 @@ impl MoneroKeys {
         Zeroizing::new(hex::encode(self.spend.as_bytes()))
     }
 
-    pub fn public_spend(&self) -> [u8; 32] {
+    pub(crate) fn public_spend(&self) -> [u8; 32] {
         self.public_spend.compress().to_bytes()
     }
 
-    pub fn public_view(&self) -> [u8; 32] {
+    pub(crate) fn public_view(&self) -> [u8; 32] {
         self.public_view.compress().to_bytes()
     }
 
@@ -201,7 +205,7 @@ mod tests {
     }
 
     fn hd_keys(index: u32) -> MoneroKeys {
-        MoneroKeys::from_key_material(&hd_account(index)).expect("an account")
+        MoneroKeys::try_from(&hd_account(index)).expect("an account")
     }
 
     #[test]
@@ -335,12 +339,12 @@ mod tests {
     fn key_material_of_another_kind_or_length_is_refused() {
         let other = KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(vec![7; 32]));
         assert!(matches!(
-            MoneroKeys::from_key_material(&other),
+            MoneroKeys::try_from(&other),
             Err(KeyError::WrongKeyKind { chain: CHAIN })
         ));
         let short = KeyMaterial::new(KeyKind::MoneroSpend, Zeroizing::new(vec![7; 31]));
         assert!(matches!(
-            MoneroKeys::from_key_material(&short),
+            MoneroKeys::try_from(&short),
             Err(KeyError::InvalidKeyLength { got: 31 })
         ));
     }

@@ -17,6 +17,7 @@ import type { Parsed } from "@/lib/format.ts"
 import { txQueries } from "@/query/tx.ts"
 import type { QuoteTarget } from "@/query/tx.ts"
 import { Button } from "@/ui/button.tsx"
+import { FormDialog } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
@@ -24,7 +25,6 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Spinner } from "@/ui/spinner.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
 import { CryptoAmount, FiatAmount } from "@/widgets/amounts.tsx"
-import { FormDialog } from "@/widgets/dialogs.tsx"
 
 type FeeEstimate =
     | { status: "unquotable" }

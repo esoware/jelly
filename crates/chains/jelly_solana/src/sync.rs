@@ -56,7 +56,11 @@ pub(crate) async fn run(
 
 fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: Tip) -> ChainSyncProgress {
     let is_synced = watched.iter().all(|entry| inputs.states.is_complete(entry.address_id));
-    ChainSyncProgress::new(CHAIN).with_heights(is_synced.then_some(tip.slot), Some(tip.slot))
+    ChainSyncProgress {
+        chain: CHAIN,
+        synced_height: is_synced.then_some(tip.slot),
+        tip_height: Some(tip.slot),
+    }
 }
 
 async fn emit_balances(

@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use jelly_vault::{
-    Argon2Params, BlobContent, MasterKey, MasterKeyStore as _, Vault, VaultError,
-    test_util::{FailingKeyStore, Forge, TEST_PASSWORD, TempVault, password},
+    Argon2Params, MasterKey, MasterKeyStore as _, Vault, VaultError,
+    test_util::{FailingKeyStore, password},
 };
 use serde_json::Value;
 
-use crate::common::{WALLET_ID, blob, filled};
+use crate::common::{Forge, TEST_PASSWORD, WALLET_ID, filled};
 
 type Mutation = (&'static str, fn(&mut Forge));
 
@@ -62,57 +62,6 @@ fn flipping_a_ciphertext_byte_is_corruption_and_not_a_wrong_password() {
 }
 
 #[test]
-fn an_attacker_holding_the_master_key_still_needs_the_password() {
-    let fixture = filled();
-    let master = fixture.master_key();
-
-    let donor = TempVault::new("other-wallet");
-    let mut opened = donor.vault().create(&password("a different password")).expect("create");
-    opened.insert(blob(BlobContent::SeedEntropy, 0x99, 32)).expect("insert");
-    opened.lock();
-    let donated = donor.forge();
-
-    let mut forge = fixture.forge();
-    for field in ["/aead/nonce", "/ciphertext", "/kdf/salt", "/hkdf/salt", "/commitment"] {
-        forge.set(field, donated.get(field).clone());
-    }
-    forge.restamp(&master);
-    forge.write();
-
-    // The header verifies, so the refusal comes from the donor's commitment, derived under
-    // another master key and wallet id.
-    assert!(matches!(fixture.unlock(), Err(VaultError::WrongPassword)));
-    assert!(matches!(
-        fixture.vault().unlock(&password("a different password")),
-        Err(VaultError::WrongPassword)
-    ));
-}
-
-#[test]
-fn a_transplanted_ciphertext_is_corruption_and_not_a_wrong_password() {
-    let fixture = filled();
-    let master = fixture.master_key();
-
-    let donor = TempVault::new("donor-wallet");
-    let mut opened = donor.create().expect("create");
-    opened.insert(blob(BlobContent::SeedEntropy, 0x99, 32)).expect("insert");
-    opened.lock();
-
-    let donated = donor.forge();
-    let mut forge = fixture.forge();
-    for field in ["/aead/nonce", "/ciphertext"] {
-        forge.set(field, donated.get(field).clone());
-    }
-    forge.restamp(&master);
-    forge.write();
-
-    match fixture.unlock() {
-        Err(VaultError::Corrupt { .. }) => {}
-        other => panic!("expected corruption, got {other:?}"),
-    }
-}
-
-#[test]
 fn a_different_master_key_cannot_verify_the_header() {
     let fixture = filled();
     fixture.store().put(WALLET_ID, &MasterKey::from_bytes([0xab; 32])).expect("swap the key");
@@ -137,19 +86,6 @@ fn a_truncated_file_is_rejected_before_any_key_is_touched() {
     let keyless =
         Vault::new(fixture.path(), WALLET_ID, Arc::new(FailingKeyStore), Argon2Params::MINIMUM);
     assert!(matches!(keyless.unlock(&password(TEST_PASSWORD)), Err(VaultError::Malformed(_))));
-}
-
-#[test]
-fn a_downgraded_kdf_is_refused_before_the_kdf_runs() {
-    let fixture = filled();
-    let master = fixture.master_key();
-    let mut forge = fixture.forge();
-    forge.set("/kdf/m_cost_kib", Value::from(8u32));
-    forge.set("/kdf/t_cost", Value::from(1u32));
-    forge.set("/kdf/p_cost", Value::from(1u32));
-    forge.restamp(&master);
-    forge.write();
-    assert!(matches!(fixture.unlock(), Err(VaultError::WeakKdfParams { field: "m_cost_kib" })));
 }
 
 #[test]

@@ -1,5 +1,4 @@
 import { Toast } from "@base-ui/react/toast"
-import type { ToastManager } from "@base-ui/react/toast"
 import type { ReactNode } from "react"
 
 import { frost } from "@/ui/frost.ts"
@@ -10,11 +9,31 @@ import "@/ui/toast.css"
 
 const TOAST_LIMIT = 3
 
+const SUCCESS_TIMEOUT_MS = 4000
+const WARNING_TIMEOUT_MS = 6000
+const FAILURE_TIMEOUT_MS = 8000
+
 const GLYPHS = new Map<string | undefined, IconName>([
     ["success", "success"],
     ["warning", "warning"],
     ["error", "failure"],
 ])
+
+const toastManager = Toast.createToastManager()
+
+export const notify = {
+    success: (title: string, description?: string): void => {
+        toastManager.add({ title, description, type: "success", timeout: SUCCESS_TIMEOUT_MS })
+    },
+
+    warning: (title: string, description?: string): void => {
+        toastManager.add({ title, description, type: "warning", timeout: WARNING_TIMEOUT_MS })
+    },
+
+    failure: (title: string, description: string): void => {
+        toastManager.add({ title, description, type: "error", timeout: FAILURE_TIMEOUT_MS })
+    },
+}
 
 function ToastViewport() {
     const { toasts, close } = Toast.useToastManager()
@@ -60,11 +79,10 @@ function ToastViewport() {
 }
 
 interface ToastProviderProps {
-    toastManager: ToastManager
     children: ReactNode
 }
 
-export function ToastProvider({ toastManager, children }: ToastProviderProps) {
+export function ToastProvider({ children }: ToastProviderProps) {
     return (
         <Toast.Provider toastManager={toastManager} limit={TOAST_LIMIT}>
             {children}

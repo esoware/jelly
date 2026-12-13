@@ -4,7 +4,6 @@ use crate::error::KeyError;
 use crate::fee::{CustomFee, FeeLevel};
 use crate::script::ScriptKind;
 use crate::secret::KeyKind;
-use crate::send::{TxWarning, TxWarningKind};
 use crate::transport::Transport;
 
 /// Templates use `{index}`, `{txid}`, and `{address}` placeholders.
@@ -88,21 +87,5 @@ impl ChainSpec {
             scheme.eq_ignore_ascii_case("wss") || scheme.eq_ignore_ascii_case("ws")
         });
         if is_websocket { Transport::WsJsonrpc } else { self.primary_transport }
-    }
-
-    /// Applies even when the adapter already warns. The adapter judges the fee against its
-    /// market, and this judges its size.
-    pub fn high_fee_warning(&self, fee: Amount) -> Option<TxWarning> {
-        if fee <= self.high_fee {
-            return None;
-        }
-        Some(TxWarning::new(
-            TxWarningKind::HighFee,
-            format!(
-                "The {} fee is more than {}. Make sure you mean to pay this much.",
-                self.chain.format_amount(fee),
-                self.chain.format_amount(self.high_fee)
-            ),
-        ))
     }
 }

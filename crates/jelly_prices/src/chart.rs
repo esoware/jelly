@@ -25,7 +25,7 @@ pub struct PriceChart {
 type Slot = Arc<Mutex<Option<Held>>>;
 
 #[derive(Debug)]
-pub struct PriceCharts {
+pub(crate) struct PriceCharts {
     tickers: BTreeSet<Ticker>,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
@@ -39,11 +39,15 @@ struct Held {
 }
 
 impl PriceCharts {
-    pub fn new(config: &PriceFeedConfig, fetch: Arc<dyn Fetch>, clock: Arc<dyn Clock>) -> Self {
+    pub(crate) fn new(
+        config: &PriceFeedConfig,
+        fetch: Arc<dyn Fetch>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self { tickers: config.tickers.clone(), fetch, clock, slots: Mutex::default() }
     }
 
-    pub async fn chart(
+    pub(crate) async fn chart(
         &self,
         asset: AssetId,
         interval: CandleInterval,
@@ -54,10 +58,9 @@ impl PriceCharts {
             return Err(PriceError::Absent);
         }
         let dollar_candles = self.candles(CandleRequest::asset(ticker, interval));
-        if currency == FiatCurrency::Usd {
+        let Some(rate) = RatePair::of(currency) else {
             return Ok(PriceChart { currency, candles: dollar_candles.await?.to_vec() });
-        }
-        let rate = RatePair::of(currency).ok_or(PriceError::Absent)?;
+        };
         let (prices, rates) =
             tokio::try_join!(dollar_candles, self.candles(CandleRequest::rate(rate, interval)))?;
         Ok(PriceChart { currency, candles: convert(&prices, &rates) })
@@ -70,7 +73,7 @@ impl PriceCharts {
         );
         let mut held = slot.lock().await;
         if let Some(fresh) =
-            held.as_ref().filter(|held| !held.fresh_until.is_expired(self.clock.as_ref()))
+            held.as_ref().filter(|cached| !cached.fresh_until.is_expired(self.clock.as_ref()))
         {
             return Ok(Arc::clone(&fresh.candles));
         }

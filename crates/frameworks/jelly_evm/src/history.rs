@@ -36,8 +36,12 @@ pub struct HistoryPage<T> {
 }
 
 impl<T> HistoryPage<T> {
-    pub const fn of(rows: Vec<T>, is_truncated: bool) -> Self {
-        Self { rows, is_truncated }
+    pub const fn complete(rows: Vec<T>) -> Self {
+        Self { rows, is_truncated: false }
+    }
+
+    pub const fn truncated(rows: Vec<T>) -> Self {
+        Self { rows, is_truncated: true }
     }
 
     pub fn rows(&self) -> &[T] {

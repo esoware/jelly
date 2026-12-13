@@ -1,10 +1,11 @@
 use std::fmt;
 
 use bitcoin::NetworkKind;
-use bitcoin::bip32::{self, Xpriv, Xpub};
+use bitcoin::bip32::{Xpriv, Xpub};
 use jelly_core::KeyError;
 use zeroize::Zeroizing;
 
+use crate::path::Bip32Path;
 use crate::secp256k1::{Secp256k1Key, signing_context};
 
 // BIP-32 fixes the master seed at 128 to 512 bits, and the library doesn't check.
@@ -27,7 +28,7 @@ impl Bip32Node {
         Ok(Self { inner })
     }
 
-    pub(crate) fn derive(self, path: &bip32::DerivationPath) -> Result<Self, KeyError> {
+    pub(crate) fn derive(self, path: &Bip32Path) -> Result<Self, KeyError> {
         let context = signing_context();
         let mut node = self;
         for child in path {

@@ -1,13 +1,10 @@
-use jelly_chains::probe;
-use jelly_core::{ChainError, ChainId, ErrorCode, Transport};
-use jelly_net::{
-    Endpoint, EndpointOrigin, EndpointStatus, NetError, Network, PlaintextPolicy, ProbeReport,
-};
+use jelly_core::{ChainId, Transport};
+use jelly_net::{EndpointOrigin, EndpointStatus, PlaintextPolicy, ProbeReport};
 use serde::Serialize;
 use specta::Type;
 use tauri::State;
 
-use crate::command::{TARGET, with_services};
+use crate::command::with_services;
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -42,8 +39,7 @@ pub(crate) async fn list_endpoints(
     chain: ChainId,
 ) -> Result<Vec<EndpointRecord>, IpcError> {
     with_services(&state, async move |services| {
-        let rows = services.network().registry().configured(chain).map_err(unreadable)?;
-        Ok(rows.iter().map(EndpointRecord::from).collect())
+        Ok(services.configured_endpoints(chain)?.iter().map(EndpointRecord::from).collect())
     })
     .await
 }
@@ -65,15 +61,8 @@ pub(crate) async fn add_endpoint(
     } else {
         PlaintextPolicy::LoopbackOnly
     };
-    with_services(&state, async move |services| {
-        let endpoint =
-            services.network().registry().resolve(chain, &url, plaintext).map_err(url_failure)?;
-        let canonical_url = endpoint.url().to_owned();
-        let display = endpoint.input().to_owned();
-        services.engine()?.add_endpoint(chain, canonical_url, display).await?;
-        services.endpoints_changed().await
-    })
-    .await
+    with_services(&state, async move |services| services.add_endpoint(chain, &url, plaintext).await)
+        .await
 }
 
 /// Removes a custom endpoint, or restores a shipped one's defaults.
@@ -85,9 +74,7 @@ pub(crate) async fn delete_endpoint_override(
     url: String,
 ) -> Result<(), IpcError> {
     with_services(&state, async move |services| {
-        let canonical_url = find_listed(services.network(), chain, &url)?.url().to_owned();
-        services.engine()?.delete_endpoint(chain, canonical_url).await?;
-        services.endpoints_changed().await
+        services.delete_endpoint_override(chain, &url).await
     })
     .await
 }
@@ -101,9 +88,7 @@ pub(crate) async fn set_endpoint_enabled(
     is_enabled: bool,
 ) -> Result<(), IpcError> {
     with_services(&state, async move |services| {
-        let canonical_url = find_listed(services.network(), chain, &url)?.url().to_owned();
-        services.engine()?.set_endpoint_enabled(chain, canonical_url, is_enabled).await?;
-        services.endpoints_changed().await
+        services.set_endpoint_enabled(chain, &url, is_enabled).await
     })
     .await
 }
@@ -118,9 +103,7 @@ pub(crate) async fn set_endpoint_pinned(
     is_pinned: bool,
 ) -> Result<(), IpcError> {
     with_services(&state, async move |services| {
-        let canonical_url = find_listed(services.network(), chain, &url)?.url().to_owned();
-        services.engine()?.set_endpoint_pinned(chain, canonical_url, is_pinned).await?;
-        services.endpoints_changed().await
+        services.set_endpoint_pinned(chain, &url, is_pinned).await
     })
     .await
 }
@@ -133,56 +116,5 @@ pub(crate) async fn probe_endpoint(
     chain: ChainId,
     url: String,
 ) -> Result<ProbeReport, IpcError> {
-    with_services(&state, async move |services| {
-        // The network outlives shutdown, so only the engine handle tells whether Jelly is
-        // shutting down.
-        services.engine()?;
-        let endpoint = find_listed(services.network(), chain, &url)?;
-        Ok(probe(services.network(), &endpoint).await)
-    })
-    .await
-}
-
-/// Refuses an unlisted URL, so a script in the page can't probe any host, or add one through
-/// the enable and pin upserts and skip the checks in `add_endpoint`.
-fn find_listed(network: &Network, chain: ChainId, url: &str) -> Result<Endpoint, IpcError> {
-    network.registry().find(chain, url).map_err(unreadable)?.ok_or_else(|| {
-        IpcError::new(ErrorCode::NotFound.into(), "That endpoint is not in the list.")
-    })
-}
-
-fn url_failure(error: NetError) -> IpcError {
-    if let NetError::InvalidUrl { reason } = error {
-        IpcError::invalid_input(reason.message())
-    } else {
-        unreadable(error)
-    }
-}
-
-fn unreadable(error: NetError) -> IpcError {
-    tracing::error!(target: TARGET, %error, "the endpoint registry couldn't be read");
-    IpcError::from(ChainError::from(error))
-}
-
-#[cfg(test)]
-mod tests {
-    use jelly_net::UrlRejection;
-
-    use super::*;
-
-    #[test]
-    fn a_rejected_url_is_invalid_input_and_a_broken_list_is_internal() {
-        for reason in UrlRejection::ALL {
-            let refused = url_failure(NetError::InvalidUrl { reason });
-            assert_eq!(refused.code, ErrorCode::InvalidInput.into(), "{reason:?}");
-            assert_eq!(refused.message, reason.message(), "{reason:?}");
-        }
-
-        let broken = url_failure(NetError::Defaults {
-            chain: ChainId::Bitcoin,
-            detail: "expected an array at line 3",
-        });
-        assert_eq!(broken.code, ErrorCode::Internal.into());
-        assert!(!broken.message.contains("line 3"), "the parser's words reached the user");
-    }
+    with_services(&state, async move |services| services.probe_endpoint(chain, &url).await).await
 }

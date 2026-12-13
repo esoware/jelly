@@ -9,7 +9,7 @@ use crate::fee::{FeeMarket, GasSource};
 use crate::params::EvmParams;
 use crate::payload::EvmPayload;
 use crate::send::Plan;
-use crate::token::TokenTable;
+use crate::token::{TokenHolding, TokenTable};
 
 const GWEI_DECIMALS: u8 = 9;
 
@@ -22,7 +22,9 @@ pub(crate) fn of(
     let params = plan.params;
     let decimals = plan.asset.decimals();
     let asset_label = match plan.token {
-        Some(token) => format!("{} ({})", token.id().coin().symbol(), params.token_standard),
+        Some(TokenHolding { token, .. }) => {
+            format!("{} ({})", token.id().coin().symbol(), params.token_standard)
+        }
         None => params.symbol().to_owned(),
     };
     let amount_symbol = plan.asset.coin().symbol();
@@ -71,7 +73,7 @@ pub(crate) fn of(
         TxDetail::new("Calldata bytes", calldata.len().to_string()),
     ];
 
-    if let Some(token) = plan.token {
+    if let Some(TokenHolding { token, .. }) = plan.token {
         details.push(TxDetail::new("Token contract", token.address().to_string()));
         details.push(TxDetail::new("Token decimals", token.id().decimals().to_string()));
     }

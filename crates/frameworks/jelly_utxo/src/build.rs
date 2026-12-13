@@ -85,7 +85,7 @@ pub(crate) fn build_tx(
 
     let mut outputs = vec![tx_out(selection.recipient_value, request.to_script.to_owned())?];
     if let Some(value) = selection.change {
-        outputs.push(tx_out(value, change.script.script_buf().clone())?);
+        outputs.push(tx_out(value, change.script.script_pubkey().to_owned())?);
     }
 
     let tx = assemble(
@@ -142,13 +142,12 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{
-        ONE_PER_VB, TEN_PER_VB, TIP, bitcoin_cash_scene, bitcoin_scene, confirmed, litecoin_scene,
-        scene,
+        ONE_PER_VB, TEN_PER_VB, bitcoin_cash_scene, bitcoin_scene, confirmed, litecoin_scene, scene,
     };
     use crate::script::UtxoScript;
     use crate::select::Strategy;
-    use crate::test_util::{BITCOIN, LITECOIN};
-    use crate::utxo::{sum, units};
+    use crate::test_util::{BITCOIN, LITECOIN, TIP, units};
+    use crate::utxo::sum;
     use crate::weight::predict_weight;
 
     #[test]

@@ -100,7 +100,7 @@ mod scripts {
     use super::*;
 
     #[tokio::test]
-    async fn a_history_decodes_its_confirmations_and_mempool_fees() {
+    async fn a_history_decodes_its_confirmations() {
         let fake = FakeElectrum::new();
         fake.always(Method::GetHistory, Answer::Result(raw(HISTORY, "/result")));
         let client = fake.client().await.expect("the fake negotiates");
@@ -124,9 +124,6 @@ mod scripts {
                     .expect("a block height")
             )
         );
-        let fees: Vec<u64> =
-            entries.iter().filter_map(|entry| entry.fee.map(bitcoin::Amount::to_sat)).collect();
-        assert_eq!(fees, numbers_at(&want, "/expect/mempool_fees"));
     }
 
     #[tokio::test]

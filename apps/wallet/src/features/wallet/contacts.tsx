@@ -4,17 +4,17 @@ import { useDeferredValue, useState } from "react"
 import type { RefObject } from "react"
 
 import type { ChainId, ContactRecord } from "@/ipc/bindings.gen.ts"
-import { hasCode } from "@/ipc/client.ts"
+import { hasCode, ipc } from "@/ipc/client.ts"
 import { allChains, chainName } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { trimmedOrNull } from "@/lib/format.ts"
 import { addressQueries } from "@/query/address.ts"
 import { chainQueries } from "@/query/chain.ts"
-import { contactCommands, contactKeys, contactQueries } from "@/query/contact.ts"
+import { contactKeys, contactQueries } from "@/query/contact.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 import { Button } from "@/ui/button.tsx"
-import { useDialogPayload } from "@/ui/dialog.tsx"
+import { FormDialog, useDialogPayload } from "@/ui/dialog.tsx"
 import type { DialogStateProps } from "@/ui/dialog.tsx"
 import { EmptyState } from "@/ui/empty-state.tsx"
 import { Field } from "@/ui/field.tsx"
@@ -27,7 +27,6 @@ import { Row, RowActions } from "@/ui/row.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
 import { CopyButton } from "@/widgets/copyable.tsx"
-import { FormDialog } from "@/widgets/dialogs.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 import { CHAIN_BRANDS, ChainLogo } from "@/widgets/logos.tsx"
 
@@ -290,8 +289,8 @@ function ContactDialog({
     const save = useIpcMutation<null>({
         mutationFn: () =>
             contact === null
-                ? contactCommands.add(chain, trimmedAddress, trimmedName, trimmedNote)
-                : contactCommands.update(contact.id, trimmedAddress, trimmedName, trimmedNote),
+                ? ipc.addContact(chain, trimmedAddress, trimmedName, trimmedNote)
+                : ipc.updateContact(contact.id, trimmedAddress, trimmedName, trimmedNote),
         errorTitle:
             contact === null ? "Could not save the contact" : "Could not update the contact",
         invalidates: [contactKeys.root],
@@ -403,7 +402,7 @@ export function ContactsView() {
     const dialog = useDialogPayload<ContactDialogPayload>()
 
     const remove = useIpcMutation<null, ContactRecord>({
-        mutationFn: (contact) => contactCommands.remove(contact.id),
+        mutationFn: (contact) => ipc.deleteContact(contact.id),
         errorTitle: "Could not remove the contact",
         invalidates: [contactKeys.root],
         successToast: (_outcome, contact) => `Removed ${contact.name}`,

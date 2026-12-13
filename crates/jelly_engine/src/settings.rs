@@ -3,14 +3,16 @@
 //! A missing file is written with the defaults so the user can find it. A file that doesn't parse
 //! fails startup, because falling back would silently change a setting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use jelly_core::{AssetId, CoreError, FiatCurrency, ProxySetting, SecretText, TokenId, wire_enum};
+use jelly_core::{
+    AssetId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, TokenId, wire_enum,
+};
 use serde::{Deserialize, Serialize, Serializer};
 use tokio::sync::RwLock;
 use zeroize::Zeroizing;
@@ -78,18 +80,18 @@ impl From<&StoredSettings> for AppSettings {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct StoredSettings {
-    pub(crate) auto_lock_minutes: u32,
+    auto_lock_minutes: u32,
     #[serde(serialize_with = "serialize_api_key")]
-    pub(crate) etherscan_api_key: Option<SecretText>,
+    etherscan_api_key: Option<SecretText>,
     #[serde(serialize_with = "serialize_api_key")]
-    pub(crate) trongrid_api_key: Option<SecretText>,
-    pub(crate) is_price_feed_enabled: bool,
-    pub(crate) is_price_chart_enabled: bool,
+    trongrid_api_key: Option<SecretText>,
+    is_price_feed_enabled: bool,
+    is_price_chart_enabled: bool,
     pub(crate) proxy: Option<ProxySetting>,
-    pub(crate) backdrop: BackdropSetting,
-    pub(crate) shown_tokens: BTreeSet<TokenId>,
-    pub(crate) fiat_currency: FiatCurrency,
-    pub(crate) amount_entry: AmountEntry,
+    backdrop: BackdropSetting,
+    shown_tokens: BTreeSet<TokenId>,
+    fiat_currency: FiatCurrency,
+    amount_entry: AmountEntry,
 }
 
 fn serialize_api_key<'a, S: Serializer>(
@@ -148,6 +150,23 @@ impl StoredSettings {
         self.is_price_feed_enabled = is_enabled;
         self.amount_entry = if is_enabled { AmountEntry::Fiat } else { AmountEntry::Units };
     }
+
+    pub(crate) fn auto_lock(&self) -> Duration {
+        auto_lock_duration(self.auto_lock_minutes)
+    }
+
+    pub(crate) fn api_keys(&self) -> BTreeMap<KeyService, SecretText> {
+        KeyService::ALL
+            .into_iter()
+            .filter_map(|service| {
+                let key = match service {
+                    KeyService::Etherscan => self.etherscan_api_key.as_ref(),
+                    KeyService::TronGrid => self.trongrid_api_key.as_ref(),
+                };
+                key.map(|key| (service, key.clone()))
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -178,8 +197,8 @@ impl Settings {
         Ok(Self { path, current: RwLock::new(settings) })
     }
 
-    pub(crate) async fn get(&self) -> StoredSettings {
-        self.current.read().await.clone()
+    pub(crate) async fn read<T>(&self, view: impl FnOnce(&StoredSettings) -> T) -> T {
+        view(&*self.current.read().await)
     }
 
     /// Publishes the copy only after the write, so a failed write leaves memory and disk
@@ -221,7 +240,7 @@ fn write_atomically(path: &Path, settings: &StoredSettings) -> io::Result<()> {
 
 impl WalletEngine {
     pub async fn app_settings(&self) -> AppSettings {
-        AppSettings::from(&*self.inner.settings.current.read().await)
+        self.inner.settings.read(|stored| AppSettings::from(stored)).await
     }
 
     /// Zero switches auto-lock off.
@@ -274,7 +293,7 @@ impl WalletEngine {
     }
 }
 
-pub(crate) fn auto_lock_duration(minutes: u32) -> Duration {
+fn auto_lock_duration(minutes: u32) -> Duration {
     Duration::from_mins(u64::from(minutes))
 }
 
@@ -335,9 +354,8 @@ mod tests {
         fs::write(&path, original).unwrap();
 
         let settings = Settings::load(directory.path()).unwrap();
-        let loaded = settings.get().await;
-        assert_eq!(loaded.auto_lock_minutes, 5);
-        assert_eq!(loaded.backdrop, BackdropSetting::Solid);
+        let loaded = settings.read(|stored| (stored.auto_lock_minutes, stored.backdrop)).await;
+        assert_eq!(loaded, (5, BackdropSetting::Solid));
         assert_eq!(fs::read(&path).unwrap(), original);
 
         settings.update(|settings| settings.auto_lock_minutes = 10).await.unwrap();
@@ -415,8 +433,8 @@ mod tests {
 
         settings.update(|settings| settings.auto_lock_minutes = 3).await.unwrap();
         let reloaded = Settings::load(directory.path()).unwrap();
-        assert_eq!(reloaded.get().await.auto_lock_minutes, 3);
-        assert_eq!(settings.get().await.auto_lock_minutes, 3);
+        assert_eq!(reloaded.read(|stored| stored.auto_lock_minutes).await, 3);
+        assert_eq!(settings.read(|stored| stored.auto_lock_minutes).await, 3);
     }
 
     #[test]

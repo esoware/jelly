@@ -3,9 +3,9 @@ import { useState } from "react"
 import type { ReactNode } from "react"
 
 import type { DatabaseRebuilt, ProxySetting } from "@/ipc/bindings.gen.ts"
-import { closeWindow, errorFromPayload } from "@/ipc/client.ts"
+import { closeWindow, errorFromPayload, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { appCommands, appQueries } from "@/query/app.ts"
+import { appQueries } from "@/query/app.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { useStartupStatus } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
@@ -20,18 +20,9 @@ import {
     DialogTitle,
 } from "@/ui/dialog.tsx"
 import { EmptyState } from "@/ui/empty-state.tsx"
-import { Spinner } from "@/ui/spinner.tsx"
 import { MonoWithCopy } from "@/widgets/copyable.tsx"
 import { ProxyEditor } from "@/widgets/proxy-editor.tsx"
-
-export function Splash() {
-    return (
-        <div className="flex h-full items-center justify-center gap-2 text-body text-fg-muted">
-            <Spinner />
-            Opening Jelly...
-        </div>
-    )
-}
+import { Splash } from "@/widgets/splash.tsx"
 
 interface FileLocationProps {
     label: string
@@ -116,7 +107,7 @@ const INITIAL_PROXY: ProxySetting = { kind: "socks5h", url: "" }
 
 function ProxyRepair() {
     const save = useIpcMutation<null, ProxySetting | null>({
-        mutationFn: appCommands.repairProxy,
+        mutationFn: ipc.repairProxy,
         errorTitle: "Could not save the proxy settings",
     })
     const isSaved = save.isSuccess

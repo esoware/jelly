@@ -22,7 +22,6 @@ use chacha20poly1305::{
     aead::{AeadInOut as _, KeyInit as _},
 };
 use hkdf::{Hkdf, HkdfExtract};
-use hmac::{Hmac, Mac as _};
 use jelly_core::random_bytes;
 use secrecy::SecretBox;
 use sha2::Sha256;
@@ -37,7 +36,6 @@ pub(crate) const KEY_LEN: usize = 32;
 pub(crate) const NONCE_LEN: usize = 24;
 pub(crate) const TAG_LEN: usize = 16;
 pub(crate) const HKDF_SALT_LEN: usize = 32;
-pub(crate) const MAC_LEN: usize = 32;
 pub(crate) const COMMITMENT_LEN: usize = 32;
 
 // Disk format, like the domains in `vault_file.rs`. Changing one bricks every existing vault.
@@ -168,39 +166,6 @@ fn expand(hkdf: &Hkdf<Sha256>, info: &'static [u8], wallet_id: &str) -> Zeroizin
     hkdf.expand_multi_info(&[info, &length, wallet_id.as_bytes()], key.as_mut())
         .expect("32 bytes is within HKDF-SHA-256's output limit");
     key
-}
-
-pub(crate) struct HeaderMac(Hmac<Sha256>);
-
-impl HeaderMac {
-    pub(crate) fn new(key: &[u8; KEY_LEN]) -> Self {
-        Self(Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes a key of any length"))
-    }
-
-    pub(crate) fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    pub(crate) fn update_field(&mut self, bytes: &[u8]) {
-        self.0.update(&length_prefix(bytes.len()));
-        self.0.update(bytes);
-    }
-
-    pub(crate) fn finish(self) -> [u8; MAC_LEN] {
-        self.0.finalize().into_bytes().into()
-    }
-
-    /// Compares in constant time.
-    #[must_use]
-    pub(crate) fn verify(self, tag: &[u8; MAC_LEN]) -> bool {
-        self.0.verify_slice(tag).is_ok()
-    }
-}
-
-impl fmt::Debug for HeaderMac {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("HeaderMac(<in progress>)")
-    }
 }
 
 /// The `zeroize` feature of `chacha20poly1305` wipes the key on drop.
@@ -335,43 +300,6 @@ mod tests {
     }
 
     #[test]
-    fn the_header_tag_is_plain_hmac_sha256() {
-        let key = [0x5au8; KEY_LEN];
-        let mut mac = HeaderMac::new(&key);
-        mac.update(b"domain");
-        mac.update_field(b"field");
-        let got = mac.finish();
-
-        let mut reference = Hmac::<Sha256>::new_from_slice(&key).unwrap();
-        reference.update(b"domain");
-        reference.update(&5u64.to_le_bytes());
-        reference.update(b"field");
-        let want: [u8; MAC_LEN] = reference.finalize().into_bytes().into();
-        assert_eq!(got, want);
-
-        let mut mac = HeaderMac::new(&key);
-        mac.update(b"domain");
-        mac.update_field(b"field");
-        assert!(mac.verify(&want));
-
-        let mut mac = HeaderMac::new(&[0x5b; KEY_LEN]);
-        mac.update(b"domain");
-        mac.update_field(b"field");
-        assert!(!mac.verify(&want));
-    }
-
-    #[test]
-    fn adjacent_fields_cannot_be_confused() {
-        let render = |left: &[u8], right: &[u8]| {
-            let mut mac = HeaderMac::new(&[0u8; KEY_LEN]);
-            mac.update_field(left);
-            mac.update_field(right);
-            mac.finish()
-        };
-        assert_ne!(render(b"ab", b"c"), render(b"a", b"bc"));
-    }
-
-    #[test]
     fn the_aead_binds_its_key_its_nonce_and_its_aad() {
         let cipher = SessionCipher::new(&[7u8; KEY_LEN]);
         let nonce = [4u8; NONCE_LEN];
@@ -400,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn the_session_cipher_password_keys_and_header_mac_redact() {
+    fn the_session_cipher_and_password_keys_redact() {
         assert_eq!(
             format!("{:?}", SessionCipher::new(&[1u8; KEY_LEN])),
             "SessionCipher(<redacted>)"
@@ -409,7 +337,6 @@ mod tests {
         let rendered = format!("{keys:?}");
         assert_eq!(rendered, "PasswordKeys(<redacted>)");
         assert!(!rendered.contains(&hex::encode(*keys.aead_key)));
-        assert_eq!(format!("{:?}", HeaderMac::new(&[1u8; KEY_LEN])), "HeaderMac(<in progress>)");
     }
 
     #[test]

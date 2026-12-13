@@ -18,7 +18,7 @@ async fn only_endpoint(store: &Store) -> (ChainId, EndpointOverride) {
 }
 
 async fn put_health(store: &Store, record: EndpointHealthRecord) -> Result<(), StoreError> {
-    store.transact(move |writer| writer.put_endpoint_health(&record)).await
+    store.put_endpoint_health(vec![record]).await
 }
 
 fn health(url: &str, score: u16) -> EndpointHealthRecord {

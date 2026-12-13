@@ -47,12 +47,12 @@ pub enum ProbeReport {
 }
 
 impl ProbeReport {
-    pub fn unused_transport(endpoint: &EndpointLabel) -> Self {
-        Self::from_failure(endpoint, &UrlRejection::UnusedTransport.into())
+    pub fn unused_transport(label: &EndpointLabel) -> Self {
+        Self::from_failure(label, &UrlRejection::UnusedTransport.into())
     }
 
-    pub fn from_failure(endpoint: &EndpointLabel, error: &NetError) -> Self {
-        tracing::info!(target: TARGET, %endpoint, %error, "the probe failed");
+    pub fn from_failure(label: &EndpointLabel, error: &NetError) -> Self {
+        tracing::info!(target: TARGET, endpoint = %label, %error, "the probe failed");
         let failure = match *error {
             NetError::WrongNetwork { .. } => return Self::WrongNetwork,
             NetError::Endpoint { kind, .. } => match kind {

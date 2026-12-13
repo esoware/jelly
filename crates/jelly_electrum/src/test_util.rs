@@ -18,7 +18,7 @@ use crate::chain::ElectrumChain;
 use crate::client::ElectrumClient;
 use crate::connector::SocketSource;
 use crate::error::ElectrumError;
-use crate::frame::{FrameReader, encode_line};
+use crate::frame::{LineReader, encode_line};
 use crate::method::Method;
 use crate::script_hash::ElectrumScriptHash;
 
@@ -300,11 +300,11 @@ struct FakeSockets {
 
 #[async_trait]
 impl SocketSource for FakeSockets {
-    fn endpoint(&self) -> &EndpointLabel {
+    fn label(&self) -> &EndpointLabel {
         &self.endpoint
     }
 
-    async fn open(&self) -> Result<Box<dyn Socket>, ElectrumError> {
+    async fn open(&self) -> Result<Box<dyn Socket>, NetError> {
         Ok(self.fake.spawn_socket())
     }
 }
@@ -366,7 +366,7 @@ fn failure(id: u64, code: i64, message: &str) -> String {
 }
 
 async fn serve(state: Weak<State>, mut stream: DuplexStream) {
-    let mut lines = FrameReader::new(usize::MAX);
+    let mut lines = LineReader::new(usize::MAX);
     let mut chunk = vec![0u8; READ_CHUNK_BYTES];
     let mut held: Option<String> = None;
 

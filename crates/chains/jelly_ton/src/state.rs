@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
     Clock, CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,
     ScanStream, SignedTx,
@@ -14,47 +13,10 @@ use crate::config::CHAIN;
 use crate::cursor::Cursor;
 use crate::error::TonError;
 use crate::payload::Payment;
+use crate::pending::{Pending, SignedBoc, Stage};
 use crate::sign;
 
 const SENDS_VERSION: u8 = 1;
-
-#[derive(Debug, Clone)]
-pub(crate) struct Pending {
-    pub(crate) payment: Payment,
-    pub(crate) stage: Stage,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum Stage {
-    Built,
-    Signed(SignedBoc),
-    Sent(SignedBoc),
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct SignedBoc {
-    pub(crate) hash: String,
-    pub(crate) boc: String,
-}
-
-impl From<&SignedTx> for SignedBoc {
-    fn from(tx: &SignedTx) -> Self {
-        Self { hash: tx.txid.value().to_owned(), boc: STANDARD.encode(tx.raw.as_bytes()) }
-    }
-}
-
-impl Pending {
-    const fn signed(&self) -> Option<&SignedBoc> {
-        match &self.stage {
-            Stage::Built => None,
-            Stage::Signed(signed) | Stage::Sent(signed) => Some(signed),
-        }
-    }
-
-    const fn is_sent(&self) -> bool {
-        matches!(self.stage, Stage::Sent(_))
-    }
-}
 
 /// Stored in the `ton.sends` reservation, so the field names are a disk format.
 #[derive(Debug, Serialize, Deserialize)]
@@ -71,6 +33,29 @@ struct Sends {
     version: u8,
     #[serde(deserialize_with = "Option::deserialize")]
     pending: Option<StoredSend>,
+}
+
+impl Sends {
+    fn encode(pending: Option<StoredSend>) -> CursorBytes {
+        let bytes = serde_json::to_vec(&Self { version: SENDS_VERSION, pending })
+            .expect("a send serializes");
+        CursorBytes::new(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Option<Pending>, TonError> {
+        let wire: Self = serde_json::from_slice(bytes)
+            .map_err(|_| TonError::Internal("a stored TON send is not readable"))?;
+        if wire.version != SENDS_VERSION {
+            return Err(TonError::Internal("stored ton sends have an unsupported format"));
+        }
+        let Some(StoredSend { payment, hash, boc }) = wire.pending else {
+            return Ok(None);
+        };
+        payment.validate()?;
+        let signed = SignedBoc { hash, boc };
+        sign::verify(&payment, &signed)?;
+        Ok(Some(Pending { payment, stage: Stage::Sent(signed) }))
+    }
 }
 
 #[derive(Debug)]
@@ -231,15 +216,8 @@ impl States {
 
     async fn persist(&self, address_id: i64, pending: Option<StoredSend>) -> Result<(), TonError> {
         self.ensure_readable()?;
-        let bytes = serde_json::to_vec(&Sends { version: SENDS_VERSION, pending })
-            .expect("a send serializes");
-        self.cursors
-            .reserve(
-                CursorScope::Address(address_id),
-                ReservationSlot::TonSends,
-                CursorBytes::new(bytes),
-            )
-            .await?;
+        let scope = CursorScope::Address(address_id);
+        self.cursors.reserve(scope, ReservationSlot::TonSends, Sends::encode(pending)).await?;
         Ok(())
     }
 
@@ -267,18 +245,8 @@ fn restore(
             .scope
             .address_id()
             .ok_or(TonError::Internal("a stored TON send belongs to no address"))?;
-        let wire: Sends = row
-            .payload
-            .with_bytes(|bytes| serde_json::from_slice(bytes))
-            .map_err(|_| TonError::Internal("a stored TON send is not readable"))?;
-        if wire.version != SENDS_VERSION {
-            return Err(TonError::Internal("stored ton sends have an unsupported format"));
-        }
-        if let Some(StoredSend { payment, hash, boc }) = wire.pending {
-            payment.validate()?;
-            let signed = SignedBoc { hash, boc };
-            sign::verify(&payment, &signed)?;
-            restored.insert(address_id, Pending { payment, stage: Stage::Sent(signed) });
+        if let Some(pending) = row.payload.with_bytes(Sends::decode)? {
+            restored.insert(address_id, pending);
         }
     }
     Ok(restored)

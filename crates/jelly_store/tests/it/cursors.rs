@@ -1,4 +1,6 @@
-use jelly_core::{ChainId, CursorBytes, CursorScope, ReservationSlot, ScanAdvance, ScanStream};
+use jelly_core::{
+    ChainId, CursorBytes, CursorScope, HeldReservation, ReservationSlot, ScanAdvance, ScanStream,
+};
 use jelly_store::{Store, StoreError, SyncBatch};
 
 use crate::common::{self, scan};
@@ -172,6 +174,32 @@ async fn a_cursor_for_an_address_that_is_not_there_is_refused() {
         .await
         .expect_err("no such address");
     assert!(matches!(error, StoreError::NotFound { entity: "address", .. }), "{error:?}");
+}
+
+#[tokio::test]
+async fn reservations_written_together_all_land_or_none_do() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "together").await;
+    let first = common::address(&harness.store, wallet.id, ChainId::Zcash, "t1first").await;
+    let second = common::address(&harness.store, wallet.id, ChainId::Zcash, "t1second").await;
+    let slot = ReservationSlot::ZcashSends;
+    let row = |address_id: i64, payload: &[u8]| HeldReservation {
+        scope: CursorScope::Address(address_id),
+        slot,
+        payload: CursorBytes::copied(payload),
+    };
+
+    let error = harness
+        .store
+        .reserve_all(vec![row(first.id, b"sent"), row(404, b"sent")])
+        .await
+        .expect_err("no such address");
+    assert!(matches!(error, StoreError::NotFound { entity: "address", .. }), "{error:?}");
+    assert_eq!(held(&harness.store, first.id, slot).await, None);
+
+    harness.store.reserve_all(vec![row(first.id, b"one"), row(second.id, b"two")]).await.unwrap();
+    assert_eq!(held(&harness.store, first.id, slot).await, Some(b"one".to_vec()));
+    assert_eq!(held(&harness.store, second.id, slot).await, Some(b"two".to_vec()));
 }
 
 #[tokio::test]

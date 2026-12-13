@@ -133,7 +133,7 @@ impl AppState {
     pub async fn repair_proxy(&self, proxy: Option<ProxySetting>) -> Result<(), IpcError> {
         let repairing = Arc::clone(&self.proxy_repair).lock_owned().await;
         if self.cancel_startup.is_cancelled() {
-            return Err(IpcError::internal("Jelly is shutting down."));
+            return Err(IpcError::shutting_down());
         }
         if !matches!(*self.phase.borrow(), Phase::Failed { can_repair_proxy: true, .. }) {
             return Err(IpcError::invalid_input("Proxy repair is not needed."));
@@ -151,7 +151,7 @@ impl AppState {
                 .await
                 .map_err(|failure| IpcError::from(failure.error))?;
                 let saved = if cancel.is_cancelled() {
-                    Err(IpcError::internal("Jelly is shutting down."))
+                    Err(IpcError::shutting_down())
                 } else {
                     started.engine.set_proxy(proxy).await.map_err(IpcError::from)
                 };

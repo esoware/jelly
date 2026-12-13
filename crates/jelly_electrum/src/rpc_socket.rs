@@ -7,6 +7,7 @@ use jelly_core::EndpointLabel;
 use jelly_net::{JsonRpcBatch, JsonRpcRequest, Socket};
 use parking_lot::Mutex;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, split};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -14,13 +15,20 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::error::ElectrumError;
-use crate::frame::{Frame, FrameReader, Message, encode_line, parse_frame};
+use crate::frame::{Frame, LineReader, Message, encode_line, parse_frame};
 use crate::method::Method;
+
+const TARGET: &str = "jelly::electrum::rpc_socket";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_CHUNK_BYTES: usize = 65_536;
 const QUEUE_DEPTH: usize = 32;
-const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Blockstream's electrs closes the socket on a larger batch.
+const MAX_BATCH: usize = 20;
+/// `ElectrumX`'s error past its `MAX_SEND`. aiorpcx counts a whole batch against that
+/// limit, so every element past the running total gets it.
+const OVERSIZED_ANSWER: &str = "response too large";
 
 pub(crate) struct RpcSocket {
     inner: Arc<Inner>,
@@ -32,13 +40,7 @@ pub(crate) struct RpcSocket {
 impl RpcSocket {
     pub(crate) fn open(socket: Box<dyn Socket>, endpoint: EndpointLabel) -> Self {
         let (outgoing, queue) = mpsc::channel(QUEUE_DEPTH);
-        let (notices, _) = watch::channel(0u64);
-        let inner = Arc::new(Inner {
-            endpoint,
-            is_live: AtomicBool::new(true),
-            pending: Mutex::default(),
-            notices,
-        });
+        let inner = Arc::new(Inner::new(endpoint));
         let (reader, writer) = split(socket);
         let mut tasks = JoinSet::new();
         tasks.spawn(read_loop(reader, Arc::clone(&inner)));
@@ -46,7 +48,7 @@ impl RpcSocket {
         Self { inner, outgoing, next_id: AtomicU64::new(1), _tasks: tasks }
     }
 
-    pub(crate) fn endpoint(&self) -> &EndpointLabel {
+    pub(crate) fn label(&self) -> &EndpointLabel {
         &self.inner.endpoint
     }
 
@@ -59,7 +61,43 @@ impl RpcSocket {
         self.inner.notices.subscribe()
     }
 
-    pub(crate) async fn request<P: Serialize + Sync>(
+    pub(crate) async fn call<P: Serialize + Sync, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        params: &P,
+    ) -> Result<T, ElectrumError> {
+        let raw = self.request(method, params).await?;
+        decode(self.label(), method, &raw)
+    }
+
+    pub(crate) async fn call_many<P: Serialize + Sync, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        params: &[P],
+    ) -> Result<Vec<T>, ElectrumError> {
+        let mut results = Vec::with_capacity(params.len());
+        let mut batches: Vec<&[P]> = params.chunks(MAX_BATCH).rev().collect();
+        while let Some(batch) = batches.pop() {
+            match self.batch(method, batch).await {
+                Ok(raws) => {
+                    for raw in raws {
+                        results.push(decode(self.label(), method, &raw)?);
+                    }
+                }
+                Err(ElectrumError::Rpc { ref message, .. })
+                    if batch.len() > 1 && message.starts_with(OVERSIZED_ANSWER) =>
+                {
+                    let (head, tail) = batch.split_at(batch.len().div_ceil(2));
+                    batches.push(tail);
+                    batches.push(head);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(results)
+    }
+
+    async fn request<P: Serialize + Sync>(
         &self,
         method: Method,
         params: &P,
@@ -70,7 +108,7 @@ impl RpcSocket {
         Ok(raws.into_iter().next().expect("a group of one id answers with one result"))
     }
 
-    pub(crate) async fn batch<P: Serialize + Sync>(
+    async fn batch<P: Serialize + Sync>(
         &self,
         method: Method,
         params: &[P],
@@ -103,15 +141,15 @@ impl RpcSocket {
         let wait = self.inner.register(method, group_id, ids)?;
         if self.outgoing.send(line).await.is_err() {
             self.inner.abandon(group_id);
-            return Err(ElectrumError::closed(self.endpoint()));
+            return Err(ElectrumError::closed(self.label()));
         }
         match timeout(REQUEST_TIMEOUT, wait).await {
             Ok(Ok(outcome)) => outcome,
-            Ok(Err(_)) => Err(ElectrumError::closed(self.endpoint())),
+            Ok(Err(_)) => Err(ElectrumError::closed(self.label())),
             Err(_) => {
                 self.inner.abandon(group_id);
                 self.inner.retire(RetireReason::Gone);
-                Err(ElectrumError::timed_out(self.endpoint(), method, REQUEST_TIMEOUT))
+                Err(ElectrumError::timed_out(self.label(), method, REQUEST_TIMEOUT))
             }
         }
     }
@@ -152,6 +190,11 @@ struct Inner {
 }
 
 impl Inner {
+    fn new(endpoint: EndpointLabel) -> Self {
+        let (notices, _) = watch::channel(0u64);
+        Self { endpoint, is_live: AtomicBool::new(true), pending: Mutex::default(), notices }
+    }
+
     fn register(
         &self,
         method: Method,
@@ -323,26 +366,45 @@ struct Route {
     slot: usize,
 }
 
+fn decode<T: DeserializeOwned>(
+    endpoint: &EndpointLabel,
+    method: Method,
+    raw: &RawValue,
+) -> Result<T, ElectrumError> {
+    serde_json::from_str(raw.get()).map_err(|source| {
+        // serde's message quotes the answer, so log only the position.
+        tracing::debug!(
+            target: TARGET,
+            endpoint = %endpoint,
+            method = method.as_str(),
+            line = source.line(),
+            column = source.column(),
+            "an answer does not parse"
+        );
+        ElectrumError::protocol(endpoint, method, "the result is not the shape that was asked for")
+    })
+}
+
 async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, inner: Arc<Inner>) {
     let reason = read_frames(&mut reader, &inner).await;
     inner.retire(reason);
 }
 
 async fn read_frames<R: AsyncRead + Unpin>(reader: &mut R, inner: &Inner) -> RetireReason {
-    let mut frames = FrameReader::new(MAX_FRAME_BYTES);
+    let mut lines = LineReader::new(MAX_LINE_BYTES);
     let mut chunk = vec![0u8; READ_CHUNK_BYTES];
     loop {
         let read_bytes = match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => return RetireReason::Gone,
             Ok(read_bytes) => read_bytes,
         };
-        frames.extend(&chunk[..read_bytes]);
-        while let Some(line) = frames.take_line() {
+        lines.extend(&chunk[..read_bytes]);
+        while let Some(line) = lines.take_line() {
             if let Err(reason) = inner.deliver(&line) {
                 return reason;
             }
         }
-        if frames.is_oversized() {
+        if lines.is_oversized() {
             return RetireReason::Oversize;
         }
     }
@@ -374,13 +436,7 @@ mod tests {
             r#"[{"id":3,"result":[]},{"id":2,"result":[]}]"#,
             r#"[{"id":3,"result":[]},{"id":4,"result":[]}]"#,
         ] {
-            let (notices, _) = watch::channel(0);
-            let inner = Inner {
-                endpoint: EndpointLabel::new("ssl", "electrum.invalid", Some(50002)),
-                is_live: AtomicBool::new(true),
-                pending: Mutex::default(),
-                notices,
-            };
+            let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
             let mut wait = inner.register(Method::ListUnspent, 1, vec![1, 2]).unwrap();
 
             let reason = inner.deliver(line.as_bytes()).expect_err("the batch is malformed");

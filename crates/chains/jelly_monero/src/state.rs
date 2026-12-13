@@ -138,6 +138,76 @@ const fn widened(current: u32, wanted: u32, step: u32) -> u32 {
     if needed > stepped { needed } else { stepped }
 }
 
+/// What the sends blob holds.
+///
+/// No `Debug`, because the rings are keyed by key image.
+#[derive(Default)]
+pub(crate) struct Sends {
+    in_flight: BTreeMap<[u8; 32], InFlight>,
+    terminal: Vec<TerminalSend>,
+    /// Member positions in ascending order, by the spent output's key image.
+    rings: BTreeMap<[u8; 32], Vec<u64>>,
+}
+
+impl Sends {
+    pub(crate) fn new(
+        in_flight: Vec<InFlight>,
+        terminal: Vec<TerminalSend>,
+        rings: BTreeMap<[u8; 32], Vec<u64>>,
+    ) -> Self {
+        let mut sends = Self { in_flight: BTreeMap::new(), terminal, rings };
+        for send in in_flight {
+            sends.track(send);
+        }
+        sends
+    }
+
+    pub(crate) fn in_flight(&self) -> impl Iterator<Item = &InFlight> {
+        self.in_flight.values()
+    }
+
+    pub(crate) fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub(crate) fn terminal(&self) -> &[TerminalSend] {
+        &self.terminal
+    }
+
+    pub(crate) const fn rings(&self) -> &BTreeMap<[u8; 32], Vec<u64>> {
+        &self.rings
+    }
+
+    pub(crate) fn track(&mut self, send: InFlight) {
+        self.in_flight.insert(send.txid, send);
+    }
+
+    pub(crate) fn forget(&mut self, txid: &[u8; 32]) {
+        self.in_flight.remove(txid);
+    }
+
+    pub(crate) fn remember_rings(&mut self, chosen: BTreeMap<[u8; 32], Vec<u64>>) -> bool {
+        let mut has_changed = false;
+        for (key_image, positions) in chosen {
+            if self.rings.get(&key_image) != Some(&positions) {
+                self.rings.insert(key_image, positions);
+                has_changed = true;
+            }
+        }
+        has_changed
+    }
+
+    pub(crate) fn sent_from(&self, txid: &[u8; 32]) -> Option<Subaddress> {
+        self.in_flight.get(txid).map(|send| send.subaddress).or_else(|| {
+            self.terminal.iter().find(|send| send.txid == *txid).map(|send| send.subaddress)
+        })
+    }
+
+    fn reserved_key_images(&self) -> HashSet<[u8; 32]> {
+        self.in_flight.values().flat_map(|send| send.key_images.iter().copied()).collect()
+    }
+}
+
 /// The `by_*` tables derive from `outputs`, and [`ScanState::reindex`] rebuilds them,
 /// so a restore trusts only the vector.
 pub(crate) struct ScanState {
@@ -154,10 +224,7 @@ pub(crate) struct ScanState {
     by_key: HashMap<[u8; 32], usize>,
     /// Oldest first, at most [`REORG_WINDOW`].
     recent_blocks: VecDeque<BlockRef>,
-    in_flight_sends: BTreeMap<[u8; 32], InFlight>,
-    terminal_sends: Vec<TerminalSend>,
-    /// Member positions in ascending order, by the spent output's key image.
-    rings: BTreeMap<[u8; 32], Vec<u64>>,
+    sends: Sends,
     /// The scan blob carries this, so a committed scan acknowledges the terminal sends
     /// up to it.
     settled_through: u64,
@@ -174,7 +241,7 @@ impl fmt::Debug for ScanState {
             .field("lookahead", &self.lookahead())
             .field("outputs", &self.outputs.len())
             .field("recent_blocks", &self.recent_blocks.len())
-            .field("in_flight_sends", &self.in_flight_sends.values())
+            .field("in_flight_sends", &self.sends.in_flight.values())
             .field("generation", &self.generation)
             .finish_non_exhaustive()
     }
@@ -195,9 +262,7 @@ impl ScanState {
             by_id: HashMap::new(),
             by_key: HashMap::new(),
             recent_blocks: VecDeque::new(),
-            in_flight_sends: BTreeMap::new(),
-            terminal_sends: Vec::new(),
-            rings: BTreeMap::new(),
+            sends: Sends::default(),
             settled_through: 0,
             generation: 0,
         }
@@ -241,20 +306,16 @@ impl ScanState {
         self.recent_blocks.iter()
     }
 
-    pub(crate) fn in_flight_sends(&self) -> impl Iterator<Item = &InFlight> {
-        self.in_flight_sends.values()
+    pub(crate) const fn sends(&self) -> &Sends {
+        &self.sends
     }
 
-    pub(crate) fn in_flight_count(&self) -> usize {
-        self.in_flight_sends.len()
+    pub(crate) const fn sends_mut(&mut self) -> &mut Sends {
+        &mut self.sends
     }
 
-    pub(crate) fn terminal_sends(&self) -> &[TerminalSend] {
-        &self.terminal_sends
-    }
-
-    pub(crate) const fn rings(&self) -> &BTreeMap<[u8; 32], Vec<u64>> {
-        &self.rings
+    pub(crate) fn restore_sends(&mut self, sends: Sends) {
+        self.sends = sends;
     }
 
     pub(crate) const fn settled_through(&self) -> u64 {
@@ -267,30 +328,16 @@ impl ScanState {
         }
     }
 
-    pub(crate) fn restore_sends(
-        &mut self,
-        in_flight: Vec<InFlight>,
-        terminal: Vec<TerminalSend>,
-        rings: BTreeMap<[u8; 32], Vec<u64>>,
-    ) {
-        for send in in_flight {
-            self.track(send);
-        }
-        self.terminal_sends = terminal;
-        self.rings = rings;
-    }
-
     /// Returns whether it acknowledged a terminal send.
     pub(crate) fn replace_scan(&mut self, mut committed: Self) -> bool {
-        let before = self.terminal_sends.len();
-        self.terminal_sends.retain(|send| {
+        let terminal = &mut self.sends.terminal;
+        let before = terminal.len();
+        terminal.retain(|send| {
             send.checkpoint > committed.settled_through
-                || (!send.is_failed && !committed.has_spend(send.txid))
+                || (!send.is_failed && !has_spend(&committed.outputs, send.txid))
         });
-        let has_acknowledged = before != self.terminal_sends.len();
-        committed.in_flight_sends = mem::take(&mut self.in_flight_sends);
-        committed.terminal_sends = mem::take(&mut self.terminal_sends);
-        committed.rings = mem::take(&mut self.rings);
+        let has_acknowledged = before != terminal.len();
+        committed.sends = mem::take(&mut self.sends);
         committed.generation = self.generation;
         *self = committed;
         has_acknowledged
@@ -423,14 +470,6 @@ impl ScanState {
         Some(index)
     }
 
-    pub(crate) fn track(&mut self, send: InFlight) {
-        self.in_flight_sends.insert(send.txid, send);
-    }
-
-    pub(crate) fn forget(&mut self, txid: &[u8; 32]) {
-        self.in_flight_sends.remove(txid);
-    }
-
     pub(crate) fn retire_landed(&mut self, txid: &[u8; 32]) -> Result<(), MoneroError> {
         self.retire(txid, false)
     }
@@ -441,14 +480,15 @@ impl ScanState {
 
     fn retire(&mut self, txid: &[u8; 32], is_failed: bool) -> Result<(), MoneroError> {
         let checkpoint = self
-            .terminal_sends
+            .sends
+            .terminal
             .iter()
             .map(|send| send.checkpoint)
             .fold(self.settled_through, u64::max)
             .checked_add(1)
             .ok_or(MoneroError::Internal { context: "monero settlement checkpoint exhausted" })?;
-        if let Some(send) = self.in_flight_sends.remove(txid) {
-            self.terminal_sends.push(TerminalSend {
+        if let Some(send) = self.sends.in_flight.remove(txid) {
+            self.sends.terminal.push(TerminalSend {
                 txid: send.txid,
                 subaddress: send.subaddress,
                 amount_piconero: send.amount_piconero,
@@ -462,55 +502,25 @@ impl ScanState {
 
     /// A send abandoned for its budget can still land.
     pub(crate) fn mark_landed_terminal_sends(&mut self) {
-        let landed: Vec<[u8; 32]> = self
-            .terminal_sends
-            .iter()
-            .filter(|send| send.is_failed && self.has_spend(send.txid))
-            .map(|send| send.txid)
-            .collect();
-        for send in &mut self.terminal_sends {
-            if landed.contains(&send.txid) {
+        for send in &mut self.sends.terminal {
+            if send.is_failed && has_spend(&self.outputs, send.txid) {
                 send.is_failed = false;
             }
         }
     }
 
-    pub(crate) fn remember_rings(&mut self, chosen: BTreeMap<[u8; 32], Vec<u64>>) -> bool {
-        let mut has_changed = false;
-        for (key_image, positions) in chosen {
-            if self.rings.get(&key_image) != Some(&positions) {
-                self.rings.insert(key_image, positions);
-                has_changed = true;
-            }
-        }
-        has_changed
-    }
-
     /// An output spent [`REORG_WINDOW`] blocks deep can't be spent again.
     pub(crate) fn prune_rings(&mut self) -> bool {
-        let before = self.rings.len();
+        let rings = &mut self.sends.rings;
+        let before = rings.len();
         let tip = self.tip_height;
         let by_key_image = &self.by_key_image;
         let outputs = &self.outputs;
-        self.rings.retain(|key_image, _| {
+        rings.retain(|key_image, _| {
             let spend = by_key_image.get(key_image).and_then(|&index| outputs[index].spend);
             spend.is_none_or(|spend| tip.saturating_sub(spend.height) < REORG_WINDOW)
         });
-        self.rings.len() != before
-    }
-
-    fn has_spend(&self, txid: [u8; 32]) -> bool {
-        self.outputs.iter().any(|output| output.spend.is_some_and(|spend| spend.txid == txid))
-    }
-
-    pub(crate) fn sent_from(&self, txid: &[u8; 32]) -> Option<Subaddress> {
-        self.in_flight_sends.get(txid).map(|send| send.subaddress).or_else(|| {
-            self.terminal_sends.iter().find(|send| send.txid == *txid).map(|send| send.subaddress)
-        })
-    }
-
-    fn reserved_key_images(&self) -> HashSet<[u8; 32]> {
-        self.in_flight_sends.values().flat_map(|send| send.key_images.iter().copied()).collect()
+        rings.len() != before
     }
 
     pub(crate) fn spend_of(&self, key_image: &[u8; 32]) -> Option<Spend> {
@@ -519,7 +529,7 @@ impl ScanState {
     }
 
     pub(crate) fn balances(&self, tip: u64, now_secs: u64) -> BTreeMap<Subaddress, MoneroBalance> {
-        let reserved = self.reserved_key_images();
+        let reserved = self.sends.reserved_key_images();
         self.by_subaddress
             .iter()
             .map(|(index, positions)| {
@@ -534,7 +544,7 @@ impl ScanState {
             .iter()
             .filter(|(index, _)| index.major == major)
             .flat_map(|(_, positions)| positions.iter().copied());
-        self.balance_of(positions, &self.reserved_key_images(), tip, now_secs)
+        self.balance_of(positions, &self.sends.reserved_key_images(), tip, now_secs)
     }
 
     fn balance_of(
@@ -577,7 +587,7 @@ impl ScanState {
         tip: u64,
         now_secs: u64,
     ) -> Vec<&OwnedOutput> {
-        let reserved = self.reserved_key_images();
+        let reserved = self.sends.reserved_key_images();
         let mut chosen: Vec<&OwnedOutput> = self
             .by_subaddress
             .iter()
@@ -638,6 +648,10 @@ impl ScanState {
     }
 }
 
+fn has_spend(outputs: &[OwnedOutput], txid: [u8; 32]) -> bool {
+    outputs.iter().any(|output| output.spend.is_some_and(|spend| spend.txid == txid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,7 +665,7 @@ mod tests {
     fn terminal_checkpoints_are_distinct_and_acknowledged_only_by_a_committed_scan() {
         let mut state = state();
         for marker in [1, 2, 3] {
-            state.track(InFlight {
+            state.sends_mut().track(InFlight {
                 txid: [marker; 32],
                 key_images: Vec::new(),
                 raw: vec![marker; 10],
@@ -667,26 +681,26 @@ mod tests {
         earlier.settle_through(1);
         state.retire_failed(&[2; 32]).unwrap();
         assert_eq!(
-            state.terminal_sends().iter().map(|send| send.checkpoint).collect::<Vec<_>>(),
+            state.sends().terminal().iter().map(|send| send.checkpoint).collect::<Vec<_>>(),
             vec![1, 2]
         );
         assert!(state.replace_scan(earlier));
-        assert_eq!(state.terminal_sends().len(), 1);
-        assert_eq!(state.sent_from(&[2; 32]), Some(Subaddress::new(0, 2)));
-        assert_eq!(state.in_flight_count(), 1);
+        assert_eq!(state.sends().terminal().len(), 1);
+        assert_eq!(state.sends().sent_from(&[2; 32]), Some(Subaddress::new(0, 2)));
+        assert_eq!(state.sends().in_flight_count(), 1);
         state.reset_scan();
-        assert_eq!(state.terminal_sends().len(), 1);
-        assert_eq!(state.in_flight_count(), 1);
+        assert_eq!(state.sends().terminal().len(), 1);
+        assert_eq!(state.sends().in_flight_count(), 1);
         state.retire_landed(&[3; 32]).unwrap();
         let mut reset = ScanState::new(PUBLIC_SPEND, 100, (4, 4));
         reset.settle_through(3);
         assert!(state.replace_scan(reset));
         assert_eq!(
-            state.terminal_sends().len(),
+            state.sends().terminal().len(),
             1,
             "a reset watermark alone cannot acknowledge a spend"
         );
-        assert_eq!(state.sent_from(&[3; 32]), Some(Subaddress::new(0, 3)));
+        assert_eq!(state.sends().sent_from(&[3; 32]), Some(Subaddress::new(0, 3)));
     }
 
     #[test]
@@ -698,7 +712,7 @@ mod tests {
             state.record_output(owned);
         }
         for marker in [1, 2] {
-            state.track(InFlight {
+            state.sends_mut().track(InFlight {
                 txid: [marker; 32],
                 key_images: vec![image],
                 raw: Vec::new(),
@@ -711,12 +725,12 @@ mod tests {
             state.retire_failed(&[marker; 32]).unwrap();
         }
         state.mark_landed_terminal_sends();
-        assert!(state.terminal_sends().iter().all(|send| send.is_failed), "nothing spent yet");
+        assert!(state.sends().terminal().iter().all(|send| send.is_failed), "nothing spent yet");
 
         state.mark_spent(&image, [1; 32], 200);
         state.mark_landed_terminal_sends();
         assert_eq!(
-            state.terminal_sends().iter().map(|send| send.is_failed).collect::<Vec<_>>(),
+            state.sends().terminal().iter().map(|send| send.is_failed).collect::<Vec<_>>(),
             vec![false, true],
             "only the send whose own spend the scan saw landed"
         );
@@ -731,13 +745,20 @@ mod tests {
             state.record_output(owned);
         }
         let unknown = [0xee; 32];
-        assert!(state.remember_rings(BTreeMap::from([(image, vec![1, 2, 3]), (unknown, vec![4])])));
-        assert!(!state.remember_rings(BTreeMap::from([(image, vec![1, 2, 3])])), "nothing new");
+        assert!(
+            state
+                .sends_mut()
+                .remember_rings(BTreeMap::from([(image, vec![1, 2, 3]), (unknown, vec![4])]))
+        );
+        assert!(
+            !state.sends_mut().remember_rings(BTreeMap::from([(image, vec![1, 2, 3])])),
+            "nothing new"
+        );
 
         state.reset_scan();
         let committed = ScanState::new(PUBLIC_SPEND, 100, (4, 4));
         state.replace_scan(committed);
-        assert_eq!(state.rings().len(), 2, "a rescan does not unsee a ring");
+        assert_eq!(state.sends().rings().len(), 2, "a rescan does not unsee a ring");
         for owned in recorded_outputs() {
             state.record_output(owned);
         }
@@ -750,7 +771,7 @@ mod tests {
         state.set_tip_height(tip + 1);
         assert!(state.prune_rings());
         assert_eq!(
-            state.rings().keys().collect::<Vec<_>>(),
+            state.sends().rings().keys().collect::<Vec<_>>(),
             [&unknown],
             "an unknown output keeps its ring"
         );
@@ -856,7 +877,7 @@ mod tests {
         for owned in outputs {
             assert_eq!(state.record_output(owned), Recorded::Fresh);
         }
-        state.track(InFlight {
+        state.sends_mut().track(InFlight {
             txid: [0xcd; 32],
             key_images,
             raw,

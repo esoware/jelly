@@ -132,7 +132,7 @@ fn map_source(row: &Row<'_>) -> Result<KeySource, StoreError> {
 
 impl Reader<'_> {
     pub(crate) fn get_address(&self, address_id: i64) -> Result<AddressRow, StoreError> {
-        sql::optional(self.connection(), GET, params![address_id], map)?
+        sql::optional(self.connection, GET, params![address_id], map)?
             .ok_or_else(|| StoreError::not_found(ADDRESS, address_id))
     }
 
@@ -141,7 +141,7 @@ impl Reader<'_> {
         wallet_id: i64,
         chain: Option<ChainId>,
     ) -> Result<Vec<AddressRow>, StoreError> {
-        sql::all(self.connection(), LIST, params![wallet_id, chain.map(ChainId::as_str)], map)
+        sql::all(self.connection, LIST, params![wallet_id, chain.map(ChainId::as_str)], map)
     }
 }
 
@@ -159,7 +159,7 @@ impl Writer<'_> {
             }
         };
         sql::required(
-            self.connection(),
+            self.connection,
             INSERT,
             params![
                 wallet_id,
@@ -173,7 +173,7 @@ impl Writer<'_> {
                 script_kind.map(ScriptKind::as_str),
                 derivation_index.map(i64::from),
                 label,
-                self.now_unix_secs(),
+                self.now_unix_secs,
             ],
             map,
             "an insert returned no address",
@@ -183,7 +183,7 @@ impl Writer<'_> {
     }
 
     pub(crate) fn address_owner(&self, address_id: i64) -> Result<AddressOwner, StoreError> {
-        sql::optional(self.connection(), OWNER, params![address_id], |row| {
+        sql::optional(self.connection, OWNER, params![address_id], |row| {
             Ok(AddressOwner {
                 wallet_id: row.get("wallet_id")?,
                 chain: codec::wire(row, CHAIN, ChainId::parse)?,
@@ -197,13 +197,13 @@ impl Writer<'_> {
         address_id: i64,
         label: Option<&str>,
     ) -> Result<AddressRow, StoreError> {
-        sql::optional(self.connection(), SET_LABEL, params![address_id, label], map)?
+        sql::optional(self.connection, SET_LABEL, params![address_id, label], map)?
             .ok_or_else(|| StoreError::not_found(ADDRESS, address_id))
     }
 
     /// The caller removes an imported address's vault entry.
     pub(crate) fn delete_address(&self, address_id: i64) -> Result<(), StoreError> {
-        let removed = sql::run(self.connection(), DELETE, params![address_id])?;
+        let removed = sql::run(self.connection, DELETE, params![address_id])?;
         if removed == 0 {
             return Err(StoreError::not_found(ADDRESS, address_id));
         }

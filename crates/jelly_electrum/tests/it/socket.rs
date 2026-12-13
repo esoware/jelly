@@ -143,7 +143,7 @@ mod lifecycle {
         let client = fake.client().await.expect("the fake negotiates");
         assert_eq!(client.protocol().await, Some(ProtocolVersion::V1_6));
         assert_eq!(client.software().await.as_deref(), Some("Fulcrum 1.12.0"));
-        assert_eq!(client.endpoint(), &endpoint_label());
+        assert_eq!(client.label(), &endpoint_label());
     }
 
     #[tokio::test]

@@ -210,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn every_price_is_read_without_floats_from_either_exact_pair_name() {
+    fn every_price_is_read_without_floats_from_either_exact_pair_name_only() {
         let request = CandleRequest::asset(Ticker::of(Coin::Btc), CandleInterval::Hour);
         let row = (OPEN_HOUR_UNIX_SECS, ["81847.1", "81990.4", "81648.4", "81936.400000009"]);
         for pair in ["XXBTZUSD", "XBTUSD"] {

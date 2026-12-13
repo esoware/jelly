@@ -15,6 +15,7 @@ import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
 import { Segmented } from "@/ui/segmented.tsx"
 import { MultiSelect, Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
+import { Switch } from "@/ui/switch.tsx"
 import { AddressList, AddressOption } from "@/widgets/address.tsx"
 import { CryptoAmount, FiatAmount } from "@/widgets/amounts.tsx"
 import { AssetMenu } from "@/widgets/asset-menu.tsx"
@@ -61,7 +62,7 @@ interface SourceFieldsProps {
     asset: AssetId
     onAssetChange: (asset: AssetId) => void
     balanceFor: (addressId: number, asset: AssetId) => Amount | null
-    totalFor: (asset: AssetId) => Amount | bigint | null
+    totalFor: (asset: AssetId) => bigint | null
 }
 
 export function SourceFields({
@@ -193,6 +194,93 @@ export function RecipientField({
     )
 }
 
+interface DestinationTagFieldProps {
+    chain: ChainId
+    value: string
+    error: string | undefined
+    onValueChange: (value: string) => void
+}
+
+export function DestinationTagField({
+    chain,
+    value,
+    error,
+    onValueChange,
+}: DestinationTagFieldProps) {
+    if (!chainMeta(chain).hasDestinationTags) {
+        return null
+    }
+    return (
+        <Field
+            label="Destination tag"
+            error={error}
+            hint="Use the tag supplied by the recipient. Leave blank if none is required or the X-address already includes it."
+        >
+            <Input
+                inputMode="numeric"
+                autoComplete="off"
+                value={value}
+                onChange={(e) => {
+                    onValueChange(e.target.value)
+                }}
+            />
+        </Field>
+    )
+}
+
+interface AccountDeletionFieldProps {
+    chain: ChainId
+    shouldDelete: boolean
+    onShouldDeleteChange: (shouldDelete: boolean) => void
+}
+
+export function AccountDeletionField({
+    chain,
+    shouldDelete,
+    onShouldDeleteChange,
+}: AccountDeletionFieldProps) {
+    if (!chainMeta(chain).canDeleteAccount) {
+        return null
+    }
+    return (
+        <Field
+            label="Account deletion"
+            hint="Sends the whole balance, reserve included, and removes this account from the ledger. The deletion fee is the network's owner reserve."
+        >
+            <label className="flex items-center gap-2 text-body">
+                <Switch checked={shouldDelete} onCheckedChange={onShouldDeleteChange} />
+                Delete account
+            </label>
+        </Field>
+    )
+}
+
+interface CommentFieldProps {
+    chain: ChainId
+    value: string
+    onValueChange: (value: string) => void
+}
+
+export function CommentField({ chain, value, onValueChange }: CommentFieldProps) {
+    if (!chainMeta(chain).hasComments) {
+        return null
+    }
+    return (
+        <Field
+            label="Comment"
+            hint="Use the comment supplied by the recipient. Leave blank if none is required or the payment request already includes it."
+        >
+            <Input
+                autoComplete="off"
+                value={value}
+                onChange={(e) => {
+                    onValueChange(e.target.value)
+                }}
+            />
+        </Field>
+    )
+}
+
 const ENTRY_ITEMS = [
     { value: "fiat", label: "Fiat" },
     { value: "units", label: "Units" },
@@ -210,7 +298,7 @@ interface AmountFieldProps {
     maxAmount: Amount | null
     onSendMax: () => void
     isLocked: boolean
-    balance: Amount | bigint | null
+    balance: bigint | null
     error: string | undefined
 }
 

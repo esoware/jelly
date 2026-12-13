@@ -26,25 +26,20 @@ use jelly_electrum::{
 };
 use jelly_net::{Endpoint, NetError, NetRuntime, PacerPolicy, Pool};
 use jelly_utxo::{
-    Auction, FeeApi, FeeMarket, RecommendedFees, UtxoAdapter, UtxoError, UtxoParams,
+    FeeApi, RecommendedFees, UtxoAdapter, UtxoError, UtxoParams,
     test_util::{
-        DecodedPayload, FakeChain, ListedUnspent, TestKey, decode_payload, test_key, tx_paying,
-        tx_spending,
+        BLOCK_UNIX_SECONDS, DecodedPayload, FakeChain, ListedUnspent, MINED_AT, TIP, TestKey,
+        decode_payload, test_key, tx_paying, tx_spending, units,
     },
 };
 use serde_json::Value;
 
-pub(crate) const TIP: u32 = 800_000;
-
 pub(crate) const RECIPIENT_VOUT: u32 = 0;
 pub(crate) const CHANGE_VOUT: u32 = 1;
 
-/// Below [`TIP`] by more than the confirmation watch depth.
-pub(crate) const MINED_AT: u32 = 799_900;
 /// Not adjacent to [`MINED_AT`], because the fake answers every height with the same
 /// header and the client refuses two adjacent headers that don't chain.
 pub(crate) const MINED_LATER: u32 = 799_950;
-pub(crate) const BLOCK_UNIX_SECONDS: u32 = 1_700_000_000;
 
 pub(crate) const LITECOIN_BLOCK_ZERO_HEADER: &str = "010000000000000000000000000000000000000000000000000000000000000000000000d9ced4ed1130f7b7faad9be25323ffafa33232a17c3edf6cfd97bee6bafbdd97b9aa8e4ef0ff0f1ecd513f7c";
 
@@ -68,14 +63,6 @@ pub(crate) const TABLES: [UtxoParams; 4] = [BITCOIN, LITECOIN, BITCOIN_CASH, DOG
 pub(crate) const CHAINS: [UtxoParams; 3] = [BITCOIN, LITECOIN, BITCOIN_CASH];
 
 pub(crate) const AUCTIONED: [UtxoParams; 2] = [BITCOIN, LITECOIN];
-
-pub(crate) fn sats(value: u64) -> Amount {
-    Amount::from(value)
-}
-
-pub(crate) const fn kwu(value: u64) -> FeeRate {
-    FeeRate::from_sat_per_kwu(value)
-}
 
 pub(crate) fn quoted(text: &str) -> String {
     format!("\"{text}\"")
@@ -111,13 +98,6 @@ pub(crate) fn fee_rate_vectors(params: &UtxoParams) -> Value {
         include_str!("../../vectors/bitcoin/fee_rates.json")
     };
     serde_json::from_str(text).expect("the fee rate vectors parse")
-}
-
-pub(crate) fn auction(params: &UtxoParams) -> Auction {
-    match params.fee_market {
-        FeeMarket::Auction(auction) => auction,
-        FeeMarket::Flat => panic!("{} has a flat fee market", params.chain),
-    }
 }
 
 pub(crate) fn kind_of(params: &UtxoParams) -> ScriptKind {
@@ -194,7 +174,7 @@ pub(crate) fn watched(params: &UtxoParams, id: i64, address: &str) -> WatchedAdd
 }
 
 pub(crate) fn request(params: &UtxoParams, to: &str, amount: u64, sat_per_vb: &str) -> TxRequest {
-    TxRequestBuilder::new(7, to, AssetId::Native(params.chain), sats(amount))
+    TxRequestBuilder::new(7, to, AssetId::Native(params.chain), units(amount))
         .fee(FeeSelection::Rate { rate: sat_per_vb.to_owned() })
         .build()
 }

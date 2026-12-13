@@ -1,10 +1,10 @@
 use jelly_core::{
     Address, AddressCodec, AddressError, Amount, ChainEntry, ChainSpec, CustomFee, FeeLevel,
-    KeyError, KeyKind, KeyMaterial, ScriptKind, Transport, payment_uri,
+    KeyError, KeyKind, KeyMaterial, ScriptKind, Transport,
 };
 use zeroize::Zeroizing;
 
-use crate::address::CODEC;
+use crate::address::{CODEC, request_target};
 use crate::keys::MoneroKeys;
 use crate::params::{CHAIN, FEE_RATE_UNIT};
 
@@ -56,27 +56,19 @@ impl ChainEntry for MoneroEntry {
         include_str!("../endpoints.json")
     }
 
-    /// The recipient needs a URI's `tx_payment_id` to match the payment, and Jelly can't
-    /// send one.
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
-        let Some(uri) = payment_uri(SPEC.uri_scheme, value) else {
-            return CODEC.validate(value.trim());
-        };
-        if uri.target.is_empty() || uri.params().any(|(name, _)| name == "tx_payment_id") {
-            return Err(AddressError::UnsupportedRequest { chain: CHAIN });
-        }
-        CODEC.validate(uri.target)
+        CODEC.validate(request_target(value)?)
     }
 
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
         if script.is_some() {
             return Err(KeyError::ScriptNotApplicable { chain: CHAIN });
         }
-        Ok(MoneroKeys::from_key_material(key)?.address(0, 0))
+        Ok(MoneroKeys::try_from(key)?.address(0, 0))
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(MoneroKeys::from_key_material(key)?.spend_secret_hex())
+        Ok(MoneroKeys::try_from(key)?.spend_secret_hex())
     }
 
     fn subaddress(
@@ -85,7 +77,7 @@ impl ChainEntry for MoneroEntry {
         major: u32,
         minor: u32,
     ) -> Result<String, KeyError> {
-        Ok(MoneroKeys::from_key_material(account)?.address(major, minor))
+        Ok(MoneroKeys::try_from(account)?.address(major, minor))
     }
 
     fn subaddress_key(
@@ -94,10 +86,10 @@ impl ChainEntry for MoneroEntry {
         major: u32,
         minor: u32,
     ) -> Result<KeyMaterial, KeyError> {
-        Ok(MoneroKeys::from_key_material(account)?.key_material_at(major, minor))
+        Ok(MoneroKeys::try_from(account)?.key_material_at(major, minor))
     }
 
     fn account_seed_words(&self, account: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(MoneroKeys::from_key_material(account)?.to_seed_words())
+        Ok(MoneroKeys::try_from(account)?.to_seed_words())
     }
 }

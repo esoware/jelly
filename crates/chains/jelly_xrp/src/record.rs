@@ -1,8 +1,8 @@
-use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord};
+use jelly_core::{Amount, TxDirection, TxId, TxOutcome, TxRecord};
 use serde_json::Value;
 
 use crate::client::parse_drops;
-use crate::config::{CHAIN, RIPPLE_EPOCH_UNIX_SECONDS};
+use crate::config::{CHAIN, RIPPLE_EPOCH_UNIX_SECONDS, XRP};
 use crate::error::XrpError;
 use crate::watched::Watched;
 
@@ -60,7 +60,11 @@ fn balance_delta(metadata: &Value, owner: &str) -> Result<Option<i128>, XrpError
     Ok(delta_drops)
 }
 
-pub(crate) fn record(row: &Value, entry: &Watched, tip: u32) -> Result<Option<TxRecord>, XrpError> {
+pub(crate) fn of_transaction(
+    row: &Value,
+    entry: &Watched,
+    tip: u32,
+) -> Result<Option<TxRecord>, XrpError> {
     let owner = entry.address.as_str();
     if row["validated"] != true {
         return Err(XrpError::Protocol);
@@ -106,7 +110,7 @@ pub(crate) fn record(row: &Value, entry: &Watched, tip: u32) -> Result<Option<Tx
         Amount::from_base_units(delta_drops.unsigned_abs())
     };
     let mut record = TxRecord::builder(
-        AssetId::Native(CHAIN),
+        XRP,
         entry.address_id,
         TxId::new(CHAIN, hash.to_ascii_uppercase()),
         direction,
@@ -169,7 +173,7 @@ mod tests {
         let row = json!({"validated":true,"hash":"AB".repeat(32),"ledger_index":50000,
             "Account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","Destination":OWNER,"Fee":"10",
             "Flags":131_072,"Amount":"99999999999999999","meta":metadata});
-        let record = record(&row, &owner(), 50000).unwrap().unwrap();
+        let record = of_transaction(&row, &owner(), 50000).unwrap().unwrap();
         assert_eq!(record.amount.base_units(), 1);
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.fee, None);
@@ -218,7 +222,7 @@ mod tests {
             {"ModifiedNode":{"LedgerEntryType":"AccountRoot","LedgerIndex":"BF".repeat(32),
                 "PreviousTxnID":"AB".repeat(32),"PreviousTxnLgrSeq":40_000_000}},
         ]}});
-        let record = record(&row, &owner(), 40_010_838).unwrap().unwrap();
+        let record = of_transaction(&row, &owner(), 40_010_838).unwrap().unwrap();
         assert_eq!(record.amount, Amount::ZERO);
         assert_eq!(record.fee, Some(Amount::from(12u64)));
     }

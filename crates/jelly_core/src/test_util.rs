@@ -19,7 +19,8 @@ use crate::cursor::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,
     ScanStream,
 };
-use crate::error::{CoreError, KeyError};
+use crate::endpoint::EndpointLabel;
+use crate::error::{ChainError, CoreError, KeyError};
 use crate::event::{EventSink, WalletEvent};
 use crate::fee::FeeSelection;
 use crate::pin::{PinStore, SpkiPin};
@@ -47,6 +48,18 @@ pub fn assert_redacted(what: &str, input: &str, error: &(impl fmt::Display + fmt
 pub fn assert_rejected_without_leak<T>(what: &str, input: &str, result: Result<T, KeyError>) {
     let Err(error) = result else { panic!("{what}: expected a rejection") };
     assert_redacted(what, input, &error);
+}
+
+#[track_caller]
+pub fn assert_refused(error: &ChainError, message: &str) {
+    assert!(
+        matches!(error, ChainError::InvalidInput { detail: text, .. } if text == message),
+        "expected {message:?}, got {error:?}"
+    );
+}
+
+pub fn endpoint() -> EndpointLabel {
+    EndpointLabel::new("https", "node.invalid", None)
 }
 
 pub fn records(events: &[WalletEvent]) -> Vec<TxRecord> {
@@ -259,11 +272,15 @@ impl CursorStore for ControlledCursorStore {
     ) -> Result<(), CoreError> {
         self.committed.reserve(scope, slot, payload).await
     }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        self.committed.reserve_all(reservations).await
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct MemoryPinStore {
-    pins: Mutex<HashMap<(ChainId, String), SpkiPin>>,
+    pins: Mutex<HashMap<(ChainId, String, u16), SpkiPin>>,
 }
 
 impl MemoryPinStore {
@@ -273,12 +290,12 @@ impl MemoryPinStore {
 }
 
 impl PinStore for MemoryPinStore {
-    fn get(&self, chain: ChainId, host: &str) -> Result<Option<SpkiPin>, CoreError> {
-        Ok(self.pins.lock().get(&(chain, host.to_owned())).copied())
+    fn get(&self, chain: ChainId, host: &str, port: u16) -> Result<Option<SpkiPin>, CoreError> {
+        Ok(self.pins.lock().get(&(chain, host.to_owned(), port)).copied())
     }
 
-    fn put(&self, chain: ChainId, host: &str, pin: SpkiPin) -> Result<(), CoreError> {
-        self.pins.lock().insert((chain, host.to_owned()), pin);
+    fn put(&self, chain: ChainId, host: &str, port: u16, pin: SpkiPin) -> Result<(), CoreError> {
+        self.pins.lock().insert((chain, host.to_owned(), port), pin);
         Ok(())
     }
 }
@@ -370,6 +387,15 @@ impl CursorStore for MemoryCursorStore {
         self.reservations.lock().insert((scope, slot), payload);
         Ok(())
     }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        self.reserve_count.fetch_add(1, Ordering::SeqCst);
+        let mut held = self.reservations.lock();
+        for HeldReservation { scope, slot, payload } in reservations {
+            held.insert((scope, slot), payload);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -432,6 +458,11 @@ impl CursorStore for RefusingCursorStore {
     ) -> Result<(), CoreError> {
         Self::refuse_if(&self.is_refusing_reservations)?;
         self.stored.reserve(scope, slot, payload).await
+    }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        Self::refuse_if(&self.is_refusing_reservations)?;
+        self.stored.reserve_all(reservations).await
     }
 }
 

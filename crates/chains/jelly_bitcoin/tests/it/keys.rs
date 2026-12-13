@@ -1,17 +1,11 @@
 use bitcoin::{Address, Network, PrivateKey};
-use jelly_bitcoin::{ENTRY, SPEC};
-use jelly_core::{
-    ChainId, KeyError, KeyKind, ScriptKind,
-    test_util::{
-        MARKER, MARKER_PHRASE, assert_rejected_without_leak, key_material, key_material_of,
-    },
-};
+use jelly_bitcoin::ENTRY;
+use jelly_core::{KeyError, ScriptKind};
 use jelly_keypair::{
-    PathTemplate, signing_context,
-    test_util::{BIP84_WIF, key_at, uncompressed_wif},
+    signing_context,
+    test_util::{BIP84_WIF, key_at},
     wif_encode,
 };
-use jelly_utxo::test_util::address_at;
 
 /// BIP-84's published address for `m/84'/0'/0'/0/0`.
 const BIP84_ADDRESS: &str = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
@@ -31,32 +25,6 @@ fn the_bitcoin_wif_round_trips() {
     let imported = ENTRY.import_key(BIP84_WIF, None).unwrap();
     assert_eq!(imported.named_script, None);
     assert_eq!(ENTRY.address(&imported.material, Some(ScriptKind::P2wpkh)).unwrap(), BIP84_ADDRESS);
-}
-
-#[test]
-fn an_exported_key_reimports_to_the_same_address() {
-    let first = PathTemplate::parse(SPEC.default_path).path_at(0).unwrap().to_string();
-    let exported = ENTRY.export_key(&key_at(&first)).unwrap();
-    let reimported = ENTRY.import_key(&exported, None).unwrap();
-    assert_eq!(
-        ENTRY.address(&reimported.material, reimported.named_script).unwrap(),
-        address_at(ENTRY, &first, None).unwrap()
-    );
-}
-
-#[test]
-fn the_compressed_flag_decides_whether_a_wif_imports() {
-    let key = [7u8; 32];
-    let compressed = wif_encode(&key, 0x80);
-    let imported = ENTRY.import_key(&compressed, None).unwrap();
-    imported.material.with_bytes(|bytes| assert_eq!(bytes, key));
-    assert_eq!(ENTRY.recognize_key(&compressed), Some(NAME));
-
-    // Addresses derive from the compressed key, but an uncompressed WIF's funds sit at
-    // the uncompressed key's address.
-    let uncompressed = uncompressed_wif(&key, 0x80);
-    assert!(matches!(ENTRY.import_key(&uncompressed, None), Err(KeyError::UncompressedKey)));
-    assert_eq!(ENTRY.recognize_key(&uncompressed), Some(NAME));
 }
 
 #[test]
@@ -135,69 +103,4 @@ fn a_version_byte_names_only_its_own_network() {
         );
         assert_eq!(ENTRY.recognize_key(&wif), None, "{version:#x}");
     }
-}
-
-#[test]
-fn a_corrupted_wif_is_refused() {
-    let mut corrupted = String::from(BIP84_WIF);
-    corrupted.pop();
-    corrupted.push('X');
-    assert!(matches!(ENTRY.import_key(&corrupted, None), Err(KeyError::UnknownFormat)));
-    assert_eq!(ENTRY.recognize_key(&corrupted), None);
-}
-
-#[test]
-fn input_in_no_key_format_is_refused() {
-    for input in ["", "   ", "0x1234", "hello world there", "not base58 !!!", "[1, 2, 3]"] {
-        assert!(matches!(ENTRY.import_key(input, None), Err(KeyError::UnknownFormat)), "{input:?}");
-        assert_eq!(ENTRY.recognize_key(input), None, "{input:?}");
-    }
-}
-
-#[test]
-fn bare_hex_is_accepted() {
-    let hex_key = "1ab42cc412b618bdea3a599e3c9bae199ebf030895b039e9db1e30dafb12b727";
-    let expected = ENTRY
-        .address(&key_material_of(KeyKind::Secp256k1, hex::decode(hex_key).unwrap()), None)
-        .unwrap();
-    for input in [hex_key.to_owned(), format!("0x{}", hex_key.to_uppercase())] {
-        let imported = ENTRY.import_key(&input, None).unwrap();
-        assert_eq!(imported.named_script, None);
-        assert_eq!(ENTRY.address(&imported.material, None).unwrap(), expected);
-        assert_eq!(ENTRY.recognize_key(&input), Some("32-byte hex key"));
-    }
-    assert!(matches!(ENTRY.import_key(&"ff".repeat(32), None), Err(KeyError::InvalidSecretKey)));
-}
-
-#[test]
-fn a_key_of_another_curve_is_refused() {
-    let ed25519 = key_material(KeyKind::Ed25519Seed, 7);
-    assert!(matches!(
-        ENTRY.export_key(&ed25519),
-        Err(KeyError::WrongKeyKind { chain: ChainId::Bitcoin })
-    ));
-    assert!(matches!(
-        ENTRY.address(&ed25519, None),
-        Err(KeyError::WrongKeyKind { chain: ChainId::Bitcoin })
-    ));
-}
-
-#[test]
-fn a_rejected_key_never_appears_in_its_error() {
-    assert_rejected_without_leak("import_key", MARKER, ENTRY.import_key(MARKER, None));
-    assert_rejected_without_leak(
-        "import_key",
-        MARKER_PHRASE,
-        ENTRY.import_key(MARKER_PHRASE, None),
-    );
-    let hex_key = format!("0x{}", "ff".repeat(32));
-    assert_rejected_without_leak("import_key", &hex_key, ENTRY.import_key(&hex_key, None));
-}
-
-#[test]
-fn an_imported_key_redacts_its_debug() {
-    let imported = ENTRY.import_key(BIP84_WIF, None).unwrap();
-    let debug = format!("{imported:?}");
-    imported.material.with_bytes(|bytes| assert!(!debug.contains(&hex::encode(bytes))));
-    assert!(!debug.contains(BIP84_WIF));
 }

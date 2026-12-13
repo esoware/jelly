@@ -17,6 +17,14 @@ pub(crate) fn header_from_hex(text: &str, is_merge_mined: bool) -> Option<block:
     (proof.is_empty() || has_proof).then_some(header)
 }
 
+pub(crate) fn is_linked(heights: &[u32], headers: &[block::Header]) -> bool {
+    heights.array_windows().zip(headers.array_windows()).all(
+        |([lower, height], [parent, header])| {
+            lower.checked_add(1) != Some(*height) || header.prev_blockhash == parent.block_hash()
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use bitcoin::consensus::serialize;

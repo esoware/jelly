@@ -43,12 +43,12 @@ pub(crate) struct Tip {
 pub(crate) struct TxInfo {
     pub(crate) tx: Transaction,
     pub(crate) height: Option<u32>,
-    pub(crate) timestamp: Option<i64>,
+    pub(crate) block_unix_secs: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct AddressPage {
+struct AddressPage {
     page: u32,
     total_pages: u32,
     address: String,
@@ -57,7 +57,30 @@ pub(crate) struct AddressPage {
     txs: u64,
     unconfirmed_txs: u64,
     #[serde(default)]
+    txids: Vec<String>,
+}
+
+/// Every page of one unchanged history repeats these.
+#[derive(Debug, PartialEq, Eq)]
+struct Snapshot {
+    balance: String,
+    unconfirmed_balance: String,
+    txs: u64,
+    unconfirmed_txs: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct History {
+    snapshot: Snapshot,
+    total_pages: u32,
+    pub(crate) balance_zat: u64,
     pub(crate) txids: Vec<String>,
+}
+
+impl History {
+    pub(crate) fn is_same_snapshot(&self, other: &Self) -> bool {
+        self.snapshot == other.snapshot
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,24 +99,6 @@ fn decimal_zat(text: &str) -> Result<u64, ZcashError> {
         return Err(ZcashError::Protocol);
     }
     text.parse::<u64>().ok().filter(|value| *value <= MAX_MONEY).ok_or(ZcashError::Protocol)
-}
-
-impl AddressPage {
-    pub(crate) fn balance_zat(&self) -> Result<u64, ZcashError> {
-        let confirmed_zat = decimal_zat(&self.balance)?;
-        if let Some(negative) = self.unconfirmed_balance.strip_prefix('-') {
-            confirmed_zat.checked_sub(decimal_zat(negative)?).ok_or(ZcashError::Protocol)
-        } else {
-            add(confirmed_zat, decimal_zat(&self.unconfirmed_balance)?)
-        }
-    }
-
-    pub(crate) fn is_same_snapshot(&self, other: &Self) -> bool {
-        self.balance == other.balance
-            && self.unconfirmed_balance == other.unconfirmed_balance
-            && self.txs == other.txs
-            && self.unconfirmed_txs == other.unconfirmed_txs
-    }
 }
 
 impl ZcashClient {
@@ -203,9 +208,9 @@ impl ZcashClient {
                     .ok_or(ZcashError::Protocol)?,
             )
         };
-        let timestamp =
-            result.get("blockTime").and_then(Value::as_i64).filter(|timestamp| *timestamp > 0);
-        let info = Arc::new(TxInfo { tx, height, timestamp });
+        let block_unix_secs =
+            result.get("blockTime").and_then(Value::as_i64).filter(|unix_secs| *unix_secs > 0);
+        let info = Arc::new(TxInfo { tx, height, block_unix_secs });
         cache.insert(txid.to_owned(), Arc::clone(&info));
         Ok(info)
     }
@@ -252,22 +257,34 @@ impl ZcashClient {
         &self,
         address: &str,
         page: u32,
-    ) -> Result<AddressPage, ZcashError> {
-        let result: AddressPage = decode(self.node.get(Route::History { address, page }).await?)?;
-        if result.address != address
-            || result.page != page
-            || result.total_pages > MAX_HISTORY_PAGES
-        {
+    ) -> Result<History, ZcashError> {
+        let wire: AddressPage = decode(self.node.get(Route::History { address, page }).await?)?;
+        if wire.address != address || wire.page != page || wire.total_pages > MAX_HISTORY_PAGES {
             return Err(ZcashError::Protocol);
         }
-        result.balance_zat()?;
-        for txid in &result.txids {
+        let confirmed_zat = decimal_zat(&wire.balance)?;
+        let balance_zat = if let Some(negative) = wire.unconfirmed_balance.strip_prefix('-') {
+            confirmed_zat.checked_sub(decimal_zat(negative)?).ok_or(ZcashError::Protocol)?
+        } else {
+            add(confirmed_zat, decimal_zat(&wire.unconfirmed_balance)?)?
+        };
+        for txid in &wire.txids {
             hash_bytes(txid)?;
         }
-        Ok(result)
+        Ok(History {
+            snapshot: Snapshot {
+                balance: wire.balance,
+                unconfirmed_balance: wire.unconfirmed_balance,
+                txs: wire.txs,
+                unconfirmed_txs: wire.unconfirmed_txs,
+            },
+            total_pages: wire.total_pages,
+            balance_zat,
+            txids: wire.txids,
+        })
     }
 
-    pub(crate) async fn history(&self, address: &str) -> Result<AddressPage, ZcashError> {
+    pub(crate) async fn history(&self, address: &str) -> Result<History, ZcashError> {
         let mut merged = self.history_page(address, 1).await?;
         for page in 2..=merged.total_pages {
             let next = self.history_page(address, page).await?;
@@ -277,8 +294,9 @@ impl ZcashClient {
             merged.txids.extend(next.txids);
         }
         let unique: BTreeSet<&str> = merged.txids.iter().map(String::as_str).collect();
+        let snapshot = &merged.snapshot;
         let expected =
-            merged.txs.checked_add(merged.unconfirmed_txs).ok_or(ZcashError::Protocol)?;
+            snapshot.txs.checked_add(snapshot.unconfirmed_txs).ok_or(ZcashError::Protocol)?;
         if unique.len() != merged.txids.len() || unique.len() as u64 != expected {
             return Err(ZcashError::Protocol);
         }

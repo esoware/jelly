@@ -58,10 +58,9 @@ impl TimeoutPolicy {
 
     /// Monero daemon block scans and output distribution calls are slow.
     const SLOW: Self = Self {
-        connect: CONNECT_TIMEOUT,
         per_attempt: Duration::from_secs(30),
         walk: Duration::from_secs(90),
-        floor: Duration::from_millis(250),
+        ..Self::DEFAULT
     };
 
     pub const fn for_transport(transport: Transport) -> Self {

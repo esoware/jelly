@@ -81,7 +81,7 @@ impl UtxoEntry {
         if key.kind() != KeyKind::Secp256k1 {
             return Err(KeyError::WrongKeyKind { chain: self.spec.chain });
         }
-        Secp256k1Key::from_key_material(key)
+        Secp256k1Key::try_from(key)
     }
 }
 

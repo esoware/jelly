@@ -1,13 +1,12 @@
 import { useSuspenseQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
-import { hasCode } from "@/ipc/client.ts"
+import { hasCode, ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { MAX_U32, parseWhole } from "@/lib/format.ts"
-import { exportCommands } from "@/query/export.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { patchSettings, settingCommands, settingKeys, settingQueries } from "@/query/setting.ts"
-import { useActiveWallet, walletCommands } from "@/query/wallet.ts"
+import { patchSettings, settingKeys, settingQueries } from "@/query/setting.ts"
+import { useActiveWallet } from "@/query/wallet.ts"
 import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { useDialogPayload } from "@/ui/dialog.tsx"
@@ -39,7 +38,7 @@ function ChangePasswordForm() {
     const [errors, setErrors] = useState<PasswordErrors>(NO_PASSWORD_ERRORS)
 
     const change = useIpcMutation<null, PasswordChange>({
-        mutationFn: (variables) => walletCommands.changePassword(variables.current, variables.next),
+        mutationFn: (variables) => ipc.changePassword(variables.current, variables.next),
         successToast: "Password changed",
         errorTitle: "Could not change the password",
         onDone: () => {
@@ -137,7 +136,7 @@ function AutoLockForm() {
     const parsed = parseWhole(value, MAX_U32, "Enter whole minutes.")
 
     const save = useIpcMutation<null, SaveAutoLock>({
-        mutationFn: (variables) => settingCommands.setAutoLockMinutes(variables.minutes),
+        mutationFn: (variables) => ipc.setAutoLockMinutes(variables.minutes),
         invalidates: [settingKeys.root],
         optimistic: (client, variables) => {
             patchSettings(client, { autoLockMinutes: variables.minutes })
@@ -211,7 +210,7 @@ const EXPORTS: readonly SecretExport[] = [
         warning:
             "Keep these words private. They restore your wallet. If you use a passphrase, you also need it to recover your funds.",
         isWordGrid: true,
-        fetchSecret: exportCommands.seedPhrase,
+        fetchSecret: ipc.exportSeedPhrase,
     },
     {
         id: "passphrase",
@@ -221,7 +220,7 @@ const EXPORTS: readonly SecretExport[] = [
         warning:
             "Keep this passphrase private. You need it together with your seed phrase to recover your wallet.",
         isWordGrid: false,
-        fetchSecret: exportCommands.seedPassphrase,
+        fetchSecret: ipc.exportSeedPassphrase,
     },
     {
         id: "entropy",
@@ -231,7 +230,7 @@ const EXPORTS: readonly SecretExport[] = [
         warning:
             "This hex value restores the same keys as your seed phrase. Keep it private and back up your passphrase too, if you use one.",
         isWordGrid: false,
-        fetchSecret: exportCommands.seedEntropyHex,
+        fetchSecret: ipc.exportSeedEntropyHex,
     },
     {
         id: "monero",
@@ -241,7 +240,7 @@ const EXPORTS: readonly SecretExport[] = [
         warning:
             "These 25 words restore your Monero account and all its subaddresses in the official wallet or Feather. Anyone with them can spend your Monero.",
         isWordGrid: true,
-        fetchSecret: (password) => exportCommands.accountSeed("monero", password),
+        fetchSecret: (password) => ipc.exportAccountSeed("monero", password),
     },
 ]
 

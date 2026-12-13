@@ -316,8 +316,8 @@ mod tests {
     use super::*;
     use crate::build::{BuildRequest, Source, build_tx};
     use crate::fixtures::{ONE_PER_VB, bitcoin_scene, confirmed, litecoin_scene, scene};
-    use crate::test_util::{BITCOIN, TestKey, test_key};
-    use crate::utxo::{Utxo, sum, units};
+    use crate::test_util::{BITCOIN, TestKey, test_key, units};
+    use crate::utxo::{Utxo, sum};
 
     fn sign_one(kind: ScriptKind) -> Signed {
         let scene = scene(&BITCOIN, kind);

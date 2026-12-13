@@ -11,10 +11,6 @@ pub struct EvmConfig {
     pub history_sweep: Duration,
     /// How long an unsigned build holds its nonce slot without a discard.
     pub reservation_ttl: Duration,
-    /// The estimate reflects state now, not at inclusion. An ERC-20 transfer to an
-    /// address whose balance empties in between writes a fresh storage slot and costs
-    /// about 20k more gas.
-    pub gas_padding_pct: u64,
 }
 
 impl Default for EvmConfig {
@@ -25,7 +21,6 @@ impl Default for EvmConfig {
             max_backfill_windows: 4,
             history_sweep: Duration::from_secs(600),
             reservation_ttl: Duration::from_mins(15),
-            gas_padding_pct: 20,
         }
     }
 }

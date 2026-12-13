@@ -13,8 +13,8 @@ use crate::config::CHAIN;
 use crate::error::TonError;
 use crate::message;
 use crate::payload::Payment;
+use crate::pending::SignedBoc;
 use crate::preview;
-use crate::state::SignedBoc;
 use crate::wallet::{Version, ton_wallet};
 
 const MISMATCH: TonError = TonError::Internal("a TON send does not match its signed message");
@@ -44,7 +44,7 @@ pub(crate) fn sign(
     if *approved != preview::of(payment) {
         return Err(mismatch());
     }
-    let signer = Ed25519Key::from_key_material(key)?;
+    let signer = Ed25519Key::try_from(key)?;
     if signer.public_bytes() != payment.pubkey {
         return Err(mismatch());
     }
@@ -166,7 +166,7 @@ mod tests {
     }
 
     fn own(key: &KeyMaterial, vector: &Vector) -> Option<Payment> {
-        let payment = payment(vector, Ed25519Key::from_key_material(key).unwrap().public_bytes());
+        let payment = payment(vector, Ed25519Key::try_from(key).unwrap().public_bytes());
         payment.validate().is_ok().then_some(payment)
     }
 
@@ -180,7 +180,7 @@ mod tests {
                 "{}",
                 vector.name
             );
-            let signer = Ed25519Key::from_key_material(&key).unwrap();
+            let signer = Ed25519Key::try_from(&key).unwrap();
             let pubkey = signer.public_bytes();
             assert_eq!(hex::encode(pubkey), vector.pubkey);
             let payment = payment(&vector, pubkey);

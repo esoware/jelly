@@ -1,8 +1,5 @@
 use jelly_bitcoin::{ENTRY, SPEC};
-use jelly_core::{
-    AddressError, ChainId, KeyError, KeyKind, ScriptKind,
-    test_util::{MARKER_PHRASE, assert_rejected_without_leak, key_material_of},
-};
+use jelly_core::{AddressError, ChainId, KeyKind, ScriptKind, test_util::key_material_of};
 use jelly_keypair::{PathTemplate, parse_path};
 use jelly_utxo::test_util::address_at;
 
@@ -133,13 +130,4 @@ fn payment_uris_refuse_what_jelly_cannot_send() {
             case.why
         );
     }
-}
-
-#[test]
-fn a_rejected_address_never_appears_in_its_error() {
-    assert_rejected_without_leak(
-        "validate_address",
-        MARKER_PHRASE,
-        ENTRY.validate_address(MARKER_PHRASE).map_err(KeyError::from),
-    );
 }

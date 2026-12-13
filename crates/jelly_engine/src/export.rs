@@ -67,8 +67,12 @@ impl WalletEngine {
         let session = self.require_session().await?;
         let row = self.require_row(session.wallet_id(), address_id).await?;
         session.verify_password(password).await?;
-        let material = derive::resolve_key(&session, &row)?;
-        let key = session.entry(row.chain).export_key(&material)?;
+        let key = session
+            .derive(move |session| {
+                let material = derive::resolve_key(session, &row)?;
+                Ok::<_, CoreError>(session.entry(row.chain).export_key(&material)?)
+            })
+            .await?;
         tracing::warn!(target: TARGET, address_id, "private key exported");
         Ok(key)
     }

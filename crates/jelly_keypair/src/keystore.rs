@@ -8,7 +8,6 @@ use sha3::{Digest as _, Keccak256};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
-use crate::keccak::keccak_address_bytes;
 use crate::secp256k1::Secp256k1Key;
 use crate::secret_hex::hex_body;
 
@@ -114,11 +113,9 @@ pub(crate) fn decrypt_keystore_v3(
     // Optional, but a well-formed one must match the key.
     if let Some(claimed) = document.address.as_deref().map(hex_body)
         && claimed.len() == 40
+        && !claimed.eq_ignore_ascii_case(&hex::encode(key.keccak_address()))
     {
-        let address = hex::encode(keccak_address_bytes(&key.public_uncompressed())?);
-        if !claimed.eq_ignore_ascii_case(&address) {
-            return Err(KeyError::KeystoreAddressMismatch);
-        }
+        return Err(KeyError::KeystoreAddressMismatch);
     }
     Ok(key)
 }

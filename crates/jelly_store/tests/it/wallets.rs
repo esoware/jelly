@@ -18,7 +18,7 @@ async fn a_new_wallet_comes_back_with_its_settings() {
     let harness = common::harness().await;
     let created = harness
         .store
-        .create_wallet(NewWallet {
+        .insert_wallet(NewWallet {
             color: WalletColor::parse("#a855f7").unwrap(),
             passphrase_policy: PassphrasePolicy::Prompt,
             account_index: 3,

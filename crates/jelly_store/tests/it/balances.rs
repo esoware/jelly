@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use jelly_core::{Amount, AssetId, BalanceUpdate, ChainId, TokenId};
 use jelly_store::{Store, StoreError, SyncBatch};
 
@@ -73,11 +75,13 @@ async fn totals_add_across_addresses_and_stay_per_asset() {
     .unwrap();
 
     let totals = harness.store.balance_totals(wallet.id).await.unwrap();
-    assert_eq!(totals.len(), 2);
-    let native_total = totals.iter().find(|total| total.asset == native).expect("native");
-    assert_eq!(native_total.amount, Amount::from_base_units(u128::from(u64::MAX) + 1));
-    let token_total = totals.iter().find(|total| total.asset == token).expect("token");
-    assert_eq!(token_total.amount, Amount::from_base_units(9));
+    assert_eq!(
+        totals,
+        BTreeMap::from([
+            (native, Amount::from_base_units(u128::from(u64::MAX) + 1)),
+            (token, Amount::from_base_units(9)),
+        ])
+    );
 }
 
 #[tokio::test]

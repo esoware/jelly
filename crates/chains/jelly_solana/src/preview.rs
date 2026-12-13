@@ -70,39 +70,44 @@ fn details(plan: &Plan, payload: &SolanaPayload) -> Result<Vec<TxDetail>, Solana
     }
     details.push(TxDetail::new("Total SOL debited", lamports_text(plan.lamports_out()?)));
     details.push(TxDetail::new("SOL balance", lamports_text(plan.balances.lamports)));
-    token_details(plan, &mut details);
-    message_details(payload, &mut details);
+    details.extend(token_details(plan));
+    details.extend(message_details(payload));
     Ok(details)
 }
 
-fn token_details(plan: &Plan, details: &mut Vec<TxDetail>) {
-    let Leg::Token { token, source, destination } = plan.route.leg else { return };
-    details.push(TxDetail::new("Mint", token.mint().to_string()));
-    details.push(TxDetail::new("Token decimals", token.decimals().to_string()));
-    details.push(TxDetail::new("Token program", token.program().to_string()));
-    details.push(TxDetail::new("Source token account", source.to_string()));
+fn token_details(plan: &Plan) -> Vec<TxDetail> {
+    let Leg::Token { token, source, destination } = plan.route.leg else { return Vec::new() };
     let suffix = if plan.route.is_account_creation() { ", created here" } else { "" };
-    details.push(TxDetail::new("Destination token account", format!("{destination}{suffix}")));
-    if let Some(balance) = plan.balances.token_spendable {
-        details.push(TxDetail::new("Spendable token balance", amount_text(token.asset(), balance)));
-    }
+    vec![
+        TxDetail::new("Mint", token.mint().to_string()),
+        TxDetail::new("Token decimals", token.decimals().to_string()),
+        TxDetail::new("Token program", token.program().to_string()),
+        TxDetail::new("Source token account", source.to_string()),
+        TxDetail::new("Destination token account", format!("{destination}{suffix}")),
+        TxDetail::new(
+            "Spendable token balance",
+            amount_text(token.asset(), plan.balances.spendable),
+        ),
+    ]
 }
 
-fn message_details(payload: &SolanaPayload, details: &mut Vec<TxDetail>) {
+fn message_details(payload: &SolanaPayload) -> Vec<TxDetail> {
+    let mut details = Vec::new();
     if let VersionedMessage::V0(message) = payload.message() {
         details.push(TxDetail::new("Message version", "v0"));
         details.push(TxDetail::new("Account keys", message.account_keys.len().to_string()));
-        for decoded in program::decode_message(message) {
-            details.push(TxDetail::new(
+        details.extend(program::decode_message(message).into_iter().map(|decoded| {
+            TxDetail::new(
                 format!("Instruction {}", decoded.index),
                 format!("{}: {}", decoded.program, decoded.summary),
-            ));
-        }
+            )
+        }));
     }
     details.push(TxDetail::new(
         "Serialized size",
         format!("{} bytes", sign::signed_size(payload.message_bytes().len())),
     ));
+    details
 }
 
 fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
@@ -135,21 +140,21 @@ fn warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
             "The quoted priority fee exceeds Jelly's limit. This estimate uses the limit.",
         ));
     }
-    if matches!(plan.route.leg, Leg::Native) {
-        recipient_warnings(plan, &mut warnings);
-    }
-    rent_warnings(plan, remainder, &mut warnings);
+    warnings.extend(recipient_warnings(plan));
+    warnings.extend(rent_warnings(plan, remainder));
     warnings
 }
 
 /// Native only, since the build already refused any token recipient the tokens couldn't
 /// reach. These warn rather than refuse, because a program can be paid on purpose.
-fn recipient_warnings(plan: &Plan, warnings: &mut Vec<TxWarning>) {
-    if let Some(owner) = plan.recipient_program.filter(|owner| *owner != SYSTEM_PROGRAM) {
+fn recipient_warnings(plan: &Plan) -> Vec<TxWarning> {
+    let mut warnings = Vec::new();
+    let Leg::Native = plan.route.leg else { return warnings };
+    if let Some(program) = plan.recipient_program.filter(|program| *program != SYSTEM_PROGRAM) {
         warnings.push(TxWarning::new(
             TxWarningKind::AmbiguousAddress,
             format!(
-                "Program {owner} controls this recipient account. You may lose access to funds sent here unless the program allows withdrawals."
+                "Program {program} controls this recipient account. You may lose access to funds sent here unless the program allows withdrawals."
             ),
         ));
     }
@@ -159,9 +164,11 @@ fn recipient_warnings(plan: &Plan, warnings: &mut Vec<TxWarning>) {
             "This address has no private key and may belong to a program. Funds are recoverable only if that program allows withdrawals.",
         ));
     }
+    warnings
 }
 
-fn rent_warnings(plan: &Plan, remainder: u64, warnings: &mut Vec<TxWarning>) {
+fn rent_warnings(plan: &Plan, remainder: u64) -> Vec<TxWarning> {
+    let mut warnings = Vec::new();
     let is_native = matches!(plan.route.leg, Leg::Native);
     if plan.should_send_max && is_native {
         warnings.push(TxWarning::new(
@@ -191,6 +198,7 @@ fn rent_warnings(plan: &Plan, remainder: u64, warnings: &mut Vec<TxWarning>) {
             ),
         ));
     }
+    warnings
 }
 
 #[cfg(test)]

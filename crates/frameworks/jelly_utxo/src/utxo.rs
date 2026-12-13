@@ -108,7 +108,7 @@ impl Utxo {
     }
 
     pub(crate) fn tx_out(&self) -> TxOut {
-        tx_out(self.value, self.script.script_buf().clone())
+        tx_out(self.value, self.script.script_pubkey().to_owned())
             .expect("a coin holds one output's value")
     }
 
@@ -120,10 +120,6 @@ impl Utxo {
     pub(crate) fn total<'a>(coins: impl IntoIterator<Item = &'a Self>) -> Amount {
         sum(coins.into_iter().map(Self::value))
     }
-}
-
-pub(crate) fn units(value: u64) -> Amount {
-    Amount::from(value)
 }
 
 /// Terms are output values, fees, or totals of them, so no sum nears `u128::MAX`.
@@ -142,7 +138,7 @@ pub(crate) fn milli(amount: Amount) -> i128 {
 }
 
 pub(crate) fn value_of(txout: &TxOut) -> Amount {
-    units(txout.value.to_sat())
+    Amount::from(txout.value.to_sat())
 }
 
 /// The one place a `TxOut` is built from an [`Amount`].
@@ -155,8 +151,7 @@ mod tests {
     use jelly_core::ScriptKind;
 
     use super::*;
-    use crate::fixtures::MINED_AT;
-    use crate::test_util::{BITCOIN, LITECOIN, fixture_txid, test_key};
+    use crate::test_util::{BITCOIN, LITECOIN, MINED_AT, fixture_txid, test_key, units};
 
     #[test]
     fn a_maturing_coin_waits_for_its_chains_depth() {

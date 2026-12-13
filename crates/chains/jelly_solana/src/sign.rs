@@ -25,7 +25,7 @@ pub(crate) fn sign(payload: &SolanaPayload, key: &KeyMaterial) -> Result<SignedT
     if required != 1 {
         return Err(SolanaError::SignerCount { required });
     }
-    let signer = Ed25519Key::from_key_material(key).map_err(|error| key_failure(&error, key))?;
+    let signer = Ed25519Key::try_from(key).map_err(|error| key_failure(&error, key))?;
     if Pubkey::from(signer.public_bytes()) != payload.payer() {
         return Err(SolanaError::KeyNotOwner);
     }
@@ -98,7 +98,7 @@ mod tests {
             let seed: [u8; 32] = seed_bytes.clone().try_into().expect("a thirty-two byte seed");
             let message = hex::decode(&case.message).expect("the message is hex");
 
-            let signer = Ed25519Key::from_key_material(&seed_key(&seed_bytes)).expect("a key");
+            let signer = Ed25519Key::try_from(&seed_key(&seed_bytes)).expect("a key");
             let pubkey = Pubkey::from(signer.public_bytes());
             let signature = Signature::from(signer.sign(&message));
             assert_eq!(pubkey.to_string(), case.pubkey, "{}", case.name);
@@ -119,7 +119,7 @@ mod tests {
     fn a_seed_of_the_wrong_length_is_refused_by_its_length() {
         for length in [0, 31, 33, 64] {
             let key = seed_key(&vec![7; length]);
-            let error = Ed25519Key::from_key_material(&key).expect_err("wrong length");
+            let error = Ed25519Key::try_from(&key).expect_err("wrong length");
             assert!(
                 matches!(key_failure(&error, &key), SolanaError::WrongKeyLength { got } if got == length),
                 "{length}"

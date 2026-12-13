@@ -1,7 +1,8 @@
 mod bump;
 mod child_paying;
 mod client;
-mod fee;
+mod market;
+mod quote;
 mod replacing;
 mod send;
 mod state;
@@ -26,7 +27,7 @@ use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
 use crate::adapter::client::UtxoClient;
-use crate::adapter::fee::{FeeCache, FeeContext};
+use crate::adapter::market::{FeeCache, FeeContext};
 use crate::adapter::send::Plan;
 use crate::adapter::state::ChainState;
 use crate::adapter::watched::Watched;
@@ -191,20 +192,20 @@ impl UtxoAdapter {
         self.check_asset(request.asset)?;
         let sources = self.sources(&request.from_address_ids)?;
         let fee_context = self.fee_context().await;
-        let rate = fee::rate_of(&request.fee, &fee_context)?;
+        let rate = fee_context.rate_of(&self.params, &request.fee)?;
         let plan = self.plan(sources, request).await?;
-        fee::quote(&plan, &fee_context, rate)
+        quote::quote(&self.params, &plan, &fee_context, rate)
     }
 
     async fn prepare(&self, request: &TxRequest) -> Result<UnsignedTx, UtxoError> {
         self.check_asset(request.asset)?;
         let sources = self.sources(&request.from_address_ids)?;
         let fee_context = self.fee_context().await;
-        let rate = fee::rate_of(&request.fee, &fee_context)?;
+        let rate = fee_context.rate_of(&self.params, &request.fee)?;
         let plan = self.plan(sources, request).await?;
-        let built = send::build(&fee_context, &plan, rate)?;
+        let built = send::build(&self.params, &fee_context, &plan, rate)?;
         self.claims.claim(built.payload.unsigned_txid(), &built.payload.outpoints())?;
-        send::unsigned(&built, &fee_context, 0)
+        send::unsigned(&self.params, &built, &fee_context, 0)
     }
 
     fn sign(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, UtxoError> {
@@ -255,8 +256,11 @@ impl ChainAdapter for UtxoAdapter {
     /// The pool logs its own failures, so this logs only a failed subscription.
     async fn wait_activity(&self) {
         loop {
-            let scripts: Vec<bitcoin::ScriptBuf> =
-                self.watch_set().iter().map(|entry| entry.script.script_buf().clone()).collect();
+            let scripts: Vec<bitcoin::ScriptBuf> = self
+                .watch_set()
+                .iter()
+                .map(|entry| entry.script.script_pubkey().to_owned())
+                .collect();
             if let Ok(client) = self.client.watch_client().await {
                 match client.watch(&scripts).await {
                     Ok(()) => return,

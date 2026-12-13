@@ -1,6 +1,8 @@
 use alloy::consensus::SignableTransaction as _;
 use alloy::primitives::{Address, U256};
-use jelly_core::{Amount, AssetId, SendAmount, TxRequest, UnsignedTx, duration_millis};
+use jelly_core::{
+    AddressError, Amount, AssetId, ChainId, SendAmount, TxRequest, UnsignedTx, duration_millis,
+};
 use tokio::join;
 
 use super::EvmAdapter;
@@ -17,20 +19,21 @@ use crate::token::TokenMeta;
 const TARGET: &str = "jelly::evm::adapter";
 
 #[derive(Debug, Clone)]
-pub(super) struct Draft<'a> {
+pub(super) struct Draft {
     pub(super) from_address_id: i64,
-    pub(super) to: &'a str,
+    /// Refused only once the sender resolves, so an unknown sender is named first.
+    pub(super) to: Result<Address, AddressError>,
     pub(super) asset: AssetId,
     pub(super) amount: SendAmount,
     pub(super) overrides: Overrides,
     pub(super) is_cancel: bool,
 }
 
-impl<'a> Draft<'a> {
-    pub(super) fn of(request: &'a TxRequest) -> Result<Self, EvmError> {
+impl Draft {
+    pub(super) fn of(request: &TxRequest, chain: ChainId) -> Result<Self, EvmError> {
         Ok(Self {
             from_address_id: request.sole_source().ok_or(EvmError::NotOneSource)?,
-            to: &request.to,
+            to: address::parse(chain, &request.to),
             asset: request.asset,
             amount: request.amount,
             overrides: Overrides::of(request)?,
@@ -51,10 +54,10 @@ impl EvmAdapter {
 
     /// Quotes and builds share this, so the user approves the numbers the build is
     /// priced with.
-    pub(super) async fn resolve(&self, draft: &Draft<'_>) -> Result<Plan, EvmError> {
+    pub(super) async fn resolve(&self, draft: &Draft) -> Result<Plan, EvmError> {
         let overrides = &draft.overrides;
         let from = self.sender(draft.from_address_id)?;
-        let to = address::parse(self.params.chain, draft.to)?;
+        let to = draft.to.map_err(EvmError::InvalidAddress)?;
         let token = self.tokens.of_asset(draft.asset)?;
 
         let (read, market) = self.preflight(from, token, overrides.pins_the_fee()).await?;
@@ -83,10 +86,9 @@ impl EvmAdapter {
         // A recipient's code can spend more gas on a payment than on nothing, so
         // send-max estimates with the whole balance.
         let provisional = match draft.amount {
-            SendAmount::Max if token.is_some() => {
-                read.token_balance.expect("a token send reads its token balance")
+            SendAmount::Max => {
+                read.token.map_or(read.native_balance_wei, |holding| holding.balance)
             }
-            SendAmount::Max => read.native_balance_wei,
             SendAmount::Exact { value } => value.base_units(),
         };
         let shape = Shape::of(token, to, provisional, calldata.as_ref());
@@ -107,7 +109,7 @@ impl EvmAdapter {
             SendAmount::Max => send::send_max_amount(
                 draft.asset,
                 read.native_balance_wei,
-                read.token_balance,
+                read.token,
                 pair,
                 gas.limit(),
                 data_fee_wei,
@@ -120,7 +122,7 @@ impl EvmAdapter {
             from,
             to,
             asset: draft.asset,
-            token,
+            token: read.token,
             amount,
             should_send_max: draft.amount == SendAmount::Max && !is_coinless_call,
             nonce,
@@ -130,7 +132,6 @@ impl EvmAdapter {
             gas,
             calldata,
             native_balance_wei: read.native_balance_wei,
-            token_balance: read.token_balance,
             replaces,
             is_cancel: draft.is_cancel,
             data_fee_wei,
@@ -190,10 +191,10 @@ impl EvmAdapter {
         let estimate = self.client.estimate_gas(&call).await.map_err(|error| {
             if matches!(error, EvmError::Reverted { .. }) { EvmError::WouldFail } else { error }
         })?;
-        GasLimit::estimated(estimate, &self.config)
+        GasLimit::estimated(estimate)
     }
 
-    pub(super) async fn prepare(&self, draft: &Draft<'_>) -> Result<UnsignedTx, EvmError> {
+    pub(super) async fn prepare(&self, draft: &Draft) -> Result<UnsignedTx, EvmError> {
         let _building = self.building.lock().await;
         let plan = self.resolve(draft).await?;
         let unsigned = send::build(&plan, &self.tokens)?;

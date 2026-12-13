@@ -6,7 +6,7 @@ use crate::config::CHAIN;
 use crate::error::TonError;
 use crate::wallet::{Version, version_at};
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Watched {
     pub(crate) address_id: i64,
     pub(crate) address: TonAddress,

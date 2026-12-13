@@ -1,4 +1,3 @@
-import { Toast } from "@base-ui/react/toast"
 import { useRef, useSyncExternalStore } from "react"
 
 import type {
@@ -22,13 +21,10 @@ import {
 import type { Prices, Quote } from "@/lib/fiat.ts"
 import { MS_PER_SECOND, SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 
-interface ReadonlySignal<T> {
+interface Signal<T> {
     get: () => T
-    subscribe: (listener: () => void) => () => void
-}
-
-interface Signal<T> extends ReadonlySignal<T> {
     set: (next: T) => void
+    subscribe: (listener: () => void) => () => void
 }
 
 function createSignal<T>(initial: T): Signal<T> {
@@ -55,7 +51,7 @@ function createSignal<T>(initial: T): Signal<T> {
     }
 }
 
-function useSignal<T>(signal: ReadonlySignal<T>): T {
+function useSignal<T>(signal: Signal<T>): T {
     return useSyncExternalStore(signal.subscribe, signal.get, signal.get)
 }
 
@@ -65,7 +61,7 @@ interface Selection<T, S> {
     value: S
 }
 
-function useSignalSelector<T, S>(signal: ReadonlySignal<T>, select: (value: T) => S): S {
+function useSignalSelector<T, S>(signal: Signal<T>, select: (value: T) => S): S {
     const cached = useRef<Selection<T, S> | null>(null)
 
     function read(): S {
@@ -86,26 +82,6 @@ function useSignalSelector<T, S>(signal: ReadonlySignal<T>, select: (value: T) =
     return useSyncExternalStore(signal.subscribe, read, read)
 }
 
-export const toastManager = Toast.createToastManager()
-
-const SUCCESS_TIMEOUT_MS = 4000
-const WARNING_TIMEOUT_MS = 6000
-const FAILURE_TIMEOUT_MS = 8000
-
-export const notify = {
-    success: (title: string, description?: string): void => {
-        toastManager.add({ title, description, type: "success", timeout: SUCCESS_TIMEOUT_MS })
-    },
-
-    warning: (title: string, description?: string): void => {
-        toastManager.add({ title, description, type: "warning", timeout: WARNING_TIMEOUT_MS })
-    },
-
-    failure: (title: string, description: string): void => {
-        toastManager.add({ title, description, type: "error", timeout: FAILURE_TIMEOUT_MS })
-    },
-}
-
 const startupState = createSignal<StartupStatus | null>(null)
 
 export function recordStartupStatus(status: StartupStatus): void {
@@ -124,7 +100,9 @@ const NO_PRICES: Prices = { currency: "usd", quotes: {}, judgedAtUnixSecs: 0 }
 
 const priceState = createSignal<Prices>(NO_PRICES)
 
-export const priceSignal: ReadonlySignal<Prices> = priceState
+export function currentPrices(): Prices {
+    return priceState.get()
+}
 
 let staleTimer: ReturnType<typeof setTimeout> | null = null
 

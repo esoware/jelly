@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fmt::Write as _;
 
-use bitcoin::{Amount, Txid};
+use bitcoin::Txid;
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest as _, Sha256};
 
@@ -45,7 +45,6 @@ impl Confirmation {
 pub struct HistoryEntry {
     pub txid: Txid,
     pub confirmation: Confirmation,
-    pub fee: Option<Amount>,
 }
 
 impl<'de> Deserialize<'de> for HistoryEntry {
@@ -54,15 +53,13 @@ impl<'de> Deserialize<'de> for HistoryEntry {
         struct Wire {
             tx_hash: Txid,
             height: i32,
-            fee: Option<u64>,
+            /// Never read, but a mempool fee that isn't a u64 still refuses the history.
+            #[serde(rename = "fee")]
+            _fee: Option<u64>,
         }
 
         let wire = Wire::deserialize(deserializer)?;
-        Ok(Self {
-            txid: wire.tx_hash,
-            confirmation: Confirmation::from_wire(wire.height),
-            fee: wire.fee.map(Amount::from_sat),
-        })
+        Ok(Self { txid: wire.tx_hash, confirmation: Confirmation::from_wire(wire.height) })
     }
 }
 

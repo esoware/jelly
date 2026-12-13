@@ -124,12 +124,12 @@ mod native_transfers {
         oversized.amount =
             SendAmount::Exact { value: Amount::from_base_units(u128::from(u64::MAX) + 1) };
         let error = harness.adapter.build_tx(&oversized).await.expect_err("too large");
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{error}");
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
 
         let mut zero = request(PEER, native(), 0);
         zero.amount = SendAmount::Exact { value: Amount::ZERO };
         let error = harness.adapter.build_tx(&zero).await.expect_err("zero");
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{error}");
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
     }
 
     #[tokio::test]
@@ -139,7 +139,7 @@ mod native_transfers {
         let mut request = request(PEER, native(), 1_000);
         request.from_address_ids = vec![99];
         let error = harness.adapter.build_tx(&request).await.expect_err("an unwatched sender");
-        assert!(matches!(error, ChainError::InvalidInput(..)), "{error}");
+        assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
         assert!(harness.node.calls().is_empty(), "nothing was asked of the node");
     }
 
@@ -582,14 +582,14 @@ mod token_transfers {
             .await
             .expect_err("it would credit someone else");
         assert!(
-            matches!(error, ChainError::InvalidInput(ref text, _) if text.contains("belongs to another address")),
+            matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("belongs to another address")),
             "{error:?}"
         );
     }
 
     async fn refusal(harness: &Harness, to: &str, asset: AssetId) -> String {
         let built = harness.adapter.build_tx(&request(to, asset, 1_000)).await;
-        let Err(ChainError::InvalidInput(text, _)) = built else {
+        let Err(ChainError::InvalidInput { detail: text, .. }) = built else {
             panic!("expected a refusal shown as written, got {built:?}");
         };
         let quoted = harness.adapter.quote_fee(&request(to, asset, 1_000)).await;

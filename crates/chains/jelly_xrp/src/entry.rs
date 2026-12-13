@@ -64,7 +64,7 @@ impl ChainEntry for XrpEntry {
     }
 
     fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
-        Ok(pubkey_address(&Secp256k1Key::from_key_material(key)?.public_compressed()))
+        Ok(pubkey_address(&Secp256k1Key::try_from(key)?.public_compressed()))
     }
 
     fn recognize_key(&self, input: &str) -> Option<&'static str> {
@@ -82,6 +82,6 @@ impl ChainEntry for XrpEntry {
     }
 
     fn export_key(&self, key: &KeyMaterial) -> Result<Zeroizing<String>, KeyError> {
-        Ok(Secp256k1Key::from_key_material(key)?.with_secret_bytes(encode_secret_hex))
+        Ok(Secp256k1Key::try_from(key)?.with_secret_bytes(encode_secret_hex))
     }
 }

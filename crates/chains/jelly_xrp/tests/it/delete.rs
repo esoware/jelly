@@ -1,13 +1,13 @@
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, ChainId, Deadline, FeeSelection, SendAmount,
     TxDirection, TxOutcome, TxWarningKind, WalletEvent,
-    test_util::{FakeEventSink, WatchedAddressBuilder, records},
+    test_util::{FakeEventSink, WatchedAddressBuilder, assert_refused, records},
 };
 use jelly_xrp::Method;
 use serde_json::{Value, json};
 
 use super::common::{
-    LSF_DEPOSIT_AUTH, LSF_REQUIRE_DEST_TAG, Node, OWNER, assert_refused, deletion, key, transaction,
+    LSF_DEPOSIT_AUTH, LSF_REQUIRE_DEST_TAG, Node, OWNER, deletion, key, transaction,
 };
 
 const DELETED: &str = "rf2c74F1Z2BrvL1dV7WMHYo6Jyaw446Fre";

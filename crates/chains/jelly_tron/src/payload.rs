@@ -1,6 +1,7 @@
 use jelly_core::{Amount, AssetId, TxPayload};
 
 use crate::abi;
+use crate::address;
 use crate::config::TRX;
 use crate::error::TronError;
 use crate::raw::{self, DecodedBody, Header};
@@ -59,8 +60,8 @@ impl TronPayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Facts {
     pub(crate) asset: AssetId,
-    pub(crate) owner: String,
-    pub(crate) recipient: String,
+    pub(crate) owner: address::Body,
+    pub(crate) recipient: address::Body,
     pub(crate) amount: Amount,
     pub(crate) calldata: Vec<u8>,
     pub(crate) header: Header,
@@ -69,12 +70,11 @@ pub(crate) struct Facts {
 impl Facts {
     fn read(raw_data: &[u8]) -> Result<Self, TronError> {
         let decoded = raw::decode(raw_data)?;
-        let owner = decoded.owner.to_string();
         match decoded.body {
             DecodedBody::Transfer { to, amount_sun } => Ok(Self {
                 asset: TRX,
-                owner,
-                recipient: to.to_string(),
+                owner: decoded.owner,
+                recipient: to,
                 amount: Amount::from(amount_sun),
                 calldata: Vec::new(),
                 header: decoded.header,
@@ -86,8 +86,8 @@ impl Facts {
                 let (recipient, amount) = abi::decode_transfer(&calldata)?;
                 Ok(Self {
                     asset: AssetId::Token(token),
-                    owner,
-                    recipient: recipient.to_string(),
+                    owner: decoded.owner,
+                    recipient,
                     amount: Amount::from_base_units(amount),
                     calldata,
                     header: decoded.header,
@@ -145,7 +145,7 @@ mod tests {
     fn a_native_transfer_states_its_own_asset_and_amount() {
         let facts = native().facts().expect("it reads back");
         assert_eq!(facts.asset, AssetId::Native(ChainId::Tron));
-        assert_eq!(facts.recipient, RECIPIENT);
+        assert_eq!(facts.recipient, body(RECIPIENT));
         assert_eq!(facts.amount, Amount::from_base_units(1_000_000));
         assert_eq!(facts.header, header());
     }
@@ -163,7 +163,7 @@ mod tests {
         ));
         let facts = payload.facts().expect("it reads back");
         assert_eq!(facts.asset, AssetId::Token(usdt));
-        assert_eq!(facts.recipient, RECIPIENT);
+        assert_eq!(facts.recipient, body(RECIPIENT));
         assert_eq!(facts.amount, Amount::from_base_units(5_000_000));
         assert_eq!(facts.header.fee_limit_sun, 15_000_000);
     }

@@ -10,9 +10,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, ChainSyncProgress, Clock, CoreError, CursorBytes,
-    CursorScope, CursorStore, EndpointLabel, FailureKind, FeeSelection, HeldReservation, KeyKind,
-    KeyMaterial, Rejection, ReservationSlot, ScanAdvance, ScanStream, SignedTx, TxDetail,
-    TxRequest, UnsignedTx, WalletEvent, WatchedAddress,
+    CursorScope, CursorStore, FailureKind, FeeSelection, HeldReservation, KeyKind, KeyMaterial,
+    Rejection, ReservationSlot, ScanAdvance, ScanStream, SignedTx, TxDetail, TxRequest, UnsignedTx,
+    WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
     },
@@ -37,10 +37,6 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 pub(crate) const ENDPOINT: &str = "https://node.invalid:18081";
-
-fn endpoint_label() -> EndpointLabel {
-    EndpointLabel::new("https", "node.invalid", Some(18_081))
-}
 
 const DISTRIBUTION_BLOCKS: u64 = 8_000;
 const OUTPUTS_PER_BLOCK: u64 = 4;
@@ -256,7 +252,6 @@ impl ChainBuilder {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct FakeNode {
     tip: Mutex<u64>,
     blocks: Mutex<BTreeMap<u64, ScannableBlock>>,
@@ -276,6 +271,16 @@ pub(crate) struct FakeNode {
     block_calls: AtomicUsize,
     blocks_served: AtomicUsize,
     known_calls: AtomicUsize,
+    before_blocks: Mutex<Option<BlocksHook>>,
+}
+
+type BlocksHook =
+    Box<dyn Fn(&RangeInclusive<u64>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+impl fmt::Debug for FakeNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeNode").field("tip", &self.tip).finish_non_exhaustive()
+    }
 }
 
 impl FakeNode {
@@ -301,7 +306,18 @@ impl FakeNode {
             block_calls: AtomicUsize::new(0),
             blocks_served: AtomicUsize::new(0),
             known_calls: AtomicUsize::new(0),
+            before_blocks: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn hook_blocks(
+        &self,
+        hook: impl Fn(&RangeInclusive<u64>) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        *self.before_blocks.lock() = Some(Box::new(hook));
     }
 
     pub(crate) fn serve(&self, blocks: Vec<ScannableBlock>) {
@@ -366,7 +382,7 @@ impl FakeNode {
     fn refuse_named(&self, endpoint: Option<&str>) -> Result<(), MoneroError> {
         if endpoint.is_some() && *self.is_named_unreachable.lock() {
             return Err(MoneroError::Net(NetError::endpoint(
-                &endpoint_label(),
+                &jelly_core::test_util::endpoint(),
                 FailureKind::Connect,
                 io::Error::other("connection refused"),
             )));
@@ -402,6 +418,10 @@ impl MoneroNode for FakeNode {
     }
 
     async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError> {
+        let before = self.before_blocks.lock().as_ref().map(|hook| hook(&range));
+        if let Some(before) = before {
+            before.await;
+        }
         self.block_calls.fetch_add(1, Ordering::SeqCst);
         let guard = self.blocks.lock();
         let blocks: Vec<ScannableBlock> =
@@ -427,7 +447,7 @@ impl MoneroNode for FakeNode {
     ) -> Result<Vec<Option<[Point; 2]>>, MoneroError> {
         if self.distribution_calls() < self.rings_time_out_until.load(Ordering::SeqCst) {
             return Err(MoneroError::Net(NetError::Timeout {
-                endpoint: endpoint_label(),
+                endpoint: jelly_core::test_util::endpoint(),
                 elapsed_millis: 30_000,
             }));
         }
@@ -655,72 +675,6 @@ pub(crate) fn balances_announced(events: &[WalletEvent], address_id: i64) -> Vec
         .collect()
 }
 
-pub(crate) type BlocksHook =
-    Box<dyn Fn(&RangeInclusive<u64>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
-
-pub(crate) struct HookedNode {
-    inner: Arc<FakeNode>,
-    before_blocks: BlocksHook,
-}
-
-impl fmt::Debug for HookedNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HookedNode").field("inner", &self.inner).finish_non_exhaustive()
-    }
-}
-
-impl HookedNode {
-    pub(crate) fn new(
-        inner: Arc<FakeNode>,
-        before_blocks: impl Fn(&RangeInclusive<u64>) -> Pin<Box<dyn Future<Output = ()> + Send>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        Self { inner, before_blocks: Box::new(before_blocks) }
-    }
-}
-
-#[async_trait]
-impl MoneroNode for HookedNode {
-    async fn tip_height(&self) -> Result<u64, MoneroError> {
-        self.inner.tip_height().await
-    }
-
-    async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError> {
-        (self.before_blocks)(&range).await;
-        self.inner.blocks(range).await
-    }
-
-    async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
-        self.inner.fee_ladder().await
-    }
-
-    async fn distribution(&self, height: u64) -> Result<Distribution, MoneroError> {
-        self.inner.distribution(height).await
-    }
-
-    async fn ring_members(
-        &self,
-        endpoint: &str,
-        indexes: &[u64],
-    ) -> Result<Vec<Option<[Point; 2]>>, MoneroError> {
-        self.inner.ring_members(endpoint, indexes).await
-    }
-
-    async fn broadcast(
-        &self,
-        endpoint: Option<&str>,
-        transaction: &Transaction,
-    ) -> Result<BroadcastReply, MoneroError> {
-        self.inner.broadcast(endpoint, transaction).await
-    }
-
-    async fn is_known(&self, endpoint: Option<&str>, txid: [u8; 32]) -> Result<bool, MoneroError> {
-        self.inner.is_known(endpoint, txid).await
-    }
-}
-
 pub(crate) async fn fixture_adapter(
     node: Arc<dyn MoneroNode>,
     cursors: Arc<dyn CursorStore>,
@@ -780,6 +734,36 @@ impl CursorStore for NullCursorStore {
     ) -> Result<(), CoreError> {
         Ok(())
     }
+
+    async fn reserve_all(&self, _reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+pub(crate) async fn stored_scan(
+    cursors: &dyn CursorStore,
+) -> Result<Option<CursorBytes>, CoreError> {
+    cursors.load_scan(CursorScope::Wallet, ScanStream::MoneroScan).await
+}
+
+pub(crate) async fn replace_scan(
+    cursors: &dyn CursorStore,
+    blob: CursorBytes,
+) -> Result<(), CoreError> {
+    cursors.advance(CursorScope::Wallet, ScanStream::MoneroScan, blob).await
+}
+
+pub(crate) async fn stored_sends(
+    cursors: &dyn CursorStore,
+) -> Result<Option<CursorBytes>, CoreError> {
+    cursors.load_reservation(CursorScope::Wallet, ReservationSlot::MoneroSends).await
+}
+
+pub(crate) async fn replace_sends(
+    cursors: &dyn CursorStore,
+    blob: CursorBytes,
+) -> Result<(), CoreError> {
+    cursors.reserve(CursorScope::Wallet, ReservationSlot::MoneroSends, blob).await
 }
 
 pub(crate) fn progress_event_count(events: &[WalletEvent]) -> usize {

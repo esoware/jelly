@@ -7,13 +7,9 @@ import type {
     ChainMeta,
     Coin,
     CoinMeta,
-    EndpointOrigin,
     KeySource,
-    ProbeFailure,
-    ProbeReport,
     ScriptKind,
     TokenId,
-    Transport,
 } from "@/ipc/bindings.gen.ts"
 import { formatAmount } from "@/lib/amount.ts"
 
@@ -25,6 +21,10 @@ let assetsByKey: ReadonlyMap<string, AssetMeta> = new Map()
 
 export function assetKey(asset: AssetId): string {
     return `${asset.kind}:${asset.value}`
+}
+
+export function isSameAsset(a: AssetId, b: AssetId): boolean {
+    return a.kind === b.kind && a.value === b.value
 }
 
 export function installCatalog(
@@ -217,82 +217,4 @@ export function keyHolders(
         (other) =>
             other.source.kind === "imported" && other.source.vaultEntry === source.vaultEntry,
     )
-}
-
-export const ORIGIN_LABELS: Record<EndpointOrigin, string> = {
-    pinned: "Pinned",
-    user: "Custom",
-    default: "Default",
-}
-
-export const TRANSPORT_LABELS: Record<Transport, string> = {
-    electrum_ssl: "Electrum over SSL",
-    http_jsonrpc: "HTTP JSON-RPC",
-    ws_jsonrpc: "WebSocket JSON-RPC",
-    monero_rpc: "Monero RPC",
-    tron_http: "TRON HTTP",
-    blockbook: "Blockbook",
-    fee_api: "Fee API",
-    history_api: "History API",
-}
-
-const PROBE_FAILURE_TEXTS: Record<ProbeFailure, string> = {
-    timed_out: "The endpoint did not answer in time.",
-    no_connection: "Jelly could not connect to the endpoint.",
-    tls: "The endpoint's secure connection could not be verified.",
-    dropped: "The connection closed before the endpoint answered.",
-    http_status: "The endpoint answered with an error.",
-    rate_limited: "The endpoint is limiting requests. Try again later.",
-    bad_answer: "The endpoint answered with something Jelly cannot read.",
-    not_probed: "Jelly cannot check this kind of endpoint on this network.",
-}
-
-interface ProbeVerdict {
-    heading: string
-    tone: "info" | "danger"
-}
-
-const NO_ANSWER: ProbeVerdict = { heading: "Endpoint did not answer", tone: "danger" }
-
-const UNUSABLE_ANSWER: ProbeVerdict = { heading: "Endpoint gave no usable answer", tone: "danger" }
-
-const PROBE_FAILURE_VERDICTS: Record<ProbeFailure, ProbeVerdict> = {
-    timed_out: NO_ANSWER,
-    no_connection: NO_ANSWER,
-    tls: NO_ANSWER,
-    dropped: NO_ANSWER,
-    http_status: UNUSABLE_ANSWER,
-    rate_limited: UNUSABLE_ANSWER,
-    bad_answer: UNUSABLE_ANSWER,
-    not_probed: { heading: "Endpoint not checked", tone: "info" },
-}
-
-export function probeVerdict(report: ProbeReport): ProbeVerdict {
-    switch (report.kind) {
-        case "verified":
-        case "reachable": {
-            return { heading: "Endpoint answered", tone: "info" }
-        }
-        case "wrong_network": {
-            return { heading: "Endpoint is on another network", tone: "danger" }
-        }
-        case "unreachable": {
-            return PROBE_FAILURE_VERDICTS[report.failure]
-        }
-    }
-}
-
-export function probeDetail(report: ProbeReport): string {
-    switch (report.kind) {
-        case "verified":
-        case "reachable": {
-            return `The round trip took ${String(Math.round(report.latencyMs))} ms.`
-        }
-        case "wrong_network": {
-            return "This endpoint serves a different network."
-        }
-        case "unreachable": {
-            return PROBE_FAILURE_TEXTS[report.failure]
-        }
-    }
 }

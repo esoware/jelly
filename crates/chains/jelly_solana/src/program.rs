@@ -114,10 +114,10 @@ fn decode_token_2022(data: &[u8], accounts: &[String]) -> String {
             TransferFeeInstruction::unpack(&data[1..])
     {
         let shown = Amount::from(amount).format(decimals);
-        let fee = Amount::from(fee).format(decimals);
+        let shown_fee = Amount::from(fee).format(decimals);
         return format!(
             "checked transfer of {shown} ({amount} in the smallest unit, {decimals} decimals) \
-             of mint {} from {} to {}, authority {}, token fee {fee}",
+             of mint {} from {} to {}, authority {}, token fee {shown_fee}",
             account(accounts, 1),
             account(accounts, 0),
             account(accounts, 2),

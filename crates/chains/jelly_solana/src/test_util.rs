@@ -1,4 +1,3 @@
-use jelly_core::EndpointLabel;
 use solana_pubkey::Pubkey;
 use spl_token_2022_interface::{
     ID as TOKEN_2022_PROGRAM,
@@ -8,10 +7,6 @@ use spl_token_2022_interface::{
     },
     state::{Account, AccountState},
 };
-
-pub fn endpoint() -> EndpointLabel {
-    EndpointLabel::new("https", "node.invalid", None)
-}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokenState {

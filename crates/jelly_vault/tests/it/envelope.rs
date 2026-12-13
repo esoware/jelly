@@ -2,10 +2,10 @@ use std::collections::HashSet;
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use jelly_core::KeyKind;
-use jelly_vault::{BlobContent, SecretBlob, test_util::TempVault};
+use jelly_vault::{BlobContent, SecretBlob};
 use zeroize::Zeroizing;
 
-use crate::common::{WALLET_ID, blob};
+use crate::common::{TempVault, WALLET_ID, blob};
 
 fn field(fixture: &TempVault, pointer: &str) -> String {
     fixture.forge().string(pointer).to_owned()
@@ -52,7 +52,7 @@ fn the_ciphertext_holds_none_of_the_plaintext() {
             Zeroizing::new(secret.to_vec()),
         ))
         .expect("insert");
-    vault.lock();
+    drop(vault);
 
     let bytes = fixture.read_file();
     let text = str::from_utf8(&bytes).expect("the vault file is utf-8 json");

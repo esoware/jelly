@@ -1,5 +1,15 @@
 use std::fmt;
 
+use crate::error::ElectrumError;
+use crate::method::Method;
+use crate::rpc_socket::RpcSocket;
+
+/// `ElectrumX` and Fulcrum answer a broadcast with an upgrade warning instead of the txid when the
+/// client name parses as Electrum below 3.3.4.
+///
+/// Fulcrum parses the text after the first slash, so the name has no slash and no leading digit.
+const CLIENT_NAME: &str = "jelly";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProtocolVersion {
     major: u16,
@@ -17,7 +27,7 @@ impl ProtocolVersion {
         Self { major, minor, patch: 0 }
     }
 
-    pub(crate) fn parse(text: &str) -> Option<Self> {
+    fn parse(text: &str) -> Option<Self> {
         let mut parts = text.trim().split('.');
         let major = parts.next()?.parse().ok()?;
         let minor = parts.next()?.parse().ok()?;
@@ -39,6 +49,41 @@ impl fmt::Display for ProtocolVersion {
         } else {
             write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
         }
+    }
+}
+
+pub(crate) struct ServerVersion {
+    pub(crate) software: String,
+    pub(crate) protocol: ProtocolVersion,
+}
+
+impl ServerVersion {
+    pub(crate) async fn negotiate(socket: &RpcSocket) -> Result<Self, ElectrumError> {
+        let endpoint = socket.label();
+        let offered = [ProtocolVersion::MINIMUM.to_string(), ProtocolVersion::MAXIMUM.to_string()];
+        let (software, reported): (String, String) =
+            socket.call(Method::ServerVersion, &(CLIENT_NAME, offered)).await?;
+        let Some(protocol) = ProtocolVersion::parse(&reported) else {
+            return Err(ElectrumError::UnreadableVersion {
+                endpoint: endpoint.clone(),
+                found: reported,
+            });
+        };
+        if protocol < ProtocolVersion::MINIMUM {
+            return Err(ElectrumError::VersionTooOld {
+                endpoint: endpoint.clone(),
+                found: protocol,
+                minimum: ProtocolVersion::MINIMUM,
+            });
+        }
+        if protocol > ProtocolVersion::MAXIMUM {
+            return Err(ElectrumError::VersionTooNew {
+                endpoint: endpoint.clone(),
+                found: protocol,
+                maximum: ProtocolVersion::MAXIMUM,
+            });
+        }
+        Ok(Self { software, protocol })
     }
 }
 

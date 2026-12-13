@@ -4,7 +4,7 @@ use jelly_core::{Clock, Deadline};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::client::TronClient;
-use crate::shape::ChainParameters;
+use crate::rpc::ChainParameters;
 
 const TARGET: &str = "jelly::tron::params";
 
@@ -107,7 +107,7 @@ mod tests {
     use std::task::Poll;
 
     use async_trait::async_trait;
-    use jelly_core::test_util::FakeClock;
+    use jelly_core::test_util::{FakeClock, endpoint};
     use jelly_net::NetError;
 
     use super::*;
@@ -115,7 +115,6 @@ mod tests {
     use crate::fixtures::answered;
     use crate::node::{Answered, TronNode};
     use crate::route::Request;
-    use crate::test_util::endpoint;
 
     #[derive(Debug)]
     struct TimedNode {

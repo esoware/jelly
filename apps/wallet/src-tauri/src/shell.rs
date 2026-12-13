@@ -1,14 +1,24 @@
-use tauri::{Manager as _, RunEvent, Theme, async_runtime};
+use std::sync::Arc;
+
+use jelly_core::SystemClock;
+use jelly_vault::KeyringStore;
+use tauri::{App, AppHandle, Manager as _, RunEvent, Theme, async_runtime};
 use tauri_plugin_prevent_default::Flags;
 use tokio::runtime::Builder as RuntimeBuilder;
 
 use crate::error::AppError;
-use crate::{log, startup, surface, window};
+use crate::services::{Services, ShellConfig, ShellDeps};
+use crate::state::AppState;
+use crate::{event, log, surface, window};
 
 const TARGET: &str = "jelly::app";
 
 /// Bounds concurrent password derivations, each of which can allocate 256 MiB.
 const BLOCKING_THREADS: usize = 16;
+
+/// Under the local, non-roaming app data directory, since the database and its WAL must
+/// stay off a roaming profile.
+const DATA_DIR: &str = "Jelly";
 
 pub fn run() -> Result<(), AppError> {
     log::install_panic_hook();
@@ -60,7 +70,7 @@ pub fn run() -> Result<(), AppError> {
         .setup(move |app| {
             ipc.mount_events(app);
             app.set_theme(Some(Theme::Dark));
-            startup::install(app)?;
+            start_services(app)?;
             window::open_main(app)?;
             Ok(())
         })
@@ -68,8 +78,57 @@ pub fn run() -> Result<(), AppError> {
 
     app.run(|handle, event| {
         if matches!(event, RunEvent::Exit) {
-            startup::shutdown(handle);
+            shutdown(handle);
         }
     });
     Ok(())
+}
+
+fn start_services(app: &App) -> Result<(), AppError> {
+    let data_dir = app
+        .path()
+        .local_data_dir()
+        .map_err(|source| AppError::DataDirectory { source })?
+        .join(DATA_DIR);
+    log::install(&data_dir);
+    tracing::info!(target: TARGET, "jelly is starting");
+
+    let deps =
+        ShellDeps { data_dir, clock: Arc::new(SystemClock), keystore: Arc::new(KeyringStore) };
+    app.manage(AppState::new(deps.clone()));
+    let state = app.state::<AppState>();
+    let handle = app.handle().clone();
+    let pump = event::startup_pump(handle.clone(), state.phases());
+
+    // The pump ends at the phase `finish` publishes, so joining the two ends the task.
+    state.spawn_startup(async move {
+        let start = async {
+            let outcome = Services::start(ShellConfig::default(), deps).await;
+            if let Ok(services) = &outcome
+                && let Ok(engine) = services.engine()
+            {
+                window::apply_backdrop(&handle, engine.app_settings().await.backdrop);
+            }
+            let state = handle.state::<AppState>();
+            state.finish(outcome);
+            if let Some(services) = state.services_now() {
+                event::spawn_pumps(&handle, &services);
+            }
+        };
+        tokio::join!(pump, start);
+    });
+    Ok(())
+}
+
+/// Runs on the exit event while the runtime still exists. Stops startup first, so it can't
+/// leave services running.
+fn shutdown(handle: &AppHandle) {
+    let state = handle.state::<AppState>();
+    async_runtime::block_on(async {
+        state.stop_startup().await;
+        if let Some(services) = state.services_now() {
+            services.shutdown().await;
+        }
+    });
+    tracing::info!(target: TARGET, "jelly stopped");
 }

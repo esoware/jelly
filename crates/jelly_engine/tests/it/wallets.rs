@@ -356,7 +356,7 @@ async fn a_wallet_id_a_leftover_master_key_still_holds_is_stepped_over() {
         Arc::<MemoryKeyStore>::clone(&harness.keystore),
         Argon2Params::MINIMUM,
     );
-    original.unlock(&password(PASSWORD)).unwrap().lock();
+    original.unlock(&password(PASSWORD)).unwrap();
 }
 
 #[tokio::test]
@@ -399,7 +399,7 @@ async fn missing_vault_cleanup_preserves_a_moved_vaults_master_key() {
     assert!(harness.keystore.contains(&wallet.id.to_string()));
     assert_eq!(harness.engine.list_wallets().await.unwrap(), vec![wallet.clone()]);
     assert!(harness.engine.lock_state_now().is_unlocked(), "a refused delete leaves it open");
-    moved.unlock(&password(PASSWORD)).unwrap().lock();
+    moved.unlock(&password(PASSWORD)).unwrap();
 
     fs::rename(backup, path).unwrap();
     harness.engine.delete_wallet(wallet.id, "keep").await.unwrap();

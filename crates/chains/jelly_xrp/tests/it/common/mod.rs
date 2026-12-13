@@ -192,14 +192,6 @@ impl XrpNode for Node {
     }
 }
 
-#[track_caller]
-pub(crate) fn assert_refused(error: &ChainError, message: &str) {
-    assert!(
-        matches!(error, ChainError::InvalidInput(text, _) if text == message),
-        "expected {message:?}, got {error:?}"
-    );
-}
-
 pub(crate) fn key() -> KeyMaterial {
     key_material_of(KeyKind::Secp256k1, hex::decode(SECRET).expect("the secret is hex"))
 }

@@ -12,62 +12,13 @@ use serde::{Deserialize, Serialize};
 use crate::cursor::Cursor;
 use crate::error::ZcashError;
 use crate::payload::Payment;
+use crate::pending::{Pending, SignedHex, Stage};
 use crate::sign;
 
 const MISMATCH: ZcashError =
     ZcashError::Internal("a stored Zcash send does not match its transaction");
 const NOT_SIGNED: ZcashError = ZcashError::Internal("a Zcash send is not signed");
 const SENDS_VERSION: u8 = 1;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SignedHex {
-    pub(crate) txid: String,
-    pub(crate) raw_hex: String,
-}
-
-impl From<&SignedTx> for SignedHex {
-    fn from(tx: &SignedTx) -> Self {
-        Self { txid: tx.txid.value().to_owned(), raw_hex: hex::encode(tx.raw.as_bytes()) }
-    }
-}
-
-/// A multi-source payment is held under each source, so every source's coins stay
-/// reserved whichever state is read first.
-#[derive(Debug, Clone)]
-pub(crate) struct Pending {
-    pub(crate) payment: Payment,
-    stage: Stage,
-}
-
-/// Only `Sent` is stored.
-#[derive(Debug, Clone)]
-enum Stage {
-    Built,
-    Signed(SignedHex),
-    Sent(SignedHex),
-}
-
-impl Pending {
-    pub(crate) const fn signed(&self) -> Option<&SignedHex> {
-        match &self.stage {
-            Stage::Built => None,
-            Stage::Signed(signed) | Stage::Sent(signed) => Some(signed),
-        }
-    }
-
-    pub(crate) const fn is_sent(&self) -> bool {
-        matches!(self.stage, Stage::Sent(_))
-    }
-
-    fn stored(&self) -> Option<StoredSend> {
-        let signed = self.signed()?;
-        Some(StoredSend {
-            payment: self.payment.clone(),
-            txid: signed.txid.clone(),
-            raw_hex: signed.raw_hex.clone(),
-        })
-    }
-}
 
 /// Stored in the `zcash.sends` reservation, so field names are a disk format.
 #[derive(Debug, Serialize, Deserialize)]
@@ -78,11 +29,52 @@ struct StoredSend {
     raw_hex: String,
 }
 
+impl StoredSend {
+    fn of(send: &Pending) -> Option<Self> {
+        let signed = send.signed()?;
+        Some(Self {
+            payment: send.payment.clone(),
+            txid: signed.txid.clone(),
+            raw_hex: signed.raw_hex.clone(),
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Sends {
     version: u8,
     pending: Vec<StoredSend>,
+}
+
+impl Sends {
+    fn encode(pending: Vec<StoredSend>) -> CursorBytes {
+        let bytes = serde_json::to_vec(&Self { version: SENDS_VERSION, pending })
+            .expect("stored sends serialize");
+        CursorBytes::new(bytes)
+    }
+
+    fn decode(bytes: &[u8], address_id: i64) -> Result<Vec<Pending>, ZcashError> {
+        let wire: Self = serde_json::from_slice(bytes)
+            .map_err(|_| ZcashError::Internal("a stored Zcash send is not readable"))?;
+        if wire.version != SENDS_VERSION {
+            return Err(ZcashError::Internal("stored zcash sends have an unsupported format"));
+        }
+        let mut sends = Vec::with_capacity(wire.pending.len());
+        for StoredSend { payment, txid, raw_hex } in wire.pending {
+            if !payment.sources.iter().any(|source| source.address_id == address_id) {
+                return Err(ZcashError::Internal("a stored Zcash send belongs to another address"));
+            }
+            payment.validate().map_err(|_| MISMATCH)?;
+            let raw = hex::decode(&raw_hex).map_err(|_| MISMATCH)?;
+            let tx = sign::decode(&raw).map_err(|_| MISMATCH)?;
+            if !sign::matches_payment(&tx, &payment) || tx.txid().to_string() != txid {
+                return Err(MISMATCH);
+            }
+            sends.push(Pending { payment, stage: Stage::Sent(SignedHex { txid, raw_hex }) });
+        }
+        Ok(sends)
+    }
 }
 
 /// Once any stored state proves unreadable, every send is refused.
@@ -208,15 +200,21 @@ impl States {
     /// Stores before marking, so a failed write keeps the payment from being broadcast.
     pub(crate) async fn mark_sent(&self, payment: &Payment) -> Result<(), ZcashError> {
         self.ensure_readable()?;
+        let mut reservations = Vec::with_capacity(payment.sources.len());
         for source in &payment.sources {
             let sends = self
                 .held(source.address_id)
                 .iter()
                 .filter(|send| send.is_sent() || send.payment == *payment)
-                .map(|send| send.stored().ok_or(NOT_SIGNED))
+                .map(|send| StoredSend::of(send).ok_or(NOT_SIGNED))
                 .collect::<Result<Vec<_>, _>>()?;
-            self.persist(source.address_id, sends).await?;
+            reservations.push(HeldReservation {
+                scope: CursorScope::Address(source.address_id),
+                slot: ReservationSlot::ZcashSends,
+                payload: Sends::encode(sends),
+            });
         }
+        self.cursors.reserve_all(reservations).await?;
         self.update(payment, |send| {
             let signed = send.signed().cloned().ok_or(NOT_SIGNED)?;
             send.stage = Stage::Sent(signed);
@@ -251,7 +249,7 @@ impl States {
             .into_iter()
             .flatten()
             .filter(|send| send.is_sent())
-            .filter_map(Pending::stored)
+            .filter_map(StoredSend::of)
             .collect();
         self.persist(address_id, sent).await
     }
@@ -282,15 +280,8 @@ impl States {
     }
 
     async fn persist(&self, address_id: i64, pending: Vec<StoredSend>) -> Result<(), ZcashError> {
-        let bytes = serde_json::to_vec(&Sends { version: SENDS_VERSION, pending })
-            .expect("stored sends serialize");
-        self.cursors
-            .reserve(
-                CursorScope::Address(address_id),
-                ReservationSlot::ZcashSends,
-                CursorBytes::new(bytes),
-            )
-            .await?;
+        let scope = CursorScope::Address(address_id);
+        self.cursors.reserve(scope, ReservationSlot::ZcashSends, Sends::encode(pending)).await?;
         Ok(())
     }
 }
@@ -312,25 +303,7 @@ fn restore(
             .scope
             .address_id()
             .ok_or(ZcashError::Internal("a stored Zcash send belongs to no address"))?;
-        let wire: Sends = row
-            .payload
-            .with_bytes(|bytes| serde_json::from_slice(bytes))
-            .map_err(|_| ZcashError::Internal("a stored Zcash send is not readable"))?;
-        if wire.version != SENDS_VERSION {
-            return Err(ZcashError::Internal("stored zcash sends have an unsupported format"));
-        }
-        let mut sends = Vec::with_capacity(wire.pending.len());
-        for StoredSend { payment, txid, raw_hex } in wire.pending {
-            if !payment.sources.iter().any(|source| source.address_id == address_id) {
-                return Err(ZcashError::Internal("a stored Zcash send belongs to another address"));
-            }
-            let raw = hex::decode(&raw_hex).map_err(|_| MISMATCH)?;
-            let tx = sign::validate_signed(&payment, &raw).map_err(|_| MISMATCH)?;
-            if tx.txid().to_string() != txid {
-                return Err(MISMATCH);
-            }
-            sends.push(Pending { payment, stage: Stage::Sent(SignedHex { txid, raw_hex }) });
-        }
+        let sends = row.payload.with_bytes(|bytes| Sends::decode(bytes, address_id))?;
         restored.insert(address_id, sends);
     }
     Ok(restored)

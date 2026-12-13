@@ -25,6 +25,7 @@ mod payload;
 mod pending;
 mod preview;
 mod record;
+mod rpc;
 mod send;
 mod sign;
 mod state;

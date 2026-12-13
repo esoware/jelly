@@ -3,21 +3,22 @@ import { useNavigate } from "@tanstack/react-router"
 import { useState } from "react"
 
 import type { WalletRecord } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { formatTimestamp } from "@/lib/format.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { useActiveWallet, walletCommands, walletKeys, walletQueries } from "@/query/wallet.ts"
+import { useActiveWallet, walletKeys, walletQueries } from "@/query/wallet.ts"
 import { Badge } from "@/ui/badge.tsx"
 import { Button } from "@/ui/button.tsx"
 import { ColorPicker } from "@/ui/color-picker.tsx"
-import { useDialogPayload } from "@/ui/dialog.tsx"
+import { FormDialog, useDialogPayload } from "@/ui/dialog.tsx"
 import type { DialogStateProps } from "@/ui/dialog.tsx"
 import { Field } from "@/ui/field.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
 import { Row } from "@/ui/row.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
-import { DeleteWalletDialog, FormDialog } from "@/widgets/dialogs.tsx"
+import { DeleteWalletDialog } from "@/widgets/dialogs.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 import { WalletAvatar } from "@/widgets/logos.tsx"
 
@@ -74,7 +75,7 @@ function EditWalletDialog({
     const canSave = trimmedName !== "" && !isUnchanged
 
     const save = useIpcMutation<null>({
-        mutationFn: () => walletCommands.update(wallet.id, trimmedName, color),
+        mutationFn: () => ipc.updateWallet(wallet.id, trimmedName, color),
         invalidates: [walletKeys.root],
         successToast: "Wallet updated",
         errorTitle: "Could not update the wallet",

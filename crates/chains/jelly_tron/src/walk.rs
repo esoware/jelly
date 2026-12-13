@@ -7,7 +7,7 @@ use crate::cursor::{Resume, Stream, StreamCursor};
 use crate::error::TronError;
 use crate::gate::{Explained, Gate};
 use crate::history::{InternalRow, NativeRow, Page, Recorded, Row, TokenRow, place};
-use crate::shape::BlockRef;
+use crate::rpc::BlockRef;
 use crate::sync::PassInputs;
 use crate::watched::Watched;
 
@@ -30,7 +30,7 @@ pub(crate) async fn run(
         deadline,
         events,
         heights: HashMap::new(),
-        reported_whole: HashSet::new(),
+        whole_txids: HashSet::new(),
         unplaced_txids: HashSet::new(),
         explained: Explained::default(),
     };
@@ -66,7 +66,7 @@ struct AddressWalk<'a> {
     /// A TRC-20 row names no block, so a height from the native stream, walked first, saves a
     /// receipt lookup.
     heights: HashMap<String, u64>,
-    reported_whole: HashSet<String>,
+    whole_txids: HashSet<String>,
     unplaced_txids: HashSet<String>,
     explained: Explained,
 }
@@ -104,20 +104,14 @@ impl AddressWalk<'_> {
         let mut is_caught_up = false;
         let mut has_ended = false;
         for _ in 0..self.inputs.config.forward_budget() {
-            let PageRead {
-                row_count,
-                fingerprint: next,
-                newest: seen,
-                has_unplaced,
-                is_caught_up: is_frontier_reached,
-            } = self.read_page(stream, fingerprint.as_deref(), Some(&*cursor)).await?;
+            let page = self.read_page(stream, fingerprint.as_deref(), Some(&*cursor)).await?;
             // A row with no block pulls the frontier below it, overriding an earlier page.
-            if has_unplaced || newest.is_none() {
-                newest = seen;
+            if page.has_unplaced || newest.is_none() {
+                newest = page.newest;
             }
-            is_caught_up = is_frontier_reached;
-            fingerprint = next;
-            has_ended = row_count == 0 || fingerprint.is_none();
+            is_caught_up = page.is_caught_up;
+            fingerprint = page.fingerprint;
+            has_ended = page.row_count == 0 || fingerprint.is_none();
             if is_caught_up || has_ended || self.deadline.is_expired(self.inputs.clock) {
                 break;
             }
@@ -179,7 +173,7 @@ impl AddressWalk<'_> {
                 let fresh_rows = above_frontier(&page.data, frontier);
                 for row in fresh_rows {
                     // A native row lists its internal transfers, so its TRX record is whole.
-                    self.reported_whole.insert(row.txid().to_owned());
+                    self.whole_txids.insert(row.txid().to_owned());
                     self.report(stream, row, is_forward).await?;
                 }
                 Ok(page_read(&page, fresh_rows.len(), &self.unplaced_txids))
@@ -231,7 +225,7 @@ impl AddressWalk<'_> {
     /// transaction, never from this one step.
     async fn internal(&mut self, row: &InternalRow, is_forward: bool) -> Result<(), TronError> {
         let txid = row.txid();
-        if !row.pays(&self.entry.address) || self.reported_whole.contains(txid) {
+        if !row.pays(&self.entry.address) || self.whole_txids.contains(txid) {
             return Ok(());
         }
         let Some(timestamp_millis) = row.timestamp_millis() else {
@@ -257,7 +251,7 @@ impl AddressWalk<'_> {
             );
             return Ok(());
         };
-        self.reported_whole.insert(txid.to_owned());
+        self.whole_txids.insert(txid.to_owned());
         let Some(record) = parent.trx_record(self.entry.address_id, &self.entry.address) else {
             tracing::warn!(
                 target: TARGET,

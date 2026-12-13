@@ -38,12 +38,10 @@ impl UtxoClient {
         target_blocks: u16,
         mode: EstimationMode,
     ) -> Result<Option<FeeRate>, UtxoError> {
-        let reading = self
-            .call("fee estimate", async |client| {
-                Ok(client.estimate_fee(target_blocks, mode).await?)
-            })
-            .await?;
-        Ok(reading.rate())
+        self.call("fee estimate", async |client| {
+            Ok(client.estimate_fee(target_blocks, mode).await?)
+        })
+        .await
     }
 
     pub(super) async fn fee_histogram(&self) -> Result<Vec<HistogramBucket>, UtxoError> {
@@ -65,7 +63,7 @@ impl UtxoClient {
                 .map(|parent| parent.tx)
                 .collect();
             Original::new(tx, &funding)
-                .map_err(|error| UtxoError::from_server(client.endpoint(), error))
+                .map_err(|error| UtxoError::from_server(client.label(), error))
         })
         .await
     }
@@ -95,7 +93,7 @@ impl UtxoClient {
         self.call("sync", async |client| {
             pass::run(params, &client, watched, events)
                 .await
-                .map_err(|error| UtxoError::from_server(client.endpoint(), error))
+                .map_err(|error| UtxoError::from_server(client.label(), error))
         })
         .await
     }

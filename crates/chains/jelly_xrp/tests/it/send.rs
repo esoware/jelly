@@ -1,9 +1,11 @@
-use jelly_core::{Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount};
+use jelly_core::{
+    Amount, ChainAdapter as _, ChainError, FeeLevel, FeeSelection, SendAmount,
+    test_util::assert_refused,
+};
 use jelly_xrp::ENTRY;
 
 use super::common::{
-    BUSY, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_REQUIRE_DEST_TAG, Node, RECIPIENT,
-    assert_refused, request,
+    BUSY, LSF_DEPOSIT_AUTH, LSF_DISABLE_MASTER, LSF_REQUIRE_DEST_TAG, Node, RECIPIENT, request,
 };
 
 #[tokio::test]

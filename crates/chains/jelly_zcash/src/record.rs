@@ -82,13 +82,10 @@ pub(crate) fn summarize(
     own: &[&str],
     previous_outputs: &BTreeMap<OutPoint, TxOut>,
 ) -> Result<Record, ZcashError> {
-    let owner_of = |output: &TxOut| -> Result<Option<&str>, ZcashError> {
-        for &candidate in own {
-            if output.script_pubkey() == &script(candidate) || is_pay_to_pubkey(output, candidate) {
-                return Ok(Some(candidate));
-            }
-        }
-        Ok(None)
+    let owner_of = |output: &TxOut| {
+        own.iter().copied().find(|candidate| {
+            output.script_pubkey() == &script(candidate) || is_pay_to_pubkey(output, candidate)
+        })
     };
     let bundle = info.tx.transparent_bundle().ok_or(ZcashError::Protocol)?;
     let mut ours_in_zat = 0;
@@ -102,7 +99,7 @@ pub(crate) fn summarize(
     if !bundle.is_coinbase() {
         for input in &bundle.vin {
             let output = previous_outputs.get(input.prevout()).ok_or(ZcashError::Protocol)?;
-            let owner = owner_of(output)?;
+            let owner = owner_of(output);
             if owner == Some(address) {
                 ours_in_zat = add(ours_in_zat, u64::from(output.value()))?;
             } else if sender.is_none() {
@@ -115,7 +112,7 @@ pub(crate) fn summarize(
         }
     }
     for output in &bundle.vout {
-        let owner = owner_of(output)?;
+        let owner = owner_of(output);
         if owner == Some(address) {
             ours_out_zat = add(ours_out_zat, u64::from(output.value()))?;
         } else {
@@ -173,7 +170,7 @@ pub(crate) fn summarize(
         fee_zat,
         counterparty,
         height: info.height,
-        timestamp: info.timestamp,
+        timestamp: info.block_unix_secs,
     })
 }
 
@@ -219,7 +216,7 @@ mod tests {
         )
         .freeze()
         .unwrap();
-        (TxInfo { tx, height: Some(HEIGHT), timestamp: None }, previous)
+        (TxInfo { tx, height: Some(HEIGHT), block_unix_secs: None }, previous)
     }
 
     #[test]

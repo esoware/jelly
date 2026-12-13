@@ -232,7 +232,7 @@ impl TonClient {
             || usage.last_transaction_id.lt > 0)
     }
 
-    async fn run(
+    async fn run_get_method(
         &self,
         address: &TonAddress,
         method: &'static str,
@@ -260,7 +260,7 @@ impl TonClient {
         }
     }
 
-    pub(crate) async fn jetton_wallet(
+    pub(crate) async fn jetton_wallet_address(
         &self,
         token: TokenId,
         owner: &TonAddress,
@@ -268,7 +268,7 @@ impl TonClient {
     ) -> Result<TonAddress, TonError> {
         let master = master(token)?;
         let stack = json!([["tvm.Slice", address_slice(owner)?]]);
-        let result = self.run(&master, "get_wallet_address", stack, tip).await?;
+        let result = self.run_get_method(&master, "get_wallet_address", stack, tip).await?;
         stack_address(result.first())
     }
 
@@ -280,7 +280,7 @@ impl TonClient {
         tip: u64,
     ) -> Result<Amount, TonError> {
         let master = master(token)?;
-        let result = self.run(wallet, "get_wallet_data", json!([]), Some(tip)).await?;
+        let result = self.run_get_method(wallet, "get_wallet_data", json!([]), Some(tip)).await?;
         let balance = stack_number(result.first())?;
         let named_owner = stack_address(result.get(1))?;
         let named_master = stack_address(result.get(2))?;

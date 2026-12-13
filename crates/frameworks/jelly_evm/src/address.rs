@@ -1,8 +1,5 @@
 use alloy::primitives::Address as EvmAddress;
 use jelly_core::{Address, AddressCodec, AddressError, ChainId};
-use jelly_keypair::keccak_address_bytes;
-
-use crate::error::EvmError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvmCodec {
@@ -21,18 +18,14 @@ impl AddressCodec for EvmCodec {
     }
 
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
-        let bytes = evm_address_bytes(self.chain, value)?;
-        Ok(Address::assume_canonical(self.chain, checksummed(bytes)))
+        let address = parse(self.chain, value)?;
+        Ok(Address::assume_canonical(self.chain, address.to_checksum(None)))
     }
-}
-
-pub(crate) fn checksummed(bytes: [u8; 20]) -> String {
-    EvmAddress::from(bytes).to_checksum(None)
 }
 
 /// Accepts single-case input without a checksum, as other wallets do, which alloy's
 /// `parse_checksummed` would refuse.
-pub(crate) fn evm_address_bytes(chain: ChainId, value: &str) -> Result<[u8; 20], AddressError> {
+pub(crate) fn parse(chain: ChainId, value: &str) -> Result<EvmAddress, AddressError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain });
@@ -51,17 +44,7 @@ pub(crate) fn evm_address_bytes(chain: ChainId, value: &str) -> Result<[u8; 20],
     if is_mixed_case && &address.to_checksum_buffer(None).as_str()[2..] != body {
         return Err(AddressError::Checksum { chain });
     }
-    Ok(address.into_array())
-}
-
-pub(crate) fn parse(chain: ChainId, text: &str) -> Result<EvmAddress, EvmError> {
-    Ok(EvmAddress::from(evm_address_bytes(chain, text).map_err(EvmError::InvalidAddress)?))
-}
-
-/// Uses the same derivation as the address the wallet shows, so signing checks the key
-/// against that address.
-pub(crate) fn of_public_key(public_uncompressed: &[u8]) -> Result<EvmAddress, EvmError> {
-    Ok(EvmAddress::from(keccak_address_bytes(public_uncompressed).map_err(EvmError::Signing)?))
+    Ok(address)
 }
 
 #[cfg(test)]

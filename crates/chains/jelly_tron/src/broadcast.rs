@@ -8,7 +8,7 @@ use crate::client::TronClient;
 use crate::error::TronError;
 use crate::node::Answered;
 use crate::raw::{self, DecodedBody};
-use crate::shape::read_message;
+use crate::rpc::read_message;
 
 wire_enum! {
     /// java-tron's `response_code`. Upstream misspells `BANDWITH_ERROR`.

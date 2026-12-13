@@ -5,7 +5,7 @@ use jelly_core::{
 use jelly_keypair::{Secp256k1Key, export_web3_key, import_web3_key, recognize_web3_key};
 use zeroize::Zeroizing;
 
-use crate::address::{self, CODEC};
+use crate::address::{Body, CODEC};
 use crate::config::CHAIN;
 
 pub const SPEC: ChainSpec = ChainSpec {
@@ -77,7 +77,7 @@ impl ChainEntry for TronEntry {
         if key.kind() != KeyKind::Secp256k1 {
             return Err(KeyError::WrongKeyKind { chain: CHAIN });
         }
-        address::from_pubkey(&Secp256k1Key::from_key_material(key)?.public_uncompressed())
+        Ok(Body::from_key(&Secp256k1Key::try_from(key)?).to_string())
     }
 
     fn recognize_key(&self, input: &str) -> Option<&'static str> {

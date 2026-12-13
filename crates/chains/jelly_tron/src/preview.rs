@@ -15,8 +15,8 @@ pub(crate) fn of(plan: &Plan, facts: &Facts) -> TxPreview {
     TxPreview {
         chain: CHAIN,
         asset: facts.asset,
-        from: vec![facts.owner.clone()],
-        to: facts.recipient.clone(),
+        from: vec![facts.owner.to_string()],
+        to: facts.recipient.to_string(),
         destination_tag: None,
         amount: facts.amount,
         fee: Amount::from(plan.cost.burn_sun),

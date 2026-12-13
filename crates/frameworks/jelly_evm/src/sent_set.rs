@@ -8,8 +8,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::EvmError;
 use crate::fee::FeePair;
-use crate::ledger::{Envelope, Ledger, Settled, State, Tracked};
+use crate::ledger::{Ledger, Settled, State, Tracked};
 use crate::rpc::{Landing, Receipt};
+use crate::sign::Envelope;
 use crate::watched::{Watched, address_of};
 
 const VERSION: u8 = 1;

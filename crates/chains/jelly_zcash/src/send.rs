@@ -133,7 +133,7 @@ fn select(
     change_address: &str,
     chosen_zat: Option<u64>,
 ) -> Result<Selection, ZcashError> {
-    let mut largest_first = coins.to_vec();
+    let mut largest_first: Vec<&Utxo> = coins.iter().collect();
     largest_first.sort_by(|left, right| {
         right
             .value_zat
@@ -173,7 +173,7 @@ fn select(
             ));
         }
         total_zat = add(total_zat, coin.value_zat)?;
-        inputs.push(coin);
+        inputs.push(coin.clone());
         if let Some(wanted_zat) = wanted_zat {
             let fee_zat = conventional_fee(target_height, &inputs, &with_change)?;
             if total_zat >= wanted_zat + chosen_zat.map_or(fee_zat, |chosen| chosen.max(fee_zat)) {

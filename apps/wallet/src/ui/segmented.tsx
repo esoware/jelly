@@ -1,4 +1,5 @@
 import { Tabs } from "@base-ui/react/tabs"
+import { useRender } from "@base-ui/react/use-render"
 import { createContext, use, useLayoutEffect, useRef } from "react"
 import type { ReactNode, RefObject } from "react"
 
@@ -144,21 +145,22 @@ export function SegmentedList({ className, children }: SegmentedListProps) {
 interface SegmentedGroupProps {
     variant: SegmentedVariant
     className?: string | undefined
+    render?: useRender.RenderProp | undefined
     children?: ReactNode | undefined
 }
 
-export function SegmentedGroup({ variant, className, children }: SegmentedGroupProps) {
-    return (
-        <div
-            data-variant={variant}
-            className={appendClassName(
-                `segmented relative z-0 flex ${GROUP_CLASSES[variant]}`,
+export function SegmentedGroup({ variant, className, render, children }: SegmentedGroupProps) {
+    return useRender({
+        render,
+        props: {
+            "data-variant": variant,
+            className: appendClassName(
+                `segmented relative z-0 flex data-[orientation=vertical]:flex-col ${GROUP_CLASSES[variant]}`,
                 className,
-            )}
-        >
-            <VariantContext value={variant}>{children}</VariantContext>
-        </div>
-    )
+            ),
+            children: <VariantContext value={variant}>{children}</VariantContext>,
+        },
+    })
 }
 
 interface SegmentedTabProps<T extends string> {
@@ -222,19 +224,11 @@ export function Segmented<T extends string>({
             orientation={orientation}
             onValueChange={onValueChange}
         >
-            <Tabs.List
-                data-variant={variant}
-                className={appendClassName(
-                    `segmented relative z-0 flex ${GROUP_CLASSES[variant]} ${orientation === "vertical" ? "flex-col" : ""}`,
-                    className,
-                )}
-            >
-                <VariantContext value={variant}>
-                    {items.map((item) => (
-                        <SegmentedTab key={item.value} item={item} />
-                    ))}
-                </VariantContext>
-            </Tabs.List>
+            <SegmentedGroup variant={variant} className={className} render={<Tabs.List />}>
+                {items.map((item) => (
+                    <SegmentedTab key={item.value} item={item} />
+                ))}
+            </SegmentedGroup>
         </SegmentedTabs>
     )
 }

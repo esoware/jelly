@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use jelly_core::{AssetId, Clock, Deadline, TxDirection, TxRecord};
+use jelly_core::{Amount, AssetId, Clock, Deadline, TxDirection, TxRecord};
 
 use crate::config::TRX;
 use crate::cursor::{Stream, StreamCursor};
@@ -15,14 +15,14 @@ const HISTORY_SWEEP: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
-    balances: BTreeMap<AssetId, u128>,
+    balances: BTreeMap<AssetId, Amount>,
     unexplained: BTreeMap<AssetId, i128>,
     news_until: Option<Deadline>,
     sweeps: HashMap<Stream, Deadline>,
 }
 
 impl Gate {
-    pub(crate) fn observe(&mut self, balances: &[(AssetId, u128)], clock: &dyn Clock) {
+    pub(crate) fn observe(&mut self, balances: &[(AssetId, Amount)], clock: &dyn Clock) {
         if self.news_until.is_some_and(|until| until.is_expired(clock)) {
             self.news_until = None;
             self.unexplained.clear();
@@ -95,7 +95,7 @@ impl Explained {
     /// A TRC-20 movement counts only from the TRC-20 stream, since the native stream reports
     /// the same transfer again to carry its fee.
     pub(crate) fn add(&mut self, stream: Stream, record: &TxRecord) {
-        let amount = to_i128_saturating(record.amount.base_units());
+        let amount = to_i128_saturating(record.amount);
         let moved = match record.direction {
             TxDirection::Incoming => amount,
             TxDirection::Outgoing => -amount,
@@ -111,25 +111,29 @@ impl Explained {
         }
         if let Some(fee) = record.fee {
             let total = self.moved.entry(TRX).or_default();
-            *total = total.saturating_sub(to_i128_saturating(fee.base_units()));
+            *total = total.saturating_sub(to_i128_saturating(fee));
         }
         self.has_records = true;
     }
 }
 
-fn to_i128_saturating(units: u128) -> i128 {
-    i128::try_from(units).unwrap_or(i128::MAX)
+fn to_i128_saturating(amount: Amount) -> i128 {
+    i128::try_from(amount.base_units()).unwrap_or(i128::MAX)
 }
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{Amount, TokenId, TxId, test_util::FakeClock};
+    use jelly_core::{TokenId, TxId, test_util::FakeClock};
 
     use super::*;
 
-    fn quiet(sun: u128, clock: &FakeClock) -> Gate {
+    fn trx_balance(sun: u64) -> [(AssetId, Amount); 1] {
+        [(TRX, Amount::from(sun))]
+    }
+
+    fn quiet(sun: u64, clock: &FakeClock) -> Gate {
         let mut gate = Gate::default();
-        gate.observe(&[(TRX, sun)], clock);
+        gate.observe(&trx_balance(sun), clock);
         for stream in Stream::ALL {
             gate.schedule_sweep(stream, clock);
         }
@@ -163,7 +167,7 @@ mod tests {
         );
         assert!(gate.is_due(Stream::Native, &StreamCursor::default(), &nothing, false, &clock));
 
-        gate.observe(&[(TRX, 7)], &clock);
+        gate.observe(&trx_balance(7), &clock);
         for stream in Stream::ALL {
             assert!(gate.is_due(stream, &complete_cursor(), &nothing, false, &clock), "{stream:?}");
         }
@@ -178,7 +182,7 @@ mod tests {
     fn the_internal_stream_is_read_only_while_trx_moved_unexplained() {
         let clock = FakeClock::default();
         let mut gate = quiet(5, &clock);
-        gate.observe(&[(TRX, 7)], &clock);
+        gate.observe(&trx_balance(7), &clock);
 
         let mut explained = Explained::default();
         explained.add(Stream::Native, &received(2));
@@ -199,8 +203,8 @@ mod tests {
     fn a_walk_that_reported_nothing_leaves_the_news_open() {
         let clock = FakeClock::default();
         let mut gate = quiet(5, &clock);
-        gate.observe(&[(TRX, 7)], &clock);
-        gate.observe(&[(TRX, 5)], &clock);
+        gate.observe(&trx_balance(7), &clock);
+        gate.observe(&trx_balance(5), &clock);
         gate.reconcile(&Explained::default());
         assert!(gate.is_due(
             Stream::Native,

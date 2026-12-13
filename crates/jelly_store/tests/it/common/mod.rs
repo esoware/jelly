@@ -85,7 +85,7 @@ pub(crate) fn new_address(wallet_id: i64, chain: ChainId, address: &str) -> NewA
 }
 
 pub(crate) async fn wallet(store: &Store, name: &str) -> WalletRow {
-    store.create_wallet(new_wallet(name)).await.expect("the wallet is created")
+    store.insert_wallet(new_wallet(name)).await.expect("the wallet is created")
 }
 
 pub(crate) async fn address(

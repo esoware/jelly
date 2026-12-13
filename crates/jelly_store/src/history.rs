@@ -213,7 +213,7 @@ impl PageCursor {
 
 struct Lead {
     chain: ChainId,
-    asset: String,
+    asset: AssetId,
     txid: String,
     direction: TxDirection,
 }
@@ -273,7 +273,7 @@ impl Reader<'_> {
         let (leads, next_cursor) = self.page(GROUP_LIST, filters, cursor, |row| {
             Ok(Lead {
                 chain: codec::wire(row, CHAIN, ChainId::parse)?,
-                asset: row.get("asset")?,
+                asset: codec::wire(row, ASSET, AssetId::parse_key)?,
                 txid: row.get("txid")?,
                 direction: codec::wire(row, DIRECTION, TxDirection::parse)?,
             })
@@ -282,9 +282,9 @@ impl Reader<'_> {
         let mut groups = Vec::with_capacity(leads.len());
         for lead in leads {
             let members = sql::all(
-                self.connection(),
+                self.connection,
                 MEMBERS,
-                params![lead.chain.as_str(), lead.txid, wallet_id, lead.asset],
+                params![lead.chain.as_str(), lead.txid, wallet_id, lead.asset.key()],
                 |row| {
                     Ok(TxMember {
                         row: map(row)?,
@@ -309,7 +309,7 @@ impl Reader<'_> {
         let position = cursor.unwrap_or(PageCursor::START);
         let probe = i64::from(TX_PAGE_SIZE) + 1;
         let mut rows = sql::all(
-            self.connection(),
+            self.connection,
             list,
             params_from_iter(filters.iter().chain(params![position.sort_time, position.id, probe])),
             |row| Ok((map(row)?, PageCursor::new(row.get("sort_time")?, row.get("id")?))),

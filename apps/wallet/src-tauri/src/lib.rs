@@ -1,12 +1,10 @@
 #![deny(clippy::float_arithmetic)]
 mod command;
-mod endpoints;
 mod error;
 mod event;
 mod log;
 mod services;
 mod shell;
-mod startup;
 mod state;
 mod surface;
 #[cfg(feature = "test-util")]

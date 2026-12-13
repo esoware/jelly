@@ -1,12 +1,12 @@
 use std::fmt;
 
-use bitcoin::bip32;
 use jelly_core::{KeyError, KeyKind, KeyMaterial};
 use secrecy::{ExposeSecret as _, SecretBox};
 
 use crate::bip32::Bip32Node;
 use crate::ed25519::Ed25519Key;
 use crate::monero_spend::monero_spend_material;
+use crate::path::Bip32Path;
 use crate::secp256k1::Secp256k1Key;
 use crate::slip10::Slip10Node;
 
@@ -39,23 +39,23 @@ impl Seed {
         read(self.0.expose_secret())
     }
 
-    fn bip32_at(&self, path: &bip32::DerivationPath) -> Result<Bip32Node, KeyError> {
+    fn bip32_at(&self, path: &Bip32Path) -> Result<Bip32Node, KeyError> {
         self.with_bytes(|bytes| Bip32Node::from_seed_bytes(bytes))?.derive(path)
     }
 
-    fn slip10_at(&self, path: &bip32::DerivationPath) -> Result<Slip10Node, KeyError> {
+    fn slip10_at(&self, path: &Bip32Path) -> Result<Slip10Node, KeyError> {
         self.with_bytes(|bytes| Slip10Node::from_seed_bytes(bytes)).derive(path)
     }
 
-    pub fn xpub_at(&self, path: &bip32::DerivationPath) -> Result<String, KeyError> {
+    pub fn xpub_at(&self, path: &Bip32Path) -> Result<String, KeyError> {
         Ok(self.bip32_at(path)?.to_xpub_string())
     }
 
-    pub fn secp256k1_at(&self, path: &bip32::DerivationPath) -> Result<Secp256k1Key, KeyError> {
+    pub fn secp256k1_at(&self, path: &Bip32Path) -> Result<Secp256k1Key, KeyError> {
         self.bip32_at(path)?.to_secp256k1_key()
     }
 
-    pub fn ed25519_at(&self, path: &bip32::DerivationPath) -> Result<Ed25519Key, KeyError> {
+    pub fn ed25519_at(&self, path: &Bip32Path) -> Result<Ed25519Key, KeyError> {
         Ok(self.slip10_at(path)?.to_ed25519_key())
     }
 
@@ -64,7 +64,7 @@ impl Seed {
     pub fn key_material_at(
         &self,
         kind: KeyKind,
-        path: &bip32::DerivationPath,
+        path: &Bip32Path,
     ) -> Result<KeyMaterial, KeyError> {
         match kind {
             KeyKind::Secp256k1 => Ok(self.secp256k1_at(path)?.key_material()),

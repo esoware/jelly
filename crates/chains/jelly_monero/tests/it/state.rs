@@ -1,12 +1,9 @@
 use std::time::Duration;
 
 use jelly_core::{Amount, ChainAdapter as _, Clock as _, CursorBytes, test_util::FakeEventSink};
-use jelly_monero::{
-    MoneroConfig,
-    test_util::{account_balance, replace_scan, stored_scan},
-};
+use jelly_monero::{MoneroConfig, test_util::account_balance};
 
-use crate::common::{Harness, config, reopen, stranger};
+use crate::common::{Harness, config, reopen, replace_scan, stored_scan, stranger};
 
 #[tokio::test]
 async fn a_restart_keeps_the_balance_without_scanning_again() {

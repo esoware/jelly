@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jelly_core::{Clock, Deadline, TokenId};
+use jelly_core::{Amount, Clock, Deadline, TokenId};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 
@@ -14,7 +14,7 @@ use crate::history::{NativeRow, Page, Row as _};
 use crate::node::{Answered, TronNode};
 use crate::params::ChainParams;
 use crate::route::Request;
-use crate::shape::{
+use crate::rpc::{
     Account, BlockRef, ChainParameters, ConstantCall, NowBlock, Resources, SmartContract,
     TransactionInfo, TransactionRow,
 };
@@ -60,11 +60,13 @@ impl TronClient {
         &self,
         owner: &address::Body,
         token: TokenId,
-    ) -> Result<u128, TronError> {
+    ) -> Result<Amount, TronError> {
         let request = Request::balance_of(owner, token.contract());
         let (answer, call) = self.constant_call(&request).await?;
         let word = call.first_word().ok_or_else(|| answer.unusable("return word"))?;
-        abi::decode_balance(word).ok_or_else(|| answer.unusable("return word"))
+        abi::decode_balance(word)
+            .map(Amount::from_base_units)
+            .ok_or_else(|| answer.unusable("return word"))
     }
 
     pub(crate) async fn measure_transfer(
@@ -72,9 +74,9 @@ impl TronClient {
         owner: &address::Body,
         token: TokenId,
         to: &address::Body,
-        amount: u128,
+        amount: Amount,
     ) -> Result<EnergyReading, TronError> {
-        let request = Request::measure_transfer(owner, token.contract(), to, amount);
+        let request = Request::measure_transfer(owner, token.contract(), to, amount.base_units());
         let (_, call) = self.constant_call(&request).await?;
         Ok(EnergyReading { needed: call.energy_used(), penalty: call.energy_penalty() })
     }

@@ -266,7 +266,9 @@ async fn a_gas_limit_above_the_eip_7825_cap_is_refused() {
     let mut request = request(PEER, ETHEREUM.native(), ETH);
     request.fee = evm_fee(Some(16_777_217), None, None);
     let error = harness.adapter.quote_fee(&request).await.expect_err("above the cap");
-    assert!(matches!(error, ChainError::InvalidInput(ref text, _) if text.contains("16777216")));
+    assert!(
+        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("16777216"))
+    );
 }
 
 #[tokio::test]
@@ -285,7 +287,7 @@ async fn an_estimate_that_reverts_refuses_the_send_with_copy_the_user_can_act_on
             harness.adapter.quote_fee(&ask).await.expect_err("a reverting quote"),
             harness.adapter.build_tx(&ask).await.expect_err("a reverting build"),
         ] {
-            let ChainError::InvalidInput(text, _) = refused else {
+            let ChainError::InvalidInput { detail: text, .. } = refused else {
                 panic!("a revert is refused as copy: {refused:?}")
             };
             assert_eq!(
@@ -351,7 +353,7 @@ async fn a_tip_above_the_cap_is_refused() {
     let mut request = request(PEER, ETHEREUM.native(), ETH);
     request.fee = evm_fee(None, Some(GWEI), Some(30 * GWEI));
     let error = harness.adapter.quote_fee(&request).await.expect_err("a tip above the cap");
-    assert!(matches!(error, ChainError::InvalidInput(..)), "{error:?}");
+    assert!(matches!(error, ChainError::InvalidInput { .. }), "{error:?}");
 }
 
 #[tokio::test]
@@ -375,7 +377,7 @@ async fn a_quote_for_an_address_that_is_not_watched_is_refused() {
         .await
         .expect_err("an unknown sender");
     assert!(
-        matches!(error, ChainError::InvalidInput(ref text, _) if text.contains("no longer available in this wallet"))
+        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("no longer available in this wallet"))
     );
 }
 

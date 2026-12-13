@@ -6,10 +6,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use jelly_core::{
-    AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, CoreError, KeyService,
-    SecretText,
-};
+use jelly_core::{AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, CoreError};
 use jelly_store::{ChainStatePatch, ChainStateRow, Patch};
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -18,7 +15,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::WalletEngine;
 use crate::session::Session;
-use crate::settings::StoredSettings;
 use crate::status::StatusBoard;
 use crate::sync::{self, ChainLoop};
 
@@ -148,19 +144,6 @@ pub(crate) fn restore_heights(states: &[ChainStateRow]) -> BTreeMap<ChainId, u64
     states.iter().filter_map(|row| row.restore_height.map(|height| (row.chain, height))).collect()
 }
 
-fn api_keys(settings: &StoredSettings) -> BTreeMap<KeyService, SecretText> {
-    KeyService::ALL
-        .into_iter()
-        .filter_map(|service| {
-            let key = match service {
-                KeyService::Etherscan => settings.etherscan_api_key.as_ref(),
-                KeyService::TronGrid => settings.trongrid_api_key.as_ref(),
-            };
-            key.map(|key| (service, key.clone()))
-        })
-        .collect()
-}
-
 fn poll_overrides(states: &[ChainStateRow]) -> BTreeMap<ChainId, u32> {
     states.iter().filter_map(|row| row.poll_secs.map(|poll_secs| (row.chain, poll_secs))).collect()
 }
@@ -210,13 +193,13 @@ impl WalletEngine {
         };
         self.inner.store.set_chain_state(session.wallet_id(), chain, patch).await?;
         let states = self.inner.store.list_chain_states(session.wallet_id()).await?;
-        let current = self.inner.session.read();
-        let session = current
-            .as_ref()
-            .filter(|current| Arc::ptr_eq(current, &session))
-            .ok_or(CoreError::Locked)?;
-        self.start_sync_tasks(&self.inner.chains.adapters(), &poll_overrides(&states), session);
-        Ok(())
+        self.inner.session.while_current(&session, || {
+            self.start_sync_tasks(
+                &self.inner.chains.adapters(),
+                &poll_overrides(&states),
+                &session,
+            );
+        })
     }
 
     pub async fn set_restore_height(
@@ -274,20 +257,14 @@ impl WalletEngine {
             .run_until_cancelled(self.inner.builder.build(&plan.request))
             .await
             .ok_or(CoreError::Locked)?;
-        // Holding the slot's read guard keeps a concurrent lock from retiring the session
-        // between this check and publication.
-        let current = self.inner.session.read();
-        let session = current
-            .as_ref()
-            .filter(|session| plan.session.ptr_eq(&Arc::downgrade(session)))
-            .ok_or(CoreError::Locked)?;
+        let set = Arc::new(set);
         // Publish the set before its heights and loops, so anything reacting to them finds
         // the adapter.
-        let set = Arc::new(set);
-        self.inner.chains.adapters.store(Arc::clone(&set));
-        self.preload_heights(&plan, &set);
-        self.start_sync_tasks(&set, &plan.poll_secs, session);
-        Ok(())
+        self.inner.session.while_current(&session, || {
+            self.inner.chains.adapters.store(Arc::clone(&set));
+            self.preload_heights(&plan, &set);
+            self.start_sync_tasks(&set, &plan.poll_secs, &session);
+        })
     }
 
     pub fn endpoints_changed(&self) {
@@ -339,13 +316,14 @@ impl WalletEngine {
     async fn build_plan(&self) -> Result<BuildPlan, CoreError> {
         let session = self.inner.session.current().ok_or(CoreError::Locked)?;
         let states = self.inner.store.list_chain_states(session.wallet_id()).await?;
-        let settings = self.inner.settings.get().await;
+        let (proxy, api_keys) =
+            self.inner.settings.read(|stored| (stored.proxy.clone(), stored.api_keys())).await;
         Ok(BuildPlan {
             request: BuildRequest {
                 chains: enabled_chains(&states),
                 cursors: self.cursors(session.wallet_id()),
-                api_keys: api_keys(&settings),
-                proxy: settings.proxy,
+                api_keys,
+                proxy,
                 restore_heights: restore_heights(&states),
                 account_keys: session.account_keys(),
             },

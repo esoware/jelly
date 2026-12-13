@@ -16,7 +16,7 @@ pub async fn build(
     request: &BuildRequest,
 ) -> Result<Arc<dyn ChainAdapter>, BuildError> {
     let material = request.account_key(CHAIN).ok_or(BuildError::NoKeys { chain: CHAIN })?;
-    let keys = MoneroKeys::from_key_material(material)
+    let keys = MoneroKeys::try_from(material)
         .map_err(|error| ChainError::internal("the Monero account key is unusable", error))?;
     let account = MoneroAccount::try_from(keys).map_err(ChainError::from)?;
 

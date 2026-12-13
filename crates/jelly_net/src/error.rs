@@ -56,19 +56,19 @@ pub enum NetError {
 impl NetError {
     /// `source` must not contain a URL.
     pub fn endpoint<E: StdError + Send + Sync + 'static>(
-        endpoint: &EndpointLabel,
+        label: &EndpointLabel,
         kind: FailureKind,
         source: E,
     ) -> Self {
-        Self::Endpoint { endpoint: endpoint.clone(), kind, source: Box::new(source) }
+        Self::Endpoint { endpoint: label.clone(), kind, source: Box::new(source) }
     }
 
-    pub fn protocol(endpoint: &EndpointLabel, detail: &'static str) -> Self {
-        Self::Protocol { endpoint: endpoint.clone(), detail }
+    pub fn protocol(label: &EndpointLabel, detail: &'static str) -> Self {
+        Self::Protocol { endpoint: label.clone(), detail }
     }
 
-    pub fn timed_out(endpoint: &EndpointLabel, elapsed: Duration) -> Self {
-        Self::Timeout { endpoint: endpoint.clone(), elapsed_millis: duration_millis(elapsed) }
+    pub fn timed_out(label: &EndpointLabel, elapsed: Duration) -> Self {
+        Self::Timeout { endpoint: label.clone(), elapsed_millis: duration_millis(elapsed) }
     }
 
     pub fn config<E: StdError + Send + Sync + 'static>(context: &'static str, source: E) -> Self {

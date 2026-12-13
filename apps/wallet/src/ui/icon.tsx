@@ -38,7 +38,7 @@ import {
     IconTrashCan,
     IconUnpin,
 } from "@jelly/icons"
-import type { ComponentPropsWithoutRef } from "react"
+import type { ComponentProps } from "react"
 
 const GLYPHS = {
     add: IconPlusMedium,
@@ -84,7 +84,7 @@ const GLYPHS = {
 
 export type IconName = keyof typeof GLYPHS
 
-interface IconProps extends Omit<ComponentPropsWithoutRef<"svg">, "fill" | "stroke"> {
+interface IconProps extends Omit<ComponentProps<"svg">, "fill" | "stroke"> {
     name: IconName
 }
 

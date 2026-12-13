@@ -95,11 +95,11 @@ fn map_health(row: &Row<'_>) -> Result<EndpointHealthRecord, StoreError> {
 
 impl Reader<'_> {
     pub(crate) fn list_endpoints(&self) -> Result<Vec<(ChainId, EndpointOverride)>, StoreError> {
-        sql::all(self.connection(), LIST, [], map)
+        sql::all(self.connection, LIST, [], map)
     }
 
     pub(crate) fn list_endpoint_health(&self) -> Result<Vec<EndpointHealthRecord>, StoreError> {
-        sql::all(self.connection(), LIST_HEALTH, [], map_health)
+        sql::all(self.connection, LIST_HEALTH, [], map_health)
     }
 }
 
@@ -110,7 +110,7 @@ impl Writer<'_> {
         url: &str,
         display: &str,
     ) -> Result<(), StoreError> {
-        sql::run(self.connection(), ADD, params![chain.as_str(), url, display])?;
+        sql::run(self.connection, ADD, params![chain.as_str(), url, display])?;
         Ok(())
     }
 
@@ -120,7 +120,7 @@ impl Writer<'_> {
         url: &str,
         is_enabled: bool,
     ) -> Result<(), StoreError> {
-        sql::run(self.connection(), SET_ENABLED, params![chain.as_str(), url, is_enabled])?;
+        sql::run(self.connection, SET_ENABLED, params![chain.as_str(), url, is_enabled])?;
         Ok(())
     }
 
@@ -130,13 +130,13 @@ impl Writer<'_> {
         url: &str,
         is_pinned: bool,
     ) -> Result<(), StoreError> {
-        sql::run(self.connection(), SET_PINNED, params![chain.as_str(), url, is_pinned])?;
+        sql::run(self.connection, SET_PINNED, params![chain.as_str(), url, is_pinned])?;
         Ok(())
     }
 
     /// A user URL can carry a credential, so the error names only its [`EndpointLabel`].
     pub(crate) fn delete_endpoint(&self, chain: ChainId, url: &str) -> Result<(), StoreError> {
-        let removed = sql::run(self.connection(), DELETE, params![chain.as_str(), url])?;
+        let removed = sql::run(self.connection, DELETE, params![chain.as_str(), url])?;
         if removed == 0 {
             let id = EndpointLabel::from_url(url).to_string();
             return Err(StoreError::NotFound { entity: ENDPOINT, id });
@@ -144,35 +144,39 @@ impl Writer<'_> {
         Ok(())
     }
 
-    pub fn put_endpoint_health(&self, record: &EndpointHealthRecord) -> Result<(), StoreError> {
-        let EndpointHealthRecord { chain, url, health } = record;
-        let EndpointHealth {
-            score_permille,
-            successes,
-            failures,
-            consecutive_failures,
-            latency_ms,
-            last_success_unix_secs,
-            last_failure_unix_secs,
-            last_error,
-        } = health;
-        sql::run(
-            self.connection(),
-            UPSERT_HEALTH,
-            params![
-                chain.as_str(),
-                url,
-                i64::from(*score_permille),
-                codec::u64_to_db(*successes, SUCCESSES)?,
-                codec::u64_to_db(*failures, FAILURES)?,
-                i64::from(*consecutive_failures),
-                codec::optional_u64_to_db(*latency_ms, LATENCY_MS)?,
+    pub(crate) fn put_endpoint_health(
+        &self,
+        records: &[EndpointHealthRecord],
+    ) -> Result<(), StoreError> {
+        for EndpointHealthRecord { chain, url, health } in records {
+            let EndpointHealth {
+                score_permille,
+                successes,
+                failures,
+                consecutive_failures,
+                latency_ms,
                 last_success_unix_secs,
                 last_failure_unix_secs,
                 last_error,
-            ],
-        )
-        .constrained(HEALTH, UNIQUE_COLUMNS)?;
+            } = health;
+            sql::run(
+                self.connection,
+                UPSERT_HEALTH,
+                params![
+                    chain.as_str(),
+                    url,
+                    i64::from(*score_permille),
+                    codec::u64_to_db(*successes, SUCCESSES)?,
+                    codec::u64_to_db(*failures, FAILURES)?,
+                    i64::from(*consecutive_failures),
+                    codec::optional_u64_to_db(*latency_ms, LATENCY_MS)?,
+                    last_success_unix_secs,
+                    last_failure_unix_secs,
+                    last_error,
+                ],
+            )
+            .constrained(HEALTH, UNIQUE_COLUMNS)?;
+        }
         Ok(())
     }
 }

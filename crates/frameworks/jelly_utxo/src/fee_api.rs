@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::FeeRate;
-use jelly_electrum::{FeeReading, read_sat_per_vb};
+use jelly_electrum::read_sat_per_vb;
 use jelly_net::{HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
@@ -138,7 +138,6 @@ impl<'de> Deserialize<'de> for RecommendedFees {
 /// [`read_sat_per_vb`] rounds up, because every consumer uses a rate as a floor.
 fn rate<'de, D: Deserializer<'de>>(raw: &RawValue) -> Result<FeeRate, D::Error> {
     read_sat_per_vb(raw.get())
-        .and_then(FeeReading::rate)
         .ok_or_else(|| D::Error::custom("a recommended fee is not a rate this build can read"))
 }
 

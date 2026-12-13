@@ -11,12 +11,12 @@ use jelly_core::{
 use jelly_electrum::Method;
 use jelly_utxo::{
     UtxoParams,
-    test_util::{claim_owner, claimed, tx_paying, tx_spending},
+    test_util::{MINED_AT, claim_owner, claimed, tx_paying, tx_spending, units},
 };
 
 use crate::common::{
-    BITCOIN, CHANGE_VOUT, Harness, Ledger, MINED_AT, MINED_LATER, Setup, Wallet, at, decode, drain,
-    kind_of, payload, quoted, quoted_rate, sats, synced,
+    BITCOIN, CHANGE_VOUT, Harness, Ledger, MINED_LATER, Setup, Wallet, at, decode, drain, kind_of,
+    payload, quoted, quoted_rate, synced,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -103,7 +103,7 @@ async fn a_replacement_keeps_paying_the_same_recipient_and_pays_a_higher_fee() {
         assert_eq!(replaced.to_string(), sent.signed.txid.value());
         assert_eq!(after.to, sent.wallet.theirs.address(), "the recipient is never guessed at");
         assert_eq!(after.sources, [sent.wallet.ours.address()]);
-        assert_eq!(replacement.preview.amount, sats(PAYMENT_SAT), "the payment is untouched");
+        assert_eq!(replacement.preview.amount, units(PAYMENT_SAT), "the payment is untouched");
 
         let before = payload(&sent.unsigned);
         assert!(after.fee > before.fee, "{} is not above {}", after.fee, before.fee);
@@ -396,7 +396,7 @@ async fn a_replacement_pays_for_the_descendants_it_evicts() {
     let bump = restarted.adapter.fee_bump().expect("the adapter can replace a transaction");
     let replacement = bump.build_bump(&sent.signed.txid, &at(HIGHER)).await.unwrap();
     let original_fee = payload(&sent.unsigned).fee;
-    let evicted = original_fee.checked_add(sats(child_fee)).unwrap();
+    let evicted = original_fee.checked_add(units(child_fee)).unwrap();
     let paid = payload(&replacement).fee;
     assert!(
         paid > evicted,
@@ -525,7 +525,7 @@ async fn a_payment_from_a_previous_session_can_still_be_replaced() {
         let after = payload(&replacement);
         assert_eq!(after.to, wallet.theirs.address());
         assert_eq!(after.sources, [wallet.ours.address()]);
-        assert_eq!(replacement.preview.amount, sats(PAYMENT_SAT));
+        assert_eq!(replacement.preview.amount, units(PAYMENT_SAT));
         assert!(after.fee > payload(&sent.unsigned).fee);
     }
 }

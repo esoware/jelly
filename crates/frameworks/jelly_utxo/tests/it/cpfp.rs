@@ -3,11 +3,10 @@ use jelly_core::{
     Amount, ChainAdapter as _, ChainError, FeeRate, FeeSelection, ScriptKind, SignedTx, TxId,
     TxWarningKind, UnsignedTx,
 };
-use jelly_utxo::test_util::tx_spending;
+use jelly_utxo::test_util::{MINED_AT, tx_spending, units};
 
 use crate::common::{
-    CHANGE_VOUT, Harness, LITECOIN, Ledger, MINED_AT, Setup, Wallet, at, decode, drain, payload,
-    sats, synced,
+    CHANGE_VOUT, Harness, LITECOIN, Ledger, Setup, Wallet, at, decode, drain, payload, synced,
 };
 
 const FUNDING_SAT: u64 = 500_000;
@@ -64,7 +63,7 @@ impl Sent {
 fn package_fee(members: &[(u64, u64)], child_vsize: u64) -> Amount {
     let vsize = members.iter().map(|(_, vsize)| vsize).sum::<u64>() + child_vsize;
     let paid: u64 = members.iter().map(|(fee, _)| fee).sum();
-    sats(vsize * HIGHER_PER_VB - paid)
+    units(vsize * HIGHER_PER_VB - paid)
 }
 
 fn priced_vsize(child: &UnsignedTx) -> u64 {
@@ -128,7 +127,7 @@ async fn a_send_with_no_change_cannot_be_sped_up() {
     assert_eq!(sent.tx.output.len(), 1, "a send-max pays out everything");
     let error = sent.bump(&sent.signed.txid, &at(HIGHER)).await.unwrap_err();
     assert!(
-        matches!(&error, ChainError::InvalidInput(text, _) if text.contains("has no change output")),
+        matches!(&error, ChainError::InvalidInput { detail: text, .. } if text.contains("has no change output")),
         "{error:?}"
     );
 }
@@ -153,7 +152,7 @@ async fn a_child_at_a_level_pays_at_least_just_above_the_package() {
     assert!(chosen.sat_per_kwu() * 4 > parent_rate, "{chosen:?}");
     let refused =
         sent.bump(&sent.signed.txid, &at(FeeRate::from_sat_per_kwu(500))).await.unwrap_err();
-    assert!(matches!(refused, ChainError::InvalidInput(..)), "{refused:?}");
+    assert!(matches!(refused, ChainError::InvalidInput { .. }), "{refused:?}");
 }
 
 #[tokio::test]
@@ -212,7 +211,7 @@ async fn a_change_a_child_already_spends_names_the_transaction_to_speed_up_inste
     sent.harness.sync().await.unwrap();
     let error = sent.bump(&sent.signed.txid, &at(HIGHER)).await.unwrap_err();
     assert!(
-        matches!(&error, ChainError::InvalidInput(text, _) if text.contains("already spent")),
+        matches!(&error, ChainError::InvalidInput { detail: text, .. } if text.contains("already spent")),
         "{error:?}"
     );
 }

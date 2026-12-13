@@ -74,7 +74,7 @@ impl fmt::Debug for MoneroAdapter {
         f.debug_struct("MoneroAdapter")
             .field("account", &self.account)
             .field("watched", &self.watched.read().len())
-            .field("in_flight", &guard.in_flight_count())
+            .field("in_flight", &guard.sends().in_flight_count())
             .field("synced_height", &guard.synced_height())
             .field("tip", &guard.tip_height())
             .finish_non_exhaustive()
@@ -238,7 +238,7 @@ impl MoneroAdapter {
                 Candidate {
                     output: owned.output().clone(),
                     key_image,
-                    ring: guard.rings().get(&key_image).cloned(),
+                    ring: guard.sends().rings().get(&key_image).cloned(),
                 }
             })
             .collect();
@@ -289,7 +289,7 @@ impl MoneroAdapter {
             let mut guard = self.state.lock();
             // The scan tip can predate this unlock, and the budget counts from now.
             let sent_at_height = guard.tip_height().max(build_height);
-            guard.track(InFlight {
+            guard.sends_mut().track(InFlight {
                 txid,
                 key_images,
                 raw: tx.raw.as_bytes().to_vec(),
@@ -301,7 +301,7 @@ impl MoneroAdapter {
             });
         }
         if let Err(error) = self.blobs.write_sends(&self.state).await {
-            self.state.lock().forget(&txid);
+            self.state.lock().sends_mut().forget(&txid);
             return Err(error);
         }
         Ok(ring_endpoint)
@@ -395,7 +395,7 @@ impl ChainAdapter for MoneroAdapter {
         }
         // Rings persist before the transaction leaves, so no later build offers the same
         // output with a different ring.
-        if self.state.lock().remember_rings(chosen) {
+        if self.state.lock().sends_mut().remember_rings(chosen) {
             self.blobs.write_sends(&self.state).await?;
         }
         Ok(built?)
@@ -420,7 +420,8 @@ impl ChainAdapter for MoneroAdapter {
         } else {
             self.state
                 .lock()
-                .in_flight_sends()
+                .sends()
+                .in_flight()
                 .find(|send| send.txid == txid)
                 .map(|send| send.endpoint.clone())
                 .ok_or(MoneroError::NotSignedHere)?
@@ -435,7 +436,7 @@ impl ChainAdapter for MoneroAdapter {
                 // These refusals prove the transaction is in no mempool.
                 if matches!(rejection.retry, RetryPolicy::FinalEverywhere | RetryPolicy::DidNotLand)
                 {
-                    self.state.lock().forget(&txid);
+                    self.state.lock().sends_mut().forget(&txid);
                     if let Err(error) = self.blobs.write_sends(&self.state).await {
                         tracing::warn!(
                             target: TARGET,

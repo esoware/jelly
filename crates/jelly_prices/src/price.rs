@@ -4,7 +4,7 @@ use jelly_core::{Amount, wire_enum};
 use serde::{Serialize, Serializer};
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Price(#[cfg_attr(feature = "ipc", specta(type = String))] u128);
 
 const SCALE: u128 = 100_000_000;
@@ -18,7 +18,7 @@ impl Price {
     /// `PRICE_DECIMALS` in `apps/wallet/src/lib/fiat.ts` must match.
     pub const DECIMALS: u8 = 8;
 
-    pub(crate) const CEILING: Self = Self(100_000_000_000_000_000);
+    const CEILING: Self = Self(100_000_000_000_000_000);
 
     /// Truncates past [`Price::DECIMALS`], so a shown price never exceeds the quote.
     pub(crate) fn quote(raw: &str) -> Result<Self, QuoteRejection> {
@@ -43,11 +43,6 @@ impl Price {
     fn nonzero(base_units: u128) -> Option<Self> {
         (base_units != 0).then_some(Self(base_units))
     }
-
-    #[cfg(test)]
-    pub(crate) fn format(self) -> String {
-        Amount::from_base_units(self.0).format(Self::DECIMALS)
-    }
 }
 
 impl fmt::Display for Price {
@@ -58,7 +53,7 @@ impl fmt::Display for Price {
 
 impl Serialize for Price {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&self.0)
+        serializer.collect_str(self)
     }
 }
 
@@ -91,6 +86,10 @@ mod tests {
     use jelly_core::DecimalError;
 
     use super::*;
+
+    fn formatted(price: Price) -> String {
+        Amount::from_base_units(price.0).format(Price::DECIMALS)
+    }
 
     const QUOTES: [(&str, &str); 10] = [
         ("118432.55", "11843255000000"),
@@ -140,7 +139,7 @@ mod tests {
     fn the_ceiling_is_the_last_price_accepted() {
         assert_eq!(Price::quote("1000000000"), Ok(Price::CEILING));
         assert_eq!(Price::quote("1000000000.00000001"), Err(QuoteRejection::OutOfRange));
-        assert_eq!(Price::CEILING.format(), "1000000000");
+        assert_eq!(formatted(Price::CEILING), "1000000000");
     }
 
     #[test]
@@ -167,7 +166,7 @@ mod tests {
     fn a_conversion_is_truncated_and_refuses_zero_and_overflow() {
         let btc = Price(8_485_680_000_000);
         let yen_per_dollar = Price(15_740_700_000);
-        assert_eq!(btc.convert(yen_per_dollar).map(Price::format), Some("13357054.3176".into()));
+        assert_eq!(btc.convert(yen_per_dollar).map(formatted), Some("13357054.3176".into()));
 
         let tron = Price(33_431_800);
         let euro_per_dollar = Price(88_956_891);

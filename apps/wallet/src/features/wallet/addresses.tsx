@@ -10,7 +10,7 @@ import {
     RemoveAddressDialog,
 } from "@/features/wallet/address-dialogs.tsx"
 import type { AddressRecord, AssetId, BalanceRecord, ChainId } from "@/ipc/bindings.gen.ts"
-import { hasCode } from "@/ipc/client.ts"
+import { hasCode, ipc } from "@/ipc/client.ts"
 import {
     SCRIPT_LABELS,
     chainMeta,
@@ -24,8 +24,7 @@ import {
 import { describeFailure } from "@/lib/failure.ts"
 import { NONE, trimmedOrNull } from "@/lib/format.ts"
 import { addressBalance } from "@/lib/portfolio.ts"
-import { addressCommands, addressKeys, addressQueries } from "@/query/address.ts"
-import { exportCommands } from "@/query/export.ts"
+import { addressKeys, addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
 import { Badge } from "@/ui/badge.tsx"
@@ -414,7 +413,7 @@ function AddressDetails({ address }: AddressDetailsProps) {
                 <div className="flex gap-2">
                     <ExplorerActions
                         url={explorer}
-                        onOpen={() => addressCommands.openExplorer(address.chain, address.address)}
+                        onOpen={() => ipc.openAddressExplorer(address.chain, address.address)}
                     />
                 </div>
             )}
@@ -508,7 +507,7 @@ function AddressDialogs({ chain, rows, dialog }: AddressDialogsProps) {
                     {...dialog.props}
                     title="Export private key"
                     warning={EXPORT_WARNING}
-                    fetchSecret={(password) => exportCommands.privateKey(addressId, password)}
+                    fetchSecret={(password) => ipc.exportPrivateKey(addressId, password)}
                 />
             )
         }
@@ -548,7 +547,7 @@ export function AddressesPanel({ chain, asset }: AddressesPanelProps) {
     const addresses = useQuery(addressQueries.list(chain))
     const balances = useQuery(moneyQueries.balances())
     const setLabel = useIpcMutation<null, LabelChange>({
-        mutationFn: (variables) => addressCommands.setLabel(variables.addressId, variables.label),
+        mutationFn: (variables) => ipc.setAddressLabel(variables.addressId, variables.label),
         errorTitle: "Could not save the label",
         invalidates: [addressKeys.root],
         optimistic: (client, variables) => {

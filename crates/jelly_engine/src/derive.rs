@@ -5,7 +5,6 @@ use jelly_keypair::{parse_path, purpose_of};
 use jelly_store::AddressRow;
 use jelly_vault::EntryId;
 
-use crate::error::blocking;
 use crate::session::Session;
 
 pub(crate) fn expected_address(session: &Session, row: &AddressRow) -> Result<String, CoreError> {
@@ -37,22 +36,21 @@ fn verify_row(session: &Session, row: &AddressRow) -> Result<(), CoreError> {
     }
 }
 
-/// A wallet's worth of rows is milliseconds of key derivation, too long for a runtime
-/// worker.
 pub(crate) async fn verify_rows(
-    session: Arc<Session>,
+    session: &Arc<Session>,
     rows: Vec<AddressRow>,
 ) -> Result<Vec<AddressRow>, CoreError> {
     if rows.is_empty() {
         return Ok(rows);
     }
-    blocking(move || {
-        for row in &rows {
-            verify_row(&session, row)?;
-        }
-        Ok::<_, CoreError>(rows)
-    })
-    .await
+    session
+        .derive(move |session| {
+            for row in &rows {
+                verify_row(session, row)?;
+            }
+            Ok::<_, CoreError>(rows)
+        })
+        .await
 }
 
 pub(crate) fn resolve_key(session: &Session, row: &AddressRow) -> Result<KeyMaterial, CoreError> {

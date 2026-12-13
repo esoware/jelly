@@ -1,8 +1,7 @@
 use jelly_core::{Rejection, RejectionKind, RetryPolicy, wire_enum};
-use serde::Deserialize;
 
 wire_enum! {
-    /// `refusal` tests the booleans in declaration order, most specific first.
+    /// `SendRawAnswer` tests the booleans in declaration order, most specific first.
     pub(crate) enum BroadcastRefusal {
         DoubleSpend => "double_spend",
         InvalidInput => "invalid_input",
@@ -100,62 +99,6 @@ pub enum BroadcastReply {
     Refused(Rejection),
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct SendRawAnswer {
-    status: String,
-    #[serde(default)]
-    double_spend: bool,
-    #[serde(default)]
-    invalid_input: bool,
-    #[serde(default)]
-    overspend: bool,
-    #[serde(default)]
-    fee_too_low: bool,
-    #[serde(default)]
-    low_mixin: bool,
-    #[serde(default)]
-    invalid_output: bool,
-    #[serde(default)]
-    too_few_outputs: bool,
-    #[serde(default)]
-    too_big: bool,
-    #[serde(default)]
-    not_relayed: bool,
-    #[serde(default)]
-    reason: String,
-}
-
-impl SendRawAnswer {
-    const fn is_set(&self, refusal: BroadcastRefusal) -> bool {
-        match refusal {
-            BroadcastRefusal::DoubleSpend => self.double_spend,
-            BroadcastRefusal::InvalidInput => self.invalid_input,
-            BroadcastRefusal::Overspend => self.overspend,
-            BroadcastRefusal::FeeTooLow => self.fee_too_low,
-            BroadcastRefusal::LowMixin => self.low_mixin,
-            BroadcastRefusal::InvalidOutput => self.invalid_output,
-            BroadcastRefusal::TooFewOutputs => self.too_few_outputs,
-            BroadcastRefusal::TooBig => self.too_big,
-            BroadcastRefusal::NotRelayed => self.not_relayed,
-            BroadcastRefusal::Unclassified => false,
-        }
-    }
-
-    fn refusal(&self) -> Option<BroadcastRefusal> {
-        BroadcastRefusal::ALL.into_iter().find(|refusal| self.is_set(*refusal))
-    }
-
-    /// monerod also answers `OK` for a transaction already in its pool, so resending
-    /// is safe.
-    pub(crate) fn read(&self) -> BroadcastReply {
-        if self.status == "OK" {
-            return BroadcastReply::Accepted;
-        }
-        let refusal = self.refusal().unwrap_or_else(|| BroadcastRefusal::classify(&self.reason));
-        BroadcastReply::Refused(refusal.into_rejection(&self.reason))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,43 +165,5 @@ mod tests {
         assert_eq!(empty.detail, BroadcastRefusal::DoubleSpend.explain());
         let given = BroadcastRefusal::FeeTooLow.into_rejection("  fee too low  ");
         assert_eq!(given.detail, "fee too low");
-    }
-
-    #[test]
-    fn a_broadcast_answer_is_read_from_its_booleans_before_its_words() {
-        let ok: SendRawAnswer = serde_json::from_str(r#"{"status":"OK"}"#).expect("parses");
-        assert_eq!(ok.read(), BroadcastReply::Accepted);
-
-        let double: SendRawAnswer =
-            serde_json::from_str(r#"{"status":"Failed","double_spend":true,"reason":"unhelpful"}"#)
-                .expect("parses");
-        let refused = double.read();
-        assert!(
-            matches!(&refused, BroadcastReply::Refused(rejection)
-                if rejection.kind == RejectionKind::DoubleSpend
-                    && rejection.detail == "unhelpful"),
-            "{refused:?}"
-        );
-
-        let textual: SendRawAnswer =
-            serde_json::from_str(r#"{"status":"Failed","reason":"transaction fee is too low"}"#)
-                .expect("parses");
-        let refused = textual.read();
-        assert!(
-            matches!(&refused, BroadcastReply::Refused(rejection)
-                if rejection.kind == RejectionKind::BelowRelayFee),
-            "{refused:?}"
-        );
-    }
-
-    #[test]
-    fn the_most_specific_boolean_set_classifies_the_refusal() {
-        let several: SendRawAnswer = serde_json::from_str(
-            r#"{"status":"Failed","fee_too_low":true,"not_relayed":true,"too_big":true}"#,
-        )
-        .expect("parses");
-        assert_eq!(several.refusal(), Some(BroadcastRefusal::FeeTooLow));
-        let none: SendRawAnswer = serde_json::from_str(r#"{"status":"Failed"}"#).expect("parses");
-        assert_eq!(none.refusal(), None);
     }
 }

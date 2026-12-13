@@ -18,9 +18,9 @@ use crate::tx::{Inbound, Tx};
 const RETURN_WINDOW_SECONDS: u32 = 3600;
 
 #[derive(Debug)]
-pub(crate) struct Held {
+pub(crate) struct JettonWallet {
     pub(crate) token: TokenId,
-    pub(crate) wallet: TonAddress,
+    pub(crate) address: TonAddress,
 }
 
 /// Part of the stored history cursor, so the field names are a disk format.
@@ -190,14 +190,17 @@ fn add_u64(left: u64, right: u64) -> Result<u64, TonError> {
 pub(crate) struct Reader<'a> {
     pub(crate) address_id: i64,
     pub(crate) owner: &'a TonAddress,
-    pub(crate) held: &'a [Held],
+    pub(crate) jetton_wallets: &'a [JettonWallet],
     pub(crate) tip: u64,
     pub(crate) sync_utime: u32,
 }
 
 impl Reader<'_> {
-    fn held_token(&self, wallet: &TonAddress) -> Option<TokenId> {
-        self.held.iter().find(|held| held.wallet == *wallet).map(|held| held.token)
+    fn token_at(&self, address: &TonAddress) -> Option<TokenId> {
+        self.jetton_wallets
+            .iter()
+            .find(|wallet| wallet.address == *address)
+            .map(|wallet| wallet.token)
     }
 
     pub(crate) fn wallet_tx(
@@ -213,13 +216,13 @@ impl Reader<'_> {
             {
                 let back = match (is_bounced, read_body(body)) {
                     (true, Body::Bounced { op: TRANSFER, query_id })
-                        if self.held_token(from).is_some() =>
+                        if self.token_at(from).is_some() =>
                     {
                         Some(Back::JettonBounce { query_id })
                     }
                     (true, _) => Some(Back::Bounce),
                     // The jetton wallet's own history records this movement.
-                    (false, Body::Notification) if self.held_token(from).is_some() => {
+                    (false, Body::Notification) if self.token_at(from).is_some() => {
                         return Ok(records);
                     }
                     (false, Body::Excesses { query_id }) => Some(Back::Excess { query_id }),
@@ -250,7 +253,7 @@ impl Reader<'_> {
     pub(crate) fn jetton_tx(
         &self,
         tx: &Tx,
-        held: &Held,
+        wallet: &JettonWallet,
         returns: &mut Returns,
     ) -> Result<Vec<TxRecord>, TonError> {
         let Inbound::Internal { ref from, is_bounced, ref body, .. } = tx.inbound else {
@@ -266,7 +269,7 @@ impl Reader<'_> {
                     TxDirection::Incoming
                 };
                 let mut record = TxRecord::builder(
-                    AssetId::Token(held.token),
+                    AssetId::Token(wallet.token),
                     self.address_id,
                     TxId::new(CHAIN, &tx.txid),
                     direction,
@@ -401,7 +404,7 @@ impl Reader<'_> {
         for message in &tx.outbound {
             let transfer = match read_body(&message.body) {
                 Body::Transfer { query_id, amount, destination } if amount > 0 => {
-                    self.held_token(&message.to).map(|token| (token, query_id, amount, destination))
+                    self.token_at(&message.to).map(|token| (token, query_id, amount, destination))
                 }
                 Body::Transfer { .. }
                 | Body::InternalTransfer { .. }
@@ -411,13 +414,12 @@ impl Reader<'_> {
                 | Body::Other => None,
             };
             if let Some((token, query_id, amount, destination)) = transfer {
-                if !jettons.iter().any(|(held, _)| *held == token) {
-                    jettons.push((token, Movement::default()));
-                }
-                let (_, movement) = jettons
-                    .iter_mut()
-                    .find(|(held, _)| *held == token)
-                    .expect("the token has a movement");
+                let index =
+                    jettons.iter().position(|(known, _)| *known == token).unwrap_or_else(|| {
+                        jettons.push((token, Movement::default()));
+                        jettons.len() - 1
+                    });
+                let (_, movement) = &mut jettons[index];
                 movement.amount = movement.amount.checked_add(amount).ok_or(TonError::Protocol)?;
                 movement.fee_nanogram = add_u64(
                     movement.fee_nanogram,
@@ -564,12 +566,12 @@ mod tests {
     /// the 349443 sent, less the 104 the returns brought in above their own fees.
     const BOUNCED_SEND_FEE_NANOGRAM: u128 = 1_334_812;
 
-    fn usdt(wallet: &str) -> [Held; 1] {
-        [Held { token: TokenId::UsdtJetton, wallet: address(wallet) }]
+    fn usdt(wallet: &str) -> [JettonWallet; 1] {
+        [JettonWallet { token: TokenId::UsdtJetton, address: address(wallet) }]
     }
 
-    fn reader<'a>(owner: &'a TonAddress, held: &'a [Held]) -> Reader<'a> {
-        Reader { address_id: 1, owner, held, tip: 100, sync_utime: 0 }
+    fn reader<'a>(owner: &'a TonAddress, jetton_wallets: &'a [JettonWallet]) -> Reader<'a> {
+        Reader { address_id: 1, owner, jetton_wallets, tip: 100, sync_utime: 0 }
     }
 
     fn walk(reader: &Reader<'_>, returns: &mut Returns, rows: &[AccountTx]) -> Vec<TxRecord> {
@@ -715,8 +717,8 @@ mod tests {
         // A V4R2 wallet's USDT history, with a 15.99 USDT transfer its jetton wallet bounced and
         // a delivered 0.75 USDT transfer that returned an excess.
         let owner = address("0:6B0D3FA7A07B0C116C947436FB46CB269C1E9FC4BA113001BF72C060404041A5");
-        let held = usdt("0:26052FDC85FD7FA37BD4B16827F52FB1575002991943217EAA6FD78B549C3CAD");
-        let reader = reader(&owner, &held);
+        let wallets = usdt("0:26052FDC85FD7FA37BD4B16827F52FB1575002991943217EAA6FD78B549C3CAD");
+        let reader = reader(&owner, &wallets);
         let mut returns = Returns::default();
         let rows = rows(include_str!("../tests/fixtures/usdt_bounce_owner.json"));
         let [bounced, delivered] = walk(&reader, &mut returns, &rows).try_into().unwrap();
@@ -741,8 +743,8 @@ mod tests {
     #[test]
     fn a_return_read_twice_is_not_counted_twice() {
         let owner = address("0:6B0D3FA7A07B0C116C947436FB46CB269C1E9FC4BA113001BF72C060404041A5");
-        let held = usdt("0:26052FDC85FD7FA37BD4B16827F52FB1575002991943217EAA6FD78B549C3CAD");
-        let reader = reader(&owner, &held);
+        let wallets = usdt("0:26052FDC85FD7FA37BD4B16827F52FB1575002991943217EAA6FD78B549C3CAD");
+        let reader = reader(&owner, &wallets);
         let rows = rows(include_str!("../tests/fixtures/usdt_bounce_owner.json"));
         let mut returns = Returns::default();
         let first = walk(&reader, &mut returns, &rows);
@@ -757,8 +759,8 @@ mod tests {
         // The wallet-core test wallet's mainnet history has USDT with a notification, Gram
         // funding, then two USDT transfers that each returned an excess.
         let owner = address("UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_");
-        let held = usdt("EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC");
-        let reader = reader(&owner, &held);
+        let wallets = usdt("EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC");
+        let reader = reader(&owner, &wallets);
         let mut returns = Returns::default();
         let rows = rows(include_str!("../tests/fixtures/usdt_owner.json"));
         let [commented, first, funding] = walk(&reader, &mut returns, &rows).try_into().unwrap();
@@ -792,13 +794,13 @@ mod tests {
     #[test]
     fn a_jetton_wallet_records_what_arrived_and_nothing_its_owner_sent() {
         let owner = address("UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_");
-        let held = usdt("EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC");
-        let reader = reader(&owner, &held);
+        let wallets = usdt("EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC");
+        let reader = reader(&owner, &wallets);
         let mut returns = Returns::default();
         let mut records = Vec::new();
         for row in rows(include_str!("../tests/fixtures/usdt_wallet.json")) {
-            let tx = row.read(&held[0].wallet).unwrap();
-            records.extend(reader.jetton_tx(&tx, &held[0], &mut returns).unwrap());
+            let tx = row.read(&wallets[0].address).unwrap();
+            records.extend(reader.jetton_tx(&tx, &wallets[0], &mut returns).unwrap());
         }
         let arrived = one(records);
         assert_eq!((arrived.asset, arrived.direction), (USDT, TxDirection::Incoming));
@@ -815,7 +817,7 @@ mod tests {
 
         let refusing = usdt("0:26052FDC85FD7FA37BD4B16827F52FB1575002991943217EAA6FD78B549C3CAD");
         for row in rows(include_str!("../tests/fixtures/usdt_bounce_wallet.json")) {
-            let tx = row.read(&refusing[0].wallet).unwrap();
+            let tx = row.read(&refusing[0].address).unwrap();
             assert!(reader.jetton_tx(&tx, &refusing[0], &mut returns).unwrap().is_empty());
         }
     }
@@ -824,16 +826,16 @@ mod tests {
     fn a_transfer_the_recipients_wallet_refused_fails_the_send_without_a_refund() {
         // A 500000 USDT transfer whose recipient's jetton wallet bounced the `internal_transfer`.
         let owner = address("0:BABFC7B073E63D5C072463E7E3CF069767847B8937C92AC80086A323E9BF58BA");
-        let held = usdt("0:5192CD62508B80067FF41E3377DCC99CE4CE831B8723D44B91122605538A051D");
-        let reader = reader(&owner, &held);
+        let wallets = usdt("0:5192CD62508B80067FF41E3377DCC99CE4CE831B8723D44B91122605538A051D");
+        let reader = reader(&owner, &wallets);
         let mut returns = Returns::default();
         let owner_rows = rows(include_str!("../tests/fixtures/recipient_bounce_owner.json"));
         let sent = one(walk(&reader, &mut returns, &owner_rows));
         assert_eq!((sent.outcome, sent.amount.base_units()), (TxOutcome::Success, 500_000_000_000));
         let mut rewrites = Vec::new();
         for row in rows(include_str!("../tests/fixtures/recipient_bounce_wallet.json")) {
-            let tx = row.read(&held[0].wallet).unwrap();
-            rewrites.extend(reader.jetton_tx(&tx, &held[0], &mut returns).unwrap());
+            let tx = row.read(&wallets[0].address).unwrap();
+            rewrites.extend(reader.jetton_tx(&tx, &wallets[0], &mut returns).unwrap());
         }
         let failed = one(rewrites);
         assert_eq!(failed.txid, sent.txid);
@@ -845,10 +847,10 @@ mod tests {
     #[test]
     fn a_zero_amount_jetton_movement_is_never_recorded() {
         let owner = address("UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_");
-        let held = usdt("EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC");
-        let reader = reader(&owner, &held);
+        let wallets = usdt("EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC");
+        let reader = reader(&owner, &wallets);
         let wallet_rows = rows(include_str!("../tests/fixtures/usdt_wallet.json"));
-        let mut tx = wallet_rows[2].read(&held[0].wallet).unwrap();
+        let mut tx = wallet_rows[2].read(&wallets[0].address).unwrap();
         let empty = JettonInternalTransferMessage {
             query_id: 1,
             amount: 0u32.into(),
@@ -864,7 +866,7 @@ mod tests {
         if let Inbound::Internal { ref mut body, .. } = tx.inbound {
             *body = empty.to_cell().unwrap().to_arc();
         }
-        assert!(reader.jetton_tx(&tx, &held[0], &mut Returns::default()).unwrap().is_empty());
+        assert!(reader.jetton_tx(&tx, &wallets[0], &mut Returns::default()).unwrap().is_empty());
 
         let owner_rows = rows(include_str!("../tests/fixtures/usdt_owner.json"));
         let mut send = owner_rows[3].read(&owner).unwrap();
@@ -888,8 +890,8 @@ mod tests {
     #[test]
     fn a_return_whose_send_would_be_a_window_older_settles_as_a_receipt() {
         let owner = address("UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TVxNOJ_");
-        let held = usdt("EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC");
-        let reader = reader(&owner, &held);
+        let wallets = usdt("EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC");
+        let reader = reader(&owner, &wallets);
         let rows = rows(include_str!("../tests/fixtures/usdt_owner.json"));
         let mut returns = Returns::default();
         let excess = rows[0].read(&owner).unwrap();

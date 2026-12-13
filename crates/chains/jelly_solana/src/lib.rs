@@ -4,6 +4,7 @@
 //! rebuild with a fresh blockhash could land beside the original.
 
 #![deny(clippy::float_arithmetic)]
+
 mod adapter;
 mod address;
 mod broadcast;
@@ -44,5 +45,5 @@ pub use crate::entry::{ENTRY, SPEC};
 pub use crate::error::SolanaError;
 pub use crate::identity::SolanaIdentity;
 pub use crate::method::Method;
-pub use crate::node::{Answered, PooledNode, RpcCall, SolanaNode};
+pub use crate::node::{Answered, RpcCall, SolanaNode};
 pub use crate::wiring::{build, probe};

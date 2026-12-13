@@ -191,9 +191,8 @@ mod tests {
 
     use super::*;
     use crate::test_util::{
-        BITCOIN, BITCOIN_CASH, TestKey, test_key, tx_paying, tx_spending, tx_spending_each,
+        BITCOIN, BITCOIN_CASH, TestKey, test_key, tx_paying, tx_spending, tx_spending_each, units,
     };
-    use crate::utxo::units;
 
     fn pooled(
         funded: &[(&TestKey, u64)],

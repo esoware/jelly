@@ -145,4 +145,6 @@
 @theme inline {
     --color-accent-surface: color-mix(in oklab, var(--color-accent) 10%, var(--color-surface));
     --color-accent-active: color-mix(in oklab, var(--color-accent) 30%, transparent);
+
+    --color-avatar-ground: oklch(from var(--color-accent) clamp(0.5, l, 0.72) min(c, 0.16) h);
 }

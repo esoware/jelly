@@ -2,9 +2,10 @@ import { useSuspenseQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
 import type { AppSettings } from "@/ipc/bindings.gen.ts"
+import { ipc } from "@/ipc/client.ts"
 import { trimmedOrNull } from "@/lib/format.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { settingCommands, settingKeys, settingQueries } from "@/query/setting.ts"
+import { settingKeys, settingQueries } from "@/query/setting.ts"
 import { Button } from "@/ui/button.tsx"
 import { Field } from "@/ui/field.tsx"
 import { PasswordInput } from "@/ui/password-input.tsx"
@@ -84,14 +85,14 @@ const API_KEYS: readonly ApiKey[] = [
         label: "Etherscan",
         hint: "Arbitrum One transaction history needs a free Etherscan key, which also loads Polygon history faster. BNB Smart Chain, Base, and OP Mainnet history need a paid Etherscan plan.",
         isStored: (settings) => settings.hasEtherscanApiKey,
-        save: settingCommands.setEtherscanApiKey,
+        save: ipc.setEtherscanApiKey,
     },
     {
         id: "trongrid",
         label: "TronGrid",
         hint: "An API key allows more requests to TronGrid.",
         isStored: (settings) => settings.hasTrongridApiKey,
-        save: settingCommands.setTrongridApiKey,
+        save: ipc.setTrongridApiKey,
     },
 ]
 

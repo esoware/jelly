@@ -19,7 +19,7 @@ const PAYLOAD_VERSION: u8 = 1;
 pub(crate) fn encode(
     entries: &BTreeMap<EntryId, SecretBlob>,
 ) -> Result<Zeroizing<Vec<u8>>, VaultError> {
-    let plaintext_length = encoded_len(entries);
+    let plaintext_length = encoded_length(entries);
     let mut encoded = Zeroizing::new(Vec::with_capacity(plaintext_length + TAG_LEN));
 
     encoded.push(PAYLOAD_VERSION);
@@ -36,7 +36,7 @@ pub(crate) fn encode(
         blob.with_bytes(|bytes| encoded.extend_from_slice(bytes));
     }
 
-    assert_eq!(encoded.len(), plaintext_length, "encoded_len counts every byte encode writes");
+    assert_eq!(encoded.len(), plaintext_length, "encoded_length counts every byte encode writes");
     Ok(encoded)
 }
 
@@ -79,8 +79,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<BTreeMap<EntryId, SecretBlob>, Vaul
     }
 }
 
-fn encoded_len(entries: &BTreeMap<EntryId, SecretBlob>) -> usize {
-    let entries_len: usize = entries
+fn encoded_length(entries: &BTreeMap<EntryId, SecretBlob>) -> usize {
+    let entries_length: usize = entries
         .values()
         .map(|blob| {
             EntryId::LEN
@@ -92,7 +92,7 @@ fn encoded_len(entries: &BTreeMap<EntryId, SecretBlob>) -> usize {
                 + blob.len()
         })
         .sum();
-    size_of::<u8>() + size_of::<u32>() + entries_len
+    size_of::<u8>() + size_of::<u32>() + entries_length
 }
 
 fn push_label(bytes: &mut Vec<u8>, text: &str) {

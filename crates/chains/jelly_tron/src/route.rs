@@ -6,6 +6,7 @@ use crate::address;
 use crate::cursor::Stream;
 
 wire_enum! {
+    /// A full-node route is spelled as its java-tron method, which ends its `/wallet` path.
     pub enum Route {
         NowBlock => "getblock",
         Account => "getaccount",
@@ -65,14 +66,19 @@ impl Request {
         self.body.as_deref()
     }
 
-    fn post(route: Route, path: &'static str, body: String) -> Self {
-        Self { route, path: path.to_owned(), query: String::new(), body: Some(body) }
+    fn wallet(route: Route, body: String) -> Self {
+        Self {
+            route,
+            path: format!("/wallet/{}", route.as_str()),
+            query: String::new(),
+            body: Some(body),
+        }
     }
 
-    fn post_json(route: Route, path: &'static str, body: &impl Serialize) -> Self {
+    fn wallet_json(route: Route, body: &impl Serialize) -> Self {
         let body =
             serde_json::to_string(body).expect("a body of strings and bools always serializes");
-        Self::post(route, path, body)
+        Self::wallet(route, body)
     }
 
     /// The fingerprint goes back verbatim, since `TronGrid` makes it URL-safe.
@@ -102,27 +108,19 @@ impl Request {
     /// `getnowblock` returns every transaction, about half a megabyte on mainnet. Without
     /// `id_or_num`, `getblock` answers the head block.
     pub(crate) fn now_block() -> Self {
-        Self::post_json(Route::NowBlock, "/wallet/getblock", &HeaderOnly { detail: false })
+        Self::wallet_json(Route::NowBlock, &HeaderOnly { detail: false })
     }
 
     pub(crate) fn chain_parameters() -> Self {
-        Self::post_json(
-            Route::ChainParameters,
-            "/wallet/getchainparameters",
-            &serde_json::Map::new(),
-        )
+        Self::wallet_json(Route::ChainParameters, &serde_json::Map::new())
     }
 
     pub(crate) fn account(address: &str) -> Self {
-        Self::post_json(Route::Account, "/wallet/getaccount", &ByAddress { address, visible: true })
+        Self::wallet_json(Route::Account, &ByAddress { address, visible: true })
     }
 
     pub(crate) fn account_resource(address: &str) -> Self {
-        Self::post_json(
-            Route::AccountResource,
-            "/wallet/getaccountresource",
-            &ByAddress { address, visible: true },
-        )
+        Self::wallet_json(Route::AccountResource, &ByAddress { address, visible: true })
     }
 
     fn constant_call(
@@ -131,9 +129,8 @@ impl Request {
         signature: &'static str,
         parameter: String,
     ) -> Self {
-        Self::post_json(
+        Self::wallet_json(
             Route::ConstantContract,
-            "/wallet/triggerconstantcontract",
             &ConstantCallBody {
                 owner_address: &owner.to_string(),
                 contract_address: contract,
@@ -163,35 +160,26 @@ impl Request {
     }
 
     pub(crate) fn contract(address: &str) -> Self {
-        Self::post_json(
-            Route::Contract,
-            "/wallet/getcontract",
-            &VisibleValue { value: address, visible: true },
-        )
+        Self::wallet_json(Route::Contract, &VisibleValue { value: address, visible: true })
     }
 
     pub(crate) fn transaction_by_id(txid: &str) -> Self {
-        Self::post_json(Route::TransactionById, "/wallet/gettransactionbyid", &ById { value: txid })
+        Self::wallet_json(Route::TransactionById, &ById { value: txid })
     }
 
     pub(crate) fn transaction_info_by_id(txid: &str) -> Self {
-        Self::post_json(
-            Route::TransactionInfoById,
-            "/wallet/gettransactioninfobyid",
-            &ById { value: txid },
-        )
+        Self::wallet_json(Route::TransactionInfoById, &ById { value: txid })
     }
 
     pub(crate) fn broadcast_hex(signed: &[u8]) -> Self {
-        Self::post_json(
+        Self::wallet_json(
             Route::BroadcastHex,
-            "/wallet/broadcasthex",
             &BroadcastHexBody { transaction: hex::encode(signed) },
         )
     }
 
     pub(crate) fn broadcast_json(body: String) -> Self {
-        Self::post(Route::BroadcastTransaction, "/wallet/broadcasttransaction", body)
+        Self::wallet(Route::BroadcastTransaction, body)
     }
 
     pub(crate) fn history(stream: Stream, address: &str, fingerprint: Option<&str>) -> Self {
@@ -268,6 +256,32 @@ mod tests {
             indexer_routes,
             [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory]
         );
+    }
+
+    #[test]
+    fn every_full_node_request_posts_to_the_wallet_path_of_its_java_tron_method() {
+        let owner = body(OWNER);
+        for (request, path) in [
+            (Request::now_block(), "/wallet/getblock"),
+            (Request::account(OWNER), "/wallet/getaccount"),
+            (Request::account_resource(OWNER), "/wallet/getaccountresource"),
+            (Request::chain_parameters(), "/wallet/getchainparameters"),
+            (Request::balance_of(&owner, OWNER), "/wallet/triggerconstantcontract"),
+            (
+                Request::measure_transfer(&owner, OWNER, &owner, 1),
+                "/wallet/triggerconstantcontract",
+            ),
+            (Request::contract(OWNER), "/wallet/getcontract"),
+            (Request::transaction_by_id("aa"), "/wallet/gettransactionbyid"),
+            (Request::transaction_info_by_id("aa"), "/wallet/gettransactioninfobyid"),
+            (Request::broadcast_hex(&[1]), "/wallet/broadcasthex"),
+            (Request::broadcast_json(String::from("{}")), "/wallet/broadcasttransaction"),
+        ] {
+            assert!(!request.route().is_indexer(), "{}", request.route());
+            assert_eq!(request.path(), path, "{}", request.route());
+            assert_eq!(request.query(), "", "{}", request.route());
+            assert!(request.body().is_some(), "{}", request.route());
+        }
     }
 
     #[test]

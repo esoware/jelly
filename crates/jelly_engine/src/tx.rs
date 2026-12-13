@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use jelly_core::{
-    ChainAdapter, ChainError, ChainId, CoreError, FeeQuote, FeeSelection, PendingTxId, RetryPolicy,
-    SignedTx, TxDetection, TxDirection, TxId, TxOutcome, TxPreview, TxRecord, TxRequest,
-    UnsignedTx, random_bytes,
+    Amount, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeQuote, FeeSelection,
+    PendingTxId, RetryPolicy, SignedTx, TxDetection, TxDirection, TxId, TxOutcome, TxPreview,
+    TxRecord, TxRequest, TxWarning, TxWarningKind, UnsignedTx, random_bytes,
 };
 use jelly_store::{AddressRow, StoreError, SyncBatch, TxFilter, TxWrite};
 use secrecy::SecretString;
@@ -20,6 +20,8 @@ use crate::session::Session;
 use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::tx";
+
+const SOURCES: &str = "fromAddressIds";
 
 impl WalletEngine {
     pub async fn quote_fees(&self, request: TxRequest) -> Result<FeeQuote, CoreError> {
@@ -203,7 +205,7 @@ impl WalletEngine {
         let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         let signers = signers_of(&unsigned.preview, &rows)?;
         // These rows' keys sign the replacement, so verify them like a fresh send's.
-        let signers = derive::verify_rows(Arc::clone(session), signers).await?;
+        let signers = derive::verify_rows(session, signers).await?;
         self.hold(chain, signers, adapter, unsigned)
     }
 
@@ -221,7 +223,7 @@ impl WalletEngine {
                 "the adapter built a transaction for another chain",
             ));
         }
-        let fee_warning = self.inner.table.spec(chain).high_fee_warning(unsigned.preview.fee);
+        let fee_warning = high_fee_warning(self.inner.table.spec(chain), unsigned.preview.fee);
         let now_millis = self.inner.clock.elapsed_millis();
         let id = PendingTxId::from_bytes(*random_bytes::<{ PendingTxId::LEN }>()?);
         let pending = PendingTx::new(signers, unsigned, fee_warning, adapter, now_millis);
@@ -247,7 +249,7 @@ impl WalletEngine {
         let weak = Arc::downgrade(&self.inner);
         let cancel = self.inner.cancel.clone();
         let delay = self.inner.config.retry_delay;
-        let attempts = self.inner.config.attempts() - 1;
+        let attempts = self.inner.config.write_attempts.get() - 1;
         self.inner.tasks.spawn(async move {
             for _ in 0..attempts {
                 tokio::select! {
@@ -306,7 +308,7 @@ impl WalletEngine {
         if !chain.is_utxo() && rows.len() != 1 {
             return Err(CoreError::invalid_input(SOURCES, "Choose one address to send from."));
         }
-        let rows = derive::verify_rows(Arc::clone(session), rows).await?;
+        let rows = derive::verify_rows(session, rows).await?;
         let spec = self.inner.table.spec(chain);
         if request.destination_tag.is_some() && !spec.has_destination_tags {
             return Err(CoreError::invalid_input(
@@ -352,8 +354,6 @@ impl WalletEngine {
     }
 }
 
-const SOURCES: &str = "fromAddressIds";
-
 /// An adapter that names an address the request didn't offer is refused, so it can't
 /// sign with a key the user didn't choose.
 fn signers_of(
@@ -376,6 +376,22 @@ fn signers_of(
             )
         })
         .collect()
+}
+
+/// Applies even when the adapter already warns. The adapter judges the fee against its
+/// market, and this judges its size.
+fn high_fee_warning(spec: &ChainSpec, fee: Amount) -> Option<TxWarning> {
+    if fee <= spec.high_fee {
+        return None;
+    }
+    Some(TxWarning::new(
+        TxWarningKind::HighFee,
+        format!(
+            "The {} fee is more than {}. Make sure you mean to pay this much.",
+            spec.chain.format_amount(fee),
+            spec.chain.format_amount(spec.high_fee)
+        ),
+    ))
 }
 
 /// Built from the approved preview, not the request. Filed under the first source, which
@@ -486,4 +502,22 @@ const fn no_replacement() -> CoreError {
 
 const fn no_cancel() -> CoreError {
     CoreError::Unsupported("this chain cannot cancel a transaction")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fee_above_the_chains_limit_is_flagged_with_both_amounts() {
+        let bitcoin = jelly_chains::chains().spec(ChainId::Bitcoin);
+        let spec = ChainSpec { high_fee: Amount::from_base_units(1_000_000), ..bitcoin.clone() };
+        assert_eq!(high_fee_warning(&spec, Amount::from_base_units(1_000_000)), None);
+        let expected =
+            "The 0.01000001 BTC fee is more than 0.01 BTC. Make sure you mean to pay this much.";
+        assert_eq!(
+            high_fee_warning(&spec, Amount::from_base_units(1_000_001)),
+            Some(TxWarning::new(TxWarningKind::HighFee, expected))
+        );
+    }
 }
