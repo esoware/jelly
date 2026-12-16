@@ -213,8 +213,8 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const isReady = addresses.isSuccess && sourceAddresses.length > 0
 
     return (
-        <DialogTransition step={flow.hasPreview ? 1 : 0} isLocked={flow.isSubmitting}>
-            {flow.hasPreview ? (
+        <DialogTransition step={flow.isReviewing ? 1 : 0} isLocked={flow.isSubmitting}>
+            {flow.isReviewing ? (
                 <ReviewStep flow={flow} />
             ) : (
                 <DialogForm

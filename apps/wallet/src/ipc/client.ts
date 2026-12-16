@@ -27,6 +27,7 @@ const IPC_ERROR_CODES: Readonly<Record<IpcErrorCode, true>> = {
     unknown_pending_tx: true,
     rebuild_required: true,
     rejected: true,
+    unresolved: true,
     signing: true,
     protocol_too_new: true,
     address_mismatch: true,

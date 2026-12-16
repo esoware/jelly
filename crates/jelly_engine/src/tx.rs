@@ -136,8 +136,12 @@ impl WalletEngine {
                 return Err(error);
             }
         };
-        let txid = match adapter.broadcast(&signed).await {
-            Ok(txid) => txid,
+        let (txid, unresolved) = match adapter.broadcast(&signed).await {
+            Ok(txid) => (txid, None),
+            // Recorded like a sent one, so Activity shows it until a sync pass reports its end.
+            Err(error @ ChainError::Unresolved { is_tracked: true, .. }) => {
+                (signed.txid, Some(error))
+            }
             Err(error) => {
                 release_refused(adapter.as_ref(), &spent.unsigned, &error).await;
                 return Err(CoreError::Chain(error));
@@ -152,10 +156,19 @@ impl WalletEngine {
                 tracing::warn!(
                     target: TARGET,
                     %error,
-                    "the broadcast succeeded but the local record failed"
+                    "a broadcast transaction's local record failed"
                 );
                 self.retry_record(record);
             }
+        }
+        if let Some(error) = unresolved {
+            tracing::warn!(
+                target: TARGET,
+                chain = spent.chain().as_str(),
+                %error,
+                "a transaction may have been broadcast"
+            );
+            return Err(CoreError::Chain(error));
         }
         tracing::info!(target: TARGET, chain = spent.chain().as_str(), "transaction broadcast");
         Ok(txid)

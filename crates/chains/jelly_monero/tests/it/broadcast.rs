@@ -258,7 +258,7 @@ async fn a_refusal_another_node_might_accept_keeps_the_reservation() {
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
     let error = harness.adapter.broadcast(&signed).await.expect_err("this node declined");
-    assert_eq!(error.code(), ErrorCode::Rejected, "{error}");
+    assert_eq!(error.code(), ErrorCode::Unresolved, "{error}");
     assert_eq!(
         in_flight(&harness.adapter),
         1,

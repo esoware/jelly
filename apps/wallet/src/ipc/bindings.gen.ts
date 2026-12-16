@@ -340,7 +340,7 @@ export type EndpointRecord = {
 	isEnabled: boolean,
 };
 
-export type ErrorCode = "locked" | "wrong_password" | "wrong_passphrase" | "passphrase_required" | "not_found" | "already_exists" | "invalid_input" | "invalid_address" | "insufficient_funds" | "endpoints_down" | "rpc" | "no_adapter" | "unsupported" | "confirmation_required" | "unknown_pending_tx" | "rebuild_required" | "rejected" | "signing" | "protocol_too_new" | "address_mismatch" | "storage" | "keychain" | "internal";
+export type ErrorCode = "locked" | "wrong_password" | "wrong_passphrase" | "passphrase_required" | "not_found" | "already_exists" | "invalid_input" | "invalid_address" | "insufficient_funds" | "endpoints_down" | "rpc" | "no_adapter" | "unsupported" | "confirmation_required" | "unknown_pending_tx" | "rebuild_required" | "rejected" | "unresolved" | "signing" | "protocol_too_new" | "address_mismatch" | "storage" | "keychain" | "internal";
 
 /**  Only `jelly_net` assigns these. Never reclassify from an error message. */
 export type FailureKind = "connect" | "tls" | "timeout" | "transport" | "protocol" | "rate_limited" | "server" | "client";

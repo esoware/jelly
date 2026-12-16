@@ -518,7 +518,7 @@ function TxDetailContent({ row, title, onClose }: TxDetailContentProps) {
             </DialogBody>
         </>
     )
-    if (flow.hasPreview) {
+    if (flow.isReviewing) {
         step = "review"
         content = <ReviewStep flow={flow} />
     } else if (replacement !== null) {

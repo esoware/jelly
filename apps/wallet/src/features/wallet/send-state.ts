@@ -146,6 +146,7 @@ type SendState =
     | { status: "submitting"; prepared: PreparedTx; approved: TxPreview }
     | { status: "rebuilding"; approved: TxPreview }
     | { status: "submitted" }
+    | { status: "unresolved"; message: string }
     | { status: "error"; prepared: PreparedTx | null; message: string }
 
 type SendAction =
@@ -156,6 +157,7 @@ type SendAction =
     | { type: "expired" }
     | { type: "rebuilt"; prepared: PreparedTx; shouldResubmit: boolean }
     | { type: "submitted" }
+    | { type: "unresolved"; message: string }
     | { type: "password-rejected"; message: string }
     | { type: "failed"; message: string }
 
@@ -171,7 +173,8 @@ export function preparedOf(state: SendState): PreparedTx | null {
         case "idle":
         case "preparing":
         case "rebuilding":
-        case "submitted": {
+        case "submitted":
+        case "unresolved": {
             return null
         }
     }
@@ -255,6 +258,10 @@ function sendReducer(state: SendState, action: SendAction): SendState {
             return { status: "submitted" }
         }
 
+        case "unresolved": {
+            return { status: "unresolved", message: action.message }
+        }
+
         case "password-rejected": {
             return state.status === "submitting"
                 ? {
@@ -291,7 +298,7 @@ export interface SendController<TIntent> {
     state: SendState
     isBusy: boolean
     isSubmitting: boolean
-    hasPreview: boolean
+    isReviewing: boolean
     error: string | null
     start: (intent: TIntent) => void
     reset: () => void
@@ -336,6 +343,10 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         try {
             return await ipc.submitTx(prepared.id, variables.password, prepared.previewDigest)
         } catch (error) {
+            if (hasCode(error, "unresolved")) {
+                dispatch({ type: "unresolved", message: describeFailure(error) })
+                return null
+            }
             if (!hasCode(error, "rebuild_required")) {
                 throw error
             }
@@ -440,7 +451,8 @@ export function useSend<TIntent>(options: UseSendOptions<TIntent>): SendControll
         state,
         isBusy: state.status === "preparing" || isSubmitting(state),
         isSubmitting: isSubmitting(state),
-        hasPreview: state.status === "preview" || isSubmitting(state),
+        isReviewing:
+            isSubmitting(state) || state.status === "preview" || state.status === "unresolved",
         error: state.status === "error" ? state.message : null,
         start,
         reset,

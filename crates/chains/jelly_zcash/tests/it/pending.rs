@@ -125,7 +125,7 @@ async fn ambiguous_broadcasts_survive_discard_and_restart_until_expiry() {
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let error = adapter.broadcast(&signed).await.unwrap_err();
-    assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
+    assert!(matches!(error, ChainError::Unresolved { is_tracked: true, .. }), "{error:?}");
     adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     assert_held(&adapter.build_tx(&request()).await.unwrap_err());
     drop(adapter);
@@ -186,7 +186,7 @@ async fn a_broadcast_answered_with_another_txid_stays_reserved_after_restart() {
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let error = adapter.broadcast(&signed).await.unwrap_err();
-    assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
+    assert!(matches!(error, ChainError::Unresolved { is_tracked: true, .. }), "{error:?}");
     let adapter = node.adapter().await;
     assert_held(&adapter.quote_fee(&request()).await.unwrap_err());
 }

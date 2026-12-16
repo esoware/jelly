@@ -105,7 +105,7 @@ async fn ambiguous_broadcast_survives_restart_and_retries_identical_bytes() {
     let tx = adapter.build_tx(&request()).await.unwrap();
     let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     let error = adapter.broadcast(&signed).await.unwrap_err();
-    assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
+    assert!(matches!(error, ChainError::Unresolved { is_tracked: true, .. }), "{error:?}");
     adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
     assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
     drop(adapter);

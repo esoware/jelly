@@ -17,8 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     AssetId, ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline,
-    EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TxId, TxRequest,
-    UnsignedTx, WatchedAddress,
+    EventSink, FailureKind, FeeBump, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TxId,
+    TxRequest, UnsignedTx, WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
 use jelly_net::{NetError, Pool};
@@ -291,7 +291,21 @@ impl ChainAdapter for UtxoAdapter {
     /// Records nothing. The build claimed the coins, and they stay claimed until a pass
     /// sees them spent.
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
-        self.deliver(tx).await.map_err(|error| error.into_chain_error(self.params.chain))
+        self.deliver(tx).await.map_err(|error| {
+            // An endpoint that was never reached never got the bytes, and no pass resends them.
+            let may_have_left = matches!(
+                &error,
+                UtxoError::Net(NetError::AllFailed { attempts, .. }) if attempts.iter().any(
+                    |attempt| !matches!(attempt.kind, FailureKind::Connect | FailureKind::Tls)
+                )
+            );
+            let error = error.into_chain_error(self.params.chain);
+            if may_have_left {
+                ChainError::Unresolved { is_tracked: false, source: Box::new(error) }
+            } else {
+                error
+            }
+        })
     }
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {

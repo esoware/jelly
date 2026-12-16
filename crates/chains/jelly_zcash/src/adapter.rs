@@ -175,7 +175,10 @@ impl ChainAdapter for ZcashAdapter {
             return Err(error.into());
         }
         self.states.mark_sent(&payment).await?;
-        self.client.broadcast(&presented.raw_hex, &presented.txid).await?;
+        self.client
+            .broadcast(&presented.raw_hex, &presented.txid)
+            .await
+            .map_err(ChainError::unresolved)?;
         Ok(tx.txid.clone())
     }
 

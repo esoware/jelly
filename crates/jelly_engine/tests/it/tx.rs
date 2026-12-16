@@ -310,6 +310,35 @@ async fn a_definitive_refusal_releases_and_an_ambiguous_one_does_not() {
 }
 
 #[tokio::test]
+async fn an_unresolved_broadcast_is_reported_and_listed_as_pending_if_its_adapter_tracks_it() {
+    for is_tracked in [true, false] {
+        let (harness, from) = ready().await;
+        let state = harness.builder.state(CHAIN);
+        state.leave_unresolved(is_tracked);
+        let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+        let mut events = harness.engine.subscribe();
+
+        let outcome =
+            harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+        assert!(
+            matches!(outcome, Err(CoreError::Chain(ChainError::Unresolved { .. }))),
+            "{outcome:?}"
+        );
+        assert_eq!(state.discards(), 0, "the transaction may have landed");
+
+        let rows = harness.engine.list_txs(TxQuery::default()).await.unwrap().rows;
+        let expected = usize::from(is_tracked);
+        assert_eq!(rows.len(), expected, "no pass would ever settle an untracked row");
+        assert_eq!(detected_so_far(&mut events).len(), expected);
+        for row in rows {
+            assert_eq!(row.outcome, TxOutcome::Unknown);
+            assert_eq!(row.confirmations, 0);
+            assert_eq!(row.counterparty.as_deref(), Some(RECIPIENT));
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_store_failure_after_a_broadcast_is_not_an_error() {
     let (harness, from) = ready().await;
     harness.builder.state(CHAIN).break_record_after_broadcast(harness.engine.clone(), from);

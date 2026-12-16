@@ -21,6 +21,14 @@ pub enum ChainError {
     EndpointsDown { chain: ChainId, operation: &'static str, attempts: Vec<EndpointAttempt> },
     #[error("{0}")]
     Rejected(Rejection),
+    /// The transaction may have landed or may still land, so paying again could pay twice.
+    #[error("unresolved broadcast: {source}")]
+    Unresolved {
+        /// Sync passes follow the transaction and report how it ends.
+        is_tracked: bool,
+        #[source]
+        source: Box<Self>,
+    },
     #[error("rpc: {0}")]
     Rpc(#[source] BoxedSource),
     #[error("invalid address: {0}")]
@@ -49,6 +57,11 @@ pub enum ChainError {
 }
 
 impl ChainError {
+    /// For an adapter that tracks its sends.
+    pub fn unresolved(source: impl Into<Self>) -> Self {
+        Self::Unresolved { is_tracked: true, source: Box::new(source.into()) }
+    }
+
     pub fn rpc(source: impl Into<BoxedSource>) -> Self {
         Self::Rpc(source.into())
     }
@@ -94,6 +107,7 @@ impl ChainError {
         match self {
             Self::EndpointsDown { .. } => ErrorCode::EndpointsDown,
             Self::Rejected(_) => ErrorCode::Rejected,
+            Self::Unresolved { .. } => ErrorCode::Unresolved,
             Self::Rpc(_) => ErrorCode::Rpc,
             Self::InvalidAddress(_) => ErrorCode::InvalidAddress,
             Self::InsufficientFunds { .. } => ErrorCode::InsufficientFunds,
@@ -414,6 +428,7 @@ wire_enum! {
         UnknownPendingTx => "unknown_pending_tx",
         RebuildRequired => "rebuild_required",
         Rejected => "rejected",
+        Unresolved => "unresolved",
         Signing => "signing",
         ProtocolTooNew => "protocol_too_new",
         AddressMismatch => "address_mismatch",

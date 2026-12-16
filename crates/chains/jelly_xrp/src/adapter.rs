@@ -133,11 +133,11 @@ impl ChainAdapter for XrpAdapter {
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let _guard = self.gate.lock().await;
         let blob = self.states.mark_sent(tx).await?;
-        match self.client.submit(&blob).await? {
+        match self.client.submit(&blob).await.map_err(ChainError::unresolved)? {
             Submission::Accepted => Ok(tx.txid.clone()),
-            Submission::Unresolved => {
-                Err(ChainError::rpc("XRP submission is unresolved; the payment remains tracked"))
-            }
+            Submission::Unresolved => Err(ChainError::unresolved(ChainError::rpc(
+                "the server did not accept the XRP submission",
+            ))),
         }
     }
 

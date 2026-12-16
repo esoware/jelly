@@ -139,6 +139,7 @@ pub(crate) struct FakeState {
     rent: Mutex<Option<Amount>>,
     pub(crate) bump_floor_sat_per_kwu: AtomicU64,
     refusal: Mutex<Option<Rejection>>,
+    unresolved_tracking: Mutex<Option<bool>>,
     previewed_chain: Mutex<Option<ChainId>>,
     /// `broadcast` takes the handle out, because the engine owns this state through its
     /// builder and a handle left here would keep the engine alive.
@@ -173,6 +174,10 @@ impl FakeState {
 
     pub(crate) fn refuse(&self, kind: RejectionKind, retry: RetryPolicy) {
         *self.refusal.lock() = Some(Rejection::new(kind, retry, "the fake network refused"));
+    }
+
+    pub(crate) fn leave_unresolved(&self, is_tracked: bool) {
+        *self.unresolved_tracking.lock() = Some(is_tracked);
     }
 
     pub(crate) fn preview_chain(&self, chain: ChainId) {
@@ -364,6 +369,11 @@ impl ChainAdapter for FakeAdapter {
         let refusal = self.state.refusal.lock().clone();
         if let Some(refusal) = refusal {
             return Err(ChainError::Rejected(refusal));
+        }
+        let unresolved_tracking = *self.state.unresolved_tracking.lock();
+        if let Some(is_tracked) = unresolved_tracking {
+            let source = Box::new(ChainError::rpc("the fake node never answered"));
+            return Err(ChainError::Unresolved { is_tracked, source });
         }
         let deleting = self.state.delete_on_broadcast.lock().take();
         if let Some((engine, address_id)) = deleting {

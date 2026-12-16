@@ -429,13 +429,10 @@ impl ChainAdapter for MoneroAdapter {
 
         match broadcast_through_ring(self.node.as_ref(), &endpoint, &transaction).await {
             Ok(BroadcastReply::Accepted) => Ok(TxId::new(CHAIN, hex::encode(txid))),
-            Ok(BroadcastReply::Refused(rejection)) => {
-                if rejection.retry == RetryPolicy::AlreadyLanded {
-                    return Ok(TxId::new(CHAIN, hex::encode(txid)));
-                }
+            Ok(BroadcastReply::Refused(rejection)) => match rejection.retry {
+                RetryPolicy::AlreadyLanded => Ok(TxId::new(CHAIN, hex::encode(txid))),
                 // These refusals prove the transaction is in no mempool.
-                if matches!(rejection.retry, RetryPolicy::FinalEverywhere | RetryPolicy::DidNotLand)
-                {
+                RetryPolicy::FinalEverywhere | RetryPolicy::DidNotLand => {
                     self.state.lock().sends_mut().forget(&txid);
                     if let Err(error) = self.blobs.write_sends(&self.state).await {
                         tracing::warn!(
@@ -444,11 +441,13 @@ impl ChainAdapter for MoneroAdapter {
                             "a refused monero transaction could not be released on disk"
                         );
                     }
+                    Err(MoneroError::Rejected(rejection).into())
                 }
-                Err(MoneroError::Rejected(rejection).into())
-            }
-            // It may have landed, so the reservation stays.
-            Err(error) => Err(error.into()),
+                RetryPolicy::TryAnotherEndpoint => {
+                    Err(ChainError::unresolved(MoneroError::Rejected(rejection)))
+                }
+            },
+            Err(error) => Err(ChainError::unresolved(error)),
         }
     }
 
