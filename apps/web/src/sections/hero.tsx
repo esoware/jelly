@@ -13,8 +13,8 @@ export function Hero() {
                 <div className="space-y-2.5">
                     <h1 className="text-display">A crypto wallet for your desktop</h1>
                     <p className="max-w-prose text-lead text-pretty text-fg-muted">
-                        Send, receive, and keep track of your coins in one app. Jelly is free and
-                        open source, doesn&apos;t need an account.
+                        Send, receive, and keep track of your coins in one app. Jelly is free, open
+                        source and doesn&apos;t need an account.
                     </p>
                 </div>
                 <div className="flex flex-wrap gap-2">
