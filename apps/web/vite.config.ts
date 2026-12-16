@@ -17,6 +17,7 @@ export default defineConfig({
     run: {
         tasks: {
             dev: { command: "vp dev", cache: false },
+            preview: { command: "vp preview", cache: false },
             build: {
                 command:
                     "vp build && vp build --ssr src/prerender.tsx --outDir dist/server && node dist/server/prerender.js",

@@ -1,6 +1,7 @@
 /target/
 node_modules/
 dist/
+.cloudflare/
 *.local
 .env
 *.log

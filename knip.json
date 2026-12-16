@@ -9,7 +9,7 @@
             }
         },
         "apps/web": {
-            "entry": ["src/prerender.tsx", "src/styles/index.css"]
+            "entry": ["cloudflare.config.ts", "src/prerender.tsx", "src/styles/index.css"]
         },
         "packages/icons": {
             "includeEntryExports": true

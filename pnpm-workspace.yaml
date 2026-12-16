@@ -20,6 +20,9 @@ catalog:
 overrides:
     vite@*: "catalog:"
 
+allowBuilds:
+    workerd: false
+
 minimumReleaseAge: 1440
 # Allows a younger version when nothing older satisfies the range, as in a Renovate security PR.
 minimumReleaseAgeStrict: false

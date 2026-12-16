@@ -28,6 +28,14 @@ web:
 web-build:
     vp run jelly-web#build
 
+# Build the website and serve the result with Vite
+web-preview: web-build
+    vp run jelly-web#preview
+
+# Build the website and deploy it to jelly.cash
+web-deploy: web-build
+    vp -C apps/web exec cf deploy ./dist
+
 # Build the release app with third-party notices, passing args to tauri build
 build *args: notices
     vp -C apps/wallet exec tauri build --config src-tauri/tauri.notices.conf.json {{ args }}
