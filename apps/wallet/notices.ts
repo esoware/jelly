@@ -335,13 +335,13 @@ const otherSections: Section[] = [
         title: "OFL-1.1",
         intro: USED_BY,
         components: ["Clarity City font"],
-        text: readRepoFile("apps/wallet/src/assets/fonts/clarity-city-license.txt"),
+        text: readRepoFile("packages/branding/fonts/clarity-city-license.txt"),
     },
     {
         title: "OFL-1.1",
         intro: USED_BY,
         components: ["Cascadia Mono font"],
-        text: readRepoFile("apps/wallet/src/assets/fonts/cascadia-mono-license.txt"),
+        text: readRepoFile("packages/branding/fonts/cascadia-mono-license.txt"),
     },
     {
         title: "LGPL-3.0-only",

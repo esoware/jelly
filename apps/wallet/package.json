@@ -10,7 +10,7 @@
         "@jelly/branding": "workspace:*",
         "@jelly/icons": "workspace:*",
         "@tanstack/react-query": "5.108.4",
-        "@tanstack/react-router": "1.170.46",
+        "@tanstack/react-router": "catalog:",
         "@tanstack/react-virtual": "3.14.31",
         "@tauri-apps/api": "2.13.0",
         "@tauri-apps/plugin-clipboard-manager": "2.5.0",
@@ -20,16 +20,16 @@
         "react-aria-components": "1.22.1",
         "react-dom": "catalog:",
         "tailwind-merge": "3.7.2",
-        "tailwindcss": "4.3.5"
+        "tailwindcss": "catalog:"
     },
     "devDependencies": {
-        "@tailwindcss/vite": "4.3.5",
+        "@tailwindcss/vite": "catalog:",
         "@tauri-apps/cli": "2.13.0",
         "@types/node": "catalog:",
         "@types/react": "catalog:",
         "@types/react-dom": "catalog:",
-        "@vitejs/plugin-react": "6.3.0",
-        "oxc-transform-react": "0.156.0",
+        "@vitejs/plugin-react": "catalog:",
+        "oxc-transform-react": "catalog:",
         "typescript": "catalog:",
         "vite": "catalog:",
         "vite-plus": "catalog:"

@@ -1,0 +1,48 @@
+@utility page-gutter {
+    margin-inline: auto;
+    width: 100%;
+    max-width: var(--container-page);
+    padding-inline: clamp(--spacing(5), 3vw, --spacing(8));
+}
+
+@utility header-veil {
+    &::before {
+        content: "";
+        position: absolute;
+        inset: 0;
+        z-index: -1;
+        background-color: --alpha(var(--color-canvas) / 90%);
+        backdrop-filter: blur(var(--blur-md)) saturate(1.4);
+        opacity: 0;
+        animation: veil linear both;
+        animation-timeline: scroll(root);
+        animation-range: 0 3rem;
+    }
+}
+
+@keyframes veil {
+    to {
+        opacity: 1;
+    }
+}
+
+@utility answer {
+    &::details-content {
+        block-size: 0;
+        overflow: clip;
+        interpolate-size: allow-keywords;
+        transition:
+            block-size var(--transition-duration-base) var(--ease-enter),
+            content-visibility var(--transition-duration-base) allow-discrete;
+    }
+
+    &[open]::details-content {
+        block-size: auto;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        &::details-content {
+            transition: none;
+        }
+    }
+}

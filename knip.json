@@ -8,6 +8,9 @@
                 "src/**/*.gen.ts": ["exports", "types"]
             }
         },
+        "apps/web": {
+            "entry": ["cloudflare.config.ts", "src/prerender.tsx", "src/styles/index.css"]
+        },
         "packages/icons": {
             "includeEntryExports": true
         }

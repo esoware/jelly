@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <link rel="manifest" href="/site.webmanifest" />
+
+        <link
+            rel="icon"
+            type="image/svg+xml"
+            href="../../packages/branding/logo-colored.svg"
+            sizes="any"
+        />
+        <link rel="icon" type="image/png" href="/favicon-96x96.png" sizes="96x96" />
+        <link rel="icon" href="/favicon.ico" sizes="32x32" />
+        <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+
+        <link
+            rel="preload"
+            href="../../packages/branding/fonts/clarity-city.woff2"
+            as="font"
+            type="font/woff2"
+            crossorigin
+        />
+        <link rel="stylesheet" href="/src/styles/index.css" />
+
+        <!--head-->
+
+        <meta name="robots" content="index, follow" />
+        <meta name="language" content="English" />
+        <meta http-equiv="content-language" content="en" />
+        <meta name="rating" content="general" />
+        <meta
+            name="keywords"
+            content="jelly, jelly wallet, jelly.cash, crypto wallet, desktop wallet, self-custody wallet, open source wallet"
+        />
+
+        <meta name="author" content="Jelly Wallet" />
+        <meta name="application-name" content="Jelly Wallet" />
+        <meta name="apple-mobile-web-app-title" content="Jelly Wallet" />
+
+        <meta property="og:type" content="website" />
+        <meta property="og:locale" content="en_US" />
+        <meta property="og:site_name" content="Jelly Wallet" />
+        <meta property="og:image" content="https://jelly.cash/og.jpg" />
+        <meta property="og:image:type" content="image/jpeg" />
+        <meta property="og:image:width" content="1200" />
+        <meta property="og:image:height" content="630" />
+        <meta property="og:image:alt" content="Jelly Wallet" />
+
+        <meta name="twitter:card" content="summary_large_image" />
+        <meta name="twitter:image" content="https://jelly.cash/og.jpg" />
+        <meta name="twitter:image:width" content="1200" />
+        <meta name="twitter:image:height" content="630" />
+        <meta name="twitter:image:alt" content="Jelly Wallet" />
+
+        <meta name="theme-color" content="#ff55a1" />
+        <meta name="color-scheme" content="dark light" />
+
+        <script type="application/ld+json">
+            {
+                "@context": "https://schema.org",
+                "@type": "WebSite",
+                "@id": "https://jelly.cash/#website",
+                "url": "https://jelly.cash/",
+                "name": "Jelly Wallet",
+                "publisher": { "@id": "https://jelly.cash/#organization" }
+            }
+        </script>
+        <script type="application/ld+json">
+            {
+                "@context": "https://schema.org",
+                "@type": "Organization",
+                "@id": "https://jelly.cash/#organization",
+                "name": "Jelly Wallet",
+                "url": "https://jelly.cash/",
+                "logo": {
+                    "@type": "ImageObject",
+                    "url": "https://jelly.cash/icon-512x512.png",
+                    "width": 512,
+                    "height": 512
+                }
+            }
+        </script>
+    </head>
+    <body>
+        <div id="root"><!--page--></div>
+        <script type="module" src="/src/main.tsx"></script>
+    </body>
+</html>

@@ -20,6 +20,22 @@ init:
 dev:
     vp -C apps/wallet exec tauri dev
 
+# Run the website with Vite
+web:
+    vp run jelly-web#dev
+
+# Build the website into apps/web/dist
+web-build:
+    vp run jelly-web#build
+
+# Build the website and serve the result with Vite
+web-preview: web-build
+    vp run jelly-web#preview
+
+# Build the website and deploy it to jelly.cash
+web-deploy: web-build
+    vp -C apps/web exec cf deploy ./dist
+
 # Build the release app with third-party notices, passing args to tauri build
 build *args: notices
     vp -C apps/wallet exec tauri build --config src-tauri/tauri.notices.conf.json {{ args }}
@@ -35,6 +51,7 @@ ready:
     vp run knip
     zizmor --offline --pedantic .github
     vp run jelly-wallet#build
+    just web-build
     just test
     just deny
     just notices

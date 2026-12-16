@@ -3,17 +3,25 @@ packages:
     - "packages/*"
 
 catalog:
+    "@tailwindcss/vite": 4.3.5
+    "@tanstack/react-router": 1.170.46
     "@types/node": 26.6.11
     "@types/react": 19.3.3
     "@types/react-dom": 19.3.0
+    "@vitejs/plugin-react": 6.3.0
+    oxc-transform-react: 0.156.0
     react: 19.3.1
     react-dom: 19.3.1
+    tailwindcss: 4.3.5
     typescript: 7.0.2
     vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
     vite-plus: 1.8.0
 
 overrides:
     vite@*: "catalog:"
+
+allowBuilds:
+    workerd: false
 
 minimumReleaseAge: 1440
 # Allows a younger version when nothing older satisfies the range, as in a Renovate security PR.

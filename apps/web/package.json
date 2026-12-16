@@ -1,0 +1,25 @@
+{
+    "name": "jelly-web",
+    "private": true,
+    "type": "module",
+    "dependencies": {
+        "@jelly/branding": "workspace:*",
+        "@jelly/icons": "workspace:*",
+        "@tanstack/react-router": "catalog:",
+        "react": "catalog:",
+        "react-dom": "catalog:",
+        "tailwindcss": "catalog:"
+    },
+    "devDependencies": {
+        "@tailwindcss/vite": "catalog:",
+        "@types/node": "catalog:",
+        "@types/react": "catalog:",
+        "@types/react-dom": "catalog:",
+        "@vitejs/plugin-react": "catalog:",
+        "cf": "1.1.0",
+        "oxc-transform-react": "catalog:",
+        "typescript": "catalog:",
+        "vite": "catalog:",
+        "vite-plus": "catalog:"
+    }
+}

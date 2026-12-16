@@ -1,19 +1,19 @@
 @font-face {
     font-family: "Clarity City";
-    src: url("../assets/fonts/clarity-city.woff2");
+    src: url("@jelly/branding/fonts/clarity-city.woff2");
     font-weight: 400 600;
 }
 
 @font-face {
     font-family: "Clarity City";
-    src: url("../assets/fonts/clarity-city-italic.woff2");
+    src: url("@jelly/branding/fonts/clarity-city-italic.woff2");
     font-style: italic;
     font-weight: 400 600;
 }
 
 @font-face {
     font-family: "Cascadia Mono";
-    src: url("../assets/fonts/cascadia-mono.woff2");
+    src: url("@jelly/branding/fonts/cascadia-mono.woff2");
     font-weight: 200 700;
 }
 
