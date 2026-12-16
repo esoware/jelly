@@ -12,8 +12,8 @@ const NEWS_WINDOW: Duration = Duration::from_secs(60);
 
 /// The wait doubles from here up to the sweep.
 ///
-/// A transfer listed after the news window shows up about as late as the indexer listed it. `TronGrid` rate limits keyless reads, so a failed one
-/// also waits this long.
+/// A transfer listed after the news window shows up about as late as the indexer listed it.
+/// `TronGrid` rate limits keyless reads, so a failed one also waits this long.
 const FIRST_REREAD: Duration = Duration::from_secs(60);
 
 /// Catches what no balance showed, such as a payment in and out between two passes.

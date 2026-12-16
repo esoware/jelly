@@ -109,7 +109,7 @@ pub(crate) struct PooledNode {
     next_id: AtomicU64,
     is_batching: AtomicBool,
     /// The first slot each endpoint asked for an archive read still has.
-    first_slots: Arc<Mutex<HashMap<EndpointLabel, u64>>>,
+    first_slots: Mutex<HashMap<EndpointLabel, u64>>,
 }
 
 impl fmt::Debug for PooledNode {
@@ -135,7 +135,7 @@ impl PooledNode {
             pool,
             next_id: AtomicU64::new(1),
             is_batching: AtomicBool::new(true),
-            first_slots: Arc::default(),
+            first_slots: Mutex::default(),
         })
     }
 
@@ -243,7 +243,7 @@ impl SolanaNode for PooledNode {
             .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
                 let (first_block, items, batch) =
                     (first_block.clone(), items.clone(), batch.clone());
-                let first_slots = Arc::clone(&self.first_slots);
+                let first_slots = &self.first_slots;
                 async move {
                     let label = endpoint.label().clone();
                     let known = first_slots.lock().get(&label).copied();

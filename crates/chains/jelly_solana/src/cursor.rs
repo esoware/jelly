@@ -36,15 +36,10 @@ pub(crate) struct SignatureCursor {
     /// a quiet address writes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) through_slot: Option<u64>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) needs_archive: bool,
     #[serde(rename = "backfillComplete")]
     pub(crate) is_backfill_complete: bool,
-}
-
-#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes the field by reference")]
-const fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 impl SignatureCursor {
@@ -72,6 +67,16 @@ pub(crate) struct SignaturePage {
     pub(crate) has_reached_until: bool,
     /// The oldest slot the node that answered still has.
     pub(crate) first_slot: u64,
+}
+
+impl SignaturePage {
+    pub(crate) fn new(mut rows: Vec<SignatureRow>, until: Option<&str>, first_slot: u64) -> Self {
+        let stop = rows.iter().position(|row| Some(row.signature.as_str()) == until);
+        if let Some(stop) = stop {
+            rows.truncate(stop);
+        }
+        Self { rows, has_reached_until: stop.is_some(), first_slot }
+    }
 }
 
 /// What a page says besides its rows.
@@ -121,22 +126,21 @@ impl Position {
         Self { cursor, phase, before, pending_newest, tip_slot }
     }
 
-    fn request(&self, limit: u32) -> Option<PageRequest> {
-        match self.phase {
-            Phase::Done => None,
-            Phase::Forward => Some(PageRequest {
-                limit,
-                before: self.before.clone(),
-                until: self.cursor.newest.clone(),
-                source: Source::Any,
-            }),
-            Phase::Backfill => Some(PageRequest {
-                limit,
-                before: self.before.clone(),
-                until: self.cursor.backfill_until.clone(),
-                source: if self.cursor.needs_archive { Source::Archive } else { Source::Any },
-            }),
+    fn source(&self) -> Source {
+        if self.phase == Phase::Backfill && self.cursor.needs_archive {
+            Source::Archive
+        } else {
+            Source::Any
         }
+    }
+
+    fn request(&self, limit: u32) -> Option<PageRequest> {
+        let until = match self.phase {
+            Phase::Done => return None,
+            Phase::Forward => self.cursor.newest.clone(),
+            Phase::Backfill => self.cursor.backfill_until.clone(),
+        };
+        Some(PageRequest { limit, before: self.before.clone(), until, source: self.source() })
     }
 
     fn mark_through(&mut self) {
@@ -281,7 +285,7 @@ impl Walk {
         if self.position.phase == Phase::Done {
             return;
         }
-        if self.position.phase == Phase::Backfill && self.position.cursor.needs_archive {
+        if self.position.source() == Source::Archive {
             self.archived.extend(rows.iter().map(|row| row.signature.clone()));
         }
         self.pages += 1;
@@ -361,19 +365,13 @@ mod tests {
                 let at = self.rows.iter().position(|row| row.signature == marker);
                 at.expect("the anchor is in the ledger") + 1
             });
-            let mut rows: Vec<SignatureRow> = self.rows[..kept]
+            let rows = self.rows[..kept]
                 .iter()
                 .skip(start)
                 .take(request.limit as usize)
                 .cloned()
                 .collect();
-            let until = rows
-                .iter()
-                .position(|row| Some(row.signature.as_str()) == request.until.as_deref());
-            if let Some(stop) = until {
-                rows.truncate(stop);
-            }
-            SignaturePage { rows, has_reached_until: until.is_some(), first_slot }
+            SignaturePage::new(rows, request.until.as_deref(), first_slot)
         }
     }
 

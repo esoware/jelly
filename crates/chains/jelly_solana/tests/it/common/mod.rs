@@ -152,8 +152,7 @@ impl Call {
 #[derive(Debug, Default, Clone)]
 struct Ledger {
     rows: Vec<(String, u64)>,
-    /// How many of the newest rows a pruned node still lists.
-    kept: Option<usize>,
+    is_pruned: bool,
 }
 
 impl Ledger {
@@ -186,7 +185,7 @@ impl Ledger {
             at.expect("the anchor is in the ledger") + 1
         });
         let mut entries = Vec::new();
-        let kept = self.kept.filter(|_| !is_archive).unwrap_or(self.rows.len());
+        let kept = if self.is_pruned && !is_archive { 0 } else { self.rows.len() };
         for (signature, slot) in self.rows[..kept].iter().skip(start) {
             if Some(signature.as_str()) == until || entries.len() as u64 >= limit {
                 break;
@@ -206,7 +205,6 @@ pub(crate) struct FakeNode {
     ledgers: Mutex<HashMap<String, Ledger>>,
     calls: Mutex<Vec<Call>>,
     documents: Mutex<Vec<usize>>,
-    first_slot: Mutex<u64>,
     archived: Mutex<Option<Answer>>,
     archive_calls: Mutex<usize>,
 }
@@ -268,11 +266,10 @@ impl FakeNode {
         self
     }
 
-    /// Leaves only the newest `kept` of an address's signatures on the ordinary nodes, which
-    /// answer `null` for a transaction. The archive answers one with `transaction`.
-    pub(crate) fn prune(&self, address: &str, kept: usize, transaction: Answer) -> &Self {
-        self.ledgers.lock().entry(address.to_owned()).or_default().kept = Some(kept);
-        *self.first_slot.lock() = SLOT - 568_000;
+    /// Leaves none of an address's signatures on the ordinary nodes, which answer `null` for a
+    /// transaction. The archive answers one with `transaction`.
+    pub(crate) fn prune(&self, address: &str, transaction: Answer) -> &Self {
+        self.ledgers.lock().entry(address.to_owned()).or_default().is_pruned = true;
         *self.archived.lock() = Some(transaction);
         self.always(Method::GetTransaction, Answer::ok(&Value::Null))
     }
@@ -328,7 +325,8 @@ impl FakeNode {
 
     fn answer(&self, call: &RpcCall, is_archive: bool) -> Result<Box<RawValue>, SolanaError> {
         if call.method() == Method::GetFirstAvailableBlock {
-            let first_slot = if is_archive { 0 } else { *self.first_slot.lock() };
+            let is_pruned = !is_archive && self.archived.lock().is_some();
+            let first_slot = if is_pruned { SLOT - 568_000 } else { 0 };
             return raw(call.method(), &first_slot.to_string());
         }
         self.calls

@@ -18,8 +18,8 @@ use crate::node::{Answered, RpcCall, SolanaNode};
 use crate::route::{Leg, Route};
 use crate::rpc::{
     AccountQuery, BlockhashInfo, Commitment, CommitmentQuery, Contextual, Encoding, PageQuery,
-    PrioritizationFee, RawAccount, SendQuery, SignatureRow, SignatureStatus, SimulateQuery,
-    Simulation, StatusQuery, TransactionRow, TxQuery,
+    PrioritizationFee, RawAccount, SendQuery, SignatureStatus, SimulateQuery, Simulation,
+    StatusQuery, TransactionRow, TxQuery,
 };
 use crate::token::{Destination, SolanaToken};
 
@@ -293,15 +293,8 @@ impl SolanaClient {
             answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
             let first_slot = answered.decode_at(group.len(), Method::GetFirstAvailableBlock)?;
             for (index, (_, page)) in group.iter().enumerate() {
-                let mut rows: Vec<SignatureRow> =
-                    answered.decode_at(index, Method::GetSignaturesForAddress)?;
-                let until = rows
-                    .iter()
-                    .position(|row| Some(row.signature.as_str()) == page.until.as_deref());
-                if let Some(stop) = until {
-                    rows.truncate(stop);
-                }
-                pages.push(SignaturePage { rows, has_reached_until: until.is_some(), first_slot });
+                let rows = answered.decode_at(index, Method::GetSignaturesForAddress)?;
+                pages.push(SignaturePage::new(rows, page.until.as_deref(), first_slot));
             }
         }
         Ok(pages)

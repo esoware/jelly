@@ -378,13 +378,14 @@ async fn emit_records<'a>(
             break;
         }
         let signature = row.signature.as_str();
-        let mut found = if is_archived(signature) {
+        let is_archive_row = is_archived(signature);
+        let mut found = if is_archive_row {
             None
         } else {
             inputs.client.transaction(signature, Source::Any).await?
         };
         if found.is_none() {
-            if !is_archived(signature) && tip.slot.saturating_sub(row.slot) <= UNROOTED_SLOTS {
+            if !is_archive_row && tip.slot.saturating_sub(row.slot) <= UNROOTED_SLOTS {
                 tracing::debug!(
                     target: TARGET,
                     %signature,

@@ -866,7 +866,7 @@ mod pruned {
         let harness = Harness::with(paged());
         harness.node.quiet();
         harness.node.seed_signatures(PEER, 6);
-        harness.node.prune(PEER, 0, transaction);
+        harness.node.prune(PEER, transaction);
         harness.watch(&[watched(9, PEER)]).await.expect("the address is watched");
         harness
     }
@@ -901,7 +901,7 @@ mod pruned {
         }
         assert_eq!(harness.node.archive_calls(), 1, "one refusal pauses the asking");
 
-        harness.node.prune(PEER, 0, Answer::raw(TX_NATIVE_TRANSFER));
+        harness.node.prune(PEER, Answer::raw(TX_NATIVE_TRANSFER));
         harness.clock.advance(Duration::from_secs(60));
         harness.sync().await.unwrap();
         assert!(!harness.records().is_empty(), "the archive is asked again a minute later");
