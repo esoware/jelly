@@ -1,5 +1,5 @@
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 
 import fontLicense from "@jelly/branding/fonts/clarity-city-license.txt?raw"
 import { RouterProvider, createMemoryHistory } from "@tanstack/react-router"
@@ -37,8 +37,7 @@ function structuredData({ path, title, description }: Page): string {
     })
 }
 
-async function renderPage(page: Page): Promise<void> {
-    const { path } = page
+async function renderPage(path: string, fileName: string, metadata = ""): Promise<void> {
     const router = makeRouter(createMemoryHistory({ initialEntries: [path] }))
     await router.load()
     const markup = renderToString(
@@ -53,15 +52,12 @@ async function renderPage(page: Page): Promise<void> {
     if (head === undefined || body === undefined) {
         throw new Error(`${path} rendered no document.`)
     }
-    const folder = join(siteFolder, path)
-    mkdirSync(folder, { recursive: true })
+    const file = join(siteFolder, fileName)
+    mkdirSync(dirname(file), { recursive: true })
     writeFileSync(
-        join(folder, "index.html"),
+        file,
         template
-            .replace(
-                "<!--head-->",
-                () => `${head}<script type="application/ld+json">${structuredData(page)}</script>`,
-            )
+            .replace("<!--head-->", () => `${head}${metadata}`)
             .replace("<!--page-->", () => body),
     )
 }
@@ -74,7 +70,16 @@ const pages = Object.values(routesByPath).map(({ fullPath, options }) => {
     }
     return page
 })
-await Promise.all(pages.map((page) => renderPage(page)))
+await Promise.all([
+    ...pages.map((page) =>
+        renderPage(
+            page.path,
+            `${page.path}index.html`,
+            `<script type="application/ld+json">${structuredData(page)}</script>`,
+        ),
+    ),
+    renderPage("/404/", "404.html"),
+])
 
 appendFileSync(join(siteFolder, "licenses.md"), `\n## Clarity City\n\n${fontLicense}`)
 

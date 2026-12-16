@@ -11,6 +11,7 @@ import { DOWNLOAD, HOME } from "@/lib/pages.ts"
 import type { Page } from "@/lib/pages.ts"
 import { DownloadPage } from "@/pages/download.tsx"
 import { HomePage } from "@/pages/home.tsx"
+import { NotFoundPage } from "@/pages/not-found.tsx"
 import { Footer } from "@/sections/footer.tsx"
 import { Header } from "@/sections/header.tsx"
 import { PageHead } from "@/ui/page-head.tsx"
@@ -44,7 +45,7 @@ function Layout() {
     )
 }
 
-const rootRoute = createRootRoute({ component: Layout })
+const rootRoute = createRootRoute({ component: Layout, notFoundComponent: NotFoundPage })
 
 const homeRoute = createRoute({
     getParentRoute: () => rootRoute,
