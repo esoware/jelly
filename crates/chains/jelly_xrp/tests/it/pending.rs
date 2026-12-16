@@ -105,7 +105,7 @@ async fn ambiguous_submission_survives_restart_and_retries_identical_bytes() {
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     node.state.lock().has_submission_error = true;
     let error = adapter.broadcast(&signed).await.unwrap_err();
-    assert!(matches!(error, ChainError::Unresolved { is_tracked: true, .. }), "{error:?}");
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
     adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
     drop(adapter);

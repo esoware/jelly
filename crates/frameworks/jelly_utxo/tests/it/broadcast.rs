@@ -3,16 +3,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, Clock, FailureKind, RawTx, RejectionKind, RetryPolicy, SignedTx,
-    Transport, TxId,
-    test_util::{FakeClock, MemoryCursorStore},
+    ChainAdapter as _, ChainError, FailureKind, RawTx, RejectionKind, RetryPolicy, SignedTx, TxId,
 };
-use jelly_electrum::{
-    ElectrumClient, Method,
-    test_util::{Answer, ENDPOINT_URL},
-};
-use jelly_net::{Connect, Endpoint, Identity, NetError, NetRuntime};
-use jelly_utxo::{UtxoAdapter, UtxoParams};
+use jelly_electrum::{ElectrumClient, Method, test_util::Answer};
+use jelly_net::{Connect, Endpoint, Identity, NetError};
+use jelly_utxo::UtxoParams;
 
 use crate::common::{BITCOIN, CHAINS, Harness, LITECOIN, Setup, Wallet, kind_of, quoted, synced};
 
@@ -99,8 +94,11 @@ async fn an_unrecognized_refusal_is_not_guessed_at() {
         refuse(&harness, "the server is having a bad day");
 
         let error = harness.adapter.broadcast(&tx).await.expect_err("the transaction is refused");
-        let ChainError::Rejected(rejection) = error else {
-            panic!("{error} is not a classified refusal");
+        let ChainError::Unresolved(source) = error else {
+            panic!("{error} is not unresolved");
+        };
+        let ChainError::Rejected(rejection) = *source else {
+            panic!("{source} is not a refusal");
         };
         assert_eq!(rejection.kind, RejectionKind::Unclassified);
         assert_eq!(rejection.retry, RetryPolicy::TryAnotherEndpoint);
@@ -115,7 +113,7 @@ async fn a_server_that_answers_with_a_different_transaction_id_leaves_the_send_u
         let error =
             harness.adapter.broadcast(&tx).await.expect_err("the answer names another transaction");
         assert!(
-            matches!(error, ChainError::Unresolved { is_tracked: false, ref source }
+            matches!(error, ChainError::Unresolved(ref source)
                 if matches!(**source, ChainError::EndpointsDown { .. })),
             "{}: {error}",
             params.chain
@@ -146,17 +144,11 @@ impl Connect<ElectrumClient> for RefusedConnector {
 async fn a_send_that_reached_no_server_is_not_unresolved() {
     for params in CHAINS {
         let (_harness, _wallet, tx) = signed(&params).await;
-        let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-        let endpoint = Endpoint::parse(params.chain, Transport::ElectrumSsl, ENDPOINT_URL).unwrap();
-        let pool = NetRuntime::new(Arc::clone(&clock)).pool(
-            params.chain,
-            Transport::ElectrumSsl,
-            Arc::new(RefusedConnector),
-            vec![endpoint],
-        );
-        let cursors = Arc::new(MemoryCursorStore::new());
-        let adapter = UtxoAdapter::new(&params, Arc::new(pool), cursors, clock, None).unwrap();
-        let error = adapter.broadcast(&tx).await.expect_err("no server was reached");
+        let unreachable = Harness::new(Setup {
+            connector: Some(Arc::new(RefusedConnector)),
+            ..Setup::on(&params)
+        });
+        let error = unreachable.adapter.broadcast(&tx).await.expect_err("no server was reached");
         assert!(matches!(error, ChainError::EndpointsDown { .. }), "{}: {error}", params.chain);
     }
 }

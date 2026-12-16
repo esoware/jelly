@@ -102,7 +102,7 @@ async fn a_busy_node_leaves_the_send_being_followed() {
     let signed = signed(&harness).await;
     let error = harness.adapter.broadcast(&signed).await.expect_err("a busy node");
     assert!(
-        matches!(error, ChainError::Unresolved { is_tracked: true, ref source }
+        matches!(error, ChainError::Unresolved(ref source)
             if matches!(**source, ChainError::Rejected(ref rejection)
                 if rejection.retry == RetryPolicy::TryAnotherEndpoint)),
         "{error:?}"
@@ -116,7 +116,7 @@ async fn a_transport_failure_leaves_the_send_being_followed() {
     let harness = ready(&fake).await;
     let signed = signed(&harness).await;
     let error = harness.adapter.broadcast(&signed).await.expect_err("nothing completed");
-    assert!(matches!(error, ChainError::Unresolved { is_tracked: true, .. }), "{error:?}");
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
     assert_eq!(
         harness.adapter.in_flight(),
         1,

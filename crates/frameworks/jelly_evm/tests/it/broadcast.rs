@@ -222,7 +222,7 @@ async fn an_ambiguous_failure_keeps_the_slot_because_the_outcome_is_unknown() {
 
     let error = harness.adapter.broadcast(&signed).await.expect_err("nothing answered");
     assert!(
-        matches!(error, ChainError::Unresolved { is_tracked: true, ref source }
+        matches!(error, ChainError::Unresolved(ref source)
             if matches!(**source, ChainError::EndpointsDown { .. })),
         "{error:?}"
     );
@@ -267,7 +267,7 @@ async fn a_retried_send_refused_as_nonce_too_low_is_followed_to_its_receipt() {
         .on(Method::SendRawTransaction, Answer::refused("nonce too low: next nonce 8, tx nonce 7"));
     let retried = harness.adapter.broadcast(&signed).await;
     assert!(
-        matches!(retried, Err(ChainError::Unresolved { is_tracked: true, .. })),
+        matches!(retried, Err(ChainError::Unresolved(_))),
         "a refused resend says nothing about the first attempt: {retried:?}"
     );
 
@@ -296,7 +296,7 @@ async fn wording_no_table_row_matches_reaches_the_caller_and_keeps_the_slot() {
     harness.node.on(Method::SendRawTransaction, Answer::refused("some brand new client wording"));
 
     let error = harness.adapter.broadcast(&signed).await.expect_err("unclassified");
-    let ChainError::Unresolved { is_tracked: true, source } = error else {
+    let ChainError::Unresolved(source) = error else {
         panic!("unexpected {error:?}");
     };
     let ChainError::Rpc(text) = *source else {

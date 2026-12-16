@@ -161,28 +161,6 @@ const WARNING_CALLOUTS = {
     other: { tone: "warn", heading: "Review before sending" },
 } satisfies Record<TxWarningKind, Pick<ComponentProps<typeof Callout>, "tone" | "heading">>
 
-interface UnresolvedStepProps {
-    message: string
-}
-
-function UnresolvedStep({ message }: UnresolvedStepProps) {
-    return (
-        <>
-            <DialogHeader>
-                <DialogTitle>Transaction status unknown</DialogTitle>
-            </DialogHeader>
-            <DialogBody>
-                <Callout tone="warn" heading="No clear answer from the network">
-                    {message}
-                </Callout>
-            </DialogBody>
-            <DialogFooter>
-                <DialogClose render={<Button variant="secondary" />}>Close</DialogClose>
-            </DialogFooter>
-        </>
-    )
-}
-
 interface ReviewStepProps {
     flow: Pick<SendController<unknown>, "state" | "isSubmitting" | "reset" | "confirm">
 }
@@ -206,7 +184,21 @@ export function ReviewStep({ flow }: ReviewStepProps) {
     const canConfirm = preview !== null && password !== "" && !isSending
 
     if (state.status === "unresolved") {
-        return <UnresolvedStep message={state.message} />
+        return (
+            <>
+                <DialogHeader>
+                    <DialogTitle>Transaction status unknown</DialogTitle>
+                </DialogHeader>
+                <DialogBody>
+                    <Callout tone="warn" heading="No clear answer from the network">
+                        {state.message}
+                    </Callout>
+                </DialogBody>
+                <DialogFooter>
+                    <DialogClose render={<Button variant="secondary" />}>Close</DialogClose>
+                </DialogFooter>
+            </>
+        )
     }
 
     return (

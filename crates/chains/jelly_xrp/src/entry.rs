@@ -33,6 +33,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     primary_transport: Transport::HttpJsonrpc,
     can_bump_fee: false,
     can_cancel: false,
+    can_track_sends: true,
     can_delete_account: true,
     has_destination_tags: true,
     has_comments: false,

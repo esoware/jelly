@@ -126,6 +126,9 @@ fn exactly_the_byte_priced_chains_name_a_fee_rate_unit_and_take_a_custom_rate() 
 ///
 /// Bitcoin Cash and Monero can't replace, and Solana, TRON, XRP, TON, and Zcash payments
 /// expire instead.
+///
+/// The Bitcoin family's adapter records nothing about a send, so it learns of one only
+/// from a server.
 #[test]
 fn capability_flags_agree_with_the_chains_that_have_them() {
     for chain in ChainId::ALL {
@@ -155,6 +158,11 @@ fn capability_flags_agree_with_the_chains_that_have_them() {
                 | ChainId::Avalanche
         );
         assert_eq!(spec.can_cancel, can_cancel, "{}", chain.as_str());
+        let is_bitcoin_family = matches!(
+            chain,
+            ChainId::Bitcoin | ChainId::Litecoin | ChainId::Dogecoin | ChainId::BitcoinCash
+        );
+        assert_eq!(spec.can_track_sends, !is_bitcoin_family, "{}", chain.as_str());
         let is_xrp = chain == ChainId::Xrp;
         assert_eq!(spec.can_delete_account, is_xrp, "{}", chain.as_str());
         assert_eq!(spec.has_destination_tags, is_xrp, "{}", chain.as_str());

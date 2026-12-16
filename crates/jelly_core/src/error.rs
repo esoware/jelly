@@ -22,13 +22,8 @@ pub enum ChainError {
     #[error("{0}")]
     Rejected(Rejection),
     /// The transaction may have landed or may still land, so paying again could pay twice.
-    #[error("unresolved broadcast: {source}")]
-    Unresolved {
-        /// Sync passes follow the transaction and report how it ends.
-        is_tracked: bool,
-        #[source]
-        source: Box<Self>,
-    },
+    #[error("unresolved broadcast: {0}")]
+    Unresolved(#[source] Box<Self>),
     #[error("rpc: {0}")]
     Rpc(#[source] BoxedSource),
     #[error("invalid address: {0}")]
@@ -57,9 +52,8 @@ pub enum ChainError {
 }
 
 impl ChainError {
-    /// For an adapter that tracks its sends.
     pub fn unresolved(source: impl Into<Self>) -> Self {
-        Self::Unresolved { is_tracked: true, source: Box::new(source.into()) }
+        Self::Unresolved(Box::new(source.into()))
     }
 
     pub fn rpc(source: impl Into<BoxedSource>) -> Self {
@@ -107,7 +101,7 @@ impl ChainError {
         match self {
             Self::EndpointsDown { .. } => ErrorCode::EndpointsDown,
             Self::Rejected(_) => ErrorCode::Rejected,
-            Self::Unresolved { .. } => ErrorCode::Unresolved,
+            Self::Unresolved(_) => ErrorCode::Unresolved,
             Self::Rpc(_) => ErrorCode::Rpc,
             Self::InvalidAddress(_) => ErrorCode::InvalidAddress,
             Self::InsufficientFunds { .. } => ErrorCode::InsufficientFunds,

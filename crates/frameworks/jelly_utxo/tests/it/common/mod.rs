@@ -24,7 +24,7 @@ use jelly_electrum::{
     ElectrumClient, Method,
     test_util::{Answer, ENDPOINT_URL, bitcoin_genesis_header},
 };
-use jelly_net::{Endpoint, NetError, NetRuntime, PacerPolicy, Pool};
+use jelly_net::{Connect, Endpoint, NetError, NetRuntime, PacerPolicy, Pool};
 use jelly_utxo::{
     FeeApi, RecommendedFees, UtxoAdapter, UtxoError, UtxoParams,
     test_util::{
@@ -264,6 +264,7 @@ pub(crate) struct Setup {
     pub(crate) fees: Option<Arc<dyn FeeApi>>,
     pub(crate) genesis_hex: String,
     pub(crate) checkpoint_hex: Option<String>,
+    pub(crate) connector: Option<Arc<dyn Connect<ElectrumClient>>>,
 }
 
 impl Setup {
@@ -273,6 +274,7 @@ impl Setup {
             fees: None,
             genesis_hex: genesis_header(params),
             checkpoint_hex: checkpoint_header(params),
+            connector: None,
         }
     }
 
@@ -327,7 +329,9 @@ impl Harness {
         chain.server.always(Method::MempoolInfo, Answer::Result(FLOOR.to_owned()));
         chain.server.always(Method::EstimateFee, Answer::Result(ESTIMATE.to_owned()));
 
-        let connector = Arc::new(chain.server.connector(params.electrum_chain()));
+        let connector = setup
+            .connector
+            .unwrap_or_else(|| Arc::new(chain.server.connector(params.electrum_chain())));
         let runtime = NetRuntime::with_pacing(Arc::clone(&as_clock), PacerPolicy::UNTHROTTLED);
         let endpoint = Endpoint::parse(params.chain, Transport::ElectrumSsl, ENDPOINT_URL)
             .expect("the fake endpoint parses");

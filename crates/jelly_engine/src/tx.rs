@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeQuote, FeeSelection,
-    PendingTxId, RetryPolicy, SignedTx, TxDetection, TxDirection, TxId, TxOutcome, TxPreview,
-    TxRecord, TxRequest, TxWarning, TxWarningKind, UnsignedTx, random_bytes,
+    PendingTxId, SignedTx, TxDetection, TxDirection, TxId, TxOutcome, TxPreview, TxRecord,
+    TxRequest, TxWarning, TxWarningKind, UnsignedTx, random_bytes,
 };
 use jelly_store::{AddressRow, StoreError, SyncBatch, TxFilter, TxWrite};
 use secrecy::SecretString;
@@ -139,11 +139,16 @@ impl WalletEngine {
         let (txid, unresolved) = match adapter.broadcast(&signed).await {
             Ok(txid) => (txid, None),
             // Recorded like a sent one, so Activity shows it until a sync pass reports its end.
-            Err(error @ ChainError::Unresolved { is_tracked: true, .. }) => {
+            Err(error @ ChainError::Unresolved(_))
+                if self.inner.table.spec(spent.chain()).can_track_sends =>
+            {
                 (signed.txid, Some(error))
             }
             Err(error) => {
-                release_refused(adapter.as_ref(), &spent.unsigned, &error).await;
+                // Only a refusal proves the transaction can never land.
+                if matches!(error, ChainError::Rejected(_)) {
+                    release(&spent).await;
+                }
                 return Err(CoreError::Chain(error));
             }
         };
@@ -455,31 +460,6 @@ async fn release(pending: &PendingTx) {
             target: TARGET,
             %error,
             "the adapter could not release a discarded transaction"
-        );
-    }
-}
-
-/// Releases only when the refusal proves the transaction is in no mempool.
-///
-/// Anything ambiguous keeps the reservations, because the bytes may have landed and a released
-/// outpoint or nonce is how one payment becomes two.
-async fn release_refused(adapter: &dyn ChainAdapter, unsigned: &UnsignedTx, error: &ChainError) {
-    let is_definitive = matches!(
-        *error,
-        ChainError::Rejected(ref rejection)
-            if matches!(rejection.retry, RetryPolicy::DidNotLand | RetryPolicy::FinalEverywhere)
-    );
-    if !is_definitive {
-        return;
-    }
-    let Some(tracker) = adapter.pending_tracker() else {
-        return;
-    };
-    if let Err(error) = tracker.discard(unsigned).await {
-        tracing::warn!(
-            target: TARGET,
-            %error,
-            "the adapter could not release a refused transaction"
         );
     }
 }

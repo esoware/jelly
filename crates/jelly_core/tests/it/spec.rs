@@ -27,6 +27,7 @@ const UTXO: ChainSpec = ChainSpec {
     primary_transport: Transport::ElectrumSsl,
     can_bump_fee: true,
     can_cancel: true,
+    can_track_sends: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,

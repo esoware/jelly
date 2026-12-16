@@ -49,7 +49,7 @@ async fn a_node_that_echoes_another_signature_is_not_believed() {
     );
     let error = deliver(&harness).await.expect_err("a foreign signature");
     assert!(
-        matches!(error, ChainError::Unresolved { is_tracked: true, ref source }
+        matches!(error, ChainError::Unresolved(ref source)
             if matches!(**source, ChainError::Rpc(_))),
         "{error}"
     );
@@ -139,7 +139,7 @@ async fn an_endpoint_that_never_answered_leaves_the_outcome_unknown() {
     harness.node.always(Method::SendTransaction, Answer::Unreachable);
     let error = deliver(&harness).await.expect_err("no answer");
     assert!(
-        matches!(error, ChainError::Unresolved { is_tracked: true, ref source }
+        matches!(error, ChainError::Unresolved(ref source)
             if matches!(**source, ChainError::EndpointsDown { .. })),
         "{error}"
     );
@@ -154,7 +154,7 @@ async fn a_node_that_is_behind_is_a_host_failure_rather_than_a_refusal() {
         .node
         .always(Method::SendTransaction, Answer::refused(-32005, "Node is behind by 500 slots"));
     let error = deliver(&harness).await.expect_err("a host failure");
-    assert!(matches!(error, ChainError::Unresolved { is_tracked: true, .. }), "{error}");
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error}");
     assert_eq!(harness.adapter.in_flight(), 1, "the outcome is unknown");
 }
 
