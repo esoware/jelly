@@ -11,7 +11,7 @@ use solana_transaction::versioned::VersionedTransaction;
 
 use crate::broadcast::{Attempt, BroadcastReply};
 use crate::config::SolanaConfig;
-use crate::cursor::PageRequest;
+use crate::cursor::{PageRequest, SignaturePage};
 use crate::error::SolanaError;
 use crate::method::Method;
 use crate::node::{Answered, RpcCall, SolanaNode};
@@ -35,6 +35,14 @@ const HISTORY_COMMITMENT: Commitment = Commitment::Finalized;
 
 const ACCOUNT_QUERY: AccountQuery =
     AccountQuery { encoding: Encoding::Base64, commitment: READ_COMMITMENT };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    Any,
+    /// Public nodes with the whole ledger rate limit hard, so ask one only where a pruned node
+    /// can't answer.
+    Archive,
+}
 
 /// Skipped slots make these diverge. Blockhash expiry counts block height, never slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,13 +261,17 @@ impl SolanaClient {
     }
 
     /// Applies `until` locally, because a provider can reject one it no longer indexes.
+    ///
+    /// The first available block comes from the node that answers the pages, since a pruned one
+    /// ends a history early without saying so.
     pub(crate) async fn signature_pages(
         &self,
         requests: &[(&str, PageRequest)],
-    ) -> Result<Vec<Vec<SignatureRow>>, SolanaError> {
+        source: Source,
+    ) -> Result<Vec<SignaturePage>, SolanaError> {
         let mut pages = Vec::with_capacity(requests.len());
         for group in requests.chunks(self.batch_size) {
-            let mut calls = Vec::with_capacity(group.len());
+            let mut calls = Vec::with_capacity(group.len() + 1);
             for (address, page) in group {
                 calls.push(RpcCall::new(
                     Method::GetSignaturesForAddress,
@@ -273,17 +285,23 @@ impl SolanaClient {
                     ),
                 ));
             }
-            let answered = self.batch(Method::GetSignaturesForAddress, &calls).await?;
+            calls.push(RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]));
+            let answered = match source {
+                Source::Any => self.node.batch(&calls).await?,
+                Source::Archive => self.node.archive(&calls).await?,
+            };
+            answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
+            let first_slot = answered.decode_at(group.len(), Method::GetFirstAvailableBlock)?;
             for (index, (_, page)) in group.iter().enumerate() {
                 let mut rows: Vec<SignatureRow> =
                     answered.decode_at(index, Method::GetSignaturesForAddress)?;
-                if let Some(stop) = rows
+                let until = rows
                     .iter()
-                    .position(|row| Some(row.signature.as_str()) == page.until.as_deref())
-                {
+                    .position(|row| Some(row.signature.as_str()) == page.until.as_deref());
+                if let Some(stop) = until {
                     rows.truncate(stop);
                 }
-                pages.push(rows);
+                pages.push(SignaturePage { rows, has_reached_until: until.is_some(), first_slot });
             }
         }
         Ok(pages)
@@ -352,6 +370,7 @@ impl SolanaClient {
     pub(crate) async fn transaction(
         &self,
         signature: &str,
+        source: Source,
     ) -> Result<Option<TransactionRow>, SolanaError> {
         let query = TxQuery {
             encoding: Encoding::JsonParsed,
@@ -359,7 +378,11 @@ impl SolanaClient {
             max_supported_transaction_version: 1,
         };
         let call = RpcCall::new(Method::GetTransaction, &(signature, query));
-        self.node.call(&call).await?.decode(Method::GetTransaction)
+        let answered = match source {
+            Source::Any => self.node.call(&call).await?,
+            Source::Archive => self.node.archive(&[call]).await?,
+        };
+        answered.decode(Method::GetTransaction)
     }
 }
 

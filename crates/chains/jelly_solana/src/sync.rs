@@ -6,7 +6,7 @@ use jelly_core::{
 use solana_pubkey::Pubkey;
 
 use crate::broadcast::Attempt;
-use crate::client::{Holdings, SolanaClient, Tip};
+use crate::client::{Holdings, SolanaClient, Source, Tip};
 use crate::config::{CHAIN, NATIVE, SolanaConfig};
 use crate::cursor::Walk;
 use crate::error::SolanaError;
@@ -19,8 +19,12 @@ use crate::{broadcast, record};
 
 const TARGET: &str = "jelly::solana::sync";
 
-/// About ten minutes of slots, far less than any node keeps its ledger.
-const UNPRUNED_SLOTS: u64 = 1_500;
+/// About ten minutes of slots. A node missing an older transaction has pruned it.
+const UNROOTED_SLOTS: u64 = 1_500;
+
+/// The official endpoint, the only free one with the whole ledger, refuses about the tenth call of
+/// a method within ten seconds. A pass starts every eight.
+const ARCHIVE_READS_PER_PASS: usize = 5;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PassInputs<'a> {
@@ -248,28 +252,54 @@ async fn walk(
     events: &dyn EventSink,
 ) -> Result<(), SolanaError> {
     let targets = targets(inputs, watched, holdings);
+    let can_ask_archive = inputs.states.can_ask_archive(inputs.clock);
     let mut walks: Vec<Walk> = targets
         .iter()
         .map(|target| {
-            Walk::new(inputs.states.scan(target.entry.address_id, target.token), inputs.config)
+            let cursor = inputs.states.scan(target.entry.address_id, target.token);
+            let mut walk = Walk::new(cursor, inputs.config, tip.slot);
+            if !can_ask_archive {
+                walk.skip_archive();
+            }
+            walk
         })
         .collect();
 
     loop {
-        let mut active: Vec<&mut Walk> = Vec::new();
-        let mut requests = Vec::new();
-        for (target, walk) in targets.iter().zip(walks.iter_mut()) {
-            if let Some(page) = walk.next_page() {
-                requests.push((target.account.as_str(), page));
-                active.push(walk);
+        let mut has_asked = false;
+        for source in [Source::Any, Source::Archive] {
+            let mut active: Vec<&mut Walk> = Vec::new();
+            let mut requests = Vec::new();
+            for (target, walk) in targets.iter().zip(walks.iter_mut()) {
+                if let Some(page) = walk.next_page().filter(|page| page.source == source) {
+                    requests.push((target.account.as_str(), page));
+                    active.push(walk);
+                }
+            }
+            if source == Source::Archive {
+                requests.truncate(ARCHIVE_READS_PER_PASS);
+            }
+            if requests.is_empty() {
+                continue;
+            }
+            has_asked = true;
+            match inputs.client.signature_pages(&requests, source).await {
+                Ok(pages) => {
+                    for (walk, page) in active.iter_mut().zip(pages) {
+                        walk.accept(page);
+                    }
+                }
+                Err(error) if source == Source::Archive => pause_archive(inputs, &error),
+                Err(error) => return Err(error),
+            }
+            if source == Source::Archive {
+                for walk in active {
+                    walk.skip_archive();
+                }
             }
         }
-        if requests.is_empty() {
+        if !has_asked {
             break;
-        }
-        let pages = inputs.client.signature_pages(&requests).await?;
-        for (walk, rows) in active.into_iter().zip(pages) {
-            walk.accept(rows);
         }
         events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
         if deadline.is_expired(inputs.clock) {
@@ -278,7 +308,9 @@ async fn walk(
     }
 
     let found = interleave(&walks);
-    let recorded = emit_records(inputs, watched, &found, tip, deadline, events).await?;
+    let is_archived = |signature: &str| walks.iter().any(|walk| walk.is_archived(signature));
+    let recorded =
+        emit_records(inputs, watched, &found, is_archived, tip, deadline, events).await?;
 
     // An address's targets are adjacent, so `dedup` leaves one write per address.
     let mut moved: Vec<i64> = Vec::new();
@@ -299,6 +331,15 @@ async fn walk(
     Ok(())
 }
 
+fn pause_archive(inputs: &PassInputs<'_>, error: &SolanaError) {
+    tracing::debug!(
+        target: TARGET,
+        %error,
+        "no archive node answered, so older history waits"
+    );
+    inputs.states.pause_archive(inputs.clock);
+}
+
 /// Round-robin, so a pass that runs out of time still moves every walk.
 fn interleave(walks: &[Walk]) -> Vec<SignatureRow> {
     let deepest = walks.iter().map(|walk| walk.rows().len()).max().unwrap_or(0);
@@ -316,8 +357,8 @@ fn interleave(walks: &[Walk]) -> Vec<SignatureRow> {
     found
 }
 
-/// A missing transaction counts as dealt with only once old enough to have been pruned,
-/// since a newer one may just not be rooted on the node that answered.
+/// A missing transaction counts as dealt with only once an archive node lacks it too. A new one
+/// may just not be rooted on the node that answered, and an old one is past most nodes' ledgers.
 ///
 /// A transaction past the version cap fails the pass, so no cursor moves past history this
 /// build can't read.
@@ -325,31 +366,53 @@ async fn emit_records<'a>(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
     rows: &'a [SignatureRow],
+    is_archived: impl Fn(&str) -> bool,
     tip: Tip,
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<HashSet<&'a str>, SolanaError> {
     let mut dealt_with = HashSet::with_capacity(rows.len());
+    let mut archive_reads = 0;
     for row in rows {
         if deadline.is_expired(inputs.clock) {
             break;
         }
         let signature = row.signature.as_str();
-        let Some(transaction) = inputs.client.transaction(signature).await? else {
-            if tip.slot.saturating_sub(row.slot) <= UNPRUNED_SLOTS {
+        let mut found = if is_archived(signature) {
+            None
+        } else {
+            inputs.client.transaction(signature, Source::Any).await?
+        };
+        if found.is_none() {
+            if !is_archived(signature) && tip.slot.saturating_sub(row.slot) <= UNROOTED_SLOTS {
                 tracing::debug!(
                     target: TARGET,
                     %signature,
                     "the endpoint has not rooted this transaction yet; the next pass asks again"
                 );
-            } else {
-                tracing::debug!(
-                    target: TARGET,
-                    %signature,
-                    "the endpoint no longer keeps this transaction, so it cannot be recorded"
-                );
-                dealt_with.insert(signature);
+                continue;
             }
+            if archive_reads == ARCHIVE_READS_PER_PASS
+                || !inputs.states.can_ask_archive(inputs.clock)
+            {
+                continue;
+            }
+            archive_reads += 1;
+            found = match inputs.client.transaction(signature, Source::Archive).await {
+                Ok(found) => found,
+                Err(error) => {
+                    pause_archive(inputs, &error);
+                    continue;
+                }
+            };
+        }
+        let Some(transaction) = found else {
+            tracing::debug!(
+                target: TARGET,
+                %signature,
+                "no endpoint keeps this transaction, so it cannot be recorded"
+            );
+            dealt_with.insert(signature);
             continue;
         };
         for entry in watched {

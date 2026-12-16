@@ -240,6 +240,10 @@ mod overlapping_pass {
             self.inner.batch(calls).await
         }
 
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+            self.inner.archive(calls).await
+        }
+
         async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
             let is_first_attempt = call.params().get().contains(r#""skipPreflight":false"#);
             if is_first_attempt && self.is_armed.swap(false, Ordering::SeqCst) {

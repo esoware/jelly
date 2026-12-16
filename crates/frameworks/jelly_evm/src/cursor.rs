@@ -74,6 +74,9 @@ pub(crate) struct ScanCursor {
     /// balance reflects.
     pub(crate) native_nonce: Option<u64>,
     pub(crate) settled_through: u64,
+    /// The history service, not a log walk, read up to `forward_to`. Logs leave out native
+    /// transfers.
+    pub(crate) is_indexed: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -87,6 +90,10 @@ struct Wire {
     #[serde(deserialize_with = "Option::deserialize")]
     native_nonce: Option<u64>,
     settled_through: u64,
+    /// A cursor without it may have stepped over a transfer listed late, so it reads the whole
+    /// history again.
+    #[serde(rename = "indexed", default)]
+    is_indexed: bool,
 }
 
 impl ScanCursor {
@@ -98,6 +105,7 @@ impl ScanCursor {
             native_balance: self.native_balance,
             native_nonce: self.native_nonce,
             settled_through: self.settled_through,
+            is_indexed: self.is_indexed,
         };
         serde_json::to_vec(&wire).expect("a scan cursor is json")
     }
@@ -113,6 +121,7 @@ impl ScanCursor {
             native_balance: wire.native_balance,
             native_nonce: wire.native_nonce,
             settled_through: wire.settled_through,
+            is_indexed: wire.is_indexed,
         })
     }
 
@@ -155,6 +164,7 @@ impl ScanCursor {
     /// A group cursor carries no balance, so copying it whole would erase this
     /// address's native balance.
     pub(crate) const fn take_frontiers(&mut self, other: Self) {
+        self.is_indexed = false;
         self.forward_to = other.forward_to;
         self.backfill_from = other.backfill_from;
     }
@@ -166,10 +176,8 @@ impl ScanCursor {
         }
     }
 
-    /// Reading from the floor until backfill completes finds native transfers that
-    /// log-only scans missed.
     pub(crate) fn history_from(self, floor: u64, overlap: u64) -> u64 {
-        if self.is_backfill_complete(floor) {
+        if self.is_indexed && self.is_backfill_complete(floor) {
             self.forward_to.map_or(floor, |to| to.saturating_sub(overlap).max(floor))
         } else {
             floor
@@ -185,6 +193,7 @@ mod tests {
     const FLOOR: u64 = 4_634_748;
 
     fn indexed(cursor: &mut ScanCursor, from: u64, to: u64) {
+        cursor.is_indexed = true;
         cursor.apply(Window { from, to, frontier: Frontier::Forward });
     }
 
@@ -305,6 +314,23 @@ mod tests {
     }
 
     #[test]
+    fn history_a_log_walk_covered_is_read_again_from_the_floor() {
+        let mut cursor = ScanCursor::default();
+        indexed(&mut cursor, FLOOR, 18_000_010);
+        let walked = ScanCursor { forward_to: Some(18_000_100), ..cursor };
+        cursor.take_frontiers(walked);
+        assert!(cursor.is_backfill_complete(FLOOR));
+        assert_eq!(cursor.history_from(FLOOR, 12), FLOOR, "logs name no native transfer");
+    }
+
+    #[test]
+    fn a_cursor_from_before_the_indexed_mark_decodes_as_unmarked() {
+        let stored = br#"{"version":1,"forwardTo":9,"backfillFrom":0,"nativeBalance":5,"nativeNonce":0,"settledThrough":0}"#;
+        let cursor = ScanCursor::decode(stored).expect("an older cursor still reads");
+        assert_eq!((cursor.forward_to, cursor.is_indexed), (Some(9), false));
+    }
+
+    #[test]
     fn a_cursor_round_trips_and_unreadable_formats_are_refused() {
         let cursor = ScanCursor {
             forward_to: Some(21_000_000),
@@ -312,6 +338,7 @@ mod tests {
             native_balance: Some(u128::MAX),
             native_nonce: Some(41),
             settled_through: 7,
+            is_indexed: true,
         };
         assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
         assert_eq!(ScanCursor::decode(b"not json"), None);

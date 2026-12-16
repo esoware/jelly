@@ -281,9 +281,29 @@ async fn the_search_for_a_parent_stops_at_its_page_budget() {
 }
 
 #[tokio::test]
-async fn a_transfer_whose_parent_is_never_listed_does_not_hold_up_the_rest_of_its_stream() {
-    let (unlisted, unlisted_row) = payout(&"b1".repeat(32), 85_304_900, 1_786_585_700_000);
-    let (listed, listed_row) = payout(&"b0".repeat(32), 85_304_800, 1_786_585_400_000);
+async fn a_transfer_whose_parent_is_listed_late_is_recorded_once_it_is() {
+    let (late, row) = payout(PAYOUT, 85_304_911, 1_786_585_800_000);
+    let fake = paid_by(&late, &row)
+        .on_matching(Route::NativeHistory, "only_from=true", history_page(&[], None))
+        .on_matching(
+            Route::NativeHistory,
+            "only_from=true",
+            history_page(&[late.row().as_str()], None),
+        );
+    let harness = watching_owner(&fake, TronConfig::default()).await;
+    let sink = FakeEventSink::new();
+    pass(&harness, &sink).await;
+    assert!(trx_records(&sink.drain(), PAYOUT).is_empty(), "nothing places the payout yet");
+
+    harness.clock.advance(Duration::from_secs(60));
+    pass(&harness, &sink).await;
+    assert_eq!(trx_records(&sink.drain(), PAYOUT).len(), 1, "the reread finds it");
+}
+
+#[tokio::test]
+async fn an_old_transfer_whose_parent_is_never_listed_does_not_hold_up_its_stream() {
+    let (unlisted, unlisted_row) = payout(&"b1".repeat(32), 85_302_500, 1_786_578_600_000);
+    let (listed, listed_row) = payout(&"b0".repeat(32), 85_302_400, 1_786_578_300_000);
     let fake = listed.findable(
         &paid_by(&unlisted, &unlisted_row)
             .always(
@@ -581,6 +601,8 @@ async fn the_internal_stream_is_read_on_news_and_on_a_slow_sweep_and_not_on_a_qu
     pass(&harness, &sink).await;
     assert_eq!(reads(&harness), 1, "the indexer may list it a few blocks late");
     harness.clock.advance(Duration::from_secs(60));
+    pass(&harness, &sink).await;
+    assert_eq!(reads(&harness), 1, "the first reread after the news");
     pass(&harness, &sink).await;
     assert_eq!(reads(&harness), 0, "the news has gone stale");
 

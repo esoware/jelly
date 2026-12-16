@@ -52,7 +52,9 @@ impl EvmParams {
     }
 }
 
-const INDEXER_LAG_SECS: u64 = 120;
+/// Routescan has listed a transfer more than two minutes late. A block counted as read before
+/// the service lists it is never asked for again, so this errs far on the long side.
+const INDEXER_LAG_SECS: u64 = 3_600;
 
 #[cfg(test)]
 mod tests {

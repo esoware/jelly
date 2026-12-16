@@ -61,7 +61,7 @@ pub(super) struct Sheet {
     pub(super) native: Option<u128>,
     /// In registry order.
     tokens: Vec<Option<u128>>,
-    nonce: Option<u64>,
+    pub(super) nonce: Option<u64>,
 }
 
 pub(super) async fn read_sheets(

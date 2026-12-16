@@ -52,9 +52,9 @@ mod balances {
         harness.sync().await.unwrap();
         assert_eq!(
             harness.node.documents(),
-            vec![2, 2 * ACCOUNTS_PER_OWNER, 2 * ACCOUNTS_PER_OWNER],
+            vec![2, 2 * ACCOUNTS_PER_OWNER, 2 * ACCOUNTS_PER_OWNER + 1],
             "the tip, a balance read for each owner and each of its token accounts, then one \
-             signature page for each"
+             signature page for each and the first block the node keeps"
         );
     }
 
@@ -796,9 +796,9 @@ mod walking {
         assert_eq!(harness.node.count(Method::GetTransaction), 3);
         assert_eq!(
             harness.node.documents(),
-            vec![2, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER, 1, 1, 1],
+            vec![2, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER + 1, 1, 1, 1],
             "the tip, the balances, one signature page for the owner and each of its token \
-             accounts, then one request per transaction"
+             accounts with the first block the node keeps, then one request per transaction"
         );
     }
 
@@ -855,6 +855,59 @@ mod walking {
     }
 }
 
+/// Measured on mainnet. The preferred public node keeps under three days of ledger, lists an
+/// older signature as if it never happened, and answers `null` for its transaction.
+mod pruned {
+    use std::time::Duration;
+
+    use super::*;
+
+    async fn pruned(transaction: Answer) -> Harness {
+        let harness = Harness::with(paged());
+        harness.node.quiet();
+        harness.node.seed_signatures(PEER, 6);
+        harness.node.prune(PEER, 0, transaction);
+        harness.watch(&[watched(9, PEER)]).await.expect("the address is watched");
+        harness
+    }
+
+    #[tokio::test]
+    async fn history_past_the_nodes_ledger_comes_from_an_archive() {
+        let harness = pruned(Answer::raw(TX_NATIVE_TRANSFER)).await;
+        let mut recorded = 0;
+        for _ in 0..10 {
+            let before = harness.node.archive_calls();
+            let progress = harness.sync().await.unwrap();
+            assert!(harness.node.archive_calls() - before <= 6, "one page read, five transactions");
+            recorded += harness.records().len();
+            if progress.is_complete() {
+                break;
+            }
+        }
+        assert_eq!(recorded, 6);
+
+        let asked = harness.node.archive_calls();
+        harness.sync().await.unwrap();
+        assert_eq!(harness.node.archive_calls(), asked, "a history read through needs no archive");
+    }
+
+    #[tokio::test]
+    async fn an_archive_that_does_not_answer_is_asked_again_later_and_costs_no_balance() {
+        let harness = pruned(Answer::Unreachable).await;
+        for _ in 0..3 {
+            let progress = harness.sync().await.unwrap();
+            assert_eq!(progress.synced_height, None, "older history is still unread");
+            assert_eq!(harness.balances().len(), ACCOUNTS_PER_OWNER);
+        }
+        assert_eq!(harness.node.archive_calls(), 1, "one refusal pauses the asking");
+
+        harness.node.prune(PEER, 0, Answer::raw(TX_NATIVE_TRANSFER));
+        harness.clock.advance(Duration::from_secs(60));
+        harness.sync().await.unwrap();
+        assert!(!harness.records().is_empty(), "the archive is asked again a minute later");
+    }
+}
+
 mod budget {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -898,6 +951,10 @@ mod budget {
 
         async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
             self.inner.batch(calls).await
+        }
+
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+            self.inner.archive(calls).await
         }
 
         async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
@@ -999,6 +1056,10 @@ mod budget {
                 self.release.notified().await;
             }
             self.inner.batch(calls).await
+        }
+
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+            self.inner.archive(calls).await
         }
 
         async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {

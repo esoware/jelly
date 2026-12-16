@@ -178,7 +178,7 @@ async fn an_unfinished_walk_stays_due_until_it_is_done() {
 
     harness.clock.advance(Duration::from_secs(61));
     pass(&harness, &sink).await;
-    assert_eq!(reads(&harness), [1, 0, 0]);
+    assert_eq!(reads(&harness), [1, 1, 1], "the walk goes on and the first rereads are due");
     assert_eq!(txids(&records(&sink.drain())), vec![txid(6), txid(5), txid(4)]);
 
     pass(&harness, &sink).await;
@@ -279,22 +279,42 @@ async fn a_restart_reads_every_address_once() {
 }
 
 #[tokio::test]
-async fn the_sweep_reads_a_quiet_address_once_its_interval_has_passed() {
+async fn a_quiet_address_is_read_at_growing_intervals_up_to_the_sweep() {
     let fake = quiet_history(&balances_only(TRX_OWNER));
     let harness = watching_owner(&fake, TronConfig::default()).await;
     let sink = FakeEventSink::new();
     pass(&harness, &sink).await;
     harness.fake.forget_calls();
 
-    harness.clock.advance(HISTORY_SWEEP.saturating_sub(Duration::from_secs(1)));
-    pass(&harness, &sink).await;
-    assert_eq!(reads(&harness), [0, 0, 0], "the sweep is not due yet");
+    for wait in [60, 120, 240, 480, 600, 600].map(Duration::from_secs) {
+        assert!(wait <= HISTORY_SWEEP);
+        harness.clock.advance(wait.saturating_sub(Duration::from_secs(1)));
+        pass(&harness, &sink).await;
+        assert_eq!(reads(&harness), [0, 0, 0], "not due before {wait:?}");
 
-    harness.clock.advance(Duration::from_secs(1));
+        harness.clock.advance(Duration::from_secs(1));
+        pass(&harness, &sink).await;
+        assert_eq!(reads(&harness), [1, 1, 1], "due after {wait:?}");
+    }
+}
+
+/// Modeled on keyless `TronGrid` sessions, which answer the first stream and refuse the rest.
+#[tokio::test]
+async fn a_stream_the_indexer_refused_is_read_again_within_a_minute() {
+    let fake = balances_only(TRX_OWNER)
+        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
+        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
+        .on(Route::TokenHistory, Answer::Status(429))
+        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
+    let harness = watching_owner(&fake, TronConfig::default()).await;
+    let sink = FakeEventSink::new();
+    for _ in 0..2u8 {
+        pass(&harness, &sink).await;
+        harness.clock.advance(Duration::from_secs(60));
+    }
+    harness.fake.forget_calls();
     pass(&harness, &sink).await;
-    assert_eq!(reads(&harness), [1, 1, 1], "the sweep reads every stream");
-    pass(&harness, &sink).await;
-    assert_eq!(reads(&harness), [0, 0, 0], "and then waits another interval");
+    assert_eq!(reads(&harness), [0, 1, 0], "only the refused stream is due");
 }
 
 #[tokio::test]
@@ -332,7 +352,7 @@ async fn a_change_the_indexer_reports_a_pass_late_is_read_again_and_then_left_al
 }
 
 #[tokio::test]
-async fn a_move_no_transfer_explains_is_read_only_for_a_short_window() {
+async fn a_move_no_transfer_explains_is_read_every_pass_only_for_a_short_window() {
     let fake = quiet_history(&balances_only(TRX_OWNER));
     let harness = watching_owner(&fake, TronConfig::default()).await;
     pass(&harness, &FakeEventSink::new()).await;
@@ -346,6 +366,7 @@ async fn a_move_no_transfer_explains_is_read_only_for_a_short_window() {
         harness.clock.advance(Duration::from_secs(12));
     }
     let mut expected = vec![[1, 1, 1]; 5];
-    expected.extend([[0, 0, 0]; 5]);
-    assert_eq!(seen, expected, "every pass for a minute and then no more");
+    expected.extend([[0, 0, 0]; 4]);
+    expected.push([1, 1, 1]);
+    assert_eq!(seen, expected, "every pass for a minute, then a reread a minute later");
 }

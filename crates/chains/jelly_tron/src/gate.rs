@@ -6,19 +6,31 @@ use jelly_core::{Amount, AssetId, Clock, Deadline, TxDirection, TxRecord};
 use crate::config::TRX;
 use crate::cursor::{Stream, StreamCursor};
 
-/// The indexer can list a transfer a few blocks after the balance shows it. A move still
-/// unexplained after this wasn't a transfer, such as staking.
+/// The indexer usually lists a transfer within a few blocks of the balance showing it. A move
+/// unexplained for longer may never be a transfer, such as staking, so the rereads take over.
 const NEWS_WINDOW: Duration = Duration::from_secs(60);
+
+/// The wait doubles from here up to the sweep.
+///
+/// A transfer listed after the news window shows up about as late as the indexer listed it. `TronGrid` rate limits keyless reads, so a failed one
+/// also waits this long.
+const FIRST_REREAD: Duration = Duration::from_secs(60);
 
 /// Catches what no balance showed, such as a payment in and out between two passes.
 const HISTORY_SWEEP: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, Copy)]
+struct Reread {
+    at: Deadline,
+    wait: Duration,
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
     balances: BTreeMap<AssetId, Amount>,
     unexplained: BTreeMap<AssetId, i128>,
     news_until: Option<Deadline>,
-    sweeps: HashMap<Stream, Deadline>,
+    rereads: HashMap<Stream, Reread>,
 }
 
 impl Gate {
@@ -59,13 +71,19 @@ impl Gate {
         is_news
             || !cursor.is_complete
             || cursor.resume.is_some()
-            || self.sweeps.get(&stream).is_none_or(|at| at.is_expired(clock))
+            || self.rereads.get(&stream).is_none_or(|reread| reread.at.is_expired(clock))
     }
 
     /// Call after every read, clean or not, so a transaction no endpoint can place isn't
     /// asked about every pass.
-    pub(crate) fn schedule_sweep(&mut self, stream: Stream, clock: &dyn Clock) {
-        self.sweeps.insert(stream, clock.deadline_in(HISTORY_SWEEP));
+    pub(crate) fn schedule_reread(&mut self, stream: Stream, is_read: bool, clock: &dyn Clock) {
+        let wait = match self.rereads.get(&stream) {
+            Some(last) if is_read && self.news_until.is_none() => {
+                (last.wait * 2).min(HISTORY_SWEEP)
+            }
+            _ => FIRST_REREAD,
+        };
+        self.rereads.insert(stream, Reread { at: clock.deadline_in(wait), wait });
     }
 
     /// A walk that reported nothing hasn't seen the news yet, even if the moves since cancel out.
@@ -135,7 +153,7 @@ mod tests {
         let mut gate = Gate::default();
         gate.observe(&trx_balance(sun), clock);
         for stream in Stream::ALL {
-            gate.schedule_sweep(stream, clock);
+            gate.schedule_reread(stream, true, clock);
         }
         gate
     }
@@ -172,10 +190,43 @@ mod tests {
             assert!(gate.is_due(stream, &complete_cursor(), &nothing, false, &clock), "{stream:?}");
         }
         clock.advance(NEWS_WINDOW);
+        gate.schedule_reread(Stream::Native, true, &clock);
         assert!(
             !gate.is_due(Stream::Native, &complete_cursor(), &nothing, false, &clock),
             "stale news"
         );
+    }
+
+    #[test]
+    fn rereads_back_off_to_the_sweep_and_start_over_on_news_or_a_failed_read() {
+        let clock = FakeClock::default();
+        let mut gate = quiet(5, &clock);
+        let is_due = |gate: &Gate| {
+            let nothing = Explained::default();
+            gate.is_due(Stream::Token, &complete_cursor(), &nothing, false, &clock)
+        };
+        let wait_out = |gate: &Gate, secs: u64| {
+            clock.advance(Duration::from_secs(secs - 1));
+            assert!(!is_due(gate), "not before {secs} seconds");
+            clock.advance(Duration::from_secs(1));
+            assert!(is_due(gate), "after {secs} seconds");
+        };
+        for secs in [60, 120, 240, 480, 600, 600] {
+            wait_out(&gate, secs);
+            gate.schedule_reread(Stream::Token, true, &clock);
+        }
+
+        wait_out(&gate, 600);
+        gate.schedule_reread(Stream::Token, false, &clock);
+        wait_out(&gate, 60);
+        gate.schedule_reread(Stream::Token, true, &clock);
+        wait_out(&gate, 120);
+
+        gate.observe(&trx_balance(7), &clock);
+        gate.schedule_reread(Stream::Token, true, &clock);
+        clock.advance(NEWS_WINDOW);
+        gate.observe(&trx_balance(7), &clock);
+        assert!(is_due(&gate), "the first reread comes as the news window closes");
     }
 
     #[test]

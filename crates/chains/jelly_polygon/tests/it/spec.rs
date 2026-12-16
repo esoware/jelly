@@ -22,7 +22,7 @@ fn the_params_carry_the_eip_155_chain_id_and_polygons_figures() {
     assert_eq!(PARAMS.token_standard, "ERC-20");
     assert_eq!(PARAMS.block_millis, 1_500);
     assert_eq!(PARAMS.confirmations_target, 16);
-    assert_eq!(PARAMS.indexer_lag_blocks(), 80);
+    assert_eq!(PARAMS.indexer_lag_blocks(), 2_400);
     assert_eq!(PARAMS.watch_floor, Duration::from_secs(6));
     const { assert!(PARAMS.has_native_transfer_logs, "Bor logs every native transfer") };
     const { assert!(!PARAMS.has_l1_data_fee, "every cost is gas") };

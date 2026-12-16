@@ -337,6 +337,10 @@ mod endpoints {
             self.serving(calls).batch(calls).await
         }
 
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+            self.serving(calls).archive(calls).await
+        }
+
         async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
             self.ahead.broadcast(call).await
         }

@@ -5,8 +5,11 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use jelly_core::{CoreError, CursorBytes, CursorScope, CursorStore, ReservationSlot, ScanStream};
+use jelly_core::{
+    Clock, CoreError, CursorBytes, CursorScope, CursorStore, Deadline, ReservationSlot, ScanStream,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -19,8 +22,11 @@ use crate::token::SolanaToken;
 const TARGET: &str = "jelly::solana::state";
 const SCAN_STREAM: ScanStream = ScanStream::SolanaSignatures;
 const SENDS_SLOT: ReservationSlot = ReservationSlot::SolanaSends;
-const SCAN_VERSION: u8 = 1;
+/// A version 1 cursor could call a history complete at the edge of a pruned node's ledger, so it's
+/// refused and the address walked again.
+const SCAN_VERSION: u8 = 2;
 const SENDS_VERSION: u8 = 1;
+const ARCHIVE_PAUSE: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AddressState {
@@ -89,6 +95,7 @@ pub(crate) struct States {
     /// Held from composing the send blob through writing it, so writes can't land out of order.
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
+    archive_paused_until: Mutex<Option<Deadline>>,
 }
 
 impl States {
@@ -98,7 +105,16 @@ impl States {
             addresses: Mutex::new(BTreeMap::new()),
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
+            archive_paused_until: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn can_ask_archive(&self, clock: &dyn Clock) -> bool {
+        self.archive_paused_until.lock().is_none_or(|until| until.is_expired(clock))
+    }
+
+    pub(crate) fn pause_archive(&self, clock: &dyn Clock) {
+        *self.archive_paused_until.lock() = Some(clock.deadline_in(ARCHIVE_PAUSE));
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), SolanaError> {
@@ -143,7 +159,8 @@ impl States {
                     tracing::warn!(
                         target: TARGET,
                         address_id,
-                        "the stored solana scan cursor is unreadable; this address is scanned again"
+                        "the stored solana scan cursor is outdated or unreadable; this address is \
+                         scanned again"
                     );
                 }
             }
@@ -571,7 +588,7 @@ mod tests {
     #[test]
     fn a_scan_blob_with_no_token_walks_still_reads() {
         let wire =
-            ScanWire::decode(br#"{"version":1,"scan":{"newest":"a","backfillComplete":true}}"#)
+            ScanWire::decode(br#"{"version":2,"scan":{"newest":"a","backfillComplete":true}}"#)
                 .expect("a sparse current blob");
         assert_eq!(wire.scan.newest.as_deref(), Some("a"));
         assert!(wire.tokens.is_empty());

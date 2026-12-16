@@ -13,6 +13,10 @@ use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::walk";
 
+/// The sender's history can list a transaction after its internal transfers are listed. Until
+/// this old, a transfer whose transaction is missing holds the frontier, so it's read again.
+const PARENT_LAG_MILLIS: i64 = 3_600_000;
+
 /// Swallows failures, since the `/v1` routes have one host, which may be down or out of budget.
 pub(crate) async fn run(
     inputs: &PassInputs<'_>,
@@ -43,7 +47,7 @@ pub(crate) async fn run(
             break;
         }
         let walked = walk.stream(stream, cursor).await;
-        gate.schedule_sweep(stream, inputs.clock);
+        gate.schedule_reread(stream, walked.is_ok(), inputs.clock);
         if let Err(error) = walked {
             tracing::warn!(
                 target: TARGET,
@@ -249,6 +253,9 @@ impl AddressWalk<'_> {
                 %txid,
                 "the sender's history does not list the transaction behind an internal transfer"
             );
+            if self.tip.timestamp_millis.saturating_sub(timestamp_millis) < PARENT_LAG_MILLIS {
+                self.unplaced_txids.insert(txid.to_owned());
+            }
             return Ok(());
         };
         self.whole_txids.insert(txid.to_owned());

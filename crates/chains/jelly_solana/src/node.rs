@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -6,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{EndpointLabel, FailureKind};
 use jelly_net::{HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest, NetError, Pool};
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::{RawValue, to_raw_value};
@@ -95,6 +97,10 @@ pub trait SolanaNode: Send + Sync + fmt::Debug {
 
     async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError>;
 
+    /// Keeps call order, and only a node whose ledger reaches back to slot zero answers. Any
+    /// other node reads an old transaction as one that doesn't exist.
+    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError>;
+
     async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError>;
 }
 
@@ -102,6 +108,8 @@ pub(crate) struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
     next_id: AtomicU64,
     is_batching: AtomicBool,
+    /// The first slot each endpoint asked for an archive read still has.
+    first_slots: Arc<Mutex<HashMap<EndpointLabel, u64>>>,
 }
 
 impl fmt::Debug for PooledNode {
@@ -123,7 +131,12 @@ impl PooledNode {
         if pool.endpoints().is_empty() {
             return Err(SolanaError::Net(NetError::NoEndpoints { chain }));
         }
-        Ok(Self { pool, next_id: AtomicU64::new(1), is_batching: AtomicBool::new(true) })
+        Ok(Self {
+            pool,
+            next_id: AtomicU64::new(1),
+            is_batching: AtomicBool::new(true),
+            first_slots: Arc::default(),
+        })
     }
 
     fn next_id(&self) -> u64 {
@@ -218,6 +231,48 @@ impl SolanaNode for PooledNode {
             }
             Err(error) => Err(error),
         }
+    }
+
+    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        let method = calls.first().expect("an archive read carries at least one call").method();
+        let first_block = self.document(&RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]))?;
+        let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
+        let batch = (items.len() > 1 && self.is_batching.load(Ordering::SeqCst))
+            .then(|| JsonRpcBatch::new(&items));
+        self.pool
+            .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
+                let (first_block, items, batch) =
+                    (first_block.clone(), items.clone(), batch.clone());
+                let first_slots = Arc::clone(&self.first_slots);
+                async move {
+                    let label = endpoint.label().clone();
+                    let known = first_slots.lock().get(&label).copied();
+                    let first_slot = if let Some(first_slot) = known {
+                        first_slot
+                    } else {
+                        let first_slot = endpoint.rpc(&first_block, REQUEST_TIMEOUT).await?;
+                        first_slots.lock().insert(label.clone(), first_slot);
+                        first_slot
+                    };
+                    if first_slot > 0 {
+                        return Err(
+                            SolanaError::PrunedLedger { endpoint: label, first_slot }.into()
+                        );
+                    }
+                    let results = if let Some(batch) = batch {
+                        endpoint.rpc_batch(&batch, REQUEST_TIMEOUT).await?
+                    } else {
+                        let mut results = Vec::with_capacity(items.len());
+                        for item in &items {
+                            results.push(endpoint.rpc(item, REQUEST_TIMEOUT).await?);
+                        }
+                        results
+                    };
+                    Ok(Answered::new(label, results))
+                }
+            })
+            .await
+            .map_err(|error| SolanaError::from_net(method, error))
     }
 
     async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {

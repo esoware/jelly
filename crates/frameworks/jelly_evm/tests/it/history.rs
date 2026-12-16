@@ -24,6 +24,9 @@ use crate::common::{
     sheet, sheet_index, sheets_on, watched,
 };
 
+/// How long the adapter waits for a row before it records an unexplained coin change.
+const DELTA_DELAY: Duration = Duration::from_secs(600);
+
 #[test]
 fn a_history_service_with_no_key_is_refused_at_construction() {
     let pool = http_pool(ChainId::Ethereum, &["https://api.example/v2/api"]);
@@ -126,7 +129,8 @@ async fn a_truncated_indexed_read_resumes_where_its_shortest_list_stopped() {
     history.truncate();
     let harness = Harness::new(Setup::with_history(history));
     harness.watch_owner().await.unwrap();
-    harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
+    let past_the_lag = TIP + ETHEREUM.indexer_lag_blocks();
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(past_the_lag))));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
 
     harness.sync().await.unwrap();
@@ -530,9 +534,12 @@ async fn a_change_only_an_internal_call_explains_gets_no_delta_and_an_unexplaine
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6_800_000_000_000_000_000))));
     harness.sync().await.unwrap();
     assert!(harness.records().is_empty(), "the service may still report it");
+    harness.clock.advance(DELTA_DELAY.saturating_sub(Duration::from_secs(1)));
+    harness.sync().await.unwrap();
+    harness.sync().await.unwrap();
+    assert!(harness.records().is_empty(), "not on a read and not on a pass between reads");
 
-    let caught_up = TIP + ETHEREUM.indexer_lag_blocks();
-    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(caught_up))));
+    harness.clock.advance(Duration::from_secs(1));
     harness.sync().await.unwrap();
     let guessed = harness.records();
     assert_eq!(guessed.len(), 1, "{guessed:?}");
@@ -592,23 +599,26 @@ async fn a_nonce_change_is_read_even_when_no_balance_moved() {
 }
 
 #[tokio::test]
-async fn the_sweep_reads_a_quiet_address_once_its_interval_has_passed() {
+async fn a_quiet_address_is_read_at_growing_intervals_up_to_the_sweep() {
     let sweep = EvmConfig::default().history_sweep;
     let (harness, history) = quiet_indexer(5 * ETH).await;
     harness.sync().await.unwrap();
-    let first = history.reads().len();
 
-    harness.clock.advance(sweep.saturating_sub(Duration::from_secs(1)));
-    harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), first, "the sweep is not due yet");
+    for wait in [60, 120, 240, 480, 600, 600].map(Duration::from_secs) {
+        assert!(wait <= sweep);
+        let before = history.reads().len();
+        harness.clock.advance(wait.saturating_sub(Duration::from_secs(1)));
+        harness.sync().await.unwrap();
+        assert_eq!(history.reads().len(), before, "not due before {wait:?}");
 
-    harness.clock.advance(Duration::from_secs(1));
-    harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), first + 2, "the sweep reads it");
+        harness.clock.advance(Duration::from_secs(1));
+        harness.sync().await.unwrap();
+        assert_eq!(history.reads().len(), before + 2, "due after {wait:?}");
+    }
     assert_eq!(
         history.reads().last().map(|read| read.1),
         Some(TIP - ETHEREUM.indexer_lag_blocks() - ETHEREUM.rescan_overlap_blocks()),
-        "from the frontier, so nothing the sweep waited on is skipped"
+        "from the frontier, so nothing a wait skipped is missed"
     );
 }
 
@@ -651,7 +661,7 @@ async fn a_change_made_while_the_wallet_was_closed_is_news_after_a_restart() {
 }
 
 #[tokio::test]
-async fn a_change_the_service_reports_a_pass_late_is_read_again_and_then_left_alone() {
+async fn a_change_is_read_every_pass_for_two_minutes_and_then_left_to_the_rereads() {
     let (harness, history) = quiet_indexer(5 * ETH).await;
     harness.sync().await.unwrap();
     harness.drain();
@@ -668,9 +678,104 @@ async fn a_change_the_service_reports_a_pass_late_is_read_again_and_then_left_al
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0].detection, TxDetection::Full);
 
+    harness.clock.advance(Duration::from_secs(119));
     harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), before + 2, "reported news is not read again");
-    assert!(harness.records().is_empty());
+    assert_eq!(history.reads().len(), before + 4, "another change may still be unlisted");
+    harness.clock.advance(Duration::from_secs(1));
+    harness.sync().await.unwrap();
+    assert_eq!(history.reads().len(), before + 4, "the window has closed");
+}
+
+#[tokio::test]
+async fn a_payment_listed_half_an_hour_late_is_still_recorded() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    harness.sync().await.unwrap();
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH))));
+    for minute in 1..=30u64 {
+        let tip = TIP + minute * 5;
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+        harness.sync().await.unwrap();
+        harness.clock.advance(Duration::from_secs(60));
+    }
+    harness.drain();
+
+    history.serve(&payment_in(TIP + 1), &fixture("etherscan.json", "empty"));
+    harness.clock.advance(EvmConfig::default().history_sweep);
+    harness.sync().await.unwrap();
+    let (_, start) = *history.reads().last().expect("the sweep read the service");
+    assert!(start <= TIP + 1, "the read started at {start}, above the payment");
+    assert_eq!(harness.records().len(), 1);
+}
+
+#[tokio::test]
+async fn a_row_that_explained_one_change_does_not_explain_the_next() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    harness.sync().await.unwrap();
+    history.serve(&payment_in(TIP), &fixture("etherscan.json", "empty"));
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH))));
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(8 * ETH))));
+    harness.sync().await.unwrap();
+    harness.clock.advance(DELTA_DELAY);
+    harness.sync().await.unwrap();
+    let deltas: Vec<_> = harness
+        .records()
+        .into_iter()
+        .filter(|record| record.detection == TxDetection::BalanceDelta)
+        .collect();
+    assert_eq!(deltas.len(), 1, "{deltas:?}");
+    assert_eq!(deltas[0].amount.base_units(), 2 * ETH);
+}
+
+fn usdc_payments(rows: &[(u64, u8, u64)]) -> String {
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|&(block, hash, units)| {
+            token_row(
+                block,
+                B256::repeat_byte(hash),
+                TokenId::UsdcErc20.contract(),
+                &units.to_string(),
+            )
+        })
+        .collect();
+    serde_json::json!({"status": "1", "message": "OK", "result": rows}).to_string()
+}
+
+/// Modeled on mainnet payments, the second of which the wallet left out of its history.
+#[tokio::test]
+async fn a_payment_the_service_lists_late_does_not_hide_the_one_after_it() {
+    let empty = fixture("etherscan.json", "empty");
+    let (harness, history) = quiet_indexer(0).await;
+    let show = |block: u64, usdc: u128| {
+        let mut balances = sheet(0);
+        balances[sheet_index(ETHEREUM, TokenId::UsdcErc20)] = Some(usdc);
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(block))));
+        harness.node.always(Method::Call, Answer::ok(&aggregate(&balances)));
+    };
+    show(TIP, 90_424_400);
+    harness.sync().await.unwrap();
+
+    show(TIP + 1, 91_117_967);
+    harness.sync().await.unwrap();
+    harness.clock.advance(Duration::from_secs(196));
+    harness.drain();
+
+    show(TIP + 17, 294_788_727);
+    let late = (TIP + 1, 0x09, 693_567);
+    history.serve(&empty, &usdc_payments(&[late]));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.records().len(), 1, "only the late payment is listed");
+
+    history.serve(&empty, &usdc_payments(&[late, (TIP + 17, 0xce, 203_670_760)]));
+    harness.clock.advance(Duration::from_secs(12));
+    harness.sync().await.unwrap();
+    assert!(
+        harness.records().iter().any(|record| record.amount.base_units() == 203_670_760),
+        "the next pass reads the service again"
+    );
 }
 
 #[tokio::test]
@@ -750,8 +855,7 @@ async fn a_token_transfer_the_owner_sent_carries_its_fee_and_explains_the_coin_i
 
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH - fee_wei))));
     harness.sync().await.unwrap();
-    let caught_up = TIP + ETHEREUM.indexer_lag_blocks();
-    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(caught_up))));
+    harness.clock.advance(DELTA_DELAY);
     harness.sync().await.unwrap();
     let records = harness.records();
     assert!(

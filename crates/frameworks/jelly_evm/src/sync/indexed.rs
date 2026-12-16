@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
 use alloy::primitives::B256;
-use jelly_core::{AssetId, Clock, Deadline, TxRecord, WalletEvent};
+use jelly_core::{AssetId, Clock, Deadline, TxId, TxRecord, WalletEvent};
 
 use super::balances::{Explained, Sheet};
 use super::{PassInputs, TARGET};
@@ -12,16 +13,55 @@ use crate::history::{HistoryApi, HistoryPage, HistoryRow, InternalRow, NativeRow
 use crate::record;
 use crate::watched::Watched;
 
+/// Every pass reads the service for this long after a change, however many rows come back. A row
+/// listed late belongs to an earlier change and says nothing about this one.
+const NEWS_WINDOW: Duration = Duration::from_secs(120);
+
+/// The wait doubles from here up to the sweep, so a transfer listed after the news window shows up
+/// about as late as the service listed it.
+const FIRST_REREAD: Duration = Duration::from_secs(60);
+
+/// A coin change no row explains by then becomes a balance delta. Sooner, a transfer listed late
+/// would be recorded twice.
+const DELTA_DELAY: Duration = Duration::from_secs(600);
+
 #[derive(Debug, Default)]
 pub(super) struct Indexing {
     sheet: Sheet,
-    sweep_at: Option<Deadline>,
-    news_at: Option<u64>,
+    news_until: Option<Deadline>,
+    delta_at: Option<Deadline>,
+    reread_at: Option<Deadline>,
+    reread_wait: Duration,
+    /// Native rows an earlier judgment already counted.
+    judged_txids: HashSet<TxId>,
 }
 
 impl Indexing {
+    fn hear_news(&mut self, clock: &dyn Clock) {
+        self.news_until = Some(clock.deadline_in(NEWS_WINDOW));
+        self.delta_at = Some(clock.deadline_in(DELTA_DELAY));
+    }
+
+    fn has_news(&self, clock: &dyn Clock) -> bool {
+        self.news_until.is_some_and(|until| !until.is_expired(clock))
+    }
+
     fn is_due(&self, clock: &dyn Clock) -> bool {
-        self.news_at.is_some() || self.sweep_at.is_none_or(|at| at.is_expired(clock))
+        self.has_news(clock) || self.reread_at.is_none_or(|at| at.is_expired(clock))
+    }
+
+    fn is_deferring(&self, clock: &dyn Clock) -> bool {
+        self.delta_at.is_some_and(|at| !at.is_expired(clock))
+    }
+
+    fn schedule_reread(&mut self, sweep: Duration, clock: &dyn Clock) {
+        self.reread_wait = if self.has_news(clock) {
+            FIRST_REREAD
+        } else {
+            (self.reread_wait * 2).max(FIRST_REREAD)
+        }
+        .min(sweep);
+        self.reread_at = Some(clock.deadline_in(self.reread_wait));
     }
 }
 
@@ -38,8 +78,8 @@ enum IndexedReadState {
     StoppedJudging,
 }
 
-/// An address with unreported news or a truncated or skipped read is deferred, because the service
-/// may still report the transfer behind its change.
+/// An address with a recent change or a truncated or skipped read is deferred, because the service
+/// may still report the transfer behind it.
 ///
 /// The first failure stops the reads, because the next address would ask the same service.
 pub(super) async fn indexed_history(
@@ -71,9 +111,12 @@ pub(super) async fn indexed_history(
         let state = indexing_by_address.entry(address_id).or_default();
         state.sheet = sheet.clone();
         if has_news {
-            state.news_at = Some(tip);
+            state.hear_news(inputs.clock);
         }
         if !state.is_due(inputs.clock) {
+            if state.is_deferring(inputs.clock) {
+                outcome.explanations.insert(address_id, Explained::Deferred);
+            }
             continue;
         }
         match read_state {
@@ -123,34 +166,38 @@ pub(super) async fn indexed_history(
             }
         };
 
-        let has_native = records.iter().any(|record| matches!(record.asset, AssetId::Native(_)));
+        let native_txids: HashSet<TxId> = records
+            .iter()
+            .filter(|record| matches!(record.asset, AssetId::Native(_)))
+            .map(|record| record.txid.clone())
+            .collect();
         for record in records {
             inputs.events.emit(WalletEvent::TxDetected(record)).await;
         }
 
-        let before = cursor.forward_to;
         let covered = covered_to(&native, start, indexed)
             .min(covered_to(&internal, start, indexed))
             .min(covered_to(&tokens, start, indexed));
         cursor.apply(Window { from: start, to: covered, frontier: Frontier::Forward });
+        cursor.is_indexed = true;
         cursors.insert(address_id, cursor);
 
         let is_truncated =
             native.is_truncated() || internal.is_truncated() || tokens.is_truncated();
         if is_truncated {
-            state.sweep_at = None;
+            state.reread_at = None;
         } else {
-            state.sweep_at = Some(inputs.clock.deadline_in(inputs.config.history_sweep));
-            let highest =
-                native.highest_block().max(internal.highest_block()).max(tokens.highest_block());
-            let has_new_rows = highest.is_some_and(|block| before.is_none_or(|done| block > done));
-            if has_new_rows || state.news_at.is_some_and(|at| covered >= at) {
-                state.news_at = None;
-            }
+            state.schedule_reread(inputs.config.history_sweep, inputs.clock);
         }
-        if has_native {
+        let has_coin_change = cursor.native_balance.is_some()
+            && sheet.native.is_some()
+            && sheet.nonce.is_some()
+            && (cursor.native_balance, cursor.native_nonce) != (sheet.native, sheet.nonce);
+        if has_coin_change && !native_txids.is_subset(&state.judged_txids) {
+            state.judged_txids = native_txids;
+            state.delta_at = None;
             outcome.explanations.insert(address_id, Explained::Wholly);
-        } else if is_truncated || state.news_at.is_some() {
+        } else if is_truncated || state.is_deferring(inputs.clock) {
             outcome.explanations.insert(address_id, Explained::Deferred);
         }
     }
@@ -191,15 +238,16 @@ async fn records_of(
     Ok(records)
 }
 
+/// A row proves nothing about the blocks before it, which the service may still fill in.
+///
 /// The service answers oldest first. A truncated read stops a block below its highest
 /// row, because that block may be only partly returned and a duplicate row is cheaper
 /// than a hole.
 fn covered_to<T: HistoryRow>(page: &HistoryPage<T>, start: u64, indexed: u64) -> u64 {
-    let highest = page.highest_block();
     if page.is_truncated() {
-        return highest.map_or(start, |block| block.saturating_sub(1).max(start));
+        return page.highest_block().map_or(start, |block| block.saturating_sub(1).max(start));
     }
-    highest.map_or(indexed, |block| block.max(indexed)).max(start)
+    indexed.max(start)
 }
 
 #[cfg(test)]
@@ -225,7 +273,7 @@ mod tests {
             is_failed: false,
         };
         let reaching = HistoryPage::complete(vec![row.clone()]);
-        assert_eq!(covered_to(&reaching, 10, 90), 97, "a row proves the service got that far");
+        assert_eq!(covered_to(&reaching, 10, 90), 90, "a later row may still join it below");
 
         let truncated = HistoryPage::truncated(vec![row]);
         assert_eq!(covered_to(&truncated, 10, 90), 96, "a truncated read stops below its last row");
