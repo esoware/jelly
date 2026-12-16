@@ -1,0 +1,76 @@
+@font-face {
+    font-family: "Clarity City";
+    src: url("@jelly/branding/fonts/clarity-city.woff2");
+    font-weight: 400 600;
+    font-display: swap;
+}
+
+@layer base {
+    :root {
+        color-scheme: dark light;
+        scroll-behavior: smooth;
+        scrollbar-gutter: stable;
+        scroll-padding-top: --spacing(20);
+    }
+
+    body {
+        background-color: var(--color-canvas);
+        color: var(--color-fg);
+        font-size: var(--text-body);
+        line-height: var(--text-body--line-height);
+        font-synthesis: none;
+        -webkit-font-smoothing: antialiased;
+        overflow-x: clip;
+    }
+
+    #root {
+        display: flex;
+        min-height: 100dvh;
+        flex-direction: column;
+    }
+
+    :focus-visible {
+        outline: 2px solid var(--color-accent-text);
+        outline-offset: 3px;
+    }
+
+    ::selection {
+        background-color: --alpha(var(--color-accent) / 35%);
+    }
+
+    ::-webkit-scrollbar {
+        width: --spacing(2.5);
+    }
+
+    ::-webkit-scrollbar-thumb {
+        border: 2px solid transparent;
+        border-radius: calc(infinity * 1px);
+        background-color: --alpha(var(--color-fg) / 20%);
+        background-clip: padding-box;
+    }
+
+    ::-webkit-scrollbar-thumb:hover {
+        background-color: var(--color-accent);
+    }
+
+    ::-webkit-scrollbar-button {
+        display: none;
+    }
+
+    ::-webkit-scrollbar-track {
+        background-color: transparent;
+    }
+
+    @supports not selector(::-webkit-scrollbar) {
+        :root {
+            scrollbar-width: thin;
+            scrollbar-color: --alpha(var(--color-fg) / 20%) transparent;
+        }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        :root {
+            scroll-behavior: auto;
+        }
+    }
+}

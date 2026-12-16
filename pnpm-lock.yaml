@@ -164,6 +164,12 @@ settings:
 
 catalogs:
   default:
+    '@tailwindcss/vite':
+      specifier: 4.3.5
+      version: 4.3.5
+    '@tanstack/react-router':
+      specifier: 1.170.46
+      version: 1.170.46
     '@types/node':
       specifier: 26.6.11
       version: 26.6.11
@@ -173,12 +179,21 @@ catalogs:
     '@types/react-dom':
       specifier: 19.3.0
       version: 19.3.0
+    '@vitejs/plugin-react':
+      specifier: 6.3.0
+      version: 6.3.0
+    oxc-transform-react:
+      specifier: 0.156.0
+      version: 0.156.0
     react:
       specifier: 19.3.1
       version: 19.3.1
     react-dom:
       specifier: 19.3.1
       version: 19.3.1
+    tailwindcss:
+      specifier: 4.3.5
+      version: 4.3.5
     typescript:
       specifier: 7.0.2
       version: 7.0.2
@@ -221,7 +236,7 @@ importers:
         specifier: 5.108.4
         version: 5.108.4(@types/react@19.3.3)(react@19.3.1)
       '@tanstack/react-router':
-        specifier: 1.170.46
+        specifier: 'catalog:'
         version: 1.170.46(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@tanstack/react-virtual':
         specifier: 3.14.31
@@ -251,11 +266,11 @@ importers:
         specifier: 3.7.2
         version: 3.7.2
       tailwindcss:
-        specifier: 4.3.5
+        specifier: 'catalog:'
         version: 4.3.5
     devDependencies:
       '@tailwindcss/vite':
-        specifier: 4.3.5
+        specifier: 'catalog:'
         version: 4.3.5(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(jiti@2.7.0)(typescript@7.0.2)(yaml@2.9.1))
       '@tauri-apps/cli':
         specifier: 2.13.0
@@ -270,10 +285,59 @@ importers:
         specifier: 'catalog:'
         version: 19.3.0(@types/react@19.3.3)
       '@vitejs/plugin-react':
-        specifier: 6.3.0
+        specifier: 'catalog:'
         version: 6.3.0(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(jiti@2.7.0)(typescript@7.0.2)(yaml@2.9.1))(oxc-transform-react@0.156.0)
       oxc-transform-react:
-        specifier: 0.156.0
+        specifier: 'catalog:'
+        version: 0.156.0
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vite:
+        specifier: 'catalog:'
+        version: '@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(jiti@2.7.0)(typescript@7.0.2)(yaml@2.9.1)'
+      vite-plus:
+        specifier: 'catalog:'
+        version: 1.8.0(@types/node@26.6.11)(@vitest/ui@5.1.1)(jiti@2.7.0)(typescript@7.0.2)(yaml@2.9.1)
+
+  apps/web:
+    dependencies:
+      '@jelly/branding':
+        specifier: workspace:*
+        version: link:../../packages/branding
+      '@jelly/icons':
+        specifier: workspace:*
+        version: link:../../packages/icons
+      '@tanstack/react-router':
+        specifier: 'catalog:'
+        version: 1.170.46(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      react:
+        specifier: 'catalog:'
+        version: 19.3.1
+      react-dom:
+        specifier: 'catalog:'
+        version: 19.3.1(react@19.3.1)
+      tailwindcss:
+        specifier: 'catalog:'
+        version: 4.3.5
+    devDependencies:
+      '@tailwindcss/vite':
+        specifier: 'catalog:'
+        version: 4.3.5(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(jiti@2.7.0)(typescript@7.0.2)(yaml@2.9.1))
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.11
+      '@types/react':
+        specifier: 'catalog:'
+        version: 19.3.3
+      '@types/react-dom':
+        specifier: 'catalog:'
+        version: 19.3.0(@types/react@19.3.3)
+      '@vitejs/plugin-react':
+        specifier: 'catalog:'
+        version: 6.3.0(@voidzero-dev/vite-plus-core@8.3.8001(@types/node@26.6.11)(jiti@2.7.0)(typescript@7.0.2)(yaml@2.9.1))(oxc-transform-react@0.156.0)
+      oxc-transform-react:
+        specifier: 'catalog:'
         version: 0.156.0
       typescript:
         specifier: 'catalog:'

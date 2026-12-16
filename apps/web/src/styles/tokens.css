@@ -1,0 +1,67 @@
+@theme static {
+    --*: initial;
+
+    --color-canvas: light-dark(oklch(98.6% 0.01 354), oklch(16.2% 0.02 354));
+    --color-surface: light-dark(oklch(95.6% 0.026 354), oklch(21.2% 0.03 354));
+    --color-hover: light-dark(oklch(92.8% 0.042 354), oklch(26% 0.04 354));
+    --color-active: light-dark(oklch(88.8% 0.07 354), oklch(32% 0.056 355));
+    --color-edge: light-dark(oklch(90.4% 0.042 354), oklch(29% 0.04 354));
+
+    --color-fg: light-dark(oklch(27% 0.05 358), oklch(96.8% 0.008 355));
+    --color-fg-muted: light-dark(oklch(47% 0.05 358), oklch(78% 0.026 355));
+    --color-fg-faint: light-dark(oklch(58% 0.05 358), oklch(62% 0.03 355));
+
+    --color-accent: oklch(68.5% 0.213 358);
+    --color-accent-hover: oklch(73% 0.185 357);
+    --color-accent-fg: oklch(100% 0 0);
+    --color-accent-ink: oklch(27% 0.05 358);
+    --color-accent-text: light-dark(oklch(59% 0.215 0), oklch(76% 0.15 355));
+
+    --font-sans: "Clarity City", system-ui, sans-serif;
+    --default-font-family: var(--font-sans);
+
+    --font-weight-medium: 500;
+    --font-weight-semibold: 600;
+
+    --text-caption: 0.8125rem;
+    --text-caption--line-height: 1.125rem;
+    --text-body: 0.9375rem;
+    --text-body--line-height: 1.4375rem;
+    --text-lead: 1.0625rem;
+    --text-lead--line-height: 1.625rem;
+    --text-title: 1.1875rem;
+    --text-title--line-height: 1.5rem;
+    --text-title--letter-spacing: -0.012em;
+    --text-title--font-weight: var(--font-weight-medium);
+    --text-headline: 1.625rem;
+    --text-headline--line-height: 2rem;
+    --text-headline--letter-spacing: -0.02em;
+    --text-headline--font-weight: var(--font-weight-medium);
+    --text-display: clamp(1.875rem, 1.5rem + 1.5vw, 2.625rem);
+    --text-display--line-height: 1.12;
+    --text-display--letter-spacing: -0.028em;
+    --text-display--font-weight: var(--font-weight-medium);
+
+    --spacing: 0.25rem;
+    --breakpoint-sm: 40rem;
+    --breakpoint-md: 52rem;
+
+    --radius-lg: 0.875rem;
+    --radius-xl: 1.125rem;
+
+    --container-prose: 30rem;
+    --container-narrow: 40rem;
+    --container-page: 72rem;
+
+    --blur-md: 16px;
+
+    --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
+    --ease-enter: cubic-bezier(0.19, 1, 0.22, 1);
+
+    --transition-duration-fast: 150ms;
+    --transition-duration-base: 300ms;
+    --transition-duration-slow: 900ms;
+
+    --default-transition-duration: var(--transition-duration-fast);
+    --default-transition-timing-function: var(--ease-standard);
+}

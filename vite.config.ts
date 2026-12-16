@@ -16,6 +16,12 @@ export default defineConfig({
             stylesheet: "apps/wallet/src/styles/index.css",
             functions: ["appendClassName"],
         },
+        overrides: [
+            {
+                files: ["apps/web/**"],
+                options: { sortTailwindcss: { stylesheet: "apps/web/src/styles/index.css" } },
+            },
+        ],
         ignorePatterns: ["**/*.gen.ts", "**/*.gen.tsx", "**/*.toml"],
     },
     lint: {
@@ -208,12 +214,27 @@ export default defineConfig({
         },
         overrides: [
             {
-                files: ["**/*.config.ts", "apps/wallet/notices.ts", "packages/icons/generate.ts"],
+                files: [
+                    "**/*.config.ts",
+                    "apps/wallet/notices.ts",
+                    "apps/web/src/prerender.tsx",
+                    "packages/icons/generate.ts",
+                ],
                 env: { node: true },
                 rules: {
                     "import/no-default-export": "off",
                     "import/no-nodejs-modules": "off",
                     "unicorn/import-style": "off",
+                },
+            },
+            {
+                files: ["apps/web/**"],
+                rules: {
+                    "better-tailwindcss/enforce-canonical-classes": [
+                        "error",
+                        { cwd: "apps/web", entryPoint: "src/styles/index.css" },
+                    ],
+                    "eslint/no-restricted-globals": "off",
                 },
             },
             {
