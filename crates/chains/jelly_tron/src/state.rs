@@ -333,7 +333,7 @@ mod tests {
         let (states, store) = states();
         states.load(&[7]).await.expect("a first load");
         let mut native = StreamCursor::default();
-        native.advance_forward("aa", Some(9));
+        native.advance_forward("aa", Some(9), 1_786_585_806_000);
         states.set_cursor(7, Stream::Native, native.clone());
         let mut token = StreamCursor::default();
         token.advance_backfill(Some("Fp1"), 1);
@@ -507,7 +507,7 @@ mod tests {
         states.track(Tracked { is_sent: true, ..tracked("one", 7) });
         states.persist_sends(7).await.expect("the send is recorded");
         let mut native = StreamCursor::default();
-        native.advance_forward("aa", Some(9));
+        native.advance_forward("aa", Some(9), 1_786_585_806_000);
         states.set_cursor(7, Stream::Native, native.clone());
         states.persist_scan(7).await.expect("progress is recorded");
 

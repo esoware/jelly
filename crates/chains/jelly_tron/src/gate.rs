@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use jelly_core::{Amount, AssetId, Clock, Deadline, TxDirection, TxRecord};
+use jelly_core::{Amount, AssetId, Backoff, Clock, Deadline, TxDirection, TxRecord};
 
 use crate::config::TRX;
 use crate::cursor::{Stream, StreamCursor};
@@ -13,16 +13,17 @@ const NEWS_WINDOW: Duration = Duration::from_secs(60);
 /// The wait doubles from here up to the sweep.
 ///
 /// A transfer listed after the news window shows up about as late as the indexer listed it.
-/// `TronGrid` rate limits keyless reads, so a failed one also waits this long.
+/// `TronGrid` rate limits keyless reads, so a refused one is asked again this soon, and less
+/// often while the refusals go on.
 const FIRST_REREAD: Duration = Duration::from_secs(60);
 
 /// Catches what no balance showed, such as a payment in and out between two passes.
 const HISTORY_SWEEP: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Reread {
-    at: Deadline,
-    wait: Duration,
+    backoff: Backoff,
+    has_failed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -31,6 +32,41 @@ pub(crate) struct Gate {
     unexplained: BTreeMap<AssetId, i128>,
     news_until: Option<Deadline>,
     rereads: HashMap<Stream, Reread>,
+    pub(crate) reported: HashMap<Stream, Reported>,
+}
+
+/// Forward rows a stream reported placed, which a walk skips when it reads them again.
+///
+/// They hold only while the stored cursor is the one written after them. The engine refuses or
+/// forgets a cursor when it drops the rows before it, and those rows must be reported again.
+#[derive(Debug, Default)]
+pub(crate) struct Reported {
+    written: Option<StreamCursor>,
+    timestamps_by_txid: HashMap<String, i64>,
+}
+
+impl Reported {
+    pub(crate) fn contains(&self, txid: &str) -> bool {
+        self.timestamps_by_txid.contains_key(txid)
+    }
+
+    pub(crate) fn forget_unless_stored(&mut self, stored: &StreamCursor) {
+        if self.written.as_ref() != Some(stored) {
+            self.timestamps_by_txid.clear();
+        }
+    }
+
+    /// A write the same as the last one can't tell which of the two the store kept.
+    pub(crate) fn add(&mut self, written: StreamCursor, fresh: HashMap<String, i64>) {
+        if self.written.as_ref() == Some(&written) {
+            return;
+        }
+        self.timestamps_by_txid.extend(fresh);
+        if let Some(frontier_millis) = written.newest_millis {
+            self.timestamps_by_txid.retain(|_, millis| *millis >= frontier_millis);
+        }
+        self.written = Some(written);
+    }
 }
 
 impl Gate {
@@ -52,6 +88,10 @@ impl Gate {
         }
     }
 
+    fn has_news(&self, clock: &dyn Clock) -> bool {
+        self.news_until.is_some_and(|until| !until.is_expired(clock))
+    }
+
     pub(crate) fn is_due(
         &self,
         stream: Stream,
@@ -60,7 +100,7 @@ impl Gate {
         has_own_send: bool,
         clock: &dyn Clock,
     ) -> bool {
-        let has_news = self.news_until.is_some_and(|until| !until.is_expired(clock));
+        let has_news = self.has_news(clock);
         let is_news = match stream {
             Stream::Native | Stream::Token => has_news || has_own_send,
             Stream::Internal => {
@@ -71,19 +111,19 @@ impl Gate {
         is_news
             || !cursor.is_complete
             || cursor.resume.is_some()
-            || self.rereads.get(&stream).is_none_or(|reread| reread.at.is_expired(clock))
+            || self.rereads.get(&stream).is_none_or(|reread| reread.backoff.is_due(clock))
     }
 
     /// Call after every read, clean or not, so a transaction no endpoint can place isn't
     /// asked about every pass.
     pub(crate) fn schedule_reread(&mut self, stream: Stream, is_read: bool, clock: &dyn Clock) {
-        let wait = match self.rereads.get(&stream) {
-            Some(last) if is_read && self.news_until.is_none() => {
-                (last.wait * 2).min(HISTORY_SWEEP)
-            }
-            _ => FIRST_REREAD,
-        };
-        self.rereads.insert(stream, Reread { at: clock.deadline_in(wait), wait });
+        let has_news = self.has_news(clock);
+        let reread = self.rereads.entry(stream).or_default();
+        if has_news || (!is_read && !reread.has_failed) {
+            reread.backoff.restart();
+        }
+        reread.backoff.back_off(FIRST_REREAD, HISTORY_SWEEP, clock);
+        reread.has_failed = !is_read;
     }
 
     /// A walk that reported nothing hasn't seen the news yet, even if the moves since cancel out.
@@ -198,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn rereads_back_off_to_the_sweep_and_start_over_on_news_or_a_failed_read() {
+    fn rereads_back_off_to_the_sweep_and_start_over_on_news_or_a_first_failure() {
         let clock = FakeClock::default();
         let mut gate = quiet(5, &clock);
         let is_due = |gate: &Gate| {
@@ -217,6 +257,10 @@ mod tests {
         }
 
         wait_out(&gate, 600);
+        for (secs, is_read) in [(60, false), (120, false), (240, false), (480, true), (600, true)] {
+            gate.schedule_reread(Stream::Token, is_read, &clock);
+            wait_out(&gate, secs);
+        }
         gate.schedule_reread(Stream::Token, false, &clock);
         wait_out(&gate, 60);
         gate.schedule_reread(Stream::Token, true, &clock);
@@ -264,6 +308,29 @@ mod tests {
             false,
             &clock
         ));
+    }
+
+    #[test]
+    fn reported_rows_hold_only_while_the_store_keeps_the_cursor_written_after_them() {
+        let cursor_at = |frontier_millis: i64| StreamCursor {
+            newest_millis: Some(frontier_millis),
+            ..StreamCursor::default()
+        };
+        let mut reported = Reported::default();
+        reported
+            .add(cursor_at(10), HashMap::from([(String::from("aa"), 10), (String::from("bb"), 9)]));
+        assert!(reported.contains("aa"));
+        assert!(!reported.contains("bb"), "a row below the frontier is never read again");
+
+        reported.forget_unless_stored(&cursor_at(10));
+        assert!(reported.contains("aa"));
+        reported.forget_unless_stored(&cursor_at(5));
+        assert!(!reported.contains("aa"), "the store lost the cursor and maybe the row");
+
+        reported.add(cursor_at(10), HashMap::from([(String::from("cc"), 12)]));
+        assert!(!reported.contains("cc"), "the store may hold the earlier, identical write");
+        reported.add(cursor_at(11), HashMap::from([(String::from("cc"), 12)]));
+        assert!(reported.contains("cc"));
     }
 
     #[test]

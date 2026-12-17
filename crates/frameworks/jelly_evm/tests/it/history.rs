@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, Clock, TokenId, TxDetection, TxDirection,
     TxOutcome, WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
+    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore},
 };
 use jelly_evm::{
     EtherscanHistory, EvmAdapter, EvmConfig, EvmError, HistoryApi, HistoryPage, InternalRow,
@@ -708,6 +708,65 @@ async fn a_payment_listed_half_an_hour_late_is_still_recorded() {
 }
 
 #[tokio::test]
+async fn a_reread_emits_a_record_again_only_once_it_changed() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    history.serve(&payment_in(TIP), &fixture("etherscan.json", "empty"));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.records().len(), 1);
+
+    let refund = serde_json::json!({
+        "status": "1",
+        "message": "OK",
+        "result": [{
+            "blockNumber": TIP.to_string(),
+            "timeStamp": "1692001200",
+            "hash": format!("0x{}", "5b".repeat(32)),
+            "from": PEER,
+            "to": OWNER,
+            "value": (ETH / 2).to_string(),
+            "isError": "0",
+            "type": "call",
+        }],
+    });
+    history.serve_internal(&refund.to_string());
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 5))));
+    harness.clock.advance(Duration::from_secs(60));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].amount.base_units(), ETH + ETH / 2, "a call listed later adds to it");
+
+    harness.clock.advance(Duration::from_secs(120));
+    harness.sync().await.unwrap();
+    assert_eq!(history.reads().len(), 6, "the next reread came round");
+    assert!(harness.records().is_empty(), "and found nothing new");
+}
+
+#[tokio::test]
+async fn records_the_engine_dropped_with_their_cursor_are_emitted_again() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    history.serve(&payment_in(TIP), &fixture("etherscan.json", "empty"));
+    let cursors = Arc::new(ControlledCursorStore::default());
+    let adapter = EvmAdapter::builder(
+        ETHEREUM,
+        Arc::<FakeNode>::clone(&harness.node),
+        Arc::<ControlledCursorStore>::clone(&cursors),
+        Arc::<FakeClock>::clone(&harness.clock),
+    )
+    .history(Arc::<FakeHistory>::clone(&history))
+    .build();
+    adapter.set_watch_set(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
+    let events = FakeEventSink::new();
+    adapter.sync(harness.deadline(), &events).await.unwrap();
+    assert_eq!(events.records().len(), 1);
+    cursors.discard();
+
+    harness.clock.advance(Duration::from_secs(60));
+    adapter.sync(harness.deadline(), &events).await.unwrap();
+    assert_eq!(events.records().len(), 1, "the stored cursor no longer vouches for the record");
+}
+
+#[tokio::test]
 async fn a_row_that_explained_one_change_does_not_explain_the_next() {
     let (harness, history) = quiet_indexer(5 * ETH).await;
     harness.sync().await.unwrap();
@@ -934,6 +993,17 @@ async fn an_op_stack_send_is_priced_by_its_receipt_rather_than_its_gas() {
         harness.node.calls_to(Method::GetTransactionReceipt).len(),
         1,
         "only the owner's own send is asked about"
+    );
+
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 30))));
+    harness.clock.advance(Duration::from_secs(60));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.history.as_ref().unwrap().reads().len(), 4, "the reread came round");
+    assert!(harness.records().is_empty(), "and emitted nothing it had emitted before");
+    assert_eq!(
+        harness.node.calls_to(Method::GetTransactionReceipt).len(),
+        1,
+        "a mined transaction's receipt is read once"
     );
 }
 

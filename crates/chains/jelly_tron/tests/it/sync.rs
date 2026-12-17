@@ -140,13 +140,18 @@ async fn a_forward_budget_that_ran_out_short_of_the_frontier_does_not_move_it() 
     pass(&harness, &second).await;
     assert_eq!(records(&second.drain()).len(), 2);
 
+    let unread = "c0".repeat(32);
+    let row = transfer_row(&unread, 1_786_500_000_000, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5);
+    fake.on_matching(
+        Route::NativeHistory,
+        "fingerprint=2NativePageOne",
+        history_page(&[row.as_str()], None),
+    );
     let third = FakeEventSink::new();
     pass(&harness, &third).await;
-    assert_eq!(
-        records(&third.drain()).len(),
-        2,
-        "a duplicate record is idempotent; a frontier moved over unread history is not"
-    );
+    let reported: Vec<String> =
+        records(&third.drain()).into_iter().map(|record| record.txid.value().to_owned()).collect();
+    assert_eq!(reported, vec![unread], "the walk goes on below its budget before it moves");
 }
 
 #[tokio::test]

@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    ChainAdapter as _, TxRecord,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, records},
+    ChainAdapter as _, Clock as _, TxRecord,
+    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, records},
 };
 use jelly_tron::{
     Route, TronAdapter, TronConfig,
@@ -32,6 +32,16 @@ fn reads(harness: &Harness) -> [usize; 3] {
 
 fn txids(reported: &[TxRecord]) -> Vec<&str> {
     reported.iter().map(|record| record.txid.value()).collect()
+}
+
+/// The tip `now_block.json` holds, some seconds on.
+fn head_after(secs: i64) -> Answer {
+    Answer::body(&format!(
+        r#"{{"blockID":"000000000515a651af7c721ebc0c55d84f973b989508d8f40ba10affa980fd3e",
+            "block_header":{{"raw_data":{{"number":{},"timestamp":{}}}}}}}"#,
+        85_304_913 + secs / 3,
+        1_786_585_806_000 + secs * 1_000
+    ))
 }
 
 #[tokio::test]
@@ -138,7 +148,7 @@ async fn an_own_send_is_read_as_it_lands_and_settles() {
 async fn an_unfinished_walk_stays_due_until_it_is_done() {
     let txid = |n: i64| format!("{n:02x}").repeat(32);
     let row = |n: i64| {
-        transfer_row(&txid(n), 1_786_585_000_000 + n * 100_000, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5)
+        transfer_row(&txid(n), 1_786_575_000_000 + n * 100_000, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5)
     };
     let [r1, r2, r3, r4, r5, r6] = [1, 2, 3, 4, 5, 6].map(row);
     let fake = balances_only(TRX_OWNER)
@@ -249,7 +259,7 @@ async fn a_cold_address_is_read_on_its_first_pass() {
 #[tokio::test]
 async fn a_restart_reads_every_address_once() {
     let oldest =
-        transfer_row(&"e0".repeat(32), 1_786_585_000_000, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5);
+        transfer_row(&"e0".repeat(32), 1_786_575_000_000, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5);
     let fake = balances_only(TRX_OWNER)
         .on(Route::NativeHistory, history_page(&[oldest.as_str()], None))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
@@ -369,4 +379,65 @@ async fn a_move_no_transfer_explains_is_read_every_pass_only_for_a_short_window(
     expected.extend([[0, 0, 0]; 4]);
     expected.push([1, 1, 1]);
     assert_eq!(seen, expected, "every pass for a minute, then a reread a minute later");
+}
+
+#[tokio::test]
+async fn a_payment_listed_late_below_a_newer_one_is_still_reported_once() {
+    let newer = "c3".repeat(32);
+    let late = "c4".repeat(32);
+    let newer_row = transfer_row(&newer, 1_786_585_700_000, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 7);
+    let late_row = transfer_row(&late, 1_786_585_600_000, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 9);
+    let fake = balances_only(TRX_OWNER)
+        .on(Route::NativeHistory, history_page(&[newer_row.as_str()], None))
+        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
+    let harness = watching_owner(&fake, TronConfig::default()).await;
+    let sink = FakeEventSink::new();
+    pass(&harness, &sink).await;
+    assert_eq!(txids(&records(&sink.drain())), vec![newer.as_str()]);
+
+    fake.always(Route::NativeHistory, history_page(&[newer_row.as_str(), late_row.as_str()], None))
+        .always(Route::NowBlock, head_after(60));
+    harness.clock.advance(Duration::from_secs(60));
+    pass(&harness, &sink).await;
+    assert_eq!(
+        txids(&records(&sink.drain())),
+        vec![late.as_str()],
+        "the reread reaches below the newest row it reported"
+    );
+
+    harness.fake.forget_calls();
+    harness.clock.advance(Duration::from_secs(120));
+    pass(&harness, &sink).await;
+    assert_eq!(reads(&harness), [1, 1, 1], "the second reread is due");
+    assert!(records(&sink.drain()).is_empty(), "and reports neither row again");
+}
+
+#[tokio::test]
+async fn rows_the_engine_dropped_with_their_cursor_are_reported_again() {
+    let paid = "c5".repeat(32);
+    let row = transfer_row(&paid, 1_786_585_800_000, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 7);
+    let fake = balances_only(TRX_OWNER)
+        .on(Route::NativeHistory, history_page(&[row.as_str()], None))
+        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
+    let cursors = Arc::new(ControlledCursorStore::default());
+    let clock = Arc::new(FakeClock::default());
+    let adapter = TronAdapter::new(
+        Arc::<FakeNode>::clone(&fake),
+        Arc::<ControlledCursorStore>::clone(&cursors),
+        Arc::<FakeClock>::clone(&clock),
+    );
+    adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await.unwrap();
+    let sink = FakeEventSink::new();
+
+    adapter.sync(clock.deadline_in(Duration::from_secs(60)), &sink).await.unwrap();
+    assert_eq!(txids(&records(&sink.drain())), vec![paid.as_str()]);
+    cursors.discard();
+
+    clock.advance(HISTORY_SWEEP);
+    adapter.sync(clock.deadline_in(Duration::from_secs(60)), &sink).await.unwrap();
+    assert_eq!(
+        txids(&records(&sink.drain())),
+        vec![paid.as_str()],
+        "the stored cursor no longer vouches for the row"
+    );
 }

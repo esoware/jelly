@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::mem;
 
 use jelly_core::{Deadline, EventSink, TxRecordBuilder, WalletEvent};
 use serde::de::DeserializeOwned;
@@ -12,10 +13,6 @@ use crate::sync::PassInputs;
 use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::walk";
-
-/// The sender's history can list a transaction after its internal transfers are listed. Until
-/// this old, a transfer whose transaction is missing holds the frontier, so it's read again.
-const PARENT_LAG_MILLIS: i64 = 3_600_000;
 
 /// Swallows failures, since the `/v1` routes have one host, which may be down or out of budget.
 pub(crate) async fn run(
@@ -33,21 +30,23 @@ pub(crate) async fn run(
         tip,
         deadline,
         events,
+        gate,
         heights: HashMap::new(),
         whole_txids: HashSet::new(),
         unplaced_txids: HashSet::new(),
+        fresh: HashMap::new(),
         explained: Explained::default(),
     };
     for stream in Stream::ALL {
         let cursor = inputs.states.cursor(entry.address_id, stream);
-        if !gate.is_due(stream, &cursor, &walk.explained, has_own_send, inputs.clock) {
+        if !walk.gate.is_due(stream, &cursor, &walk.explained, has_own_send, inputs.clock) {
             continue;
         }
         if deadline.is_expired(inputs.clock) {
             break;
         }
         let walked = walk.stream(stream, cursor).await;
-        gate.schedule_reread(stream, walked.is_ok(), inputs.clock);
+        walk.gate.schedule_reread(stream, walked.is_ok(), inputs.clock);
         if let Err(error) = walked {
             tracing::warn!(
                 target: TARGET,
@@ -58,7 +57,7 @@ pub(crate) async fn run(
             );
         }
     }
-    gate.reconcile(&walk.explained);
+    walk.gate.reconcile(&walk.explained);
 }
 
 struct AddressWalk<'a> {
@@ -67,11 +66,14 @@ struct AddressWalk<'a> {
     tip: BlockRef,
     deadline: Deadline,
     events: &'a dyn EventSink,
+    gate: &'a mut Gate,
     /// A TRC-20 row names no block, so a height from the native stream, walked first, saves a
     /// receipt lookup.
     heights: HashMap<String, u64>,
     whole_txids: HashSet<String>,
     unplaced_txids: HashSet<String>,
+    /// The block times of the forward rows this stream's walk reported placed.
+    fresh: HashMap<String, i64>,
     explained: Explained,
 }
 
@@ -80,6 +82,8 @@ impl AddressWalk<'_> {
         let states = self.inputs.states;
         let address_id = self.entry.address_id;
         let before = cursor.clone();
+        self.gate.reported.entry(stream).or_default().forget_unless_stored(&before);
+        self.fresh.clear();
 
         self.forward(stream, &mut cursor).await?;
         // A failed backfill page leaves the cursor before it, so progress up to it still saves.
@@ -87,10 +91,16 @@ impl AddressWalk<'_> {
             if cursor.is_complete { Ok(()) } else { self.backfill(stream, &mut cursor).await };
 
         if cursor != before {
-            states.set_cursor(address_id, stream, cursor);
+            states.set_cursor(address_id, stream, cursor.clone());
             states.persist_scan(address_id).await?;
+            let fresh = mem::take(&mut self.fresh);
+            self.gate.reported.entry(stream).or_default().add(cursor, fresh);
         }
         backfilled
+    }
+
+    fn is_reported(&self, stream: Stream, txid: &str) -> bool {
+        self.gate.reported.get(&stream).is_some_and(|reported| reported.contains(txid))
     }
 
     async fn forward(
@@ -98,7 +108,7 @@ impl AddressWalk<'_> {
         stream: Stream,
         cursor: &mut StreamCursor,
     ) -> Result<(), TronError> {
-        let has_prior_frontier = cursor.newest.is_some();
+        let has_prior_frontier = cursor.newest.is_some() || cursor.newest_millis.is_some();
         let (mut fingerprint, mut newest) = match cursor.resume.take() {
             Some(Resume { fingerprint, newest, newest_millis }) => {
                 (Some(fingerprint), newest.map(|txid| (txid, newest_millis)))
@@ -135,7 +145,7 @@ impl AddressWalk<'_> {
             return Ok(());
         }
         if let Some((txid, timestamp_millis)) = newest {
-            cursor.advance_forward(&txid, timestamp_millis);
+            cursor.advance_forward(&txid, timestamp_millis, self.tip.timestamp_millis);
         }
         if !is_caught_up && has_ended {
             cursor.finish_backfill();
@@ -218,6 +228,9 @@ impl AddressWalk<'_> {
         if let Some(height) = row.height() {
             self.heights.insert(row.txid().to_owned(), height);
         }
+        if is_forward && self.is_reported(stream, row.txid()) {
+            return Ok(());
+        }
         let records = row.records(self.entry.address_id, &self.entry.address);
         if records.is_empty() {
             return Ok(());
@@ -229,7 +242,10 @@ impl AddressWalk<'_> {
     /// transaction, never from this one step.
     async fn internal(&mut self, row: &InternalRow, is_forward: bool) -> Result<(), TronError> {
         let txid = row.txid();
-        if !row.pays(&self.entry.address) || self.whole_txids.contains(txid) {
+        if !row.pays(&self.entry.address)
+            || self.whole_txids.contains(txid)
+            || (is_forward && self.is_reported(Stream::Internal, txid))
+        {
             return Ok(());
         }
         let Some(timestamp_millis) = row.timestamp_millis() else {
@@ -253,9 +269,6 @@ impl AddressWalk<'_> {
                 %txid,
                 "the sender's history does not list the transaction behind an internal transfer"
             );
-            if self.tip.timestamp_millis.saturating_sub(timestamp_millis) < PARENT_LAG_MILLIS {
-                self.unplaced_txids.insert(txid.to_owned());
-            }
             return Ok(());
         };
         self.whole_txids.insert(txid.to_owned());
@@ -286,6 +299,8 @@ impl AddressWalk<'_> {
         };
         if height.is_none() {
             self.unplaced_txids.insert(row.txid().to_owned());
+        } else if is_forward && let Some(timestamp_millis) = row.timestamp_millis() {
+            self.fresh.insert(row.txid().to_owned(), timestamp_millis);
         }
         for record in records {
             let record = place(record, height, row.timestamp_millis(), self.tip.number);

@@ -528,6 +528,7 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
 async fn a_transaction_both_streams_list_reads_the_same_whichever_lists_it_first() {
     let refund = Step::paid(PAYER_HEX, TRX_OWNER_HEX, 4_000_000);
     let mut swap = ContractCall::new(SWAP, TRX_OWNER_HEX);
+    swap.timestamp_millis = 1_786_575_000_000;
     swap.value_sun = 10_000_000;
     swap.fee_sun = 345_000;
     swap.steps = vec![refund];

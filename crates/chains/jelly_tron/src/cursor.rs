@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::route::Route;
 
+/// `TronGrid` can list a row this long after its block, behind rows it listed sooner, and the
+/// sender's history can list an internal transfer's transaction as late.
+const INDEXER_LAG_MILLIS: i64 = 3_600_000;
+
 /// Walks match on this instead of [`Route`] so each match stays exhaustive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Stream {
@@ -28,7 +32,8 @@ impl Stream {
 pub(crate) struct StreamCursor {
     /// Never above a row reported with no block, so a later walk reads that row again.
     pub(crate) newest: Option<String>,
-    /// Bounds the walk when the indexer has pruned the `newest` txid.
+    /// Bounds the walk alone while the frontier sits a lag below the tip, and when the indexer
+    /// has pruned the `newest` txid.
     #[serde(rename = "newestMs")]
     pub(crate) newest_millis: Option<i64>,
     pub(crate) resume: Option<Resume>,
@@ -59,9 +64,26 @@ impl StreamCursor {
     }
 
     /// Call only after emitting the row.
-    pub(crate) fn advance_forward(&mut self, txid: &str, timestamp_millis: Option<i64>) {
-        self.newest = Some(txid.to_owned());
-        self.newest_millis = timestamp_millis;
+    ///
+    /// Stops at least one lag below the tip, so every walk reads that span again and finds a row
+    /// listed late below a newer one.
+    pub(crate) fn advance_forward(
+        &mut self,
+        txid: &str,
+        timestamp_millis: Option<i64>,
+        tip_millis: i64,
+    ) {
+        let floor_millis = tip_millis.saturating_sub(INDEXER_LAG_MILLIS);
+        match timestamp_millis {
+            Some(seen) if seen < floor_millis => {
+                self.newest = Some(txid.to_owned());
+                self.newest_millis = Some(seen);
+            }
+            _ => {
+                self.newest = None;
+                self.newest_millis = Some(floor_millis);
+            }
+        }
     }
 
     pub(crate) fn advance_backfill(&mut self, fingerprint: Option<&str>, row_count: usize) {
@@ -106,10 +128,12 @@ mod tests {
         assert_eq!(cursor.backfill, None);
     }
 
+    const TIP_MILLIS: i64 = 10 * INDEXER_LAG_MILLIS;
+
     #[test]
     fn the_forward_frontier_stops_on_the_id_it_last_reported() {
         let mut cursor = StreamCursor::default();
-        cursor.advance_forward("aa", Some(1_000));
+        cursor.advance_forward("aa", Some(1_000), TIP_MILLIS);
         assert!(cursor.is_caught_up("aa", Some(1_000)));
         assert!(!cursor.is_caught_up("bb", Some(1_001)), "a newer row is not behind the frontier");
         assert!(
@@ -120,6 +144,25 @@ mod tests {
             !cursor.is_caught_up("cc", None),
             "a row with no time of its own is never assumed to be old"
         );
+    }
+
+    #[test]
+    fn a_frontier_inside_the_lag_stops_a_lag_below_the_tip_instead() {
+        let floor_millis = TIP_MILLIS - INDEXER_LAG_MILLIS;
+        for newest_millis in [Some(floor_millis), Some(TIP_MILLIS), None] {
+            let mut cursor = StreamCursor::default();
+            cursor.advance_forward("aa", newest_millis, TIP_MILLIS);
+            assert_eq!(
+                (cursor.newest.as_deref(), cursor.newest_millis),
+                (None, Some(floor_millis))
+            );
+            assert!(!cursor.is_caught_up("aa", Some(floor_millis)), "the newest row is read again");
+            assert!(
+                !cursor.is_caught_up("bb", Some(floor_millis + 1)),
+                "a row listed late behind it too"
+            );
+            assert!(cursor.is_caught_up("cc", Some(floor_millis - 1)), "{newest_millis:?}");
+        }
     }
 
     #[test]
@@ -153,7 +196,7 @@ mod tests {
     #[test]
     fn a_cursor_round_trips_through_its_stored_form() {
         let mut cursor = StreamCursor::default();
-        cursor.advance_forward("aa", Some(7));
+        cursor.advance_forward("aa", Some(7), TIP_MILLIS);
         cursor.advance_backfill(Some("Fp1"), 1);
         cursor.resume = Some(Resume {
             fingerprint: String::from("Fp2"),
@@ -171,5 +214,10 @@ mod tests {
         assert_eq!(stored.newest_millis, Some(7), "the stored key spellings read back");
         assert_eq!(stored.resume.and_then(|resume| resume.newest_millis), Some(9));
         assert!(stored.is_complete);
+
+        let mut held = StreamCursor::default();
+        held.advance_forward("aa", Some(TIP_MILLIS), TIP_MILLIS);
+        let json = serde_json::to_string(&held).expect("it encodes");
+        assert_eq!(serde_json::from_str::<StreamCursor>(&json).expect("it decodes"), held);
     }
 }
