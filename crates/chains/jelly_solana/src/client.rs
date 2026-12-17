@@ -263,7 +263,8 @@ impl SolanaClient {
     /// Applies `until` locally, because a provider can reject one it no longer indexes.
     ///
     /// The first available block comes from the node that answers the pages, since a pruned one
-    /// ends a history early without saying so.
+    /// ends a history early without saying so. Whether a page needs it shows only once the page is
+    /// back, so every ordinary batch asks. An archive keeps slot zero, so its batches don't.
     pub(crate) async fn signature_pages(
         &self,
         requests: &[(&str, PageRequest)],
@@ -285,16 +286,21 @@ impl SolanaClient {
                     ),
                 ));
             }
-            calls.push(RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]));
             let answered = match source {
-                Source::Any => self.node.batch(&calls).await?,
+                Source::Any => {
+                    calls.push(RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]));
+                    self.node.batch(&calls).await?
+                }
                 Source::Archive => self.node.archive(&calls).await?,
             };
             answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
-            let first_slot = answered.decode_at(group.len(), Method::GetFirstAvailableBlock)?;
+            let first_slot = match source {
+                Source::Any => answered.decode_at(group.len(), Method::GetFirstAvailableBlock)?,
+                Source::Archive => 0,
+            };
             for (index, (_, page)) in group.iter().enumerate() {
                 let rows = answered.decode_at(index, Method::GetSignaturesForAddress)?;
-                pages.push(SignaturePage::new(rows, page.until.as_deref(), first_slot));
+                pages.push(SignaturePage::new(rows, page, first_slot));
             }
         }
         Ok(pages)

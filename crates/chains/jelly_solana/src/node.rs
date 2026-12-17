@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{EndpointLabel, FailureKind};
-use jelly_net::{HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest, NetError, Pool};
+use jelly_net::{
+    Endpoint, HttpEndpoint, HttpRequest, JsonRpcBatch, JsonRpcRequest, NetError, Pool, Standing,
+};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -239,11 +241,16 @@ impl SolanaNode for PooledNode {
         let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
         let batch = (items.len() > 1 && self.is_batching.load(Ordering::SeqCst))
             .then(|| JsonRpcBatch::new(&items));
+        let first_slots = &self.first_slots;
+        let standing = |endpoint: &Endpoint| match first_slots.lock().get(endpoint.label()) {
+            Some(0) => Standing::Preferred,
+            Some(_) => Standing::Excluded,
+            None => Standing::Fallback,
+        };
         self.pool
-            .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
+            .call_ranked(method.as_str(), error::classify, standing, move |endpoint| {
                 let (first_block, items, batch) =
                     (first_block.clone(), items.clone(), batch.clone());
-                let first_slots = &self.first_slots;
                 async move {
                     let label = endpoint.label().clone();
                     let known = first_slots.lock().get(&label).copied();
@@ -338,20 +345,18 @@ fn should_retry_singly(error: &SolanaError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{
-        ChainId, Clock, EndpointAttempt, Transport,
-        test_util::{FakeClock, endpoint},
+    use jelly_core::{ChainId, EndpointAttempt, SystemClock, Transport, test_util::endpoint};
+    use jelly_net::{
+        HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy, test_util::LoopbackHttp,
     };
-    use jelly_net::{Endpoint, HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy};
 
     use super::*;
     use crate::rpc::{Commitment, CommitmentQuery};
 
     /// Building a pool opens no socket, so nothing is identified.
     fn pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
-        let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
         let http = HttpClient::new(None).expect("an http client");
-        let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
+        let runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
         let connector = HttpConnector::new(http, Arc::new(NoIdentity));
         let endpoints = urls
             .iter()
@@ -386,6 +391,55 @@ mod tests {
         let node = PooledNode::new(pool(ChainId::Solana, &["https://node.invalid"])).unwrap();
         assert!(node.is_batching.load(Ordering::SeqCst));
         assert!(format!("{node:?}").contains("Solana"), "{node:?}");
+    }
+
+    /// Answers `getFirstAvailableBlock` with `first_slot` and refuses every other call.
+    async fn ledger_from(first_slot: u64) -> LoopbackHttp {
+        LoopbackHttp::start(move |request| {
+            if request.body.contains(Method::GetFirstAvailableBlock.as_str()) {
+                ("200 OK", format!(r#"{{"jsonrpc":"2.0","id":1,"result":{first_slot}}}"#))
+            } else {
+                ("503 Service Unavailable", String::from("{}"))
+            }
+        })
+        .await
+        .expect("a loopback server")
+    }
+
+    async fn archive_read(node: &PooledNode) -> SolanaError {
+        let read = RpcCall::new(Method::GetTransaction, &("sig",));
+        node.archive(&[read]).await.expect_err("no endpoint serves the read")
+    }
+
+    fn attempted(error: &SolanaError) -> Vec<String> {
+        let SolanaError::Net(NetError::AllFailed { attempts, .. }) = error else {
+            panic!("an exhausted walk reports its attempts: {error:?}");
+        };
+        attempts.iter().map(|attempt| attempt.endpoint.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn an_archive_read_passes_over_an_endpoint_known_to_be_pruned() {
+        let pruned = ledger_from(1_000).await;
+        let archive = ledger_from(0).await;
+        let node = PooledNode::new(pool(ChainId::Solana, &[pruned.url(), archive.url()])).unwrap();
+
+        let first = archive_read(&node).await;
+        assert_eq!(attempted(&first), [pruned.url(), archive.url()]);
+        let second = archive_read(&node).await;
+        assert_eq!(attempted(&second), [archive.url()], "the pruned endpoint is not walked");
+        assert_eq!(pruned.requests().len(), 1, "only its first block was asked");
+    }
+
+    #[tokio::test]
+    async fn an_archive_read_sends_nothing_once_every_endpoint_is_known_to_be_pruned() {
+        let pruned = ledger_from(1_000).await;
+        let node = PooledNode::new(pool(ChainId::Solana, &[pruned.url()])).unwrap();
+
+        assert_eq!(attempted(&archive_read(&node).await), [pruned.url()]);
+        let error = archive_read(&node).await;
+        assert!(matches!(error, SolanaError::Net(NetError::NoEndpoints { .. })), "{error:?}");
+        assert_eq!(pruned.requests().len(), 1, "only the first read asked it");
     }
 
     fn answered(results: &[&str]) -> Answered {

@@ -206,7 +206,8 @@ pub(crate) struct FakeNode {
     calls: Mutex<Vec<Call>>,
     documents: Mutex<Vec<usize>>,
     archived: Mutex<Option<Answer>>,
-    archive_calls: Mutex<usize>,
+    archive_documents: Mutex<Vec<Vec<Method>>>,
+    archive_listed: Mutex<Vec<String>>,
 }
 
 impl FakeNode {
@@ -275,7 +276,16 @@ impl FakeNode {
     }
 
     pub(crate) fn archive_calls(&self) -> usize {
-        *self.archive_calls.lock()
+        self.archive_documents.lock().len()
+    }
+
+    pub(crate) fn archive_methods(&self) -> Vec<Method> {
+        self.archive_documents.lock().concat()
+    }
+
+    /// Every signature an archive page listed, in order.
+    pub(crate) fn archive_listed(&self) -> Vec<String> {
+        self.archive_listed.lock().clone()
     }
 
     pub(crate) fn calls(&self) -> Vec<Call> {
@@ -339,7 +349,14 @@ impl FakeNode {
         {
             let params: Value =
                 serde_json::from_str(call.params().get()).expect("rpc parameters are json");
-            return raw(call.method(), &ledger.page(&params, is_archive)?.to_string());
+            let page = ledger.page(&params, is_archive)?;
+            if is_archive {
+                let listed = page.as_array().into_iter().flatten();
+                self.archive_listed
+                    .lock()
+                    .extend(listed.filter_map(|row| row["signature"].as_str()).map(str::to_owned));
+            }
+            return raw(call.method(), &page.to_string());
         }
 
         let archived = self
@@ -418,7 +435,7 @@ impl SolanaNode for FakeNode {
     }
 
     async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
-        *self.archive_calls.lock() += 1;
+        self.archive_documents.lock().push(calls.iter().map(RpcCall::method).collect());
         if matches!(*self.archived.lock(), Some(Answer::Unreachable)) {
             return Err(SolanaError::from_net(
                 calls[0].method(),

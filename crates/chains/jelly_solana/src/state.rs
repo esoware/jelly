@@ -22,8 +22,6 @@ use crate::token::SolanaToken;
 const TARGET: &str = "jelly::solana::state";
 const SCAN_STREAM: ScanStream = ScanStream::SolanaSignatures;
 const SENDS_SLOT: ReservationSlot = ReservationSlot::SolanaSends;
-/// A version 1 cursor could call a history complete at the edge of a pruned node's ledger, so it's
-/// refused and the address walked again.
 const SCAN_VERSION: u8 = 2;
 const SENDS_VERSION: u8 = 1;
 const ARCHIVE_PAUSE: Duration = Duration::from_secs(60);

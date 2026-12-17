@@ -174,7 +174,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
         &self,
         operation: &'static str,
         classify: fn(&NetError) -> Outcome,
-        standing: fn(&Endpoint) -> Standing,
+        standing: impl Fn(&Endpoint) -> Standing + Send,
         f: F,
     ) -> Result<T, NetError>
     where

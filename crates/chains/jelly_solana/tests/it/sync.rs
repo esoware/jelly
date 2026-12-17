@@ -863,9 +863,13 @@ mod pruned {
     use super::*;
 
     async fn pruned(transaction: Answer) -> Harness {
-        let harness = Harness::with(paged());
+        pruned_with(paged(), 6, transaction).await
+    }
+
+    async fn pruned_with(config: SolanaConfig, signatures: usize, transaction: Answer) -> Harness {
+        let harness = Harness::with(config);
         harness.node.quiet();
-        harness.node.seed_signatures(PEER, 6);
+        harness.node.seed_signatures(PEER, signatures);
         harness.node.prune(PEER, transaction);
         harness.watch(&[watched(9, PEER)]).await.expect("the address is watched");
         harness
@@ -889,6 +893,34 @@ mod pruned {
         let asked = harness.node.archive_calls();
         harness.sync().await.unwrap();
         assert_eq!(harness.node.archive_calls(), asked, "a history read through needs no archive");
+        let methods = harness.node.archive_methods();
+        assert!(
+            !methods.contains(&Method::GetFirstAvailableBlock),
+            "an archive keeps slot zero, so no batch asks: {methods:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_archive_lists_each_signature_once_and_no_more_than_a_pass_reads() {
+        let config = SolanaConfig { signature_page_size: 10, ..paged() };
+        let harness = pruned_with(config, 12, Answer::raw(TX_NATIVE_TRANSFER)).await;
+        let mut recorded = 0;
+        for _ in 0..20 {
+            let before = harness.node.archive_listed().len();
+            let progress = harness.sync().await.unwrap();
+            let listed = harness.node.archive_listed().len() - before;
+            assert!(
+                listed <= 5,
+                "a pass reads five archived transactions, and {listed} were listed"
+            );
+            recorded += harness.records().len();
+            if progress.is_complete() {
+                break;
+            }
+        }
+        assert_eq!(recorded, 12);
+        let expected: Vec<String> = (0..12).map(|index| format!("sig{index:05}")).collect();
+        assert_eq!(harness.node.archive_listed(), expected, "no archive page is read twice");
     }
 
     #[tokio::test]

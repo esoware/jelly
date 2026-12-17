@@ -67,15 +67,17 @@ pub(crate) struct SignaturePage {
     pub(crate) has_reached_until: bool,
     /// The oldest slot the node that answered still has.
     pub(crate) first_slot: u64,
+    limit: u32,
 }
 
 impl SignaturePage {
-    pub(crate) fn new(mut rows: Vec<SignatureRow>, until: Option<&str>, first_slot: u64) -> Self {
+    pub(crate) fn new(mut rows: Vec<SignatureRow>, request: &PageRequest, first_slot: u64) -> Self {
+        let until = request.until.as_deref();
         let stop = rows.iter().position(|row| Some(row.signature.as_str()) == until);
         if let Some(stop) = stop {
             rows.truncate(stop);
         }
-        Self { rows, has_reached_until: stop.is_some(), first_slot }
+        Self { rows, has_reached_until: stop.is_some(), first_slot, limit: request.limit }
     }
 }
 
@@ -85,6 +87,8 @@ struct PageEnd {
     row_count: usize,
     has_reached_until: bool,
     first_slot: u64,
+    /// The request's, which can be below the walk's page size.
+    limit: u32,
 }
 
 /// Allows for a node behind the one that reported the tip.
@@ -178,8 +182,8 @@ impl Position {
     }
 
     /// Pass only whole pages, since a page the caller cut short still has rows below it.
-    fn end_phase_if_short(&mut self, end: PageEnd, limit: u32) -> bool {
-        if end.row_count >= limit as usize {
+    fn end_phase_if_short(&mut self, end: PageEnd) -> bool {
+        if end.row_count >= end.limit as usize {
             return false;
         }
         match self.phase {
@@ -245,7 +249,6 @@ pub(crate) struct Walk {
     pages: u32,
     limit: u32,
     budget: u32,
-    can_ask_archive: bool,
     found: Vec<SignatureRow>,
     archived: HashSet<String>,
     page_ends: Vec<PageEnd>,
@@ -259,7 +262,6 @@ impl Walk {
             pages: 0,
             limit: config.page_size(),
             budget: config.pages_per_pass(),
-            can_ask_archive: true,
             found: Vec::new(),
             archived: HashSet::new(),
             page_ends: Vec::new(),
@@ -270,18 +272,11 @@ impl Walk {
         if self.pages >= self.budget {
             return None;
         }
-        self.position
-            .request(self.limit)
-            .filter(|request| self.can_ask_archive || request.source == Source::Any)
-    }
-
-    /// Leaves the rest of a backfill to a later pass.
-    pub(crate) const fn skip_archive(&mut self) {
-        self.can_ask_archive = false;
+        self.position.request(self.limit)
     }
 
     pub(crate) fn accept(&mut self, page: SignaturePage) {
-        let SignaturePage { rows, has_reached_until, first_slot } = page;
+        let SignaturePage { rows, has_reached_until, first_slot, limit } = page;
         if self.position.phase == Phase::Done {
             return;
         }
@@ -290,8 +285,8 @@ impl Walk {
         }
         self.pages += 1;
         self.position.advance(&rows);
-        let end = PageEnd { row_count: rows.len(), has_reached_until, first_slot };
-        if self.position.end_phase_if_short(end, self.limit) {
+        let end = PageEnd { row_count: rows.len(), has_reached_until, first_slot, limit };
+        if self.position.end_phase_if_short(end) {
             self.pages = 0;
         }
         self.page_ends.push(end);
@@ -322,7 +317,7 @@ impl Walk {
                 break;
             }
             position.advance(page);
-            position.end_phase_if_short(end, self.limit);
+            position.end_phase_if_short(end);
             left -= end.row_count;
             rest = after;
         }
@@ -371,7 +366,7 @@ mod tests {
                 .take(request.limit as usize)
                 .cloned()
                 .collect();
-            SignaturePage::new(rows, request.until.as_deref(), first_slot)
+            SignaturePage::new(rows, request, first_slot)
         }
     }
 
@@ -550,8 +545,9 @@ mod tests {
         ledger.pruned = Some((0, 9_000_000));
         let without_archive = |ledger: &Ledger, cursor: SignatureCursor| {
             let mut walk = Walk::new(cursor, &config, TIP);
-            walk.skip_archive();
-            while let Some(request) = walk.next_page() {
+            while let Some(request) =
+                walk.next_page().filter(|request| request.source == Source::Any)
+            {
                 walk.accept(ledger.page(&request));
             }
             let found = walk.rows().len();
@@ -570,6 +566,33 @@ mod tests {
         let (cursor, found, _) = pass(&ledger, cursor, &config);
         assert_eq!(found.len(), 7, "the archive lists the new row again: {found:?}");
         assert!(cursor.is_complete());
+    }
+
+    #[test]
+    fn an_archive_page_asked_below_the_page_size_ends_the_backfill_only_when_short() {
+        let config = config();
+        let mut ledger = Ledger::new(6);
+        ledger.pruned = Some((0, 9_000_000));
+        let mut cursor = SignatureCursor::default();
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..10 {
+            let mut walk = Walk::new(cursor, &config, TIP);
+            while let Some(mut request) = walk.next_page() {
+                if request.source == Source::Archive {
+                    request.limit = 2;
+                }
+                walk.accept(ledger.page(&request));
+            }
+            let found = walk.rows().len();
+            seen.extend(walk.rows().iter().map(|row| row.signature.clone()));
+            cursor = walk.finish(found);
+            if cursor.is_complete() {
+                break;
+            }
+        }
+        assert!(cursor.is_complete(), "{cursor:?}");
+        let expected: Vec<String> = (0..6).map(|i| format!("sig{i:05}")).collect();
+        assert_eq!(seen, expected, "every row once, in order");
     }
 
     #[test]

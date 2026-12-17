@@ -8,7 +8,7 @@ use solana_pubkey::Pubkey;
 use crate::broadcast::Attempt;
 use crate::client::{Holdings, SolanaClient, Source, Tip};
 use crate::config::{CHAIN, NATIVE, SolanaConfig};
-use crate::cursor::Walk;
+use crate::cursor::{PageRequest, Walk};
 use crate::error::SolanaError;
 use crate::pending::{self, Tracked, Verdict};
 use crate::rpc::SignatureRow;
@@ -252,50 +252,46 @@ async fn walk(
     events: &dyn EventSink,
 ) -> Result<(), SolanaError> {
     let targets = targets(inputs, watched, holdings);
-    let can_ask_archive = inputs.states.can_ask_archive(inputs.clock);
     let mut walks: Vec<Walk> = targets
         .iter()
         .map(|target| {
             let cursor = inputs.states.scan(target.entry.address_id, target.token);
-            let mut walk = Walk::new(cursor, inputs.config, tip.slot);
-            if !can_ask_archive {
-                walk.skip_archive();
-            }
-            walk
+            Walk::new(cursor, inputs.config, tip.slot)
         })
         .collect();
+    let mut can_ask_archive = inputs.states.can_ask_archive(inputs.clock);
 
     loop {
-        let mut has_asked = false;
-        for source in [Source::Any, Source::Archive] {
-            let mut active: Vec<&mut Walk> = Vec::new();
-            let mut requests = Vec::new();
-            for (target, walk) in targets.iter().zip(walks.iter_mut()) {
-                if let Some(page) = walk.next_page().filter(|page| page.source == source) {
-                    requests.push((target.account.as_str(), page));
-                    active.push(walk);
-                }
+        let (asking, requests) = next_pages(&targets, &mut walks, Source::Any);
+        let mut has_asked = !requests.is_empty();
+        if has_asked {
+            let pages = inputs.client.signature_pages(&requests, Source::Any).await?;
+            for (walk, page) in asking.into_iter().zip(pages) {
+                walk.accept(page);
             }
-            if source == Source::Archive {
-                requests.truncate(ARCHIVE_READS_PER_PASS);
-            }
-            if requests.is_empty() {
-                continue;
-            }
+        }
+
+        // Once a pass, after the ordinary pages, so a walk that just ran off a pruned ledger goes
+        // on in the same round. Together the pages list no more rows than `emit_records` reads.
+        let (asking, mut requests) = next_pages(&targets, &mut walks, Source::Archive);
+        if can_ask_archive && !requests.is_empty() {
+            can_ask_archive = false;
             has_asked = true;
-            match inputs.client.signature_pages(&requests, source).await {
+            requests.truncate(ARCHIVE_READS_PER_PASS);
+            let asked = requests.len();
+            for (index, (_, page)) in requests.iter_mut().enumerate() {
+                let share = ARCHIVE_READS_PER_PASS / asked
+                    + usize::from(index < ARCHIVE_READS_PER_PASS % asked);
+                let share = u32::try_from(share).expect("a share is at most the read budget");
+                page.limit = page.limit.min(share);
+            }
+            match inputs.client.signature_pages(&requests, Source::Archive).await {
                 Ok(pages) => {
-                    for (walk, page) in active.iter_mut().zip(pages) {
+                    for (walk, page) in asking.into_iter().zip(pages) {
                         walk.accept(page);
                     }
                 }
-                Err(error) if source == Source::Archive => pause_archive(inputs, &error),
-                Err(error) => return Err(error),
-            }
-            if source == Source::Archive {
-                for walk in active {
-                    walk.skip_archive();
-                }
+                Err(error) => pause_archive(inputs, &error),
             }
         }
         if !has_asked {
@@ -329,6 +325,22 @@ async fn walk(
         inputs.states.persist_scan(address_id).await?;
     }
     Ok(())
+}
+
+fn next_pages<'t, 'w>(
+    targets: &'t [Target<'_>],
+    walks: &'w mut [Walk],
+    source: Source,
+) -> (Vec<&'w mut Walk>, Vec<(&'t str, PageRequest)>) {
+    let mut asking = Vec::new();
+    let mut requests = Vec::new();
+    for (target, walk) in targets.iter().zip(walks) {
+        if let Some(page) = walk.next_page().filter(|page| page.source == source) {
+            requests.push((target.account.as_str(), page));
+            asking.push(walk);
+        }
+    }
+    (asking, requests)
 }
 
 fn pause_archive(inputs: &PassInputs<'_>, error: &SolanaError) {
