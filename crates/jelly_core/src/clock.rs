@@ -102,7 +102,6 @@ impl Backoff {
         self.wait = Duration::ZERO;
     }
 
-    /// Waits twice as long as last time, but at least `first` and at most `ceiling`.
     pub fn back_off(&mut self, first: Duration, ceiling: Duration, clock: &dyn Clock) {
         self.wait = self.wait.saturating_mul(2).max(first).min(ceiling);
         self.due = Some(clock.deadline_in(self.wait));

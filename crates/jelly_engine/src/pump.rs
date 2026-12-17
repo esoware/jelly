@@ -356,11 +356,13 @@ pub(crate) async fn run(
             if received == 0 {
                 break;
             }
-            // The window still flushes on cancellation, and the next iteration ends the task.
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => {}
-                () = sleep(config.event_flush) => {}
+            if !buffer.iter().all(|item| matches!(item, Inbound::Settle(_))) {
+                // The window still flushes on cancellation, and the next iteration ends the task.
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {}
+                    () = sleep(config.event_flush) => {}
+                }
             }
         } else {
             // Pace the retry so an unusable database isn't hammered.

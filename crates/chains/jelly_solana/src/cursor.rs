@@ -63,11 +63,8 @@ pub(crate) struct PageRequest {
 #[derive(Debug, Clone)]
 pub(crate) struct SignaturePage {
     /// Cut off at the request's `until`.
-    pub(crate) rows: Vec<SignatureRow>,
-    pub(crate) has_reached_until: bool,
-    /// The oldest slot the node that answered still has.
-    pub(crate) first_slot: u64,
-    limit: u32,
+    rows: Vec<SignatureRow>,
+    end: PageEnd,
 }
 
 impl SignaturePage {
@@ -77,7 +74,13 @@ impl SignaturePage {
         if let Some(stop) = stop {
             rows.truncate(stop);
         }
-        Self { rows, has_reached_until: stop.is_some(), first_slot, limit: request.limit }
+        let end = PageEnd {
+            row_count: rows.len(),
+            has_reached_until: stop.is_some(),
+            first_slot,
+            limit: request.limit,
+        };
+        Self { rows, end }
     }
 }
 
@@ -86,6 +89,7 @@ impl SignaturePage {
 struct PageEnd {
     row_count: usize,
     has_reached_until: bool,
+    /// The oldest slot the node that answered still has.
     first_slot: u64,
     /// The request's, which can be below the walk's page size.
     limit: u32,
@@ -276,7 +280,7 @@ impl Walk {
     }
 
     pub(crate) fn accept(&mut self, page: SignaturePage) {
-        let SignaturePage { rows, has_reached_until, first_slot, limit } = page;
+        let SignaturePage { rows, end } = page;
         if self.position.phase == Phase::Done {
             return;
         }
@@ -285,7 +289,6 @@ impl Walk {
         }
         self.pages += 1;
         self.position.advance(&rows);
-        let end = PageEnd { row_count: rows.len(), has_reached_until, first_slot, limit };
         if self.position.end_phase_if_short(end) {
             self.pages = 0;
         }

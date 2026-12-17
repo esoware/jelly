@@ -286,17 +286,19 @@ impl SolanaClient {
                     ),
                 ));
             }
-            let answered = match source {
+            let (answered, first_slot) = match source {
                 Source::Any => {
                     calls.push(RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]));
-                    self.node.batch(&calls).await?
+                    let answered = self.batch(Method::GetSignaturesForAddress, &calls).await?;
+                    let first_slot =
+                        answered.decode_at(group.len(), Method::GetFirstAvailableBlock)?;
+                    (answered, first_slot)
                 }
-                Source::Archive => self.node.archive(&calls).await?,
-            };
-            answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
-            let first_slot = match source {
-                Source::Any => answered.decode_at(group.len(), Method::GetFirstAvailableBlock)?,
-                Source::Archive => 0,
+                Source::Archive => {
+                    let answered = self.node.archive(&calls).await?;
+                    answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
+                    (answered, 0)
+                }
             };
             for (index, (_, page)) in group.iter().enumerate() {
                 let rows = answered.decode_at(index, Method::GetSignaturesForAddress)?;

@@ -92,7 +92,7 @@ pub(crate) fn sha256(row: &Row<'_>, column: Column) -> Result<[u8; 32], StoreErr
     <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| column.decode_error())
 }
 
-fn amount_from_blob(bytes: &[u8]) -> Option<Amount> {
+pub(crate) fn amount_from_blob(bytes: &[u8]) -> Option<Amount> {
     let fixed: [u8; AMOUNT_BYTES] = bytes.try_into().ok()?;
     Some(Amount::from_base_units(u128::from_be_bytes(fixed)))
 }

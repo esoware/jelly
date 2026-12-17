@@ -45,11 +45,6 @@ pub(super) struct Indexing {
 }
 
 impl Indexing {
-    fn hear_news(&mut self, clock: &dyn Clock) {
-        self.news_until = Some(clock.deadline_in(NEWS_WINDOW));
-        self.delta_at = Some(clock.deadline_in(DELTA_DELAY));
-    }
-
     fn has_news(&self, clock: &dyn Clock) -> bool {
         self.news_until.is_some_and(|until| !until.is_expired(clock))
     }
@@ -60,13 +55,6 @@ impl Indexing {
 
     fn is_deferring(&self, clock: &dyn Clock) -> bool {
         self.delta_at.is_some_and(|at| !at.is_expired(clock))
-    }
-
-    fn schedule_reread(&mut self, sweep: Duration, clock: &dyn Clock) {
-        if self.has_news(clock) {
-            self.reread.restart();
-        }
-        self.reread.back_off(FIRST_REREAD, sweep, clock);
     }
 }
 
@@ -119,7 +107,8 @@ pub(super) async fn indexed_history(
             state.emitted.clear();
         }
         if has_news {
-            state.hear_news(inputs.clock);
+            state.news_until = Some(inputs.clock.deadline_in(NEWS_WINDOW));
+            state.delta_at = Some(inputs.clock.deadline_in(DELTA_DELAY));
         }
         if !state.is_due(inputs.clock) {
             if state.is_deferring(inputs.clock) {
@@ -221,7 +210,10 @@ pub(super) async fn indexed_history(
         if is_truncated {
             state.reread.hurry();
         } else {
-            state.schedule_reread(inputs.config.history_sweep, inputs.clock);
+            if state.has_news(inputs.clock) {
+                state.reread.restart();
+            }
+            state.reread.back_off(FIRST_REREAD, inputs.config.history_sweep, inputs.clock);
         }
         let has_coin_change = cursor.native_balance.is_some()
             && sheet.native.is_some()

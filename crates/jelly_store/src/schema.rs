@@ -1,5 +1,7 @@
+use jelly_core::Amount;
 use rusqlite::{Connection, TransactionBehavior, params};
 
+use crate::codec;
 use crate::error::StoreError;
 
 pub(crate) type Migration = fn(&Connection) -> rusqlite::Result<()>;
@@ -180,17 +182,22 @@ fn index_and_drop_placeholders(connection: &Connection) -> rusqlite::Result<()> 
         "CREATE INDEX idx_txs_placeholders ON txs (address_id, asset, height) \
          WHERE detection = 'balance_delta' AND outcome = 'unknown';",
     )?;
-    let units = |blob: &[u8]| <[u8; 16]>::try_from(blob).ok().map(u128::from_be_bytes);
     let mut stored = connection.prepare(
-        "SELECT address_id, asset, txid, direction, amount, fee, height FROM txs \
-         WHERE detection = 'full' AND direction IN ('incoming', 'outgoing') \
-           AND height IS NOT NULL ORDER BY id",
+        "SELECT t.address_id, t.asset, t.txid, t.direction, t.amount, t.fee, t.height FROM txs t \
+         WHERE t.detection = 'full' AND t.direction IN ('incoming', 'outgoing') \
+           AND t.height IS NOT NULL \
+           AND EXISTS (SELECT 1 FROM txs p \
+             WHERE p.address_id = t.address_id AND p.asset = t.asset \
+               AND p.detection = 'balance_delta' AND p.outcome = 'unknown') \
+         ORDER BY t.id",
     )?;
     let mut transactions = Vec::new();
     for row in stored.query_map([], |row| {
         let direction: String = row.get(3)?;
-        let amount = units(&row.get::<_, Vec<u8>>(4)?);
-        let fee = row.get::<_, Option<Vec<u8>>>(5)?.map_or(Some(0), |fee| units(&fee));
+        let amount = codec::amount_from_blob(&row.get::<_, Vec<u8>>(4)?);
+        let fee = row
+            .get::<_, Option<Vec<u8>>>(5)?
+            .map_or(Some(Amount::ZERO), |fee| codec::amount_from_blob(&fee));
         let moved = if direction == "incoming" {
             amount
         } else {
@@ -221,7 +228,7 @@ fn index_and_drop_placeholders(connection: &Connection) -> rusqlite::Result<()> 
                 address_id,
                 asset,
                 direction,
-                moved.to_be_bytes(),
+                codec::amount_to_blob(moved),
                 height,
                 txid
             ])?;

@@ -20,7 +20,7 @@ const FIRST_REREAD: Duration = Duration::from_secs(60);
 /// Catches what no balance showed, such as a payment in and out between two passes.
 const HISTORY_SWEEP: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Default)]
 struct Reread {
     backoff: Backoff,
     has_failed: bool,
