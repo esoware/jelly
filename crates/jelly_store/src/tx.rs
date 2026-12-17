@@ -1,4 +1,4 @@
-use jelly_core::{Amount, AssetId, TokenId, TxDetection, TxId, TxOutcome, TxRecord};
+use jelly_core::{Amount, AssetId, TokenId, TxDetection, TxDirection, TxId, TxOutcome, TxRecord};
 use rusqlite::params;
 
 use crate::address::AddressOwner;
@@ -46,6 +46,21 @@ statements! {
            AND counterparty = ?6 \
            AND EXISTS (SELECT 1 FROM txs k \
              WHERE k.txid = ?1 AND k.address_id = ?2 AND k.asset = ?5 AND k.fee IS NOT NULL)";
+
+    /// A balance delta of unknown outcome is a placeholder for a change no transaction was
+    /// found for.
+    ///
+    /// A transaction that moved the balance by as much in the same direction replaces the
+    /// placeholder with the lowest height at or above its own. A change waits ten minutes for
+    /// its transaction before it becomes a placeholder, so one recorded five minutes or more
+    /// after the transaction stands for another change.
+    DROP_PLACEHOLDER =
+        "DELETE FROM txs WHERE id = (SELECT p.id FROM txs p \
+           WHERE p.address_id = ?1 AND p.asset = ?2 AND p.direction = ?3 AND p.amount = ?4 \
+             AND p.height >= ?5 AND p.detection = 'balance_delta' AND p.outcome = 'unknown' \
+             AND p.created_at < 300 + (SELECT created_at FROM txs \
+               WHERE address_id = ?1 AND asset = ?2 AND txid = ?6) \
+           ORDER BY p.height, p.id LIMIT 1)";
 
     EXISTS =
         "SELECT EXISTS (SELECT 1 FROM txs \
@@ -116,6 +131,28 @@ impl Writer<'_> {
             ],
         )
         .constrained(TX, UNIQUE_COLUMNS)?;
+        let moved = match record.direction {
+            TxDirection::Incoming => Some(record.amount),
+            TxDirection::Outgoing => record.amount.checked_add(record.fee.unwrap_or(Amount::ZERO)),
+            TxDirection::SelfTransfer => None,
+        };
+        if record.detection == TxDetection::Full
+            && let Some(moved) = moved
+            && let Some(height) = height
+        {
+            sql::run(
+                self.connection,
+                DROP_PLACEHOLDER,
+                params![
+                    record.address_id,
+                    asset,
+                    record.direction.as_str(),
+                    codec::amount_to_blob(moved),
+                    height,
+                    record.txid.value(),
+                ],
+            )?;
+        }
         let called = match record.asset {
             AssetId::Native(_) => TokenId::ALL.into_iter().find(|token| {
                 token.chain() == owner.chain

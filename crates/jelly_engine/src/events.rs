@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use jelly_core::{EventSink, ScanAdvance, TxRecord, WalletEvent};
 use jelly_store::TxWrite;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Events and cursor advances share one FIFO queue, so progress can't overtake the rows
 /// that justify it. A secret advance carries its wallet ID so a session switch refuses it.
@@ -14,6 +14,7 @@ pub(crate) enum Inbound {
     Event(WalletEvent),
     Advance { losses_seen: u64, advance: ScanAdvance },
     SecretAdvance { wallet_id: i64, losses_seen: u64, advance: ScanAdvance },
+    Settle(oneshot::Sender<()>),
 }
 
 impl Inbound {
@@ -21,7 +22,7 @@ impl Inbound {
     /// that never landed, so it must not commit.
     pub(crate) const fn is_stale(&self, losses: u64) -> bool {
         match *self {
-            Self::Event(_) => false,
+            Self::Event(_) | Self::Settle(_) => false,
             Self::Advance { losses_seen, .. } | Self::SecretAdvance { losses_seen, .. } => {
                 losses_seen < losses
             }
@@ -78,6 +79,14 @@ impl Events {
     pub(crate) async fn queue(&self, item: Inbound) {
         // An error means the pump has stopped for shutdown.
         let _ = self.sender.send(item).await;
+    }
+
+    /// Returns once everything queued before the call is written or given up.
+    pub(crate) async fn settled(&self) {
+        let (sender, receiver) = oneshot::channel();
+        self.queue(Inbound::Settle(sender)).await;
+        // An error means the pump gave the window up or stopped for shutdown.
+        let _ = receiver.await;
     }
 
     pub(crate) fn publish(&self, event: WalletEvent) {

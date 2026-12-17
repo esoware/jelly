@@ -6,6 +6,7 @@ use jelly_core::{
     CursorScope, HeldReservation, ReservationSlot, ScanStream, WalletEvent,
 };
 use jelly_engine::{EngineConfig, TxQuery, test_util};
+use tokio::time::timeout;
 
 use crate::common::{PASSWORD, harness, harness_with, record, secret, settled};
 
@@ -200,6 +201,37 @@ async fn progress_commits_with_the_rows_that_justify_it() {
     assert!(is_holding(cursors.load_scan(scope, PLAIN).await.unwrap(), b"past detected"));
     let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
     assert_eq!(page.rows.len(), 1, "the cursor is durable and so is the row it came with");
+}
+
+#[tokio::test]
+async fn a_read_waits_for_the_advances_queued_before_it() {
+    let config = EngineConfig {
+        write_attempts: NonZeroU32::MAX,
+        retry_delay: Duration::from_millis(10),
+        ..test_util::config()
+    };
+    let harness = harness_with(config).await;
+    harness.seed_wallet("scanning").await;
+    let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
+    let scope = CursorScope::Address(added.id);
+    let cursors = harness.builder.cursors();
+
+    cursors.advance(scope, PLAIN, CursorBytes::copied(b"first")).await.unwrap();
+    assert!(
+        is_holding(cursors.load_scan(scope, PLAIN).await.unwrap(), b"first"),
+        "a read went ahead of the advance queued before it"
+    );
+
+    harness.clock.set_broken(true);
+    cursors.advance(scope, PLAIN, CursorBytes::copied(b"second")).await.unwrap();
+    let read = cursors.load_scan(scope, PLAIN);
+    tokio::pin!(read);
+    assert!(
+        timeout(Duration::from_millis(200), &mut read).await.is_err(),
+        "a read went ahead of a window the database refused"
+    );
+    harness.clock.set_broken(false);
+    assert!(is_holding(read.await.unwrap(), b"second"));
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ use jelly_core::{
     CursorScope, ScanAdvance, ScanStream, TxConfirmation, TxId, TxRecord, WalletEvent,
 };
 use jelly_store::{SyncBatch, TxWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
@@ -35,6 +35,8 @@ struct Carry {
     balances: Vec<BalanceUpdate>,
     scans: Scans,
     secrets: SecretScans,
+    /// Answered once the rows queued before them are written, or dropped with them.
+    waiters: Vec<oneshot::Sender<()>>,
 }
 
 impl Carry {
@@ -119,6 +121,7 @@ struct Flush {
     lossless: Vec<WalletEvent>,
     scans: Scans,
     secrets: SecretScans,
+    waiters: Vec<oneshot::Sender<()>>,
 }
 
 impl Flush {
@@ -130,6 +133,7 @@ impl Flush {
         }
         flush.scans = carry.scans;
         flush.secrets = carry.secrets;
+        flush.waiters = carry.waiters;
         for event in carry.events {
             flush.absorb(Inbound::Event(event));
         }
@@ -154,6 +158,10 @@ impl Flush {
             Inbound::SecretAdvance { wallet_id, advance, .. } => {
                 let secret = SecretCursor { wallet_id, cursor: advance.cursor };
                 self.secrets.insert((advance.scope, advance.stream), secret);
+                return;
+            }
+            Inbound::Settle(waiter) => {
+                self.waiters.push(waiter);
                 return;
             }
             Inbound::Event(event) => event,
@@ -215,7 +223,7 @@ impl Flush {
     /// Persists before publishing, so the interface can query the announced rows.
     async fn apply(self, inner: &Inner, capacity: usize) -> Carry {
         if self.is_empty() {
-            return Carry::default();
+            return Carry { waiters: self.waiters, ..Carry::default() };
         }
         for progress in self.progress.values() {
             inner.chains.status.record_progress(*progress);
@@ -224,7 +232,7 @@ impl Flush {
         let balances = self.balance_updates();
         let (dropped, txs) = self.txs();
         let batch = SyncBatch { txs, balances: balances.clone(), scans: self.advances() };
-        let Self { progress, lossless, scans, secrets, .. } = self;
+        let Self { progress, lossless, scans, secrets, waiters, .. } = self;
         let written = if dropped.is_empty() && batch.is_empty() {
             Ok(Vec::new())
         } else {
@@ -247,11 +255,11 @@ impl Flush {
                 tracing::warn!(target: TARGET, %error, "a window of sync results was not persisted");
                 // The cursors go back with their rows, so the next attempt commits both or
                 // neither.
-                Carry { events: lossless, balances, scans, secrets }
+                Carry { events: lossless, balances, scans, secrets, waiters }
             }
             Ok(writes) => {
                 rebroadcast(inner, lossless, balances, writes);
-                Carry { secrets: write_secrets(inner, secrets).await, ..Carry::default() }
+                Carry { secrets: write_secrets(inner, secrets).await, waiters, ..Carry::default() }
             }
         };
 
@@ -390,6 +398,9 @@ pub(crate) async fn run(
 
         if carry.is_empty() {
             failures = 0;
+            for waiter in take(&mut carry.waiters) {
+                let _ = waiter.send(());
+            }
         } else {
             failures += 1;
             if failures >= attempts {

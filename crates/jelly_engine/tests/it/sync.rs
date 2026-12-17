@@ -89,6 +89,26 @@ async fn concurrent_kicks_never_stack_a_second_pass() {
     assert_eq!(state.watch_set_count(), 1, "a kick started a pass of its own");
 }
 
+/// The pump saves a cursor at the end of its flush window, and a kicked pass starts as soon
+/// as the one before it returns.
+#[tokio::test]
+async fn a_pass_reads_the_cursor_the_pass_before_it_saved() {
+    let harness = harness().await;
+    let (_, address_id) = watching(&harness).await;
+    let state = harness.builder.state(CHAIN);
+    state.count_passes_in_cursor(address_id);
+
+    for _ in 0..3 {
+        let before = test_util::sync_passes(&harness.engine, CHAIN);
+        harness.engine.sync_now(Some(CHAIN)).await.unwrap();
+        test_util::wait_for_pass(&harness.engine, CHAIN, before).await;
+    }
+    let counts = state.counts_read();
+    let expected: Vec<usize> = (0..counts.len()).collect();
+    assert!(counts.len() >= 3, "{counts:?}");
+    assert_eq!(counts, expected, "a pass judged against a cursor the pass before it replaced");
+}
+
 #[tokio::test]
 async fn a_pass_that_moves_the_tip_reannounces_confirmation_depths() {
     let harness = harness().await;

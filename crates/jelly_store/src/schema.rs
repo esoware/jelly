@@ -1,4 +1,4 @@
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::error::StoreError;
 
@@ -9,8 +9,11 @@ pub(crate) type Migration = fn(&Connection) -> rusqlite::Result<()>;
 /// A shipped step never changes. A schema change appends one, and `tests/golden` records
 /// the schema each version builds. Steps run with foreign keys off, so a step that deletes
 /// a row must delete its children too.
-pub(crate) const MIGRATIONS: &[Migration] =
-    &[|connection| connection.execute_batch(V1), |connection| connection.execute_batch(V2)];
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    |connection| connection.execute_batch(V1),
+    |connection| connection.execute_batch(V2),
+    index_and_drop_placeholders,
+];
 
 const V1: &str = "
 CREATE TABLE wallets (
@@ -169,6 +172,63 @@ INSERT INTO tls_pins (chain, host, port, spki_sha256, first_seen)
 
 DROP TABLE tls_pins_v1;
 ";
+
+/// Writing a mined transaction drops the balance-delta placeholder it accounts for, so this
+/// drops the ones stored transactions account for, as writing each of them again would.
+fn index_and_drop_placeholders(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE INDEX idx_txs_placeholders ON txs (address_id, asset, height) \
+         WHERE detection = 'balance_delta' AND outcome = 'unknown';",
+    )?;
+    let units = |blob: &[u8]| <[u8; 16]>::try_from(blob).ok().map(u128::from_be_bytes);
+    let mut stored = connection.prepare(
+        "SELECT address_id, asset, txid, direction, amount, fee, height FROM txs \
+         WHERE detection = 'full' AND direction IN ('incoming', 'outgoing') \
+           AND height IS NOT NULL ORDER BY id",
+    )?;
+    let mut transactions = Vec::new();
+    for row in stored.query_map([], |row| {
+        let direction: String = row.get(3)?;
+        let amount = units(&row.get::<_, Vec<u8>>(4)?);
+        let fee = row.get::<_, Option<Vec<u8>>>(5)?.map_or(Some(0), |fee| units(&fee));
+        let moved = if direction == "incoming" {
+            amount
+        } else {
+            amount.zip(fee).and_then(|(amount, fee)| amount.checked_add(fee))
+        };
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            direction,
+            moved,
+            row.get::<_, i64>(6)?,
+        ))
+    })? {
+        transactions.push(row?);
+    }
+    let mut drop_placeholder = connection.prepare(
+        "DELETE FROM txs WHERE id = (SELECT p.id FROM txs p \
+           WHERE p.address_id = ?1 AND p.asset = ?2 AND p.direction = ?3 AND p.amount = ?4 \
+             AND p.height >= ?5 AND p.detection = 'balance_delta' AND p.outcome = 'unknown' \
+             AND p.created_at < 300 + (SELECT created_at FROM txs \
+               WHERE address_id = ?1 AND asset = ?2 AND txid = ?6) \
+           ORDER BY p.height, p.id LIMIT 1)",
+    )?;
+    for (address_id, asset, txid, direction, moved, height) in transactions {
+        if let Some(moved) = moved {
+            drop_placeholder.execute(params![
+                address_id,
+                asset,
+                direction,
+                moved.to_be_bytes(),
+                height,
+                txid
+            ])?;
+        }
+    }
+    Ok(())
+}
 
 /// `user_version` sits in the file header, so reading it parses no schema.
 pub(crate) fn versions(

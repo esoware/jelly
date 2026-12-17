@@ -63,6 +63,8 @@ fn sent_direction(tracked: &Tracked) -> TxDirection {
     if tracked.to == tracked.from { TxDirection::SelfTransfer } else { TxDirection::Outgoing }
 }
 
+/// The unknown outcome marks it as a placeholder, which the store drops once a transaction
+/// that moved the balance as much is recorded.
 pub(crate) fn of_balance_delta(
     entry: &Watched,
     asset: AssetId,
