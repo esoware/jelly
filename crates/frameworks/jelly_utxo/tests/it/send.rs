@@ -44,7 +44,8 @@ async fn every_spendable_script_kind_builds_a_transaction_with_change() {
             assert_eq!(payload.strategy, "lowest_waste");
 
             let tx = &payload.tx;
-            assert_eq!(tx.lock_time.to_consensus_u32(), TIP, "the locktime is the tip a pass saw");
+            let lock_time = if params.has_height_locktime { TIP } else { 0 };
+            assert_eq!(tx.lock_time.to_consensus_u32(), lock_time, "the tip a pass saw, or none");
             for txin in &tx.input {
                 assert_eq!(
                     txin.sequence,

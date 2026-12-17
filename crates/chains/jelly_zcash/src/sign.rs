@@ -2,8 +2,7 @@ use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId, TxPreview};
 use jelly_keypair::Secp256k1Key;
 use zcash_primitives::transaction::{
     Authorization, Authorized, Transaction, TransactionData, TxVersion,
-    sighash::{SignableInput, signature_hash},
-    txid::TxIdDigester,
+    sighash::{PrecomputedSighashData, SignableInput},
 };
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId},
@@ -12,8 +11,8 @@ use zcash_protocol::{
 use zcash_script::{pv, script::Component};
 use zcash_transparent::{
     address::Script,
-    bundle::{self, Bundle, TxIn},
-    sighash::{self, SighashType, TransparentAuthorizingContext},
+    bundle::{self, Bundle, EffectsOnly, OutPoint, TxIn, TxOut},
+    sighash::{self, SighashType, TransparentSigningContext},
 };
 
 use crate::address::{pubkey_address, script};
@@ -28,30 +27,10 @@ const MAX_TX_BYTES: usize = 2_000_000;
 const FOREIGN_KEY: &str = "The signing key does not own these Zcash inputs.";
 
 #[derive(Debug)]
-struct InputContext {
-    amounts: Vec<Zatoshis>,
-    scripts: Vec<Script>,
-}
-
-impl bundle::Authorization for InputContext {
-    type ScriptSig = Script;
-}
-
-impl TransparentAuthorizingContext for InputContext {
-    fn input_amounts(&self) -> Vec<Zatoshis> {
-        self.amounts.clone()
-    }
-
-    fn input_scriptpubkeys(&self) -> Vec<Script> {
-        self.scripts.clone()
-    }
-}
-
-#[derive(Debug)]
 struct Signing;
 
 impl Authorization for Signing {
-    type TransparentAuth = InputContext;
+    type TransparentAuth = EffectsOnly;
     type SaplingAuth = <Authorized as Authorization>::SaplingAuth;
     type OrchardAuth = <Authorized as Authorization>::OrchardAuth;
 }
@@ -84,9 +63,10 @@ pub(crate) fn matches_payment(tx: &Transaction, payment: &Payment) -> bool {
         && tx.sapling_bundle().is_none()
         && tx.orchard_bundle().is_none()
         && tx.ironwood_bundle().is_none()
-        && bundle.vin.len() == payment.inputs.len()
-        && bundle.vout == payment.outputs()
-        && bundle.vin.iter().zip(&payment.inputs).all(|(input, coin)| {
+        && !bundle.has_pq()
+        && bundle.vin().len() == payment.inputs.len()
+        && bundle.vout() == payment.outputs()
+        && bundle.vin().iter().zip(&payment.inputs).all(|(input, coin)| {
             *input.prevout() == coin.outpoint()
                 && input.sequence() == u32::MAX
                 && !input.script_sig().0.0.is_empty()
@@ -116,6 +96,37 @@ fn signers(payment: &Payment, keys: &[KeyMaterial]) -> Result<Vec<Signer>, Zcash
     Ok(signers)
 }
 
+fn sighash_data<A: Authorization>(
+    data: TransactionData<A>,
+    spent: &[(OutPoint, TxOut<Zatoshis>)],
+) -> PrecomputedSighashData<A> {
+    let context = TransparentSigningContext::new(spent.to_vec(), Vec::new());
+    PrecomputedSighashData::new_zip244_with_context(data, &(), &context)
+        .expect("a v5 transaction with each coin it spends has a signing hash")
+}
+
+fn sighash_of<A: Authorization>(
+    hasher: &PrecomputedSighashData<A>,
+    index: usize,
+    coin: &TxOut<Zatoshis>,
+) -> [u8; 32] {
+    let bundle = hasher.tx().transparent_bundle().expect("the transaction spends coins");
+    let script = coin.script_pubkey();
+    let signable = sighash::SignableInput::from_parts(
+        bundle,
+        SighashType::ALL,
+        index,
+        script,
+        script,
+        coin.value(),
+    )
+    .expect("the index is one of the bundle's inputs");
+    *hasher
+        .signature_hash(&SignableInput::Transparent(signable))
+        .expect("the hasher knows every coin")
+        .as_ref()
+}
+
 /// `payment` must have passed `Payment::decode`. `keys` is in source order.
 pub(crate) fn sign(
     payment: &Payment,
@@ -126,75 +137,56 @@ pub(crate) fn sign(
         return Err(ZcashError::Invalid("The Zcash payment no longer matches its preview."));
     }
     let signers = signers(payment, keys)?;
-    let mut amounts = Vec::with_capacity(payment.inputs.len());
-    let mut scripts = Vec::with_capacity(payment.inputs.len());
+    let mut spent = Vec::with_capacity(payment.inputs.len());
     let mut owners = Vec::with_capacity(payment.inputs.len());
-    let mut inputs = Vec::with_capacity(payment.inputs.len());
     for coin in &payment.inputs {
         let position = payment
             .sources
             .iter()
             .position(|source| source.address == coin.address)
             .expect("a valid payment spends only its sources' coins");
-        amounts.push(zatoshis(coin.value_zat));
-        scripts.push(script(&coin.address));
+        spent.push((coin.outpoint(), TxOut::new(zatoshis(coin.value_zat), script(&coin.address))));
         owners.push(&signers[position]);
-        inputs.push(TxIn::from_parts(coin.outpoint(), Script::default(), u32::MAX));
     }
+    let inputs = spent
+        .iter()
+        .map(|(outpoint, _)| TxIn::from_parts(outpoint.clone(), (), u32::MAX))
+        .collect();
     let outputs = payment.outputs();
-    let context = InputContext { amounts, scripts };
     let data = TransactionData::<Signing>::from_parts(
         TxVersion::V5,
         payment.branch(),
         0,
         BlockHeight::from_u32(payment.expiry_height),
-        Some(Bundle { vin: inputs, vout: outputs.clone(), authorization: context }),
+        Some(Bundle::from_legacy_parts(inputs, outputs.clone(), EffectsOnly)),
         None,
         None,
         None,
-    );
-    let bundle = data.transparent_bundle().expect("the data was built with a transparent bundle");
-    let digests = data.digest(TxIdDigester);
-    let mut signed_inputs = Vec::with_capacity(bundle.vin.len());
-    for (index, ((input, value), (spent, owner))) in bundle
-        .vin
-        .iter()
-        .zip(&bundle.authorization.amounts)
-        .zip(bundle.authorization.scripts.iter().zip(&owners))
-        .enumerate()
-    {
-        let signable = sighash::SignableInput::from_parts(
-            bundle,
-            SighashType::ALL,
-            index,
-            spent,
-            spent,
-            *value,
-        )
-        .expect("the index is one of the bundle's inputs");
-        let digest = signature_hash(&data, &SignableInput::Transparent(signable), &digests);
-        let mut signature = owner.key.sign_prehash_der(digest.as_ref());
+    )
+    .expect("a transparent transaction has no shielded balance");
+    let hasher = sighash_data(data, &spent);
+    let mut signed_inputs = Vec::with_capacity(spent.len());
+    for (index, ((outpoint, coin), owner)) in spent.iter().zip(&owners).enumerate() {
+        let digest = sighash_of(&hasher, index, coin);
+        let mut signature = owner.key.sign_prehash_der(&digest);
         signature.push(SighashType::ALL.encode());
         let unlock = Component(vec![
             pv::push_value(&signature).expect("a signature fits in one push"),
             pv::push_value(&owner.pubkey).expect("a public key fits in one push"),
         ]);
-        signed_inputs.push(TxIn::from_parts(
-            input.prevout().clone(),
-            Script::from(unlock),
-            u32::MAX,
-        ));
+        signed_inputs.push(TxIn::from_parts(outpoint.clone(), Script::from(unlock), u32::MAX));
     }
     let signed = TransactionData::<Authorized>::from_parts(
         TxVersion::V5,
         payment.branch(),
         0,
         BlockHeight::from_u32(payment.expiry_height),
-        Some(Bundle { vin: signed_inputs, vout: outputs, authorization: bundle::Authorized }),
+        Some(Bundle::from_legacy_parts(signed_inputs, outputs, bundle::Authorized)),
         None,
         None,
         None,
     )
+    .expect("a transparent transaction has no shielded balance")
     .freeze()
     .expect("a signed payment is a valid transaction");
     let mut raw = Vec::new();
@@ -228,34 +220,6 @@ mod tests {
         serde_json::from_str(include_str!("../tests/vectors/zip244.json")).unwrap()
     }
 
-    fn with_context(tx: &Transaction, context: InputContext) -> TransactionData<Signing> {
-        let bundle = tx.transparent_bundle().unwrap();
-        TransactionData::<Signing>::from_parts(
-            tx.version(),
-            tx.consensus_branch_id(),
-            tx.lock_time(),
-            tx.expiry_height(),
-            Some(Bundle {
-                vin: bundle
-                    .vin
-                    .iter()
-                    .map(|input| {
-                        TxIn::from_parts(
-                            input.prevout().clone(),
-                            input.script_sig().clone(),
-                            input.sequence(),
-                        )
-                    })
-                    .collect(),
-                vout: bundle.vout.clone(),
-                authorization: context,
-            }),
-            tx.sprout_bundle().cloned(),
-            tx.sapling_bundle().cloned(),
-            tx.orchard_bundle().cloned(),
-        )
-    }
-
     #[test]
     fn official_zip244_vectors_pin_byte_order_amounts_scripts_and_signing_hashes() {
         let vectors = vectors();
@@ -263,37 +227,21 @@ mod tests {
         for vector in vectors {
             let tx = decode(&hex::decode(&vector.tx).unwrap()).unwrap();
             assert_eq!(hex::encode(tx.txid().as_ref()), vector.txid);
-            let context = InputContext {
-                amounts: vector
-                    .amounts
-                    .into_iter()
-                    .map(|value| Zatoshis::from_u64(value).unwrap())
-                    .collect(),
-                scripts: vector
-                    .scripts
-                    .into_iter()
-                    .map(|script| Script(Code(hex::decode(script).unwrap())))
-                    .collect(),
-            };
-            let data = with_context(&tx, context);
-            let bundle = data.transparent_bundle().unwrap();
-            let script = &bundle.authorization.scripts[vector.index];
-            let value = bundle.authorization.amounts[vector.index];
-            let input = sighash::SignableInput::from_parts(
-                bundle,
-                SighashType::ALL,
-                vector.index,
-                script,
-                script,
-                value,
-            )
-            .unwrap();
-            let digest = signature_hash(
-                &data,
-                &SignableInput::Transparent(input),
-                &data.digest(TxIdDigester),
-            );
-            assert_eq!(hex::encode(digest.as_ref()), vector.sighash);
+            let spent: Vec<(OutPoint, TxOut<Zatoshis>)> = tx
+                .transparent_bundle()
+                .unwrap()
+                .vin()
+                .iter()
+                .zip(vector.amounts.iter().zip(&vector.scripts))
+                .map(|(input, (value, script))| {
+                    let script = Script(Code(hex::decode(script).unwrap()));
+                    let coin = TxOut::new(Zatoshis::from_u64(*value).unwrap(), script);
+                    (input.prevout().clone(), coin)
+                })
+                .collect();
+            let hasher = sighash_data(tx.into_data(), &spent);
+            let digest = sighash_of(&hasher, vector.index, &spent[vector.index].1);
+            assert_eq!(hex::encode(digest), vector.sighash);
         }
     }
 
@@ -331,42 +279,27 @@ mod tests {
         let keys = [first.key_material(), second.key_material()];
         let signed = sign(&payment, &approved, &keys).unwrap();
         let tx = decode(signed.raw.as_bytes()).unwrap();
-        let scripts: Vec<Script> =
-            payment.inputs.iter().map(|coin| script(&coin.address)).collect();
-        let context = InputContext {
-            amounts: payment
-                .inputs
-                .iter()
-                .map(|coin| Zatoshis::from_u64(coin.value_zat).unwrap())
-                .collect(),
-            scripts: scripts.clone(),
-        };
-        let data = with_context(&tx, context);
-        let bundle = data.transparent_bundle().unwrap();
-        assert_eq!(bundle.vout[1].script_pubkey(), &script(&first_address));
-        for (index, input) in bundle.vin.iter().enumerate() {
+        let spent: Vec<(OutPoint, TxOut<Zatoshis>)> = payment
+            .inputs
+            .iter()
+            .map(|coin| {
+                let script = script(&coin.address);
+                (coin.outpoint(), TxOut::new(Zatoshis::from_u64(coin.value_zat).unwrap(), script))
+            })
+            .collect();
+        let hasher = sighash_data(tx.into_data(), &spent);
+        let bundle = hasher.tx().transparent_bundle().unwrap();
+        assert_eq!(bundle.vout()[1].script_pubkey(), &script(&first_address));
+        for (index, input) in bundle.vin().iter().enumerate() {
             let bytes = &input.script_sig().0.0;
             let signature_length = usize::from(bytes[0]);
             assert_eq!(bytes[signature_length], 1);
             assert_eq!(bytes[signature_length + 1], 33);
             let signature = Signature::from_der(&bytes[1..signature_length]).unwrap();
             let pubkey = PublicKey::from_slice(&bytes[signature_length + 2..]).unwrap();
-            let signable = sighash::SignableInput::from_parts(
-                bundle,
-                SighashType::ALL,
-                index,
-                &scripts[index],
-                &scripts[index],
-                bundle.authorization.amounts[index],
-            )
-            .unwrap();
-            let digest = signature_hash(
-                &data,
-                &SignableInput::Transparent(signable),
-                &data.digest(TxIdDigester),
-            );
+            let digest = sighash_of(&hasher, index, &spent[index].1);
             verification_context()
-                .verify_ecdsa(&Message::from_digest(*digest.as_ref()), &signature, &pubkey)
+                .verify_ecdsa(&Message::from_digest(digest), &signature, &pubkey)
                 .unwrap();
             assert_eq!(pubkey_address(&pubkey.serialize()).unwrap(), payment.inputs[index].address);
         }

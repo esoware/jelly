@@ -404,6 +404,63 @@ async fn a_send_retired_before_the_balance_shows_it_is_not_recorded_again_as_a_d
     );
 }
 
+fn own_sheets(signer: u128, peer: u128) -> Answer {
+    Answer::ok(&aggregate(&[sheet(signer), sheet(peer)].concat()))
+}
+
+async fn paid_to_own_address() -> (Harness, String) {
+    let harness = Harness::sent().await;
+    let txid = harness.stored_txids().await.remove(0);
+    let own = [watched(7, ChainId::Ethereum, SIGNER), watched(8, ChainId::Ethereum, PEER)];
+    harness.watch(&own).await.expect("the pass succeeds");
+    harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
+    harness.node.always(Method::GetLogs, Answer::ok("[]"));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
+    harness.node.always(Method::Call, own_sheets(5 * ETH, ETH));
+    harness.sync().await.expect("the pass succeeds");
+    harness.drain();
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, TIP)));
+    (harness, txid)
+}
+
+#[tokio::test]
+async fn a_payment_between_own_addresses_is_recorded_at_both_and_never_as_a_delta() {
+    const FEE_WEI: u128 = 21_000 * 20 * GWEI;
+    let (harness, txid) = paid_to_own_address().await;
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::Call, own_sheets(4 * ETH - FEE_WEI, 2 * ETH));
+    harness.sync().await.expect("the pass succeeds");
+    harness.sync().await.expect("the pass succeeds");
+
+    let records = harness.records();
+    assert!(records.iter().all(|record| record.txid.value() == txid), "{records:?}");
+    let income = records.iter().find(|record| record.address_id == 8).expect("the recipient's row");
+    assert_eq!(income.direction, TxDirection::Incoming);
+    assert_eq!(income.amount.base_units(), ETH);
+    assert_eq!(income.counterparty.as_deref(), Some(SIGNER));
+    assert!(income.fee.is_none() && income.timestamp.is_some(), "{income:?}");
+}
+
+#[tokio::test]
+async fn a_strangers_payment_beside_an_own_one_is_a_delta_of_only_its_part() {
+    const FEE_WEI: u128 = 21_000 * 20 * GWEI;
+    let (harness, _) = paid_to_own_address().await;
+    // The node that gives the balances lags the one that gave the receipt.
+    harness.sync().await.unwrap();
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::Call, own_sheets(4 * ETH - FEE_WEI, 5 * ETH));
+    harness.sync().await.unwrap();
+
+    let deltas: Vec<_> = harness
+        .records()
+        .into_iter()
+        .filter(|record| record.detection == TxDetection::BalanceDelta)
+        .map(|record| (record.address_id, record.amount.base_units()))
+        .collect();
+    assert_eq!(deltas, [(8, 3 * ETH)]);
+}
+
 #[tokio::test]
 async fn a_token_balance_wider_than_128_bits_is_left_unknown_and_the_pass_goes_on() {
     const SENTINEL: u128 = 0x00ab_cdef_0123_4567_89ab_cdef;

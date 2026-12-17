@@ -103,6 +103,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // take the user's own bump.
     replacement: Replacement::ByDefault,
     bump_method: Some(BumpMethod::Replace),
+    has_height_locktime: true,
     sighash_fork_id: None,
     has_cash_tokens: false,
     has_slp_tokens: false,

@@ -1,6 +1,9 @@
 use jelly_core::{AssetId, Clock, FeeSelection, SendAmount, TxRequest};
-use zcash_primitives::transaction::fees::zip317::{GRACE_ACTIONS, MARGINAL_FEE};
-use zcash_protocol::value::MAX_MONEY;
+use zcash_primitives::transaction::fees::zip317::{GRACE_ACTIONS, marginal_fee};
+use zcash_protocol::{
+    consensus::{BlockHeight, MAIN_NETWORK},
+    value::MAX_MONEY,
+};
 
 use crate::address::script;
 use crate::client::ZcashClient;
@@ -72,7 +75,7 @@ pub(crate) async fn resolve(
         .validate_address(&request.to)
         .map_err(|_| ZcashError::Invalid(UNSUPPORTED_DESTINATION))?
         .into_value();
-    let tip = client.fresh_tip(clock).await?;
+    let tip = client.signing_tip(clock).await?;
     let target_height = tip.height.checked_add(1).ok_or(ZcashError::Protocol)?;
     let mut coins = Vec::new();
     for source in &sources {
@@ -158,12 +161,13 @@ fn select(
     let recipient = script(to);
     let change = script(change_address);
     let with_change = [&recipient, &change];
+    let marginal_zat = u64::from(marginal_fee(&MAIN_NETWORK, BlockHeight::from_u32(target_height)));
     let mut inputs = Vec::new();
     let mut total_zat = 0;
     for coin in largest_first {
         // Past the grace actions each input costs the marginal fee, so a coin worth no more
         // adds nothing.
-        if inputs.len() >= GRACE_ACTIONS && coin.value_zat <= u64::from(MARGINAL_FEE) {
+        if inputs.len() >= GRACE_ACTIONS && coin.value_zat <= marginal_zat {
             continue;
         }
         if inputs.len() == MAX_INPUTS {

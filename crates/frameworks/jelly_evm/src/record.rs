@@ -43,6 +43,29 @@ pub(crate) fn of_receipt(
     record.build()
 }
 
+/// The other half of a payment between the wallet's own addresses. A network that lists no
+/// native transfers would otherwise show the recipient's only as a balance change.
+pub(crate) fn of_own_income(
+    tracked: &Tracked,
+    address_id: i64,
+    receipt: &Receipt,
+    unix_secs: Option<i64>,
+    tip: u64,
+) -> TxRecord {
+    let mut record = TxRecord::builder(
+        tracked.asset,
+        address_id,
+        TxId::new(tracked.asset.chain(), receipt.transaction_hash.to_string()),
+        TxDirection::Incoming,
+        tracked.amount,
+    )
+    .counterparty(tracked.from.to_string());
+    if let Some(landing) = receipt.landing() {
+        record = record.confirmed_at(landing.height, unix_secs, tip);
+    }
+    record.build()
+}
+
 /// The zero fee is written out, because a stored row keeps its old fee when a record
 /// names none.
 pub(crate) fn of_replaced(tracked: &Tracked, address_id: i64, txid: B256) -> TxRecord {

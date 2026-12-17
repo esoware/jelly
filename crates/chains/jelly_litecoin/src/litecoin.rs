@@ -98,6 +98,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // Litecoin Core relays replacements only with `-mempoolreplacement`, off by default.
     replacement: Replacement::WhenConfigured,
     bump_method: Some(BumpMethod::ChildPaysForParent),
+    has_height_locktime: true,
     sighash_fork_id: None,
     has_cash_tokens: false,
     has_slp_tokens: false,

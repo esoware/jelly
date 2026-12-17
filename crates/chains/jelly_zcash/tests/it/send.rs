@@ -3,7 +3,7 @@ use jelly_core::{
     TxWarningKind, test_util::assert_refused,
 };
 use jelly_keypair::Secp256k1Key;
-use serde_json::json;
+use serde_json::{Value, json};
 use zcash_primitives::transaction::{Transaction, TxVersion};
 use zcash_protocol::consensus::BranchId;
 use zcash_transparent::bundle::OutPoint;
@@ -31,10 +31,10 @@ async fn quotes_builds_signs_and_broadcasts_a_v5_transparent_payment() {
     assert!(decoded.sapling_bundle().is_none());
     assert!(decoded.orchard_bundle().is_none());
     let bundle = decoded.transparent_bundle().unwrap();
-    assert_eq!(bundle.vin.len(), 1);
-    assert_eq!(bundle.vout.len(), 2);
-    assert_eq!(u64::from(bundle.vout[0].value()), 500_000);
-    assert_eq!(u64::from(bundle.vout[1].value()), 490_000);
+    assert_eq!(bundle.vin().len(), 1);
+    assert_eq!(bundle.vout().len(), 2);
+    assert_eq!(u64::from(bundle.vout()[0].value()), 500_000);
+    assert_eq!(u64::from(bundle.vout()[1].value()), 490_000);
     assert_eq!(adapter.broadcast(&signed).await.unwrap(), signed.txid);
     assert_eq!(node.state.lock().submissions.len(), 1);
 }
@@ -53,8 +53,8 @@ async fn send_max_p2sh_and_dust_change_use_conventional_fees() {
     let unsigned = adapter.build_tx(&request).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
-    assert_eq!(decoded.transparent_bundle().unwrap().vout.len(), 1);
-    assert_eq!(decoded.transparent_bundle().unwrap().vout[0].script_pubkey().0.0.len(), 23);
+    assert_eq!(decoded.transparent_bundle().unwrap().vout().len(), 1);
+    assert_eq!(decoded.transparent_bundle().unwrap().vout()[0].script_pubkey().0.0.len(), 23);
     adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     request.amount = SendAmount::Exact { value: Amount::from_base_units(989_700) };
     let unsigned = adapter.build_tx(&request).await.unwrap();
@@ -108,7 +108,7 @@ async fn a_custom_fee_is_paid_as_given_between_the_zip_317_fee_and_four_times_it
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     let bundle = decoded.transparent_bundle().unwrap();
-    assert_eq!(u64::from(bundle.vout[1].value()), 475_000, "the change pays the custom fee");
+    assert_eq!(u64::from(bundle.vout()[1].value()), 475_000, "the change pays the custom fee");
 }
 
 #[tokio::test]
@@ -210,8 +210,7 @@ async fn signing_refuses_a_changed_preview_payload_or_key() {
         &adapter.sign_tx(&unsigned, &[wrong_key]).unwrap_err(),
         "The signing key does not own these Zcash inputs.",
     );
-    let mut payload: serde_json::Value =
-        serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
+    let mut payload: Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
     payload["fee_zat"] = 900_000.into();
     altered = unsigned;
     altered.payload = TxPayload::from_bytes(serde_json::to_vec(&payload).unwrap());
@@ -245,7 +244,7 @@ async fn a_slightly_lagging_indexer_uses_its_own_tip_but_large_lag_is_refused() 
     let adapter = node.adapter().await;
     assert_eq!(adapter.quote_fee(&request()).await.unwrap().fee.base_units(), 10_000);
     let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let payload: serde_json::Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
+    let payload: Value = serde_json::from_slice(unsigned.payload.as_bytes()).unwrap();
     assert_eq!(payload["target_height"], HEIGHT + 1);
     assert_eq!(payload["expiry_height"], HEIGHT + 41);
     node.state.lock().backend_lead_blocks = 11;
@@ -285,5 +284,30 @@ async fn stale_nodes_unknown_upgrades_and_shielded_destinations_fail_closed() {
             "Enter a Zcash transparent mainnet address. Shielded and unified addresses are not \
              supported.",
         );
+    }
+}
+
+#[tokio::test]
+async fn a_send_from_many_coins_reads_their_transactions_in_pages() {
+    for (has_history_txs, single_reads) in [(true, 0), (false, 40)] {
+        let node = Node::new();
+        {
+            let mut state = node.state.lock();
+            let parent = *node.funding.transparent_bundle().unwrap().vin()[0].prevout().hash();
+            let mut coins = Vec::new();
+            for index in 0..40 {
+                let value_zat = 100_000 + index;
+                let paid = transaction(OutPoint::new(parent, 0), OWNER, value_zat);
+                let txid = paid.txid().to_string();
+                coins.push(json!({"txid":txid,"vout":0,"value":value_zat.to_string()}));
+                state.transactions.insert(txid.clone(), document(&paid, Some(HEIGHT - 20)));
+                state.history.push(txid);
+            }
+            state.coins = Value::Array(coins);
+            state.has_history_txs = has_history_txs;
+        }
+        let adapter = node.adapter().await;
+        adapter.quote_fee(&request()).await.unwrap();
+        assert_eq!(node.state.lock().single_reads, single_reads, "{has_history_txs}");
     }
 }

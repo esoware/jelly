@@ -83,6 +83,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // Dogecoin Core 1.14 relays BIP-125 replacements by default.
     replacement: Replacement::ByDefault,
     bump_method: Some(BumpMethod::Replace),
+    has_height_locktime: true,
     sighash_fork_id: None,
     has_cash_tokens: false,
     has_slp_tokens: false,

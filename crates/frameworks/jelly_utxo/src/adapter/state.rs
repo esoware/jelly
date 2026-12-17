@@ -43,10 +43,10 @@ impl ChainState {
         address_id: i64,
         coins: Vec<Utxo>,
         history: &[HistoryEntry],
-        pending: Vec<PendingTx>,
+        pending: Arc<[PendingTx]>,
     ) {
         let heights = history.iter().map(|item| (item.txid, item.confirmation.height())).collect();
-        self.addresses.insert(address_id, AddressState { coins, heights, pending: pending.into() });
+        self.addresses.insert(address_id, AddressState { coins, heights, pending });
     }
 
     pub(super) const fn tip(&self) -> Option<u32> {
@@ -126,13 +126,13 @@ mod tests {
                 txid,
                 confirmation: Confirmation::Mempool { has_unconfirmed_parents: false },
             }],
-            Vec::new(),
+            Arc::default(),
         );
         state.record(
             2,
             Vec::new(),
             &[HistoryEntry { txid, confirmation: Confirmation::Confirmed { height: 100 } }],
-            Vec::new(),
+            Arc::default(),
         );
 
         assert_eq!(state.confirmations(&txid), 3);

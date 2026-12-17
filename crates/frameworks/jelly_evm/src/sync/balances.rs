@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::time::Duration;
 
 use alloy::primitives::U256;
-use jelly_core::{Amount, AssetId, BalanceUpdate, WalletEvent};
+use jelly_core::{Amount, AssetId, BalanceUpdate, Clock, Deadline, WalletEvent};
 
-use super::sends::Spend;
+use super::sends::{Credit, Spend};
 use super::{PassInputs, TARGET};
 use crate::client::BalanceRead;
 use crate::cursor::ScanCursor;
@@ -32,6 +33,31 @@ impl Explained {
                 left.checked_add(right).map_or(Self::Wholly, Self::Spent)
             }
         }
+    }
+}
+
+/// A node that gives a balance can lag the one that gave the receipt, so a credit waits this long
+/// for the balance to show it.
+const CREDIT_WINDOW: Duration = Duration::from_secs(120);
+
+/// Coin on its way from another of the wallet's addresses, which no balance has shown yet.
+#[derive(Debug)]
+pub(super) struct Expected {
+    wei: u128,
+    until: Deadline,
+}
+
+pub(super) fn expect_credits(
+    expected: &mut HashMap<i64, Expected>,
+    credits: &[Credit],
+    clock: &dyn Clock,
+) {
+    expected.retain(|_, credit| !credit.until.is_expired(clock));
+    for credit in credits {
+        let until = clock.deadline_in(CREDIT_WINDOW);
+        let slot = expected.entry(credit.address_id).or_insert(Expected { wei: 0, until });
+        slot.wei = slot.wei.saturating_add(credit.wei);
+        slot.until = until;
     }
 }
 
@@ -117,6 +143,7 @@ pub(super) fn judge_balances(
     sheets: &[Sheet],
     cursors: &mut BTreeMap<i64, ScanCursor>,
     spends: &[Spend],
+    expected: &mut HashMap<i64, Expected>,
     explanations: &BTreeMap<i64, Explained>,
 ) -> Vec<Unexplained> {
     let table = inputs.tokens.all();
@@ -140,10 +167,27 @@ pub(super) fn judge_balances(
                 (Some(judged), Some(now)) if now < judged => Explained::Deferred,
                 (Some(judged), Some(now)) => spent_between(spends, entry.address_id, judged..now),
             };
-            let explanation =
+            let mut explanation =
                 explanations.get(&entry.address_id).map_or(own, |indexed| own.plus(*indexed));
+            let mut credited = 0;
+            if let Some(previous) = cursor.native_balance
+                && let Explained::Spent(spent) = explanation
+                && let Some(credit) = expected.get(&entry.address_id)
+            {
+                let is_shown = balance
+                    .checked_add(spent)
+                    .zip(previous.checked_add(credit.wei))
+                    .is_some_and(|(unspent, due)| unspent >= due);
+                if is_shown {
+                    credited = credit.wei;
+                } else {
+                    explanation = Explained::Deferred;
+                }
+            }
             if explanation != Explained::Deferred {
-                if let Some(previous) = cursor.native_balance
+                expected.remove(&entry.address_id);
+                if let Some(previous) =
+                    cursor.native_balance.and_then(|balance| balance.checked_add(credited))
                     && let Explained::Spent(spent) = explanation
                     && let Some(unspent) = balance.checked_add(spent)
                     && unspent != previous

@@ -4,7 +4,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{ChainId, Clock, Deadline, EndpointAttempt, Transport, duration_millis};
+use jelly_core::{
+    ChainId, Clock, Deadline, EndpointAttempt, FailureKind, Transport, duration_millis,
+};
 use parking_lot::Mutex;
 use tokio::time::sleep;
 
@@ -187,6 +189,8 @@ impl<C: Send + Sync + 'static> Pool<C> {
 
     /// A failed send leaves its outcome unknown. The caller checks by txid, then resends
     /// the same bytes or gives up.
+    ///
+    /// An endpoint that never took the bytes doesn't count as the one attempt.
     pub async fn broadcast_once<T, F, Fut>(
         &self,
         operation: &'static str,
@@ -286,8 +290,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
                         continue;
                     }
                 };
-                has_tried = true;
-
                 let turn = deadline.min(self.clock().deadline_in(self.timeouts.per_attempt));
                 let started_millis = self.clock().elapsed_millis();
                 let result = self.attempt(endpoint, turn, &f).await;
@@ -300,6 +302,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     Err(Failed::Rotate(error)) => (Outcome::Rotate, error),
                     Err(Failed::Classify(error)) => (classify(&error), error),
                 };
+                has_tried |= !is_unsent(&error);
                 match outcome {
                     Outcome::Accept => {
                         self.credit(endpoint, started_millis);
@@ -513,6 +516,18 @@ impl<C: Send + Sync + 'static> Pool<C> {
         {
             *connection = None;
         }
+    }
+}
+
+/// The endpoint was never reached, or turned the request away before reading it.
+const fn is_unsent(error: &NetError) -> bool {
+    match error.kind() {
+        FailureKind::Connect | FailureKind::Tls | FailureKind::RateLimited => true,
+        FailureKind::Timeout
+        | FailureKind::Transport
+        | FailureKind::Protocol
+        | FailureKind::Server
+        | FailureKind::Client => false,
     }
 }
 

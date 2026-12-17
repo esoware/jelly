@@ -15,10 +15,10 @@ use jelly_core::{
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
-use self::balances::{Explained, judge_balances, read_sheets};
+use self::balances::{Expected, Explained, expect_credits, judge_balances, read_sheets};
 use self::indexed::{Indexing, indexed_history};
 use self::logs::log_history;
-use self::sends::poll_sends;
+use self::sends::{Polled, poll_sends};
 use crate::client::EvmClient;
 use crate::config::EvmConfig;
 use crate::cursor::{ScanCursor, WindowSize};
@@ -65,6 +65,7 @@ pub(crate) struct Carried {
     /// The tip at which each address's unstored balance delta was first recorded, so a
     /// retried judgment keeps the txid the failed pass gave it.
     deltas: HashMap<i64, u64>,
+    expected: HashMap<i64, Expected>,
 }
 
 impl Carried {
@@ -74,6 +75,7 @@ impl Carried {
             is_history_unserved: false,
             indexing_by_address: HashMap::new(),
             deltas: HashMap::new(),
+            expected: HashMap::new(),
         }
     }
 }
@@ -97,7 +99,8 @@ pub(crate) async fn run(
     let ids: Vec<i64> = watched.iter().map(|entry| entry.address_id).collect();
     let mut cursors = load_cursors(inputs.cursors, &ids).await?;
     let stored = cursors.clone();
-    let spends = poll_sends(inputs, watched, tip, &mut cursors).await?;
+    let Polled { spends, credits } = poll_sends(inputs, watched, tip, &mut cursors).await?;
+    expect_credits(&mut carried.expected, &credits, inputs.clock);
     let sheets = read_sheets(inputs, watched).await?;
 
     let mut explanations = BTreeMap::new();
@@ -128,7 +131,16 @@ pub(crate) async fn run(
     }
 
     let native = inputs.params.native();
-    for change in judge_balances(inputs, watched, &sheets, &mut cursors, &spends, &explanations) {
+    let changes = judge_balances(
+        inputs,
+        watched,
+        &sheets,
+        &mut cursors,
+        &spends,
+        &mut carried.expected,
+        &explanations,
+    );
+    for change in changes {
         let at = *carried.deltas.entry(change.entry.address_id).or_insert(tip);
         let record =
             record::of_balance_delta(&change.entry, native, change.previous, change.current, at);

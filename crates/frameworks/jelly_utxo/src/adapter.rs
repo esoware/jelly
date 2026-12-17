@@ -35,6 +35,7 @@ use crate::claim::OutpointClaims;
 use crate::error::UtxoError;
 use crate::fee_api::FeeApi;
 use crate::params::UtxoParams;
+use crate::pass::Fetched;
 use crate::utxo::Utxo;
 
 const TARGET: &str = "jelly::utxo::adapter";
@@ -50,7 +51,11 @@ pub struct UtxoAdapter {
     state: RwLock<ChainState>,
     claims: OutpointClaims,
     fee_cache: FeeCache,
-    pass: Mutex<()>,
+    /// Held for a whole pass, which makes `sync` single-flight. The transactions are what a
+    /// pass that ran out of time had fetched.
+    pass: Mutex<Fetched>,
+    /// The last pass left history undecoded, so the next one starts at once.
+    is_behind: AtomicBool,
     is_blocked: AtomicBool,
 }
 
@@ -87,7 +92,8 @@ impl UtxoAdapter {
             state: RwLock::new(ChainState::default()),
             claims: OutpointClaims::default(),
             fee_cache: FeeCache::new(fee_api),
-            pass: Mutex::new(()),
+            pass: Mutex::new(Fetched::default()),
+            is_behind: AtomicBool::new(false),
             is_blocked: AtomicBool::new(false),
         })
     }
@@ -230,18 +236,19 @@ impl ChainAdapter for UtxoAdapter {
         self.admit(addresses).await.map_err(|error| error.into_chain_error(self.params.chain))
     }
 
-    /// A pass cut at `deadline` leaves in-memory state as the last full pass left it.
+    /// A pass cut at `deadline` leaves in-memory state as its last round left it.
     async fn sync(
         &self,
         deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
-        let _pass = self.pass.lock().await;
+        let mut fetched = self.pass.lock().await;
         self.ensure_readable().map_err(|error| error.into_chain_error(self.params.chain))?;
         let watched = self.watch_set();
         let pending = self.state.read().pending_by_address();
-        let budget = deadline.remaining(self.clock.as_ref());
-        let Ok(passed) = timeout(budget, self.run_pass(&watched, &pending, events)).await else {
+        let cutoff = deadline.cutoff(self.clock.as_ref());
+        let running = self.run_pass(&watched, pending, &mut fetched, deadline, events);
+        let Ok(passed) = timeout(cutoff, running).await else {
             return Err(ChainError::endpoints_down(
                 self.params.chain,
                 "a sync pass inside its deadline",
@@ -255,6 +262,9 @@ impl ChainAdapter for UtxoAdapter {
 
     /// The pool logs its own failures, so this logs only a failed subscription.
     async fn wait_activity(&self) {
+        if self.is_behind.load(Ordering::Acquire) {
+            return;
+        }
         loop {
             let scripts: Vec<bitcoin::ScriptBuf> = self
                 .watch_set()

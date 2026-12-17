@@ -2,22 +2,30 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use jelly_core::Clock;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use zcash_primitives::transaction::{Transaction, TxVersion};
-use zcash_protocol::{consensus::BranchId, value::MAX_MONEY};
+use zcash_primitives::transaction::{Transaction, TxVersion, coinbase::is_coinbase};
+use zcash_protocol::{
+    consensus::BranchId,
+    value::{MAX_MONEY, Zatoshis},
+};
+use zcash_transparent::bundle::{OutPoint, OutputRef, TxOut};
 
-use crate::address::{is_pay_to_pubkey, script};
+use crate::address::{CODEC, is_pay_to_pubkey, script};
 use crate::config::{branch_at, is_mainnet_status};
 use crate::error::ZcashError;
 use crate::node::ZcashNode;
-use crate::payload::{Utxo, hash_bytes};
+use crate::payload::{Utxo, hash_bytes, txid_text};
 use crate::route::Route;
 use crate::sign;
-use crate::zat::add;
+use crate::zat::{add, zatoshis};
 
 const MAX_INDEXER_LAG_BLOCKS: u32 = 10;
+const MAX_DECODED_TXS: usize = 5_000;
+const SINGLE_READS: usize = 2;
+const MAX_FUNDING_PAGES: usize = 10;
 // Zcash targets a block every 75 seconds, so an hour-old tip means a stale endpoint. The
 // lead allows for a local clock that runs behind.
 const MAX_NODE_LAG_SECONDS: i64 = 3_600;
@@ -30,18 +38,31 @@ pub(crate) type TxCache = BTreeMap<String, Arc<TxInfo>>;
 #[derive(Debug)]
 pub(crate) struct ZcashClient {
     node: Arc<dyn ZcashNode>,
+    /// Checked against their ids, so a coin's value comes from here without another read.
+    decoded: Mutex<BTreeMap<String, Arc<Transaction>>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Tip {
     pub(crate) height: u32,
     pub(crate) hash: String,
+}
+
+struct Status {
+    tip: Tip,
+    backend_height: u32,
+    next_branch: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SigningTip {
+    pub(crate) height: u32,
     pub(crate) branch: BranchId,
 }
 
 #[derive(Debug)]
 pub(crate) struct TxInfo {
-    pub(crate) tx: Transaction,
+    pub(crate) tx: Arc<Transaction>,
     pub(crate) height: Option<u32>,
     pub(crate) block_unix_secs: Option<i64>,
 }
@@ -101,12 +122,97 @@ fn decimal_zat(text: &str) -> Result<u64, ZcashError> {
     text.parse::<u64>().ok().filter(|value| *value <= MAX_MONEY).ok_or(ZcashError::Protocol)
 }
 
+fn tx_info(result: &Value, txid: &str) -> Result<TxInfo, ZcashError> {
+    let raw = result.get("hex").and_then(Value::as_str).ok_or(ZcashError::Protocol)?;
+    let tx = sign::decode(&hex::decode(raw).map_err(|_| ZcashError::Protocol)?)?;
+    if tx.txid().to_string() != txid || result.get("txid").and_then(Value::as_str) != Some(txid) {
+        return Err(ZcashError::Protocol);
+    }
+    let confirmations =
+        result.get("confirmations").and_then(Value::as_u64).ok_or(ZcashError::Protocol)?;
+    let height = if confirmations == 0 {
+        None
+    } else {
+        Some(
+            result
+                .get("blockHeight")
+                .and_then(Value::as_u64)
+                .and_then(|height| u32::try_from(height).ok())
+                .filter(|height| *height > 0)
+                .ok_or(ZcashError::Protocol)?,
+        )
+    };
+    let block_unix_secs =
+        result.get("blockTime").and_then(Value::as_i64).filter(|unix_secs| *unix_secs > 0);
+    Ok(TxInfo { tx: Arc::new(tx), height, block_unix_secs })
+}
+
+#[derive(Debug, Deserialize)]
+struct TxsPage {
+    #[serde(default)]
+    transactions: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InputRow {
+    txid: Option<String>,
+    /// Blockbook leaves out a zero.
+    #[serde(default)]
+    vout: u32,
+    value: Option<String>,
+    #[serde(default)]
+    addresses: Vec<String>,
+}
+
+/// The raw bytes prove the transaction. What it spent is the endpoint's word, like the balance,
+/// so only history uses it and a send never does.
+#[derive(Debug)]
+pub(crate) struct ListedTx {
+    pub(crate) info: TxInfo,
+    pub(crate) spent: BTreeMap<OutPoint, TxOut<Zatoshis>>,
+}
+
+impl ListedTx {
+    /// `None` when the row doesn't say all that a record needs.
+    fn read(row: &Value) -> Option<(String, Self)> {
+        let txid = row.get("txid")?.as_str()?.to_owned();
+        let info = tx_info(row, &txid).ok()?;
+        let mut spent = BTreeMap::new();
+        if !is_coinbase(&info.tx)
+            && let Some(bundle) = info.tx.transparent_bundle()
+        {
+            let rows: Vec<InputRow> = serde_json::from_value(row.get("vin")?.clone()).ok()?;
+            if rows.len() != bundle.vin().len() {
+                return None;
+            }
+            for (input, row) in bundle.vin().iter().zip(rows) {
+                let point = input.prevout();
+                if row.txid? != txid_text(point) || row.vout != point.n() {
+                    return None;
+                }
+                let owner = match row.addresses.as_slice() {
+                    [address] => CODEC.validate(address).ok()?.into_value(),
+                    _ => return None,
+                };
+                let value = zatoshis(decimal_zat(&row.value?).ok()?);
+                spent.insert(point.clone(), TxOut::new(value, script(&owner)));
+            }
+        }
+        Some((txid, Self { info, spent }))
+    }
+}
+
 impl ZcashClient {
     pub(crate) fn new(node: Arc<dyn ZcashNode>) -> Self {
-        Self { node }
+        Self { node, decoded: Mutex::default() }
     }
 
+    /// Reads stay available through a network upgrade this build can't sign for.
     pub(crate) async fn tip(&self) -> Result<Tip, ZcashError> {
+        Ok(self.status().await?.tip)
+    }
+
+    async fn status(&self) -> Result<Status, ZcashError> {
         let status = self.node.get(Route::Status).await?;
         if !is_mainnet_status(&status)
             || status.pointer("/blockbook/inSync").and_then(Value::as_bool) != Some(true)
@@ -133,13 +239,20 @@ impl ZcashClient {
             ));
         }
         let hash = self.block_hash(height).await?;
-        let next_height = height.checked_add(1).ok_or(ZcashError::Protocol)?;
+        let next_branch = status
+            .pointer("/backend/consensus/nextblock")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok(Status { tip: Tip { height, hash }, backend_height, next_branch })
+    }
+
+    pub(crate) async fn signing_tip(&self, clock: &dyn Clock) -> Result<SigningTip, ZcashError> {
+        let Status { tip, backend_height, next_branch } = self.status().await?;
+        let next_height = tip.height.checked_add(1).ok_or(ZcashError::Protocol)?;
         let branch = branch_at(next_height);
         let backend_next_height = backend_height.checked_add(1).ok_or(ZcashError::Protocol)?;
         let backend_branch = branch_at(backend_next_height);
-        let expected = format!("{:08x}", u32::from(backend_branch));
-        if status.pointer("/backend/consensus/nextblock").and_then(Value::as_str)
-            != Some(expected.as_str())
+        if next_branch != Some(format!("{:08x}", u32::from(backend_branch)))
             || !TxVersion::V5.valid_in_branch(branch)
         {
             return Err(ZcashError::Invalid(
@@ -151,11 +264,6 @@ impl ZcashClient {
                 "The Zcash indexer is catching up with a network upgrade. Try again shortly.",
             ));
         }
-        Ok(Tip { height, hash, branch })
-    }
-
-    pub(crate) async fn fresh_tip(&self, clock: &dyn Clock) -> Result<Tip, ZcashError> {
-        let tip = self.tip().await?;
         let block = self.node.get(Route::Block(tip.height)).await?;
         let block_unix_secs =
             block.get("time").and_then(Value::as_i64).ok_or(ZcashError::Protocol)?;
@@ -168,7 +276,7 @@ impl ZcashClient {
                 "The Zcash endpoint is not up to date. Try again shortly.",
             ));
         }
-        Ok(tip)
+        Ok(SigningTip { height: tip.height, branch })
     }
 
     pub(crate) async fn block_hash(&self, height: u32) -> Result<String, ZcashError> {
@@ -187,32 +295,28 @@ impl ZcashClient {
         if let Some(info) = cache.get(txid) {
             return Ok(Arc::clone(info));
         }
-        let result = self.node.get(Route::Tx(txid)).await?;
-        let raw = result.get("hex").and_then(Value::as_str).ok_or(ZcashError::Protocol)?;
-        let tx = sign::decode(&hex::decode(raw).map_err(|_| ZcashError::Protocol)?)?;
-        if tx.txid().to_string() != txid || result.get("txid").and_then(Value::as_str) != Some(txid)
-        {
-            return Err(ZcashError::Protocol);
-        }
-        let confirmations =
-            result.get("confirmations").and_then(Value::as_u64).ok_or(ZcashError::Protocol)?;
-        let height = if confirmations == 0 {
-            None
-        } else {
-            Some(
-                result
-                    .get("blockHeight")
-                    .and_then(Value::as_u64)
-                    .and_then(|height| u32::try_from(height).ok())
-                    .filter(|height| *height > 0)
-                    .ok_or(ZcashError::Protocol)?,
-            )
-        };
-        let block_unix_secs =
-            result.get("blockTime").and_then(Value::as_i64).filter(|unix_secs| *unix_secs > 0);
-        let info = Arc::new(TxInfo { tx, height, block_unix_secs });
+        let info = Arc::new(tx_info(&self.node.get(Route::Tx(txid)).await?, txid)?);
         cache.insert(txid.to_owned(), Arc::clone(&info));
         Ok(info)
+    }
+
+    /// A page holds fifty transactions and a read takes two seconds, so past a few coins the
+    /// history's pages are quicker than one read per coin.
+    async fn decode_funding(&self, address: &str, rows: &[Unspent]) {
+        let missing = || {
+            let decoded = self.decoded.lock();
+            rows.iter().filter(|row| !decoded.contains_key(&row.txid)).count()
+        };
+        for page in 1..=MAX_FUNDING_PAGES {
+            if missing() <= SINGLE_READS {
+                return;
+            }
+            // Whatever the pages don't cover is read on its own.
+            match self.history_txs(address, page).await {
+                Ok(listed) if !listed.is_empty() => {}
+                Ok(_) | Err(_) => return,
+            }
+        }
     }
 
     pub(crate) async fn coins(&self, address: &str) -> Result<Vec<Utxo>, ZcashError> {
@@ -221,6 +325,7 @@ impl ZcashClient {
             return Err(ZcashError::Protocol);
         }
         let owned_script = script(address);
+        self.decode_funding(address, &rows).await;
         let mut cache = TxCache::new();
         let mut points = BTreeSet::new();
         let mut coins = Vec::with_capacity(rows.len());
@@ -228,9 +333,14 @@ impl ZcashClient {
             if !points.insert((row.txid.clone(), row.vout)) {
                 return Err(ZcashError::Protocol);
             }
-            let previous = self.tx(&row.txid, &mut cache).await?;
-            let bundle = previous.tx.transparent_bundle().ok_or(ZcashError::Protocol)?;
-            let output = bundle.vout.get(row.vout as usize).ok_or(ZcashError::Protocol)?;
+            let decoded = self.decoded.lock().get(&row.txid).cloned();
+            let funding = match decoded {
+                Some(tx) => tx,
+                None => Arc::clone(&self.tx(&row.txid, &mut cache).await?.tx),
+            };
+            let bundle = funding.transparent_bundle().ok_or(ZcashError::Protocol)?;
+            let output =
+                bundle.output(row.vout).and_then(OutputRef::legacy).ok_or(ZcashError::Protocol)?;
             let value_zat = decimal_zat(&row.value)?;
             let is_key_hash = output.script_pubkey() == &owned_script;
             if (!is_key_hash && !is_pay_to_pubkey(output, address))
@@ -241,7 +351,7 @@ impl ZcashClient {
             // Zcash forbids transparent outputs in a transaction that spends a coinbase, and
             // every payment built here has one. A pay-to-pubkey output needs an unlocking
             // script this adapter never signs.
-            if is_key_hash && !bundle.is_coinbase() && value_zat > 0 {
+            if is_key_hash && !is_coinbase(&funding) && value_zat > 0 {
                 coins.push(Utxo {
                     txid: row.txid,
                     index: row.vout,
@@ -301,6 +411,23 @@ impl ZcashClient {
             return Err(ZcashError::Protocol);
         }
         Ok(merged)
+    }
+
+    /// Leaves out every transaction it can't use, which the caller then reads on its own.
+    pub(crate) async fn history_txs(
+        &self,
+        address: &str,
+        page: usize,
+    ) -> Result<BTreeMap<String, ListedTx>, ZcashError> {
+        let wire: TxsPage = decode(self.node.get(Route::HistoryTxs { address, page }).await?)?;
+        let rows: BTreeMap<String, ListedTx> =
+            wire.transactions.iter().filter_map(ListedTx::read).collect();
+        let mut decoded = self.decoded.lock();
+        if decoded.len() >= MAX_DECODED_TXS {
+            decoded.clear();
+        }
+        decoded.extend(rows.iter().map(|(txid, row)| (txid.clone(), Arc::clone(&row.info.tx))));
+        Ok(rows)
     }
 
     pub(crate) async fn broadcast(&self, raw_hex: &str, txid: &str) -> Result<(), ZcashError> {

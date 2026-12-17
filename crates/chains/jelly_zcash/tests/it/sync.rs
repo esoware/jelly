@@ -87,6 +87,7 @@ async fn pagination_is_complete_and_reorgs_clear_inclusions() {
 #[tokio::test]
 async fn large_histories_resume_after_a_partial_pass_and_restart() {
     let node = Node::new();
+    node.state.lock().has_history_txs = false;
     for value_zat in 10_000..10_102 {
         let reward = transaction(OutPoint::NULL, OWNER, value_zat);
         let txid = reward.txid().to_string();
@@ -107,6 +108,7 @@ async fn large_histories_resume_after_a_partial_pass_and_restart() {
 #[tokio::test]
 async fn a_partial_pass_after_a_reorg_reports_no_unvisited_history_as_dropped() {
     let node = Node::new();
+    node.state.lock().has_history_txs = false;
     for value_zat in 10_000..10_102 {
         let reward = transaction(OutPoint::NULL, OWNER, value_zat);
         let txid = reward.txid().to_string();
@@ -172,6 +174,7 @@ async fn a_pay_to_pubkey_payment_in_the_address_history_syncs() {
 #[tokio::test(start_paused = true)]
 async fn a_transaction_with_more_inputs_than_one_pass_can_fetch_is_finished_by_later_passes() {
     let node = Node::new();
+    node.state.lock().has_history_txs = false;
     let mut inputs = Vec::new();
     {
         let mut state = node.state.lock();
@@ -226,4 +229,36 @@ async fn truncated_or_forged_history_never_advances_the_cursor() {
     node.state.lock().transactions.get_mut(&txid).unwrap()["hex"] = json!("00");
     adapter.sync(Deadline::NEVER, &sink).await.unwrap_err();
     assert_eq!(node.cursors.advance_count(), 0);
+}
+
+#[tokio::test]
+async fn pages_of_whole_transactions_finish_a_long_history_without_reading_each_one() {
+    let node = Node::new();
+    for value_zat in 10_000..10_402 {
+        let reward = transaction(OutPoint::NULL, OWNER, value_zat);
+        let txid = reward.txid().to_string();
+        let mut state = node.state.lock();
+        state.transactions.insert(txid.clone(), document(&reward, Some(HEIGHT - 100)));
+        state.history.push(txid);
+    }
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
+    let rows = sink.drain().into_iter().filter(|event| matches!(event, WalletEvent::TxDetected(_)));
+    assert_eq!(rows.count(), 403);
+    assert_eq!(node.state.lock().single_reads, 0);
+}
+
+#[tokio::test]
+async fn a_page_and_single_reads_give_the_same_records() {
+    let mut seen = Vec::new();
+    for has_history_txs in [true, false] {
+        let node = Node::new();
+        node.state.lock().has_history_txs = has_history_txs;
+        let adapter = node.adapter().await;
+        let sink = FakeEventSink::new();
+        assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
+        seen.push(sink.drain());
+    }
+    assert_eq!(seen[0], seen[1]);
 }

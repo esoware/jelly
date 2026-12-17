@@ -40,21 +40,22 @@ fn spending(inputs: Vec<OutPoint>, script: Vec<u8>, value_zat: u64) -> Transacti
         BranchId::for_height(&MAIN_NETWORK, BlockHeight::from_u32(HEIGHT)),
         0,
         BlockHeight::from_u32(HEIGHT + 40),
-        Some(Bundle {
-            vin: inputs
+        Some(Bundle::from_legacy_parts(
+            inputs
                 .into_iter()
                 .map(|input| TxIn::from_parts(input, Script(Code(vec![0, 0])), u32::MAX))
                 .collect(),
-            vout: vec![TxOut::new(
+            vec![TxOut::new(
                 Zatoshis::from_u64(value_zat).expect("a fixture value is within the supply"),
                 Script(Code(script)),
             )],
-            authorization: bundle::Authorized,
-        }),
+            bundle::Authorized,
+        )),
         None,
         None,
         None,
     )
+    .expect("a transparent fixture has no shielded balance")
     .freeze()
     .expect("a fixture transaction is valid")
 }
@@ -85,6 +86,32 @@ pub(crate) fn document(tx: &Transaction, height: Option<u32>) -> Value {
         "confirmations":u32::from(height.is_some()),"blockTime":1_791_729_061})
 }
 
+/// The document with the inputs Blockbook adds to it.
+fn listed(transactions: &BTreeMap<String, Value>, txid: &str) -> Value {
+    let mut row = transactions[txid].clone();
+    let decoded = |row: &Value| {
+        let raw = hex::decode(row["hex"].as_str()?).ok()?;
+        Transaction::read(raw.as_slice(), BranchId::Sprout).ok()
+    };
+    let inputs: Vec<Value> = decoded(&row)
+        .iter()
+        .flat_map(|tx| tx.transparent_bundle().into_iter().flat_map(Bundle::vin))
+        .filter_map(|input| {
+            let point = input.prevout();
+            let mut bytes = *point.hash();
+            bytes.reverse();
+            let parent = hex::encode(bytes);
+            let tx = decoded(transactions.get(&parent)?)?;
+            let output = tx.transparent_bundle()?.output(point.n())?.legacy()?;
+            let owner = ENTRY.codec().address_of(&output.script_pubkey().0.0)?;
+            Some(json!({"txid":parent,"vout":point.n(),"addresses":[owner],
+                "value":u64::from(output.value()).to_string()}))
+        })
+        .collect();
+    row["vin"] = Value::Array(inputs);
+    row
+}
+
 #[derive(Debug)]
 pub(crate) struct State {
     pub(crate) height: u32,
@@ -106,6 +133,9 @@ pub(crate) struct State {
     pub(crate) missing_history_count: usize,
     pub(crate) submissions: Vec<String>,
     pub(crate) history_pages: Vec<u32>,
+    /// Whether a history page can carry whole transactions.
+    pub(crate) has_history_txs: bool,
+    pub(crate) single_reads: usize,
 }
 
 #[derive(Debug)]
@@ -144,6 +174,8 @@ impl Node {
                 missing_history_count: 0,
                 submissions: Vec::new(),
                 history_pages: Vec::new(),
+                has_history_txs: true,
+                single_reads: 0,
             }),
             clock: Arc::new(FakeClock::default()),
             cursors: Arc::new(MemoryCursorStore::new()),
@@ -192,7 +224,21 @@ impl ZcashNode for Node {
                 .get(address)
                 .cloned()
                 .unwrap_or_else(|| panic!("no coins are scripted for {address}"))),
-            Route::Tx(txid) => state.transactions.get(txid).cloned().ok_or(ZcashError::Protocol),
+            Route::Tx(txid) => {
+                state.single_reads += 1;
+                state.transactions.get(txid).cloned().ok_or(ZcashError::Protocol)
+            }
+            Route::HistoryTxs { .. } if !state.has_history_txs => Err(ZcashError::Protocol),
+            Route::HistoryTxs { page, .. } => {
+                let rows: Vec<Value> = state
+                    .history
+                    .iter()
+                    .skip((page - 1) * 50)
+                    .take(50)
+                    .map(|txid| listed(&state.transactions, txid))
+                    .collect();
+                Ok(json!({"page":page,"transactions":rows}))
+            }
             Route::History { page, .. } => {
                 state.history_pages.push(page);
                 let start = (page as usize - 1) * state.page_size;

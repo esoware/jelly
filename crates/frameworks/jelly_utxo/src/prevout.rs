@@ -1,6 +1,6 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
-use bitcoin::{OutPoint, Transaction, TxOut, Txid};
+use bitcoin::{OutPoint, Transaction, TxOut};
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct PrevoutMap {
@@ -25,17 +25,5 @@ impl PrevoutMap {
 
     pub(crate) fn get(&self, outpoint: OutPoint) -> Option<&TxOut> {
         self.known.get(&outpoint)
-    }
-
-    pub(crate) fn missing_parents<'a>(
-        &self,
-        txs: impl IntoIterator<Item = &'a Transaction>,
-    ) -> BTreeSet<Txid> {
-        txs.into_iter()
-            .filter(|tx| !tx.is_coinbase())
-            .flat_map(|tx| tx.input.iter().map(|txin| txin.previous_output))
-            .filter(|outpoint| !self.known.contains_key(outpoint))
-            .map(|outpoint| outpoint.txid)
-            .collect()
     }
 }

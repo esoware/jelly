@@ -18,11 +18,13 @@ use crate::params::EvmParams;
 const TARGET: &str = "jelly::evm::history";
 
 /// The free tier refuses `page * offset` above 10000.
-const PAGE_SIZE: usize = 1_000;
+const MAX_ROWS: usize = 10_000;
 
-const MAX_PAGES: u32 = 10;
+/// Calldata makes a row any size, so a page too large to read is asked for again in smaller ones.
+/// Each size divides the one before it, which keeps a page boundary at every row count read.
+const PAGE_SIZES: [usize; 7] = [1_000, 500, 250, 125, 25, 5, 1];
 
-/// A thousand rows are around 600 KB.
+/// A thousand plain transfers are around 600 KB.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A `status` of `0` isn't always a failure. An empty history comes back as an empty
@@ -124,21 +126,6 @@ wire_enum! {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PageStep {
-    Done,
-    More,
-    Truncated,
-}
-
-const fn page_step(rows: usize, page: u32) -> PageStep {
-    match (rows >= PAGE_SIZE, page >= MAX_PAGES) {
-        (false, _) => PageStep::Done,
-        (true, true) => PageStep::Truncated,
-        (true, false) => PageStep::More,
-    }
-}
-
 /// Etherscan v2 serves every chain from one host, selected by `chainid`. A keyless
 /// service such as Routescan's serves one network per URL and ignores `chainid`.
 ///
@@ -189,16 +176,27 @@ impl EtherscanHistory {
         start_block: u64,
     ) -> Result<HistoryPage<T>, EvmError> {
         let mut rows: Vec<T> = Vec::new();
-        let mut page = 1;
+        let mut served = 0;
+        let mut sizes = PAGE_SIZES.into_iter();
+        let mut size = sizes.next().expect("the table is not empty");
         loop {
-            let body = self.fetch(action, address, start_block, page).await?;
+            let body = match self.fetch(action, address, start_block, served / size + 1, size).await
+            {
+                Ok(body) => body,
+                Err(error @ EvmError::Net(NetError::TooLarge { .. })) => {
+                    size = sizes.next().ok_or(error)?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let found: Page<T> = read_page(&body)?;
-            let step = page_step(found.served, page);
             rows.extend(found.rows);
-            match step {
-                PageStep::Done => return Ok(HistoryPage::complete(rows)),
-                PageStep::Truncated => return Ok(HistoryPage::truncated(rows)),
-                PageStep::More => page += 1,
+            served += found.served;
+            if found.served < size {
+                return Ok(HistoryPage::complete(rows));
+            }
+            if served >= MAX_ROWS {
+                return Ok(HistoryPage::truncated(rows));
             }
         }
     }
@@ -208,12 +206,13 @@ impl EtherscanHistory {
         action: Action,
         address: Address,
         start_block: u64,
-        page: u32,
+        page: usize,
+        size: usize,
     ) -> Result<String, EvmError> {
         // No `endblock`, because any fixed ceiling is one a fast chain eventually passes.
         let mut query = Zeroizing::new(format!(
             "chainid={}&module=account&action={action}&address={address}&startblock={start_block}\
-             &page={page}&offset={PAGE_SIZE}&sort=asc",
+             &page={page}&offset={size}&sort=asc",
             self.chain_id
         ));
         if let Some(api_key) = &self.api_key {
@@ -268,11 +267,12 @@ impl HistoryApi for EtherscanHistory {
 
 const fn classify(error: &NetError) -> Outcome {
     match *error {
-        NetError::Status { status: 400 | 401 | 403 | 404, .. } => Outcome::Fail,
+        NetError::Status { status: 400 | 401 | 403 | 404, .. } | NetError::TooLarge { .. } => {
+            Outcome::Fail
+        }
         NetError::Endpoint { .. }
         | NetError::Timeout { .. }
         | NetError::Protocol { .. }
-        | NetError::TooLarge { .. }
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
         | NetError::Rpc { .. }
@@ -317,11 +317,9 @@ mod tests {
     }
 
     #[test]
-    fn a_page_shorter_than_the_offset_ends_the_walk_and_a_full_one_at_the_ceiling_truncates() {
-        assert_eq!(page_step(999, 1), PageStep::Done);
-        assert_eq!(page_step(1_000, 1), PageStep::More);
-        assert_eq!(page_step(1_000, 10), PageStep::Truncated);
-        assert_eq!(page_step(0, 1), PageStep::Done);
+    fn each_page_size_divides_the_one_before_it_and_the_row_limit() {
+        assert!(PAGE_SIZES.iter().all(|size| MAX_ROWS.is_multiple_of(*size)));
+        assert!(PAGE_SIZES.windows(2).all(|pair| pair[0].is_multiple_of(pair[1])));
     }
 
     #[test]

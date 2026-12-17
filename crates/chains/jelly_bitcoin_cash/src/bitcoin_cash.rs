@@ -87,6 +87,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // non-signaling sequence.
     replacement: Replacement::Never,
     bump_method: None,
+    has_height_locktime: false,
     // Fork id zero makes the sighash type 0x41.
     sighash_fork_id: Some(0),
     has_cash_tokens: true,

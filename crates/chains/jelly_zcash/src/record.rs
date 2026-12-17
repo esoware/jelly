@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord};
 use serde::{Deserialize, Serialize};
-use zcash_protocol::value::BalanceError;
+use zcash_primitives::transaction::coinbase::is_coinbase;
+use zcash_protocol::value::{BalanceError, Zatoshis};
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
 use crate::address::{CODEC, is_pay_to_pubkey, script};
@@ -80,9 +81,9 @@ pub(crate) fn summarize(
     info: &TxInfo,
     address: &str,
     own: &[&str],
-    previous_outputs: &BTreeMap<OutPoint, TxOut>,
+    previous_outputs: &BTreeMap<OutPoint, TxOut<Zatoshis>>,
 ) -> Result<Record, ZcashError> {
-    let owner_of = |output: &TxOut| {
+    let owner_of = |output: &TxOut<Zatoshis>| {
         own.iter().copied().find(|candidate| {
             output.script_pubkey() == &script(candidate) || is_pay_to_pubkey(output, candidate)
         })
@@ -96,8 +97,8 @@ pub(crate) fn summarize(
     let mut stranger = None;
     let mut payer = None;
     let mut has_other_payer = false;
-    if !bundle.is_coinbase() {
-        for input in &bundle.vin {
+    if !is_coinbase(&info.tx) {
+        for input in bundle.vin() {
             let output = previous_outputs.get(input.prevout()).ok_or(ZcashError::Protocol)?;
             let owner = owner_of(output);
             if owner == Some(address) {
@@ -111,7 +112,11 @@ pub(crate) fn summarize(
             }
         }
     }
-    for output in &bundle.vout {
+    // No address names a post-quantum output, but it still pays someone else.
+    for output in bundle.pq_outputs() {
+        others_out_zat = add(others_out_zat, u64::from(output.value()))?;
+    }
+    for output in bundle.vout() {
         let owner = owner_of(output);
         if owner == Some(address) {
             ours_out_zat = add(ours_out_zat, u64::from(output.value()))?;
@@ -129,7 +134,7 @@ pub(crate) fn summarize(
     if ours_in_zat == 0 && ours_out_zat == 0 {
         return Err(ZcashError::Protocol);
     }
-    let fee_zat = if bundle.is_coinbase() {
+    let fee_zat = if is_coinbase(&info.tx) {
         None
     } else {
         info.tx
@@ -140,7 +145,8 @@ pub(crate) fn summarize(
     let is_shielded = info.tx.sprout_bundle().is_some()
         || info.tx.sapling_bundle().is_some()
         || info.tx.orchard_bundle().is_some()
-        || info.tx.ironwood_bundle().is_some();
+        || info.tx.ironwood_bundle().is_some()
+        || !info.tx.uninterpreted_bundles().is_empty();
     let paid = stranger.or(recipient);
     let (direction, amount_zat, counterparty) = if has_other_payer {
         let charged_zat = if payer == Some(address) { fee_zat.unwrap_or_default() } else { 0 };
@@ -176,11 +182,10 @@ pub(crate) fn summarize(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use zcash_primitives::transaction::{Authorized, TransactionData, TxVersion};
-    use zcash_protocol::{
-        consensus::{BlockHeight, BranchId, MAIN_NETWORK},
-        value::Zatoshis,
-    };
+    use zcash_protocol::consensus::{BlockHeight, BranchId, MAIN_NETWORK};
     use zcash_script::script::Code;
     use zcash_transparent::{
         address::Script,
@@ -192,11 +197,14 @@ mod tests {
 
     const HEIGHT: u32 = 3_514_158;
 
-    fn output(address: &str, value_zat: u64) -> TxOut {
+    fn output(address: &str, value_zat: u64) -> TxOut<Zatoshis> {
         TxOut::new(Zatoshis::from_u64(value_zat).unwrap(), script(address))
     }
 
-    fn pooled(funded: &[(&str, u64)], outputs: Vec<TxOut>) -> (TxInfo, BTreeMap<OutPoint, TxOut>) {
+    fn pooled(
+        funded: &[(&str, u64)],
+        outputs: Vec<TxOut<Zatoshis>>,
+    ) -> (TxInfo, BTreeMap<OutPoint, TxOut<Zatoshis>>) {
         let mut previous = BTreeMap::new();
         let mut vin = Vec::new();
         for (seed, (owner, value_zat)) in (1u8..).zip(funded) {
@@ -209,14 +217,15 @@ mod tests {
             BranchId::for_height(&MAIN_NETWORK, BlockHeight::from_u32(HEIGHT)),
             0,
             BlockHeight::from_u32(HEIGHT + 40),
-            Some(Bundle { vin, vout: outputs, authorization: bundle::Authorized }),
+            Some(Bundle::from_legacy_parts(vin, outputs, bundle::Authorized)),
             None,
             None,
             None,
         )
+        .unwrap()
         .freeze()
         .unwrap();
-        (TxInfo { tx, height: Some(HEIGHT), block_unix_secs: None }, previous)
+        (TxInfo { tx: Arc::new(tx), height: Some(HEIGHT), block_unix_secs: None }, previous)
     }
 
     #[test]

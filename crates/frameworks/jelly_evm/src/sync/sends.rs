@@ -34,6 +34,19 @@ pub(super) struct Spend {
     pub(super) spent: Option<Explained>,
 }
 
+/// Coin one of the wallet's own sends moved to another of its addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Credit {
+    pub(super) address_id: i64,
+    pub(super) wei: u128,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Polled {
+    pub(super) spends: Vec<Spend>,
+    pub(super) credits: Vec<Credit>,
+}
+
 /// A settlement stays persisted until a loaded cursor's checkpoint covers its record and the
 /// cursor's native nonce includes its spend.
 ///
@@ -44,7 +57,7 @@ pub(super) async fn poll_sends(
     watched: &[Watched],
     tip: u64,
     cursors: &mut BTreeMap<i64, ScanCursor>,
-) -> Result<Vec<Spend>, EvmError> {
+) -> Result<Polled, EvmError> {
     let mut changed = BTreeSet::new();
     let recovery = {
         let mut ledger = inputs.ledger.lock();
@@ -85,14 +98,24 @@ pub(super) async fn poll_sends(
     let receipts = inputs.client.receipts(&txids).await?;
     let recheck = recheck(inputs, &in_flight, &receipts, tip).await;
 
-    let Verdicts { spends, touched, records, depths, landings, replaced, retired, resends } = judge(
+    let Verdicts {
+        spends,
+        credits,
+        touched,
+        records,
+        depths,
+        landings,
+        replaced,
+        retired,
+        resends,
+    } = judge(
         inputs.params,
         &inputs.ledger.lock(),
         watched,
         &in_flight,
         &receipts,
         recheck.as_ref(),
-        tip,
+        Moment { tip, unix_secs: inputs.clock.now_secs().ok() },
     );
     for record in records {
         inputs.events.emit(WalletEvent::TxDetected(record)).await;
@@ -128,7 +151,7 @@ pub(super) async fn poll_sends(
         sent_set::store(inputs.cursors, inputs.ledger, inputs.writing, watched, owner).await?;
     }
     recovered_spends.extend(spends);
-    Ok(recovered_spends)
+    Ok(Polled { spends: recovered_spends, credits })
 }
 
 /// Reads nonces at the confirmation depth, so a nonce counts as taken only where a
@@ -189,10 +212,17 @@ async fn resend(inputs: &PassInputs<'_>, txids: &[B256]) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Moment {
+    tip: u64,
+    unix_secs: Option<i64>,
+}
+
 /// Held back from the ledger until its records are delivered.
 #[derive(Debug, Default)]
 struct Verdicts {
     spends: Vec<Spend>,
+    credits: Vec<Credit>,
     touched: BTreeSet<Address>,
     records: Vec<TxRecord>,
     depths: Vec<TxConfirmation>,
@@ -209,8 +239,9 @@ fn judge(
     in_flight: &[InFlight],
     receipts: &[Option<Receipt>],
     recheck: Option<&Recheck>,
-    tip: u64,
+    moment: Moment,
 ) -> Verdicts {
+    let Moment { tip, unix_secs } = moment;
     let chain = params.chain;
     let target = params.confirmations_target;
     let landed_deep: BTreeSet<(Address, u64)> = in_flight
@@ -238,6 +269,23 @@ fn judge(
             let depth = confirmations(Some(landing.height), tip);
             if should_report || depth >= target {
                 verdicts.records.push(record::of_receipt(tracked, address_id, receipt, tip));
+            }
+            if should_report
+                && receipt.execution() == Execution::Succeeded
+                && matches!(tracked.asset, AssetId::Native(_))
+                && tracked.to != tracked.from
+                && let Some(recipient_id) = address_of(watched, tracked.to)
+            {
+                verdicts.records.push(record::of_own_income(
+                    tracked,
+                    recipient_id,
+                    receipt,
+                    unix_secs,
+                    tip,
+                ));
+                verdicts
+                    .credits
+                    .push(Credit { address_id: recipient_id, wei: tracked.amount.base_units() });
             }
             verdicts.depths.push(TxConfirmation {
                 txid: TxId::new(chain, entry.txid.to_string()),

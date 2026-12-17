@@ -1,4 +1,5 @@
 const HISTORY_PAGE_SIZE: u32 = 1_000;
+pub(crate) const TXS_PER_PAGE: usize = 50;
 
 /// The query stays apart from the path because `jelly_net` merges it with any query in the
 /// endpoint's URL.
@@ -9,7 +10,15 @@ pub enum Route<'a> {
     Block(u32),
     Tx(&'a str),
     Unspent(&'a str),
-    History { address: &'a str, page: u32 },
+    History {
+        address: &'a str,
+        page: u32,
+    },
+    /// The history of [`Route::History`], newest first, as whole transactions.
+    HistoryTxs {
+        address: &'a str,
+        page: usize,
+    },
 }
 
 impl Route<'_> {
@@ -25,6 +34,10 @@ impl Route<'_> {
             Self::History { address, page } => (
                 format!("api/v2/address/{address}"),
                 format!("details=txids&page={page}&pageSize={HISTORY_PAGE_SIZE}"),
+            ),
+            Self::HistoryTxs { address, page } => (
+                format!("api/v2/address/{address}"),
+                format!("details=txs&page={page}&pageSize={TXS_PER_PAGE}"),
             ),
         }
     }
@@ -48,6 +61,11 @@ mod tests {
                 Route::History { address: OWNER, page: 2 },
                 format!("api/v2/address/{OWNER}"),
                 "details=txids&page=2&pageSize=1000",
+            ),
+            (
+                Route::HistoryTxs { address: OWNER, page: 3 },
+                format!("api/v2/address/{OWNER}"),
+                "details=txs&page=3&pageSize=50",
             ),
         ] {
             assert_eq!(route.path_and_query(), (path, query.to_owned()), "{route:?}");

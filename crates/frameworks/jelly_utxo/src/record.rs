@@ -38,6 +38,7 @@ fn summarize(
     let mut sender = None;
     let mut payer: Option<&Script> = None;
     let mut has_other_payer = false;
+    let mut has_stranger = false;
 
     for txin in &tx.input {
         match prevouts.get(txin.previous_output) {
@@ -53,6 +54,8 @@ fn summarize(
                 if own_scripts.contains(&locking) {
                     payer.get_or_insert(locking);
                     has_other_payer |= locking != script_pubkey;
+                } else {
+                    has_stranger = true;
                 }
             }
             None => is_every_input_known = false,
@@ -81,7 +84,10 @@ fn summarize(
         }
     }
 
-    let fee = if is_every_input_known && !tx.is_coinbase() {
+    // Strangers who fund a transaction with this wallet split its fee in a way it doesn't say,
+    // so the wallet's share stays inside the amount.
+    let is_shared = has_stranger && payer.is_some();
+    let fee = if is_every_input_known && !tx.is_coinbase() && !is_shared {
         total_in.checked_sub(total_out)
     } else {
         None
@@ -90,7 +96,7 @@ fn summarize(
 
     let (direction, amount, counterparty) = if ours_in.is_zero() {
         (TxDirection::Incoming, ours_out, sender)
-    } else if !has_other_payer {
+    } else if !has_other_payer && !is_shared {
         if to_others.is_zero() {
             (TxDirection::SelfTransfer, ours_out, None)
         } else {
@@ -241,6 +247,25 @@ mod tests {
         for summary in [&paid, &joined] {
             assert_eq!(summary.counterparty.as_deref(), Some(theirs.address()));
         }
+    }
+
+    #[test]
+    fn a_transaction_strangers_also_fund_records_only_this_wallets_share() {
+        let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+        let stranger = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
+        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 3);
+        let of_ours = |outputs: &[(ScriptBuf, u64)]| {
+            let (tx, prevouts) = pooled(&[(&ours, 10_000), (&stranger, 90_000)], outputs);
+            of(&BITCOIN, &tx, &prevouts, &ours, &[&ours])
+        };
+        let paid = of_ours(&[(theirs.script_pubkey(), 92_000), (ours.script_pubkey(), 3_000)]);
+        assert_eq!(
+            (paid.direction, paid.amount, paid.fee),
+            (TxDirection::Outgoing, units(7_000), None)
+        );
+        let gained = of_ours(&[(theirs.script_pubkey(), 64_000), (ours.script_pubkey(), 35_000)]);
+        assert_eq!((gained.direction, gained.amount), (TxDirection::Incoming, units(25_000)));
+        assert_eq!(gained.counterparty.as_deref(), Some(stranger.address()));
     }
 
     #[test]

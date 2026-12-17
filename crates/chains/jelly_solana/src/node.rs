@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::slice::from_ref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -130,6 +131,8 @@ pub(crate) struct PooledNode {
     clock: Arc<dyn Clock>,
     next_id: AtomicU64,
     is_batching: AtomicBool,
+    /// Endpoints that take single calls but no batch.
+    singles: Mutex<HashSet<EndpointLabel>>,
     /// Covers only the endpoints asked for an archive read.
     ledgers: Mutex<HashMap<EndpointLabel, Ledger>>,
 }
@@ -161,6 +164,7 @@ impl PooledNode {
             clock,
             next_id: AtomicU64::new(1),
             is_batching: AtomicBool::new(true),
+            singles: Mutex::default(),
             ledgers: Mutex::default(),
         })
     }
@@ -216,14 +220,14 @@ impl SolanaNode for PooledNode {
 
         // `jelly_net` matches answers to ids, reorders them, and checks the count.
         let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
-        let batch = JsonRpcBatch::new(&items);
+        let singles = &self.singles;
         let method = first.method();
         let walked = self
             .pool
             .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
-                let batch = batch.clone();
+                let items = items.clone();
                 async move {
-                    let results = endpoint.rpc_batch(&batch, REQUEST_TIMEOUT).await?;
+                    let results = answer_all(&endpoint, &items, singles).await?;
                     Ok(Answered::new(endpoint.label().clone(), results))
                 }
             })
@@ -263,8 +267,8 @@ impl SolanaNode for PooledNode {
         let method = calls.first().expect("an archive read carries at least one call").method();
         let first_block = self.document(&RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]))?;
         let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
-        let batch = (items.len() > 1 && self.is_batching.load(Ordering::SeqCst))
-            .then(|| JsonRpcBatch::new(&items));
+        let is_batching = self.is_batching.load(Ordering::SeqCst);
+        let singles = &self.singles;
         let clock = self.clock.as_ref();
         let ledgers = &self.ledgers;
         let standing = |endpoint: &Endpoint| match ledgers.lock().get(endpoint.label()) {
@@ -276,8 +280,7 @@ impl SolanaNode for PooledNode {
         };
         self.pool
             .call_ranked(method.as_str(), error::classify, standing, move |endpoint| {
-                let (first_block, items, batch) =
-                    (first_block.clone(), items.clone(), batch.clone());
+                let (first_block, items) = (first_block.clone(), items.clone());
                 async move {
                     let label = endpoint.label().clone();
                     let known = ledgers.lock().get(&label).copied();
@@ -295,14 +298,10 @@ impl SolanaNode for PooledNode {
                             );
                         }
                     }
-                    let results = if let Some(batch) = batch {
-                        endpoint.rpc_batch(&batch, REQUEST_TIMEOUT).await?
+                    let results = if is_batching {
+                        answer_all(&endpoint, &items, singles).await?
                     } else {
-                        let mut results = Vec::with_capacity(items.len());
-                        for item in &items {
-                            results.push(endpoint.rpc(item, REQUEST_TIMEOUT).await?);
-                        }
-                        results
+                        answer_each(&endpoint, &items).await?
                     };
                     Ok(Answered::new(label, results))
                 }
@@ -331,6 +330,39 @@ impl SolanaNode for PooledNode {
             )
             .await
             .map_err(|error| SolanaError::from_net(Method::SendTransaction, error))
+    }
+}
+
+async fn answer_each(
+    endpoint: &HttpEndpoint,
+    items: &[JsonRpcRequest],
+) -> Result<Vec<Box<RawValue>>, NetError> {
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        results.push(endpoint.rpc(item, REQUEST_TIMEOUT).await?);
+    }
+    Ok(results)
+}
+
+/// The official endpoint answers any batch of two or more as rate limited, however idle the
+/// caller was, and takes the same calls one at a time. A real limit refuses the single call too.
+async fn answer_all(
+    endpoint: &HttpEndpoint,
+    items: &[JsonRpcRequest],
+    singles: &Mutex<HashSet<EndpointLabel>>,
+) -> Result<Vec<Box<RawValue>>, NetError> {
+    let (first, rest) = items.split_first().expect("a batch carries at least one call");
+    if rest.is_empty() || singles.lock().contains(endpoint.label()) {
+        return answer_each(endpoint, items).await;
+    }
+    match endpoint.rpc_batch(&JsonRpcBatch::new(items), REQUEST_TIMEOUT).await {
+        Err(NetError::RateLimited { .. }) => {
+            let mut results = answer_each(endpoint, from_ref(first)).await?;
+            singles.lock().insert(endpoint.label().clone());
+            results.extend(answer_each(endpoint, rest).await?);
+            Ok(results)
+        }
+        answered => answered,
     }
 }
 
@@ -491,6 +523,9 @@ mod tests {
     async fn serving(results: &'static [(Method, &'static str)]) -> LoopbackHttp {
         LoopbackHttp::start(move |request| {
             let call: Value = serde_json::from_str(&request.body).expect("a json request");
+            if call.is_array() {
+                return ("429 Too Many Requests", String::from("{}"));
+            }
             let served = results.iter().find(|(method, _)| call["method"] == method.as_str());
             match served {
                 Some((_, result)) => {
@@ -502,6 +537,36 @@ mod tests {
         })
         .await
         .expect("a loopback server")
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_refuses_only_batches_answers_one_call_at_a_time() {
+        let official = LoopbackHttp::start(move |request| {
+            let call: Value = serde_json::from_str(&request.body).expect("a json request");
+            if call.is_array() {
+                return ("429 Too Many Requests", String::from("[]"));
+            }
+            let id = &call["id"];
+            ("200 OK", format!(r#"{{"jsonrpc":"2.0","id":{id},"result":0}}"#))
+        })
+        .await
+        .expect("a loopback server");
+        let node = node(ChainId::Solana, &[official.url()]).unwrap();
+        let calls = [slot_call(), slot_call(), slot_call()];
+
+        assert_eq!(node.batch(&calls).await.unwrap().results.len(), 3);
+        assert_eq!(official.requests().len(), 4, "the batch, then each call");
+        assert_eq!(node.batch(&calls).await.unwrap().results.len(), 3);
+        assert_eq!(node.archive(&calls).await.unwrap().results.len(), 3);
+        assert_eq!(official.requests().len(), 11, "no second batch, and one first block");
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_over_its_limit_is_not_taken_for_one_that_refuses_batches() {
+        let busy = serving(&[]).await;
+        let node = node(ChainId::Solana, &[busy.url()]).unwrap();
+        node.batch(&[slot_call(), slot_call()]).await.unwrap_err();
+        assert!(node.singles.lock().is_empty());
     }
 
     fn client_without_batching(servers: [&LoopbackHttp; 2]) -> SolanaClient {

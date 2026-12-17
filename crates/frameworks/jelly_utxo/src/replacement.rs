@@ -110,7 +110,7 @@ pub(crate) fn build_replacement(
     weight::check_standard_weight(params, priced.weight, inputs.len())?;
     fee::check_fee_ceiling(params, priced.fee)?;
 
-    let tx = assemble(params.replacement.input_sequence(), &inputs, outputs, request.tip_height)?;
+    let tx = assemble(params, &inputs, outputs, request.tip_height)?;
     let payload = UtxoPayload::assemble(
         tx,
         &inputs,
