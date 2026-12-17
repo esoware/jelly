@@ -938,6 +938,35 @@ mod pruned {
         harness.sync().await.unwrap();
         assert!(!harness.records().is_empty(), "the archive is asked again a minute later");
     }
+
+    #[tokio::test]
+    async fn a_listed_transaction_no_node_serves_does_not_hold_back_newer_history() {
+        let harness = Harness::with(paged());
+        harness.node.quiet();
+        harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        harness.node.at(Method::GetTransaction, "sig00001", Answer::ok(&serde_json::Value::Null));
+        harness.watch(&[watched(9, PEER)]).await.unwrap();
+        harness.sync().await.unwrap();
+
+        harness.node.archive_answers(Answer::Unreachable);
+        harness.node.seed_signatures(PEER, 2);
+        harness.sync().await.unwrap();
+        assert_eq!(harness.records().len(), 1, "the newest of the two is served");
+        harness.drain();
+
+        harness.node.prepend_signatures(PEER, 1);
+        let progress = harness.sync().await.unwrap();
+        assert_eq!(harness.records().len(), 1, "a transaction that arrived later");
+        assert_eq!(progress.synced_height, None, "one transaction is still unread");
+        harness.drain();
+
+        harness.node.archive_answers(Answer::raw(TX_NATIVE_TRANSFER));
+        harness.clock.advance(Duration::from_secs(60));
+        let progress = harness.sync().await.unwrap();
+        assert_eq!(harness.node.archive_listed(), ["sig00001"], "only the gap");
+        assert_eq!(harness.records().len(), 1, "the archive had it");
+        assert!(progress.is_complete());
+    }
 }
 
 mod budget {

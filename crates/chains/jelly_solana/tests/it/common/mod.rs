@@ -271,8 +271,14 @@ impl FakeNode {
     /// transaction. The archive answers one with `transaction`.
     pub(crate) fn prune(&self, address: &str, transaction: Answer) -> &Self {
         self.ledgers.lock().entry(address.to_owned()).or_default().is_pruned = true;
-        *self.archived.lock() = Some(transaction);
+        self.archive_answers(transaction);
         self.always(Method::GetTransaction, Answer::ok(&Value::Null))
+    }
+
+    /// Makes the ordinary nodes report a pruned ledger too.
+    pub(crate) fn archive_answers(&self, transaction: Answer) -> &Self {
+        *self.archived.lock() = Some(transaction);
+        self
     }
 
     pub(crate) fn archive_calls(&self) -> usize {

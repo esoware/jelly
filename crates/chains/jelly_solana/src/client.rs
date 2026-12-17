@@ -56,7 +56,8 @@ pub(crate) struct Tip {
 #[derive(Debug, Clone)]
 pub(crate) struct StatusReading {
     pub(crate) status: Option<SignatureStatus>,
-    pub(crate) block_height: u64,
+    /// `None` if another endpoint reported it.
+    pub(crate) block_height: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -262,8 +263,8 @@ impl SolanaClient {
 
     /// Applies `until` locally, because a provider can reject one it no longer indexes.
     ///
-    /// The first available block comes from the node that answers the pages, since a pruned one
-    /// ends a history early without saying so. Whether a page needs it shows only once the page is
+    /// The first available block counts only for pages from the node that reported it, since a
+    /// pruned one ends a history early without saying so. Whether a page needs it shows only once the page is
     /// back, so every ordinary batch asks. An archive keeps slot zero, so its batches don't.
     pub(crate) async fn signature_pages(
         &self,
@@ -290,7 +291,7 @@ impl SolanaClient {
                 Source::Any => {
                     calls.push(RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]));
                     let answered = self.batch(Method::GetSignaturesForAddress, &calls).await?;
-                    let first_slot =
+                    let first_slot: u64 =
                         answered.decode_at(group.len(), Method::GetFirstAvailableBlock)?;
                     (answered, first_slot)
                 }
@@ -302,7 +303,9 @@ impl SolanaClient {
             };
             for (index, (_, page)) in group.iter().enumerate() {
                 let rows = answered.decode_at(index, Method::GetSignaturesForAddress)?;
-                pages.push(SignaturePage::new(rows, page, first_slot));
+                let is_own_slot =
+                    source == Source::Archive || answered.is_same_endpoint(index, group.len());
+                pages.push(SignaturePage::new(rows, page, is_own_slot.then_some(first_slot)));
             }
         }
         Ok(pages)
@@ -328,6 +331,7 @@ impl SolanaClient {
             ];
             let answered = self.batch(Method::GetSignatureStatuses, &calls).await?;
             let block_height: u64 = answered.decode_at(0, Method::GetBlockHeight)?;
+            let block_height = answered.is_same_endpoint(0, 1).then_some(block_height);
             let statuses: Contextual<Vec<Option<SignatureStatus>>> =
                 answered.decode_at(1, Method::GetSignatureStatuses)?;
             if statuses.value.len() != group.len() {

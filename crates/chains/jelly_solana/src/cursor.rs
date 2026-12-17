@@ -6,8 +6,9 @@
 //!
 //! Most public nodes keep a few days of ledger and list an older signature as if it never
 //! happened. A short page ends a phase only if the node's ledger covers what the phase had left,
-//! and otherwise the backfill takes the rest to an archive node. The forward walk never waits
-//! on one, so new history shows up even while no archive node answers.
+//! and otherwise the backfill takes the rest to an archive node. It also takes over from a listed
+//! row whose transaction no node serves. The forward walk never waits on an archive node, so new
+//! history shows up even while none answers.
 
 use std::collections::HashSet;
 
@@ -68,7 +69,11 @@ pub(crate) struct SignaturePage {
 }
 
 impl SignaturePage {
-    pub(crate) fn new(mut rows: Vec<SignatureRow>, request: &PageRequest, first_slot: u64) -> Self {
+    pub(crate) fn new(
+        mut rows: Vec<SignatureRow>,
+        request: &PageRequest,
+        first_slot: Option<u64>,
+    ) -> Self {
         let until = request.until.as_deref();
         let stop = rows.iter().position(|row| Some(row.signature.as_str()) == until);
         if let Some(stop) = stop {
@@ -89,8 +94,8 @@ impl SignaturePage {
 struct PageEnd {
     row_count: usize,
     has_reached_until: bool,
-    /// The oldest slot the node that answered still has.
-    first_slot: u64,
+    /// The oldest slot the node that answered still has, if it said.
+    first_slot: Option<u64>,
     /// The request's, which can be below the walk's page size.
     limit: u32,
 }
@@ -193,29 +198,16 @@ impl Position {
         match self.phase {
             Phase::Forward => {
                 let is_covered = end.has_reached_until
-                    || self.cursor.through_slot.is_some_and(|through| end.first_slot <= through);
-                if !is_covered {
-                    if self.cursor.is_backfill_complete {
-                        self.cursor.backfill_until.clone_from(&self.cursor.newest);
-                    }
-                    self.cursor.backfill_before = self.before.take();
-                    self.cursor.is_backfill_complete = false;
-                    self.cursor.needs_archive = true;
-                    self.cursor.through_slot = None;
-                }
-                self.mark_through();
-                if let Some(found) = self.pending_newest.take() {
-                    self.cursor.newest = Some(found);
-                }
-                self.cursor.forward_before = None;
-                self.cursor.forward_newest = None;
-                self.phase =
-                    if self.cursor.is_backfill_complete { Phase::Done } else { Phase::Backfill };
-                self.before = self.cursor.backfill_before.clone();
+                    || self
+                        .cursor
+                        .through_slot
+                        .zip(end.first_slot)
+                        .is_some_and(|(through, first)| first <= through);
+                self.end_forward(is_covered);
                 true
             }
             Phase::Backfill => {
-                if end.has_reached_until || end.first_slot == 0 {
+                if end.has_reached_until || end.first_slot == Some(0) {
                     self.cursor.is_backfill_complete = true;
                     self.cursor.backfill_until = None;
                     self.cursor.needs_archive = false;
@@ -226,6 +218,35 @@ impl Position {
                 true
             }
             Phase::Done => false,
+        }
+    }
+
+    /// Unless `is_covered`, a backfill reads what this walk had left from an archive node.
+    fn end_forward(&mut self, is_covered: bool) {
+        if !is_covered {
+            if self.cursor.is_backfill_complete {
+                self.cursor.backfill_until.clone_from(&self.cursor.newest);
+            }
+            self.cursor.backfill_before = self.before.take();
+            self.cursor.is_backfill_complete = false;
+            self.cursor.needs_archive = true;
+            self.cursor.through_slot = None;
+        }
+        self.mark_through();
+        if let Some(found) = self.pending_newest.take() {
+            self.cursor.newest = Some(found);
+        }
+        self.cursor.forward_before = None;
+        self.cursor.forward_newest = None;
+        self.phase = if self.cursor.is_backfill_complete { Phase::Done } else { Phase::Backfill };
+        self.before = self.cursor.backfill_before.clone();
+    }
+
+    /// `unserved` is the next row down. A backfill already waits for its rows.
+    fn leave_to_archive(&mut self, unserved: &SignatureRow) {
+        if self.phase == Phase::Forward {
+            self.pending_newest.get_or_insert_with(|| unserved.signature.clone());
+            self.end_forward(false);
         }
     }
 
@@ -307,7 +328,9 @@ impl Walk {
 
     /// Replays the pages over only the first `recorded` rows, so a pass cut short resumes
     /// below the last one recorded.
-    pub(crate) fn finish(self, recorded: usize) -> SignatureCursor {
+    ///
+    /// `is_next_unserved` says no node served the transaction of the row after them.
+    pub(crate) fn finish(self, recorded: usize, is_next_unserved: bool) -> SignatureCursor {
         let mut position = Position::new(self.start, self.position.tip_slot);
         let mut rest = self.found.as_slice();
         let mut left = recorded;
@@ -316,6 +339,9 @@ impl Walk {
             if left < end.row_count {
                 if left > 0 {
                     position.advance(&page[..left]);
+                }
+                if is_next_unserved {
+                    position.leave_to_archive(&page[left]);
                 }
                 break;
             }
@@ -369,7 +395,7 @@ mod tests {
                 .take(request.limit as usize)
                 .cloned()
                 .collect();
-            SignaturePage::new(rows, request, first_slot)
+            SignaturePage::new(rows, request, Some(first_slot))
         }
     }
 
@@ -389,7 +415,7 @@ mod tests {
             pages += 1;
         }
         let found: Vec<String> = walk.rows().iter().map(|row| row.signature.clone()).collect();
-        (walk.finish(found.len()), found, pages)
+        (walk.finish(found.len(), false), found, pages)
     }
 
     fn cut_short(
@@ -403,7 +429,7 @@ mod tests {
             walk.accept(ledger.page(&request));
         }
         let found = walk.rows().iter().take(recorded).map(|row| row.signature.clone()).collect();
-        (walk.finish(recorded), found)
+        (walk.finish(recorded, false), found)
     }
 
     #[test]
@@ -554,7 +580,7 @@ mod tests {
                 walk.accept(ledger.page(&request));
             }
             let found = walk.rows().len();
-            (walk.finish(found), found)
+            (walk.finish(found, false), found)
         };
         let (waiting, found) = without_archive(&ledger, SignatureCursor::default());
         assert_eq!(found, 0);
@@ -569,6 +595,40 @@ mod tests {
         let (cursor, found, _) = pass(&ledger, cursor, &config);
         assert_eq!(found.len(), 7, "the archive lists the new row again: {found:?}");
         assert!(cursor.is_complete());
+    }
+
+    #[test]
+    fn a_forward_walk_leaves_a_row_no_node_serves_and_all_below_it_to_the_archive() {
+        let config = config();
+        let mut ledger = Ledger::new(2);
+        let (settled, _, _) = pass(&ledger, SignatureCursor::default(), &config);
+        ledger.prepend(3);
+
+        for recorded in [0, 2] {
+            let mut walk = Walk::new(settled.clone(), &config, TIP);
+            while let Some(request) = walk.next_page() {
+                walk.accept(ledger.page(&request));
+            }
+            let cursor = walk.finish(recorded, true);
+            assert!(!cursor.is_complete(), "{recorded} recorded: {cursor:?}");
+            assert!(!cursor.is_forward_in_progress(), "{recorded} recorded: {cursor:?}");
+            assert_eq!(cursor.newest.as_deref(), Some("new00000"), "{recorded} recorded");
+
+            let (cursor, found, _) = pass(&ledger, cursor, &config);
+            assert!(cursor.is_complete(), "{recorded} recorded: {cursor:?}");
+            let left: Vec<String> = (recorded..3).map(|i| format!("new{i:05}")).collect();
+            assert_eq!(found, left, "{recorded} recorded: the gap and nothing older");
+        }
+    }
+
+    #[test]
+    fn a_short_page_without_its_own_nodes_first_slot_ends_no_history() {
+        let mut walk = Walk::new(SignatureCursor::default(), &config(), TIP);
+        let request = walk.next_page().expect("a first page");
+        let rows = vec![SignatureRow { signature: String::from("sig00000"), slot: 0 }];
+        walk.accept(SignaturePage::new(rows, &request, None));
+        assert_eq!(walk.next_page().map(|request| request.source), Some(Source::Archive));
+        assert!(!walk.finish(1, false).is_complete());
     }
 
     #[test]
@@ -588,7 +648,7 @@ mod tests {
             }
             let found = walk.rows().len();
             seen.extend(walk.rows().iter().map(|row| row.signature.clone()));
-            cursor = walk.finish(found);
+            cursor = walk.finish(found, false);
             if cursor.is_complete() {
                 break;
             }

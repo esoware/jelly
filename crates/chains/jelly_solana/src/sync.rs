@@ -305,15 +305,18 @@ async fn walk(
 
     let found = interleave(&walks);
     let is_archived = |signature: &str| walks.iter().any(|walk| walk.is_archived(signature));
-    let recorded =
+    let Emitted { dealt_with, unserved } =
         emit_records(inputs, watched, &found, is_archived, tip, deadline, events).await?;
 
     // An address's targets are adjacent, so `dedup` leaves one write per address.
     let mut moved: Vec<i64> = Vec::new();
     for (target, walk) in targets.iter().zip(walks) {
+        let rows = walk.rows();
         let count =
-            walk.rows().iter().take_while(|row| recorded.contains(row.signature.as_str())).count();
-        let cursor = walk.finish(count);
+            rows.iter().take_while(|row| dealt_with.contains(row.signature.as_str())).count();
+        let is_next_unserved =
+            rows.get(count).is_some_and(|row| unserved.contains(row.signature.as_str()));
+        let cursor = walk.finish(count, is_next_unserved);
         let address_id = target.entry.address_id;
         if inputs.states.scan(address_id, target.token) != cursor {
             inputs.states.set_scan(address_id, target.token, cursor);
@@ -369,6 +372,13 @@ fn interleave(walks: &[Walk]) -> Vec<SignatureRow> {
     found
 }
 
+#[derive(Debug)]
+struct Emitted<'a> {
+    dealt_with: HashSet<&'a str>,
+    /// Listed by an ordinary node, though none has the transaction and no archive read got it.
+    unserved: HashSet<&'a str>,
+}
+
 /// A missing transaction counts as dealt with only once an archive node lacks it too. A new one
 /// may just not be rooted on the node that answered, and an old one is past most nodes' ledgers.
 ///
@@ -382,8 +392,9 @@ async fn emit_records<'a>(
     tip: Tip,
     deadline: Deadline,
     events: &dyn EventSink,
-) -> Result<HashSet<&'a str>, SolanaError> {
+) -> Result<Emitted<'a>, SolanaError> {
     let mut dealt_with = HashSet::with_capacity(rows.len());
+    let mut unserved = HashSet::new();
     let mut archive_reads = 0;
     for row in rows {
         if deadline.is_expired(inputs.clock) {
@@ -405,19 +416,26 @@ async fn emit_records<'a>(
                 );
                 continue;
             }
-            if archive_reads == ARCHIVE_READS_PER_PASS
-                || !inputs.states.can_ask_archive(inputs.clock)
+            let archived = if archive_reads < ARCHIVE_READS_PER_PASS
+                && inputs.states.can_ask_archive(inputs.clock)
             {
-                continue;
-            }
-            archive_reads += 1;
-            found = match inputs.client.transaction(signature, Source::Archive).await {
-                Ok(found) => found,
-                Err(error) => {
-                    pause_archive(inputs, &error);
-                    continue;
-                }
+                archive_reads += 1;
+                inputs
+                    .client
+                    .transaction(signature, Source::Archive)
+                    .await
+                    .inspect_err(|error| pause_archive(inputs, error))
+                    .ok()
+            } else {
+                None
             };
+            let Some(archived) = archived else {
+                if !is_archive_row {
+                    unserved.insert(signature);
+                }
+                continue;
+            };
+            found = archived;
         }
         let Some(transaction) = found else {
             tracing::debug!(
@@ -441,5 +459,5 @@ async fn emit_records<'a>(
         }
         dealt_with.insert(signature);
     }
-    Ok(dealt_with)
+    Ok(Emitted { dealt_with, unserved })
 }

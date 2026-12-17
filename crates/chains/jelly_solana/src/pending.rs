@@ -114,7 +114,7 @@ pub(crate) enum Verdict {
 
 pub(crate) fn verdict(
     status: Option<&SignatureStatus>,
-    block_height: u64,
+    block_height: Option<u64>,
     expiry_height: u64,
 ) -> Verdict {
     match status {
@@ -123,8 +123,8 @@ pub(crate) fn verdict(
             is_failed: status.err.is_some(),
             is_settled: status.is_settled(),
         },
-        None if block_height <= expiry_height => Verdict::InFlight,
-        None => Verdict::Expired,
+        None if block_height.is_some_and(|height| height > expiry_height) => Verdict::Expired,
+        None => Verdict::InFlight,
     }
 }
 
@@ -152,26 +152,27 @@ mod tests {
     fn a_status_means_it_landed_and_settles_only_on_a_vote() {
         let seen = status(100, false, Some(Commitment::Processed));
         assert_eq!(
-            verdict(Some(&seen), 1, 330),
+            verdict(Some(&seen), Some(1), 330),
             Verdict::Landed { slot: 100, is_failed: false, is_settled: false }
         );
         let voted = status(100, false, Some(Commitment::Confirmed));
         assert_eq!(
-            verdict(Some(&voted), 1, 330),
+            verdict(Some(&voted), Some(1), 330),
             Verdict::Landed { slot: 100, is_failed: false, is_settled: true }
         );
         let reverted = status(100, true, Some(Commitment::Finalized));
         assert_eq!(
-            verdict(Some(&reverted), 1, 330),
+            verdict(Some(&reverted), Some(1), 330),
             Verdict::Landed { slot: 100, is_failed: true, is_settled: true }
         );
     }
 
     #[test]
     fn no_status_is_in_flight_until_the_block_height_passes_the_window() {
-        assert_eq!(verdict(None, 1, 330), Verdict::InFlight);
-        assert_eq!(verdict(None, 330, 330), Verdict::InFlight, "the last valid height still is");
-        assert_eq!(verdict(None, 331, 330), Verdict::Expired);
+        assert_eq!(verdict(None, Some(1), 330), Verdict::InFlight);
+        assert_eq!(verdict(None, Some(330), 330), Verdict::InFlight, "the last valid height");
+        assert_eq!(verdict(None, Some(331), 330), Verdict::Expired);
+        assert_eq!(verdict(None, None, 330), Verdict::InFlight, "the silent endpoint's is unknown");
     }
 
     #[test]
