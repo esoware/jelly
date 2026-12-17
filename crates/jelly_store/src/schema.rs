@@ -179,7 +179,9 @@ DROP TABLE tls_pins_v1;
 /// drops the ones stored transactions account for, as writing each of them again would.
 fn index_and_drop_placeholders(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
-        "CREATE INDEX idx_txs_placeholders ON txs (address_id, asset, height) \
+        "ALTER TABLE txs ADD COLUMN has_replaced_placeholder INTEGER NOT NULL DEFAULT 0 \
+           CHECK (has_replaced_placeholder IN (0,1)); \
+         CREATE INDEX idx_txs_placeholders ON txs (address_id, asset, height) \
          WHERE detection = 'balance_delta' AND outcome = 'unknown';",
     )?;
     let mut stored = connection.prepare(
@@ -222,9 +224,13 @@ fn index_and_drop_placeholders(connection: &Connection) -> rusqlite::Result<()> 
                WHERE address_id = ?1 AND asset = ?2 AND txid = ?6) \
            ORDER BY p.height, p.id LIMIT 1)",
     )?;
+    let mut mark_replaced = connection.prepare(
+        "UPDATE txs SET has_replaced_placeholder = 1 \
+         WHERE address_id = ?1 AND asset = ?2 AND txid = ?3",
+    )?;
     for (address_id, asset, txid, direction, moved, height) in transactions {
         if let Some(moved) = moved {
-            drop_placeholder.execute(params![
+            let dropped = drop_placeholder.execute(params![
                 address_id,
                 asset,
                 direction,
@@ -232,6 +238,9 @@ fn index_and_drop_placeholders(connection: &Connection) -> rusqlite::Result<()> 
                 height,
                 txid
             ])?;
+            if dropped > 0 {
+                mark_replaced.execute(params![address_id, asset, txid])?;
+            }
         }
     }
     Ok(())

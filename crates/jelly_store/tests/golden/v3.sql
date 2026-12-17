@@ -104,7 +104,7 @@ CREATE TABLE txs (
   height       INTEGER CHECK (height IS NULL OR height >= 0),
   timestamp    INTEGER,
   created_at   INTEGER NOT NULL,
-  sort_time    INTEGER NOT NULL GENERATED ALWAYS AS (COALESCE(timestamp, created_at)) STORED,
+  sort_time    INTEGER NOT NULL GENERATED ALWAYS AS (COALESCE(timestamp, created_at)) STORED, has_replaced_placeholder INTEGER NOT NULL DEFAULT 0 CHECK (has_replaced_placeholder IN (0,1)),
   UNIQUE (address_id, asset, txid)
 ) STRICT;
 

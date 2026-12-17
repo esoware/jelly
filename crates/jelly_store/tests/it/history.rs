@@ -389,6 +389,30 @@ async fn a_placeholder_recorded_well_after_a_transaction_stands_for_another_chan
 }
 
 #[tokio::test]
+async fn a_transaction_written_again_leaves_another_changes_placeholder() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "placeholders").await;
+    let owner = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xowner").await;
+    write(
+        &harness.store,
+        vec![
+            placeholder(owner.id, TxDirection::Incoming, 1, 105),
+            placeholder(owner.id, TxDirection::Incoming, 1, 130),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let late = transfer(owner.id, "late", TxDirection::Incoming, ETH, 100);
+    for _ in 0..3 {
+        write(&harness.store, vec![late.clone()]).await.unwrap();
+        let mut kept = txids(&harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows);
+        kept.sort();
+        assert_eq!(kept, ["delta:incoming:1:130", "late"]);
+    }
+}
+
+#[tokio::test]
 async fn an_upgrade_drops_the_placeholders_stored_beside_their_transactions() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "placeholders").await;
@@ -396,7 +420,7 @@ async fn an_upgrade_drops_the_placeholders_stored_beside_their_transactions() {
     let mut send = transfer(owner.id, "send", TxDirection::Outgoing, ETH - 21_000, 101);
     send.fee = Some(Amount::from_base_units(21_000));
     let payment = transfer(owner.id, "payment", TxDirection::Incoming, ETH, 100);
-    write(&harness.store, vec![payment, send]).await.unwrap();
+    write(&harness.store, vec![payment.clone(), send]).await.unwrap();
     harness.clock.advance(Duration::from_secs(5));
     write(
         &harness.store,
@@ -418,10 +442,16 @@ async fn an_upgrade_drops_the_placeholders_stored_beside_their_transactions() {
 
     let closed = harness.close().await;
     let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
-    connection.execute_batch("DROP INDEX idx_txs_placeholders").unwrap();
+    connection
+        .execute_batch(
+            "DROP INDEX idx_txs_placeholders; \
+             ALTER TABLE txs DROP COLUMN has_replaced_placeholder;",
+        )
+        .unwrap();
     connection.pragma_update(None, "user_version", 2).unwrap();
     drop(connection);
     let reopened = closed.open().await;
+    write(&reopened.store, vec![payment]).await.unwrap();
     let mut kept = txids(&reopened.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows);
     kept.sort();
     assert_eq!(

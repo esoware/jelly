@@ -54,13 +54,20 @@ statements! {
     /// placeholder with the lowest height at or above its own. A change waits ten minutes for
     /// its transaction before it becomes a placeholder, so one recorded five minutes or more
     /// after the transaction stands for another change.
+    ///
+    /// A transaction replaces one placeholder at most, however often it is written again.
     DROP_PLACEHOLDER =
         "DELETE FROM txs WHERE id = (SELECT p.id FROM txs p \
            WHERE p.address_id = ?1 AND p.asset = ?2 AND p.direction = ?3 AND p.amount = ?4 \
              AND p.height >= ?5 AND p.detection = 'balance_delta' AND p.outcome = 'unknown' \
              AND p.created_at < 300 + (SELECT created_at FROM txs \
-               WHERE address_id = ?1 AND asset = ?2 AND txid = ?6) \
+               WHERE address_id = ?1 AND asset = ?2 AND txid = ?6 \
+                 AND has_replaced_placeholder = 0) \
            ORDER BY p.height, p.id LIMIT 1)";
+
+    MARK_REPLACED =
+        "UPDATE txs SET has_replaced_placeholder = 1 \
+         WHERE address_id = ?1 AND asset = ?2 AND txid = ?3";
 
     EXISTS =
         "SELECT EXISTS (SELECT 1 FROM txs \
@@ -140,7 +147,7 @@ impl Writer<'_> {
             && let Some(moved) = moved
             && let Some(height) = height
         {
-            sql::run(
+            let dropped = sql::run(
                 self.connection,
                 DROP_PLACEHOLDER,
                 params![
@@ -152,6 +159,13 @@ impl Writer<'_> {
                     record.txid.value(),
                 ],
             )?;
+            if dropped > 0 {
+                sql::run(
+                    self.connection,
+                    MARK_REPLACED,
+                    params![record.address_id, asset, record.txid.value()],
+                )?;
+            }
         }
         let called = match record.asset {
             AssetId::Native(_) => TokenId::ALL.into_iter().find(|token| {
