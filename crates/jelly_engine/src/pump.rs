@@ -670,7 +670,12 @@ mod tests {
     }
 
     fn progress_at(tip: u64) -> ChainSyncProgress {
-        ChainSyncProgress { chain: ChainId::Bitcoin, synced_height: None, tip_height: Some(tip) }
+        ChainSyncProgress {
+            chain: ChainId::Bitcoin,
+            synced_height: None,
+            tip_height: Some(tip),
+            is_history_complete: false,
+        }
     }
 
     async fn attempted(

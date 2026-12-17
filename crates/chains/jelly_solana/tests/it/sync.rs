@@ -27,7 +27,7 @@ mod balances {
 
         assert_eq!(progress.chain, ChainId::Solana);
         assert_eq!(progress.tip_height, Some(common::SLOT));
-        assert!(progress.is_complete());
+        assert!(progress.is_history_complete);
         assert_eq!(progress.synced_height, Some(common::SLOT));
 
         let balances = harness.balances();
@@ -164,7 +164,7 @@ mod balances {
         let harness = Harness::new();
         harness.node.quiet();
         let progress = harness.sync().await.unwrap();
-        assert!(progress.is_complete());
+        assert!(progress.is_history_complete);
         assert!(harness.drain().is_empty());
         assert_eq!(harness.node.documents(), vec![2]);
     }
@@ -595,7 +595,7 @@ mod walking {
             }
             harness.node.forget_calls();
             harness.drain();
-            if progress.is_complete() {
+            if progress.is_history_complete {
                 break;
             }
         }
@@ -846,11 +846,11 @@ mod walking {
         for _ in 0..20 {
             last = harness.sync().await.unwrap();
             harness.drain();
-            if last.is_complete() {
+            if last.is_history_complete {
                 break;
             }
         }
-        assert!(last.is_complete());
+        assert!(last.is_history_complete);
         assert_eq!(last.synced_height, Some(common::SLOT), "now every history is covered");
     }
 }
@@ -884,7 +884,7 @@ mod pruned {
             let progress = harness.sync().await.unwrap();
             assert!(harness.node.archive_calls() - before <= 6, "one page read, five transactions");
             recorded += harness.records().len();
-            if progress.is_complete() {
+            if progress.is_history_complete {
                 break;
             }
         }
@@ -914,7 +914,7 @@ mod pruned {
                 "a pass reads five archived transactions, and {listed} were listed"
             );
             recorded += harness.records().len();
-            if progress.is_complete() {
+            if progress.is_history_complete {
                 break;
             }
         }
@@ -965,7 +965,7 @@ mod pruned {
         let progress = harness.sync().await.unwrap();
         assert_eq!(harness.node.archive_listed(), ["sig00001"], "only the gap");
         assert_eq!(harness.records().len(), 1, "the archive had it");
-        assert!(progress.is_complete());
+        assert!(progress.is_history_complete);
     }
 }
 

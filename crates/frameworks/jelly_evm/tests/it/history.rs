@@ -101,7 +101,7 @@ async fn an_indexed_pass_records_native_and_token_history_and_asks_for_no_logs()
 #[tokio::test]
 async fn a_complete_indexed_read_closes_both_frontiers() {
     let harness = indexed().await;
-    harness.sync().await.unwrap();
+    assert!(harness.sync().await.unwrap().is_history_complete);
     let cursor = harness.stored_cursor().await;
     assert_eq!(
         cursor.get("forwardTo").and_then(Value::as_u64),
@@ -133,7 +133,7 @@ async fn a_truncated_indexed_read_resumes_where_its_shortest_list_stopped() {
     harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(past_the_lag))));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
 
-    harness.sync().await.unwrap();
+    assert!(!harness.sync().await.unwrap().is_history_complete);
     let cursor = harness.stored_cursor().await;
     // Token rows reach only 18_000_002, and a truncated read stops a block below that.
     assert_eq!(cursor.get("forwardTo").and_then(Value::as_u64), Some(18_000_001));
@@ -183,6 +183,7 @@ async fn a_history_service_that_fails_leaves_the_balances_standing() {
     assert_eq!(balances, SHEET_ENTRIES);
     assert!(!events.iter().any(|event| matches!(event, WalletEvent::TxDetected(_))));
     assert!(progress.synced_height.is_none(), "history nobody read is not synced");
+    assert!(!progress.is_history_complete);
 }
 
 #[tokio::test]

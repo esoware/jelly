@@ -168,6 +168,7 @@ async fn an_evm_reorg_confirmation_clears_the_mined_position_from_history() {
             chain,
             synced_height: Some(110),
             tip_height: Some(110),
+            is_history_complete: true,
         }))
         .await;
         let first_stored = harness.clock.now_secs().unwrap();

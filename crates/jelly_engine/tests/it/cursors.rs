@@ -255,8 +255,12 @@ async fn a_refused_window_advances_no_cursor() {
     .await;
     sink.emit(WalletEvent::TxDetected(record(id, "refused"))).await;
     cursors.advance(scope, PLAIN, CursorBytes::copied(b"past refused")).await.unwrap();
-    let progress =
-        ChainSyncProgress { chain: ChainId::Bitcoin, synced_height: None, tip_height: None };
+    let progress = ChainSyncProgress {
+        chain: ChainId::Bitcoin,
+        synced_height: None,
+        tip_height: None,
+        is_history_complete: false,
+    };
     sink.emit(WalletEvent::SyncProgress(progress)).await;
     while !matches!(events.recv().await.unwrap(), WalletEvent::SyncProgress(_)) {}
 

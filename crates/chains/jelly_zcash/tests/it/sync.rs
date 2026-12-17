@@ -3,8 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainSyncProgress, Clock as _, Deadline, TxDirection, TxOutcome,
-    WalletEvent,
+    ChainAdapter as _, Clock as _, Deadline, TxDirection, TxOutcome, WalletEvent,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
 };
 use jelly_zcash::{Route, ZcashAdapter, ZcashError, ZcashNode};
@@ -43,7 +42,7 @@ async fn balances_history_confirmations_and_restart_are_consistent() {
     let node = Node::new();
     let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
-    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
+    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
     let events = sink.drain();
     assert!(events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(balance) if balance.balance.base_units() == 1_000_000)));
     assert!(events.iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.direction == TxDirection::Incoming && record.amount.base_units() == 1_000_000 && record.fee.unwrap().base_units() == 10_000 && record.confirmations == 6)));
@@ -97,11 +96,11 @@ async fn large_histories_resume_after_a_partial_pass_and_restart() {
     }
     let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
-    assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
+    assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
     assert_eq!(node.cursors.advance_count(), 1);
     drop(adapter);
     let adapter = node.adapter().await;
-    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
+    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
     assert_eq!(node.cursors.advance_count(), 2);
 }
 
@@ -118,11 +117,11 @@ async fn a_partial_pass_after_a_reorg_reports_no_unvisited_history_as_dropped() 
     }
     let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
-    assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
-    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
+    assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
+    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
     sink.drain();
     node.state.lock().hash = "cd".repeat(32);
-    assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
+    assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
     let history = node.state.lock().history.clone();
     let dropped: Vec<String> = sink
         .drain()
@@ -201,7 +200,8 @@ async fn a_transaction_with_more_inputs_than_one_pass_can_fetch_is_finished_by_l
     let mut outcomes = Vec::new();
     for _ in 0..10 {
         let deadline = node.clock.deadline_in(Duration::from_secs(120));
-        let outcome = adapter.sync(deadline, &sink).await.map(ChainSyncProgress::is_complete);
+        let outcome =
+            adapter.sync(deadline, &sink).await.map(|progress| progress.is_history_complete);
         let is_complete = matches!(outcome, Ok(true));
         outcomes.push(outcome);
         if is_complete {
@@ -243,7 +243,7 @@ async fn pages_of_whole_transactions_finish_a_long_history_without_reading_each_
     }
     let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
-    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
+    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
     let rows = sink.drain().into_iter().filter(|event| matches!(event, WalletEvent::TxDetected(_)));
     assert_eq!(rows.count(), 403);
     assert_eq!(node.state.lock().single_reads, 0);
@@ -257,7 +257,7 @@ async fn a_page_and_single_reads_give_the_same_records() {
         node.state.lock().has_history_txs = has_history_txs;
         let adapter = node.adapter().await;
         let sink = FakeEventSink::new();
-        assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
+        assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
         seen.push(sink.drain());
     }
     assert_eq!(seen[0], seen[1]);

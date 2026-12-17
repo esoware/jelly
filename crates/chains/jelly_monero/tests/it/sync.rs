@@ -119,7 +119,7 @@ async fn a_pass_finds_the_recorded_payment_and_persists_its_progress() {
     assert_eq!(progress.chain, ChainId::Monero);
     assert_eq!(progress.synced_height, Some(harness.tip));
     assert_eq!(progress.tip_height, Some(harness.tip));
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
 
     let detected = records(&events);
     assert_eq!(detected.len(), 1, "two outputs of one transaction are one payment");
@@ -232,7 +232,7 @@ async fn a_wallet_born_above_the_tip_reports_a_finished_restore() {
     let events = FakeEventSink::new();
     let progress = adapter.sync(clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     assert_eq!(progress.tip_height, Some(height - 1));
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
     assert_eq!(node.block_calls(), 0, "there was nothing to fetch");
 }
 
@@ -243,7 +243,7 @@ async fn a_restore_wider_than_one_pass_returns_partial_progress_and_resumes_on_t
 
     let (first, _) = harness.sync().await;
     assert_eq!(first.synced_height, Some(harness.height + 5));
-    assert!(!first.is_complete(), "a partial pass says so");
+    assert!(!first.is_history_complete, "a partial pass says so");
 
     let (second, _) = harness.sync().await;
     assert_eq!(second.synced_height, Some(harness.height + 11));

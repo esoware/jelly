@@ -68,6 +68,7 @@ fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: BlockRef) -> Chai
         chain: CHAIN,
         synced_height: is_synced.then_some(tip.number),
         tip_height: Some(tip.number),
+        is_history_complete: is_synced,
     }
 }
 

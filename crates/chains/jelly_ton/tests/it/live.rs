@@ -30,7 +30,7 @@ async fn mainnet_read_smoke() {
     adapter.set_watch_set(&[history_watched()]).await.unwrap();
     let events = FakeEventSink::new();
     let progress = adapter.sync(clock.deadline_in(Duration::from_secs(90)), &events).await.unwrap();
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
     assert!(progress.tip_height.is_some_and(|height| height > 50_000_000));
     let events = events.drain();
     assert!(events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(_))));

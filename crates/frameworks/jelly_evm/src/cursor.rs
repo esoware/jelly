@@ -77,6 +77,9 @@ pub(crate) struct ScanCursor {
     /// The history service, not a log walk, read up to `forward_to`. Logs leave out native
     /// transfers.
     pub(crate) is_indexed: bool,
+    /// A pass found the address empty with nothing sent, so the backfill has nothing to find,
+    /// short of tokens that a relayer moved out.
+    pub(crate) has_been_unused: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -94,6 +97,8 @@ struct Wire {
     /// history again.
     #[serde(rename = "indexed", default)]
     is_indexed: bool,
+    #[serde(rename = "unused", default)]
+    has_been_unused: bool,
 }
 
 impl ScanCursor {
@@ -106,6 +111,7 @@ impl ScanCursor {
             native_nonce: self.native_nonce,
             settled_through: self.settled_through,
             is_indexed: self.is_indexed,
+            has_been_unused: self.has_been_unused,
         };
         serde_json::to_vec(&wire).expect("a scan cursor is json")
     }
@@ -122,6 +128,7 @@ impl ScanCursor {
             native_nonce: wire.native_nonce,
             settled_through: wire.settled_through,
             is_indexed: wire.is_indexed,
+            has_been_unused: wire.has_been_unused,
         })
     }
 
@@ -324,10 +331,12 @@ mod tests {
     }
 
     #[test]
-    fn a_cursor_from_before_the_indexed_mark_decodes_as_unmarked() {
+    fn a_cursor_from_before_the_marks_decodes_as_unmarked() {
         let stored = br#"{"version":1,"forwardTo":9,"backfillFrom":0,"nativeBalance":5,"nativeNonce":0,"settledThrough":0}"#;
         let cursor = ScanCursor::decode(stored).expect("an older cursor still reads");
-        assert_eq!((cursor.forward_to, cursor.is_indexed), (Some(9), false));
+        assert_eq!(cursor.forward_to, Some(9));
+        assert!(!cursor.is_indexed);
+        assert!(!cursor.has_been_unused);
     }
 
     #[test]
@@ -339,6 +348,7 @@ mod tests {
             native_nonce: Some(41),
             settled_through: 7,
             is_indexed: true,
+            has_been_unused: true,
         };
         assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
         assert_eq!(ScanCursor::decode(b"not json"), None);

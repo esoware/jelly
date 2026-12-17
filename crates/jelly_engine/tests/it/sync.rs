@@ -305,7 +305,7 @@ async fn through_partway(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<W
         let event = events.recv().await.expect("an event");
         let is_partway = matches!(
             event,
-            WalletEvent::SyncProgress(progress) if !progress.is_complete()
+            WalletEvent::SyncProgress(progress) if !progress.is_history_complete
         );
         received.push(event);
         if is_partway {
@@ -328,8 +328,12 @@ async fn a_tip_first_reported_in_flight_is_still_announced() {
     let state = harness.builder.state(CHAIN);
     state.stop_emitting();
     state.tip.store(TIP + 1, Ordering::SeqCst);
-    let partway =
-        ChainSyncProgress { chain: CHAIN, synced_height: None, tip_height: Some(TIP + 1) };
+    let partway = ChainSyncProgress {
+        chain: CHAIN,
+        synced_height: None,
+        tip_height: Some(TIP + 1),
+        is_history_complete: false,
+    };
     test_util::event_sink(&harness.engine).emit(WalletEvent::SyncProgress(partway)).await;
     let mut received = through_partway(&mut events).await;
 
@@ -358,4 +362,39 @@ async fn the_synced_height_survives_a_lock() {
     harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
 
     assert_eq!(test_util::synced_height(&harness.engine, CHAIN), Some(TIP));
+}
+
+#[tokio::test]
+async fn a_chain_is_loading_until_a_pass_reads_all_its_history() {
+    let harness = harness().await;
+    watching(&harness).await;
+    let loading = harness.engine.loading_chains();
+    let is_loading_after_a_pass = async |is_behind: bool| {
+        harness.builder.state(CHAIN).is_behind.store(is_behind, Ordering::SeqCst);
+        let before = test_util::sync_passes(&harness.engine, CHAIN);
+        harness.engine.sync_now(Some(CHAIN)).await.unwrap();
+        test_util::wait_for_pass(&harness.engine, CHAIN, before).await;
+        loading.borrow().contains(&CHAIN)
+    };
+
+    assert!(is_loading_after_a_pass(true).await);
+    assert!(!is_loading_after_a_pass(false).await);
+
+    assert!(is_loading_after_a_pass(true).await);
+    harness.engine.lock_wallet().await;
+    assert!(loading.borrow().is_empty(), "a locked wallet loads nothing");
+}
+
+#[tokio::test]
+async fn a_chain_is_loading_before_its_first_pass_finishes() {
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN]);
+    harness.builder.state(CHAIN).should_fail_sync.store(true, Ordering::SeqCst);
+    harness.seed_wallet("loading").await;
+    harness.engine.add_address(CHAIN, None, None).await.expect("the address is added");
+    let before = test_util::sync_passes(&harness.engine, CHAIN);
+    harness.engine.sync_now(Some(CHAIN)).await.unwrap();
+    test_util::wait_for_pass(&harness.engine, CHAIN, before).await;
+
+    assert!(harness.engine.loading_chains().borrow().contains(&CHAIN));
 }

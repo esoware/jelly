@@ -72,6 +72,7 @@ pub(crate) async fn run(
         chain: CHAIN,
         synced_height: is_complete.then_some(tip),
         tip_height: Some(tip),
+        is_history_complete: is_complete,
     })
 }
 

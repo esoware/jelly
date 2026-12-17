@@ -64,6 +64,7 @@ fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: Tip) -> ChainSync
         chain: CHAIN,
         synced_height: is_synced.then_some(tip.slot),
         tip_height: Some(tip.slot),
+        is_history_complete: is_synced,
     }
 }
 

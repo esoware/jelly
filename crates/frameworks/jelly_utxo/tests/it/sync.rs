@@ -202,7 +202,7 @@ async fn one_pass_reports_the_balance_the_history_and_the_cursor() {
         let progress = harness.sync().await.unwrap();
         assert_eq!(progress.chain, params.chain);
         assert_eq!(progress.tip_height, Some(u64::from(TIP)));
-        assert!(progress.is_complete());
+        assert!(progress.is_history_complete);
 
         let emitted = harness.drain();
         let records = records(&emitted);

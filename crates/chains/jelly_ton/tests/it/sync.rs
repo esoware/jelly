@@ -38,7 +38,7 @@ async fn an_account_without_history_syncs_its_balances_and_reads_no_history() {
     let events = FakeEventSink::new();
     let progress =
         adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
     assert_eq!(progress.tip_height, Some(100));
     let drained = events.drain();
     assert!(drained.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(balance) if balance.balance.base_units() == 5_000_000_000)));
@@ -92,7 +92,7 @@ async fn a_failed_jetton_lookup_holds_back_only_the_history_of_its_address() {
     let progress =
         adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
 
-    assert!(!progress.is_complete());
+    assert!(!progress.is_history_complete);
     let gram_balances: Vec<i64> = events
         .drain()
         .into_iter()
@@ -112,7 +112,7 @@ async fn a_failed_jetton_lookup_holds_back_only_the_history_of_its_address() {
     node.state.lock().jettons.insert(1, xaut);
     let progress =
         adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
 }
 
 #[tokio::test]
@@ -161,7 +161,7 @@ async fn paginated_history_resumes_from_linked_cells_without_skipping_transactio
     let events = FakeEventSink::new();
     let progress =
         adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
     assert_eq!(events.records().len(), 2);
     adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     assert!(events.records().is_empty());
@@ -190,7 +190,7 @@ async fn a_wallets_jetton_activity_is_read_from_both_histories() {
     let events = FakeEventSink::new();
     let progress =
         adapter.sync(node.clock.deadline_in(Duration::from_secs(60)), &events).await.unwrap();
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
     let read = events.records();
     let usdt = AssetId::Token(TokenId::UsdtJetton);
     let gram: Vec<&TxRecord> =

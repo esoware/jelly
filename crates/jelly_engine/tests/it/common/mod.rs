@@ -134,6 +134,7 @@ pub(crate) struct FakeState {
     pub(crate) should_fail_watch_set: AtomicBool,
     pub(crate) should_fail_sync: AtomicBool,
     pub(crate) should_hang_sync: AtomicBool,
+    pub(crate) is_behind: AtomicBool,
     emits_for: Mutex<Option<i64>>,
     counts_for: Mutex<Option<i64>>,
     counts_read: Mutex<Vec<usize>>,
@@ -353,7 +354,12 @@ impl ChainAdapter for FakeAdapter {
             events.emit(WalletEvent::TxDetected(record)).await;
         }
         self.state.syncs.fetch_add(1, Ordering::SeqCst);
-        Ok(ChainSyncProgress { chain: self.chain, synced_height: Some(tip), tip_height: Some(tip) })
+        Ok(ChainSyncProgress {
+            chain: self.chain,
+            synced_height: Some(tip),
+            tip_height: Some(tip),
+            is_history_complete: !self.state.is_behind.load(Ordering::SeqCst),
+        })
     }
 
     async fn quote_fee(&self, _request: &TxRequest) -> Result<FeeQuote, ChainError> {
@@ -698,8 +704,12 @@ pub(crate) async fn settled(engine: &WalletEngine) {
     let sink = test_util::event_sink(engine);
     let mut events = engine.subscribe();
     for tip in [1, 2] {
-        let marker =
-            ChainSyncProgress { chain: MARKER_CHAIN, synced_height: None, tip_height: Some(tip) };
+        let marker = ChainSyncProgress {
+            chain: MARKER_CHAIN,
+            synced_height: None,
+            tip_height: Some(tip),
+            is_history_complete: false,
+        };
         sink.emit(WalletEvent::SyncProgress(marker)).await;
         while events.recv().await.expect("an event") != WalletEvent::SyncProgress(marker) {}
     }

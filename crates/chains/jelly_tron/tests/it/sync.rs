@@ -32,7 +32,7 @@ async fn a_pass_reports_every_balance_and_the_tip() {
     let progress = pass(&harness, &sink).await;
     assert_eq!(progress.chain, ChainId::Tron);
     assert_eq!(progress.tip_height, Some(85_304_913));
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
     assert_eq!(
         progress.synced_height,
         Some(85_304_913),
@@ -223,7 +223,7 @@ async fn the_backfill_walks_older_pages_and_then_closes() {
     let sink = FakeEventSink::new();
     let progress = pass(&harness, &sink).await;
     assert_eq!(progress.synced_height, Some(85_304_913));
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
 }
 
 #[tokio::test]
@@ -434,7 +434,7 @@ async fn an_empty_watch_set_is_a_complete_pass() {
     harness.adapter.set_watch_set(&[]).await.unwrap();
     let sink = FakeEventSink::new();
     let progress = pass(&harness, &sink).await;
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
     assert_eq!(progress.synced_height, Some(85_304_913));
     assert!(sink.is_empty());
 }
@@ -463,7 +463,7 @@ async fn dropping_an_address_from_the_watch_set_stops_following_its_sends() {
     harness.adapter.set_watch_set(&[]).await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 0, "a dropped address leaves nothing to follow");
     let progress = pass(&harness, &FakeEventSink::new()).await;
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
 }
 
 const TOKEN_TXID: &str = "abe1ec9aee76590c0d69681c7ac9f4f97c95d9516271244dd3d979b44c80a09d";

@@ -35,6 +35,7 @@ jelly_events! {
     TxDetected,
     TxUpdated,
     TxConfirmed,
+    LoadingChainsChanged,
     LockChanged,
     StartupChanged,
     PricesChanged,

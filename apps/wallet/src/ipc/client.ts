@@ -167,6 +167,7 @@ export const ipc = {
     getPriceChart: unwrapped(commands.getPriceChart),
     syncNow: unwrapped(commands.syncNow),
     listEnabledChains: unwrapped(commands.listEnabledChains),
+    listLoadingChains: unwrapped(commands.listLoadingChains),
     setChainEnabled: unwrapped(commands.setChainEnabled),
     setPollInterval: unwrapped(commands.setPollInterval),
     setRestoreHeight: unwrapped(commands.setRestoreHeight),

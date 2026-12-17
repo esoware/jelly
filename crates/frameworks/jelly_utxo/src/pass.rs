@@ -123,6 +123,7 @@ impl PassOutcome {
             chain: params.chain,
             synced_height: self.is_complete().then_some(tip),
             tip_height: Some(tip),
+            is_history_complete: self.is_complete(),
         }
     }
 
@@ -299,6 +300,7 @@ pub(crate) fn reconcile(
             chain: params.chain,
             synced_height: None,
             tip_height: Some(u64::from(snapshot.tip_height)),
+            is_history_complete: false,
         };
         events.try_emit(WalletEvent::SyncProgress(progress));
     }
@@ -651,13 +653,14 @@ mod tests {
             chain: BITCOIN.chain,
             synced_height: None,
             tip_height: Some(u64::from(TIP)),
+            is_history_complete: false,
         };
         assert_eq!(
             events.drain(),
             vec![WalletEvent::SyncProgress(in_flight)],
             "one report for every address, with the tip and nothing yet synced"
         );
-        assert!(outcome.progress(&BITCOIN).is_complete());
+        assert!(outcome.progress(&BITCOIN).is_history_complete);
         assert_eq!(outcome.progress(&BITCOIN).synced_height, Some(u64::from(TIP)));
     }
 

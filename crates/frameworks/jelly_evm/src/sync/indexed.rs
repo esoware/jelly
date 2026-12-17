@@ -31,6 +31,7 @@ pub(super) struct Indexing {
     news_until: Option<Deadline>,
     delta_at: Option<Deadline>,
     reread: Backoff,
+    has_read_all: bool,
     /// Native rows an earlier judgment already counted.
     judged_txids: HashSet<TxId>,
     /// What earlier reads emitted, which a read skips when it finds the same record again.
@@ -45,6 +46,10 @@ pub(super) struct Indexing {
 }
 
 impl Indexing {
+    pub(super) const fn has_read_all(&self) -> bool {
+        self.has_read_all
+    }
+
     fn has_news(&self, clock: &dyn Clock) -> bool {
         self.news_until.is_some_and(|until| !until.is_expired(clock))
     }
@@ -207,6 +212,7 @@ pub(super) async fn indexed_history(
 
         let is_truncated =
             native.is_truncated() || internal.is_truncated() || tokens.is_truncated();
+        state.has_read_all = !is_truncated;
         if is_truncated {
             state.reread.hurry();
         } else {

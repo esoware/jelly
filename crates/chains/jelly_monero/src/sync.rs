@@ -319,7 +319,12 @@ fn links_of(blocks: &[ScannableBlock], from: u64) -> Result<Vec<BlockLink>, Mone
 }
 
 fn progress_of(synced: u64, tip: u64) -> ChainSyncProgress {
-    ChainSyncProgress { chain: CHAIN, synced_height: Some(synced.min(tip)), tip_height: Some(tip) }
+    ChainSyncProgress {
+        chain: CHAIN,
+        synced_height: Some(synced.min(tip)),
+        tip_height: Some(tip),
+        is_history_complete: synced >= tip,
+    }
 }
 
 #[cfg(test)]
@@ -336,14 +341,17 @@ mod tests {
         let full = progress_of(1_100, 1_100);
         assert_eq!(full.synced_height, Some(1_100));
         assert_eq!(full.tip_height, Some(1_100));
+        assert!(full.is_history_complete);
 
         let partial = progress_of(600, 1_100);
         assert_eq!(partial.synced_height, Some(600));
         assert_eq!(partial.tip_height, Some(1_100));
+        assert!(!partial.is_history_complete);
 
         let ahead = progress_of(1_200, 1_100);
         assert_eq!(ahead.synced_height, Some(1_100), "a node that's behind caps the claim");
         assert_eq!(ahead.tip_height, Some(1_100));
+        assert!(ahead.is_history_complete);
     }
 
     fn block_at_hardfork(version: u8) -> ScannableBlock {

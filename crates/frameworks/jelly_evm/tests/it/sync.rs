@@ -905,6 +905,42 @@ async fn an_unreadable_scan_cursor_blocks_every_operation_and_is_never_overwritt
 }
 
 #[tokio::test]
+async fn a_log_walk_far_behind_the_tip_has_history_left_to_read() {
+    static SHORT_HISTORY: EvmParams =
+        EvmParams { log_window_blocks: 100, backfill_floor: TIP - 99, ..*ETHEREUM };
+    let mut setup = Setup::on(&SHORT_HISTORY).one_window();
+    setup.config.min_log_window_blocks = 100;
+    let harness = Harness::new(setup);
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(0));
+    assert!(harness.sync().await.unwrap().is_history_complete);
+
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 350))));
+    let passes = [
+        harness.sync().await.unwrap().is_history_complete,
+        harness.sync().await.unwrap().is_history_complete,
+        harness.sync().await.unwrap().is_history_complete,
+    ];
+    assert_eq!(passes, [false, false, true], "each pass reads one window of 100 blocks");
+}
+
+#[tokio::test]
+async fn an_address_watched_before_its_first_use_has_no_older_history_to_wait_for() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(0));
+    assert!(harness.sync().await.unwrap().is_history_complete);
+
+    harness.node.quiet(&sheet(ETH));
+    assert!(harness.sync().await.unwrap().is_history_complete, "only new activity was added");
+
+    let used = Harness::new(Setup::default().one_window());
+    used.watch_owner().await.unwrap();
+    used.node.quiet(&sheet(ETH));
+    assert!(!used.sync().await.unwrap().is_history_complete);
+}
+
+#[tokio::test]
 async fn a_backfill_walks_down_over_successive_passes() {
     static SHORT_HISTORY: EvmParams =
         EvmParams { log_window_blocks: 100, backfill_floor: TIP - 300, ..*ETHEREUM };
@@ -913,7 +949,7 @@ async fn a_backfill_walks_down_over_successive_passes() {
     setup.config.max_backfill_windows = 1;
     let harness = Harness::new(setup);
     harness.watch_owner().await.unwrap();
-    harness.node.quiet(&sheet(0));
+    harness.node.quiet(&sheet(ETH));
     let lowest_from_block = || {
         let windows = harness.node.calls_to(Method::GetLogs);
         harness.node.forget_calls();
@@ -929,10 +965,12 @@ async fn a_backfill_walks_down_over_successive_passes() {
 
     let mut reached = u64::MAX;
     while reached > SHORT_HISTORY.backfill_floor {
-        harness.sync().await.unwrap();
+        let progress = harness.sync().await.unwrap();
+        assert_eq!(progress.synced_height, Some(TIP), "the newest blocks come first");
         let lowest = lowest_from_block().expect("a pass short of the floor sends a window");
         assert!(lowest < reached, "the backfill moved");
         reached = lowest;
+        assert_eq!(progress.is_history_complete, reached == SHORT_HISTORY.backfill_floor);
     }
     assert_eq!(reached, SHORT_HISTORY.backfill_floor, "the walk reached the floor");
     harness.sync().await.unwrap();

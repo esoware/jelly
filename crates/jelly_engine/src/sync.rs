@@ -87,8 +87,10 @@ impl ChainLoop {
         let session = inner.session.current().ok_or(CoreError::Locked)?;
         let rows = inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         if rows.is_empty() {
+            inner.chains.status.set_loading(chain, false);
             return Ok(());
         }
+        inner.chains.status.expect_first_pass(chain);
         self.adapter.set_watch_set(&watch_set(&session, rows).await?).await?;
 
         let sink = inner.events.sink();

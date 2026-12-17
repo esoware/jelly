@@ -91,6 +91,8 @@ export const commands = {
 	 */
 	syncNow: (chain: "bitcoin" | "litecoin" | "dogecoin" | "bitcoin_cash" | "zcash" | "ethereum" | "arbitrum" | "base" | "optimism" | "bsc" | "polygon" | "avalanche" | "solana" | "tron" | "xrp" | "ton" | "monero" | null) => typedError<ChainId[], IpcError>(__TAURI_INVOKE("sync_now", { chain })),
 	listEnabledChains: () => typedError<ChainId[], IpcError>(__TAURI_INVOKE("list_enabled_chains")),
+	/**  The chains whose history isn't all read yet. */
+	listLoadingChains: () => typedError<ChainId[], IpcError>(__TAURI_INVOKE("list_loading_chains")),
 	setChainEnabled: (chain: ChainId, isEnabled: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_chain_enabled", { chain, isEnabled })),
 	/**  `None` restores the shipped interval for the chain. */
 	setPollInterval: (chain: ChainId, pollSecs: number | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_poll_interval", { chain, pollSecs })),
@@ -150,6 +152,7 @@ export const commands = {
 /** Events */
 export const events = {
 	balanceChanged: makeEvent<BalanceChanged>("balance-changed"),
+	loadingChainsChanged: makeEvent<LoadingChainsChanged>("loading-chains-changed"),
 	lockChanged: makeEvent<LockChanged>("lock-changed"),
 	priceHistoryChanged: makeEvent<PriceHistoryChanged>("price-history-changed"),
 	pricesChanged: makeEvent<PricesChanged>("prices-changed"),
@@ -396,6 +399,8 @@ export type LevelFee = {
 	level: FeeLevel,
 	fee: Amount,
 };
+
+export type LoadingChainsChanged = null;
 
 export type LockChanged = LockState;
 

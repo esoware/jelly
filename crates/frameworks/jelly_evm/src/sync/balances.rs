@@ -90,6 +90,14 @@ pub(super) struct Sheet {
     pub(super) nonce: Option<u64>,
 }
 
+impl Sheet {
+    pub(super) fn is_unused(&self) -> bool {
+        self.nonce == Some(0)
+            && self.native == Some(0)
+            && self.tokens.iter().all(|balance| *balance == Some(0))
+    }
+}
+
 pub(super) async fn read_sheets(
     inputs: &PassInputs<'_>,
     watched: &[Watched],

@@ -65,6 +65,7 @@ impl UtxoAdapter {
                     chain: params.chain,
                     synced_height: None,
                     tip_height: Some(u64::from(snapshot.tip_height)),
+                    is_history_complete: false,
                 });
             }
             let outcome = pass::reconcile(params, &scripts, snapshot, &round, fetched, events);

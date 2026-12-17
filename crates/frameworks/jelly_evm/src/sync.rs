@@ -9,7 +9,7 @@ mod sends;
 use std::collections::{BTreeMap, HashMap};
 
 use jelly_core::{
-    ChainId, ChainSyncProgress, Clock, CursorBytes, CursorScope, CursorStore, Deadline, EventSink,
+    ChainSyncProgress, Clock, CursorBytes, CursorScope, CursorStore, Deadline, EventSink,
     ScanStream, WalletEvent,
 };
 use parking_lot::Mutex;
@@ -92,7 +92,12 @@ pub(crate) async fn run(
 ) -> Result<ChainSyncProgress, EvmError> {
     let chain = inputs.params.chain;
     if watched.is_empty() {
-        return Ok(ChainSyncProgress { chain, synced_height: None, tip_height: None });
+        return Ok(ChainSyncProgress {
+            chain,
+            synced_height: None,
+            tip_height: None,
+            is_history_complete: true,
+        });
     }
 
     let tip = inputs.client.block_number().await?;
@@ -102,6 +107,9 @@ pub(crate) async fn run(
     let Polled { spends, credits } = poll_sends(inputs, watched, tip, &mut cursors).await?;
     expect_credits(&mut carried.expected, &credits, inputs.clock);
     let sheets = read_sheets(inputs, watched).await?;
+    for (entry, _) in watched.iter().zip(&sheets).filter(|(_, sheet)| sheet.is_unused()) {
+        cursors.entry(entry.address_id).or_default().has_been_unused = true;
+    }
 
     let mut explanations = BTreeMap::new();
     let mut is_indexed = false;
@@ -155,28 +163,43 @@ pub(crate) async fn run(
             .is_some_and(|cursor| stored.get(address_id).map(judgment) == Some(judgment(cursor)))
     });
 
-    Ok(progress(chain, watched, &cursors, tip))
+    let indexing_by_address = is_indexed.then_some(&carried.indexing_by_address);
+    Ok(progress(inputs.params, watched, &cursors, indexing_by_address, tip))
 }
 
+/// An indexed cursor can trail the tip for a long time, because a quiet address is seldom reread.
+/// A log walk that trails by more than a window is still catching up.
 fn progress(
-    chain: ChainId,
+    params: &EvmParams,
     watched: &[Watched],
     cursors: &BTreeMap<i64, ScanCursor>,
+    indexing_by_address: Option<&HashMap<i64, Indexing>>,
     tip: u64,
 ) -> ChainSyncProgress {
     let mut lowest: Option<u64> = None;
     let mut every_address_scanned = true;
+    let mut is_history_complete = true;
     for entry in watched {
         let cursor = cursors.get(&entry.address_id).copied().unwrap_or_default();
+        let has_caught_up = if let Some(indexing_by_address) = indexing_by_address {
+            indexing_by_address.get(&entry.address_id).is_some_and(Indexing::has_read_all)
+        } else {
+            cursor
+                .forward_to
+                .is_some_and(|here| tip.saturating_sub(here) <= params.log_window_blocks)
+        };
+        is_history_complete &= has_caught_up
+            && (cursor.has_been_unused || cursor.is_backfill_complete(params.backfill_floor));
         match cursor.forward_to {
             Some(here) => lowest = Some(lowest.map_or(here, |low| low.min(here))),
             None => every_address_scanned = false,
         }
     }
     ChainSyncProgress {
-        chain,
+        chain: params.chain,
         synced_height: lowest.filter(|_| every_address_scanned),
         tip_height: Some(tip),
+        is_history_complete,
     }
 }
 

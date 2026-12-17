@@ -48,8 +48,12 @@ pub(crate) async fn run(
     states.ensure_readable()?;
     let tip = client.tip().await?;
     let tip_height = u64::from(tip.height);
-    let progress =
-        ChainSyncProgress { chain: CHAIN, synced_height: None, tip_height: Some(tip_height) };
+    let progress = ChainSyncProgress {
+        chain: CHAIN,
+        synced_height: None,
+        tip_height: Some(tip_height),
+        is_history_complete: false,
+    };
     let own: Vec<&str> = watched.iter().map(|entry| entry.address.as_str()).collect();
     let mut pass = Pass {
         client,
@@ -70,7 +74,7 @@ pub(crate) async fn run(
         }
     }
     pass.fetched_previous_outputs.clear();
-    Ok(ChainSyncProgress { synced_height: Some(tip_height), ..progress })
+    Ok(ChainSyncProgress { synced_height: Some(tip_height), is_history_complete: true, ..progress })
 }
 
 impl Pass<'_> {
