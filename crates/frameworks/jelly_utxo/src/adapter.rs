@@ -17,8 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     AssetId, ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline,
-    EventSink, FailureKind, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RetryPolicy, SignedTx,
-    TxId, TxRequest, UnsignedTx, WatchedAddress,
+    EventSink, FailureKind, FeeBump, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TxId,
+    TxRequest, UnsignedTx, WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
 use jelly_net::{NetError, Pool};
@@ -294,7 +294,7 @@ impl ChainAdapter for UtxoAdapter {
         self.deliver(tx).await.map_err(|error| {
             let is_unresolved = error
                 .rejection()
-                .is_some_and(|rejection| rejection.retry == RetryPolicy::TryAnotherEndpoint)
+                .is_some_and(|rejection| !rejection.retry.proves_absent())
                 || matches!(
                     &error,
                     // An endpoint that was never reached never got the bytes, and no pass

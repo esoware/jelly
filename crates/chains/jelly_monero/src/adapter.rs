@@ -429,24 +429,25 @@ impl ChainAdapter for MoneroAdapter {
 
         match broadcast_through_ring(self.node.as_ref(), &endpoint, &transaction).await {
             Ok(BroadcastReply::Accepted) => Ok(TxId::new(CHAIN, hex::encode(txid))),
-            Ok(BroadcastReply::Refused(rejection)) => match rejection.retry {
-                RetryPolicy::AlreadyLanded => Ok(TxId::new(CHAIN, hex::encode(txid))),
-                // These refusals prove the transaction is in no mempool.
-                RetryPolicy::FinalEverywhere | RetryPolicy::DidNotLand => {
-                    self.state.lock().sends_mut().forget(&txid);
-                    if let Err(error) = self.blobs.write_sends(&self.state).await {
-                        tracing::warn!(
-                            target: TARGET,
-                            %error,
-                            "a refused monero transaction could not be released on disk"
-                        );
-                    }
-                    Err(MoneroError::Rejected(rejection).into())
+            Ok(BroadcastReply::Refused(rejection))
+                if rejection.retry == RetryPolicy::AlreadyLanded =>
+            {
+                Ok(TxId::new(CHAIN, hex::encode(txid)))
+            }
+            Ok(BroadcastReply::Refused(rejection)) if rejection.retry.proves_absent() => {
+                self.state.lock().sends_mut().forget(&txid);
+                if let Err(error) = self.blobs.write_sends(&self.state).await {
+                    tracing::warn!(
+                        target: TARGET,
+                        %error,
+                        "a refused monero transaction could not be released on disk"
+                    );
                 }
-                RetryPolicy::TryAnotherEndpoint => {
-                    Err(ChainError::unresolved(MoneroError::Rejected(rejection)))
-                }
-            },
+                Err(MoneroError::Rejected(rejection).into())
+            }
+            Ok(BroadcastReply::Refused(rejection)) => {
+                Err(ChainError::unresolved(MoneroError::Rejected(rejection)))
+            }
             Err(error) => Err(ChainError::unresolved(error)),
         }
     }

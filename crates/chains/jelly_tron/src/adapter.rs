@@ -210,18 +210,18 @@ impl ChainAdapter for TronAdapter {
                 }
                 Ok(tx.txid.clone())
             }
-            BroadcastReply::Refused(rejection) => match rejection.retry {
-                RetryPolicy::AlreadyLanded => Ok(tx.txid.clone()),
-                RetryPolicy::FinalEverywhere | RetryPolicy::DidNotLand => {
-                    if let Some(address_id) = self.states.forget(txid) {
-                        self.states.persist_sends(address_id).await?;
-                    }
-                    Err(TronError::Rejected(rejection).into())
+            BroadcastReply::Refused(rejection) if rejection.retry == RetryPolicy::AlreadyLanded => {
+                Ok(tx.txid.clone())
+            }
+            BroadcastReply::Refused(rejection) if rejection.retry.proves_absent() => {
+                if let Some(address_id) = self.states.forget(txid) {
+                    self.states.persist_sends(address_id).await?;
                 }
-                RetryPolicy::TryAnotherEndpoint => {
-                    Err(ChainError::unresolved(TronError::Rejected(rejection)))
-                }
-            },
+                Err(TronError::Rejected(rejection).into())
+            }
+            BroadcastReply::Refused(rejection) => {
+                Err(ChainError::unresolved(TronError::Rejected(rejection)))
+            }
         }
     }
 

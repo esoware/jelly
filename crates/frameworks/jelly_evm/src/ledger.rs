@@ -222,8 +222,7 @@ impl Ledger {
     }
 
     pub(crate) fn release_refused(&mut self, txid: B256, retry: RetryPolicy) -> bool {
-        matches!(retry, RetryPolicy::DidNotLand | RetryPolicy::FinalEverywhere)
-            && self.release(txid)
+        retry.proves_absent() && self.release(txid)
     }
 
     pub(crate) fn release(&mut self, txid: B256) -> bool {

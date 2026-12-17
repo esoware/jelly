@@ -167,6 +167,16 @@ wire_enum! {
     }
 }
 
+impl RetryPolicy {
+    /// Absent from every mempool.
+    pub const fn proves_absent(self) -> bool {
+        match self {
+            Self::DidNotLand | Self::FinalEverywhere => true,
+            Self::TryAnotherEndpoint | Self::AlreadyLanded => false,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
     #[error("wallet is locked")]
