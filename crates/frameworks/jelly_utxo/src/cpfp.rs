@@ -126,7 +126,7 @@ pub(crate) fn build_child(
     weight::check_standard_weight(params, weight, inputs.len())?;
     fee::check_fee_ceiling(params, child)?;
     let tx = assemble(
-        params.replacement.input_sequence(),
+        params,
         &inputs,
         vec![tx_out(value, to.script.script_pubkey().to_owned())?],
         request.tip_height,

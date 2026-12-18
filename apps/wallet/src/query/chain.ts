@@ -12,4 +12,10 @@ export const chainQueries = {
             queryKey: [...chainKeys.root, "enabled"] as const,
             queryFn: () => ipc.listEnabledChains(),
         }),
+
+    loading: () =>
+        queryOptions({
+            queryKey: [...chainKeys.root, "loading"] as const,
+            queryFn: () => ipc.listLoadingChains(),
+        }),
 }

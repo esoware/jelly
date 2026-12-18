@@ -48,7 +48,11 @@ async fn a_node_that_echoes_another_signature_is_not_believed() {
         Answer::ok(&json!("4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi")),
     );
     let error = deliver(&harness).await.expect_err("a foreign signature");
-    assert!(matches!(error, ChainError::Rpc(_)), "{error}");
+    assert!(
+        matches!(error, ChainError::Unresolved(ref source)
+            if matches!(**source, ChainError::Rpc(_))),
+        "{error}"
+    );
     assert_eq!(harness.adapter.in_flight(), 1, "the outcome is unknown, so it is still followed");
 }
 
@@ -134,7 +138,11 @@ async fn an_endpoint_that_never_answered_leaves_the_outcome_unknown() {
     let harness = Harness::priced().await;
     harness.node.always(Method::SendTransaction, Answer::Unreachable);
     let error = deliver(&harness).await.expect_err("no answer");
-    assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error}");
+    assert!(
+        matches!(error, ChainError::Unresolved(ref source)
+            if matches!(**source, ChainError::EndpointsDown { .. })),
+        "{error}"
+    );
     assert_eq!(harness.adapter.in_flight(), 1, "unknown is not failed");
     assert_eq!(harness.node.count(Method::SendTransaction), 1, "one attempt, one endpoint");
 }
@@ -146,7 +154,7 @@ async fn a_node_that_is_behind_is_a_host_failure_rather_than_a_refusal() {
         .node
         .always(Method::SendTransaction, Answer::refused(-32005, "Node is behind by 500 slots"));
     let error = deliver(&harness).await.expect_err("a host failure");
-    assert!(rejection(&error).is_none(), "{error}");
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error}");
     assert_eq!(harness.adapter.in_flight(), 1, "the outcome is unknown");
 }
 
@@ -240,6 +248,10 @@ mod overlapping_pass {
             self.inner.batch(calls).await
         }
 
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+            self.inner.archive(calls).await
+        }
+
         async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
             let is_first_attempt = call.params().get().contains(r#""skipPreflight":false"#);
             if is_first_attempt && self.is_armed.swap(false, Ordering::SeqCst) {
@@ -290,11 +302,9 @@ mod overlapping_pass {
             .iter()
             .filter(|call| call.contains(r#""skipPreflight":true"#))
             .count();
-        let is_reported_unsent = sent.as_ref().is_err_and(|error| {
-            rejection(error).is_some_and(|(_, retry)| {
-                matches!(retry, RetryPolicy::DidNotLand | RetryPolicy::FinalEverywhere)
-            })
-        });
+        let is_reported_unsent = sent
+            .as_ref()
+            .is_err_and(|error| rejection(error).is_some_and(|(_, retry)| retry.proves_absent()));
         assert!(
             forwarded == 0 || (adapter.in_flight() == 1 && !is_reported_unsent),
             "expected bytes a resend forwarded to stay followed and not be reported as never \

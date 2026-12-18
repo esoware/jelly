@@ -3,6 +3,7 @@ use jelly_core::wire_enum;
 wire_enum! {
     pub enum Method {
         GetGenesisHash => "getGenesisHash",
+        GetFirstAvailableBlock => "getFirstAvailableBlock",
         GetSlot => "getSlot",
         GetBlockHeight => "getBlockHeight",
         GetBalance => "getBalance",
@@ -28,7 +29,7 @@ mod tests {
             assert_eq!(Method::parse(method.as_str()), Some(method));
             assert!(method.as_str().starts_with(|c: char| c.is_ascii_lowercase()), "{method}");
         }
-        assert_eq!(Method::COUNT, 13);
+        assert_eq!(Method::COUNT, 14);
         assert_eq!(Method::parse("getFeeForMessage"), None);
     }
 }

@@ -111,6 +111,11 @@ pub fn event_sink(engine: &WalletEngine) -> Arc<dyn EventSink> {
     Arc::new(engine.inner.events.sink())
 }
 
+/// Returns once everything queued before the call is written or given up.
+pub async fn settled(engine: &WalletEngine) {
+    engine.inner.events.settled().await;
+}
+
 pub fn cursors(engine: &WalletEngine, wallet_id: i64) -> Arc<dyn CursorStore> {
     engine.cursors(wallet_id)
 }

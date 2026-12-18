@@ -21,6 +21,7 @@ fn chain_errors() -> Vec<(ChainError, ErrorCode)> {
             )),
             ErrorCode::Rejected,
         ),
+        (ChainError::unresolved(ChainError::rpc("no answer")), ErrorCode::Unresolved),
         (ChainError::rpc(io::Error::other("the node hung up")), ErrorCode::Rpc),
         (ChainError::invalid_address(io::Error::other("not bech32")), ErrorCode::InvalidAddress),
         (

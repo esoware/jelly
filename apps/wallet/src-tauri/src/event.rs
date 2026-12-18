@@ -34,6 +34,9 @@ pub(crate) struct TxUpdated;
 pub(crate) struct TxConfirmed;
 
 #[derive(Debug, Clone, Serialize, Type, Event)]
+pub(crate) struct LoadingChainsChanged;
+
+#[derive(Debug, Clone, Serialize, Type, Event)]
 pub(crate) struct LockChanged(LockState);
 
 #[derive(Debug, Clone, Serialize, Type, Event)]
@@ -76,6 +79,7 @@ pub(crate) fn spawn_pumps(handle: &AppHandle, services: &Services) {
     };
 
     services.spawn(wallet_event_pump(handle.clone(), engine.subscribe()));
+    services.spawn(watch_pump(handle.clone(), engine.loading_chains(), |_| LoadingChainsChanged));
     services.spawn(watch_pump(handle.clone(), engine.lock_state(), LockChanged));
     services.spawn(watch_pump(handle.clone(), services.prices().subscribe(), |book| {
         PricesChanged(book.snapshot())
@@ -116,7 +120,7 @@ async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<Wa
             }
             Ok(WalletEvent::TxUpdated(_)) => emit(&handle, &TxUpdated),
             Ok(WalletEvent::TxConfirmed(_)) => emit(&handle, &TxConfirmed),
-            // Nothing in the frontend reads sync progress.
+            // `LoadingChainsChanged` carries the part the frontend shows.
             Ok(WalletEvent::SyncProgress(_)) => {}
             Err(RecvError::Lagged(dropped)) => {
                 tracing::warn!(target: TARGET, dropped, "the interface fell behind the events");

@@ -11,33 +11,33 @@ use jelly_core::{
 use jelly_engine::{PreviewDigest, TxQuery, test_util};
 
 use crate::common::{
-    Harness, OTHER_PASSWORD, PASSWORD, detected_so_far, harness, next_announced, secret,
+    Harness, OTHER_PASSWORD, PASSWORD, detected_so_far, harness, next_announced, run_pass, secret,
 };
 
 const RECIPIENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 const CHAIN: ChainId = ChainId::Bitcoin;
+const EVM_RECIPIENT: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
 
 const PAST_EXPIRY: Duration = test_util::PENDING_TTL.saturating_add(Duration::from_secs(1));
+
+async fn ready() -> (Harness, i64) {
+    ready_on(CHAIN).await
+}
 
 /// Adds the address only after the unlock's first pass finishes. A pass still running
 /// could hand the fake a new watch set between two builds and change the sender its
 /// previews name.
-async fn ready() -> (Harness, i64) {
+///
+/// The fake resolves sources from the last watch set, so the second pass hands it the new
+/// address.
+async fn ready_on(chain: ChainId) -> (Harness, i64) {
     let harness = harness().await;
-    harness.builder.install(&[CHAIN]);
+    harness.builder.install(&[chain]);
     harness.seed_wallet("spender").await;
-    test_util::wait_for_pass(&harness.engine, CHAIN, 0).await;
-    let added = harness.engine.add_address(CHAIN, None, None).await.expect("the address is added");
-    watched(&harness).await;
+    test_util::wait_for_pass(&harness.engine, chain, 0).await;
+    let added = harness.engine.add_address(chain, None, None).await.expect("the address is added");
+    run_pass(&harness, chain).await;
     (harness, added.id)
-}
-
-/// The fake resolves sources from the last watch set, so a pass must hand it new
-/// addresses.
-async fn watched(harness: &Harness) {
-    let passes = test_util::sync_passes(&harness.engine, CHAIN);
-    harness.engine.sync_now(Some(CHAIN)).await.expect("the chain syncs");
-    test_util::wait_for_pass(&harness.engine, CHAIN, passes).await;
 }
 
 fn forged(byte: &str) -> PreviewDigest {
@@ -218,7 +218,7 @@ async fn locking_clears_every_authorization() {
     harness.builder.install(&[CHAIN]);
     let created = harness.seed_wallet("spender").await;
     let from = harness.engine.add_address(CHAIN, None, None).await.unwrap().id;
-    watched(&harness).await;
+    run_pass(&harness, CHAIN).await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let digest = prepared.preview_digest;
     harness.engine.lock_wallet().await;
@@ -290,23 +290,53 @@ async fn an_authorization_that_expires_while_signing_is_never_broadcast() {
 }
 
 #[tokio::test]
-async fn a_definitive_refusal_releases_and_an_ambiguous_one_does_not() {
+async fn a_refusal_releases_the_reservation() {
     let (harness, from) = ready().await;
     let state = harness.builder.state(CHAIN);
-
     state.refuse(RejectionKind::BelowRelayFee, RetryPolicy::DidNotLand);
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let refused =
         harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
-    assert!(matches!(refused, Err(CoreError::Chain(_))), "{refused:?}");
+    assert!(matches!(refused, Err(CoreError::Chain(ChainError::Rejected(_)))), "{refused:?}");
     assert_eq!(state.discards(), 1);
+}
 
-    state.refuse(RejectionKind::Unclassified, RetryPolicy::TryAnotherEndpoint);
-    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    let refused =
-        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
-    assert!(matches!(refused, Err(CoreError::Chain(_))), "{refused:?}");
-    assert_eq!(state.discards(), 1, "an ambiguous refusal keeps the reservation");
+#[tokio::test]
+async fn an_unresolved_broadcast_is_reported_and_listed_as_pending_if_its_chain_tracks_sends() {
+    for (chain, recipient, is_listed) in
+        [(CHAIN, RECIPIENT, false), (ChainId::Ethereum, EVM_RECIPIENT, true)]
+    {
+        let (harness, from) = ready_on(chain).await;
+        let state = harness.builder.state(chain);
+        state.leave_unresolved();
+        let send = TxRequestBuilder::new(
+            from,
+            recipient,
+            AssetId::Native(chain),
+            Amount::from_base_units(10_000),
+        )
+        .build();
+        let prepared = harness.engine.prepare_tx(send).await.unwrap();
+        let mut events = harness.engine.subscribe();
+
+        let outcome =
+            harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+        assert!(
+            matches!(outcome, Err(CoreError::Chain(ChainError::Unresolved(_)))),
+            "{chain}: {outcome:?}"
+        );
+        assert_eq!(state.discards(), 0, "{chain}: the transaction may have landed");
+
+        let rows = harness.engine.list_txs(TxQuery::default()).await.unwrap().rows;
+        let expected = usize::from(is_listed);
+        assert_eq!(rows.len(), expected, "{chain}: no pass would ever settle an untracked row");
+        assert_eq!(detected_so_far(&mut events).len(), expected, "{chain}");
+        for row in rows {
+            assert_eq!(row.outcome, TxOutcome::Unknown);
+            assert_eq!(row.confirmations, 0);
+            assert_eq!(row.counterparty.as_deref(), Some(recipient));
+        }
+    }
 }
 
 #[tokio::test]
@@ -556,7 +586,7 @@ async fn a_rebuild_evicts_the_authorizations_of_the_adapter_it_replaces() {
 async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
     let (harness, from) = ready().await;
     let own = harness.engine.add_address(CHAIN, None, None).await.unwrap();
-    watched(&harness).await;
+    run_pass(&harness, CHAIN).await;
     let to_own = TxRequest { to: own.address.clone(), ..request(from) };
     let prepared = harness.engine.prepare_tx(to_own).await.unwrap();
     let sent = harness

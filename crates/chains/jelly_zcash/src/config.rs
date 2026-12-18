@@ -1,7 +1,6 @@
 use jelly_core::ChainId;
 use serde_json::Value;
-use zcash_primitives::transaction::builder::DEFAULT_TX_EXPIRY_DELTA;
-use zcash_protocol::consensus::{BlockHeight, BranchId, MAIN_NETWORK};
+use zcash_protocol::consensus::{BlockHeight, BranchId, MAIN_NETWORK, default_tx_expiry_delta};
 
 use crate::error::ZcashError;
 
@@ -23,8 +22,10 @@ pub(crate) fn branch_at(height: u32) -> BranchId {
 }
 
 pub(crate) fn expiry_at(target_height: u32) -> Result<u32, ZcashError> {
-    let end = branch_at(target_height).height_bounds(&MAIN_NETWORK).and_then(|(_, end)| end);
-    let expiry = target_height.checked_add(DEFAULT_TX_EXPIRY_DELTA).ok_or(ZcashError::Protocol)?;
+    let branch = branch_at(target_height);
+    let end = branch.height_bounds(&MAIN_NETWORK).and_then(|(_, end)| end);
+    let expiry =
+        target_height.checked_add(default_tx_expiry_delta(branch)).ok_or(ZcashError::Protocol)?;
     // A transaction is valid only in the branch it was signed for, so expiry stops before
     // the next network upgrade, as zcashd's does.
     Ok(end.map_or(expiry, |end| expiry.min(u32::from(end) - 1)))

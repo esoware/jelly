@@ -5,9 +5,9 @@ use std::time::Duration;
 use alloy::primitives::{Address, B256, U256};
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainId, Clock, TokenId, TxDetection, TxDirection,
-    TxOutcome, WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
+    Amount, AssetId, ChainAdapter as _, ChainId, Clock, Deadline, TokenId, TxDetection,
+    TxDirection, TxOutcome, WalletEvent,
+    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore},
 };
 use jelly_evm::{
     EtherscanHistory, EvmAdapter, EvmConfig, EvmError, HistoryApi, HistoryPage, InternalRow,
@@ -23,6 +23,9 @@ use crate::common::{
     PEER, SHEET_ENTRIES, Setup, TIP, TIP_HEX, aggregate, fixture, http_pool, quantity, receipt_for,
     sheet, sheet_index, sheets_on, watched,
 };
+
+/// How long the adapter waits for a row before it records an unexplained coin change.
+const DELTA_DELAY: Duration = Duration::from_secs(600);
 
 #[test]
 fn a_history_service_with_no_key_is_refused_at_construction() {
@@ -98,7 +101,7 @@ async fn an_indexed_pass_records_native_and_token_history_and_asks_for_no_logs()
 #[tokio::test]
 async fn a_complete_indexed_read_closes_both_frontiers() {
     let harness = indexed().await;
-    harness.sync().await.unwrap();
+    assert!(harness.sync().await.unwrap().is_history_complete);
     let cursor = harness.stored_cursor().await;
     assert_eq!(
         cursor.get("forwardTo").and_then(Value::as_u64),
@@ -126,10 +129,11 @@ async fn a_truncated_indexed_read_resumes_where_its_shortest_list_stopped() {
     history.truncate();
     let harness = Harness::new(Setup::with_history(history));
     harness.watch_owner().await.unwrap();
-    harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
+    let past_the_lag = TIP + ETHEREUM.indexer_lag_blocks();
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(past_the_lag))));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
 
-    harness.sync().await.unwrap();
+    assert!(!harness.sync().await.unwrap().is_history_complete);
     let cursor = harness.stored_cursor().await;
     // Token rows reach only 18_000_002, and a truncated read stops a block below that.
     assert_eq!(cursor.get("forwardTo").and_then(Value::as_u64), Some(18_000_001));
@@ -179,6 +183,7 @@ async fn a_history_service_that_fails_leaves_the_balances_standing() {
     assert_eq!(balances, SHEET_ENTRIES);
     assert!(!events.iter().any(|event| matches!(event, WalletEvent::TxDetected(_))));
     assert!(progress.synced_height.is_none(), "history nobody read is not synced");
+    assert!(!progress.is_history_complete);
 }
 
 #[tokio::test]
@@ -197,6 +202,27 @@ async fn a_second_indexed_pass_resumes_at_the_frontier_rather_than_the_floor() {
         after.iter().skip(before).all(|(_, start)| *start == resume),
         "a complete history resumes just below the frontier: {after:?}"
     );
+}
+
+#[tokio::test]
+async fn a_read_cut_short_never_moves_the_frontier_back() {
+    let harness = indexed().await;
+    harness.sync().await.unwrap();
+    let history = harness.history.as_ref().expect("a history service");
+    history.serve(EMPTY_PAGE, EMPTY_PAGE);
+    history.truncate();
+    let before = history.reads().len();
+
+    let frontier = TIP - ETHEREUM.indexer_lag_blocks();
+    for _ in 0..3 {
+        harness.clock.advance(EvmConfig::default().history_sweep);
+        harness.sync().await.unwrap();
+        let cursor = harness.stored_cursor().await;
+        assert_eq!(cursor.get("forwardTo").and_then(Value::as_u64), Some(frontier));
+    }
+    let reads = history.reads();
+    let resume = frontier - ETHEREUM.rescan_overlap_blocks();
+    assert!(reads.iter().skip(before).all(|(_, start)| *start == resume), "{reads:?}");
 }
 
 /// BSC passed block 99,999,999 in May 2026.
@@ -223,10 +249,14 @@ fn request_lines(service: &LoopbackHttp) -> Vec<String> {
 }
 
 fn page_of(line: &str) -> usize {
+    param_of(line, "page=")
+}
+
+fn param_of(line: &str, name: &str) -> usize {
     line.split(['?', '&', ' '])
-        .find_map(|pair| pair.strip_prefix("page="))
+        .find_map(|pair| pair.strip_prefix(name))
         .and_then(|text| text.parse().ok())
-        .expect("every history request names its page")
+        .expect("every history request names its page and its size")
 }
 
 fn token_row(block: u64, hash: B256, contract: &str, value: &str) -> Value {
@@ -274,7 +304,9 @@ async fn a_full_history_page_with_an_unreadable_row_does_not_end_the_walk() {
     let history = EtherscanHistory::new(pool, "a-key", ETHEREUM).unwrap();
     let owner: Address = OWNER.parse().unwrap();
 
-    let read = timeout(Duration::from_secs(20), history.tokens(owner, 0)).await;
+    let clock = FakeClock::default();
+    let tokens = history.tokens(owner, 0, Deadline::NEVER, &clock);
+    let read = timeout(Duration::from_secs(20), tokens).await;
     let asked: Vec<usize> = request_lines(&service).iter().map(|line| page_of(line)).collect();
     let page = read.expect("the read finished inside its budget").expect("the service answered");
 
@@ -287,6 +319,74 @@ async fn a_full_history_page_with_an_unreadable_row_does_not_end_the_walk() {
     );
 }
 
+/// One byte more than the adapter reads of a history page.
+const OVER_A_PAGE: usize = 4 * 1024 * 1024 + 1;
+
+const LARGE_ROW: usize = 170_000;
+
+/// Each request takes a second on `clock`, and a read is given 40.
+const READ_SECONDS: u64 = 40;
+
+/// Row `index` carries `calldata[index]` bytes. A page too large to read comes back as filler,
+/// since the adapter stops reading it at the limit.
+async fn calldata_service(calldata: Vec<usize>, clock: Arc<FakeClock>) -> LoopbackHttp {
+    LoopbackHttp::start(move |request| {
+        clock.advance(Duration::from_secs(1));
+        let line = request_line(request);
+        let size = param_of(line, "offset=");
+        let asked = calldata.iter().zip(0u64..).skip((page_of(line) - 1) * size).take(size);
+        if asked.clone().map(|(bytes, _)| bytes).sum::<usize>() >= OVER_A_PAGE {
+            return ("200 OK", " ".repeat(OVER_A_PAGE));
+        }
+        let rows: Vec<Value> = asked
+            .map(|(bytes, index)| {
+                let hash = B256::from(U256::from(index));
+                let mut row = token_row(18_000_000 + index, hash, common::USDT, "1000000");
+                row["input"] = Value::String("0".repeat(*bytes));
+                row
+            })
+            .collect();
+        ("200 OK", serde_json::json!({"status": "1", "message": "OK", "result": rows}).to_string())
+    })
+    .await
+    .expect("the loopback service starts")
+}
+
+async fn read_tokens(calldata: Vec<usize>) -> (HistoryPage<TokenRow>, Vec<usize>) {
+    let clock = Arc::new(FakeClock::default());
+    let service = calldata_service(calldata, Arc::clone(&clock)).await;
+    let pool = http_pool(ChainId::Ethereum, &[&format!("{}/api", service.url())]);
+    let history = EtherscanHistory::new(pool, "a-key", ETHEREUM).expect("a history service");
+    let owner: Address = OWNER.parse().expect("the owner is an address");
+    let deadline = clock.deadline_in(Duration::from_secs(READ_SECONDS));
+    let page = timeout(Duration::from_secs(60), history.tokens(owner, 0, deadline, &*clock))
+        .await
+        .expect("the read finished inside its budget")
+        .expect("the service answered");
+    let sizes = request_lines(&service).iter().map(|line| param_of(line, "offset=")).collect();
+    (page, sizes)
+}
+
+#[tokio::test]
+async fn a_history_read_goes_back_to_large_pages_once_the_large_rows_are_behind() {
+    let mut calldata = vec![LARGE_ROW; 30];
+    calldata.resize(2_400, 0);
+    let (page, sizes) = read_tokens(calldata).await;
+
+    assert!(!page.is_truncated(), "{sizes:?}");
+    assert_eq!(page.rows().len(), 2_400, "every row once: {sizes:?}");
+    assert_eq!(sizes.last(), Some(&1_000), "{sizes:?}");
+}
+
+#[tokio::test]
+async fn a_history_read_still_going_at_the_deadline_returns_what_it_has() {
+    let (page, sizes) = read_tokens(vec![LARGE_ROW; 1_000]).await;
+
+    assert!(page.is_truncated(), "{sizes:?}");
+    assert_eq!(sizes.len() as u64, READ_SECONDS, "{sizes:?}");
+    assert_eq!(page.rows().len(), 175, "thirty-five pages of five follow the five refused");
+}
+
 #[tokio::test]
 async fn a_bsc_history_read_is_not_capped_below_the_current_height() {
     let service = history_service(Vec::new()).await;
@@ -294,7 +394,9 @@ async fn a_bsc_history_read_is_not_capped_below_the_current_height() {
     let history = EtherscanHistory::new(pool, "a-key", BSC).unwrap();
     let owner: Address = OWNER.parse().unwrap();
 
-    timeout(Duration::from_secs(20), history.native(owner, BSC_HEIGHT_IN_2026))
+    let clock = FakeClock::default();
+    let native = history.native(owner, BSC_HEIGHT_IN_2026, Deadline::NEVER, &clock);
+    timeout(Duration::from_secs(20), native)
         .await
         .expect("the read finished inside its budget")
         .expect("the service answered");
@@ -319,6 +421,8 @@ impl HistoryApi for Indexer {
         &self,
         _address: Address,
         start_block: u64,
+        _deadline: Deadline,
+        _clock: &dyn Clock,
     ) -> Result<HistoryPage<NativeRow>, EvmError> {
         let head = *self.head.lock();
         let rows = self
@@ -334,6 +438,8 @@ impl HistoryApi for Indexer {
         &self,
         _address: Address,
         _start_block: u64,
+        _deadline: Deadline,
+        _clock: &dyn Clock,
     ) -> Result<HistoryPage<TokenRow>, EvmError> {
         Ok(HistoryPage::complete(Vec::new()))
     }
@@ -342,6 +448,8 @@ impl HistoryApi for Indexer {
         &self,
         _address: Address,
         _start_block: u64,
+        _deadline: Deadline,
+        _clock: &dyn Clock,
     ) -> Result<HistoryPage<InternalRow>, EvmError> {
         Ok(HistoryPage::complete(Vec::new()))
     }
@@ -530,9 +638,12 @@ async fn a_change_only_an_internal_call_explains_gets_no_delta_and_an_unexplaine
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6_800_000_000_000_000_000))));
     harness.sync().await.unwrap();
     assert!(harness.records().is_empty(), "the service may still report it");
+    harness.clock.advance(DELTA_DELAY.saturating_sub(Duration::from_secs(1)));
+    harness.sync().await.unwrap();
+    harness.sync().await.unwrap();
+    assert!(harness.records().is_empty(), "not on a read and not on a pass between reads");
 
-    let caught_up = TIP + ETHEREUM.indexer_lag_blocks();
-    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(caught_up))));
+    harness.clock.advance(Duration::from_secs(1));
     harness.sync().await.unwrap();
     let guessed = harness.records();
     assert_eq!(guessed.len(), 1, "{guessed:?}");
@@ -592,23 +703,26 @@ async fn a_nonce_change_is_read_even_when_no_balance_moved() {
 }
 
 #[tokio::test]
-async fn the_sweep_reads_a_quiet_address_once_its_interval_has_passed() {
+async fn a_quiet_address_is_read_at_growing_intervals_up_to_the_sweep() {
     let sweep = EvmConfig::default().history_sweep;
     let (harness, history) = quiet_indexer(5 * ETH).await;
     harness.sync().await.unwrap();
-    let first = history.reads().len();
 
-    harness.clock.advance(sweep.saturating_sub(Duration::from_secs(1)));
-    harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), first, "the sweep is not due yet");
+    for wait in [60, 120, 240, 480, 600, 600].map(Duration::from_secs) {
+        assert!(wait <= sweep);
+        let before = history.reads().len();
+        harness.clock.advance(wait.saturating_sub(Duration::from_secs(1)));
+        harness.sync().await.unwrap();
+        assert_eq!(history.reads().len(), before, "not due before {wait:?}");
 
-    harness.clock.advance(Duration::from_secs(1));
-    harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), first + 2, "the sweep reads it");
+        harness.clock.advance(Duration::from_secs(1));
+        harness.sync().await.unwrap();
+        assert_eq!(history.reads().len(), before + 2, "due after {wait:?}");
+    }
     assert_eq!(
         history.reads().last().map(|read| read.1),
         Some(TIP - ETHEREUM.indexer_lag_blocks() - ETHEREUM.rescan_overlap_blocks()),
-        "from the frontier, so nothing the sweep waited on is skipped"
+        "from the frontier, so nothing a wait skipped is missed"
     );
 }
 
@@ -651,7 +765,7 @@ async fn a_change_made_while_the_wallet_was_closed_is_news_after_a_restart() {
 }
 
 #[tokio::test]
-async fn a_change_the_service_reports_a_pass_late_is_read_again_and_then_left_alone() {
+async fn a_change_is_read_every_pass_for_two_minutes_and_then_left_to_the_rereads() {
     let (harness, history) = quiet_indexer(5 * ETH).await;
     harness.sync().await.unwrap();
     harness.drain();
@@ -668,9 +782,193 @@ async fn a_change_the_service_reports_a_pass_late_is_read_again_and_then_left_al
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0].detection, TxDetection::Full);
 
+    harness.clock.advance(Duration::from_secs(119));
     harness.sync().await.unwrap();
-    assert_eq!(history.reads().len(), before + 2, "reported news is not read again");
-    assert!(harness.records().is_empty());
+    assert_eq!(history.reads().len(), before + 4, "another change may still be unlisted");
+    harness.clock.advance(Duration::from_secs(1));
+    harness.sync().await.unwrap();
+    assert_eq!(history.reads().len(), before + 4, "the window has closed");
+}
+
+#[tokio::test]
+async fn a_payment_listed_half_an_hour_late_is_still_recorded() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    harness.sync().await.unwrap();
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH))));
+    for minute in 1..=30u64 {
+        let tip = TIP + minute * 5;
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+        harness.sync().await.unwrap();
+        harness.clock.advance(Duration::from_secs(60));
+    }
+    harness.drain();
+
+    history.serve(&payment_in(TIP + 1), &fixture("etherscan.json", "empty"));
+    harness.clock.advance(EvmConfig::default().history_sweep);
+    harness.sync().await.unwrap();
+    let (_, start) = *history.reads().last().expect("the sweep read the service");
+    assert!(start <= TIP + 1, "the read started at {start}, above the payment");
+    assert_eq!(harness.records().len(), 1);
+}
+
+#[tokio::test]
+async fn a_reread_emits_a_record_again_only_once_it_changed() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    history.serve(&payment_in(TIP), &fixture("etherscan.json", "empty"));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.records().len(), 1);
+
+    let refund = serde_json::json!({
+        "status": "1",
+        "message": "OK",
+        "result": [{
+            "blockNumber": TIP.to_string(),
+            "timeStamp": "1692001200",
+            "hash": format!("0x{}", "5b".repeat(32)),
+            "from": PEER,
+            "to": OWNER,
+            "value": (ETH / 2).to_string(),
+            "isError": "0",
+            "type": "call",
+        }],
+    });
+    history.serve_internal(&refund.to_string());
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 5))));
+    harness.clock.advance(Duration::from_secs(60));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].amount.base_units(), ETH + ETH / 2, "a call listed later adds to it");
+
+    harness.clock.advance(Duration::from_secs(120));
+    harness.sync().await.unwrap();
+    assert_eq!(history.reads().len(), 6, "the next reread came round");
+    assert!(harness.records().is_empty(), "and found nothing new");
+}
+
+#[tokio::test]
+async fn records_the_engine_dropped_with_their_cursor_are_emitted_again() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    history.serve(&payment_in(TIP), &fixture("etherscan.json", "empty"));
+    let cursors = Arc::new(ControlledCursorStore::default());
+    let adapter = EvmAdapter::builder(
+        ETHEREUM,
+        Arc::<FakeNode>::clone(&harness.node),
+        Arc::<ControlledCursorStore>::clone(&cursors),
+        Arc::<FakeClock>::clone(&harness.clock),
+    )
+    .history(Arc::<FakeHistory>::clone(&history))
+    .build();
+    adapter.set_watch_set(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
+    let events = FakeEventSink::new();
+    adapter.sync(harness.deadline(), &events).await.unwrap();
+    assert_eq!(events.records().len(), 1);
+    cursors.discard();
+
+    harness.clock.advance(Duration::from_secs(60));
+    adapter.sync(harness.deadline(), &events).await.unwrap();
+    assert_eq!(events.records().len(), 1, "the stored cursor no longer vouches for the record");
+}
+
+#[tokio::test]
+async fn a_row_that_explained_one_change_does_not_explain_the_next() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    harness.sync().await.unwrap();
+    history.serve(&payment_in(TIP), &fixture("etherscan.json", "empty"));
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH))));
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(8 * ETH))));
+    harness.sync().await.unwrap();
+    harness.clock.advance(DELTA_DELAY);
+    harness.sync().await.unwrap();
+    let deltas: Vec<_> = harness
+        .records()
+        .into_iter()
+        .filter(|record| record.detection == TxDetection::BalanceDelta)
+        .collect();
+    assert_eq!(deltas.len(), 1, "{deltas:?}");
+    assert_eq!(deltas[0].amount.base_units(), 2 * ETH);
+}
+
+#[tokio::test]
+async fn a_transfer_listed_after_its_change_became_a_placeholder_names_it() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 10))));
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH))));
+    harness.sync().await.unwrap();
+    harness.clock.advance(DELTA_DELAY);
+    harness.sync().await.unwrap();
+    let deltas = harness.records();
+    assert_eq!(deltas.len(), 1, "{deltas:?}");
+    let placeholder = deltas[0].txid.clone();
+
+    history.serve(&payment_in(TIP + 5), &fixture("etherscan.json", "empty"));
+    harness.clock.advance(EvmConfig::default().history_sweep);
+    harness.sync().await.unwrap();
+    let found = harness.records();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].replaces, Some(placeholder), "the payment accounts for the change");
+
+    harness.clock.advance(EvmConfig::default().history_sweep);
+    harness.sync().await.unwrap();
+    assert!(
+        harness.records().iter().all(|record| record.replaces.is_none()),
+        "a placeholder is named once"
+    );
+}
+
+fn usdc_payments(rows: &[(u64, u8, u64)]) -> String {
+    let rows: Vec<Value> = rows
+        .iter()
+        .map(|&(block, hash, units)| {
+            token_row(
+                block,
+                B256::repeat_byte(hash),
+                TokenId::UsdcErc20.contract(),
+                &units.to_string(),
+            )
+        })
+        .collect();
+    serde_json::json!({"status": "1", "message": "OK", "result": rows}).to_string()
+}
+
+/// Modeled on mainnet payments, the second of which the wallet left out of its history.
+#[tokio::test]
+async fn a_payment_the_service_lists_late_does_not_hide_the_one_after_it() {
+    let empty = fixture("etherscan.json", "empty");
+    let (harness, history) = quiet_indexer(0).await;
+    let show = |block: u64, usdc: u128| {
+        let mut balances = sheet(0);
+        balances[sheet_index(ETHEREUM, TokenId::UsdcErc20)] = Some(usdc);
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(block))));
+        harness.node.always(Method::Call, Answer::ok(&aggregate(&balances)));
+    };
+    show(TIP, 90_424_400);
+    harness.sync().await.unwrap();
+
+    show(TIP + 1, 91_117_967);
+    harness.sync().await.unwrap();
+    harness.clock.advance(Duration::from_secs(196));
+    harness.drain();
+
+    show(TIP + 17, 294_788_727);
+    let late = (TIP + 1, 0x09, 693_567);
+    history.serve(&empty, &usdc_payments(&[late]));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.records().len(), 1, "only the late payment is listed");
+
+    history.serve(&empty, &usdc_payments(&[late, (TIP + 17, 0xce, 203_670_760)]));
+    harness.clock.advance(Duration::from_secs(12));
+    harness.sync().await.unwrap();
+    assert!(
+        harness.records().iter().any(|record| record.amount.base_units() == 203_670_760),
+        "the next pass reads the service again"
+    );
 }
 
 #[tokio::test]
@@ -750,8 +1048,7 @@ async fn a_token_transfer_the_owner_sent_carries_its_fee_and_explains_the_coin_i
 
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH - fee_wei))));
     harness.sync().await.unwrap();
-    let caught_up = TIP + ETHEREUM.indexer_lag_blocks();
-    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(caught_up))));
+    harness.clock.advance(DELTA_DELAY);
     harness.sync().await.unwrap();
     let records = harness.records();
     assert!(
@@ -831,6 +1128,17 @@ async fn an_op_stack_send_is_priced_by_its_receipt_rather_than_its_gas() {
         1,
         "only the owner's own send is asked about"
     );
+
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 30))));
+    harness.clock.advance(Duration::from_secs(60));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.history.as_ref().unwrap().reads().len(), 4, "the reread came round");
+    assert!(harness.records().is_empty(), "and emitted nothing it had emitted before");
+    assert_eq!(
+        harness.node.calls_to(Method::GetTransactionReceipt).len(),
+        1,
+        "a mined transaction's receipt is read once"
+    );
 }
 
 #[tokio::test]
@@ -865,7 +1173,8 @@ async fn an_internal_read_names_the_chain_and_the_key_and_no_last_block() {
     let service = history_service(Vec::new()).await;
     let pool = http_pool(ChainId::Bsc, &[&format!("{}/api", service.url())]);
     let etherscan = EtherscanHistory::new(pool, "a-key", BSC).unwrap();
-    timeout(Duration::from_secs(20), etherscan.internal(owner, 10))
+    let clock = FakeClock::default();
+    timeout(Duration::from_secs(20), etherscan.internal(owner, 10, Deadline::NEVER, &clock))
         .await
         .expect("the read finished inside its budget")
         .expect("the service answered");
@@ -885,7 +1194,8 @@ async fn a_keyless_service_is_sent_no_key() {
     let pool = http_pool(ChainId::Avalanche, &[&format!("{}/api", service.url())]);
     let routescan = EtherscanHistory::keyless(pool, AVALANCHE);
     assert!(format!("{routescan:?}").contains("has_key: false"), "{routescan:?}");
-    timeout(Duration::from_secs(20), routescan.native(owner, 10))
+    let clock = FakeClock::default();
+    timeout(Duration::from_secs(20), routescan.native(owner, 10, Deadline::NEVER, &clock))
         .await
         .expect("the read finished inside its budget")
         .expect("the service answered");

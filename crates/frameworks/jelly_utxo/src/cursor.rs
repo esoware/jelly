@@ -17,6 +17,8 @@ const PENDING_BYTES: usize = 32 + 1 + 4;
 const OUTPOINT_BYTES: usize = 32 + 4;
 const HEADER_BYTES: usize = 4 + 1 + 4 + 4 + 4;
 
+const PARTIAL: u8 = 2;
+
 const CONFIRMED: u8 = 0b001;
 const COINBASE: u8 = 0b010;
 const PEGOUT: u8 = 0b100;
@@ -47,8 +49,8 @@ pub(crate) struct CursorPending {
 ///
 /// ```text
 /// version   u32
-/// flags     u8            bit 0: a digest follows
-/// digest    [u8; 32]      present only when the flag is set
+/// flags     u8            0: no digest, 1: a digest follows, 2: partial, without one
+/// digest    [u8; 32]      present only when flags is 1
 /// count     u32
 /// coins     count * { flags u8, txid [u8; 32], vout u32, value u64, height u32 }
 /// count     u32
@@ -67,6 +69,8 @@ pub(crate) struct SyncCursor {
     /// Not the protocol's `status` hash, since servers order entries within a block
     /// differently and a failover would invalidate every cursor.
     digest: Option<HistoryDigest>,
+    /// Holds every coin but only part of the history, so no history matches it.
+    is_partial: bool,
     coins: Vec<CursorUtxo>,
     seen: BTreeMap<Txid, Option<u32>>,
     pending: Vec<CursorPending>,
@@ -81,6 +85,7 @@ impl SyncCursor {
     ) -> Self {
         Self {
             digest,
+            is_partial: false,
             coins: coins
                 .iter()
                 .map(|coin| CursorUtxo {
@@ -94,6 +99,18 @@ impl SyncCursor {
             seen: history.iter().map(|item| (item.txid, item.confirmation.height())).collect(),
             pending,
         }
+    }
+
+    pub(crate) fn partial(
+        coins: &[Utxo],
+        history: &[HistoryEntry],
+        pending: Vec<CursorPending>,
+    ) -> Self {
+        Self { is_partial: true, ..Self::new(None, coins, history, pending) }
+    }
+
+    pub(crate) const fn is_partial(&self) -> bool {
+        self.is_partial
     }
 
     pub(crate) fn is_seen_at(&self, txid: Txid, height: u32) -> bool {
@@ -122,7 +139,7 @@ impl SyncCursor {
     }
 
     pub(crate) fn matches(&self, digest: Option<HistoryDigest>) -> bool {
-        self.digest == digest
+        !self.is_partial && self.digest == digest
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -155,7 +172,7 @@ impl SyncCursor {
                 + pending_bytes,
         );
         encoded.extend_from_slice(&CURSOR_VERSION.to_le_bytes());
-        encoded.push(u8::from(self.digest.is_some()));
+        encoded.push(if self.is_partial { PARTIAL } else { u8::from(self.digest.is_some()) });
         if let Some(digest) = self.digest {
             encoded.extend_from_slice(digest.as_bytes());
         }
@@ -203,9 +220,10 @@ impl SyncCursor {
         if u32::from_le_bytes(reader.take::<4>()?) != CURSOR_VERSION {
             return None;
         }
-        let digest = match reader.take::<1>()? {
-            [0] => None,
-            [1] => Some(HistoryDigest::from_bytes(reader.take::<{ HistoryDigest::LEN }>()?)),
+        let [flags] = reader.take::<1>()?;
+        let digest = match flags {
+            0 | PARTIAL => None,
+            1 => Some(HistoryDigest::from_bytes(reader.take::<{ HistoryDigest::LEN }>()?)),
             _ => return None,
         };
         let count = u32::from_le_bytes(reader.take::<4>()?) as usize;
@@ -275,7 +293,7 @@ impl SyncCursor {
         if reader.remaining() != 0 {
             return None;
         }
-        Some(Self { digest, coins, seen, pending })
+        Some(Self { digest, is_partial: flags == PARTIAL, coins, seen, pending })
     }
 }
 

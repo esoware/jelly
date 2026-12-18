@@ -16,6 +16,9 @@ use crate::secret_cursor::{is_secret_scan, is_secret_slot, read_secrets, write_s
 /// them and vault progress right after. `reserve` must be durable before the broadcast,
 /// so it's never buffered.
 ///
+/// A read waits for the advances queued before it, so a pass never starts from a cursor the
+/// pass before it replaced.
+///
 /// An advance carries the pump's loss count from the last read of its scope, so the pump
 /// can refuse one that may have moved past dropped rows.
 #[derive(Debug)]
@@ -44,6 +47,7 @@ impl CursorStore for CursorRouter {
             return Ok(Vec::new());
         }
         let inner = self.engine()?;
+        inner.events.settled().await;
         let losses = inner.events.losses();
         let (secret, plain): (Vec<ScanStream>, Vec<ScanStream>) =
             streams.iter().copied().partition(|&stream| is_secret_scan(stream));

@@ -156,7 +156,7 @@ mod tests {
         let mut is_complete = false;
         for _ in 0..4 {
             let deadline = SystemClock.deadline_in(Duration::from_secs(120));
-            if adapter.sync(deadline, &sink).await.unwrap().is_complete() {
+            if adapter.sync(deadline, &sink).await.unwrap().is_history_complete {
                 is_complete = true;
                 break;
             }

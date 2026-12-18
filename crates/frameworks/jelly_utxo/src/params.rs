@@ -36,6 +36,9 @@ pub struct UtxoParams {
     pub fee_market: FeeMarket,
     pub replacement: Replacement,
     pub bump_method: Option<BumpMethod>,
+    /// Anti-fee-sniping. False for Bitcoin Cash, whose upgrade of 15 May 2027 counts a height
+    /// locktime in ten-minute units, so no node would take the current height as final.
+    pub has_height_locktime: bool,
     /// Bitcoin Cash replay protection. Every input signs with `SIGHASH_FORKID` over the
     /// BIP-143 digest, with this id in the upper bits of the sighash type.
     pub sighash_fork_id: Option<u32>,

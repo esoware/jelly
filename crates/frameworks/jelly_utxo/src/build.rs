@@ -1,6 +1,6 @@
 use bitcoin::absolute::LockTime;
 use bitcoin::transaction::Version;
-use bitcoin::{Script, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use bitcoin::{Script, ScriptBuf, Transaction, TxIn, TxOut, Witness};
 use jelly_core::{FeeRate, SendAmount};
 
 use crate::error::UtxoError;
@@ -88,12 +88,7 @@ pub(crate) fn build_tx(
         outputs.push(tx_out(value, change.script.script_pubkey().to_owned())?);
     }
 
-    let tx = assemble(
-        params.replacement.input_sequence(),
-        &selection.inputs,
-        outputs,
-        request.tip_height,
-    )?;
+    let tx = assemble(params, &selection.inputs, outputs, request.tip_height)?;
     weight::check_standard_weight(params, selection.weight, selection.inputs.len())?;
     fee::check_fee_ceiling(params, selection.fee)?;
 
@@ -113,13 +108,17 @@ pub(crate) fn build_tx(
 }
 
 pub(crate) fn assemble(
-    sequence: Sequence,
+    params: &UtxoParams,
     inputs: &[Utxo],
     outputs: Vec<TxOut>,
     tip_height: u32,
 ) -> Result<Transaction, UtxoError> {
-    let lock_time = LockTime::from_height(tip_height)
-        .map_err(|_| UtxoError::InvalidTip { height: tip_height })?;
+    let lock_time = if params.has_height_locktime {
+        LockTime::from_height(tip_height)
+            .map_err(|_| UtxoError::InvalidTip { height: tip_height })?
+    } else {
+        LockTime::ZERO
+    };
     Ok(Transaction {
         version: Version::TWO,
         lock_time,
@@ -128,7 +127,7 @@ pub(crate) fn assemble(
             .map(|coin| TxIn {
                 previous_output: coin.outpoint(),
                 script_sig: ScriptBuf::new(),
-                sequence,
+                sequence: params.replacement.input_sequence(),
                 witness: Witness::new(),
             })
             .collect(),
@@ -163,11 +162,11 @@ mod tests {
     }
 
     #[test]
-    fn a_bitcoin_cash_transaction_signals_no_replacement_and_keeps_its_locktime() {
+    fn a_bitcoin_cash_transaction_signals_no_replacement_and_carries_no_locktime() {
         let scene = bitcoin_cash_scene();
         let built = scene.build(Some(50_000), ONE_PER_VB, &scene.coins(&[200_000])).unwrap();
         let tx = built.payload.unsigned_tx();
-        assert_eq!(tx.lock_time.to_consensus_u32(), TIP);
+        assert_eq!(tx.lock_time, LockTime::ZERO);
         assert!(tx.input.iter().all(|txin| !txin.sequence.is_rbf()));
         assert!(tx.input.iter().all(|txin| txin.sequence.enables_absolute_lock_time()));
     }

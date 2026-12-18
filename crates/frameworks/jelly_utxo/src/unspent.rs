@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use bitcoin::{OutPoint, Script, Transaction, Txid};
@@ -80,6 +80,8 @@ pub(crate) fn verified_unspents(
     let Funding { params, txs, hogexes, .. } = *funding;
     let mut coins = Vec::with_capacity(listed.len());
     let mut refused = Vec::new();
+    let verified: HashMap<OutPoint, &CursorUtxo> =
+        verified.iter().map(|coin| (coin.outpoint, coin)).collect();
     let mut seen: BTreeSet<OutPoint> = BTreeSet::new();
     for entry in listed {
         let outpoint = entry.outpoint;
@@ -89,7 +91,7 @@ pub(crate) fn verified_unspents(
             refuse(UnspentRefusal::Duplicate);
             continue;
         }
-        if let Some(known) = verified.iter().find(|coin| coin.outpoint == outpoint) {
+        if let Some(known) = verified.get(&outpoint) {
             if Amount::from(entry.value.to_sat()) == known.value {
                 coins.push(
                     Utxo::new(outpoint, known.value, script.clone(), height, known.origin)

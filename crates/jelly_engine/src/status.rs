@@ -1,7 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem::take;
 
 use jelly_core::{ChainId, ChainSyncProgress};
 use parking_lot::Mutex;
+use tokio::sync::watch;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ChainHeights {
@@ -12,6 +14,7 @@ pub(crate) struct ChainHeights {
 #[derive(Debug, Default)]
 pub(crate) struct StatusBoard {
     chains: Mutex<BTreeMap<ChainId, ChainHeights>>,
+    loading: watch::Sender<BTreeSet<ChainId>>,
 }
 
 impl StatusBoard {
@@ -33,8 +36,26 @@ impl StatusBoard {
             .collect()
     }
 
+    pub(crate) fn loading(&self) -> watch::Receiver<BTreeSet<ChainId>> {
+        self.loading.subscribe()
+    }
+
+    pub(crate) fn set_loading(&self, chain: ChainId, is_loading: bool) {
+        self.loading.send_if_modified(|chains| {
+            if is_loading { chains.insert(chain) } else { chains.remove(&chain) }
+        });
+    }
+
+    /// A chain without heights has never finished a pass, in this session or an earlier one.
+    pub(crate) fn expect_first_pass(&self, chain: ChainId) {
+        if !self.chains.lock().contains_key(&chain) {
+            self.set_loading(chain, true);
+        }
+    }
+
     pub(crate) fn clear(&self) {
         self.chains.lock().clear();
+        self.loading.send_if_modified(|chains| !take(chains).is_empty());
     }
 
     pub(crate) fn preload_height(&self, chain: ChainId, synced: u64) {
@@ -50,6 +71,7 @@ impl StatusBoard {
             heights.synced_height = progress.synced_height;
             heights.tip_height = progress.tip_height;
         });
+        self.set_loading(chain, !progress.is_history_complete);
     }
 
     /// A missing height means the adapter didn't observe one, not that it's cleared, so
@@ -81,6 +103,7 @@ mod tests {
             chain: ChainId::Bitcoin,
             synced_height: Some(10),
             tip_height: Some(12),
+            is_history_complete: true,
         };
         board.record_success(ChainId::Bitcoin, progress);
         assert_eq!(board.tips().get(&ChainId::Bitcoin).copied(), Some(12));
@@ -96,6 +119,7 @@ mod tests {
             chain: ChainId::Bitcoin,
             synced_height: Some(95),
             tip_height: Some(96),
+            is_history_complete: true,
         };
         board.record_success(ChainId::Bitcoin, progress);
         assert_eq!(board.tips().get(&ChainId::Bitcoin).copied(), Some(96));
@@ -107,11 +131,7 @@ mod tests {
         let board = StatusBoard::default();
         board.preload_height(ChainId::Bitcoin, 800_000);
 
-        let partway = ChainSyncProgress {
-            chain: ChainId::Bitcoin,
-            synced_height: None,
-            tip_height: Some(800_010),
-        };
+        let partway = ChainSyncProgress::at_tip(ChainId::Bitcoin, 800_010, false);
         board.record_progress(partway);
 
         let found = board.heights(ChainId::Bitcoin).expect("the heights");
@@ -124,6 +144,7 @@ mod tests {
             chain: ChainId::Bitcoin,
             synced_height: Some(700_000),
             tip_height: Some(800_011),
+            is_history_complete: false,
         });
         let found = board.heights(ChainId::Bitcoin).expect("the heights");
         assert_eq!(found.synced_height, Some(700_000));
@@ -131,10 +152,34 @@ mod tests {
     }
 
     #[test]
-    fn clearing_forgets_every_height() {
+    fn a_chain_loads_until_a_pass_finishes_its_history() {
+        let board = StatusBoard::default();
+        let mut loading = board.loading();
+        board.preload_height(ChainId::Litecoin, 90);
+        board.expect_first_pass(ChainId::Litecoin);
+        assert!(!loading.has_changed().unwrap(), "an earlier session finished a pass");
+
+        board.expect_first_pass(ChainId::Bitcoin);
+        assert_eq!(*loading.borrow_and_update(), BTreeSet::from([ChainId::Bitcoin]));
+
+        let partway = ChainSyncProgress::at_tip(ChainId::Bitcoin, 100, false);
+        board.record_success(ChainId::Bitcoin, partway);
+        assert!(!loading.has_changed().unwrap(), "it was already loading");
+
+        let finished = ChainSyncProgress { is_history_complete: true, ..partway };
+        board.record_progress(finished);
+        assert!(!loading.has_changed().unwrap(), "the pass is still running");
+        board.record_success(ChainId::Bitcoin, finished);
+        assert!(loading.borrow_and_update().is_empty());
+    }
+
+    #[test]
+    fn clearing_forgets_every_height_and_every_loading_chain() {
         let board = StatusBoard::default();
         board.preload_height(ChainId::Bitcoin, 90);
+        board.set_loading(ChainId::Bitcoin, true);
         board.clear();
         assert!(board.tips().is_empty());
+        assert!(board.loading().borrow().is_empty());
     }
 }

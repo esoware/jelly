@@ -22,7 +22,7 @@ fn the_params_carry_the_eip_155_chain_id_and_ethereums_figures() {
     assert_eq!(PARAMS.token_standard, "ERC-20");
     assert_eq!(PARAMS.block_millis, 12_000);
     assert_eq!(PARAMS.confirmations_target, 12);
-    assert_eq!(PARAMS.indexer_lag_blocks(), 10);
+    assert_eq!(PARAMS.indexer_lag_blocks(), 300);
     assert_eq!(PARAMS.watch_floor, Duration::from_secs(5));
     assert_eq!(
         PARAMS.tokens,

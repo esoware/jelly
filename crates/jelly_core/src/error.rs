@@ -21,6 +21,9 @@ pub enum ChainError {
     EndpointsDown { chain: ChainId, operation: &'static str, attempts: Vec<EndpointAttempt> },
     #[error("{0}")]
     Rejected(Rejection),
+    /// The transaction may have landed or may still land, so paying again could pay twice.
+    #[error("unresolved broadcast: {0}")]
+    Unresolved(#[source] Box<Self>),
     #[error("rpc: {0}")]
     Rpc(#[source] BoxedSource),
     #[error("invalid address: {0}")]
@@ -49,6 +52,10 @@ pub enum ChainError {
 }
 
 impl ChainError {
+    pub fn unresolved(source: impl Into<Self>) -> Self {
+        Self::Unresolved(Box::new(source.into()))
+    }
+
     pub fn rpc(source: impl Into<BoxedSource>) -> Self {
         Self::Rpc(source.into())
     }
@@ -94,6 +101,7 @@ impl ChainError {
         match self {
             Self::EndpointsDown { .. } => ErrorCode::EndpointsDown,
             Self::Rejected(_) => ErrorCode::Rejected,
+            Self::Unresolved(_) => ErrorCode::Unresolved,
             Self::Rpc(_) => ErrorCode::Rpc,
             Self::InvalidAddress(_) => ErrorCode::InvalidAddress,
             Self::InsufficientFunds { .. } => ErrorCode::InsufficientFunds,
@@ -156,6 +164,16 @@ wire_enum! {
         FinalEverywhere => "final_everywhere",
         TryAnotherEndpoint => "try_another_endpoint",
         AlreadyLanded => "already_landed",
+    }
+}
+
+impl RetryPolicy {
+    /// Absent from every mempool.
+    pub const fn proves_absent(self) -> bool {
+        match self {
+            Self::DidNotLand | Self::FinalEverywhere => true,
+            Self::TryAnotherEndpoint | Self::AlreadyLanded => false,
+        }
     }
 }
 
@@ -414,6 +432,7 @@ wire_enum! {
         UnknownPendingTx => "unknown_pending_tx",
         RebuildRequired => "rebuild_required",
         Rejected => "rejected",
+        Unresolved => "unresolved",
         Signing => "signing",
         ProtocolTooNew => "protocol_too_new",
         AddressMismatch => "address_mismatch",

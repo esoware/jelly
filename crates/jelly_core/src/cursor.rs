@@ -126,6 +126,8 @@ pub struct HeldReservation {
 /// Scan payloads must carry enough context to detect reorgs and rewind.
 #[async_trait]
 pub trait CursorStore: Send + Sync + fmt::Debug {
+    /// Sees every advance made before it, unless the store dropped that advance with the
+    /// rows queued before it.
     async fn load_scans(
         &self,
         scopes: &[CursorScope],

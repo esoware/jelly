@@ -201,7 +201,12 @@ mod tests {
             _deadline: Deadline,
             _events: &dyn EventSink,
         ) -> Result<ChainSyncProgress, ChainError> {
-            Ok(ChainSyncProgress { chain: ChainId::Bitcoin, synced_height: None, tip_height: None })
+            Ok(ChainSyncProgress {
+                chain: ChainId::Bitcoin,
+                synced_height: None,
+                tip_height: None,
+                is_history_complete: true,
+            })
         }
 
         async fn quote_fee(&self, _request: &TxRequest) -> Result<FeeQuote, ChainError> {

@@ -78,3 +78,83 @@ impl Deadline {
         clock.elapsed_millis() >= self.at_elapsed_millis
     }
 }
+
+/// Doubles the wait between reads of a source while it stays quiet.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Backoff {
+    due: Option<Deadline>,
+    wait: Duration,
+}
+
+impl Backoff {
+    /// Due until the first wait is set.
+    pub fn is_due(self, clock: &dyn Clock) -> bool {
+        self.due.is_none_or(|due| due.is_expired(clock))
+    }
+
+    /// Due now, and the next wait still doubles the last one.
+    pub const fn hurry(&mut self) {
+        self.due = None;
+    }
+
+    /// The next wait is the first one again.
+    pub const fn restart(&mut self) {
+        self.wait = Duration::ZERO;
+    }
+
+    pub fn back_off(&mut self, first: Duration, ceiling: Duration, clock: &dyn Clock) {
+        self.wait = self.wait.saturating_mul(2).max(first).min(ceiling);
+        self.due = Some(clock.deadline_in(self.wait));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::FakeClock;
+
+    const FIRST: Duration = Duration::from_secs(60);
+    const CEILING: Duration = Duration::from_secs(600);
+
+    fn waits_out(backoff: Backoff, clock: &FakeClock, wait: Duration) {
+        clock.advance(wait.saturating_sub(Duration::from_secs(1)));
+        assert!(!backoff.is_due(clock), "not before {wait:?}");
+        clock.advance(Duration::from_secs(1));
+        assert!(backoff.is_due(clock), "after {wait:?}");
+    }
+
+    #[test]
+    fn a_backoff_doubles_up_to_its_ceiling_and_starts_over_from_the_first_wait() {
+        let clock = FakeClock::default();
+        let mut backoff = Backoff::default();
+        assert!(backoff.is_due(&clock), "nothing has been read yet");
+        for secs in [60, 120, 240, 480, 600, 600] {
+            backoff.back_off(FIRST, CEILING, &clock);
+            waits_out(backoff, &clock, Duration::from_secs(secs));
+        }
+
+        backoff.restart();
+        assert!(backoff.is_due(&clock), "a restart leaves the deadline alone");
+        backoff.back_off(FIRST, CEILING, &clock);
+        waits_out(backoff, &clock, FIRST);
+    }
+
+    #[test]
+    fn a_hurried_backoff_is_due_at_once_and_keeps_its_wait() {
+        let clock = FakeClock::default();
+        let mut backoff = Backoff::default();
+        backoff.back_off(FIRST, CEILING, &clock);
+        backoff.hurry();
+        assert!(backoff.is_due(&clock));
+        backoff.back_off(FIRST, CEILING, &clock);
+        waits_out(backoff, &clock, 2 * FIRST);
+    }
+
+    #[test]
+    fn a_ceiling_below_the_first_wait_caps_every_wait() {
+        let clock = FakeClock::default();
+        let mut backoff = Backoff::default();
+        backoff.back_off(FIRST, Duration::from_secs(10), &clock);
+        waits_out(backoff, &clock, Duration::from_secs(10));
+    }
+}

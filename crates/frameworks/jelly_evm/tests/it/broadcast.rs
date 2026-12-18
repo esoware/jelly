@@ -221,7 +221,11 @@ async fn an_ambiguous_failure_keeps_the_slot_because_the_outcome_is_unknown() {
     harness.node.on(Method::SendRawTransaction, Answer::Unreachable);
 
     let error = harness.adapter.broadcast(&signed).await.expect_err("nothing answered");
-    assert!(matches!(error, ChainError::EndpointsDown { .. }), "{error:?}");
+    assert!(
+        matches!(error, ChainError::Unresolved(ref source)
+            if matches!(**source, ChainError::EndpointsDown { .. })),
+        "{error:?}"
+    );
     assert_eq!(harness.adapter.in_flight(), 1, "a transport failure is not a refusal");
 }
 
@@ -262,6 +266,10 @@ async fn a_retried_send_refused_as_nonce_too_low_is_followed_to_its_receipt() {
         .node
         .on(Method::SendRawTransaction, Answer::refused("nonce too low: next nonce 8, tx nonce 7"));
     let retried = harness.adapter.broadcast(&signed).await;
+    assert!(
+        matches!(retried, Err(ChainError::Unresolved(_))),
+        "a refused resend says nothing about the first attempt: {retried:?}"
+    );
 
     harness.node.quiet(&sheet(4 * ETH));
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(8)));
@@ -288,8 +296,11 @@ async fn wording_no_table_row_matches_reaches_the_caller_and_keeps_the_slot() {
     harness.node.on(Method::SendRawTransaction, Answer::refused("some brand new client wording"));
 
     let error = harness.adapter.broadcast(&signed).await.expect_err("unclassified");
-    let ChainError::Rpc(ref text) = error else {
+    let ChainError::Unresolved(source) = error else {
         panic!("unexpected {error:?}");
+    };
+    let ChainError::Rpc(text) = *source else {
+        panic!("unexpected {source:?}");
     };
     assert!(text.to_string().contains("some brand new client wording"), "{text}");
     assert!(text.to_string().contains("eth_sendRawTransaction"), "{text}");

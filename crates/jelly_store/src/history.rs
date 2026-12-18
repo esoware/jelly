@@ -20,13 +20,15 @@ macro_rules! columns {
     };
 }
 
+/// The planner would otherwise read `idx_txs_wallet_time` here, which walks the whole wallet once
+/// for every row.
 macro_rules! group_direction {
     () => {
         "CASE \
-           WHEN NOT EXISTS (SELECT 1 FROM txs s \
+           WHEN NOT EXISTS (SELECT 1 FROM txs s INDEXED BY idx_txs_chain_txid \
              WHERE s.chain = t.chain AND s.txid = t.txid AND s.wallet_id = t.wallet_id \
                AND s.asset = t.asset AND s.direction IN ('outgoing','self')) THEN 'incoming' \
-           WHEN EXISTS (SELECT 1 FROM txs s \
+           WHEN EXISTS (SELECT 1 FROM txs s INDEXED BY idx_txs_chain_txid \
              LEFT JOIN addresses own ON own.wallet_id = s.wallet_id AND own.chain = s.chain \
                AND own.address = s.counterparty \
              WHERE s.chain = t.chain AND s.txid = t.txid AND s.wallet_id = t.wallet_id \
@@ -72,7 +74,7 @@ statements! {
                  WHERE c.wallet_id = t.wallet_id AND c.chain = t.chain AND c.enabled = 0)) \
                AND (?3 IS NULL OR t.asset = ?3) \
                AND (?4 IS NULL OR t.txid = ?4) \
-               AND NOT EXISTS (SELECT 1 FROM txs e \
+               AND NOT EXISTS (SELECT 1 FROM txs e INDEXED BY idx_txs_chain_txid \
                  WHERE e.chain = t.chain AND e.txid = t.txid AND e.wallet_id = t.wallet_id \
                    AND e.asset = t.asset AND (e.sort_time, e.id) < (t.sort_time, t.id)) \
                AND (?5 IS NULL OR ",

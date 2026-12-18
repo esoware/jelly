@@ -59,6 +59,7 @@
         "allow-get-price-chart",
         "allow-sync-now",
         "allow-list-enabled-chains",
+        "allow-list-loading-chains",
         "allow-set-chain-enabled",
         "allow-set-poll-interval",
         "allow-set-restore-height",

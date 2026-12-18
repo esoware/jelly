@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::mem;
 
 use jelly_core::CursorBytes;
 use serde::{Deserialize, Serialize};
@@ -6,7 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::error::ZcashError;
 use crate::record::Record;
 
-const SCAN_VERSION: u8 = 1;
+const SCAN_VERSION: u8 = 2;
+
+/// Gave every address in a transaction its whole fee. Only the transaction says which one paid,
+/// so each is read again.
+const WHOLE_FEE_VERSION: u8 = 1;
 
 /// Stored per address as the `zcash.transactions` scan cursor, so field names are a disk
 /// format.
@@ -42,10 +47,21 @@ impl Cursor {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, ZcashError> {
-        let cursor: Self = serde_json::from_slice(bytes)
+        let mut cursor: Self = serde_json::from_slice(bytes)
             .map_err(|_| ZcashError::Internal("stored zcash history is unreadable"))?;
-        if cursor.version != SCAN_VERSION {
-            return Err(ZcashError::Internal("stored zcash history has an unsupported format"));
+        match cursor.version {
+            SCAN_VERSION => {}
+            WHOLE_FEE_VERSION => {
+                let records = mem::take(&mut cursor.records);
+                cursor.unverified.extend(records);
+                for record in cursor.unverified.values_mut() {
+                    record.fee_zat = None;
+                }
+                cursor.version = SCAN_VERSION;
+            }
+            _ => {
+                return Err(ZcashError::Internal("stored zcash history has an unsupported format"));
+            }
         }
         Ok(cursor)
     }
@@ -70,5 +86,26 @@ mod tests {
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
         wire.as_object_mut().unwrap().remove("version");
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
+    }
+
+    #[test]
+    fn a_first_version_cursor_reads_every_transaction_again() {
+        let record = |direction: &str| {
+            json!({"txid":direction,"direction":direction,"amount_zat":5,"fee_zat":3,
+                "counterparty":null,"height":1,"timestamp":null})
+        };
+        let stored = json!({"version":1,"tip_height":1,"tip_hash":"ab","is_complete":true,
+            "records":{"incoming":record("incoming"),"outgoing":record("outgoing")},
+            "unverified":{"dropped":record("self")}});
+        let cursor = Cursor::decode(&serde_json::to_vec(&stored).unwrap()).unwrap();
+        assert!(cursor.records.is_empty(), "{cursor:?}");
+        let unverified: Vec<(&str, Option<u64>)> = cursor
+            .unverified
+            .iter()
+            .map(|(txid, record)| (txid.as_str(), record.fee_zat))
+            .collect();
+        assert_eq!(unverified, [("dropped", None), ("incoming", None), ("outgoing", None)]);
+        let encoded = cursor.encode().with_bytes(<[u8]>::to_vec);
+        assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap()["version"], SCAN_VERSION);
     }
 }

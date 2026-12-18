@@ -13,12 +13,19 @@ pub struct ChainSyncProgress {
     pub chain: ChainId,
     pub synced_height: Option<u64>,
     pub tip_height: Option<u64>,
+    /// False while any of a watched address's history is still unread. The heights can't say so,
+    /// because some adapters reach the tip before they walk back. Only a finished pass's counts.
+    pub is_history_complete: bool,
 }
 
 impl ChainSyncProgress {
-    #[cfg(feature = "test-util")]
-    pub const fn is_complete(self) -> bool {
-        matches!((self.synced_height, self.tip_height), (Some(synced), Some(tip)) if synced == tip)
+    pub fn at_tip(chain: ChainId, tip: u64, is_history_complete: bool) -> Self {
+        Self {
+            chain,
+            synced_height: is_history_complete.then_some(tip),
+            tip_height: Some(tip),
+            is_history_complete,
+        }
     }
 }
 

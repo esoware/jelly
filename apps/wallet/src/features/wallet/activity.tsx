@@ -22,6 +22,7 @@ import {
     txTitle,
 } from "@/lib/tx.ts"
 import { addressQueries } from "@/query/address.ts"
+import { chainQueries } from "@/query/chain.ts"
 import { txPageQuery, txQueries } from "@/query/tx.ts"
 import { Button } from "@/ui/button.tsx"
 import { useDialogPayload } from "@/ui/dialog.tsx"
@@ -430,6 +431,19 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
     }, [canLoadMore, loadMore])
 
     const isFiltered = isTxFiltered(filter)
+    const loadingChains = useQuery(chainQueries.loading())
+    const isLoading = loadingChains.data?.includes(chain) ?? false
+    let emptyTitle = "No transactions yet"
+    let emptyDescription = "Receive something and it will show up here."
+    if (isFiltered) {
+        emptyTitle = "Nothing matches these filters"
+        emptyDescription = isLoading
+            ? "Some activity is still loading."
+            : "Remove a filter to see everything."
+    } else if (isLoading) {
+        emptyTitle = "Loading activity"
+        emptyDescription = "Transactions will show up here as they load."
+    }
 
     return (
         <Panel className="min-w-0 flex-1">
@@ -450,14 +464,8 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
                     state={feed.state}
                     isEmpty={feed.rows.length === 0}
                     errorTitle="Could not load the activity"
-                    emptyTitle={
-                        isFiltered ? "Nothing matches these filters" : "No transactions yet"
-                    }
-                    emptyDescription={
-                        isFiltered
-                            ? "Remove a filter to see everything."
-                            : "Receive something and it will show up here."
-                    }
+                    emptyTitle={emptyTitle}
+                    emptyDescription={emptyDescription}
                     emptyAction={
                         isFiltered ? undefined : (
                             <Button size="sm" variant="secondary" onClick={onReceive}>
@@ -477,9 +485,10 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
                     />
                     <div
                         ref={sentinelRef}
-                        className="flex h-10 items-center justify-center text-fg-faint"
+                        className="flex h-10 items-center justify-center text-caption text-fg-faint"
                     >
                         {feed.isLoadingMore ? <Spinner /> : null}
+                        {isLoading && !canLoadMore ? "Some activity is still loading." : null}
                     </div>
                 </ListStatus>
             </PanelBody>

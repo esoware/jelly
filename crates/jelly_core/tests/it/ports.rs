@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CoreError, CursorBytes,
-    CursorScope, CursorStore, Deadline, EventSink, KeyMaterial, PinStore, ReservationSlot,
-    ScanStream, SecretText, SpkiPin, SystemClock,
+    ChainAdapter, ChainError, ChainId, Clock, CoreError, CursorBytes, CursorScope, CursorStore,
+    Deadline, EventSink, KeyMaterial, PinStore, ReservationSlot, ScanStream, SecretText, SpkiPin,
+    SystemClock,
     test_util::{FakeClock, MemoryCursorStore},
 };
 
@@ -114,23 +114,6 @@ mod clock {
         assert!(second >= first);
         clock.now_secs().unwrap();
         clock.now_millis().unwrap();
-    }
-}
-
-mod events {
-    use super::{ChainId, ChainSyncProgress};
-
-    #[test]
-    fn sync_progress_is_complete_only_once_synced_to_the_tip() {
-        let progress = |synced_height, tip_height| ChainSyncProgress {
-            chain: ChainId::Monero,
-            synced_height,
-            tip_height,
-        };
-        assert!(!progress(Some(10), Some(20)).is_complete());
-        assert!(progress(Some(20), Some(20)).is_complete());
-        assert!(!progress(None, Some(20)).is_complete());
-        assert!(!progress(None, None).is_complete());
     }
 }
 

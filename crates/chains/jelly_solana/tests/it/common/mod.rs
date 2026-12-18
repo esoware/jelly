@@ -152,6 +152,7 @@ impl Call {
 #[derive(Debug, Default, Clone)]
 struct Ledger {
     rows: Vec<(String, u64)>,
+    is_pruned: bool,
 }
 
 impl Ledger {
@@ -164,7 +165,7 @@ impl Ledger {
         self.rows = fresh;
     }
 
-    fn page(&self, params: &Value) -> Result<Value, SolanaError> {
+    fn page(&self, params: &Value, is_archive: bool) -> Result<Value, SolanaError> {
         let config = &params[1];
         let limit = config["limit"].as_u64().expect("a page names its limit");
         let before = config["before"].as_str();
@@ -184,7 +185,8 @@ impl Ledger {
             at.expect("the anchor is in the ledger") + 1
         });
         let mut entries = Vec::new();
-        for (signature, slot) in self.rows.iter().skip(start) {
+        let kept = if self.is_pruned && !is_archive { 0 } else { self.rows.len() };
+        for (signature, slot) in self.rows[..kept].iter().skip(start) {
             if Some(signature.as_str()) == until || entries.len() as u64 >= limit {
                 break;
             }
@@ -203,6 +205,9 @@ pub(crate) struct FakeNode {
     ledgers: Mutex<HashMap<String, Ledger>>,
     calls: Mutex<Vec<Call>>,
     documents: Mutex<Vec<usize>>,
+    archived: Mutex<Option<Answer>>,
+    archive_documents: Mutex<Vec<Vec<Method>>>,
+    archive_listed: Mutex<Vec<String>>,
 }
 
 impl FakeNode {
@@ -262,6 +267,43 @@ impl FakeNode {
         self
     }
 
+    /// Puts an address's newest signature in the tip's slot, where a node may not have rooted it.
+    pub(crate) fn land_newest_at_tip(&self, address: &str) -> &Self {
+        if let Some((_, slot)) =
+            self.ledgers.lock().entry(address.to_owned()).or_default().rows.first_mut()
+        {
+            *slot = SLOT;
+        }
+        self
+    }
+
+    /// Leaves none of an address's signatures on the ordinary nodes, which answer `null` for a
+    /// transaction. The archive answers one with `transaction`.
+    pub(crate) fn prune(&self, address: &str, transaction: Answer) -> &Self {
+        self.ledgers.lock().entry(address.to_owned()).or_default().is_pruned = true;
+        self.archive_answers(transaction);
+        self.always(Method::GetTransaction, Answer::ok(&Value::Null))
+    }
+
+    /// Makes the ordinary nodes report a pruned ledger too.
+    pub(crate) fn archive_answers(&self, transaction: Answer) -> &Self {
+        *self.archived.lock() = Some(transaction);
+        self
+    }
+
+    pub(crate) fn archive_calls(&self) -> usize {
+        self.archive_documents.lock().len()
+    }
+
+    pub(crate) fn archive_methods(&self) -> Vec<Method> {
+        self.archive_documents.lock().concat()
+    }
+
+    /// Every signature an archive page listed, in order.
+    pub(crate) fn archive_listed(&self) -> Vec<String> {
+        self.archive_listed.lock().clone()
+    }
+
     pub(crate) fn calls(&self) -> Vec<Call> {
         self.calls.lock().clone()
     }
@@ -307,7 +349,12 @@ impl FakeNode {
         standing.unwrap_or_else(|| panic!("the scripted node has no answer for {method}"))
     }
 
-    fn answer(&self, call: &RpcCall) -> Result<Box<RawValue>, SolanaError> {
+    fn answer(&self, call: &RpcCall, is_archive: bool) -> Result<Box<RawValue>, SolanaError> {
+        if call.method() == Method::GetFirstAvailableBlock {
+            let is_pruned = !is_archive && self.archived.lock().is_some();
+            let first_slot = if is_pruned { SLOT - 568_000 } else { 0 };
+            return raw(call.method(), &first_slot.to_string());
+        }
         self.calls
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
@@ -318,10 +365,22 @@ impl FakeNode {
         {
             let params: Value =
                 serde_json::from_str(call.params().get()).expect("rpc parameters are json");
-            return raw(call.method(), &ledger.page(&params)?.to_string());
+            let page = ledger.page(&params, is_archive)?;
+            if is_archive {
+                let listed = page.as_array().into_iter().flatten();
+                self.archive_listed
+                    .lock()
+                    .extend(listed.filter_map(|row| row["signature"].as_str()).map(str::to_owned));
+            }
+            return raw(call.method(), &page.to_string());
         }
 
-        match self.take(call) {
+        let archived = self
+            .archived
+            .lock()
+            .clone()
+            .filter(|_| is_archive && call.method() == Method::GetTransaction);
+        match archived.unwrap_or_else(|| self.take(call)) {
             Answer::Result(json) => match Self::unsupported_version(call, &json) {
                 None => raw(call.method(), &json),
                 Some(version) => Err(SolanaError::from_net(
@@ -379,14 +438,29 @@ fn raw(method: Method, json: &str) -> Result<Box<RawValue>, SolanaError> {
 impl SolanaNode for FakeNode {
     async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
         self.documents.lock().push(1);
-        Ok(Answered::new(endpoint(), vec![self.answer(call)?]))
+        Ok(Answered::new(endpoint(), vec![self.answer(call, false)?]))
     }
 
     async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
         self.documents.lock().push(calls.len());
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
-            results.push(self.answer(call)?);
+            results.push(self.answer(call, false)?);
+        }
+        Ok(Answered::new(endpoint(), results))
+    }
+
+    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        self.archive_documents.lock().push(calls.iter().map(RpcCall::method).collect());
+        if matches!(*self.archived.lock(), Some(Answer::Unreachable)) {
+            return Err(SolanaError::from_net(
+                calls[0].method(),
+                NetError::NoEndpoints { chain: ChainId::Solana },
+            ));
+        }
+        let mut results = Vec::with_capacity(calls.len());
+        for call in calls {
+            results.push(self.answer(call, true)?);
         }
         Ok(Answered::new(endpoint(), results))
     }

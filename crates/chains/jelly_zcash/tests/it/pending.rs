@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
-    ReservationSlot, RetryPolicy, ScanStream, SendAmount, TxOutcome, WalletEvent,
+    ReservationSlot, ScanStream, SendAmount, TxOutcome, WalletEvent,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
 };
 use zcash_protocol::consensus::{MAIN_NETWORK, NetworkUpgrade, Parameters as _};
@@ -125,7 +125,7 @@ async fn ambiguous_broadcasts_survive_discard_and_restart_until_expiry() {
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let error = adapter.broadcast(&signed).await.unwrap_err();
-    assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
     adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     assert_held(&adapter.build_tx(&request()).await.unwrap_err());
     drop(adapter);
@@ -186,7 +186,7 @@ async fn a_broadcast_answered_with_another_txid_stays_reserved_after_restart() {
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     let error = adapter.broadcast(&signed).await.unwrap_err();
-    assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
     let adapter = node.adapter().await;
     assert_held(&adapter.quote_fee(&request()).await.unwrap_err());
 }
@@ -222,11 +222,8 @@ async fn a_broadcast_refused_before_submission_releases_its_coins() {
     node.state.lock().block_age_secs = 3_601;
     let error = adapter.broadcast(&signed).await.unwrap_err();
     assert!(node.state.lock().submissions.is_empty());
-    let is_released_by_the_engine = matches!(
-        &error,
-        ChainError::Rejected(rejection)
-            if matches!(rejection.retry, RetryPolicy::DidNotLand | RetryPolicy::FinalEverywhere)
-    );
+    let is_released_by_the_engine =
+        matches!(&error, ChainError::Rejected(rejection) if rejection.retry.proves_absent());
     if is_released_by_the_engine {
         adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     }

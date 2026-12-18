@@ -321,12 +321,14 @@ impl ChainAdapter for EvmAdapter {
             Err(EvmError::Rejected(rejection)) => {
                 let released =
                     !was_sent && self.ledger.lock().release_refused(txid, rejection.retry);
-                if released {
-                    self.store_sent_set(sender).await?;
+                let refused = EvmError::Rejected(rejection);
+                if !released {
+                    return Err(ChainError::unresolved(refused));
                 }
-                Err(EvmError::Rejected(rejection).into())
+                self.store_sent_set(sender).await?;
+                Err(refused.into())
             }
-            Err(other) => Err(other.into()),
+            Err(other) => Err(ChainError::unresolved(other)),
         }
     }
 

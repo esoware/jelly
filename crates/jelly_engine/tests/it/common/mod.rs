@@ -7,11 +7,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     AdapterBuilder, AdapterSet, Address, Amount, AssetId, BalanceUpdate, BuildRequest,
-    ChainAdapter, ChainError, ChainId, ChainOutcome, ChainSyncProgress, CursorStore, Deadline,
-    EventSink, FeeBump, FeeQuote, FeeRate, FeeSelection, KeyKind, KeyMaterial, PendingTracker,
-    PhraseLength, RawTx, Rejection, RejectionKind, RetryPolicy, ScriptProbe, SecretText,
-    SendAmount, SignedTx, SkipReason, Subaddresses, TxCancel, TxDirection, TxId, TxPayload,
-    TxPreview, TxRecord, TxRequest, UnsignedTx, WalletColor, WalletEvent, WatchedAddress,
+    ChainAdapter, ChainError, ChainId, ChainOutcome, ChainSyncProgress, CursorBytes, CursorScope,
+    CursorStore, Deadline, EventSink, FeeBump, FeeQuote, FeeRate, FeeSelection, KeyKind,
+    KeyMaterial, PendingTracker, PhraseLength, RawTx, Rejection, RejectionKind, RetryPolicy,
+    ScanStream, ScriptProbe, SecretText, SendAmount, SignedTx, SkipReason, Subaddresses, TxCancel,
+    TxDirection, TxId, TxPayload, TxPreview, TxRecord, TxRequest, UnsignedTx, WalletColor,
+    WalletEvent, WatchedAddress,
 };
 use jelly_engine::{
     CreatedWallet, EngineConfig, EngineDeps, PassphraseInput, WalletEngine,
@@ -133,12 +134,16 @@ pub(crate) struct FakeState {
     pub(crate) should_fail_watch_set: AtomicBool,
     pub(crate) should_fail_sync: AtomicBool,
     pub(crate) should_hang_sync: AtomicBool,
+    pub(crate) is_behind: AtomicBool,
     emits_for: Mutex<Option<i64>>,
+    counts_for: Mutex<Option<i64>>,
+    counts_read: Mutex<Vec<usize>>,
     pub(crate) tip: AtomicU64,
     fee: Mutex<Option<Amount>>,
     rent: Mutex<Option<Amount>>,
     pub(crate) bump_floor_sat_per_kwu: AtomicU64,
     refusal: Mutex<Option<Rejection>>,
+    is_unresolved: AtomicBool,
     previewed_chain: Mutex<Option<ChainId>>,
     /// `broadcast` takes the handle out, because the engine owns this state through its
     /// builder and a handle left here would keep the engine alive.
@@ -159,6 +164,16 @@ impl FakeState {
         *self.emits_for.lock() = None;
     }
 
+    /// Each pass reads a count as the length of the address's scan cursor and saves it one
+    /// longer.
+    pub(crate) fn count_passes_in_cursor(&self, address_id: i64) {
+        *self.counts_for.lock() = Some(address_id);
+    }
+
+    pub(crate) fn counts_read(&self) -> Vec<usize> {
+        self.counts_read.lock().clone()
+    }
+
     pub(crate) fn break_record_after_broadcast(&self, engine: WalletEngine, address_id: i64) {
         *self.delete_on_broadcast.lock() = Some((engine, address_id));
     }
@@ -173,6 +188,10 @@ impl FakeState {
 
     pub(crate) fn refuse(&self, kind: RejectionKind, retry: RetryPolicy) {
         *self.refusal.lock() = Some(Rejection::new(kind, retry, "the fake network refused"));
+    }
+
+    pub(crate) fn leave_unresolved(&self) {
+        self.is_unresolved.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn preview_chain(&self, chain: ChainId) {
@@ -209,9 +228,12 @@ impl FakeState {
     }
 }
 
+const COUNTED_STREAM: ScanStream = ScanStream::BitcoinElectrumStatus;
+
 pub(crate) struct FakeAdapter {
     chain: ChainId,
     state: Arc<FakeState>,
+    cursors: Arc<dyn CursorStore>,
     /// Stands in for the key material a real adapter holds until it's dropped.
     _key: KeyMaterial,
 }
@@ -223,10 +245,11 @@ impl fmt::Debug for FakeAdapter {
 }
 
 impl FakeAdapter {
-    fn new(chain: ChainId, state: Arc<FakeState>) -> Self {
+    fn new(chain: ChainId, state: Arc<FakeState>, cursors: Arc<dyn CursorStore>) -> Self {
         Self {
             chain,
             state,
+            cursors,
             _key: KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(vec![7u8; 32])),
         }
     }
@@ -293,6 +316,22 @@ impl ChainAdapter for FakeAdapter {
         }
         let pass_number = self.state.pass_number.fetch_add(1, Ordering::SeqCst);
 
+        let counts_for = *self.state.counts_for.lock();
+        if let Some(address_id) = counts_for {
+            let scope = CursorScope::Address(address_id);
+            let stored = self
+                .cursors
+                .load_scan(scope, COUNTED_STREAM)
+                .await
+                .map_err(|_| ChainError::rpc("the fake count was not read"))?;
+            let count = stored.map_or(0, |cursor| cursor.with_bytes(<[u8]>::len));
+            self.state.counts_read.lock().push(count);
+            self.cursors
+                .advance(scope, COUNTED_STREAM, CursorBytes::new(vec![0; count + 1]))
+                .await
+                .map_err(|_| ChainError::rpc("the fake count was not saved"))?;
+        }
+
         let emits_for = *self.state.emits_for.lock();
         let tip = self.state.tip.load(Ordering::SeqCst);
         if let Some(address_id) = emits_for {
@@ -315,7 +354,12 @@ impl ChainAdapter for FakeAdapter {
             events.emit(WalletEvent::TxDetected(record)).await;
         }
         self.state.syncs.fetch_add(1, Ordering::SeqCst);
-        Ok(ChainSyncProgress { chain: self.chain, synced_height: Some(tip), tip_height: Some(tip) })
+        Ok(ChainSyncProgress {
+            chain: self.chain,
+            synced_height: Some(tip),
+            tip_height: Some(tip),
+            is_history_complete: !self.state.is_behind.load(Ordering::SeqCst),
+        })
     }
 
     async fn quote_fee(&self, _request: &TxRequest) -> Result<FeeQuote, ChainError> {
@@ -364,6 +408,9 @@ impl ChainAdapter for FakeAdapter {
         let refusal = self.state.refusal.lock().clone();
         if let Some(refusal) = refusal {
             return Err(ChainError::Rejected(refusal));
+        }
+        if self.state.is_unresolved.load(Ordering::SeqCst) {
+            return Err(ChainError::unresolved(ChainError::rpc("the fake node never answered")));
         }
         let deleting = self.state.delete_on_broadcast.lock().take();
         if let Some((engine, address_id)) = deleting {
@@ -590,7 +637,8 @@ impl AdapterBuilder for FakeBuilder {
             {
                 continue;
             }
-            let adapter = Arc::new(FakeAdapter::new(chain, self.state(chain)));
+            let adapter =
+                Arc::new(FakeAdapter::new(chain, self.state(chain), Arc::clone(&request.cursors)));
             self.built.lock().insert(chain, Arc::downgrade(&adapter));
             outcomes.push((chain, ChainOutcome::Built(adapter)));
         }
@@ -646,25 +694,11 @@ pub(crate) fn detected_so_far(events: &mut broadcast::Receiver<WalletEvent>) -> 
         .collect()
 }
 
-/// Returns once everything queued into the pump before the call has been written or
-/// refused, vault cursors included.
-///
-/// A window publishes its progress after its vault cursors, whether or not its write
-/// landed, and the pump abandons a refused window only after that. A second marker can't
-/// share the first one's window, so seeing it proves that window is done.
-pub(crate) async fn settled(engine: &WalletEngine) {
-    let sink = test_util::event_sink(engine);
-    let mut events = engine.subscribe();
-    for tip in [1, 2] {
-        let marker =
-            ChainSyncProgress { chain: MARKER_CHAIN, synced_height: None, tip_height: Some(tip) };
-        sink.emit(WalletEvent::SyncProgress(marker)).await;
-        while events.recv().await.expect("an event") != WalletEvent::SyncProgress(marker) {}
-    }
+pub(crate) async fn run_pass(harness: &Harness, chain: ChainId) {
+    let passes = test_util::sync_passes(&harness.engine, chain);
+    harness.engine.sync_now(Some(chain)).await.expect("the chain syncs");
+    test_util::wait_for_pass(&harness.engine, chain, passes).await;
 }
-
-/// No test syncs this chain.
-const MARKER_CHAIN: ChainId = ChainId::Avalanche;
 
 pub(crate) fn record(address_id: i64, txid: &str) -> TxRecord {
     TxRecord::builder(

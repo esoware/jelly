@@ -32,6 +32,7 @@ const CODE_MESSAGES: Record<IpcError["code"], string> = {
     unknown_pending_tx: "This transaction is no longer ready to send. Review it again.",
     rebuild_required: "The transaction expired. Review it again before sending.",
     rejected: "The network refused the transaction.",
+    unresolved: "The transaction may still go through. Check Activity before you send it again.",
     signing: "The transaction could not be signed.",
     protocol_too_new: "Update Jelly to use this endpoint's protocol.",
     address_mismatch: "The key does not match the saved address.",

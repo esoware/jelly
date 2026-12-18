@@ -45,7 +45,9 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
     /// No network access. `keys` matches `tx.preview.from` in order, and none may be retained.
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError>;
 
-    /// One attempt on one endpoint, never rotated. An ambiguous failure keeps the reservations.
+    /// One attempt, on the first endpoint that takes the bytes. A refusal is
+    /// [`ChainError::Rejected`] only when it proves the transaction is in no mempool. An
+    /// ambiguous failure keeps the reservations and is [`ChainError::Unresolved`].
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError>;
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {

@@ -1,8 +1,8 @@
 use bitcoin::CompressedPublicKey;
 use bitcoin::hashes::Hash as _;
 use jelly_core::{Address, AddressCodec, AddressError, ChainId, KeyError, ScriptKind};
-use zcash_address::{ConversionError, ParseError, TryFromAddress, ZcashAddress};
-use zcash_protocol::consensus::NetworkType;
+use zcash_address::{ConversionError, ParseError, ToAddress as _, TryFromAddress, ZcashAddress};
+use zcash_protocol::{consensus::NetworkType, value::Zatoshis};
 use zcash_script::{
     script::{self, Code, Evaluable as _},
     solver,
@@ -92,7 +92,7 @@ pub(crate) fn is_key_address(address: &str) -> bool {
 
 /// Blockbook lists a bare pay-to-pubkey output under its key's address, beside the
 /// key-hash outputs.
-pub(crate) fn is_pay_to_pubkey(output: &TxOut, address: &str) -> bool {
+pub(crate) fn is_pay_to_pubkey(output: &TxOut<Zatoshis>, address: &str) -> bool {
     matches!(
         output.script_kind(),
         Some(solver::ScriptKind::PubKey { data })
@@ -101,7 +101,15 @@ pub(crate) fn is_pay_to_pubkey(output: &TxOut, address: &str) -> bool {
 }
 
 fn encode(transparent: TransparentAddress) -> String {
-    transparent.to_zcash_address(NetworkType::Main).encode()
+    match transparent {
+        TransparentAddress::PublicKeyHash(hash) => {
+            ZcashAddress::from_transparent_p2pkh(NetworkType::Main, hash)
+        }
+        TransparentAddress::ScriptHash(hash) => {
+            ZcashAddress::from_transparent_p2sh(NetworkType::Main, hash)
+        }
+    }
+    .encode()
 }
 
 fn parse(value: &str) -> Result<TransparentAddress, AddressError> {
@@ -134,12 +142,10 @@ fn parse(value: &str) -> Result<TransparentAddress, AddressError> {
 
 #[cfg(test)]
 mod tests {
-    use zcash_protocol::value::Zatoshis;
-
     use super::*;
     use crate::fixtures::{key, key_address};
 
-    fn pay_to_pubkey(pubkey: &[u8]) -> TxOut {
+    fn pay_to_pubkey(pubkey: &[u8]) -> TxOut<Zatoshis> {
         let mut code = vec![u8::try_from(pubkey.len()).unwrap()];
         code.extend_from_slice(pubkey);
         code.push(0xac);

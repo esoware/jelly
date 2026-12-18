@@ -13,7 +13,7 @@ pub async fn build(
     request: &BuildRequest,
 ) -> Result<Arc<dyn ChainAdapter>, BuildError> {
     let pool = network.primary_pool(&SPEC, rpc_connector(network))?;
-    let node = PooledNode::new(pool).map_err(ChainError::from)?;
+    let node = PooledNode::new(pool, Arc::clone(network.clock())).map_err(ChainError::from)?;
 
     let mut builder = SolanaAdapter::builder(
         Arc::new(node),

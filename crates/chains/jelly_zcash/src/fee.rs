@@ -1,37 +1,17 @@
 use zcash_primitives::transaction::fees::{
     FeeRule as _,
-    transparent::{InputView, OutputView},
+    transparent::{InputSize, OutputView},
     zip317::FeeRule,
 };
 use zcash_protocol::{
     consensus::{BlockHeight, MAIN_NETWORK},
     value::Zatoshis,
 };
-use zcash_transparent::{
-    address::Script,
-    bundle::{OutPoint, TxOut},
-};
+use zcash_transparent::{address::Script, bundle::TxOut};
 
-use crate::address::script;
+use crate::address::is_key_address;
 use crate::error::ZcashError;
 use crate::payload::{INVALID_PAYMENT, Utxo};
-use crate::zat::zatoshis;
-
-#[derive(Debug)]
-struct Spent {
-    outpoint: OutPoint,
-    coin: TxOut,
-}
-
-impl InputView for Spent {
-    fn outpoint(&self) -> &OutPoint {
-        &self.outpoint
-    }
-
-    fn coin(&self) -> &TxOut {
-        &self.coin
-    }
-}
 
 /// ZIP 317's block template credits a fee only up to four times the conventional fee, so
 /// more confirms no sooner.
@@ -63,20 +43,20 @@ pub(crate) fn conventional_fee(
     inputs: &[Utxo],
     outputs: &[&Script],
 ) -> Result<u64, ZcashError> {
-    let spent: Vec<Spent> = inputs
-        .iter()
-        .map(|coin| Spent {
-            outpoint: coin.outpoint(),
-            coin: TxOut::new(zatoshis(coin.value_zat), script(&coin.address)),
-        })
-        .collect();
-    let sized: Vec<TxOut> =
+    let spent = inputs.iter().map(|coin| {
+        if is_key_address(&coin.address) {
+            InputSize::STANDARD_P2PKH
+        } else {
+            InputSize::Unknown(coin.outpoint())
+        }
+    });
+    let sized: Vec<TxOut<Zatoshis>> =
         outputs.iter().map(|script| TxOut::new(Zatoshis::ZERO, (*script).clone())).collect();
     FeeRule::standard()
         .fee_required(
             &MAIN_NETWORK,
             BlockHeight::from_u32(target_height),
-            spent.iter().map(InputView::serialized_size),
+            spent,
             sized.iter().map(OutputView::serialized_size),
             0,
             0,
@@ -90,6 +70,7 @@ pub(crate) fn conventional_fee(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address::script;
     use crate::fixtures::{OWNER, RECIPIENT, SCRIPT_HASH};
 
     const HEIGHT: u32 = 3_514_159;

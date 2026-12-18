@@ -10,6 +10,7 @@ use jelly_core::{
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
+use zcash_protocol::value::Zatoshis;
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
 use crate::client::ZcashClient;
@@ -33,7 +34,7 @@ pub struct ZcashAdapter {
     watch: RwLock<Arc<[Watched]>>,
     /// The map holds previous outputs of history transactions not yet summarized, so a
     /// transaction with more inputs than one pass can fetch resumes on the next pass.
-    gate: Mutex<BTreeMap<OutPoint, TxOut>>,
+    gate: Mutex<BTreeMap<OutPoint, TxOut<Zatoshis>>>,
 }
 
 impl ZcashAdapter {
@@ -162,7 +163,7 @@ impl ChainAdapter for ZcashAdapter {
                     "a signed Zcash transaction does not match its payment",
                 ));
             }
-            let tip = self.client.fresh_tip(self.clock.as_ref()).await?;
+            let tip = self.client.signing_tip(self.clock.as_ref()).await?;
             if tip.height >= payment.expiry_height || tip.branch != payment.branch() {
                 return Err(ZcashError::Invalid("This Zcash payment has expired. Build it again."));
             }
@@ -175,7 +176,10 @@ impl ChainAdapter for ZcashAdapter {
             return Err(error.into());
         }
         self.states.mark_sent(&payment).await?;
-        self.client.broadcast(&presented.raw_hex, &presented.txid).await?;
+        self.client
+            .broadcast(&presented.raw_hex, &presented.txid)
+            .await
+            .map_err(ChainError::unresolved)?;
         Ok(tx.txid.clone())
     }
 

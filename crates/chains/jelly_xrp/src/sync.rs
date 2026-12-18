@@ -68,11 +68,7 @@ pub(crate) async fn run(
         }
     }
     let tip = u64::from(ledger.seq);
-    Ok(ChainSyncProgress {
-        chain: CHAIN,
-        synced_height: is_complete.then_some(tip),
-        tip_height: Some(tip),
-    })
+    Ok(ChainSyncProgress::at_tip(CHAIN, tip, is_complete))
 }
 
 async fn follow_up(

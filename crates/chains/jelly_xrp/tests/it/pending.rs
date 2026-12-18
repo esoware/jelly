@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use jelly_core::{
-    Amount, ChainAdapter as _, CursorBytes, CursorScope, CursorStore as _, Deadline,
+    Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
     ReservationSlot, ScanStream, TxOutcome, WalletEvent,
     test_util::{ControlledCursorStore, FakeEventSink, assert_refused},
 };
@@ -104,7 +104,8 @@ async fn ambiguous_submission_survives_restart_and_retries_identical_bytes() {
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     node.state.lock().has_submission_error = true;
-    adapter.broadcast(&signed).await.unwrap_err();
+    let error = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
     adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
     drop(adapter);

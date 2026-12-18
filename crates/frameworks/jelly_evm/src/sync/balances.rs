@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::time::Duration;
 
 use alloy::primitives::U256;
-use jelly_core::{Amount, AssetId, BalanceUpdate, WalletEvent};
+use jelly_core::{Amount, AssetId, BalanceUpdate, Clock, Deadline, WalletEvent};
 
-use super::sends::Spend;
+use super::sends::{Credit, Spend};
 use super::{PassInputs, TARGET};
 use crate::client::BalanceRead;
 use crate::cursor::ScanCursor;
@@ -35,6 +36,31 @@ impl Explained {
     }
 }
 
+/// A node that gives a balance can lag the one that gave the receipt, so a credit waits this long
+/// for the balance to show it.
+const CREDIT_WINDOW: Duration = Duration::from_secs(120);
+
+/// Coin on its way from another of the wallet's addresses, which no balance has shown yet.
+#[derive(Debug)]
+pub(super) struct Expected {
+    wei: u128,
+    until: Deadline,
+}
+
+pub(super) fn expect_credits(
+    expected: &mut HashMap<i64, Expected>,
+    credits: &[Credit],
+    clock: &dyn Clock,
+) {
+    expected.retain(|_, credit| !credit.until.is_expired(clock));
+    for credit in credits {
+        let until = clock.deadline_in(CREDIT_WINDOW);
+        let slot = expected.entry(credit.address_id).or_insert(Expected { wei: 0, until });
+        slot.wei = slot.wei.saturating_add(credit.wei);
+        slot.until = until;
+    }
+}
+
 /// A nonce whose sends lack a receipt defers the judgment, because the balance already reflects a
 /// spend no node has priced.
 ///
@@ -61,13 +87,22 @@ pub(super) struct Sheet {
     pub(super) native: Option<u128>,
     /// In registry order.
     tokens: Vec<Option<u128>>,
-    nonce: Option<u64>,
+    pub(super) nonce: Option<u64>,
 }
 
+impl Sheet {
+    pub(super) fn is_unused(&self) -> bool {
+        self.nonce == Some(0)
+            && self.native == Some(0)
+            && self.tokens.iter().all(|balance| *balance == Some(0))
+    }
+}
+
+/// Also the height no sheet is newer than.
 pub(super) async fn read_sheets(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
-) -> Result<Vec<Sheet>, EvmError> {
+) -> Result<(Vec<Sheet>, u64), EvmError> {
     let table = inputs.tokens.all();
     let mut reads = Vec::with_capacity(watched.len() * (table.len() + 2));
     for entry in watched {
@@ -77,9 +112,10 @@ pub(super) async fn read_sheets(
         }
         reads.push(BalanceRead::Nonce { owner: entry.owner });
     }
-    let mut answers = inputs.client.balances(&reads).await?.into_iter();
+    let (answers, height) = inputs.client.balances(&reads).await?;
+    let mut answers = answers.into_iter();
     let mut next = || answers.next().expect("the balance read answers every read");
-    Ok(watched
+    let sheets = watched
         .iter()
         .map(|_| Sheet {
             native: narrowed(next(), |word| units::to_u128("native balance", word)),
@@ -89,7 +125,8 @@ pub(super) async fn read_sheets(
                 .collect(),
             nonce: narrowed(next(), |word| units::to_u64("account nonce", word)),
         })
-        .collect())
+        .collect();
+    Ok((sheets, height))
 }
 
 /// A contract can answer any word, so one too wide leaves the entry unknown instead of
@@ -107,6 +144,8 @@ pub(super) struct Unexplained {
     pub(super) entry: Watched,
     pub(super) previous: u128,
     pub(super) current: u128,
+    /// The tip of the pass that first judged `previous`.
+    pub(super) since: u64,
 }
 
 /// Receipts and balances may come from different nodes, so a send counts against the
@@ -117,6 +156,7 @@ pub(super) fn judge_balances(
     sheets: &[Sheet],
     cursors: &mut BTreeMap<i64, ScanCursor>,
     spends: &[Spend],
+    expected: &mut HashMap<i64, Expected>,
     explanations: &BTreeMap<i64, Explained>,
 ) -> Vec<Unexplained> {
     let table = inputs.tokens.all();
@@ -140,15 +180,30 @@ pub(super) fn judge_balances(
                 (Some(judged), Some(now)) if now < judged => Explained::Deferred,
                 (Some(judged), Some(now)) => spent_between(spends, entry.address_id, judged..now),
             };
-            let explanation =
+            let mut explanation =
                 explanations.get(&entry.address_id).map_or(own, |indexed| own.plus(*indexed));
+            if let Some(previous) = cursor.native_balance
+                && let Explained::Spent(spent) = explanation
+                && let Some(unspent) = balance.checked_add(spent)
+            {
+                let credit = expected.get(&entry.address_id);
+                let due = previous.saturating_add(credit.map_or(0, |credit| credit.wei));
+                if credit.is_some() && unspent < due {
+                    explanation = Explained::Deferred;
+                } else if unspent != due {
+                    unexplained.push(Unexplained {
+                        entry: *entry,
+                        previous: due,
+                        current: unspent,
+                        since: cursor.native_since.unwrap_or(0),
+                    });
+                }
+            }
             if explanation != Explained::Deferred {
-                if let Some(previous) = cursor.native_balance
-                    && let Explained::Spent(spent) = explanation
-                    && let Some(unspent) = balance.checked_add(spent)
-                    && unspent != previous
-                {
-                    unexplained.push(Unexplained { entry: *entry, previous, current: unspent });
+                expected.remove(&entry.address_id);
+                if cursor.native_balance != Some(balance) {
+                    // The pass stamps it with its tip.
+                    cursor.native_since = None;
                 }
                 cursor.native_balance = Some(balance);
                 cursor.native_nonce = nonce;

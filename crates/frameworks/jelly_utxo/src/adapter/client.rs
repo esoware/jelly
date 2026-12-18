@@ -1,17 +1,16 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use bitcoin::{Transaction, Txid};
-use jelly_core::{EventSink, FeeRate};
+use bitcoin::{Transaction, Txid, block};
+use jelly_core::FeeRate;
 use jelly_electrum::{
-    ElectrumClient, EstimationMode, HistogramBucket, MempoolInfo, classify_broadcast,
+    ElectrumClient, EstimationMode, HistogramBucket, MempoolInfo, ServedTx, classify_broadcast,
 };
 use jelly_net::{NetError, Pool};
 
 use crate::error::{UtxoError, classify};
 use crate::original::Original;
-use crate::params::UtxoParams;
-use crate::pass::{self, PassOutcome, WatchedScript};
+use crate::pass::{Snapshot, WatchedScript};
 
 #[derive(Debug)]
 pub(super) struct UtxoClient {
@@ -84,18 +83,24 @@ impl UtxoClient {
         self.call("watch", async |client| Ok(client)).await
     }
 
-    pub(super) async fn pass(
+    pub(super) async fn snapshot(
         &self,
-        params: &UtxoParams,
         watched: &[WatchedScript<'_>],
-        events: &dyn EventSink,
-    ) -> Result<PassOutcome, UtxoError> {
+    ) -> Result<Snapshot, UtxoError> {
         self.call("sync", async |client| {
-            pass::run(params, &client, watched, events)
+            Snapshot::fetch(&client, watched)
                 .await
                 .map_err(|error| UtxoError::from_server(client.label(), error))
         })
         .await
+    }
+
+    pub(super) async fn txs(&self, txids: &[Txid]) -> Result<Vec<ServedTx>, UtxoError> {
+        self.call("transactions", async |client| Ok(client.txs(txids).await?)).await
+    }
+
+    pub(super) async fn headers(&self, heights: &[u32]) -> Result<Vec<block::Header>, UtxoError> {
+        self.call("block headers", async |client| Ok(client.block_headers(heights).await?)).await
     }
 
     async fn call<T, F, Fut>(&self, operation: &'static str, attempt: F) -> Result<T, UtxoError>

@@ -145,6 +145,7 @@ async fn every_error_code_has_a_producer() {
             RetryPolicy::DidNotLand,
             "min relay fee not met",
         ))),
+        CoreError::Chain(ChainError::unresolved(ChainError::rpc("the node never answered"))),
         CoreError::Chain(ChainError::protocol_too_new(ChainId::Bitcoin, "1.9")),
     ];
     let mapped = refusals.into_iter().chain(mapped_errors).map(IpcError::from);

@@ -22,7 +22,7 @@ fn the_params_carry_the_eip_155_chain_id_and_bnb_smart_chains_figures() {
     assert_eq!(PARAMS.token_standard, "BEP-20");
     assert_eq!(PARAMS.block_millis, 450);
     assert_eq!(PARAMS.confirmations_target, 15);
-    assert_eq!(PARAMS.indexer_lag_blocks(), 267);
+    assert_eq!(PARAMS.indexer_lag_blocks(), 8_000);
     assert_eq!(PARAMS.watch_floor, Duration::from_secs(6));
     assert_eq!(
         PARAMS.tokens,

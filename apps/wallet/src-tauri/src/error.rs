@@ -125,7 +125,8 @@ impl From<CoreError> for IpcError {
                 Some(IpcErrorDetail::NoAdapter { chain, reason })
             }
             CoreError::Chain(
-                ChainError::Rpc(_)
+                ChainError::Unresolved(_)
+                | ChainError::Rpc(_)
                 | ChainError::InvalidAddress(_)
                 | ChainError::Signing(_)
                 | ChainError::Unsupported(_)

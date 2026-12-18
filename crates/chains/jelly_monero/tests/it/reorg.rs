@@ -40,7 +40,7 @@ async fn a_shallow_reorganization_is_located_without_rescanning_the_wallet() {
     let before = harness.node.block_calls();
     let (progress, events) = harness.sync().await;
     assert_eq!(progress.synced_height, Some(tip));
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
     assert_eq!(
         account_balance(&harness.adapter, 0).total(),
         held,

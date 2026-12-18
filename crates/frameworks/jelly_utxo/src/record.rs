@@ -17,14 +17,16 @@ pub(crate) struct Confirmed {
 struct TxSummary {
     direction: TxDirection,
     amount: Amount,
+    /// The whole transaction's.
     fee: Option<Amount>,
+    paid_fee: Option<Amount>,
     counterparty: Option<String>,
 }
 
 /// Each record is what its address lost or gained.
 ///
 /// The fee goes to the owner of the wallet's first input, so the records add up to what
-/// left the wallet.
+/// left the wallet. A payment from a stranger leaves no fee to the wallet at all.
 fn summarize(
     params: &UtxoParams,
     tx: &Transaction,
@@ -38,6 +40,7 @@ fn summarize(
     let mut sender = None;
     let mut payer: Option<&Script> = None;
     let mut has_other_payer = false;
+    let mut has_stranger = false;
 
     for txin in &tx.input {
         match prevouts.get(txin.previous_output) {
@@ -53,6 +56,8 @@ fn summarize(
                 if own_scripts.contains(&locking) {
                     payer.get_or_insert(locking);
                     has_other_payer |= locking != script_pubkey;
+                } else {
+                    has_stranger = true;
                 }
             }
             None => is_every_input_known = false,
@@ -86,20 +91,22 @@ fn summarize(
     } else {
         None
     };
+    // Strangers who fund a transaction with this wallet split its fee in a way it doesn't say,
+    // so the wallet's share stays inside the amount.
+    let is_shared = has_stranger && payer.is_some();
+    let paid_fee = fee.filter(|_| payer == Some(script_pubkey) && !is_shared);
     let paid = stranger.or(recipient);
 
     let (direction, amount, counterparty) = if ours_in.is_zero() {
         (TxDirection::Incoming, ours_out, sender)
-    } else if !has_other_payer {
+    } else if !has_other_payer && !is_shared {
         if to_others.is_zero() {
             (TxDirection::SelfTransfer, ours_out, None)
         } else {
             (TxDirection::Outgoing, to_others, paid)
         }
     } else {
-        let charged =
-            if payer == Some(script_pubkey) { fee.unwrap_or(Amount::ZERO) } else { Amount::ZERO };
-        let cost = sum([ours_out, charged]);
+        let cost = sum([ours_out, paid_fee.unwrap_or(Amount::ZERO)]);
         match ours_in.checked_sub(cost) {
             Some(lost) if !lost.is_zero() => (TxDirection::Outgoing, lost, paid),
             Some(_) => (TxDirection::SelfTransfer, ours_out, None),
@@ -107,7 +114,7 @@ fn summarize(
         }
     };
 
-    TxSummary { direction, amount, fee, counterparty }
+    TxSummary { direction, amount, fee, paid_fee, counterparty }
 }
 
 /// A parent mined in the same block counts, since only a child of an unconfirmed parent
@@ -144,6 +151,7 @@ pub(crate) struct Viewpoint<'a> {
     pub(crate) heights: &'a HashMap<Txid, Option<u32>>,
 }
 
+/// Also returns the whole transaction's fee, which only the address that paid it records.
 pub(crate) fn tx_record(
     params: &UtxoParams,
     viewpoint: &Viewpoint<'_>,
@@ -151,7 +159,7 @@ pub(crate) fn tx_record(
     prevouts: &PrevoutMap,
     confirmed: Option<Confirmed>,
     tip_height: u32,
-) -> TxRecord {
+) -> (TxRecord, Option<Amount>) {
     let Viewpoint { address_id, script_pubkey, own_scripts, heights } = *viewpoint;
     let summary = summarize(params, tx, script_pubkey, own_scripts, prevouts);
     let parent = paid_for(params, tx, own_scripts, prevouts, confirmed, heights);
@@ -169,7 +177,7 @@ pub(crate) fn tx_record(
     if let Some(parent) = parent {
         builder = builder.pays_for(params.txid(parent));
     }
-    if let Some(fee) = summary.fee {
+    if let Some(fee) = summary.paid_fee {
         builder = builder.fee(fee);
     }
     if let Some(counterparty) = summary.counterparty {
@@ -181,7 +189,7 @@ pub(crate) fn tx_record(
     }
     // Every record comes from a decoded transaction, so detection stays the default
     // `Full`.
-    builder.build()
+    (builder.build(), summary.fee)
 }
 
 #[cfg(test)]
@@ -241,6 +249,26 @@ mod tests {
         for summary in [&paid, &joined] {
             assert_eq!(summary.counterparty.as_deref(), Some(theirs.address()));
         }
+    }
+
+    #[test]
+    fn a_transaction_strangers_also_fund_records_only_this_wallets_share() {
+        let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+        let stranger = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
+        let theirs = test_key(&BITCOIN, ScriptKind::P2wpkh, 3);
+        let of_ours = |outputs: &[(ScriptBuf, u64)]| {
+            let (tx, prevouts) = pooled(&[(&ours, 10_000), (&stranger, 90_000)], outputs);
+            of(&BITCOIN, &tx, &prevouts, &ours, &[&ours])
+        };
+        let paid = of_ours(&[(theirs.script_pubkey(), 92_000), (ours.script_pubkey(), 3_000)]);
+        assert_eq!(
+            (paid.direction, paid.amount, paid.paid_fee),
+            (TxDirection::Outgoing, units(7_000), None)
+        );
+        assert_eq!(paid.fee, Some(units(5_000)), "a replacement still has to outbid all of it");
+        let gained = of_ours(&[(theirs.script_pubkey(), 64_000), (ours.script_pubkey(), 35_000)]);
+        assert_eq!((gained.direction, gained.amount), (TxDirection::Incoming, units(25_000)));
+        assert_eq!(gained.counterparty.as_deref(), Some(stranger.address()));
     }
 
     #[test]

@@ -32,7 +32,7 @@ async fn a_pass_reports_every_balance_and_the_tip() {
     let progress = pass(&harness, &sink).await;
     assert_eq!(progress.chain, ChainId::Tron);
     assert_eq!(progress.tip_height, Some(85_304_913));
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
     assert_eq!(
         progress.synced_height,
         Some(85_304_913),
@@ -140,13 +140,18 @@ async fn a_forward_budget_that_ran_out_short_of_the_frontier_does_not_move_it() 
     pass(&harness, &second).await;
     assert_eq!(records(&second.drain()).len(), 2);
 
+    let unread = "c0".repeat(32);
+    let row = transfer_row(&unread, 1_786_500_000_000, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5);
+    fake.on_matching(
+        Route::NativeHistory,
+        "fingerprint=2NativePageOne",
+        history_page(&[row.as_str()], None),
+    );
     let third = FakeEventSink::new();
     pass(&harness, &third).await;
-    assert_eq!(
-        records(&third.drain()).len(),
-        2,
-        "a duplicate record is idempotent; a frontier moved over unread history is not"
-    );
+    let reported: Vec<String> =
+        records(&third.drain()).into_iter().map(|record| record.txid.value().to_owned()).collect();
+    assert_eq!(reported, vec![unread], "the walk goes on below its budget before it moves");
 }
 
 #[tokio::test]
@@ -218,7 +223,7 @@ async fn the_backfill_walks_older_pages_and_then_closes() {
     let sink = FakeEventSink::new();
     let progress = pass(&harness, &sink).await;
     assert_eq!(progress.synced_height, Some(85_304_913));
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
 }
 
 #[tokio::test]
@@ -429,7 +434,7 @@ async fn an_empty_watch_set_is_a_complete_pass() {
     harness.adapter.set_watch_set(&[]).await.unwrap();
     let sink = FakeEventSink::new();
     let progress = pass(&harness, &sink).await;
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
     assert_eq!(progress.synced_height, Some(85_304_913));
     assert!(sink.is_empty());
 }
@@ -458,7 +463,7 @@ async fn dropping_an_address_from_the_watch_set_stops_following_its_sends() {
     harness.adapter.set_watch_set(&[]).await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 0, "a dropped address leaves nothing to follow");
     let progress = pass(&harness, &FakeEventSink::new()).await;
-    assert!(progress.is_complete());
+    assert!(progress.is_history_complete);
 }
 
 const TOKEN_TXID: &str = "abe1ec9aee76590c0d69681c7ac9f4f97c95d9516271244dd3d979b44c80a09d";

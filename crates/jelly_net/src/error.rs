@@ -40,7 +40,13 @@ pub enum NetError {
     #[error("{}: no endpoint was ready for {operation}", chain.display_name())]
     NoneReady { chain: ChainId, operation: &'static str },
     #[error("{}: no endpoint answered for {operation}", chain.display_name())]
-    AllFailed { chain: ChainId, operation: &'static str, attempts: Vec<EndpointAttempt> },
+    AllFailed {
+        chain: ChainId,
+        operation: &'static str,
+        attempts: Vec<EndpointAttempt>,
+        /// False when no endpoint can have read the request.
+        has_sent: bool,
+    },
     #[error("invalid endpoint url: {reason}")]
     InvalidUrl { reason: UrlRejection },
     #[error("the endpoint defaults for {} are unreadable: {detail}", chain.display_name())]
@@ -221,7 +227,7 @@ pub(crate) async fn within<T>(
 impl From<NetError> for ChainError {
     fn from(error: NetError) -> Self {
         match error {
-            NetError::AllFailed { chain, operation, attempts } => {
+            NetError::AllFailed { chain, operation, attempts, .. } => {
                 Self::endpoints_down(chain, operation, attempts)
             }
             NetError::NoEndpoints { chain } => {

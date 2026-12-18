@@ -43,6 +43,29 @@ pub(crate) fn of_receipt(
     record.build()
 }
 
+/// The other half of a payment between the wallet's own addresses. A network that lists no
+/// native transfers would otherwise show the recipient's only as a balance change.
+pub(crate) fn of_own_income(
+    tracked: &Tracked,
+    address_id: i64,
+    receipt: &Receipt,
+    unix_secs: Option<i64>,
+    tip: u64,
+) -> TxRecord {
+    let mut record = TxRecord::builder(
+        tracked.asset,
+        address_id,
+        TxId::new(tracked.asset.chain(), receipt.transaction_hash.to_string()),
+        TxDirection::Incoming,
+        tracked.amount,
+    )
+    .counterparty(tracked.from.to_string());
+    if let Some(landing) = receipt.landing() {
+        record = record.confirmed_at(landing.height, unix_secs, tip);
+    }
+    record.build()
+}
+
 /// The zero fee is written out, because a stored row keeps its old fee when a record
 /// names none.
 pub(crate) fn of_replaced(tracked: &Tracked, address_id: i64, txid: B256) -> TxRecord {
@@ -63,6 +86,8 @@ fn sent_direction(tracked: &Tracked) -> TxDirection {
     if tracked.to == tracked.from { TxDirection::SelfTransfer } else { TxDirection::Outgoing }
 }
 
+/// The unknown outcome marks it as a placeholder, which the store drops once a transaction
+/// names it.
 pub(crate) fn of_balance_delta(
     entry: &Watched,
     asset: AssetId,
@@ -75,7 +100,7 @@ pub(crate) fn of_balance_delta(
     TxRecord::builder(
         asset,
         entry.address_id,
-        TxId::new(asset.chain(), format!("delta:{}:{tip}", entry.owner)),
+        placeholder_txid(asset, entry.owner, tip),
         direction,
         Amount::from_base_units(delta),
     )
@@ -83,6 +108,10 @@ pub(crate) fn of_balance_delta(
     .outcome(TxOutcome::Unknown)
     .confirmed_at(tip, None, tip)
     .build()
+}
+
+pub(crate) fn placeholder_txid(asset: AssetId, owner: Address, tip: u64) -> TxId {
+    TxId::new(asset.chain(), format!("delta:{owner}:{tip}"))
 }
 
 /// The store keeps one row per address, asset and txid, so every transfer in a

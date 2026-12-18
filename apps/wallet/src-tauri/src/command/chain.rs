@@ -24,6 +24,18 @@ pub(crate) async fn list_enabled_chains(
     with_engine(&state, async move |engine| engine.list_enabled_chains().await).await
 }
 
+/// The chains whose history isn't all read yet.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn list_loading_chains(
+    state: State<'_, AppState>,
+) -> Result<Vec<ChainId>, IpcError> {
+    with_engine(&state, async move |engine| {
+        Ok(engine.loading_chains().borrow().iter().copied().collect())
+    })
+    .await
+}
+
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn set_chain_enabled(

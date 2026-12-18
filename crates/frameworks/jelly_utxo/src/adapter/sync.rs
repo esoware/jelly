@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use jelly_core::{
-    AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, EventSink, TxConfirmation,
-    WalletEvent,
+    AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline, EventSink,
+    TxConfirmation, WalletEvent,
 };
 
 use crate::adapter::UtxoAdapter;
@@ -12,56 +12,117 @@ use crate::adapter::watched::Watched;
 use crate::cursor::SyncCursor;
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
-use crate::pass::{AddressPass, PendingTx, WatchedScript};
+use crate::pass::{self, AddressPass, Fetched, PendingTx, Round, WatchedScript};
 use crate::utxo::Utxo;
 
 const TARGET: &str = "jelly::utxo::sync";
 
+/// The history one round decodes before it saves. A first sync of a busy address takes many.
+const ROUND_TXS: usize = 400;
+
+/// Small enough that a slow server answers inside the pool's per-attempt timeout.
+const TX_CHUNK: usize = 100;
+const HEADER_CHUNK: usize = 200;
+
 impl UtxoAdapter {
     /// Never advances a cursor past records that haven't been emitted.
+    ///
+    /// Each round saves what it decoded, so a pass that runs out of time, or a restart, goes on
+    /// from there. `None` is a pass whose time ran out before it fetched or decoded anything.
     pub(super) async fn run_pass(
         &self,
         watched: &[Watched],
-        pending: &BTreeMap<i64, Arc<[PendingTx]>>,
+        mut pending: BTreeMap<i64, Arc<[PendingTx]>>,
+        fetched: &mut Fetched,
+        deadline: Deadline,
         events: &dyn EventSink,
-    ) -> Result<ChainSyncProgress, UtxoError> {
+    ) -> Result<Option<ChainSyncProgress>, UtxoError> {
         let params = &self.params;
         let mut stored = self.load_cursors(watched).await?;
-        let scripts: Vec<WatchedScript<'_>> = watched
+        let mut scripts: Vec<WatchedScript<'_>> = watched
             .iter()
             .map(|entry| WatchedScript {
                 address_id: entry.address_id,
                 script: &entry.script,
                 cursor: stored.remove(&entry.address_id),
-                pending: pending.get(&entry.address_id).map_or(&[], |decoded| &**decoded),
+                pending: pending.remove(&entry.address_id).unwrap_or_default(),
             })
             .collect();
-
-        let served = self.client.pass(params, &scripts, events).await?;
-        let progress = served.progress(params);
-        let live = served.live_outpoints();
-        let mut state = ChainState::at_tip(served.tip_height);
-
-        for pass in served.addresses {
-            for refused in &pass.refused {
-                tracing::warn!(
-                    target: TARGET,
-                    chain = params.chain.as_str(),
-                    address_id = pass.address_id,
-                    detail = %refused,
-                    "an unspent entry the server listed was dropped"
-                );
+        let snapshot = self.client.snapshot(&scripts).await?;
+        let is_late = deadline.is_expired(self.clock.as_ref());
+        loop {
+            let round = snapshot.next_round(&scripts, ROUND_TXS);
+            if !self.fetch_round(&round, fetched, deadline).await? {
+                let tip = u64::from(snapshot.tip_height);
+                return Ok((!is_late).then(|| ChainSyncProgress::at_tip(params.chain, tip, false)));
             }
-            publish(params, events, &pass).await;
-            if !pass.is_unchanged {
-                self.store_cursor(pass.address_id, &pass.cursor).await?;
+            let outcome = pass::reconcile(params, &scripts, &snapshot, &round, fetched, events);
+            fetched.keep_later(&round);
+
+            let progress = outcome.progress(params);
+            let live = outcome.live_outpoints();
+            let mut state = ChainState::at_tip(outcome.tip_height);
+            let read = outcome.addresses.into_iter().zip(&snapshot.histories);
+            for (entry, (pass, history)) in scripts.iter_mut().zip(read) {
+                for refused in &pass.refused {
+                    tracing::warn!(
+                        target: TARGET,
+                        chain = params.chain.as_str(),
+                        address_id = pass.address_id,
+                        detail = %refused,
+                        "an unspent entry the server listed was dropped"
+                    );
+                }
+                publish(params, events, &pass).await;
+                if !pass.is_unchanged && entry.cursor.as_ref() != Some(&pass.cursor) {
+                    self.store_cursor(pass.address_id, &pass.cursor).await?;
+                }
+                let kept: Arc<[PendingTx]> = pass.pending.into();
+                state.record(pass.address_id, pass.coins, history, Arc::clone(&kept));
+                entry.cursor = Some(pass.cursor);
+                entry.pending = kept;
             }
-            state.record(pass.address_id, pass.coins, &pass.history, pass.pending);
+            self.claims.retain_live(&live);
+            *self.state.write() = state;
+            if progress.is_history_complete || deadline.is_expired(self.clock.as_ref()) {
+                return Ok(Some(progress));
+            }
         }
+    }
 
-        self.claims.retain_live(&live);
-        *self.state.write() = state;
-        Ok(progress)
+    /// False when time ran out first. What it did fetch stays in `fetched`.
+    async fn fetch_round(
+        &self,
+        round: &Round,
+        fetched: &mut Fetched,
+        deadline: Deadline,
+    ) -> Result<bool, UtxoError> {
+        for chunk in fetched.missing(round).chunks(TX_CHUNK) {
+            if deadline.is_expired(self.clock.as_ref()) {
+                return Ok(false);
+            }
+            fetched.add(self.client.txs(chunk).await?);
+        }
+        for chunk in fetched.missing_parents(round).chunks(TX_CHUNK) {
+            if deadline.is_expired(self.clock.as_ref()) {
+                return Ok(false);
+            }
+            fetched.add(self.client.txs(chunk).await?);
+        }
+        let missing: Vec<u32> = round
+            .heights
+            .iter()
+            .filter(|height| !fetched.headers.contains_key(*height))
+            .copied()
+            .collect();
+        for chunk in missing.chunks(HEADER_CHUNK) {
+            if deadline.is_expired(self.clock.as_ref()) {
+                return Ok(false);
+            }
+            let headers = self.client.headers(chunk).await?;
+            fetched.headers.extend(chunk.iter().copied().zip(headers));
+        }
+        Ok(true)
     }
 
     /// A cursor that doesn't decode is [`UtxoError::UnreadableState`], not a missing one,

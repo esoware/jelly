@@ -404,6 +404,116 @@ async fn a_send_retired_before_the_balance_shows_it_is_not_recorded_again_as_a_d
     );
 }
 
+fn own_sheets(signer: u128, peer: u128) -> Answer {
+    Answer::ok(&aggregate(&[sheet(signer), sheet(peer)].concat()))
+}
+
+async fn paid_to_own_address() -> (Harness, String) {
+    let harness = Harness::sent().await;
+    let txid = harness.stored_txids().await.remove(0);
+    let own = [watched(7, ChainId::Ethereum, SIGNER), watched(8, ChainId::Ethereum, PEER)];
+    harness.watch(&own).await.expect("the pass succeeds");
+    harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
+    harness.node.always(Method::GetLogs, Answer::ok("[]"));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
+    harness.node.always(Method::Call, own_sheets(5 * ETH, ETH));
+    harness.sync().await.expect("the pass succeeds");
+    harness.drain();
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, TIP)));
+    (harness, txid)
+}
+
+#[tokio::test]
+async fn a_payment_between_own_addresses_is_recorded_at_both_and_never_as_a_delta() {
+    const FEE_WEI: u128 = 21_000 * 20 * GWEI;
+    let (harness, txid) = paid_to_own_address().await;
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::Call, own_sheets(4 * ETH - FEE_WEI, 2 * ETH));
+    harness.sync().await.expect("the pass succeeds");
+    harness.sync().await.expect("the pass succeeds");
+
+    let records = harness.records();
+    assert!(records.iter().all(|record| record.txid.value() == txid), "{records:?}");
+    let income = records.iter().find(|record| record.address_id == 8).expect("the recipient's row");
+    assert_eq!(income.direction, TxDirection::Incoming);
+    assert_eq!(income.amount.base_units(), ETH);
+    assert_eq!(income.counterparty.as_deref(), Some(SIGNER));
+    assert!(income.fee.is_none() && income.timestamp.is_some(), "{income:?}");
+}
+
+#[tokio::test]
+async fn a_strangers_payment_beside_an_own_one_is_a_delta_of_only_its_part() {
+    const FEE_WEI: u128 = 21_000 * 20 * GWEI;
+    let (harness, _) = paid_to_own_address().await;
+    // The node that gives the balances lags the one that gave the receipt.
+    harness.sync().await.unwrap();
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::Call, own_sheets(4 * ETH - FEE_WEI, 5 * ETH));
+    harness.sync().await.unwrap();
+
+    let deltas: Vec<_> = harness
+        .records()
+        .into_iter()
+        .filter(|record| record.detection == TxDetection::BalanceDelta)
+        .map(|record| (record.address_id, record.amount.base_units()))
+        .collect();
+    assert_eq!(deltas, [(8, 3 * ETH)]);
+}
+
+/// A block can land between the tip read and the balance read.
+#[tokio::test]
+async fn a_payment_between_own_addresses_names_the_placeholder_its_balance_left_first() {
+    const FEE_WEI: u128 = 21_000 * 20 * GWEI;
+    const MINED_AT: u64 = TIP + 3;
+    let (harness, txid) = paid_to_own_address().await;
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::Call, own_sheets(4 * ETH - FEE_WEI, 2 * ETH));
+    harness.node.on(Method::BlockNumber, Answer::ok(TIP_HEX));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(MINED_AT))));
+    harness.sync().await.unwrap();
+    let deltas = harness.records();
+    assert_eq!(deltas.len(), 1, "{deltas:?}");
+    assert_eq!((deltas[0].address_id, deltas[0].detection), (8, TxDetection::BalanceDelta));
+
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, MINED_AT)));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    let income = records.iter().find(|record| record.address_id == 8).expect("the recipient's row");
+    assert_eq!(income.txid.value(), txid);
+    assert_eq!(income.replaces.as_ref(), Some(&deltas[0].txid), "{income:?}");
+}
+
+#[tokio::test]
+async fn a_payment_between_own_addresses_a_balance_already_showed_is_not_counted_again() {
+    const FEE_WEI: u128 = 21_000 * 20 * GWEI;
+    const MINED_AT: u64 = TIP + 3;
+    for stranger in [ETH, 3 * ETH] {
+        let (harness, txid) = paid_to_own_address().await;
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+        harness.node.always(Method::Call, own_sheets(4 * ETH - FEE_WEI, 2 * ETH));
+        harness.node.on(Method::BlockNumber, Answer::ok(TIP_HEX));
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(MINED_AT))));
+        harness.sync().await.unwrap();
+        let receipt = receipt_for(&txid, MINED_AT);
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt));
+        harness.sync().await.unwrap();
+        harness.drain();
+
+        harness.node.always(Method::Call, own_sheets(4 * ETH - FEE_WEI, 2 * ETH + stranger));
+        harness.sync().await.unwrap();
+        let deltas: Vec<_> = harness
+            .records()
+            .into_iter()
+            .filter(|record| record.detection == TxDetection::BalanceDelta)
+            .map(|record| (record.address_id, record.amount.base_units()))
+            .collect();
+        assert_eq!(deltas, [(8, stranger)], "a stranger's {stranger} wei");
+    }
+}
+
 #[tokio::test]
 async fn a_token_balance_wider_than_128_bits_is_left_unknown_and_the_pass_goes_on() {
     const SENTINEL: u128 = 0x00ab_cdef_0123_4567_89ab_cdef;
@@ -848,6 +958,42 @@ async fn an_unreadable_scan_cursor_blocks_every_operation_and_is_never_overwritt
 }
 
 #[tokio::test]
+async fn a_log_walk_far_behind_the_tip_has_history_left_to_read() {
+    static SHORT_HISTORY: EvmParams =
+        EvmParams { log_window_blocks: 100, backfill_floor: TIP - 99, ..*ETHEREUM };
+    let mut setup = Setup::on(&SHORT_HISTORY).one_window();
+    setup.config.min_log_window_blocks = 100;
+    let harness = Harness::new(setup);
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(0));
+    assert!(harness.sync().await.unwrap().is_history_complete);
+
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 350))));
+    let passes = [
+        harness.sync().await.unwrap().is_history_complete,
+        harness.sync().await.unwrap().is_history_complete,
+        harness.sync().await.unwrap().is_history_complete,
+    ];
+    assert_eq!(passes, [false, false, true], "each pass reads one window of 100 blocks");
+}
+
+#[tokio::test]
+async fn an_address_watched_before_its_first_use_has_no_older_history_to_wait_for() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(0));
+    assert!(harness.sync().await.unwrap().is_history_complete);
+
+    harness.node.quiet(&sheet(ETH));
+    assert!(harness.sync().await.unwrap().is_history_complete, "only new activity was added");
+
+    let used = Harness::new(Setup::default().one_window());
+    used.watch_owner().await.unwrap();
+    used.node.quiet(&sheet(ETH));
+    assert!(!used.sync().await.unwrap().is_history_complete);
+}
+
+#[tokio::test]
 async fn a_backfill_walks_down_over_successive_passes() {
     static SHORT_HISTORY: EvmParams =
         EvmParams { log_window_blocks: 100, backfill_floor: TIP - 300, ..*ETHEREUM };
@@ -856,7 +1002,7 @@ async fn a_backfill_walks_down_over_successive_passes() {
     setup.config.max_backfill_windows = 1;
     let harness = Harness::new(setup);
     harness.watch_owner().await.unwrap();
-    harness.node.quiet(&sheet(0));
+    harness.node.quiet(&sheet(ETH));
     let lowest_from_block = || {
         let windows = harness.node.calls_to(Method::GetLogs);
         harness.node.forget_calls();
@@ -872,10 +1018,12 @@ async fn a_backfill_walks_down_over_successive_passes() {
 
     let mut reached = u64::MAX;
     while reached > SHORT_HISTORY.backfill_floor {
-        harness.sync().await.unwrap();
+        let progress = harness.sync().await.unwrap();
+        assert_eq!(progress.synced_height, Some(TIP), "the newest blocks come first");
         let lowest = lowest_from_block().expect("a pass short of the floor sends a window");
         assert!(lowest < reached, "the backfill moved");
         reached = lowest;
+        assert_eq!(progress.is_history_complete, reached == SHORT_HISTORY.backfill_floor);
     }
     assert_eq!(reached, SHORT_HISTORY.backfill_floor, "the walk reached the floor");
     harness.sync().await.unwrap();

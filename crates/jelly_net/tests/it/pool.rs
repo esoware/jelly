@@ -307,21 +307,18 @@ async fn an_empty_pool_reports_no_endpoints() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_broadcast_tries_exactly_one_endpoint() {
+async fn a_broadcast_passes_over_an_endpoint_it_never_reached() {
     let harness = harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
     harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
 
-    let error = harness
+    let sent = harness
         .pool
         .broadcast_once("broadcast", rotate, async |connection| Ok(connection.url.clone()))
         .await
-        .expect_err("the one endpoint tried refused the dial");
+        .expect("the second endpoint takes it");
 
-    let NetError::AllFailed { attempts, .. } = &error else {
-        panic!("expected one attempt, got {error}");
-    };
-    assert_eq!(attempts.len(), 1);
-    assert_eq!(harness.connector.connects.lock().len(), 1);
+    assert_eq!(sent, ENDPOINT_B);
+    assert_eq!(harness.connector.connects.lock().len(), 2);
 }
 
 const ONE_AT_A_TIME: PacerPolicy = PacerPolicy {
@@ -408,6 +405,77 @@ async fn a_broadcast_waits_for_a_paced_endpoint_but_never_sends_twice() {
     let error = sent.expect_err("the one attempt failed");
     assert!(matches!(error, NetError::AllFailed { .. }), "{error}");
     assert_eq!(sends.load(Ordering::SeqCst), 1);
+}
+
+async fn broadcast_after(
+    failure: fn(EndpointLabel) -> NetError,
+) -> (Result<String, NetError>, u32) {
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
+    let sends = AtomicU32::new(0);
+    let sent = harness
+        .pool
+        .broadcast_once("broadcast", rotate, async |connection| {
+            sends.fetch_add(1, Ordering::SeqCst);
+            if connection.url == ENDPOINT_A {
+                Err(failure(EndpointLabel::new("https", "a.example", None)))
+            } else {
+                Ok(connection.url.clone())
+            }
+        })
+        .await;
+    (sent, sends.load(Ordering::SeqCst))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broadcast_an_endpoint_turned_away_unread_goes_to_the_next() {
+    let (sent, sends) =
+        broadcast_after(|endpoint| NetError::RateLimited { endpoint, retry_after: None }).await;
+    assert_eq!(sent.expect("the second endpoint takes it"), ENDPOINT_B);
+    assert_eq!(sends, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broadcast_whose_fate_is_unknown_is_never_repeated() {
+    for failure in
+        [(|endpoint| NetError::Timeout { endpoint, elapsed_millis: 1 }) as fn(_) -> _, |endpoint| {
+            NetError::Status { endpoint, status: 502 }
+        }]
+    {
+        let (sent, sends) = broadcast_after(failure).await;
+        assert!(matches!(sent, Err(NetError::AllFailed { .. })), "{sent:?}");
+        assert_eq!(sends, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broadcast_goes_on_past_an_endpoint_it_never_reached() {
+    for is_dial_silent in [true, false] {
+        let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
+        let connector = &harness.connector;
+        let silent = if is_dial_silent {
+            &connector.silent_connect_urls
+        } else {
+            &connector.silent_identity_urls
+        };
+        silent.lock().push(ENDPOINT_A.to_owned());
+        let sent = harness
+            .pool
+            .broadcast_once("broadcast", rotate, async |connection| Ok(connection.url.clone()))
+            .await;
+        assert_eq!(sent.expect("the second endpoint takes it"), ENDPOINT_B);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broadcast_no_endpoint_read_says_so() {
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
+    harness.connector.refused_urls.lock().extend([ENDPOINT_A.to_owned(), ENDPOINT_B.to_owned()]);
+    let error = harness.pool.broadcast_once("broadcast", rotate, echo).await.unwrap_err();
+    assert!(matches!(error, NetError::AllFailed { has_sent: false, .. }), "{error}");
+
+    let (sent, _) =
+        broadcast_after(|endpoint| NetError::Timeout { endpoint, elapsed_millis: 1 }).await;
+    assert!(matches!(sent, Err(NetError::AllFailed { has_sent: true, .. })), "{sent:?}");
 }
 
 #[tokio::test(start_paused = true)]

@@ -8,6 +8,7 @@ use jelly_store::{
     ChainStatePatch, Store, StoreError, SyncBatch, TX_PAGE_SIZE, TxFilter, TxGroup, TxGroupFilter,
     TxRow, TxWrite,
 };
+use rusqlite::Connection;
 
 use crate::common::{self, record};
 
@@ -272,6 +273,189 @@ async fn a_balance_delta_cannot_downgrade_a_decoded_self_transfer() {
     assert_eq!(row.fee, Some(Amount::from_base_units(5_000)));
     assert_eq!(row.height, Some(102));
     assert_eq!(row.timestamp_unix_secs, Some(1_700_000_000));
+}
+
+fn placeholder(address_id: i64, direction: TxDirection, eth: u128, tip: u64) -> TxRecord {
+    TxRecord::builder(
+        AssetId::Native(ChainId::Ethereum),
+        address_id,
+        TxId::new(ChainId::Ethereum, format!("delta:{direction}:{eth}:{tip}")),
+        direction,
+        Amount::from_base_units(eth * ETH),
+    )
+    .detection(TxDetection::BalanceDelta)
+    .outcome(TxOutcome::Unknown)
+    .confirmed_at(tip, None, tip)
+    .build()
+}
+
+fn transfer(
+    address_id: i64,
+    txid: &str,
+    direction: TxDirection,
+    wei: u128,
+    height: u64,
+) -> TxRecord {
+    TxRecord::builder(
+        AssetId::Native(ChainId::Ethereum),
+        address_id,
+        TxId::new(ChainId::Ethereum, txid),
+        direction,
+        Amount::from_base_units(wei),
+    )
+    .confirmed_at(height, Some(1_700_000_000), height)
+    .build()
+}
+
+const ETH: u128 = 1_000_000_000_000_000_000;
+
+#[tokio::test]
+async fn a_transaction_drops_only_the_placeholder_it_names() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "placeholders").await;
+    let owner = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xowner").await;
+    let other = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xother").await;
+    let mut undecoded = transfer(owner.id, "undecoded", TxDirection::Incoming, ETH, 104);
+    undecoded.detection = TxDetection::BalanceDelta;
+    write(
+        &harness.store,
+        vec![
+            placeholder(owner.id, TxDirection::Incoming, 1, 105),
+            placeholder(owner.id, TxDirection::Incoming, 1, 130),
+            placeholder(other.id, TxDirection::Incoming, 1, 105),
+            undecoded,
+        ],
+    )
+    .await
+    .unwrap();
+
+    let mut payment = transfer(owner.id, "payment", TxDirection::Incoming, ETH, 100);
+    payment.replaces = Some(TxId::new(ChainId::Ethereum, "delta:incoming:1:105"));
+    let mut send = transfer(owner.id, "send", TxDirection::Outgoing, ETH, 101);
+    send.replaces = Some(TxId::new(ChainId::Ethereum, "undecoded"));
+    for _ in 0..2 {
+        write(&harness.store, vec![payment.clone(), send.clone()]).await.unwrap();
+        let mut kept = txids(&harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows);
+        kept.sort();
+        assert_eq!(
+            kept,
+            ["delta:incoming:1:105", "delta:incoming:1:130", "payment", "send", "undecoded"],
+            "a record drops the placeholder it names on its own address, and never a transaction"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_drops_the_placeholders_stored_beside_their_transactions() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "placeholders").await;
+    let owner = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xowner").await;
+    let mut send = transfer(owner.id, "send", TxDirection::Outgoing, ETH - 21_000, 101);
+    send.fee = Some(Amount::from_base_units(21_000));
+    let payment = transfer(owner.id, "payment", TxDirection::Incoming, ETH, 100);
+    write(&harness.store, vec![payment, send]).await.unwrap();
+    harness.clock.advance(Duration::from_secs(5));
+    write(
+        &harness.store,
+        vec![
+            placeholder(owner.id, TxDirection::Incoming, 1, 102),
+            placeholder(owner.id, TxDirection::Incoming, 1, 103),
+            placeholder(owner.id, TxDirection::Outgoing, 1, 102),
+        ],
+    )
+    .await
+    .unwrap();
+    write(&harness.store, vec![transfer(owner.id, "later", TxDirection::Incoming, 2 * ETH, 200)])
+        .await
+        .unwrap();
+    harness.clock.advance(Duration::from_secs(600));
+    write(&harness.store, vec![placeholder(owner.id, TxDirection::Incoming, 2, 260)])
+        .await
+        .unwrap();
+
+    let closed = harness.close().await;
+    let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
+    connection.pragma_update(None, "user_version", 2).unwrap();
+    drop(connection);
+    let reopened = closed.open().await;
+    let mut kept = txids(&reopened.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows);
+    kept.sort();
+    assert_eq!(
+        kept,
+        ["delta:incoming:1:103", "delta:incoming:2:260", "later", "payment", "send"],
+        "each transaction takes the one placeholder recorded beside it, and a later change \
+         keeps its own"
+    );
+}
+
+#[tokio::test]
+async fn an_upgrade_leaves_a_bitcoin_family_fee_on_one_row_and_clears_the_zcash_fees() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "fees").await;
+    let [first, second, change] = ["bc1qfirst", "bc1qsecond", "bc1qchange"];
+    let mut bitcoin = Vec::new();
+    for address in [first, second, change] {
+        bitcoin
+            .push(common::address(&harness.store, wallet.id, ChainId::Bitcoin, address).await.id);
+    }
+    let zcash = common::address(&harness.store, wallet.id, ChainId::Zcash, "t1fees").await;
+    let ton = common::address(&harness.store, wallet.id, ChainId::Ton, "UQfees").await;
+    let fee = Amount::from_base_units(7);
+    let row =
+        |chain: ChainId, address_id: i64, txid: &str, direction: TxDirection, amount: u128| {
+            TxRecord::builder(
+                AssetId::Native(chain),
+                address_id,
+                TxId::new(chain, txid),
+                direction,
+                Amount::from_base_units(amount),
+            )
+            .fee(fee)
+            .build()
+        };
+    let mut failed = row(ChainId::Zcash, zcash.id, "failed", TxDirection::Outgoing, 0);
+    failed.outcome = TxOutcome::Failed;
+    failed.fee = Some(Amount::ZERO);
+    let rows = vec![
+        row(ChainId::Bitcoin, bitcoin[0], "received", TxDirection::Incoming, 1_000),
+        row(ChainId::Bitcoin, bitcoin[0], "sent", TxDirection::Outgoing, 1_000),
+        row(ChainId::Bitcoin, bitcoin[2], "sent", TxDirection::Incoming, 500),
+        row(ChainId::Bitcoin, bitcoin[0], "pooled", TxDirection::Outgoing, 3_000),
+        row(ChainId::Bitcoin, bitcoin[1], "pooled", TxDirection::Outgoing, 5_000),
+        row(ChainId::Bitcoin, bitcoin[2], "pooled", TxDirection::Incoming, 500),
+        row(ChainId::Zcash, zcash.id, "zcash", TxDirection::Outgoing, 1_000),
+        failed,
+        row(ChainId::Ton, ton.id, "ton", TxDirection::Incoming, 1_000),
+    ];
+    write(&harness.store, rows).await.unwrap();
+
+    let closed = harness.close().await;
+    let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
+    connection.pragma_update(None, "user_version", 2).unwrap();
+    drop(connection);
+    let reopened = closed.open().await;
+    let rows = reopened.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+    let mut fees: Vec<(&str, i64, Option<u128>)> = rows
+        .iter()
+        .map(|row| (row.txid.as_str(), row.address_id, row.fee.map(Amount::base_units)))
+        .collect();
+    fees.sort_unstable();
+    assert_eq!(
+        fees,
+        [
+            ("failed", zcash.id, Some(0)),
+            ("pooled", bitcoin[0], None),
+            ("pooled", bitcoin[1], Some(7)),
+            ("pooled", bitcoin[2], None),
+            ("received", bitcoin[0], None),
+            ("sent", bitcoin[0], Some(7)),
+            ("sent", bitcoin[2], None),
+            ("ton", ton.id, Some(7)),
+            ("zcash", zcash.id, None),
+        ],
+        "one Bitcoin row keeps each fee, a TON wallet pays to take a payment in, and Zcash \
+         reads its fees again"
+    );
 }
 
 #[tokio::test]

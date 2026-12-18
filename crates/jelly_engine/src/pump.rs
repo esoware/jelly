@@ -7,7 +7,7 @@ use jelly_core::{
     CursorScope, ScanAdvance, ScanStream, TxConfirmation, TxId, TxRecord, WalletEvent,
 };
 use jelly_store::{SyncBatch, TxWrite};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
@@ -119,6 +119,7 @@ struct Flush {
     lossless: Vec<WalletEvent>,
     scans: Scans,
     secrets: SecretScans,
+    waiters: Vec<oneshot::Sender<()>>,
 }
 
 impl Flush {
@@ -154,6 +155,10 @@ impl Flush {
             Inbound::SecretAdvance { wallet_id, advance, .. } => {
                 let secret = SecretCursor { wallet_id, cursor: advance.cursor };
                 self.secrets.insert((advance.scope, advance.stream), secret);
+                return;
+            }
+            Inbound::Settle(waiter) => {
+                self.waiters.push(waiter);
                 return;
             }
             Inbound::Event(event) => event,
@@ -337,6 +342,7 @@ pub(crate) async fn run(
     let attempts = config.write_attempts.get();
     let mut buffer: Vec<Inbound> = Vec::with_capacity(capacity);
     let mut carry = Carry::default();
+    let mut waiters: Vec<oneshot::Sender<()>> = Vec::new();
     let mut failures: u32 = 0;
     loop {
         if carry.is_empty() {
@@ -348,11 +354,24 @@ pub(crate) async fn run(
             if received == 0 {
                 break;
             }
-            // The window still flushes on cancellation, and the next iteration ends the task.
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => {}
-                () = sleep(config.event_flush) => {}
+            // A settle has a read waiting on it, so it ends the window early. The window still
+            // flushes on cancellation, and the next iteration ends the task.
+            let window = sleep(config.event_flush);
+            tokio::pin!(window);
+            let mut checked = 0;
+            while !buffer[checked..].iter().any(|item| matches!(item, Inbound::Settle(_))) {
+                checked = buffer.len();
+                let room = capacity.saturating_sub(checked);
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    () = &mut window => break,
+                    received = receiver.recv_many(&mut buffer, room), if room > 0 => {
+                        if received == 0 {
+                            break;
+                        }
+                    }
+                }
             }
         } else {
             // Pace the retry so an unusable database isn't hammered.
@@ -386,6 +405,7 @@ pub(crate) async fn run(
             }
             flush.absorb(item);
         }
+        waiters.append(&mut flush.waiters);
         carry = flush.apply(&inner, capacity).await;
 
         if carry.is_empty() {
@@ -395,6 +415,11 @@ pub(crate) async fn run(
             if failures >= attempts {
                 take(&mut carry).abandon(&inner, failures).await;
                 failures = 0;
+            }
+        }
+        if failures == 0 {
+            for waiter in take(&mut waiters) {
+                let _ = waiter.send(());
             }
         }
     }
@@ -657,7 +682,7 @@ mod tests {
     }
 
     fn progress_at(tip: u64) -> ChainSyncProgress {
-        ChainSyncProgress { chain: ChainId::Bitcoin, synced_height: None, tip_height: Some(tip) }
+        ChainSyncProgress::at_tip(ChainId::Bitcoin, tip, false)
     }
 
     async fn attempted(

@@ -41,6 +41,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     primary_transport: Transport::ElectrumSsl,
     can_bump_fee: true,
     can_cancel: false,
+    can_track_sends: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
@@ -102,6 +103,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // take the user's own bump.
     replacement: Replacement::ByDefault,
     bump_method: Some(BumpMethod::Replace),
+    has_height_locktime: true,
     sighash_fork_id: None,
     has_cash_tokens: false,
     has_slp_tokens: false,

@@ -9,19 +9,19 @@ mod sends;
 use std::collections::{BTreeMap, HashMap};
 
 use jelly_core::{
-    ChainId, ChainSyncProgress, Clock, CursorBytes, CursorScope, CursorStore, Deadline, EventSink,
-    ScanStream, WalletEvent,
+    ChainSyncProgress, Clock, CursorBytes, CursorScope, CursorStore, Deadline, EventSink,
+    ScanStream, TxRecord, WalletEvent,
 };
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
-use self::balances::{Explained, judge_balances, read_sheets};
+use self::balances::{Expected, Explained, expect_credits, judge_balances, read_sheets};
 use self::indexed::{Indexing, indexed_history};
 use self::logs::log_history;
-use self::sends::poll_sends;
+use self::sends::{Polled, poll_sends};
 use crate::client::EvmClient;
 use crate::config::EvmConfig;
-use crate::cursor::{ScanCursor, WindowSize};
+use crate::cursor::{Placeholder, ScanCursor, WindowSize};
 use crate::error::EvmError;
 use crate::history::HistoryApi;
 use crate::ledger::Ledger;
@@ -62,9 +62,10 @@ pub(crate) struct Carried {
     /// the adapter is rebuilt.
     is_history_unserved: bool,
     indexing_by_address: HashMap<i64, Indexing>,
-    /// The tip at which each address's unstored balance delta was first recorded, so a
-    /// retried judgment keeps the txid the failed pass gave it.
+    /// The height each address's unstored balance delta was first recorded at, so a retried
+    /// judgment keeps the txid the failed pass gave it.
     deltas: HashMap<i64, u64>,
+    expected: HashMap<i64, Expected>,
 }
 
 impl Carried {
@@ -74,6 +75,7 @@ impl Carried {
             is_history_unserved: false,
             indexing_by_address: HashMap::new(),
             deltas: HashMap::new(),
+            expected: HashMap::new(),
         }
     }
 }
@@ -90,15 +92,24 @@ pub(crate) async fn run(
 ) -> Result<ChainSyncProgress, EvmError> {
     let chain = inputs.params.chain;
     if watched.is_empty() {
-        return Ok(ChainSyncProgress { chain, synced_height: None, tip_height: None });
+        return Ok(ChainSyncProgress {
+            chain,
+            synced_height: None,
+            tip_height: None,
+            is_history_complete: true,
+        });
     }
 
     let tip = inputs.client.block_number().await?;
     let ids: Vec<i64> = watched.iter().map(|entry| entry.address_id).collect();
     let mut cursors = load_cursors(inputs.cursors, &ids).await?;
     let stored = cursors.clone();
-    let spends = poll_sends(inputs, watched, tip, &mut cursors).await?;
-    let sheets = read_sheets(inputs, watched).await?;
+    let Polled { spends, credits } = poll_sends(inputs, watched, tip, &mut cursors).await?;
+    expect_credits(&mut carried.expected, &credits, inputs.clock);
+    let (sheets, sheets_height) = read_sheets(inputs, watched).await?;
+    for (entry, _) in watched.iter().zip(&sheets).filter(|(_, sheet)| sheet.is_unused()) {
+        cursors.entry(entry.address_id).or_default().has_been_unused = true;
+    }
 
     let mut explanations = BTreeMap::new();
     let mut is_indexed = false;
@@ -128,10 +139,33 @@ pub(crate) async fn run(
     }
 
     let native = inputs.params.native();
-    for change in judge_balances(inputs, watched, &sheets, &mut cursors, &spends, &explanations) {
-        let at = *carried.deltas.entry(change.entry.address_id).or_insert(tip);
+    let changes = judge_balances(
+        inputs,
+        watched,
+        &sheets,
+        &mut cursors,
+        &spends,
+        &mut carried.expected,
+        &explanations,
+    );
+    for cursor in cursors.values_mut() {
+        if cursor.native_balance.is_some() && cursor.native_since.is_none() {
+            cursor.native_since = Some(tip);
+        }
+    }
+    // A claim needs `from < height <= at`, so `at` is an upper bound on the sheets' block and
+    // `native_since` above stays the lower bound `tip`.
+    let judged_at = sheets_height.max(tip);
+    for change in changes {
+        let at = *carried.deltas.entry(change.entry.address_id).or_insert(judged_at);
         let record =
             record::of_balance_delta(&change.entry, native, change.previous, change.current, at);
+        cursors.entry(change.entry.address_id).or_default().remember(Placeholder {
+            from: change.since,
+            at,
+            is_incoming: change.current > change.previous,
+            wei: change.current.abs_diff(change.previous),
+        });
         inputs.events.emit(WalletEvent::TxDetected(record)).await;
     }
     store_cursors(inputs, &stored, &cursors).await?;
@@ -143,28 +177,44 @@ pub(crate) async fn run(
             .is_some_and(|cursor| stored.get(address_id).map(judgment) == Some(judgment(cursor)))
     });
 
-    Ok(progress(chain, watched, &cursors, tip))
+    let indexing_by_address = is_indexed.then_some(&carried.indexing_by_address);
+    Ok(progress(inputs.params, watched, &cursors, indexing_by_address, tip))
 }
 
+/// An indexed cursor can trail the tip for a long time, because a quiet address is seldom reread.
+/// A log walk that trails by more than a window is still catching up.
 fn progress(
-    chain: ChainId,
+    params: &EvmParams,
     watched: &[Watched],
     cursors: &BTreeMap<i64, ScanCursor>,
+    indexing_by_address: Option<&HashMap<i64, Indexing>>,
     tip: u64,
 ) -> ChainSyncProgress {
     let mut lowest: Option<u64> = None;
     let mut every_address_scanned = true;
+    let mut is_history_complete = true;
     for entry in watched {
-        let cursor = cursors.get(&entry.address_id).copied().unwrap_or_default();
+        let unread = ScanCursor::default();
+        let cursor = cursors.get(&entry.address_id).unwrap_or(&unread);
+        let has_caught_up = if let Some(indexing_by_address) = indexing_by_address {
+            indexing_by_address.get(&entry.address_id).is_some_and(Indexing::has_read_all)
+        } else {
+            cursor
+                .forward_to
+                .is_some_and(|here| tip.saturating_sub(here) <= params.log_window_blocks)
+        };
+        is_history_complete &= has_caught_up
+            && (cursor.has_been_unused || cursor.is_backfill_complete(params.backfill_floor));
         match cursor.forward_to {
             Some(here) => lowest = Some(lowest.map_or(here, |low| low.min(here))),
             None => every_address_scanned = false,
         }
     }
     ChainSyncProgress {
-        chain,
+        chain: params.chain,
         synced_height: lowest.filter(|_| every_address_scanned),
         tip_height: Some(tip),
+        is_history_complete,
     }
 }
 
@@ -182,6 +232,19 @@ pub(crate) async fn load_cursors(
                 .ok_or(EvmError::UnreadableState)
         })
         .collect()
+}
+
+/// Writing the record then drops the placeholder it accounts for.
+fn name_placeholder(
+    cursors: &mut BTreeMap<i64, ScanCursor>,
+    watched: &[Watched],
+    record: &mut TxRecord,
+) {
+    if let Some(entry) = watched.iter().find(|entry| entry.address_id == record.address_id)
+        && let Some(cursor) = cursors.get_mut(&entry.address_id)
+    {
+        cursor.claim(entry.owner, record);
+    }
 }
 
 async fn store_cursors(

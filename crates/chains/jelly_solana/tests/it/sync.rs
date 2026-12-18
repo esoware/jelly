@@ -27,7 +27,7 @@ mod balances {
 
         assert_eq!(progress.chain, ChainId::Solana);
         assert_eq!(progress.tip_height, Some(common::SLOT));
-        assert!(progress.is_complete());
+        assert!(progress.is_history_complete);
         assert_eq!(progress.synced_height, Some(common::SLOT));
 
         let balances = harness.balances();
@@ -52,9 +52,9 @@ mod balances {
         harness.sync().await.unwrap();
         assert_eq!(
             harness.node.documents(),
-            vec![2, 2 * ACCOUNTS_PER_OWNER, 2 * ACCOUNTS_PER_OWNER],
+            vec![2, 2 * ACCOUNTS_PER_OWNER, 2 * ACCOUNTS_PER_OWNER + 1],
             "the tip, a balance read for each owner and each of its token accounts, then one \
-             signature page for each"
+             signature page for each and the first block the node keeps"
         );
     }
 
@@ -164,7 +164,7 @@ mod balances {
         let harness = Harness::new();
         harness.node.quiet();
         let progress = harness.sync().await.unwrap();
-        assert!(progress.is_complete());
+        assert!(progress.is_history_complete);
         assert!(harness.drain().is_empty());
         assert_eq!(harness.node.documents(), vec![2]);
     }
@@ -595,7 +595,7 @@ mod walking {
             }
             harness.node.forget_calls();
             harness.drain();
-            if progress.is_complete() {
+            if progress.is_history_complete {
                 break;
             }
         }
@@ -796,9 +796,9 @@ mod walking {
         assert_eq!(harness.node.count(Method::GetTransaction), 3);
         assert_eq!(
             harness.node.documents(),
-            vec![2, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER, 1, 1, 1],
+            vec![2, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER + 1, 1, 1, 1],
             "the tip, the balances, one signature page for the owner and each of its token \
-             accounts, then one request per transaction"
+             accounts with the first block the node keeps, then one request per transaction"
         );
     }
 
@@ -846,12 +846,146 @@ mod walking {
         for _ in 0..20 {
             last = harness.sync().await.unwrap();
             harness.drain();
-            if last.is_complete() {
+            if last.is_history_complete {
                 break;
             }
         }
-        assert!(last.is_complete());
+        assert!(last.is_history_complete);
         assert_eq!(last.synced_height, Some(common::SLOT), "now every history is covered");
+    }
+}
+
+/// Measured on mainnet. The preferred public node keeps under three days of ledger, lists an
+/// older signature as if it never happened, and answers `null` for its transaction.
+mod pruned {
+    use std::time::Duration;
+
+    use super::*;
+
+    async fn pruned(transaction: Answer) -> Harness {
+        pruned_with(paged(), 6, transaction).await
+    }
+
+    async fn pruned_with(config: SolanaConfig, signatures: usize, transaction: Answer) -> Harness {
+        let harness = Harness::with(config);
+        harness.node.quiet();
+        harness.node.seed_signatures(PEER, signatures);
+        harness.node.prune(PEER, transaction);
+        harness.watch(&[watched(9, PEER)]).await.expect("the address is watched");
+        harness
+    }
+
+    #[tokio::test]
+    async fn history_past_the_nodes_ledger_comes_from_an_archive() {
+        let harness = pruned(Answer::raw(TX_NATIVE_TRANSFER)).await;
+        let mut recorded = 0;
+        for _ in 0..10 {
+            let before = harness.node.archive_calls();
+            let progress = harness.sync().await.unwrap();
+            assert!(harness.node.archive_calls() - before <= 6, "one page read, five transactions");
+            recorded += harness.records().len();
+            if progress.is_history_complete {
+                break;
+            }
+        }
+        assert_eq!(recorded, 6);
+
+        let asked = harness.node.archive_calls();
+        harness.sync().await.unwrap();
+        assert_eq!(harness.node.archive_calls(), asked, "a history read through needs no archive");
+        let methods = harness.node.archive_methods();
+        assert!(
+            !methods.contains(&Method::GetFirstAvailableBlock),
+            "an archive keeps slot zero, so no batch asks: {methods:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_archive_lists_each_signature_once_and_no_more_than_a_pass_reads() {
+        let config = SolanaConfig { signature_page_size: 10, ..paged() };
+        let harness = pruned_with(config, 12, Answer::raw(TX_NATIVE_TRANSFER)).await;
+        let mut recorded = 0;
+        for _ in 0..20 {
+            let before = harness.node.archive_listed().len();
+            let progress = harness.sync().await.unwrap();
+            let listed = harness.node.archive_listed().len() - before;
+            assert!(
+                listed <= 5,
+                "a pass reads five archived transactions, and {listed} were listed"
+            );
+            recorded += harness.records().len();
+            if progress.is_history_complete {
+                break;
+            }
+        }
+        assert_eq!(recorded, 12);
+        let expected: Vec<String> = (0..12).map(|index| format!("sig{index:05}")).collect();
+        assert_eq!(harness.node.archive_listed(), expected, "no archive page is read twice");
+    }
+
+    #[tokio::test]
+    async fn an_archive_that_does_not_answer_is_asked_again_later_and_costs_no_balance() {
+        let harness = pruned(Answer::Unreachable).await;
+        for _ in 0..3 {
+            let progress = harness.sync().await.unwrap();
+            assert_eq!(progress.synced_height, None, "older history is still unread");
+            assert_eq!(harness.balances().len(), ACCOUNTS_PER_OWNER);
+        }
+        assert_eq!(harness.node.archive_calls(), 1, "one refusal pauses the asking");
+
+        harness.node.prune(PEER, Answer::raw(TX_NATIVE_TRANSFER));
+        harness.clock.advance(Duration::from_secs(60));
+        harness.sync().await.unwrap();
+        assert!(!harness.records().is_empty(), "the archive is asked again a minute later");
+    }
+
+    #[tokio::test]
+    async fn a_transaction_an_archive_has_not_rooted_yet_is_asked_for_again() {
+        let harness = pruned(Answer::ok(&serde_json::Value::Null)).await;
+        harness.node.land_newest_at_tip(PEER);
+        let progress = harness.sync().await.unwrap();
+        assert!(harness.records().is_empty());
+        assert!(!progress.is_history_complete, "the transaction is still to be read");
+
+        harness.node.archive_answers(Answer::raw(TX_NATIVE_TRANSFER));
+        let mut recorded = 0;
+        for _ in 0..10 {
+            let progress = harness.sync().await.unwrap();
+            recorded += harness.records().len();
+            if progress.is_history_complete {
+                break;
+            }
+        }
+        assert_eq!(recorded, 6, "every transaction, the one first asked for too early included");
+    }
+
+    #[tokio::test]
+    async fn a_listed_transaction_no_node_serves_does_not_hold_back_newer_history() {
+        let harness = Harness::with(paged());
+        harness.node.quiet();
+        harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        harness.node.at(Method::GetTransaction, "sig00001", Answer::ok(&serde_json::Value::Null));
+        harness.watch(&[watched(9, PEER)]).await.unwrap();
+        harness.sync().await.unwrap();
+
+        harness.node.archive_answers(Answer::Unreachable);
+        harness.node.seed_signatures(PEER, 2);
+        harness.sync().await.unwrap();
+        assert_eq!(harness.records().len(), 1, "the newest of the two is served");
+        harness.drain();
+
+        harness.node.prepend_signatures(PEER, 1);
+        let progress = harness.sync().await.unwrap();
+        assert_eq!(harness.records().len(), 1, "a transaction that arrived later");
+        assert_eq!(progress.synced_height, None, "one transaction is still unread");
+        harness.drain();
+
+        harness.node.archive_answers(Answer::raw(TX_NATIVE_TRANSFER));
+        harness.clock.advance(Duration::from_secs(60));
+        let progress = harness.sync().await.unwrap();
+        assert_eq!(harness.node.archive_listed(), ["sig00001"], "only the gap");
+        assert_eq!(harness.records().len(), 1, "the archive had it");
+        assert!(progress.is_history_complete);
     }
 }
 
@@ -898,6 +1032,10 @@ mod budget {
 
         async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
             self.inner.batch(calls).await
+        }
+
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+            self.inner.archive(calls).await
         }
 
         async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
@@ -999,6 +1137,10 @@ mod budget {
                 self.release.notified().await;
             }
             self.inner.batch(calls).await
+        }
+
+        async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+            self.inner.archive(calls).await
         }
 
         async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError> {

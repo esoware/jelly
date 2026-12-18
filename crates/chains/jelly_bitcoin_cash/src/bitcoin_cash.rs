@@ -38,6 +38,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     primary_transport: Transport::ElectrumSsl,
     can_bump_fee: false,
     can_cancel: false,
+    can_track_sends: false,
     can_delete_account: false,
     has_destination_tags: false,
     has_comments: false,
@@ -86,6 +87,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // non-signaling sequence.
     replacement: Replacement::Never,
     bump_method: None,
+    has_height_locktime: false,
     // Fork id zero makes the sighash type 0x41.
     sighash_fork_id: Some(0),
     has_cash_tokens: true,

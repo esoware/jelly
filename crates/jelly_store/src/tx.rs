@@ -47,6 +47,13 @@ statements! {
            AND EXISTS (SELECT 1 FROM txs k \
              WHERE k.txid = ?1 AND k.address_id = ?2 AND k.asset = ?5 AND k.fee IS NOT NULL)";
 
+    /// A balance delta of unknown outcome is a placeholder for a change no transaction was
+    /// found for. Only a placeholder goes, so a record can't name a transaction away.
+    DROP_PLACEHOLDER =
+        "DELETE FROM txs \
+         WHERE address_id = ?1 AND asset = ?2 AND txid = ?3 \
+           AND detection = 'balance_delta' AND outcome = 'unknown'";
+
     EXISTS =
         "SELECT EXISTS (SELECT 1 FROM txs \
            WHERE chain = ?1 AND txid = ?2 AND wallet_id = ?3 AND asset = ?4)";
@@ -116,6 +123,13 @@ impl Writer<'_> {
             ],
         )
         .constrained(TX, UNIQUE_COLUMNS)?;
+        if let Some(placeholder) = &record.replaces {
+            sql::run(
+                self.connection,
+                DROP_PLACEHOLDER,
+                params![record.address_id, asset, placeholder.value()],
+            )?;
+        }
         let called = match record.asset {
             AssetId::Native(_) => TokenId::ALL.into_iter().find(|token| {
                 token.chain() == owner.chain

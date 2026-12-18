@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +9,7 @@ use arc_swap::ArcSwap;
 use jelly_core::{AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, CoreError};
 use jelly_store::{ChainStatePatch, ChainStateRow, Patch};
 use parking_lot::Mutex;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
@@ -163,6 +163,11 @@ impl WalletEngine {
         let session = self.require_session().await?;
         let states = self.inner.store.list_chain_states(session.wallet_id()).await?;
         Ok(enabled_chains(&states))
+    }
+
+    /// The chains whose history isn't all read yet. Empty while locked.
+    pub fn loading_chains(&self) -> watch::Receiver<BTreeSet<ChainId>> {
+        self.inner.chains.status.loading()
     }
 
     pub async fn set_chain_enabled(

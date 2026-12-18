@@ -829,10 +829,10 @@ mod construction {
         harness.sync().await.unwrap();
         assert_eq!(
             harness.node.documents(),
-            [vec![2, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER], vec![1; 2 * ACCOUNTS_PER_OWNER]]
+            [vec![2, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER], vec![2; 2 * ACCOUNTS_PER_OWNER]]
                 .concat(),
             "the tip pair, one document per address, then one signature page for each owner \
-             and each of its token accounts"
+             and each of its token accounts, with the first block the node keeps"
         );
     }
 }

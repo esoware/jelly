@@ -2,30 +2,39 @@ use std::fmt;
 
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
+use jelly_core::{Clock, Deadline};
 use serde::Deserialize;
 
 use crate::error::EvmError;
 
 /// Without one, sync reads `eth_getLogs`, and native transfers show up only as balance
 /// changes unless the network logs them.
+///
+/// A read still going at `deadline` returns what it has, truncated.
 #[async_trait]
 pub trait HistoryApi: Send + Sync + fmt::Debug {
     async fn native(
         &self,
         address: Address,
         start_block: u64,
+        deadline: Deadline,
+        clock: &dyn Clock,
     ) -> Result<HistoryPage<NativeRow>, EvmError>;
 
     async fn tokens(
         &self,
         address: Address,
         start_block: u64,
+        deadline: Deadline,
+        clock: &dyn Clock,
     ) -> Result<HistoryPage<TokenRow>, EvmError>;
 
     async fn internal(
         &self,
         address: Address,
         start_block: u64,
+        deadline: Deadline,
+        clock: &dyn Clock,
     ) -> Result<HistoryPage<InternalRow>, EvmError>;
 }
 

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use jelly_core::TxPayload;
 use serde::{Deserialize, Serialize};
 use zcash_primitives::transaction::TxVersion;
-use zcash_protocol::consensus::BranchId;
+use zcash_protocol::{TxId, consensus::BranchId, value::Zatoshis};
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
 use crate::address::{is_key_address, script};
@@ -66,7 +66,7 @@ impl Payment {
         &self.sources[0].address
     }
 
-    pub(crate) fn outputs(&self) -> Vec<TxOut> {
+    pub(crate) fn outputs(&self) -> Vec<TxOut<Zatoshis>> {
         let mut outputs = vec![TxOut::new(zatoshis(self.amount_zat), script(&self.to))];
         if self.change_zat > 0 {
             outputs.push(TxOut::new(zatoshis(self.change_zat), script(self.change_address())));
@@ -151,6 +151,10 @@ impl Payment {
         payment.validate()?;
         Ok(payment)
     }
+}
+
+pub(crate) fn txid_text(point: &OutPoint) -> String {
+    TxId::from_bytes(*point.hash()).to_string()
 }
 
 pub(crate) fn hash_bytes(hash: &str) -> Result<[u8; 32], ZcashError> {

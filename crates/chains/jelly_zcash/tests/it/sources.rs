@@ -65,10 +65,10 @@ async fn a_payment_pools_the_coins_of_its_sources_with_change_to_the_first() {
     let signed = adapter.sign_tx(&unsigned, &[key(), second_key()]).unwrap();
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     let bundle = decoded.transparent_bundle().unwrap();
-    assert_eq!(bundle.vin.len(), 2);
-    assert_eq!(u64::from(bundle.vout[1].value()), 90_000);
+    assert_eq!(bundle.vin().len(), 2);
+    assert_eq!(u64::from(bundle.vout()[1].value()), 90_000);
     let owner_script = ENTRY.codec().script_pubkey(OWNER).unwrap();
-    assert_eq!(bundle.vout[1].script_pubkey().0.0, owner_script, "change goes to the first");
+    assert_eq!(bundle.vout()[1].script_pubkey().0.0, owner_script, "change goes to the first");
 
     let swapped = adapter.sign_tx(&unsigned, &[second_key(), key()]);
     assert!(matches!(swapped, Err(ChainError::InvalidInput { .. })), "{swapped:?}");
@@ -96,10 +96,10 @@ async fn a_first_source_with_no_coin_spent_still_receives_the_change() {
     let signed = adapter.sign_tx(&unsigned, &[second_key(), key()]).unwrap();
     let decoded = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
     let bundle = decoded.transparent_bundle().unwrap();
-    assert_eq!(bundle.vin.len(), 1);
+    assert_eq!(bundle.vin().len(), 1);
     let second_script = ENTRY.codec().script_pubkey(&second).unwrap();
-    assert_eq!(bundle.vout[1].script_pubkey().0.0, second_script);
-    assert_eq!(u64::from(bundle.vout[1].value()), 490_000);
+    assert_eq!(bundle.vout()[1].script_pubkey().0.0, second_script);
+    assert_eq!(u64::from(bundle.vout()[1].value()), 490_000);
 }
 
 #[tokio::test]

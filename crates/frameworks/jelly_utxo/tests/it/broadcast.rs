@@ -1,7 +1,13 @@
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, RawTx, RejectionKind, RetryPolicy, SignedTx, TxId,
+    ChainAdapter as _, ChainError, FailureKind, RawTx, RejectionKind, RetryPolicy, SignedTx, TxId,
 };
-use jelly_electrum::{Method, test_util::Answer};
+use jelly_electrum::{ElectrumClient, Method, test_util::Answer};
+use jelly_net::{Connect, Endpoint, Identity, NetError};
 use jelly_utxo::UtxoParams;
 
 use crate::common::{BITCOIN, CHAINS, Harness, LITECOIN, Setup, Wallet, kind_of, quoted, synced};
@@ -89,8 +95,11 @@ async fn an_unrecognized_refusal_is_not_guessed_at() {
         refuse(&harness, "the server is having a bad day");
 
         let error = harness.adapter.broadcast(&tx).await.expect_err("the transaction is refused");
-        let ChainError::Rejected(rejection) = error else {
-            panic!("{error} is not a classified refusal");
+        let ChainError::Unresolved(source) = error else {
+            panic!("{error} is not unresolved");
+        };
+        let ChainError::Rejected(rejection) = *source else {
+            panic!("{source} is not a refusal");
         };
         assert_eq!(rejection.kind, RejectionKind::Unclassified);
         assert_eq!(rejection.retry, RetryPolicy::TryAnotherEndpoint);
@@ -98,13 +107,61 @@ async fn an_unrecognized_refusal_is_not_guessed_at() {
 }
 
 #[tokio::test]
-async fn a_server_that_answers_with_a_different_transaction_id_is_refused() {
+async fn a_server_that_answers_with_a_different_transaction_id_leaves_the_send_unresolved() {
     for params in CHAINS {
         let (harness, _wallet, tx) = signed(&params).await;
         harness.serve(Method::Broadcast, &quoted(&"ab".repeat(32)));
         let error =
             harness.adapter.broadcast(&tx).await.expect_err("the answer names another transaction");
-        assert!(matches!(error, ChainError::EndpointsDown { .. }), "{}: {error}", params.chain);
+        assert!(
+            matches!(error, ChainError::Unresolved(ref source)
+                if matches!(**source, ChainError::EndpointsDown { .. })),
+            "{}: {error}",
+            params.chain
+        );
+    }
+}
+
+const CONNECT_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+struct DeadConnector {
+    failure: fn(&Endpoint) -> NetError,
+}
+
+#[async_trait]
+impl Connect<ElectrumClient> for DeadConnector {
+    async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<ElectrumClient>, NetError> {
+        Err((self.failure)(endpoint))
+    }
+
+    async fn identify(
+        &self,
+        _endpoint: &Endpoint,
+        _connection: &ElectrumClient,
+    ) -> Result<Identity, NetError> {
+        unreachable!("no connection opens")
+    }
+}
+
+#[tokio::test]
+async fn a_send_that_reached_no_server_is_not_unresolved() {
+    let refused = |endpoint: &Endpoint| {
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        NetError::endpoint(endpoint.label(), FailureKind::Connect, refused)
+    };
+    let timed_out = |endpoint: &Endpoint| NetError::timed_out(endpoint.label(), CONNECT_WAIT);
+    for params in CHAINS {
+        for failure in [refused as fn(&Endpoint) -> NetError, timed_out] {
+            let (_harness, _wallet, tx) = signed(&params).await;
+            let unreachable = Harness::new(Setup {
+                connector: Some(Arc::new(DeadConnector { failure })),
+                ..Setup::on(&params)
+            });
+            let error =
+                unreachable.adapter.broadcast(&tx).await.expect_err("no server was reached");
+            assert!(matches!(error, ChainError::EndpointsDown { .. }), "{}: {error}", params.chain);
+        }
     }
 }
 

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use alloy::primitives::{Address, B256};
 use jelly_core::WalletEvent;
 
-use super::{PassInputs, TARGET};
+use super::{PassInputs, TARGET, name_placeholder};
 use crate::abi;
 use crate::cursor::{Frontier, ScanCursor, Window, WindowSize};
 use crate::error::EvmError;
@@ -25,8 +25,10 @@ struct Group {
 fn groups(watched: &[Watched], cursors: &BTreeMap<i64, ScanCursor>) -> Vec<Group> {
     let mut by_frontier: BTreeMap<(Option<u64>, Option<u64>), Vec<Watched>> = BTreeMap::new();
     for entry in watched {
-        let cursor = cursors.get(&entry.address_id).copied().unwrap_or_default();
-        by_frontier.entry((cursor.forward_to, cursor.backfill_from)).or_default().push(*entry);
+        let frontiers = cursors
+            .get(&entry.address_id)
+            .map_or((None, None), |cursor| (cursor.forward_to, cursor.backfill_from));
+        by_frontier.entry(frontiers).or_default().push(*entry);
     }
     by_frontier
         .into_iter()
@@ -105,8 +107,10 @@ pub(super) async fn log_history(
                         addresses = group.members.len(),
                         "scanned a log window"
                     );
-                    for record in record::of_logs(inputs.tokens, native, &group.members, &logs, tip)
+                    for mut record in
+                        record::of_logs(inputs.tokens, native, &group.members, &logs, tip)
                     {
+                        name_placeholder(cursors, &group.members, &mut record);
                         inputs.events.emit(WalletEvent::TxDetected(record)).await;
                     }
                     cursor.apply(window);
@@ -148,7 +152,7 @@ pub(super) async fn log_history(
         }
 
         for entry in &group.members {
-            cursors.entry(entry.address_id).or_default().take_frontiers(cursor);
+            cursors.entry(entry.address_id).or_default().take_frontiers(&cursor);
         }
         if is_clean {
             size = size.grow();
@@ -229,7 +233,7 @@ mod tests {
         let mut cursors = BTreeMap::new();
         let caught_up =
             ScanCursor { forward_to: Some(100), backfill_from: Some(50), ..ScanCursor::default() };
-        cursors.insert(1, caught_up);
+        cursors.insert(1, caught_up.clone());
         cursors.insert(2, caught_up);
         let grouped = groups(&members, &cursors);
         assert_eq!(grouped.len(), 2, "the fresh address forms its own group");

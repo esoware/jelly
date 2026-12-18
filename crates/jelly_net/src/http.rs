@@ -275,15 +275,17 @@ impl HttpEndpoint {
         json_rpc_decode(self.label(), &body)
     }
 
+    /// A call's own error stays with its element. A rate limit is the endpoint's, so it fails the
+    /// batch.
     pub async fn rpc_batch(
         &self,
         batch: &JsonRpcBatch,
         timeout: Duration,
-    ) -> Result<Vec<Box<RawValue>>, NetError> {
+    ) -> Result<Vec<Result<Box<RawValue>, NetError>>, NetError> {
         let body =
             self.send("", HttpRequest::post_json(batch.as_str(), timeout)).await?.into_body()?;
         let borrowed = json_rpc_decode_batch(self.label(), &body, batch.ids())?;
-        Ok(borrowed.into_iter().map(RawValue::to_owned).collect())
+        Ok(borrowed.into_iter().map(|answer| answer.map(RawValue::to_owned)).collect())
     }
 }
 
@@ -314,12 +316,12 @@ impl Connect<HttpEndpoint> for HttpConnector {
     }
 }
 
+/// A connect timeout is a connect failure before it is a timeout, since nothing was sent.
 fn transport_error(label: &EndpointLabel, timeout: Duration, source: reqwest::Error) -> NetError {
-    if source.is_timeout() {
-        return NetError::timed_out(label, timeout);
-    }
     let kind = if source.is_connect() {
         if is_tls_failure(&source) { FailureKind::Tls } else { FailureKind::Connect }
+    } else if source.is_timeout() {
+        return NetError::timed_out(label, timeout);
     } else if source.is_decode() || source.is_body() {
         FailureKind::Protocol
     } else {

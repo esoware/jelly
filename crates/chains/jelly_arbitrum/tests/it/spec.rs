@@ -22,7 +22,7 @@ fn the_params_carry_the_eip_155_chain_id_and_arbitrums_figures() {
     assert_eq!(PARAMS.token_standard, "ERC-20");
     assert_eq!(PARAMS.block_millis, 250);
     assert_eq!(PARAMS.confirmations_target, 20);
-    assert_eq!(PARAMS.indexer_lag_blocks(), 480);
+    assert_eq!(PARAMS.indexer_lag_blocks(), 14_400);
     assert_eq!(PARAMS.watch_floor, Duration::from_secs(6));
     const { assert!(!PARAMS.has_native_transfer_logs, "ether moves without a log") };
     const { assert!(!PARAMS.has_l1_data_fee, "the L1 data fee is charged in gas") };

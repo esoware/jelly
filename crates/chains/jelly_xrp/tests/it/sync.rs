@@ -26,11 +26,11 @@ async fn history_pages_resume_across_adapter_restarts() {
     let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
     let progress = adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-    assert!(!progress.is_complete());
+    assert!(!progress.is_history_complete);
     assert_eq!(node.cursors.advance_count(), 3);
     drop(adapter);
     let adapter = node.adapter().await;
-    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
+    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
     let history = node.calls_to(Method::AccountTx);
     assert!(history[0].get("marker").is_none());
     assert_eq!(history[3]["marker"]["seq"], 3);
@@ -99,7 +99,7 @@ async fn a_row_that_only_threads_an_account_does_not_stop_history() {
         "ledger_index_min":32570,"ledger_index_max":90_000_001,"transactions":[trust_set, incoming]}));
     let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
-    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete());
+    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
     let detected: Vec<_> = sink.records().iter().map(|record| record.amount.base_units()).collect();
     assert_eq!(detected, [0, 1000]);
     assert_eq!(node.cursors.advance_count(), 1);
@@ -193,7 +193,7 @@ async fn a_history_marker_resumed_on_another_server_skips_no_transaction() {
     adapter.set_watch_set(&[watched()]).await.unwrap();
     let sink = FakeEventSink::new();
     for _ in 0..10 {
-        if adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_complete() {
+        if adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete {
             break;
         }
     }

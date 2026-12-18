@@ -13,6 +13,7 @@ import { Card } from "@/ui/card.tsx"
 import {
     Dialog,
     DialogBody,
+    DialogClose,
     DialogDescription,
     DialogFooter,
     DialogFooterNote,
@@ -181,6 +182,24 @@ export function ReviewStep({ flow }: ReviewStepProps) {
     const passwordError = state.status === "preview" ? state.passwordError : null
     const isSending = flow.isSubmitting
     const canConfirm = preview !== null && password !== "" && !isSending
+
+    if (state.status === "unresolved") {
+        return (
+            <>
+                <DialogHeader>
+                    <DialogTitle>Transaction status unknown</DialogTitle>
+                </DialogHeader>
+                <DialogBody>
+                    <Callout tone="warn" heading="No clear answer from the network">
+                        {state.message}
+                    </Callout>
+                </DialogBody>
+                <DialogFooter>
+                    <DialogClose render={<Button variant="secondary" />}>Close</DialogClose>
+                </DialogFooter>
+            </>
+        )
+    }
 
     return (
         <DialogForm

@@ -32,6 +32,7 @@ async function prefetchSession(client: QueryClient): Promise<void> {
         client.query(contactQueries.all()),
         client.query(moneyQueries.balances()),
         client.query(moneyQueries.totals()),
+        client.query(chainQueries.loading()),
         ...allChains().map((chain) => client.query(endpointQueries.list(chain))),
     ])
 
@@ -186,6 +187,10 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
 
     subscribe(events.txConfirmed, () => {
         scheduleInvalidation(txKeys.root)
+    })
+
+    subscribe(events.loadingChainsChanged, () => {
+        scheduleInvalidation(chainQueries.loading().queryKey)
     })
 
     subscribe(events.startupChanged, recordStartupStatus)

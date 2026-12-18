@@ -98,8 +98,7 @@ impl EvmClient {
 
     pub(crate) async fn block_number(&self) -> Result<u64, EvmError> {
         let call = RpcCall::bare(Method::BlockNumber);
-        let answered = self.node.call(&call).await?;
-        units::to_u64("block height", answered.decode(Method::BlockNumber)?)
+        height_at(&self.node.call(&call).await?, 0)
     }
 
     pub(crate) async fn estimate_gas(&self, object: &CallObject) -> Result<u64, EvmError> {
@@ -167,15 +166,15 @@ impl EvmClient {
         Ok(Recheck { nonces, sightings })
     }
 
+    /// Also the height the answering node reports after the reads, which no balance is newer
+    /// than. Multicall3's `getBlockNumber` would be exact, but Arbitrum answers it with an L1
+    /// height.
     pub(crate) async fn balances(
         &self,
         reads: &[BalanceRead],
-    ) -> Result<Vec<Option<U256>>, EvmError> {
-        if reads.is_empty() {
-            return Ok(Vec::new());
-        }
+    ) -> Result<(Vec<Option<U256>>, u64), EvmError> {
         match self.balances_by_multicall(reads).await {
-            Ok(rows) => return Ok(rows),
+            Ok(read) => return Ok(read),
             Err(error) => tracing::debug!(
                 target: TARGET,
                 %error,
@@ -188,7 +187,7 @@ impl EvmClient {
     async fn balances_by_multicall(
         &self,
         reads: &[BalanceRead],
-    ) -> Result<Vec<Option<U256>>, EvmError> {
+    ) -> Result<(Vec<Option<U256>>, u64), EvmError> {
         let mut calls = Vec::with_capacity(reads.len());
         let mut nonces = Vec::new();
         for read in reads {
@@ -203,20 +202,16 @@ impl EvmClient {
             }
         }
         let aggregated = calls.len();
-        let call = RpcCall::new(
+        let mut batch = Vec::with_capacity(nonces.len() + 2);
+        batch.push(RpcCall::new(
             Method::Call,
             &(CallObject::read(MULTICALL3, abi::aggregate3_calldata(calls)), BlockTag::Latest),
-        );
-        let answered = if nonces.is_empty() {
-            self.node.call(&call).await?
-        } else {
-            let mut batch = Vec::with_capacity(nonces.len() + 1);
-            batch.push(call);
-            batch.extend(nonces);
-            let answered = self.node.batch(&batch).await?;
-            answered.check_count(Method::Call, batch.len())?;
-            answered
-        };
+        ));
+        batch.extend(nonces);
+        batch.push(RpcCall::bare(Method::BlockNumber));
+        let answered = self.node.batch(&batch).await?;
+        answered.check_count(Method::Call, batch.len())?;
+        let height = height_at(&answered, batch.len() - 1)?;
         let returned: Bytes = answered.decode(Method::Call)?;
         if returned.is_empty() {
             return Err(EvmError::NoContract { address: MULTICALL3, chain: self.chain });
@@ -245,21 +240,23 @@ impl EvmClient {
             };
             rows.push(row);
         }
-        Ok(rows)
+        Ok((rows, height))
     }
 
     async fn balances_by_batch(
         &self,
         reads: &[BalanceRead],
-    ) -> Result<Vec<Option<U256>>, EvmError> {
-        let calls: Vec<RpcCall> = reads.iter().copied().map(BalanceRead::call).collect();
+    ) -> Result<(Vec<Option<U256>>, u64), EvmError> {
+        let mut calls: Vec<RpcCall> = reads.iter().copied().map(BalanceRead::call).collect();
+        calls.push(RpcCall::bare(Method::BlockNumber));
         let answered = self.node.batch(&calls).await?;
-        answered.check_count(Method::GetBalance, reads.len())?;
-        Ok(reads
+        answered.check_count(Method::GetBalance, calls.len())?;
+        let rows = reads
             .iter()
             .enumerate()
             .map(|(index, read)| read.decode(&answered, index).ok())
-            .collect())
+            .collect();
+        Ok((rows, height_at(&answered, reads.len())?))
     }
 
     pub(crate) async fn fee_history(&self, blocks: u64) -> Result<FeeHistory, EvmError> {
@@ -337,4 +334,8 @@ fn fee_history_call(blocks: u64) -> RpcCall {
         Method::FeeHistory,
         &(U256::from(blocks.max(1)), BlockTag::Latest, fee::REWARD_PERCENTILES),
     )
+}
+
+fn height_at(answered: &Answered, index: usize) -> Result<u64, EvmError> {
+    units::to_u64("block height", answered.decode_at(index, Method::BlockNumber)?)
 }

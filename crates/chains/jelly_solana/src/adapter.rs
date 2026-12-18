@@ -254,12 +254,13 @@ impl ChainAdapter for SolanaAdapter {
                 Ok(tx.txid.clone())
             }
             Err(refused @ SolanaError::Rejected(_)) => {
-                if let Some(address_id) = self.states.forget_refused(&first_attempt) {
-                    self.states.persist_sends(address_id).await?;
-                }
+                let Some(address_id) = self.states.forget_refused(&first_attempt) else {
+                    return Err(ChainError::unresolved(refused));
+                };
+                self.states.persist_sends(address_id).await?;
                 Err(refused.into())
             }
-            Err(other) => Err(other.into()),
+            Err(other) => Err(ChainError::unresolved(other)),
         }
     }
 

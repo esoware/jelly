@@ -194,7 +194,10 @@ impl ChainAdapter for TronAdapter {
         if self.states.mark_sent(txid).await?.is_none() {
             return Err(TronError::Untracked.into());
         }
-        match broadcast::deliver(&self.client, tx.raw.as_bytes()).await? {
+        let reply = broadcast::deliver(&self.client, tx.raw.as_bytes())
+            .await
+            .map_err(ChainError::unresolved)?;
+        match reply {
             BroadcastReply::Accepted { txid: echoed } => {
                 // Harmless, since follow-up only asks about our own txid.
                 if let Some(echoed) = echoed.filter(|value| !value.is_empty())
@@ -207,13 +210,17 @@ impl ChainAdapter for TronAdapter {
                 }
                 Ok(tx.txid.clone())
             }
-            BroadcastReply::Refused(rejection) => {
-                if matches!(rejection.retry, RetryPolicy::FinalEverywhere | RetryPolicy::DidNotLand)
-                    && let Some(address_id) = self.states.forget(txid)
-                {
+            BroadcastReply::Refused(rejection) if rejection.retry == RetryPolicy::AlreadyLanded => {
+                Ok(tx.txid.clone())
+            }
+            BroadcastReply::Refused(rejection) if rejection.retry.proves_absent() => {
+                if let Some(address_id) = self.states.forget(txid) {
                     self.states.persist_sends(address_id).await?;
                 }
                 Err(TronError::Rejected(rejection).into())
+            }
+            BroadcastReply::Refused(rejection) => {
+                Err(ChainError::unresolved(TronError::Rejected(rejection)))
             }
         }
     }

@@ -1,5 +1,7 @@
-use rusqlite::{Connection, TransactionBehavior};
+use jelly_core::Amount;
+use rusqlite::{Connection, TransactionBehavior, params};
 
+use crate::codec;
 use crate::error::StoreError;
 
 pub(crate) type Migration = fn(&Connection) -> rusqlite::Result<()>;
@@ -9,8 +11,14 @@ pub(crate) type Migration = fn(&Connection) -> rusqlite::Result<()>;
 /// A shipped step never changes. A schema change appends one, and `tests/golden` records
 /// the schema each version builds. Steps run with foreign keys off, so a step that deletes
 /// a row must delete its children too.
-pub(crate) const MIGRATIONS: &[Migration] =
-    &[|connection| connection.execute_batch(V1), |connection| connection.execute_batch(V2)];
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    |connection| connection.execute_batch(V1),
+    |connection| connection.execute_batch(V2),
+    |connection| {
+        connection.execute_batch(V3)?;
+        drop_placeholders(connection)
+    },
+];
 
 const V1: &str = "
 CREATE TABLE wallets (
@@ -169,6 +177,90 @@ INSERT INTO tls_pins (chain, host, port, spki_sha256, first_seen)
 
 DROP TABLE tls_pins_v1;
 ";
+
+/// Keeps each fee on only the address that paid it, where these chains gave it to every address.
+///
+/// A row doesn't say which address paid, so the sending row that lost the most keeps it, since
+/// coin selection spends the largest coin first. Zcash rereads every transaction it cached and
+/// records the fee where it belongs, so only a failed send keeps its zero.
+const V3: &str = "
+UPDATE txs SET fee = NULL
+WHERE chain IN ('bitcoin', 'litecoin', 'dogecoin', 'bitcoin_cash', 'zcash') AND fee IS NOT NULL
+  AND (chain = 'zcash' AND outcome <> 'failed'
+    OR id IS NOT (SELECT paid.id FROM txs paid
+      WHERE paid.chain = txs.chain AND paid.txid = txs.txid
+        AND paid.wallet_id = txs.wallet_id AND paid.asset = txs.asset
+        AND paid.direction IN ('outgoing', 'self') AND paid.fee IS NOT NULL
+      ORDER BY paid.amount DESC, paid.id LIMIT 1));
+";
+
+/// Drops the balance-delta placeholders that earlier builds stored beside the transaction they
+/// stand for. A sync pass could judge a balance before the previous pass's rows landed.
+///
+/// A transaction takes the placeholder with the lowest height at or above its own that moved the
+/// balance by as much the same way. One recorded five minutes or more after the transaction
+/// stands for another change, since a change waited ten minutes before it became a placeholder.
+fn drop_placeholders(connection: &Connection) -> rusqlite::Result<()> {
+    // Without it, every lookup below scans the address's whole history.
+    connection.execute_batch(
+        "CREATE INDEX v3_placeholders ON txs (address_id, asset) \
+         WHERE detection = 'balance_delta' AND outcome = 'unknown'",
+    )?;
+    let mut stored = connection.prepare(
+        "SELECT t.address_id, t.asset, t.txid, t.direction, t.amount, t.fee, t.height FROM txs t \
+         WHERE t.detection = 'full' AND t.direction IN ('incoming', 'outgoing') \
+           AND t.height IS NOT NULL \
+           AND EXISTS (SELECT 1 FROM txs p \
+             WHERE p.address_id = t.address_id AND p.asset = t.asset \
+               AND p.detection = 'balance_delta' AND p.outcome = 'unknown') \
+         ORDER BY t.id",
+    )?;
+    let mut transactions = Vec::new();
+    for row in stored.query_map([], |row| {
+        let direction: String = row.get(3)?;
+        let amount = codec::amount_from_blob(&row.get::<_, Vec<u8>>(4)?);
+        let fee = row
+            .get::<_, Option<Vec<u8>>>(5)?
+            .map_or(Some(Amount::ZERO), |fee| codec::amount_from_blob(&fee));
+        let moved = if direction == "incoming" {
+            amount
+        } else {
+            amount.zip(fee).and_then(|(amount, fee)| amount.checked_add(fee))
+        };
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            direction,
+            moved,
+            row.get::<_, i64>(6)?,
+        ))
+    })? {
+        transactions.push(row?);
+    }
+    let mut drop_placeholder = connection.prepare(
+        "DELETE FROM txs WHERE id = (SELECT p.id FROM txs p \
+           WHERE p.address_id = ?1 AND p.asset = ?2 AND p.direction = ?3 AND p.amount = ?4 \
+             AND p.height >= ?5 AND p.detection = 'balance_delta' AND p.outcome = 'unknown' \
+             AND p.created_at < 300 + (SELECT created_at FROM txs \
+               WHERE address_id = ?1 AND asset = ?2 AND txid = ?6) \
+           ORDER BY p.height, p.id LIMIT 1)",
+    )?;
+    for (address_id, asset, txid, direction, moved, height) in transactions {
+        if let Some(moved) = moved {
+            drop_placeholder.execute(params![
+                address_id,
+                asset,
+                direction,
+                codec::amount_to_blob(moved),
+                height,
+                txid
+            ])?;
+        }
+    }
+    drop((stored, drop_placeholder));
+    connection.execute_batch("DROP INDEX v3_placeholders")
+}
 
 /// `user_version` sits in the file header, so reading it parses no schema.
 pub(crate) fn versions(
