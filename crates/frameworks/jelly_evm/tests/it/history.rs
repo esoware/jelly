@@ -204,6 +204,27 @@ async fn a_second_indexed_pass_resumes_at_the_frontier_rather_than_the_floor() {
     );
 }
 
+#[tokio::test]
+async fn a_read_cut_short_never_moves_the_frontier_back() {
+    let harness = indexed().await;
+    harness.sync().await.unwrap();
+    let history = harness.history.as_ref().expect("a history service");
+    history.serve(EMPTY_PAGE, EMPTY_PAGE);
+    history.truncate();
+    let before = history.reads().len();
+
+    let frontier = TIP - ETHEREUM.indexer_lag_blocks();
+    for _ in 0..3 {
+        harness.clock.advance(EvmConfig::default().history_sweep);
+        harness.sync().await.unwrap();
+        let cursor = harness.stored_cursor().await;
+        assert_eq!(cursor.get("forwardTo").and_then(Value::as_u64), Some(frontier));
+    }
+    let reads = history.reads();
+    let resume = frontier - ETHEREUM.rescan_overlap_blocks();
+    assert!(reads.iter().skip(before).all(|(_, start)| *start == resume), "{reads:?}");
+}
+
 /// BSC passed block 99,999,999 in May 2026.
 const BSC_HEIGHT_IN_2026: u64 = 120_000_000;
 

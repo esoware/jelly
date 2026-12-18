@@ -486,6 +486,35 @@ async fn a_payment_between_own_addresses_names_the_placeholder_its_balance_left_
 }
 
 #[tokio::test]
+async fn a_payment_between_own_addresses_a_balance_already_showed_is_not_counted_again() {
+    const FEE_WEI: u128 = 21_000 * 20 * GWEI;
+    const MINED_AT: u64 = TIP + 3;
+    for stranger in [ETH, 3 * ETH] {
+        let (harness, txid) = paid_to_own_address().await;
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+        harness.node.always(Method::Call, own_sheets(4 * ETH - FEE_WEI, 2 * ETH));
+        harness.node.on(Method::BlockNumber, Answer::ok(TIP_HEX));
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(MINED_AT))));
+        harness.sync().await.unwrap();
+        let receipt = receipt_for(&txid, MINED_AT);
+        harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt));
+        harness.sync().await.unwrap();
+        harness.drain();
+
+        harness.node.always(Method::Call, own_sheets(4 * ETH - FEE_WEI, 2 * ETH + stranger));
+        harness.sync().await.unwrap();
+        let deltas: Vec<_> = harness
+            .records()
+            .into_iter()
+            .filter(|record| record.detection == TxDetection::BalanceDelta)
+            .map(|record| (record.address_id, record.amount.base_units()))
+            .collect();
+        assert_eq!(deltas, [(8, stranger)], "a stranger's {stranger} wei");
+    }
+}
+
+#[tokio::test]
 async fn a_token_balance_wider_than_128_bits_is_left_unknown_and_the_pass_goes_on() {
     const SENTINEL: u128 = 0x00ab_cdef_0123_4567_89ab_cdef;
     let harness = Harness::new(Setup::default().one_window());

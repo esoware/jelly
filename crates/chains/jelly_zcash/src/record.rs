@@ -18,7 +18,7 @@ use crate::zat::add;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
     txid: String,
-    pub(crate) direction: TxDirection,
+    direction: TxDirection,
     amount_zat: u64,
     /// Only the address that paid it has one.
     pub(crate) fee_zat: Option<u64>,

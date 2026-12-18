@@ -34,10 +34,11 @@ pub(super) struct Spend {
 }
 
 /// Coin one of the wallet's own sends moved to another of its addresses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Credit {
     pub(super) address_id: i64,
     pub(super) wei: u128,
+    txid: TxId,
 }
 
 #[derive(Debug, Default)]
@@ -100,7 +101,7 @@ pub(super) async fn poll_sends(
 
     let Verdicts {
         spends,
-        credits,
+        mut credits,
         touched,
         records,
         depths,
@@ -111,6 +112,12 @@ pub(super) async fn poll_sends(
     } = judge(inputs, watched, &in_flight, &receipts, recheck.as_ref(), tip);
     for mut record in records {
         name_placeholder(cursors, watched, &mut record);
+        // The placeholder it names is a change a judged balance already holds.
+        if record.replaces.is_some() {
+            credits.retain(|credit| {
+                credit.address_id != record.address_id || credit.txid != record.txid
+            });
+        }
         inputs.events.emit(WalletEvent::TxDetected(record)).await;
     }
     for depth in depths {
@@ -263,16 +270,13 @@ fn judge(
                 && tracked.to != tracked.from
                 && let Some(recipient_id) = address_of(watched, tracked.to)
             {
-                verdicts.records.push(record::of_own_income(
-                    tracked,
-                    recipient_id,
-                    receipt,
-                    unix_secs,
-                    tip,
-                ));
-                verdicts
-                    .credits
-                    .push(Credit { address_id: recipient_id, wei: tracked.amount.base_units() });
+                let income = record::of_own_income(tracked, recipient_id, receipt, unix_secs, tip);
+                verdicts.credits.push(Credit {
+                    address_id: recipient_id,
+                    wei: tracked.amount.base_units(),
+                    txid: income.txid.clone(),
+                });
+                verdicts.records.push(income);
             }
             verdicts.depths.push(TxConfirmation {
                 txid: TxId::new(chain, entry.txid.to_string()),

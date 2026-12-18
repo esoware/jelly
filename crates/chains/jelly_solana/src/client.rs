@@ -56,8 +56,7 @@ pub(crate) struct Tip {
 #[derive(Debug, Clone)]
 pub(crate) struct StatusReading {
     pub(crate) status: Option<SignatureStatus>,
-    /// `None` if another endpoint reported it.
-    pub(crate) block_height: Option<u64>,
+    pub(crate) block_height: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -330,9 +329,9 @@ impl SolanaClient {
                     &(group, StatusQuery { search_transaction_history: true }),
                 ),
             ];
-            let answered = self.batch(Method::GetSignatureStatuses, &calls).await?;
+            let answered = self.node.batch_from_one(&calls).await?;
+            answered.check_count(Method::GetSignatureStatuses, calls.len())?;
             let block_height: u64 = answered.decode_at(0, Method::GetBlockHeight)?;
-            let block_height = answered.is_same_endpoint(0, 1).then_some(block_height);
             let statuses: Contextual<Vec<Option<SignatureStatus>>> =
                 answered.decode_at(1, Method::GetSignatureStatuses)?;
             if statuses.value.len() != group.len() {

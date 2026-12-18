@@ -178,10 +178,20 @@ INSERT INTO tls_pins (chain, host, port, spki_sha256, first_seen)
 DROP TABLE tls_pins_v1;
 ";
 
-/// These chains' adapters gave a payment received the fee its sender paid.
+/// Keeps each fee on only the address that paid it, where these chains gave it to every address.
+///
+/// A row doesn't say which address paid, so the sending row that lost the most keeps it, since
+/// coin selection spends the largest coin first. Zcash rereads every transaction it cached and
+/// records the fee where it belongs, so only a failed send keeps its zero.
 const V3: &str = "
 UPDATE txs SET fee = NULL
-WHERE direction = 'incoming' AND chain IN ('bitcoin', 'litecoin', 'dogecoin', 'bitcoin_cash', 'zcash');
+WHERE chain IN ('bitcoin', 'litecoin', 'dogecoin', 'bitcoin_cash', 'zcash') AND fee IS NOT NULL
+  AND (chain = 'zcash' AND outcome <> 'failed'
+    OR id IS NOT (SELECT paid.id FROM txs paid
+      WHERE paid.chain = txs.chain AND paid.txid = txs.txid
+        AND paid.wallet_id = txs.wallet_id AND paid.asset = txs.asset
+        AND paid.direction IN ('outgoing', 'self') AND paid.fee IS NOT NULL
+      ORDER BY paid.amount DESC, paid.id LIMIT 1));
 ";
 
 /// Drops the balance-delta placeholders that earlier builds stored beside the transaction they

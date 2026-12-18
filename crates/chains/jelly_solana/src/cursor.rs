@@ -11,6 +11,7 @@
 //! history shows up even while none answers.
 
 use std::collections::HashSet;
+use std::mem;
 
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +45,17 @@ pub(crate) struct SignatureCursor {
     pub(crate) should_ask_archive: bool,
     #[serde(rename = "backfillComplete")]
     pub(crate) is_backfill_complete: bool,
+    /// A backfill that a gap interrupted. It goes on once the gap is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) interrupted: Option<Interrupted>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Interrupted {
+    pub(crate) before: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) until: Option<String>,
 }
 
 impl SignatureCursor {
@@ -108,6 +120,10 @@ const TIP_LAG_SLOTS: u64 = 1_500;
 
 /// About five hours, far less than any public node's ledger.
 const THROUGH_STEP_SLOTS: u64 = 50_000;
+
+/// Taken as the ledger of a node that doesn't report its first slot. It still spans how far
+/// `through_slot` trails the tip while passes run.
+const UNREPORTED_LEDGER_SLOTS: u64 = THROUGH_STEP_SLOTS + 2 * TIP_LAG_SLOTS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -200,23 +216,26 @@ impl Position {
         }
         match self.phase {
             Phase::Forward => {
+                let first_slot = end
+                    .first_slot
+                    .unwrap_or_else(|| self.tip_slot.saturating_sub(UNREPORTED_LEDGER_SLOTS));
                 let is_covered = end.has_reached_until
-                    || self
-                        .cursor
-                        .through_slot
-                        .zip(end.first_slot)
-                        .is_some_and(|(through, first)| first <= through);
+                    || self.cursor.through_slot.is_some_and(|through| first_slot <= through);
                 self.end_forward(is_covered);
                 true
             }
             Phase::Backfill => {
-                if end.has_reached_until || end.first_slot == Some(0) {
+                if !end.has_reached_until && end.first_slot != Some(0) {
+                    self.cursor.should_ask_archive = true;
+                } else if let Some(Interrupted { before, until }) = self.cursor.interrupted.take() {
+                    self.before = Some(before);
+                    self.cursor.backfill_until = until;
+                    self.cursor.should_ask_archive = false;
+                } else {
                     self.cursor.is_backfill_complete = true;
                     self.cursor.backfill_until = None;
                     self.cursor.should_ask_archive = false;
                     self.phase = Phase::Done;
-                } else {
-                    self.cursor.should_ask_archive = true;
                 }
                 true
             }
@@ -224,15 +243,22 @@ impl Position {
         }
     }
 
-    /// Unless `is_covered`, a backfill reads what this walk had left from an archive node.
+    /// Unless `is_covered`, a backfill reads what this walk had left from an archive node, ahead
+    /// of any backfill still under way.
     fn end_forward(&mut self, is_covered: bool) {
         if !is_covered {
-            if self.cursor.is_backfill_complete {
-                self.cursor.backfill_until.clone_from(&self.cursor.newest);
+            let cursor = &mut self.cursor;
+            if cursor.is_backfill_complete {
+                cursor.backfill_until.clone_from(&cursor.newest);
+            } else if cursor.interrupted.is_none()
+                && let Some(before) = cursor.backfill_before.take()
+            {
+                let until = mem::replace(&mut cursor.backfill_until, cursor.newest.clone());
+                cursor.interrupted = Some(Interrupted { before, until });
             }
-            self.cursor.backfill_before = self.before.take();
-            self.cursor.is_backfill_complete = false;
-            self.cursor.should_ask_archive = true;
+            cursor.backfill_before = self.before.take();
+            cursor.is_backfill_complete = false;
+            cursor.should_ask_archive = true;
         }
         let began_at = if self.cursor.is_forward_in_progress() {
             self.cursor.forward_tip_slot.unwrap_or(self.tip_slot)
@@ -378,6 +404,7 @@ mod tests {
         rows: Vec<SignatureRow>,
         /// How many of the newest rows a pruned node still has, and from which slot.
         pruned: Option<(usize, u64)>,
+        is_first_slot_hidden: bool,
     }
 
     impl Ledger {
@@ -385,7 +412,7 @@ mod tests {
             let rows = (0..count)
                 .map(|i| SignatureRow { signature: format!("sig{i:05}"), slot: 0 })
                 .collect();
-            Self { rows, pruned: None }
+            Self { rows, pruned: None, is_first_slot_hidden: false }
         }
 
         fn prepend(&mut self, count: usize) {
@@ -409,7 +436,8 @@ mod tests {
                 .take(request.limit as usize)
                 .cloned()
                 .collect();
-            SignaturePage::new(rows, request, Some(first_slot))
+            let is_hidden = self.is_first_slot_hidden && request.source == Source::Any;
+            SignaturePage::new(rows, request, (!is_hidden).then_some(first_slot))
         }
     }
 
@@ -557,6 +585,10 @@ mod tests {
             through_slot: Some(9),
             should_ask_archive: true,
             is_backfill_complete: true,
+            interrupted: Some(Interrupted {
+                before: String::from("f"),
+                until: Some(String::from("g")),
+            }),
         };
         let json = serde_json::to_string(&cursor).expect("it encodes");
         assert_eq!(serde_json::from_str::<SignatureCursor>(&json).expect("it decodes"), cursor);
@@ -669,6 +701,55 @@ mod tests {
             let left: Vec<String> = (recorded..3).map(|i| format!("new{i:05}")).collect();
             assert_eq!(found, left, "{recorded} recorded: the gap and nothing older");
         }
+    }
+
+    #[test]
+    fn a_quiet_address_on_a_node_that_hides_its_first_slot_stays_complete_while_passes_run() {
+        let config = config();
+        for count in [0, 4] {
+            let mut ledger = Ledger::new(count);
+            let (settled, _, _) = pass(&ledger, SignatureCursor::default(), &config);
+            ledger.pruned = Some((0, TIP));
+            ledger.is_first_slot_hidden = true;
+
+            let soon = TIP + THROUGH_STEP_SLOTS / 2;
+            let (quiet, found, pages) = pass_at(&ledger, settled.clone(), &config, soon);
+            assert_eq!((found.len(), pages), (0, 1), "{count} rows: no archive read");
+            assert_eq!(quiet, settled, "{count} rows");
+
+            let late = TIP + 2 * THROUGH_STEP_SLOTS;
+            let (checked, _, pages) = pass_at(&ledger, settled, &config, late);
+            assert_eq!(pages, 2, "{count} rows: an archive reads what the node may have lost");
+            assert!(checked.is_complete(), "{count} rows: {checked:?}");
+            assert_eq!(checked.through_slot, Some(late - TIP_LAG_SLOTS), "{count} rows");
+        }
+    }
+
+    #[test]
+    fn a_gap_that_interrupts_a_backfill_is_read_first_and_the_backfill_goes_on_where_it_stopped() {
+        let config = config();
+        let mut ledger = Ledger::new(30);
+        ledger.pruned = Some((2, 9_000_000));
+        let (mut cursor, mut seen, _) = pass(&ledger, SignatureCursor::default(), &config);
+        assert!(!cursor.is_complete(), "{cursor:?}");
+        assert_eq!(cursor.backfill_before.as_deref(), Some("sig00009"));
+
+        ledger.prepend(3);
+        ledger.pruned = Some((1, TIP));
+        for _ in 0..10 {
+            let (next, found, _) = pass_at(&ledger, cursor, &config, TIP + 1_000_000);
+            seen.extend(found);
+            cursor = next;
+            if cursor.is_complete() {
+                break;
+            }
+        }
+        assert!(cursor.is_complete(), "{cursor:?}");
+        assert_eq!(cursor.newest.as_deref(), Some("new00000"));
+        let mut unique = seen.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!((seen.len(), unique.len()), (33, 33), "every row once: {seen:?}");
     }
 
     #[test]

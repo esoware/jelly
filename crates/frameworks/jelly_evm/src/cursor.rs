@@ -251,12 +251,13 @@ impl ScanCursor {
         }
     }
 
+    /// How far the history service has already read the whole history.
+    pub(crate) fn indexed_to(&self, floor: u64) -> Option<u64> {
+        self.forward_to.filter(|_| self.is_indexed && self.is_backfill_complete(floor))
+    }
+
     pub(crate) fn history_from(&self, floor: u64, overlap: u64) -> u64 {
-        if self.is_indexed && self.is_backfill_complete(floor) {
-            self.forward_to.map_or(floor, |to| to.saturating_sub(overlap).max(floor))
-        } else {
-            floor
-        }
+        self.indexed_to(floor).map_or(floor, |to| to.saturating_sub(overlap).max(floor))
     }
 }
 

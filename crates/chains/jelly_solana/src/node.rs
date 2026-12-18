@@ -17,7 +17,7 @@ use serde_json::value::{RawValue, to_raw_value};
 
 use crate::broadcast::BroadcastReply;
 use crate::config::CHAIN;
-use crate::error::{self, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, SolanaError};
+use crate::error::{self, INVALID_REQUEST, PARSE_ERROR, SolanaError};
 use crate::method::Method;
 
 const TARGET: &str = "jelly::solana::node";
@@ -108,15 +108,20 @@ impl Answered {
 /// `call` tries endpoints until one answers, `batch` keeps call order, and `broadcast` tries
 /// one endpoint only, so a transport failure leaves the outcome unknown.
 ///
-/// An endpoint that doesn't serve `getFirstAvailableBlock` answers it `null`, in a batch too.
+/// An endpoint that refuses `getFirstAvailableBlock` answers it `null`, in a batch too.
 #[async_trait]
 pub trait SolanaNode: Send + Sync + fmt::Debug {
     async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError>;
 
     async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError>;
 
-    /// Keeps call order, and only a node whose ledger reaches back to slot zero answers. Any
-    /// other node reads an old transaction as one that doesn't exist.
+    /// Like `batch`, but one endpoint answers every call, and the calls fail over together.
+    async fn batch_from_one(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        self.batch(calls).await
+    }
+
+    /// Keeps call order, and only a node that reports a ledger back to slot zero just before the
+    /// read answers. Any other node reads an old transaction as one that doesn't exist.
     async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError>;
 
     async fn broadcast(&self, call: &RpcCall) -> Result<BroadcastReply, SolanaError>;
@@ -188,7 +193,7 @@ impl PooledNode {
                 let request = request.clone();
                 async move {
                     let answer = endpoint.rpc(&request, REQUEST_TIMEOUT).await;
-                    let result = null_if_unserved(method, answer)?;
+                    let result = null_if_refused(method, answer)?;
                     Ok(Answered::new(endpoint.label().clone(), vec![result]))
                 }
             })
@@ -229,15 +234,7 @@ impl SolanaNode for PooledNode {
             .pool
             .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
                 let items = items.clone();
-                async move {
-                    let answers = answer_all(&endpoint, &items, singles).await?;
-                    let results = calls
-                        .iter()
-                        .zip(answers)
-                        .map(|(call, answer)| null_if_unserved(call.method(), answer))
-                        .collect::<Result<_, _>>()?;
-                    Ok(Answered::new(endpoint.label().clone(), results))
-                }
+                async move { answer_on(&endpoint, calls, &items, singles, true).await }
             })
             .await
             .map_err(|error| SolanaError::from_net(method, error));
@@ -271,6 +268,20 @@ impl SolanaNode for PooledNode {
         }
     }
 
+    async fn batch_from_one(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        let method = calls.first().expect("a batch carries at least one call").method();
+        let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
+        let is_batching = self.is_batching.load(Ordering::SeqCst);
+        let singles = &self.singles;
+        self.pool
+            .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
+                let items = items.clone();
+                async move { answer_on(&endpoint, calls, &items, singles, is_batching).await }
+            })
+            .await
+            .map_err(|error| SolanaError::from_net(method, error))
+    }
+
     async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
         let method = calls.first().expect("an archive read carries at least one call").method();
         let first_block = self.document(&RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]))?;
@@ -291,28 +302,16 @@ impl SolanaNode for PooledNode {
                 let (first_block, items) = (first_block.clone(), items.clone());
                 async move {
                     let label = endpoint.label().clone();
-                    let known = ledgers.lock().get(&label).copied();
-                    if !matches!(known, Some(Ledger::Whole)) {
-                        let first_slot = endpoint.rpc(&first_block, REQUEST_TIMEOUT).await?;
-                        let ledger = if first_slot == 0 {
-                            Ledger::Whole
-                        } else {
-                            Ledger::Pruned { recheck_at: clock.deadline_in(PRUNED_RECHECK) }
-                        };
-                        ledgers.lock().insert(label.clone(), ledger);
-                        if first_slot > 0 {
-                            return Err(
-                                SolanaError::PrunedLedger { endpoint: label, first_slot }.into()
-                            );
-                        }
+                    let first_slot = endpoint.rpc(&first_block, REQUEST_TIMEOUT).await?;
+                    if first_slot > 0 {
+                        let recheck_at = clock.deadline_in(PRUNED_RECHECK);
+                        ledgers.lock().insert(label.clone(), Ledger::Pruned { recheck_at });
+                        return Err(
+                            SolanaError::PrunedLedger { endpoint: label, first_slot }.into()
+                        );
                     }
-                    let answers = if is_batching {
-                        answer_all(&endpoint, &items, singles).await?
-                    } else {
-                        answer_each(&endpoint, &items).await?
-                    };
-                    let results = answers.into_iter().collect::<Result<_, _>>()?;
-                    Ok(Answered::new(label, results))
+                    ledgers.lock().insert(label, Ledger::Whole);
+                    answer_on(&endpoint, calls, &items, singles, is_batching).await
                 }
             })
             .await
@@ -342,18 +341,37 @@ impl SolanaNode for PooledNode {
     }
 }
 
-fn null_if_unserved(
+fn null_if_refused(
     method: Method,
     answer: Result<Box<RawValue>, NetError>,
 ) -> Result<Box<RawValue>, NetError> {
     match answer {
-        Err(NetError::Rpc { code: METHOD_NOT_FOUND, .. })
-            if method == Method::GetFirstAvailableBlock =>
-        {
+        Err(NetError::Rpc { .. }) if method == Method::GetFirstAvailableBlock => {
             Ok(RawValue::NULL.to_owned())
         }
         answer => answer,
     }
+}
+
+/// A call's own error fails them all.
+async fn answer_on(
+    endpoint: &HttpEndpoint,
+    calls: &[RpcCall],
+    items: &[JsonRpcRequest],
+    singles: &Mutex<HashSet<EndpointLabel>>,
+    is_batching: bool,
+) -> Result<Answered, NetError> {
+    let answers = if is_batching {
+        answer_all(endpoint, items, singles).await?
+    } else {
+        answer_each(endpoint, items).await?
+    };
+    let results = calls
+        .iter()
+        .zip(answers)
+        .map(|(call, answer)| null_if_refused(call.method(), answer))
+        .collect::<Result<_, _>>()?;
+    Ok(Answered::new(endpoint.label().clone(), results))
 }
 
 /// A call's own error stays with its answer, as in a batch.
@@ -600,15 +618,17 @@ mod tests {
 
     #[tokio::test]
     async fn an_endpoint_that_refuses_the_first_block_still_serves_its_signature_pages() {
-        for (is_batching, is_single, asked) in
-            [(true, false, 1), (true, true, 2), (false, false, 2)]
+        let cases = [(true, false, 1), (true, true, 2), (false, false, 2)];
+        for (code, (is_batching, is_single, asked)) in [-32601, -32600, -32602, -32005]
+            .into_iter()
+            .flat_map(|code| cases.map(|case| (code, case)))
         {
-            let server = LoopbackHttp::start(|request| {
+            let server = LoopbackHttp::start(move |request| {
                 let document: Value = serde_json::from_str(&request.body).expect("a json request");
                 let answer = |call: &Value| {
                     let id = &call["id"];
                     if call["method"] == Method::GetFirstAvailableBlock.as_str() {
-                        let error = json!({ "code": -32601, "message": "Method not found" });
+                        let error = json!({ "code": code, "message": "refused" });
                         json!({ "jsonrpc": "2.0", "id": id, "error": error })
                     } else {
                         json!({ "jsonrpc": "2.0", "id": id, "result": [] })
@@ -634,29 +654,62 @@ mod tests {
             let request = walk.next_page().expect("a first page");
             let pages = client.signature_pages(&[("address", request)], Source::Any).await.unwrap();
             let requests = server.requests().len();
-            assert_eq!(requests, asked, "batching: {is_batching}, single: {is_single}");
+            let case = format!("code {code}, batching: {is_batching}, single: {is_single}");
+            assert_eq!(requests, asked, "{case}");
             for page in pages {
                 walk.accept(page);
             }
-            assert!(!walk.finish(0, false).is_complete(), "no first block ends no history");
+            assert!(!walk.finish(0, false).is_complete(), "{case}: no first block ends no history");
         }
     }
 
     #[tokio::test]
-    async fn a_missing_status_is_not_judged_by_another_nodes_block_height() {
-        const NO_STATUS: &str = r#"{"context":{"slot":1},"value":[null]}"#;
-        let ahead = serving(&[(Method::GetBlockHeight, "900")]).await;
-        let behind = serving(&[(Method::GetSignatureStatuses, NO_STATUS)]).await;
-        let readings =
-            client_without_batching([&ahead, &behind]).statuses(&["signature"]).await.unwrap();
-        assert_eq!(readings[0].block_height, None);
+    async fn an_archive_that_stops_reaching_slot_zero_answers_no_more_reads() {
+        let first_slot = Arc::new(AtomicU64::new(0));
+        let reported = Arc::clone(&first_slot);
+        let server = LoopbackHttp::start(move |request| {
+            let call: Value = serde_json::from_str(&request.body).expect("a json request");
+            let result = if call["method"] == Method::GetFirstAvailableBlock.as_str() {
+                json!(reported.load(Ordering::SeqCst))
+            } else {
+                Value::Null
+            };
+            ("200 OK", json!({ "jsonrpc": "2.0", "id": call["id"], "result": result }).to_string())
+        })
+        .await
+        .expect("a loopback server");
+        let node = node(ChainId::Solana, &[server.url()]).unwrap();
 
-        let whole =
-            serving(&[(Method::GetBlockHeight, "900"), (Method::GetSignatureStatuses, NO_STATUS)])
-                .await;
-        let readings =
-            client_without_batching([&whole, &behind]).statuses(&["signature"]).await.unwrap();
-        assert_eq!(readings[0].block_height, Some(900));
+        node.archive(&[RpcCall::new(Method::GetTransaction, &("sig",))]).await.unwrap();
+        first_slot.store(1_000, Ordering::SeqCst);
+        assert_eq!(attempted(&archive_read(&node).await), [server.url()]);
+        let asked: Vec<String> = server
+            .requests()
+            .iter()
+            .map(|request| {
+                let call: Value = serde_json::from_str(&request.body).expect("a json request");
+                call["method"].as_str().expect("a method").to_owned()
+            })
+            .collect();
+        assert_eq!(asked, ["getFirstAvailableBlock", "getTransaction", "getFirstAvailableBlock"]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_status_is_judged_by_the_block_height_of_the_endpoint_that_reported_it() {
+        const NO_STATUS: &str = r#"{"context":{"slot":1},"value":[null]}"#;
+        for is_batching in [true, false] {
+            let ahead = serving(&[(Method::GetBlockHeight, "900")]).await;
+            let behind = serving(&[
+                (Method::GetBlockHeight, "300"),
+                (Method::GetSignatureStatuses, NO_STATUS),
+            ])
+            .await;
+            let node = node(ChainId::Solana, &[ahead.url(), behind.url()]).unwrap();
+            node.is_batching.store(is_batching, Ordering::SeqCst);
+            let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
+            let readings = client.statuses(&["signature"]).await.unwrap();
+            assert_eq!(readings[0].block_height, 300, "batching: {is_batching}");
+        }
     }
 
     fn answered(results: &[&str]) -> Answered {

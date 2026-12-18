@@ -131,6 +131,7 @@ pub(super) async fn indexed_history(
             IndexedReadState::StoppedJudging => continue,
         }
 
+        let indexed_to = cursor.indexed_to(floor);
         let start = cursor.history_from(floor, overlap);
         let read = async {
             let (deadline, clock) = (inputs.deadline, inputs.clock);
@@ -197,6 +198,7 @@ pub(super) async fn indexed_history(
         let covered = covered_to(&native, start, indexed)
             .min(covered_to(&internal, start, indexed))
             .min(covered_to(&tokens, start, indexed));
+        let covered = indexed_to.map_or(covered, |to| covered.max(to));
         let stored_to = cursor.forward_to;
         cursor.apply(Window { from: start, to: covered, frontier: Frontier::Forward });
         cursor.is_indexed = true;

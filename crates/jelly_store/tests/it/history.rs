@@ -389,27 +389,45 @@ async fn an_upgrade_drops_the_placeholders_stored_beside_their_transactions() {
 }
 
 #[tokio::test]
-async fn an_upgrade_clears_the_fee_a_sender_paid_on_a_bitcoin_family_or_zcash_payment() {
+async fn an_upgrade_leaves_a_bitcoin_family_fee_on_one_row_and_clears_the_zcash_fees() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "fees").await;
-    let bitcoin = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qfees").await;
+    let [first, second, change] = ["bc1qfirst", "bc1qsecond", "bc1qchange"];
+    let mut bitcoin = Vec::new();
+    for address in [first, second, change] {
+        bitcoin
+            .push(common::address(&harness.store, wallet.id, ChainId::Bitcoin, address).await.id);
+    }
+    let zcash = common::address(&harness.store, wallet.id, ChainId::Zcash, "t1fees").await;
     let ton = common::address(&harness.store, wallet.id, ChainId::Ton, "UQfees").await;
     let fee = Amount::from_base_units(7);
-    let mut received = record(bitcoin.id, "received", Some(1_700_000_000));
-    received.fee = Some(fee);
-    let mut sent = record(bitcoin.id, "sent", Some(1_700_000_000));
-    sent.direction = TxDirection::Outgoing;
-    sent.fee = Some(fee);
-    let ton_received = TxRecord::builder(
-        AssetId::Native(ChainId::Ton),
-        ton.id,
-        TxId::new(ChainId::Ton, "ton"),
-        TxDirection::Incoming,
-        Amount::from_base_units(1_000),
-    )
-    .fee(fee)
-    .build();
-    write(&harness.store, vec![received, sent, ton_received]).await.unwrap();
+    let row =
+        |chain: ChainId, address_id: i64, txid: &str, direction: TxDirection, amount: u128| {
+            TxRecord::builder(
+                AssetId::Native(chain),
+                address_id,
+                TxId::new(chain, txid),
+                direction,
+                Amount::from_base_units(amount),
+            )
+            .fee(fee)
+            .build()
+        };
+    let mut failed = row(ChainId::Zcash, zcash.id, "failed", TxDirection::Outgoing, 0);
+    failed.outcome = TxOutcome::Failed;
+    failed.fee = Some(Amount::ZERO);
+    let rows = vec![
+        row(ChainId::Bitcoin, bitcoin[0], "received", TxDirection::Incoming, 1_000),
+        row(ChainId::Bitcoin, bitcoin[0], "sent", TxDirection::Outgoing, 1_000),
+        row(ChainId::Bitcoin, bitcoin[2], "sent", TxDirection::Incoming, 500),
+        row(ChainId::Bitcoin, bitcoin[0], "pooled", TxDirection::Outgoing, 3_000),
+        row(ChainId::Bitcoin, bitcoin[1], "pooled", TxDirection::Outgoing, 5_000),
+        row(ChainId::Bitcoin, bitcoin[2], "pooled", TxDirection::Incoming, 500),
+        row(ChainId::Zcash, zcash.id, "zcash", TxDirection::Outgoing, 1_000),
+        failed,
+        row(ChainId::Ton, ton.id, "ton", TxDirection::Incoming, 1_000),
+    ];
+    write(&harness.store, rows).await.unwrap();
 
     let closed = harness.close().await;
     let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
@@ -417,10 +435,27 @@ async fn an_upgrade_clears_the_fee_a_sender_paid_on_a_bitcoin_family_or_zcash_pa
     drop(connection);
     let reopened = closed.open().await;
     let rows = reopened.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
-    let fee_of = |txid: &str| rows.iter().find(|row| row.txid == txid).expect("the row").fee;
-    assert_eq!(fee_of("received"), None, "its sender paid it");
-    assert_eq!(fee_of("sent"), Some(fee));
-    assert_eq!(fee_of("ton"), Some(fee), "a TON wallet pays to take a payment in");
+    let mut fees: Vec<(&str, i64, Option<u128>)> = rows
+        .iter()
+        .map(|row| (row.txid.as_str(), row.address_id, row.fee.map(Amount::base_units)))
+        .collect();
+    fees.sort_unstable();
+    assert_eq!(
+        fees,
+        [
+            ("failed", zcash.id, Some(0)),
+            ("pooled", bitcoin[0], None),
+            ("pooled", bitcoin[1], Some(7)),
+            ("pooled", bitcoin[2], None),
+            ("received", bitcoin[0], None),
+            ("sent", bitcoin[0], Some(7)),
+            ("sent", bitcoin[2], None),
+            ("ton", ton.id, Some(7)),
+            ("zcash", zcash.id, None),
+        ],
+        "one Bitcoin row keeps each fee, a TON wallet pays to take a payment in, and Zcash \
+         reads its fees again"
+    );
 }
 
 #[tokio::test]
