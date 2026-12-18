@@ -298,8 +298,16 @@ impl ZcashClient {
     async fn read_tx(&self, txid: &str) -> Result<TxInfo, ZcashError> {
         hash_bytes(txid)?;
         let info = tx_info(&self.node.get(Route::Tx(txid)).await?, txid)?;
-        self.decoded.lock().insert(txid.to_owned(), Arc::clone(&info.tx));
+        self.remember([(txid.to_owned(), Arc::clone(&info.tx))]);
         Ok(info)
+    }
+
+    fn remember(&self, txs: impl IntoIterator<Item = (String, Arc<Transaction>)>) {
+        let mut decoded = self.decoded.lock();
+        if decoded.len() >= MAX_DECODED_TXS {
+            decoded.clear();
+        }
+        decoded.extend(txs);
     }
 
     /// A page holds fifty transactions and a read takes two seconds, so past a few coins the
@@ -314,9 +322,8 @@ impl ZcashClient {
                 return;
             }
             // Whatever the pages don't cover is read on its own.
-            match self.history_txs(address, page).await {
-                Ok(listed) if !listed.is_empty() => {}
-                Ok(_) | Err(_) => return,
+            if !self.history_txs(address, page).await.is_ok_and(|listed| !listed.is_empty()) {
+                return;
             }
         }
     }
@@ -423,11 +430,7 @@ impl ZcashClient {
         let wire: TxsPage = decode(self.node.get(Route::HistoryTxs { address, page }).await?)?;
         let rows: BTreeMap<String, ListedTx> =
             wire.transactions.iter().filter_map(ListedTx::read).collect();
-        let mut decoded = self.decoded.lock();
-        if decoded.len() >= MAX_DECODED_TXS {
-            decoded.clear();
-        }
-        decoded.extend(rows.iter().map(|(txid, row)| (txid.clone(), Arc::clone(&row.info.tx))));
+        self.remember(rows.iter().map(|(txid, row)| (txid.clone(), Arc::clone(&row.info.tx))));
         Ok(rows)
     }
 

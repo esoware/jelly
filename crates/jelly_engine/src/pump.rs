@@ -354,12 +354,23 @@ pub(crate) async fn run(
             if received == 0 {
                 break;
             }
-            if !buffer.iter().all(|item| matches!(item, Inbound::Settle(_))) {
-                // The window still flushes on cancellation, and the next iteration ends the task.
+            // A settle has a read waiting on it, so it ends the window early. The window still
+            // flushes on cancellation, and the next iteration ends the task.
+            let window = sleep(config.event_flush);
+            tokio::pin!(window);
+            let mut checked = 0;
+            while !buffer[checked..].iter().any(|item| matches!(item, Inbound::Settle(_))) {
+                checked = buffer.len();
+                let room = capacity.saturating_sub(checked);
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => {}
-                    () = sleep(config.event_flush) => {}
+                    () = cancel.cancelled() => break,
+                    () = &mut window => break,
+                    received = receiver.recv_many(&mut buffer, room), if room > 0 => {
+                        if received == 0 {
+                            break;
+                        }
+                    }
                 }
             }
         } else {

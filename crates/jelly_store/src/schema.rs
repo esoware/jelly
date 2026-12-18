@@ -191,6 +191,11 @@ WHERE direction = 'incoming' AND chain IN ('bitcoin', 'litecoin', 'dogecoin', 'b
 /// balance by as much the same way. One recorded five minutes or more after the transaction
 /// stands for another change, since a change waited ten minutes before it became a placeholder.
 fn drop_placeholders(connection: &Connection) -> rusqlite::Result<()> {
+    // Without it, every lookup below scans the address's whole history.
+    connection.execute_batch(
+        "CREATE INDEX v3_placeholders ON txs (address_id, asset) \
+         WHERE detection = 'balance_delta' AND outcome = 'unknown'",
+    )?;
     let mut stored = connection.prepare(
         "SELECT t.address_id, t.asset, t.txid, t.direction, t.amount, t.fee, t.height FROM txs t \
          WHERE t.detection = 'full' AND t.direction IN ('incoming', 'outgoing') \
@@ -243,7 +248,8 @@ fn drop_placeholders(connection: &Connection) -> rusqlite::Result<()> {
             ])?;
         }
     }
-    Ok(())
+    drop((stored, drop_placeholder));
+    connection.execute_batch("DROP INDEX v3_placeholders")
 }
 
 /// `user_version` sits in the file header, so reading it parses no schema.

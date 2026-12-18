@@ -95,63 +95,58 @@ impl Pass<'_> {
         };
         let mut cache = TxCache::new();
         let mut fetched_count: usize = 0;
-        let mut is_complete = true;
         let mut listed = BTreeMap::new();
         let mut read_pages = BTreeSet::new();
-        for (position, txid) in history.txids.iter().enumerate() {
-            let cached = previous.records.get(txid).filter(|record| {
-                can_reuse
-                    && record.height.is_some_and(|height| {
-                        height <= tip.height.saturating_sub(SPEC.settled_confirmations)
-                    })
-            });
-            let record = if let Some(cached) = cached {
-                cached.clone()
-            } else {
-                let page = position / TXS_PER_PAGE + 1;
-                if !listed.contains_key(txid) && !read_pages.contains(&page) {
-                    if read_pages.len() >= MAX_PAGES_PER_PASS
-                        || self.deadline.is_expired(self.clock)
-                    {
-                        is_complete = false;
-                        break;
-                    }
-                    read_pages.insert(page);
-                    listed =
-                        self.client.history_txs(&entry.address, page).await.unwrap_or_default();
-                }
-                if let Some(ListedTx { mut info, spent }) = listed.remove(txid) {
-                    info.height = info.height.filter(|height| *height <= tip.height);
-                    record::summarize(&info, &entry.address, self.own, &spent)?
+        let mut is_complete = 'read: {
+            for (position, txid) in history.txids.iter().enumerate() {
+                let cached = previous.records.get(txid).filter(|record| {
+                    can_reuse
+                        && record.height.is_some_and(|height| {
+                            height <= tip.height.saturating_sub(SPEC.settled_confirmations)
+                        })
+                });
+                let record = if let Some(cached) = cached {
+                    cached.clone()
                 } else {
-                    if fetched_count >= MAX_FETCHES_PER_PASS || self.deadline.is_expired(self.clock)
-                    {
-                        is_complete = false;
-                        break;
+                    let page = position / TXS_PER_PAGE + 1;
+                    if !listed.contains_key(txid) && !read_pages.contains(&page) {
+                        if read_pages.len() >= MAX_PAGES_PER_PASS
+                            || self.deadline.is_expired(self.clock)
+                        {
+                            break 'read false;
+                        }
+                        read_pages.insert(page);
+                        listed =
+                            self.client.history_txs(&entry.address, page).await.unwrap_or_default();
                     }
-                    match self.record(txid, &entry.address, &mut cache).await {
-                        Ok(Some(record)) => {
-                            fetched_count += 1;
-                            record
+                    if let Some(ListedTx { mut info, spent }) = listed.remove(txid) {
+                        info.height = info.height.filter(|height| *height <= tip.height);
+                        record::summarize(&info, &entry.address, self.own, &spent)?
+                    } else {
+                        if fetched_count >= MAX_FETCHES_PER_PASS
+                            || self.deadline.is_expired(self.clock)
+                        {
+                            break 'read false;
                         }
-                        Ok(None) => {
-                            is_complete = false;
-                            break;
+                        match self.record(txid, &entry.address, &mut cache).await {
+                            Ok(Some(record)) => {
+                                fetched_count += 1;
+                                record
+                            }
+                            Ok(None) => break 'read false,
+                            // After some progress, a network failure ends the pass incomplete so
+                            // the progress is saved. With none, it's returned, so a broken
+                            // endpoint doesn't look like an endless partial sync.
+                            Err(ZcashError::Net(_)) if fetched_count > 0 => break 'read false,
+                            Err(error) => return Err(error),
                         }
-                        // After some progress, a network failure ends the pass incomplete so the
-                        // progress is saved. With none, it's returned, so a broken endpoint
-                        // doesn't look like an endless partial sync.
-                        Err(ZcashError::Net(_)) if fetched_count > 0 => {
-                            is_complete = false;
-                            break;
-                        }
-                        Err(error) => return Err(error),
                     }
-                }
-            };
-            unverified.remove(txid);
-            records.insert(txid.clone(), record);
-        }
+                };
+                unverified.remove(txid);
+                records.insert(txid.clone(), record);
+            }
+            true
+        };
         if is_complete {
             let check = self.client.history_page(&entry.address, 1).await?;
             if self.client.block_hash(tip.height).await? != tip.hash {

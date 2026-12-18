@@ -236,8 +236,7 @@ async fn pages_of_whole_transactions_finish_a_long_history_without_reading_each_
     let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
     assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
-    let rows = sink.drain().into_iter().filter(|event| matches!(event, WalletEvent::TxDetected(_)));
-    assert_eq!(rows.count(), 403);
+    assert_eq!(sink.records().len(), 403);
     assert_eq!(node.state.lock().single_reads, 0);
 }
 

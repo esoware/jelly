@@ -225,7 +225,7 @@ pub(crate) struct Round {
 /// was checked against its id, so any server may serve any of them.
 #[derive(Debug, Default)]
 pub(crate) struct Fetched {
-    pub(crate) txs: BTreeMap<Txid, Transaction>,
+    txs: BTreeMap<Txid, Transaction>,
     hogexes: BTreeSet<Txid>,
     pub(crate) headers: BTreeMap<u32, block::Header>,
 }
@@ -290,7 +290,7 @@ pub(crate) fn reconcile(
     let read = Read {
         tip_height: snapshot.tip_height,
         round,
-        fetched,
+        headers: &fetched.headers,
         funding: &funding,
         replaced: &replaced,
         heights: &heights,
@@ -355,7 +355,7 @@ fn heights_of(histories: &[Vec<HistoryEntry>]) -> HashMap<Txid, Option<u32>> {
 struct Read<'a> {
     tip_height: u32,
     round: &'a Round,
-    fetched: &'a Fetched,
+    headers: &'a BTreeMap<u32, block::Header>,
     funding: &'a Funding<'a>,
     replaced: &'a BTreeSet<Txid>,
     heights: &'a HashMap<Txid, Option<u32>>,
@@ -370,7 +370,7 @@ fn refreshed(
     listed: &[Unspent],
     read: &Read<'_>,
 ) -> AddressPass {
-    let Read { tip_height, round, fetched, funding, replaced, heights } = *read;
+    let Read { tip_height, round, headers, funding, replaced, heights } = *read;
     let (coins, refused) = verified_unspents(listed, entry.script, entry.verified(), funding);
 
     let viewpoint = Viewpoint {
@@ -385,7 +385,7 @@ fn refreshed(
     for item in history {
         let confirmed = item.confirmation.height().map(|height| Confirmed {
             height,
-            unix_seconds: fetched.headers.get(&height).map(|header| i64::from(header.time)),
+            unix_seconds: headers.get(&height).map(|header| i64::from(header.time)),
         });
         match step(entry, item) {
             Step::Unchanged => {}
@@ -397,7 +397,7 @@ fn refreshed(
             }
             Step::Decode if !round.txids.contains(&item.txid) => continue,
             Step::Decode => {
-                let tx = &fetched.txs[&item.txid];
+                let tx = &funding.txs[&item.txid];
                 let (record, fee) =
                     tx_record(params, &viewpoint, tx, funding.prevouts, confirmed, tip_height);
                 if confirmed.is_none() {

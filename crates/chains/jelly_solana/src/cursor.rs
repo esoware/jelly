@@ -28,8 +28,7 @@ pub(crate) struct SignatureCursor {
     pub(crate) forward_before: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) forward_newest: Option<String>,
-    /// The tip the forward walk in progress began at. A walk an older build began has none, and
-    /// vouches for no slot when it ends.
+    /// The tip the forward walk in progress began at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) forward_tip_slot: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,7 +41,7 @@ pub(crate) struct SignatureCursor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) through_slot: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) needs_archive: bool,
+    pub(crate) should_ask_archive: bool,
     #[serde(rename = "backfillComplete")]
     pub(crate) is_backfill_complete: bool,
 }
@@ -144,7 +143,7 @@ impl Position {
     }
 
     fn source(&self) -> Source {
-        if self.phase == Phase::Backfill && self.cursor.needs_archive {
+        if self.phase == Phase::Backfill && self.cursor.should_ask_archive {
             Source::Archive
         } else {
             Source::Any
@@ -214,10 +213,10 @@ impl Position {
                 if end.has_reached_until || end.first_slot == Some(0) {
                     self.cursor.is_backfill_complete = true;
                     self.cursor.backfill_until = None;
-                    self.cursor.needs_archive = false;
+                    self.cursor.should_ask_archive = false;
                     self.phase = Phase::Done;
                 } else {
-                    self.cursor.needs_archive = true;
+                    self.cursor.should_ask_archive = true;
                 }
                 true
             }
@@ -233,19 +232,17 @@ impl Position {
             }
             self.cursor.backfill_before = self.before.take();
             self.cursor.is_backfill_complete = false;
-            self.cursor.needs_archive = true;
+            self.cursor.should_ask_archive = true;
         }
         let began_at = if self.cursor.is_forward_in_progress() {
-            self.cursor.forward_tip_slot
+            self.cursor.forward_tip_slot.unwrap_or(self.tip_slot)
         } else {
-            Some(self.tip_slot)
+            self.tip_slot
         };
-        if let Some(tip_slot) = began_at {
-            if !is_covered {
-                self.cursor.through_slot = None;
-            }
-            self.mark_through(tip_slot);
+        if !is_covered {
+            self.cursor.through_slot = None;
         }
+        self.mark_through(began_at);
         if let Some(found) = self.pending_newest.take() {
             self.cursor.newest = Some(found);
         }
@@ -558,7 +555,7 @@ mod tests {
             backfill_before: Some(String::from("d")),
             backfill_until: Some(String::from("e")),
             through_slot: Some(9),
-            needs_archive: true,
+            should_ask_archive: true,
             is_backfill_complete: true,
         };
         let json = serde_json::to_string(&cursor).expect("it encodes");
@@ -608,10 +605,6 @@ mod tests {
         for name in ["gap00001", "gap00000"] {
             ledger.rows.insert(0, SignatureRow { signature: String::from(name), slot: 0 });
         }
-        let older_build = SignatureCursor { forward_tip_slot: None, ..unfinished.clone() };
-        let (resumed, _, _) = pass_at(&ledger, older_build, &config, LATER);
-        assert_eq!(resumed.through_slot, Some(TIP - TIP_LAG_SLOTS), "no tip, so no slot");
-
         let (resumed, found, _) = pass_at(&ledger, unfinished, &config, LATER);
         assert_eq!(found.len(), 4, "only what the first pass left: {found:?}");
         assert_eq!(resumed.newest.as_deref(), Some("new00000"));
