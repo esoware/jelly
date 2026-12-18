@@ -133,9 +133,10 @@ pub(super) async fn indexed_history(
 
         let start = cursor.history_from(floor, overlap);
         let read = async {
-            let native = api.native(entry.owner, start).await?;
-            let internal = api.internal(entry.owner, start).await?;
-            let tokens = api.tokens(entry.owner, start).await?;
+            let (deadline, clock) = (inputs.deadline, inputs.clock);
+            let native = api.native(entry.owner, start, deadline, clock).await?;
+            let internal = api.internal(entry.owner, start, deadline, clock).await?;
+            let tokens = api.tokens(entry.owner, start, deadline, clock).await?;
             let records = records_of(
                 inputs,
                 entry,

@@ -76,7 +76,7 @@ impl WindowSize {
 pub(crate) struct Placeholder {
     /// The tip of the pass that first judged the balance it changed from.
     pub(crate) from: u64,
-    /// The tip in its txid.
+    /// The height in its txid, no lower than the block its balance was read at.
     pub(crate) at: u64,
     #[serde(rename = "incoming")]
     pub(crate) is_incoming: bool,

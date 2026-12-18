@@ -5,8 +5,8 @@ use std::time::Duration;
 use alloy::primitives::{Address, B256, U256};
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainId, Clock, TokenId, TxDetection, TxDirection,
-    TxOutcome, WalletEvent,
+    Amount, AssetId, ChainAdapter as _, ChainId, Clock, Deadline, TokenId, TxDetection,
+    TxDirection, TxOutcome, WalletEvent,
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore},
 };
 use jelly_evm::{
@@ -283,7 +283,9 @@ async fn a_full_history_page_with_an_unreadable_row_does_not_end_the_walk() {
     let history = EtherscanHistory::new(pool, "a-key", ETHEREUM).unwrap();
     let owner: Address = OWNER.parse().unwrap();
 
-    let read = timeout(Duration::from_secs(20), history.tokens(owner, 0)).await;
+    let clock = FakeClock::default();
+    let tokens = history.tokens(owner, 0, Deadline::NEVER, &clock);
+    let read = timeout(Duration::from_secs(20), tokens).await;
     let asked: Vec<usize> = request_lines(&service).iter().map(|line| page_of(line)).collect();
     let page = read.expect("the read finished inside its budget").expect("the service answered");
 
@@ -301,10 +303,14 @@ const OVER_A_PAGE: usize = 4 * 1024 * 1024 + 1;
 
 const LARGE_ROW: usize = 170_000;
 
+/// Each request takes a second on `clock`, and a read is given 40.
+const READ_SECONDS: u64 = 40;
+
 /// Row `index` carries `calldata[index]` bytes. A page too large to read comes back as filler,
 /// since the adapter stops reading it at the limit.
-async fn calldata_service(calldata: Vec<usize>) -> LoopbackHttp {
+async fn calldata_service(calldata: Vec<usize>, clock: Arc<FakeClock>) -> LoopbackHttp {
     LoopbackHttp::start(move |request| {
+        clock.advance(Duration::from_secs(1));
         let line = request_line(request);
         let size = param_of(line, "offset=");
         let asked = calldata.iter().zip(0u64..).skip((page_of(line) - 1) * size).take(size);
@@ -325,15 +331,18 @@ async fn calldata_service(calldata: Vec<usize>) -> LoopbackHttp {
     .expect("the loopback service starts")
 }
 
-async fn read_tokens(service: &LoopbackHttp) -> (HistoryPage<TokenRow>, Vec<usize>) {
+async fn read_tokens(calldata: Vec<usize>) -> (HistoryPage<TokenRow>, Vec<usize>) {
+    let clock = Arc::new(FakeClock::default());
+    let service = calldata_service(calldata, Arc::clone(&clock)).await;
     let pool = http_pool(ChainId::Ethereum, &[&format!("{}/api", service.url())]);
     let history = EtherscanHistory::new(pool, "a-key", ETHEREUM).expect("a history service");
     let owner: Address = OWNER.parse().expect("the owner is an address");
-    let page = timeout(Duration::from_secs(60), history.tokens(owner, 0))
+    let deadline = clock.deadline_in(Duration::from_secs(READ_SECONDS));
+    let page = timeout(Duration::from_secs(60), history.tokens(owner, 0, deadline, &*clock))
         .await
         .expect("the read finished inside its budget")
         .expect("the service answered");
-    let sizes = request_lines(service).iter().map(|line| param_of(line, "offset=")).collect();
+    let sizes = request_lines(&service).iter().map(|line| param_of(line, "offset=")).collect();
     (page, sizes)
 }
 
@@ -341,8 +350,7 @@ async fn read_tokens(service: &LoopbackHttp) -> (HistoryPage<TokenRow>, Vec<usiz
 async fn a_history_read_goes_back_to_large_pages_once_the_large_rows_are_behind() {
     let mut calldata = vec![LARGE_ROW; 30];
     calldata.resize(2_400, 0);
-    let service = calldata_service(calldata).await;
-    let (page, sizes) = read_tokens(&service).await;
+    let (page, sizes) = read_tokens(calldata).await;
 
     assert!(!page.is_truncated(), "{sizes:?}");
     assert_eq!(page.rows().len(), 2_400, "every row once: {sizes:?}");
@@ -350,12 +358,11 @@ async fn a_history_read_goes_back_to_large_pages_once_the_large_rows_are_behind(
 }
 
 #[tokio::test]
-async fn a_history_of_large_rows_is_read_in_part_instead_of_one_row_at_a_time_to_its_end() {
-    let service = calldata_service(vec![LARGE_ROW; 1_000]).await;
-    let (page, sizes) = read_tokens(&service).await;
+async fn a_history_read_still_going_at_the_deadline_returns_what_it_has() {
+    let (page, sizes) = read_tokens(vec![LARGE_ROW; 1_000]).await;
 
     assert!(page.is_truncated(), "{sizes:?}");
-    assert_eq!(sizes.len(), 40, "{sizes:?}");
+    assert_eq!(sizes.len() as u64, READ_SECONDS, "{sizes:?}");
     assert_eq!(page.rows().len(), 175, "thirty-five pages of five follow the five refused");
 }
 
@@ -366,7 +373,9 @@ async fn a_bsc_history_read_is_not_capped_below_the_current_height() {
     let history = EtherscanHistory::new(pool, "a-key", BSC).unwrap();
     let owner: Address = OWNER.parse().unwrap();
 
-    timeout(Duration::from_secs(20), history.native(owner, BSC_HEIGHT_IN_2026))
+    let clock = FakeClock::default();
+    let native = history.native(owner, BSC_HEIGHT_IN_2026, Deadline::NEVER, &clock);
+    timeout(Duration::from_secs(20), native)
         .await
         .expect("the read finished inside its budget")
         .expect("the service answered");
@@ -391,6 +400,8 @@ impl HistoryApi for Indexer {
         &self,
         _address: Address,
         start_block: u64,
+        _deadline: Deadline,
+        _clock: &dyn Clock,
     ) -> Result<HistoryPage<NativeRow>, EvmError> {
         let head = *self.head.lock();
         let rows = self
@@ -406,6 +417,8 @@ impl HistoryApi for Indexer {
         &self,
         _address: Address,
         _start_block: u64,
+        _deadline: Deadline,
+        _clock: &dyn Clock,
     ) -> Result<HistoryPage<TokenRow>, EvmError> {
         Ok(HistoryPage::complete(Vec::new()))
     }
@@ -414,6 +427,8 @@ impl HistoryApi for Indexer {
         &self,
         _address: Address,
         _start_block: u64,
+        _deadline: Deadline,
+        _clock: &dyn Clock,
     ) -> Result<HistoryPage<InternalRow>, EvmError> {
         Ok(HistoryPage::complete(Vec::new()))
     }
@@ -1137,7 +1152,8 @@ async fn an_internal_read_names_the_chain_and_the_key_and_no_last_block() {
     let service = history_service(Vec::new()).await;
     let pool = http_pool(ChainId::Bsc, &[&format!("{}/api", service.url())]);
     let etherscan = EtherscanHistory::new(pool, "a-key", BSC).unwrap();
-    timeout(Duration::from_secs(20), etherscan.internal(owner, 10))
+    let clock = FakeClock::default();
+    timeout(Duration::from_secs(20), etherscan.internal(owner, 10, Deadline::NEVER, &clock))
         .await
         .expect("the read finished inside its budget")
         .expect("the service answered");
@@ -1157,7 +1173,8 @@ async fn a_keyless_service_is_sent_no_key() {
     let pool = http_pool(ChainId::Avalanche, &[&format!("{}/api", service.url())]);
     let routescan = EtherscanHistory::keyless(pool, AVALANCHE);
     assert!(format!("{routescan:?}").contains("has_key: false"), "{routescan:?}");
-    timeout(Duration::from_secs(20), routescan.native(owner, 10))
+    let clock = FakeClock::default();
+    timeout(Duration::from_secs(20), routescan.native(owner, 10, Deadline::NEVER, &clock))
         .await
         .expect("the read finished inside its budget")
         .expect("the service answered");

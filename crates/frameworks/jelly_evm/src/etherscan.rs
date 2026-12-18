@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use alloy::primitives::Address;
 use async_trait::async_trait;
-use jelly_core::{SecretText, wire_enum};
+use jelly_core::{Clock, Deadline, SecretText, wire_enum};
 use jelly_net::{HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -26,10 +26,6 @@ const PAGE_SIZES: [usize; 7] = [1_000, 500, 250, 125, 25, 5, 1];
 
 /// A thousand plain transfers are around 600 KB.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
-
-/// Ten full pages reach the row limit, and stepping down past one oversized row and back up takes
-/// about twenty more. A history of large rows stops here, so its read can't outlast a pass.
-const MAX_REQUESTS: usize = 40;
 
 /// A `status` of `0` isn't always a failure. An empty history comes back as an empty
 /// array or as a string result saying there are no transactions.
@@ -178,11 +174,13 @@ impl EtherscanHistory {
         action: Action,
         address: Address,
         start_block: u64,
+        deadline: Deadline,
+        clock: &dyn Clock,
     ) -> Result<HistoryPage<T>, EvmError> {
         let mut rows: Vec<T> = Vec::new();
         let mut served = 0;
         let mut size = PAGE_SIZES[0];
-        for _ in 0..MAX_REQUESTS {
+        while served < MAX_ROWS && !deadline.is_expired(clock) {
             let body = match self.fetch(action, address, start_block, served / size + 1, size).await
             {
                 Ok(body) => body,
@@ -198,15 +196,13 @@ impl EtherscanHistory {
             if found.served < size {
                 return Ok(HistoryPage::complete(rows));
             }
-            if served >= MAX_ROWS {
-                return Ok(HistoryPage::truncated(rows));
-            }
-            // Sized by this page's rows, so pages grow back once the large rows are behind.
+            // Sized by this page's rows with room for them to double, so pages grow back once the
+            // large rows are behind, without asking again for one just over the limit.
             let row_bytes = body.len() / found.served;
             size = PAGE_SIZES
                 .into_iter()
-                .find(|next| served.is_multiple_of(*next) && next * row_bytes <= MAX_PAGE_BYTES)
-                .unwrap_or(size);
+                .find(|next| served.is_multiple_of(*next) && 2 * next * row_bytes <= MAX_PAGE_BYTES)
+                .unwrap_or(1);
         }
         Ok(HistoryPage::truncated(rows))
     }
@@ -254,24 +250,30 @@ impl HistoryApi for EtherscanHistory {
         &self,
         address: Address,
         start_block: u64,
+        deadline: Deadline,
+        clock: &dyn Clock,
     ) -> Result<HistoryPage<NativeRow>, EvmError> {
-        self.paged(Action::TxList, address, start_block).await
+        self.paged(Action::TxList, address, start_block, deadline, clock).await
     }
 
     async fn tokens(
         &self,
         address: Address,
         start_block: u64,
+        deadline: Deadline,
+        clock: &dyn Clock,
     ) -> Result<HistoryPage<TokenRow>, EvmError> {
-        self.paged(Action::TokenTx, address, start_block).await
+        self.paged(Action::TokenTx, address, start_block, deadline, clock).await
     }
 
     async fn internal(
         &self,
         address: Address,
         start_block: u64,
+        deadline: Deadline,
+        clock: &dyn Clock,
     ) -> Result<HistoryPage<InternalRow>, EvmError> {
-        self.paged(Action::TxListInternal, address, start_block).await
+        self.paged(Action::TxListInternal, address, start_block, deadline, clock).await
     }
 }
 

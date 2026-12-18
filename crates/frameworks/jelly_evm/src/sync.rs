@@ -62,8 +62,8 @@ pub(crate) struct Carried {
     /// the adapter is rebuilt.
     is_history_unserved: bool,
     indexing_by_address: HashMap<i64, Indexing>,
-    /// The tip at which each address's unstored balance delta was first recorded, so a
-    /// retried judgment keeps the txid the failed pass gave it.
+    /// The height each address's unstored balance delta was first recorded at, so a retried
+    /// judgment keeps the txid the failed pass gave it.
     deltas: HashMap<i64, u64>,
     expected: HashMap<i64, Expected>,
 }
@@ -106,7 +106,7 @@ pub(crate) async fn run(
     let stored = cursors.clone();
     let Polled { spends, credits } = poll_sends(inputs, watched, tip, &mut cursors).await?;
     expect_credits(&mut carried.expected, &credits, inputs.clock);
-    let sheets = read_sheets(inputs, watched).await?;
+    let (sheets, sheets_height) = read_sheets(inputs, watched).await?;
     for (entry, _) in watched.iter().zip(&sheets).filter(|(_, sheet)| sheet.is_unused()) {
         cursors.entry(entry.address_id).or_default().has_been_unused = true;
     }
@@ -153,10 +153,9 @@ pub(crate) async fn run(
             cursor.native_since = Some(tip);
         }
     }
-    // The sheets were read after `tip`, so they can show a transfer mined above it.
-    let has_new_delta =
-        changes.iter().any(|change| !carried.deltas.contains_key(&change.entry.address_id));
-    let judged_at = if has_new_delta { inputs.client.block_number().await?.max(tip) } else { tip };
+    // A claim needs `from < height <= at`, so `at` is an upper bound on the sheets' block and
+    // `native_since` above stays the lower bound `tip`.
+    let judged_at = sheets_height.max(tip);
     for change in changes {
         let at = *carried.deltas.entry(change.entry.address_id).or_insert(judged_at);
         let record =

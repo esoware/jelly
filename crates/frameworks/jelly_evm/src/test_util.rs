@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use alloy::primitives::Address;
 use async_trait::async_trait;
 use jelly_core::{
-    BuildRequest, ChainId, KeyService, SecretText,
+    BuildRequest, ChainId, Clock, Deadline, KeyService, SecretText,
     test_util::{build_request, endpoint},
 };
 use jelly_net::NetError;
@@ -122,6 +122,8 @@ impl HistoryApi for FakeHistory {
         &self,
         address: Address,
         start_block: u64,
+        _deadline: Deadline,
+        _clock: &dyn Clock,
     ) -> Result<HistoryPage<NativeRow>, EvmError> {
         self.read(address, start_block)?;
         Ok(self.page(self.native.lock().clone()))
@@ -131,6 +133,8 @@ impl HistoryApi for FakeHistory {
         &self,
         address: Address,
         start_block: u64,
+        _deadline: Deadline,
+        _clock: &dyn Clock,
     ) -> Result<HistoryPage<TokenRow>, EvmError> {
         self.read(address, start_block)?;
         Ok(self.page(self.tokens.lock().clone()))
@@ -140,6 +144,8 @@ impl HistoryApi for FakeHistory {
         &self,
         address: Address,
         start_block: u64,
+        _deadline: Deadline,
+        _clock: &dyn Clock,
     ) -> Result<HistoryPage<InternalRow>, EvmError> {
         self.internal_reads.lock().push((address, start_block));
         self.answer()?;

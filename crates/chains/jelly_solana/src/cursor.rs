@@ -28,6 +28,10 @@ pub(crate) struct SignatureCursor {
     pub(crate) forward_before: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) forward_newest: Option<String>,
+    /// The tip the forward walk in progress began at. A walk an older build began has none, and
+    /// vouches for no slot when it ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) forward_tip_slot: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) backfill_before: Option<String>,
     /// Where a backfill over a gap stops.
@@ -120,8 +124,6 @@ struct Position {
     before: Option<String>,
     pending_newest: Option<String>,
     tip_slot: u64,
-    /// The forward walk began at an earlier pass's tip, so it reads nothing up to this one's.
-    is_forward_resumed: bool,
 }
 
 impl Position {
@@ -138,8 +140,7 @@ impl Position {
             Phase::Done => None,
         };
         let pending_newest = cursor.forward_newest.clone();
-        let is_forward_resumed = cursor.is_forward_in_progress();
-        Self { cursor, phase, before, pending_newest, tip_slot, is_forward_resumed }
+        Self { cursor, phase, before, pending_newest, tip_slot }
     }
 
     fn source(&self) -> Source {
@@ -159,8 +160,8 @@ impl Position {
         Some(PageRequest { limit, before: self.before.clone(), until, source: self.source() })
     }
 
-    fn mark_through(&mut self) {
-        let reached = self.tip_slot.saturating_sub(TIP_LAG_SLOTS);
+    fn mark_through(&mut self, tip_slot: u64) {
+        let reached = tip_slot.saturating_sub(TIP_LAG_SLOTS);
         if self
             .cursor
             .through_slot
@@ -184,7 +185,7 @@ impl Position {
                 // so only it may set `newest`.
                 if self.before.is_none() && self.cursor.newest.is_none() {
                     self.cursor.newest = newest;
-                    self.mark_through();
+                    self.mark_through(self.tip_slot);
                 }
             }
         }
@@ -234,17 +235,23 @@ impl Position {
             self.cursor.is_backfill_complete = false;
             self.cursor.needs_archive = true;
         }
-        if !self.is_forward_resumed {
+        let began_at = if self.cursor.is_forward_in_progress() {
+            self.cursor.forward_tip_slot
+        } else {
+            Some(self.tip_slot)
+        };
+        if let Some(tip_slot) = began_at {
             if !is_covered {
                 self.cursor.through_slot = None;
             }
-            self.mark_through();
+            self.mark_through(tip_slot);
         }
         if let Some(found) = self.pending_newest.take() {
             self.cursor.newest = Some(found);
         }
         self.cursor.forward_before = None;
         self.cursor.forward_newest = None;
+        self.cursor.forward_tip_slot = None;
         self.phase = if self.cursor.is_backfill_complete { Phase::Done } else { Phase::Backfill };
         self.before = self.cursor.backfill_before.clone();
     }
@@ -260,6 +267,9 @@ impl Position {
     fn into_cursor(mut self) -> SignatureCursor {
         match self.phase {
             Phase::Forward => {
+                if !self.cursor.is_forward_in_progress() {
+                    self.cursor.forward_tip_slot = self.before.is_some().then_some(self.tip_slot);
+                }
                 self.cursor.forward_before = self.before;
                 self.cursor.forward_newest = self.pending_newest;
             }
@@ -544,6 +554,7 @@ mod tests {
             newest: Some(String::from("a")),
             forward_before: Some(String::from("b")),
             forward_newest: Some(String::from("c")),
+            forward_tip_slot: Some(7),
             backfill_before: Some(String::from("d")),
             backfill_until: Some(String::from("e")),
             through_slot: Some(9),
@@ -584,22 +595,28 @@ mod tests {
     }
 
     #[test]
-    fn a_forward_walk_finished_in_a_later_pass_vouches_for_no_slot_it_never_read() {
+    fn a_forward_walk_finished_in_a_later_pass_vouches_only_up_to_the_tip_it_began_at() {
+        const BEGAN: u64 = TIP + 2 * THROUGH_STEP_SLOTS;
         const LATER: u64 = TIP + 1_500_000;
         let config = config();
         let mut ledger = Ledger::new(4);
         let (settled, _, _) = pass(&ledger, SignatureCursor::default(), &config);
         ledger.prepend(12);
-        let (unfinished, _, _) = pass(&ledger, settled, &config);
+        let (unfinished, _, _) = pass_at(&ledger, settled, &config, BEGAN);
         assert!(unfinished.is_forward_in_progress());
 
         for name in ["gap00001", "gap00000"] {
             ledger.rows.insert(0, SignatureRow { signature: String::from(name), slot: 0 });
         }
+        let older_build = SignatureCursor { forward_tip_slot: None, ..unfinished.clone() };
+        let (resumed, _, _) = pass_at(&ledger, older_build, &config, LATER);
+        assert_eq!(resumed.through_slot, Some(TIP - TIP_LAG_SLOTS), "no tip, so no slot");
+
         let (resumed, found, _) = pass_at(&ledger, unfinished, &config, LATER);
         assert_eq!(found.len(), 4, "only what the first pass left: {found:?}");
         assert_eq!(resumed.newest.as_deref(), Some("new00000"));
-        assert_eq!(resumed.through_slot, Some(TIP - TIP_LAG_SLOTS));
+        assert_eq!(resumed.through_slot, Some(BEGAN - TIP_LAG_SLOTS));
+        assert_eq!(resumed.forward_tip_slot, None);
 
         ledger.pruned = Some((1, LATER - 400_000));
         let (cursor, found, _) = pass_at(&ledger, resumed, &config, LATER);

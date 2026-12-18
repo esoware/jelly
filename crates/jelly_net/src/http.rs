@@ -275,15 +275,17 @@ impl HttpEndpoint {
         json_rpc_decode(self.label(), &body)
     }
 
+    /// A call's own error stays with its element. A rate limit is the endpoint's, so it fails the
+    /// batch.
     pub async fn rpc_batch(
         &self,
         batch: &JsonRpcBatch,
         timeout: Duration,
-    ) -> Result<Vec<Box<RawValue>>, NetError> {
+    ) -> Result<Vec<Result<Box<RawValue>, NetError>>, NetError> {
         let body =
             self.send("", HttpRequest::post_json(batch.as_str(), timeout)).await?.into_body()?;
         let borrowed = json_rpc_decode_batch(self.label(), &body, batch.ids())?;
-        Ok(borrowed.into_iter().map(RawValue::to_owned).collect())
+        Ok(borrowed.into_iter().map(|answer| answer.map(RawValue::to_owned)).collect())
     }
 }
 

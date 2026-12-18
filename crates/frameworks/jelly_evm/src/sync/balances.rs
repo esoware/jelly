@@ -98,10 +98,11 @@ impl Sheet {
     }
 }
 
+/// Also the height no sheet is newer than.
 pub(super) async fn read_sheets(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
-) -> Result<Vec<Sheet>, EvmError> {
+) -> Result<(Vec<Sheet>, u64), EvmError> {
     let table = inputs.tokens.all();
     let mut reads = Vec::with_capacity(watched.len() * (table.len() + 2));
     for entry in watched {
@@ -111,9 +112,10 @@ pub(super) async fn read_sheets(
         }
         reads.push(BalanceRead::Nonce { owner: entry.owner });
     }
-    let mut answers = inputs.client.balances(&reads).await?.into_iter();
+    let (answers, height) = inputs.client.balances(&reads).await?;
+    let mut answers = answers.into_iter();
     let mut next = || answers.next().expect("the balance read answers every read");
-    Ok(watched
+    let sheets = watched
         .iter()
         .map(|_| Sheet {
             native: narrowed(next(), |word| units::to_u128("native balance", word)),
@@ -123,7 +125,8 @@ pub(super) async fn read_sheets(
                 .collect(),
             nonce: narrowed(next(), |word| units::to_u64("account nonce", word)),
         })
-        .collect())
+        .collect();
+    Ok((sheets, height))
 }
 
 /// A contract can answer any word, so one too wide leaves the entry unknown instead of

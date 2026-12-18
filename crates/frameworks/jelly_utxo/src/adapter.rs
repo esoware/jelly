@@ -250,12 +250,11 @@ impl ChainAdapter for UtxoAdapter {
         let pending = self.state.read().pending_by_address();
         let cutoff = deadline.cutoff(self.clock.as_ref());
         let running = self.run_pass(&watched, pending, &mut fetched, deadline, events);
-        let passed = match timeout(cutoff, running).await {
-            Ok(passed) => passed
-                .inspect_err(|error| self.block_if_unreadable(error))
-                .map_err(|error| error.into_chain_error(self.params.chain))?,
-            Err(_) => None,
-        };
+        let passed = timeout(cutoff, running)
+            .await
+            .unwrap_or(Ok(None))
+            .inspect_err(|error| self.block_if_unreadable(error))
+            .map_err(|error| error.into_chain_error(self.params.chain))?;
         let Some(progress) = passed else {
             return Err(ChainError::endpoints_down(
                 self.params.chain,

@@ -156,7 +156,7 @@ pub(crate) fn json_rpc_decode_batch<'a>(
     label: &EndpointLabel,
     body: &'a str,
     request_ids: &[u64],
-) -> Result<Vec<&'a RawValue>, NetError> {
+) -> Result<Vec<Result<&'a RawValue, NetError>>, NetError> {
     let envelopes: Vec<JsonRpcResponse<&'a RawValue>> = serde_json::from_str(body)
         .map_err(|source| unparsed(label, &source, "the answer is not a json-rpc batch"))?;
     if envelopes.len() != request_ids.len() {
@@ -169,23 +169,27 @@ pub(crate) fn json_rpc_decode_batch<'a>(
         );
         return Err(NetError::protocol(label, "the batch answer has a different count"));
     }
-    let mut answers: Vec<Option<&'a RawValue>> = vec![None; request_ids.len()];
-    let mut slots: HashMap<u64, &mut Option<&'a RawValue>> =
+    let mut answers: Vec<Option<Result<&'a RawValue, NetError>>> =
+        request_ids.iter().map(|_| None).collect();
+    let mut slots: HashMap<u64, &mut Option<Result<&'a RawValue, NetError>>> =
         request_ids.iter().copied().zip(answers.iter_mut()).collect();
     for envelope in envelopes {
         let id = envelope.id.ok_or_else(|| NetError::protocol(label, "batch element has no id"))?;
         let slot = slots
             .get_mut(&id)
             .ok_or_else(|| NetError::protocol(label, "batch element has an unrequested id"))?;
-        let value = envelope_result(label, envelope)?;
+        let answer = match envelope_result(label, envelope) {
+            Err(error @ NetError::Rpc { .. }) => Err(error),
+            answer => Ok(answer?),
+        };
         if slot.is_some() {
             return Err(NetError::protocol(label, "batch element id repeats"));
         }
-        **slot = Some(value);
+        **slot = Some(answer);
     }
     answers
         .into_iter()
-        .collect::<Option<Vec<&'a RawValue>>>()
+        .collect::<Option<Vec<_>>>()
         .ok_or_else(|| NetError::protocol(label, "batch is missing an element"))
 }
 
@@ -225,8 +229,16 @@ mod tests {
     fn a_batch_is_reordered_by_id() {
         let body = r#"[{"jsonrpc":"2.0","id":2,"result":22},{"jsonrpc":"2.0","id":1,"result":11}]"#;
         let answers = json_rpc_decode_batch(&label(), body, &[1, 2]).expect("two answers");
-        assert_eq!(answers[0].get(), "11");
-        assert_eq!(answers[1].get(), "22");
+        assert_eq!(answers[0].as_ref().expect("a result").get(), "11");
+        assert_eq!(answers[1].as_ref().expect("a result").get(), "22");
+    }
+
+    #[test]
+    fn a_calls_own_error_stays_with_its_element() {
+        let body = r#"[{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}},{"jsonrpc":"2.0","id":2,"result":22}]"#;
+        let answers = json_rpc_decode_batch(&label(), body, &[1, 2]).expect("two answers");
+        assert!(matches!(answers[0], Err(NetError::Rpc { code: -32601, .. })), "{answers:?}");
+        assert_eq!(answers[1].as_ref().expect("a result").get(), "22");
     }
 
     #[test]
@@ -257,7 +269,7 @@ mod tests {
 
         let batch = r#"[{"jsonrpc":"2.0","id":1,"result":null}]"#;
         let answers = json_rpc_decode_batch(&label(), batch, &[1]).expect("one answer");
-        assert_eq!(answers[0].get(), "null");
+        assert_eq!(answers[0].as_ref().expect("a result").get(), "null");
     }
 
     #[test]

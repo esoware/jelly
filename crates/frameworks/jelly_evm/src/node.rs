@@ -190,7 +190,8 @@ impl EvmNode for PooledNode {
             .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
                 let batch = batch.clone();
                 async move {
-                    let results = endpoint.rpc_batch(&batch, REQUEST_TIMEOUT).await?;
+                    let answers = endpoint.rpc_batch(&batch, REQUEST_TIMEOUT).await?;
+                    let results = answers.into_iter().collect::<Result<_, _>>()?;
                     Ok(Answered::new(endpoint.label().clone(), results))
                 }
             })
