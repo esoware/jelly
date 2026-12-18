@@ -17,9 +17,10 @@ pub(crate) struct Confirmed {
 struct TxSummary {
     direction: TxDirection,
     amount: Amount,
+    /// The whole transaction's.
     fee: Option<Amount>,
+    paid_fee: Option<Amount>,
     counterparty: Option<String>,
-    is_payer: bool,
 }
 
 /// Each record is what its address lost or gained.
@@ -85,14 +86,15 @@ fn summarize(
         }
     }
 
-    // Strangers who fund a transaction with this wallet split its fee in a way it doesn't say,
-    // so the wallet's share stays inside the amount.
-    let is_shared = has_stranger && payer.is_some();
-    let fee = if is_every_input_known && !tx.is_coinbase() && !is_shared {
+    let fee = if is_every_input_known && !tx.is_coinbase() {
         total_in.checked_sub(total_out)
     } else {
         None
     };
+    // Strangers who fund a transaction with this wallet split its fee in a way it doesn't say,
+    // so the wallet's share stays inside the amount.
+    let is_shared = has_stranger && payer.is_some();
+    let paid_fee = fee.filter(|_| payer == Some(script_pubkey) && !is_shared);
     let paid = stranger.or(recipient);
 
     let (direction, amount, counterparty) = if ours_in.is_zero() {
@@ -104,9 +106,7 @@ fn summarize(
             (TxDirection::Outgoing, to_others, paid)
         }
     } else {
-        let charged =
-            if payer == Some(script_pubkey) { fee.unwrap_or(Amount::ZERO) } else { Amount::ZERO };
-        let cost = sum([ours_out, charged]);
+        let cost = sum([ours_out, paid_fee.unwrap_or(Amount::ZERO)]);
         match ours_in.checked_sub(cost) {
             Some(lost) if !lost.is_zero() => (TxDirection::Outgoing, lost, paid),
             Some(_) => (TxDirection::SelfTransfer, ours_out, None),
@@ -114,7 +114,7 @@ fn summarize(
         }
     };
 
-    TxSummary { direction, amount, fee, counterparty, is_payer: payer == Some(script_pubkey) }
+    TxSummary { direction, amount, fee, paid_fee, counterparty }
 }
 
 /// A parent mined in the same block counts, since only a child of an unconfirmed parent
@@ -177,9 +177,7 @@ pub(crate) fn tx_record(
     if let Some(parent) = parent {
         builder = builder.pays_for(params.txid(parent));
     }
-    if summary.is_payer
-        && let Some(fee) = summary.fee
-    {
+    if let Some(fee) = summary.paid_fee {
         builder = builder.fee(fee);
     }
     if let Some(counterparty) = summary.counterparty {
@@ -264,9 +262,10 @@ mod tests {
         };
         let paid = of_ours(&[(theirs.script_pubkey(), 92_000), (ours.script_pubkey(), 3_000)]);
         assert_eq!(
-            (paid.direction, paid.amount, paid.fee),
+            (paid.direction, paid.amount, paid.paid_fee),
             (TxDirection::Outgoing, units(7_000), None)
         );
+        assert_eq!(paid.fee, Some(units(5_000)), "a replacement still has to outbid all of it");
         let gained = of_ours(&[(theirs.script_pubkey(), 64_000), (ours.script_pubkey(), 35_000)]);
         assert_eq!((gained.direction, gained.amount), (TxDirection::Incoming, units(25_000)));
         assert_eq!(gained.counterparty.as_deref(), Some(stranger.address()));

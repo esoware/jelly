@@ -10,8 +10,8 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::{CompactTarget, OutPoint, TxMerkleNode};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
-    CursorStore as _, EventSink, FeeSelection, ScriptKind, TxDetection, TxDirection, TxId,
-    TxOutcome, WalletEvent, confirmations,
+    CursorStore as _, Deadline, EventSink, FeeSelection, ScriptKind, TxDetection, TxDirection,
+    TxId, TxOutcome, WalletEvent, confirmations,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, records},
 };
 use jelly_electrum::{Method, test_util::Answer};
@@ -674,6 +674,28 @@ async fn a_pass_cut_after_one_cursor_advanced_never_leaves_a_build_on_spent_coin
             "{}: the build spends a coin the chain has already spent",
             params.chain
         );
+    }
+}
+
+#[tokio::test]
+async fn a_pass_out_of_time_before_it_fetched_anything_fails_unless_nothing_needed_fetching() {
+    for params in CHAINS {
+        let harness = Harness::new(Setup::on(&params));
+        let wallet = Wallet::new(&params, kind_of(&params), &[FUNDING_SAT]);
+        wallet.ledger().serve(&harness);
+        harness.watch(&[wallet.address()]).await.unwrap();
+
+        let late = harness.adapter.sync(Deadline::EXPIRED, &harness.events).await;
+        assert!(
+            matches!(late, Err(ChainError::EndpointsDown { .. })),
+            "{}: a pass that got nowhere must wait out a backoff: {late:?}",
+            params.chain
+        );
+        assert_eq!(harness.calls(Method::GetTransaction), 0);
+
+        harness.sync().await.unwrap();
+        let quiet = harness.adapter.sync(Deadline::EXPIRED, &harness.events).await.unwrap();
+        assert!(quiet.is_history_complete, "{}", params.chain);
     }
 }
 

@@ -398,20 +398,13 @@ async fn emit_records<'a>(
         }
         let signature = row.signature.as_str();
         let is_archive_row = is_archived(signature);
+        let is_recent = tip.slot.saturating_sub(row.slot) <= UNROOTED_SLOTS;
         let mut found = if is_archive_row {
             None
         } else {
             inputs.client.transaction(signature, Source::Any).await?
         };
-        if found.is_none() {
-            if !is_archive_row && tip.slot.saturating_sub(row.slot) <= UNROOTED_SLOTS {
-                tracing::debug!(
-                    target: TARGET,
-                    %signature,
-                    "the endpoint has not rooted this transaction yet; the next pass asks again"
-                );
-                continue;
-            }
+        if found.is_none() && (is_archive_row || !is_recent) {
             let archived = if archive_reads < ARCHIVE_READS_PER_PASS
                 && inputs.states.can_ask_archive(inputs.clock)
             {
@@ -432,6 +425,14 @@ async fn emit_records<'a>(
                 continue;
             };
             found = archived;
+        }
+        if found.is_none() && is_recent {
+            tracing::debug!(
+                target: TARGET,
+                %signature,
+                "the endpoint has not rooted this transaction yet; the next pass asks again"
+            );
+            continue;
         }
         if let Some(transaction) = found {
             for entry in watched {

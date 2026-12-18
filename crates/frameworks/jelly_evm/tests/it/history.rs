@@ -228,10 +228,14 @@ fn request_lines(service: &LoopbackHttp) -> Vec<String> {
 }
 
 fn page_of(line: &str) -> usize {
+    param_of(line, "page=")
+}
+
+fn param_of(line: &str, name: &str) -> usize {
     line.split(['?', '&', ' '])
-        .find_map(|pair| pair.strip_prefix("page="))
+        .find_map(|pair| pair.strip_prefix(name))
         .and_then(|text| text.parse().ok())
-        .expect("every history request names its page")
+        .expect("every history request names its page and its size")
 }
 
 fn token_row(block: u64, hash: B256, contract: &str, value: &str) -> Value {
@@ -290,6 +294,69 @@ async fn a_full_history_page_with_an_unreadable_row_does_not_end_the_walk() {
          {} rows, no truncation, and nothing from block 18100000",
         page.rows().len()
     );
+}
+
+/// One byte more than the adapter reads of a history page.
+const OVER_A_PAGE: usize = 4 * 1024 * 1024 + 1;
+
+const LARGE_ROW: usize = 170_000;
+
+/// Row `index` carries `calldata[index]` bytes. A page too large to read comes back as filler,
+/// since the adapter stops reading it at the limit.
+async fn calldata_service(calldata: Vec<usize>) -> LoopbackHttp {
+    LoopbackHttp::start(move |request| {
+        let line = request_line(request);
+        let size = param_of(line, "offset=");
+        let asked = calldata.iter().zip(0u64..).skip((page_of(line) - 1) * size).take(size);
+        if asked.clone().map(|(bytes, _)| bytes).sum::<usize>() >= OVER_A_PAGE {
+            return ("200 OK", " ".repeat(OVER_A_PAGE));
+        }
+        let rows: Vec<Value> = asked
+            .map(|(bytes, index)| {
+                let hash = B256::from(U256::from(index));
+                let mut row = token_row(18_000_000 + index, hash, common::USDT, "1000000");
+                row["input"] = Value::String("0".repeat(*bytes));
+                row
+            })
+            .collect();
+        ("200 OK", serde_json::json!({"status": "1", "message": "OK", "result": rows}).to_string())
+    })
+    .await
+    .expect("the loopback service starts")
+}
+
+async fn read_tokens(service: &LoopbackHttp) -> (HistoryPage<TokenRow>, Vec<usize>) {
+    let pool = http_pool(ChainId::Ethereum, &[&format!("{}/api", service.url())]);
+    let history = EtherscanHistory::new(pool, "a-key", ETHEREUM).expect("a history service");
+    let owner: Address = OWNER.parse().expect("the owner is an address");
+    let page = timeout(Duration::from_secs(60), history.tokens(owner, 0))
+        .await
+        .expect("the read finished inside its budget")
+        .expect("the service answered");
+    let sizes = request_lines(service).iter().map(|line| param_of(line, "offset=")).collect();
+    (page, sizes)
+}
+
+#[tokio::test]
+async fn a_history_read_goes_back_to_large_pages_once_the_large_rows_are_behind() {
+    let mut calldata = vec![LARGE_ROW; 30];
+    calldata.resize(2_400, 0);
+    let service = calldata_service(calldata).await;
+    let (page, sizes) = read_tokens(&service).await;
+
+    assert!(!page.is_truncated(), "{sizes:?}");
+    assert_eq!(page.rows().len(), 2_400, "every row once: {sizes:?}");
+    assert_eq!(sizes.last(), Some(&1_000), "{sizes:?}");
+}
+
+#[tokio::test]
+async fn a_history_of_large_rows_is_read_in_part_instead_of_one_row_at_a_time_to_its_end() {
+    let service = calldata_service(vec![LARGE_ROW; 1_000]).await;
+    let (page, sizes) = read_tokens(&service).await;
+
+    assert!(page.is_truncated(), "{sizes:?}");
+    assert_eq!(sizes.len(), 40, "{sizes:?}");
+    assert_eq!(page.rows().len(), 175, "thirty-five pages of five follow the five refused");
 }
 
 #[tokio::test]

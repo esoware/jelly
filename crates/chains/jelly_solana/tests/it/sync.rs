@@ -940,6 +940,26 @@ mod pruned {
     }
 
     #[tokio::test]
+    async fn a_transaction_an_archive_has_not_rooted_yet_is_asked_for_again() {
+        let harness = pruned(Answer::ok(&serde_json::Value::Null)).await;
+        harness.node.land_newest_at_tip(PEER);
+        let progress = harness.sync().await.unwrap();
+        assert!(harness.records().is_empty());
+        assert!(!progress.is_history_complete, "the transaction is still to be read");
+
+        harness.node.archive_answers(Answer::raw(TX_NATIVE_TRANSFER));
+        let mut recorded = 0;
+        for _ in 0..10 {
+            let progress = harness.sync().await.unwrap();
+            recorded += harness.records().len();
+            if progress.is_history_complete {
+                break;
+            }
+        }
+        assert_eq!(recorded, 6, "every transaction, the one first asked for too early included");
+    }
+
+    #[tokio::test]
     async fn a_listed_transaction_no_node_serves_does_not_hold_back_newer_history() {
         let harness = Harness::with(paged());
         harness.node.quiet();

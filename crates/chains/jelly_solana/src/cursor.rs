@@ -120,6 +120,8 @@ struct Position {
     before: Option<String>,
     pending_newest: Option<String>,
     tip_slot: u64,
+    /// The forward walk began at an earlier pass's tip, so it reads nothing up to this one's.
+    is_forward_resumed: bool,
 }
 
 impl Position {
@@ -136,7 +138,8 @@ impl Position {
             Phase::Done => None,
         };
         let pending_newest = cursor.forward_newest.clone();
-        Self { cursor, phase, before, pending_newest, tip_slot }
+        let is_forward_resumed = cursor.is_forward_in_progress();
+        Self { cursor, phase, before, pending_newest, tip_slot, is_forward_resumed }
     }
 
     fn source(&self) -> Source {
@@ -230,9 +233,13 @@ impl Position {
             self.cursor.backfill_before = self.before.take();
             self.cursor.is_backfill_complete = false;
             self.cursor.needs_archive = true;
-            self.cursor.through_slot = None;
         }
-        self.mark_through();
+        if !self.is_forward_resumed {
+            if !is_covered {
+                self.cursor.through_slot = None;
+            }
+            self.mark_through();
+        }
         if let Some(found) = self.pending_newest.take() {
             self.cursor.newest = Some(found);
         }
@@ -408,7 +415,16 @@ mod tests {
         cursor: SignatureCursor,
         config: &SolanaConfig,
     ) -> (SignatureCursor, Vec<String>, u32) {
-        let mut walk = Walk::new(cursor, config, TIP);
+        pass_at(ledger, cursor, config, TIP)
+    }
+
+    fn pass_at(
+        ledger: &Ledger,
+        cursor: SignatureCursor,
+        config: &SolanaConfig,
+        tip_slot: u64,
+    ) -> (SignatureCursor, Vec<String>, u32) {
+        let mut walk = Walk::new(cursor, config, tip_slot);
         let mut pages = 0;
         while let Some(request) = walk.next_page() {
             walk.accept(ledger.page(&request));
@@ -565,6 +581,30 @@ mod tests {
         assert_eq!(cursor.newest.as_deref(), Some("new00000"));
         let expected: Vec<String> = (0..5).map(|i| format!("new{i:05}")).collect();
         assert_eq!(found, expected, "only the gap, and no row twice");
+    }
+
+    #[test]
+    fn a_forward_walk_finished_in_a_later_pass_vouches_for_no_slot_it_never_read() {
+        const LATER: u64 = TIP + 1_500_000;
+        let config = config();
+        let mut ledger = Ledger::new(4);
+        let (settled, _, _) = pass(&ledger, SignatureCursor::default(), &config);
+        ledger.prepend(12);
+        let (unfinished, _, _) = pass(&ledger, settled, &config);
+        assert!(unfinished.is_forward_in_progress());
+
+        for name in ["gap00001", "gap00000"] {
+            ledger.rows.insert(0, SignatureRow { signature: String::from(name), slot: 0 });
+        }
+        let (resumed, found, _) = pass_at(&ledger, unfinished, &config, LATER);
+        assert_eq!(found.len(), 4, "only what the first pass left: {found:?}");
+        assert_eq!(resumed.newest.as_deref(), Some("new00000"));
+        assert_eq!(resumed.through_slot, Some(TIP - TIP_LAG_SLOTS));
+
+        ledger.pruned = Some((1, LATER - 400_000));
+        let (cursor, found, _) = pass_at(&ledger, resumed, &config, LATER);
+        assert_eq!(found, ["gap00000", "gap00001"], "an archive lists what the pruned node lost");
+        assert!(cursor.is_complete(), "{cursor:?}");
     }
 
     #[test]

@@ -266,7 +266,7 @@ impl SolanaClient {
     /// The first available block counts only for pages from the node that reported it, since a
     /// pruned one ends a history early without saying so. Whether a page needs it shows only once
     /// the page is back, so every ordinary batch asks. An archive keeps slot zero, so its batches
-    /// don't.
+    /// don't. A node that doesn't serve the call leaves its pages without one.
     pub(crate) async fn signature_pages(
         &self,
         requests: &[(&str, PageRequest)],
@@ -292,21 +292,21 @@ impl SolanaClient {
                 Source::Any => {
                     calls.push(RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]));
                     let answered = self.batch(Method::GetSignaturesForAddress, &calls).await?;
-                    let first_slot: u64 =
+                    let first_slot: Option<u64> =
                         answered.decode_at(group.len(), Method::GetFirstAvailableBlock)?;
                     (answered, first_slot)
                 }
                 Source::Archive => {
                     let answered = self.node.archive(&calls).await?;
                     answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
-                    (answered, 0)
+                    (answered, Some(0))
                 }
             };
             for (index, (_, page)) in group.iter().enumerate() {
                 let rows = answered.decode_at(index, Method::GetSignaturesForAddress)?;
                 let is_own_slot =
                     source == Source::Archive || answered.is_same_endpoint(index, group.len());
-                pages.push(SignaturePage::new(rows, page, is_own_slot.then_some(first_slot)));
+                pages.push(SignaturePage::new(rows, page, first_slot.filter(|_| is_own_slot)));
             }
         }
         Ok(pages)

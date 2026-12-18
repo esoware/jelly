@@ -461,6 +461,30 @@ async fn a_strangers_payment_beside_an_own_one_is_a_delta_of_only_its_part() {
     assert_eq!(deltas, [(8, 3 * ETH)]);
 }
 
+/// A block can land between the tip read and the balance read.
+#[tokio::test]
+async fn a_payment_between_own_addresses_names_the_placeholder_its_balance_left_first() {
+    const FEE_WEI: u128 = 21_000 * 20 * GWEI;
+    const MINED_AT: u64 = TIP + 3;
+    let (harness, txid) = paid_to_own_address().await;
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::Call, own_sheets(4 * ETH - FEE_WEI, 2 * ETH));
+    harness.node.on(Method::BlockNumber, Answer::ok(TIP_HEX));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(MINED_AT))));
+    harness.sync().await.unwrap();
+    let deltas = harness.records();
+    assert_eq!(deltas.len(), 1, "{deltas:?}");
+    assert_eq!((deltas[0].address_id, deltas[0].detection), (8, TxDetection::BalanceDelta));
+
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, MINED_AT)));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    let income = records.iter().find(|record| record.address_id == 8).expect("the recipient's row");
+    assert_eq!(income.txid.value(), txid);
+    assert_eq!(income.replaces.as_ref(), Some(&deltas[0].txid), "{income:?}");
+}
+
 #[tokio::test]
 async fn a_token_balance_wider_than_128_bits_is_left_unknown_and_the_pass_goes_on() {
     const SENTINEL: u128 = 0x00ab_cdef_0123_4567_89ab_cdef;

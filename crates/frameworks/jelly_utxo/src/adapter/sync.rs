@@ -28,7 +28,7 @@ impl UtxoAdapter {
     /// Never advances a cursor past records that haven't been emitted.
     ///
     /// Each round saves what it decoded, so a pass that runs out of time, or a restart, goes on
-    /// from there.
+    /// from there. `None` is a pass whose time ran out before it fetched or decoded anything.
     pub(super) async fn run_pass(
         &self,
         watched: &[Watched],
@@ -36,7 +36,7 @@ impl UtxoAdapter {
         fetched: &mut Fetched,
         deadline: Deadline,
         events: &dyn EventSink,
-    ) -> Result<ChainSyncProgress, UtxoError> {
+    ) -> Result<Option<ChainSyncProgress>, UtxoError> {
         let params = &self.params;
         let mut stored = self.load_cursors(watched).await?;
         let mut scripts: Vec<WatchedScript<'_>> = watched
@@ -49,11 +49,12 @@ impl UtxoAdapter {
             })
             .collect();
         let snapshot = self.client.snapshot(&scripts).await?;
+        let is_late = deadline.is_expired(self.clock.as_ref());
         loop {
             let round = snapshot.next_round(&scripts, ROUND_TXS);
             if !self.fetch_round(&round, fetched, deadline).await? {
                 let tip = u64::from(snapshot.tip_height);
-                return Ok(ChainSyncProgress::at_tip(params.chain, tip, false));
+                return Ok((!is_late).then(|| ChainSyncProgress::at_tip(params.chain, tip, false)));
             }
             let outcome = pass::reconcile(params, &scripts, &snapshot, &round, fetched, events);
             fetched.keep_later(&round);
@@ -84,7 +85,7 @@ impl UtxoAdapter {
             self.claims.retain_live(&live);
             *self.state.write() = state;
             if progress.is_history_complete || deadline.is_expired(self.clock.as_ref()) {
-                return Ok(progress);
+                return Ok(Some(progress));
             }
         }
     }

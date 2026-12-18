@@ -153,8 +153,12 @@ pub(crate) async fn run(
             cursor.native_since = Some(tip);
         }
     }
+    // The sheets were read after `tip`, so they can show a transfer mined above it.
+    let has_new_delta =
+        changes.iter().any(|change| !carried.deltas.contains_key(&change.entry.address_id));
+    let judged_at = if has_new_delta { inputs.client.block_number().await?.max(tip) } else { tip };
     for change in changes {
-        let at = *carried.deltas.entry(change.entry.address_id).or_insert(tip);
+        let at = *carried.deltas.entry(change.entry.address_id).or_insert(judged_at);
         let record =
             record::of_balance_delta(&change.entry, native, change.previous, change.current, at);
         cursors.entry(change.entry.address_id).or_default().remember(Placeholder {

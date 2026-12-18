@@ -267,6 +267,16 @@ impl FakeNode {
         self
     }
 
+    /// Puts an address's newest signature in the tip's slot, where a node may not have rooted it.
+    pub(crate) fn land_newest_at_tip(&self, address: &str) -> &Self {
+        if let Some((_, slot)) =
+            self.ledgers.lock().entry(address.to_owned()).or_default().rows.first_mut()
+        {
+            *slot = SLOT;
+        }
+        self
+    }
+
     /// Leaves none of an address's signatures on the ordinary nodes, which answer `null` for a
     /// transaction. The archive answers one with `transaction`.
     pub(crate) fn prune(&self, address: &str, transaction: Answer) -> &Self {

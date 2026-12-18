@@ -17,7 +17,7 @@ use serde_json::value::{RawValue, to_raw_value};
 
 use crate::broadcast::BroadcastReply;
 use crate::config::CHAIN;
-use crate::error::{self, INVALID_REQUEST, PARSE_ERROR, SolanaError};
+use crate::error::{self, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, SolanaError};
 use crate::method::Method;
 
 const TARGET: &str = "jelly::solana::node";
@@ -107,6 +107,8 @@ impl Answered {
 
 /// `call` tries endpoints until one answers, `batch` keeps call order, and `broadcast` tries
 /// one endpoint only, so a transport failure leaves the outcome unknown.
+///
+/// An endpoint that doesn't serve `getFirstAvailableBlock` answers it `null`, in a batch too.
 #[async_trait]
 pub trait SolanaNode: Send + Sync + fmt::Debug {
     async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError>;
@@ -185,7 +187,14 @@ impl PooledNode {
             .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
                 let request = request.clone();
                 async move {
-                    let result = endpoint.rpc::<Box<RawValue>>(&request, REQUEST_TIMEOUT).await?;
+                    let result = match endpoint.rpc(&request, REQUEST_TIMEOUT).await {
+                        Err(NetError::Rpc { code: METHOD_NOT_FOUND, .. })
+                            if method == Method::GetFirstAvailableBlock =>
+                        {
+                            RawValue::NULL.to_owned()
+                        }
+                        answered => answered?,
+                    };
                     Ok(Answered::new(endpoint.label().clone(), vec![result]))
                 }
             })
@@ -220,14 +229,41 @@ impl SolanaNode for PooledNode {
 
         // `jelly_net` matches answers to ids, reorders them, and checks the count.
         let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
-        let singles = &self.singles;
+        let is_first_block: Vec<bool> =
+            calls.iter().map(|call| call.method() == Method::GetFirstAvailableBlock).collect();
+        let (singles, is_first_block) = (&self.singles, &is_first_block);
         let method = first.method();
         let walked = self
             .pool
             .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
                 let items = items.clone();
                 async move {
-                    let results = answer_all(&endpoint, &items, singles).await?;
+                    let results = match answer_all(&endpoint, &items, singles).await {
+                        // The refusal names no call, so the others are asked again on their own.
+                        Err(NetError::Rpc { code: METHOD_NOT_FOUND, .. })
+                            if is_first_block.contains(&true)
+                                && is_first_block.contains(&false) =>
+                        {
+                            let others: Vec<JsonRpcRequest> = items
+                                .iter()
+                                .zip(is_first_block)
+                                .filter(|(_, is_refused)| !**is_refused)
+                                .map(|(item, _)| item.clone())
+                                .collect();
+                            let mut answers =
+                                answer_all(&endpoint, &others, singles).await?.into_iter();
+                            let mut results = Vec::with_capacity(items.len());
+                            for is_refused in is_first_block {
+                                results.push(if *is_refused {
+                                    RawValue::NULL.to_owned()
+                                } else {
+                                    answers.next().expect("an answer for every call asked")
+                                });
+                            }
+                            results
+                        }
+                        answered => answered?,
+                    };
                     Ok(Answered::new(endpoint.label().clone(), results))
                 }
             })
@@ -413,7 +449,7 @@ mod tests {
     use jelly_net::{
         HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy, test_util::LoopbackHttp,
     };
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::client::{SolanaClient, Source};
@@ -569,6 +605,49 @@ mod tests {
             walk.accept(page);
         }
         assert!(!walk.finish(0, false).is_complete());
+    }
+
+    /// Answers batches too, with every signature page empty.
+    async fn without_first_block() -> LoopbackHttp {
+        LoopbackHttp::start(|request| {
+            let document: Value = serde_json::from_str(&request.body).expect("a json request");
+            let answer = |call: &Value| {
+                let id = &call["id"];
+                if call["method"] == Method::GetFirstAvailableBlock.as_str() {
+                    let error = json!({ "code": -32601, "message": "Method not found" });
+                    json!({ "jsonrpc": "2.0", "id": id, "error": error })
+                } else {
+                    json!({ "jsonrpc": "2.0", "id": id, "result": [] })
+                }
+            };
+            let body = match document.as_array() {
+                Some(calls) => Value::Array(calls.iter().map(answer).collect()),
+                None => answer(&document),
+            };
+            ("200 OK", body.to_string())
+        })
+        .await
+        .expect("a loopback server")
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_refuses_the_first_block_still_serves_its_signature_pages() {
+        for is_batching in [true, false] {
+            let server = without_first_block().await;
+            let node = node(ChainId::Solana, &[server.url()]).unwrap();
+            node.is_batching.store(is_batching, Ordering::SeqCst);
+            let config = SolanaConfig::default();
+            let client = SolanaClient::new(Arc::new(node), &config);
+
+            let mut walk = Walk::new(SignatureCursor::default(), &config, 10_000_000);
+            let request = walk.next_page().expect("a first page");
+            let pages = client.signature_pages(&[("address", request)], Source::Any).await.unwrap();
+            assert_eq!(server.requests().len(), 2, "batching: {is_batching}");
+            for page in pages {
+                walk.accept(page);
+            }
+            assert!(!walk.finish(0, false).is_complete(), "no first block ends no history");
+        }
     }
 
     #[tokio::test]

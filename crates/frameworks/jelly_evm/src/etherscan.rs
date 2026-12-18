@@ -27,6 +27,10 @@ const PAGE_SIZES: [usize; 7] = [1_000, 500, 250, 125, 25, 5, 1];
 /// A thousand plain transfers are around 600 KB.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Ten full pages reach the row limit, and stepping down past one oversized row and back up takes
+/// about twenty more. A history of large rows stops here, so its read can't outlast a pass.
+const MAX_REQUESTS: usize = 40;
+
 /// A `status` of `0` isn't always a failure. An empty history comes back as an empty
 /// array or as a string result saying there are no transactions.
 #[derive(Debug, Deserialize)]
@@ -177,14 +181,13 @@ impl EtherscanHistory {
     ) -> Result<HistoryPage<T>, EvmError> {
         let mut rows: Vec<T> = Vec::new();
         let mut served = 0;
-        let mut sizes = PAGE_SIZES.into_iter();
-        let mut size = sizes.next().expect("the table is not empty");
-        loop {
+        let mut size = PAGE_SIZES[0];
+        for _ in 0..MAX_REQUESTS {
             let body = match self.fetch(action, address, start_block, served / size + 1, size).await
             {
                 Ok(body) => body,
                 Err(error @ EvmError::Net(NetError::TooLarge { .. })) => {
-                    size = sizes.next().ok_or(error)?;
+                    size = PAGE_SIZES.into_iter().find(|smaller| *smaller < size).ok_or(error)?;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -198,7 +201,14 @@ impl EtherscanHistory {
             if served >= MAX_ROWS {
                 return Ok(HistoryPage::truncated(rows));
             }
+            // Sized by this page's rows, so pages grow back once the large rows are behind.
+            let row_bytes = body.len() / found.served;
+            size = PAGE_SIZES
+                .into_iter()
+                .find(|next| served.is_multiple_of(*next) && next * row_bytes <= MAX_PAGE_BYTES)
+                .unwrap_or(size);
         }
+        Ok(HistoryPage::truncated(rows))
     }
 
     async fn fetch(
