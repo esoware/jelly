@@ -259,15 +259,13 @@ impl Position {
             cursor.backfill_before = self.before.take();
             cursor.is_backfill_complete = false;
             cursor.should_ask_archive = true;
+            cursor.through_slot = None;
         }
-        let began_at = if self.cursor.is_forward_in_progress() {
-            self.cursor.forward_tip_slot.unwrap_or(self.tip_slot)
-        } else {
-            self.tip_slot
-        };
-        if !is_covered {
-            self.cursor.through_slot = None;
-        }
+        let began_at = self
+            .cursor
+            .forward_tip_slot
+            .filter(|_| self.cursor.is_forward_in_progress())
+            .unwrap_or(self.tip_slot);
         self.mark_through(began_at);
         if let Some(found) = self.pending_newest.take() {
             self.cursor.newest = Some(found);

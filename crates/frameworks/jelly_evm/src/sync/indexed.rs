@@ -202,7 +202,6 @@ pub(super) async fn indexed_history(
         let stored_to = cursor.forward_to;
         cursor.apply(Window { from: start, to: covered, frontier: Frontier::Forward });
         cursor.is_indexed = true;
-        cursors.insert(address_id, cursor.clone());
         // Finding this `forward_to` stored later proves this pass's write only if this read
         // moved it there and the read remembered before left a different one.
         if cursor.forward_to != stored_to && cursor.forward_to != state.emitted_to {
@@ -234,6 +233,7 @@ pub(super) async fn indexed_history(
         } else if is_truncated || state.is_deferring(inputs.clock) {
             outcome.explanations.insert(address_id, Explained::Deferred);
         }
+        cursors.insert(address_id, cursor);
     }
     outcome
 }

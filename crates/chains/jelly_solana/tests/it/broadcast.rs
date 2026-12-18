@@ -302,11 +302,9 @@ mod overlapping_pass {
             .iter()
             .filter(|call| call.contains(r#""skipPreflight":true"#))
             .count();
-        let is_reported_unsent = sent.as_ref().is_err_and(|error| {
-            rejection(error).is_some_and(|(_, retry)| {
-                matches!(retry, RetryPolicy::DidNotLand | RetryPolicy::FinalEverywhere)
-            })
-        });
+        let is_reported_unsent = sent
+            .as_ref()
+            .is_err_and(|error| rejection(error).is_some_and(|(_, retry)| retry.proves_absent()));
         assert!(
             forwarded == 0 || (adapter.in_flight() == 1 && !is_reported_unsent),
             "expected bytes a resend forwarded to stay followed and not be reported as never \

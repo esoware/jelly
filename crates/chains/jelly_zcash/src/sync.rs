@@ -105,41 +105,38 @@ impl Pass<'_> {
                             height <= tip.height.saturating_sub(SPEC.settled_confirmations)
                         })
                 });
+                let page = position / TXS_PER_PAGE + 1;
+                if cached.is_none() && !listed.contains_key(txid) && !read_pages.contains(&page) {
+                    if read_pages.len() >= MAX_PAGES_PER_PASS
+                        || self.deadline.is_expired(self.clock)
+                    {
+                        break 'read false;
+                    }
+                    read_pages.insert(page);
+                    listed =
+                        self.client.history_txs(&entry.address, page).await.unwrap_or_default();
+                }
                 let record = if let Some(cached) = cached {
                     cached.clone()
+                } else if let Some(ListedTx { mut info, spent }) = listed.remove(txid) {
+                    info.height = info.height.filter(|height| *height <= tip.height);
+                    record::summarize(&info, &entry.address, self.own, &spent)?
                 } else {
-                    let page = position / TXS_PER_PAGE + 1;
-                    if !listed.contains_key(txid) && !read_pages.contains(&page) {
-                        if read_pages.len() >= MAX_PAGES_PER_PASS
-                            || self.deadline.is_expired(self.clock)
-                        {
-                            break 'read false;
-                        }
-                        read_pages.insert(page);
-                        listed =
-                            self.client.history_txs(&entry.address, page).await.unwrap_or_default();
+                    if fetched_count >= MAX_FETCHES_PER_PASS || self.deadline.is_expired(self.clock)
+                    {
+                        break 'read false;
                     }
-                    if let Some(ListedTx { mut info, spent }) = listed.remove(txid) {
-                        info.height = info.height.filter(|height| *height <= tip.height);
-                        record::summarize(&info, &entry.address, self.own, &spent)?
-                    } else {
-                        if fetched_count >= MAX_FETCHES_PER_PASS
-                            || self.deadline.is_expired(self.clock)
-                        {
-                            break 'read false;
+                    match self.record(txid, &entry.address, &mut cache).await {
+                        Ok(Some(record)) => {
+                            fetched_count += 1;
+                            record
                         }
-                        match self.record(txid, &entry.address, &mut cache).await {
-                            Ok(Some(record)) => {
-                                fetched_count += 1;
-                                record
-                            }
-                            Ok(None) => break 'read false,
-                            // After some progress, a network failure ends the pass incomplete so
-                            // the progress is saved. With none, it's returned, so a broken
-                            // endpoint doesn't look like an endless partial sync.
-                            Err(ZcashError::Net(_)) if fetched_count > 0 => break 'read false,
-                            Err(error) => return Err(error),
-                        }
+                        Ok(None) => break 'read false,
+                        // After some progress, a network failure ends the pass incomplete so the
+                        // progress is saved. With none, it's returned, so a broken endpoint
+                        // doesn't look like an endless partial sync.
+                        Err(ZcashError::Net(_)) if fetched_count > 0 => break 'read false,
+                        Err(error) => return Err(error),
                     }
                 };
                 unverified.remove(txid);

@@ -227,19 +227,7 @@ impl SolanaNode for PooledNode {
         }
 
         // `jelly_net` matches answers to ids, reorders them, and checks the count.
-        let items = calls.iter().map(|call| self.document(call)).collect::<Result<Vec<_>, _>>()?;
-        let singles = &self.singles;
-        let method = first.method();
-        let walked = self
-            .pool
-            .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
-                let items = items.clone();
-                async move { answer_on(&endpoint, calls, &items, singles, true).await }
-            })
-            .await
-            .map_err(|error| SolanaError::from_net(method, error));
-
-        match walked {
+        match self.batch_from_one(calls).await {
             Ok(answered) => Ok(answered),
             Err(error) if should_retry_singly(&error) => {
                 if is_document_refusal(&error) {
@@ -361,10 +349,24 @@ async fn answer_on(
     singles: &Mutex<HashSet<EndpointLabel>>,
     is_batching: bool,
 ) -> Result<Answered, NetError> {
-    let answers = if is_batching {
-        answer_all(endpoint, items, singles).await?
-    } else {
+    let is_one_at_a_time =
+        !is_batching || items.len() < 2 || singles.lock().contains(endpoint.label());
+    let answers = if is_one_at_a_time {
         answer_each(endpoint, items).await?
+    } else {
+        match endpoint.rpc_batch(&JsonRpcBatch::new(items), REQUEST_TIMEOUT).await {
+            // The official endpoint answers any batch of two or more as rate limited, however
+            // idle the caller was, and takes the same calls one at a time. A real limit refuses
+            // the single call too.
+            Err(NetError::RateLimited { .. }) => {
+                let (first, rest) = items.split_first().expect("a batch carries at least one call");
+                let mut answers = answer_each(endpoint, from_ref(first)).await?;
+                singles.lock().insert(endpoint.label().clone());
+                answers.extend(answer_each(endpoint, rest).await?);
+                answers
+            }
+            answered => answered?,
+        }
     };
     let results = calls
         .iter()
@@ -387,28 +389,6 @@ async fn answer_each(
         });
     }
     Ok(answers)
-}
-
-/// The official endpoint answers any batch of two or more as rate limited, however idle the
-/// caller was, and takes the same calls one at a time. A real limit refuses the single call too.
-async fn answer_all(
-    endpoint: &HttpEndpoint,
-    items: &[JsonRpcRequest],
-    singles: &Mutex<HashSet<EndpointLabel>>,
-) -> Result<Vec<Result<Box<RawValue>, NetError>>, NetError> {
-    let (first, rest) = items.split_first().expect("a batch carries at least one call");
-    if rest.is_empty() || singles.lock().contains(endpoint.label()) {
-        return answer_each(endpoint, items).await;
-    }
-    match endpoint.rpc_batch(&JsonRpcBatch::new(items), REQUEST_TIMEOUT).await {
-        Err(NetError::RateLimited { .. }) => {
-            let mut results = answer_each(endpoint, from_ref(first)).await?;
-            singles.lock().insert(endpoint.label().clone());
-            results.extend(answer_each(endpoint, rest).await?);
-            Ok(results)
-        }
-        answered => answered,
-    }
 }
 
 /// Not a per-call error such as `-32601`, which the call alone would hit too.
