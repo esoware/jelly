@@ -39,7 +39,7 @@ pub(super) struct Indexing {
     /// It holds only while the stored cursor still ends where the read that filled it left it.
     /// The engine refuses or forgets a cursor when it drops the records before it, and those
     /// records must be emitted again.
-    emitted: HashMap<(AssetId, TxId), TxRecord>,
+    emitted: HashSet<TxRecord>,
     emitted_to: Option<u64>,
     /// A mined transaction's receipt never changes, so each is read once.
     receipt_fee_wei: HashMap<B256, u128>,
@@ -97,7 +97,7 @@ pub(super) async fn indexed_history(
     let mut read_state = IndexedReadState::Active;
     for (entry, sheet) in watched.iter().zip(sheets) {
         let address_id = entry.address_id;
-        let mut cursor = cursors.get(&address_id).copied().unwrap_or_default();
+        let mut cursor = cursors.get(&address_id).cloned().unwrap_or_default();
         let has_news = match indexing_by_address.get(&address_id) {
             Some(last) => last.sheet != *sheet,
             // Across a restart only the judged native balance is remembered.
@@ -182,15 +182,15 @@ pub(super) async fn indexed_history(
             .filter(|record| matches!(record.asset, AssetId::Native(_)))
             .map(|record| record.txid.clone())
             .collect();
-        let mut read_records = HashMap::with_capacity(records.len());
-        for record in records {
-            let key = (record.asset, record.txid.clone());
+        let mut read_records = HashSet::with_capacity(records.len());
+        for mut record in records {
             let mut remembered = record.clone();
             remembered.confirmations = 0;
-            if state.emitted.get(&key) != Some(&remembered) {
+            if !state.emitted.contains(&remembered) {
+                cursor.claim(entry.owner, &mut record);
                 inputs.events.emit(WalletEvent::TxDetected(record)).await;
             }
-            read_records.insert(key, remembered);
+            read_records.insert(remembered);
         }
 
         let covered = covered_to(&native, start, indexed)
@@ -199,13 +199,12 @@ pub(super) async fn indexed_history(
         let stored_to = cursor.forward_to;
         cursor.apply(Window { from: start, to: covered, frontier: Frontier::Forward });
         cursor.is_indexed = true;
-        cursors.insert(address_id, cursor);
+        cursors.insert(address_id, cursor.clone());
         // Finding this `forward_to` stored later proves this pass's write only if this read
         // moved it there and the read remembered before left a different one.
         if cursor.forward_to != stored_to && cursor.forward_to != state.emitted_to {
             let next_start = cursor.history_from(floor, overlap);
-            read_records
-                .retain(|_, record| record.height.is_none_or(|height| height >= next_start));
+            read_records.retain(|record| record.height.is_none_or(|height| height >= next_start));
             state.emitted = read_records;
             state.emitted_to = cursor.forward_to;
         }

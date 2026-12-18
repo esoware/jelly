@@ -694,29 +694,11 @@ pub(crate) fn detected_so_far(events: &mut broadcast::Receiver<WalletEvent>) -> 
         .collect()
 }
 
-/// Returns once everything queued into the pump before the call has been written or
-/// refused, vault cursors included.
-///
-/// A window publishes its progress after its vault cursors, whether or not its write
-/// landed, and the pump abandons a refused window only after that. A second marker can't
-/// share the first one's window, so seeing it proves that window is done.
-pub(crate) async fn settled(engine: &WalletEngine) {
-    let sink = test_util::event_sink(engine);
-    let mut events = engine.subscribe();
-    for tip in [1, 2] {
-        let marker = ChainSyncProgress {
-            chain: MARKER_CHAIN,
-            synced_height: None,
-            tip_height: Some(tip),
-            is_history_complete: false,
-        };
-        sink.emit(WalletEvent::SyncProgress(marker)).await;
-        while events.recv().await.expect("an event") != WalletEvent::SyncProgress(marker) {}
-    }
+pub(crate) async fn run_pass(harness: &Harness, chain: ChainId) {
+    let passes = test_util::sync_passes(&harness.engine, chain);
+    harness.engine.sync_now(Some(chain)).await.expect("the chain syncs");
+    test_util::wait_for_pass(&harness.engine, chain, passes).await;
 }
-
-/// No test syncs this chain.
-const MARKER_CHAIN: ChainId = ChainId::Avalanche;
 
 pub(crate) fn record(address_id: i64, txid: &str) -> TxRecord {
     TxRecord::builder(

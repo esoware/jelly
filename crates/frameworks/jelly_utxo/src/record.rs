@@ -19,12 +19,13 @@ struct TxSummary {
     amount: Amount,
     fee: Option<Amount>,
     counterparty: Option<String>,
+    is_payer: bool,
 }
 
 /// Each record is what its address lost or gained.
 ///
 /// The fee goes to the owner of the wallet's first input, so the records add up to what
-/// left the wallet.
+/// left the wallet. A payment from a stranger leaves no fee to the wallet at all.
 fn summarize(
     params: &UtxoParams,
     tx: &Transaction,
@@ -113,7 +114,7 @@ fn summarize(
         }
     };
 
-    TxSummary { direction, amount, fee, counterparty }
+    TxSummary { direction, amount, fee, counterparty, is_payer: payer == Some(script_pubkey) }
 }
 
 /// A parent mined in the same block counts, since only a child of an unconfirmed parent
@@ -150,6 +151,7 @@ pub(crate) struct Viewpoint<'a> {
     pub(crate) heights: &'a HashMap<Txid, Option<u32>>,
 }
 
+/// Also returns the whole transaction's fee, which only the address that paid it records.
 pub(crate) fn tx_record(
     params: &UtxoParams,
     viewpoint: &Viewpoint<'_>,
@@ -157,7 +159,7 @@ pub(crate) fn tx_record(
     prevouts: &PrevoutMap,
     confirmed: Option<Confirmed>,
     tip_height: u32,
-) -> TxRecord {
+) -> (TxRecord, Option<Amount>) {
     let Viewpoint { address_id, script_pubkey, own_scripts, heights } = *viewpoint;
     let summary = summarize(params, tx, script_pubkey, own_scripts, prevouts);
     let parent = paid_for(params, tx, own_scripts, prevouts, confirmed, heights);
@@ -175,7 +177,9 @@ pub(crate) fn tx_record(
     if let Some(parent) = parent {
         builder = builder.pays_for(params.txid(parent));
     }
-    if let Some(fee) = summary.fee {
+    if summary.is_payer
+        && let Some(fee) = summary.fee
+    {
         builder = builder.fee(fee);
     }
     if let Some(counterparty) = summary.counterparty {
@@ -187,7 +191,7 @@ pub(crate) fn tx_record(
     }
     // Every record comes from a decoded transaction, so detection stays the default
     // `Full`.
-    builder.build()
+    (builder.build(), summary.fee)
 }
 
 #[cfg(test)]

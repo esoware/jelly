@@ -789,6 +789,36 @@ async fn a_row_that_explained_one_change_does_not_explain_the_next() {
     assert_eq!(deltas[0].amount.base_units(), 2 * ETH);
 }
 
+#[tokio::test]
+async fn a_transfer_listed_after_its_change_became_a_placeholder_names_it() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 10))));
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH))));
+    harness.sync().await.unwrap();
+    harness.clock.advance(DELTA_DELAY);
+    harness.sync().await.unwrap();
+    let deltas = harness.records();
+    assert_eq!(deltas.len(), 1, "{deltas:?}");
+    let placeholder = deltas[0].txid.clone();
+
+    history.serve(&payment_in(TIP + 5), &fixture("etherscan.json", "empty"));
+    harness.clock.advance(EvmConfig::default().history_sweep);
+    harness.sync().await.unwrap();
+    let found = harness.records();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].replaces, Some(placeholder), "the payment accounts for the change");
+
+    harness.clock.advance(EvmConfig::default().history_sweep);
+    harness.sync().await.unwrap();
+    assert!(
+        harness.records().iter().all(|record| record.replaces.is_none()),
+        "a placeholder is named once"
+    );
+}
+
 fn usdc_payments(rows: &[(u64, u8, u64)]) -> String {
     let rows: Vec<Value> = rows
         .iter()

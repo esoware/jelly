@@ -87,7 +87,7 @@ fn sent_direction(tracked: &Tracked) -> TxDirection {
 }
 
 /// The unknown outcome marks it as a placeholder, which the store drops once a transaction
-/// that moved the balance as much is recorded.
+/// names it.
 pub(crate) fn of_balance_delta(
     entry: &Watched,
     asset: AssetId,
@@ -100,7 +100,7 @@ pub(crate) fn of_balance_delta(
     TxRecord::builder(
         asset,
         entry.address_id,
-        TxId::new(asset.chain(), format!("delta:{}:{tip}", entry.owner)),
+        placeholder_txid(asset, entry.owner, tip),
         direction,
         Amount::from_base_units(delta),
     )
@@ -108,6 +108,10 @@ pub(crate) fn of_balance_delta(
     .outcome(TxOutcome::Unknown)
     .confirmed_at(tip, None, tip)
     .build()
+}
+
+pub(crate) fn placeholder_txid(asset: AssetId, owner: Address, tip: u64) -> TxId {
+    TxId::new(asset.chain(), format!("delta:{owner}:{tip}"))
 }
 
 /// The store keeps one row per address, asset and txid, so every transfer in a

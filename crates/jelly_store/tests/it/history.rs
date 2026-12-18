@@ -310,7 +310,7 @@ fn transfer(
 const ETH: u128 = 1_000_000_000_000_000_000;
 
 #[tokio::test]
-async fn a_transaction_replaces_the_one_placeholder_it_accounts_for() {
+async fn a_transaction_drops_only_the_placeholder_it_names() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "placeholders").await;
     let owner = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xowner").await;
@@ -320,95 +320,28 @@ async fn a_transaction_replaces_the_one_placeholder_it_accounts_for() {
     write(
         &harness.store,
         vec![
-            placeholder(owner.id, TxDirection::Incoming, 1, 99),
             placeholder(owner.id, TxDirection::Incoming, 1, 105),
             placeholder(owner.id, TxDirection::Incoming, 1, 130),
-            placeholder(owner.id, TxDirection::Incoming, 2, 106),
-            placeholder(owner.id, TxDirection::Outgoing, 1, 107),
-            placeholder(other.id, TxDirection::Incoming, 1, 108),
+            placeholder(other.id, TxDirection::Incoming, 1, 105),
             undecoded,
         ],
     )
     .await
     .unwrap();
 
-    let mut send = transfer(owner.id, "send", TxDirection::Outgoing, ETH - 21_000, 101);
-    send.fee = Some(Amount::from_base_units(21_000));
-    let writes = write(
-        &harness.store,
-        vec![transfer(owner.id, "payment", TxDirection::Incoming, ETH, 100), send],
-    )
-    .await
-    .unwrap();
-    assert_eq!(writes, vec![TxWrite::Inserted, TxWrite::Inserted]);
-
-    let mut kept = txids(&harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows);
-    kept.sort();
-    assert_eq!(
-        kept,
-        [
-            "delta:incoming:1:108",
-            "delta:incoming:1:130",
-            "delta:incoming:1:99",
-            "delta:incoming:2:106",
-            "payment",
-            "send",
-            "undecoded",
-        ],
-        "only the nearest placeholder at or above each transaction that moved as much the \
-         same way on its address goes, and a balance delta that is a transaction stays"
-    );
-}
-
-#[tokio::test]
-async fn a_placeholder_recorded_well_after_a_transaction_stands_for_another_change() {
-    let harness = common::harness().await;
-    let wallet = common::wallet(&harness.store, "placeholders").await;
-    let owner = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xowner").await;
-    let first = transfer(owner.id, "first", TxDirection::Incoming, ETH, 100);
-    let second = transfer(owner.id, "second", TxDirection::Incoming, ETH, 200);
-    write(&harness.store, vec![first.clone()]).await.unwrap();
-    harness.clock.advance(Duration::from_secs(300));
-    write(&harness.store, vec![placeholder(owner.id, TxDirection::Incoming, 1, 150)])
-        .await
-        .unwrap();
-    write(&harness.store, vec![second.clone()]).await.unwrap();
-    harness.clock.advance(Duration::from_secs(299));
-    write(&harness.store, vec![placeholder(owner.id, TxDirection::Incoming, 1, 201)])
-        .await
-        .unwrap();
-
-    write(&harness.store, vec![first, second]).await.unwrap();
-    let mut kept = txids(&harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows);
-    kept.sort();
-    assert_eq!(
-        kept,
-        ["delta:incoming:1:150", "first", "second"],
-        "a transaction seen again replaces only a placeholder recorded soon after it"
-    );
-}
-
-#[tokio::test]
-async fn a_transaction_written_again_leaves_another_changes_placeholder() {
-    let harness = common::harness().await;
-    let wallet = common::wallet(&harness.store, "placeholders").await;
-    let owner = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xowner").await;
-    write(
-        &harness.store,
-        vec![
-            placeholder(owner.id, TxDirection::Incoming, 1, 105),
-            placeholder(owner.id, TxDirection::Incoming, 1, 130),
-        ],
-    )
-    .await
-    .unwrap();
-
-    let late = transfer(owner.id, "late", TxDirection::Incoming, ETH, 100);
-    for _ in 0..3 {
-        write(&harness.store, vec![late.clone()]).await.unwrap();
+    let mut payment = transfer(owner.id, "payment", TxDirection::Incoming, ETH, 100);
+    payment.replaces = Some(TxId::new(ChainId::Ethereum, "delta:incoming:1:105"));
+    let mut send = transfer(owner.id, "send", TxDirection::Outgoing, ETH, 101);
+    send.replaces = Some(TxId::new(ChainId::Ethereum, "undecoded"));
+    for _ in 0..2 {
+        write(&harness.store, vec![payment.clone(), send.clone()]).await.unwrap();
         let mut kept = txids(&harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows);
         kept.sort();
-        assert_eq!(kept, ["delta:incoming:1:130", "late"]);
+        assert_eq!(
+            kept,
+            ["delta:incoming:1:105", "delta:incoming:1:130", "payment", "send", "undecoded"],
+            "a record drops the placeholder it names on its own address, and never a transaction"
+        );
     }
 }
 
@@ -420,7 +353,7 @@ async fn an_upgrade_drops_the_placeholders_stored_beside_their_transactions() {
     let mut send = transfer(owner.id, "send", TxDirection::Outgoing, ETH - 21_000, 101);
     send.fee = Some(Amount::from_base_units(21_000));
     let payment = transfer(owner.id, "payment", TxDirection::Incoming, ETH, 100);
-    write(&harness.store, vec![payment.clone(), send]).await.unwrap();
+    write(&harness.store, vec![payment, send]).await.unwrap();
     harness.clock.advance(Duration::from_secs(5));
     write(
         &harness.store,
@@ -442,16 +375,9 @@ async fn an_upgrade_drops_the_placeholders_stored_beside_their_transactions() {
 
     let closed = harness.close().await;
     let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
-    connection
-        .execute_batch(
-            "DROP INDEX idx_txs_placeholders; \
-             ALTER TABLE txs DROP COLUMN has_replaced_placeholder;",
-        )
-        .unwrap();
     connection.pragma_update(None, "user_version", 2).unwrap();
     drop(connection);
     let reopened = closed.open().await;
-    write(&reopened.store, vec![payment]).await.unwrap();
     let mut kept = txids(&reopened.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows);
     kept.sort();
     assert_eq!(
@@ -460,6 +386,41 @@ async fn an_upgrade_drops_the_placeholders_stored_beside_their_transactions() {
         "each transaction takes the one placeholder recorded beside it, and a later change \
          keeps its own"
     );
+}
+
+#[tokio::test]
+async fn an_upgrade_clears_the_fee_a_sender_paid_on_a_bitcoin_family_or_zcash_payment() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "fees").await;
+    let bitcoin = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qfees").await;
+    let ton = common::address(&harness.store, wallet.id, ChainId::Ton, "UQfees").await;
+    let fee = Amount::from_base_units(7);
+    let mut received = record(bitcoin.id, "received", Some(1_700_000_000));
+    received.fee = Some(fee);
+    let mut sent = record(bitcoin.id, "sent", Some(1_700_000_000));
+    sent.direction = TxDirection::Outgoing;
+    sent.fee = Some(fee);
+    let ton_received = TxRecord::builder(
+        AssetId::Native(ChainId::Ton),
+        ton.id,
+        TxId::new(ChainId::Ton, "ton"),
+        TxDirection::Incoming,
+        Amount::from_base_units(1_000),
+    )
+    .fee(fee)
+    .build();
+    write(&harness.store, vec![received, sent, ton_received]).await.unwrap();
+
+    let closed = harness.close().await;
+    let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
+    connection.pragma_update(None, "user_version", 2).unwrap();
+    drop(connection);
+    let reopened = closed.open().await;
+    let rows = reopened.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+    let fee_of = |txid: &str| rows.iter().find(|row| row.txid == txid).expect("the row").fee;
+    assert_eq!(fee_of("received"), None, "its sender paid it");
+    assert_eq!(fee_of("sent"), Some(fee));
+    assert_eq!(fee_of("ton"), Some(fee), "a TON wallet pays to take a payment in");
 }
 
 #[tokio::test]

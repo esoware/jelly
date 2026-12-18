@@ -40,7 +40,7 @@ wire_enum! {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct TxRecord {
     pub txid: TxId,
@@ -55,6 +55,9 @@ pub struct TxRecord {
     pub counterparty: Option<String>,
     /// The parent, when this is a child-pays-for-parent speed-up that moves nothing else.
     pub pays_for: Option<TxId>,
+    /// A balance-delta placeholder of the same address and asset that this transaction accounts
+    /// for. Never persisted. Writing the record deletes it.
+    pub replaces: Option<TxId>,
     pub height: Option<u64>,
     /// Unix seconds of the block, or of the first sighting while unmined.
     pub timestamp: Option<i64>,
@@ -83,6 +86,7 @@ impl TxRecord {
                 rent: None,
                 counterparty: None,
                 pays_for: None,
+                replaces: None,
                 height: None,
                 timestamp: None,
                 confirmations: 0,

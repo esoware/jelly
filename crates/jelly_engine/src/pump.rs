@@ -35,8 +35,6 @@ struct Carry {
     balances: Vec<BalanceUpdate>,
     scans: Scans,
     secrets: SecretScans,
-    /// Answered once the rows queued before them are written, or dropped with them.
-    waiters: Vec<oneshot::Sender<()>>,
 }
 
 impl Carry {
@@ -133,7 +131,6 @@ impl Flush {
         }
         flush.scans = carry.scans;
         flush.secrets = carry.secrets;
-        flush.waiters = carry.waiters;
         for event in carry.events {
             flush.absorb(Inbound::Event(event));
         }
@@ -223,7 +220,7 @@ impl Flush {
     /// Persists before publishing, so the interface can query the announced rows.
     async fn apply(self, inner: &Inner, capacity: usize) -> Carry {
         if self.is_empty() {
-            return Carry { waiters: self.waiters, ..Carry::default() };
+            return Carry::default();
         }
         for progress in self.progress.values() {
             inner.chains.status.record_progress(*progress);
@@ -232,7 +229,7 @@ impl Flush {
         let balances = self.balance_updates();
         let (dropped, txs) = self.txs();
         let batch = SyncBatch { txs, balances: balances.clone(), scans: self.advances() };
-        let Self { progress, lossless, scans, secrets, waiters, .. } = self;
+        let Self { progress, lossless, scans, secrets, .. } = self;
         let written = if dropped.is_empty() && batch.is_empty() {
             Ok(Vec::new())
         } else {
@@ -255,11 +252,11 @@ impl Flush {
                 tracing::warn!(target: TARGET, %error, "a window of sync results was not persisted");
                 // The cursors go back with their rows, so the next attempt commits both or
                 // neither.
-                Carry { events: lossless, balances, scans, secrets, waiters }
+                Carry { events: lossless, balances, scans, secrets }
             }
             Ok(writes) => {
                 rebroadcast(inner, lossless, balances, writes);
-                Carry { secrets: write_secrets(inner, secrets).await, waiters, ..Carry::default() }
+                Carry { secrets: write_secrets(inner, secrets).await, ..Carry::default() }
             }
         };
 
@@ -345,6 +342,7 @@ pub(crate) async fn run(
     let attempts = config.write_attempts.get();
     let mut buffer: Vec<Inbound> = Vec::with_capacity(capacity);
     let mut carry = Carry::default();
+    let mut waiters: Vec<oneshot::Sender<()>> = Vec::new();
     let mut failures: u32 = 0;
     loop {
         if carry.is_empty() {
@@ -396,18 +394,21 @@ pub(crate) async fn run(
             }
             flush.absorb(item);
         }
+        waiters.append(&mut flush.waiters);
         carry = flush.apply(&inner, capacity).await;
 
         if carry.is_empty() {
             failures = 0;
-            for waiter in take(&mut carry.waiters) {
-                let _ = waiter.send(());
-            }
         } else {
             failures += 1;
             if failures >= attempts {
                 take(&mut carry).abandon(&inner, failures).await;
                 failures = 0;
+            }
+        }
+        if failures == 0 {
+            for waiter in take(&mut waiters) {
+                let _ = waiter.send(());
             }
         }
     }
@@ -670,12 +671,7 @@ mod tests {
     }
 
     fn progress_at(tip: u64) -> ChainSyncProgress {
-        ChainSyncProgress {
-            chain: ChainId::Bitcoin,
-            synced_height: None,
-            tip_height: Some(tip),
-            is_history_complete: false,
-        }
+        ChainSyncProgress::at_tip(ChainId::Bitcoin, tip, false)
     }
 
     async fn attempted(

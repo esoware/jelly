@@ -48,12 +48,7 @@ pub(crate) async fn run(
     states.ensure_readable()?;
     let tip = client.tip().await?;
     let tip_height = u64::from(tip.height);
-    let progress = ChainSyncProgress {
-        chain: CHAIN,
-        synced_height: None,
-        tip_height: Some(tip_height),
-        is_history_complete: false,
-    };
+    let progress = ChainSyncProgress::at_tip(CHAIN, tip_height, false);
     let own: Vec<&str> = watched.iter().map(|entry| entry.address.as_str()).collect();
     let mut pass = Pass {
         client,
@@ -74,7 +69,7 @@ pub(crate) async fn run(
         }
     }
     pass.fetched_previous_outputs.clear();
-    Ok(ChainSyncProgress { synced_height: Some(tip_height), is_history_complete: true, ..progress })
+    Ok(ChainSyncProgress::at_tip(CHAIN, tip_height, true))
 }
 
 impl Pass<'_> {
@@ -127,32 +122,31 @@ impl Pass<'_> {
                 }
                 if let Some(ListedTx { mut info, spent }) = listed.remove(txid) {
                     info.height = info.height.filter(|height| *height <= tip.height);
-                    let record = record::summarize(&info, &entry.address, self.own, &spent)?;
-                    unverified.remove(txid);
-                    records.insert(txid.clone(), record);
-                    continue;
-                }
-                if fetched_count >= MAX_FETCHES_PER_PASS || self.deadline.is_expired(self.clock) {
-                    is_complete = false;
-                    break;
-                }
-                match self.record(txid, &entry.address, &mut cache).await {
-                    Ok(Some(record)) => {
-                        fetched_count += 1;
-                        record
-                    }
-                    Ok(None) => {
+                    record::summarize(&info, &entry.address, self.own, &spent)?
+                } else {
+                    if fetched_count >= MAX_FETCHES_PER_PASS || self.deadline.is_expired(self.clock)
+                    {
                         is_complete = false;
                         break;
                     }
-                    // After some progress, a network failure ends the pass incomplete so the
-                    // progress is saved. With none, it's returned, so a broken endpoint
-                    // doesn't look like an endless partial sync.
-                    Err(ZcashError::Net(_)) if fetched_count > 0 => {
-                        is_complete = false;
-                        break;
+                    match self.record(txid, &entry.address, &mut cache).await {
+                        Ok(Some(record)) => {
+                            fetched_count += 1;
+                            record
+                        }
+                        Ok(None) => {
+                            is_complete = false;
+                            break;
+                        }
+                        // After some progress, a network failure ends the pass incomplete so the
+                        // progress is saved. With none, it's returned, so a broken endpoint
+                        // doesn't look like an endless partial sync.
+                        Err(ZcashError::Net(_)) if fetched_count > 0 => {
+                            is_complete = false;
+                            break;
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Err(error) => return Err(error),
                 }
             };
             unverified.remove(txid);
@@ -173,7 +167,7 @@ impl Pass<'_> {
             unverified.clear();
         }
         let cursor = Cursor::new(tip.height, tip.hash.clone(), records, unverified, is_complete);
-        self.commit(entry, &cursor, &previous, history.balance_zat).await?;
+        self.commit(entry, &cursor, &previous).await?;
         Ok(is_complete)
     }
 
@@ -234,7 +228,6 @@ impl Pass<'_> {
         entry: &Watched,
         cursor: &Cursor,
         previous: &Cursor,
-        balance_zat: u64,
     ) -> Result<(), ZcashError> {
         let events = self.events;
         for (txid, old) in previous.records.iter().chain(&previous.unverified) {
@@ -266,11 +259,6 @@ impl Pass<'_> {
                 .await;
         }
         self.follow_up(entry, cursor).await?;
-        events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: entry.address_id,
-            asset: AssetId::Native(CHAIN),
-            balance: Amount::from(balance_zat),
-        }));
         self.states.advance(entry.address_id, cursor).await
     }
 

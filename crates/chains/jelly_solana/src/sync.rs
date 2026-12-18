@@ -60,12 +60,7 @@ pub(crate) async fn run(
 
 fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: Tip) -> ChainSyncProgress {
     let is_synced = watched.iter().all(|entry| inputs.states.is_complete(entry.address_id));
-    ChainSyncProgress {
-        chain: CHAIN,
-        synced_height: is_synced.then_some(tip.slot),
-        tip_height: Some(tip.slot),
-        is_history_complete: is_synced,
-    }
+    ChainSyncProgress::at_tip(CHAIN, tip.slot, is_synced)
 }
 
 async fn emit_balances(
@@ -438,25 +433,24 @@ async fn emit_records<'a>(
             };
             found = archived;
         }
-        let Some(transaction) = found else {
+        if let Some(transaction) = found {
+            for entry in watched {
+                for record in record::of_transaction(
+                    &transaction,
+                    signature,
+                    &entry.address,
+                    entry.address_id,
+                    tip.slot,
+                ) {
+                    events.emit(WalletEvent::TxDetected(record)).await;
+                }
+            }
+        } else {
             tracing::debug!(
                 target: TARGET,
                 %signature,
                 "no endpoint keeps this transaction, so it cannot be recorded"
             );
-            dealt_with.insert(signature);
-            continue;
-        };
-        for entry in watched {
-            for record in record::of_transaction(
-                &transaction,
-                signature,
-                &entry.address,
-                entry.address_id,
-                tip.slot,
-            ) {
-                events.emit(WalletEvent::TxDetected(record)).await;
-            }
         }
         dealt_with.insert(signature);
     }

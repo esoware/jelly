@@ -33,7 +33,7 @@ const MAX_NODE_LEAD_SECONDS: i64 = 120;
 const MAX_HISTORY_PAGES: u32 = 10_000;
 const MAX_UNSPENT_ROWS: usize = 100_000;
 
-pub(crate) type TxCache = BTreeMap<String, Arc<TxInfo>>;
+pub(crate) type TxCache = BTreeMap<String, TxInfo>;
 
 #[derive(Debug)]
 pub(crate) struct ZcashClient {
@@ -60,7 +60,7 @@ pub(crate) struct SigningTip {
     pub(crate) branch: BranchId,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct TxInfo {
     pub(crate) tx: Arc<Transaction>,
     pub(crate) height: Option<u32>,
@@ -286,17 +286,19 @@ impl ZcashClient {
         Ok(hash.to_owned())
     }
 
-    pub(crate) async fn tx(
-        &self,
-        txid: &str,
-        cache: &mut TxCache,
-    ) -> Result<Arc<TxInfo>, ZcashError> {
-        hash_bytes(txid)?;
+    pub(crate) async fn tx(&self, txid: &str, cache: &mut TxCache) -> Result<TxInfo, ZcashError> {
         if let Some(info) = cache.get(txid) {
-            return Ok(Arc::clone(info));
+            return Ok(info.clone());
         }
-        let info = Arc::new(tx_info(&self.node.get(Route::Tx(txid)).await?, txid)?);
-        cache.insert(txid.to_owned(), Arc::clone(&info));
+        let info = self.read_tx(txid).await?;
+        cache.insert(txid.to_owned(), info.clone());
+        Ok(info)
+    }
+
+    async fn read_tx(&self, txid: &str) -> Result<TxInfo, ZcashError> {
+        hash_bytes(txid)?;
+        let info = tx_info(&self.node.get(Route::Tx(txid)).await?, txid)?;
+        self.decoded.lock().insert(txid.to_owned(), Arc::clone(&info.tx));
         Ok(info)
     }
 
@@ -326,7 +328,6 @@ impl ZcashClient {
         }
         let owned_script = script(address);
         self.decode_funding(address, &rows).await;
-        let mut cache = TxCache::new();
         let mut points = BTreeSet::new();
         let mut coins = Vec::with_capacity(rows.len());
         for row in rows {
@@ -336,7 +337,7 @@ impl ZcashClient {
             let decoded = self.decoded.lock().get(&row.txid).cloned();
             let funding = match decoded {
                 Some(tx) => tx,
-                None => Arc::clone(&self.tx(&row.txid, &mut cache).await?.tx),
+                None => self.read_tx(&row.txid).await?.tx,
             };
             let bundle = funding.transparent_bundle().ok_or(ZcashError::Protocol)?;
             let output =

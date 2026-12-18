@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use jelly_core::{
     AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline, EventSink,
@@ -39,44 +38,31 @@ impl UtxoAdapter {
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, UtxoError> {
         let params = &self.params;
-        // A pass that fails waits out its backoff.
-        self.is_behind.store(false, Ordering::Release);
         let mut stored = self.load_cursors(watched).await?;
-        let mut snapshot = None;
+        let mut scripts: Vec<WatchedScript<'_>> = watched
+            .iter()
+            .map(|entry| WatchedScript {
+                address_id: entry.address_id,
+                script: &entry.script,
+                cursor: stored.remove(&entry.address_id),
+                pending: pending.remove(&entry.address_id).unwrap_or_default(),
+            })
+            .collect();
+        let snapshot = self.client.snapshot(&scripts).await?;
         loop {
-            let scripts: Vec<WatchedScript<'_>> = watched
-                .iter()
-                .map(|entry| WatchedScript {
-                    address_id: entry.address_id,
-                    script: &entry.script,
-                    cursor: stored.remove(&entry.address_id),
-                    pending: pending.get(&entry.address_id).map_or(&[], |decoded| &**decoded),
-                })
-                .collect();
-            let snapshot = match snapshot {
-                Some(ref taken) => taken,
-                None => snapshot.insert(self.client.snapshot(&scripts).await?),
-            };
             let round = snapshot.next_round(&scripts, ROUND_TXS);
-            let heights = snapshot.heights(&scripts, &round);
-            if !self.fetch_round(&round, &heights, fetched, deadline).await? {
-                self.is_behind.store(true, Ordering::Release);
-                return Ok(ChainSyncProgress {
-                    chain: params.chain,
-                    synced_height: None,
-                    tip_height: Some(u64::from(snapshot.tip_height)),
-                    is_history_complete: false,
-                });
+            if !self.fetch_round(&round, fetched, deadline).await? {
+                let tip = u64::from(snapshot.tip_height);
+                return Ok(ChainSyncProgress::at_tip(params.chain, tip, false));
             }
-            let outcome = pass::reconcile(params, &scripts, snapshot, &round, fetched, events);
-            *fetched = Fetched::default();
+            let outcome = pass::reconcile(params, &scripts, &snapshot, &round, fetched, events);
+            fetched.keep_later(&round);
 
             let progress = outcome.progress(params);
-            let is_complete = outcome.is_complete();
             let live = outcome.live_outpoints();
             let mut state = ChainState::at_tip(outcome.tip_height);
-            let mut decoded = BTreeMap::new();
-            for pass in outcome.addresses {
+            let read = outcome.addresses.into_iter().zip(&snapshot.histories);
+            for (entry, (pass, history)) in scripts.iter_mut().zip(read) {
                 for refused in &pass.refused {
                     tracing::warn!(
                         target: TARGET,
@@ -91,17 +77,15 @@ impl UtxoAdapter {
                     self.store_cursor(pass.address_id, &pass.cursor).await?;
                 }
                 let kept: Arc<[PendingTx]> = pass.pending.into();
-                state.record(pass.address_id, pass.coins, &pass.history, Arc::clone(&kept));
-                decoded.insert(pass.address_id, kept);
-                stored.insert(pass.address_id, pass.cursor);
+                state.record(pass.address_id, pass.coins, history, Arc::clone(&kept));
+                entry.cursor = Some(pass.cursor);
+                entry.pending = kept;
             }
             self.claims.retain_live(&live);
             *self.state.write() = state;
-            if is_complete || deadline.is_expired(self.clock.as_ref()) {
-                self.is_behind.store(!is_complete, Ordering::Release);
+            if progress.is_history_complete || deadline.is_expired(self.clock.as_ref()) {
                 return Ok(progress);
             }
-            pending = decoded;
         }
     }
 
@@ -109,7 +93,6 @@ impl UtxoAdapter {
     async fn fetch_round(
         &self,
         round: &Round,
-        heights: &[u32],
         fetched: &mut Fetched,
         deadline: Deadline,
     ) -> Result<bool, UtxoError> {
@@ -125,7 +108,8 @@ impl UtxoAdapter {
             }
             fetched.add(self.client.txs(chunk).await?);
         }
-        let missing: Vec<u32> = heights
+        let missing: Vec<u32> = round
+            .heights
             .iter()
             .filter(|height| !fetched.headers.contains_key(*height))
             .copied()

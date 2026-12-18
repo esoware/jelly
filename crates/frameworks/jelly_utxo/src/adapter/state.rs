@@ -92,7 +92,7 @@ impl ChainState {
                 {
                     continue;
                 }
-                let fee = tx.record.fee.ok_or(UtxoError::UnpricedDescendant { txid: tx.txid })?;
+                let fee = tx.fee.ok_or(UtxoError::UnpricedDescendant { txid: tx.txid })?;
                 total = sum([total, fee]);
                 evicted.insert(tx.txid);
                 has_grown = true;

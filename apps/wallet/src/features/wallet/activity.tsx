@@ -393,32 +393,6 @@ export function TxDayList({
     )
 }
 
-interface EmptyCopy {
-    title: string
-    description: string
-}
-
-function emptyCopy(isFiltered: boolean, isLoading: boolean): EmptyCopy {
-    if (isFiltered) {
-        return {
-            title: "Nothing matches these filters",
-            description: isLoading
-                ? "Some activity is still loading."
-                : "Remove a filter to see everything.",
-        }
-    }
-    if (isLoading) {
-        return {
-            title: "Loading activity",
-            description: "Transactions will show up here as they load.",
-        }
-    }
-    return {
-        title: "No transactions yet",
-        description: "Receive something and it will show up here.",
-    }
-}
-
 const SKELETON_ROWS = 4
 
 interface ActivityPanelProps {
@@ -459,7 +433,17 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
     const isFiltered = isTxFiltered(filter)
     const loadingChains = useQuery(chainQueries.loading())
     const isLoading = loadingChains.data?.includes(chain) ?? false
-    const empty = emptyCopy(isFiltered, isLoading)
+    let emptyTitle = "No transactions yet"
+    let emptyDescription = "Receive something and it will show up here."
+    if (isFiltered) {
+        emptyTitle = "Nothing matches these filters"
+        emptyDescription = isLoading
+            ? "Some activity is still loading."
+            : "Remove a filter to see everything."
+    } else if (isLoading) {
+        emptyTitle = "Loading activity"
+        emptyDescription = "Transactions will show up here as they load."
+    }
 
     return (
         <Panel className="min-w-0 flex-1">
@@ -480,8 +464,8 @@ export function ActivityPanel({ chain, onReceive }: ActivityPanelProps) {
                     state={feed.state}
                     isEmpty={feed.rows.length === 0}
                     errorTitle="Could not load the activity"
-                    emptyTitle={empty.title}
-                    emptyDescription={empty.description}
+                    emptyTitle={emptyTitle}
+                    emptyDescription={emptyDescription}
                     emptyAction={
                         isFiltered ? undefined : (
                             <Button size="sm" variant="secondary" onClick={onReceive}>

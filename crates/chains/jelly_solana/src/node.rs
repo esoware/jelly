@@ -464,19 +464,6 @@ mod tests {
         assert!(format!("{node:?}").contains("Solana"), "{node:?}");
     }
 
-    /// Answers `getFirstAvailableBlock` with `first_slot` and refuses every other call.
-    async fn ledger_from(first_slot: u64) -> LoopbackHttp {
-        LoopbackHttp::start(move |request| {
-            if request.body.contains(Method::GetFirstAvailableBlock.as_str()) {
-                ("200 OK", format!(r#"{{"jsonrpc":"2.0","id":1,"result":{first_slot}}}"#))
-            } else {
-                ("503 Service Unavailable", String::from("{}"))
-            }
-        })
-        .await
-        .expect("a loopback server")
-    }
-
     async fn archive_read(node: &PooledNode) -> SolanaError {
         let read = RpcCall::new(Method::GetTransaction, &("sig",));
         node.archive(&[read]).await.expect_err("no endpoint serves the read")
@@ -491,8 +478,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_archive_read_passes_over_an_endpoint_known_to_be_pruned() {
-        let pruned = ledger_from(1_000).await;
-        let archive = ledger_from(0).await;
+        let pruned = serving(&[(Method::GetFirstAvailableBlock, "1000")]).await;
+        let archive = serving(&[(Method::GetFirstAvailableBlock, "0")]).await;
         let node = node(ChainId::Solana, &[pruned.url(), archive.url()]).unwrap();
 
         let first = archive_read(&node).await;
@@ -504,7 +491,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_archive_read_sends_nothing_once_every_endpoint_is_known_to_be_pruned() {
-        let pruned = ledger_from(1_000).await;
+        let pruned = serving(&[(Method::GetFirstAvailableBlock, "1000")]).await;
         let clock = Arc::new(FakeClock::default());
         let pool = pool(ChainId::Solana, &[pruned.url()]);
         let node = PooledNode::new(pool, Arc::<FakeClock>::clone(&clock)).unwrap();
@@ -541,16 +528,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_endpoint_that_refuses_only_batches_answers_one_call_at_a_time() {
-        let official = LoopbackHttp::start(move |request| {
-            let call: Value = serde_json::from_str(&request.body).expect("a json request");
-            if call.is_array() {
-                return ("429 Too Many Requests", String::from("[]"));
-            }
-            let id = &call["id"];
-            ("200 OK", format!(r#"{{"jsonrpc":"2.0","id":{id},"result":0}}"#))
-        })
-        .await
-        .expect("a loopback server");
+        let official =
+            serving(&[(Method::GetSlot, "0"), (Method::GetFirstAvailableBlock, "0")]).await;
         let node = node(ChainId::Solana, &[official.url()]).unwrap();
         let calls = [slot_call(), slot_call(), slot_call()];
 
@@ -716,6 +695,7 @@ mod tests {
                 FailureKind::RateLimited,
                 String::from("rate limited"),
             )],
+            has_sent: true,
         })));
     }
 
@@ -733,6 +713,7 @@ mod tests {
                 FailureKind::Timeout,
                 String::from("timed out"),
             )],
+            has_sent: true,
         })));
         assert!(should_retry_singly(&rpc(-32600)), "a stated refusal is retried too");
 
@@ -744,6 +725,7 @@ mod tests {
                 FailureKind::Connect,
                 String::from("connection refused"),
             )],
+            has_sent: true,
         })));
         assert!(!should_retry_singly(&rpc(-32601)), "a per-call complaint is not about documents");
     }

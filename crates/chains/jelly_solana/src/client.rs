@@ -264,8 +264,9 @@ impl SolanaClient {
     /// Applies `until` locally, because a provider can reject one it no longer indexes.
     ///
     /// The first available block counts only for pages from the node that reported it, since a
-    /// pruned one ends a history early without saying so. Whether a page needs it shows only once the page is
-    /// back, so every ordinary batch asks. An archive keeps slot zero, so its batches don't.
+    /// pruned one ends a history early without saying so. Whether a page needs it shows only once
+    /// the page is back, so every ordinary batch asks. An archive keeps slot zero, so its batches
+    /// don't.
     pub(crate) async fn signature_pages(
         &self,
         requests: &[(&str, PageRequest)],

@@ -11,7 +11,7 @@ use jelly_core::{
 use jelly_engine::{PreviewDigest, TxQuery, test_util};
 
 use crate::common::{
-    Harness, OTHER_PASSWORD, PASSWORD, detected_so_far, harness, next_announced, secret,
+    Harness, OTHER_PASSWORD, PASSWORD, detected_so_far, harness, next_announced, run_pass, secret,
 };
 
 const RECIPIENT: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
@@ -27,22 +27,17 @@ async fn ready() -> (Harness, i64) {
 /// Adds the address only after the unlock's first pass finishes. A pass still running
 /// could hand the fake a new watch set between two builds and change the sender its
 /// previews name.
+///
+/// The fake resolves sources from the last watch set, so the second pass hands it the new
+/// address.
 async fn ready_on(chain: ChainId) -> (Harness, i64) {
     let harness = harness().await;
     harness.builder.install(&[chain]);
     harness.seed_wallet("spender").await;
     test_util::wait_for_pass(&harness.engine, chain, 0).await;
     let added = harness.engine.add_address(chain, None, None).await.expect("the address is added");
-    watched(&harness, chain).await;
+    run_pass(&harness, chain).await;
     (harness, added.id)
-}
-
-/// The fake resolves sources from the last watch set, so a pass must hand it new
-/// addresses.
-async fn watched(harness: &Harness, chain: ChainId) {
-    let passes = test_util::sync_passes(&harness.engine, chain);
-    harness.engine.sync_now(Some(chain)).await.expect("the chain syncs");
-    test_util::wait_for_pass(&harness.engine, chain, passes).await;
 }
 
 fn forged(byte: &str) -> PreviewDigest {
@@ -223,7 +218,7 @@ async fn locking_clears_every_authorization() {
     harness.builder.install(&[CHAIN]);
     let created = harness.seed_wallet("spender").await;
     let from = harness.engine.add_address(CHAIN, None, None).await.unwrap().id;
-    watched(&harness, CHAIN).await;
+    run_pass(&harness, CHAIN).await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
     let digest = prepared.preview_digest;
     harness.engine.lock_wallet().await;
@@ -591,7 +586,7 @@ async fn a_rebuild_evicts_the_authorizations_of_the_adapter_it_replaces() {
 async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
     let (harness, from) = ready().await;
     let own = harness.engine.add_address(CHAIN, None, None).await.unwrap();
-    watched(&harness, CHAIN).await;
+    run_pass(&harness, CHAIN).await;
     let to_own = TxRequest { to: own.address.clone(), ..request(from) };
     let prepared = harness.engine.prepare_tx(to_own).await.unwrap();
     let sent = harness

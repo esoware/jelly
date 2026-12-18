@@ -428,6 +428,16 @@ pub(crate) async fn pass(harness: &Harness, sink: &FakeEventSink) -> ChainSyncPr
     harness.adapter.sync(harness.deadline(), sink).await.expect("the pass completes")
 }
 
+/// The tip `now_block.json` holds, some seconds on.
+pub(crate) fn head_after(secs: i64) -> Answer {
+    Answer::body(&format!(
+        r#"{{"blockID":"000000000515a651af7c721ebc0c55d84f973b989508d8f40ba10affa980fd3e",
+            "block_header":{{"raw_data":{{"number":{},"timestamp":{}}}}}}}"#,
+        85_304_913 + secs / 3,
+        1_786_585_806_000 + secs * 1_000
+    ))
+}
+
 pub(crate) fn history_page(rows: &[&str], fingerprint: Option<&str>) -> Answer {
     let next =
         fingerprint.map_or_else(String::new, |cursor| format!(r#""fingerprint":"{cursor}""#));

@@ -52,6 +52,7 @@ pub(crate) struct FakeConnector {
     pub(crate) wrong_network_urls: Mutex<Vec<String>>,
     pub(crate) advance_on_connect: Mutex<Duration>,
     pub(crate) silent_identity_urls: Mutex<Vec<String>>,
+    pub(crate) silent_connect_urls: Mutex<Vec<String>>,
 }
 
 impl FakeConnector {
@@ -64,6 +65,7 @@ impl FakeConnector {
             wrong_network_urls: Mutex::new(Vec::new()),
             advance_on_connect: Mutex::new(Duration::ZERO),
             silent_identity_urls: Mutex::new(Vec::new()),
+            silent_connect_urls: Mutex::new(Vec::new()),
         }
     }
 }
@@ -74,6 +76,9 @@ impl Connect<FakeConnection> for FakeConnector {
         let url = endpoint.url().to_owned();
         self.connects.lock().push(url.clone());
         self.clock.advance(*self.advance_on_connect.lock());
+        if self.silent_connect_urls.lock().contains(&url) {
+            pending::<()>().await;
+        }
         if self.refused_urls.lock().contains(&url) {
             return Err(NetError::endpoint(
                 endpoint.label(),

@@ -4,12 +4,11 @@ use alloy::primitives::{Address, B256};
 use jelly_core::{AssetId, TxConfirmation, TxId, TxRecord, WalletEvent, confirmations};
 
 use super::balances::Explained;
-use super::{PassInputs, TARGET};
+use super::{PassInputs, TARGET, name_placeholder};
 use crate::client::Recheck;
 use crate::cursor::ScanCursor;
 use crate::error::EvmError;
-use crate::ledger::{InFlight, Ledger, Observation, Tracked};
-use crate::params::EvmParams;
+use crate::ledger::{InFlight, Observation, Tracked};
 use crate::rpc::{Execution, Landing, Receipt};
 use crate::watched::{Watched, address_of};
 use crate::{record, sent_set};
@@ -79,10 +78,11 @@ pub(super) async fn poll_sends(
         let Some(address_id) = address_of(watched, entry.tracked.from) else { continue };
         let cursor = cursors.entry(address_id).or_default();
         if cursor.settled_through < entry.checkpoint {
-            let record = match &entry.receipt {
+            let mut record = match &entry.receipt {
                 Some(receipt) => record::of_receipt(&entry.tracked, address_id, receipt, tip),
                 None => record::of_replaced(&entry.tracked, address_id, entry.txid),
             };
+            cursor.claim(entry.tracked.from, &mut record);
             inputs.events.emit(WalletEvent::TxDetected(record)).await;
         }
         if let Some(receipt) = &entry.receipt {
@@ -108,16 +108,9 @@ pub(super) async fn poll_sends(
         replaced,
         retired,
         resends,
-    } = judge(
-        inputs.params,
-        &inputs.ledger.lock(),
-        watched,
-        &in_flight,
-        &receipts,
-        recheck.as_ref(),
-        Moment { tip, unix_secs: inputs.clock.now_secs().ok() },
-    );
-    for record in records {
+    } = judge(inputs, watched, &in_flight, &receipts, recheck.as_ref(), tip);
+    for mut record in records {
+        name_placeholder(cursors, watched, &mut record);
         inputs.events.emit(WalletEvent::TxDetected(record)).await;
     }
     for depth in depths {
@@ -136,7 +129,7 @@ pub(super) async fn poll_sends(
         {
             let Some(tracked) = ledger.entry(txid) else { continue };
             let Some(address_id) = address_of(watched, tracked.from) else { continue };
-            let committed = cursors.get(&address_id).copied().unwrap_or_default().settled_through;
+            let committed = cursors.get(&address_id).map_or(0, |cursor| cursor.settled_through);
             ledger.retire(txid, receipt, committed)?;
         }
         for entry in ledger.settlements() {
@@ -212,12 +205,6 @@ async fn resend(inputs: &PassInputs<'_>, txids: &[B256]) {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Moment {
-    tip: u64,
-    unix_secs: Option<i64>,
-}
-
 /// Held back from the ledger until its records are delivered.
 #[derive(Debug, Default)]
 struct Verdicts {
@@ -233,17 +220,17 @@ struct Verdicts {
 }
 
 fn judge(
-    params: &EvmParams,
-    ledger: &Ledger,
+    inputs: &PassInputs<'_>,
     watched: &[Watched],
     in_flight: &[InFlight],
     receipts: &[Option<Receipt>],
     recheck: Option<&Recheck>,
-    moment: Moment,
+    tip: u64,
 ) -> Verdicts {
-    let Moment { tip, unix_secs } = moment;
-    let chain = params.chain;
-    let target = params.confirmations_target;
+    let chain = inputs.params.chain;
+    let target = inputs.params.confirmations_target;
+    let unix_secs = inputs.clock.now_secs().ok();
+    let ledger = inputs.ledger.lock();
     let landed_deep: BTreeSet<(Address, u64)> = in_flight
         .iter()
         .zip(receipts)

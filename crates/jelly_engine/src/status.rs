@@ -131,12 +131,7 @@ mod tests {
         let board = StatusBoard::default();
         board.preload_height(ChainId::Bitcoin, 800_000);
 
-        let partway = ChainSyncProgress {
-            chain: ChainId::Bitcoin,
-            synced_height: None,
-            tip_height: Some(800_010),
-            is_history_complete: false,
-        };
+        let partway = ChainSyncProgress::at_tip(ChainId::Bitcoin, 800_010, false);
         board.record_progress(partway);
 
         let found = board.heights(ChainId::Bitcoin).expect("the heights");
@@ -167,12 +162,7 @@ mod tests {
         board.expect_first_pass(ChainId::Bitcoin);
         assert_eq!(*loading.borrow_and_update(), BTreeSet::from([ChainId::Bitcoin]));
 
-        let partway = ChainSyncProgress {
-            chain: ChainId::Bitcoin,
-            synced_height: None,
-            tip_height: Some(100),
-            is_history_complete: false,
-        };
+        let partway = ChainSyncProgress::at_tip(ChainId::Bitcoin, 100, false);
         board.record_success(ChainId::Bitcoin, partway);
         assert!(!loading.has_changed().unwrap(), "it was already loading");
 

@@ -17,8 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     AssetId, ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline,
-    EventSink, FailureKind, FeeBump, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TxId,
-    TxRequest, UnsignedTx, WatchedAddress,
+    EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TxId, TxRequest,
+    UnsignedTx, WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
 use jelly_net::{NetError, Pool};
@@ -244,6 +244,8 @@ impl ChainAdapter for UtxoAdapter {
     ) -> Result<ChainSyncProgress, ChainError> {
         let mut fetched = self.pass.lock().await;
         self.ensure_readable().map_err(|error| error.into_chain_error(self.params.chain))?;
+        // A pass that fails waits out its backoff.
+        self.is_behind.store(false, Ordering::Release);
         let watched = self.watch_set();
         let pending = self.state.read().pending_by_address();
         let cutoff = deadline.cutoff(self.clock.as_ref());
@@ -255,9 +257,11 @@ impl ChainAdapter for UtxoAdapter {
                 Vec::new(),
             ));
         };
-        passed
+        let progress = passed
             .inspect_err(|error| self.block_if_unreadable(error))
-            .map_err(|error| error.into_chain_error(self.params.chain))
+            .map_err(|error| error.into_chain_error(self.params.chain))?;
+        self.is_behind.store(!progress.is_history_complete, Ordering::Release);
+        Ok(progress)
     }
 
     /// The pool logs its own failures, so this logs only a failed subscription.
@@ -302,17 +306,10 @@ impl ChainAdapter for UtxoAdapter {
     /// sees them spent.
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         self.deliver(tx).await.map_err(|error| {
-            let is_unresolved = error
-                .rejection()
-                .is_some_and(|rejection| !rejection.retry.proves_absent())
-                || matches!(
-                    &error,
-                    // An endpoint that was never reached never got the bytes, and no pass
-                    // resends them.
-                    UtxoError::Net(NetError::AllFailed { attempts, .. }) if attempts.iter().any(
-                        |attempt| !matches!(attempt.kind, FailureKind::Connect | FailureKind::Tls)
-                    )
-                );
+            // No pass resends a transaction, so one that no server read is simply not sent.
+            let is_unresolved =
+                error.rejection().is_some_and(|rejection| !rejection.retry.proves_absent())
+                    || matches!(error, UtxoError::Net(NetError::AllFailed { has_sent: true, .. }));
             let error = error.into_chain_error(self.params.chain);
             if is_unresolved { ChainError::unresolved(error) } else { error }
         })

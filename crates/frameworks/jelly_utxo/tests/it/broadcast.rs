@@ -1,5 +1,6 @@
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
@@ -121,14 +122,17 @@ async fn a_server_that_answers_with_a_different_transaction_id_leaves_the_send_u
     }
 }
 
+const CONNECT_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Debug)]
-struct RefusedConnector;
+struct DeadConnector {
+    failure: fn(&Endpoint) -> NetError,
+}
 
 #[async_trait]
-impl Connect<ElectrumClient> for RefusedConnector {
+impl Connect<ElectrumClient> for DeadConnector {
     async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<ElectrumClient>, NetError> {
-        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
-        Err(NetError::endpoint(endpoint.label(), FailureKind::Connect, refused))
+        Err((self.failure)(endpoint))
     }
 
     async fn identify(
@@ -142,14 +146,22 @@ impl Connect<ElectrumClient> for RefusedConnector {
 
 #[tokio::test]
 async fn a_send_that_reached_no_server_is_not_unresolved() {
+    let refused = |endpoint: &Endpoint| {
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        NetError::endpoint(endpoint.label(), FailureKind::Connect, refused)
+    };
+    let timed_out = |endpoint: &Endpoint| NetError::timed_out(endpoint.label(), CONNECT_WAIT);
     for params in CHAINS {
-        let (_harness, _wallet, tx) = signed(&params).await;
-        let unreachable = Harness::new(Setup {
-            connector: Some(Arc::new(RefusedConnector)),
-            ..Setup::on(&params)
-        });
-        let error = unreachable.adapter.broadcast(&tx).await.expect_err("no server was reached");
-        assert!(matches!(error, ChainError::EndpointsDown { .. }), "{}: {error}", params.chain);
+        for failure in [refused as fn(&Endpoint) -> NetError, timed_out] {
+            let (_harness, _wallet, tx) = signed(&params).await;
+            let unreachable = Harness::new(Setup {
+                connector: Some(Arc::new(DeadConnector { failure })),
+                ..Setup::on(&params)
+            });
+            let error =
+                unreachable.adapter.broadcast(&tx).await.expect_err("no server was reached");
+            assert!(matches!(error, ChainError::EndpointsDown { .. }), "{}: {error}", params.chain);
+        }
     }
 }
 

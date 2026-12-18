@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use zcash_primitives::transaction::{Authorized, Transaction, TransactionData, TxVersion};
 use zcash_protocol::{
+    TxId,
     consensus::{BlockHeight, BranchId, MAIN_NETWORK},
     value::Zatoshis,
 };
@@ -98,9 +99,7 @@ fn listed(transactions: &BTreeMap<String, Value>, txid: &str) -> Value {
         .flat_map(|tx| tx.transparent_bundle().into_iter().flat_map(Bundle::vin))
         .filter_map(|input| {
             let point = input.prevout();
-            let mut bytes = *point.hash();
-            bytes.reverse();
-            let parent = hex::encode(bytes);
+            let parent = TxId::from_bytes(*point.hash()).to_string();
             let tx = decoded(transactions.get(&parent)?)?;
             let output = tx.transparent_bundle()?.output(point.n())?.legacy()?;
             let owner = ENTRY.codec().address_of(&output.script_pubkey().0.0)?;

@@ -15,8 +15,8 @@ use jelly_tron::{
 
 use crate::common::{
     Answer, FakeNode, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances, balances_only,
-    fixture, history_page, key_material, pass, quiet_history, ready, request, sender, transfer_row,
-    watched, watching_owner,
+    fixture, head_after, history_page, key_material, pass, quiet_history, ready, request, sender,
+    transfer_row, watched, watching_owner,
 };
 
 fn holding(units: u128) -> Answer {
@@ -32,16 +32,6 @@ fn reads(harness: &Harness) -> [usize; 3] {
 
 fn txids(reported: &[TxRecord]) -> Vec<&str> {
     reported.iter().map(|record| record.txid.value()).collect()
-}
-
-/// The tip `now_block.json` holds, some seconds on.
-fn head_after(secs: i64) -> Answer {
-    Answer::body(&format!(
-        r#"{{"blockID":"000000000515a651af7c721ebc0c55d84f973b989508d8f40ba10affa980fd3e",
-            "block_header":{{"raw_data":{{"number":{},"timestamp":{}}}}}}}"#,
-        85_304_913 + secs / 3,
-        1_786_585_806_000 + secs * 1_000
-    ))
 }
 
 #[tokio::test]

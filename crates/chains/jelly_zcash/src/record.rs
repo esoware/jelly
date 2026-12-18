@@ -18,9 +18,10 @@ use crate::zat::add;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
     txid: String,
-    direction: TxDirection,
+    pub(crate) direction: TxDirection,
     amount_zat: u64,
-    fee_zat: Option<u64>,
+    /// Only the address that paid it has one.
+    pub(crate) fee_zat: Option<u64>,
     counterparty: Option<String>,
     pub(crate) height: Option<u32>,
     timestamp: Option<i64>,
@@ -173,7 +174,7 @@ pub(crate) fn summarize(
         txid: info.tx.txid().to_string(),
         direction,
         amount_zat,
-        fee_zat,
+        fee_zat: fee_zat.filter(|_| payer == Some(address)),
         counterparty,
         height: info.height,
         timestamp: info.block_unix_secs,

@@ -14,7 +14,10 @@ pub(crate) type Migration = fn(&Connection) -> rusqlite::Result<()>;
 pub(crate) const MIGRATIONS: &[Migration] = &[
     |connection| connection.execute_batch(V1),
     |connection| connection.execute_batch(V2),
-    index_and_drop_placeholders,
+    |connection| {
+        connection.execute_batch(V3)?;
+        drop_placeholders(connection)
+    },
 ];
 
 const V1: &str = "
@@ -175,15 +178,19 @@ INSERT INTO tls_pins (chain, host, port, spki_sha256, first_seen)
 DROP TABLE tls_pins_v1;
 ";
 
-/// Writing a mined transaction drops the balance-delta placeholder it accounts for, so this
-/// drops the ones stored transactions account for, as writing each of them again would.
-fn index_and_drop_placeholders(connection: &Connection) -> rusqlite::Result<()> {
-    connection.execute_batch(
-        "ALTER TABLE txs ADD COLUMN has_replaced_placeholder INTEGER NOT NULL DEFAULT 0 \
-           CHECK (has_replaced_placeholder IN (0,1)); \
-         CREATE INDEX idx_txs_placeholders ON txs (address_id, asset, height) \
-         WHERE detection = 'balance_delta' AND outcome = 'unknown';",
-    )?;
+/// These chains' adapters gave a payment received the fee its sender paid.
+const V3: &str = "
+UPDATE txs SET fee = NULL
+WHERE direction = 'incoming' AND chain IN ('bitcoin', 'litecoin', 'dogecoin', 'bitcoin_cash', 'zcash');
+";
+
+/// Drops the balance-delta placeholders that earlier builds stored beside the transaction they
+/// stand for. A sync pass could judge a balance before the previous pass's rows landed.
+///
+/// A transaction takes the placeholder with the lowest height at or above its own that moved the
+/// balance by as much the same way. One recorded five minutes or more after the transaction
+/// stands for another change, since a change waited ten minutes before it became a placeholder.
+fn drop_placeholders(connection: &Connection) -> rusqlite::Result<()> {
     let mut stored = connection.prepare(
         "SELECT t.address_id, t.asset, t.txid, t.direction, t.amount, t.fee, t.height FROM txs t \
          WHERE t.detection = 'full' AND t.direction IN ('incoming', 'outgoing') \
@@ -224,13 +231,9 @@ fn index_and_drop_placeholders(connection: &Connection) -> rusqlite::Result<()> 
                WHERE address_id = ?1 AND asset = ?2 AND txid = ?6) \
            ORDER BY p.height, p.id LIMIT 1)",
     )?;
-    let mut mark_replaced = connection.prepare(
-        "UPDATE txs SET has_replaced_placeholder = 1 \
-         WHERE address_id = ?1 AND asset = ?2 AND txid = ?3",
-    )?;
     for (address_id, asset, txid, direction, moved, height) in transactions {
         if let Some(moved) = moved {
-            let dropped = drop_placeholder.execute(params![
+            drop_placeholder.execute(params![
                 address_id,
                 asset,
                 direction,
@@ -238,9 +241,6 @@ fn index_and_drop_placeholders(connection: &Connection) -> rusqlite::Result<()> 
                 height,
                 txid
             ])?;
-            if dropped > 0 {
-                mark_replaced.execute(params![address_id, asset, txid])?;
-            }
         }
     }
     Ok(())

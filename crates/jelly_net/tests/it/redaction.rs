@@ -83,7 +83,12 @@ fn every_failure_shape_renders_without_the_key() {
         },
         NetError::NoEndpoints { chain: ChainId::Ethereum },
         NetError::NoneReady { chain: ChainId::Ethereum, operation: "head" },
-        NetError::AllFailed { chain: ChainId::Ethereum, operation: "head", attempts: Vec::new() },
+        NetError::AllFailed {
+            chain: ChainId::Ethereum,
+            operation: "head",
+            attempts: Vec::new(),
+            has_sent: false,
+        },
     ];
     for failure in failures {
         let rendered = format!("{failure}{failure:?}");

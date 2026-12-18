@@ -16,16 +16,11 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, key_material, ready, request, sender, watched,
+    Answer, FakeNode, Harness, TRX, head_after, key_material, ready, request, sender, watched,
 };
 
 /// Past the expiration of every build in these tests.
-fn later_head_block() -> Answer {
-    Answer::body(
-        r#"{"blockID":"000000000515a651af7c721ebc0c55d84f973b989508d8f40ba10affa980fd3e",
-            "block_header":{"raw_data":{"number":85305000,"timestamp":1786599999000}}}"#,
-    )
-}
+const PAST_EXPIRY_SECS: i64 = 14_193;
 
 async fn sent(harness: &Harness) -> SignedTx {
     let unsigned =
@@ -159,7 +154,7 @@ async fn a_send_whose_window_has_closed_and_that_no_node_holds_is_reported_dead(
         .on(Route::TransactionInfoById, Answer::body("{}"))
         .on(Route::TransactionById, Answer::body("{}"))
         // Queued after the shared head block, so the build reads that one and the pass this one.
-        .on(Route::NowBlock, later_head_block());
+        .on(Route::NowBlock, head_after(PAST_EXPIRY_SECS));
     let harness = ready(&fake).await;
     let signed = sent(&harness).await;
     harness.clock.set_unix_millis(0);
@@ -327,7 +322,7 @@ async fn a_send_whose_record_could_not_be_written_leaves_no_record_when_its_wind
     let fake = sender()
         .on(Route::TransactionInfoById, Answer::body("{}"))
         .on(Route::TransactionById, Answer::body("{}"))
-        .on(Route::NowBlock, later_head_block());
+        .on(Route::NowBlock, head_after(PAST_EXPIRY_SECS));
     let (adapter, store, clock) = unwritable(&fake).await;
     let unsigned = adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();

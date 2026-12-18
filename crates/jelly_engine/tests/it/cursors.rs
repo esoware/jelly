@@ -5,10 +5,13 @@ use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes,
     CursorScope, HeldReservation, ReservationSlot, ScanStream, WalletEvent,
 };
-use jelly_engine::{EngineConfig, TxQuery, test_util};
+use jelly_engine::{
+    EngineConfig, TxQuery,
+    test_util::{self, settled},
+};
 use tokio::time::timeout;
 
-use crate::common::{PASSWORD, harness, harness_with, record, secret, settled};
+use crate::common::{PASSWORD, harness, harness_with, record, secret};
 
 const SECRET: ScanStream = ScanStream::MoneroScan;
 const PLAIN: ScanStream = ScanStream::BitcoinElectrumStatus;
@@ -236,7 +239,8 @@ async fn a_read_waits_for_the_advances_queued_before_it() {
 
 #[tokio::test]
 async fn a_refused_window_advances_no_cursor() {
-    let harness = harness().await;
+    let config = EngineConfig { retry_delay: Duration::from_millis(10), ..test_util::config() };
+    let harness = harness_with(config).await;
     harness.seed_wallet("scanning").await;
     let added = harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     let id = added.id;

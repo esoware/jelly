@@ -18,6 +18,17 @@ pub struct ChainSyncProgress {
     pub is_history_complete: bool,
 }
 
+impl ChainSyncProgress {
+    pub fn at_tip(chain: ChainId, tip: u64, is_history_complete: bool) -> Self {
+        Self {
+            chain,
+            synced_height: is_history_complete.then_some(tip),
+            tip_height: Some(tip),
+            is_history_complete,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BalanceUpdate {
     pub address_id: i64,

@@ -448,6 +448,37 @@ async fn a_broadcast_whose_fate_is_unknown_is_never_repeated() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_broadcast_goes_on_past_an_endpoint_it_never_reached() {
+    for is_dial_silent in [true, false] {
+        let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
+        let connector = &harness.connector;
+        let silent = if is_dial_silent {
+            &connector.silent_connect_urls
+        } else {
+            &connector.silent_identity_urls
+        };
+        silent.lock().push(ENDPOINT_A.to_owned());
+        let sent = harness
+            .pool
+            .broadcast_once("broadcast", rotate, async |connection| Ok(connection.url.clone()))
+            .await;
+        assert_eq!(sent.expect("the second endpoint takes it"), ENDPOINT_B);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broadcast_no_endpoint_read_says_so() {
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
+    harness.connector.refused_urls.lock().extend([ENDPOINT_A.to_owned(), ENDPOINT_B.to_owned()]);
+    let error = harness.pool.broadcast_once("broadcast", rotate, echo).await.unwrap_err();
+    assert!(matches!(error, NetError::AllFailed { has_sent: false, .. }), "{error}");
+
+    let (sent, _) =
+        broadcast_after(|endpoint| NetError::Timeout { endpoint, elapsed_millis: 1 }).await;
+    assert!(matches!(sent, Err(NetError::AllFailed { has_sent: true, .. })), "{sent:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_cooldown_longer_than_the_walk_is_not_waited_for() {
     let policy = PacerPolicy {
         backoff_floor: Duration::from_secs(60),

@@ -309,5 +309,7 @@ async fn a_send_from_many_coins_reads_their_transactions_in_pages() {
         let adapter = node.adapter().await;
         adapter.quote_fee(&request()).await.unwrap();
         assert_eq!(node.state.lock().single_reads, single_reads, "{has_history_txs}");
+        adapter.quote_fee(&request()).await.unwrap();
+        assert_eq!(node.state.lock().single_reads, single_reads, "a later quote reads none again");
     }
 }

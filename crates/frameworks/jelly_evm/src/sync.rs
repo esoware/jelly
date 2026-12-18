@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use jelly_core::{
     ChainSyncProgress, Clock, CursorBytes, CursorScope, CursorStore, Deadline, EventSink,
-    ScanStream, WalletEvent,
+    ScanStream, TxRecord, WalletEvent,
 };
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
@@ -21,7 +21,7 @@ use self::logs::log_history;
 use self::sends::{Polled, poll_sends};
 use crate::client::EvmClient;
 use crate::config::EvmConfig;
-use crate::cursor::{ScanCursor, WindowSize};
+use crate::cursor::{Placeholder, ScanCursor, WindowSize};
 use crate::error::EvmError;
 use crate::history::HistoryApi;
 use crate::ledger::Ledger;
@@ -148,10 +148,21 @@ pub(crate) async fn run(
         &mut carried.expected,
         &explanations,
     );
+    for cursor in cursors.values_mut() {
+        if cursor.native_balance.is_some() && cursor.native_since.is_none() {
+            cursor.native_since = Some(tip);
+        }
+    }
     for change in changes {
         let at = *carried.deltas.entry(change.entry.address_id).or_insert(tip);
         let record =
             record::of_balance_delta(&change.entry, native, change.previous, change.current, at);
+        cursors.entry(change.entry.address_id).or_default().remember(Placeholder {
+            from: change.since,
+            at,
+            is_incoming: change.current > change.previous,
+            wei: change.current.abs_diff(change.previous),
+        });
         inputs.events.emit(WalletEvent::TxDetected(record)).await;
     }
     store_cursors(inputs, &stored, &cursors).await?;
@@ -180,7 +191,8 @@ fn progress(
     let mut every_address_scanned = true;
     let mut is_history_complete = true;
     for entry in watched {
-        let cursor = cursors.get(&entry.address_id).copied().unwrap_or_default();
+        let unread = ScanCursor::default();
+        let cursor = cursors.get(&entry.address_id).unwrap_or(&unread);
         let has_caught_up = if let Some(indexing_by_address) = indexing_by_address {
             indexing_by_address.get(&entry.address_id).is_some_and(Indexing::has_read_all)
         } else {
@@ -217,6 +229,19 @@ pub(crate) async fn load_cursors(
                 .ok_or(EvmError::UnreadableState)
         })
         .collect()
+}
+
+/// Writing the record then drops the placeholder it accounts for.
+fn name_placeholder(
+    cursors: &mut BTreeMap<i64, ScanCursor>,
+    watched: &[Watched],
+    record: &mut TxRecord,
+) {
+    if let Some(entry) = watched.iter().find(|entry| entry.address_id == record.address_id)
+        && let Some(cursor) = cursors.get_mut(&entry.address_id)
+    {
+        cursor.claim(entry.owner, record);
+    }
 }
 
 async fn store_cursors(

@@ -141,6 +141,8 @@ pub(super) struct Unexplained {
     pub(super) entry: Watched,
     pub(super) previous: u128,
     pub(super) current: u128,
+    /// The tip of the pass that first judged `previous`.
+    pub(super) since: u64,
 }
 
 /// Receipts and balances may come from different nodes, so a send counts against the
@@ -177,30 +179,28 @@ pub(super) fn judge_balances(
             };
             let mut explanation =
                 explanations.get(&entry.address_id).map_or(own, |indexed| own.plus(*indexed));
-            let mut credited = 0;
             if let Some(previous) = cursor.native_balance
                 && let Explained::Spent(spent) = explanation
-                && let Some(credit) = expected.get(&entry.address_id)
+                && let Some(unspent) = balance.checked_add(spent)
             {
-                let is_shown = balance
-                    .checked_add(spent)
-                    .zip(previous.checked_add(credit.wei))
-                    .is_some_and(|(unspent, due)| unspent >= due);
-                if is_shown {
-                    credited = credit.wei;
-                } else {
+                let credit = expected.get(&entry.address_id);
+                let due = previous.saturating_add(credit.map_or(0, |credit| credit.wei));
+                if credit.is_some() && unspent < due {
                     explanation = Explained::Deferred;
+                } else if unspent != due {
+                    unexplained.push(Unexplained {
+                        entry: *entry,
+                        previous: due,
+                        current: unspent,
+                        since: cursor.native_since.unwrap_or(0),
+                    });
                 }
             }
             if explanation != Explained::Deferred {
                 expected.remove(&entry.address_id);
-                if let Some(previous) =
-                    cursor.native_balance.and_then(|balance| balance.checked_add(credited))
-                    && let Explained::Spent(spent) = explanation
-                    && let Some(unspent) = balance.checked_add(spent)
-                    && unspent != previous
-                {
-                    unexplained.push(Unexplained { entry: *entry, previous, current: unspent });
+                if cursor.native_balance != Some(balance) {
+                    // The pass stamps it with its tip.
+                    cursor.native_since = None;
                 }
                 cursor.native_balance = Some(balance);
                 cursor.native_nonce = nonce;

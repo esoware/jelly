@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use jelly_core::TxPayload;
 use serde::{Deserialize, Serialize};
 use zcash_primitives::transaction::TxVersion;
-use zcash_protocol::{consensus::BranchId, value::Zatoshis};
+use zcash_protocol::{TxId, consensus::BranchId, value::Zatoshis};
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
 use crate::address::{is_key_address, script};
@@ -153,11 +153,8 @@ impl Payment {
     }
 }
 
-/// Display byte order, as `hash_bytes` reads it.
 pub(crate) fn txid_text(point: &OutPoint) -> String {
-    let mut bytes = *point.hash();
-    bytes.reverse();
-    hex::encode(bytes)
+    TxId::from_bytes(*point.hash()).to_string()
 }
 
 pub(crate) fn hash_bytes(hash: &str) -> Result<[u8; 32], ZcashError> {

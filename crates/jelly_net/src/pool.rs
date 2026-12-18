@@ -107,7 +107,10 @@ enum Failed {
     /// Bypasses the classifier. It judges the caller's request, and a host that hasn't
     /// proved its network can't answer one.
     Rotate(NetError),
-    Classify(NetError),
+    /// The connection didn't open, so the request never went out.
+    Dial(NetError),
+    /// The request may have reached the endpoint.
+    Request(NetError),
 }
 
 pub struct Pool<C> {
@@ -190,7 +193,8 @@ impl<C: Send + Sync + 'static> Pool<C> {
     /// A failed send leaves its outcome unknown. The caller checks by txid, then resends
     /// the same bytes or gives up.
     ///
-    /// An endpoint that never took the bytes doesn't count as the one attempt.
+    /// An endpoint that never took the bytes doesn't count as the one attempt, so a failed dial
+    /// or identity check moves on to the next one.
     pub async fn broadcast_once<T, F, Fut>(
         &self,
         operation: &'static str,
@@ -266,14 +270,14 @@ impl<C: Send + Sync + 'static> Pool<C> {
         let deadline = self.clock().deadline_in(self.timeouts.walk);
         let mut sleep_left = self.timeouts.walk;
         let mut attempts: Vec<EndpointAttempt> = Vec::new();
-        let mut has_tried = false;
+        let mut has_sent = false;
         let mut ready_in: Option<Duration>;
 
         loop {
             let mut paced: Vec<&Endpoint> = Vec::new();
             ready_in = None;
             for endpoint in queue {
-                if has_tried && rotation == Rotation::Once {
+                if has_sent && rotation == Rotation::Once {
                     break;
                 }
                 if deadline.remaining(self.clock()) < self.timeouts.floor {
@@ -300,9 +304,12 @@ impl<C: Send + Sync + 'static> Pool<C> {
                         return Ok(value);
                     }
                     Err(Failed::Rotate(error)) => (Outcome::Rotate, error),
-                    Err(Failed::Classify(error)) => (classify(&error), error),
+                    Err(Failed::Dial(error)) => (classify(&error), error),
+                    Err(Failed::Request(error)) => {
+                        has_sent |= !is_unsent(&error);
+                        (classify(&error), error)
+                    }
                 };
-                has_tried |= !is_unsent(&error);
                 match outcome {
                     Outcome::Accept => {
                         self.credit(endpoint, started_millis);
@@ -321,7 +328,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
             // Time asleep counts against the walk even on a clock that doesn't see it.
             let Some(wait) = ready_in else { break };
             let left = deadline.remaining(self.clock()).min(sleep_left);
-            if (has_tried && rotation == Rotation::Once)
+            if (has_sent && rotation == Rotation::Once)
                 || left.saturating_sub(wait) < self.timeouts.floor
             {
                 break;
@@ -351,7 +358,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
             reasons = %reasons.join("; "),
             "no endpoint answered"
         );
-        Err(NetError::AllFailed { chain: self.chain, operation, attempts })
+        Err(NetError::AllFailed { chain: self.chain, operation, attempts, has_sent })
     }
 
     async fn attempt<T, F, Fut>(
@@ -366,7 +373,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
     {
         let connection = self.connection(endpoint, turn).await?;
         let left = turn.remaining(self.clock());
-        within(endpoint.label(), left, f(connection)).await.map_err(Failed::Classify)
+        within(endpoint.label(), left, f(connection)).await.map_err(Failed::Request)
     }
 
     async fn connection(&self, endpoint: &Endpoint, turn: Deadline) -> Result<Arc<C>, Failed> {
@@ -400,7 +407,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
         let budget = turn.remaining(self.clock()).min(self.timeouts.connect);
         within(endpoint.label(), budget, self.connector.connect(endpoint))
             .await
-            .map_err(Failed::Classify)
+            .map_err(Failed::Dial)
     }
 
     async fn verify(

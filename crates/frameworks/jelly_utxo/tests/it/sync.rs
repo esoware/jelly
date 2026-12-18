@@ -212,11 +212,7 @@ async fn one_pass_reports_the_balance_the_history_and_the_cursor() {
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.asset, AssetId::Native(params.chain));
         assert_eq!(record.amount, units(FUNDING_SAT));
-        assert_eq!(
-            record.fee,
-            Some(units(10_000)),
-            "the funding transaction makes the fee knowable"
-        );
+        assert_eq!(record.fee, None, "the sender paid the fee");
         assert_eq!(record.detection, TxDetection::Full);
         assert_eq!(record.counterparty.as_deref(), Some(wallet.theirs.address()));
         assert_eq!(record.confirmations, confirmations(Some(u64::from(MINED_AT)), u64::from(TIP)));

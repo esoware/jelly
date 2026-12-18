@@ -290,9 +290,7 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
                 <TxFact label="Confirmations">{confirmationsText(row, chain)}</TxFact>
             ) : null}
             {row.height === null ? null : <TxFact label="Block">{String(row.height)}</TxFact>}
-            {row.fee === null ||
-            row.outcome === "replaced" ||
-            row.direction === "incoming" ? null : (
+            {row.fee === null || row.outcome === "replaced" ? null : (
                 <TxFact label="Network fee">
                     <CryptoAmount amount={row.fee} asset={nativeAsset(chain)} hasFiat />
                 </TxFact>

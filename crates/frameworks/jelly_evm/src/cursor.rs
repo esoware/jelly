@@ -1,9 +1,15 @@
+use alloy::primitives::Address;
+use jelly_core::{Amount, AssetId, TxDetection, TxDirection, TxRecord};
 use serde::{Deserialize, Serialize};
 
 use crate::config::EvmConfig;
 use crate::params::EvmParams;
+use crate::record;
 
 const VERSION: u8 = 1;
+
+/// A network whose history source lists no native transfers leaves a placeholder for each one.
+const MAX_PLACEHOLDERS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Frontier {
@@ -63,9 +69,23 @@ impl WindowSize {
     }
 }
 
+/// A native balance change no transaction explained, recorded as a balance-delta placeholder.
+/// Field names are a disk format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Placeholder {
+    /// The tip of the pass that first judged the balance it changed from.
+    pub(crate) from: u64,
+    /// The tip in its txid.
+    pub(crate) at: u64,
+    #[serde(rename = "incoming")]
+    pub(crate) is_incoming: bool,
+    pub(crate) wei: u128,
+}
+
 /// Keeps the last judged native balance and nonce, so a later pass can tell an
 /// unexplained native change from a cold start.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ScanCursor {
     pub(crate) forward_to: Option<u64>,
     pub(crate) backfill_from: Option<u64>,
@@ -80,6 +100,10 @@ pub(crate) struct ScanCursor {
     /// A pass found the address empty with nothing sent, so the backfill has nothing to find,
     /// short of tokens that a relayer moved out.
     pub(crate) has_been_unused: bool,
+    /// The tip of the pass that first judged `native_balance`.
+    pub(crate) native_since: Option<u64>,
+    /// Oldest first, and only those no transaction has named yet.
+    pub(crate) placeholders: Vec<Placeholder>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,10 +123,14 @@ struct Wire {
     is_indexed: bool,
     #[serde(rename = "unused", default)]
     has_been_unused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    placeholders: Vec<Placeholder>,
 }
 
 impl ScanCursor {
-    pub(crate) fn encode(self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let wire = Wire {
             version: VERSION,
             forward_to: self.forward_to,
@@ -112,6 +140,8 @@ impl ScanCursor {
             settled_through: self.settled_through,
             is_indexed: self.is_indexed,
             has_been_unused: self.has_been_unused,
+            native_since: self.native_since,
+            placeholders: self.placeholders.clone(),
         };
         serde_json::to_vec(&wire).expect("a scan cursor is json")
     }
@@ -129,10 +159,48 @@ impl ScanCursor {
             settled_through: wire.settled_through,
             is_indexed: wire.is_indexed,
             has_been_unused: wire.has_been_unused,
+            native_since: wire.native_since,
+            placeholders: wire.placeholders,
         })
     }
 
-    pub(crate) fn next_forward(self, tip: u64, window: u64, overlap: u64) -> Option<Window> {
+    /// A retried judgment records its placeholder under the same tip again.
+    pub(crate) fn remember(&mut self, placeholder: Placeholder) {
+        self.placeholders.retain(|known| known.at != placeholder.at);
+        self.placeholders.push(placeholder);
+        if self.placeholders.len() > MAX_PLACEHOLDERS {
+            self.placeholders.remove(0);
+        }
+    }
+
+    /// Names the placeholder a mined native transaction accounts for, one that moved the balance
+    /// by as much the same way between judgments that bracket the transaction's block.
+    pub(crate) fn claim(&mut self, owner: Address, record: &mut TxRecord) {
+        let Some(height) = record.height else { return };
+        let (is_incoming, moved) = match record.direction {
+            TxDirection::Incoming => (true, Some(record.amount)),
+            TxDirection::Outgoing => {
+                (false, record.amount.checked_add(record.fee.unwrap_or(Amount::ZERO)))
+            }
+            TxDirection::SelfTransfer => return,
+        };
+        if record.detection != TxDetection::Full || !matches!(record.asset, AssetId::Native(_)) {
+            return;
+        }
+        let Some(wei) = moved.map(Amount::base_units) else { return };
+        let found = self.placeholders.iter().position(|placeholder| {
+            placeholder.is_incoming == is_incoming
+                && placeholder.wei == wei
+                && placeholder.from < height
+                && height <= placeholder.at
+        });
+        if let Some(index) = found {
+            let placeholder = self.placeholders.remove(index);
+            record.replaces = Some(record::placeholder_txid(record.asset, owner, placeholder.at));
+        }
+    }
+
+    pub(crate) fn next_forward(&self, tip: u64, window: u64, overlap: u64) -> Option<Window> {
         let window = window.max(1);
         match self.forward_to {
             None => Some(Window {
@@ -149,7 +217,7 @@ impl ScanCursor {
         }
     }
 
-    pub(crate) fn next_backfill(self, floor: u64, window: u64) -> Option<Window> {
+    pub(crate) fn next_backfill(&self, floor: u64, window: u64) -> Option<Window> {
         let window = window.max(1);
         let start = self.backfill_from?;
         if start <= floor {
@@ -170,20 +238,20 @@ impl ScanCursor {
 
     /// A group cursor carries no balance, so copying it whole would erase this
     /// address's native balance.
-    pub(crate) const fn take_frontiers(&mut self, other: Self) {
+    pub(crate) const fn take_frontiers(&mut self, other: &Self) {
         self.is_indexed = false;
         self.forward_to = other.forward_to;
         self.backfill_from = other.backfill_from;
     }
 
-    pub(crate) const fn is_backfill_complete(self, floor: u64) -> bool {
+    pub(crate) const fn is_backfill_complete(&self, floor: u64) -> bool {
         match self.backfill_from {
             Some(from) => from <= floor,
             None => false,
         }
     }
 
-    pub(crate) fn history_from(self, floor: u64, overlap: u64) -> u64 {
+    pub(crate) fn history_from(&self, floor: u64, overlap: u64) -> u64 {
         if self.is_indexed && self.is_backfill_complete(floor) {
             self.forward_to.map_or(floor, |to| to.saturating_sub(overlap).max(floor))
         } else {
@@ -194,6 +262,8 @@ impl ScanCursor {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::TxId;
+
     use super::*;
     use crate::fixtures::ETHEREUM;
 
@@ -324,8 +394,8 @@ mod tests {
     fn history_a_log_walk_covered_is_read_again_from_the_floor() {
         let mut cursor = ScanCursor::default();
         indexed(&mut cursor, FLOOR, 18_000_010);
-        let walked = ScanCursor { forward_to: Some(18_000_100), ..cursor };
-        cursor.take_frontiers(walked);
+        let walked = ScanCursor { forward_to: Some(18_000_100), ..cursor.clone() };
+        cursor.take_frontiers(&walked);
         assert!(cursor.is_backfill_complete(FLOOR));
         assert_eq!(cursor.history_from(FLOOR, 12), FLOOR, "logs name no native transfer");
     }
@@ -349,6 +419,8 @@ mod tests {
             settled_through: 7,
             is_indexed: true,
             has_been_unused: true,
+            native_since: Some(20_999_990),
+            placeholders: vec![Placeholder { from: 1, at: 2, is_incoming: true, wei: u128::MAX }],
         };
         assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
         assert_eq!(ScanCursor::decode(b"not json"), None);
@@ -387,6 +459,58 @@ mod tests {
             ScanCursor::decode(&ScanCursor::default().encode()),
             Some(ScanCursor::default())
         );
+    }
+
+    fn native(direction: TxDirection, wei: u128, fee_wei: u128, height: u64) -> TxRecord {
+        TxRecord::builder(
+            AssetId::Native(ETHEREUM.chain),
+            1,
+            TxId::new(ETHEREUM.chain, format!("0x{height}")),
+            direction,
+            Amount::from_base_units(wei),
+        )
+        .fee(Amount::from_base_units(fee_wei))
+        .confirmed_at(height, None, height)
+        .build()
+    }
+
+    #[test]
+    fn a_transaction_names_the_placeholder_whose_judgments_bracket_its_block() {
+        let owner = Address::repeat_byte(1);
+        let mut cursor = ScanCursor::default();
+        for (from, at, is_incoming) in [(100, 110, true), (110, 130, true), (130, 140, false)] {
+            cursor.remember(Placeholder { from, at, is_incoming, wei: 1_000 });
+        }
+        let named = |cursor: &mut ScanCursor, mut record: TxRecord| {
+            cursor.claim(owner, &mut record);
+            record.replaces.map(|txid| txid.value().to_owned())
+        };
+
+        let payment = native(TxDirection::Incoming, 1_000, 0, 120);
+        assert_eq!(named(&mut cursor, payment.clone()), Some(format!("delta:{owner}:130")));
+        assert_eq!(named(&mut cursor, payment), None, "a transaction read again names nothing");
+        assert_eq!(named(&mut cursor, native(TxDirection::Incoming, 1_000, 0, 100)), None);
+        assert_eq!(named(&mut cursor, native(TxDirection::Incoming, 999, 0, 105)), None);
+        assert_eq!(
+            named(&mut cursor, native(TxDirection::Outgoing, 990, 10, 140)),
+            Some(format!("delta:{owner}:140")),
+            "a send took its fee from the balance too"
+        );
+        assert_eq!(cursor.placeholders.len(), 1);
+    }
+
+    #[test]
+    fn a_placeholder_recorded_again_replaces_its_earlier_amount_and_the_oldest_go_first() {
+        let mut cursor = ScanCursor::default();
+        let placeholder = |at, wei| Placeholder { from: 0, at, is_incoming: true, wei };
+        cursor.remember(placeholder(5, 1));
+        cursor.remember(placeholder(5, 2));
+        assert_eq!(cursor.placeholders, [placeholder(5, 2)]);
+        for at in 6..6 + MAX_PLACEHOLDERS as u64 {
+            cursor.remember(placeholder(at, 1));
+        }
+        assert_eq!(cursor.placeholders.len(), MAX_PLACEHOLDERS);
+        assert_eq!(cursor.placeholders[0].at, 6);
     }
 
     #[test]

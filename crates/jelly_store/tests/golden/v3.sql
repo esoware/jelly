@@ -104,13 +104,11 @@ CREATE TABLE txs (
   height       INTEGER CHECK (height IS NULL OR height >= 0),
   timestamp    INTEGER,
   created_at   INTEGER NOT NULL,
-  sort_time    INTEGER NOT NULL GENERATED ALWAYS AS (COALESCE(timestamp, created_at)) STORED, has_replaced_placeholder INTEGER NOT NULL DEFAULT 0 CHECK (has_replaced_placeholder IN (0,1)),
+  sort_time    INTEGER NOT NULL GENERATED ALWAYS AS (COALESCE(timestamp, created_at)) STORED,
   UNIQUE (address_id, asset, txid)
 ) STRICT;
 
 CREATE INDEX idx_txs_chain_txid ON txs (chain, txid);
-
-CREATE INDEX idx_txs_placeholders ON txs (address_id, asset, height) WHERE detection = 'balance_delta' AND outcome = 'unknown';
 
 CREATE INDEX idx_txs_wallet_time ON txs (wallet_id, sort_time DESC, id DESC);
 

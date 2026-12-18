@@ -16,6 +16,16 @@ use super::common::{
     watched,
 };
 
+fn seed_rewards(node: &Node, count: u64) {
+    let mut state = node.state.lock();
+    for value_zat in 10_000..10_000 + count {
+        let reward = transaction(OutPoint::NULL, OWNER, value_zat);
+        let txid = reward.txid().to_string();
+        state.transactions.insert(txid.clone(), document(&reward, Some(HEIGHT - 100)));
+        state.history.push(txid);
+    }
+}
+
 /// Matches `PooledNode`'s pause before each read.
 const READ_PACE: Duration = Duration::from_secs(2);
 
@@ -45,7 +55,7 @@ async fn balances_history_confirmations_and_restart_are_consistent() {
     assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
     let events = sink.drain();
     assert!(events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(balance) if balance.balance.base_units() == 1_000_000)));
-    assert!(events.iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.direction == TxDirection::Incoming && record.amount.base_units() == 1_000_000 && record.fee.unwrap().base_units() == 10_000 && record.confirmations == 6)));
+    assert!(events.iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.direction == TxDirection::Incoming && record.amount.base_units() == 1_000_000 && record.fee.is_none() && record.confirmations == 6)));
     drop(adapter);
     let adapter = node.adapter().await;
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
@@ -87,13 +97,7 @@ async fn pagination_is_complete_and_reorgs_clear_inclusions() {
 async fn large_histories_resume_after_a_partial_pass_and_restart() {
     let node = Node::new();
     node.state.lock().has_history_txs = false;
-    for value_zat in 10_000..10_102 {
-        let reward = transaction(OutPoint::NULL, OWNER, value_zat);
-        let txid = reward.txid().to_string();
-        let mut state = node.state.lock();
-        state.transactions.insert(txid.clone(), document(&reward, Some(HEIGHT - 100)));
-        state.history.push(txid);
-    }
+    seed_rewards(&node, 102);
     let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
     assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
@@ -108,13 +112,7 @@ async fn large_histories_resume_after_a_partial_pass_and_restart() {
 async fn a_partial_pass_after_a_reorg_reports_no_unvisited_history_as_dropped() {
     let node = Node::new();
     node.state.lock().has_history_txs = false;
-    for value_zat in 10_000..10_102 {
-        let reward = transaction(OutPoint::NULL, OWNER, value_zat);
-        let txid = reward.txid().to_string();
-        let mut state = node.state.lock();
-        state.transactions.insert(txid.clone(), document(&reward, Some(HEIGHT - 100)));
-        state.history.push(txid);
-    }
+    seed_rewards(&node, 102);
     let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
     assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
@@ -234,13 +232,7 @@ async fn truncated_or_forged_history_never_advances_the_cursor() {
 #[tokio::test]
 async fn pages_of_whole_transactions_finish_a_long_history_without_reading_each_one() {
     let node = Node::new();
-    for value_zat in 10_000..10_402 {
-        let reward = transaction(OutPoint::NULL, OWNER, value_zat);
-        let txid = reward.txid().to_string();
-        let mut state = node.state.lock();
-        state.transactions.insert(txid.clone(), document(&reward, Some(HEIGHT - 100)));
-        state.history.push(txid);
-    }
+    seed_rewards(&node, 402);
     let adapter = node.adapter().await;
     let sink = FakeEventSink::new();
     assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);

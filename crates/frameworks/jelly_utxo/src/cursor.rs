@@ -109,6 +109,10 @@ impl SyncCursor {
         Self { is_partial: true, ..Self::new(None, coins, history, pending) }
     }
 
+    pub(crate) const fn is_partial(&self) -> bool {
+        self.is_partial
+    }
+
     pub(crate) fn is_seen_at(&self, txid: Txid, height: u32) -> bool {
         self.seen.get(&txid) == Some(&Some(height))
     }

@@ -10,6 +10,10 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 /// Events and cursor advances share one FIFO queue, so progress can't overtake the rows
 /// that justify it. A secret advance carries its wallet ID so a session switch refuses it.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every item is an event, so boxing one would allocate for each item"
+)]
 pub(crate) enum Inbound {
     Event(WalletEvent),
     Advance { losses_seen: u64, advance: ScanAdvance },
@@ -85,7 +89,7 @@ impl Events {
     pub(crate) async fn settled(&self) {
         let (sender, receiver) = oneshot::channel();
         self.queue(Inbound::Settle(sender)).await;
-        // An error means the pump gave the window up or stopped for shutdown.
+        // An error means the pump has stopped for shutdown.
         let _ = receiver.await;
     }
 
