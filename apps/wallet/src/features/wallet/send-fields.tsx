@@ -378,6 +378,8 @@ export function AmountField({
                 inputMode="decimal"
                 autoComplete="off"
                 placeholder="0"
+                prefix={entry === "fiat" ? CURRENCIES[currency].prefix : undefined}
+                suffix={entry === "fiat" ? undefined : ` ${assetSymbol(asset)}`}
                 readOnly={isLocked}
                 value={shown}
                 attachment={
