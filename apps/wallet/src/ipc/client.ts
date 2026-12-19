@@ -187,6 +187,7 @@ export const ipc = {
     setAmountEntry: unwrapped(commands.setAmountEntry),
     setProxy: unwrapped(commands.setProxy),
     setBackdrop: unwrapped(commands.setBackdrop),
+    setReducedMotionEnabled: unwrapped(commands.setReducedMotionEnabled),
     setShownAsset: unwrapped(commands.setShownAsset),
     getAppVersion: unwrapped(commands.getAppVersion),
     getDataDir: unwrapped(commands.getDataDir),

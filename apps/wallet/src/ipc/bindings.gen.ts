@@ -133,6 +133,7 @@ export const commands = {
 	setProxy: (proxy: { kind: "system" } | { kind: "socks5h"; url: string } | { kind: "http"; url: string } | null) => typedError<null, IpcError>(__TAURI_INVOKE("set_proxy", { proxy })),
 	/**  A window that can't blur behind itself stays solid whatever is saved. */
 	setBackdrop: (backdrop: BackdropSetting) => typedError<null, IpcError>(__TAURI_INVOKE("set_backdrop", { backdrop })),
+	setReducedMotionEnabled: (isEnabled: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_reduced_motion_enabled", { isEnabled })),
 	/**  Shows a token in place of the native coin in its chain's balance panel. */
 	setShownAsset: (asset: AssetId) => typedError<null, IpcError>(__TAURI_INVOKE("set_shown_asset", { asset })),
 	getAppVersion: () => typedError<string, IpcError>(__TAURI_INVOKE("get_app_version")),
@@ -187,6 +188,8 @@ export type AppSettings = {
 	isPriceChartEnabled: boolean,
 	proxy: ProxySetting | null,
 	backdrop: BackdropSetting,
+	/**  The operating system's reduced motion setting is ignored either way. */
+	isReducedMotionEnabled: boolean,
 	/**  At most one per chain. A chain with none shows its native coin. */
 	shownTokens: TokenId[],
 	fiatCurrency: FiatCurrency,

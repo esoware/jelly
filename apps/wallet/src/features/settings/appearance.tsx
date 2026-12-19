@@ -22,32 +22,58 @@ export function AppearanceView() {
         errorTitle: "Could not change the window background",
     })
 
+    const saveReducedMotion = useIpcMutation<null, boolean>({
+        mutationFn: ipc.setReducedMotionEnabled,
+        invalidates: [settingKeys.root],
+        optimistic: (client, isEnabled) => {
+            patchSettings(client, { isReducedMotionEnabled: isEnabled })
+        },
+        errorTitle: "Could not change the motion setting",
+    })
+
     return (
         <>
             <SectionHeader
                 level="page"
                 title="Appearance"
-                description="Choose the window background."
+                description="Choose how the window looks and moves."
             />
 
-            {windowBackdrop.data === "composed" ? (
+            <div className="space-y-3">
+                {windowBackdrop.data === "composed" ? (
+                    <Field
+                        label="Window background"
+                        hint="Shows a blur of whatever is behind the window."
+                    >
+                        <label className="flex items-center gap-2 text-body">
+                            <Switch
+                                checked={settings.data.backdrop === "blur"}
+                                onCheckedChange={(isBlurred) => {
+                                    saveBackdrop.mutate(isBlurred ? "blur" : "solid")
+                                }}
+                            />
+                            Blur behind the window
+                        </label>
+                    </Field>
+                ) : (
+                    <p className="text-fg-muted">Window blur is not available on this device.</p>
+                )}
+
                 <Field
-                    label="Window background"
-                    hint="Shows a blur of whatever is behind the window."
+                    label="Motion"
+                    hint="Replaces sliding, zooming, and animated charts with fades or instant changes. Jelly uses this setting instead of your system's."
                 >
                     <label className="flex items-center gap-2 text-body">
                         <Switch
-                            checked={settings.data.backdrop === "blur"}
-                            onCheckedChange={(isBlurred) => {
-                                saveBackdrop.mutate(isBlurred ? "blur" : "solid")
+                            checked={settings.data.isReducedMotionEnabled}
+                            onCheckedChange={(isEnabled) => {
+                                saveReducedMotion.mutate(isEnabled)
                             }}
                         />
-                        Blur behind the window
+                        Reduce motion
                     </label>
                 </Field>
-            ) : (
-                <p className="text-fg-muted">Window blur is not available on this device.</p>
-            )}
+            </div>
         </>
     )
 }

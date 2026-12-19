@@ -7,8 +7,8 @@ type Entry = "none" | "forward" | "backward"
 
 const ENTRY_CLASSES = {
     none: "",
-    forward: "animate-enter-forward",
-    backward: "animate-enter-backward",
+    forward: "animate-enter-forward motion-reduce:animate-fade-in",
+    backward: "animate-enter-backward motion-reduce:animate-fade-in",
 } as const satisfies Record<Entry, string>
 
 interface StepTransitionProps {

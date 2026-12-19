@@ -105,6 +105,16 @@ pub(crate) async fn set_backdrop(
     Ok(())
 }
 
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn set_reduced_motion_enabled(
+    state: State<'_, AppState>,
+    is_enabled: bool,
+) -> Result<(), IpcError> {
+    with_engine(&state, async move |engine| engine.set_reduced_motion_enabled(is_enabled).await)
+        .await
+}
+
 /// Shows a token in place of the native coin in its chain's balance panel.
 #[tauri::command]
 #[specta::specta]

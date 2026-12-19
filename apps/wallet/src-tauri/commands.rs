@@ -86,6 +86,7 @@ jelly_commands! {
         set_amount_entry,
         set_proxy,
         set_backdrop,
+        set_reduced_motion_enabled,
         set_shown_asset,
     ],
     app: [

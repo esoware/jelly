@@ -14,7 +14,7 @@ const mergeClassNames = extendTailwindMerge({
                 "scrollbar",
             ],
             ease: ["standard", "enter", "exit"],
-            animate: ["enter-forward", "enter-backward", "slide", "sweep"],
+            animate: ["enter-forward", "enter-backward", "fade-in", "slide", "sweep"],
         },
         classGroups: {
             duration: [{ duration: ["fast", "base", "slow"] }],

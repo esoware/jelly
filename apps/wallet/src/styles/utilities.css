@@ -1,3 +1,6 @@
+@custom-variant motion-reduce (&:where([data-reduced-motion], [data-reduced-motion] *));
+@custom-variant motion-safe (&:not(:where([data-reduced-motion], [data-reduced-motion] *)));
+
 @utility scroll-y-* {
     overflow-y: auto;
     scrollbar-gutter: stable;
@@ -43,5 +46,9 @@
     &[data-ending-style] {
         transition-duration: var(--transition-duration-fast);
         transition-timing-function: var(--ease-exit);
+    }
+
+    @variant motion-reduce {
+        scale: none;
     }
 }

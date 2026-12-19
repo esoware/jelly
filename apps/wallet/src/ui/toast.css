@@ -71,19 +71,25 @@
         }
 
         &[data-starting-style],
-        &[data-ending-style] {
-            --stack-shift-y: 100%;
-        }
-
-        &[data-starting-style],
         &[data-ending-style],
         &[data-limited] {
             --stack-opacity: 0;
         }
 
-        &[data-ending-style][data-swipe-direction="right"] {
-            --stack-shift-x: 100%;
-            --stack-shift-y: 0px;
+        @variant motion-safe {
+            &[data-starting-style],
+            &[data-ending-style] {
+                --stack-shift-y: 100%;
+            }
+
+            &[data-ending-style][data-swipe-direction="right"] {
+                --stack-shift-x: 100%;
+                --stack-shift-y: 0px;
+            }
+        }
+
+        @variant motion-reduce {
+            transition-property: --stack-opacity;
         }
     }
 }

@@ -52,6 +52,8 @@ pub struct AppSettings {
     pub is_price_chart_enabled: bool,
     pub proxy: Option<ProxySetting>,
     pub backdrop: BackdropSetting,
+    /// The operating system's reduced motion setting is ignored either way.
+    pub is_reduced_motion_enabled: bool,
     /// At most one per chain. A chain with none shows its native coin.
     pub shown_tokens: Vec<TokenId>,
     pub fiat_currency: FiatCurrency,
@@ -69,6 +71,7 @@ impl From<&StoredSettings> for AppSettings {
             is_price_chart_enabled: stored.is_price_chart_enabled,
             proxy: stored.proxy.clone(),
             backdrop: stored.backdrop,
+            is_reduced_motion_enabled: stored.is_reduced_motion_enabled,
             shown_tokens: stored.shown_tokens.iter().copied().collect(),
             fiat_currency: stored.fiat_currency,
             amount_entry: stored.amount_entry,
@@ -89,6 +92,7 @@ pub(crate) struct StoredSettings {
     is_price_chart_enabled: bool,
     pub(crate) proxy: Option<ProxySetting>,
     backdrop: BackdropSetting,
+    is_reduced_motion_enabled: bool,
     shown_tokens: BTreeSet<TokenId>,
     fiat_currency: FiatCurrency,
     amount_entry: AmountEntry,
@@ -114,6 +118,7 @@ impl Default for StoredSettings {
             is_price_chart_enabled: true,
             proxy: None,
             backdrop: BackdropSetting::default(),
+            is_reduced_motion_enabled: false,
             shown_tokens: BTreeSet::new(),
             fiat_currency: FiatCurrency::Usd,
             amount_entry: AmountEntry::Fiat,
@@ -131,6 +136,7 @@ impl fmt::Debug for StoredSettings {
             .field("is_price_chart_enabled", &self.is_price_chart_enabled)
             .field("proxy", &self.proxy)
             .field("backdrop", &self.backdrop)
+            .field("is_reduced_motion_enabled", &self.is_reduced_motion_enabled)
             .field("shown_tokens", &self.shown_tokens)
             .field("fiat_currency", &self.fiat_currency)
             .field("amount_entry", &self.amount_entry)
@@ -284,6 +290,10 @@ impl WalletEngine {
         self.inner.settings.update(|settings| settings.backdrop = backdrop).await
     }
 
+    pub async fn set_reduced_motion_enabled(&self, is_enabled: bool) -> Result<(), CoreError> {
+        self.inner.settings.update(|settings| settings.is_reduced_motion_enabled = is_enabled).await
+    }
+
     pub async fn set_shown_asset(&self, asset: AssetId) -> Result<(), CoreError> {
         self.inner.settings.update(|settings| settings.show_asset(asset)).await
     }
@@ -343,6 +353,7 @@ mod tests {
         assert!(parsed.is_price_feed_enabled);
         assert!(parsed.is_price_chart_enabled);
         assert_eq!(parsed.backdrop, BackdropSetting::Blur);
+        assert!(!parsed.is_reduced_motion_enabled);
     }
 
     #[tokio::test]
