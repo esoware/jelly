@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
-    ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
-    FeeQuote, KeyMaterial, PendingTracker, SignedTx, TxId, TxRequest, UnsignedTx, WatchedAddress,
-    sole_key,
+    ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, CustomToken,
+    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TokenFacts, TokenReader,
+    TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use jelly_net::{Pool, WsClient};
 use parking_lot::RwLock;
@@ -26,10 +26,11 @@ use crate::payload::SolanaPayload;
 use crate::pending::Tracked;
 use crate::rent::RentCache;
 use crate::send::{self, Inputs, Plan};
-use crate::sign;
 use crate::state::States;
 use crate::sync::{self, PassInputs};
+use crate::token::{self, TokenTable};
 use crate::watched::{self, Watched};
+use crate::{address, sign};
 
 const TARGET: &str = "jelly::solana::adapter";
 const WATCH_FLOOR: Duration = Duration::from_secs(2);
@@ -41,6 +42,7 @@ pub struct SolanaAdapter {
     pushes: Option<Arc<Pool<WsClient>>>,
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
+    tokens: TokenTable,
     rent: RentCache,
     units: UnitCache,
     pass: AsyncMutex<()>,
@@ -61,7 +63,14 @@ impl SolanaAdapter {
         cursors: Arc<dyn CursorStore>,
         clock: Arc<dyn Clock>,
     ) -> SolanaAdapterBuilder {
-        SolanaAdapterBuilder { node, cursors, clock, config: SolanaConfig::default(), pushes: None }
+        SolanaAdapterBuilder {
+            node,
+            cursors,
+            clock,
+            config: SolanaConfig::default(),
+            pushes: None,
+            tokens: Vec::new(),
+        }
     }
 
     #[cfg(feature = "test-util")]
@@ -80,6 +89,7 @@ impl SolanaAdapter {
             config: &self.config,
             states: &self.states,
             watched: &watched,
+            tokens: &self.tokens,
             rent: &self.rent,
             units: &self.units,
         };
@@ -94,6 +104,7 @@ pub struct SolanaAdapterBuilder {
     clock: Arc<dyn Clock>,
     config: SolanaConfig,
     pushes: Option<Arc<Pool<WsClient>>>,
+    tokens: Vec<CustomToken>,
 }
 
 impl SolanaAdapterBuilder {
@@ -110,6 +121,12 @@ impl SolanaAdapterBuilder {
         self
     }
 
+    #[must_use]
+    pub fn tokens(mut self, tokens: Vec<CustomToken>) -> Self {
+        self.tokens = tokens;
+        self
+    }
+
     pub fn build(self) -> SolanaAdapter {
         let client = SolanaClient::new(self.node, &self.config);
         SolanaAdapter {
@@ -119,6 +136,7 @@ impl SolanaAdapterBuilder {
             pushes: self.pushes,
             clock: self.clock,
             watch: RwLock::new(Arc::from([])),
+            tokens: TokenTable::new(&self.tokens),
             rent: RentCache::default(),
             units: UnitCache::default(),
             pass: AsyncMutex::new(()),
@@ -161,13 +179,17 @@ impl ChainAdapter for SolanaAdapter {
         let watched = self.watch_set();
         self.states.load(&watched.iter().map(|entry| entry.address_id).collect::<Vec<_>>()).await?;
         let cutoff = deadline.cutoff(self.clock.as_ref());
-        let inputs = PassInputs {
-            client: &self.client,
-            config: &self.config,
-            states: &self.states,
-            clock: self.clock.as_ref(),
+        let running = async {
+            let tokens = self.tokens.load(&self.client).await?;
+            let inputs = PassInputs {
+                client: &self.client,
+                config: &self.config,
+                states: &self.states,
+                tokens: &tokens,
+                clock: self.clock.as_ref(),
+            };
+            sync::run(&inputs, &watched, deadline, events).await
         };
-        let running = sync::run(&inputs, &watched, deadline, events);
         let Ok(progress) = timeout(cutoff, running).await else {
             return Err(ChainError::endpoints_down(
                 CHAIN,
@@ -187,9 +209,10 @@ impl ChainAdapter for SolanaAdapter {
         };
         pushes
             .wait_push("solana watch", WATCH_FLOOR, || {
+                let tokens = self.tokens.known();
                 self.watch_set()
                     .iter()
-                    .flat_map(Watched::accounts)
+                    .flat_map(|entry| entry.accounts(&tokens))
                     .map(|(_, account)| client::account_subscription(&account))
                     .collect()
             })
@@ -266,6 +289,22 @@ impl ChainAdapter for SolanaAdapter {
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
         Some(self)
+    }
+
+    fn token_reader(&self) -> Option<&dyn TokenReader> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl TokenReader for SolanaAdapter {
+    async fn token_facts(&self, contract: &str) -> Result<TokenFacts, ChainError> {
+        let mint = address::parse("the token", contract)?;
+        let accounts = self.client.accounts(&[mint, token::metaplex_address(&mint)]).await?;
+        let [mint, metaplex] = accounts.as_slice() else {
+            unreachable!("one answer comes back for each address")
+        };
+        Ok(token::facts(mint.as_ref(), metaplex.as_ref())?)
     }
 }
 

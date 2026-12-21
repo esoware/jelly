@@ -1,0 +1,196 @@
+use std::collections::BTreeSet;
+
+use jelly_core::{
+    Amount, AssetId, BalanceUpdate, ChainId, CustomToken, TokenId, TokenLogo, TxDirection, TxId,
+    TxRecord, TxRetraction,
+};
+use jelly_store::{
+    StoreError, SyncBatch, TokenLabel, TokenRow, TxFilter, TxGroupFilter, TxPage, TxWrite,
+};
+
+use crate::common::{self, Harness};
+
+const APE: &str = "0x4d224452801ACEd8B2F0aebE155379bb5D594381";
+const NATIVE: AssetId = AssetId::Native(ChainId::Ethereum);
+
+fn ape() -> CustomToken {
+    CustomToken::new(ChainId::Ethereum, APE, 18).expect("a spelled contract")
+}
+
+fn ape_asset() -> AssetId {
+    AssetId::Token(ape().into())
+}
+
+fn label(symbol: &str) -> TokenLabel {
+    TokenLabel { name: String::from("ApeCoin"), symbol: symbol.to_owned(), logo: None }
+}
+
+fn row(symbol: &str) -> TokenRow {
+    TokenRow { token: ape(), label: label(symbol) }
+}
+
+fn record(asset: AssetId, address_id: i64, txid: &str, amount: u128) -> TxRecord {
+    TxRecord::builder(
+        asset,
+        address_id,
+        TxId::new(asset.chain(), txid),
+        TxDirection::Outgoing,
+        Amount::from_base_units(amount),
+    )
+    .fee(Amount::from_base_units(1))
+    .confirmed_at(100, Some(1_700_000_000), 200)
+    .build()
+}
+
+async fn write(harness: &Harness, txs: Vec<TxRecord>) -> Vec<TxWrite> {
+    let batch = SyncBatch { txs, ..SyncBatch::default() };
+    harness.store.apply_sync_batch(batch).await.expect("the batch is written")
+}
+
+fn txids(page: &TxPage) -> Vec<&str> {
+    page.rows.iter().map(|row| row.txid.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_token_survives_the_round_trip_and_belongs_to_one_wallet() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "tokens").await;
+    let other = common::wallet(&harness.store, "other").await;
+    let logo = TokenLogo { webp: vec![1, 2, 3], color: String::from("#0054fa") };
+    let mut added = row("APE");
+    added.label.logo = Some(logo);
+    harness.store.insert_token(wallet.id, added.clone()).await.unwrap();
+    assert_eq!(harness.store.list_tokens(wallet.id).await.unwrap(), [added]);
+    assert!(harness.store.list_tokens(other.id).await.unwrap().is_empty());
+
+    let edited = label("APE2");
+    harness.store.update_token(wallet.id, ape(), edited.clone()).await.unwrap();
+    assert_eq!(harness.store.list_tokens(wallet.id).await.unwrap()[0].label, edited);
+    let refused = harness.store.update_token(other.id, ape(), edited).await.unwrap_err();
+    assert!(matches!(refused, StoreError::NotFound { entity: "token", .. }), "{refused:?}");
+
+    harness.store.delete_wallet(wallet.id).await.unwrap();
+    assert!(harness.store.list_tokens(wallet.id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_contract_is_added_once_whatever_scale_it_claims() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "twice").await;
+    harness.store.insert_token(wallet.id, row("APE")).await.unwrap();
+    let rescaled = CustomToken::new(ChainId::Ethereum, APE, 6).unwrap();
+    let again = TokenRow { token: rescaled, label: label("APE") };
+    let refused = harness.store.insert_token(wallet.id, again).await.unwrap_err();
+    assert!(matches!(refused, StoreError::AlreadyExists { entity: "token", .. }), "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_removed_token_is_hidden_until_it_is_added_again() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "removed").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xme").await;
+    harness.store.insert_token(wallet.id, row("APE")).await.unwrap();
+    write(&harness, vec![record(ape_asset(), address.id, "0x01", 5)]).await;
+
+    harness.store.delete_token(wallet.id, ape()).await.unwrap();
+    let hidden = harness.store.hidden_assets(wallet.id).await.unwrap();
+    assert_eq!(hidden, BTreeSet::from([ape_asset()]));
+    assert!(harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.is_empty());
+    harness.store.delete_token(wallet.id, ape()).await.unwrap_err();
+
+    harness.store.insert_token(wallet.id, row("APE")).await.unwrap();
+    assert!(harness.store.hidden_assets(wallet.id).await.unwrap().is_empty());
+    let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+    assert_eq!(txids(&page), ["0x01"], "its history was kept");
+}
+
+#[tokio::test]
+async fn a_hidden_token_leaves_totals_and_activity_but_not_what_asks_for_it() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "hidden").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xme").await;
+    let usdt = AssetId::Token(TokenId::UsdtErc20.into());
+    let balances = [NATIVE, usdt]
+        .map(|asset| BalanceUpdate {
+            address_id: address.id,
+            asset,
+            balance: Amount::from_base_units(9),
+        })
+        .into();
+    let txs = vec![record(NATIVE, address.id, "0x01", 5), record(usdt, address.id, "0x02", 5)];
+    let batch = SyncBatch { txs, balances, ..SyncBatch::default() };
+    harness.store.apply_sync_batch(batch).await.unwrap();
+
+    harness.store.set_asset_hidden(wallet.id, usdt, true).await.unwrap();
+    harness.store.set_asset_hidden(wallet.id, usdt, true).await.unwrap();
+    let totals = harness.store.balance_totals(wallet.id).await.unwrap();
+    assert_eq!(totals.keys().copied().collect::<Vec<_>>(), [NATIVE]);
+    assert_eq!(harness.store.list_balances(wallet.id).await.unwrap().len(), 2, "funds are funds");
+
+    let all = TxFilter::new(wallet.id);
+    let groups = |asset, txid: Option<&str>| TxGroupFilter {
+        wallet_id: wallet.id,
+        chain: None,
+        asset,
+        txid: txid.map(str::to_owned),
+        direction: None,
+        cursor: None,
+    };
+    assert_eq!(txids(&harness.store.list_txs(all.clone()).await.unwrap()), ["0x01"]);
+    let listed = harness.store.list_tx_groups(groups(None, None)).await.unwrap().groups;
+    assert_eq!(listed.len(), 1);
+    for filter in [
+        TxFilter { asset: Some(usdt), ..all.clone() },
+        TxFilter { txid: Some(String::from("0x02")), ..all.clone() },
+    ] {
+        assert_eq!(txids(&harness.store.list_txs(filter).await.unwrap()), ["0x02"]);
+    }
+    for filter in [groups(Some(usdt), None), groups(None, Some("0x02"))] {
+        assert_eq!(harness.store.list_tx_groups(filter).await.unwrap().groups.len(), 1);
+    }
+
+    harness.store.set_asset_hidden(wallet.id, usdt, false).await.unwrap();
+    assert_eq!(harness.store.list_txs(all).await.unwrap().rows.len(), 2);
+    assert_eq!(harness.store.balance_totals(wallet.id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_native_call_to_an_added_token_is_redundant_beside_its_transfer() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "calls").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xme").await;
+    harness.store.insert_token(wallet.id, row("APE")).await.unwrap();
+    let mut call = record(NATIVE, address.id, "0x01", 0);
+    call.counterparty = Some(APE.to_owned());
+    for order in [
+        vec![record(ape_asset(), address.id, "0x01", 5), call.clone()],
+        vec![call, record(ape_asset(), address.id, "0x01", 5)],
+    ] {
+        write(&harness, order).await;
+        let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+        assert_eq!(page.rows.len(), 1, "{page:?}");
+        assert_eq!(page.rows[0].asset, ape_asset());
+    }
+}
+
+#[tokio::test]
+async fn a_retraction_removes_only_the_native_row_of_its_transaction() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "retracted").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xme").await;
+    harness.store.insert_token(wallet.id, row("APE")).await.unwrap();
+    let kept = [record(ape_asset(), address.id, "0x01", 5), record(NATIVE, address.id, "0x02", 5)];
+    write(&harness, [vec![record(NATIVE, address.id, "0x01", 5)], kept.to_vec()].concat()).await;
+
+    let txid = TxId::new(ChainId::Ethereum, "0x01");
+    let retraction = TxRetraction { address_id: address.id, txid };
+    for _ in 0..2 {
+        let retraction = retraction.clone();
+        harness.store.transact(move |writer| writer.retract_native_tx(&retraction)).await.unwrap();
+        let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+        let mut left: Vec<(AssetId, &str)> =
+            page.rows.iter().map(|row| (row.asset, row.txid.as_str())).collect();
+        left.sort_unstable();
+        assert_eq!(left, [(NATIVE, "0x02"), (ape_asset(), "0x01")]);
+    }
+}

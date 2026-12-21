@@ -670,6 +670,7 @@ pub(crate) fn balances_announced(events: &[WalletEvent], address_id: i64) -> Vec
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxDetected(_)
             | WalletEvent::TxConfirmed(_)
+            | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => None,
         })
         .collect()

@@ -36,8 +36,15 @@ import wrappedBitcoinLogo from "@/assets/brands/wrapped-bitcoin.svg"
 import wrappedEtherLogo from "@/assets/brands/wrapped-ether.svg"
 import xrpLogo from "@/assets/brands/xrp.svg"
 import zcashLogo from "@/assets/brands/zcash.svg"
-import type { AssetId, ChainId, Coin, FiatCurrency, WalletRecord } from "@/ipc/bindings.gen.ts"
-import { assetChain, assetMeta } from "@/lib/chain.ts"
+import type {
+    AssetId,
+    ChainId,
+    Coin,
+    FiatCurrency,
+    LogoRecord,
+    WalletRecord,
+} from "@/ipc/bindings.gen.ts"
+import { assetChain, assetCoin, assetContract, assetSymbol, customRecord } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 
@@ -105,8 +112,34 @@ export const CHAIN_BRANDS: Record<ChainId, Brand> = {
     monero: COIN_BRANDS.xmr,
 }
 
-export function assetBrand(asset: AssetId): Brand {
-    return COIN_BRANDS[assetMeta(asset).coin]
+type AssetColors = Pick<Brand, "color" | "gradient">
+
+const TOKEN_COLORS = [
+    "#d9705f",
+    "#cf8a3c",
+    "#8f9c3e",
+    "#45a27a",
+    "#3f9fb5",
+    "#6a86dd",
+    "#9a76d6",
+    "#cc6ca4",
+] as const
+
+function tokenColor(contract: string): string {
+    let sum = 0
+    for (const character of contract) {
+        sum += character.codePointAt(0) ?? 0
+    }
+    return TOKEN_COLORS[sum % TOKEN_COLORS.length] ?? TOKEN_COLORS[0]
+}
+
+export function assetColors(asset: AssetId): AssetColors {
+    const coin = assetCoin(asset)
+    if (coin !== null) {
+        return COIN_BRANDS[coin]
+    }
+    const color = customRecord(asset)?.logo?.color ?? tokenColor(assetContract(asset) ?? "")
+    return { color }
 }
 
 interface BrandLogoProps {
@@ -133,6 +166,49 @@ export function ChainLogo({ chain, className }: ChainLogoProps) {
     return <BrandLogo brand={CHAIN_BRANDS[chain]} className={className} />
 }
 
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" })
+
+interface TokenAvatarProps {
+    symbol: string
+    contract: string
+    logo: LogoRecord | null
+    className?: string | undefined
+}
+
+export function TokenAvatar({ symbol, contract, logo, className }: TokenAvatarProps) {
+    if (logo !== null) {
+        return (
+            <img
+                src={logo.image}
+                alt=""
+                className={appendClassName(
+                    "size-icon-lg shrink-0 rounded-full object-cover",
+                    className,
+                )}
+            />
+        )
+    }
+    const initial = [...GRAPHEMES.segment(symbol.trim())].at(0)?.segment ?? "?"
+    return (
+        <span
+            style={accentStyle(tokenColor(contract))}
+            className={appendClassName("inline-flex size-icon-lg shrink-0", className)}
+        >
+            <svg viewBox="0 0 32 32" className="size-full rounded-full bg-avatar-ground">
+                <text
+                    x="16"
+                    y="16"
+                    dy="0.35em"
+                    textAnchor="middle"
+                    className="fill-avatar-glyph text-[16px] font-semibold select-none"
+                >
+                    {initial.toUpperCase()}
+                </text>
+            </svg>
+        </span>
+    )
+}
+
 interface AssetLogoProps {
     asset: AssetId
     shouldShowChain?: boolean | undefined
@@ -140,17 +216,30 @@ interface AssetLogoProps {
 }
 
 export function AssetLogo({ asset, shouldShowChain = false, className }: AssetLogoProps) {
-    const brand = assetBrand(asset)
+    const coin = assetCoin(asset)
     const chain = assetChain(asset)
-    if (!shouldShowChain || (asset.kind === "native" && brand === CHAIN_BRANDS[chain])) {
-        return <BrandLogo brand={brand} className={className} />
-    }
+    const isOwnChain = coin !== null && COIN_BRANDS[coin] === CHAIN_BRANDS[chain]
+    const isBadged = shouldShowChain && !(asset.kind === "native" && isOwnChain)
+    const logoClassName = isBadged ? "size-full" : className
+    const logo =
+        coin === null ? (
+            <TokenAvatar
+                symbol={assetSymbol(asset)}
+                contract={assetContract(asset) ?? ""}
+                logo={customRecord(asset)?.logo ?? null}
+                className={logoClassName}
+            />
+        ) : (
+            <BrandLogo brand={COIN_BRANDS[coin]} className={logoClassName} />
+        )
 
-    return (
+    return isBadged ? (
         <span className={appendClassName("relative inline-flex size-icon-lg shrink-0", className)}>
-            <BrandLogo brand={brand} className="size-full" />
+            {logo}
             <ChainLogo chain={chain} className="absolute -right-1/8 -bottom-1/8 size-1/2" />
         </span>
+    ) : (
+        logo
     )
 }
 

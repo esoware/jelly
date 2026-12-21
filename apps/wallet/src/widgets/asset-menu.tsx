@@ -1,4 +1,4 @@
-import type { ReactElement } from "react"
+import type { ReactElement, ReactNode } from "react"
 
 import type { Amount, AssetId } from "@/ipc/bindings.gen.ts"
 import { assetFromKey, assetKey, assetName, groupAssets } from "@/lib/chain.ts"
@@ -12,6 +12,7 @@ interface AssetMenuProps {
     onAssetChange: (asset: AssetId) => void
     onOpenChange?: ((isOpen: boolean) => void) | undefined
     amountFor: (asset: AssetId) => Amount | bigint | null
+    manage?: ReactNode
     trigger: ReactElement
 }
 
@@ -21,6 +22,7 @@ export function AssetMenu({
     onAssetChange,
     onOpenChange,
     amountFor,
+    manage,
     trigger,
 }: AssetMenuProps) {
     function pick(key: string): void {
@@ -34,6 +36,7 @@ export function AssetMenu({
         <Menu onOpenChange={onOpenChange}>
             <MenuTrigger render={trigger} />
             <MenuPopup align="end" className="min-w-60">
+                {manage}
                 {groupAssets(assets).map((group) => (
                     <MenuRadioGroup
                         key={group.label ?? "native"}

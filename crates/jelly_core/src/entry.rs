@@ -39,6 +39,12 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         self.validate_address(value).map(Address::into_value)
     }
 
+    /// The one spelling of a token's contract. Called only where the spec has tokens. Override
+    /// where a contract is spelled unlike a payee, or to refuse one that is the native coin.
+    fn token_contract(&self, value: &str) -> Result<String, AddressError> {
+        self.codec().validate(value).map(Address::into_value)
+    }
+
     /// `script` comes resolved through [`ChainSpec::resolve_script`], so it's `Some` exactly
     /// for a chain with script flavors.
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError>;

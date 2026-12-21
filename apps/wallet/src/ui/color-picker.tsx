@@ -53,28 +53,30 @@ export function ColorPicker({ value, onValueChange, attachment }: ColorPickerPro
                     >
                         <Popover.Popup
                             ref={frost}
-                            className="flex max-h-(--available-height) w-60 min-w-0 origin-(--transform-origin) motion-pop flex-col gap-3 overflow-x-hidden overflow-y-auto rounded-lg overlay-sm p-3 outline-none app-region-no-drag"
+                            className="flex max-h-(--available-height) w-60 min-w-0 origin-(--transform-origin) motion-pop flex-col overflow-hidden rounded-lg overlay-sm outline-none app-region-no-drag"
                         >
-                            <ColorArea
-                                className="aspect-square w-full shrink-0 rounded-md"
-                                colorSpace="hsb"
-                                xChannel="saturation"
-                                yChannel="brightness"
-                            >
-                                <ColorThumb className={THUMB_CLASSES} />
-                            </ColorArea>
-                            <ColorSlider colorSpace="hsb" channel="hue" aria-label="Hue">
-                                <SliderTrack className="h-3 w-full rounded-full">
+                            <div className="flex min-h-0 flex-col gap-3 overflow-x-hidden overflow-y-auto p-3">
+                                <ColorArea
+                                    className="aspect-square w-full shrink-0 rounded-md"
+                                    colorSpace="hsb"
+                                    xChannel="saturation"
+                                    yChannel="brightness"
+                                >
                                     <ColorThumb className={THUMB_CLASSES} />
-                                </SliderTrack>
-                            </ColorSlider>
-                            <ColorField className="flex items-center gap-3">
-                                <Label className={FIELD_LABEL_CLASSES}>Hex</Label>
-                                <Input
-                                    className={`${TEXT_CONTROL_CLASSES} h-control-sm px-2`}
-                                    spellCheck={false}
-                                />
-                            </ColorField>
+                                </ColorArea>
+                                <ColorSlider colorSpace="hsb" channel="hue" aria-label="Hue">
+                                    <SliderTrack className="h-3 w-full rounded-full">
+                                        <ColorThumb className={THUMB_CLASSES} />
+                                    </SliderTrack>
+                                </ColorSlider>
+                                <ColorField className="flex items-center gap-3">
+                                    <Label className={FIELD_LABEL_CLASSES}>Hex</Label>
+                                    <Input
+                                        className={`${TEXT_CONTROL_CLASSES} h-control-sm px-2`}
+                                        spellCheck={false}
+                                    />
+                                </ColorField>
+                            </div>
                         </Popover.Popup>
                     </Popover.Positioner>
                 </Popover.Portal>

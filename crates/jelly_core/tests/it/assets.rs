@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use jelly_core::{AssetId, ChainId, Coin, TokenId};
+use jelly_core::{AssetId, ChainId, Coin, CustomToken, Token, TokenFacts, TokenId, clean_label};
 
 #[test]
 fn every_asset_has_a_unique_stable_key_that_round_trips() {
@@ -11,7 +11,7 @@ fn every_asset_has_a_unique_stable_key_that_round_trips() {
         assert_eq!(AssetId::parse_key(&key), Some(asset), "{key}");
     }
     assert_eq!(AssetId::Native(ChainId::Bitcoin).key(), "native:bitcoin");
-    assert_eq!(AssetId::Token(TokenId::UsdtErc20).key(), "token:usdt_erc20");
+    assert_eq!(AssetId::Token(TokenId::UsdtErc20.into()).key(), "token:usdt_erc20");
     assert_eq!(AssetId::parse_key("native:namecoin"), None);
     assert_eq!(AssetId::parse_key("usdt_erc20"), None);
     assert_eq!(AssetId::parse_key(""), None);
@@ -24,13 +24,14 @@ fn an_asset_takes_its_chain_decimals_and_coin_from_its_chain_or_token() {
             AssetId::Native(chain) => {
                 assert_eq!(asset.chain(), chain);
                 assert_eq!(asset.decimals(), chain.native_decimals());
-                assert_eq!(asset.coin(), chain.coin());
+                assert_eq!(asset.coin(), Some(chain.coin()));
             }
-            AssetId::Token(token) => {
+            AssetId::Token(Token::Listed(token)) => {
                 assert_eq!(asset.chain(), token.chain());
                 assert_eq!(asset.decimals(), token.decimals());
-                assert_eq!(asset.coin(), token.coin());
+                assert_eq!(asset.coin(), Some(token.coin()));
             }
+            AssetId::Token(Token::Custom(token)) => panic!("Jelly ships no {token:?}"),
         }
     }
 }
@@ -185,4 +186,70 @@ fn c_chain_tokens_read_as_their_coins() {
         assert_eq!(token.coin(), coin, "{}", token.as_str());
         assert_eq!(token.decimals(), decimals, "{}", token.as_str());
     }
+}
+
+const APE: &str = "0x4d224452801ACEd8B2F0aebE155379bb5D594381";
+const NOT: &str = "EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT";
+
+#[test]
+fn a_token_the_user_added_keeps_its_chain_contract_and_scale_through_its_key() {
+    for (chain, contract, decimals) in [(ChainId::Ethereum, APE, 18), (ChainId::Ton, NOT, 0)] {
+        let token = CustomToken::new(chain, contract, decimals).unwrap();
+        assert_eq!((token.chain(), token.contract()), (chain, contract));
+        let asset = AssetId::Token(token.into());
+        assert_eq!((asset.chain(), asset.decimals()), (chain, decimals));
+        assert_eq!((asset.coin(), asset.symbol()), (None, "tokens"), "a ticker is only a claim");
+        assert_eq!(AssetId::parse_key(&asset.key()), Some(asset));
+    }
+    let ape = AssetId::Token(CustomToken::new(ChainId::Ethereum, APE, 18).unwrap().into());
+    assert_eq!(ape.key(), format!("custom:ethereum:18:{APE}"));
+    for broken in [
+        format!("custom:ethereum:{APE}"),
+        format!("custom:namecoin:18:{APE}"),
+        format!("custom:ethereum:39:{APE}"),
+        format!("custom:ethereum:18:{APE} "),
+        String::from("custom:ethereum:18:"),
+        format!("custom:ethereum:18:{NOT}{NOT}"),
+    ] {
+        assert_eq!(AssetId::parse_key(&broken), None, "{broken}");
+    }
+}
+
+#[test]
+fn a_listed_token_keeps_the_wire_form_it_had_before_custom_ones() {
+    let listed = Token::Listed(TokenId::UsdtErc20);
+    assert_eq!(serde_json::to_string(&listed).unwrap(), r#""usdt_erc20""#);
+    assert_eq!(serde_json::from_str::<Token>(r#""usdt_erc20""#).unwrap(), listed);
+
+    let custom = Token::Custom(CustomToken::new(ChainId::Ethereum, APE, 18).unwrap());
+    let wire = format!(r#"{{"chain":"ethereum","contract":"{APE}","decimals":18}}"#);
+    assert_eq!(serde_json::to_string(&custom).unwrap(), wire);
+    assert_eq!(serde_json::from_str::<Token>(&wire).unwrap(), custom);
+    for refused in [
+        r#""not_a_token""#.to_owned(),
+        wire.replace("18", "39"),
+        wire.replace(APE, "0x4d22 445280"),
+        wire.replace("\"decimals\"", "\"scale\""),
+    ] {
+        serde_json::from_str::<Token>(&refused).unwrap_err();
+    }
+}
+
+#[test]
+fn a_label_loses_what_would_hide_or_reorder_it() {
+    for (raw, clean) in [
+        ("  Tether \t USD\n", Some("Tether USD")),
+        ("US\u{200b}DT", Some("USDT")),
+        ("\u{202e}CDSU", Some("CDSU")),
+        ("BONK\0\0\0", Some("BONK")),
+        ("\u{200d}\u{feff}", None),
+        ("", None),
+        ("\u{1f438} Pepe", Some("\u{1f438} Pepe")),
+    ] {
+        assert_eq!(clean_label(raw, 16).as_deref(), clean, "{raw:?}");
+    }
+    assert_eq!(clean_label("ab cdef", 3).as_deref(), Some("ab"), "no space is left at a cut");
+    let facts = TokenFacts::new(6, Some(&"n".repeat(500)), Some(&"s".repeat(500)));
+    assert_eq!(facts.name.map(|name| name.len()), Some(TokenFacts::MAX_NAME_CHARS));
+    assert_eq!(facts.symbol.map(|symbol| symbol.len()), Some(TokenFacts::MAX_SYMBOL_CHARS));
 }

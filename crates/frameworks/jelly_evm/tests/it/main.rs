@@ -13,4 +13,5 @@ mod send;
 mod sign;
 mod spec;
 mod sync;
+mod tokens;
 mod watch;

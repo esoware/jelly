@@ -9,11 +9,17 @@ sol! {
     interface ITRC20 {
         function balanceOf(address owner) external view returns (uint256);
         function transfer(address to, uint256 value) external returns (bool);
+        function decimals() external view returns (uint256);
+        function name() external view returns (string);
+        function symbol() external view returns (string);
     }
 }
 
 pub(crate) const TRANSFER_SIGNATURE: &str = ITRC20::transferCall::SIGNATURE;
 pub(crate) const BALANCE_OF_SIGNATURE: &str = ITRC20::balanceOfCall::SIGNATURE;
+pub(crate) const DECIMALS_SIGNATURE: &str = ITRC20::decimalsCall::SIGNATURE;
+pub(crate) const NAME_SIGNATURE: &str = ITRC20::nameCall::SIGNATURE;
+pub(crate) const SYMBOL_SIGNATURE: &str = ITRC20::symbolCall::SIGNATURE;
 
 const SELECTOR_BYTES: usize = ITRC20::transferCall::SELECTOR.len();
 const WORD_BYTES: usize = 32;
@@ -62,10 +68,26 @@ pub(crate) fn decode_transfer(data: &[u8]) -> Result<(address::Body, u128), Tron
 }
 
 pub(crate) fn decode_balance(word_hex: &str) -> Option<u128> {
-    let trimmed = word_hex.trim();
-    let raw = hex::decode(trimmed.strip_prefix("0x").unwrap_or(trimmed)).ok()?;
-    let balance = ITRC20::balanceOfCall::abi_decode_returns_with_config(&raw, STRICT).ok()?;
+    let balance =
+        ITRC20::balanceOfCall::abi_decode_returns_with_config(&returned(word_hex)?, STRICT).ok()?;
     u128::try_from(balance).ok()
+}
+
+/// Read as a full word, so a contract that answers more than a `uint8` is refused rather than
+/// truncated.
+pub(crate) fn decode_decimals(word_hex: &str) -> Option<u8> {
+    let decimals =
+        ITRC20::decimalsCall::abi_decode_returns_with_config(&returned(word_hex)?, STRICT).ok()?;
+    u8::try_from(decimals).ok()
+}
+
+pub(crate) fn decode_label(returned_hex: &str) -> Option<String> {
+    ITRC20::nameCall::abi_decode_returns(&returned(returned_hex)?).ok()
+}
+
+fn returned(text: &str) -> Option<Vec<u8>> {
+    let trimmed = text.trim();
+    hex::decode(trimmed.strip_prefix("0x").unwrap_or(trimmed)).ok()
 }
 
 #[cfg(test)]
@@ -86,6 +108,9 @@ mod tests {
         for (signature, selector) in [
             (TRANSFER_SIGNATURE, ITRC20::transferCall::SELECTOR),
             (BALANCE_OF_SIGNATURE, ITRC20::balanceOfCall::SELECTOR),
+            (DECIMALS_SIGNATURE, ITRC20::decimalsCall::SELECTOR),
+            (NAME_SIGNATURE, ITRC20::nameCall::SELECTOR),
+            (SYMBOL_SIGNATURE, ITRC20::symbolCall::SELECTOR),
         ] {
             let pinned = vectors
                 .get("selectors")

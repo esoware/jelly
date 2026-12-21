@@ -5,7 +5,7 @@ use crate::address;
 use crate::config::TRX;
 use crate::error::TronError;
 use crate::raw::{self, DecodedBody, Header};
-use crate::token::token_at;
+use crate::token::TokenTable;
 
 const MAGIC: [u8; 7] = *b"tronraw";
 
@@ -52,8 +52,8 @@ impl TronPayload {
         Ok(Self { raw_data: raw_data.to_vec() })
     }
 
-    pub(crate) fn facts(&self) -> Result<Facts, TronError> {
-        Facts::read(&self.raw_data)
+    pub(crate) fn facts(&self, tokens: &TokenTable) -> Result<Facts, TronError> {
+        Facts::read(&self.raw_data, tokens)
     }
 }
 
@@ -68,7 +68,7 @@ pub(crate) struct Facts {
 }
 
 impl Facts {
-    fn read(raw_data: &[u8]) -> Result<Self, TronError> {
+    fn read(raw_data: &[u8], tokens: &TokenTable) -> Result<Self, TronError> {
         let decoded = raw::decode(raw_data)?;
         match decoded.body {
             DecodedBody::Transfer { to, amount_sun } => Ok(Self {
@@ -80,7 +80,7 @@ impl Facts {
                 header: decoded.header,
             }),
             DecodedBody::Trigger { contract, calldata } => {
-                let token = token_at(&contract.to_string()).ok_or(TronError::Foreign {
+                let token = tokens.at(&contract.to_string()).ok_or(TronError::Foreign {
                     detail: "a call to a contract this build does not carry",
                 })?;
                 let (recipient, amount) = abi::decode_transfer(&calldata)?;
@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn a_native_transfer_states_its_own_asset_and_amount() {
-        let facts = native().facts().expect("it reads back");
+        let facts = native().facts(&TokenTable::new(&[])).expect("it reads back");
         assert_eq!(facts.asset, AssetId::Native(ChainId::Tron));
         assert_eq!(facts.recipient, body(RECIPIENT));
         assert_eq!(facts.amount, Amount::from_base_units(1_000_000));
@@ -161,8 +161,8 @@ mod tests {
             &body(usdt.contract()),
             calldata,
         ));
-        let facts = payload.facts().expect("it reads back");
-        assert_eq!(facts.asset, AssetId::Token(usdt));
+        let facts = payload.facts(&TokenTable::new(&[])).expect("it reads back");
+        assert_eq!(facts.asset, AssetId::Token(usdt.into()));
         assert_eq!(facts.recipient, body(RECIPIENT));
         assert_eq!(facts.amount, Amount::from_base_units(5_000_000));
         assert_eq!(facts.header.fee_limit_sun, 15_000_000);
@@ -173,7 +173,7 @@ mod tests {
         let calldata = abi::encode_transfer(&body(RECIPIENT), 1);
         let payload =
             TronPayload::new(raw::trigger(&header(), &body(OWNER), &body(RECIPIENT), calldata));
-        let error = payload.facts().expect_err("an unknown contract");
+        let error = payload.facts(&TokenTable::new(&[])).expect_err("an unknown contract");
         assert!(matches!(error, TronError::Foreign { .. }), "{error:?}");
     }
 }

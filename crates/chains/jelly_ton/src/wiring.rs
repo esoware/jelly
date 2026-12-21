@@ -13,9 +13,13 @@ pub async fn build(
     request: &BuildRequest,
 ) -> Result<Arc<dyn ChainAdapter>, BuildError> {
     let pool = network.primary_pool(&SPEC, rpc(network))?;
-    let node = PooledNode::new(pool).map_err(ChainError::from)?;
-    let adapter =
-        TonAdapter::new(Arc::new(node), Arc::clone(&request.cursors), Arc::clone(network.clock()));
+    let node = PooledNode::new(pool, network.http()).map_err(ChainError::from)?;
+    let adapter = TonAdapter::new(
+        Arc::new(node),
+        Arc::clone(&request.cursors),
+        Arc::clone(network.clock()),
+        request.custom_tokens(SPEC.chain),
+    );
     Ok(Arc::new(adapter))
 }
 

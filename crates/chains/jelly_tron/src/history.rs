@@ -6,9 +6,7 @@
 
 use std::cmp::Ordering;
 
-use jelly_core::{
-    Amount, AssetId, TokenId, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder,
-};
+use jelly_core::{Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
 use serde::Deserialize;
 
 use crate::abi;
@@ -17,7 +15,7 @@ use crate::config::{CHAIN, TRX};
 use crate::pending::millis_to_secs;
 use crate::raw::Contract;
 use crate::rpc::ContractResult;
-use crate::token::token_at;
+use crate::token::TokenTable;
 
 const TARGET: &str = "jelly::tron::history";
 
@@ -50,7 +48,7 @@ pub(crate) trait Row {
 pub(crate) trait Recorded: Row {
     /// `TronGrid`'s TRC-20 rows carry none.
     fn height(&self) -> Option<u64>;
-    fn records(&self, address_id: i64, watched: &str) -> Vec<TxRecordBuilder>;
+    fn records(&self, address_id: i64, watched: &str, tokens: &TokenTable) -> Vec<TxRecordBuilder>;
 }
 
 pub(crate) fn place(
@@ -154,14 +152,14 @@ impl NativeRow {
         self.raw_data.contract.first()?.parameter.value.owner_address.as_deref().and_then(canonical)
     }
 
-    fn token_transfer(&self) -> Option<(TokenId, String, u128)> {
+    fn token_transfer(&self, tokens: &TokenTable) -> Option<(Token, String, u128)> {
         let contract = self.raw_data.contract.first()?;
         if Contract::parse(&contract.contract_type)? != Contract::TriggerSmartContract {
             return None;
         }
         let value = &contract.parameter.value;
         let token =
-            value.contract_address.as_deref().and_then(canonical).and_then(|at| token_at(&at))?;
+            value.contract_address.as_deref().and_then(canonical).and_then(|at| tokens.at(&at))?;
         let calldata = hex::decode(value.data.as_deref()?).ok()?;
         // The VM ignores calldata past the two argument words.
         let call = calldata.get(..abi::TRANSFER_CALL_BYTES)?;
@@ -170,8 +168,13 @@ impl NativeRow {
     }
 
     /// Carries the fee the TRC-20 stream's row lacks. The store merges the two by asset and txid.
-    fn token_record(&self, address_id: i64, watched: &str) -> Option<TxRecordBuilder> {
-        let (token, recipient, amount) = self.token_transfer()?;
+    fn token_record(
+        &self,
+        address_id: i64,
+        watched: &str,
+        tokens: &TokenTable,
+    ) -> Option<TxRecordBuilder> {
+        let (token, recipient, amount) = self.token_transfer(tokens)?;
         let (direction, counterparty) =
             direction(watched, self.sender().as_deref(), Some(recipient.as_str()))?;
         let outcome = self.outcome();
@@ -199,7 +202,12 @@ impl NativeRow {
     /// The store keeps one row per address, asset, and txid, so every stream reports this
     /// transaction from here and none overwrites another with a partial amount. A token
     /// transfer's fee goes on its token record instead.
-    pub(crate) fn trx_record(&self, address_id: i64, watched: &str) -> Option<TxRecordBuilder> {
+    pub(crate) fn trx_record(
+        &self,
+        address_id: i64,
+        watched: &str,
+        tokens: &TokenTable,
+    ) -> Option<TxRecordBuilder> {
         let contract = self.raw_data.contract.first()?;
         let value = &contract.parameter.value;
         let sender = self.sender();
@@ -240,7 +248,7 @@ impl NativeRow {
         if let Some(other) = counterparty {
             record = record.counterparty(other);
         }
-        if is_sender && self.token_transfer().is_none() {
+        if is_sender && self.token_transfer(tokens).is_none() {
             record = record.fee(Amount::from_base_units(self.fee_sun()));
         }
         Some(record)
@@ -262,10 +270,10 @@ impl Recorded for NativeRow {
         self.block_number
     }
 
-    fn records(&self, address_id: i64, watched: &str) -> Vec<TxRecordBuilder> {
-        self.token_record(address_id, watched)
+    fn records(&self, address_id: i64, watched: &str, tokens: &TokenTable) -> Vec<TxRecordBuilder> {
+        self.token_record(address_id, watched, tokens)
             .into_iter()
-            .chain(self.trx_record(address_id, watched))
+            .chain(self.trx_record(address_id, watched, tokens))
             .collect()
     }
 }
@@ -421,7 +429,7 @@ pub(crate) struct TokenRow {
     block_number: Option<u64>,
 }
 
-/// The scale comes from the compiled token table, never the row's `decimals`.
+/// The scale comes from the token table, never the row's `decimals`.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct TokenInfo {
     #[serde(default)]
@@ -433,19 +441,24 @@ impl TokenRow {
         self.event_type.as_deref().unwrap_or("Transfer").eq_ignore_ascii_case("Transfer")
     }
 
-    fn token(&self) -> Option<TokenId> {
-        token_at(&canonical(self.token_info.address.as_deref()?)?)
+    fn token(&self, tokens: &TokenTable) -> Option<Token> {
+        tokens.at(&canonical(self.token_info.address.as_deref()?)?)
     }
 
     fn amount(&self) -> Option<u128> {
         self.value.as_deref()?.parse::<u128>().ok()
     }
 
-    fn record(&self, address_id: i64, watched: &str) -> Option<TxRecordBuilder> {
+    fn record(
+        &self,
+        address_id: i64,
+        watched: &str,
+        tokens: &TokenTable,
+    ) -> Option<TxRecordBuilder> {
         if !self.is_transfer() {
             return None;
         }
-        let token = self.token()?;
+        let token = self.token(tokens)?;
         let Some(amount) = self.amount() else {
             tracing::warn!(
                 target: TARGET,
@@ -490,8 +503,8 @@ impl Recorded for TokenRow {
         self.block_number
     }
 
-    fn records(&self, address_id: i64, watched: &str) -> Vec<TxRecordBuilder> {
-        self.record(address_id, watched).into_iter().collect()
+    fn records(&self, address_id: i64, watched: &str, tokens: &TokenTable) -> Vec<TxRecordBuilder> {
+        self.record(address_id, watched, tokens).into_iter().collect()
     }
 }
 
@@ -514,7 +527,7 @@ fn direction(
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::TxDetection;
+    use jelly_core::{TokenId, TxDetection};
 
     use super::*;
     use crate::test_util::{TRX_OWNER, TRX_OWNER_HEX, TRX_RECIPIENT, TRX_RECIPIENT_HEX, USDT};
@@ -533,7 +546,7 @@ mod tests {
         watched: &str,
         tip_height: u64,
     ) -> Option<TxRecord> {
-        let record = row.records(address_id, watched).into_iter().next()?;
+        let record = row.records(address_id, watched, &TokenTable::new(&[])).into_iter().next()?;
         Some(place(record, row.height(), row.timestamp_millis(), tip_height))
     }
 
@@ -647,7 +660,7 @@ mod tests {
     fn a_token_send_on_the_native_stream_carries_the_trx_it_burned() {
         let sent =
             placed(&token_call("a9059cbb", "", "SUCCESS"), 4, TRX_OWNER, 100).expect("a record");
-        assert_eq!(sent.asset, AssetId::Token(TokenId::UsdtTrc20));
+        assert_eq!(sent.asset, AssetId::Token(TokenId::UsdtTrc20.into()));
         assert_eq!(sent.direction, TxDirection::Outgoing);
         assert_eq!(sent.amount, Amount::from_base_units(5_000_000));
         assert_eq!(sent.counterparty.as_deref(), Some(TRX_RECIPIENT));
@@ -682,7 +695,7 @@ mod tests {
                 "block_number":100,"block_timestamp":1786585806000}}"#
         ));
         let record = placed(&row, 4, TRX_OWNER, 100).expect("a record");
-        assert_eq!(record.asset, AssetId::Token(TokenId::UsdtTrc20));
+        assert_eq!(record.asset, AssetId::Token(TokenId::UsdtTrc20.into()));
         assert_eq!(record.amount, Amount::from_base_units(125_000_000));
         assert_eq!(record.fee, None, "the TRX burned is on the native record");
         assert_eq!(record.height, Some(100));
@@ -722,13 +735,15 @@ mod tests {
                 r#"{{"transaction_id":"mm","token_info":{{"address":"{USDT}"}},
                     "from":"{from}","to":"{to}","type":"Transfer","value":"0"}}"#
             ));
-            assert!(row.records(4, TRX_OWNER).is_empty(), "{from} to {to}");
+            assert!(row.records(4, TRX_OWNER, &TokenTable::new(&[])).is_empty(), "{from} to {to}");
         }
 
         let zero = "0000000000000000000000000000000000000000000000000000000000000000";
         for watched in [TRX_OWNER, TRX_RECIPIENT] {
             assert!(
-                token_call_of("a9059cbb", zero, "", "SUCCESS").records(4, watched).is_empty(),
+                token_call_of("a9059cbb", zero, "", "SUCCESS")
+                    .records(4, watched, &TokenTable::new(&[]))
+                    .is_empty(),
                 "a call that moves nothing is not a transfer for {watched}"
             );
         }

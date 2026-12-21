@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-draw-token-logo"
+description = "Enables the draw_token_logo command without any pre-configured scope."
+commands.allow = ["draw_token_logo"]
+
+[[permission]]
+identifier = "deny-draw-token-logo"
+description = "Denies the draw_token_logo command without any pre-configured scope."
+commands.deny = ["draw_token_logo"]

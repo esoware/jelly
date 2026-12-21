@@ -1,3 +1,4 @@
+@custom-variant focus-visible (&:focus-visible:where([data-keyboard-focus] *));
 @custom-variant motion-reduce (&:where([data-reduced-motion], [data-reduced-motion] *));
 @custom-variant motion-safe (&:not(:where([data-reduced-motion], [data-reduced-motion] *)));
 

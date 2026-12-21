@@ -1,7 +1,8 @@
+use std::collections::BTreeSet;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use jelly_core::{AssetId, Clock, FiatCurrency};
+use jelly_core::{AssetId, Clock, CustomToken, FiatCurrency};
 use tokio::sync::watch;
 
 use crate::book::{PriceBook, PriceSnapshot};
@@ -11,6 +12,8 @@ use crate::config::PriceFeedConfig;
 use crate::feed::PriceFeed;
 use crate::fetch::Fetch;
 use crate::history::{PriceHistory, PriceHistoryFeed};
+use crate::schedule::Schedule;
+use crate::token_feed::TokenPoller;
 
 const TARGET: &str = "jelly::prices";
 
@@ -26,20 +29,29 @@ pub struct Prices {
 }
 
 impl Prices {
+    /// `tokens` are the custom ones to price. Their provider learns which, so the channel must
+    /// hold only those an unlocked wallet shows.
     pub fn new(
         config: &PriceFeedConfig,
         currency: FiatCurrency,
         is_enabled: bool,
+        tokens: watch::Receiver<BTreeSet<CustomToken>>,
         fetch: Arc<dyn Fetch>,
         clock: Arc<dyn Clock>,
-    ) -> (Self, [PriceLoop; 2]) {
+    ) -> (Self, [PriceLoop; 3]) {
         let (history, history_loader) =
             PriceHistoryFeed::new(config, Arc::clone(&fetch), Arc::clone(&clock));
         let charts = PriceCharts::new(config, Arc::clone(&fetch), Arc::clone(&clock));
-        let (quotes, poller) = PriceFeed::new(config, currency, fetch, clock);
+        let (quotes, poller) =
+            PriceFeed::new(config, currency, Arc::clone(&fetch), Arc::clone(&clock));
+        let schedule = Schedule::seeded(clock.as_ref());
+        let token_poller = TokenPoller::new(quotes.clone(), tokens, fetch, clock, schedule);
         let (switch, enabled) = watch::channel(is_enabled);
-        let loops: [PriceLoop; 2] =
-            [Box::pin(history_loader.run(enabled.clone())), Box::pin(poller.run(enabled))];
+        let loops: [PriceLoop; 3] = [
+            Box::pin(history_loader.run(enabled.clone())),
+            Box::pin(token_poller.run(enabled.clone())),
+            Box::pin(poller.run(enabled)),
+        ];
         (Self { quotes, history, charts, switch }, loops)
     }
 
@@ -91,6 +103,7 @@ mod tests {
     use super::*;
     use crate::candle::CandleRequest;
     use crate::error::PriceError;
+    use crate::llama::TokenQuoteRequest;
     use crate::quote::QuoteRequest;
 
     const BTC: AssetId = AssetId::Native(ChainId::Bitcoin);
@@ -110,6 +123,10 @@ mod tests {
             self.candle_requests.fetch_add(1, Ordering::SeqCst);
             Err(PriceError::Refused)
         }
+
+        async fn fetch_tokens(&self, _request: &TokenQuoteRequest) -> Result<String, PriceError> {
+            Err(PriceError::Refused)
+        }
     }
 
     #[tokio::test]
@@ -119,6 +136,7 @@ mod tests {
             &PriceFeedConfig::default(),
             FiatCurrency::Usd,
             false,
+            watch::channel(BTreeSet::new()).1,
             Arc::<RefusingFetch>::clone(&fetch),
             Arc::new(FakeClock::default()),
         );

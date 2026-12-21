@@ -9,6 +9,7 @@ members = [
     "crates/jelly_net",
     "crates/jelly_electrum",
     "crates/jelly_prices",
+    "crates/jelly_tokens",
     "crates/jelly_engine",
     "crates/jelly_chains",
     "crates/jelly_win32",
@@ -52,9 +53,11 @@ jelly_ton              = { path = "crates/chains/jelly_ton" }
 jelly_monero           = { path = "crates/chains/jelly_monero" }
 jelly_chains           = { path = "crates/jelly_chains" }
 jelly_prices           = { path = "crates/jelly_prices" }
+jelly_tokens           = { path = "crates/jelly_tokens" }
 jelly_engine           = { path = "crates/jelly_engine" }
 jelly_win32            = { path = "crates/jelly_win32" }
 
+image      = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 serde      = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std", "raw_value"] }
 
@@ -137,6 +140,7 @@ solana-signer                   = "4.0.0"
 
 spl-token-interface                    = { version = "3.0.0", default-features = false }
 spl-token-2022-interface               = { version = "3.1.2", default-features = false }
+spl-token-metadata-interface           = { version = "1.0.1", default-features = false }
 spl-associated-token-account-interface = { version = "2.0.0", default-features = false, features = ["borsh"] }
 
 zcash_address     = { version = "=0.15.0", default-features = false, features = ["std"] }

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use jelly_core::duration_millis;
+use jelly_core::{Clock, duration_millis, random_bytes};
 
 use crate::feed::PassReport;
 
@@ -19,6 +19,12 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
+    pub(crate) fn seeded(clock: &dyn Clock) -> Self {
+        let seed = random_bytes::<8>()
+            .map_or_else(|_| clock.now_millis().unwrap_or(0), |bytes| u64::from_le_bytes(*bytes));
+        Self::new(seed)
+    }
+
     pub(crate) const fn new(seed: u64) -> Self {
         Self { failures: 0, rng_state: seed }
     }

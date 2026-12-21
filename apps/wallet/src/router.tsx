@@ -27,6 +27,7 @@ import { appQueries } from "@/query/app.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { moneyQueries } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
+import { tokenQueries } from "@/query/token.ts"
 import { ensureLockState, walletQueries } from "@/query/wallet.ts"
 import { ErrorScreen, NotFound } from "@/shell/error-screen.tsx"
 import { Shell } from "@/shell/shell.tsx"
@@ -210,6 +211,7 @@ const walletRoute = createRoute({
             queryClient.query(chainQueries.enabled()),
             queryClient.query(moneyQueries.totals()),
             queryClient.query(settingQueries.all()),
+            queryClient.query(tokenQueries.all()),
         ])
     },
     component: WalletLayout,

@@ -118,7 +118,9 @@ async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<Wa
             Ok(WalletEvent::TxDetected(record)) => {
                 emit(&handle, &TxDetected { txid: record.txid, asset: record.asset });
             }
-            Ok(WalletEvent::TxUpdated(_)) => emit(&handle, &TxUpdated),
+            Ok(WalletEvent::TxUpdated(_) | WalletEvent::TxRetracted(_)) => {
+                emit(&handle, &TxUpdated);
+            }
             Ok(WalletEvent::TxConfirmed(_)) => emit(&handle, &TxConfirmed),
             // `LoadingChainsChanged` carries the part the frontend shows.
             Ok(WalletEvent::SyncProgress(_)) => {}

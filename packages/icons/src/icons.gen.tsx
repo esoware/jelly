@@ -122,6 +122,15 @@ export function IconCircleX(props: ComponentProps<"svg">) {
     )
 }
 
+export function IconCoins(props: ComponentProps<"svg">) {
+    return (
+        <svg width={24} height={24} viewBox="0 0 24 24" fill="none" {...props}>
+            <path d="M15.1854 7.0021A8 8 0 0 0 7.0021 15.1854A6.5 6.5 0 1 1 15.1854 7.0021Z" fill="currentColor" />
+            <path d="M15 8.5A6.5 6.5 0 1 1 15 21.5A6.5 6.5 0 1 1 15 8.5Z" fill="currentColor" />
+        </svg>
+    )
+}
+
 export function IconCrossMedium(props: ComponentProps<"svg">) {
     return (
         <svg width={24} height={24} viewBox="0 0 24 24" fill="none" {...props}>

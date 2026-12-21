@@ -7,7 +7,7 @@ use jelly_net::NetError;
 pub enum PriceError {
     #[error(transparent)]
     Net(#[from] NetError),
-    #[error("the Kraken response isn't the documented shape at line {line} column {column}")]
+    #[error("the price response isn't the documented shape at line {line} column {column}")]
     Malformed { line: usize, column: usize },
     #[error("Kraken refused the request")]
     Refused,

@@ -3,9 +3,10 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query"
 import type { RegisteredRouter } from "@tanstack/react-router"
 
 import { events } from "@/ipc/bindings.gen.ts"
-import type { ChainId, LockState, StartupStatus, TxDetected } from "@/ipc/bindings.gen.ts"
+import type { ChainId, LockState, StartupStatus, TxDetected, TxEntry } from "@/ipc/bindings.gen.ts"
 import { ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
-import { allChains } from "@/lib/chain.ts"
+import { allChains, installCustomTokens } from "@/lib/chain.ts"
+import { isHiddenAsset } from "@/lib/token.ts"
 import { describeIncomingTx } from "@/lib/tx.ts"
 import { addressQueries } from "@/query/address.ts"
 import { appQueries } from "@/query/app.ts"
@@ -14,6 +15,7 @@ import { contactQueries } from "@/query/contact.ts"
 import { endpointQueries } from "@/query/endpoint.ts"
 import { loadPrices, moneyKeys, moneyQueries } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
+import { tokenQueries } from "@/query/token.ts"
 import { txKeys, txPageQuery, txQueries } from "@/query/tx.ts"
 import { ensureLockState, walletKeys, walletQueries } from "@/query/wallet.ts"
 import {
@@ -31,6 +33,7 @@ async function prefetchSession(client: QueryClient): Promise<void> {
         client.query(walletQueries.all()),
         client.query(settingQueries.all()),
         client.query(contactQueries.all()),
+        client.query(tokenQueries.all()),
         client.query(moneyQueries.balances()),
         client.query(moneyQueries.totals()),
         client.query(chainQueries.loading()),
@@ -58,6 +61,16 @@ const KEPT_ON_LOCK_HASHES = new Set([
     hashKey(appQueries.dataDir().queryKey),
 ])
 
+const ANNOUNCED_FOR_SECONDS = 24 * 60 * 60
+
+function isNews(entry: TxEntry): boolean {
+    const nowUnixSeconds = Math.floor(Date.now() / 1000)
+    return (
+        entry.timestampUnixSecs === null ||
+        nowUnixSeconds - entry.timestampUnixSecs < ANNOUNCED_FOR_SECONDS
+    )
+}
+
 async function announceIncoming(client: QueryClient, detected: TxDetected): Promise<void> {
     const lock = client.getQueryData(walletQueries.lockState().queryKey)
     if (lock?.kind !== "unlocked") {
@@ -69,9 +82,13 @@ async function announceIncoming(client: QueryClient, detected: TxDetected): Prom
         txid: detected.txid.value,
     })
     try {
+        const tokens = await client.query(tokenQueries.all())
+        if (isHiddenAsset(detected.asset, tokens)) {
+            return
+        }
         const page = await client.query({ ...txQueries.page(query), staleTime: 0, retry: false })
         const entry = page.rows.at(0)
-        if (entry?.direction === "incoming") {
+        if (entry?.direction === "incoming" && isNews(entry)) {
             notify.success("Incoming transaction", describeIncomingTx(entry, currentPrices()))
         }
     } catch {}
@@ -113,6 +130,7 @@ async function retireSession(
     } finally {
         client.removeQueries({ predicate: (query) => !KEPT_ON_LOCK_HASHES.has(query.queryHash) })
         client.getMutationCache().clear()
+        installCustomTokens([])
         resetPrices()
     }
 }

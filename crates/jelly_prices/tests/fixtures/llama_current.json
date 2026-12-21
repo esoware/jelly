@@ -1,0 +1,39 @@
+{
+    "coins": {
+        "ethereum:0x4d224452801ACEd8B2F0aebE155379bb5D594381": {
+            "decimals": 18,
+            "symbol": "APE",
+            "price": 0.04815035399999999,
+            "timestamp": 1797884997,
+            "confidence": 0.999
+        },
+        "solana:DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263": {
+            "decimals": 5,
+            "symbol": "bonk",
+            "price": 0.00000188905227,
+            "timestamp": 1797884997,
+            "confidence": 0.999
+        },
+        "ton:EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT": {
+            "decimals": 9,
+            "symbol": "NOT",
+            "price": 0.00027341808899999996,
+            "timestamp": 1797884997,
+            "confidence": 0.999
+        },
+        "tron:TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz": {
+            "decimals": 18,
+            "symbol": "USDD",
+            "price": 0.9955455292075183,
+            "timestamp": 1797884580,
+            "confidence": 0.99
+        },
+        "base:0x532f27101965dd16442E59d40670FaF5eBB142E4": {
+            "decimals": 18,
+            "symbol": "brett",
+            "price": 0.0024894332399999996,
+            "timestamp": 1797884997,
+            "confidence": 0.999
+        }
+    }
+}

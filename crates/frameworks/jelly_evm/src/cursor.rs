@@ -104,6 +104,8 @@ pub(crate) struct ScanCursor {
     pub(crate) native_since: Option<u64>,
     /// Oldest first, and only those no transaction has named yet.
     pub(crate) placeholders: Vec<Placeholder>,
+    /// The tokens the user added whose transfers the frontiers cover, sorted.
+    pub(crate) custom_tokens: Vec<Address>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -127,6 +129,8 @@ struct Wire {
     native_since: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     placeholders: Vec<Placeholder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    custom_tokens: Vec<Address>,
 }
 
 impl ScanCursor {
@@ -142,6 +146,7 @@ impl ScanCursor {
             has_been_unused: self.has_been_unused,
             native_since: self.native_since,
             placeholders: self.placeholders.clone(),
+            custom_tokens: self.custom_tokens.clone(),
         };
         serde_json::to_vec(&wire).expect("a scan cursor is json")
     }
@@ -161,7 +166,22 @@ impl ScanCursor {
             has_been_unused: wire.has_been_unused,
             native_since: wire.native_since,
             placeholders: wire.placeholders,
+            custom_tokens: wire.custom_tokens,
         })
+    }
+
+    /// Reads the whole history again when `custom_tokens` holds one its earlier reads passed
+    /// over. The judged balance stays, since only native coin is judged.
+    pub(crate) fn cover(&mut self, custom_tokens: &[Address]) {
+        if custom_tokens.iter().any(|token| !self.custom_tokens.contains(token)) {
+            self.forward_to = None;
+            self.backfill_from = None;
+            self.is_indexed = false;
+            self.has_been_unused = false;
+        }
+        if self.custom_tokens != custom_tokens {
+            self.custom_tokens = custom_tokens.to_vec();
+        }
     }
 
     /// A retried judgment records its placeholder under the same tip again.
@@ -353,6 +373,28 @@ mod tests {
     }
 
     #[test]
+    fn a_token_added_later_reads_the_history_again_and_a_removed_one_does_not() {
+        let [first, second] = [1, 2].map(Address::repeat_byte);
+        let mut cursor = ScanCursor { native_balance: Some(5), ..ScanCursor::default() };
+        cursor.cover(&[first]);
+        indexed(&mut cursor, FLOOR, 18_000_010);
+        let read = cursor.clone();
+        cursor.cover(&[first]);
+        assert_eq!(cursor, read, "nothing changed");
+
+        cursor.cover(&[first, second]);
+        assert_eq!(cursor.history_from(FLOOR, 12), FLOOR);
+        assert_eq!((cursor.forward_to, cursor.backfill_from), (None, None), "logs start over too");
+        assert_eq!(cursor.native_balance, Some(5), "a judged balance is no token's");
+
+        indexed(&mut cursor, FLOOR, 18_000_010);
+        cursor.cover(&[first]);
+        assert_eq!(cursor.forward_to, Some(18_000_010));
+        cursor.cover(&[first, second]);
+        assert_eq!(cursor.forward_to, None, "it missed what happened while it was gone");
+    }
+
+    #[test]
     fn a_window_of_zero_blocks_still_makes_progress() {
         let cursor = ScanCursor::default();
         let window = cursor.next_forward(10, 0, 0).expect("a window");
@@ -422,6 +464,7 @@ mod tests {
             has_been_unused: true,
             native_since: Some(20_999_990),
             placeholders: vec![Placeholder { from: 1, at: 2, is_incoming: true, wei: u128::MAX }],
+            custom_tokens: vec![Address::repeat_byte(3)],
         };
         assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
         assert_eq!(ScanCursor::decode(b"not json"), None);

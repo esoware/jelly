@@ -180,7 +180,7 @@ async fn a_fee_selection_from_another_chain_is_refused() {
 #[tokio::test]
 async fn an_asset_from_another_chain_is_refused() {
     let harness = ready(&funded(100_000_000)).await;
-    for asset in [AssetId::Token(TokenId::UsdtErc20), AssetId::Native(ChainId::Ethereum)] {
+    for asset in [AssetId::Token(TokenId::UsdtErc20.into()), AssetId::Native(ChainId::Ethereum)] {
         let error = harness
             .adapter
             .build_tx(&request(asset, RECIPIENT, 1))

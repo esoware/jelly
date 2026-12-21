@@ -30,6 +30,7 @@ mod status;
 mod sync;
 #[cfg(feature = "test-util")]
 pub mod test_util;
+mod token;
 mod tx;
 mod wallet;
 
@@ -44,4 +45,5 @@ pub use crate::history::{TxEntry, TxPage, TxQuery};
 pub use crate::pending::PreparedTx;
 pub use crate::session::{LockReason, LockState};
 pub use crate::settings::{AmountEntry, AppSettings, BackdropSetting};
+pub use crate::token::{IndexLabels, LogoRecord, TokenInspection, TokenRecord, WalletTokens};
 pub use crate::wallet::{CreatedWallet, PassphraseInput, WalletRecord};

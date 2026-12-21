@@ -165,7 +165,7 @@ mod native_transfers {
         assert!(matches!(error, ChainError::Unsupported(_)), "{error}");
 
         let mut token = request(PEER, native(), 1_000);
-        token.asset = AssetId::Token(TokenId::UsdcErc20);
+        token.asset = AssetId::Token(TokenId::UsdcErc20.into());
         let error = harness.adapter.build_tx(&token).await.expect_err("a foreign token");
         assert!(matches!(error, ChainError::Unsupported(_)), "{error}");
     }
@@ -360,7 +360,7 @@ mod token_transfers {
             for should_create in [false, true] {
                 let harness = Harness::priced().await;
                 common::stock_token(&harness.node, token, 10_000_000, should_create);
-                let asset = AssetId::Token(token);
+                let asset = AssetId::Token(token.into());
                 let request = request(PEER, asset, 2_500_000);
                 let unsigned = harness.adapter.build_tx(&request).await.unwrap();
                 assert_eq!(unsigned.preview.asset, asset);
@@ -391,7 +391,7 @@ mod token_transfers {
         let harness = Harness::priced().await;
         let token = TokenId::PaxgSpl;
         common::stock_token(&harness.node, token, 1_234_567, true);
-        let request = send_max(PEER, AssetId::Token(token));
+        let request = send_max(PEER, AssetId::Token(token.into()));
         let unsigned = harness.adapter.build_tx(&request).await.unwrap();
         assert_eq!(unsigned.preview.amount.base_units(), 1_234_567);
         assert!(
@@ -405,11 +405,11 @@ mod token_transfers {
         harness.node.at(Method::GetAccountInfo, token.contract(), Answer::ok(&missing_account()));
         assert!(matches!(
             harness.adapter.build_tx(&request).await,
-            Err(ChainError::Unsupported(_))
+            Err(ChainError::InvalidInput { .. })
         ));
         assert!(matches!(
             harness.adapter.quote_fee(&request).await,
-            Err(ChainError::Unsupported(_))
+            Err(ChainError::InvalidInput { .. })
         ));
     }
 
@@ -417,7 +417,7 @@ mod token_transfers {
     async fn usdg_rechecks_its_mint_after_a_successful_cached_build() {
         let harness = Harness::priced().await;
         common::stock_token(&harness.node, TokenId::UsdgSpl, 10_000_000, false);
-        let request = request(PEER, AssetId::Token(TokenId::UsdgSpl), 1_000_000);
+        let request = request(PEER, AssetId::Token(TokenId::UsdgSpl.into()), 1_000_000);
         harness.adapter.build_tx(&request).await.unwrap();
         harness.node.at(
             Method::GetAccountInfo,
@@ -426,11 +426,11 @@ mod token_transfers {
         );
         assert!(matches!(
             harness.adapter.build_tx(&request).await,
-            Err(ChainError::Unsupported(_))
+            Err(ChainError::InvalidInput { .. })
         ));
         assert!(matches!(
             harness.adapter.quote_fee(&request).await,
-            Err(ChainError::Unsupported(_))
+            Err(ChainError::InvalidInput { .. })
         ));
     }
 
@@ -445,7 +445,7 @@ mod token_transfers {
         );
         let error = harness
             .adapter
-            .build_tx(&send_max(PEER, AssetId::Token(TokenId::UsdgSpl)))
+            .build_tx(&send_max(PEER, AssetId::Token(TokenId::UsdgSpl.into())))
             .await
             .unwrap_err();
         assert!(matches!(
@@ -460,14 +460,14 @@ mod token_transfers {
         common::stock_token(&harness.node, TokenId::UsdsSpl, 10_000_000, false);
         harness
             .adapter
-            .build_tx(&request(PEER, AssetId::Token(TokenId::UsdsSpl), 1_000_000))
+            .build_tx(&request(PEER, AssetId::Token(TokenId::UsdsSpl.into()), 1_000_000))
             .await
             .unwrap();
         common::stock_token(&harness.node, TokenId::UsdgSpl, 10_000_000, false);
         harness.node.always(Method::SimulateTransaction, Answer::ok(&common::simulation(30_000)));
         let unsigned = harness
             .adapter
-            .build_tx(&request(PEER, AssetId::Token(TokenId::UsdgSpl), 1_000_000))
+            .build_tx(&request(PEER, AssetId::Token(TokenId::UsdgSpl.into()), 1_000_000))
             .await
             .unwrap();
         assert_eq!(harness.node.count(Method::SimulateTransaction), 2);
@@ -646,7 +646,7 @@ mod token_transfers {
             Answer::ok(&common::token_account_in(PEER, token.contract(), 0, memo)),
         );
         assert_eq!(
-            refusal(&harness, PEER, AssetId::Token(token)).await,
+            refusal(&harness, PEER, AssetId::Token(token.into())).await,
             "The recipient's USDG token account only accepts transfers that carry a memo, and \
              Jelly can't attach a memo."
         );
@@ -664,7 +664,7 @@ mod token_transfers {
             );
             assert_eq!(
                 refusal(&harness, PEER, usdc()).await,
-                "This address is a token account for a different token, not USDC.",
+                "This address is a token account for a different token.",
                 "{mint}"
             );
         }
@@ -821,7 +821,8 @@ mod construction {
 
     #[tokio::test]
     async fn a_narrow_batch_width_reads_the_watch_set_one_address_at_a_time() {
-        let config = SolanaConfig { max_batch: 1, ..SolanaConfig::default() };
+        let max_batch = u32::try_from(ACCOUNTS_PER_OWNER + 1).unwrap();
+        let config = SolanaConfig { max_batch, ..SolanaConfig::default() };
         let harness = Harness::with(config);
         harness.node.quiet();
         harness.watch(&[watched(7, OWNER), watched(8, common::RECORDED)]).await.unwrap();
@@ -829,10 +830,9 @@ mod construction {
         harness.sync().await.unwrap();
         assert_eq!(
             harness.node.documents(),
-            [vec![2, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER], vec![2; 2 * ACCOUNTS_PER_OWNER]]
-                .concat(),
-            "the tip pair, one document per address, then one signature page for each owner \
-             and each of its token accounts, with the first block the node keeps"
+            [2, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER, ACCOUNTS_PER_OWNER + 2, ACCOUNTS_PER_OWNER],
+            "the tip pair, one document per address, then a signature page for each owner and \
+             each of its token accounts, with the first block the node keeps"
         );
     }
 }

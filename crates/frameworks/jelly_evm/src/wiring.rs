@@ -26,7 +26,8 @@ pub async fn build(
         Arc::new(node),
         Arc::clone(&request.cursors),
         Arc::clone(network.clock()),
-    );
+    )
+    .tokens(request.custom_tokens(chain));
     if let Some(pushes) = network.ws_pool(chain, || ws_connector(network, params))? {
         builder = builder.pushes(pushes);
     }

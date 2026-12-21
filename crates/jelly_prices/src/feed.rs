@@ -1,13 +1,15 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{Clock, Deadline, FiatCurrency, random_bytes};
+use jelly_core::{Clock, CustomToken, Deadline, FiatCurrency};
 use tokio::sync::watch;
 use tokio::time::sleep;
 
 use crate::book::{PriceBook, PriceSnapshot, Published};
 use crate::config::PriceFeedConfig;
 use crate::fetch::Fetch;
+use crate::llama::TokenQuote;
 use crate::quote::{QuoteRequest, Quotes};
 use crate::schedule::Schedule;
 use crate::switch::{wait_until_disabled, wait_until_enabled};
@@ -27,14 +29,13 @@ impl PriceFeed {
         clock: Arc<dyn Clock>,
     ) -> (Self, PricePoller) {
         let feed = Self { book: watch::Sender::new(PriceBook::new(currency)) };
-        let seed = random_bytes::<8>()
-            .map_or_else(|_| clock.now_millis().unwrap_or(0), |bytes| u64::from_le_bytes(*bytes));
+        let schedule = Schedule::seeded(clock.as_ref());
         let poller = PricePoller {
             feed: feed.clone(),
             request: QuoteRequest::for_tickers(&config.tickers),
             fetch,
             clock,
-            schedule: Schedule::new(seed),
+            schedule,
             resting_until: Deadline::EXPIRED,
         };
         (feed, poller)
@@ -71,6 +72,14 @@ impl PriceFeed {
             published.has_changes()
         });
         published
+    }
+
+    pub(crate) fn publish_tokens(&self, quotes: &[TokenQuote], now_unix_secs: i64) {
+        self.book.send_if_modified(|book| book.apply_tokens(quotes, now_unix_secs).has_changes());
+    }
+
+    pub(crate) fn keep_tokens(&self, tokens: &BTreeSet<CustomToken>) {
+        self.book.send_if_modified(|book| book.keep_tokens(tokens));
     }
 
     fn expire(&self, now_unix_secs: i64) -> usize {
@@ -267,14 +276,13 @@ async fn wait_out(delay: Duration, enabled: &mut watch::Receiver<bool>) -> bool 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::fmt;
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
     use jelly_core::{
-        AssetId, ChainId, Coin, FailureKind, TokenId,
+        AssetId, ChainId, Coin, FailureKind, Token, TokenId,
         test_util::{FailingClock, FakeClock},
     };
     use jelly_net::{NetError, RetryAfter};
@@ -288,13 +296,14 @@ mod tests {
     use crate::error::PriceError;
     use crate::fixtures::{kraken_key, kraken_rate_key, rated_currencies};
     use crate::kraken;
+    use crate::llama::TokenQuoteRequest;
     use crate::ticker::Ticker;
 
     const BTC: AssetId = AssetId::Native(ChainId::Bitcoin);
     const ETH: AssetId = AssetId::Native(ChainId::Ethereum);
     const BNB: AssetId = AssetId::Native(ChainId::Bsc);
     const XMR: AssetId = AssetId::Native(ChainId::Monero);
-    const USDT_TRON: AssetId = AssetId::Token(TokenId::UsdtTrc20);
+    const USDT_TRON: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtTrc20));
 
     const PRICED_ASSETS: usize = AssetId::COUNT;
 
@@ -326,7 +335,7 @@ mod tests {
         assert_eq!(snapshot.currency(), FiatCurrency::Usd);
         assert_eq!(snapshot.len(), PRICED_ASSETS);
         let btc = snapshot.get(BTC).expect("bitcoin is priced");
-        assert_eq!(btc.price.to_string(), "10000000000");
+        assert_eq!(btc.price.to_string(), "100000000000000");
         assert_eq!(btc.as_of_unix_secs, harness.started_unix_secs);
         assert!(snapshot.get(BNB).is_some(), "bnb is priced");
         assert!(snapshot.get(XMR).is_some(), "monero is priced");
@@ -350,9 +359,9 @@ mod tests {
         harness.poller.poll_once().await;
 
         let cases = [
-            (FiatCurrency::Eur, "5000000000"),
-            (FiatCurrency::Jpy, "20000000000"),
-            (FiatCurrency::Usd, "10000000000"),
+            (FiatCurrency::Eur, "50000000000000"),
+            (FiatCurrency::Jpy, "200000000000000"),
+            (FiatCurrency::Usd, "100000000000000"),
         ];
         for (currency, expected) in cases {
             harness.feed.set_currency(currency);
@@ -483,7 +492,7 @@ mod tests {
         assert!(snapshot.get(BTC).is_none(), "bitcoin wore ether's price");
         assert_eq!(
             snapshot.get(ETH).map(|record| record.price.to_string()),
-            Some("421807000000".into())
+            Some("4218070000000000".into())
         );
     }
 
@@ -518,7 +527,7 @@ mod tests {
         assert_eq!(moved.refreshed, RATED_CURRENCIES, "the rates held still");
         assert_eq!(
             harness.feed.snapshot().get(BTC).map(|record| record.price.to_string()),
-            Some("200000000".into())
+            Some("2000000000000".into())
         );
     }
 
@@ -631,7 +640,7 @@ mod tests {
         assert_eq!(report.quoted, Ticker::all().count());
 
         let btc = harness.feed.snapshot().get(BTC).expect("bitcoin is priced");
-        assert_eq!(btc.price.to_string(), "200000000", "the newest quote was dropped");
+        assert_eq!(btc.price.to_string(), "2000000000000", "the newest quote was dropped");
         assert_eq!(btc.as_of_unix_secs, harness.clock.now_secs().expect("a sane fake clock"));
     }
 
@@ -821,6 +830,10 @@ mod tests {
                     io::Error::other("refused by the test"),
                 ))),
             }
+        }
+
+        async fn fetch_tokens(&self, _request: &TokenQuoteRequest) -> Result<String, PriceError> {
+            Err(PriceError::Refused)
         }
     }
 

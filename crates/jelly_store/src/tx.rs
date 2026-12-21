@@ -1,4 +1,6 @@
-use jelly_core::{Amount, AssetId, TokenId, TxDetection, TxId, TxOutcome, TxRecord};
+use jelly_core::{
+    Amount, AssetId, Token, TokenId, TxDetection, TxId, TxOutcome, TxRecord, TxRetraction,
+};
 use rusqlite::params;
 
 use crate::address::AddressOwner;
@@ -57,6 +59,8 @@ statements! {
     EXISTS =
         "SELECT EXISTS (SELECT 1 FROM txs \
            WHERE chain = ?1 AND txid = ?2 AND wallet_id = ?3 AND asset = ?4)";
+
+    RETRACT = "DELETE FROM txs WHERE address_id = ?1 AND asset = ?2 AND txid = ?3";
 
     CLEAR_INCLUSION =
         "UPDATE txs SET height = NULL, timestamp = NULL WHERE chain = ?1 AND txid = ?2";
@@ -131,10 +135,10 @@ impl Writer<'_> {
             )?;
         }
         let called = match record.asset {
-            AssetId::Native(_) => TokenId::ALL.into_iter().find(|token| {
-                token.chain() == owner.chain
-                    && record.counterparty.as_deref() == Some(token.contract())
-            }),
+            AssetId::Native(_) => match record.counterparty.as_deref() {
+                Some(contract) => self.token_at(owner, contract)?,
+                None => None,
+            },
             AssetId::Token(token) => Some(token),
         };
         let dropped = match called {
@@ -154,6 +158,23 @@ impl Writer<'_> {
         };
         let is_redundant = matches!(record.asset, AssetId::Native(_)) && dropped > 0;
         Ok(if is_known || is_redundant { TxWrite::Updated } else { TxWrite::Inserted })
+    }
+
+    fn token_at(&self, owner: AddressOwner, contract: &str) -> Result<Option<Token>, StoreError> {
+        let listed = TokenId::ALL
+            .into_iter()
+            .find(|token| token.chain() == owner.chain && token.contract() == contract);
+        if let Some(token) = listed {
+            return Ok(Some(token.into()));
+        }
+        Ok(self.custom_token_at(owner.wallet_id, owner.chain, contract)?.map(Token::Custom))
+    }
+
+    pub fn retract_native_tx(&self, retraction: &TxRetraction) -> Result<(), StoreError> {
+        let TxRetraction { address_id, txid } = retraction;
+        let native = AssetId::Native(txid.chain()).key();
+        sql::run(self.connection, RETRACT, params![address_id, native, txid.value()])?;
+        Ok(())
     }
 
     /// A reorg is chain-wide, so this clears every wallet's rows of `txid`.

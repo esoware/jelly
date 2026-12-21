@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, Clock, CursorBytes, CursorScope, EndpointHealthRecord,
+    Amount, AssetId, ChainId, Clock, CursorBytes, CursorScope, CustomToken, EndpointHealthRecord,
     EndpointOverride, HeldReservation, ReservationSlot, ScanAdvance, ScanStream, WalletColor,
 };
 use rusqlite::Connection;
@@ -18,6 +18,7 @@ use crate::db::{self, ReadPool, Recovered};
 use crate::error::StoreError;
 use crate::history::{TxFilter, TxGroupFilter, TxGroupPage, TxPage};
 use crate::pin::PinRow;
+use crate::token::{TokenLabel, TokenRow};
 use crate::tx::TxWrite;
 use crate::wallet::{ChainStatePatch, ChainStateRow, NewWallet, WalletRow, WalletSettingsRow};
 
@@ -71,6 +72,10 @@ forward! { read =>
         |reader| reader.get_contact(wallet_id, contact_id);
     fn list_contacts(wallet_id: i64) -> Vec<ContactRow> = |reader| reader.list_contacts(wallet_id);
 
+    fn list_tokens(wallet_id: i64) -> Vec<TokenRow> = |reader| reader.list_tokens(wallet_id);
+    fn hidden_assets(wallet_id: i64) -> BTreeSet<AssetId> =
+        |reader| reader.hidden_assets(wallet_id);
+
     fn list_balances(wallet_id: i64) -> Vec<BalanceRow> = |reader| reader.list_balances(wallet_id);
     fn balance_totals(wallet_id: i64) -> BTreeMap<AssetId, Amount> =
         |reader| reader.balance_totals(wallet_id);
@@ -106,6 +111,15 @@ forward! { transact =>
         |writer| writer.update_contact(wallet_id, contact_id, &edit);
     fn delete_contact(wallet_id: i64, contact_id: i64) -> () =
         |writer| writer.delete_contact(wallet_id, contact_id);
+
+    fn insert_token(wallet_id: i64, row: TokenRow) -> () =
+        |writer| writer.insert_token(wallet_id, &row);
+    fn update_token(wallet_id: i64, token: CustomToken, label: TokenLabel) -> () =
+        |writer| writer.update_token(wallet_id, token, &label);
+    fn delete_token(wallet_id: i64, token: CustomToken) -> () =
+        |writer| writer.delete_token(wallet_id, token);
+    fn set_asset_hidden(wallet_id: i64, asset: AssetId, is_hidden: bool) -> () =
+        |writer| writer.set_asset_hidden(wallet_id, asset, is_hidden);
 
     fn reserve(scope: CursorScope, slot: ReservationSlot, payload: CursorBytes) -> () =
         |writer| writer.reserve(scope, slot, &payload);

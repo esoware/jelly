@@ -32,8 +32,10 @@ jelly_core         = { workspace = true, features = ["ipc"] }
 jelly_engine       = { workspace = true, features = ["ipc"] }
 jelly_net          = { workspace = true, features = ["ipc"] }
 jelly_prices       = { workspace = true, features = ["ipc"] }
+jelly_tokens       = { workspace = true }
 jelly_vault        = { workspace = true }
 
+base64                       = { workspace = true }
 parking_lot                  = { workspace = true }
 secrecy                      = { workspace = true }
 serde                        = { workspace = true }

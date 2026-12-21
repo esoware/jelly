@@ -1,12 +1,12 @@
 use jelly_core::{
-    Amount, AssetId, Clock, ClockError, FeeSelection, SendAmount, TxRequest, random_bytes,
+    Amount, AssetId, Clock, ClockError, FeeSelection, SendAmount, Token, TxRequest, random_bytes,
 };
 
 use crate::address::{TonDestination, non_bounceable};
 use crate::client::{AccountState, TonClient};
 use crate::config::{CHAIN, MAX_COMMENT_BYTES, MAX_FEE_NANOGRAM};
 use crate::error::TonError;
-use crate::jetton::{Jetton, asset_jetton};
+use crate::jetton::attached_nanogram;
 use crate::payload::{Payment, Transfer};
 use crate::state::States;
 use crate::watched::Watched;
@@ -79,7 +79,7 @@ pub(crate) async fn resolve(
     if !matches!(request.fee, FeeSelection::Level { .. }) {
         return Err(TonError::Invalid("TON takes no custom fee."));
     }
-    let jetton = asset_jetton(request.asset)?;
+    let jetton = states.jetton_of(request.asset)?;
     let source_id = request.sole_source().ok_or(TonError::Invalid(CHOOSE_SOURCE))?;
     let source = watched
         .iter()
@@ -130,8 +130,8 @@ pub(crate) async fn resolve(
     };
     let payment = match jetton {
         None => native_payment(client, &sender, request.amount, destination).await?,
-        Some(jetton) => {
-            jetton_payment(client, states, &sender, request.amount, destination, jetton).await?
+        Some(token) => {
+            jetton_payment(client, states, &sender, request.amount, destination, token).await?
         }
     };
     payment.validate()?;
@@ -205,16 +205,16 @@ async fn jetton_payment(
     sender: &Sender<'_>,
     amount: SendAmount,
     destination: TonDestination,
-    jetton: Jetton,
+    token: Token,
 ) -> Result<Payment, TonError> {
     let owner = &sender.source.address;
     let cursor = states.cursor(sender.source.address_id).await?;
-    let wallet = match cursor.jettons.iter().find(|known| known.token == jetton.token) {
+    let wallet = match cursor.jettons.iter().find(|known| known.token == token) {
         Some(known) => known.address()?,
-        None => client.jetton_wallet_address(jetton.token, owner, Some(sender.tip)).await?,
+        None => client.jetton_wallet_address(token, owner, Some(sender.tip)).await?,
     };
     let balance = if client.account(&wallet, sender.tip).await?.state == AccountState::Active {
-        client.jetton_balance(&wallet, owner, jetton.token, sender.tip).await?
+        client.jetton_balance(&wallet, owner, token, sender.tip).await?
     } else {
         Amount::ZERO
     };
@@ -224,7 +224,7 @@ async fn jetton_payment(
     };
     if value.is_zero() || value > balance {
         return Err(TonError::Funds {
-            asset: AssetId::Token(jetton.token),
+            asset: AssetId::Token(token),
             needed: value.max(Amount::from_base_units(1)),
             available: balance,
         });
@@ -239,11 +239,11 @@ async fn jetton_payment(
             destination.spelling(),
             amount == SendAmount::Max,
             Transfer::Jetton {
-                token: jetton.token,
+                token,
                 wallet: wallet.to_hex(),
                 amount: value,
                 query_id,
-                attached_nanogram: jetton.attached_nanogram,
+                attached_nanogram: attached_nanogram(token),
                 comment: destination.comment,
             },
         )

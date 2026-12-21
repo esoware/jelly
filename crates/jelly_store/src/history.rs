@@ -40,8 +40,8 @@ macro_rules! group_direction {
 }
 
 statements! {
-    /// Filtering switched-off chains here, before `LIMIT`, keeps their rows from taking a
-    /// page's slots.
+    /// Filtering switched-off chains and hidden tokens here, before `LIMIT`, keeps their rows from
+    /// taking a page's slots.
     LIST =
         concat!(
             "SELECT t.id AS id, t.sort_time AS sort_time, ",
@@ -52,6 +52,8 @@ statements! {
                AND (?2 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM wallet_chain_state c \
                  WHERE c.wallet_id = t.wallet_id AND c.chain = t.chain AND c.enabled = 0)) \
                AND (?3 IS NULL OR t.asset = ?3) \
+               AND (?3 IS NOT NULL OR ?5 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM hidden_assets h \
+                 WHERE h.wallet_id = t.wallet_id AND h.asset = t.asset)) \
                AND (?4 IS NULL OR t.address_id = ?4) \
                AND (?5 IS NULL OR t.txid = ?5) \
                AND (?6 IS NULL OR t.direction = ?6) \
@@ -73,6 +75,8 @@ statements! {
                AND (?2 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM wallet_chain_state c \
                  WHERE c.wallet_id = t.wallet_id AND c.chain = t.chain AND c.enabled = 0)) \
                AND (?3 IS NULL OR t.asset = ?3) \
+               AND (?3 IS NOT NULL OR ?4 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM hidden_assets h \
+                 WHERE h.wallet_id = t.wallet_id AND h.asset = t.asset)) \
                AND (?4 IS NULL OR t.txid = ?4) \
                AND NOT EXISTS (SELECT 1 FROM txs e INDEXED BY idx_txs_chain_txid \
                  WHERE e.chain = t.chain AND e.txid = t.txid AND e.wallet_id = t.wallet_id \
@@ -127,6 +131,7 @@ pub struct TxFilter {
     pub wallet_id: i64,
     /// `None` lists every chain the wallet hasn't switched off.
     pub chain: Option<ChainId>,
+    /// With `None` here and in `txid`, tokens the user hid are left out.
     pub asset: Option<AssetId>,
     pub address_id: Option<i64>,
     pub txid: Option<String>,
@@ -153,6 +158,7 @@ pub struct TxGroupFilter {
     pub wallet_id: i64,
     /// `None` lists every chain the wallet hasn't switched off.
     pub chain: Option<ChainId>,
+    /// With `None` here and in `txid`, tokens the user hid are left out.
     pub asset: Option<AssetId>,
     pub txid: Option<String>,
     /// Matches the group's direction, not a row's.

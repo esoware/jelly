@@ -22,12 +22,13 @@ pub(crate) fn of(
     let params = plan.params;
     let decimals = plan.asset.decimals();
     let asset_label = match plan.token {
-        Some(TokenHolding { token, .. }) => {
-            format!("{} ({})", token.id().coin().symbol(), params.token_standard)
-        }
+        Some(TokenHolding { token, .. }) => match token.asset().coin() {
+            Some(coin) => format!("{} ({})", coin.symbol(), params.token_standard),
+            None => format!("{} token you added", params.token_standard),
+        },
         None => params.symbol().to_owned(),
     };
-    let amount_symbol = plan.asset.coin().symbol();
+    let amount_symbol = plan.asset.symbol();
     let calldata = built.input();
     let target = built.call_target().unwrap_or(plan.to);
     let gas_source = match plan.gas.source() {
@@ -75,7 +76,7 @@ pub(crate) fn of(
 
     if let Some(TokenHolding { token, .. }) = plan.token {
         details.push(TxDetail::new("Token contract", token.address().to_string()));
-        details.push(TxDetail::new("Token decimals", token.id().decimals().to_string()));
+        details.push(TxDetail::new("Token decimals", token.decimals().to_string()));
     }
     if params.has_l1_data_fee {
         details.push(TxDetail::new(

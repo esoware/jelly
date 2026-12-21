@@ -12,7 +12,7 @@ use crate::gate::Gate;
 use crate::pending::{self, Tracked, Verdict, millis_to_secs};
 use crate::rpc::BlockRef;
 use crate::state::States;
-use crate::token::TOKENS;
+use crate::token::TokenTable;
 use crate::walk;
 use crate::watched::Watched;
 
@@ -23,6 +23,7 @@ pub(crate) struct PassInputs<'a> {
     pub(crate) client: &'a TronClient,
     pub(crate) config: &'a TronConfig,
     pub(crate) states: &'a States,
+    pub(crate) tokens: &'a TokenTable,
     pub(crate) clock: &'a dyn Clock,
 }
 
@@ -86,7 +87,7 @@ async fn balances(
     };
     emit_balance(events, entry.address_id, TRX, trx_balance);
     let mut balances = vec![(TRX, trx_balance)];
-    for token in TOKENS {
+    for &token in inputs.tokens.all() {
         match inputs.client.token_balance(&entry.body, token).await {
             Ok(balance) => {
                 emit_balance(events, entry.address_id, AssetId::Token(token), balance);
@@ -95,7 +96,7 @@ async fn balances(
             Err(error) => tracing::debug!(
                 target: TARGET,
                 address_id = entry.address_id,
-                token = token.as_str(),
+                contract = token.contract(),
                 %error,
                 "no endpoint reported this token balance this pass"
             ),

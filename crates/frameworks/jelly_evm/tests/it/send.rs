@@ -146,7 +146,7 @@ async fn tokens_build_and_sign_at_their_own_scale() {
         let balance = Amount::parse("10", token.decimals()).unwrap().base_units();
         let amount = Amount::parse("2.5", token.decimals()).unwrap().base_units();
         ready(&harness, 12, ETH, Some(balance));
-        let asset = AssetId::Token(token);
+        let asset = AssetId::Token(token.into());
         let unsigned = build(&harness, &pinned(PEER, asset, amount, 40 * GWEI, 2 * GWEI, 65_000))
             .await
             .unwrap();
@@ -178,7 +178,8 @@ async fn gold_send_max_keeps_token_precision_and_pays_gas_in_the_native_coin() {
         harness.watch(&[watched(7, token.chain(), common::SIGNER)]).await.unwrap();
         let balance = Amount::parse(text, token.decimals()).unwrap();
         ready(&harness, 0, ETH, Some(balance.base_units()));
-        let mut request = pinned(PEER, AssetId::Token(token), 0, 40 * GWEI, 2 * GWEI, 65_000);
+        let mut request =
+            pinned(PEER, AssetId::Token(token.into()), 0, 40 * GWEI, 2 * GWEI, 65_000);
         request.amount = SendAmount::Max;
         let unsigned = build(&harness, &request).await.unwrap();
         assert_eq!(unsigned.preview.amount, balance);
@@ -200,7 +201,7 @@ async fn a_bsc_token_build_says_bep_20_and_uses_eighteen_decimals() {
     harness.watch(&[watched(7, ChainId::Bsc, OWNER)]).await.unwrap();
     ready(&harness, 0, 5 * ETH, Some(10 * ETH));
 
-    let asset = AssetId::Token(TokenId::UsdtBep20);
+    let asset = AssetId::Token(TokenId::UsdtBep20.into());
     let unsigned =
         build(&harness, &pinned(PEER, asset, ETH, 5 * GWEI, GWEI, 65_000)).await.unwrap();
     assert_eq!(detail(&unsigned.preview.details, "Asset"), "USDT (BEP-20)");
@@ -215,7 +216,7 @@ async fn a_polygon_token_build_names_the_chain_id_and_pays_gas_in_pol() {
     harness.watch(&[watched(7, ChainId::Polygon, OWNER)]).await.unwrap();
     ready(&harness, 0, 5 * ETH, Some(10_000_000));
 
-    let asset = AssetId::Token(TokenId::UsdtPolygon);
+    let asset = AssetId::Token(TokenId::UsdtPolygon.into());
     let unsigned = build(&harness, &pinned(PEER, asset, 1_000_000, 300 * GWEI, 30 * GWEI, 65_000))
         .await
         .unwrap();
@@ -572,7 +573,7 @@ async fn each_watched_address_has_its_own_nonce_slots() {
 async fn a_build_for_an_asset_from_another_network_is_refused_without_a_read() {
     let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
-    let asset = AssetId::Token(TokenId::UsdtBep20);
+    let asset = AssetId::Token(TokenId::UsdtBep20.into());
     let error = build(&harness, &pinned(PEER, asset, 1, 30 * GWEI, GWEI, 21_000))
         .await
         .expect_err("the other network's token");

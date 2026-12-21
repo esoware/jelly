@@ -3,10 +3,11 @@ import { useRef } from "react"
 import { ContactPicker } from "@/features/wallet/contacts.tsx"
 import type { AddressRecord, Amount, AmountEntry, AssetId, ChainId } from "@/ipc/bindings.gen.ts"
 import { ZERO_AMOUNT, formatAmount } from "@/lib/amount.ts"
-import { assetDecimals, assetSymbol, assetsForChain, chainMeta, nativeAsset } from "@/lib/chain.ts"
+import { assetDecimals, assetSymbol, chainMeta, nativeAsset } from "@/lib/chain.ts"
 import { CURRENCIES, PRICE_DECIMALS } from "@/lib/fiat.ts"
 import { NONE } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
+import { useVisibleAssets } from "@/query/token.ts"
 import { useFiatCurrency, useFiatValue } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/ui/collapsible.tsx"
@@ -76,7 +77,7 @@ export function SourceFields({
     balanceFor,
     totalFor,
 }: SourceFieldsProps) {
-    const assets = assetsForChain(chain)
+    const assets = useVisibleAssets(chain)
     const first = sources.at(0) ?? null
     const sourceLabel =
         first === null ? (

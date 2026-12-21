@@ -11,5 +11,6 @@ mod routing;
 mod send;
 mod sign;
 mod sync;
+mod tokens;
 mod vectors;
 mod wiring;

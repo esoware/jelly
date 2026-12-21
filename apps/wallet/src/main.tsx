@@ -8,20 +8,14 @@ import type { Root } from "react-dom/client"
 import { hasCode, ipc } from "@/ipc/client.ts"
 import type { IpcError } from "@/ipc/client.ts"
 import { installCatalog } from "@/lib/chain.ts"
+import { isEditable } from "@/lib/editable.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { makeRouter } from "@/router.tsx"
 import { startSession } from "@/session.ts"
 import { BootFailed } from "@/shell/shell.tsx"
+import { trackKeyboardFocus } from "@/ui/focus-ring.ts"
 import { ToastProvider } from "@/ui/toast.tsx"
 import { TooltipProvider } from "@/ui/tooltip.tsx"
-
-function isEditable(target: EventTarget | null): boolean {
-    return (
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        (target instanceof HTMLElement && target.isContentEditable)
-    )
-}
 
 function refuseDrop(event: DragEvent): void {
     const transfer = event.dataTransfer
@@ -133,6 +127,7 @@ async function boot(root: Root): Promise<void> {
 }
 
 refuseBrowserInput()
+trackKeyboardFocus()
 await Promise.all([
     setRootData("backdrop", ipc.getWindowBackdrop()),
     setRootData("windowControls", ipc.getWindowControls()),

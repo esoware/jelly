@@ -13,7 +13,7 @@ use crate::send::Plan;
 use crate::sign;
 
 fn amount_text(asset: AssetId, base_units: u64) -> String {
-    format!("{} {}", Amount::from(base_units).format(asset.decimals()), asset.coin().symbol())
+    format!("{} {}", Amount::from(base_units).format(asset.decimals()), asset.symbol())
 }
 
 pub(crate) fn sol_text(lamports: u64) -> String {
@@ -211,6 +211,6 @@ mod tests {
     fn a_figure_names_its_asset_at_the_assets_own_scale() {
         assert_eq!(sol_text(1_000_000), "0.001 SOL");
         assert_eq!(lamports_text(5_000), "0.000005 SOL (5000 lamports)");
-        assert_eq!(amount_text(AssetId::Token(TokenId::UsdcSpl), 1_500_000), "1.5 USDC");
+        assert_eq!(amount_text(AssetId::Token(TokenId::UsdcSpl.into()), 1_500_000), "1.5 USDC");
     }
 }

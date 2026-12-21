@@ -10,12 +10,14 @@ use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
 use reqwest::redirect::Policy as RedirectPolicy;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
+use url::Url;
 
 use crate::connect::{Connect, Identity, IdentityCheck};
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::jsonrpc::{JsonRpcBatch, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch};
 use crate::proxy;
+use crate::public_dns::PublicResolver;
 use crate::retry_after::RetryAfter;
 use crate::tls;
 
@@ -28,6 +30,9 @@ const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Clone)]
 pub struct HttpClient {
     inner: reqwest::Client,
+    /// Connects directly, and only to a public address.
+    public: reqwest::Client,
+    proxy: Option<ProxySetting>,
 }
 
 /// reqwest's own `Debug` prints the proxy host.
@@ -42,7 +47,7 @@ impl HttpClient {
         clippy::disallowed_methods,
         reason = "the one place the workspace builds a reqwest client"
     )]
-    pub fn new(proxy: Option<&ProxySetting>) -> Result<Self, NetError> {
+    fn builder() -> Result<reqwest::ClientBuilder, NetError> {
         let config = tls::ca_validated_client_config()?;
         // Only the configured origin was vetted, so a redirect may not leave it.
         let hop_limit = RedirectPolicy::default();
@@ -53,15 +58,19 @@ impl HttpClient {
                 .is_some_and(|first| first.origin() == attempt.url().origin());
             if is_same_origin { hop_limit.redirect(attempt) } else { attempt.stop() }
         });
-        let builder = reqwest::Client::builder()
+        Ok(reqwest::Client::builder()
             .tls_backend_preconfigured((*config).clone())
             .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
-            .redirect(redirect);
-        let inner = proxy::route_client(builder, proxy)?
-            .build()
-            .map_err(|source| NetError::config("the http client could not be built", source))?;
-        Ok(Self { inner })
+            .redirect(redirect))
+    }
+
+    pub fn new(proxy: Option<&ProxySetting>) -> Result<Self, NetError> {
+        let unbuilt = |source| NetError::config("the http client could not be built", source);
+        let inner = proxy::route_client(Self::builder()?, proxy)?.build().map_err(unbuilt)?;
+        let public =
+            Self::builder()?.no_proxy().dns_resolver(PublicResolver).build().map_err(unbuilt)?;
+        Ok(Self { inner, public, proxy: proxy.cloned() })
     }
 
     pub async fn send(
@@ -82,31 +91,53 @@ impl HttpClient {
         url: &str,
         request: HttpRequest<'_>,
     ) -> Result<HttpResponse, NetError> {
-        let mut builder = match request.method {
-            HttpMethod::Get => self.inner.get(url),
-            HttpMethod::Post => self.inner.post(url),
-        };
-        if let Some(HttpBody { content_type, bytes }) = request.body {
-            builder = builder.header(CONTENT_TYPE, content_type).body(bytes.to_vec());
-        }
-        for (name, value) in request.headers {
-            builder = builder.header(*name, *value);
-        }
-        let response = builder
-            .timeout(request.timeout)
-            .send()
-            .await
-            .map_err(|source| transport_error(label, request.timeout, source))?;
-
-        let status = response.status().as_u16();
-        let retry_after = response
-            .headers()
-            .get(RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(RetryAfter::parse);
-        let body = read_body(label, response, request.timeout, request.max_bytes).await?;
-        Ok(HttpResponse { label: label.clone(), status, body, retry_after })
+        send_with(&self.inner, label, url, request).await
     }
+
+    /// For a URL from someone with no standing. A proxy looks the host up on its own network, and
+    /// a direct connection reaches only public addresses.
+    pub(crate) async fn send_public(
+        &self,
+        label: &EndpointLabel,
+        url: &Url,
+        request: HttpRequest<'_>,
+    ) -> Result<HttpResponse, NetError> {
+        let is_direct = proxy::is_direct(self.proxy.as_ref(), url)?;
+        let client = if is_direct { &self.public } else { &self.inner };
+        send_with(client, label, url.as_str(), request).await
+    }
+}
+
+async fn send_with(
+    client: &reqwest::Client,
+    label: &EndpointLabel,
+    url: &str,
+    request: HttpRequest<'_>,
+) -> Result<HttpResponse, NetError> {
+    let mut builder = match request.method {
+        HttpMethod::Get => client.get(url),
+        HttpMethod::Post => client.post(url),
+    };
+    if let Some(HttpBody { content_type, bytes }) = request.body {
+        builder = builder.header(CONTENT_TYPE, content_type).body(bytes.to_vec());
+    }
+    for (name, value) in request.headers {
+        builder = builder.header(*name, *value);
+    }
+    let response = builder
+        .timeout(request.timeout)
+        .send()
+        .await
+        .map_err(|source| transport_error(label, request.timeout, source))?;
+
+    let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(RetryAfter::parse);
+    let body = read_body(label, response, request.timeout, request.max_bytes).await?;
+    Ok(HttpResponse { label: label.clone(), status, body, retry_after })
 }
 
 async fn read_body(

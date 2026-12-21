@@ -235,6 +235,7 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{kraken_market_key, ohlc_body};
+    use crate::llama::TokenQuoteRequest;
     use crate::quote::QuoteRequest;
 
     /// The fake clock's start, a UTC midnight.
@@ -293,7 +294,7 @@ mod tests {
             prices.iter().map(|price| price.day_unix_secs).collect::<Vec<_>>(),
             vec![oldest_unix_secs, YESTERDAY_UNIX_SECS]
         );
-        assert_eq!(prices[1].price.to_string(), "300000000");
+        assert_eq!(prices[1].price.to_string(), "3000000000000");
     }
 
     #[test]
@@ -311,8 +312,8 @@ mod tests {
     fn historical_exchange_rates_use_the_same_days_close_and_correct_direction() {
         let requests = daily_requests(&BTreeSet::from([Ticker::of(Coin::Btc)]));
         for (currency, pair, expected) in [
-            (FiatCurrency::Eur, "ZEURZUSD", "50000000"),
-            (FiatCurrency::Jpy, "ZUSDZJPY", "200000000"),
+            (FiatCurrency::Eur, "ZEURZUSD", "500000000000"),
+            (FiatCurrency::Jpy, "ZUSDZJPY", "2000000000000"),
         ] {
             let request = requests
                 .iter()
@@ -359,6 +360,10 @@ mod tests {
             let pair = kraken_market_key(request.market());
             Ok(body(pair, &[(YESTERDAY_UNIX_SECS, "2"), (TODAY_UNIX_SECS, "3")]))
         }
+
+        async fn fetch_tokens(&self, _request: &TokenQuoteRequest) -> Result<String, PriceError> {
+            Err(PriceError::Refused)
+        }
     }
 
     fn loader_on(fetch: &Arc<HistoryFetch>) -> (PriceHistoryFeed, PriceHistoryLoader) {
@@ -393,12 +398,12 @@ mod tests {
         let stablecoin = history
             .prices
             .iter()
-            .find(|series| series.assets.contains(&AssetId::Token(TokenId::UsdtErc20)))
+            .find(|series| series.assets.contains(&AssetId::Token(TokenId::UsdtErc20.into())))
             .unwrap();
         assert_eq!(stablecoin.assets, Ticker::of(Coin::Usdt).assets().collect::<Vec<_>>());
         assert_eq!(stablecoin.prices.len(), 1);
         let encoded = serde_json::to_value(&stablecoin.prices[0]).unwrap();
-        assert_eq!(encoded["price"], "200000000");
+        assert_eq!(encoded["price"], "2000000000000");
         assert_eq!(encoded["dayUnixSecs"], YESTERDAY_UNIX_SECS);
     }
 

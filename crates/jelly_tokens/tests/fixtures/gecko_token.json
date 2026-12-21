@@ -1,0 +1,41 @@
+{
+    "data": {
+        "id": "eth_0x6982508145454ce325ddbe47a25d4ec3d2311933",
+        "type": "token",
+        "attributes": {
+            "address": "0x6982508145454ce325ddbe47a25d4ec3d2311933",
+            "name": "Pepe",
+            "symbol": "PEPE",
+            "decimals": 18,
+            "image_url": "https://coin-images.coingecko.com/coins/images/29850/large/pepe-token.jpeg?1696528776",
+            "coingecko_coin_id": "pepe",
+            "total_supply": "420689899644005296947347711844012.0",
+            "normalized_total_supply": "420689899644005.0",
+            "price_usd": "0.000003837411304",
+            "fdv_usd": "1587814631.22145",
+            "total_reserve_in_usd": "12404049.904677800284038158677504756280985555968423982691871239419227939303774041060636812164038292487504028161355601105594",
+            "volume_usd": {
+                "h24": "778529.539422881"
+            },
+            "market_cap_usd": "1614360561.40147"
+        },
+        "relationships": {
+            "top_pools": {
+                "data": [
+                    {
+                        "id": "eth_0xa43fe16908251ee70ef74718545e4fe6c5ccec9f",
+                        "type": "pool"
+                    },
+                    {
+                        "id": "eth_0x11950d141ecb863f01007add7d1a342041227b58",
+                        "type": "pool"
+                    },
+                    {
+                        "id": "eth_0xce26223d3a383e41c2315f5e360532bf290c513f",
+                        "type": "pool"
+                    }
+                ]
+            }
+        }
+    }
+}

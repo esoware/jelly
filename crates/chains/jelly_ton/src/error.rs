@@ -11,6 +11,9 @@ pub enum TonError {
     Invalid(&'static str),
     #[error("the TON node returned an invalid response")]
     Protocol,
+    /// The node ran it, and the contract refused or answered something else.
+    #[error("the TON contract does not answer this method")]
+    MethodFailed,
     #[error("Wait for the pending TON payment to finish before sending again.")]
     Busy,
     #[error("insufficient funds for the payment and network fee")]
@@ -34,9 +37,10 @@ impl From<TonError> for ChainError {
         match error {
             TonError::Net(source) => source.into(),
             error @ (TonError::Invalid(_) | TonError::Busy) => Self::invalid_input(error),
-            error @ (TonError::Protocol | TonError::Cell(_) | TonError::Message(_)) => {
-                Self::rpc(error)
-            }
+            error @ (TonError::Protocol
+            | TonError::MethodFailed
+            | TonError::Cell(_)
+            | TonError::Message(_)) => Self::rpc(error),
             TonError::Funds { asset, needed, available } => {
                 Self::InsufficientFunds { asset, needed, available }
             }

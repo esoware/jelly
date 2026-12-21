@@ -254,7 +254,7 @@ pub(crate) fn of_logs(
         let asset = match native {
             Some(coin) if log.address == abi::BOR_NATIVE_TOKEN => coin,
             Some(_) | None => match tokens.at(log.address) {
-                Some(token) => AssetId::Token(token.id()),
+                Some(token) => token.asset(),
                 None => continue,
             },
         };
@@ -367,7 +367,7 @@ pub(crate) fn of_tokens(
             continue;
         }
         let moved = moves
-            .entry((entry.address_id, AssetId::Token(token.id()), row.hash))
+            .entry((entry.address_id, token.asset(), row.hash))
             .or_insert_with(|| Moved::new(entry.owner));
         moved.add(row.from, Some(row.to), row.value);
         moved.confirmed = Some((row.block_number, Some(row.timestamp)));
@@ -429,7 +429,7 @@ mod tests {
     const POL: AssetId = AssetId::Native(ChainId::Polygon);
 
     fn polygon_tokens() -> TokenTable {
-        TokenTable::for_params(&POLYGON)
+        TokenTable::new(&POLYGON, &[])
     }
 
     fn native_row(hash: u8, from: Address, to: Option<Address>, value: u128) -> NativeRow {
@@ -492,7 +492,7 @@ mod tests {
         assert_eq!(receiver.address_id, 2);
         assert_eq!(receiver.direction, TxDirection::Incoming);
         assert_eq!(receiver.amount.base_units(), 500);
-        assert_eq!(receiver.asset, AssetId::Token(TokenId::LinkErc20));
+        assert_eq!(receiver.asset, AssetId::Token(TokenId::LinkErc20.into()));
         assert_eq!(receiver.detection, TxDetection::Full);
         assert_eq!(receiver.timestamp, Some(1_700_000_000));
         assert_eq!(receiver.fee, None, "a log carries no fee");
@@ -644,7 +644,7 @@ mod tests {
         };
         assert_eq!(of_asset(POL).direction, TxDirection::Incoming);
         assert_eq!(of_asset(POL).amount.base_units(), 9_000);
-        let token = of_asset(AssetId::Token(TokenId::LinkPolygon));
+        let token = of_asset(AssetId::Token(TokenId::LinkPolygon.into()));
         assert_eq!(token.direction, TxDirection::Outgoing);
         assert_eq!(token.txid, of_asset(POL).txid);
     }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use alloy::eips::BlockNumberOrTag;
 use alloy::primitives::{Address, B256, Bytes, U256};
-use jelly_core::ChainId;
+use jelly_core::{ChainId, TokenFacts};
 use serde::de::IgnoredAny;
 
 use crate::abi::{self, MULTICALL3};
@@ -182,6 +182,47 @@ impl EvmClient {
             ),
         }
         self.balances_by_batch(reads).await
+    }
+
+    /// One call for every question, so a contract that answers some of them is still one answer.
+    pub(crate) async fn token_facts(&self, contract: Address) -> Result<TokenFacts, EvmError> {
+        let calls = [
+            abi::decimals_calldata(),
+            abi::balance_of_calldata(MULTICALL3),
+            abi::name_calldata(),
+            abi::symbol_calldata(),
+        ]
+        .map(|calldata| abi::call3(contract, calldata));
+        let call = RpcCall::new(
+            Method::Call,
+            &(
+                CallObject::read(MULTICALL3, abi::aggregate3_calldata(calls.to_vec())),
+                BlockTag::Latest,
+            ),
+        );
+        let answered = self.node.call(&call).await?;
+        let returned: Bytes = answered.decode(Method::Call)?;
+        if returned.is_empty() {
+            return Err(EvmError::NoContract { address: MULTICALL3, chain: self.chain });
+        }
+        let rows = abi::decode_aggregate3(returned.as_ref())?;
+        let [decimals, balance, name, symbol] = rows.as_slice() else {
+            return Err(EvmError::answer(
+                answered.endpoint(),
+                Method::Call,
+                format!("an aggregate of {} answered with {}", calls.len(), rows.len()),
+            ));
+        };
+        let is_token = decimals.success
+            && balance.success
+            && abi::decode_balance(balance.returnData.as_ref()).is_ok();
+        let decimals = abi::decode_decimals(decimals.returnData.as_ref())
+            .filter(|_| is_token)
+            .ok_or(EvmError::NotAToken { chain: self.chain })?;
+        let label = |row: &abi::Call3Result| {
+            row.success.then(|| abi::decode_label(row.returnData.as_ref())).flatten()
+        };
+        Ok(TokenFacts::new(decimals, label(name).as_deref(), label(symbol).as_deref()))
     }
 
     async fn balances_by_multicall(

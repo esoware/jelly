@@ -38,6 +38,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     has_destination_tags: false,
     has_comments: false,
     has_subaddresses: false,
+    has_tokens: true,
     needs_account_key: false,
 };
 

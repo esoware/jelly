@@ -11,6 +11,7 @@ pub(crate) mod endpoint;
 pub(crate) mod export;
 pub(crate) mod money;
 pub(crate) mod setting;
+pub(crate) mod token;
 pub(crate) mod tx;
 pub(crate) mod wallet;
 

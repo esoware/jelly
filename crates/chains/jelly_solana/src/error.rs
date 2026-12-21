@@ -1,6 +1,6 @@
 use jelly_core::{
     AddressError, Amount, AssetId, ChainError, ChainId, CoreError, EndpointLabel, FailureKind,
-    KeyKind, Rejection, TokenId,
+    KeyKind, Rejection, Token,
 };
 use jelly_net::{NetError, Outcome};
 
@@ -63,42 +63,44 @@ pub enum SolanaError {
         "{} needed and only {} available in {}",
         needed.format(asset.decimals()),
         available.format(asset.decimals()),
-        asset.coin().symbol()
+        asset.symbol()
     )]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
     #[error("This token has transfer settings that Jelly does not support.")]
     TokenConfiguration,
-    #[error("the account at a {} token address is not a {} token account", token.coin().symbol(), token.coin().symbol())]
-    UnreadableTokenAccount { token: TokenId },
+    #[error("There is no token at this address on Solana. Check the address and the chain.")]
+    NotAToken,
+    #[error("the account at an associated address of {} is not its token account", token.contract())]
+    UnreadableTokenAccount { token: Token },
     #[error(
-        "Your {} token account is frozen, so it cannot send. Only the token's issuer can unfreeze it.",
-        token.coin().symbol()
+        "Your {}token account is frozen, so it cannot send. Only the token's issuer can unfreeze it.",
+        ticker(*token)
     )]
-    FrozenSource { token: TokenId },
+    FrozenSource { token: Token },
     #[error(
-        "The recipient's {} token account is frozen, so it cannot receive tokens.",
-        token.coin().symbol()
+        "The recipient's {}token account is frozen, so it cannot receive tokens.",
+        ticker(*token)
     )]
-    FrozenDestination { token: TokenId },
+    FrozenDestination { token: Token },
     #[error(
-        "The recipient's {} token account only accepts transfers that carry a memo, and Jelly can't attach a memo.",
-        token.coin().symbol()
+        "The recipient's {}token account only accepts transfers that carry a memo, and Jelly can't attach a memo.",
+        ticker(*token)
     )]
-    MemoRequired { token: TokenId },
-    #[error("This address is a token account for a different token, not {}.", token.coin().symbol())]
-    ForeignMint { token: TokenId },
+    MemoRequired { token: Token },
+    #[error("This address is a token account for a different token.")]
+    ForeignMint,
     #[error(
-        "This address belongs to a program, not a wallet. Paste the recipient's {} token account address instead.",
-        token.coin().symbol()
+        "This address belongs to a program, not a wallet. Paste the recipient's {}token account address instead.",
+        ticker(*token)
     )]
-    OffCurveRecipient { token: TokenId },
+    OffCurveRecipient { token: Token },
     #[error("This address is a token record such as a mint, not a wallet or a token account.")]
     NotARecipient,
     #[error(
-        "The recipient's {} token account belongs to another address. Tokens sent to it would not reach the recipient.",
-        token.coin().symbol()
+        "The recipient's {}token account belongs to another address. Tokens sent to it would not reach the recipient.",
+        ticker(*token)
     )]
-    ForeignTokenAccount { token: TokenId },
+    ForeignTokenAccount { token: Token },
 
     #[error("Enter a whole number for {field}.")]
     NotAnInteger { field: &'static str },
@@ -124,6 +126,14 @@ pub enum SolanaError {
     Untracked,
     #[error("{endpoint}: the node echoed a signature that is not the one it was sent")]
     SignatureEcho { endpoint: EndpointLabel },
+}
+
+/// Empty for a token the user added, whose ticker is only a claim.
+fn ticker(token: Token) -> String {
+    match token {
+        Token::Listed(id) => format!("{} ", id.coin().symbol()),
+        Token::Custom(_) => String::new(),
+    }
 }
 
 impl SolanaError {
@@ -198,11 +208,12 @@ impl SolanaError {
             | Self::SignerCount { .. }
             | Self::Untracked
             | Self::TokenConfiguration
+            | Self::NotAToken
             | Self::UnreadableTokenAccount { .. }
             | Self::FrozenSource { .. }
             | Self::FrozenDestination { .. }
             | Self::MemoRequired { .. }
-            | Self::ForeignMint { .. }
+            | Self::ForeignMint
             | Self::OffCurveRecipient { .. }
             | Self::NotARecipient
             | Self::ForeignTokenAccount { .. } => None,
@@ -241,11 +252,12 @@ impl SolanaError {
             | Self::SignerCount { .. }
             | Self::Untracked
             | Self::TokenConfiguration
+            | Self::NotAToken
             | Self::UnreadableTokenAccount { .. }
             | Self::FrozenSource { .. }
             | Self::FrozenDestination { .. }
             | Self::MemoRequired { .. }
-            | Self::ForeignMint { .. }
+            | Self::ForeignMint
             | Self::OffCurveRecipient { .. }
             | Self::NotARecipient
             | Self::ForeignTokenAccount { .. } => FailureKind::Client,
@@ -284,11 +296,12 @@ impl SolanaError {
             | Self::Untracked
             | Self::SignatureEcho { .. }
             | Self::TokenConfiguration
+            | Self::NotAToken
             | Self::UnreadableTokenAccount { .. }
             | Self::FrozenSource { .. }
             | Self::FrozenDestination { .. }
             | Self::MemoRequired { .. }
-            | Self::ForeignMint { .. }
+            | Self::ForeignMint
             | Self::OffCurveRecipient { .. }
             | Self::NotARecipient
             | Self::ForeignTokenAccount { .. } => Outcome::Fail,
@@ -351,8 +364,7 @@ impl From<SolanaError> for ChainError {
 
             error @ (SolanaError::ForeignChain { .. }
             | SolanaError::ForeignAsset { .. }
-            | SolanaError::ForeignFeeSelection
-            | SolanaError::TokenConfiguration) => Self::unsupported(error),
+            | SolanaError::ForeignFeeSelection) => Self::unsupported(error),
 
             error @ SolanaError::InvalidAddress { .. } => Self::invalid_address(error),
 
@@ -365,10 +377,12 @@ impl From<SolanaError> for ChainError {
             | SolanaError::Overflow { .. }
             | SolanaError::PriorityFeeAboveMaximum
             | SolanaError::TransactionTooLarge { .. }
+            | SolanaError::TokenConfiguration
+            | SolanaError::NotAToken
             | SolanaError::FrozenSource { .. }
             | SolanaError::FrozenDestination { .. }
             | SolanaError::MemoRequired { .. }
-            | SolanaError::ForeignMint { .. }
+            | SolanaError::ForeignMint
             | SolanaError::OffCurveRecipient { .. }
             | SolanaError::NotARecipient
             | SolanaError::ForeignTokenAccount { .. }) => Self::invalid_input(error),

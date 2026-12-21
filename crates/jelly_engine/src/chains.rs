@@ -6,7 +6,9 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use jelly_core::{AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, CoreError};
+use jelly_core::{
+    AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome, CoreError, CustomToken,
+};
 use jelly_store::{ChainStatePatch, ChainStateRow, Patch};
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
@@ -108,10 +110,26 @@ pub(crate) struct Chains {
     /// Only the latest request. A new one replaces it instead of queueing behind it.
     queued: Mutex<Option<BuildPlan>>,
     is_debounce_pending: AtomicBool,
+    /// Those of the open wallet that aren't hidden, on the chains it uses.
+    shown_tokens: watch::Sender<BTreeSet<CustomToken>>,
+    /// Held from reading what's shown to publishing it, so the newest read is published last.
+    pub(crate) showing: AsyncMutex<()>,
     pub(crate) status: StatusBoard,
 }
 
 impl Chains {
+    pub(crate) fn show_tokens(&self, tokens: BTreeSet<CustomToken>) {
+        self.shown_tokens.send_if_modified(|shown| {
+            let has_changed = *shown != tokens;
+            *shown = tokens;
+            has_changed
+        });
+    }
+
+    pub(crate) fn shown_tokens(&self) -> watch::Receiver<BTreeSet<CustomToken>> {
+        self.shown_tokens.subscribe()
+    }
+
     pub(crate) fn adapters(&self) -> Arc<AdapterSet> {
         self.adapters.load_full()
     }
@@ -129,6 +147,7 @@ impl Chains {
         self.adapters.store(Arc::default());
         self.slots.lock().clear();
         self.queued.lock().take();
+        self.show_tokens(BTreeSet::new());
         self.status.clear();
     }
 }
@@ -269,7 +288,8 @@ impl WalletEngine {
             self.inner.chains.adapters.store(Arc::clone(&set));
             self.preload_heights(&plan, &set);
             self.start_sync_tasks(&set, &plan.poll_secs, &session);
-        })
+        })?;
+        self.show_tokens(&session).await
     }
 
     pub fn endpoints_changed(&self) {
@@ -320,17 +340,22 @@ impl WalletEngine {
 
     async fn build_plan(&self) -> Result<BuildPlan, CoreError> {
         let session = self.inner.session.current().ok_or(CoreError::Locked)?;
-        let states = self.inner.store.list_chain_states(session.wallet_id()).await?;
+        let wallet_id = session.wallet_id();
+        let states = self.inner.store.list_chain_states(wallet_id).await?;
+        let chains = enabled_chains(&states);
+        let rows = self.inner.store.list_tokens(wallet_id).await?;
+        let tokens: Vec<CustomToken> = rows.into_iter().map(|row| row.token).collect();
         let (proxy, api_keys) =
             self.inner.settings.read(|stored| (stored.proxy.clone(), stored.api_keys())).await;
         Ok(BuildPlan {
             request: BuildRequest {
-                chains: enabled_chains(&states),
-                cursors: self.cursors(session.wallet_id()),
+                chains,
+                cursors: self.cursors(wallet_id),
                 api_keys,
                 proxy,
                 restore_heights: restore_heights(&states),
                 account_keys: session.account_keys(),
+                tokens,
             },
             session: Arc::downgrade(&session),
             poll_secs: poll_overrides(&states),

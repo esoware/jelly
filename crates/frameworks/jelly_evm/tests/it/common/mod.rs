@@ -9,9 +9,9 @@ use alloy::primitives::U256;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainEntry, ChainError, ChainId, ChainSyncProgress, Clock,
-    CursorBytes, CursorScope, CursorStore as _, Deadline, FeeQuote, FeeSelection, KeyKind,
-    KeyMaterial, ReservationSlot, ScanStream, SignedTx, TokenId, Transport, TxDetail, TxRecord,
-    TxRequest, WalletEvent, WatchedAddress,
+    CursorBytes, CursorScope, CursorStore as _, CustomToken, Deadline, FeeQuote, FeeSelection,
+    KeyKind, KeyMaterial, ReservationSlot, ScanStream, SignedTx, Token, TokenId, Transport,
+    TxDetail, TxRecord, TxRequest, WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
         endpoint, key_material_of,
@@ -188,7 +188,11 @@ pub(crate) fn aggregate(values: &[Option<u128>]) -> String {
             None => (false, Vec::new()),
         })
         .collect();
-    format!("\"0x{}\"", hex::encode(encode_call3_results(&rows)))
+    aggregate_rows(&rows)
+}
+
+pub(crate) fn aggregate_rows(rows: &[(bool, Vec<u8>)]) -> String {
+    format!("\"0x{}\"", hex::encode(encode_call3_results(rows)))
 }
 
 /// Encoded by hand because the crate's decoder is under test.
@@ -419,6 +423,23 @@ impl Harness {
         }
     }
 
+    /// The adapter the engine builds after the user changes their tokens, over the same cursors.
+    pub(crate) async fn rebuilt_with(self, tokens: &[CustomToken]) -> Self {
+        let mut builder = EvmAdapter::builder(
+            ETHEREUM,
+            Arc::<FakeNode>::clone(&self.node),
+            Arc::<MemoryCursorStore>::clone(&self.cursors),
+            Arc::<FakeClock>::clone(&self.clock),
+        )
+        .tokens(tokens.to_vec());
+        if let Some(history) = self.history.clone() {
+            builder = builder.history(history);
+        }
+        let harness = Self { adapter: builder.build(), ..self };
+        harness.watch_owner().await.expect("the owner is watched");
+        harness
+    }
+
     pub(crate) fn ethereum() -> Self {
         Self::new(Setup::default())
     }
@@ -535,7 +556,7 @@ pub(crate) fn detail(details: &[TxDetail], label: &str) -> String {
 }
 
 pub(crate) const fn usdt() -> AssetId {
-    AssetId::Token(TokenId::UsdtErc20)
+    AssetId::Token(Token::Listed(TokenId::UsdtErc20))
 }
 
 pub(crate) fn http_pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {

@@ -126,7 +126,7 @@ async fn a_request_this_adapter_cannot_serve_is_refused_by_the_quote_and_the_bui
     unwatched.from_address_ids = vec![99];
 
     let mut token = harness.request(Some(1_000));
-    token.asset = AssetId::Token(TokenId::UsdtErc20);
+    token.asset = AssetId::Token(TokenId::UsdtErc20.into());
 
     let mut foreign_fee = harness.request(Some(1_000));
     foreign_fee.fee = FeeSelection::Solana { priority_fee_lamports: "3".to_owned() };

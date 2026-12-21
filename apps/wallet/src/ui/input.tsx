@@ -1,12 +1,13 @@
 import { Input as BaseInput } from "@base-ui/react/input"
 import { useRef } from "react"
-import type { ComponentPropsWithoutRef, ReactNode } from "react"
+import type { ComponentPropsWithoutRef, ReactElement, ReactNode } from "react"
 
 import { appendClassName } from "@/lib/class-name.ts"
 import { Button } from "@/ui/button.tsx"
 
 type InputProps = Omit<ComponentPropsWithoutRef<"input">, "className" | "size" | "color"> & {
     size?: "md" | "sm" | undefined
+    render?: ReactElement | undefined
     isMono?: boolean | undefined
     icon?: ReactNode
     attachment?: ReactNode
@@ -30,7 +31,7 @@ export function Input({
     return (
         <div
             className={appendClassName(
-                `flex w-full min-w-0 items-center rounded-md border border-edge bg-surface outline-2 -outline-offset-1 outline-transparent transition-colors has-[>div>input:focus-visible]:outline-fg-muted has-[>div>input[data-disabled]]:pointer-events-none has-[>div>input[data-disabled]]:opacity-40 has-[>div>input[data-invalid]]:border-danger ${size === "sm" ? "h-control-sm" : "h-control-md"}`,
+                `flex w-full min-w-0 items-center rounded-md border border-edge bg-surface outline-2 -outline-offset-1 outline-transparent transition-colors in-data-keyboard-focus:has-[>div>input:focus-visible]:outline-fg-muted has-[>div>input[data-disabled]]:pointer-events-none has-[>div>input[data-disabled]]:opacity-40 has-[>div>input[data-invalid]]:border-danger ${size === "sm" ? "h-control-sm" : "h-control-md"}`,
                 className,
             )}
             onPointerDown={(e) => {

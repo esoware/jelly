@@ -217,9 +217,9 @@ impl States {
         }
     }
 
-    pub(crate) fn is_complete(&self, address_id: i64) -> bool {
+    pub(crate) fn is_complete(&self, address_id: i64, tokens: &[SolanaToken]) -> bool {
         self.scan(address_id, None).is_complete()
-            && SolanaToken::all().all(|token| self.scan(address_id, Some(token)).is_complete())
+            && tokens.iter().all(|token| self.scan(address_id, Some(*token)).is_complete())
     }
 
     /// Skips a send whose first attempt is still out, since a resend would make that attempt's
@@ -443,7 +443,7 @@ mod tests {
     use jelly_core::{HeldReservation, ScanAdvance, TokenId, test_util::MemoryCursorStore};
 
     use super::*;
-    use crate::fixtures::{tracked, usdc};
+    use crate::fixtures::{listed, listed_tokens, tracked, usdc};
 
     #[derive(Debug, Default)]
     struct GatedStore {
@@ -578,7 +578,10 @@ mod tests {
         fresh.load(&[7]).await.expect("a load");
         assert_eq!(fresh.scan(7, None).newest.as_deref(), Some("sig"));
         assert_eq!(fresh.scan(7, Some(usdc)).newest.as_deref(), Some("token"));
-        assert!(!fresh.is_complete(7), "a token account's history is still unread");
+        assert!(
+            !fresh.is_complete(7, &listed_tokens()),
+            "a token account's history is still unread"
+        );
         assert_eq!(fresh.pending().len(), 1);
         assert_eq!(fresh.pending_count(), 1);
     }
@@ -601,18 +604,20 @@ mod tests {
             ..SignatureCursor::default()
         };
         states.set_scan(7, None, complete.clone());
-        for token in SolanaToken::all().filter(|token| token.id() != TokenId::PaxgSpl) {
+        for token in
+            listed_tokens().iter().copied().filter(|token| *token != listed(TokenId::PaxgSpl))
+        {
             states.set_scan(7, Some(token), complete.clone());
         }
         states.persist_scan(7).await.unwrap();
         let fresh = States::new(store);
         fresh.load(&[7]).await.unwrap();
         assert_eq!(fresh.scan(7, None), complete);
-        assert!(!fresh.is_complete(7));
-        let paxg = SolanaToken::try_from(TokenId::PaxgSpl).unwrap();
+        assert!(!fresh.is_complete(7, &listed_tokens()));
+        let paxg = listed(TokenId::PaxgSpl);
         assert_eq!(fresh.scan(7, Some(paxg)), SignatureCursor::default());
         fresh.set_scan(7, Some(paxg), complete);
-        assert!(fresh.is_complete(7));
+        assert!(fresh.is_complete(7, &listed_tokens()));
     }
 
     #[tokio::test]

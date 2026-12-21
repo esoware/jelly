@@ -5,11 +5,12 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorScope, CursorStore,
-    FeeSelection, KeyMaterial, ReservationSlot, ScriptKind, SendAmount, TokenId, TxRequest,
-    WatchedAddress,
+    CustomToken, FeeSelection, KeyMaterial, ReservationSlot, ScriptKind, SendAmount, Token,
+    TokenId, TxRequest, WatchedAddress,
     test_util::{FakeClock, MemoryCursorStore, WatchedAddressBuilder},
 };
 use jelly_keypair::Ed25519Key;
+use jelly_net::PublicLink;
 use jelly_ton::{ENTRY, Method, TonAdapter, TonError, TonNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -38,13 +39,17 @@ pub(crate) const USDT_OWNER: &str = "UQCh41gQP1A4I0lnAn6yAfitDAIYpXG6UFIXqeSz1TV
 pub(crate) const USDT_WALLET: &str = "EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT0nxuGC";
 pub(crate) const ZERO_HASH: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
+/// For a jetton the user added.
+const ADDED_SEED: u8 = 9;
+
 const JETTONS: [(TokenId, u8); 3] =
     [(TokenId::UsdtJetton, 1), (TokenId::XautJetton, 2), (TokenId::EnaJetton, 3)];
 
 #[derive(Debug)]
 pub(crate) struct FakeJetton {
-    pub(crate) token: TokenId,
+    pub(crate) token: Token,
     pub(crate) wallet: TonAddress,
+    pub(crate) has_wallets: bool,
     pub(crate) status: String,
     pub(crate) balance: u128,
     pub(crate) owner: Option<TonAddress>,
@@ -70,21 +75,15 @@ pub(crate) struct State {
     pub(crate) used: Vec<TonAddress>,
     pub(crate) calls: Vec<(Method, Value)>,
     pub(crate) submissions: Vec<String>,
+    /// A jetton master's content cell, answered to `get_jetton_data`.
+    pub(crate) content: Option<String>,
+    pub(crate) document: Option<String>,
+    pub(crate) links: Vec<PublicLink>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        let jettons = JETTONS
-            .map(|(token, seed)| FakeJetton {
-                token,
-                wallet: TonAddress::new(0, [seed; 32].into()),
-                status: String::from("uninitialized"),
-                balance: 0,
-                owner: None,
-                position: json!({"lt":"0","hash":ZERO_HASH}),
-                pages: VecDeque::new(),
-            })
-            .into();
+        let jettons = JETTONS.map(|(token, seed)| FakeJetton::new(token.into(), seed)).into();
         Self {
             sender: TonAddress::from_base64_url(watched().address.value())
                 .expect("the watched address is user-friendly"),
@@ -103,12 +102,31 @@ impl Default for State {
             used: Vec::new(),
             calls: Vec::new(),
             submissions: Vec::new(),
+            content: None,
+            document: None,
+            links: Vec::new(),
+        }
+    }
+}
+
+impl FakeJetton {
+    pub(crate) fn new(token: Token, seed: u8) -> Self {
+        Self {
+            token,
+            wallet: TonAddress::new(0, [seed; 32].into()),
+            has_wallets: true,
+            status: String::from("uninitialized"),
+            balance: 0,
+            owner: None,
+            position: json!({"lt":"0","hash":ZERO_HASH}),
+            pages: VecDeque::new(),
         }
     }
 }
 
 impl State {
-    pub(crate) fn jetton(&mut self, token: TokenId) -> &mut FakeJetton {
+    pub(crate) fn jetton(&mut self, token: impl Into<Token>) -> &mut FakeJetton {
+        let token = token.into();
         self.jettons.iter_mut().find(|jetton| jetton.token == token).expect("the node serves it")
     }
 
@@ -175,9 +193,12 @@ fn stack_owner(params: &Value) -> TonAddress {
         .expect("the slice holds an address")
 }
 
-pub(crate) fn jetton_wallet_of(token: TokenId, owner: &TonAddress) -> TonAddress {
-    let (_, seed) =
-        JETTONS.into_iter().find(|&(jetton, _)| jetton == token).expect("the masters serve it");
+pub(crate) fn jetton_wallet_of(token: impl Into<Token>, owner: &TonAddress) -> TonAddress {
+    let token = token.into();
+    let seed = JETTONS
+        .into_iter()
+        .find(|&(jetton, _)| Token::Listed(jetton) == token)
+        .map_or(ADDED_SEED, |(_, seed)| seed);
     let mut hash = owner.hash_part.clone();
     hash.as_mut_slice()[0] ^= seed;
     TonAddress::new(0, hash)
@@ -204,7 +225,20 @@ impl Node {
     }
 
     pub(crate) fn adapter_over(self: &Arc<Self>, cursors: Arc<dyn CursorStore>) -> TonAdapter {
-        TonAdapter::new(Arc::<Self>::clone(self), cursors, Arc::<FakeClock>::clone(&self.clock))
+        self.adapter_carrying(&[], cursors)
+    }
+
+    pub(crate) fn adapter_carrying(
+        self: &Arc<Self>,
+        tokens: &[CustomToken],
+        cursors: Arc<dyn CursorStore>,
+    ) -> TonAdapter {
+        TonAdapter::new(
+            Arc::<Self>::clone(self),
+            cursors,
+            Arc::<FakeClock>::clone(&self.clock),
+            tokens.to_vec(),
+        )
     }
 
     pub(crate) async fn adapter(self: &Arc<Self>) -> TonAdapter {
@@ -280,6 +314,10 @@ impl TonNode for Node {
                                     == address
                             })
                             .ok_or(TonError::Protocol)?;
+                        if !jetton.has_wallets {
+                            return Ok(json!({"stack": [], "exit_code": 11,
+                                "block_id": {"seqno": 100}}));
+                        }
                         let owner = stack_owner(&params);
                         let wallet = if owner == state.sender {
                             jetton.wallet.clone()
@@ -302,6 +340,18 @@ impl TonNode for Node {
                             cell(&owner),
                             cell(&master),
                             cell(&jetton.wallet)
+                        ])))
+                    }
+                    Some("get_jetton_data") => {
+                        let Some(content) = state.content.as_ref() else {
+                            return Ok(json!({"stack": [["num", "0x19e2d"]], "exit_code": 11,
+                                "block_id": {"seqno": 100}}));
+                        };
+                        Ok(run_result(&json!([
+                            ["num", "0x1"],
+                            ["num", "-0x1"],
+                            cell(&state.sender),
+                            ["cell", {"bytes": content}],
                         ])))
                     }
                     other => panic!("the fake runs no get method {other:?}"),
@@ -343,6 +393,12 @@ impl TonNode for Node {
             return Err(TonError::Protocol);
         }
         Ok(())
+    }
+
+    async fn metadata(&self, link: &PublicLink) -> Result<Vec<u8>, TonError> {
+        let mut state = self.state.lock();
+        state.links.push(link.clone());
+        state.document.clone().map(String::into_bytes).ok_or(TonError::Protocol)
     }
 }
 
@@ -387,9 +443,9 @@ pub(crate) fn request() -> TxRequest {
     }
 }
 
-pub(crate) fn jetton_request(token: TokenId, units: u128) -> TxRequest {
+pub(crate) fn jetton_request(token: impl Into<Token>, units: u128) -> TxRequest {
     TxRequest {
-        asset: AssetId::Token(token),
+        asset: AssetId::Token(token.into()),
         amount: SendAmount::Exact { value: Amount::from_base_units(units) },
         ..request()
     }

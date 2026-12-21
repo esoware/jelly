@@ -1,11 +1,18 @@
+use std::fmt;
+use std::str;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+
 use crate::chain::ChainId;
 use crate::coin::Coin;
+use crate::error::ChainError;
 use crate::wire_enum;
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
-    /// The wallet lists tokens in declaration order. Within a chain, other tokens come first,
-    /// then dollar coins, then gold, each group by market cap.
+    /// The tokens Jelly recommends, listed in declaration order. Within a chain, other tokens
+    /// come first, then dollar coins, then gold, each group by market cap.
     pub enum TokenId {
         LinkErc20 => "link_erc20",
         WbtcErc20 => "wbtc_erc20",
@@ -571,4 +578,222 @@ impl TokenId {
             },
         }
     }
+}
+
+/// A TON address is the longest spelling any chain uses.
+const MAX_CONTRACT_BYTES: usize = 48;
+
+/// Zero-padded ASCII, which keeps every asset `Copy`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Contract([u8; MAX_CONTRACT_BYTES]);
+
+impl Contract {
+    fn new(text: &str) -> Option<Self> {
+        let is_spelled = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+        if text.is_empty() || !text.bytes().all(is_spelled) {
+            return None;
+        }
+        let mut bytes = [0; MAX_CONTRACT_BYTES];
+        bytes.get_mut(..text.len())?.copy_from_slice(text.as_bytes());
+        Some(Self(bytes))
+    }
+
+    fn as_str(&self) -> &str {
+        let end = self.0.iter().position(|byte| *byte == 0).unwrap_or(MAX_CONTRACT_BYTES);
+        str::from_utf8(&self.0[..end]).expect("`new` admits only ASCII")
+    }
+}
+
+impl fmt::Debug for Contract {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Contract {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Contract {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::new(&text).ok_or_else(|| D::Error::custom("not a token contract"))
+    }
+}
+
+/// A token the user added.
+///
+/// The decimals are part of its identity, so an amount recorded at one scale is never read at
+/// another.
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomToken {
+    chain: ChainId,
+    #[cfg_attr(feature = "ipc", specta(type = String))]
+    contract: Contract,
+    #[serde(deserialize_with = "bounded_decimals")]
+    #[cfg_attr(feature = "ipc", specta(type = u8))]
+    decimals: u8,
+}
+
+fn bounded_decimals<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    let decimals = u8::deserialize(deserializer)?;
+    if decimals > CustomToken::MAX_DECIMALS {
+        return Err(D::Error::custom("more decimals than an amount can hold"));
+    }
+    Ok(decimals)
+}
+
+impl CustomToken {
+    /// An [`Amount`](crate::Amount) can't hold one whole unit of a finer token.
+    pub const MAX_DECIMALS: u8 = 38;
+
+    /// `contract` must be the spelling `ChainTable::token_contract` returns, because two spellings
+    /// would be two tokens. `None` for text no chain spells a contract with.
+    pub fn new(chain: ChainId, contract: &str, decimals: u8) -> Option<Self> {
+        let contract = Contract::new(contract)?;
+        (decimals <= Self::MAX_DECIMALS).then_some(Self { chain, contract, decimals })
+    }
+
+    pub const fn chain(self) -> ChainId {
+        self.chain
+    }
+
+    pub const fn decimals(self) -> u8 {
+        self.decimals
+    }
+
+    pub fn contract(&self) -> &str {
+        self.contract.as_str()
+    }
+
+    pub(crate) fn key(&self) -> String {
+        format!("{}:{}:{}", self.chain, self.decimals, self.contract())
+    }
+
+    pub(crate) fn parse_key(key: &str) -> Option<Self> {
+        let (chain, rest) = key.split_once(':')?;
+        let (decimals, contract) = rest.split_once(':')?;
+        Self::new(ChainId::parse(chain)?, contract, decimals.parse().ok()?)
+    }
+}
+
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Token {
+    Listed(TokenId),
+    Custom(CustomToken),
+}
+
+impl Token {
+    pub const fn chain(self) -> ChainId {
+        match self {
+            Self::Listed(token) => token.chain(),
+            Self::Custom(token) => token.chain(),
+        }
+    }
+
+    pub const fn decimals(self) -> u8 {
+        match self {
+            Self::Listed(token) => token.decimals(),
+            Self::Custom(token) => token.decimals(),
+        }
+    }
+
+    pub fn contract(&self) -> &str {
+        match self {
+            Self::Listed(token) => token.contract(),
+            Self::Custom(token) => token.contract(),
+        }
+    }
+}
+
+impl From<TokenId> for Token {
+    fn from(token: TokenId) -> Self {
+        Self::Listed(token)
+    }
+}
+
+impl From<CustomToken> for Token {
+    fn from(token: CustomToken) -> Self {
+        Self::Custom(token)
+    }
+}
+
+/// What a contract says about itself, which anyone can make say anything. Only the decimals are
+/// facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenFacts {
+    pub decimals: u8,
+    pub name: Option<String>,
+    pub symbol: Option<String>,
+}
+
+impl TokenFacts {
+    pub const MAX_NAME_CHARS: usize = 64;
+    pub const MAX_SYMBOL_CHARS: usize = 16;
+
+    pub fn new(decimals: u8, name: Option<&str>, symbol: Option<&str>) -> Self {
+        Self {
+            decimals,
+            name: name.and_then(|name| clean_label(name, Self::MAX_NAME_CHARS)),
+            symbol: symbol.and_then(|symbol| clean_label(symbol, Self::MAX_SYMBOL_CHARS)),
+        }
+    }
+}
+
+/// Drawn by Jelly, so bytes from a server or a file never reach the webview as they came.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenLogo {
+    pub webp: Vec<u8>,
+    /// `#rrggbb`, for charts.
+    pub color: String,
+}
+
+#[async_trait]
+pub trait TokenReader: Send + Sync + fmt::Debug {
+    /// `contract` is the spelling `ChainTable::token_contract` returns.
+    ///
+    /// Refuses, as [`ChainError::InvalidInput`], an address that is no token and a token this
+    /// adapter couldn't send.
+    async fn token_facts(&self, contract: &str) -> Result<TokenFacts, ChainError>;
+}
+
+/// Characters that draw nothing or reorder their neighbors, which let one ticker pass for
+/// another. `char::is_control` covers the rest.
+const fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+/// `None` when nothing visible is left.
+pub fn clean_label(raw: &str, max_chars: usize) -> Option<String> {
+    let visible: String = raw
+        .chars()
+        .filter(|c| c.is_whitespace() || !(c.is_control() || is_invisible(*c)))
+        .collect();
+    let spaced = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    let label = spaced.chars().take(max_chars).collect::<String>().trim_end().to_owned();
+    (!label.is_empty()).then_some(label)
 }

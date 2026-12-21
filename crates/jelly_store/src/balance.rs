@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use jelly_core::{Amount, AssetId, BalanceUpdate};
+use jelly_core::{Amount, AssetId, BalanceUpdate, Token};
 use rusqlite::{Row, params};
 
 use crate::address::ADDRESS;
@@ -24,10 +24,13 @@ statements! {
          WHERE a.wallet_id = ?1 \
          ORDER BY a.chain ASC, a.address ASC, b.asset ASC";
 
+    /// Leaves out what the user hid, which `LIST` keeps so no address with funds looks empty.
     TOTALS =
         "SELECT b.asset AS asset, b.amount AS amount \
          FROM addresses a JOIN balances b ON b.address_id = a.id \
-         WHERE a.wallet_id = ?1";
+         WHERE a.wallet_id = ?1 \
+           AND NOT EXISTS (SELECT 1 FROM hidden_assets h \
+             WHERE h.wallet_id = a.wallet_id AND h.asset = b.asset)";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,9 +67,14 @@ impl Reader<'_> {
         let mut totals: BTreeMap<AssetId, Amount> = BTreeMap::new();
         for (asset, amount) in rows {
             let running = totals.entry(asset).or_insert(Amount::ZERO);
-            *running = running
-                .checked_add(amount)
-                .ok_or(StoreError::Overflow { entity: BALANCE, column: AMOUNT.name() })?;
+            *running = match (running.checked_add(amount), asset) {
+                (Some(sum), _) => sum,
+                // A contract the user added can claim any balance, and must not hide the rest.
+                (None, AssetId::Token(Token::Custom(_))) => Amount::MAX,
+                (None, AssetId::Token(Token::Listed(_)) | AssetId::Native(_)) => {
+                    return Err(StoreError::Overflow { entity: BALANCE, column: AMOUNT.name() });
+                }
+            };
         }
         Ok(totals)
     }

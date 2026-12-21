@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainId, ChainSyncProgress, Clock as _, Deadline,
-    FailureKind, KeyKind, KeyMaterial, TokenId, TxDetail, TxPreview, TxRequest, TxWarningKind,
-    UnsignedTx, WalletEvent, WatchedAddress,
+    Amount, AssetId, ChainAdapter as _, ChainId, ChainSyncProgress, Clock as _, CustomToken,
+    Deadline, FailureKind, KeyKind, KeyMaterial, Token, TokenId, TxDetail, TxPreview, TxRequest,
+    TxWarningKind, UnsignedTx, WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
         endpoint, key_material_of,
@@ -56,7 +56,7 @@ pub(crate) fn transfer_arguments(calldata: &[u8]) -> ([u8; BODY_BYTES], u128) {
 }
 
 pub(crate) const TRX: AssetId = AssetId::Native(ChainId::Tron);
-pub(crate) const USDT_ASSET: AssetId = AssetId::Token(TokenId::UsdtTrc20);
+pub(crate) const USDT_ASSET: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtTrc20));
 
 pub(crate) const HISTORY_SWEEP: Duration = Duration::from_secs(600);
 
@@ -328,12 +328,21 @@ impl Harness {
     }
 
     pub(crate) fn with(fake: &Arc<FakeNode>, config: TronConfig) -> Self {
+        Self::carrying(&[], fake, config, Arc::new(MemoryCursorStore::new()))
+    }
+
+    pub(crate) fn carrying(
+        tokens: &[CustomToken],
+        fake: &Arc<FakeNode>,
+        config: TronConfig,
+        cursors: Arc<MemoryCursorStore>,
+    ) -> Self {
         let clock = Arc::new(FakeClock::default());
-        let cursors = Arc::new(MemoryCursorStore::new());
         let adapter = TronAdapter::new(
             Arc::<FakeNode>::clone(fake),
             Arc::<MemoryCursorStore>::clone(&cursors),
             Arc::<FakeClock>::clone(&clock),
+            tokens,
         )
         .config(config);
         Self { fake: Arc::clone(fake), cursors, clock, adapter }
@@ -469,6 +478,7 @@ pub(crate) fn balances(events: &[WalletEvent]) -> Vec<(i64, AssetId, Amount)> {
             WalletEvent::TxDetected(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxConfirmed(_)
+            | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => None,
         })
         .collect()

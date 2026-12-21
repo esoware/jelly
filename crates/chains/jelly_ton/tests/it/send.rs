@@ -2,7 +2,7 @@ use std::slice::from_ref;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, KeyKind, ScriptKind, SendAmount,
-    TokenId, TxWarningKind,
+    Token, TokenId, TxWarningKind,
     test_util::{assert_refused, key_material_of},
 };
 use jelly_ton::Method;
@@ -325,7 +325,7 @@ async fn a_jetton_transfer_follows_tep_74_and_attaches_what_mytonwallet_attaches
     let quote = adapter.quote_fee(&request).await.unwrap();
     assert_eq!(quote.fee.base_units(), 481_012 + USDT_ATTACHED_NANOGRAM);
     let tx = adapter.build_tx(&request).await.unwrap();
-    assert_eq!(tx.preview.asset, AssetId::Token(TokenId::UsdtJetton));
+    assert_eq!(tx.preview.asset, AssetId::Token(TokenId::UsdtJetton.into()));
     assert_eq!(tx.preview.amount.base_units(), 1_250_000);
     assert_eq!(tx.preview.to, RECIPIENT);
     assert_eq!(tx.preview.fee.base_units(), 481_012 + USDT_ATTACHED_NANOGRAM);
@@ -378,7 +378,10 @@ async fn a_jetton_send_needs_the_tokens_and_the_gram_for_its_gas() {
     assert!(
         matches!(
             error,
-            ChainError::InsufficientFunds { asset: AssetId::Token(TokenId::UsdtJetton), .. }
+            ChainError::InsufficientFunds {
+                asset: AssetId::Token(Token::Listed(TokenId::UsdtJetton)),
+                ..
+            }
         ),
         "{error:?}"
     );
@@ -407,7 +410,7 @@ async fn an_undeployed_jetton_wallet_holds_nothing_to_send() {
     let ChainError::InsufficientFunds { asset, available, .. } = error else {
         panic!("expected a shortfall, got {error:?}");
     };
-    assert_eq!((asset, available), (AssetId::Token(TokenId::XautJetton), Amount::ZERO));
+    assert_eq!((asset, available), (AssetId::Token(TokenId::XautJetton.into()), Amount::ZERO));
 }
 
 #[tokio::test]

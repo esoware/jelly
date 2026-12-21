@@ -4,7 +4,7 @@
 //! The walk reads newest first, so [`Returns`] holds sends awaiting a return and returns
 //! read before their send.
 
-use jelly_core::{Amount, AssetId, TokenId, TxDirection, TxId, TxOutcome, TxRecord};
+use jelly_core::{Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord};
 use serde::{Deserialize, Serialize};
 use tonlib_core::types::TonAddress;
 
@@ -19,7 +19,7 @@ const RETURN_WINDOW_SECONDS: u32 = 3600;
 
 #[derive(Debug)]
 pub(crate) struct JettonWallet {
-    pub(crate) token: TokenId,
+    pub(crate) token: Token,
     pub(crate) address: TonAddress,
 }
 
@@ -196,7 +196,7 @@ pub(crate) struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    fn token_at(&self, address: &TonAddress) -> Option<TokenId> {
+    fn token_at(&self, address: &TonAddress) -> Option<Token> {
         self.jetton_wallets
             .iter()
             .find(|wallet| wallet.address == *address)
@@ -400,7 +400,7 @@ impl Reader<'_> {
 
     fn movements(&self, tx: &Tx) -> Result<Vec<(AssetId, Movement)>, TonError> {
         let mut native = Movement::default();
-        let mut jettons: Vec<(TokenId, Movement)> = Vec::new();
+        let mut jettons: Vec<(Token, Movement)> = Vec::new();
         for message in &tx.outbound {
             let transfer = match read_body(&message.body) {
                 Body::Transfer { query_id, amount, destination } if amount > 0 => {
@@ -547,6 +547,7 @@ impl Reader<'_> {
 mod tests {
     use std::slice::from_ref;
 
+    use jelly_core::TokenId;
     use tonlib_core::cell::Cell;
     use tonlib_core::tlb_types::block::msg_address::MsgAddress;
     use tonlib_core::tlb_types::primitives::either::{EitherRef, EitherRefLayout};
@@ -560,14 +561,14 @@ mod tests {
     use crate::tx::AccountTx;
 
     const NATIVE: AssetId = AssetId::Native(CHAIN);
-    const USDT: AssetId = AssetId::Token(TokenId::UsdtJetton);
+    const USDT: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtJetton));
 
     /// A V5R1 send of four messages that all bounced. Fees 807689, forwarding 4 * 44446, and
     /// the 349443 sent, less the 104 the returns brought in above their own fees.
     const BOUNCED_SEND_FEE_NANOGRAM: u128 = 1_334_812;
 
     fn usdt(wallet: &str) -> [JettonWallet; 1] {
-        [JettonWallet { token: TokenId::UsdtJetton, address: address(wallet) }]
+        [JettonWallet { token: TokenId::UsdtJetton.into(), address: address(wallet) }]
     }
 
     fn reader<'a>(owner: &'a TonAddress, jetton_wallets: &'a [JettonWallet]) -> Reader<'a> {

@@ -11,8 +11,6 @@ use crate::ticker::Ticker;
 
 pub(crate) const HOST: &str = "api.kraken.com";
 
-pub(crate) const HEADERS: &[(&str, &str)] = &[("accept", "application/json")];
-
 pub(crate) fn label() -> EndpointLabel {
     EndpointLabel::new("https", HOST, None)
 }

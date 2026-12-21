@@ -52,6 +52,7 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
             WalletEvent::TxDetected(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxConfirmed(_)
+            | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => None,
         })
         .collect();
@@ -66,7 +67,7 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
     );
     let incoming = &records[0];
     assert_eq!(incoming.direction, TxDirection::Incoming);
-    assert_eq!(incoming.asset, AssetId::Token(TokenId::UsdtErc20));
+    assert_eq!(incoming.asset, AssetId::Token(TokenId::UsdtErc20.into()));
     assert_eq!(incoming.amount.base_units(), 2_500_000);
     assert_eq!(incoming.counterparty.as_deref(), Some(PEER));
     assert_eq!(incoming.height, Some(18_000_000));
@@ -874,7 +875,7 @@ async fn every_carried_token_is_in_the_log_filters_and_reports_its_balance() {
     let events = harness.drain();
     for (token, units) in added {
         assert!(events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(update)
-            if update.asset == AssetId::Token(token) && update.balance.base_units() == units)));
+            if update.asset == AssetId::Token(token.into()) && update.balance.base_units() == units)));
     }
     assert!(!events.iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.detection == TxDetection::BalanceDelta)));
 }
@@ -917,7 +918,7 @@ async fn each_carried_token_reports_its_balance_and_its_logged_transfers() {
         incoming["data"] = serde_json::json!(format!("0x{:064x}", amount.base_units()));
         harness.node.on(Method::GetLogs, Answer::ok(&serde_json::json!([incoming]).to_string()));
         harness.sync().await.unwrap();
-        let asset = AssetId::Token(token);
+        let asset = AssetId::Token(token.into());
         let events = harness.drain();
         assert!(events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(update)
             if update.asset == asset && update.balance == amount)));

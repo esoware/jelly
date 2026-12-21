@@ -133,7 +133,7 @@ fn map_source(row: &Row<'_>) -> Result<KeySource, StoreError> {
 impl Reader<'_> {
     pub(crate) fn get_address(&self, address_id: i64) -> Result<AddressRow, StoreError> {
         sql::optional(self.connection, GET, params![address_id], map)?
-            .ok_or_else(|| StoreError::not_found(ADDRESS, address_id))
+            .ok_or_else(|| StoreError::not_found(ADDRESS, &address_id))
     }
 
     pub(crate) fn list_addresses(
@@ -189,7 +189,7 @@ impl Writer<'_> {
                 chain: codec::wire(row, CHAIN, ChainId::parse)?,
             })
         })?
-        .ok_or_else(|| StoreError::not_found(ADDRESS, address_id))
+        .ok_or_else(|| StoreError::not_found(ADDRESS, &address_id))
     }
 
     pub(crate) fn set_address_label(
@@ -198,14 +198,14 @@ impl Writer<'_> {
         label: Option<&str>,
     ) -> Result<AddressRow, StoreError> {
         sql::optional(self.connection, SET_LABEL, params![address_id, label], map)?
-            .ok_or_else(|| StoreError::not_found(ADDRESS, address_id))
+            .ok_or_else(|| StoreError::not_found(ADDRESS, &address_id))
     }
 
     /// The caller removes an imported address's vault entry.
     pub(crate) fn delete_address(&self, address_id: i64) -> Result<(), StoreError> {
         let removed = sql::run(self.connection, DELETE, params![address_id])?;
         if removed == 0 {
-            return Err(StoreError::not_found(ADDRESS, address_id));
+            return Err(StoreError::not_found(ADDRESS, &address_id));
         }
         Ok(())
     }

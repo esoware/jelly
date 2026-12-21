@@ -265,6 +265,7 @@ async fn a_confirmation_is_announced_only_while_the_record_is_still_shallow() {
                 WalletEvent::BalanceChanged(_)
                 | WalletEvent::TxUpdated(_)
                 | WalletEvent::TxDetected(_)
+                | WalletEvent::TxRetracted(_)
                 | WalletEvent::SyncProgress(_) => None,
             })
             .collect();
@@ -762,6 +763,7 @@ async fn a_balance_update_a_full_queue_dropped_is_sent_again_by_a_later_pass() {
                 | WalletEvent::TxDetected(_)
                 | WalletEvent::TxUpdated(_)
                 | WalletEvent::TxConfirmed(_)
+                | WalletEvent::TxRetracted(_)
                 | WalletEvent::SyncProgress(_) => None,
             })
             .collect();

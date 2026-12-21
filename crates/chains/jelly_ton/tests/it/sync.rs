@@ -20,7 +20,7 @@ fn usdt_balances(events: &FakeEventSink) -> Vec<u128> {
         .into_iter()
         .filter_map(|event| {
             if let WalletEvent::BalanceChanged(balance) = event
-                && balance.asset == AssetId::Token(TokenId::UsdtJetton)
+                && balance.asset == AssetId::Token(TokenId::UsdtJetton.into())
             {
                 Some(balance.balance.base_units())
             } else {
@@ -45,7 +45,7 @@ async fn an_account_without_history_syncs_its_balances_and_reads_no_history() {
     for token in [TokenId::EnaJetton, TokenId::UsdtJetton, TokenId::XautJetton] {
         assert!(
             drained.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(balance)
-                if balance.asset == AssetId::Token(token) && balance.balance.is_zero())),
+                if balance.asset == AssetId::Token(token.into()) && balance.balance.is_zero())),
             "an undeployed jetton wallet reads as zero"
         );
     }
@@ -82,7 +82,7 @@ async fn jetton_wallets_are_resolved_once_and_read_only_when_they_change() {
 async fn a_failed_jetton_lookup_holds_back_only_the_history_of_its_address() {
     let node = Node::new();
     let xaut = node.state.lock().jettons.remove(1);
-    assert_eq!(xaut.token, TokenId::XautJetton);
+    assert_eq!(xaut.token, TokenId::XautJetton.into());
     let adapter = node.adapter().await;
     let mut other = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
     other.id = 2;
@@ -113,6 +113,33 @@ async fn a_failed_jetton_lookup_holds_back_only_the_history_of_its_address() {
     let progress =
         adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
     assert!(progress.is_history_complete);
+}
+
+#[tokio::test]
+async fn each_pass_starts_one_address_further_on() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let mut other = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
+    other.id = 2;
+    adapter.set_watch_set(&[watched(), other]).await.unwrap();
+    for order in [[1, 2], [2, 1], [1, 2]] {
+        let events = FakeEventSink::new();
+        adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
+        let reached: Vec<i64> = events
+            .drain()
+            .into_iter()
+            .filter_map(|event| {
+                if let WalletEvent::BalanceChanged(update) = event
+                    && update.asset == AssetId::Native(ChainId::Ton)
+                {
+                    Some(update.address_id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(reached, order);
+    }
 }
 
 #[tokio::test]
@@ -192,7 +219,7 @@ async fn a_wallets_jetton_activity_is_read_from_both_histories() {
         adapter.sync(node.clock.deadline_in(Duration::from_secs(60)), &events).await.unwrap();
     assert!(progress.is_history_complete);
     let read = events.records();
-    let usdt = AssetId::Token(TokenId::UsdtJetton);
+    let usdt = AssetId::Token(TokenId::UsdtJetton.into());
     let gram: Vec<&TxRecord> =
         read.iter().filter(|record| record.asset == AssetId::Native(ChainId::Ton)).collect();
     assert_eq!(gram.len(), 1, "only the funding is a Gram record: {gram:?}");

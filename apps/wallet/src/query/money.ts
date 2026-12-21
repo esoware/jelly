@@ -3,10 +3,11 @@ import { useEffect, useRef } from "react"
 
 import type { AssetId, CandleInterval, ChainId, FiatCurrency } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
-import { assetKey, assetsForChain } from "@/lib/chain.ts"
+import { assetKey, customToken } from "@/lib/chain.ts"
 import { holdingsFor } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
 import { chainQueries } from "@/query/chain.ts"
+import { useVisibleAssets } from "@/query/token.ts"
 import { setPriceHistory, setPrices, useFiatCurrency } from "@/store.ts"
 
 const PRICE_CHART_REFRESH_MS = 300_000
@@ -48,6 +49,7 @@ export function useHoldings(): readonly Holdings[] {
 export function usePriceChartPrefetch(chain: ChainId): (interval: CandleInterval) => void {
     const client = useQueryClient()
     const currency = useFiatCurrency()
+    const assets = useVisibleAssets(chain)
     const queueRef = useRef<(() => Promise<unknown>)[]>([])
     const workerCountRef = useRef(0)
 
@@ -71,7 +73,8 @@ export function usePriceChartPrefetch(chain: ChainId): (interval: CandleInterval
     }
 
     return (interval) => {
-        queueRef.current = assetsForChain(chain).map(
+        const charted = assets.filter((asset) => customToken(asset) === null)
+        queueRef.current = charted.map(
             (asset) => () =>
                 client.query({
                     ...moneyQueries.priceChart(asset, interval, currency),

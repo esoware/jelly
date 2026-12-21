@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jelly_core::{Amount, Clock, Deadline, TokenId};
+use jelly_core::{Amount, Clock, Deadline, Token, TokenFacts};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 
@@ -28,7 +28,7 @@ pub(crate) struct TronClient {
     node: Arc<dyn TronNode>,
     /// Never refreshed. A stale share moves only the quoted burn, never the fee limit or the
     /// balance check.
-    contracts: Mutex<HashMap<TokenId, SmartContract>>,
+    contracts: Mutex<HashMap<Token, SmartContract>>,
 }
 
 impl TronClient {
@@ -59,7 +59,7 @@ impl TronClient {
     pub(crate) async fn token_balance(
         &self,
         owner: &address::Body,
-        token: TokenId,
+        token: Token,
     ) -> Result<Amount, TronError> {
         let request = Request::balance_of(owner, token.contract());
         let (answer, call) = self.constant_call(&request).await?;
@@ -69,10 +69,41 @@ impl TronClient {
             .ok_or_else(|| answer.unusable("return word"))
     }
 
+    /// The reads are sequential because the endpoint pacer admits only a small burst.
+    pub(crate) async fn token_facts(
+        &self,
+        contract: &address::Body,
+    ) -> Result<TokenFacts, TronError> {
+        // Price feeds answer `decimals` too, but only a token has balances.
+        let balance_of = Request::balance_of(contract, &contract.to_string());
+        self.token_view(&balance_of, abi::decode_balance).await?.ok_or(TronError::NotAToken)?;
+        let decimals = Request::token_view(contract, abi::DECIMALS_SIGNATURE);
+        let decimals =
+            self.token_view(&decimals, abi::decode_decimals).await?.ok_or(TronError::NotAToken)?;
+        let name = Request::token_view(contract, abi::NAME_SIGNATURE);
+        let name = self.token_view(&name, abi::decode_label).await?;
+        let symbol = Request::token_view(contract, abi::SYMBOL_SIGNATURE);
+        let symbol = self.token_view(&symbol, abi::decode_label).await?;
+        Ok(TokenFacts::new(decimals, name.as_deref(), symbol.as_deref()))
+    }
+
+    /// `None` when the chain answered that there is nothing to read, which is not a failed read.
+    async fn token_view<T>(
+        &self,
+        request: &Request,
+        decode: fn(&str) -> Option<T>,
+    ) -> Result<Option<T>, TronError> {
+        match self.constant_call(request).await {
+            Ok((_, call)) => Ok(call.first_word().and_then(decode)),
+            Err(TronError::CallFailed { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(crate) async fn measure_transfer(
         &self,
         owner: &address::Body,
-        token: TokenId,
+        token: Token,
         to: &address::Body,
         amount: Amount,
     ) -> Result<EnergyReading, TronError> {
@@ -96,7 +127,7 @@ impl TronClient {
     pub(crate) async fn origin_share(
         &self,
         caller: &address::Body,
-        token: TokenId,
+        token: Token,
     ) -> Result<OriginShare, TronError> {
         let contract = self.contract(token).await?;
         let percent = contract.origin_percent();
@@ -114,7 +145,7 @@ impl TronClient {
         })
     }
 
-    async fn contract(&self, token: TokenId) -> Result<SmartContract, TronError> {
+    async fn contract(&self, token: Token) -> Result<SmartContract, TronError> {
         let known = self.contracts.lock().get(&token).cloned();
         if let Some(contract) = known {
             return Ok(contract);

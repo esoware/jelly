@@ -1,0 +1,441 @@
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use jelly_core::{ChainId, ChainTable, TokenFacts, TokenLogo, clean_label};
+use jelly_net::{NetError, PublicLink};
+use parking_lot::Mutex;
+use tokio::sync::Semaphore;
+use tokio::task::spawn_blocking;
+
+use crate::error::{LogoError, SearchError};
+use crate::fetch::Fetch;
+use crate::logo::{self, MAX_IMAGE_BYTES};
+use crate::{dexscreener, gecko, relay, stonfi};
+
+const TARGET: &str = "jelly::tokens";
+
+const MAX_RESULTS: usize = 40;
+const MAX_TERM_CHARS: usize = 100;
+const LOGOS_AT_ONCE: usize = 6;
+const MAX_REMEMBERED_LINKS: usize = 2_000;
+
+/// The image hosts of the indexes themselves. A link to any other is dropped, or whoever made a
+/// token could learn who searched for it.
+const LOGO_HOSTS: [&str; 8] = [
+    "assets.coingecko.com",
+    "coin-images.coingecko.com",
+    "assets.geckoterminal.com",
+    "assets.relay.link",
+    "logo.moralis.io",
+    "asset.ston.fi",
+    "cdn.dexscreener.com",
+    "dd.dexscreener.com",
+];
+
+/// What an index says, unchecked.
+#[derive(Debug, Clone)]
+pub(crate) struct Candidate {
+    pub(crate) contract: String,
+    pub(crate) name: Option<String>,
+    pub(crate) symbol: Option<String>,
+    pub(crate) logo: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundToken {
+    /// The chain's one spelling.
+    pub contract: String,
+    pub name: String,
+    pub symbol: String,
+    pub has_logo: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listing {
+    /// `None` when `CoinGecko` didn't answer, which says nothing about the token.
+    pub is_on_coingecko: Option<bool>,
+    pub logo: Option<TokenLogo>,
+}
+
+type Links = HashMap<(ChainId, String), PublicLink>;
+
+#[derive(Debug)]
+pub struct TokenIndex {
+    fetch: Arc<dyn Fetch>,
+    table: &'static ChainTable,
+    /// Where each found token's logo is, so no link has to go out to the webview and back.
+    links: Mutex<Links>,
+    downloads: Semaphore,
+}
+
+impl TokenIndex {
+    pub fn new(fetch: Arc<dyn Fetch>, table: &'static ChainTable) -> Self {
+        Self { fetch, table, links: Mutex::default(), downloads: Semaphore::new(LOGOS_AT_ONCE) }
+    }
+
+    /// One index covers each chain, and a chain none covers finds nothing.
+    pub async fn search(&self, term: &str, chain: ChainId) -> Result<Vec<FoundToken>, SearchError> {
+        let term: String = term.trim().chars().take(MAX_TERM_CHARS).collect();
+        if term.is_empty() {
+            return Ok(Vec::new());
+        }
+        let term = term.as_str();
+        let is_contract = self.table.token_contract(chain, term).is_ok();
+        let candidates = if let Some(question) = relay::question(term, is_contract, chain) {
+            relay::read(chain, &self.fetch.ask(&question).await?)?
+        } else if let Some(question) = stonfi::question(term, chain) {
+            stonfi::read(&self.fetch.ask(&question).await?)?
+        } else if let Some(question) = dexscreener::question(term, chain) {
+            dexscreener::read(term, &self.fetch.ask(&question).await?)?
+        } else {
+            Vec::new()
+        };
+        Ok(self.rank(term, chain, candidates))
+    }
+
+    /// Closest labels first, then those with a logo, which few copies have, then the index's own
+    /// order.
+    fn rank(&self, term: &str, chain: ChainId, candidates: Vec<Candidate>) -> Vec<FoundToken> {
+        let mut seen = BTreeSet::new();
+        let mut ranked = Vec::new();
+        let mut links = self.links.lock();
+        if links.len() > MAX_REMEMBERED_LINKS {
+            links.clear();
+        }
+        for candidate in candidates {
+            let Some((found, link)) = self.admit(chain, candidate) else { continue };
+            if !seen.insert(found.contract.clone()) {
+                continue;
+            }
+            if let Some(link) = link {
+                links.insert((chain, found.contract.clone()), link);
+            }
+            ranked.push(((Reverse(closeness(term, &found)), !found.has_logo), found));
+        }
+        drop(links);
+        ranked.sort_by_key(|&(rank, _)| rank);
+        ranked.into_iter().map(|(_, found)| found).take(MAX_RESULTS).collect()
+    }
+
+    fn admit(
+        &self,
+        chain: ChainId,
+        candidate: Candidate,
+    ) -> Option<(FoundToken, Option<PublicLink>)> {
+        let Candidate { contract, name, symbol, logo } = candidate;
+        let contract = self.table.token_contract(chain, &contract).ok()?;
+        let symbol = clean_label(&symbol?, TokenFacts::MAX_SYMBOL_CHARS)?;
+        let name = name
+            .and_then(|name| clean_label(&name, TokenFacts::MAX_NAME_CHARS))
+            .unwrap_or_else(|| symbol.clone());
+        let link = logo.as_deref().and_then(index_link);
+        Some((FoundToken { contract, name, symbol, has_logo: link.is_some() }, link))
+    }
+
+    /// The logo of a token a search found. `None` when there's none that can be drawn.
+    pub async fn logo(&self, chain: ChainId, contract: &str) -> Option<TokenLogo> {
+        let link = self.links.lock().get(&(chain, contract.to_owned())).cloned()?;
+        self.download(&link).await.ok()
+    }
+
+    pub async fn listing(&self, chain: ChainId, contract: &str) -> Listing {
+        let answer = match gecko::question(chain, contract) {
+            None => None,
+            Some(question) => match self.fetch.ask(&question).await {
+                Ok(body) => gecko::read(&body).ok(),
+                // It has never seen the contract trade.
+                Err(NetError::Status { status: 404, .. }) => {
+                    Some(gecko::Entry { is_listed: false, logo: None })
+                }
+                Err(error) => {
+                    tracing::debug!(target: TARGET, %error, "a listing could not be checked");
+                    None
+                }
+            },
+        };
+        let is_on_coingecko = answer.as_ref().map(|entry| entry.is_listed);
+        let logo = match self.logo(chain, contract).await {
+            Some(logo) => Some(logo),
+            None => match answer.and_then(|entry| index_link(&entry.logo?)) {
+                Some(link) => self.download(&link).await.ok(),
+                None => None,
+            },
+        };
+        Listing { is_on_coingecko, logo }
+    }
+
+    /// For a link the user typed, which may name any public host.
+    pub async fn logo_at(&self, link: &str) -> Result<TokenLogo, LogoError> {
+        let link = PublicLink::parse(link).ok_or(LogoError::NotALink)?;
+        self.download(&link).await
+    }
+
+    async fn download(&self, link: &PublicLink) -> Result<TokenLogo, LogoError> {
+        let _slot = self.downloads.acquire().await.expect("the semaphore is never closed");
+        let bytes = self.fetch.image(link, MAX_IMAGE_BYTES).await.map_err(|error| {
+            tracing::debug!(target: TARGET, %error, "a logo could not be downloaded");
+            if matches!(error, NetError::TooLarge { .. }) {
+                LogoError::TooLarge
+            } else {
+                LogoError::NotDownloaded
+            }
+        })?;
+        spawn_blocking(move || logo::draw(&bytes)).await.map_err(|_| LogoError::Unreadable)?
+    }
+}
+
+fn index_link(link: &str) -> Option<PublicLink> {
+    PublicLink::parse(link).filter(|link| LOGO_HOSTS.contains(&link.host()))
+}
+
+fn closeness(term: &str, found: &FoundToken) -> u8 {
+    let term = term.to_lowercase();
+    let [symbol, name] = [&found.symbol, &found.name].map(|label| label.to_lowercase());
+    if symbol == term || found.contract.to_lowercase() == term {
+        3
+    } else if name == term {
+        2
+    } else {
+        u8::from(symbol.starts_with(&term) || name.starts_with(&term))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use jelly_core::test_util::endpoint;
+
+    use super::*;
+    use crate::fetch::Question;
+
+    const RELAY: &str = include_str!("../tests/fixtures/relay_search.json");
+    const STON: &str = include_str!("../tests/fixtures/ston_search.json");
+    const DEXSCREENER: &str = include_str!("../tests/fixtures/dexscreener_search.json");
+    const GECKO: &str = include_str!("../tests/fixtures/gecko_token.json");
+
+    const PEPE: &str = "0x6982508145454Ce325dDbE47a25d4ec3d2311933";
+
+    #[derive(Debug, Default)]
+    struct FakeFetch {
+        answers: HashMap<&'static str, &'static str>,
+        /// The status every other host answers with.
+        status: u16,
+        image: Vec<u8>,
+        asked: Mutex<Vec<Question>>,
+        links: Mutex<Vec<PublicLink>>,
+    }
+
+    #[async_trait]
+    impl Fetch for FakeFetch {
+        async fn ask(&self, question: &Question) -> Result<String, NetError> {
+            self.asked.lock().push(question.clone());
+            let refused = NetError::Status { endpoint: endpoint(), status: self.status };
+            self.answers.get(question.host()).map(|&body| body.to_owned()).ok_or(refused)
+        }
+
+        async fn image(&self, link: &PublicLink, max_bytes: usize) -> Result<Vec<u8>, NetError> {
+            assert_eq!(max_bytes, MAX_IMAGE_BYTES);
+            self.links.lock().push(link.clone());
+            Ok(self.image.clone())
+        }
+    }
+
+    fn index(
+        answers: &[(&'static str, &'static str)],
+        status: u16,
+    ) -> (TokenIndex, Arc<FakeFetch>) {
+        let fetch = Arc::new(FakeFetch {
+            answers: answers.iter().copied().collect(),
+            status,
+            image: logo::sample(),
+            ..FakeFetch::default()
+        });
+        (TokenIndex::new(Arc::<FakeFetch>::clone(&fetch), jelly_chains::chains()), fetch)
+    }
+
+    fn answering() -> (TokenIndex, Arc<FakeFetch>) {
+        index(
+            &[
+                ("api.relay.link", RELAY),
+                ("api.ston.fi", STON),
+                ("api.dexscreener.com", DEXSCREENER),
+                ("api.geckoterminal.com", GECKO),
+            ],
+            500,
+        )
+    }
+
+    fn contracts(found: &[FoundToken]) -> Vec<&str> {
+        found.iter().map(|token| token.contract.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_search_asks_only_the_index_that_covers_the_chain() {
+        for (chain, hosts) in [
+            (ChainId::Ethereum, &["api.relay.link"][..]),
+            (ChainId::Solana, &["api.relay.link"]),
+            (ChainId::Ton, &["api.ston.fi"]),
+            (ChainId::Tron, &["api.dexscreener.com"]),
+            (ChainId::Bitcoin, &[]),
+        ] {
+            let (index, fetch) = answering();
+            index.search("pepe", chain).await.unwrap();
+            let asked: Vec<&str> = fetch.asked.lock().iter().map(Question::host).collect();
+            assert_eq!(asked, hosts, "{chain:?}");
+        }
+        let (index, fetch) = answering();
+        assert!(index.search("  ", ChainId::Ethereum).await.unwrap().is_empty());
+        assert!(fetch.asked.lock().is_empty());
+    }
+
+    #[test]
+    fn every_chain_with_tokens_has_an_index() {
+        for entry in jelly_chains::chains().entries() {
+            let spec = entry.spec();
+            let is_covered = relay::question("a", false, spec.chain).is_some()
+                || stonfi::question("a", spec.chain).is_some()
+                || dexscreener::question("a", spec.chain).is_some();
+            assert_eq!(is_covered, spec.has_tokens, "{:?}", spec.chain);
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_is_asked_for_a_contract_by_address_and_for_anything_else_by_term() {
+        for (term, field) in [("pepe", "term"), ("0x6982", "term"), (PEPE, "address")] {
+            let (index, fetch) = answering();
+            index.search(term, ChainId::Ethereum).await.unwrap();
+            let body: serde_json::Value =
+                serde_json::from_str(fetch.asked.lock()[0].body().unwrap()).unwrap();
+            assert_eq!(body[field], term);
+            let other = if field == "term" { "address" } else { "term" };
+            assert_eq!(body.get(other), None, "{term}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_found_contract_is_spelled_as_the_chain_spells_it() {
+        let (index, _) = answering();
+        let found = index.search("pepe", ChainId::Ethereum).await.unwrap();
+        assert_eq!(contracts(&found), [PEPE]);
+        let first = &found[0];
+        assert_eq!((first.name.as_str(), first.symbol.as_str()), ("Pepe", "PEPE"));
+        assert!(first.has_logo);
+    }
+
+    #[tokio::test]
+    async fn a_tron_pair_counts_once_for_the_token_it_trades_and_never_for_one_it_quotes() {
+        let (index, _) = answering();
+        let found = index.search("sun", ChainId::Tron).await.unwrap();
+        assert_eq!(
+            contracts(&found),
+            ["TSSMHYeV2uE9qYH95DqyoCuNCzEL1NvU3S", "TAzpJHxxgJd8f5AKjzndEndH3S9pzNUM5W"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_closest_label_comes_first_and_then_a_token_with_a_logo() {
+        let relay = r#"[
+            {"chainId":1,"address":"0x0000000000000000000000000000000000000001","symbol":"NOTE",
+             "name":"Note","metadata":{"logoURI":"https://coin-images.coingecko.com/a.png"}},
+            {"chainId":1,"address":"0x0000000000000000000000000000000000000002","symbol":"NOT",
+             "name":"Notcoin"},
+            {"chainId":1,"address":"0x0000000000000000000000000000000000000003","symbol":"NOT",
+             "name":"Notcoin","metadata":{"logoURI":"https://coin-images.coingecko.com/b.png"}}]"#;
+        let (index, _) = index(&[("api.relay.link", relay)], 500);
+        let found = index.search("not", ChainId::Ethereum).await.unwrap();
+        let last_digits: Vec<&str> =
+            contracts(&found).into_iter().map(|contract| &contract[41..]).collect();
+        assert_eq!(last_digits, ["3", "2", "1"]);
+    }
+
+    #[tokio::test]
+    async fn the_native_coin_another_chain_and_a_token_without_a_ticker_are_not_results() {
+        let relay = r#"[
+            {"chainId":1,"address":"0x0000000000000000000000000000000000000000","symbol":"ETH",
+             "name":"Ether"},
+            {"chainId":1,"address":"0x6982508145454ce325ddbe47a25d4ec3d2311933","symbol":"\u200b",
+             "name":"Hidden"},
+            {"chainId":8453,"address":"0x6982508145454ce325ddbe47a25d4ec3d2311933","symbol":"X",
+             "name":"Elsewhere"}]"#;
+        let (index, _) = index(&[("api.relay.link", relay)], 500);
+        let found = index.search("eth", ChainId::Ethereum).await.unwrap();
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[tokio::test]
+    async fn a_result_without_details_does_not_cost_the_others() {
+        let relay = r#"[{"chainId":1,"address":"0x6982508145454ce325ddbe47a25d4ec3d2311933",
+            "symbol":"PEPE","name":"Pepe","metadata":null}]"#;
+        let ston = r#"{"asset_list":[
+            {"kind":"Jetton","meta":null,
+             "contract_address":"EQCvxJy4eG8hyHBFsZ7eePxrRsUQSFE_jpptRAYBmcG_DOGS"},
+            {"kind":"Jetton","meta":{"symbol":"PEPE"},
+             "contract_address":"EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT"}]}"#;
+        let pairs = r#"{"pairs":[{"chainId":"tron","info":null,"baseToken":{
+            "address":"TXL6rJbvmjD46zeN1JssfgxvSo99qC8MRT","symbol":"PEPE","name":"Pepe"}}]}"#;
+        let answers =
+            [("api.relay.link", relay), ("api.ston.fi", ston), ("api.dexscreener.com", pairs)];
+        let (index, _) = index(&answers, 500);
+        for chain in [ChainId::Ethereum, ChainId::Ton, ChainId::Tron] {
+            assert_eq!(index.search("pepe", chain).await.unwrap().len(), 1, "{chain:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_index_that_is_silent_or_garbled_fails_the_search_without_its_answer() {
+        let (silent, _) = index(&[], 500);
+        silent.search("pepe", ChainId::Ethereum).await.unwrap_err();
+        let (garbled, _) = index(&[("api.relay.link", "<html>secret</html>")], 500);
+        let error = garbled.search("pepe", ChainId::Base).await.unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("secret"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_logo_is_fetched_only_from_an_index_and_only_for_a_token_it_found() {
+        let (index, fetch) = answering();
+        assert_eq!(index.logo(ChainId::Ethereum, PEPE).await, None, "nothing was searched yet");
+        index.search("pepe", ChainId::Ethereum).await.unwrap();
+        assert!(index.logo(ChainId::Ethereum, PEPE).await.is_some());
+        assert_eq!(fetch.links.lock()[0].host(), "coin-images.coingecko.com");
+
+        for foreign in ["https://issuer.example/logo.png", "http://assets.coingecko.com/a.png", ""]
+        {
+            assert_eq!(index_link(foreign), None, "{foreign}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_is_a_yes_a_no_or_unknown() {
+        let (listed, _) = answering();
+        let listing = listed.listing(ChainId::Ethereum, PEPE).await;
+        assert_eq!(listing.is_on_coingecko, Some(true));
+        assert!(listing.logo.is_some(), "its logo stands in for one no search found");
+
+        let (unseen, _) = index(&[], 404);
+        assert_eq!(
+            unseen.listing(ChainId::Ethereum, PEPE).await,
+            Listing { is_on_coingecko: Some(false), logo: None }
+        );
+        let (limited, _) = index(&[], 429);
+        assert_eq!(limited.listing(ChainId::Ethereum, PEPE).await, Listing::default());
+        let unlisted =
+            r#"{"data":{"attributes":{"coingecko_coin_id":null,"image_url":"missing.png"}}}"#;
+        let (unlisted, _) = index(&[("api.geckoterminal.com", unlisted)], 500);
+        assert_eq!(
+            unlisted.listing(ChainId::Ton, PEPE).await,
+            Listing { is_on_coingecko: Some(false), logo: None }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_the_user_typed_may_name_any_public_host() {
+        let (index, fetch) = answering();
+        index.logo_at("https://issuer.example/logo.png").await.unwrap();
+        assert_eq!(fetch.links.lock()[0].host(), "issuer.example");
+        for refused in ["logo.png", "http://issuer.example/logo.png", "https://127.0.0.1/logo.png"]
+        {
+            assert_eq!(index.logo_at(refused).await, Err(LogoError::NotALink), "{refused}");
+        }
+    }
+}

@@ -1,4 +1,6 @@
-use jelly_core::{Amount, CursorBytes, TokenId};
+use std::mem;
+
+use jelly_core::{Amount, CursorBytes, CustomToken, Token};
 use serde::{Deserialize, Serialize};
 use tonlib_core::types::TonAddress;
 
@@ -45,6 +47,10 @@ impl Walk {
         }
     }
 
+    const fn has_begun(&self) -> bool {
+        self.head_lt > 0
+    }
+
     pub(crate) const fn is_at(&self, head_lt: u64) -> bool {
         self.next.is_none() && self.latest_lt >= head_lt
     }
@@ -53,7 +59,7 @@ impl Walk {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct JettonCursor {
-    pub(crate) token: TokenId,
+    pub(crate) token: Token,
     wallet: String,
     is_confirmed: bool,
     balance: Amount,
@@ -62,10 +68,10 @@ pub(crate) struct JettonCursor {
 }
 
 impl JettonCursor {
-    pub(crate) fn named(token: TokenId, wallet: &TonAddress) -> Self {
+    fn at(token: Token, wallet: String) -> Self {
         Self {
             token,
-            wallet: wallet.to_hex(),
+            wallet,
             is_confirmed: false,
             balance: Amount::ZERO,
             balance_lt: 0,
@@ -143,6 +149,29 @@ impl Cursor {
         CursorBytes::new(serde_json::to_vec(self).expect("a cursor serializes"))
     }
 
+    /// Drops the tokens the user removed.
+    pub(crate) fn keep(&mut self, custom: &[CustomToken]) {
+        self.jettons.retain(|jetton| match jetton.token {
+            Token::Listed(_) => true,
+            Token::Custom(token) => custom.contains(&token),
+        });
+    }
+
+    /// Reads the whole history again when it was begun without this jetton.
+    ///
+    /// The wallet walk recognizes a jetton transfer only by its jetton wallet, and a bounce
+    /// rewrites the send another walk reported, so every walk starts over together.
+    pub(crate) fn learn(&mut self, token: Token, wallet: &TonAddress) {
+        if self.wallet.has_begun() {
+            self.wallet = Walk::default();
+            self.returns = Returns::default();
+            for jetton in &mut self.jettons {
+                *jetton = JettonCursor::at(jetton.token, mem::take(&mut jetton.wallet));
+            }
+        }
+        self.jettons.push(JettonCursor::at(token, wallet.to_hex()));
+    }
+
     pub(crate) fn jetton_wallets(&self) -> Result<Vec<JettonWallet>, TonError> {
         self.jettons.iter().map(JettonCursor::jetton_wallet).collect()
     }
@@ -157,6 +186,7 @@ impl Cursor {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::{ChainId, TokenId};
     use serde_json::{Value, json};
 
     use super::*;
@@ -170,6 +200,33 @@ mod tests {
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
         wire.as_object_mut().unwrap().remove("version");
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
+    }
+
+    #[test]
+    fn a_jetton_learned_later_starts_every_walk_over_and_a_removed_one_does_not() {
+        let token = |byte: u8| {
+            let master = TonAddress::new(0, [byte; 32].into()).to_base64_url();
+            CustomToken::new(ChainId::Ton, &master, 9).unwrap()
+        };
+        let [first, second] = [token(1), token(2)];
+        let wallet = TonAddress::new(0, [9; 32].into());
+        let mut cursor = Cursor::default();
+        cursor.learn(TokenId::UsdtJetton.into(), &wallet);
+        cursor.learn(first.into(), &wallet);
+        cursor.jettons[1].confirm(Amount::from_base_units(7), 900);
+        cursor.wallet = Walk { latest_lt: 900, head_lt: 900, ..Walk::default() };
+
+        cursor.keep(&[first, second]);
+        assert!(cursor.wallet.is_at(900), "one no lookup has found yet costs nothing");
+        assert!(cursor.jettons[1].is_confirmed_at(900));
+
+        cursor.keep(&[second]);
+        assert!(cursor.wallet.is_at(900), "removing one loses nothing already read");
+        assert_eq!(cursor.jettons.len(), 1);
+
+        cursor.learn(second.into(), &wallet);
+        assert!(!cursor.wallet.is_at(900));
+        assert_eq!(cursor.jettons[0].address().unwrap(), wallet, "the lookup is kept");
     }
 
     #[test]

@@ -1,25 +1,38 @@
 use alloy::primitives::Address;
-use jelly_core::{AssetId, ChainId, TokenId};
+use jelly_core::{AssetId, ChainId, CustomToken, Token, TokenId};
 
 use crate::error::EvmError;
 use crate::params::EvmParams;
 
-/// Symbol and decimals come from the compiled-in registry, never the chain, because a
-/// contract controls what it reports.
+/// Decimals come from the registry or from when the user added the token, never from a later
+/// read, because a contract controls what it reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TokenMeta {
-    id: TokenId,
+    token: Token,
     address: Address,
 }
 
 impl TokenMeta {
-    fn of(id: TokenId) -> Self {
+    fn listed(id: TokenId) -> Self {
         let address = id.contract().parse().expect("a unit test pins every registry address");
-        Self { id, address }
+        Self { token: id.into(), address }
     }
 
-    pub(crate) const fn id(self) -> TokenId {
-        self.id
+    /// `None` for a contract no address codec could have spelled.
+    fn custom(token: CustomToken) -> Option<Self> {
+        Some(Self { token: token.into(), address: token.contract().parse().ok()? })
+    }
+
+    pub(crate) const fn asset(self) -> AssetId {
+        AssetId::Token(self.token)
+    }
+
+    pub(crate) const fn decimals(self) -> u8 {
+        self.token.decimals()
+    }
+
+    const fn is_custom(self) -> bool {
+        matches!(self.token, Token::Custom(_))
     }
 
     pub(crate) const fn address(self) -> Address {
@@ -40,11 +53,10 @@ pub(crate) struct TokenTable {
 }
 
 impl TokenTable {
-    pub(crate) fn for_params(params: &EvmParams) -> Self {
-        Self {
-            chain: params.chain,
-            tokens: params.tokens.iter().copied().map(TokenMeta::of).collect(),
-        }
+    pub(crate) fn new(params: &EvmParams, custom: &[CustomToken]) -> Self {
+        let listed = params.tokens.iter().copied().map(TokenMeta::listed);
+        let custom = custom.iter().copied().filter_map(TokenMeta::custom);
+        Self { chain: params.chain, tokens: listed.chain(custom).collect() }
     }
 
     pub(crate) fn all(&self) -> &[TokenMeta] {
@@ -53,6 +65,18 @@ impl TokenTable {
 
     pub(crate) fn contracts(&self) -> Vec<Address> {
         self.tokens.iter().map(|token| token.address).collect()
+    }
+
+    /// Sorted, as a cursor stores them.
+    pub(crate) fn custom_contracts(&self) -> Vec<Address> {
+        let mut contracts: Vec<Address> = self
+            .tokens
+            .iter()
+            .filter(|token| token.is_custom())
+            .map(|token| token.address)
+            .collect();
+        contracts.sort_unstable();
+        contracts
     }
 
     pub(crate) fn at(&self, address: Address) -> Option<TokenMeta> {
@@ -64,11 +88,11 @@ impl TokenTable {
         match asset {
             AssetId::Native(chain) if chain == self.chain => Ok(None),
             AssetId::Native(_) => Err(foreign()),
-            AssetId::Token(id) => self
+            AssetId::Token(wanted) => self
                 .tokens
                 .iter()
                 .copied()
-                .find(|token| token.id == id)
+                .find(|known| known.token == wanted)
                 .map(Some)
                 .ok_or_else(foreign),
         }
@@ -89,14 +113,11 @@ mod tests {
             "the checksummed spelling"
         );
         for params in NETWORKS {
-            let table = TokenTable::for_params(&params);
+            let table = TokenTable::new(&params, &[]);
             for &token in table.all() {
-                assert_eq!(token.address().to_string(), token.id().contract());
+                assert_eq!(token.address().to_string(), token.token.contract());
                 assert_eq!(table.at(token.address()), Some(token));
-                assert_eq!(
-                    table.of_asset(AssetId::Token(token.id())).expect("present"),
-                    Some(token)
-                );
+                assert_eq!(table.of_asset(token.asset()).expect("present"), Some(token));
             }
             assert_eq!(table.contracts().len(), params.tokens.len());
             assert!(table.at(MULTICALL3).is_none());
@@ -116,17 +137,39 @@ mod tests {
 
     #[test]
     fn an_asset_from_another_network_is_named_rather_than_looked_up() {
-        let table = TokenTable::for_params(&ETHEREUM);
+        let table = TokenTable::new(&ETHEREUM, &[]);
         assert_eq!(table.of_asset(AssetId::Native(ChainId::Ethereum)).expect("native"), None);
-        assert!(table.of_asset(AssetId::Token(TokenId::UsdtErc20)).expect("token").is_some());
+        assert!(
+            table.of_asset(AssetId::Token(TokenId::UsdtErc20.into())).expect("token").is_some()
+        );
         assert!(matches!(
             table.of_asset(AssetId::Native(ChainId::Bsc)),
             Err(EvmError::ForeignAsset { .. })
         ));
         assert!(matches!(
-            table.of_asset(AssetId::Token(TokenId::UsdtBep20)),
+            table.of_asset(AssetId::Token(TokenId::UsdtBep20.into())),
             Err(EvmError::ForeignAsset { chain: ChainId::Ethereum, .. })
         ));
+    }
+
+    #[test]
+    fn a_token_the_user_added_joins_the_table_at_the_decimals_it_was_added_with() {
+        let contract = "0x4d224452801ACEd8B2F0aebE155379bb5D594381";
+        let added = CustomToken::new(ChainId::Ethereum, contract, 18).unwrap();
+        let table = TokenTable::new(&ETHEREUM, &[added]);
+        let token = table.at(contract.parse().unwrap()).expect("the token is in the table");
+        assert_eq!(token.asset(), AssetId::Token(added.into()));
+        assert_eq!(table.all().last(), Some(&token), "after every listed token");
+        assert_eq!(table.custom_contracts(), [token.address()]);
+
+        let rescaled = CustomToken::new(ChainId::Ethereum, contract, 6).unwrap();
+        assert!(
+            matches!(
+                table.of_asset(AssetId::Token(rescaled.into())),
+                Err(EvmError::ForeignAsset { .. })
+            ),
+            "a request at another scale would send a different amount"
+        );
     }
 
     #[test]
@@ -192,15 +235,15 @@ mod tests {
             (TokenId::XautAvalanche, "0x2775d5105276781B4b85bA6eA6a6653bEeD1dd32", 6),
         ];
         for params in NETWORKS {
-            let table = TokenTable::for_params(&params);
+            let table = TokenTable::new(&params, &[]);
             for &token in table.all() {
                 let row = expected
                     .iter()
-                    .find(|(id, _, _)| *id == token.id())
+                    .find(|(id, _, _)| token.token == Token::from(*id))
                     .expect("every shipped token has a pinned row");
                 assert_eq!(token.address().to_string(), row.1, "the checksummed spelling");
-                assert_eq!(token.id().decimals(), row.2);
-                assert_eq!(token.id().chain(), params.chain);
+                assert_eq!(token.decimals(), row.2);
+                assert_eq!(token.asset().chain(), params.chain);
             }
         }
         assert_eq!(

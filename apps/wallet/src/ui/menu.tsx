@@ -1,11 +1,15 @@
 import { Menu as BaseMenu } from "@base-ui/react/menu"
-import { createContext, use } from "react"
+import { createContext, use, useRef } from "react"
 import type { ComponentProps, ReactNode } from "react"
 
 import { appendClassName } from "@/lib/class-name.ts"
+import { Button } from "@/ui/button.tsx"
 import { frost } from "@/ui/frost.ts"
+import { Icon } from "@/ui/icon.tsx"
+import { Input, InputButton } from "@/ui/input.tsx"
 import {
     ItemDetails,
+    POPUP_CLASSES,
     POPUP_ITEM_CLASSES,
     POPUP_ITEM_LABEL_CLASSES,
     POPUP_ITEM_TONE_CLASSES,
@@ -45,11 +49,11 @@ export function MenuPopup({
                 <BaseMenu.Popup
                     ref={frost}
                     className={appendClassName(
-                        `${POPUP_LIST_CLASSES} ${shouldMatchAnchor ? "w-(--anchor-width)" : ""}`,
+                        `${POPUP_CLASSES} ${shouldMatchAnchor ? "w-(--anchor-width)" : ""}`,
                         className,
                     )}
                 >
-                    {children}
+                    <div className={POPUP_LIST_CLASSES}>{children}</div>
                 </BaseMenu.Popup>
             </BaseMenu.Positioner>
         </BaseMenu.Portal>
@@ -74,14 +78,26 @@ export function MenuGroup({ label, children }: MenuGroupProps) {
 
 interface MenuItemProps {
     tone?: keyof typeof POPUP_ITEM_TONE_CLASSES | undefined
+    shouldStayOpen?: boolean | undefined
+    className?: string | undefined
     onClick: () => void
     children: ReactNode
 }
 
-export function MenuItem({ tone = "default", onClick, children }: MenuItemProps) {
+export function MenuItem({
+    tone = "default",
+    shouldStayOpen = false,
+    className,
+    onClick,
+    children,
+}: MenuItemProps) {
     return (
         <BaseMenu.Item
-            className={`${POPUP_ITEM_CLASSES} ${POPUP_ITEM_TONE_CLASSES[tone]}`}
+            closeOnClick={!shouldStayOpen}
+            className={appendClassName(
+                `${POPUP_ITEM_CLASSES} ${POPUP_ITEM_TONE_CLASSES[tone]}`,
+                className,
+            )}
             onClick={onClick}
         >
             {children}
@@ -145,5 +161,170 @@ export function MenuRadioItem<T extends string>({
             <span className={POPUP_ITEM_LABEL_CLASSES}>{children}</span>
             <ItemDetails description={description} badges={badges} />
         </BaseMenu.RadioItem>
+    )
+}
+
+interface MenuPanelProps {
+    label: ReactNode
+    query: string
+    onQueryChange: (query: string) => void
+    onBack?: (() => void) | undefined
+    onClosed: () => void
+    children: ReactNode
+}
+
+export function MenuPanel({
+    label,
+    query,
+    onQueryChange,
+    onBack,
+    onClosed,
+    children,
+}: MenuPanelProps) {
+    const isPinnedRef = useRef(false)
+
+    function pin(): void {
+        isPinnedRef.current = true
+    }
+
+    return (
+        <BaseMenu.FilterProvider
+            filter={null}
+            value={query}
+            onValueChange={(next) => {
+                onQueryChange(next)
+            }}
+        >
+            <BaseMenu.SubmenuRoot
+                onOpenChange={(isOpen, details) => {
+                    if (isOpen) {
+                        isPinnedRef.current = false
+                        return
+                    }
+                    const isDrift =
+                        details.reason === "trigger-hover" || details.reason === "sibling-open"
+                    if (isDrift && isPinnedRef.current) {
+                        details.cancel()
+                    } else if (details.reason === "escape-key" && onBack !== undefined) {
+                        details.cancel()
+                        onBack()
+                    }
+                }}
+                onOpenChangeComplete={(isOpen) => {
+                    if (!isOpen) {
+                        onClosed()
+                    }
+                }}
+            >
+                <BaseMenu.SubmenuTrigger
+                    className={`${POPUP_ITEM_CLASSES} ${POPUP_ITEM_TONE_CLASSES.default} data-popup-open:bg-hover`}
+                    onClick={pin}
+                >
+                    <span className={POPUP_ITEM_LABEL_CLASSES}>{label}</span>
+                    <Icon name="disclosure" />
+                </BaseMenu.SubmenuTrigger>
+                <BaseMenu.Portal>
+                    <BaseMenu.Positioner
+                        className="outline-none"
+                        sideOffset={POPUP_SIDE_OFFSET_PX * 2}
+                    >
+                        <BaseMenu.Popup
+                            ref={frost}
+                            className="flex h-[min(--spacing(120),var(--available-height))] w-100 origin-(--transform-origin) motion-pop flex-col overflow-hidden rounded-lg overlay-sm outline-none app-region-no-drag"
+                            onPointerEnter={pin}
+                            onFocus={pin}
+                        >
+                            {children}
+                        </BaseMenu.Popup>
+                    </BaseMenu.Positioner>
+                </BaseMenu.Portal>
+            </BaseMenu.SubmenuRoot>
+        </BaseMenu.FilterProvider>
+    )
+}
+
+function takeFocus(node: HTMLElement | null): void {
+    node?.focus({ preventScroll: true })
+}
+
+interface MenuPanelSearchProps {
+    placeholder: string
+    query: string
+    shouldTakeFocus: boolean
+    onClear: () => void
+}
+
+export function MenuPanelSearch({
+    placeholder,
+    query,
+    shouldTakeFocus,
+    onClear,
+}: MenuPanelSearchProps) {
+    return (
+        <div className="shrink-0 p-2">
+            <Input
+                render={<BaseMenu.Input ref={shouldTakeFocus ? takeFocus : null} />}
+                placeholder={placeholder}
+                icon={<Icon name="search" />}
+                attachment={
+                    query === "" ? null : (
+                        <InputButton onClick={onClear}>
+                            <Icon name="close" />
+                        </InputButton>
+                    )
+                }
+            />
+        </div>
+    )
+}
+
+interface MenuPanelListProps {
+    children: ReactNode
+}
+
+export function MenuPanelList({ children }: MenuPanelListProps) {
+    return (
+        <BaseMenu.List className="min-h-0 flex-1 scroll-y-1 pb-1 outline-none">
+            {children}
+        </BaseMenu.List>
+    )
+}
+
+interface MenuPanelPageProps {
+    title: ReactNode
+    footer?: ReactNode | undefined
+    onBack: () => void
+    onSubmit?: (() => void) | undefined
+    children: ReactNode
+}
+
+export function MenuPanelPage({ title, footer, onBack, onSubmit, children }: MenuPanelPageProps) {
+    return (
+        <form
+            ref={takeFocus}
+            tabIndex={-1}
+            className="flex min-h-0 flex-1 flex-col outline-none"
+            onSubmit={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                onSubmit?.()
+            }}
+            onKeyDown={(e) => {
+                if (e.key !== "Escape") {
+                    e.stopPropagation()
+                }
+            }}
+        >
+            <div className="flex min-h-12 shrink-0 items-center gap-2 px-2">
+                <Button variant="ghost" size="icon-sm" onClick={onBack}>
+                    <Icon name="back" />
+                </Button>
+                {title}
+            </div>
+            <div className="min-h-0 flex-1 scroll-y-3 space-y-3 py-1">{children}</div>
+            {footer === undefined || footer === null ? null : (
+                <div className="flex shrink-0 items-center justify-end gap-2 p-3">{footer}</div>
+            )}
+        </form>
     )
 }

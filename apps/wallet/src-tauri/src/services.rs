@@ -14,6 +14,7 @@ use jelly_net::{
     Endpoint, EndpointRegistry, EndpointStatus, NetError, Network, PlaintextPolicy, ProbeReport,
 };
 use jelly_prices::{PriceFeedConfig, Prices};
+use jelly_tokens::TokenIndex;
 use jelly_vault::MasterKeyStore;
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
@@ -54,6 +55,7 @@ pub struct Services {
     /// after a newer one.
     endpoint_reload: AsyncMutex<()>,
     prices: Prices,
+    token_index: TokenIndex,
     rebuilt: Option<DatabaseRebuilt>,
     tasks: TaskTracker,
     cancel: CancellationToken,
@@ -134,9 +136,11 @@ impl Services {
             &config.prices,
             settings.fiat_currency,
             settings.is_price_feed_enabled,
+            engine.shown_tokens(),
             Arc::<Network>::clone(&network),
             clock,
         );
+        let token_index = TokenIndex::new(Arc::<Network>::clone(&network), jelly_chains::chains());
 
         let services = Arc::new(Self {
             engine: Mutex::new(Some(engine)),
@@ -144,6 +148,7 @@ impl Services {
             proxy_write: AsyncMutex::new(()),
             endpoint_reload: AsyncMutex::new(()),
             prices,
+            token_index,
             rebuilt,
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
@@ -169,6 +174,10 @@ impl Services {
 
     pub const fn prices(&self) -> &Prices {
         &self.prices
+    }
+
+    pub(crate) const fn token_index(&self) -> &TokenIndex {
+        &self.token_index
     }
 
     pub(crate) async fn set_price_feed_enabled(&self, is_enabled: bool) -> Result<(), IpcError> {

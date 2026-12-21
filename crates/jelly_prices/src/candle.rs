@@ -212,14 +212,14 @@ mod tests {
     #[test]
     fn every_price_is_read_without_floats_from_either_exact_pair_name_only() {
         let request = CandleRequest::asset(Ticker::of(Coin::Btc), CandleInterval::Hour);
-        let row = (OPEN_HOUR_UNIX_SECS, ["81847.1", "81990.4", "81648.4", "81936.400000009"]);
+        let row = (OPEN_HOUR_UNIX_SECS, ["81847.1", "81990.4", "81648.4", "81936.4000000000009"]);
         for pair in ["XXBTZUSD", "XBTUSD"] {
             let candles = request.decode(&ohlc_body(pair, &[row]), NOW_UNIX_SECS).unwrap();
             assert_eq!(
                 candles,
                 [candle(OPEN_HOUR_UNIX_SECS, ["81847.1", "81990.4", "81648.4", "81936.4"])]
             );
-            assert_eq!(candles[0].close.to_string(), "8193640000000");
+            assert_eq!(candles[0].close.to_string(), "81936400000000000");
         }
         for pair in ["XBTUSDT", "XETHZUSD"] {
             assert!(matches!(
@@ -305,8 +305,10 @@ mod tests {
             dollars.convert(price("0.5")),
             Some(candle(OPEN_HOUR_UNIX_SECS, ["50", "60", "45", "55"]))
         );
-        let tiny =
-            candle(OPEN_HOUR_UNIX_SECS, ["0.00000001", "0.00000002", "0.00000001", "0.00000002"]);
+        let tiny = candle(
+            OPEN_HOUR_UNIX_SECS,
+            ["0.000000000001", "0.000000000002", "0.000000000001", "0.000000000002"],
+        );
         assert_eq!(tiny.convert(price("0.5")), None);
     }
 
@@ -318,10 +320,10 @@ mod tests {
             encoded,
             json!({
                 "openUnixSecs": OPEN_HOUR_UNIX_SECS,
-                "open": "100000000",
-                "high": "200000000",
-                "low": "50000000",
-                "close": "150000000",
+                "open": "1000000000000",
+                "high": "2000000000000",
+                "low": "500000000000",
+                "close": "1500000000000",
             })
         );
     }

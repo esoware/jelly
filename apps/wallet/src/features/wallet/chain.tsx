@@ -17,25 +17,35 @@ import type { ChartRange } from "@/features/wallet/price-scale.ts"
 import { PricePanel } from "@/features/wallet/price.tsx"
 import { ReceiveDialog } from "@/features/wallet/receive.tsx"
 import { SendDialog } from "@/features/wallet/send.tsx"
+import { TokenMenu } from "@/features/wallet/token-menu.tsx"
 import type { AssetId } from "@/ipc/bindings.gen.ts"
 import { formatAmount } from "@/lib/amount.ts"
-import { assetName, assetSymbol, assetsForChain, chainName, shownAsset } from "@/lib/chain.ts"
+import {
+    assetName,
+    assetSymbol,
+    chainMeta,
+    chainName,
+    customToken,
+    shownAsset,
+} from "@/lib/chain.ts"
 import { positionOf } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
 import { useHoldings, usePriceChartPrefetch } from "@/query/money.ts"
 import { settingQueries } from "@/query/setting.ts"
+import { useVisibleAssets } from "@/query/token.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 import { Button } from "@/ui/button.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { FiatAmount } from "@/widgets/amounts.tsx"
 import { AssetMenu } from "@/widgets/asset-menu.tsx"
-import { AssetLogo, ChainLogo, assetBrand } from "@/widgets/logos.tsx"
+import { AssetLogo, ChainLogo, assetColors } from "@/widgets/logos.tsx"
 
 const LONG_FIGURE_CHARS = 11
 
 interface BalancePanelProps {
     holdings: Holdings
     asset: AssetId
+    assets: readonly AssetId[]
     onAssetChange: (asset: AssetId) => void
     onAssetMenuOpenChange: (isOpen: boolean) => void
     onSend: () => void
@@ -45,17 +55,18 @@ interface BalancePanelProps {
 function BalancePanel({
     holdings,
     asset,
+    assets,
     onAssetChange,
     onAssetMenuOpenChange,
     onSend,
     onReceive,
 }: BalancePanelProps) {
-    const assets = assetsForChain(holdings.chain)
+    const { chain } = holdings
     const position = positionOf(holdings, asset)
     const text = formatAmount(position.amount, position.decimals)
 
     return (
-        <HeroPanel style={accentStyle(assetBrand(asset).color)} className="transition-colors">
+        <HeroPanel style={accentStyle(assetColors(asset).color)} className="transition-colors">
             <HeroPanelTop>
                 <HeroLogo chain={holdings.chain}>
                     <AssetLogo asset={asset} className="size-8" />
@@ -68,13 +79,14 @@ function BalancePanel({
                         <span className="truncate">{chainName(holdings.chain)}</span>
                     </span>
                 </div>
-                {assets.length > 1 ? (
+                {chainMeta(chain).hasTokens ? (
                     <AssetMenu
                         assets={assets}
                         asset={asset}
                         onAssetChange={onAssetChange}
                         onOpenChange={onAssetMenuOpenChange}
                         amountFor={(option) => positionOf(holdings, option).amount}
+                        manage={<TokenMenu chain={chain} />}
                         trigger={
                             <Button variant="ghost" size="icon-sm">
                                 <Icon name="switch" />
@@ -120,13 +132,17 @@ export function ChainView() {
     const [range, setRange] = useState<ChartRange>("1d")
     const prefetchCharts = usePriceChartPrefetch(chain)
     const saveShownAsset = useSetShownAsset()
+    const assets = useVisibleAssets(chain)
 
     if (holdings === undefined) {
         return null
     }
 
-    const asset = shownAsset(chain, settings.data.shownTokens)
-    const isChartShown = settings.data.isPriceFeedEnabled && settings.data.isPriceChartEnabled
+    const asset = shownAsset(chain, settings.data.shownTokens, assets)
+    const isChartShown =
+        settings.data.isPriceFeedEnabled &&
+        settings.data.isPriceChartEnabled &&
+        customToken(asset) === null
 
     function handleAssetMenuOpenChange(isMenuOpen: boolean): void {
         if (isMenuOpen && isChartShown) {
@@ -150,6 +166,7 @@ export function ChainView() {
                 <BalancePanel
                     holdings={holdings}
                     asset={asset}
+                    assets={assets}
                     onAssetChange={(next) => {
                         saveShownAsset.mutate(next)
                     }}

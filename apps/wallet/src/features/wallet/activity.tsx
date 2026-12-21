@@ -9,7 +9,7 @@ import {
     useTxFiat,
 } from "@/features/wallet/tx-detail.tsx"
 import type { AddressRecord, ChainId, TxDirection, TxEntry, TxQuery } from "@/ipc/bindings.gen.ts"
-import { assetChain, assetFromKey, assetKey, assetSymbol, assetsForChain } from "@/lib/chain.ts"
+import { assetChain, assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
 import { HISTORICAL_PRICE_NOTICE } from "@/lib/fiat.ts"
 import { formatClock, truncateMiddle } from "@/lib/format.ts"
 import {
@@ -23,6 +23,7 @@ import {
 } from "@/lib/tx.ts"
 import { addressQueries } from "@/query/address.ts"
 import { chainQueries } from "@/query/chain.ts"
+import { useVisibleAssets } from "@/query/token.ts"
 import { txPageQuery, txQueries } from "@/query/tx.ts"
 import { Button } from "@/ui/button.tsx"
 import { useDialogPayload } from "@/ui/dialog.tsx"
@@ -138,7 +139,7 @@ interface FilterMenuProps {
 }
 
 function FilterMenu({ chain, addresses, filter, onFilterChange }: FilterMenuProps) {
-    const assetChoices = assetsForChain(chain).map((asset) => ({
+    const assetChoices = useVisibleAssets(chain).map((asset) => ({
         value: assetKey(asset),
         label: assetSymbol(asset),
     }))

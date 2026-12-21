@@ -40,6 +40,7 @@ fn balances(events: &[WalletEvent]) -> Vec<Amount> {
             WalletEvent::TxDetected(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxConfirmed(_)
+            | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => None,
         })
         .collect()

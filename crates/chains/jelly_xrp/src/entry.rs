@@ -38,6 +38,8 @@ pub const SPEC: ChainSpec = ChainSpec {
     has_destination_tags: true,
     has_comments: false,
     has_subaddresses: false,
+    // An account can hold an issued currency only after a transaction that locks up reserve.
+    has_tokens: false,
     needs_account_key: false,
 };
 

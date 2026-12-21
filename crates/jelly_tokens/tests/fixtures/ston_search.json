@@ -1,0 +1,77 @@
+{
+    "asset_list": [
+        {
+            "contract_address": "EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT",
+            "kind": "Jetton",
+            "meta": {
+                "symbol": "NOT",
+                "display_name": "Notcoin",
+                "image_url": "https://asset.ston.fi/img/EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT/c0dcf1d0e16604a22040bed2a5ec97765479fdba99538fa0bb5c243bb6220c5e",
+                "decimals": 9
+            },
+            "popularity_index": 9.66445493,
+            "tags": [
+                "default_symbol",
+                "asset:popular",
+                "asset:liquidity:high",
+                "asset:default_symbol",
+                "high_liquidity"
+            ],
+            "dex_price_usd": "0.0002751237017783628"
+        },
+        {
+            "contract_address": "EQAWpz2_G0NKxlG2VvgFbgZGPt8Y1qe0cGj-4Yw5BfmYR5iF",
+            "kind": "Jetton",
+            "meta": {
+                "symbol": "MEM",
+                "display_name": "Not Meme",
+                "image_url": "https://asset.ston.fi/img/EQAWpz2_G0NKxlG2VvgFbgZGPt8Y1qe0cGj-4Yw5BfmYR5iF/503bf9e57a5c9f3eb469d76111efd90746ab647408360613828a27206007a43e",
+                "decimals": 9
+            },
+            "popularity_index": 5.281269502,
+            "tags": [
+                "asset:default_symbol",
+                "asset:liquidity:high",
+                "default_symbol",
+                "high_liquidity"
+            ],
+            "dex_price_usd": "0.00004043864482343878"
+        },
+        {
+            "contract_address": "EQC6KPc3IH2m1CY7Z3Uonqj7azE-R_RQEimEQ-OHVECu7Npe",
+            "kind": "Jetton",
+            "meta": {
+                "symbol": "$NOTINU",
+                "display_name": "NOTCOIN INU",
+                "image_url": "https://asset.ston.fi/img/EQC6KPc3IH2m1CY7Z3Uonqj7azE-R_RQEimEQ-OHVECu7Npe/6e80b9a35f9a71be4e824f8e811ca7466f48a0612f3bf7eeb645a5ad4233a309",
+                "decimals": 9
+            },
+            "popularity_index": 3.955796454,
+            "tags": [
+                "default_symbol",
+                "low_liquidity",
+                "asset:default_symbol",
+                "asset:liquidity:low"
+            ],
+            "dex_price_usd": "0.000000064504886640165271"
+        },
+        {
+            "contract_address": "EQCV5dXNrWVU1z7VidEKvXL5iB_PXs2zm9LLe9bPgSklde0z",
+            "kind": "Jetton",
+            "meta": {
+                "symbol": "NOTAI",
+                "display_name": "NOTAI",
+                "image_url": "https://asset.ston.fi/img/EQCV5dXNrWVU1z7VidEKvXL5iB_PXs2zm9LLe9bPgSklde0z/81bcbb5f71ce8bb7b9055dea2ccb37207d48e4d231464a96dc143972246327c5",
+                "decimals": 9
+            },
+            "popularity_index": 3.471846139,
+            "tags": [
+                "asset:liquidity:low",
+                "low_liquidity",
+                "default_symbol",
+                "asset:default_symbol"
+            ],
+            "dex_price_usd": "0.00000085454923419411667"
+        }
+    ]
+}

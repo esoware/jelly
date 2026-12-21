@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Duration;
 
 use jelly_core::{
@@ -70,7 +71,7 @@ async fn a_sighting_without_a_rent_keeps_the_one_stored() {
     let address = common::address(&harness.store, wallet.id, ChainId::Solana, "owner").await;
     let sighting = |rent: Option<u128>| {
         let mut builder = TxRecord::builder(
-            AssetId::Token(TokenId::UsdtSpl),
+            AssetId::Token(TokenId::UsdtSpl.into()),
             address.id,
             TxId::new(ChainId::Solana, "opening"),
             TxDirection::Outgoing,
@@ -345,6 +346,15 @@ async fn a_transaction_drops_only_the_placeholder_it_names() {
     }
 }
 
+/// The third version changed only rows, so undoing the fourth leaves the second's schema.
+fn rewind_to_v2(directory: &Path) {
+    let connection = Connection::open(common::db_path(directory)).expect("the file opens");
+    connection
+        .execute_batch("DROP TABLE custom_tokens; DROP TABLE hidden_assets;")
+        .expect("the fourth version's tables drop");
+    connection.pragma_update(None, "user_version", 2).expect("the version is stamped");
+}
+
 #[tokio::test]
 async fn an_upgrade_drops_the_placeholders_stored_beside_their_transactions() {
     let harness = common::harness().await;
@@ -374,9 +384,7 @@ async fn an_upgrade_drops_the_placeholders_stored_beside_their_transactions() {
         .unwrap();
 
     let closed = harness.close().await;
-    let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
-    connection.pragma_update(None, "user_version", 2).unwrap();
-    drop(connection);
+    rewind_to_v2(&closed.directory);
     let reopened = closed.open().await;
     let mut kept = txids(&reopened.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows);
     kept.sort();
@@ -430,9 +438,7 @@ async fn an_upgrade_leaves_a_bitcoin_family_fee_on_one_row_and_clears_the_zcash_
     write(&harness.store, rows).await.unwrap();
 
     let closed = harness.close().await;
-    let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
-    connection.pragma_update(None, "user_version", 2).unwrap();
-    drop(connection);
+    rewind_to_v2(&closed.directory);
     let reopened = closed.open().await;
     let rows = reopened.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
     let mut fees: Vec<(&str, i64, Option<u128>)> = rows
@@ -499,7 +505,7 @@ async fn a_call_to_a_token_contract_is_dropped_beside_the_token_row_that_paid_it
     let elsewhere =
         common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xelsewhere").await;
     let eth = AssetId::Native(ChainId::Ethereum);
-    let usdt = AssetId::Token(TokenId::UsdtErc20);
+    let usdt = AssetId::Token(TokenId::UsdtErc20.into());
     let row = |address_id: i64, asset: AssetId, txid: &str, amount: u128, fee: Option<u128>| {
         let counterparty = match asset {
             AssetId::Native(_) => TokenId::UsdtErc20.contract(),
@@ -614,7 +620,7 @@ async fn a_record_whose_asset_is_on_another_chain_is_refused() {
     let wallet = common::wallet(&harness.store, "chains").await;
     let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qchains").await;
     let foreign = TxRecord::builder(
-        AssetId::Token(TokenId::UsdtErc20),
+        AssetId::Token(TokenId::UsdtErc20.into()),
         address.id,
         TxId::new(ChainId::Ethereum, "foreign"),
         TxDirection::Incoming,
@@ -634,7 +640,7 @@ async fn filters_narrow_by_chain_asset_address_txid_and_direction() {
     let eth = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xfilters").await;
 
     let token = TxRecord::builder(
-        AssetId::Token(TokenId::UsdtErc20),
+        AssetId::Token(TokenId::UsdtErc20.into()),
         eth.id,
         TxId::new(ChainId::Ethereum, "token"),
         TxDirection::Outgoing,
@@ -669,7 +675,8 @@ async fn filters_narrow_by_chain_asset_address_txid_and_direction() {
     let by_chain = TxFilter { chain: Some(ChainId::Bitcoin), ..base.clone() };
     assert_eq!(harness.store.list_txs(by_chain).await.unwrap().rows.len(), 2);
 
-    let by_asset = TxFilter { asset: Some(AssetId::Token(TokenId::UsdtErc20)), ..base.clone() };
+    let by_asset =
+        TxFilter { asset: Some(AssetId::Token(TokenId::UsdtErc20.into())), ..base.clone() };
     assert_eq!(txids(&harness.store.list_txs(by_asset).await.unwrap().rows), vec!["token"]);
 
     let by_address = TxFilter { address_id: Some(eth.id), ..base.clone() };

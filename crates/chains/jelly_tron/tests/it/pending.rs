@@ -38,6 +38,7 @@ async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
         sender(),
         Arc::<ControlledCursorStore>::clone(&cursors),
         Arc::new(FakeClock::default()),
+        &[],
     );
     let watched = [watched(1, OWNER)];
     adapter.set_watch_set(&watched).await.unwrap();
@@ -231,6 +232,7 @@ async fn a_send_survives_a_restart_because_it_was_written_before_the_bytes_left(
         Arc::<FakeNode>::clone(&fake),
         Arc::<MemoryCursorStore>::clone(&harness.cursors),
         Arc::new(FakeClock::default()),
+        &[],
     );
     restarted.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
     assert_eq!(restarted.in_flight(), 1, "the send is picked up again");
@@ -289,6 +291,7 @@ async fn unwritable(
         Arc::<FakeNode>::clone(fake),
         Arc::<RefusingCursorStore>::clone(&store),
         Arc::<FakeClock>::clone(&clock),
+        &[],
     );
     adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
     (adapter, store, clock)
@@ -368,6 +371,7 @@ async fn unreadable_stored_sends_block_every_build_broadcast_and_pass() {
             Arc::<FakeNode>::clone(&fake),
             Arc::<MemoryCursorStore>::clone(&cursors),
             Arc::<FakeClock>::clone(&original.clock),
+            &[],
         );
         fake.forget_calls();
         assert!(restarted.set_watch_set(&[watched(1, OWNER)]).await.is_err());

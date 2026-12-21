@@ -1,0 +1,344 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use jelly_core::{
+    AssetId, ChainId, Coin, CoreError, CustomToken, Token, TokenFacts, TokenId, TokenLogo,
+    clean_label,
+};
+use jelly_store::{TokenLabel, TokenRow};
+use serde::Serialize;
+use tokio::sync::watch;
+
+use crate::WalletEngine;
+use crate::chains::enabled_chains;
+use crate::session::Session;
+
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletTokens {
+    pub custom: Vec<TokenRecord>,
+    /// Listed and custom alike.
+    pub hidden: Vec<Token>,
+}
+
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenRecord {
+    pub token: CustomToken,
+    pub name: String,
+    pub symbol: String,
+    pub logo: Option<LogoRecord>,
+}
+
+impl From<TokenRow> for TokenRecord {
+    fn from(row: TokenRow) -> Self {
+        let TokenRow { token, label: TokenLabel { name, symbol, logo } } = row;
+        Self { token, name, symbol, logo: logo.as_ref().map(LogoRecord::from) }
+    }
+}
+
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogoRecord {
+    /// A `data:` URL, so the webview loads nothing from the network.
+    pub image: String,
+    pub color: String,
+}
+
+impl From<&TokenLogo> for LogoRecord {
+    fn from(logo: &TokenLogo) -> Self {
+        let image = format!("data:image/webp;base64,{}", BASE64.encode(&logo.webp));
+        Self { image, color: logo.color.clone() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IndexLabels<'a> {
+    pub name: Option<&'a str>,
+    pub symbol: Option<&'a str>,
+}
+
+/// What the chain answers about a contract, before it is added.
+#[cfg_attr(feature = "ipc", derive(specta::Type))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenInspection {
+    pub token: CustomToken,
+    pub name: Option<String>,
+    pub symbol: Option<String>,
+    /// The coin Jelly ships that this contract is named like, though it is not one of that coin's.
+    pub resembles: Option<Coin>,
+}
+
+impl WalletEngine {
+    pub async fn list_tokens(&self) -> Result<WalletTokens, CoreError> {
+        let session = self.require_session().await?;
+        let rows = self.inner.store.list_tokens(session.wallet_id()).await?;
+        let custom: Vec<TokenRecord> = rows.into_iter().map(TokenRecord::from).collect();
+        // One the user removed is hidden too, but there's nothing left to show.
+        let hidden = self
+            .inner
+            .store
+            .hidden_assets(session.wallet_id())
+            .await?
+            .into_iter()
+            .filter_map(|asset| match asset {
+                AssetId::Token(Token::Custom(token)) => {
+                    custom.iter().any(|record| record.token == token).then_some(token.into())
+                }
+                AssetId::Token(listed @ Token::Listed(_)) => Some(listed),
+                AssetId::Native(_) => None,
+            })
+            .collect();
+        Ok(WalletTokens { custom, hidden })
+    }
+
+    /// `labels` stand in for those the chain leaves out, so the caller shows only ones checked here.
+    pub async fn inspect_token(
+        &self,
+        chain: ChainId,
+        contract: &str,
+        labels: IndexLabels<'_>,
+    ) -> Result<TokenInspection, CoreError> {
+        self.require_session().await?;
+        let contract = self.inner.table.token_contract(chain, contract)?;
+        let (token, facts) = self.read_token(chain, &contract).await?;
+        let suggested = TokenFacts::new(facts.decimals, labels.name, labels.symbol);
+        let name = facts.name.or(suggested.name);
+        let symbol = facts.symbol.or(suggested.symbol);
+        let resembles = if listed_at(chain, &contract).is_some() {
+            None
+        } else {
+            [&symbol, &name].into_iter().flatten().find_map(|label| twin(label))
+        };
+        Ok(TokenInspection { token, name, symbol, resembles })
+    }
+
+    /// Asks the chain again, so the scale every amount is read at never comes from the caller.
+    pub async fn add_token(
+        &self,
+        token: CustomToken,
+        name: &str,
+        symbol: &str,
+        logo: Option<TokenLogo>,
+    ) -> Result<(), CoreError> {
+        let session = self.require_session().await?;
+        let label = token_label(name, symbol, logo)?;
+        let chain = token.chain();
+        let contract = self.inner.table.token_contract(chain, token.contract())?;
+        if listed_at(chain, &contract).is_some() {
+            return Err(CoreError::AlreadyExists { entity: "token" });
+        }
+        let (read, _) = self.read_token(chain, &contract).await?;
+        if read != token {
+            return Err(CoreError::invalid_input(
+                "decimals",
+                "This token has changed since you looked it up. Look it up again.",
+            ));
+        }
+        self.inner.store.insert_token(session.wallet_id(), TokenRow { token, label }).await?;
+        self.rebuild_adapters().await
+    }
+
+    pub async fn update_token(
+        &self,
+        token: CustomToken,
+        name: &str,
+        symbol: &str,
+        logo: Option<TokenLogo>,
+    ) -> Result<(), CoreError> {
+        let session = self.require_session().await?;
+        let label = token_label(name, symbol, logo)?;
+        Ok(self.inner.store.update_token(session.wallet_id(), token, label).await?)
+    }
+
+    /// Keeps the history and balances read so far, so adding the token again brings them back.
+    pub async fn remove_token(&self, token: CustomToken) -> Result<(), CoreError> {
+        let session = self.require_session().await?;
+        self.inner.store.delete_token(session.wallet_id(), token).await?;
+        self.rebuild_adapters().await
+    }
+
+    pub async fn set_token_hidden(&self, token: Token, is_hidden: bool) -> Result<(), CoreError> {
+        let session = self.require_session().await?;
+        let asset = AssetId::Token(token);
+        self.inner.store.set_asset_hidden(session.wallet_id(), asset, is_hidden).await?;
+        self.show_tokens(&session).await
+    }
+
+    pub(crate) async fn show_tokens(&self, session: &Arc<Session>) -> Result<(), CoreError> {
+        let wallet_id = session.wallet_id();
+        let _latest = self.inner.chains.showing.lock().await;
+        let tokens: Vec<CustomToken> = self
+            .inner
+            .store
+            .list_tokens(wallet_id)
+            .await?
+            .into_iter()
+            .map(|row| row.token)
+            .collect();
+        let hidden = self.inner.store.hidden_assets(wallet_id).await?;
+        let chains = enabled_chains(&self.inner.store.list_chain_states(wallet_id).await?);
+        self.inner.session.while_current(session, || {
+            self.inner.chains.show_tokens(shown(&tokens, &hidden, &chains));
+        })
+    }
+
+    /// The custom tokens on screen. Empty while locked.
+    pub fn shown_tokens(&self) -> watch::Receiver<BTreeSet<CustomToken>> {
+        self.inner.chains.shown_tokens()
+    }
+
+    async fn read_token(
+        &self,
+        chain: ChainId,
+        contract: &str,
+    ) -> Result<(CustomToken, TokenFacts), CoreError> {
+        let adapter = self.adapter(chain)?;
+        let reader = adapter
+            .token_reader()
+            .ok_or(CoreError::Unsupported("this chain has no tokens to read"))?;
+        let facts = reader.token_facts(contract).await?;
+        let token = CustomToken::new(chain, contract, facts.decimals).ok_or_else(|| {
+            CoreError::invalid_input(
+                "contract",
+                "This token has more decimals than Jelly supports.",
+            )
+        })?;
+        Ok((token, facts))
+    }
+}
+
+fn shown(
+    tokens: &[CustomToken],
+    hidden: &BTreeSet<AssetId>,
+    chains: &[ChainId],
+) -> BTreeSet<CustomToken> {
+    tokens
+        .iter()
+        .copied()
+        .filter(|token| chains.contains(&token.chain()))
+        .filter(|token| !hidden.contains(&AssetId::Token((*token).into())))
+        .collect()
+}
+
+fn listed_at(chain: ChainId, contract: &str) -> Option<TokenId> {
+    TokenId::ALL.into_iter().find(|token| token.chain() == chain && token.contract() == contract)
+}
+
+fn token_label(name: &str, symbol: &str, logo: Option<TokenLogo>) -> Result<TokenLabel, CoreError> {
+    let name = clean_label(name, TokenFacts::MAX_NAME_CHARS)
+        .ok_or_else(|| CoreError::invalid_input("name", "Enter a name for this token."))?;
+    let symbol = clean_label(symbol, TokenFacts::MAX_SYMBOL_CHARS)
+        .ok_or_else(|| CoreError::invalid_input("symbol", "Enter a ticker for this token."))?;
+    Ok(TokenLabel { name, symbol, logo })
+}
+
+fn twin(label: &str) -> Option<Coin> {
+    let label = skeleton(label);
+    if label.is_empty() {
+        return None;
+    }
+    Coin::ALL
+        .into_iter()
+        .find(|coin| skeleton(coin.symbol()) == label || skeleton(coin.display_name()) == label)
+}
+
+/// Two labels a reader could take for each other come out the same.
+fn skeleton(label: &str) -> String {
+    label
+        .chars()
+        .map(latin_twin)
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The Latin letter `c` is drawn like, among the alphabets and signs that tickers borrow from.
+const fn latin_twin(c: char) -> char {
+    match c {
+        // Fullwidth forms sit at a fixed distance from ASCII.
+        '\u{ff01}'..='\u{ff5e}' => ascii_of_fullwidth(c),
+        '\u{410}' | '\u{430}' | '\u{391}' | '\u{3b1}' => 'a',
+        '\u{412}' | '\u{392}' => 'b',
+        '\u{421}' | '\u{441}' | '\u{3f9}' | '\u{3f2}' => 'c',
+        '\u{415}' | '\u{435}' | '\u{395}' => 'e',
+        '\u{41d}' | '\u{4bb}' | '\u{397}' => 'h',
+        '\u{406}' | '\u{456}' | '\u{399}' | '\u{3b9}' => 'i',
+        '\u{408}' | '\u{458}' => 'j',
+        '\u{41a}' | '\u{43a}' | '\u{39a}' | '\u{3ba}' => 'k',
+        '\u{41c}' | '\u{39c}' => 'm',
+        '\u{39d}' => 'n',
+        '\u{41e}' | '\u{43e}' | '\u{39f}' | '\u{3bf}' => 'o',
+        '\u{420}' | '\u{440}' | '\u{3a1}' | '\u{3c1}' => 'p',
+        '$' | '\u{405}' | '\u{455}' => 's',
+        '\u{422}' | '\u{442}' | '\u{3a4}' | '\u{3c4}' | '\u{20ae}' => 't',
+        '\u{3c5}' => 'u',
+        '\u{425}' | '\u{445}' | '\u{3a7}' | '\u{3c7}' => 'x',
+        '\u{423}' | '\u{443}' | '\u{3a5}' => 'y',
+        '\u{396}' => 'z',
+        other => other,
+    }
+}
+
+const fn ascii_of_fullwidth(c: char) -> char {
+    match char::from_u32(c as u32 - 0xfee0) {
+        Some(ascii) => ascii,
+        None => c,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_label_drawn_like_a_shipped_coin_is_named_after_it() {
+        for lookalike in [
+            "USDT",
+            "usdt",
+            "U S D T",
+            "USD\u{20ae}",
+            "\u{405}OL",
+            "US\u{414}T",
+            "Tether USD",
+            "US\u{200b}DT",
+            "\u{ff35}\u{ff33}\u{ff24}\u{ff34}",
+            "$OL",
+        ] {
+            let expected = match lookalike {
+                "\u{405}OL" | "$OL" => Some(Coin::Sol),
+                // Cyrillic De looks like no Latin letter.
+                "US\u{414}T" => None,
+                _ => Some(Coin::Usdt),
+            };
+            assert_eq!(twin(lookalike), expected, "{lookalike:?}");
+        }
+        for distinct in ["APE", "USDT0", "stETH", "", "\u{1f438}"] {
+            assert_eq!(twin(distinct), None, "{distinct:?}");
+        }
+    }
+
+    #[test]
+    fn a_label_is_cleaned_and_never_empty() {
+        let label = token_label(" Ape\u{202e}Coin ", "APE\n", None).unwrap();
+        assert_eq!((label.name.as_str(), label.symbol.as_str()), ("ApeCoin", "APE"));
+        for (name, symbol, message) in [
+            (" ", "APE", "Enter a name for this token."),
+            ("ApeCoin", "\u{200b}", "Enter a ticker for this token."),
+        ] {
+            assert_eq!(token_label(name, symbol, None).unwrap_err().to_string(), message);
+        }
+    }
+
+    #[test]
+    fn a_logo_reaches_the_webview_inline() {
+        let logo = TokenLogo { webp: vec![1, 2, 3], color: String::from("#0054fa") };
+        assert_eq!(LogoRecord::from(&logo).image, "data:image/webp;base64,AQID");
+    }
+}

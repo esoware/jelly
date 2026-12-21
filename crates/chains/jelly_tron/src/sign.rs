@@ -6,16 +6,18 @@ use crate::config::CHAIN;
 use crate::error::TronError;
 use crate::payload::{Facts, TronPayload};
 use crate::raw;
+use crate::token::TokenTable;
 
 pub(crate) fn sign(
     unsigned: &UnsignedTx,
     key: &KeyMaterial,
+    tokens: &TokenTable,
 ) -> Result<(Facts, SignedTx), TronError> {
     if key.kind() != KeyKind::Secp256k1 {
         return Err(TronError::WrongKeyKind { got: key.kind() });
     }
     let payload = TronPayload::decode(&unsigned.payload)?;
-    let facts = payload.facts()?;
+    let facts = payload.facts(tokens)?;
     matches_preview(unsigned, &facts)?;
 
     let signer = Secp256k1Key::try_from(key)?;
@@ -71,7 +73,7 @@ mod tests {
         )
         .expect("a transfer builds");
         let payload = TronPayload::new(raw_data);
-        let facts = payload.facts().expect("it reads back");
+        let facts = payload.facts(&TokenTable::new(&[])).expect("it reads back");
         let preview = TxPreview {
             chain: ChainId::Tron,
             asset: facts.asset,
@@ -91,8 +93,10 @@ mod tests {
     fn signing_is_deterministic_and_the_id_is_the_digest_that_was_signed() {
         let tx = unsigned(OWNER, RECIPIENT, 1_000_000);
         let payload = TronPayload::decode(&tx.payload).expect("a payload");
-        let (facts, first) = sign(&tx, &material(OWNER_KEY)).expect("a signature");
-        let (_, second) = sign(&tx, &material(OWNER_KEY)).expect("a signature");
+        let (facts, first) =
+            sign(&tx, &material(OWNER_KEY), &TokenTable::new(&[])).expect("a signature");
+        let (_, second) =
+            sign(&tx, &material(OWNER_KEY), &TokenTable::new(&[])).expect("a signature");
         assert_eq!(
             first.raw.as_bytes(),
             second.raw.as_bytes(),
@@ -100,7 +104,11 @@ mod tests {
         );
         assert_eq!(first.txid.value(), payload.txid_hex());
         assert_eq!(first.chain(), ChainId::Tron);
-        assert_eq!(facts, payload.facts().expect("it reads back"), "the facts of the signed bytes");
+        assert_eq!(
+            facts,
+            payload.facts(&TokenTable::new(&[])).expect("it reads back"),
+            "the facts of the signed bytes"
+        );
         let wire = hex::encode(first.raw.as_bytes());
         assert!(wire.contains(&hex::encode(payload.raw_data())), "raw_data travels verbatim");
     }
@@ -108,7 +116,8 @@ mod tests {
     #[test]
     fn the_recovery_id_is_raw_rather_than_ethereums_offset_v() {
         let tx = unsigned(OWNER, RECIPIENT, 1);
-        let (_, signed) = sign(&tx, &material(OWNER_KEY)).expect("a signature");
+        let (_, signed) =
+            sign(&tx, &material(OWNER_KEY), &TokenTable::new(&[])).expect("a signature");
         let (_, [.., recovery_id]) =
             raw::signed_parts(signed.raw.as_bytes()).expect("one signature");
         assert!(recovery_id <= 3, "a raw recovery id");
@@ -117,7 +126,8 @@ mod tests {
     #[test]
     fn a_key_that_does_not_hold_the_owner_address_is_refused() {
         let tx = unsigned(RECIPIENT, OWNER, 1_000_000);
-        let error = sign(&tx, &material(OWNER_KEY)).expect_err("the signer must hold the owner");
+        let error = sign(&tx, &material(OWNER_KEY), &TokenTable::new(&[]))
+            .expect_err("the signer must hold the owner");
         assert!(matches!(error, TronError::KeyNotOwner), "{error:?}");
     }
 
@@ -126,18 +136,18 @@ mod tests {
         let tx = unsigned(OWNER, RECIPIENT, 1);
         let ed25519 = key_material(KeyKind::Ed25519Seed, 7);
         assert!(matches!(
-            sign(&tx, &ed25519),
+            sign(&tx, &ed25519, &TokenTable::new(&[])),
             Err(TronError::WrongKeyKind { got: KeyKind::Ed25519Seed })
         ));
 
         let zero = key_material(KeyKind::Secp256k1, 0);
         assert!(
-            matches!(sign(&tx, &zero), Err(TronError::Signing(_))),
+            matches!(sign(&tx, &zero, &TokenTable::new(&[])), Err(TronError::Signing(_))),
             "zero is not a valid secret key"
         );
         let short = key_material_of(KeyKind::Secp256k1, vec![1u8; 31]);
         assert!(
-            matches!(sign(&tx, &short), Err(TronError::Signing(_))),
+            matches!(sign(&tx, &short, &TokenTable::new(&[])), Err(TronError::Signing(_))),
             "a secret key is thirty-two bytes"
         );
     }
@@ -146,20 +156,21 @@ mod tests {
     fn nothing_may_be_signed_that_the_preview_does_not_state() {
         let mut tx = unsigned(OWNER, RECIPIENT, 1_000_000);
         tx.preview.amount = Amount::from_base_units(2_000_000);
-        let error = sign(&tx, &material(OWNER_KEY)).expect_err("only what was previewed");
+        let error = sign(&tx, &material(OWNER_KEY), &TokenTable::new(&[]))
+            .expect_err("only what was previewed");
         assert!(matches!(error, TronError::PreviewMismatch), "{error:?}");
 
         let mut wrong_asset = unsigned(OWNER, RECIPIENT, 1_000_000);
-        wrong_asset.preview.asset = AssetId::Token(TokenId::UsdtTrc20);
+        wrong_asset.preview.asset = AssetId::Token(TokenId::UsdtTrc20.into());
         assert!(matches!(
-            sign(&wrong_asset, &material(OWNER_KEY)),
+            sign(&wrong_asset, &material(OWNER_KEY), &TokenTable::new(&[])),
             Err(TronError::PreviewMismatch)
         ));
 
         let mut foreign = unsigned(OWNER, RECIPIENT, 1_000_000);
         foreign.preview.chain = ChainId::Ethereum;
         assert!(matches!(
-            sign(&foreign, &material(OWNER_KEY)),
+            sign(&foreign, &material(OWNER_KEY), &TokenTable::new(&[])),
             Err(TronError::ForeignChain { chain: ChainId::Ethereum })
         ));
     }
@@ -171,7 +182,7 @@ mod tests {
         tx.payload = TxPayload::from_bytes(raw_data);
         // A zero key fails as `Signing` if read before the payload.
         let unusable = key_material(KeyKind::Secp256k1, 0);
-        let error = sign(&tx, &unusable).expect_err("an unframed payload");
+        let error = sign(&tx, &unusable, &TokenTable::new(&[])).expect_err("an unframed payload");
         assert!(matches!(error, TronError::Payload { .. }), "{error:?}");
     }
 }

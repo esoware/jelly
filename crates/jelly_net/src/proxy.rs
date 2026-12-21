@@ -68,6 +68,19 @@ fn named_url(proxy: &ProxySetting) -> Result<Option<Url>, NetError> {
     Ok(Some(parsed))
 }
 
+/// Whether this machine connects to `url` itself, and so looks its host up.
+pub(crate) fn is_direct(proxy: Option<&ProxySetting>, url: &Url) -> Result<bool, NetError> {
+    match proxy {
+        None => Ok(true),
+        Some(ProxySetting::System) => {
+            let destination =
+                url.as_str().parse().map_err(|source| NetError::config(UNMATCHABLE, source))?;
+            Ok(Matcher::from_system().intercept(&destination).is_none())
+        }
+        Some(ProxySetting::Socks5h { .. } | ProxySetting::Http { .. }) => Ok(false),
+    }
+}
+
 pub(crate) async fn route_socket(
     proxy: Option<&ProxySetting>,
     endpoint: &Endpoint,

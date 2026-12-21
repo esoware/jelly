@@ -266,6 +266,7 @@ async fn a_restart_reads_every_address_once() {
         Arc::<FakeNode>::clone(&fake),
         Arc::<MemoryCursorStore>::clone(&harness.cursors),
         Arc::<FakeClock>::clone(&harness.clock),
+        &[],
     );
     restarted.set_watch_set(&[watched(4, TRX_OWNER)]).await.unwrap();
 
@@ -415,6 +416,7 @@ async fn rows_the_engine_dropped_with_their_cursor_are_reported_again() {
         Arc::<FakeNode>::clone(&fake),
         Arc::<ControlledCursorStore>::clone(&cursors),
         Arc::<FakeClock>::clone(&clock),
+        &[],
     );
     adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await.unwrap();
     let sink = FakeEventSink::new();

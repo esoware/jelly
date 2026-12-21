@@ -7,6 +7,7 @@ import { frost } from "@/ui/frost.ts"
 import { Icon } from "@/ui/icon.tsx"
 import {
     ItemDetails,
+    POPUP_CLASSES,
     POPUP_ITEM_CLASSES,
     POPUP_ITEM_LABEL_CLASSES,
     POPUP_ITEM_TONE_CLASSES,
@@ -104,9 +105,9 @@ export function SelectPopup({ shouldMatchAnchor = false, children }: SelectPopup
             >
                 <BaseSelect.Popup
                     ref={frost}
-                    className={`${POPUP_LIST_CLASSES} ${shouldMatchAnchor ? "w-(--anchor-width)" : ""}`}
+                    className={`${POPUP_CLASSES} ${shouldMatchAnchor ? "w-(--anchor-width)" : ""}`}
                 >
-                    <BaseSelect.List>{children}</BaseSelect.List>
+                    <BaseSelect.List className={POPUP_LIST_CLASSES}>{children}</BaseSelect.List>
                 </BaseSelect.Popup>
             </BaseSelect.Positioner>
         </BaseSelect.Portal>

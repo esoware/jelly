@@ -19,8 +19,12 @@ pub async fn build(
     let pool = network.primary_pool(&SPEC, connector(network))?;
     let node = PooledNode::new(pool, key).map_err(ChainError::from)?;
 
-    let adapter =
-        TronAdapter::new(Arc::new(node), Arc::clone(&request.cursors), Arc::clone(network.clock()));
+    let adapter = TronAdapter::new(
+        Arc::new(node),
+        Arc::clone(&request.cursors),
+        Arc::clone(network.clock()),
+        &request.custom_tokens(SPEC.chain),
+    );
     Ok(Arc::new(adapter))
 }
 

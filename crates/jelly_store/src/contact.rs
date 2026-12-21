@@ -92,7 +92,7 @@ impl Reader<'_> {
         contact_id: i64,
     ) -> Result<ContactRow, StoreError> {
         sql::optional(self.connection, GET, params![wallet_id, contact_id], map)?
-            .ok_or_else(|| StoreError::not_found(CONTACT, contact_id))
+            .ok_or_else(|| StoreError::not_found(CONTACT, &contact_id))
     }
 
     pub(crate) fn list_contacts(&self, wallet_id: i64) -> Result<Vec<ContactRow>, StoreError> {
@@ -128,13 +128,13 @@ impl Writer<'_> {
             map,
         )
         .constrained(CONTACT, UNIQUE_COLUMNS)?
-        .ok_or_else(|| StoreError::not_found(CONTACT, contact_id))
+        .ok_or_else(|| StoreError::not_found(CONTACT, &contact_id))
     }
 
     pub(crate) fn delete_contact(&self, wallet_id: i64, contact_id: i64) -> Result<(), StoreError> {
         let removed = sql::run(self.connection, DELETE, params![wallet_id, contact_id])?;
         if removed == 0 {
-            return Err(StoreError::not_found(CONTACT, contact_id));
+            return Err(StoreError::not_found(CONTACT, &contact_id));
         }
         Ok(())
     }

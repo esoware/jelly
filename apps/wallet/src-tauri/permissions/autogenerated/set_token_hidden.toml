@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-token-hidden"
+description = "Enables the set_token_hidden command without any pre-configured scope."
+commands.allow = ["set_token_hidden"]
+
+[[permission]]
+identifier = "deny-set-token-hidden"
+description = "Denies the set_token_hidden command without any pre-configured scope."
+commands.deny = ["set_token_hidden"]

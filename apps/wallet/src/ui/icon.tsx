@@ -12,6 +12,7 @@ import {
     IconCircleCheck,
     IconCircleInfo,
     IconCircleX,
+    IconCoins,
     IconCrossMedium,
     IconDotGrid1x3Horizontal,
     IconElectrocardiogram,
@@ -79,6 +80,7 @@ const GLYPHS = {
     success: IconCircleCheck,
     switch: IconChevronGrabberVertical,
     sync: IconArrowRotateLeftRight,
+    tokens: IconCoins,
     warning: IconExclamationTriangle,
 } as const
 

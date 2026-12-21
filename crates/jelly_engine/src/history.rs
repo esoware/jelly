@@ -88,7 +88,8 @@ impl WalletEngine {
                 cursor,
             };
             let page = self.inner.store.list_txs(filter).await?;
-            let entries: Vec<Entry> = page.rows.into_iter().map(Entry::Row).collect();
+            let entries: Vec<Entry> =
+                page.rows.into_iter().map(|row| Entry::Row(Box::new(row))).collect();
             (entries, page.next_cursor)
         } else {
             let filter = TxGroupFilter {
@@ -128,7 +129,7 @@ impl WalletEngine {
 }
 
 enum Entry {
-    Row(TxRow),
+    Row(Box<TxRow>),
     Group(TxGroup),
 }
 
@@ -142,7 +143,7 @@ impl Entry {
 
     fn into_entry(self, tips: &BTreeMap<ChainId, u64>) -> Result<TxEntry, StoreError> {
         match self {
-            Self::Row(row) => Ok(entry_of_row(row, tips)),
+            Self::Row(row) => Ok(entry_of_row(*row, tips)),
             Self::Group(group) => entry_of_group(group, tips),
         }
     }
@@ -276,7 +277,7 @@ mod tests {
         TxRow {
             address_id,
             chain: ChainId::Solana,
-            asset: AssetId::Token(TokenId::UsdtSpl),
+            asset: AssetId::Token(TokenId::UsdtSpl.into()),
             txid: String::from("opening"),
             direction: TxDirection::Outgoing,
             outcome: TxOutcome::Success,

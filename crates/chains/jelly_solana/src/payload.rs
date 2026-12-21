@@ -6,8 +6,8 @@ use jelly_core::{AssetId, TxPayload};
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 
+use crate::config::CHAIN;
 use crate::error::SolanaError;
-use crate::token;
 
 const TARGET: &str = "jelly::solana::payload";
 const MAGIC: [u8; 4] = *b"JSOL";
@@ -65,7 +65,9 @@ impl SolanaPayload {
 
         let asset = AssetId::parse_key(&asset_key)
             .ok_or(SolanaError::Payload { detail: "the asset is not one this build knows" })?;
-        token::asset_token(asset)?;
+        if asset.chain() != CHAIN {
+            return Err(SolanaError::ForeignAsset { asset });
+        }
 
         let message =
             wincode::deserialize_exact::<VersionedMessage>(&message_bytes).map_err(|source| {
@@ -206,12 +208,12 @@ mod tests {
             message(),
             OWNER,
             1,
-            AssetId::Token(TokenId::UsdcSpl),
+            AssetId::Token(TokenId::UsdcSpl.into()),
             50_000_000,
             PEER.to_string(),
         );
         let decoded = SolanaPayload::decode(original.encode().as_bytes()).expect("it decodes");
-        assert_eq!(decoded.asset(), AssetId::Token(TokenId::UsdcSpl));
+        assert_eq!(decoded.asset(), AssetId::Token(TokenId::UsdcSpl.into()));
         assert_eq!(decoded.amount(), 50_000_000);
     }
 
@@ -247,7 +249,7 @@ mod tests {
             message(),
             OWNER,
             1,
-            AssetId::Token(TokenId::UsdcErc20),
+            AssetId::Token(TokenId::UsdcErc20.into()),
             1,
             PEER.to_string(),
         );

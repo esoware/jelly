@@ -231,7 +231,7 @@ impl AddressWalk<'_> {
         if is_forward && self.is_reported(stream, row.txid()) {
             return Ok(());
         }
-        let records = row.records(self.entry.address_id, &self.entry.address);
+        let records = row.records(self.entry.address_id, &self.entry.address, self.inputs.tokens);
         if records.is_empty() {
             return Ok(());
         }
@@ -272,7 +272,9 @@ impl AddressWalk<'_> {
             return Ok(());
         };
         self.whole_txids.insert(txid.to_owned());
-        let Some(record) = parent.trx_record(self.entry.address_id, &self.entry.address) else {
+        let Some(record) =
+            parent.trx_record(self.entry.address_id, &self.entry.address, self.inputs.tokens)
+        else {
             tracing::warn!(
                 target: TARGET,
                 address_id = self.entry.address_id,

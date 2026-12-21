@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use alloy::primitives::U256;
-use jelly_core::{Amount, AssetId, BalanceUpdate, Clock, Deadline, WalletEvent};
+use jelly_core::{Amount, BalanceUpdate, Clock, Deadline, WalletEvent};
 
 use super::sends::{Credit, Spend};
 use super::{PassInputs, TARGET};
@@ -213,7 +213,7 @@ pub(super) fn judge_balances(
             let Some(balance) = slot else { continue };
             inputs.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
                 address_id: entry.address_id,
-                asset: AssetId::Token(token.id()),
+                asset: token.asset(),
                 balance: Amount::from_base_units(balance),
             }));
         }

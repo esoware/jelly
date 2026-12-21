@@ -335,7 +335,7 @@ mod tests {
 
     #[test]
     fn a_token_transfer_counts_only_from_the_token_stream() {
-        let usdt = AssetId::Token(TokenId::UsdtTrc20);
+        let usdt = AssetId::Token(TokenId::UsdtTrc20.into());
         let record = TxRecord::builder(
             usdt,
             1,

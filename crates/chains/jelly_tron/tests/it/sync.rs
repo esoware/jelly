@@ -354,7 +354,7 @@ async fn a_token_that_will_not_answer_does_not_cost_the_coin() {
         balances(&sink.drain()).into_iter().map(|(_, asset, _)| asset).collect();
     assert_eq!(
         assets,
-        [TRX, AssetId::Token(TokenId::WbtcTrc20)],
+        [TRX, AssetId::Token(TokenId::WbtcTrc20.into())],
         "the token that would not answer is absent, not zero"
     );
 }
@@ -408,6 +408,7 @@ async fn a_pass_whose_deadline_falls_during_a_page_returns_the_walk_it_made() {
         slow,
         Arc::<MemoryCursorStore>::clone(&cursors),
         Arc::<FakeClock>::clone(&clock),
+        &[],
     );
     adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await.unwrap();
 

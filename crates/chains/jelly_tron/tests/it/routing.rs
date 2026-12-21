@@ -153,6 +153,7 @@ impl Hosts {
             Arc::new(node),
             Arc::new(MemoryCursorStore::new()),
             Arc::<FakeClock>::clone(&self.clock),
+            &[],
         );
         adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
         adapter

@@ -1,14 +1,13 @@
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxDirection,
-    TxId, TxOutcome, TxRecord, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, Token,
+    TxDirection, TxId, TxOutcome, TxRecord, TxRetraction, WalletEvent,
 };
 
 use crate::client::{AccountState, Position, TonClient};
 use crate::config::CHAIN;
-use crate::cursor::{Cursor, JettonCursor, Stream};
+use crate::cursor::{Cursor, Stream};
 use crate::error::TonError;
 use crate::history::Reader;
-use crate::jetton::JETTONS;
 use crate::pending::{Pending, Stage};
 use crate::state::States;
 use crate::watched::Watched;
@@ -23,6 +22,7 @@ struct Pass<'a> {
     clock: &'a dyn Clock,
     deadline: Deadline,
     events: &'a dyn EventSink,
+    number: usize,
 }
 
 pub(crate) async fn run(
@@ -35,18 +35,27 @@ pub(crate) async fn run(
 ) -> Result<ChainSyncProgress, TonError> {
     states.ensure_readable()?;
     let tip = client.tip().await?;
-    let mut is_complete = true;
-    for entry in watched {
+    let number = states.begin_pass();
+    for index in turns(watched.len(), number) {
         if deadline.is_expired(clock) {
-            is_complete = false;
             break;
         }
-        let pass = Pass { client, states, entry, clock, deadline, events };
-        if !pass.sync_address(tip).await? {
-            is_complete = false;
-        }
+        let entry = &watched[index];
+        let pass = Pass { client, states, entry, clock, deadline, events, number };
+        let is_read = pass.sync_address(tip).await?;
+        states.mark_read(entry.address_id, is_read);
     }
+    let is_complete = watched.iter().all(|entry| states.is_read(entry.address_id));
     Ok(ChainSyncProgress::at_tip(CHAIN, tip, is_complete))
+}
+
+/// A contract the user added can answer anything, so it stops only its own reads.
+const fn is_refusal(token: Token, error: &TonError) -> bool {
+    matches!(token, Token::Custom(_)) && matches!(error, TonError::MethodFailed)
+}
+
+fn turns(count: usize, start: usize) -> impl Iterator<Item = usize> {
+    (0..count).map(move |offset| (start % count + offset) % count)
 }
 
 impl Pass<'_> {
@@ -60,23 +69,25 @@ impl Pass<'_> {
         }));
         let mut cursor = self.states.cursor(entry.address_id).await?;
         let mut is_resolved = true;
-        for jetton in JETTONS {
-            if cursor.jettons.iter().any(|known| known.token == jetton.token) {
+        for token in self.states.tokens() {
+            if cursor.jettons.iter().any(|known| known.token == token) {
                 continue;
             }
-            match self.client.jetton_wallet_address(jetton.token, &entry.address, Some(tip)).await {
+            match self.client.jetton_wallet_address(token, &entry.address, Some(tip)).await {
                 Ok(wallet) => {
-                    cursor.jettons.push(JettonCursor::named(jetton.token, &wallet));
+                    cursor.learn(token, &wallet);
                     self.states.advance(entry.address_id, &cursor).await?;
                 }
                 Err(error) => {
                     tracing::warn!(
                         target: TARGET,
-                        token = jetton.token.as_str(),
+                        contract = token.contract(),
                         %error,
                         "a jetton wallet lookup failed"
                     );
-                    is_resolved = false;
+                    if !is_refusal(token, &error) {
+                        is_resolved = false;
+                    }
                 }
             }
         }
@@ -106,12 +117,20 @@ impl Pass<'_> {
         self.states.advance(entry.address_id, &cursor).await?;
         self.follow_up(account.sync_utime).await?;
         let mut is_read = true;
-        for index in 0..cursor.jettons.len() {
+        for index in turns(cursor.jettons.len(), self.number) {
             if self.deadline.is_expired(self.clock) {
                 return Ok(false);
             }
-            if !self.sync_jetton(&reader, &mut cursor, index, tip).await? {
-                is_read = false;
+            let token = cursor.jettons[index].token;
+            match self.sync_jetton(&reader, &mut cursor, index, tip).await {
+                Ok(is_current) => is_read &= is_current,
+                Err(error) if is_refusal(token, &error) => tracing::warn!(
+                    target: TARGET,
+                    contract = token.contract(),
+                    %error,
+                    "a jetton wallet could not be read"
+                ),
+                Err(error) => return Err(error),
             }
         }
         Ok(is_read)
@@ -211,6 +230,11 @@ impl Pass<'_> {
                     None => reader.wallet_tx(&tx, &mut cursor.returns)?,
                     Some(ref wallet) => reader.jetton_tx(&tx, wallet, &mut cursor.returns)?,
                 };
+                // The wallet's own transaction that yields no Gram record only carried a jetton.
+                let is_retracted = jetton_wallet.is_none()
+                    && !records.iter().any(|record| {
+                        record.asset == AssetId::Native(CHAIN) && record.txid.value() == tx.txid
+                    });
                 for record in records {
                     let should_settle = jetton_wallet.is_none()
                         && self.states.is_settled_by(self.entry.address_id, record.txid.value());
@@ -218,6 +242,11 @@ impl Pass<'_> {
                     if should_settle {
                         self.states.settle(self.entry.address_id).await?;
                     }
+                }
+                if is_retracted {
+                    let txid = TxId::new(CHAIN, &tx.txid);
+                    let retraction = TxRetraction { address_id: self.entry.address_id, txid };
+                    self.events.emit(WalletEvent::TxRetracted(retraction)).await;
                 }
                 expected = tx.previous;
                 if expected.lt <= stop_lt {

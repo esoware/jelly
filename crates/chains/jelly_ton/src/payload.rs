@@ -1,11 +1,11 @@
-use jelly_core::{Amount, AssetId, Clock, TokenId, TxPayload};
+use jelly_core::{Amount, AssetId, Clock, Token, TxPayload};
 use serde::{Deserialize, Serialize};
 use tonlib_core::types::TonAddress;
 
 use crate::address::TonDestination;
 use crate::config::{CHAIN, MAX_COMMENT_BYTES, MAX_FEE_NANOGRAM};
 use crate::error::TonError;
-use crate::jetton::jetton;
+use crate::jetton;
 use crate::wallet::{Version, ton_wallet};
 
 const INVALID_PAYMENT: TonError =
@@ -40,7 +40,7 @@ pub(crate) enum Transfer {
     },
     /// `wallet` is the sender's own jetton wallet.
     Jetton {
-        token: TokenId,
+        token: Token,
         wallet: String,
         amount: Amount,
         query_id: u64,
@@ -108,8 +108,8 @@ impl Payment {
                 }
             }
             Transfer::Jetton { token, ref wallet, amount, attached_nanogram, .. } => {
-                let registered = jetton(token).ok_or(INVALID_PAYMENT)?;
-                if registered.attached_nanogram != attached_nanogram
+                if token.chain() != CHAIN
+                    || attached_nanogram != jetton::attached_nanogram(token)
                     || amount.is_zero()
                     || TonAddress::from_hex_str(wallet).is_err()
                 {

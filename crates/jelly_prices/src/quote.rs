@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn every_recorded_body_decodes_to_its_expected_outcome() {
         let fixture = fixture();
-        assert_eq!(fixture.cases.len(), 26, "the fixture lost or gained a case");
+        assert_eq!(fixture.cases.len(), 25, "the fixture lost or gained a case");
         for case in &fixture.cases {
             check(case);
         }

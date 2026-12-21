@@ -195,7 +195,8 @@ mod tests {
 
     #[test]
     fn a_tracked_send_round_trips_through_its_stored_form() {
-        let token = Tracked { asset: AssetId::Token(TokenId::UsdtTrc20), ..tracked("aa", 7) };
+        let token =
+            Tracked { asset: AssetId::Token(TokenId::UsdtTrc20.into()), ..tracked("aa", 7) };
         let json = serde_json::to_string(&token).expect("it encodes");
         let back: Tracked = serde_json::from_str(&json).expect("it decodes");
         assert_eq!(back, token);

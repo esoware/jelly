@@ -1,0 +1,77 @@
+[
+    {
+        "chainId": 1,
+        "address": "0x6982508145454ce325ddbe47a25d4ec3d2311933",
+        "symbol": "PEPE",
+        "name": "Pepe",
+        "decimals": 18,
+        "vmType": "evm",
+        "metadata": {
+            "logoURI": "https://coin-images.coingecko.com/coins/images/29850/large/pepe-token.jpeg?1696528776",
+            "verified": true,
+            "isStablecoin": false
+        }
+    },
+    {
+        "chainId": 56,
+        "address": "0x25d887ce7a35172c62febfd67a1856f20faebb00",
+        "symbol": "PEPE",
+        "name": "Pepe",
+        "decimals": 18,
+        "vmType": "evm",
+        "metadata": {
+            "logoURI": "https://coin-images.coingecko.com/coins/images/29850/large/pepe-token.jpeg?1696528776",
+            "verified": true,
+            "isStablecoin": false
+        }
+    },
+    {
+        "chainId": 42161,
+        "address": "0x25d887ce7a35172c62febfd67a1856f20faebb00",
+        "symbol": "PEPE",
+        "name": "Pepe",
+        "decimals": 18,
+        "vmType": "evm",
+        "metadata": {
+            "logoURI": "https://coin-images.coingecko.com/coins/images/29850/large/pepe-token.jpeg?1696528776",
+            "verified": true,
+            "isStablecoin": false
+        }
+    },
+    {
+        "chainId": 8453,
+        "address": "0x52b492a33e447cdb854c7fc19f1e57e8bfa1777d",
+        "symbol": "PEPE",
+        "name": "BasedPepe",
+        "decimals": 18,
+        "vmType": "evm",
+        "metadata": {
+            "logoURI": "https://coin-images.coingecko.com/coins/images/39763/large/based_pepe_transparent.png?1724010222",
+            "verified": true
+        }
+    },
+    {
+        "chainId": 792703809,
+        "address": "B5WTLaRwaUQpKk7ir1wniNB6m5o8GgMrimhKMYan2R6B",
+        "symbol": "Pepe",
+        "name": "Pepe",
+        "decimals": 6,
+        "vmType": "svm",
+        "metadata": {
+            "logoURI": "https://coin-images.coingecko.com/coins/images/38218/large/photo_5949643725443547660_m_%283%29.jpg?1716825989",
+            "verified": true,
+            "isStablecoin": false
+        }
+    },
+    {
+        "chainId": 8453,
+        "address": "0xb4fde59a779991bfb6a52253b51947828b982be3",
+        "symbol": "PEPE",
+        "name": "Pepe",
+        "decimals": 18,
+        "vmType": "evm",
+        "metadata": {
+            "verified": true
+        }
+    }
+]

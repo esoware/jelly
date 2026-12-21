@@ -114,7 +114,7 @@ fn every_error_code_is_reachable_from_some_variant() {
 #[test]
 fn insufficient_funds_renders_base_units_and_leaves_formatting_to_the_interface() {
     let error = ChainError::InsufficientFunds {
-        asset: AssetId::Token(TokenId::UsdtErc20),
+        asset: AssetId::Token(TokenId::UsdtErc20.into()),
         needed: Amount::from_base_units(2),
         available: Amount::from_base_units(1),
     };

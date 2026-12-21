@@ -59,7 +59,7 @@ pub enum EvmError {
         "{} needed and only {} available in {}",
         needed.format(asset.decimals()),
         available.format(asset.decimals()),
-        asset.coin().symbol()
+        asset.symbol()
     )]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
 
@@ -88,6 +88,8 @@ pub enum EvmError {
     )]
     WouldFail,
 
+    #[error("There is no token at this address on {}. Check the address and the chain.", chain.display_name())]
+    NotAToken { chain: ChainId },
     #[error("there is no contract at {address} on {}", chain.display_name())]
     NoContract { address: Address, chain: ChainId },
     #[error("the {what} answer does not decode")]
@@ -217,6 +219,7 @@ impl EvmError {
             | Self::FeeOverflow { .. }
             | Self::ReplacementUnderpriced { .. }
             | Self::WouldFail
+            | Self::NotAToken { .. }
             | Self::NoContract { .. }
             | Self::AbiDecode { .. }
             | Self::Payload { .. }
@@ -272,7 +275,8 @@ impl From<EvmError> for ChainError {
             | EvmError::TipAboveCap { .. }
             | EvmError::FeeOverflow { .. }
             | EvmError::ReplacementUnderpriced { .. }
-            | EvmError::WouldFail) => Self::invalid_input(error),
+            | EvmError::WouldFail
+            | EvmError::NotAToken { .. }) => Self::invalid_input(error),
 
             error @ (EvmError::WrongKeyKind { .. }
             | EvmError::WrongKeyLength { .. }

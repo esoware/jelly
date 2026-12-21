@@ -53,10 +53,11 @@ impl PriceCharts {
         interval: CandleInterval,
         currency: FiatCurrency,
     ) -> Result<PriceChart, PriceError> {
-        let ticker = Ticker::of(asset.coin());
-        if !self.tickers.contains(&ticker) {
-            return Err(PriceError::Absent);
-        }
+        let ticker = asset
+            .coin()
+            .map(Ticker::of)
+            .filter(|ticker| self.tickers.contains(ticker))
+            .ok_or(PriceError::Absent)?;
         let dollar_candles = self.candles(CandleRequest::asset(ticker, interval));
         let Some(rate) = RatePair::of(currency) else {
             return Ok(PriceChart { currency, candles: dollar_candles.await?.to_vec() });
@@ -124,6 +125,7 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{kraken_market_key, ohlc_body};
+    use crate::llama::TokenQuoteRequest;
     use crate::quote::QuoteRequest;
 
     const BTC: AssetId = AssetId::Native(ChainId::Bitcoin);
@@ -171,6 +173,10 @@ mod tests {
             };
             Ok(ohlc_body(kraken_market_key(request.market()), &rows))
         }
+
+        async fn fetch_tokens(&self, _request: &TokenQuoteRequest) -> Result<String, PriceError> {
+            Err(PriceError::Refused)
+        }
     }
 
     struct Harness {
@@ -206,9 +212,9 @@ mod tests {
         assert_eq!(
             closes(&chart),
             [
-                (first, String::from("10000000000")),
-                (second, String::from("11000000000")),
-                (third, String::from("11000000000")),
+                (first, String::from("100000000000000")),
+                (second, String::from("110000000000000")),
+                (third, String::from("110000000000000")),
             ]
         );
         assert_eq!(fetch.calls(), [(Market::Asset(Ticker::of(Coin::Btc)), CandleInterval::Hour)]);
@@ -226,17 +232,17 @@ mod tests {
             json!([
                 {
                     "openUnixSecs": second,
-                    "open": "5000000000",
-                    "high": "6000000000",
-                    "low": "4500000000",
-                    "close": "5500000000",
+                    "open": "50000000000000",
+                    "high": "60000000000000",
+                    "low": "45000000000000",
+                    "close": "55000000000000",
                 },
                 {
                     "openUnixSecs": third,
-                    "open": "5500000000",
-                    "high": "5500000000",
-                    "low": "5500000000",
-                    "close": "5500000000",
+                    "open": "55000000000000",
+                    "high": "55000000000000",
+                    "low": "55000000000000",
+                    "close": "55000000000000",
                 },
             ])
         );

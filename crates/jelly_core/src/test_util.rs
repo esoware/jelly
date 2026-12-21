@@ -482,6 +482,7 @@ pub fn build_request(chains: &[ChainId]) -> BuildRequest {
         api_keys: BTreeMap::new(),
         restore_heights: BTreeMap::new(),
         account_keys: BTreeMap::new(),
+        tokens: Vec::new(),
     }
 }
 

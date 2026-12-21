@@ -18,6 +18,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         connection.execute_batch(V3)?;
         drop_placeholders(connection)
     },
+    |connection| connection.execute_batch(V4),
 ];
 
 const V1: &str = "
@@ -192,6 +193,30 @@ WHERE chain IN ('bitcoin', 'litecoin', 'dogecoin', 'bitcoin_cash', 'zcash') AND 
         AND paid.wallet_id = txs.wallet_id AND paid.asset = txs.asset
         AND paid.direction IN ('outgoing', 'self') AND paid.fee IS NOT NULL
       ORDER BY paid.amount DESC, paid.id LIMIT 1));
+";
+
+/// A removed token keeps its rows in `txs` and `balances`, so it stays in `hidden_assets` until
+/// it's added again.
+const V4: &str = "
+CREATE TABLE custom_tokens (
+  wallet_id INTEGER NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+  chain     TEXT    NOT NULL,
+  contract  TEXT    NOT NULL,
+  decimals  INTEGER NOT NULL CHECK (decimals BETWEEN 0 AND 38),
+  name      TEXT    NOT NULL CHECK (length(name) > 0),
+  symbol    TEXT    NOT NULL CHECK (length(symbol) > 0),
+  logo      BLOB,
+  color     TEXT
+    CHECK (color GLOB '#[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'),
+  CHECK ((logo IS NULL) = (color IS NULL)),
+  PRIMARY KEY (wallet_id, chain, contract)
+) STRICT;
+
+CREATE TABLE hidden_assets (
+  wallet_id INTEGER NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+  asset     TEXT    NOT NULL,
+  PRIMARY KEY (wallet_id, asset)
+) STRICT, WITHOUT ROWID;
 ";
 
 /// Drops the balance-delta placeholders that earlier builds stored beside the transaction they

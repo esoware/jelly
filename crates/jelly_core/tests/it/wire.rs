@@ -50,7 +50,7 @@ mod field_names {
             "{\"kind\":\"native\",\"value\":\"bitcoin\"}"
         );
         assert_eq!(
-            json(&AssetId::Token(TokenId::UsdtErc20)),
+            json(&AssetId::Token(TokenId::UsdtErc20.into())),
             "{\"kind\":\"token\",\"value\":\"usdt_erc20\"}"
         );
         for asset in AssetId::all() {

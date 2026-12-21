@@ -33,6 +33,7 @@ wire_enum! {
         /// No command ran, so retrying is safe.
         Starting => "starting",
         PricesUnavailable => "prices_unavailable",
+        TokenSearchUnavailable => "token_search_unavailable",
         Panic => "panic",
     }
 }
@@ -68,7 +69,7 @@ pub enum IpcErrorDetail {
 pub struct IpcError {
     pub code: IpcErrorCode,
     pub message: String,
-    pub detail: Option<IpcErrorDetail>,
+    pub detail: Option<Box<IpcErrorDetail>>,
 }
 
 impl IpcError {
@@ -84,6 +85,13 @@ impl IpcError {
         Self::new(
             IpcErrorCode::Shell(ShellErrorCode::PricesUnavailable),
             "Prices are unavailable right now.",
+        )
+    }
+
+    pub fn token_search_unavailable() -> Self {
+        Self::new(
+            IpcErrorCode::Shell(ShellErrorCode::TokenSearchUnavailable),
+            "Token search is unavailable right now.",
         )
     }
 
@@ -147,7 +155,11 @@ impl From<CoreError> for IpcError {
             | CoreError::Keychain { .. }
             | CoreError::Internal { .. } => None,
         };
-        Self { code, message: String::from("Jelly could not complete the request."), detail }
+        Self {
+            code,
+            message: String::from("Jelly could not complete the request."),
+            detail: detail.map(Box::new),
+        }
     }
 }
 
@@ -173,7 +185,7 @@ impl From<StartupError> for IpcError {
             | StartupError::Corrupt
             | StartupError::Failed { .. } => (ErrorCode::Storage.into(), None),
         };
-        Self { code, message, detail }
+        Self { code, message, detail: detail.map(Box::new) }
     }
 }
 

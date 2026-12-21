@@ -199,15 +199,18 @@ mod tests {
     #[test]
     fn a_token_payload_keeps_the_recipient_the_user_named_beside_the_contract() {
         let table = token_table();
-        let token =
-            table.of_asset(AssetId::Token(TokenId::UsdtErc20)).ok().flatten().expect("a token");
+        let token = table
+            .of_asset(AssetId::Token(TokenId::UsdtErc20.into()))
+            .ok()
+            .flatten()
+            .expect("a token");
         let recipient = address(2);
         let shape = Shape::of(Some(token), recipient, 2_500_000, None);
         let payload = EvmPayload::new(
             transaction(&ETHEREUM, 12, 65_000, pair(40_000_000_000, 2_000_000_000), &shape),
             Intent {
                 from: address(1),
-                asset: AssetId::Token(TokenId::UsdtErc20),
+                asset: AssetId::Token(TokenId::UsdtErc20.into()),
                 to: recipient,
                 amount: Amount::from_base_units(2_500_000),
             },
@@ -230,8 +233,11 @@ mod tests {
         assert_eq!(raw.input, data);
 
         let table = token_table();
-        let token =
-            table.of_asset(AssetId::Token(TokenId::UsdtErc20)).ok().flatten().expect("a token");
+        let token = table
+            .of_asset(AssetId::Token(TokenId::UsdtErc20.into()))
+            .ok()
+            .flatten()
+            .expect("a token");
         let over_token = Shape::of(Some(token), address(2), 5, Some(&data));
         assert_eq!(over_token.to, token.address(), "a token call still goes to the contract");
         assert_eq!(over_token.input, data);
@@ -240,10 +246,13 @@ mod tests {
     #[test]
     fn only_calldata_the_user_supplied_reads_back_as_calldata() {
         let table = token_table();
-        let token =
-            table.of_asset(AssetId::Token(TokenId::UsdtErc20)).ok().flatten().expect("a token");
+        let token = table
+            .of_asset(AssetId::Token(TokenId::UsdtErc20.into()))
+            .ok()
+            .flatten()
+            .expect("a token");
         let native = AssetId::Native(ChainId::Ethereum);
-        let usdt = AssetId::Token(TokenId::UsdtErc20);
+        let usdt = AssetId::Token(TokenId::UsdtErc20.into());
         let data = Bytes::from_static(&[0xd0, 0xe3, 0x0d, 0xb0]);
         let built = |token: Option<TokenMeta>, asset: AssetId, calldata: Option<&Bytes>| {
             let shape = Shape::of(token, address(2), 5, calldata);

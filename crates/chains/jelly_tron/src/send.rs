@@ -1,5 +1,5 @@
 use jelly_core::{
-    Amount, AssetId, FeeQuote, FeeSelection, SendAmount, TokenId, TxRequest, UnsignedTx,
+    Amount, AssetId, FeeQuote, FeeSelection, SendAmount, Token, TxRequest, UnsignedTx,
 };
 
 use crate::abi;
@@ -13,7 +13,7 @@ use crate::payload::TronPayload;
 use crate::preview;
 use crate::raw::{self, Header};
 use crate::rpc::Resources;
-use crate::token::asset_token;
+use crate::token::TokenTable;
 use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::send";
@@ -28,14 +28,18 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) fn unsigned(&self) -> Result<UnsignedTx, TronError> {
-        let facts = self.payload.facts()?;
+    pub(crate) fn unsigned(&self, tokens: &TokenTable) -> Result<UnsignedTx, TronError> {
+        let facts = self.payload.facts(tokens)?;
         Ok(UnsignedTx { preview: preview::of(self, &facts), payload: self.payload.encode() })
     }
 
-    pub(crate) fn quote(&self, amount: SendAmount) -> Result<FeeQuote, TronError> {
+    pub(crate) fn quote(
+        &self,
+        amount: SendAmount,
+        tokens: &TokenTable,
+    ) -> Result<FeeQuote, TronError> {
         let max_amount = match amount {
-            SendAmount::Max => Some(self.payload.facts()?.amount),
+            SendAmount::Max => Some(self.payload.facts(tokens)?.amount),
             SendAmount::Exact { .. } => None,
         };
         Ok(FeeQuote {
@@ -52,6 +56,7 @@ pub(crate) struct Inputs<'a> {
     pub(crate) client: &'a TronClient,
     pub(crate) config: &'a TronConfig,
     pub(crate) params: ChainParams,
+    pub(crate) tokens: &'a TokenTable,
 }
 
 /// The reads are sequential because the endpoint pacer admits only a small burst.
@@ -60,7 +65,7 @@ pub(crate) async fn resolve(
     request: &TxRequest,
     sender: &Watched,
 ) -> Result<Plan, TronError> {
-    let token = asset_token(request.asset)?;
+    let token = inputs.tokens.of_asset(request.asset)?;
     if !matches!(request.fee, FeeSelection::Level { .. }) {
         return Err(TronError::ForeignFeeSelection);
     }
@@ -146,7 +151,7 @@ async fn token_transfer(
     client: &TronClient,
     common: &Common,
     header: Header,
-    token: TokenId,
+    token: Token,
 ) -> Result<Plan, TronError> {
     let held = client.token_balance(&common.from, token).await?;
     let amount = match common.amount {

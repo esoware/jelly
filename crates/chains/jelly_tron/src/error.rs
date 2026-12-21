@@ -44,6 +44,8 @@ pub enum TronError {
     #[error("Enter a valid TRON address for {field}. {detail}")]
     InvalidAddress { field: &'static str, detail: String },
 
+    #[error("There is no token at this address on TRON. Check the address and the chain.")]
+    NotAToken,
     #[error("TRON does not allow sending TRX to the address it comes from.")]
     TrxToSelf,
     #[error("Enter an amount above zero.")]
@@ -54,7 +56,7 @@ pub enum TronError {
         "{} needed and only {} available in {}",
         needed.format(asset.decimals()),
         available.format(asset.decimals()),
-        asset.coin().symbol()
+        asset.symbol()
     )]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
 
@@ -121,7 +123,8 @@ impl From<TronError> for ChainError {
             | TronError::AmountTooLarge
             | TronError::FeeLimitAboveMaximum { .. }
             | TronError::Overflow { .. }
-            | TronError::TransactionTooLarge { .. }) => Self::invalid_input(error),
+            | TronError::TransactionTooLarge { .. }
+            | TronError::NotAToken) => Self::invalid_input(error),
 
             error @ (TronError::Payload { .. }
             | TronError::Foreign { .. }

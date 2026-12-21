@@ -46,6 +46,8 @@ pub struct ChainSpec {
     pub has_destination_tags: bool,
     pub has_comments: bool,
     pub has_subaddresses: bool,
+    /// Anyone can deploy a token on the chain, and an address needs no setup to receive one.
+    pub has_tokens: bool,
     pub needs_account_key: bool,
 }
 

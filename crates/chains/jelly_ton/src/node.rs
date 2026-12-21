@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_net::{HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
+use jelly_net::{HttpClient, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, PublicLink};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::time::sleep;
@@ -14,6 +14,7 @@ use crate::method::Method;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE_BYTES: usize = 4_000_000;
+const MAX_METADATA_BYTES: usize = 256 * 1024;
 // TON Center allows one request per second without a key, and every endpoint is paced
 // like it. `PooledNode::gate` makes the spacing hold, except for identity checks.
 const REQUEST_SPACING: Duration = Duration::from_millis(1_100);
@@ -23,20 +24,23 @@ pub trait TonNode: Send + Sync + fmt::Debug {
     async fn call(&self, method: Method, params: Value) -> Result<Value, TonError>;
     /// Submits once.
     async fn broadcast(&self, boc: &str) -> Result<(), TonError>;
+    /// The document a jetton links to, from its issuer's own server.
+    async fn metadata(&self, link: &PublicLink) -> Result<Vec<u8>, TonError>;
 }
 
 #[derive(Debug)]
 pub(crate) struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
+    http: HttpClient,
     gate: Mutex<()>,
 }
 
 impl PooledNode {
-    pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>) -> Result<Self, TonError> {
+    pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>, http: HttpClient) -> Result<Self, TonError> {
         if pool.chain() != CHAIN || pool.endpoints().is_empty() {
             return Err(TonError::Invalid("Configure a TON mainnet endpoint."));
         }
-        Ok(Self { pool, gate: Mutex::new(()) })
+        Ok(Self { pool, http, gate: Mutex::new(()) })
     }
 }
 
@@ -94,5 +98,9 @@ impl TonNode for PooledNode {
             )
             .await?;
         Ok(())
+    }
+
+    async fn metadata(&self, link: &PublicLink) -> Result<Vec<u8>, TonError> {
+        Ok(self.http.fetch(link, REQUEST_TIMEOUT, MAX_METADATA_BYTES).await?)
     }
 }
