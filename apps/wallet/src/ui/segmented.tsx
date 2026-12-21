@@ -4,6 +4,7 @@ import { createContext, use, useLayoutEffect, useRef } from "react"
 import type { ReactNode, RefObject } from "react"
 
 import { appendClassName } from "@/lib/class-name.ts"
+import { isMotionReduced } from "@/ui/motion.ts"
 
 interface SegmentedItem<T extends string> {
     value: T
@@ -74,7 +75,8 @@ export function SegmentedTabs<T extends string>({
             target === null ||
             source === null ||
             source === target ||
-            !source.isConnected
+            !source.isConnected ||
+            isMotionReduced()
         ) {
             return
         }

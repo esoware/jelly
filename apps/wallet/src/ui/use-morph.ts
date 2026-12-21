@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react"
 
+import { isMotionReduced } from "@/ui/motion.ts"
+
 const MORPH_MS = 500
 const EASE_POWER = 3
-const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)"
 
 interface Morph<S, P> {
     source: S
@@ -70,7 +71,7 @@ export function useMorph<S, P>(
         if (!isMorphing) {
             return
         }
-        const durationMs = matchMedia(REDUCED_MOTION_QUERY).matches ? 0 : MORPH_MS
+        const durationMs = isMotionReduced() ? 0 : MORPH_MS
         let frame = 0
         function tick(nowMs: number): void {
             setMorph((current) => {

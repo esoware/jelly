@@ -79,6 +79,7 @@
         "allow-set-amount-entry",
         "allow-set-proxy",
         "allow-set-backdrop",
+        "allow-set-reduced-motion-enabled",
         "allow-set-shown-asset",
         "allow-get-app-version",
         "allow-get-data-dir",

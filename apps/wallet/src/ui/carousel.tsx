@@ -5,6 +5,7 @@ import type { PointerEvent, ReactNode } from "react"
 import { appendClassName } from "@/lib/class-name.ts"
 import { Button } from "@/ui/button.tsx"
 import { Icon } from "@/ui/icon.tsx"
+import { isMotionReduced } from "@/ui/motion.ts"
 
 import "@/ui/carousel.css"
 
@@ -123,7 +124,7 @@ export function Carousel({ activeKey, className, frame, children }: CarouselProp
         fitSpacer(spacer, viewport)
         scroller.scrollTo({
             top: scroller.scrollTop + center - view.width / 2,
-            behavior: hasRevealedActive ? "smooth" : "instant",
+            behavior: hasRevealedActive && !isMotionReduced() ? "smooth" : "instant",
         })
     }, [activeKey])
 
@@ -132,7 +133,7 @@ export function Carousel({ activeKey, className, frame, children }: CarouselProp
         if (scroller !== null) {
             scroller.scrollBy({
                 top: direction * scroller.clientWidth * PAGE_FRACTION,
-                behavior: "smooth",
+                behavior: isMotionReduced() ? "instant" : "smooth",
             })
         }
     }

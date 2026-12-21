@@ -6,6 +6,7 @@ import { Button } from "@/ui/button.tsx"
 import { Callout } from "@/ui/callout.tsx"
 import { frost } from "@/ui/frost.ts"
 import { Icon } from "@/ui/icon.tsx"
+import { isMotionReduced } from "@/ui/motion.ts"
 import { keepCenteredOnDevicePixels } from "@/ui/pixels.ts"
 import { StepTransition } from "@/ui/step-transition.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
@@ -208,7 +209,7 @@ export function DialogTransition({ step, isLocked = false, children }: DialogTra
         resizedStepRef.current = step
         node.style.removeProperty("height")
         const to = node.getBoundingClientRect().height
-        if (to === from) {
+        if (to === from || isMotionReduced()) {
             node.removeAttribute(RESIZING)
             return
         }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-reduced-motion-enabled"
+description = "Enables the set_reduced_motion_enabled command without any pre-configured scope."
+commands.allow = ["set_reduced_motion_enabled"]
+
+[[permission]]
+identifier = "deny-set-reduced-motion-enabled"
+description = "Denies the set_reduced_motion_enabled command without any pre-configured scope."
+commands.deny = ["set_reduced_motion_enabled"]

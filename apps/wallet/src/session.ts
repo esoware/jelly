@@ -23,6 +23,7 @@ import {
     setPriceHistory,
     setPrices,
 } from "@/store.ts"
+import { REDUCED_MOTION_ATTRIBUTE } from "@/ui/motion.ts"
 import { notify } from "@/ui/toast.tsx"
 
 async function prefetchSession(client: QueryClient): Promise<void> {
@@ -206,9 +207,25 @@ export function startSession(client: QueryClient, router: RegisteredRouter): voi
         void resyncLockState(client, router)
     })
 
+    const settingsKey = settingQueries.all().queryKey
+    const settingsHash = hashKey(settingsKey)
+    client.getQueryCache().subscribe((event) => {
+        if (event.query.queryHash !== settingsHash) {
+            return
+        }
+        const settings = client.getQueryData(settingsKey)
+        if (settings !== undefined) {
+            document.documentElement.toggleAttribute(
+                REDUCED_MOTION_ATTRIBUTE,
+                settings.isReducedMotionEnabled,
+            )
+        }
+    })
+
     void Promise.allSettled([
         client.query(appQueries.version()),
         client.query(appQueries.dataDir()),
+        client.query(settingQueries.all()),
     ])
     void loadStartupStatus(client)
     void resumeSession(client)
