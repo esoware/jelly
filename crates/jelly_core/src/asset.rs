@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::amount::Amount;
 use crate::chain::ChainId;
 use crate::coin::Coin;
 use crate::token::{CustomToken, Token, TokenId};
@@ -50,6 +51,16 @@ impl AssetId {
         match self.coin() {
             Some(coin) => coin.symbol(),
             None => "tokens",
+        }
+    }
+
+    /// `None` past the limit, except that a custom token's sum stays at it. Its contract can
+    /// claim any amount, and must not hide what is listed beside it.
+    pub const fn checked_add(self, left: Amount, right: Amount) -> Option<Amount> {
+        match (left.checked_add(right), self) {
+            (Some(sum), _) => Some(sum),
+            (None, Self::Token(Token::Custom(_))) => Some(Amount::MAX),
+            (None, Self::Token(Token::Listed(_)) | Self::Native(_)) => None,
         }
     }
 

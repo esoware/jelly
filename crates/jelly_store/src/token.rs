@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use jelly_core::{AssetId, ChainId, CustomToken, TokenLogo};
+use jelly_core::{AssetId, ChainId, CustomToken, Token, TokenId, TokenLogo};
 use rusqlite::{Row, params};
 
 use crate::codec::{self, Column};
@@ -10,7 +10,7 @@ use crate::store::{Reader, Writer};
 use crate::wallet::WALLET;
 
 const TOKEN: &str = "token";
-const HIDDEN: &str = "hidden asset";
+const HIDDEN: &str = "hidden token";
 const UNIQUE_COLUMNS: &str = "wallet_id, chain, contract";
 
 statements! {
@@ -57,16 +57,16 @@ pub struct TokenLabel {
 }
 
 const CHAIN: Column = Column::new(TOKEN, "chain");
-const CONTRACT: &str = "contract";
+const CONTRACT: Column = Column::new(TOKEN, "contract");
 const DECIMALS: Column = Column::new(TOKEN, "decimals");
 const ASSET: Column = Column::new(HIDDEN, "asset");
 
 fn map(row: &Row<'_>) -> Result<TokenRow, StoreError> {
     let chain = codec::wire(row, CHAIN, ChainId::parse)?;
     let decimals = codec::int(row, DECIMALS)?;
-    let contract: String = row.get(CONTRACT)?;
-    let token = CustomToken::new(chain, &contract, decimals)
-        .ok_or(StoreError::Decode { entity: TOKEN, column: CONTRACT })?;
+    let contract: String = row.get(CONTRACT.name())?;
+    let token =
+        CustomToken::new(chain, &contract, decimals).ok_or_else(|| CONTRACT.decode_error())?;
     let logo = row
         .get::<_, Option<Vec<u8>>>("logo")?
         .zip(row.get("color")?)
@@ -80,28 +80,35 @@ impl Reader<'_> {
         sql::all(self.connection, LIST, params![wallet_id], map)
     }
 
-    pub(crate) fn hidden_assets(&self, wallet_id: i64) -> Result<BTreeSet<AssetId>, StoreError> {
+    pub(crate) fn hidden_tokens(&self, wallet_id: i64) -> Result<BTreeSet<Token>, StoreError> {
         let rows = sql::all(self.connection, LIST_HIDDEN, params![wallet_id], |row| {
-            codec::wire(row, ASSET, AssetId::parse_key)
+            codec::wire(row, ASSET, |key| match AssetId::parse_key(key)? {
+                AssetId::Token(token) => Some(token),
+                AssetId::Native(_) => None,
+            })
         })?;
         Ok(rows.into_iter().collect())
     }
 }
 
 impl Writer<'_> {
-    pub(crate) fn custom_token_at(
+    pub(crate) fn token_at(
         &self,
         wallet_id: i64,
         chain: ChainId,
         contract: &str,
-    ) -> Result<Option<CustomToken>, StoreError> {
+    ) -> Result<Option<Token>, StoreError> {
+        if let Some(listed) = TokenId::at(chain, contract) {
+            return Ok(Some(listed.into()));
+        }
         let decimals = sql::optional(
             self.connection,
             GET_DECIMALS,
             params![wallet_id, chain.as_str(), contract],
             |row| codec::int(row, DECIMALS),
         )?;
-        Ok(decimals.and_then(|decimals| CustomToken::new(chain, contract, decimals)))
+        let custom = decimals.and_then(|decimals| CustomToken::new(chain, contract, decimals));
+        Ok(custom.map(Token::Custom))
     }
 
     /// Shows the token too, since one that was removed is still hidden.
@@ -123,7 +130,7 @@ impl Writer<'_> {
         )
         .referring_to(WALLET, wallet_id)
         .constrained(TOKEN, UNIQUE_COLUMNS)?;
-        self.set_asset_hidden(wallet_id, AssetId::Token((*token).into()), false)
+        self.set_token_hidden(wallet_id, (*token).into(), false)
     }
 
     pub(crate) fn update_token(
@@ -161,17 +168,17 @@ impl Writer<'_> {
             params![wallet_id, token.chain().as_str(), token.contract()],
         )?;
         found(removed, token)?;
-        self.set_asset_hidden(wallet_id, AssetId::Token(token.into()), true)
+        self.set_token_hidden(wallet_id, token.into(), true)
     }
 
-    pub(crate) fn set_asset_hidden(
+    pub(crate) fn set_token_hidden(
         &self,
         wallet_id: i64,
-        asset: AssetId,
+        token: Token,
         is_hidden: bool,
     ) -> Result<(), StoreError> {
         let statement = if is_hidden { HIDE } else { SHOW };
-        sql::run(self.connection, statement, params![wallet_id, asset.key()])
+        sql::run(self.connection, statement, params![wallet_id, AssetId::Token(token).key()])
             .referring_to(WALLET, wallet_id)?;
         Ok(())
     }

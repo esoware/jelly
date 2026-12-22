@@ -1,3 +1,4 @@
+use jelly_core::CoreError;
 use jelly_net::NetError;
 
 #[derive(Debug, thiserror::Error)]
@@ -26,4 +27,15 @@ pub enum LogoError {
     TooLarge,
     #[error("This image could not be read. Use a PNG, JPEG, WebP, or GIF file.")]
     Unreadable,
+}
+
+impl From<LogoError> for CoreError {
+    fn from(error: LogoError) -> Self {
+        match error {
+            LogoError::NotALink
+            | LogoError::NotDownloaded
+            | LogoError::TooLarge
+            | LogoError::Unreadable => Self::invalid_input("logo", error.to_string()),
+        }
+    }
 }

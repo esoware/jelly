@@ -10,7 +10,7 @@ use jelly_core::TokenLogo;
 
 use crate::error::LogoError;
 
-pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
 /// Twice the largest size a logo is shown at.
 const EDGE: u32 = 96;
@@ -26,7 +26,7 @@ pub fn draw(bytes: &[u8]) -> Result<TokenLogo, LogoError> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(LogoError::TooLarge);
     }
-    let image = square(&decode(bytes).ok_or(LogoError::Unreadable)?);
+    let image = square(decode(bytes).ok_or(LogoError::Unreadable)?);
     let mut webp = Vec::new();
     WebPEncoder::new_lossless(&mut webp)
         .write_image(image.as_raw(), image.width(), image.height(), ColorType::Rgba8.into())
@@ -51,14 +51,19 @@ fn decode(bytes: &[u8]) -> Option<DynamicImage> {
 }
 
 /// A photo fills the square and loses its sides. A shape on a clear ground keeps all of itself.
-fn square(image: &DynamicImage) -> RgbaImage {
-    let source = image.to_rgba8();
+fn square(image: DynamicImage) -> RgbaImage {
+    let source = image.into_rgba8();
     let is_opaque = source.pixels().all(|pixel| pixel.0[3] == u8::MAX);
     let (width, height) = source.dimensions();
     let edge = if is_opaque { width.min(height) } else { width.max(height) };
-    let mut framed = RgbaImage::new(edge, edge);
-    let offset = |side: u32| (i64::from(edge) - i64::from(side)) / 2;
-    imageops::replace(&mut framed, &source, offset(width), offset(height));
+    let framed = if width == height {
+        source
+    } else {
+        let mut framed = RgbaImage::new(edge, edge);
+        let offset = |side: u32| (i64::from(edge) - i64::from(side)) / 2;
+        imageops::replace(&mut framed, &source, offset(width), offset(height));
+        framed
+    };
     if edge <= EDGE { framed } else { imageops::resize(&framed, EDGE, EDGE, FilterType::Lanczos3) }
 }
 

@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use jelly_core::EndpointLabel;
 use jelly_net::{HttpRequest, NetError, Network, PublicLink};
 
+use crate::logo::MAX_IMAGE_BYTES;
+
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ANSWER_BYTES: usize = 1_048_576;
 const HEADERS: &[(&str, &str)] = &[("accept", "application/json")];
@@ -21,7 +23,7 @@ pub struct Question {
 pub trait Fetch: Send + Sync + fmt::Debug {
     async fn ask(&self, question: &Question) -> Result<String, NetError>;
 
-    async fn image(&self, link: &PublicLink, max_bytes: usize) -> Result<Vec<u8>, NetError>;
+    async fn image(&self, link: &PublicLink) -> Result<Vec<u8>, NetError>;
 }
 
 #[async_trait]
@@ -37,7 +39,7 @@ impl Fetch for Network {
         self.http().send_to(&label, &format!("https://{host}{path}"), request).await?.into_body()
     }
 
-    async fn image(&self, link: &PublicLink, max_bytes: usize) -> Result<Vec<u8>, NetError> {
-        self.http().fetch(link, TIMEOUT, max_bytes).await
+    async fn image(&self, link: &PublicLink) -> Result<Vec<u8>, NetError> {
+        self.http().fetch(link, TIMEOUT, MAX_IMAGE_BYTES).await
     }
 }

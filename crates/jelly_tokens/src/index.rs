@@ -10,7 +10,7 @@ use tokio::task::spawn_blocking;
 
 use crate::error::{LogoError, SearchError};
 use crate::fetch::Fetch;
-use crate::logo::{self, MAX_IMAGE_BYTES};
+use crate::logo;
 use crate::{dexscreener, gecko, relay, stonfi};
 
 const TARGET: &str = "jelly::tokens";
@@ -155,11 +155,12 @@ impl TokenIndex {
             if let Some(link) = link {
                 links.insert((chain, found.contract.clone()), link);
             }
-            ranked.push(((Reverse(closeness(term, &found)), !found.has_logo), found));
+            ranked.push(found);
         }
         drop(links);
-        ranked.sort_by_key(|&(rank, _)| rank);
-        ranked.into_iter().map(|(_, found)| found).take(MAX_RESULTS).collect()
+        ranked.sort_by_cached_key(|found| (Reverse(closeness(term, found)), !found.has_logo));
+        ranked.truncate(MAX_RESULTS);
+        ranked
     }
 
     fn admit(
@@ -190,19 +191,19 @@ impl TokenIndex {
     }
 
     pub async fn listing(&self, chain: ChainId, contract: &str) -> Listing {
-        let answer = match gecko::question(chain, contract) {
-            None => None,
-            Some(question) => match self.fetch.ask(&question).await {
-                Ok(body) => gecko::read(&body).ok(),
-                // It has never seen the contract trade.
-                Err(NetError::Status { status: 404, .. }) => {
-                    Some(gecko::Entry { is_listed: false, logo: None })
-                }
-                Err(error) => {
-                    tracing::debug!(target: TARGET, %error, "a listing could not be checked");
-                    None
-                }
-            },
+        let Some(question) = gecko::question(chain, contract) else {
+            return Listing::default();
+        };
+        let answer = match self.fetch.ask(&question).await {
+            Ok(body) => gecko::read(&body).ok(),
+            // It has never seen the contract trade.
+            Err(NetError::Status { status: 404, .. }) => {
+                Some(gecko::Entry { is_listed: false, logo: None })
+            }
+            Err(error) => {
+                tracing::debug!(target: TARGET, %error, "a listing could not be checked");
+                None
+            }
         };
         let is_on_coingecko = answer.as_ref().map(|entry| entry.is_listed);
         let is_logo_found = self.links.lock().contains_key(&(chain, contract.to_owned()));
@@ -221,7 +222,7 @@ impl TokenIndex {
 
     async fn download(&self, link: &PublicLink) -> Result<TokenLogo, LogoError> {
         let _slot = self.downloads.acquire().await.expect("the semaphore is never closed");
-        let bytes = self.fetch.image(link, MAX_IMAGE_BYTES).await.map_err(|error| {
+        let bytes = self.fetch.image(link).await.map_err(|error| {
             tracing::debug!(target: TARGET, %error, "a logo could not be downloaded");
             if matches!(error, NetError::TooLarge { .. }) {
                 LogoError::TooLarge
@@ -282,8 +283,7 @@ mod tests {
             self.answers.get(question.host).map(|&body| body.to_owned()).ok_or(refused)
         }
 
-        async fn image(&self, link: &PublicLink, max_bytes: usize) -> Result<Vec<u8>, NetError> {
-            assert_eq!(max_bytes, MAX_IMAGE_BYTES);
+        async fn image(&self, link: &PublicLink) -> Result<Vec<u8>, NetError> {
             self.links.lock().push(link.clone());
             Ok(self.image.clone())
         }

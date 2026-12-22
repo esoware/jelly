@@ -65,7 +65,7 @@ impl TokenQuoteRequest {
         let priced = self.tokens.iter().filter_map(|(key, token)| {
             let coin = answer.coins.get(key)?;
             coin.is_usable(*token).then_some(())?;
-            let price = Price::quote(&plain_decimal(coin.price.get())?).ok()?;
+            let price = price(coin.price.get())?;
             Some(TokenQuote { token: *token, price, as_of_unix_secs: coin.timestamp })
         });
         Ok(priced.collect())
@@ -90,21 +90,22 @@ struct Coin {
     price: Box<RawValue>,
     /// When a rarely traded token last had a price, which can be hours ago.
     timestamp: i64,
-    #[serde(default)]
     confidence: Option<Box<RawValue>>,
-    #[serde(default)]
     decimals: Option<u8>,
 }
 
 impl Coin {
     fn is_usable(&self, token: CustomToken) -> bool {
-        let read = |text: &str| Price::quote(&plain_decimal(text)?).ok();
         let is_confident = self
             .confidence
             .as_deref()
-            .is_some_and(|confidence| read(confidence.get()) >= read(MIN_CONFIDENCE));
+            .is_some_and(|confidence| price(confidence.get()) >= price(MIN_CONFIDENCE));
         is_confident && self.decimals.is_none_or(|decimals| decimals == token.decimals())
     }
+}
+
+fn price(number: &str) -> Option<Price> {
+    Price::quote(&plain_decimal(number)?).ok()
 }
 
 /// JSON writes a small number as `2.08e-10`, which [`Price::quote`] refuses.

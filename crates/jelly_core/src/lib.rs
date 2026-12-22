@@ -15,6 +15,7 @@ mod error;
 mod event;
 mod fee;
 mod fiat;
+mod news;
 mod phrase;
 mod pin;
 mod proxy;
@@ -66,6 +67,7 @@ pub use crate::event::{
 };
 pub use crate::fee::{CustomFee, FeeLevel, FeeQuote, FeeSelection, LevelFee};
 pub use crate::fiat::FiatCurrency;
+pub use crate::news::TokenNews;
 pub use crate::phrase::{PhraseLength, phrase_words};
 pub use crate::pin::{PinStore, SpkiPin};
 pub use crate::proxy::ProxySetting;

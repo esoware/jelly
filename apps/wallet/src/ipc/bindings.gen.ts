@@ -63,7 +63,6 @@ export const commands = {
 	 */
 	addToken: (token: CustomToken, name: string, symbol: string, logo: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_token", { token, name, symbol, logo })),
 	updateToken: (token: CustomToken, name: string, symbol: string, logo: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("update_token", { token, name, symbol, logo })),
-	/**  Its history and balances come back if it's added again. */
 	removeToken: (token: CustomToken) => typedError<null, IpcError>(__TAURI_INVOKE("remove_token", { token })),
 	setTokenHidden: (token: Token, isHidden: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_token_hidden", { token, isHidden })),
 	/**

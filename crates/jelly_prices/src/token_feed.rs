@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use jelly_core::{Clock, CustomToken};
 use tokio::sync::watch;
@@ -49,10 +48,8 @@ impl TokenPoller {
             let delay = if requests.is_empty() {
                 None
             } else {
-                Some(match self.poll_once(&requests).await {
-                    Ok(report) => self.schedule.next_delay(report),
-                    Err(retry_after) => self.schedule.backoff(retry_after),
-                })
+                let report = self.poll_once(&requests).await;
+                Some(self.schedule.next_delay(report))
             };
             let is_running = tokio::select! {
                 () = sleep(delay.unwrap_or_default()), if delay.is_some() => true,
@@ -65,16 +62,14 @@ impl TokenPoller {
         }
     }
 
-    async fn poll_once(
-        &self,
-        requests: &[TokenQuoteRequest],
-    ) -> Result<PassReport, Option<Duration>> {
+    async fn poll_once(&self, requests: &[TokenQuoteRequest]) -> PassReport {
+        let failed = PassReport { outcome: PassOutcome::Failed, ..PassReport::default() };
         let mut report = PassReport { outcome: PassOutcome::Answered, ..PassReport::default() };
         let now_unix_secs = match self.clock.now_secs() {
             Ok(now_unix_secs) => now_unix_secs,
             Err(error) => {
                 tracing::warn!(target: TARGET, %error, "the token price pass didn't run");
-                return Err(None);
+                return failed;
             }
         };
         for request in requests {
@@ -87,7 +82,7 @@ impl TokenPoller {
                 }
                 Err(error) => {
                     tracing::warn!(target: TARGET, %error, "a token price request failed");
-                    return Err(error.retry_after(now_unix_secs));
+                    return PassReport { retry_after: error.retry_after(now_unix_secs), ..failed };
                 }
             }
         }
@@ -97,12 +92,14 @@ impl TokenPoller {
             missing = report.missing,
             "a token price pass finished"
         );
-        Ok(report)
+        report
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use async_trait::async_trait;
     use jelly_core::{AssetId, ChainId, FiatCurrency, test_util::FakeClock};
     use parking_lot::Mutex;

@@ -1,13 +1,11 @@
 use std::collections::BTreeSet;
-use std::slice::from_ref;
-use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CustomToken, ScriptKind,
     TokenFacts, TokenId, TokenReader as _, TxDirection, TxRecord, WalletEvent,
-    test_util::{FakeEventSink, MemoryCursorStore, assert_refused, records},
+    test_util::{FakeEventSink, assert_refused, records},
 };
 use jelly_net::PublicLink;
 use jelly_ton::ENTRY;
@@ -167,9 +165,7 @@ async fn an_added_jetton_that_answers_nonsense_stops_only_its_own_reads() {
         hostile.owner = Some(TonAddress::NULL);
         hostile.position = json!({"lt":"7","hash":STANDARD.encode([7; 32])});
         node.state.lock().jettons.push(hostile);
-        let adapter =
-            node.adapter_carrying(&[custom()], Arc::<MemoryCursorStore>::clone(&node.cursors));
-        adapter.set_watch_set(&[watched()]).await.unwrap();
+        let adapter = node.adapter_carrying(&[custom()], watched()).await;
         for _ in 0..2 {
             let events = FakeEventSink::new();
             let deadline = node.clock.deadline_in(Duration::from_secs(60));
@@ -198,9 +194,7 @@ async fn an_added_jetton_a_node_cannot_read_stops_only_its_own_reads() {
             unreadable.pages = [json!([]), json!([])].into();
             node.state.lock().jettons.push(unreadable);
         }
-        let adapter =
-            node.adapter_carrying(&[custom()], Arc::<MemoryCursorStore>::clone(&node.cursors));
-        adapter.set_watch_set(&[watched()]).await.unwrap();
+        let adapter = node.adapter_carrying(&[custom()], watched()).await;
         for _ in 0..2 {
             let deadline = node.clock.deadline_in(Duration::from_secs(60));
             let progress = adapter.sync(deadline, &FakeEventSink::new()).await.unwrap();
@@ -257,15 +251,13 @@ async fn adding_a_jetton_leaves_the_receipts_of_others_alone() {
     let other = CustomToken::new(ChainId::Ton, &master, 9).unwrap();
     {
         let mut state = node.state.lock();
-        state.sender = TonAddress::from_base64_url(watched.address.value()).unwrap();
         state.jettons.push(FakeJetton::new(custom().into(), ADDED_SEED));
         state.jettons.push(FakeJetton::new(other.into(), 8));
     }
     let mut receipts = Vec::new();
     for tokens in [&[][..], &[other]] {
         replay_usdt(&node, custom());
-        let adapter = node.adapter_carrying(tokens, Arc::<MemoryCursorStore>::clone(&node.cursors));
-        adapter.set_watch_set(from_ref(&watched)).await.unwrap();
+        let adapter = node.adapter_carrying(tokens, watched.clone()).await;
         let events = FakeEventSink::new();
         let deadline = node.clock.deadline_in(Duration::from_secs(60));
         assert!(adapter.sync(deadline, &events).await.unwrap().is_history_complete);
@@ -280,11 +272,9 @@ async fn adding_a_jetton_leaves_the_receipts_of_others_alone() {
 #[tokio::test]
 async fn adding_a_jetton_rereads_its_transfers_and_removing_it_the_gram_they_carried() {
     let node = Node::new();
-    let cursors = Arc::new(MemoryCursorStore::new());
     let watched = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
     {
         let mut state = node.state.lock();
-        state.sender = TonAddress::from_base64_url(watched.address.value()).unwrap();
         state.jettons.push(FakeJetton::new(custom().into(), ADDED_SEED));
     }
     let mut passes: Vec<Vec<WalletEvent>> = Vec::new();
@@ -292,8 +282,7 @@ async fn adding_a_jetton_rereads_its_transfers_and_removing_it_the_gram_they_car
         if passes.len() != 2 {
             replay_usdt(&node, custom());
         }
-        let adapter = node.adapter_carrying(tokens, Arc::<MemoryCursorStore>::clone(&cursors));
-        adapter.set_watch_set(from_ref(&watched)).await.unwrap();
+        let adapter = node.adapter_carrying(tokens, watched.clone()).await;
         let events = FakeEventSink::new();
         let deadline = node.clock.deadline_in(Duration::from_secs(60));
         assert!(adapter.sync(deadline, &events).await.unwrap().is_history_complete);
@@ -434,9 +423,7 @@ async fn an_added_jetton_is_sent_with_its_contract_in_the_review() {
     jetton.status = String::from("active");
     jetton.balance = 5_000_000_000;
     node.state.lock().jettons.push(jetton);
-    let adapter =
-        node.adapter_carrying(&[custom()], Arc::<MemoryCursorStore>::clone(&node.cursors));
-    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let adapter = node.adapter_carrying(&[custom()], watched()).await;
     let tx = adapter.build_tx(&jetton_request(custom(), 1_000_000_000)).await.unwrap();
     assert_eq!(tx.preview.asset, AssetId::Token(custom().into()));
     assert!(tx.preview.details.iter().any(|row| row.label == "Token contract" && row.value == NOT));

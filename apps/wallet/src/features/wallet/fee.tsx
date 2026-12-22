@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query"
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import type { ReactNode } from "react"
 
 import {
@@ -24,6 +24,7 @@ import { Input } from "@/ui/input.tsx"
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "@/ui/select.tsx"
 import { Spinner } from "@/ui/spinner.tsx"
 import { TooltipText } from "@/ui/tooltip.tsx"
+import { useSettled } from "@/ui/use-settled.ts"
 import { CryptoAmount, FiatAmount } from "@/widgets/amounts.tsx"
 
 type FeeEstimate =
@@ -326,7 +327,7 @@ function FeeDialog({
     const [editedForm, setEditedForm] = useState(() =>
         fee.kind === "level" ? null : feeForm(chain, fee),
     )
-    const [quotedForm, setQuotedForm] = useState(editedForm)
+    const quotedForm = useSettled(editedForm, QUOTE_DELAY_MS)
     const isSettled = quotedForm === editedForm
     const seedForm = feeForm(chain, levelCustom === null ? null : withEstimatedGas(levelCustom))
     const form = editedForm ?? seedForm
@@ -340,18 +341,6 @@ function FeeDialog({
         draftQuote.isCurrent &&
         (draftEstimate.status === "quoted" ||
             (draftEstimate.status === "failed" && !draftEstimate.isRefused))
-
-    useEffect(() => {
-        if (isSettled) {
-            return
-        }
-        const handle = setTimeout(() => {
-            setQuotedForm(editedForm)
-        }, QUOTE_DELAY_MS)
-        return () => {
-            clearTimeout(handle)
-        }
-    }, [editedForm, isSettled])
 
     return (
         <FormDialog

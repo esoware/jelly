@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use jelly_core::{Amount, AssetId, BalanceUpdate, Token};
+use jelly_core::{Amount, AssetId, BalanceUpdate};
 use rusqlite::{Row, params};
 
 use crate::address::ADDRESS;
@@ -67,14 +67,9 @@ impl Reader<'_> {
         let mut totals: BTreeMap<AssetId, Amount> = BTreeMap::new();
         for (asset, amount) in rows {
             let running = totals.entry(asset).or_insert(Amount::ZERO);
-            *running = match (running.checked_add(amount), asset) {
-                (Some(sum), _) => sum,
-                // A contract the user added can claim any balance, and must not hide the rest.
-                (None, AssetId::Token(Token::Custom(_))) => Amount::MAX,
-                (None, AssetId::Token(Token::Listed(_)) | AssetId::Native(_)) => {
-                    return Err(StoreError::Overflow { entity: BALANCE, column: AMOUNT.name() });
-                }
-            };
+            *running = asset
+                .checked_add(*running, amount)
+                .ok_or(StoreError::Overflow { entity: BALANCE, column: AMOUNT.name() })?;
         }
         Ok(totals)
     }

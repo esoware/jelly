@@ -17,4 +17,4 @@ mod stonfi;
 pub use crate::error::{LogoError, SearchError};
 pub use crate::fetch::{Fetch, Question};
 pub use crate::index::{FoundToken, Listing, TokenIndex, index_name};
-pub use crate::logo::{MAX_IMAGE_BYTES, draw};
+pub use crate::logo::draw;

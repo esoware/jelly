@@ -2,7 +2,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{ChainId, CoreError, CustomToken, Token, TokenLogo};
 use jelly_engine::{IndexLabels, LogoRecord, TokenInspection, WalletTokens};
-use jelly_tokens::{FoundToken, Listing, LogoError, MAX_IMAGE_BYTES};
+use jelly_tokens::{FoundToken, Listing, LogoError};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::State;
@@ -74,7 +74,7 @@ pub(crate) async fn get_token_logo(
     contract: String,
 ) -> Result<Option<LogoRecord>, IpcError> {
     with_services(&state, async move |services| {
-        Ok(services.token_index().logo(chain, &contract).await.as_ref().map(LogoRecord::from))
+        Ok(services.token_index().logo(chain, &contract).await.map(LogoRecord::from))
     })
     .await
 }
@@ -106,7 +106,7 @@ pub(crate) async fn get_token_listing(
     with_services(&state, async move |services| {
         let Listing { is_on_coingecko, logo } =
             services.token_index().listing(chain, &contract).await;
-        Ok(TokenListing { is_on_coingecko, logo: logo.as_ref().map(LogoRecord::from) })
+        Ok(TokenListing { is_on_coingecko, logo: logo.map(LogoRecord::from) })
     })
     .await
 }
@@ -121,10 +121,10 @@ pub(crate) async fn draw_token_logo(
         let drawn = match source {
             LogoSource::File(image) => draw(image).await?,
             LogoSource::Link(link) => {
-                services.token_index().logo_at(&link).await.map_err(logo_refused)?
+                services.token_index().logo_at(&link).await.map_err(CoreError::from)?
             }
         };
-        Ok(LogoRecord::from(&drawn))
+        Ok(LogoRecord::from(drawn))
     })
     .await
 }
@@ -159,7 +159,6 @@ pub(crate) async fn update_token(
         .await
 }
 
-/// Its history and balances come back if it's added again.
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn remove_token(
@@ -187,20 +186,13 @@ async fn drawn_again(logo: Option<String>) -> Result<Option<TokenLogo>, IpcError
 }
 
 async fn draw(image: String) -> Result<TokenLogo, IpcError> {
-    spawn_blocking(move || {
+    let drawn = spawn_blocking(move || {
         let encoded = image.rsplit_once(',').map_or(image.as_str(), |(_, encoded)| encoded);
-        // Base64 writes three bytes as four.
-        if encoded.len() / 4 * 3 > MAX_IMAGE_BYTES + 3 {
-            return Err(logo_refused(LogoError::TooLarge));
-        }
-        let bytes = BASE64.decode(encoded).map_err(|_| logo_refused(LogoError::Unreadable))?;
-        jelly_tokens::draw(&bytes).map_err(logo_refused)
+        let bytes = BASE64.decode(encoded).map_err(|_| LogoError::Unreadable)?;
+        jelly_tokens::draw(&bytes)
     })
-    .await?
-}
-
-fn logo_refused(error: LogoError) -> IpcError {
-    IpcError::from(CoreError::invalid_input("logo", error.to_string()))
+    .await?;
+    Ok(drawn.map_err(CoreError::from)?)
 }
 
 async fn search(

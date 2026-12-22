@@ -256,10 +256,13 @@ impl TonClient {
         let is_at_tip = tip.is_none_or(|tip| {
             result.pointer("/block_id/seqno").and_then(Value::as_u64) == Some(tip)
         });
+        if !is_at_tip {
+            return Err(TonError::Protocol);
+        }
         match result["exit_code"].as_i64() {
-            Some(0) if is_at_tip => {}
-            Some(_) if is_at_tip => return Err(TonError::MethodFailed),
-            Some(_) | None => return Err(TonError::Protocol),
+            Some(0) => {}
+            Some(_) => return Err(TonError::MethodFailed),
+            None => return Err(TonError::Protocol),
         }
         match result.get_mut("stack").map(Value::take) {
             Some(Value::Array(stack)) => Ok(stack),
@@ -279,19 +282,22 @@ impl TonClient {
         let Some(mut content) = Content::read(&stack_cell(stack.get(3))?) else {
             return Ok(None);
         };
-        if !content.is_whole()
-            && let Some(uri) = content.uri.as_deref()
-        {
-            match self.document(uri).await {
-                Some(document) => content.fill(&document),
-                // Labels are a courtesy, but a guessed scale would misstate every amount.
-                None if !content.has_decimals() => return Err(UNREAD_TOKEN),
-                None => {}
+        let document = async {
+            match content.uri.as_deref() {
+                Some(uri) if !content.is_whole() => Some(self.document(uri).await),
+                Some(_) | None => None,
             }
+        };
+        let (document, wallet) = tokio::join!(document, self.wallet_address(master, master, None));
+        match document {
+            Some(Some(document)) => content.fill(&document),
+            // Labels are a courtesy, but a guessed scale would misstate every amount.
+            Some(None) if !content.has_decimals() => return Err(UNREAD_TOKEN),
+            Some(None) | None => {}
         }
         let decimals = content.decimals().ok_or(UNREAD_TOKEN)?;
         // A wallet can only follow a jetton that names each owner's wallet.
-        match self.wallet_address(master, master, None).await {
+        match wallet {
             Ok(_) => {}
             Err(TonError::MethodFailed) => return Ok(None),
             Err(error) => return Err(error),

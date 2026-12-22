@@ -1,6 +1,4 @@
-use jelly_core::{
-    Amount, AssetId, Token, TokenId, TxDetection, TxId, TxOutcome, TxRecord, TxRetraction,
-};
+use jelly_core::{Amount, AssetId, TxDetection, TxId, TxOutcome, TxRecord, TxRetraction};
 use rusqlite::params;
 
 use crate::address::AddressOwner;
@@ -136,7 +134,7 @@ impl Writer<'_> {
         }
         let called = match record.asset {
             AssetId::Native(_) => match record.counterparty.as_deref() {
-                Some(contract) => self.token_at(owner, contract)?,
+                Some(contract) => self.token_at(owner.wallet_id, owner.chain, contract)?,
                 None => None,
             },
             AssetId::Token(token) => Some(token),
@@ -160,18 +158,13 @@ impl Writer<'_> {
         Ok(if is_known || is_redundant { TxWrite::Updated } else { TxWrite::Inserted })
     }
 
-    fn token_at(&self, owner: AddressOwner, contract: &str) -> Result<Option<Token>, StoreError> {
-        if let Some(token) = TokenId::at(owner.chain, contract) {
-            return Ok(Some(token.into()));
-        }
-        Ok(self.custom_token_at(owner.wallet_id, owner.chain, contract)?.map(Token::Custom))
-    }
-
-    pub fn retract_native_tx(&self, retraction: &TxRetraction) -> Result<(), StoreError> {
+    /// Whether there was a row to delete.
+    pub fn retract_native_tx(&self, retraction: &TxRetraction) -> Result<bool, StoreError> {
         let TxRetraction { address_id, txid } = retraction;
         let native = AssetId::Native(txid.chain()).key();
-        sql::run(self.connection, RETRACT, params![address_id, native, txid.value()])?;
-        Ok(())
+        let deleted =
+            sql::run(self.connection, RETRACT, params![address_id, native, txid.value()])?;
+        Ok(deleted > 0)
     }
 
     /// A reorg is chain-wide, so this clears every wallet's rows of `txid`.

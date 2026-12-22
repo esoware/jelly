@@ -1,5 +1,5 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
-import { useEffect, useState } from "react"
+import { useState } from "react"
 
 import { ContractCard, LabelFields } from "@/features/wallet/token-form.tsx"
 import type { TokenLabel } from "@/features/wallet/token-form.tsx"
@@ -30,6 +30,7 @@ import {
 import { MiddleTruncate } from "@/ui/middle-truncate.tsx"
 import { StepTransition } from "@/ui/step-transition.tsx"
 import { Switch } from "@/ui/switch.tsx"
+import { useSettled } from "@/ui/use-settled.ts"
 import { DetailList } from "@/widgets/copyable.tsx"
 import { ListStatus } from "@/widgets/list-status.tsx"
 import { AssetLogo, TokenAvatar } from "@/widgets/logos.tsx"
@@ -40,35 +41,30 @@ const SEARCH_DELAY_MS = 300
 
 const SKELETON_ROWS = 3
 
-interface TokenVisibility {
+interface EntrySwitchProps {
     entry: TokenEntry
-    isHidden: boolean
 }
 
-function useSetTokenHidden() {
-    return useIpcMutation<null, TokenVisibility>({
-        mutationFn: ({ entry, isHidden }) => ipc.setTokenHidden(entry.token, isHidden),
+function EntrySwitch({ entry }: EntrySwitchProps) {
+    const { token } = entry
+    const setHidden = useIpcMutation<null, boolean>({
+        mutationFn: (isHidden) => ipc.setTokenHidden(token, isHidden),
         invalidates: TOKEN_CHANGE_KEYS,
-        optimistic: (client, { entry, isHidden }) => {
+        optimistic: (client, isHidden) => {
             client.setQueryData(tokenQueries.all().queryKey, (current) =>
-                current === undefined ? current : withTokenHidden(current, entry.token, isHidden),
+                current === undefined ? current : withTokenHidden(current, token, isHidden),
             )
         },
         errorTitle: "Could not change the token",
     })
-}
-
-function useSettled(value: string): string {
-    const [settled, setSettled] = useState(value)
-    useEffect(() => {
-        const handle = setTimeout(() => {
-            setSettled(value)
-        }, SEARCH_DELAY_MS)
-        return () => {
-            clearTimeout(handle)
-        }
-    }, [value])
-    return value === "" ? "" : settled
+    return (
+        <Switch
+            checked={!entry.isHidden}
+            onCheckedChange={(isShown) => {
+                setHidden.mutate(!isShown)
+            }}
+        />
+    )
 }
 
 interface TokenNameProps {
@@ -101,7 +97,6 @@ interface EntryItemProps {
 }
 
 function EntryItem({ entry, onOpen }: EntryItemProps) {
-    const setHidden = useSetTokenHidden()
     return (
         <MenuItem shouldStayOpen className="gap-3 py-1.5" onClick={onOpen}>
             <span
@@ -117,12 +112,7 @@ function EntryItem({ entry, onOpen }: EntryItemProps) {
                     e.stopPropagation()
                 }}
             >
-                <Switch
-                    checked={!entry.isHidden}
-                    onCheckedChange={(isShown) => {
-                        setHidden.mutate({ entry, isHidden: !isShown })
-                    }}
-                />
+                <EntrySwitch entry={entry} />
             </span>
         </MenuItem>
     )
@@ -193,7 +183,8 @@ function TokenList({
     onOpenHit,
 }: TokenListProps) {
     const term = query.trim()
-    const search = useQuery(tokenQueries.search(chain, useSettled(term)))
+    const settledTerm = useSettled(term, SEARCH_DELAY_MS)
+    const search = useQuery(tokenQueries.search(chain, term === "" ? "" : settledTerm))
     const found = search.data ?? []
     const foundContracts = new Set(found.map((hit) => hit.contract))
     const contracts = new Set(entries.map((entry) => entry.contract))
@@ -302,7 +293,6 @@ interface DetailPageProps {
 
 function DetailPage({ entry, onBack, onEdit }: DetailPageProps) {
     const { record } = entry
-    const setHidden = useSetTokenHidden()
     const remove = useIpcMutation<null, CustomToken>({
         mutationFn: ipc.removeToken,
         errorTitle: "Could not remove the token",
@@ -354,12 +344,7 @@ function DetailPage({ entry, onBack, onEdit }: DetailPageProps) {
                             A hidden token leaves balances, activity, and menus.
                         </span>
                     </span>
-                    <Switch
-                        checked={!entry.isHidden}
-                        onCheckedChange={(isShown) => {
-                            setHidden.mutate({ entry, isHidden: !isShown })
-                        }}
-                    />
+                    <EntrySwitch entry={entry} />
                 </label>
             </Card>
         </MenuPanelPage>
@@ -387,7 +372,7 @@ function EditPage({ record, onBack }: EditPageProps) {
         mutationFn: () =>
             ipc.updateToken(token, label.name, label.symbol, label.logo?.image ?? null),
         errorTitle: "Could not update the token",
-        invalidates: TOKEN_CHANGE_KEYS,
+        invalidates: [tokenKeys.root],
         successToast: "Token updated",
         onDone: onBack,
     })

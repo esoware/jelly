@@ -1,6 +1,6 @@
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, FailureKind,
-    Token, TxDirection, TxId, TxOutcome, TxRecord, TxRetraction, WalletEvent,
+    Token, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
 };
 use jelly_net::NetError;
 
@@ -8,7 +8,7 @@ use crate::client::{AccountState, Position, TonClient};
 use crate::config::CHAIN;
 use crate::cursor::{Cursor, Stream};
 use crate::error::TonError;
-use crate::history::Reader;
+use crate::history::{Reader, Reading};
 use crate::pending::{Pending, Stage};
 use crate::state::States;
 use crate::watched::Watched;
@@ -246,27 +246,10 @@ impl Pass<'_> {
                     return Err(TonError::Protocol);
                 }
                 let tx = row.read(address)?;
-                // A wallet transaction that yields no Gram record only carried a jetton. One that
-                // may be a return is judged once its send is read, and a send read again yields
-                // only the parts that still await one.
-                let mut retracted = Vec::new();
-                let records = match jetton_wallet {
-                    None => {
-                        retracted = cursor.returns.unclaimed();
-                        if !cursor.returns.has_send(&tx.txid) {
-                            retracted.push(tx.txid.clone());
-                        }
-                        reader.wallet_tx(&tx, &mut cursor.returns)?
-                    }
+                let Reading { records, retractions } = match jetton_wallet {
+                    None => reader.wallet_tx(&tx, &mut cursor.returns)?,
                     Some(ref wallet) => reader.jetton_tx(&tx, wallet, &mut cursor.returns)?,
                 };
-                let unclaimed = cursor.returns.unclaimed();
-                retracted.retain(|txid| {
-                    !unclaimed.contains(txid)
-                        && !records.iter().any(|record| {
-                            record.asset == AssetId::Native(CHAIN) && record.txid.value() == txid
-                        })
-                });
                 for record in records {
                     let should_settle = jetton_wallet.is_none()
                         && self.states.is_settled_by(self.entry.address_id, record.txid.value());
@@ -275,9 +258,7 @@ impl Pass<'_> {
                         self.states.settle(self.entry.address_id).await?;
                     }
                 }
-                for txid in retracted {
-                    let txid = TxId::new(CHAIN, &txid);
-                    let retraction = TxRetraction { address_id: self.entry.address_id, txid };
+                for retraction in retractions {
                     self.events.emit(WalletEvent::TxRetracted(retraction)).await;
                 }
                 expected = tx.previous;

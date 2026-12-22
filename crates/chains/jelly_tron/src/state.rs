@@ -35,7 +35,7 @@ struct StreamCursors {
     native: StreamCursor,
     token: StreamCursor,
     internal: StreamCursor,
-    /// The tokens the user added whose transfers the cursors cover, sorted.
+    /// The tokens the user added whose transfers the cursors cover.
     custom_tokens: Vec<String>,
 }
 

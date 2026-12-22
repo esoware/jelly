@@ -217,6 +217,7 @@ async fn locking_or_switching_a_chain_off_stops_pricing_its_tokens() {
 async fn a_retraction_lands_at_its_place_among_the_records() {
     let harness = unlocked().await;
     let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let mut events = harness.engine.subscribe();
     let sink = test_util::event_sink(&harness.engine);
     let native = |txid: &str| {
         TxRecord::builder(
@@ -240,4 +241,12 @@ async fn a_retraction_lands_at_its_place_among_the_records() {
     let rows = harness.engine.list_txs(TxQuery::default()).await.unwrap().rows;
     let txids: Vec<&str> = rows.iter().map(|row| row.txid.as_str()).collect();
     assert_eq!(txids, ["0x02"]);
+
+    let mut retracted = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let WalletEvent::TxRetracted(retraction) = event {
+            retracted.push(retraction.txid.value().to_owned());
+        }
+    }
+    assert_eq!(retracted, ["0x01"], "one that deletes nothing is not announced");
 }

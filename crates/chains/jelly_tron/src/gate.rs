@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use jelly_core::{Amount, AssetId, Backoff, Clock, Deadline, Token, TxDirection, TxRecord};
+use jelly_core::{Amount, AssetId, Backoff, Clock, Deadline, TokenNews, TxDirection, TxRecord};
 
 use crate::config::TRX;
 use crate::cursor::{Stream, StreamCursor};
@@ -31,8 +31,7 @@ pub(crate) struct Gate {
     balances: BTreeMap<AssetId, Amount>,
     unexplained: BTreeMap<AssetId, i128>,
     news_until: Option<Deadline>,
-    /// Until when a further change of a token the user added isn't news.
-    quiet_until: HashMap<AssetId, Deadline>,
+    token_news: TokenNews,
     rereads: HashMap<Stream, Reread>,
     pub(crate) reported: HashMap<Stream, Reported>,
 }
@@ -72,8 +71,6 @@ impl Reported {
 }
 
 impl Gate {
-    /// A rebasing token's balance can change on every pass with no transfer behind it. Such a token
-    /// is news once a sweep, and the rereads find what it moves in between.
     pub(crate) fn observe(&mut self, balances: &[(AssetId, Amount)], clock: &dyn Clock) {
         if self.news_until.is_some_and(|until| until.is_expired(clock)) {
             self.news_until = None;
@@ -83,15 +80,8 @@ impl Gate {
             let Some(before) = self.balances.insert(asset, balance) else {
                 continue;
             };
-            if before == balance {
+            if before == balance || !self.token_news.admit(asset, HISTORY_SWEEP, clock) {
                 continue;
-            }
-            if matches!(asset, AssetId::Token(Token::Custom(_))) {
-                let quiet_until = self.quiet_until.get(&asset);
-                if quiet_until.is_some_and(|until| !until.is_expired(clock)) {
-                    continue;
-                }
-                self.quiet_until.insert(asset, clock.deadline_in(HISTORY_SWEEP));
             }
             let unexplained = self.unexplained.entry(asset).or_default();
             *unexplained = unexplained
@@ -140,8 +130,9 @@ impl Gate {
 
     /// A walk that reported nothing hasn't seen the news yet, even if the moves since cancel out.
     pub(crate) fn reconcile(&mut self, walked: &Explained) {
-        // A transfer explains the change, so the token's next one is news again.
-        self.quiet_until.retain(|asset, _| !walked.moved.contains_key(asset));
+        for asset in walked.moved.keys() {
+            self.token_news.explain(*asset);
+        }
         if self.news_until.is_none() {
             return;
         }

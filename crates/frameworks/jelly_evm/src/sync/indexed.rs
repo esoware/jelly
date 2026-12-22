@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use alloy::primitives::B256;
-use jelly_core::{AssetId, Backoff, Clock, Deadline, TxId, TxRecord, WalletEvent};
+use jelly_core::{AssetId, Backoff, Clock, Deadline, TokenNews, TxId, TxRecord, WalletEvent};
 
 use super::balances::{Explained, Sheet};
 use super::{PassInputs, TARGET};
@@ -29,8 +29,7 @@ const DELTA_DELAY: Duration = Duration::from_secs(600);
 pub(super) struct Indexing {
     sheet: Sheet,
     news_until: Option<Deadline>,
-    /// Until when a further change of a token the user added isn't news.
-    quiet_until: HashMap<AssetId, Deadline>,
+    token_news: TokenNews,
     delta_at: Option<Deadline>,
     reread: Backoff,
     has_read_all: bool,
@@ -56,25 +55,14 @@ impl Indexing {
         self.news_until.is_some_and(|until| !until.is_expired(clock))
     }
 
-    /// The balance of an interest-bearing token, such as Aave's, changes on every pass with no
-    /// transfer behind it. Such a token is news once a sweep, and the rereads find what it moves
-    /// in between.
     fn has_token_news(&mut self, sheet: &Sheet, inputs: &PassInputs<'_>) -> bool {
         let mut has_news = false;
         let changes = self.sheet.tokens.iter().zip(&sheet.tokens);
         for (token, (before, now)) in inputs.tokens.all().iter().zip(changes) {
-            if before == now {
-                continue;
+            let wait = inputs.config.history_sweep;
+            if before != now && self.token_news.admit(token.asset(), wait, inputs.clock) {
+                has_news = true;
             }
-            if token.is_custom() {
-                let quiet_until = self.quiet_until.get(&token.asset());
-                if quiet_until.is_some_and(|until| !until.is_expired(inputs.clock)) {
-                    continue;
-                }
-                let until = inputs.clock.deadline_in(inputs.config.history_sweep);
-                self.quiet_until.insert(token.asset(), until);
-            }
-            has_news = true;
         }
         has_news
     }
@@ -217,8 +205,7 @@ pub(super) async fn indexed_history(
             let mut remembered = record.clone();
             remembered.confirmations = 0;
             if !state.emitted.contains(&remembered) {
-                // A transfer explains the change, so the token's next one is news again.
-                state.quiet_until.remove(&record.asset);
+                state.token_news.explain(record.asset);
                 cursor.claim(entry.owner, &mut record);
                 inputs.events.emit(WalletEvent::TxDetected(record)).await;
             }

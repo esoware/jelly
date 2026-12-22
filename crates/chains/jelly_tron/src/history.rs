@@ -237,18 +237,7 @@ impl NativeRow {
                 moved.add(watched, from, to, sun)?;
             }
         }
-        let (direction, amount, counterparty) = moved.net(watched)?;
-        let mut record = TxRecord::builder(
-            TRX,
-            address_id,
-            TxId::new(CHAIN, &self.txid),
-            direction,
-            Amount::from_base_units(amount),
-        )
-        .outcome(outcome);
-        if let Some(other) = counterparty {
-            record = record.counterparty(other);
-        }
+        let mut record = moved.record(TRX, address_id, &self.txid, watched)?.outcome(outcome);
         if is_sender && self.token_transfer(tokens).is_none() {
             record = record.fee(Amount::from_base_units(self.fee_sun()));
         }
@@ -318,23 +307,41 @@ impl Moved {
         Some(())
     }
 
-    fn net(&self, watched: &str) -> Option<(TxDirection, u128, Option<String>)> {
+    fn record(
+        &self,
+        asset: AssetId,
+        address_id: i64,
+        txid: &str,
+        watched: &str,
+    ) -> Option<TxRecordBuilder> {
         if !self.is_involved {
             return None;
         }
-        match (self.received.cmp(&self.sent), self.sender.as_ref(), self.recipient.as_ref()) {
-            (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => {
-                Some((TxDirection::Incoming, self.received - self.sent, sender.cloned()))
-            }
-            (Ordering::Less, _, recipient) | (Ordering::Equal, None, recipient @ Some(_)) => {
-                Some((TxDirection::Outgoing, self.sent - self.received, recipient.cloned()))
-            }
-            (Ordering::Equal, _, _) => Some((
-                TxDirection::SelfTransfer,
-                self.sent.checked_add(self.to_self)?,
-                Some(watched.to_owned()),
-            )),
-        }
+        let (direction, amount, counterparty) =
+            match (self.received.cmp(&self.sent), self.sender.as_ref(), self.recipient.as_ref()) {
+                (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => {
+                    (TxDirection::Incoming, self.received - self.sent, sender.cloned())
+                }
+                (Ordering::Less, _, recipient) | (Ordering::Equal, None, recipient @ Some(_)) => {
+                    (TxDirection::Outgoing, self.sent - self.received, recipient.cloned())
+                }
+                (Ordering::Equal, _, _) => (
+                    TxDirection::SelfTransfer,
+                    self.sent.checked_add(self.to_self)?,
+                    Some(watched.to_owned()),
+                ),
+            };
+        let record = TxRecord::builder(
+            asset,
+            address_id,
+            TxId::new(CHAIN, txid),
+            direction,
+            Amount::from_base_units(amount),
+        );
+        Some(match counterparty {
+            Some(other) => record.counterparty(other),
+            None => record,
+        })
     }
 }
 
@@ -570,18 +577,7 @@ impl Recorded for TokenTx {
             for TokenTransfer { from, to, amount, .. } in transfers {
                 moved.add(watched, from, to, amount)?;
             }
-            let (direction, amount, counterparty) = moved.net(watched)?;
-            let mut record = TxRecord::builder(
-                AssetId::Token(token),
-                address_id,
-                TxId::new(CHAIN, &self.txid),
-                direction,
-                Amount::from_base_units(amount),
-            );
-            if let Some(other) = counterparty {
-                record = record.counterparty(other);
-            }
-            Some(record)
+            moved.record(AssetId::Token(token), address_id, &self.txid, watched)
         };
         transfers_by_token.into_iter().filter_map(net).collect()
     }

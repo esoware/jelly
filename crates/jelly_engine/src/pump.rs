@@ -235,12 +235,13 @@ impl Flush {
         let batch = SyncBatch { txs, balances: balances.clone(), scans: self.advances() };
         let Self { progress, lossless, scans, secrets, .. } = self;
         let written = if corrections.is_empty() && batch.is_empty() {
-            Ok(Vec::new())
+            Ok((Vec::new(), Vec::new()))
         } else {
             inner
                 .store
                 .transact(move |writer| {
                     let mut writes = Vec::new();
+                    let mut retractions = Vec::new();
                     for Correction { preceding, fix } in corrections {
                         let rows = SyncBatch { txs: preceding, ..SyncBatch::default() };
                         if !rows.is_empty() {
@@ -248,11 +249,13 @@ impl Flush {
                         }
                         match fix {
                             Fix::DroppedInclusion(txid) => writer.clear_tx_inclusion(&txid)?,
-                            Fix::Retraction(retraction) => writer.retract_native_tx(&retraction)?,
+                            Fix::Retraction(retraction) => {
+                                retractions.push(writer.retract_native_tx(&retraction)?);
+                            }
                         }
                     }
                     writes.extend(writer.apply_sync_batch(&batch)?);
-                    Ok(writes)
+                    Ok((writes, retractions))
                 })
                 .await
         };
@@ -263,8 +266,8 @@ impl Flush {
                 // neither.
                 Carry { events: lossless, balances, scans, secrets }
             }
-            Ok(writes) => {
-                rebroadcast(inner, lossless, balances, writes);
+            Ok((writes, retractions)) => {
+                rebroadcast(inner, lossless, balances, writes, retractions);
                 Carry { secrets: write_secrets(inner, secrets).await, ..Carry::default() }
             }
         };
@@ -295,22 +298,30 @@ enum Fix {
     Retraction(TxRetraction),
 }
 
-/// `writes` holds one answer per transaction record in `lossless`, in the same order.
+/// `writes` holds one answer per transaction record in `lossless` and `retractions` one per
+/// retraction, in the same order.
 fn rebroadcast(
     inner: &Inner,
     lossless: Vec<WalletEvent>,
     balances: Vec<BalanceUpdate>,
     writes: Vec<TxWrite>,
+    retractions: Vec<bool>,
 ) {
     let mut writes = writes.into_iter();
+    let mut retractions = retractions.into_iter();
     for event in lossless {
         let event = match event {
             WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) => {
                 announcement(record, writes.next().expect("the store answers once per record"))
             }
+            WalletEvent::TxRetracted(_) => {
+                if !retractions.next().expect("the store answers once per retraction") {
+                    continue;
+                }
+                event
+            }
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxConfirmed(_)
-            | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => event,
         };
         inner.events.publish(event);

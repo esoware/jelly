@@ -245,10 +245,10 @@ impl Node {
     }
 
     pub(crate) fn adapter_over(self: &Arc<Self>, cursors: Arc<dyn CursorStore>) -> TonAdapter {
-        self.adapter_carrying(&[], cursors)
+        self.build(&[], cursors)
     }
 
-    pub(crate) fn adapter_carrying(
+    fn build(
         self: &Arc<Self>,
         tokens: &[CustomToken],
         cursors: Arc<dyn CursorStore>,
@@ -266,17 +266,29 @@ impl Node {
     }
 
     pub(crate) async fn try_adapter(self: &Arc<Self>) -> Result<TonAdapter, ChainError> {
-        self.watch(watched()).await
+        self.watch(&[], watched()).await
     }
 
     pub(crate) async fn adapter_watching(self: &Arc<Self>, watched: WatchedAddress) -> TonAdapter {
-        self.watch(watched).await.expect("the watched wallet is admitted")
+        self.adapter_carrying(&[], watched).await
     }
 
-    async fn watch(self: &Arc<Self>, watched: WatchedAddress) -> Result<TonAdapter, ChainError> {
+    pub(crate) async fn adapter_carrying(
+        self: &Arc<Self>,
+        tokens: &[CustomToken],
+        watched: WatchedAddress,
+    ) -> TonAdapter {
+        self.watch(tokens, watched).await.expect("the watched wallet is admitted")
+    }
+
+    async fn watch(
+        self: &Arc<Self>,
+        tokens: &[CustomToken],
+        watched: WatchedAddress,
+    ) -> Result<TonAdapter, ChainError> {
         self.state.lock().sender = TonAddress::from_base64_url(watched.address.value())
             .expect("the watched address is user-friendly");
-        let adapter = self.adapter_over(Arc::<MemoryCursorStore>::clone(&self.cursors));
+        let adapter = self.build(tokens, Arc::<MemoryCursorStore>::clone(&self.cursors));
         adapter.set_watch_set(&[watched]).await?;
         Ok(adapter)
     }

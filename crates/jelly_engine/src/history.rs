@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use jelly_core::{
-    Amount, AssetId, ChainId, CoreError, Token, TxDetection, TxDirection, TxOutcome, confirmations,
+    Amount, AssetId, ChainId, CoreError, TxDetection, TxDirection, TxOutcome, confirmations,
 };
 use jelly_store::{PageCursor, StoreError, TxFilter, TxGroup, TxGroupFilter, TxMember, TxRow};
 use serde::{Deserialize, Serialize};
@@ -181,12 +181,8 @@ fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEnt
     let lead = &members[0].row;
     let overflow = || StoreError::Overflow { entity: "transaction", column: "amount" };
     let is = |member: &&TxMember, wanted: TxDirection| member.row.direction == wanted;
-    let add = |left: Amount, right: Amount| match (left.checked_add(right), lead.asset) {
-        (Some(sum), _) => Ok(sum),
-        // A contract the user added can log any amount, and must not hide the rest of the page.
-        (None, AssetId::Token(Token::Custom(_))) => Ok(Amount::MAX),
-        (None, AssetId::Token(Token::Listed(_)) | AssetId::Native(_)) => Err(overflow()),
-    };
+    let add =
+        |left: Amount, right: Amount| lead.asset.checked_add(left, right).ok_or_else(overflow);
     let total = |wanted: TxDirection| {
         members
             .iter()

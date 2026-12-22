@@ -4,8 +4,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
-    AssetId, ChainId, Coin, CoreError, CustomToken, Token, TokenFacts, TokenId, TokenLogo,
-    clean_label,
+    ChainId, Coin, CoreError, CustomToken, Token, TokenFacts, TokenId, TokenLogo, clean_label,
 };
 use jelly_store::{TokenLabel, TokenRow};
 use serde::Serialize;
@@ -37,7 +36,7 @@ pub struct TokenRecord {
 impl From<TokenRow> for TokenRecord {
     fn from(row: TokenRow) -> Self {
         let TokenRow { token, label: TokenLabel { name, symbol, logo } } = row;
-        Self { token, name, symbol, logo: logo.as_ref().map(LogoRecord::from) }
+        Self { token, name, symbol, logo: logo.map(LogoRecord::from) }
     }
 }
 
@@ -50,10 +49,10 @@ pub struct LogoRecord {
     pub color: String,
 }
 
-impl From<&TokenLogo> for LogoRecord {
-    fn from(logo: &TokenLogo) -> Self {
-        let image = format!("data:image/webp;base64,{}", BASE64.encode(&logo.webp));
-        Self { image, color: logo.color.clone() }
+impl From<TokenLogo> for LogoRecord {
+    fn from(logo: TokenLogo) -> Self {
+        let TokenLogo { webp, color } = logo;
+        Self { image: format!("data:image/webp;base64,{}", BASE64.encode(webp)), color }
     }
 }
 
@@ -84,15 +83,12 @@ impl WalletEngine {
         let hidden = self
             .inner
             .store
-            .hidden_assets(session.wallet_id())
+            .hidden_tokens(session.wallet_id())
             .await?
             .into_iter()
-            .filter_map(|asset| match asset {
-                AssetId::Token(Token::Custom(token)) => {
-                    custom.iter().any(|record| record.token == token).then_some(token.into())
-                }
-                AssetId::Token(listed @ Token::Listed(_)) => Some(listed),
-                AssetId::Native(_) => None,
+            .filter(|&hidden| match hidden {
+                Token::Custom(token) => custom.iter().any(|record| record.token == token),
+                Token::Listed(_) => true,
             })
             .collect();
         Ok(WalletTokens { custom, hidden })
@@ -157,7 +153,6 @@ impl WalletEngine {
         Ok(self.inner.store.update_token(session.wallet_id(), token, label).await?)
     }
 
-    /// Keeps the history and balances read so far, so adding the token again brings them back.
     pub async fn remove_token(&self, token: CustomToken) -> Result<(), CoreError> {
         let session = self.require_session().await?;
         self.inner.store.delete_token(session.wallet_id(), token).await?;
@@ -166,8 +161,7 @@ impl WalletEngine {
 
     pub async fn set_token_hidden(&self, token: Token, is_hidden: bool) -> Result<(), CoreError> {
         let session = self.require_session().await?;
-        let asset = AssetId::Token(token);
-        self.inner.store.set_asset_hidden(session.wallet_id(), asset, is_hidden).await?;
+        self.inner.store.set_token_hidden(session.wallet_id(), token, is_hidden).await?;
         self.show_tokens(&session).await
     }
 
@@ -175,13 +169,13 @@ impl WalletEngine {
         let wallet_id = session.wallet_id();
         let _latest = self.inner.chains.showing.lock().await;
         let rows = self.inner.store.list_tokens(wallet_id).await?;
-        let hidden = self.inner.store.hidden_assets(wallet_id).await?;
+        let hidden = self.inner.store.hidden_tokens(wallet_id).await?;
         let chains = enabled_chains(&self.inner.store.list_chain_states(wallet_id).await?);
         let shown = rows
             .into_iter()
             .map(|row| row.token)
             .filter(|token| chains.contains(&token.chain()))
-            .filter(|token| !hidden.contains(&AssetId::Token((*token).into())))
+            .filter(|token| !hidden.contains(&(*token).into()))
             .collect();
         self.inner.session.while_current(session, || self.inner.chains.show_tokens(shown))
     }
@@ -284,34 +278,30 @@ mod tests {
 
     #[test]
     fn a_label_drawn_like_a_shipped_coin_is_named_after_it() {
-        for lookalike in [
-            "USDT",
-            "usdt",
-            "U S D T",
-            "USD\u{20ae}",
-            "\u{405}OL",
-            "US\u{414}T",
-            "Tether USD",
-            "US\u{200b}DT",
-            "\u{ff35}\u{ff33}\u{ff24}\u{ff34}",
-            "$OL",
-            "S0L",
-            "LlNK",
-            "L1NK",
-            "L|NK",
-            "\u{ff2c}\u{ff11}\u{ff2e}\u{ff2b}",
+        for (label, coin) in [
+            ("USDT", Some(Coin::Usdt)),
+            ("usdt", Some(Coin::Usdt)),
+            ("U S D T", Some(Coin::Usdt)),
+            ("USD\u{20ae}", Some(Coin::Usdt)),
+            ("Tether USD", Some(Coin::Usdt)),
+            ("US\u{200b}DT", Some(Coin::Usdt)),
+            ("\u{ff35}\u{ff33}\u{ff24}\u{ff34}", Some(Coin::Usdt)),
+            ("\u{405}OL", Some(Coin::Sol)),
+            ("$OL", Some(Coin::Sol)),
+            ("S0L", Some(Coin::Sol)),
+            ("LlNK", Some(Coin::Link)),
+            ("L1NK", Some(Coin::Link)),
+            ("L|NK", Some(Coin::Link)),
+            ("\u{ff2c}\u{ff11}\u{ff2e}\u{ff2b}", Some(Coin::Link)),
+            // Cyrillic De looks like no Latin letter.
+            ("US\u{414}T", None),
+            ("APE", None),
+            ("USDT0", None),
+            ("stETH", None),
+            ("", None),
+            ("\u{1f438}", None),
         ] {
-            let expected = match lookalike {
-                "\u{405}OL" | "$OL" | "S0L" => Some(Coin::Sol),
-                "LlNK" | "L1NK" | "L|NK" | "\u{ff2c}\u{ff11}\u{ff2e}\u{ff2b}" => Some(Coin::Link),
-                // Cyrillic De looks like no Latin letter.
-                "US\u{414}T" => None,
-                _ => Some(Coin::Usdt),
-            };
-            assert_eq!(twin(lookalike), expected, "{lookalike:?}");
-        }
-        for distinct in ["APE", "USDT0", "stETH", "", "\u{1f438}"] {
-            assert_eq!(twin(distinct), None, "{distinct:?}");
+            assert_eq!(twin(label), coin, "{label:?}");
         }
     }
 
@@ -330,6 +320,6 @@ mod tests {
     #[test]
     fn a_logo_reaches_the_webview_inline() {
         let logo = TokenLogo { webp: vec![1, 2, 3], color: String::from("#0054fa") };
-        assert_eq!(LogoRecord::from(&logo).image, "data:image/webp;base64,AQID");
+        assert_eq!(LogoRecord::from(logo).image, "data:image/webp;base64,AQID");
     }
 }

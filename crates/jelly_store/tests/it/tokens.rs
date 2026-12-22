@@ -93,13 +93,13 @@ async fn a_removed_token_is_hidden_until_it_is_added_again() {
     write(&harness, vec![record(ape_asset(), address.id, "0x01", 5)]).await;
 
     harness.store.delete_token(wallet.id, ape()).await.unwrap();
-    let hidden = harness.store.hidden_assets(wallet.id).await.unwrap();
-    assert_eq!(hidden, BTreeSet::from([ape_asset()]));
+    let hidden = harness.store.hidden_tokens(wallet.id).await.unwrap();
+    assert_eq!(hidden, BTreeSet::from([ape().into()]));
     assert!(harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows.is_empty());
     harness.store.delete_token(wallet.id, ape()).await.unwrap_err();
 
     harness.store.insert_token(wallet.id, row("APE")).await.unwrap();
-    assert!(harness.store.hidden_assets(wallet.id).await.unwrap().is_empty());
+    assert!(harness.store.hidden_tokens(wallet.id).await.unwrap().is_empty());
     let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
     assert_eq!(txids(&page), ["0x01"], "its history was kept");
 }
@@ -109,7 +109,8 @@ async fn a_hidden_token_leaves_totals_and_activity_but_not_what_asks_for_it() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "hidden").await;
     let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xme").await;
-    let usdt = AssetId::Token(TokenId::UsdtErc20.into());
+    let token = TokenId::UsdtErc20.into();
+    let usdt = AssetId::Token(token);
     let balances = [NATIVE, usdt]
         .map(|asset| BalanceUpdate {
             address_id: address.id,
@@ -121,8 +122,8 @@ async fn a_hidden_token_leaves_totals_and_activity_but_not_what_asks_for_it() {
     let batch = SyncBatch { txs, balances, ..SyncBatch::default() };
     harness.store.apply_sync_batch(batch).await.unwrap();
 
-    harness.store.set_asset_hidden(wallet.id, usdt, true).await.unwrap();
-    harness.store.set_asset_hidden(wallet.id, usdt, true).await.unwrap();
+    harness.store.set_token_hidden(wallet.id, token, true).await.unwrap();
+    harness.store.set_token_hidden(wallet.id, token, true).await.unwrap();
     let totals = harness.store.balance_totals(wallet.id).await.unwrap();
     assert_eq!(totals.keys().copied().collect::<Vec<_>>(), [NATIVE]);
     assert_eq!(harness.store.list_balances(wallet.id).await.unwrap().len(), 2, "funds are funds");
@@ -149,7 +150,7 @@ async fn a_hidden_token_leaves_totals_and_activity_but_not_what_asks_for_it() {
         assert_eq!(harness.store.list_tx_groups(filter).await.unwrap().groups.len(), 1);
     }
 
-    harness.store.set_asset_hidden(wallet.id, usdt, false).await.unwrap();
+    harness.store.set_token_hidden(wallet.id, token, false).await.unwrap();
     assert_eq!(harness.store.list_txs(all).await.unwrap().rows.len(), 2);
     assert_eq!(harness.store.balance_totals(wallet.id).await.unwrap().len(), 2);
 }
@@ -200,9 +201,11 @@ async fn a_retraction_removes_only_the_native_row_of_its_transaction() {
 
     let txid = TxId::new(ChainId::Ethereum, "0x01");
     let retraction = TxRetraction { address_id: address.id, txid };
-    for _ in 0..2 {
+    for has_row in [true, false] {
         let retraction = retraction.clone();
-        harness.store.transact(move |writer| writer.retract_native_tx(&retraction)).await.unwrap();
+        let is_deleted =
+            harness.store.transact(move |writer| writer.retract_native_tx(&retraction)).await;
+        assert_eq!(is_deleted.unwrap(), has_row);
         let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
         let mut left: Vec<(AssetId, &str)> =
             page.rows.iter().map(|row| (row.asset, row.txid.as_str())).collect();

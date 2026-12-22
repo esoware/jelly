@@ -15,6 +15,7 @@ import type {
 } from "@/ipc/bindings.gen.ts"
 import { formatAmount } from "@/lib/amount.ts"
 import { truncateMiddle } from "@/lib/format.ts"
+import { createSignal } from "@/lib/signal.ts"
 
 let chainsById: ReadonlyMap<ChainId, ChainMeta> = new Map()
 
@@ -22,9 +23,7 @@ let coinsById: ReadonlyMap<Coin, CoinMeta> = new Map()
 
 let assetsByKey: ReadonlyMap<string, AssetMeta> = new Map()
 
-let customByKey: ReadonlyMap<string, TokenRecord> = new Map()
-
-const customListeners = new Set<() => void>()
+export const customTokens = createSignal<ReadonlyMap<string, TokenRecord>>(new Map())
 
 export function tokenKey(token: Token): string {
     return typeof token === "string"
@@ -41,17 +40,7 @@ export function isSameAsset(a: AssetId, b: AssetId): boolean {
 }
 
 export function installCustomTokens(records: readonly TokenRecord[]): void {
-    customByKey = new Map(records.map((record) => [tokenKey(record.token), record]))
-    for (const listener of customListeners) {
-        listener()
-    }
-}
-
-export function subscribeCustomTokens(listener: () => void): () => void {
-    customListeners.add(listener)
-    return () => {
-        customListeners.delete(listener)
-    }
+    customTokens.set(new Map(records.map((record) => [tokenKey(record.token), record])))
 }
 
 export function customToken(asset: AssetId): CustomToken | null {
@@ -59,7 +48,7 @@ export function customToken(asset: AssetId): CustomToken | null {
 }
 
 export function customRecord(asset: AssetId): TokenRecord | null {
-    return customByKey.get(assetKey(asset)) ?? null
+    return customTokens.get().get(assetKey(asset)) ?? null
 }
 
 export function installCatalog(
@@ -105,7 +94,7 @@ export function assetCoin(asset: AssetId): Coin | null {
 }
 
 export function assetFromKey(key: string): AssetId | null {
-    const record = customByKey.get(key)
+    const record = customTokens.get().get(key)
     return record === undefined
         ? (assetsByKey.get(key)?.asset ?? null)
         : { kind: "token", value: record.token }
