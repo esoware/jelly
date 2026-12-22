@@ -3,7 +3,7 @@ use std::sync::Arc;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, TokenFacts,
     TokenReader as _, TxDirection,
-    test_util::{FakeEventSink, MemoryCursorStore, assert_refused, records},
+    test_util::{FakeEventSink, MemoryCursorStore, records},
 };
 use jelly_tron::{
     Route, TronConfig,
@@ -58,7 +58,8 @@ async fn a_contract_answers_its_scale_and_labels() {
         .on_matching(Route::ConstantContract, &view("name()"), returned(&text("Decentralized USD")))
         .on_matching(Route::ConstantContract, &view("symbol()"), Answer::body(NO_METHOD));
     let facts = Harness::new(&fake).adapter.token_facts(USDD).await.unwrap();
-    assert_eq!(facts, TokenFacts::new(18, Some("Decentralized USD"), None), "a label is optional");
+    let expected = TokenFacts::new(18, Some("Decentralized USD"), None);
+    assert_eq!(facts, Some(expected), "a label is optional");
 }
 
 #[tokio::test]
@@ -72,10 +73,7 @@ async fn an_address_without_balances_or_decimals_is_no_token() {
         let fake = FakeNode::new();
         fake.on_matching(Route::ConstantContract, &view("balanceOf(address)"), balance)
             .on_matching(Route::ConstantContract, &view("decimals()"), decimals);
-        assert_refused(
-            &Harness::new(&fake).adapter.token_facts(USDD).await.expect_err("no token"),
-            "There is no token at this address on TRON. Check the address and the chain.",
-        );
+        assert_eq!(Harness::new(&fake).adapter.token_facts(USDD).await.unwrap(), None);
     }
 }
 

@@ -15,6 +15,7 @@ import {
     POPUP_ITEM_TONE_CLASSES,
     POPUP_LIST_CLASSES,
     POPUP_SIDE_OFFSET_PX,
+    POPUP_SURFACE_CLASSES,
 } from "@/ui/popup.tsx"
 
 const GROUP_LABEL_CLASSES = "px-2 pt-2 pb-1 text-caption text-fg-faint"
@@ -188,13 +189,7 @@ export function MenuPanel({
     }
 
     return (
-        <BaseMenu.FilterProvider
-            filter={null}
-            value={query}
-            onValueChange={(next) => {
-                onQueryChange(next)
-            }}
-        >
+        <BaseMenu.FilterProvider filter={null} value={query} onValueChange={onQueryChange}>
             <BaseMenu.SubmenuRoot
                 onOpenChange={(isOpen, details) => {
                     if (isOpen) {
@@ -230,7 +225,7 @@ export function MenuPanel({
                     >
                         <BaseMenu.Popup
                             ref={frost}
-                            className="flex h-[min(--spacing(120),var(--available-height))] w-100 origin-(--transform-origin) motion-pop flex-col overflow-hidden rounded-lg overlay-sm outline-none app-region-no-drag"
+                            className={`${POPUP_SURFACE_CLASSES} h-[min(--spacing(120),var(--available-height))] w-100`}
                             onPointerEnter={pin}
                             onFocus={pin}
                         >
@@ -292,7 +287,7 @@ export function MenuPanelList({ children }: MenuPanelListProps) {
 
 interface MenuPanelPageProps {
     title: ReactNode
-    footer?: ReactNode | undefined
+    footer: ReactNode
     onBack: () => void
     onSubmit?: (() => void) | undefined
     children: ReactNode
@@ -322,7 +317,7 @@ export function MenuPanelPage({ title, footer, onBack, onSubmit, children }: Men
                 {title}
             </div>
             <div className="min-h-0 flex-1 scroll-y-3 space-y-3 py-1">{children}</div>
-            {footer === undefined || footer === null ? null : (
+            {footer === null ? null : (
                 <div className="flex shrink-0 items-center justify-end gap-2 p-3">{footer}</div>
             )}
         </form>

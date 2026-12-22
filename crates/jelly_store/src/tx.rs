@@ -161,10 +161,7 @@ impl Writer<'_> {
     }
 
     fn token_at(&self, owner: AddressOwner, contract: &str) -> Result<Option<Token>, StoreError> {
-        let listed = TokenId::ALL
-            .into_iter()
-            .find(|token| token.chain() == owner.chain && token.contract() == contract);
-        if let Some(token) = listed {
+        if let Some(token) = TokenId::at(owner.chain, contract) {
             return Ok(Some(token.into()));
         }
         Ok(self.custom_token_at(owner.wallet_id, owner.chain, contract)?.map(Token::Custom))

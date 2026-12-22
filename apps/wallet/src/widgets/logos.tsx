@@ -46,6 +46,7 @@ import type {
 } from "@/ipc/bindings.gen.ts"
 import { assetChain, assetCoin, assetContract, assetSymbol, customRecord } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
+import { firstGrapheme } from "@/lib/format.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 
 interface Brand {
@@ -166,8 +167,6 @@ export function ChainLogo({ chain, className }: ChainLogoProps) {
     return <BrandLogo brand={CHAIN_BRANDS[chain]} className={className} />
 }
 
-const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" })
-
 interface TokenAvatarProps {
     symbol: string
     contract: string
@@ -188,7 +187,7 @@ export function TokenAvatar({ symbol, contract, logo, className }: TokenAvatarPr
             />
         )
     }
-    const initial = [...GRAPHEMES.segment(symbol.trim())].at(0)?.segment ?? "?"
+    const initial = firstGrapheme(symbol.trim()) ?? "?"
     return (
         <span
             style={accentStyle(tokenColor(contract))}

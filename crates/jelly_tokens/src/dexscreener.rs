@@ -2,7 +2,6 @@
 //!
 //! <https://docs.dexscreener.com/api/reference>
 
-use jelly_core::ChainId;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 
@@ -40,12 +39,9 @@ struct Info {
     image_url: Option<String>,
 }
 
-pub(crate) fn question(term: &str, chain: ChainId) -> Option<Question> {
-    if chain != ChainId::Tron {
-        return None;
-    }
+pub(crate) fn question(term: &str) -> Question {
     let term = utf8_percent_encode(term, NON_ALPHANUMERIC);
-    Some(Question { host: HOST, path: format!("/latest/dex/search?q={term}"), body: None })
+    Question { host: HOST, path: format!("/latest/dex/search?q={term}"), body: None }
 }
 
 pub(crate) fn read(term: &str, answer: &str) -> Result<Vec<Candidate>, SearchError> {

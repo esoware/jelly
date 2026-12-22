@@ -31,10 +31,6 @@ impl TokenMeta {
         self.token.decimals()
     }
 
-    const fn is_custom(self) -> bool {
-        matches!(self.token, Token::Custom(_))
-    }
-
     pub(crate) const fn address(self) -> Address {
         self.address
     }
@@ -67,16 +63,12 @@ impl TokenTable {
         self.tokens.iter().map(|token| token.address).collect()
     }
 
-    /// Sorted, as a cursor stores them.
     pub(crate) fn custom_contracts(&self) -> Vec<Address> {
-        let mut contracts: Vec<Address> = self
-            .tokens
+        self.tokens
             .iter()
-            .filter(|token| token.is_custom())
-            .map(|token| token.address)
-            .collect();
-        contracts.sort_unstable();
-        contracts
+            .filter(|known| matches!(known.token, Token::Custom(_)))
+            .map(|known| known.address)
+            .collect()
     }
 
     pub(crate) fn at(&self, address: Address) -> Option<TokenMeta> {

@@ -7,8 +7,10 @@ export const POPUP_SIDE_OFFSET_PX = 4
 export const POPUP_TRIGGER_CLASSES =
     "flex w-fit items-center justify-between gap-2 rounded-md border border-edge bg-surface px-2 text-body whitespace-nowrap -outline-offset-1 transition-colors select-none hover:bg-hover data-placeholder:text-fg-faint data-popup-open:bg-active"
 
-export const POPUP_CLASSES =
-    "flex max-h-[min(--spacing(80),var(--available-height))] min-w-[max(--spacing(52),var(--anchor-width))] origin-(--transform-origin) motion-pop flex-col overflow-hidden rounded-lg overlay-sm outline-none app-region-no-drag"
+export const POPUP_SURFACE_CLASSES =
+    "flex origin-(--transform-origin) motion-pop flex-col overflow-hidden rounded-lg overlay-sm outline-none app-region-no-drag"
+
+export const POPUP_CLASSES = `${POPUP_SURFACE_CLASSES} max-h-[min(--spacing(80),var(--available-height))] min-w-[max(--spacing(52),var(--anchor-width))]`
 
 export const POPUP_LIST_CLASSES = "min-h-0 overflow-x-hidden overflow-y-auto p-1 outline-none"
 

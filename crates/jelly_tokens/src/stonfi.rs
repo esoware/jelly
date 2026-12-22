@@ -1,6 +1,5 @@
 //! <https://api.ston.fi/swagger-ui/>
 
-use jelly_core::ChainId;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -30,10 +29,7 @@ struct Meta {
     image_url: Option<String>,
 }
 
-pub(crate) fn question(term: &str, chain: ChainId) -> Option<Question> {
-    if chain != ChainId::Ton {
-        return None;
-    }
+pub(crate) fn question(term: &str) -> Question {
     // Without a condition it answers nothing.
     let body = json!({
         "search_terms": [term],
@@ -42,7 +38,7 @@ pub(crate) fn question(term: &str, chain: ChainId) -> Option<Question> {
         "limit": LIMIT,
     });
     let path = String::from("/v1/assets/query");
-    Some(Question { host: HOST, path, body: Some(body.to_string()) })
+    Question { host: HOST, path, body: Some(body.to_string()) }
 }
 
 pub(crate) fn read(answer: &str) -> Result<Vec<Candidate>, SearchError> {

@@ -22,16 +22,12 @@ impl TokenTable {
         &self.tokens
     }
 
-    /// Sorted, as a cursor stores them.
     pub(crate) fn custom_contracts(&self) -> Vec<String> {
-        let mut contracts: Vec<String> = self
-            .tokens
+        self.tokens
             .iter()
             .filter(|token| matches!(token, Token::Custom(_)))
             .map(|token| token.contract().to_owned())
-            .collect();
-        contracts.sort_unstable();
-        contracts
+            .collect()
     }
 
     pub(crate) fn at(&self, contract: &str) -> Option<Token> {

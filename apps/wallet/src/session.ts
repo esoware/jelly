@@ -3,9 +3,10 @@ import type { QueryClient, QueryKey } from "@tanstack/react-query"
 import type { RegisteredRouter } from "@tanstack/react-router"
 
 import { events } from "@/ipc/bindings.gen.ts"
-import type { ChainId, LockState, StartupStatus, TxDetected, TxEntry } from "@/ipc/bindings.gen.ts"
+import type { ChainId, LockState, StartupStatus, TxDetected } from "@/ipc/bindings.gen.ts"
 import { ipc, onSessionLost, subscribe } from "@/ipc/client.ts"
 import { allChains, installCustomTokens } from "@/lib/chain.ts"
+import { SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
 import { isHiddenAsset } from "@/lib/token.ts"
 import { describeIncomingTx } from "@/lib/tx.ts"
 import { addressQueries } from "@/query/address.ts"
@@ -61,19 +62,16 @@ const KEPT_ON_LOCK_HASHES = new Set([
     hashKey(appQueries.dataDir().queryKey),
 ])
 
-const ANNOUNCED_FOR_SECONDS = 24 * 60 * 60
-
-function isNews(entry: TxEntry): boolean {
-    const nowUnixSeconds = Math.floor(Date.now() / 1000)
+function isNews({ timestampUnixSecs }: TxDetected): boolean {
     return (
-        entry.timestampUnixSecs === null ||
-        nowUnixSeconds - entry.timestampUnixSecs < ANNOUNCED_FOR_SECONDS
+        timestampUnixSecs === null ||
+        unixSecondsOf(Date.now()) - timestampUnixSecs < SECONDS_PER_DAY
     )
 }
 
 async function announceIncoming(client: QueryClient, detected: TxDetected): Promise<void> {
     const lock = client.getQueryData(walletQueries.lockState().queryKey)
-    if (lock?.kind !== "unlocked") {
+    if (lock?.kind !== "unlocked" || !isNews(detected)) {
         return
     }
     const query = txPageQuery({
@@ -88,7 +86,7 @@ async function announceIncoming(client: QueryClient, detected: TxDetected): Prom
         }
         const page = await client.query({ ...txQueries.page(query), staleTime: 0, retry: false })
         const entry = page.rows.at(0)
-        if (entry?.direction === "incoming" && isNews(entry)) {
+        if (entry?.direction === "incoming") {
             notify.success("Incoming transaction", describeIncomingTx(entry, currentPrices()))
         }
     } catch {}

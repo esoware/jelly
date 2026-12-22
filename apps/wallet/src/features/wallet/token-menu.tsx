@@ -5,9 +5,9 @@ import { ContractCard, LabelFields } from "@/features/wallet/token-form.tsx"
 import type { TokenLabel } from "@/features/wallet/token-form.tsx"
 import type { ChainId, Coin, CustomToken, TokenHit, TokenRecord } from "@/ipc/bindings.gen.ts"
 import { hasCode, ipc } from "@/ipc/client.ts"
-import { chainName, coinMeta } from "@/lib/chain.ts"
+import { chainMeta, chainName, coinMeta } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { matchesToken, tokenEntries, tokenIndexName, withTokenHidden } from "@/lib/token.ts"
+import { matchesToken, tokenEntries, withTokenHidden } from "@/lib/token.ts"
 import type { TokenEntry } from "@/lib/token.ts"
 import { moneyKeys } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
@@ -58,16 +58,16 @@ function useSetTokenHidden() {
     })
 }
 
-function useSettled(value: string, delayMs: number): string {
+function useSettled(value: string): string {
     const [settled, setSettled] = useState(value)
     useEffect(() => {
         const handle = setTimeout(() => {
             setSettled(value)
-        }, delayMs)
+        }, SEARCH_DELAY_MS)
         return () => {
             clearTimeout(handle)
         }
-    }, [value, delayMs])
+    }, [value])
     return value === "" ? "" : settled
 }
 
@@ -193,11 +193,13 @@ function TokenList({
     onOpenHit,
 }: TokenListProps) {
     const term = query.trim()
-    const search = useQuery(tokenQueries.search(chain, useSettled(term, SEARCH_DELAY_MS)))
+    const search = useQuery(tokenQueries.search(chain, useSettled(term)))
     const contracts = new Set(entries.map((entry) => entry.contract))
     const matches = entries.filter((entry) => matchesToken(entry, term.toLowerCase()))
     const hits = (search.data ?? []).filter((hit) => !contracts.has(hit.contract))
     const refusal = hasCode(search.error, "invalid_input") ? search.error : null
+    const { tokenIndex } = chainMeta(chain)
+    const source = tokenIndex === null ? "" : ` Results come from ${tokenIndex}.`
 
     return (
         <>
@@ -264,7 +266,7 @@ function TokenList({
             <p className="shrink-0 border-t border-edge px-3 py-2 text-caption text-fg-faint">
                 {term === ""
                     ? "To add another token, search for it or paste its contract."
-                    : `Anyone can create a token. Results come from ${tokenIndexName(chain)}.`}
+                    : `Anyone can create a token.${source}`}
             </p>
         </>
     )
@@ -586,10 +588,6 @@ export function TokenMenu({ chain }: TokenMenuProps) {
             : undefined
     const record = entry?.record ?? null
 
-    function openList(): void {
-        setPage(RETURN_PAGE)
-    }
-
     function goBack(): void {
         setPage(page.kind === "edit" ? { kind: "detail", key: page.key } : RETURN_PAGE)
     }
@@ -610,14 +608,14 @@ export function TokenMenu({ chain }: TokenMenuProps) {
         />
     )
     if (page.kind === "review") {
-        content = <ReviewPage chain={chain} hit={page.hit} onBack={openList} />
+        content = <ReviewPage chain={chain} hit={page.hit} onBack={goBack} />
     } else if (page.kind === "edit" && record !== null) {
         content = <EditPage record={record} onBack={goBack} />
     } else if (page.kind === "detail" && entry !== undefined) {
         content = (
             <DetailPage
                 entry={entry}
-                onBack={openList}
+                onBack={goBack}
                 onEdit={() => {
                     setPage({ kind: "edit", key: entry.key })
                 }}

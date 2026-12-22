@@ -52,6 +52,18 @@ async fn a_contract_is_inspected_under_its_one_spelling() {
 }
 
 #[tokio::test]
+async fn a_contract_that_is_no_token_is_refused_in_words_a_user_can_act_on() {
+    let harness = unlocked().await;
+    *harness.builder.state(CHAIN).token_facts.lock() = None;
+    let refused =
+        harness.engine.inspect_token(CHAIN, APE, IndexLabels::default()).await.unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "There is no token at this address on Ethereum. Check the address and the chain."
+    );
+}
+
+#[tokio::test]
 async fn a_copy_of_a_listed_token_is_called_out_and_the_token_itself_is_not() {
     let harness = unlocked().await;
     answer(&harness, 6, "Tether USD", "USD\u{20ae}");

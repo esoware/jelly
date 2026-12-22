@@ -40,7 +40,7 @@ pub(crate) const USDT_WALLET: &str = "EQDg4AjfaxQBVsUFueenkKlHLhhYWrcBvCEzbEgfrT
 pub(crate) const ZERO_HASH: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 /// For a jetton the user added.
-const ADDED_SEED: u8 = 9;
+pub(crate) const ADDED_SEED: u8 = 9;
 
 const JETTONS: [(TokenId, u8); 3] =
     [(TokenId::UsdtJetton, 1), (TokenId::XautJetton, 2), (TokenId::EnaJetton, 3)];
@@ -178,8 +178,28 @@ fn address_param(params: &Value, field: &str) -> TonAddress {
 fn cell(address: &TonAddress) -> Value {
     let mut builder = CellBuilder::new();
     builder.store_address(address).expect("a cell holds an address");
-    let boc = builder.build().expect("the cell builds").to_boc(false).expect("the cell serializes");
-    json!(["cell", {"bytes": STANDARD.encode(boc)}])
+    json!(["cell", {"bytes": encoded(&mut builder)}])
+}
+
+/// The cell as a node writes it, a bag of cells in base64.
+pub(crate) fn encoded(builder: &mut CellBuilder) -> String {
+    let boc = builder.build().and_then(|cell| cell.to_boc(false)).expect("the cell serializes");
+    STANDARD.encode(boc)
+}
+
+/// Replays a mainnet wallet's USDT history as `token`'s.
+pub(crate) fn replay_usdt(node: &Node, token: impl Into<Token>) {
+    let rows = |text: &str| serde_json::from_str::<Vec<Value>>(text).expect("a recorded page");
+    let wallet_rows = rows(include_str!("../../fixtures/usdt_owner.json"));
+    let jetton_rows = rows(include_str!("../../fixtures/usdt_wallet.json"));
+    let mut state = node.state.lock();
+    state.position = wallet_rows[0]["transaction_id"].clone();
+    state.pages = [json!(wallet_rows)].into();
+    let jetton = state.jetton(token);
+    jetton.wallet = TonAddress::from_base64_url(USDT_WALLET).expect("a recorded wallet");
+    jetton.status = String::from("active");
+    jetton.position = jetton_rows[0]["transaction_id"].clone();
+    jetton.pages = [json!(jetton_rows)].into();
 }
 
 fn stack_owner(params: &Value) -> TonAddress {

@@ -3,9 +3,8 @@ import { queryOptions, skipToken, useSuspenseQuery } from "@tanstack/react-query
 import type { AssetId, ChainId, TokenHit, WalletTokens } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { installCustomTokens } from "@/lib/chain.ts"
+import { NAME_ORDER } from "@/lib/format.ts"
 import { visibleAssets } from "@/lib/token.ts"
-
-const NAME_ORDER = new Intl.Collator(undefined, { sensitivity: "base", numeric: true })
 
 const SEARCH_STALE_MS = 60_000
 const LOOKUP_GC_MS = 300_000

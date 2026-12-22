@@ -106,6 +106,10 @@ struct Deployment {
 }
 
 impl TokenId {
+    pub fn at(chain: ChainId, contract: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|token| token.chain() == chain && token.contract() == contract)
+    }
+
     pub const fn coin(self) -> Coin {
         self.deployment().coin
     }
@@ -758,9 +762,9 @@ pub struct TokenLogo {
 pub trait TokenReader: Send + Sync + fmt::Debug {
     /// `contract` is the spelling `ChainTable::token_contract` returns.
     ///
-    /// Refuses, as [`ChainError::InvalidInput`], an address that is no token and a token this
-    /// adapter couldn't send.
-    async fn token_facts(&self, contract: &str) -> Result<TokenFacts, ChainError>;
+    /// `None` for an address that is no token. Refuses, as [`ChainError::InvalidInput`], a token
+    /// this adapter couldn't send.
+    async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError>;
 }
 
 /// Characters that draw nothing or reorder their neighbors, which let one ticker pass for

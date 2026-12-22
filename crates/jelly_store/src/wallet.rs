@@ -127,7 +127,7 @@ fn map_state(row: &Row<'_>) -> Result<ChainStateRow, StoreError> {
 impl Reader<'_> {
     pub(crate) fn get_wallet(&self, wallet_id: i64) -> Result<WalletRow, StoreError> {
         sql::optional(self.connection, GET, params![wallet_id], map)?
-            .ok_or_else(|| StoreError::not_found(WALLET, &wallet_id))
+            .ok_or_else(|| StoreError::not_found(WALLET, wallet_id))
     }
 
     pub(crate) fn list_wallets(&self) -> Result<Vec<WalletRow>, StoreError> {
@@ -139,7 +139,7 @@ impl Reader<'_> {
         wallet_id: i64,
     ) -> Result<WalletSettingsRow, StoreError> {
         sql::optional(self.connection, GET_SETTINGS, params![wallet_id], map_settings)?
-            .ok_or_else(|| StoreError::not_found(WALLET_SETTINGS, &wallet_id))
+            .ok_or_else(|| StoreError::not_found(WALLET_SETTINGS, wallet_id))
     }
 
     pub(crate) fn list_chain_states(
@@ -182,13 +182,13 @@ impl Writer<'_> {
             params![wallet_id, name, color.as_str(), self.now_unix_secs],
             map,
         )?
-        .ok_or_else(|| StoreError::not_found(WALLET, &wallet_id))
+        .ok_or_else(|| StoreError::not_found(WALLET, wallet_id))
     }
 
     pub(crate) fn delete_wallet(&self, wallet_id: i64) -> Result<(), StoreError> {
         let removed = sql::run(self.connection, DELETE, params![wallet_id])?;
         if removed == 0 {
-            return Err(StoreError::not_found(WALLET, &wallet_id));
+            return Err(StoreError::not_found(WALLET, wallet_id));
         }
         Ok(())
     }

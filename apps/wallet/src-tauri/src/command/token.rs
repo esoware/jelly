@@ -40,7 +40,6 @@ pub(crate) struct TokenListing {
     logo: Option<LogoRecord>,
 }
 
-/// Where the user takes a logo from.
 #[derive(Debug, Deserialize, Type)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub(crate) enum LogoSource {

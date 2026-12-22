@@ -73,18 +73,21 @@ impl TronClient {
     pub(crate) async fn token_facts(
         &self,
         contract: &address::Body,
-    ) -> Result<TokenFacts, TronError> {
+    ) -> Result<Option<TokenFacts>, TronError> {
         // Price feeds answer `decimals` too, but only a token has balances.
         let balance_of = Request::balance_of(contract, &contract.to_string());
-        self.token_view(&balance_of, abi::decode_balance).await?.ok_or(TronError::NotAToken)?;
+        if self.token_view(&balance_of, abi::decode_balance).await?.is_none() {
+            return Ok(None);
+        }
         let decimals = Request::token_view(contract, abi::DECIMALS_SIGNATURE);
-        let decimals =
-            self.token_view(&decimals, abi::decode_decimals).await?.ok_or(TronError::NotAToken)?;
+        let Some(decimals) = self.token_view(&decimals, abi::decode_decimals).await? else {
+            return Ok(None);
+        };
         let name = Request::token_view(contract, abi::NAME_SIGNATURE);
         let name = self.token_view(&name, abi::decode_label).await?;
         let symbol = Request::token_view(contract, abi::SYMBOL_SIGNATURE);
         let symbol = self.token_view(&symbol, abi::decode_label).await?;
-        Ok(TokenFacts::new(decimals, name.as_deref(), symbol.as_deref()))
+        Ok(Some(TokenFacts::new(decimals, name.as_deref(), symbol.as_deref())))
     }
 
     /// `None` when the chain answered that there is nothing to read, which is not a failed read.

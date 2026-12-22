@@ -45,18 +45,15 @@ async fn a_mint_answers_its_scale_and_labels() {
     let metaplex = recorded_mint("bonkMetaplex");
     harness.node.at(Method::GetAccountInfo, BONK_METAPLEX, Answer::ok(&metaplex));
     let facts = harness.adapter.token_facts(BONK).await.unwrap();
-    assert_eq!(facts, TokenFacts::new(5, Some("Bonk"), Some("Bonk")));
+    assert_eq!(facts, Some(TokenFacts::new(5, Some("Bonk"), Some("Bonk"))));
 }
 
 #[tokio::test]
-async fn an_address_that_is_no_mint_is_refused_in_words_a_user_can_act_on() {
+async fn an_address_that_is_no_mint_is_no_token() {
     for account in [missing_account(), system_account(), common::token_program_account()] {
         let harness = Harness::new();
         harness.node.always(Method::GetAccountInfo, Answer::ok(&account));
-        assert_refused(
-            &harness.adapter.token_facts(BONK).await.expect_err("no mint"),
-            "There is no token at this address on Solana. Check the address and the chain.",
-        );
+        assert_eq!(harness.adapter.token_facts(BONK).await.unwrap(), None);
     }
 }
 

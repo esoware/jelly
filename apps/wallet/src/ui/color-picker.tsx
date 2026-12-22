@@ -8,7 +8,7 @@ import { ColorSlider, SliderTrack } from "react-aria-components/ColorSlider"
 
 import { FIELD_LABEL_CLASSES } from "@/ui/field.tsx"
 import { frost } from "@/ui/frost.ts"
-import { POPUP_SIDE_OFFSET_PX, POPUP_TRIGGER_CLASSES } from "@/ui/popup.tsx"
+import { POPUP_SIDE_OFFSET_PX, POPUP_SURFACE_CLASSES, POPUP_TRIGGER_CLASSES } from "@/ui/popup.tsx"
 import { TEXT_CONTROL_CLASSES } from "@/ui/textarea.tsx"
 
 const THUMB_CLASSES =
@@ -53,7 +53,7 @@ export function ColorPicker({ value, onValueChange, attachment }: ColorPickerPro
                     >
                         <Popover.Popup
                             ref={frost}
-                            className="flex max-h-(--available-height) w-60 min-w-0 origin-(--transform-origin) motion-pop flex-col overflow-hidden rounded-lg overlay-sm outline-none app-region-no-drag"
+                            className={`${POPUP_SURFACE_CLASSES} max-h-(--available-height) w-60 min-w-0`}
                         >
                             <div className="flex min-h-0 flex-col gap-3 overflow-x-hidden overflow-y-auto p-3">
                                 <ColorArea

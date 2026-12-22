@@ -12,7 +12,6 @@ use crate::config::PriceFeedConfig;
 use crate::feed::PriceFeed;
 use crate::fetch::Fetch;
 use crate::history::{PriceHistory, PriceHistoryFeed};
-use crate::schedule::Schedule;
 use crate::token_feed::TokenPoller;
 
 const TARGET: &str = "jelly::prices";
@@ -44,8 +43,7 @@ impl Prices {
         let charts = PriceCharts::new(config, Arc::clone(&fetch), Arc::clone(&clock));
         let (quotes, poller) =
             PriceFeed::new(config, currency, Arc::clone(&fetch), Arc::clone(&clock));
-        let schedule = Schedule::seeded(clock.as_ref());
-        let token_poller = TokenPoller::new(quotes.clone(), tokens, fetch, clock, schedule);
+        let token_poller = TokenPoller::new(quotes.clone(), tokens, fetch, clock);
         let (switch, enabled) = watch::channel(is_enabled);
         let loops: [PriceLoop; 3] = [
             Box::pin(history_loader.run(enabled.clone())),

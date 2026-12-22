@@ -359,7 +359,7 @@ impl ChainAdapter for EvmAdapter {
 
 #[async_trait]
 impl TokenReader for EvmAdapter {
-    async fn token_facts(&self, contract: &str) -> Result<TokenFacts, ChainError> {
+    async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError> {
         let contract =
             address::parse(self.params.chain, contract).map_err(EvmError::InvalidAddress)?;
         Ok(self.client.token_facts(contract).await?)

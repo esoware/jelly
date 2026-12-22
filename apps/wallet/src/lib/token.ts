@@ -10,12 +10,6 @@ import {
     tokenKey,
 } from "@/lib/chain.ts"
 
-const INDEX_NAMES: Partial<Record<ChainId, string>> = { ton: "STON.fi", tron: "DexScreener" }
-
-export function tokenIndexName(chain: ChainId): string {
-    return INDEX_NAMES[chain] ?? "Relay"
-}
-
 export interface TokenEntry {
     key: string
     asset: AssetId
@@ -31,45 +25,33 @@ export interface TokenEntry {
 
 export function tokenEntries(chain: ChainId, tokens: WalletTokens): TokenEntry[] {
     const hiddenKeys = new Set(tokens.hidden.map((token) => tokenKey(token)))
-    const listed = shippedAssets(chain).flatMap((asset): TokenEntry[] => {
-        const contract = assetContract(asset)
-        if (asset.kind !== "token" || contract === null) {
-            return []
+
+    function entry(token: Token, contract: string, record: TokenRecord | null): TokenEntry {
+        const asset: AssetId = { kind: "token", value: token }
+        const key = tokenKey(token)
+        return {
+            key,
+            asset,
+            token,
+            chain,
+            contract,
+            decimals: assetDecimals(asset),
+            name: record?.name ?? assetName(asset),
+            symbol: record?.symbol ?? assetSymbol(asset),
+            record,
+            isHidden: hiddenKeys.has(key),
         }
-        const key = assetKey(asset)
-        return [
-            {
-                key,
-                asset,
-                token: asset.value,
-                chain,
-                contract,
-                decimals: assetDecimals(asset),
-                name: assetName(asset),
-                symbol: assetSymbol(asset),
-                record: null,
-                isHidden: hiddenKeys.has(key),
-            },
-        ]
+    }
+
+    const listed = shippedAssets(chain).flatMap((asset) => {
+        const contract = assetContract(asset)
+        return asset.kind === "token" && contract !== null
+            ? [entry(asset.value, contract, null)]
+            : []
     })
     const custom = tokens.custom
-        .filter((record) => record.token.chain === chain)
-        .map((record): TokenEntry => {
-            const { token, name, symbol } = record
-            const key = tokenKey(token)
-            return {
-                key,
-                asset: { kind: "token", value: token },
-                token,
-                chain,
-                contract: token.contract,
-                decimals: token.decimals,
-                name,
-                symbol,
-                record,
-                isHidden: hiddenKeys.has(key),
-            }
-        })
+        .filter(({ token }) => token.chain === chain)
+        .map((record) => entry(record.token, record.token.contract, record))
     return [...listed, ...custom]
 }
 

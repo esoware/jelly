@@ -9,6 +9,14 @@ export function trimmedOrNull(text: string): string | null {
     return trimmed === "" ? null : trimmed
 }
 
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" })
+
+export function firstGrapheme(text: string): string | undefined {
+    return [...GRAPHEMES.segment(text)].at(0)?.segment
+}
+
+export const NAME_ORDER = new Intl.Collator(undefined, { sensitivity: "base", numeric: true })
+
 export function truncateMiddle(value: string, head: number, tail: number): string {
     if (value.length <= head + tail + ELLIPSIS.length) {
         return value

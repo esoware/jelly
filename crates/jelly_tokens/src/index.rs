@@ -33,6 +33,46 @@ const LOGO_HOSTS: [&str; 8] = [
     "dd.dexscreener.com",
 ];
 
+#[derive(Debug, Clone, Copy)]
+enum Index {
+    Relay { chain_id: u64 },
+    StonFi,
+    DexScreener,
+}
+
+impl Index {
+    const fn of(chain: ChainId) -> Option<Self> {
+        match chain {
+            ChainId::Ethereum => Some(Self::Relay { chain_id: 1 }),
+            ChainId::Arbitrum => Some(Self::Relay { chain_id: 42_161 }),
+            ChainId::Base => Some(Self::Relay { chain_id: 8_453 }),
+            ChainId::Optimism => Some(Self::Relay { chain_id: 10 }),
+            ChainId::Bsc => Some(Self::Relay { chain_id: 56 }),
+            ChainId::Polygon => Some(Self::Relay { chain_id: 137 }),
+            ChainId::Avalanche => Some(Self::Relay { chain_id: 43_114 }),
+            ChainId::Solana => Some(Self::Relay { chain_id: 792_703_809 }),
+            ChainId::Tron => Some(Self::DexScreener),
+            ChainId::Ton => Some(Self::StonFi),
+            ChainId::Bitcoin
+            | ChainId::Litecoin
+            | ChainId::Dogecoin
+            | ChainId::BitcoinCash
+            | ChainId::Zcash
+            | ChainId::Xrp
+            | ChainId::Monero => None,
+        }
+    }
+}
+
+/// Who learns what the user searches for on `chain`.
+pub fn index_name(chain: ChainId) -> Option<&'static str> {
+    Index::of(chain).map(|index| match index {
+        Index::Relay { .. } => "Relay",
+        Index::StonFi => "STON.fi",
+        Index::DexScreener => "DexScreener",
+    })
+}
+
 /// What an index says, unchecked.
 #[derive(Debug, Clone)]
 pub(crate) struct Candidate {
@@ -55,6 +95,7 @@ pub struct FoundToken {
 pub struct Listing {
     /// `None` when `CoinGecko` didn't answer, which says nothing about the token.
     pub is_on_coingecko: Option<bool>,
+    /// Only for a token whose logo no search found.
     pub logo: Option<TokenLogo>,
 }
 
@@ -74,24 +115,27 @@ impl TokenIndex {
         Self { fetch, table, links: Mutex::default(), downloads: Semaphore::new(LOGOS_AT_ONCE) }
     }
 
-    /// One index covers each chain, and a chain none covers finds nothing.
+    /// A chain without an index finds nothing.
     pub async fn search(&self, term: &str, chain: ChainId) -> Result<Vec<FoundToken>, SearchError> {
         let term: String = term.trim().chars().take(MAX_TERM_CHARS).collect();
-        if term.is_empty() {
+        let Some(index) = Index::of(chain).filter(|_| !term.is_empty()) else {
             return Ok(Vec::new());
-        }
-        let term = term.as_str();
-        let is_contract = self.table.token_contract(chain, term).is_ok();
-        let candidates = if let Some(question) = relay::question(term, is_contract, chain) {
-            relay::read(chain, &self.fetch.ask(&question).await?)?
-        } else if let Some(question) = stonfi::question(term, chain) {
-            stonfi::read(&self.fetch.ask(&question).await?)?
-        } else if let Some(question) = dexscreener::question(term, chain) {
-            dexscreener::read(term, &self.fetch.ask(&question).await?)?
-        } else {
-            Vec::new()
         };
-        Ok(self.rank(term, chain, candidates))
+        let question = match index {
+            Index::Relay { chain_id } => {
+                let is_contract = self.table.token_contract(chain, &term).is_ok();
+                relay::question(&term, is_contract, chain_id)
+            }
+            Index::StonFi => stonfi::question(&term),
+            Index::DexScreener => dexscreener::question(&term),
+        };
+        let answer = self.fetch.ask(&question).await?;
+        let candidates = match index {
+            Index::Relay { chain_id } => relay::read(chain_id, &answer)?,
+            Index::StonFi => stonfi::read(&answer)?,
+            Index::DexScreener => dexscreener::read(&term, &answer)?,
+        };
+        Ok(self.rank(&term, chain, candidates))
     }
 
     /// Closest labels first, then those with a logo, which few copies have, then the index's own
@@ -135,8 +179,14 @@ impl TokenIndex {
 
     /// The logo of a token a search found. `None` when there's none that can be drawn.
     pub async fn logo(&self, chain: ChainId, contract: &str) -> Option<TokenLogo> {
-        let link = self.links.lock().get(&(chain, contract.to_owned())).cloned()?;
-        self.download(&link).await.ok()
+        let token = (chain, contract.to_owned());
+        let link = self.links.lock().get(&token).cloned()?;
+        let logo = self.download(&link).await.ok();
+        if logo.is_none() {
+            // Lets a listing look for another.
+            self.links.lock().remove(&token);
+        }
+        logo
     }
 
     pub async fn listing(&self, chain: ChainId, contract: &str) -> Listing {
@@ -155,12 +205,10 @@ impl TokenIndex {
             },
         };
         let is_on_coingecko = answer.as_ref().map(|entry| entry.is_listed);
-        let logo = match self.logo(chain, contract).await {
-            Some(logo) => Some(logo),
-            None => match answer.and_then(|entry| index_link(&entry.logo?)) {
-                Some(link) => self.download(&link).await.ok(),
-                None => None,
-            },
+        let is_logo_found = self.links.lock().contains_key(&(chain, contract.to_owned()));
+        let logo = match answer.and_then(|entry| index_link(&entry.logo?)) {
+            Some(link) if !is_logo_found => self.download(&link).await.ok(),
+            Some(_) | None => None,
         };
         Listing { is_on_coingecko, logo }
     }
@@ -231,7 +279,7 @@ mod tests {
         async fn ask(&self, question: &Question) -> Result<String, NetError> {
             self.asked.lock().push(question.clone());
             let refused = NetError::Status { endpoint: endpoint(), status: self.status };
-            self.answers.get(question.host()).map(|&body| body.to_owned()).ok_or(refused)
+            self.answers.get(question.host).map(|&body| body.to_owned()).ok_or(refused)
         }
 
         async fn image(&self, link: &PublicLink, max_bytes: usize) -> Result<Vec<u8>, NetError> {
@@ -281,7 +329,8 @@ mod tests {
         ] {
             let (index, fetch) = answering();
             index.search("pepe", chain).await.unwrap();
-            let asked: Vec<&str> = fetch.asked.lock().iter().map(Question::host).collect();
+            let asked: Vec<&str> =
+                fetch.asked.lock().iter().map(|question| question.host).collect();
             assert_eq!(asked, hosts, "{chain:?}");
         }
         let (index, fetch) = answering();
@@ -293,10 +342,7 @@ mod tests {
     fn every_chain_with_tokens_has_an_index() {
         for entry in jelly_chains::chains().entries() {
             let spec = entry.spec();
-            let is_covered = relay::question("a", false, spec.chain).is_some()
-                || stonfi::question("a", spec.chain).is_some()
-                || dexscreener::question("a", spec.chain).is_some();
-            assert_eq!(is_covered, spec.has_tokens, "{:?}", spec.chain);
+            assert_eq!(Index::of(spec.chain).is_some(), spec.has_tokens, "{:?}", spec.chain);
         }
     }
 
@@ -306,7 +352,7 @@ mod tests {
             let (index, fetch) = answering();
             index.search(term, ChainId::Ethereum).await.unwrap();
             let body: serde_json::Value =
-                serde_json::from_str(fetch.asked.lock()[0].body().unwrap()).unwrap();
+                serde_json::from_str(fetch.asked.lock()[0].body.as_deref().unwrap()).unwrap();
             assert_eq!(body[field], term);
             let other = if field == "term" { "address" } else { "term" };
             assert_eq!(body.get(other), None, "{term}");
@@ -426,6 +472,24 @@ mod tests {
             unlisted.listing(ChainId::Ton, PEPE).await,
             Listing { is_on_coingecko: Some(false), logo: None }
         );
+    }
+
+    #[tokio::test]
+    async fn a_listing_downloads_a_logo_only_when_the_search_left_none_that_draws() {
+        let (found, fetch) = answering();
+        found.search("pepe", ChainId::Ethereum).await.unwrap();
+        assert_eq!(found.listing(ChainId::Ethereum, PEPE).await.logo, None);
+        assert!(fetch.links.lock().is_empty());
+
+        let fetch = Arc::new(FakeFetch {
+            answers: [("api.relay.link", RELAY), ("api.geckoterminal.com", GECKO)].into(),
+            ..FakeFetch::default()
+        });
+        let broken = TokenIndex::new(Arc::<FakeFetch>::clone(&fetch), jelly_chains::chains());
+        broken.search("pepe", ChainId::Ethereum).await.unwrap();
+        assert_eq!(broken.logo(ChainId::Ethereum, PEPE).await, None);
+        broken.listing(ChainId::Ethereum, PEPE).await;
+        assert_eq!(fetch.links.lock().len(), 2, "the listing tried its own link");
     }
 
     #[tokio::test]

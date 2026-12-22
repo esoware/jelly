@@ -28,6 +28,9 @@ use crate::wallet::{Version, ton_wallet};
 
 const TRANSACTIONS_PAGE_LIMIT: u32 = 32;
 
+const UNREAD_TOKEN: TonError =
+    TonError::Invalid("Jelly could not read this token's details. Try again later.");
+
 #[derive(Debug)]
 pub(crate) struct TonClient {
     node: Arc<dyn TonNode>,
@@ -264,38 +267,37 @@ impl TonClient {
         }
     }
 
-    pub(crate) async fn token_facts(&self, master: &TonAddress) -> Result<TokenFacts, TonError> {
-        let not_a_token = || {
-            TonError::Invalid(
-                "There is no token at this address on TON. Check the address and the chain.",
-            )
-        };
-        let unread =
-            || TonError::Invalid("Jelly could not read this token's details. Try again later.");
+    pub(crate) async fn token_facts(
+        &self,
+        master: &TonAddress,
+    ) -> Result<Option<TokenFacts>, TonError> {
         let stack = match self.run_get_method(master, "get_jetton_data", json!([]), None).await {
             Ok(stack) => stack,
-            Err(TonError::MethodFailed) => return Err(not_a_token()),
+            Err(TonError::MethodFailed) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut content = Content::read(&stack_cell(stack.get(3))?).ok_or_else(not_a_token)?;
+        let Some(mut content) = Content::read(&stack_cell(stack.get(3))?) else {
+            return Ok(None);
+        };
         if !content.is_whole()
             && let Some(uri) = content.uri.as_deref()
         {
             match self.document(uri).await {
                 Some(document) => content.fill(&document),
                 // Labels are a courtesy, but a guessed scale would misstate every amount.
-                None if !content.has_decimals() => return Err(unread()),
+                None if !content.has_decimals() => return Err(UNREAD_TOKEN),
                 None => {}
             }
         }
-        let decimals = content.decimals().ok_or_else(unread)?;
+        let decimals = content.decimals().ok_or(UNREAD_TOKEN)?;
         // A wallet can only follow a jetton that names each owner's wallet.
         match self.wallet_address(master, master, None).await {
             Ok(_) => {}
-            Err(TonError::MethodFailed) => return Err(not_a_token()),
+            Err(TonError::MethodFailed) => return Ok(None),
             Err(error) => return Err(error),
         }
-        Ok(TokenFacts::new(decimals, content.name.as_deref(), content.symbol.as_deref()))
+        let Content { name, symbol, .. } = content;
+        Ok(Some(TokenFacts::new(decimals, name.as_deref(), symbol.as_deref())))
     }
 
     async fn document(&self, uri: &str) -> Option<Value> {

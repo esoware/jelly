@@ -17,20 +17,6 @@ pub struct Question {
     pub(crate) body: Option<String>,
 }
 
-impl Question {
-    pub const fn host(&self) -> &'static str {
-        self.host
-    }
-
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    pub fn body(&self) -> Option<&str> {
-        self.body.as_deref()
-    }
-}
-
 #[async_trait]
 pub trait Fetch: Send + Sync + fmt::Debug {
     async fn ask(&self, question: &Question) -> Result<String, NetError>;

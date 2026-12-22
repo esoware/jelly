@@ -4,7 +4,7 @@ use alloy::primitives::U256;
 use alloy::sol_types::SolValue as _;
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, TokenFacts, TokenReader as _,
-    TxDirection, WalletEvent, test_util::assert_refused,
+    TxDirection, WalletEvent, test_util::records,
 };
 use jelly_evm::{Method, test_util::FakeHistory};
 
@@ -14,9 +14,6 @@ use crate::common::{
 };
 
 const APE: &str = "0x4d224452801ACEd8B2F0aebE155379bb5D594381";
-
-const NOT_A_TOKEN: &str =
-    "There is no token at this address on Ethereum. Check the address and the chain.";
 
 fn ape() -> CustomToken {
     CustomToken::new(ChainId::Ethereum, APE, 18).expect("a spelled contract")
@@ -30,20 +27,20 @@ fn text(label: &str) -> (bool, Vec<u8>) {
     (true, label.to_owned().abi_encode())
 }
 
-async fn facts_of(rows: &[(bool, Vec<u8>)]) -> Result<TokenFacts, ChainError> {
+async fn facts_of(rows: &[(bool, Vec<u8>)]) -> Option<TokenFacts> {
     let harness = Harness::ethereum();
     harness.node.on(Method::Call, Answer::ok(&aggregate_rows(rows)));
-    harness.adapter.token_facts(APE).await
+    harness.adapter.token_facts(APE).await.expect("the contract is read")
 }
 
 #[tokio::test]
 async fn a_contract_answers_its_decimals_and_labels_in_one_call() {
-    let facts = facts_of(&[answered(18), answered(0), text("ApeCoin"), text("APE")]).await.unwrap();
-    assert_eq!(facts, TokenFacts::new(18, Some("ApeCoin"), Some("APE")));
+    let facts = facts_of(&[answered(18), answered(0), text("ApeCoin"), text("APE")]).await;
+    assert_eq!(facts, Some(TokenFacts::new(18, Some("ApeCoin"), Some("APE"))));
 
     let mute = [answered(6), answered(0), (false, Vec::new()), (true, Vec::new())];
-    let facts = facts_of(&mute).await.unwrap();
-    assert_eq!(facts, TokenFacts::new(6, None, None), "labels are optional");
+    let facts = facts_of(&mute).await;
+    assert_eq!(facts, Some(TokenFacts::new(6, None, None)), "labels are optional");
 }
 
 #[tokio::test]
@@ -55,7 +52,7 @@ async fn an_address_without_decimals_or_balances_is_no_token() {
         [answered(18), (false, Vec::new()), text("ApeCoin"), text("APE")],
         [answered(300), answered(0), text("ApeCoin"), text("APE")],
     ] {
-        assert_refused(&facts_of(&rows).await.expect_err("no token"), NOT_A_TOKEN);
+        assert_eq!(facts_of(&rows).await, None);
     }
 }
 
@@ -112,16 +109,8 @@ async fn adding_a_token_reads_the_transfers_an_earlier_pass_passed_over() {
     assert!(harness.sync().await.unwrap().is_history_complete);
     let events = harness.drain();
     let asset = AssetId::Token(ape().into());
-    let received = events
-        .iter()
-        .filter_map(|event| match event {
-            WalletEvent::TxDetected(record) => Some(record.clone()),
-            WalletEvent::BalanceChanged(_)
-            | WalletEvent::TxUpdated(_)
-            | WalletEvent::TxConfirmed(_)
-            | WalletEvent::TxRetracted(_)
-            | WalletEvent::SyncProgress(_) => None,
-        })
+    let received = records(&events)
+        .into_iter()
         .find(|record| record.asset == asset)
         .expect("the older transfer is recorded now");
     assert_eq!((received.direction, received.amount.base_units()), (TxDirection::Incoming, 7_000));

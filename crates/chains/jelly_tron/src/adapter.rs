@@ -243,7 +243,7 @@ impl ChainAdapter for TronAdapter {
 
 #[async_trait]
 impl TokenReader for TronAdapter {
-    async fn token_facts(&self, contract: &str) -> Result<TokenFacts, ChainError> {
+    async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError> {
         let contract = address::Body::parse("the token", contract)?;
         Ok(self.client.token_facts(&contract).await?)
     }

@@ -13,32 +13,19 @@ const TOKEN: &str = "token";
 const HIDDEN: &str = "hidden asset";
 const UNIQUE_COLUMNS: &str = "wallet_id, chain, contract";
 
-macro_rules! columns {
-    () => {
-        "chain, contract, decimals, name, symbol, logo, color"
-    };
-}
-
 statements! {
     INSERT =
         "INSERT INTO custom_tokens \
            (wallet_id, chain, contract, decimals, name, symbol, logo, color) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
 
-    GET =
-        concat!(
-            "SELECT ",
-            columns!(),
-            " FROM custom_tokens WHERE wallet_id = ?1 AND chain = ?2 AND contract = ?3",
-        );
+    GET_DECIMALS =
+        "SELECT decimals FROM custom_tokens WHERE wallet_id = ?1 AND chain = ?2 AND contract = ?3";
 
     /// The primary key supplies this order.
     LIST =
-        concat!(
-            "SELECT ",
-            columns!(),
-            " FROM custom_tokens WHERE wallet_id = ?1 ORDER BY chain ASC, contract ASC",
-        );
+        "SELECT chain, contract, decimals, name, symbol, logo, color FROM custom_tokens \
+         WHERE wallet_id = ?1 ORDER BY chain ASC, contract ASC";
 
     UPDATE =
         "UPDATE custom_tokens SET name = ?4, symbol = ?5, logo = ?6, color = ?7 \
@@ -108,9 +95,13 @@ impl Writer<'_> {
         chain: ChainId,
         contract: &str,
     ) -> Result<Option<CustomToken>, StoreError> {
-        let row =
-            sql::optional(self.connection, GET, params![wallet_id, chain.as_str(), contract], map)?;
-        Ok(row.map(|row| row.token))
+        let decimals = sql::optional(
+            self.connection,
+            GET_DECIMALS,
+            params![wallet_id, chain.as_str(), contract],
+            |row| codec::int(row, DECIMALS),
+        )?;
+        Ok(decimals.and_then(|decimals| CustomToken::new(chain, contract, decimals)))
     }
 
     /// Shows the token too, since one that was removed is still hidden.
@@ -188,7 +179,7 @@ impl Writer<'_> {
 
 fn found(rows: usize, token: CustomToken) -> Result<(), StoreError> {
     if rows == 0 {
-        return Err(StoreError::not_found(TOKEN, token.contract()));
+        return Err(StoreError::NotFound { entity: TOKEN, id: token.contract().to_owned() });
     }
     Ok(())
 }

@@ -34,6 +34,8 @@ pub(crate) struct ChainMeta {
     has_comments: bool,
     has_subaddresses: bool,
     has_tokens: bool,
+    /// Who answers a token search.
+    token_index: Option<&'static str>,
     can_hold_standalone_keys: bool,
     can_pool_sources: bool,
 }
@@ -150,6 +152,7 @@ pub(crate) async fn list_chain_metadata() -> Result<Vec<ChainMeta>, IpcError> {
             has_comments: spec.has_comments,
             has_subaddresses: spec.has_subaddresses,
             has_tokens: spec.has_tokens,
+            token_index: jelly_tokens::index_name(spec.chain),
             can_hold_standalone_keys: spec.can_hold_standalone_keys(),
             can_pool_sources: spec.chain.is_utxo(),
         }
@@ -220,6 +223,7 @@ mod tests {
             assert_eq!(metadata.has_comments, spec.has_comments);
             assert_eq!(metadata.has_subaddresses, spec.has_subaddresses);
             assert_eq!(metadata.has_tokens, spec.has_tokens);
+            assert_eq!(metadata.token_index, jelly_tokens::index_name(chain));
             assert_eq!(metadata.can_hold_standalone_keys, spec.can_hold_standalone_keys());
         }
     }

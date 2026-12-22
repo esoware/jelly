@@ -80,10 +80,13 @@ struct MintLayout {
 }
 
 impl MintLayout {
-    fn read(account: &RawAccount) -> Result<Self, SolanaError> {
-        let program = TokenProgram::of(account.owner).ok_or(SolanaError::NotAToken)?;
-        let data = account.data.as_deref().ok_or(SolanaError::NotAToken)?;
-        let mint = StateWithExtensions::<Mint>::unpack(data).map_err(|_| SolanaError::NotAToken)?;
+    /// `None` for an account that is no mint.
+    fn read(account: &RawAccount) -> Result<Option<Self>, SolanaError> {
+        let Some((program, data)) = TokenProgram::of(account.owner).zip(account.data.as_deref())
+        else {
+            return Ok(None);
+        };
+        let Ok(mint) = StateWithExtensions::<Mint>::unpack(data) else { return Ok(None) };
         let account_bytes = match program {
             TokenProgram::Classic => TOKEN_ACCOUNT_BYTES,
             TokenProgram::Token2022 => {
@@ -91,7 +94,7 @@ impl MintLayout {
                     .map_err(|_| SolanaError::TokenConfiguration)? as u64
             }
         };
-        Ok(Self { program, decimals: mint.base.decimals, account_bytes })
+        Ok(Some(Self { program, decimals: mint.base.decimals, account_bytes }))
     }
 }
 
@@ -142,17 +145,16 @@ pub(crate) fn metaplex_address(mint: &Pubkey) -> Pubkey {
 }
 
 /// A Token-2022 mint usually carries its own labels, and every other names them in the account
-/// at [`metaplex_address`].
+/// at [`metaplex_address`]. `None` for an account that is no mint.
 pub(crate) fn facts(
-    mint: Option<&RawAccount>,
+    mint: &RawAccount,
     metaplex: Option<&RawAccount>,
-) -> Result<TokenFacts, SolanaError> {
-    let mint = mint.ok_or(SolanaError::NotAToken)?;
-    let layout = MintLayout::read(mint)?;
+) -> Result<Option<TokenFacts>, SolanaError> {
+    let Some(layout) = MintLayout::read(mint)? else { return Ok(None) };
     check_transferable(mint)?;
     let labels = own_labels(mint).or_else(|| metaplex_labels(metaplex?));
     let (name, symbol) = labels.unzip();
-    Ok(TokenFacts::new(layout.decimals, name.as_deref(), symbol.as_deref()))
+    Ok(Some(TokenFacts::new(layout.decimals, name.as_deref(), symbol.as_deref())))
 }
 
 fn own_labels(mint: &RawAccount) -> Option<(String, String)> {
@@ -206,7 +208,7 @@ impl SolanaToken {
     /// `None` for a mint that is gone or came back at another scale, where a balance would read
     /// as a different amount.
     fn custom(token: CustomToken, mint: Pubkey, account: &RawAccount) -> Option<Self> {
-        let layout = MintLayout::read(account).ok()?;
+        let layout = MintLayout::read(account).ok()??;
         (layout.decimals == token.decimals()).then_some(Self { token: token.into(), mint, layout })
     }
 
@@ -227,7 +229,7 @@ impl SolanaToken {
     }
 
     pub(crate) fn validate_mint(self, account: &RawAccount) -> Result<(), SolanaError> {
-        if MintLayout::read(account).ok() != Some(self.layout) {
+        if MintLayout::read(account)? != Some(self.layout) {
             return Err(SolanaError::TokenConfiguration);
         }
         check_transferable(account)
@@ -806,7 +808,7 @@ mod tests {
         let bonk = recorded_mint("bonk");
         let metaplex = recorded_mint("bonkMetaplex");
         let labels = |mint: &RawAccount, metaplex: Option<&RawAccount>| {
-            let facts = facts(Some(mint), metaplex).unwrap();
+            let facts = facts(mint, metaplex).unwrap().unwrap();
             (facts.decimals, facts.name, facts.symbol)
         };
         let bonk_labels = (5, Some(String::from("Bonk")), Some(String::from("Bonk")));
@@ -826,13 +828,13 @@ mod tests {
     fn only_a_mint_jelly_can_send_has_facts() {
         let wallet = RawAccount { owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
         let holding = token_account(&usdc(), &PEER, 7, TokenState::default());
-        for no_mint in [None, Some(&wallet), Some(&holding)] {
-            assert!(matches!(facts(no_mint, None), Err(SolanaError::NotAToken)));
+        for no_mint in [&wallet, &holding] {
+            assert_eq!(facts(no_mint, None).unwrap(), None);
         }
         let mut hooked = recorded_mint("pump");
         let mut mint = StateWithExtensionsMut::<Mint>::unpack(mint_data(&mut hooked)).unwrap();
         mint.get_extension_mut::<TransferHook>().unwrap().program_id = OWNER.into();
-        assert!(matches!(facts(Some(&hooked), None), Err(SolanaError::TokenConfiguration)));
+        assert!(matches!(facts(&hooked, None), Err(SolanaError::TokenConfiguration)));
     }
 
     #[test]

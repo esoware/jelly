@@ -453,9 +453,8 @@ impl ChainAdapter for FakeAdapter {
 
 #[async_trait]
 impl TokenReader for FakeAdapter {
-    async fn token_facts(&self, _contract: &str) -> Result<TokenFacts, ChainError> {
-        let facts = self.state.token_facts.lock().clone();
-        facts.ok_or_else(|| ChainError::invalid_input("There is no token at this address."))
+    async fn token_facts(&self, _contract: &str) -> Result<Option<TokenFacts>, ChainError> {
+        Ok(self.state.token_facts.lock().clone())
     }
 }
 

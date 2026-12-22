@@ -68,15 +68,15 @@ function BalancePanel({
     return (
         <HeroPanel style={accentStyle(assetColors(asset).color)} className="transition-colors">
             <HeroPanelTop>
-                <HeroLogo chain={holdings.chain}>
+                <HeroLogo chain={chain}>
                     <AssetLogo asset={asset} className="size-8" />
                 </HeroLogo>
                 <div className="flex min-w-0 flex-1 flex-col">
                     <span className="truncate text-title">{assetName(asset)}</span>
                     <span className="flex min-w-0 items-center gap-1 text-caption text-fg-muted">
                         On
-                        <ChainLogo chain={holdings.chain} className="size-icon-sm" />
-                        <span className="truncate">{chainName(holdings.chain)}</span>
+                        <ChainLogo chain={chain} className="size-icon-sm" />
+                        <span className="truncate">{chainName(chain)}</span>
                     </span>
                 </div>
                 {chainMeta(chain).hasTokens ? (

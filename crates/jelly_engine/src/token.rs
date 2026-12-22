@@ -111,7 +111,7 @@ impl WalletEngine {
         let suggested = TokenFacts::new(facts.decimals, labels.name, labels.symbol);
         let name = facts.name.or(suggested.name);
         let symbol = facts.symbol.or(suggested.symbol);
-        let resembles = if listed_at(chain, &contract).is_some() {
+        let resembles = if TokenId::at(chain, &contract).is_some() {
             None
         } else {
             [&symbol, &name].into_iter().flatten().find_map(|label| twin(label))
@@ -131,7 +131,7 @@ impl WalletEngine {
         let label = token_label(name, symbol, logo)?;
         let chain = token.chain();
         let contract = self.inner.table.token_contract(chain, token.contract())?;
-        if listed_at(chain, &contract).is_some() {
+        if TokenId::at(chain, &contract).is_some() {
             return Err(CoreError::AlreadyExists { entity: "token" });
         }
         let (read, _) = self.read_token(chain, &contract).await?;
@@ -174,19 +174,16 @@ impl WalletEngine {
     pub(crate) async fn show_tokens(&self, session: &Arc<Session>) -> Result<(), CoreError> {
         let wallet_id = session.wallet_id();
         let _latest = self.inner.chains.showing.lock().await;
-        let tokens: Vec<CustomToken> = self
-            .inner
-            .store
-            .list_tokens(wallet_id)
-            .await?
-            .into_iter()
-            .map(|row| row.token)
-            .collect();
+        let rows = self.inner.store.list_tokens(wallet_id).await?;
         let hidden = self.inner.store.hidden_assets(wallet_id).await?;
         let chains = enabled_chains(&self.inner.store.list_chain_states(wallet_id).await?);
-        self.inner.session.while_current(session, || {
-            self.inner.chains.show_tokens(shown(&tokens, &hidden, &chains));
-        })
+        let shown = rows
+            .into_iter()
+            .map(|row| row.token)
+            .filter(|token| chains.contains(&token.chain()))
+            .filter(|token| !hidden.contains(&AssetId::Token((*token).into())))
+            .collect();
+        self.inner.session.while_current(session, || self.inner.chains.show_tokens(shown))
     }
 
     /// The custom tokens on screen. Empty while locked.
@@ -203,7 +200,15 @@ impl WalletEngine {
         let reader = adapter
             .token_reader()
             .ok_or(CoreError::Unsupported("this chain has no tokens to read"))?;
-        let facts = reader.token_facts(contract).await?;
+        let facts = reader.token_facts(contract).await?.ok_or_else(|| {
+            CoreError::invalid_input(
+                "contract",
+                format!(
+                    "There is no token at this address on {}. Check the address and the chain.",
+                    chain.display_name()
+                ),
+            )
+        })?;
         let token = CustomToken::new(chain, contract, facts.decimals).ok_or_else(|| {
             CoreError::invalid_input(
                 "contract",
@@ -212,23 +217,6 @@ impl WalletEngine {
         })?;
         Ok((token, facts))
     }
-}
-
-fn shown(
-    tokens: &[CustomToken],
-    hidden: &BTreeSet<AssetId>,
-    chains: &[ChainId],
-) -> BTreeSet<CustomToken> {
-    tokens
-        .iter()
-        .copied()
-        .filter(|token| chains.contains(&token.chain()))
-        .filter(|token| !hidden.contains(&AssetId::Token((*token).into())))
-        .collect()
-}
-
-fn listed_at(chain: ChainId, contract: &str) -> Option<TokenId> {
-    TokenId::ALL.into_iter().find(|token| token.chain() == chain && token.contract() == contract)
 }
 
 fn token_label(name: &str, symbol: &str, logo: Option<TokenLogo>) -> Result<TokenLabel, CoreError> {
@@ -263,7 +251,10 @@ fn skeleton(label: &str) -> String {
 const fn latin_twin(c: char) -> char {
     match c {
         // Fullwidth forms sit at a fixed distance from ASCII.
-        '\u{ff01}'..='\u{ff5e}' => ascii_of_fullwidth(c),
+        '\u{ff01}'..='\u{ff5e}' => match char::from_u32(c as u32 - 0xfee0) {
+            Some(ascii) => ascii,
+            None => c,
+        },
         '\u{410}' | '\u{430}' | '\u{391}' | '\u{3b1}' => 'a',
         '\u{412}' | '\u{392}' => 'b',
         '\u{421}' | '\u{441}' | '\u{3f9}' | '\u{3f2}' => 'c',
@@ -283,13 +274,6 @@ const fn latin_twin(c: char) -> char {
         '\u{423}' | '\u{443}' | '\u{3a5}' => 'y',
         '\u{396}' => 'z',
         other => other,
-    }
-}
-
-const fn ascii_of_fullwidth(c: char) -> char {
-    match char::from_u32(c as u32 - 0xfee0) {
-        Some(ascii) => ascii,
-        None => c,
     }
 }
 

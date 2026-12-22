@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{AssetId, Clock, FiatCurrency, random_bytes};
+use jelly_core::{AssetId, Clock, FiatCurrency};
 use serde::Serialize;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -69,14 +69,13 @@ impl PriceHistoryFeed {
         clock: Arc<dyn Clock>,
     ) -> (Self, PriceHistoryLoader) {
         let feed = Self { history: watch::Sender::new(PriceHistory::default()) };
-        let seed = random_bytes::<8>()
-            .map_or_else(|_| clock.now_millis().unwrap_or(0), |bytes| u64::from_le_bytes(*bytes));
+        let schedule = Schedule::seeded(clock.as_ref());
         let loader = PriceHistoryLoader {
             feed: feed.clone(),
             requests: daily_requests(&config.tickers),
             fetch,
             clock,
-            seed,
+            schedule,
         };
         (feed, loader)
     }
@@ -96,7 +95,7 @@ pub(crate) struct PriceHistoryLoader {
     requests: Vec<CandleRequest>,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
-    seed: u64,
+    schedule: Schedule,
 }
 
 impl PriceHistoryLoader {
@@ -139,7 +138,7 @@ impl PriceHistoryLoader {
 
     async fn load_all(&self) {
         let mut missing = self.requests.clone();
-        let mut schedule = Schedule::new(self.seed);
+        let mut schedule = self.schedule.clone();
         loop {
             let retry_after = self.load(&mut missing).await;
             if missing.is_empty() {
@@ -486,7 +485,7 @@ mod tests {
             ..HistoryFetch::default()
         });
         let (_feed, mut loader) = loader_on(&fetch);
-        loader.seed = 7;
+        loader.schedule = Schedule::new(7);
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
 

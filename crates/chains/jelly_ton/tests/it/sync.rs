@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    Node, SECRET, USDT_OWNER, USDT_SECRET, USDT_WALLET, ZERO_HASH, history_watched, watched,
-    watched_as,
+    Node, SECRET, USDT_OWNER, USDT_SECRET, USDT_WALLET, ZERO_HASH, history_watched, replay_usdt,
+    watched, watched_as,
 };
 
 fn usdt_balances(events: &FakeEventSink) -> Vec<u128> {
@@ -199,20 +199,7 @@ async fn a_wallets_jetton_activity_is_read_from_both_histories() {
     let watched = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
     assert_eq!(watched.address.value(), USDT_OWNER);
     let node = Node::new();
-    let wallet_rows: Vec<Value> =
-        serde_json::from_str(include_str!("../fixtures/usdt_owner.json")).unwrap();
-    let jetton_rows: Vec<Value> =
-        serde_json::from_str(include_str!("../fixtures/usdt_wallet.json")).unwrap();
-    {
-        let mut state = node.state.lock();
-        state.position = wallet_rows[0]["transaction_id"].clone();
-        state.pages.push_back(json!(wallet_rows));
-        let jetton = state.jetton(TokenId::UsdtJetton);
-        jetton.wallet = TonAddress::from_base64_url(USDT_WALLET).unwrap();
-        jetton.status = String::from("active");
-        jetton.position = jetton_rows[0]["transaction_id"].clone();
-        jetton.pages.push_back(json!(jetton_rows));
-    }
+    replay_usdt(&node, TokenId::UsdtJetton);
     let adapter = node.adapter_watching(watched).await;
     let events = FakeEventSink::new();
     let progress =

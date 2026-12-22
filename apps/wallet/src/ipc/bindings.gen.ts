@@ -297,6 +297,8 @@ export type ChainMeta = {
 	hasComments: boolean,
 	hasSubaddresses: boolean,
 	hasTokens: boolean,
+	/**  Who answers a token search. */
+	tokenIndex: string | null,
 	canHoldStandaloneKeys: boolean,
 	canPoolSources: boolean,
 };
@@ -463,7 +465,6 @@ export type LogoRecord = {
 	color: string,
 };
 
-/**  Where the user takes a logo from. */
 export type LogoSource = 
 /**  The file's bytes as a `data:` URL. */
 { kind: "file"; value: string } | { kind: "link"; value: string };
@@ -618,6 +619,7 @@ export type TxDetail = {
 export type TxDetected = {
 	txid: TxId,
 	asset: AssetId,
+	timestampUnixSecs: number | null,
 };
 
 export type TxDetection = "full" | "balance_delta";

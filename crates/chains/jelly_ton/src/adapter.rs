@@ -152,7 +152,7 @@ impl ChainAdapter for TonAdapter {
 /// Takes no gate, since it reads no sync state.
 #[async_trait]
 impl TokenReader for TonAdapter {
-    async fn token_facts(&self, contract: &str) -> Result<TokenFacts, ChainError> {
+    async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError> {
         let master = TonDestination::parse(contract).map_err(ChainError::invalid_address)?.address;
         Ok(self.client.token_facts(&master).await?)
     }

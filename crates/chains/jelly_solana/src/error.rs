@@ -68,8 +68,6 @@ pub enum SolanaError {
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
     #[error("This token has transfer settings that Jelly does not support.")]
     TokenConfiguration,
-    #[error("There is no token at this address on Solana. Check the address and the chain.")]
-    NotAToken,
     #[error("the account at an associated address of {} is not its token account", token.contract())]
     UnreadableTokenAccount { token: Token },
     #[error(
@@ -208,7 +206,6 @@ impl SolanaError {
             | Self::SignerCount { .. }
             | Self::Untracked
             | Self::TokenConfiguration
-            | Self::NotAToken
             | Self::UnreadableTokenAccount { .. }
             | Self::FrozenSource { .. }
             | Self::FrozenDestination { .. }
@@ -252,7 +249,6 @@ impl SolanaError {
             | Self::SignerCount { .. }
             | Self::Untracked
             | Self::TokenConfiguration
-            | Self::NotAToken
             | Self::UnreadableTokenAccount { .. }
             | Self::FrozenSource { .. }
             | Self::FrozenDestination { .. }
@@ -296,7 +292,6 @@ impl SolanaError {
             | Self::Untracked
             | Self::SignatureEcho { .. }
             | Self::TokenConfiguration
-            | Self::NotAToken
             | Self::UnreadableTokenAccount { .. }
             | Self::FrozenSource { .. }
             | Self::FrozenDestination { .. }
@@ -378,7 +373,6 @@ impl From<SolanaError> for ChainError {
             | SolanaError::PriorityFeeAboveMaximum
             | SolanaError::TransactionTooLarge { .. }
             | SolanaError::TokenConfiguration
-            | SolanaError::NotAToken
             | SolanaError::FrozenSource { .. }
             | SolanaError::FrozenDestination { .. }
             | SolanaError::MemoRequired { .. }

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use jelly_core::{Clock, CustomToken};
 use tokio::sync::watch;
@@ -24,13 +25,13 @@ pub(crate) struct TokenPoller {
 }
 
 impl TokenPoller {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         feed: PriceFeed,
         tokens: watch::Receiver<BTreeSet<CustomToken>>,
         fetch: Arc<dyn Fetch>,
         clock: Arc<dyn Clock>,
-        schedule: Schedule,
     ) -> Self {
+        let schedule = Schedule::seeded(clock.as_ref());
         Self { feed, tokens, fetch, clock, schedule }
     }
 
@@ -48,8 +49,10 @@ impl TokenPoller {
             let delay = if requests.is_empty() {
                 None
             } else {
-                let report = self.poll_once(&requests).await;
-                Some(self.schedule.next_delay(report))
+                Some(match self.poll_once(&requests).await {
+                    Ok(report) => self.schedule.next_delay(report),
+                    Err(retry_after) => self.schedule.backoff(retry_after),
+                })
             };
             let is_running = tokio::select! {
                 () = sleep(delay.unwrap_or_default()), if delay.is_some() => true,
@@ -62,14 +65,16 @@ impl TokenPoller {
         }
     }
 
-    async fn poll_once(&self, requests: &[TokenQuoteRequest]) -> PassReport {
+    async fn poll_once(
+        &self,
+        requests: &[TokenQuoteRequest],
+    ) -> Result<PassReport, Option<Duration>> {
         let mut report = PassReport { outcome: PassOutcome::Answered, ..PassReport::default() };
-        let failed = |report| PassReport { outcome: PassOutcome::Failed, ..report };
         let now_unix_secs = match self.clock.now_secs() {
             Ok(now_unix_secs) => now_unix_secs,
             Err(error) => {
                 tracing::warn!(target: TARGET, %error, "the token price pass didn't run");
-                return failed(report);
+                return Err(None);
             }
         };
         for request in requests {
@@ -82,8 +87,7 @@ impl TokenPoller {
                 }
                 Err(error) => {
                     tracing::warn!(target: TARGET, %error, "a token price request failed");
-                    let retry_after = error.retry_after(now_unix_secs);
-                    return failed(PassReport { quoted: 0, retry_after, ..report });
+                    return Err(error.retry_after(now_unix_secs));
                 }
             }
         }
@@ -93,14 +97,12 @@ impl TokenPoller {
             missing = report.missing,
             "a token price pass finished"
         );
-        report
+        Ok(report)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use async_trait::async_trait;
     use jelly_core::{AssetId, ChainId, FiatCurrency, test_util::FakeClock};
     use parking_lot::Mutex;

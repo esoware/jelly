@@ -62,7 +62,7 @@ pub enum StoreError {
 }
 
 impl StoreError {
-    pub(crate) fn not_found<T: ToString + ?Sized>(entity: &'static str, id: &T) -> Self {
+    pub(crate) fn not_found(entity: &'static str, id: i64) -> Self {
         Self::NotFound { entity, id: id.to_string() }
     }
 
@@ -145,7 +145,7 @@ impl<T> Classify<T> for Result<T, StoreError> {
             if let StoreError::Sqlite { source, .. } = &error
                 && source.sqlite_extended_error_code() == Some(ffi::SQLITE_CONSTRAINT_FOREIGNKEY)
             {
-                StoreError::not_found(entity, &id)
+                StoreError::not_found(entity, id)
             } else {
                 error
             }

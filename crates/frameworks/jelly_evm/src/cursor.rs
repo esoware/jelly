@@ -104,7 +104,7 @@ pub(crate) struct ScanCursor {
     pub(crate) native_since: Option<u64>,
     /// Oldest first, and only those no transaction has named yet.
     pub(crate) placeholders: Vec<Placeholder>,
-    /// The tokens the user added whose transfers the frontiers cover, sorted.
+    /// The tokens the user added whose transfers the frontiers cover.
     pub(crate) custom_tokens: Vec<Address>,
 }
 
@@ -179,9 +179,7 @@ impl ScanCursor {
             self.is_indexed = false;
             self.has_been_unused = false;
         }
-        if self.custom_tokens != custom_tokens {
-            self.custom_tokens = custom_tokens.to_vec();
-        }
+        self.custom_tokens = custom_tokens.to_vec();
     }
 
     /// A retried judgment records its placeholder under the same tip again.

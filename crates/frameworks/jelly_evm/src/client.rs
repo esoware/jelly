@@ -185,7 +185,10 @@ impl EvmClient {
     }
 
     /// One call for every question, so a contract that answers some of them is still one answer.
-    pub(crate) async fn token_facts(&self, contract: Address) -> Result<TokenFacts, EvmError> {
+    pub(crate) async fn token_facts(
+        &self,
+        contract: Address,
+    ) -> Result<Option<TokenFacts>, EvmError> {
         let calls = [
             abi::decimals_calldata(),
             abi::balance_of_calldata(MULTICALL3),
@@ -200,29 +203,41 @@ impl EvmClient {
                 BlockTag::Latest,
             ),
         );
-        let answered = self.node.call(&call).await?;
+        let rows = self.aggregated(&self.node.call(&call).await?, calls.len())?;
+        let [decimals, balance, name, symbol] = rows.as_slice() else {
+            unreachable!("one row comes back for each call")
+        };
+        let is_token = decimals.success
+            && balance.success
+            && abi::decode_balance(balance.returnData.as_ref()).is_ok();
+        let decimals = abi::decode_decimals(decimals.returnData.as_ref()).filter(|_| is_token);
+        let label = |row: &abi::Call3Result| {
+            row.success.then(|| abi::decode_label(row.returnData.as_ref())).flatten()
+        };
+        Ok(decimals.map(|decimals| {
+            TokenFacts::new(decimals, label(name).as_deref(), label(symbol).as_deref())
+        }))
+    }
+
+    /// Reads the answer to an aggregate of `asked` calls that its batch asked first.
+    fn aggregated(
+        &self,
+        answered: &Answered,
+        asked: usize,
+    ) -> Result<Vec<abi::Call3Result>, EvmError> {
         let returned: Bytes = answered.decode(Method::Call)?;
         if returned.is_empty() {
             return Err(EvmError::NoContract { address: MULTICALL3, chain: self.chain });
         }
         let rows = abi::decode_aggregate3(returned.as_ref())?;
-        let [decimals, balance, name, symbol] = rows.as_slice() else {
+        if rows.len() != asked {
             return Err(EvmError::answer(
                 answered.endpoint(),
                 Method::Call,
-                format!("an aggregate of {} answered with {}", calls.len(), rows.len()),
+                format!("an aggregate of {asked} answered with {}", rows.len()),
             ));
-        };
-        let is_token = decimals.success
-            && balance.success
-            && abi::decode_balance(balance.returnData.as_ref()).is_ok();
-        let decimals = abi::decode_decimals(decimals.returnData.as_ref())
-            .filter(|_| is_token)
-            .ok_or(EvmError::NotAToken { chain: self.chain })?;
-        let label = |row: &abi::Call3Result| {
-            row.success.then(|| abi::decode_label(row.returnData.as_ref())).flatten()
-        };
-        Ok(TokenFacts::new(decimals, label(name).as_deref(), label(symbol).as_deref()))
+        }
+        Ok(rows)
     }
 
     async fn balances_by_multicall(
@@ -253,19 +268,7 @@ impl EvmClient {
         let answered = self.node.batch(&batch).await?;
         answered.check_count(Method::Call, batch.len())?;
         let height = height_at(&answered, batch.len() - 1)?;
-        let returned: Bytes = answered.decode(Method::Call)?;
-        if returned.is_empty() {
-            return Err(EvmError::NoContract { address: MULTICALL3, chain: self.chain });
-        }
-        let results = abi::decode_aggregate3(returned.as_ref())?;
-        if results.len() != aggregated {
-            return Err(EvmError::answer(
-                answered.endpoint(),
-                Method::Call,
-                format!("an aggregate of {aggregated} answered with {}", results.len()),
-            ));
-        }
-        let mut balances = results.into_iter();
+        let mut balances = self.aggregated(&answered, aggregated)?.into_iter();
         let mut position = 0;
         let mut rows = Vec::with_capacity(reads.len());
         for read in reads {

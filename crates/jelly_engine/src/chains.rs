@@ -342,14 +342,13 @@ impl WalletEngine {
         let session = self.inner.session.current().ok_or(CoreError::Locked)?;
         let wallet_id = session.wallet_id();
         let states = self.inner.store.list_chain_states(wallet_id).await?;
-        let chains = enabled_chains(&states);
         let rows = self.inner.store.list_tokens(wallet_id).await?;
         let tokens: Vec<CustomToken> = rows.into_iter().map(|row| row.token).collect();
         let (proxy, api_keys) =
             self.inner.settings.read(|stored| (stored.proxy.clone(), stored.api_keys())).await;
         Ok(BuildPlan {
             request: BuildRequest {
-                chains,
+                chains: enabled_chains(&states),
                 cursors: self.cursors(wallet_id),
                 api_keys,
                 proxy,
