@@ -15,6 +15,8 @@ use crate::common::{
 
 const BONK: &str = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
 const BONK_METAPLEX: &str = "FDZZbyY9XGpL3CNKUZxLk3wFTTQYL3TkDiDzqxrizcPN";
+/// The sender in `TX_USDC_TRANSFER`.
+const SENDER: &str = "BMcXtczHQof5XLLHvvToHtjDdJidEAm9BUZmDJbWHVzZ";
 
 fn bonk() -> CustomToken {
     CustomToken::new(ChainId::Solana, BONK, 5).expect("a spelled mint")
@@ -36,6 +38,25 @@ fn carrying(cursors: &Arc<MemoryCursorStore>, amount: u64) -> Harness {
     let held = held_account(OWNER, BONK, pubkey(TOKEN_PROGRAM), amount, TokenState::default());
     harness.node.at(Method::GetAccountInfo, &bonk_account(OWNER), Answer::ok(&held));
     harness.node.at(Method::GetAccountInfo, &bonk_account(PEER), Answer::ok(&missing_account()));
+    harness
+}
+
+/// Watches an owner whose history is `count` transfers of BONK.
+async fn sending(
+    tokens: &[CustomToken],
+    cursors: &Arc<MemoryCursorStore>,
+    count: usize,
+) -> Harness {
+    let harness = Harness::carrying(tokens, SolanaConfig::default(), Arc::clone(cursors));
+    harness.node.quiet();
+    harness.node.always(Method::GetAccountInfo, Answer::ok(&missing_account()));
+    harness.node.at(Method::GetAccountInfo, BONK, Answer::ok(&recorded_mint("bonk")));
+    for account in [SENDER, &bonk_account(SENDER)] {
+        harness.node.seed_signatures(account, count);
+    }
+    let transfer = TX_USDC_TRANSFER.replace(USDC_MINT, BONK);
+    harness.node.always(Method::GetTransaction, Answer::raw(&transfer));
+    harness.watch(&[common::watched(7, SENDER)]).await.expect("the sender is watched");
     harness
 }
 
@@ -96,21 +117,11 @@ async fn adding_a_token_leaves_the_history_already_read_alone() {
 
 #[tokio::test]
 async fn removing_a_token_records_the_sol_its_transfers_cost_until_it_is_added_again() {
-    const SENDER: &str = "BMcXtczHQof5XLLHvvToHtjDdJidEAm9BUZmDJbWHVzZ";
-    let transaction = TX_USDC_TRANSFER.replace(USDC_MINT, BONK);
     let cursors = Arc::new(MemoryCursorStore::new());
     for (tokens, asset) in
         [(&[bonk()][..], bonk_asset()), (&[], common::native()), (&[bonk()], bonk_asset())]
     {
-        let harness = Harness::carrying(tokens, SolanaConfig::default(), Arc::clone(&cursors));
-        harness.node.quiet();
-        harness.node.always(Method::GetAccountInfo, Answer::ok(&missing_account()));
-        harness.node.at(Method::GetAccountInfo, BONK, Answer::ok(&recorded_mint("bonk")));
-        for account in [SENDER, &bonk_account(SENDER)] {
-            harness.node.seed_signatures(account, 1);
-        }
-        harness.node.always(Method::GetTransaction, Answer::raw(&transaction));
-        harness.watch(&[common::watched(7, SENDER)]).await.unwrap();
+        let harness = sending(tokens, &cursors, 1).await;
         assert!(harness.sync().await.unwrap().is_history_complete);
         let recorded: Vec<AssetId> = harness.records().iter().map(|record| record.asset).collect();
         assert_eq!(recorded, [asset], "{tokens:?}");
@@ -119,24 +130,14 @@ async fn removing_a_token_records_the_sol_its_transfers_cost_until_it_is_added_a
 
 #[tokio::test]
 async fn a_change_of_tokens_undone_after_a_pass_cut_short_records_everything_again() {
-    const SENDER: &str = "BMcXtczHQof5XLLHvvToHtjDdJidEAm9BUZmDJbWHVzZ";
-    let transaction = TX_USDC_TRANSFER.replace(USDC_MINT, BONK);
     for (kept, tried) in [(&[][..], &[bonk()][..]), (&[bonk()], &[])] {
         let cursors = Arc::new(MemoryCursorStore::new());
         let mut recorded = Vec::new();
         for (tokens, is_cut_short) in [(kept, false), (tried, true), (kept, false)] {
-            let harness = Harness::carrying(tokens, SolanaConfig::default(), Arc::clone(&cursors));
-            harness.node.quiet();
-            harness.node.always(Method::GetAccountInfo, Answer::ok(&missing_account()));
-            harness.node.at(Method::GetAccountInfo, BONK, Answer::ok(&recorded_mint("bonk")));
-            for account in [SENDER, &bonk_account(SENDER)] {
-                harness.node.seed_signatures(account, 2);
-            }
-            harness.node.always(Method::GetTransaction, Answer::raw(&transaction));
+            let harness = sending(tokens, &cursors, 2).await;
             if is_cut_short {
                 harness.node.at(Method::GetTransaction, "sig00001", Answer::Unreachable);
             }
-            harness.watch(&[common::watched(7, SENDER)]).await.unwrap();
             assert_eq!(harness.sync().await.is_err(), is_cut_short);
             recorded.push(harness.records());
         }

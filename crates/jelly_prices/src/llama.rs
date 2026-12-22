@@ -63,8 +63,7 @@ impl TokenQuoteRequest {
     pub(crate) fn decode(&self, body: &str) -> Result<Vec<TokenQuote>, PriceError> {
         let answer: Answer = serde_json::from_str(body)?;
         let priced = self.tokens.iter().filter_map(|(key, token)| {
-            let coin = answer.coins.get(key)?;
-            coin.is_usable(*token).then_some(())?;
+            let coin = answer.coins.get(key).filter(|coin| coin.is_usable(*token))?;
             let price = price(coin.price.get())?;
             Some(TokenQuote { token: *token, price, as_of_unix_secs: coin.timestamp })
         });

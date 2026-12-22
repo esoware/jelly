@@ -284,16 +284,16 @@ impl TonClient {
         };
         let document = async {
             match content.uri.as_deref() {
-                Some(uri) if !content.is_whole() => Some(self.document(uri).await),
+                Some(uri) if !content.is_whole() => self.document(uri).await,
                 Some(_) | None => None,
             }
         };
         let (document, wallet) = tokio::join!(document, self.wallet_address(master, master, None));
         match document {
-            Some(Some(document)) => content.fill(&document),
+            Some(document) => content.fill(&document),
             // Labels are a courtesy, but a guessed scale would misstate every amount.
-            Some(None) if !content.has_decimals() => return Err(UNREAD_TOKEN),
-            Some(None) | None => {}
+            None if content.uri.is_some() && !content.has_decimals() => return Err(UNREAD_TOKEN),
+            None => {}
         }
         let decimals = content.decimals().ok_or(UNREAD_TOKEN)?;
         // A wallet can only follow a jetton that names each owner's wallet.

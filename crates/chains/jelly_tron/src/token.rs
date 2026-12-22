@@ -7,7 +7,7 @@ const LISTED: [TokenId; 2] = [TokenId::WbtcTrc20, TokenId::UsdtTrc20];
 
 /// A custom token's contract is spelled as the codec writes it, since the engine stores it that
 /// way.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct TokenTable {
     tokens: Vec<Token>,
 }

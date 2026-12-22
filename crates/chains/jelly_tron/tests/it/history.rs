@@ -15,13 +15,9 @@ use jelly_tron::{
 
 use crate::common::{
     Answer, FakeNode, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances, balances_only,
-    fixture, head_after, history_page, key_material, pass, quiet_history, ready, request, sender,
-    transfer_row, watched, watching_owner,
+    fixture, head_after, history_page, key_material, pass, quiet_history, ready, request, returned,
+    sender, transfer_row, watched, watching_owner, word,
 };
-
-fn holding(units: u128) -> Answer {
-    Answer::body(&format!(r#"{{"constant_result":["{units:064x}"],"result":{{"result":true}}}}"#))
-}
 
 fn reads(harness: &Harness) -> [usize; 3] {
     let calls = harness.fake.calls();
@@ -89,7 +85,7 @@ async fn a_token_balance_change_is_read_in_the_pass_that_sees_it() {
             "block_timestamp":1786585800000,"block_number":85304900,
             "from":"{TRX_RECIPIENT}","to":"{TRX_OWNER}","type":"Transfer","value":"5"}}"#
     );
-    fake.on_matching(Route::ConstantContract, USDT, holding(30_577_741_507))
+    fake.on_matching(Route::ConstantContract, USDT, returned(&word(30_577_741_507)))
         .always(Route::TokenHistory, history_page(&[row.as_str()], None));
     let sink = FakeEventSink::new();
     pass(&harness, &sink).await;

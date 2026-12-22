@@ -5,7 +5,7 @@ import { ContractCard, LabelFields } from "@/features/wallet/token-form.tsx"
 import type { TokenLabel } from "@/features/wallet/token-form.tsx"
 import type { ChainId, Coin, CustomToken, TokenHit, TokenRecord } from "@/ipc/bindings.gen.ts"
 import { hasCode, ipc } from "@/ipc/client.ts"
-import { chainMeta, chainName, coinMeta } from "@/lib/chain.ts"
+import { assetDecimals, chainMeta, chainName, coinMeta } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { matchesToken, tokenEntries, withTokenHidden } from "@/lib/token.ts"
 import type { TokenEntry } from "@/lib/token.ts"
@@ -286,12 +286,13 @@ function TokenTitle({ entry }: TokenTitleProps) {
 }
 
 interface DetailPageProps {
+    chain: ChainId
     entry: TokenEntry
     onBack: () => void
     onEdit: () => void
 }
 
-function DetailPage({ entry, onBack, onEdit }: DetailPageProps) {
+function DetailPage({ chain, entry, onBack, onEdit }: DetailPageProps) {
     const { record } = entry
     const remove = useIpcMutation<null, CustomToken>({
         mutationFn: ipc.removeToken,
@@ -326,10 +327,10 @@ function DetailPage({ entry, onBack, onEdit }: DetailPageProps) {
                 )
             }
         >
-            <ContractCard chain={entry.chain} contract={entry.contract} />
+            <ContractCard chain={chain} contract={entry.contract} />
             <DetailList
                 items={[
-                    { label: "Decimals", value: String(entry.decimals) },
+                    { label: "Decimals", value: String(assetDecimals(entry.asset)) },
                     {
                         label: "Source",
                         value: record === null ? "Recommended by Jelly" : "Added by you",
@@ -603,6 +604,7 @@ export function TokenMenu({ chain }: TokenMenuProps) {
     } else if (page.kind === "detail" && entry !== undefined) {
         content = (
             <DetailPage
+                chain={chain}
                 entry={entry}
                 onBack={goBack}
                 onEdit={() => {

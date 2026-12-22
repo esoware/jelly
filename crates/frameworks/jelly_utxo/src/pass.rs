@@ -132,8 +132,6 @@ pub(crate) struct Snapshot {
     unspents: BTreeMap<usize, Vec<Unspent>>,
     /// For each address, its transactions and the wallet's other addresses in them.
     shared: Vec<BTreeSet<(Txid, i64)>>,
-    /// For each address, the transactions its cursor read before those others changed.
-    reshared: Vec<BTreeSet<Txid>>,
 }
 
 impl Snapshot {
@@ -146,15 +144,6 @@ impl Snapshot {
             watched.iter().map(|entry| entry.script.script_pubkey().to_owned()).collect();
         let histories = client.histories(&scripts).await?;
         let shared = shared_among(watched, &histories);
-        let reshared: Vec<BTreeSet<Txid>> = watched
-            .iter()
-            .zip(&histories)
-            .zip(&shared)
-            .map(|((entry, history), shared)| {
-                entry.cursor.as_ref().map(|cursor| cursor.reshared(history, shared))
-            })
-            .map(Option::unwrap_or_default)
-            .collect();
 
         // A replacement has to know every pending transaction it evicts.
         let changed: Vec<usize> = watched
@@ -162,11 +151,10 @@ impl Snapshot {
             .enumerate()
             .filter(|(index, entry)| {
                 let history = &histories[*index];
-                let is_current = reshared[*index].is_empty()
-                    && entry
-                        .cursor
-                        .as_ref()
-                        .is_some_and(|cursor| cursor.matches(HistoryDigest::of(history)));
+                let is_current = entry.cursor.as_ref().is_some_and(|cursor| {
+                    cursor.matches(HistoryDigest::of(history))
+                        && cursor.reshared(history, &shared[*index]).is_empty()
+                });
                 !is_current
                     || history.iter().any(|item| {
                         !item.confirmation.is_confirmed()
@@ -182,17 +170,19 @@ impl Snapshot {
             changed.iter().map(|&index| watched[index].script.script_pubkey().to_owned()).collect();
         let listed = client.unspents(&changed_scripts).await?;
         let unspents: BTreeMap<usize, Vec<Unspent>> = changed.into_iter().zip(listed).collect();
-        Ok(Self { tip_height, histories, unspents, shared, reshared })
+        Ok(Self { tip_height, histories, unspents, shared })
     }
 
     /// Call before the first round. An address the user added or deleted changes who paid what in
     /// the transactions it shares with the others.
     pub(crate) fn forget_reshared(&self, watched: &mut [WatchedScript<'_>]) {
-        for (entry, reshared) in watched.iter_mut().zip(&self.reshared) {
-            if let Some(cursor) = &mut entry.cursor
-                && !reshared.is_empty()
-            {
-                cursor.forget(reshared);
+        let listed = self.histories.iter().zip(&self.shared);
+        for (entry, (history, shared)) in watched.iter_mut().zip(listed) {
+            if let Some(cursor) = &mut entry.cursor {
+                let reshared = cursor.reshared(history, shared);
+                if !reshared.is_empty() {
+                    cursor.forget(&reshared);
+                }
             }
         }
     }

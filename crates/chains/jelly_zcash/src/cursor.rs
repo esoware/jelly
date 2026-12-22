@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::mem;
 
 use jelly_core::CursorBytes;
 use serde::{Deserialize, Serialize};
@@ -9,8 +8,7 @@ use crate::record::Record;
 
 const SCAN_VERSION: u8 = 2;
 
-/// Gave every address in a transaction its whole fee. Only the transaction says which one paid,
-/// so each is read again.
+/// Gave every address in a transaction its whole fee. Only the transaction says which one paid.
 const WHOLE_FEE_VERSION: u8 = 1;
 
 /// Stored per address as the `zcash.transactions` scan cursor, so field names are a disk
@@ -57,9 +55,7 @@ impl Cursor {
         match cursor.version {
             SCAN_VERSION => {}
             WHOLE_FEE_VERSION => {
-                let records = mem::take(&mut cursor.records);
-                cursor.unverified.extend(records);
-                for record in cursor.unverified.values_mut() {
+                for record in cursor.records.values_mut().chain(cursor.unverified.values_mut()) {
                     record.fee_zat = None;
                 }
                 cursor.version = SCAN_VERSION;
@@ -103,13 +99,13 @@ mod tests {
             "records":{"incoming":record("incoming"),"outgoing":record("outgoing")},
             "unverified":{"dropped":record("self")}});
         let cursor = Cursor::decode(&serde_json::to_vec(&stored).unwrap()).unwrap();
-        assert!(cursor.records.is_empty(), "{cursor:?}");
-        let unverified: Vec<(&str, Option<u64>)> = cursor
-            .unverified
+        let held: Vec<(&str, Option<u64>)> = cursor
+            .records
             .iter()
+            .chain(&cursor.unverified)
             .map(|(txid, record)| (txid.as_str(), record.fee_zat))
             .collect();
-        assert_eq!(unverified, [("dropped", None), ("incoming", None), ("outgoing", None)]);
+        assert_eq!(held, [("incoming", None), ("outgoing", None), ("dropped", None)]);
         assert!(cursor.own.is_empty(), "which no wallet matches");
         let encoded = cursor.encode().with_bytes(<[u8]>::to_vec);
         assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap()["version"], SCAN_VERSION);

@@ -15,7 +15,7 @@ const DEFAULT_DECIMALS: &str = "9";
 const ON_CHAIN: u8 = 0;
 const OFF_CHAIN: u8 = 1;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct Content {
     pub(crate) name: Option<String>,
     pub(crate) symbol: Option<String>,

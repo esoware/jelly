@@ -447,6 +447,15 @@ pub(crate) fn head_after(secs: i64) -> Answer {
     ))
 }
 
+pub(crate) fn word(value: u128) -> String {
+    format!("{value:064x}")
+}
+
+/// What a constant call answers.
+pub(crate) fn returned(hex: &str) -> Answer {
+    Answer::body(&format!(r#"{{"result":{{"result":true}},"constant_result":["{hex}"]}}"#))
+}
+
 pub(crate) fn history_page(rows: &[&str], fingerprint: Option<&str>) -> Answer {
     let next =
         fingerprint.map_or_else(String::new, |cursor| format!(r#""fingerprint":"{cursor}""#));

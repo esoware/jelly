@@ -1,7 +1,6 @@
 import type { AssetId, ChainId, Token, TokenRecord, WalletTokens } from "@/ipc/bindings.gen.ts"
 import {
     assetContract,
-    assetDecimals,
     assetKey,
     assetName,
     assetSymbol,
@@ -14,9 +13,7 @@ export interface TokenEntry {
     key: string
     asset: AssetId
     token: Token
-    chain: ChainId
     contract: string
-    decimals: number
     name: string
     symbol: string
     record: TokenRecord | null
@@ -33,9 +30,7 @@ export function tokenEntries(chain: ChainId, tokens: WalletTokens): TokenEntry[]
             key,
             asset,
             token,
-            chain,
             contract,
-            decimals: assetDecimals(asset),
             name: record?.name ?? assetName(asset),
             symbol: record?.symbol ?? assetSymbol(asset),
             record,
@@ -62,7 +57,7 @@ export function visibleAssets(chain: ChainId, tokens: WalletTokens): AssetId[] {
 
 export function isHiddenAsset(asset: AssetId, tokens: WalletTokens): boolean {
     const key = assetKey(asset)
-    return asset.kind === "token" && tokens.hidden.some((token) => tokenKey(token) === key)
+    return tokens.hidden.some((token) => tokenKey(token) === key)
 }
 
 export function matchesToken(entry: TokenEntry, query: string): boolean {

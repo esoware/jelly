@@ -12,7 +12,7 @@ use jelly_tron::{
 
 use crate::common::{
     Answer, FakeNode, Harness, balances, balances_only, detail, funded, history_page, key_material,
-    pass, quiet_history, request, watched,
+    pass, quiet_history, request, returned, watched, word,
 };
 
 const USDD: &str = "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz";
@@ -26,17 +26,9 @@ fn usdd_asset() -> AssetId {
     AssetId::Token(usdd().into())
 }
 
-fn word(value: u128) -> String {
-    format!("{value:064x}")
-}
-
 fn text(label: &str) -> String {
     let length = word(label.len() as u128);
     format!("{}{length}{:0<64}", word(32), hex::encode(label))
-}
-
-fn returned(hex: &str) -> Answer {
-    Answer::body(&format!(r#"{{"result":{{"result":true}},"constant_result":["{hex}"]}}"#))
 }
 
 fn view(signature: &str) -> String {

@@ -6,7 +6,7 @@ use jelly_core::{
 };
 use jelly_engine::{IndexLabels, TokenInspection, TxQuery, test_util};
 
-use crate::common::{Harness, harness};
+use crate::common::{Harness, drain, harness};
 
 const CHAIN: ChainId = ChainId::Ethereum;
 const APE: &str = "0x4d224452801ACEd8B2F0aebE155379bb5D594381";
@@ -243,7 +243,7 @@ async fn a_retraction_lands_at_its_place_among_the_records() {
     assert_eq!(txids, ["0x02"]);
 
     let mut retracted = Vec::new();
-    while let Ok(event) = events.try_recv() {
+    for event in drain(&mut events) {
         if let WalletEvent::TxRetracted(retraction) = event {
             retracted.push(retraction.txid.value().to_owned());
         }

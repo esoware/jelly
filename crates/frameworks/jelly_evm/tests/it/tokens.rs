@@ -96,11 +96,16 @@ fn transfer_rows() -> String {
     )
 }
 
+/// Over a history service that lists `token_rows` and nothing else.
+fn served(token_rows: &str) -> Harness {
+    let history = FakeHistory::new();
+    history.serve(&fixture("etherscan.json", "empty"), token_rows);
+    Harness::new(Setup::with_history(history))
+}
+
 #[tokio::test]
 async fn adding_a_token_reads_the_transfers_an_earlier_pass_passed_over() {
-    let history = FakeHistory::new();
-    history.serve(&fixture("etherscan.json", "empty"), &transfer_rows());
-    let harness = Harness::new(Setup::with_history(history));
+    let harness = served(&transfer_rows());
     harness.watch_owner().await.unwrap();
     harness.node.quiet(&sheet(5 * ETH));
     harness.sync().await.unwrap();
@@ -130,10 +135,7 @@ async fn adding_a_token_reads_the_transfers_an_earlier_pass_passed_over() {
 
 #[tokio::test]
 async fn removing_a_token_reads_the_whole_history_again_for_the_calls_to_it() {
-    let empty = fixture("etherscan.json", "empty");
-    let history = FakeHistory::new();
-    history.serve(&empty, &transfer_rows());
-    let harness = Harness::new(Setup::with_history(history)).rebuilt_with(&[ape()]).await;
+    let harness = served(&transfer_rows()).rebuilt_with(&[ape()]).await;
     harness.node.quiet(&balances_with(7_000));
     harness.sync().await.unwrap();
 
@@ -161,9 +163,7 @@ async fn read_start(harness: &Harness, ape_balance: Option<u128>) -> u64 {
 
 #[tokio::test]
 async fn a_token_added_again_at_another_scale_before_any_pass_reads_the_whole_history_again() {
-    let history = FakeHistory::new();
-    history.serve(&fixture("etherscan.json", "empty"), &transfer_rows());
-    let harness = Harness::new(Setup::with_history(history)).rebuilt_with(&[ape()]).await;
+    let harness = served(&transfer_rows()).rebuilt_with(&[ape()]).await;
     read_start(&harness, Some(7_000)).await;
     let harness = harness.rebuilt_with(&[ape()]).await;
     assert!(read_start(&harness, Some(7_000)).await > ETHEREUM.backfill_floor);
@@ -176,10 +176,7 @@ async fn a_token_added_again_at_another_scale_before_any_pass_reads_the_whole_hi
 #[tokio::test]
 async fn a_change_of_tokens_undone_after_a_pass_cut_short_reads_the_whole_history_again() {
     for (kept, tried) in [(&[][..], &[ape()][..]), (&[ape()], &[])] {
-        let empty = fixture("etherscan.json", "empty");
-        let history = FakeHistory::new();
-        history.serve(&empty, &transfer_rows());
-        let harness = Harness::new(Setup::with_history(history)).rebuilt_with(kept).await;
+        let harness = served(&transfer_rows()).rebuilt_with(kept).await;
         let ape_balance = (!kept.is_empty()).then_some(7_000);
         read_start(&harness, ape_balance).await;
 
@@ -196,9 +193,7 @@ async fn a_change_of_tokens_undone_after_a_pass_cut_short_reads_the_whole_histor
 
 #[tokio::test]
 async fn an_added_token_that_grows_every_pass_neither_floods_the_service_nor_hides_coin() {
-    let history = FakeHistory::new();
-    history.serve(&fixture("etherscan.json", "empty"), &fixture("etherscan.json", "empty"));
-    let harness = Harness::new(Setup::with_history(history)).rebuilt_with(&[ape()]).await;
+    let harness = served(&fixture("etherscan.json", "empty")).rebuilt_with(&[ape()]).await;
     harness.node.quiet(&balances_with(7_000));
     harness.sync().await.unwrap();
     let service = harness.history.as_ref().unwrap();
@@ -225,9 +220,7 @@ async fn an_added_token_that_grows_every_pass_neither_floods_the_service_nor_hid
 #[tokio::test]
 async fn an_added_token_is_news_again_once_a_transfer_explains_its_change() {
     let empty = fixture("etherscan.json", "empty");
-    let history = FakeHistory::new();
-    history.serve(&empty, &empty);
-    let harness = Harness::new(Setup::with_history(history)).rebuilt_with(&[ape()]).await;
+    let harness = served(&empty).rebuilt_with(&[ape()]).await;
     harness.node.quiet(&balances_with(0));
     harness.sync().await.unwrap();
     let service = harness.history.as_ref().unwrap();
