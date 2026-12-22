@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -129,6 +129,12 @@ impl AdapterSet {
 
     pub fn outcome(&self, chain: ChainId) -> Option<&ChainOutcome> {
         self.outcomes.get(&chain)
+    }
+
+    /// Takes over what `published` holds for `chains`.
+    pub fn adopt(&mut self, published: &Self, chains: &BTreeSet<ChainId>) {
+        let adopted = published.outcomes.iter().filter(|(chain, _)| chains.contains(chain));
+        self.outcomes.extend(adopted.map(|(chain, outcome)| (*chain, outcome.clone())));
     }
 
     pub fn built(&self) -> Vec<ChainId> {

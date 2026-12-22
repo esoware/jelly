@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::mem::take;
+use std::sync::Arc;
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -24,12 +25,11 @@ const TARGET: &str = "jelly::engine::chains";
 
 const REBUILD_DEBOUNCE: Duration = Duration::from_millis(500);
 
-/// A set is published only into the session it was planned for, never a later one of the
-/// same wallet.
 #[derive(Debug)]
 struct BuildPlan {
     request: BuildRequest,
-    session: Weak<Session>,
+    /// Chains whose adapter and loop go on as they are.
+    kept: BTreeSet<ChainId>,
     poll_secs: BTreeMap<ChainId, u32>,
     synced_heights: BTreeMap<ChainId, u64>,
 }
@@ -105,10 +105,11 @@ impl PassLog {
 pub(crate) struct Chains {
     adapters: ArcSwap<AdapterSet>,
     slots: Mutex<HashMap<ChainId, Arc<ChainSlot>>>,
-    supervision: Mutex<Option<CancellationToken>>,
+    supervision: Mutex<BTreeMap<ChainId, CancellationToken>>,
     rebuild: AsyncMutex<()>,
-    /// Only the latest request. A new one replaces it instead of queueing behind it.
-    queued: Mutex<Option<BuildPlan>>,
+    /// Chains waiting for a rebuild. The next one takes them all, so requests don't queue behind
+    /// each other.
+    outdated: Mutex<BTreeSet<ChainId>>,
     is_debounce_pending: AtomicBool,
     /// Those of the open wallet that aren't hidden, on the chains it uses.
     shown_tokens: watch::Sender<BTreeSet<CustomToken>>,
@@ -140,13 +141,13 @@ impl Chains {
     }
 
     pub(crate) fn retire(&self) {
-        let previous = self.supervision.lock().take();
-        if let Some(previous) = previous {
-            previous.cancel();
+        let previous = take(&mut *self.supervision.lock());
+        for running in previous.into_values() {
+            running.cancel();
         }
         self.adapters.store(Arc::default());
         self.slots.lock().clear();
-        self.queued.lock().take();
+        self.outdated.lock().clear();
         self.show_tokens(BTreeSet::new());
         self.status.clear();
     }
@@ -197,8 +198,7 @@ impl WalletEngine {
         let session = self.require_session().await?;
         let patch = ChainStatePatch { enabled: Some(is_enabled), ..ChainStatePatch::default() };
         self.inner.store.set_chain_state(session.wallet_id(), chain, patch).await?;
-        self.rebuild_adapters().await?;
-        Ok(())
+        self.rebuild_chains(&[chain]).await
     }
 
     /// `None` restores the shipped interval for the chain.
@@ -218,11 +218,9 @@ impl WalletEngine {
         self.inner.store.set_chain_state(session.wallet_id(), chain, patch).await?;
         let states = self.inner.store.list_chain_states(session.wallet_id()).await?;
         self.inner.session.while_current(&session, || {
-            self.start_sync_tasks(
-                &self.inner.chains.adapters(),
-                &poll_overrides(&states),
-                &session,
-            );
+            let set = self.inner.chains.adapters();
+            let kept = set.built().into_iter().filter(|built| *built != chain).collect();
+            self.start_sync_tasks(&set, &kept, &poll_overrides(&states), &session);
         })
     }
 
@@ -237,8 +235,7 @@ impl WalletEngine {
             ..ChainStatePatch::default()
         };
         self.inner.store.set_chain_state(session.wallet_id(), chain, patch).await?;
-        self.rebuild_adapters().await?;
-        Ok(())
+        self.rebuild_chains(&[chain]).await
     }
 
     /// Only wakes the loops and never spawns a pass, so passes can't stack.
@@ -257,37 +254,49 @@ impl WalletEngine {
         Ok(chains)
     }
 
+    pub(crate) async fn rebuild_adapters(&self) -> Result<(), CoreError> {
+        self.rebuild_chains(&ChainId::ALL).await
+    }
+
+    /// Other chains keep their adapter and their loop. One without an adapter is tried again.
+    ///
     /// A set built for a session that has since closed is dropped unpublished, because its
     /// adapters hold that session's keys.
-    pub(crate) async fn rebuild_adapters(&self) -> Result<(), CoreError> {
-        let plan = self.build_plan().await?;
-        self.inner.chains.queued.lock().replace(plan);
+    pub(crate) async fn rebuild_chains(&self, chains: &[ChainId]) -> Result<(), CoreError> {
+        self.inner.chains.outdated.lock().extend(chains);
         let _serialized = self.inner.chains.rebuild.lock().await;
-        let queued = self.inner.chains.queued.lock().take();
-        let Some(plan) = queued else {
+        let outdated = take(&mut *self.inner.chains.outdated.lock());
+        if outdated.is_empty() {
             return Ok(());
-        };
+        }
+        let session = self.inner.session.current().ok_or(CoreError::Locked)?;
+        // Read only now, so it holds the change behind every request taken above. Those still
+        // waiting get their own try if it fails.
+        let plan = self
+            .build_plan(&session, &outdated)
+            .await
+            .inspect_err(|_| self.inner.chains.outdated.lock().extend(&outdated))?;
 
         // The send guard is held through publication, so the build sees every reservation
         // a send on the old set made.
-        let session = plan.session.upgrade().ok_or(CoreError::Locked)?;
         let _sending = session
             .cancel
             .run_until_cancelled(self.inner.sends.lock())
             .await
             .ok_or(CoreError::Locked)?;
-        let set = session
+        let mut set = session
             .cancel
             .run_until_cancelled(self.inner.builder.build(&plan.request))
             .await
             .ok_or(CoreError::Locked)?;
-        let set = Arc::new(set);
         // Publish the set before its heights and loops, so anything reacting to them finds
         // the adapter.
         self.inner.session.while_current(&session, || {
+            set.adopt(&self.inner.chains.adapters(), &plan.kept);
+            let set = Arc::new(set);
             self.inner.chains.adapters.store(Arc::clone(&set));
             self.preload_heights(&plan, &set);
-            self.start_sync_tasks(&set, &plan.poll_secs, &session);
+            self.start_sync_tasks(&set, &plan.kept, &plan.poll_secs, &session);
         })?;
         self.show_tokens(&session).await
     }
@@ -338,17 +347,24 @@ impl WalletEngine {
         }
     }
 
-    async fn build_plan(&self) -> Result<BuildPlan, CoreError> {
-        let session = self.inner.session.current().ok_or(CoreError::Locked)?;
+    async fn build_plan(
+        &self,
+        session: &Session,
+        outdated: &BTreeSet<ChainId>,
+    ) -> Result<BuildPlan, CoreError> {
         let wallet_id = session.wallet_id();
         let states = self.inner.store.list_chain_states(wallet_id).await?;
         let rows = self.inner.store.list_tokens(wallet_id).await?;
         let tokens: Vec<CustomToken> = rows.into_iter().map(|row| row.token).collect();
         let (proxy, api_keys) =
             self.inner.settings.read(|stored| (stored.proxy.clone(), stored.api_keys())).await;
+        let published = self.inner.chains.adapters();
+        let (kept, chains): (Vec<ChainId>, Vec<ChainId>) = enabled_chains(&states)
+            .into_iter()
+            .partition(|chain| !outdated.contains(chain) && published.adapter(*chain).is_some());
         Ok(BuildPlan {
             request: BuildRequest {
-                chains: enabled_chains(&states),
+                chains,
                 cursors: self.cursors(wallet_id),
                 api_keys,
                 proxy,
@@ -356,7 +372,7 @@ impl WalletEngine {
                 account_keys: session.account_keys(),
                 tokens,
             },
-            session: Arc::downgrade(&session),
+            kept: kept.into_iter().collect(),
             poll_secs: poll_overrides(&states),
             synced_heights: states
                 .iter()
@@ -368,21 +384,26 @@ impl WalletEngine {
     fn start_sync_tasks(
         &self,
         set: &AdapterSet,
+        kept: &BTreeSet<ChainId>,
         poll_secs: &BTreeMap<ChainId, u32>,
         session: &Session,
     ) {
-        let supervision = session.cancel.child_token();
-        let previous = self.inner.chains.supervision.lock().replace(supervision.clone());
-        if let Some(previous) = previous {
-            previous.cancel();
-        }
-
-        for (chain, adapter) in set.adapters() {
+        let mut supervision = self.inner.chains.supervision.lock();
+        supervision.retain(|chain, running| {
+            let is_kept = kept.contains(chain);
+            if !is_kept {
+                running.cancel();
+            }
+            is_kept
+        });
+        for (chain, adapter) in set.adapters().filter(|(chain, _)| !kept.contains(chain)) {
+            let running = session.cancel.child_token();
+            supervision.insert(chain, running.clone());
             let chain_loop = ChainLoop {
                 chain,
                 adapter: Arc::clone(adapter),
                 slot: self.inner.chains.slot(chain),
-                supervision: supervision.clone(),
+                supervision: running,
                 poll: sync::interval_for(
                     self.inner.table.spec(chain).poll_secs,
                     poll_secs.get(&chain).copied(),

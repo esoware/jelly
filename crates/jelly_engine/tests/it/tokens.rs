@@ -5,8 +5,9 @@ use jelly_core::{
     TokenId, TokenLogo, TxDirection, TxId, TxRecord, TxRetraction, WalletEvent,
 };
 use jelly_engine::{IndexLabels, TokenInspection, TxQuery, test_util};
+use tokio::task::yield_now;
 
-use crate::common::{Harness, drain, harness};
+use crate::common::{Harness, drain, harness, run_pass};
 
 const CHAIN: ChainId = ChainId::Ethereum;
 const APE: &str = "0x4d224452801ACEd8B2F0aebE155379bb5D594381";
@@ -149,6 +150,64 @@ async fn an_added_token_reaches_the_adapters_and_the_price_feed_until_it_is_remo
     assert!(shown.borrow().is_empty());
     let left = harness.engine.list_tokens().await.unwrap();
     assert!(left.custom.is_empty() && left.hidden.is_empty(), "{left:?}");
+}
+
+#[tokio::test]
+async fn a_token_change_rebuilds_its_own_chain_and_leaves_the_others_running() {
+    const OTHER: ChainId = ChainId::Bitcoin;
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN, OTHER]);
+    harness.seed_wallet("tokens").await;
+    answer(&harness, 18, "ApeCoin", "APE");
+    test_util::wait_for_pass(&harness.engine, OTHER, 0).await;
+    let other = harness.builder.weak(OTHER);
+    let passes = test_util::sync_passes(&harness.engine, OTHER);
+
+    for is_adding in [true, false] {
+        let replaced = harness.builder.weak(CHAIN);
+        let passes = test_util::sync_passes(&harness.engine, CHAIN);
+        if is_adding {
+            add_ape(&harness).await;
+        } else {
+            harness.engine.remove_token(ape()).await.unwrap();
+        }
+        let request = harness.builder.last_request();
+        assert!(request.chains.contains(&CHAIN) && !request.chains.contains(&OTHER));
+        test_util::wait_for_pass(&harness.engine, CHAIN, passes).await;
+        assert!(replaced.upgrade().is_none(), "the adapter without the change was kept");
+    }
+    assert!(other.upgrade().is_some(), "an adapter nothing changed for was replaced");
+    assert_eq!(test_util::sync_passes(&harness.engine, OTHER), passes, "its loop started over");
+    run_pass(&harness, OTHER).await;
+}
+
+#[tokio::test]
+async fn a_token_added_while_another_chain_is_rebuilt_reaches_its_adapter() {
+    const OTHER: ChainId = ChainId::Bitcoin;
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN, OTHER]);
+    harness.seed_wallet("tokens").await;
+    answer(&harness, 18, "ApeCoin", "APE");
+    harness.builder.hold_next_build();
+    let engine = harness.engine.clone();
+    let rebuild = tokio::spawn(async move { engine.set_chain_enabled(OTHER, true).await });
+    harness.builder.build_started().await;
+    let engine = harness.engine.clone();
+    let adding = tokio::spawn(async move { engine.add_token(ape(), "ApeCoin", "APE", None).await });
+    while harness.engine.list_tokens().await.unwrap().custom.is_empty() {
+        yield_now().await;
+    }
+    harness.builder.release();
+    adding.await.unwrap().unwrap();
+    rebuild.await.unwrap().unwrap();
+
+    let request = harness.builder.last_request();
+    assert_eq!(request.tokens, [ape()]);
+    assert!(request.chains.contains(&CHAIN) && !request.chains.contains(&OTHER));
+    for chain in [CHAIN, OTHER] {
+        assert!(harness.builder.weak(chain).upgrade().is_some(), "{chain} has no adapter");
+        run_pass(&harness, chain).await;
+    }
 }
 
 #[tokio::test]

@@ -138,7 +138,7 @@ impl WalletEngine {
             ));
         }
         self.inner.store.insert_token(session.wallet_id(), TokenRow { token, label }).await?;
-        self.rebuild_adapters().await
+        self.rebuild_chains(&[chain]).await
     }
 
     pub async fn update_token(
@@ -156,7 +156,7 @@ impl WalletEngine {
     pub async fn remove_token(&self, token: CustomToken) -> Result<(), CoreError> {
         let session = self.require_session().await?;
         self.inner.store.delete_token(session.wallet_id(), token).await?;
-        self.rebuild_adapters().await
+        self.rebuild_chains(&[token.chain()]).await
     }
 
     pub async fn set_token_hidden(&self, token: Token, is_hidden: bool) -> Result<(), CoreError> {

@@ -86,6 +86,17 @@ async fn disabling_a_chain_takes_its_adapter_out_of_the_set() {
 }
 
 #[tokio::test]
+async fn a_chain_without_an_adapter_is_built_when_another_one_changes() {
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN]);
+    harness.seed_wallet("chains").await;
+    harness.builder.install(&[CHAIN, ChainId::Solana]);
+    harness.engine.set_restore_height(ChainId::Monero, Some(3_000_000)).await.unwrap();
+    test_util::adapter(&harness.engine, ChainId::Solana).unwrap();
+    assert_eq!(harness.engine.sync_now(None).await.unwrap(), vec![CHAIN, ChainId::Solana]);
+}
+
+#[tokio::test]
 async fn a_disabled_chain_is_not_in_the_build_request() {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
