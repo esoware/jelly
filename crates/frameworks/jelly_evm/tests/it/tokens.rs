@@ -149,6 +149,51 @@ async fn removing_a_token_reads_the_whole_history_again_for_the_calls_to_it() {
     assert!(starts[4..].iter().all(|start| *start > floor), "and only once: {starts:?}");
 }
 
+/// The block the next pass reads the history service from.
+async fn read_start(harness: &Harness, ape_balance: Option<u128>) -> u64 {
+    let balances = ape_balance.map_or_else(|| sheet(5 * ETH).to_vec(), balances_with);
+    harness.node.quiet(&balances);
+    let service = harness.history.as_ref().expect("a history service");
+    let before = service.reads().len();
+    harness.sync().await.expect("the pass completes");
+    service.reads()[before].1
+}
+
+#[tokio::test]
+async fn a_token_added_again_at_another_scale_before_any_pass_reads_the_whole_history_again() {
+    let history = FakeHistory::new();
+    history.serve(&fixture("etherscan.json", "empty"), &transfer_rows());
+    let harness = Harness::new(Setup::with_history(history)).rebuilt_with(&[ape()]).await;
+    read_start(&harness, Some(7_000)).await;
+    let harness = harness.rebuilt_with(&[ape()]).await;
+    assert!(read_start(&harness, Some(7_000)).await > ETHEREUM.backfill_floor);
+
+    let rescaled = CustomToken::new(ChainId::Ethereum, APE, 6).unwrap();
+    let harness = harness.rebuilt_with(&[]).await.rebuilt_with(&[rescaled]).await;
+    assert_eq!(read_start(&harness, Some(7_000)).await, ETHEREUM.backfill_floor);
+}
+
+#[tokio::test]
+async fn a_change_of_tokens_undone_after_a_pass_cut_short_reads_the_whole_history_again() {
+    for (kept, tried) in [(&[][..], &[ape()][..]), (&[ape()], &[])] {
+        let empty = fixture("etherscan.json", "empty");
+        let history = FakeHistory::new();
+        history.serve(&empty, &transfer_rows());
+        let harness = Harness::new(Setup::with_history(history)).rebuilt_with(kept).await;
+        let ape_balance = (!kept.is_empty()).then_some(7_000);
+        read_start(&harness, ape_balance).await;
+
+        let harness = harness.rebuilt_with(tried).await;
+        for method in [Method::Call, Method::GetBalance] {
+            harness.node.always(method, Answer::Unreachable);
+        }
+        harness.sync().await.expect_err("no balance was read");
+        let harness = harness.rebuilt_with(kept).await;
+        let start = read_start(&harness, ape_balance).await;
+        assert_eq!(start, ETHEREUM.backfill_floor, "{tried:?} in place of {kept:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_added_token_that_grows_every_pass_neither_floods_the_service_nor_hides_coin() {
     let history = FakeHistory::new();

@@ -95,6 +95,39 @@ async fn a_sighting_without_a_rent_keeps_the_one_stored() {
 }
 
 #[tokio::test]
+async fn only_a_bitcoin_family_transaction_read_whole_takes_a_stored_fee_away() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "payers").await;
+    for (chain, outcome, expected) in [
+        (ChainId::Bitcoin, TxOutcome::Success, None),
+        (ChainId::Zcash, TxOutcome::Success, None),
+        (ChainId::Bitcoin, TxOutcome::Unknown, Some(7)),
+        (ChainId::Tron, TxOutcome::Success, Some(7)),
+    ] {
+        let name = format!("{chain}{outcome:?}");
+        let address = common::address(&harness.store, wallet.id, chain, &name).await;
+        let sighting = |fee: Option<u128>| {
+            let mut builder = TxRecord::builder(
+                AssetId::Native(chain),
+                address.id,
+                TxId::new(chain, &name),
+                TxDirection::Outgoing,
+                Amount::from_base_units(1_000),
+            )
+            .outcome(outcome);
+            if let Some(fee) = fee {
+                builder = builder.fee(Amount::from_base_units(fee));
+            }
+            builder.build()
+        };
+        write(&harness.store, vec![sighting(Some(7)), sighting(None)]).await.unwrap();
+        let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+        let row = rows.iter().find(|row| row.txid == name).expect("the row");
+        assert_eq!(row.fee.map(Amount::base_units), expected, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn a_speed_up_keeps_the_transaction_it_pays_for_through_later_sightings() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "speed").await;

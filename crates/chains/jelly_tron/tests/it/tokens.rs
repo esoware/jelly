@@ -120,6 +120,60 @@ async fn adding_a_token_reads_the_transfers_an_earlier_pass_passed_over() {
 }
 
 #[tokio::test]
+async fn a_token_added_again_at_another_scale_reads_its_transfers_again() {
+    let rescaled = CustomToken::new(ChainId::Tron, USDD, 6).unwrap();
+    // A pass without the token moves no cursor of a quiet address.
+    for passes_without in 0..=2 {
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let sink = FakeEventSink::new();
+        pass(&owned(&[usdd()], &cursors).await, &sink).await;
+        for _ in 0..passes_without {
+            pass(&owned(&[], &cursors).await, &sink).await;
+        }
+        sink.drain();
+        pass(&owned(&[rescaled], &cursors).await, &sink).await;
+        let [received] = records(&sink.drain()).try_into().expect("the older transfer, once");
+        assert_eq!(received.asset, AssetId::Token(rescaled.into()), "{passes_without}");
+    }
+}
+
+/// An owner's transfer of the token, for which its contract pays the owner 5 sun.
+fn paid_transfer_row() -> String {
+    let data = format!("a9059cbb{}{}", word(1), word(7_000));
+    format!(
+        r#"{{"txID":"cd","blockNumber":85000000,"block_timestamp":1786000000000,
+            "ret":[{{"contractRet":"SUCCESS","fee":900}}],
+            "raw_data":{{"contract":[{{"type":"TriggerSmartContract","parameter":{{"value":{{
+              "data":"{data}","owner_address":"{OWNER}","contract_address":"{USDD}"}}}}}}]}},
+            "internal_transactions":[{{"from_address":"{USDD}","to_address":"{OWNER}",
+              "data":{{"note":"63616c6c","rejected":false,"call_value":{{"_":5}}}}}}]}}"#
+    )
+}
+
+#[tokio::test]
+async fn removing_a_token_puts_the_fee_of_its_transfer_back_on_the_trx_it_moved() {
+    let trx = AssetId::Native(ChainId::Tron);
+    let cursors = Arc::new(MemoryCursorStore::new());
+    for (tokens, fees) in [
+        (&[usdd()][..], vec![(trx, None), (usdd_asset(), Some(900))]),
+        (&[], vec![(trx, Some(900))]),
+    ] {
+        let fake = quiet_history(&balances_only(OWNER));
+        fake.always(Route::NativeHistory, history_page(&[&paid_transfer_row()], None));
+        let harness = Harness::carrying(tokens, &fake, TronConfig::default(), Arc::clone(&cursors));
+        harness.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+        let sink = FakeEventSink::new();
+        pass(&harness, &sink).await;
+        let mut recorded: Vec<(AssetId, Option<u128>)> = records(&sink.drain())
+            .iter()
+            .map(|record| (record.asset, record.fee.map(Amount::base_units)))
+            .collect();
+        recorded.sort_unstable();
+        assert_eq!(recorded, fees, "{tokens:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_send_of_an_added_token_calls_its_contract_and_never_repeats_its_ticker() {
     let harness = Harness::carrying(
         &[usdd()],

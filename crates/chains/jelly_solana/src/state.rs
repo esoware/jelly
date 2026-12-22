@@ -40,7 +40,10 @@ struct AddressState {
 impl AddressState {
     /// Drops the walks of tokens the user removed, and reads the owner's history again without
     /// them. The SOL a transfer cost was recorded only as part of it.
-    fn keep(&mut self, custom: &[CustomToken]) {
+    ///
+    /// An added token gets its walk before any of its rows go out, so removing it after a pass cut
+    /// short still brings that SOL back.
+    fn cover(&mut self, custom: &[CustomToken]) {
         let walked = self.token_scans.len();
         self.token_scans.retain(|key, _| match AssetId::parse_key(key) {
             Some(AssetId::Token(Token::Custom(token))) => custom.contains(&token),
@@ -48,6 +51,15 @@ impl AddressState {
         });
         if self.token_scans.len() < walked {
             self.scan = SignatureCursor::default();
+            self.is_scan_dirty = true;
+        }
+        for token in custom {
+            if let Entry::Vacant(free) =
+                self.token_scans.entry(AssetId::Token((*token).into()).key())
+            {
+                free.insert(SignatureCursor::default());
+                self.is_scan_dirty = true;
+            }
         }
     }
 }
@@ -171,7 +183,6 @@ impl States {
                 if let Some(wire) = row.cursor.with_bytes(ScanWire::decode) {
                     state.scan = wire.scan;
                     state.token_scans = wire.tokens;
-                    state.keep(&self.custom);
                 } else {
                     tracing::warn!(
                         target: TARGET,
@@ -181,6 +192,7 @@ impl States {
                     );
                 }
             }
+            state.cover(&self.custom);
             if let Some(row) = sends.iter().find(|row| row.scope == scope) {
                 if let Some(pending) = row.payload.with_bytes(SendsWire::decode).filter(|entries| {
                     entries.iter().all(|entry| entry.address_id == address_id && entry.is_sent)
@@ -200,7 +212,7 @@ impl States {
                     let current = held.get_mut();
                     current.scan = state.scan;
                     current.token_scans = state.token_scans;
-                    current.is_scan_dirty = false;
+                    current.is_scan_dirty = state.is_scan_dirty;
                 }
                 Entry::Vacant(free) => {
                     free.insert(state);
@@ -657,7 +669,9 @@ mod tests {
         states.addresses.lock().get_mut(&7).unwrap().token_scans.extend([walk]);
         states.persist_scan(7).await.unwrap();
 
-        for (custom, is_kept) in [(vec![added], true), (Vec::new(), false)] {
+        let rescaled = CustomToken::new(CHAIN, mint, 6).unwrap();
+        for (custom, is_kept) in [(vec![added], true), (Vec::new(), false), (vec![rescaled], false)]
+        {
             let fresh = States::new(Arc::<MemoryCursorStore>::clone(&store), custom);
             fresh.load(&[7]).await.unwrap();
             assert_eq!(fresh.scan(7, None) == complete, is_kept);

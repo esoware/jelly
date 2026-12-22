@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{AssetId, Clock, FiatCurrency};
+use jelly_core::{AssetId, Clock, Deadline, FiatCurrency};
 use serde::Serialize;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -76,6 +76,7 @@ impl PriceHistoryFeed {
             fetch,
             clock,
             schedule,
+            resting_until: Deadline::EXPIRED,
         };
         (feed, loader)
     }
@@ -96,10 +97,11 @@ pub(crate) struct PriceHistoryLoader {
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
     schedule: Schedule,
+    resting_until: Deadline,
 }
 
 impl PriceHistoryLoader {
-    pub(crate) async fn run(self, mut enabled: watch::Receiver<bool>) {
+    pub(crate) async fn run(mut self, mut enabled: watch::Receiver<bool>) {
         loop {
             if !wait_until_enabled(&mut enabled).await {
                 return;
@@ -121,7 +123,7 @@ impl PriceHistoryLoader {
 
     /// A load keeps only finished days, so every series is loaded again after each UTC
     /// midnight, including one that passed while a load was still retrying.
-    async fn load_daily(&self) {
+    async fn load_daily(&mut self) {
         loop {
             let started_unix_secs = self.clock.now_secs();
             self.load_all().await;
@@ -136,11 +138,15 @@ impl PriceHistoryLoader {
         }
     }
 
-    async fn load_all(&self) {
+    async fn load_all(&mut self) {
+        sleep(self.resting_until.remaining(self.clock.as_ref())).await;
         let mut missing = self.requests.clone();
         let mut schedule = self.schedule.clone();
         loop {
             let retry_after = self.load(&mut missing).await;
+            if let Some(wait) = retry_after {
+                self.resting_until = self.clock.deadline_in(wait);
+            }
             if missing.is_empty() {
                 return;
             }
@@ -228,12 +234,14 @@ mod tests {
 
     use async_trait::async_trait;
     use jelly_core::{ChainId, Coin, TokenId, test_util::FakeClock};
+    use jelly_net::{NetError, RetryAfter};
     use tokio::sync::Barrier;
     use tokio::task::yield_now;
     use tokio::time::timeout;
 
     use super::*;
     use crate::fixtures::{kraken_market_key, ohlc_body};
+    use crate::kraken;
     use crate::llama::TokenQuoteRequest;
     use crate::quote::QuoteRequest;
 
@@ -335,6 +343,7 @@ mod tests {
         call_count: AtomicUsize,
         barrier: Option<Barrier>,
         btc_refusals: AtomicUsize,
+        retry_after: Option<Duration>,
     }
 
     #[async_trait]
@@ -347,6 +356,10 @@ mod tests {
             self.call_count.fetch_add(1, Ordering::SeqCst);
             if let Some(barrier) = &self.barrier {
                 barrier.wait().await;
+            }
+            if let Some(wait) = self.retry_after {
+                let retry_after = Some(RetryAfter::After(wait));
+                return Err(NetError::RateLimited { endpoint: kraken::label(), retry_after }.into());
             }
             if request.market() == Market::Asset(Ticker::of(Coin::Btc))
                 && self
@@ -385,7 +398,7 @@ mod tests {
             barrier: Some(Barrier::new(count)),
             ..HistoryFetch::default()
         });
-        let (feed, loader) = loader_on(&fetch);
+        let (feed, mut loader) = loader_on(&fetch);
         let mut changes = feed.subscribe();
         timeout(Duration::from_secs(2), loader.load_all()).await.unwrap();
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), count);
@@ -430,7 +443,7 @@ mod tests {
     async fn no_configured_tickers_means_no_history_requests_including_rates() {
         let config = PriceFeedConfig { tickers: BTreeSet::new() };
         let fetch = Arc::new(HistoryFetch::default());
-        let (feed, loader) = PriceHistoryFeed::new(
+        let (feed, mut loader) = PriceHistoryFeed::new(
             &config,
             Arc::<HistoryFetch>::clone(&fetch),
             Arc::new(FakeClock::default()),
@@ -551,6 +564,27 @@ mod tests {
 
         switch.send_replace(true);
         timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
+        assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count() * 2);
+        drop(switch);
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switching_on_again_still_waits_as_long_as_the_provider_asked() {
+        let resting_for = Duration::from_hours(1);
+        let fetch =
+            Arc::new(HistoryFetch { retry_after: Some(resting_for), ..HistoryFetch::default() });
+        let (_feed, loader) = loader_on(&fetch);
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(loader.run(enabled));
+        sleep(Duration::from_mins(1)).await;
+        for is_enabled in [false, true] {
+            switch.send_replace(is_enabled);
+            sleep(Duration::from_mins(1)).await;
+        }
+        assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count());
+
+        sleep(resting_for).await;
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count() * 2);
         drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();

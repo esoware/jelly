@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 
 use jelly_core::CursorBytes;
@@ -22,16 +22,20 @@ pub(crate) struct Cursor {
     pub(crate) tip_height: u32,
     pub(crate) tip_hash: String,
     pub(crate) records: BTreeMap<String, Record>,
-    /// Read against a tip a reorg replaced. Never reused. A complete pass fetches each again
-    /// or reports it dropped.
+    /// Read against a tip a reorg replaced, or for a wallet with other addresses. Never reused. A
+    /// complete pass fetches each again or reports it dropped.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) unverified: BTreeMap<String, Record>,
     pub(crate) is_complete: bool,
+    /// The wallet's addresses `records` were read for, which decide who paid each fee. A cursor
+    /// from before they were kept names none, so it's read again.
+    #[serde(default)]
+    pub(crate) own: BTreeSet<String>,
 }
 
 impl Default for Cursor {
     fn default() -> Self {
-        Self::new(0, String::new(), BTreeMap::new(), BTreeMap::new(), false)
+        Self::new(0, String::new(), BTreeMap::new(), BTreeMap::new(), false, BTreeSet::new())
     }
 }
 
@@ -42,8 +46,9 @@ impl Cursor {
         records: BTreeMap<String, Record>,
         unverified: BTreeMap<String, Record>,
         is_complete: bool,
+        own: BTreeSet<String>,
     ) -> Self {
-        Self { version: SCAN_VERSION, tip_height, tip_hash, records, unverified, is_complete }
+        Self { version: SCAN_VERSION, tip_height, tip_hash, records, unverified, is_complete, own }
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, ZcashError> {
@@ -105,6 +110,7 @@ mod tests {
             .map(|(txid, record)| (txid.as_str(), record.fee_zat))
             .collect();
         assert_eq!(unverified, [("dropped", None), ("incoming", None), ("outgoing", None)]);
+        assert!(cursor.own.is_empty(), "which no wallet matches");
         let encoded = cursor.encode().with_bytes(<[u8]>::to_vec);
         assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap()["version"], SCAN_VERSION);
     }

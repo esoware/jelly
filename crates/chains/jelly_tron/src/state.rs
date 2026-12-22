@@ -35,7 +35,8 @@ struct StreamCursors {
     native: StreamCursor,
     token: StreamCursor,
     internal: StreamCursor,
-    /// The tokens the user added whose transfers the cursors cover.
+    /// Asset keys of the tokens the user added whose transfers the cursors cover. A key names the
+    /// scale, and a token added again at another one is a new asset with no records.
     custom_tokens: Vec<String>,
 }
 
@@ -119,9 +120,16 @@ impl StreamCursors {
 
     /// Reads the streams that list token transfers again when `custom_tokens` holds one the
     /// earlier reads passed over.
+    ///
+    /// A removed token took the fees of its transfers off the TRX rows, and only the native stream
+    /// lists those.
     fn cover(&mut self, custom_tokens: &[String]) {
-        if custom_tokens.iter().any(|token| !self.custom_tokens.contains(token)) {
+        let is_added = custom_tokens.iter().any(|token| !self.custom_tokens.contains(token));
+        let is_removed = self.custom_tokens.iter().any(|token| !custom_tokens.contains(token));
+        if is_added || is_removed {
             self.native = StreamCursor::default();
+        }
+        if is_added {
             self.token = StreamCursor::default();
         }
         self.custom_tokens = custom_tokens.to_vec();
@@ -147,7 +155,7 @@ impl States {
         Self {
             cursors,
             addresses: Mutex::new(BTreeMap::new()),
-            custom_tokens: tokens.custom_contracts(),
+            custom_tokens: tokens.custom_keys(),
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
         }
@@ -567,7 +575,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_token_added_later_walks_the_token_streams_again_and_a_removed_one_does_not() {
+    async fn a_token_added_later_walks_the_token_streams_again_and_a_removed_one_the_native_one() {
         let store = Arc::new(MemoryCursorStore::new());
         let added = CustomToken::new(CHAIN, "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz", 18).unwrap();
         let states = |custom: &[CustomToken]| {
@@ -595,10 +603,20 @@ mod tests {
         }
         with_token.persist_scan(7).await.unwrap();
 
-        for (custom, is_kept) in [(&[added][..], true), (&[], true), (&[added], false)] {
+        let rescaled = CustomToken::new(CHAIN, added.contract(), 6).unwrap();
+        for (custom, unread) in [
+            (&[added][..], &[][..]),
+            (&[], &[Stream::Native]),
+            (&[added], &[Stream::Native, Stream::Token]),
+            (&[rescaled], &[Stream::Native, Stream::Token]),
+        ] {
             let states = states(custom);
             states.load(&[7]).await.unwrap();
-            assert_eq!(states.is_complete(7), is_kept, "{custom:?}");
+            for stream in Stream::ALL {
+                let is_unread = states.cursor(7, stream) == StreamCursor::default();
+                assert_eq!(is_unread, unread.contains(&stream), "{custom:?} {stream:?}");
+                states.set_cursor(7, stream, walked.clone());
+            }
             states.persist_scan(7).await.unwrap();
         }
     }

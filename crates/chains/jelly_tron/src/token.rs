@@ -22,11 +22,11 @@ impl TokenTable {
         &self.tokens
     }
 
-    pub(crate) fn custom_contracts(&self) -> Vec<String> {
+    pub(crate) fn custom_keys(&self) -> Vec<String> {
         self.tokens
             .iter()
             .filter(|token| matches!(token, Token::Custom(_)))
-            .map(|token| token.contract().to_owned())
+            .map(|token| AssetId::Token(*token).key())
             .collect()
     }
 
@@ -78,7 +78,7 @@ mod tests {
         let added = CustomToken::new(ChainId::Tron, USDD, 18).unwrap();
         let table = TokenTable::new(&[added]);
         assert_eq!(table.at(USDD), Some(Token::Custom(added)));
-        assert_eq!(table.custom_contracts(), [USDD]);
+        assert_eq!(table.custom_keys(), [AssetId::Token(added.into()).key()]);
         let rescaled = CustomToken::new(ChainId::Tron, USDD, 6).unwrap();
         table.of_asset(AssetId::Token(rescaled.into())).unwrap_err();
     }

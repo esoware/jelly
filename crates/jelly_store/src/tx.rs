@@ -13,6 +13,9 @@ const UNIQUE_COLUMNS: &str = "address_id, asset, txid";
 statements! {
     /// `?17` marks a UTXO mempool sighting, which clears a stale mined position and block
     /// time but keeps an unmined row's first-seen time.
+    ///
+    /// `?18` marks a UTXO transaction read whole, so one that names no fee says another address
+    /// paid it.
     UPSERT =
         "INSERT INTO txs \
            (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
@@ -26,7 +29,7 @@ statements! {
            detection = CASE WHEN detection = 'full' THEN detection ELSE excluded.detection END, \
            amount = CASE WHEN detection = 'full' AND excluded.detection = 'balance_delta' \
              THEN amount ELSE excluded.amount END, \
-           fee = COALESCE(excluded.fee, fee), \
+           fee = CASE WHEN ?18 THEN excluded.fee ELSE COALESCE(excluded.fee, fee) END, \
            rent = COALESCE(excluded.rent, rent), \
            counterparty = CASE WHEN detection = 'full' AND excluded.detection = 'balance_delta' \
              THEN counterparty ELSE COALESCE(excluded.counterparty, counterparty) END, \
@@ -87,12 +90,12 @@ impl Writer<'_> {
             });
         }
         let height = codec::optional_u64_to_db(record.height, HEIGHT)?;
-        // UTXO sync reports a decoded mempool transaction as successful. A local broadcast
-        // reports an unknown outcome, so it can't undo a mined position.
-        let is_mempool_sighting = owner.chain.is_utxo()
-            && record.height.is_none()
+        // UTXO sync reports a decoded transaction as successful. A local broadcast reports an
+        // unknown outcome, so it can't undo a mined position.
+        let is_read_whole = owner.chain.is_utxo()
             && record.outcome == TxOutcome::Success
             && record.detection == TxDetection::Full;
+        let is_mempool_sighting = is_read_whole && record.height.is_none();
         let asset = record.asset.key();
         let is_known: bool = sql::required(
             self.connection,
@@ -122,6 +125,7 @@ impl Writer<'_> {
                 record.timestamp,
                 self.now_unix_secs,
                 is_mempool_sighting,
+                is_read_whole,
             ],
         )
         .constrained(TX, UNIQUE_COLUMNS)?;

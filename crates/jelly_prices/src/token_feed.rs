@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use jelly_core::{Clock, CustomToken};
+use jelly_core::{Clock, CustomToken, Deadline};
 use tokio::sync::watch;
 use tokio::time::sleep;
 
@@ -21,6 +21,7 @@ pub(crate) struct TokenPoller {
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
     schedule: Schedule,
+    resting_until: Deadline,
 }
 
 impl TokenPoller {
@@ -31,7 +32,7 @@ impl TokenPoller {
         clock: Arc<dyn Clock>,
     ) -> Self {
         let schedule = Schedule::seeded(clock.as_ref());
-        Self { feed, tokens, fetch, clock, schedule }
+        Self { feed, tokens, fetch, clock, schedule, resting_until: Deadline::EXPIRED }
     }
 
     pub(crate) async fn run(mut self, mut enabled: watch::Receiver<bool>) {
@@ -62,7 +63,10 @@ impl TokenPoller {
         }
     }
 
-    async fn poll_once(&self, requests: &[TokenQuoteRequest]) -> PassReport {
+    async fn poll_once(&mut self, requests: &[TokenQuoteRequest]) -> PassReport {
+        if !self.resting_until.is_expired(self.clock.as_ref()) {
+            return PassReport { outcome: PassOutcome::Resting, ..PassReport::default() };
+        }
         let failed = PassReport { outcome: PassOutcome::Failed, ..PassReport::default() };
         let mut report = PassReport { outcome: PassOutcome::Answered, ..PassReport::default() };
         let now_unix_secs = match self.clock.now_secs() {
@@ -81,8 +85,12 @@ impl TokenPoller {
                     self.feed.publish_tokens(&prices, now_unix_secs);
                 }
                 Err(error) => {
+                    let retry_after = error.retry_after(now_unix_secs);
+                    if let Some(wait) = retry_after {
+                        self.resting_until = self.clock.deadline_in(wait);
+                    }
                     tracing::warn!(target: TARGET, %error, "a token price request failed");
-                    return PassReport { retry_after: error.retry_after(now_unix_secs), ..failed };
+                    return PassReport { retry_after, ..failed };
                 }
             }
         }
@@ -102,6 +110,7 @@ mod tests {
 
     use async_trait::async_trait;
     use jelly_core::{AssetId, ChainId, FiatCurrency, test_util::FakeClock};
+    use jelly_net::{NetError, RetryAfter};
     use parking_lot::Mutex;
     use tokio::task::yield_now;
     use tokio::time::advance;
@@ -110,6 +119,7 @@ mod tests {
     use crate::candle::CandleRequest;
     use crate::config::PriceFeedConfig;
     use crate::error::PriceError;
+    use crate::llama;
     use crate::prices::Prices;
     use crate::quote::QuoteRequest;
 
@@ -121,6 +131,7 @@ mod tests {
     struct TokenFetch {
         asked: Mutex<Vec<String>>,
         is_failing: Mutex<bool>,
+        retry_after: Mutex<Option<Duration>>,
         /// How long ago the provider last saw the tokens trade.
         price_age_secs: Mutex<i64>,
     }
@@ -145,6 +156,11 @@ mod tests {
             self.asked.lock().push(request.url().to_owned());
             if *self.is_failing.lock() {
                 return Err(PriceError::Refused);
+            }
+            let asked = *self.retry_after.lock();
+            if let Some(wait) = asked {
+                let retry_after = Some(RetryAfter::After(wait));
+                return Err(NetError::RateLimited { endpoint: llama::label(), retry_after }.into());
             }
             let timestamp = now_unix_secs() - *self.price_age_secs.lock();
             let keys = request.url().rsplit_once('/').unwrap().1;
@@ -171,6 +187,13 @@ mod tests {
     fn started(
         is_enabled: bool,
     ) -> (Prices, watch::Sender<BTreeSet<CustomToken>>, Arc<TokenFetch>) {
+        started_at(is_enabled, Arc::new(FakeClock::default()))
+    }
+
+    fn started_at(
+        is_enabled: bool,
+        clock: Arc<FakeClock>,
+    ) -> (Prices, watch::Sender<BTreeSet<CustomToken>>, Arc<TokenFetch>) {
         let fetch = Arc::new(TokenFetch::default());
         let (tokens, in_use) = watch::channel(BTreeSet::new());
         let (prices, loops) = Prices::new(
@@ -179,7 +202,7 @@ mod tests {
             is_enabled,
             in_use,
             Arc::<TokenFetch>::clone(&fetch),
-            Arc::new(FakeClock::default()),
+            clock,
         );
         for price_loop in loops {
             tokio::spawn(price_loop);
@@ -258,5 +281,33 @@ mod tests {
         advance(Duration::from_mins(15)).await;
         settle().await;
         assert!(fetch.asked() > 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_that_asks_to_be_left_alone_is_left_alone_whatever_the_user_changes() {
+        let clock = Arc::new(FakeClock::default());
+        let (prices, tokens, fetch) = started_at(true, Arc::clone(&clock));
+        tokens.send_replace([token(1), token(2)].into());
+        settle().await;
+        let resting_for = Duration::from_mins(10);
+        *fetch.retry_after.lock() = Some(resting_for);
+        advance(Duration::from_secs(76)).await;
+        settle().await;
+        assert_eq!((fetch.asked(), prices.snapshot().len()), (2, 2));
+
+        tokens.send_replace([token(2), token(3)].into());
+        settle().await;
+        assert_eq!(prices.snapshot().len(), 1, "a token no longer used still loses its price");
+        prices.set_enabled(false);
+        settle().await;
+        prices.set_enabled(true);
+        settle().await;
+        assert_eq!(fetch.asked(), 2, "the wait was not honored");
+
+        *fetch.retry_after.lock() = None;
+        clock.advance(resting_for);
+        advance(Duration::from_secs(76)).await;
+        settle().await;
+        assert_eq!((fetch.asked(), prices.snapshot().len()), (3, 2), "the wait expired");
     }
 }

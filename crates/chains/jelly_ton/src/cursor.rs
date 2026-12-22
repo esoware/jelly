@@ -229,7 +229,8 @@ mod tests {
         assert!(cursor.wallet.is_at(900), "one no lookup has found yet costs nothing");
         assert!(cursor.jettons[1].is_confirmed_at(900));
 
-        cursor.keep(&[second]);
+        let rescaled = CustomToken::new(ChainId::Ton, first.contract(), 6).unwrap();
+        cursor.keep(&[rescaled, second]);
         assert!(!cursor.wallet.is_at(900), "the Gram its transfers carried is unread");
         assert_eq!(cursor.jettons.len(), 1);
 

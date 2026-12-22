@@ -117,6 +117,35 @@ async fn removing_a_token_records_the_sol_its_transfers_cost_until_it_is_added_a
     }
 }
 
+#[tokio::test]
+async fn a_change_of_tokens_undone_after_a_pass_cut_short_records_everything_again() {
+    const SENDER: &str = "BMcXtczHQof5XLLHvvToHtjDdJidEAm9BUZmDJbWHVzZ";
+    let transaction = TX_USDC_TRANSFER.replace(USDC_MINT, BONK);
+    for (kept, tried) in [(&[][..], &[bonk()][..]), (&[bonk()], &[])] {
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let mut recorded = Vec::new();
+        for (tokens, is_cut_short) in [(kept, false), (tried, true), (kept, false)] {
+            let harness = Harness::carrying(tokens, SolanaConfig::default(), Arc::clone(&cursors));
+            harness.node.quiet();
+            harness.node.always(Method::GetAccountInfo, Answer::ok(&missing_account()));
+            harness.node.at(Method::GetAccountInfo, BONK, Answer::ok(&recorded_mint("bonk")));
+            for account in [SENDER, &bonk_account(SENDER)] {
+                harness.node.seed_signatures(account, 2);
+            }
+            harness.node.always(Method::GetTransaction, Answer::raw(&transaction));
+            if is_cut_short {
+                harness.node.at(Method::GetTransaction, "sig00001", Answer::Unreachable);
+            }
+            harness.watch(&[common::watched(7, SENDER)]).await.unwrap();
+            assert_eq!(harness.sync().await.is_err(), is_cut_short);
+            recorded.push(harness.records());
+        }
+        let [before, partial, after] = recorded.try_into().unwrap();
+        assert_eq!((before.len(), partial.len()), (2, 1));
+        assert_eq!(after, before, "{tried:?} in place of {kept:?}");
+    }
+}
+
 #[test]
 fn a_mint_that_stands_for_the_native_coin_is_not_a_token() {
     assert_eq!(ENTRY.token_contract(BONK).as_deref(), Ok(BONK));

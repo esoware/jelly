@@ -63,11 +63,11 @@ impl TokenTable {
         self.tokens.iter().map(|token| token.address).collect()
     }
 
-    pub(crate) fn custom_contracts(&self) -> Vec<Address> {
+    pub(crate) fn custom_keys(&self) -> Vec<String> {
         self.tokens
             .iter()
             .filter(|known| matches!(known.token, Token::Custom(_)))
-            .map(|known| known.address)
+            .map(|known| known.asset().key())
             .collect()
     }
 
@@ -152,7 +152,7 @@ mod tests {
         let token = table.at(contract.parse().unwrap()).expect("the token is in the table");
         assert_eq!(token.asset(), AssetId::Token(added.into()));
         assert_eq!(table.all().last(), Some(&token), "after every listed token");
-        assert_eq!(table.custom_contracts(), [token.address()]);
+        assert_eq!(table.custom_keys(), [AssetId::Token(added.into()).key()]);
 
         let rescaled = CustomToken::new(ChainId::Ethereum, contract, 6).unwrap();
         assert!(

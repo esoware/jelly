@@ -104,8 +104,9 @@ pub(crate) struct ScanCursor {
     pub(crate) native_since: Option<u64>,
     /// Oldest first, and only those no transaction has named yet.
     pub(crate) placeholders: Vec<Placeholder>,
-    /// The tokens the user added whose transfers the frontiers cover.
-    pub(crate) custom_tokens: Vec<Address>,
+    /// Asset keys of the tokens the user added whose transfers the frontiers cover. A key names
+    /// the scale, and a token added again at another one is a new asset with no records.
+    pub(crate) custom_tokens: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -130,7 +131,7 @@ struct Wire {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     placeholders: Vec<Placeholder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    custom_tokens: Vec<Address>,
+    custom_tokens: Vec<String>,
 }
 
 impl ScanCursor {
@@ -175,7 +176,7 @@ impl ScanCursor {
     ///
     /// A removed token took the owner's calls to it out of the native rows, and only the history
     /// service lists those, so a log walk doesn't start over.
-    pub(crate) fn cover(&mut self, custom_tokens: &[Address]) {
+    pub(crate) fn cover(&mut self, custom_tokens: &[String]) {
         if custom_tokens.iter().any(|token| !self.custom_tokens.contains(token)) {
             self.forward_to = None;
             self.backfill_from = None;
@@ -286,6 +287,8 @@ impl ScanCursor {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use jelly_core::TxId;
 
     use super::*;
@@ -377,21 +380,21 @@ mod tests {
 
     #[test]
     fn a_token_added_later_reads_the_history_again_and_a_removed_one_only_from_the_service() {
-        let [first, second] = [1, 2].map(Address::repeat_byte);
+        let [first, second] = ["first", "second"].map(String::from);
         let mut cursor = ScanCursor { native_balance: Some(5), ..ScanCursor::default() };
-        cursor.cover(&[first]);
+        cursor.cover(from_ref(&first));
         indexed(&mut cursor, FLOOR, 18_000_010);
         let read = cursor.clone();
-        cursor.cover(&[first]);
+        cursor.cover(from_ref(&first));
         assert_eq!(cursor, read, "nothing changed");
 
-        cursor.cover(&[first, second]);
+        cursor.cover(&[first.clone(), second.clone()]);
         assert_eq!(cursor.history_from(FLOOR, 12), FLOOR);
         assert_eq!((cursor.forward_to, cursor.backfill_from), (None, None), "logs start over too");
         assert_eq!(cursor.native_balance, Some(5), "a judged balance is no token's");
 
         indexed(&mut cursor, FLOOR, 18_000_010);
-        cursor.cover(&[first]);
+        cursor.cover(from_ref(&first));
         assert_eq!(cursor.history_from(FLOOR, 12), FLOOR);
         assert_eq!(cursor.forward_to, Some(18_000_010), "logs list no calls to it");
         cursor.cover(&[first, second]);
@@ -468,7 +471,7 @@ mod tests {
             has_been_unused: true,
             native_since: Some(20_999_990),
             placeholders: vec![Placeholder { from: 1, at: 2, is_incoming: true, wei: u128::MAX }],
-            custom_tokens: vec![Address::repeat_byte(3)],
+            custom_tokens: vec![String::from("added")],
         };
         assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
         assert_eq!(ScanCursor::decode(b"not json"), None);

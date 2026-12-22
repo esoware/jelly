@@ -76,7 +76,9 @@ impl Pass<'_> {
     async fn sync_address(&mut self, entry: &Watched) -> Result<bool, ZcashError> {
         let tip = self.tip;
         let previous = self.states.cursor(entry.address_id).await?;
-        let can_reuse = previous.tip_height > 0
+        let own: BTreeSet<String> = self.own.iter().map(|&address| address.to_owned()).collect();
+        let can_reuse = previous.own == own
+            && previous.tip_height > 0
             && previous.tip_height <= tip.height
             && self.client.block_hash(previous.tip_height).await? == previous.tip_hash;
         let history = self.client.history(&entry.address).await?;
@@ -158,7 +160,8 @@ impl Pass<'_> {
             records.retain(|txid, _| current.contains(txid.as_str()));
             unverified.clear();
         }
-        let cursor = Cursor::new(tip.height, tip.hash.clone(), records, unverified, is_complete);
+        let cursor =
+            Cursor::new(tip.height, tip.hash.clone(), records, unverified, is_complete, own);
         self.commit(entry, &cursor, &previous).await?;
         Ok(is_complete)
     }

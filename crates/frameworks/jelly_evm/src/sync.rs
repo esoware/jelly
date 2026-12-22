@@ -104,10 +104,13 @@ pub(crate) async fn run(
     let ids: Vec<i64> = watched.iter().map(|entry| entry.address_id).collect();
     let mut cursors = load_cursors(inputs.cursors, &ids).await?;
     let stored = cursors.clone();
-    let custom_tokens = inputs.tokens.custom_contracts();
+    let custom_tokens = inputs.tokens.custom_keys();
     for id in &ids {
         cursors.entry(*id).or_default().cover(&custom_tokens);
     }
+    // Before any row goes out, because the store drops a native row that a token's row explains.
+    // After a pass cut short, nothing else says the token was read.
+    store_cursors(inputs, &stored, &cursors).await?;
     let Polled { spends, credits } = poll_sends(inputs, watched, tip, &mut cursors).await?;
     expect_credits(&mut carried.expected, &credits, inputs.clock);
     let (sheets, sheets_height) = read_sheets(inputs, watched).await?;

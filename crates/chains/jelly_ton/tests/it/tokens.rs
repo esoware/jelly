@@ -307,6 +307,33 @@ async fn adding_a_jetton_rereads_its_transfers_and_removing_it_the_gram_they_car
     assert_eq!(gram_txids(&removed), gram_txids(&before), "removing it brings back what it hid");
 }
 
+#[tokio::test]
+async fn a_change_of_jettons_undone_after_a_pass_cut_short_reads_everything_again() {
+    let watched = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
+    for (kept, tried) in [(&[][..], &[custom()][..]), (&[custom()], &[])] {
+        let node = Node::new();
+        node.state.lock().jettons.push(FakeJetton::new(custom().into(), ADDED_SEED));
+        let mut passes = Vec::new();
+        for (tokens, is_cut_short) in [(kept, false), (tried, true), (kept, false)] {
+            replay_usdt(&node, custom());
+            if is_cut_short {
+                let mut state = node.state.lock();
+                let rows = state.pages[0].as_array_mut().unwrap();
+                rows.last_mut().unwrap()["transaction_id"]["lt"] = json!("1");
+            }
+            let adapter = node.adapter_carrying(tokens, watched.clone()).await;
+            let events = FakeEventSink::new();
+            let deadline = node.clock.deadline_in(Duration::from_secs(60));
+            assert_eq!(adapter.sync(deadline, &events).await.is_err(), is_cut_short);
+            passes.push(events.drain());
+        }
+        let [before, partial, after] = passes.try_into().unwrap();
+        assert!(!records(&partial).is_empty(), "it was cut short after some rows");
+        assert_eq!(records(&after), records(&before), "{tried:?} in place of {kept:?}");
+        assert_eq!(retracted_txids(&after), retracted_txids(&before));
+    }
+}
+
 /// One external message that makes `owner` pay 1 Gram to a non-bounceable address and send USDT.
 fn batch(
     owner: &TonAddress,

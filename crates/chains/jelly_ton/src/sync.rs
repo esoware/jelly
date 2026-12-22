@@ -92,10 +92,7 @@ impl Pass<'_> {
                 continue;
             }
             match self.client.jetton_wallet_address(token, &entry.address, Some(tip)).await {
-                Ok(wallet) => {
-                    cursor.learn(token, &wallet);
-                    self.states.advance(entry.address_id, &cursor).await?;
-                }
+                Ok(wallet) => cursor.learn(token, &wallet),
                 Err(error) => {
                     tracing::warn!(
                         target: TARGET,
@@ -109,6 +106,8 @@ impl Pass<'_> {
                 }
             }
         }
+        // Before any row goes out, so a pass cut short still says which tokens it read with.
+        self.states.advance(entry.address_id, &cursor).await?;
         let jetton_wallets = cursor.jetton_wallets()?;
         let reader = Reader {
             address_id: entry.address_id,
