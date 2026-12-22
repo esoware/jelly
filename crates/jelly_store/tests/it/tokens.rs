@@ -174,6 +174,22 @@ async fn a_native_call_to_an_added_token_is_redundant_beside_its_transfer() {
 }
 
 #[tokio::test]
+async fn a_native_call_to_a_removed_token_is_kept_and_shown_in_its_place() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "restored").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xme").await;
+    harness.store.insert_token(wallet.id, row("APE")).await.unwrap();
+    let mut call = record(NATIVE, address.id, "0x01", 0);
+    call.counterparty = Some(APE.to_owned());
+    write(&harness, vec![call.clone(), record(ape_asset(), address.id, "0x01", 5)]).await;
+
+    harness.store.delete_token(wallet.id, ape()).await.unwrap();
+    write(&harness, vec![call]).await;
+    let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+    assert_eq!(page.rows.iter().map(|row| row.asset).collect::<Vec<_>>(), [NATIVE]);
+}
+
+#[tokio::test]
 async fn a_retraction_removes_only_the_native_row_of_its_transaction() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "retracted").await;

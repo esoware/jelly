@@ -148,12 +148,17 @@ impl Cursor {
         CursorBytes::new(serde_json::to_vec(self).expect("a cursor serializes"))
     }
 
-    /// Drops the tokens the user removed.
+    /// Drops the tokens the user removed, and reads the whole history again without them. The
+    /// Gram that carried a jetton was recorded only as part of its transfer.
     pub(crate) fn keep(&mut self, custom: &[CustomToken]) {
+        let known = self.jettons.len();
         self.jettons.retain(|jetton| match jetton.token {
             Token::Listed(_) => true,
             Token::Custom(token) => custom.contains(&token),
         });
+        if self.jettons.len() < known {
+            self.start_over();
+        }
     }
 
     /// Reads the whole history again when it was begun without this jetton.
@@ -162,13 +167,17 @@ impl Cursor {
     /// rewrites the send another walk reported, so every walk starts over together.
     pub(crate) fn learn(&mut self, token: Token, wallet: &TonAddress) {
         if self.wallet.has_begun() {
-            self.wallet = Walk::default();
-            self.returns = Returns::default();
-            for jetton in &mut self.jettons {
-                jetton.walk = Walk::default();
-            }
+            self.start_over();
         }
         self.jettons.push(JettonCursor::at(token, wallet.to_hex()));
+    }
+
+    fn start_over(&mut self) {
+        self.wallet = Walk::default();
+        self.returns = Returns::default();
+        for jetton in &mut self.jettons {
+            jetton.walk = Walk::default();
+        }
     }
 
     pub(crate) fn jetton_wallets(&self) -> Result<Vec<JettonWallet>, TonError> {
@@ -202,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn a_jetton_learned_later_starts_every_walk_over_and_a_removed_one_does_not() {
+    fn a_jetton_learned_later_or_removed_starts_every_walk_over() {
         let token = |byte: u8| {
             let master = TonAddress::new(0, [byte; 32].into()).to_base64_url();
             CustomToken::new(ChainId::Ton, &master, 9).unwrap()
@@ -221,9 +230,10 @@ mod tests {
         assert!(cursor.jettons[1].is_confirmed_at(900));
 
         cursor.keep(&[second]);
-        assert!(cursor.wallet.is_at(900), "removing one loses nothing already read");
+        assert!(!cursor.wallet.is_at(900), "the Gram its transfers carried is unread");
         assert_eq!(cursor.jettons.len(), 1);
 
+        cursor.wallet = Walk { latest_lt: 900, head_lt: 900, ..Walk::default() };
         cursor.learn(second.into(), &wallet);
         assert!(!cursor.wallet.is_at(900));
         assert!(cursor.jettons[0].is_confirmed_at(800), "a balance needs no walk");

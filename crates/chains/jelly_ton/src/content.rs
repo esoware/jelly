@@ -40,12 +40,13 @@ impl Content {
                     symbol: label("symbol"),
                     // One that can't be read stays, so the default never stands in for it.
                     decimals: field("decimals"),
-                    uri: label("uri"),
+                    uri: field("uri"),
                 })
             }
             OFF_CHAIN => {
                 let uri = parser.load_snake_format_aligned(false).ok()?;
-                Some(Self { uri: String::from_utf8(uri).ok(), ..Self::default() })
+                let uri = String::from_utf8(uri).unwrap_or_default();
+                Some(Self { uri: Some(uri), ..Self::default() })
             }
             _ => None,
         }
@@ -75,6 +76,13 @@ impl Content {
     pub(crate) fn decimals(&self) -> Option<u8> {
         self.decimals.as_deref().unwrap_or(DEFAULT_DECIMALS).trim().parse().ok()
     }
+}
+
+/// A failing server can answer 200 with JSON of its own, which may have a `name` too.
+pub(crate) fn is_metadata(document: &Value) -> bool {
+    ["symbol", "decimals"]
+        .into_iter()
+        .any(|field| document.get(field).is_some_and(|value| !value.is_null()))
 }
 
 /// Reads one value in another layout, such as an embedded image, as empty instead of losing the

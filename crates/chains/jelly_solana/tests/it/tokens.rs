@@ -5,11 +5,12 @@ use jelly_core::{
     TokenReader as _,
     test_util::{MemoryCursorStore, assert_refused},
 };
-use jelly_solana::{Method, SolanaConfig, test_util::TokenState};
+use jelly_solana::{ENTRY, Method, SolanaConfig, test_util::TokenState};
 
 use crate::common::{
-    self, ACCOUNTS_PER_OWNER, Answer, Harness, OWNER, PEER, TOKEN_PROGRAM, associated_address,
-    detail, held_account, missing_account, pubkey, recorded_mint, request, system_account,
+    self, ACCOUNTS_PER_OWNER, Answer, Harness, OWNER, PEER, SYSTEM_PROGRAM, TOKEN_PROGRAM,
+    TX_USDC_TRANSFER, USDC_MINT, associated_address, detail, held_account, missing_account, pubkey,
+    recorded_mint, request, system_account,
 };
 
 const BONK: &str = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
@@ -91,6 +92,41 @@ async fn adding_a_token_leaves_the_history_already_read_alone() {
         .map(common::Call::first)
         .collect();
     assert_eq!(walked, [OWNER.to_owned(), bonk_account(OWNER)], "only the new account is unread");
+}
+
+#[tokio::test]
+async fn removing_a_token_records_the_sol_its_transfers_cost_until_it_is_added_again() {
+    const SENDER: &str = "BMcXtczHQof5XLLHvvToHtjDdJidEAm9BUZmDJbWHVzZ";
+    let transaction = TX_USDC_TRANSFER.replace(USDC_MINT, BONK);
+    let cursors = Arc::new(MemoryCursorStore::new());
+    for (tokens, asset) in
+        [(&[bonk()][..], bonk_asset()), (&[], common::native()), (&[bonk()], bonk_asset())]
+    {
+        let harness = Harness::carrying(tokens, SolanaConfig::default(), Arc::clone(&cursors));
+        harness.node.quiet();
+        harness.node.always(Method::GetAccountInfo, Answer::ok(&missing_account()));
+        harness.node.at(Method::GetAccountInfo, BONK, Answer::ok(&recorded_mint("bonk")));
+        for account in [SENDER, &bonk_account(SENDER)] {
+            harness.node.seed_signatures(account, 1);
+        }
+        harness.node.always(Method::GetTransaction, Answer::raw(&transaction));
+        harness.watch(&[common::watched(7, SENDER)]).await.unwrap();
+        assert!(harness.sync().await.unwrap().is_history_complete);
+        let recorded: Vec<AssetId> = harness.records().iter().map(|record| record.asset).collect();
+        assert_eq!(recorded, [asset], "{tokens:?}");
+    }
+}
+
+#[test]
+fn a_mint_that_stands_for_the_native_coin_is_not_a_token() {
+    assert_eq!(ENTRY.token_contract(BONK).as_deref(), Ok(BONK));
+    for coin in [
+        SYSTEM_PROGRAM,
+        "So11111111111111111111111111111111111111112",
+        "9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP",
+    ] {
+        ENTRY.token_contract(coin).unwrap_err();
+    }
 }
 
 #[tokio::test]

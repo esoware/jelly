@@ -16,7 +16,7 @@ use tonlib_core::wallet::versioned::v5::WalletDataV5;
 
 use crate::address::non_bounceable;
 use crate::config::is_mainnet;
-use crate::content::Content;
+use crate::content::{Content, is_metadata};
 use crate::error::TonError;
 use crate::jetton::master;
 use crate::message;
@@ -302,7 +302,7 @@ impl TonClient {
 
     async fn document(&self, uri: &str) -> Option<Value> {
         let bytes = self.node.metadata(&PublicLink::parse(uri)?).await.ok()?;
-        serde_json::from_slice(&bytes).ok()
+        serde_json::from_slice(&bytes).ok().filter(is_metadata)
     }
 
     pub(crate) async fn jetton_wallet_address(

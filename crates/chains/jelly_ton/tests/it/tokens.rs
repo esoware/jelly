@@ -6,20 +6,27 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CustomToken, ScriptKind,
-    TokenFacts, TokenReader as _, TxDirection, TxRecord, WalletEvent,
+    TokenFacts, TokenId, TokenReader as _, TxDirection, TxRecord, WalletEvent,
     test_util::{FakeEventSink, MemoryCursorStore, assert_refused, records},
 };
 use jelly_net::PublicLink;
 use jelly_ton::ENTRY;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tonlib_core::TonHash;
-use tonlib_core::cell::CellBuilder;
+use tonlib_core::cell::dict::predefined_writers::val_writer_ref_cell;
+use tonlib_core::cell::{ArcCell, Cell, CellBuilder, TonCellError};
+use tonlib_core::tlb_types::block::coins::{CurrencyCollection, Grams};
+use tonlib_core::tlb_types::block::message::{CommonMsgInfo, ExtInMsgInfo, IntMsgInfo, Message};
+use tonlib_core::tlb_types::block::msg_address::{MsgAddrNone, MsgAddress, MsgAddressExt};
+use tonlib_core::tlb_types::primitives::either::{EitherRef, EitherRefLayout};
+use tonlib_core::tlb_types::tep::jetton::JettonTransferMessage;
+use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    ADDED_SEED, FakeJetton, Node, USDT_SECRET, encoded, jetton_request, key, replay_usdt, watched,
-    watched_as,
+    ADDED_SEED, FakeJetton, Node, RECIPIENT, USDT_SECRET, encoded, jetton_request, key,
+    replay_usdt, request, watched, watched_as,
 };
 
 const NOT: &str = "EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT";
@@ -87,7 +94,15 @@ async fn a_scale_kept_off_chain_is_read_or_refused_but_never_guessed() {
         let expected = TokenFacts::new(decimals, None, Some("A"));
         assert_eq!(facts.unwrap(), Some(expected), "{document}");
     }
-    for document in [None, Some("<html>"), Some(r#"{"decimals":"many"}"#)] {
+    for document in [
+        None,
+        Some("<html>"),
+        Some("[]"),
+        Some("null"),
+        Some(r#"{"error":"rate limited"}"#),
+        Some(r#"{"name":"Error","message":"rate limited"}"#),
+        Some(r#"{"decimals":"many"}"#),
+    ] {
         let (facts, _) = facts_of(Some(&linked), document).await;
         assert_refused(&facts.unwrap_err(), UNREAD);
     }
@@ -116,6 +131,17 @@ async fn a_scale_in_an_unreadable_layout_is_refused_rather_than_read_as_missing(
     let (facts, _) = facts_of(Some(&content_with_inline("name", &[0xff, 6])), None).await;
     let expected = TokenFacts::new(9, None, None);
     assert_eq!(facts.unwrap(), Some(expected), "a label is only a courtesy");
+}
+
+#[tokio::test]
+async fn a_link_that_cannot_be_read_is_refused_rather_than_read_as_missing() {
+    let mut builder = CellBuilder::new();
+    builder.store_byte(1).and_then(|builder| builder.store_slice(&[0xff])).unwrap();
+    for content in [content_with_inline("uri", &[0xff, 6]), encoded(&mut builder)] {
+        let (facts, links) = facts_of(Some(&content), None).await;
+        assert_refused(&facts.unwrap_err(), UNREAD);
+        assert!(links.is_empty(), "{links:?}");
+    }
 }
 
 #[tokio::test]
@@ -252,7 +278,7 @@ async fn adding_a_jetton_leaves_the_receipts_of_others_alone() {
 }
 
 #[tokio::test]
-async fn adding_a_jetton_reads_the_transfers_an_earlier_pass_took_for_plain_payments() {
+async fn adding_a_jetton_rereads_its_transfers_and_removing_it_the_gram_they_carried() {
     let node = Node::new();
     let cursors = Arc::new(MemoryCursorStore::new());
     let watched = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
@@ -262,8 +288,8 @@ async fn adding_a_jetton_reads_the_transfers_an_earlier_pass_took_for_plain_paym
         state.jettons.push(FakeJetton::new(custom().into(), ADDED_SEED));
     }
     let mut passes: Vec<Vec<WalletEvent>> = Vec::new();
-    for tokens in [&[][..], &[custom()], &[custom()]] {
-        if passes.len() < 2 {
+    for tokens in [&[][..], &[custom()], &[custom()], &[]] {
+        if passes.len() != 2 {
             replay_usdt(&node, custom());
         }
         let adapter = node.adapter_carrying(tokens, Arc::<MemoryCursorStore>::clone(&cursors));
@@ -274,7 +300,7 @@ async fn adding_a_jetton_reads_the_transfers_an_earlier_pass_took_for_plain_paym
         passes.push(events.drain());
     }
     let retracted = retracted_txids(&passes[1]);
-    let [before, after, settled] =
+    let [before, after, settled, removed] =
         passes.iter().map(|events| records(events)).collect::<Vec<_>>().try_into().unwrap();
     let asset = AssetId::Token(custom().into());
     assert!(before.iter().all(|record| record.asset == AssetId::Native(ChainId::Ton)));
@@ -289,6 +315,116 @@ async fn adding_a_jetton_reads_the_transfers_an_earlier_pass_took_for_plain_paym
     assert_eq!(carried.len(), 5, "two sends, the excess of each, and a notification");
     assert_eq!(retracted, carried);
     assert!(settled.is_empty(), "the whole history is read once");
+    assert_eq!(gram_txids(&removed), gram_txids(&before), "removing it brings back what it hid");
+}
+
+/// One external message that makes `owner` pay 1 Gram to a non-bounceable address and send USDT.
+fn batch(
+    owner: &TonAddress,
+    usdt_wallet: &TonAddress,
+    lt: u64,
+    unix_secs: u32,
+) -> Result<Value, TonCellError> {
+    let recipient = TonAddress::from_base64_url(RECIPIENT).expect("the recipient parses");
+    let MsgAddress::Int(owner_address) = owner.to_msg_address() else {
+        panic!("a wallet has an internal address");
+    };
+    let inbound = Message::new(
+        CommonMsgInfo::ExtIn(ExtInMsgInfo {
+            src: MsgAddressExt::None(MsgAddrNone {}),
+            dest: owner_address,
+            import_fee: Grams::new(0u32.into()),
+        }),
+        Cell::default().to_arc(),
+    );
+    let transfer = JettonTransferMessage {
+        query_id: 1,
+        amount: 5_000_000u32.into(),
+        destination: recipient.to_msg_address(),
+        response_destination: owner.to_msg_address(),
+        custom_payload: None,
+        forward_ton_amount: 1u32.into(),
+        forward_payload: EitherRef {
+            value: Cell::default().to_arc(),
+            layout: EitherRefLayout::Native,
+        },
+    };
+    let outbound = |to: &TonAddress, nanogram: u32, bounce: bool, body: ArcCell| {
+        let info = CommonMsgInfo::Int(IntMsgInfo {
+            ihr_disabled: true,
+            bounce,
+            bounced: false,
+            src: owner.to_msg_address(),
+            dest: to.to_msg_address(),
+            value: CurrencyCollection::new(nanogram.into()),
+            ihr_fee: Grams::new(0u32.into()),
+            fwd_fee: Grams::new(0u32.into()),
+            created_lt: lt,
+            created_at: unix_secs,
+        });
+        Message::new(info, body).to_cell().map(Cell::to_arc)
+    };
+    let sent = [
+        (0u16, outbound(&recipient, 1_000_000_000, false, Cell::default().to_arc())?),
+        (1, outbound(usdt_wallet, 50_000_000, true, transfer.to_cell()?.to_arc())?),
+    ];
+    let mut messages = CellBuilder::new();
+    messages.store_ref_cell_optional(Some(&inbound.to_cell()?.to_arc()))?.store_dict(
+        15,
+        val_writer_ref_cell,
+        sent.into(),
+    )?;
+    // `trans_storage$0001`, which has no compute phase to fail.
+    let mut description = CellBuilder::new();
+    description.store_u8(4, 1)?;
+    let mut transaction = CellBuilder::new();
+    transaction
+        .store_u8(4, 7)?
+        .store_tonhash(&owner.hash_part)?
+        .store_u64(64, lt)?
+        .store_slice(&[0; 32])?
+        .store_u64(64, 0)?
+        .store_u32(32, unix_secs)?
+        .store_u16(15, 2)?
+        .store_u8(4, 0)?
+        .store_child(messages.build()?)?
+        .store_coins(&0u32.into())?
+        .store_bit(false)?
+        .store_child(Cell::default())?
+        .store_child(description.build()?)?;
+    let cell = transaction.build()?;
+    Ok(json!({
+        "utime": unix_secs,
+        "data": STANDARD.encode(cell.to_boc(false)?),
+        "transaction_id": {"lt": lt.to_string(), "hash": STANDARD.encode(cell.cell_hash().as_slice())},
+    }))
+}
+
+#[tokio::test]
+async fn gram_sent_beside_a_jetton_survives_being_read_again() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let tx = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let unix_secs = u32::try_from(node.clock.now_secs().unwrap()).unwrap();
+    {
+        let mut state = node.state.lock();
+        let usdt_wallet = state.jetton(TokenId::UsdtJetton).wallet.clone();
+        let row = batch(&state.sender, &usdt_wallet, 1_000, unix_secs).unwrap();
+        state.position = row["transaction_id"].clone();
+        state.pages = [json!([row]), json!([row])].into();
+    }
+    let usdt = AssetId::Token(TokenId::UsdtJetton.into());
+    // The pending payment makes the second pass reach back over the batch.
+    for assets in [vec![AssetId::Native(ChainId::Ton), usdt], vec![usdt]] {
+        let events = FakeEventSink::new();
+        adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
+        let events = events.drain();
+        let recorded: Vec<AssetId> = records(&events).iter().map(|record| record.asset).collect();
+        assert_eq!(recorded, assets);
+        assert_eq!(retracted_txids(&events), BTreeSet::new());
+    }
 }
 
 #[tokio::test]

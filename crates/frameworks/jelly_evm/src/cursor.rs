@@ -172,12 +172,17 @@ impl ScanCursor {
 
     /// Reads the whole history again when `custom_tokens` holds one its earlier reads passed
     /// over. The judged balance stays, since only native coin is judged.
+    ///
+    /// A removed token took the owner's calls to it out of the native rows, and only the history
+    /// service lists those, so a log walk doesn't start over.
     pub(crate) fn cover(&mut self, custom_tokens: &[Address]) {
         if custom_tokens.iter().any(|token| !self.custom_tokens.contains(token)) {
             self.forward_to = None;
             self.backfill_from = None;
             self.is_indexed = false;
             self.has_been_unused = false;
+        } else if custom_tokens.len() < self.custom_tokens.len() {
+            self.is_indexed = false;
         }
         self.custom_tokens = custom_tokens.to_vec();
     }
@@ -371,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn a_token_added_later_reads_the_history_again_and_a_removed_one_does_not() {
+    fn a_token_added_later_reads_the_history_again_and_a_removed_one_only_from_the_service() {
         let [first, second] = [1, 2].map(Address::repeat_byte);
         let mut cursor = ScanCursor { native_balance: Some(5), ..ScanCursor::default() };
         cursor.cover(&[first]);
@@ -387,7 +392,8 @@ mod tests {
 
         indexed(&mut cursor, FLOOR, 18_000_010);
         cursor.cover(&[first]);
-        assert_eq!(cursor.forward_to, Some(18_000_010));
+        assert_eq!(cursor.history_from(FLOOR, 12), FLOOR);
+        assert_eq!(cursor.forward_to, Some(18_000_010), "logs list no calls to it");
         cursor.cover(&[first, second]);
         assert_eq!(cursor.forward_to, None, "it missed what happened while it was gone");
     }

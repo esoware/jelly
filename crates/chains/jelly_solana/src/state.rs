@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
-    Clock, CoreError, CursorBytes, CursorScope, CursorStore, Deadline, ReservationSlot, ScanStream,
+    AssetId, Clock, CoreError, CursorBytes, CursorScope, CursorStore, CustomToken, Deadline,
+    ReservationSlot, ScanStream, Token,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,21 @@ struct AddressState {
     first_attempts: BTreeMap<String, FirstAttempts>,
     is_scan_dirty: bool,
     is_sends_dirty: bool,
+}
+
+impl AddressState {
+    /// Drops the walks of tokens the user removed, and reads the owner's history again without
+    /// them. The SOL a transfer cost was recorded only as part of it.
+    fn keep(&mut self, custom: &[CustomToken]) {
+        let walked = self.token_scans.len();
+        self.token_scans.retain(|key, _| match AssetId::parse_key(key) {
+            Some(AssetId::Token(Token::Custom(token))) => custom.contains(&token),
+            Some(AssetId::Native(_) | AssetId::Token(Token::Listed(_))) | None => true,
+        });
+        if self.token_scans.len() < walked {
+            self.scan = SignatureCursor::default();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -89,6 +105,7 @@ impl SendsWire {
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
+    custom: Vec<CustomToken>,
     addresses: Mutex<BTreeMap<i64, AddressState>>,
     /// Held from composing the send blob through writing it, so writes can't land out of order.
     write: AsyncMutex<()>,
@@ -97,9 +114,10 @@ pub(crate) struct States {
 }
 
 impl States {
-    pub(crate) fn new(cursors: Arc<dyn CursorStore>) -> Self {
+    pub(crate) fn new(cursors: Arc<dyn CursorStore>, custom: Vec<CustomToken>) -> Self {
         Self {
             cursors,
+            custom,
             addresses: Mutex::new(BTreeMap::new()),
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
@@ -153,6 +171,7 @@ impl States {
                 if let Some(wire) = row.cursor.with_bytes(ScanWire::decode) {
                     state.scan = wire.scan;
                     state.token_scans = wire.tokens;
+                    state.keep(&self.custom);
                 } else {
                     tracing::warn!(
                         target: TARGET,
@@ -443,6 +462,7 @@ mod tests {
     use jelly_core::{HeldReservation, ScanAdvance, TokenId, test_util::MemoryCursorStore};
 
     use super::*;
+    use crate::config::CHAIN;
     use crate::fixtures::{listed, listed_tokens, tracked, usdc};
 
     #[derive(Debug, Default)]
@@ -498,7 +518,7 @@ mod tests {
     #[tokio::test]
     async fn a_canceled_scan_write_is_retried_without_another_cursor_change() {
         let store = Arc::new(GatedStore::default());
-        let states = States::new(Arc::<GatedStore>::clone(&store));
+        let states = States::new(Arc::<GatedStore>::clone(&store), Vec::new());
         states.set_scan(
             7,
             None,
@@ -516,7 +536,7 @@ mod tests {
         assert_eq!(store.stored.advance_count(), 1);
         states.persist_dirty().await.unwrap();
         assert_eq!(store.stored.advance_count(), 1, "a quiet pass adds no write");
-        let fresh = States::new(store);
+        let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.unwrap();
         assert_eq!(fresh.scan(7, None).newest.as_deref(), Some("latest"));
     }
@@ -524,7 +544,7 @@ mod tests {
     #[tokio::test]
     async fn a_canceled_settlement_write_does_not_resurrect_the_send_after_retry() {
         let store = Arc::new(GatedStore::default());
-        let states = States::new(Arc::<GatedStore>::clone(&store));
+        let states = States::new(Arc::<GatedStore>::clone(&store), Vec::new());
         states.track(Tracked { is_sent: true, ..tracked("settled", 7) });
         states.persist_sends(7).await.unwrap();
         assert_eq!(states.forget("settled"), Some(7));
@@ -541,14 +561,14 @@ mod tests {
         assert_eq!(store.stored.reserve_count(), 2);
         states.persist_dirty().await.unwrap();
         assert_eq!(store.stored.reserve_count(), 2);
-        let fresh = States::new(store);
+        let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.unwrap();
         assert_eq!(fresh.pending_count(), 0);
     }
 
     fn states() -> (States, Arc<MemoryCursorStore>) {
         let store = Arc::new(MemoryCursorStore::new());
-        (States::new(Arc::<MemoryCursorStore>::clone(&store)), store)
+        (States::new(Arc::<MemoryCursorStore>::clone(&store), Vec::new()), store)
     }
 
     #[tokio::test]
@@ -574,7 +594,7 @@ mod tests {
         states.persist_scan(7).await.expect("progress is recorded");
         states.persist_sends(7).await.expect("the send is recorded");
 
-        let fresh = States::new(store);
+        let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.expect("a load");
         assert_eq!(fresh.scan(7, None).newest.as_deref(), Some("sig"));
         assert_eq!(fresh.scan(7, Some(usdc)).newest.as_deref(), Some("token"));
@@ -610,7 +630,7 @@ mod tests {
             states.set_scan(7, Some(token), complete.clone());
         }
         states.persist_scan(7).await.unwrap();
-        let fresh = States::new(store);
+        let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.unwrap();
         assert_eq!(fresh.scan(7, None), complete);
         assert!(!fresh.is_complete(7, &listed_tokens()));
@@ -621,13 +641,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_removed_token_takes_its_walk_along_and_starts_the_owners_over() {
+        let mint = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+        let added = CustomToken::new(CHAIN, mint, 5).unwrap();
+        let key = AssetId::Token(added.into()).key();
+        let complete = SignatureCursor {
+            newest: Some(String::from("latest")),
+            is_backfill_complete: true,
+            ..SignatureCursor::default()
+        };
+        let (states, store) = states();
+        states.set_scan(7, None, complete.clone());
+        states.set_scan(7, Some(usdc()), complete.clone());
+        let walk = (key.clone(), complete.clone());
+        states.addresses.lock().get_mut(&7).unwrap().token_scans.extend([walk]);
+        states.persist_scan(7).await.unwrap();
+
+        for (custom, is_kept) in [(vec![added], true), (Vec::new(), false)] {
+            let fresh = States::new(Arc::<MemoryCursorStore>::clone(&store), custom);
+            fresh.load(&[7]).await.unwrap();
+            assert_eq!(fresh.scan(7, None) == complete, is_kept);
+            assert_eq!(fresh.addresses.lock()[&7].token_scans.contains_key(&key), is_kept);
+            assert_eq!(fresh.scan(7, Some(usdc())), complete, "another token's walk stands");
+        }
+    }
+
+    #[tokio::test]
     async fn a_build_that_was_never_sent_is_not_written_out() {
         let (states, store) = states();
         states.load(&[7]).await.expect("a load");
         states.track(tracked("unsent", 7));
         states.persist_sends(7).await.expect("the send blob is written");
 
-        let fresh = States::new(store);
+        let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.expect("a load");
         assert_eq!(fresh.pending_count(), 0);
     }
@@ -665,7 +711,7 @@ mod tests {
                 .reserve(CursorScope::Address(7), SENDS_SLOT, CursorBytes::copied(bytes))
                 .await
                 .unwrap();
-            let states = States::new(Arc::<MemoryCursorStore>::clone(&store));
+            let states = States::new(Arc::<MemoryCursorStore>::clone(&store), Vec::new());
             let (first, second) = tokio::join!(states.load(&[1, 7]), states.load(&[1, 7]));
             assert!(first.is_err());
             assert!(second.is_err());
@@ -700,7 +746,7 @@ mod tests {
             .unwrap();
         states.load(&[7]).await.unwrap();
         assert_eq!(states.pending_count(), 1);
-        let fresh = States::new(store);
+        let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.unwrap();
         assert_eq!(fresh.scan(7, None), SignatureCursor::default());
         assert_eq!(fresh.pending_count(), 1);
@@ -716,7 +762,7 @@ mod tests {
         assert_eq!(states.mark_sent("one").await.expect("the send is recorded"), Some(7));
         assert!(states.pending().iter().any(|entry| entry.signature == "one" && entry.is_sent));
         assert_eq!(states.mark_sent("missing").await.expect("nothing to record"), None);
-        let fresh = States::new(store);
+        let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.expect("a load");
         assert!(fresh.pending().iter().all(|entry| entry.signature == "one" && entry.is_sent));
         assert_eq!(fresh.pending_count(), 1);
@@ -765,14 +811,14 @@ mod tests {
         let (states, store) = states();
         states.track(tracked("one", 7));
         assert_eq!(states.mark_sent("one").await.unwrap(), Some(7));
-        let before = States::new(Arc::<MemoryCursorStore>::clone(&store));
+        let before = States::new(Arc::<MemoryCursorStore>::clone(&store), Vec::new());
         before.load(&[7]).await.unwrap();
         assert_eq!(before.pending(), vec![Tracked { is_sent: true, ..tracked("one", 7) }]);
 
         states.track(tracked("one", 7));
         states.persist_dirty().await.unwrap();
 
-        let fresh = States::new(store);
+        let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.unwrap();
         assert_eq!(
             fresh.pending(),
@@ -826,7 +872,7 @@ mod tests {
                 .is_some()
         );
 
-        let fresh = States::new(store);
+        let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.expect("a load");
         assert_eq!(fresh.scan(7, None).newest.as_deref(), Some("sig"));
         assert_eq!(fresh.pending_count(), 1);

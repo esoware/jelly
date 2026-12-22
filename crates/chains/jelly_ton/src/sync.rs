@@ -247,12 +247,15 @@ impl Pass<'_> {
                 }
                 let tx = row.read(address)?;
                 // A wallet transaction that yields no Gram record only carried a jetton. One that
-                // may be a return is judged once its send is read.
+                // may be a return is judged once its send is read, and a send read again yields
+                // only the parts that still await one.
                 let mut retracted = Vec::new();
                 let records = match jetton_wallet {
                     None => {
                         retracted = cursor.returns.unclaimed();
-                        retracted.push(tx.txid.clone());
+                        if !cursor.returns.has_send(&tx.txid) {
+                            retracted.push(tx.txid.clone());
+                        }
                         reader.wallet_tx(&tx, &mut cursor.returns)?
                     }
                     Some(ref wallet) => reader.jetton_tx(&tx, wallet, &mut cursor.returns)?,

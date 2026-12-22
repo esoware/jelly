@@ -40,6 +40,10 @@ impl Returns {
             .map(|orphan| orphan.txid.clone())
             .collect()
     }
+
+    pub(crate) fn has_send(&self, txid: &str) -> bool {
+        self.sends.iter().any(|sent| sent.txid == txid)
+    }
 }
 
 /// Kept for the whole return window, even once every part came back, so a reread return

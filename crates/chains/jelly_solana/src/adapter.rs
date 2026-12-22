@@ -132,7 +132,7 @@ impl SolanaAdapterBuilder {
         SolanaAdapter {
             config: self.config,
             client,
-            states: States::new(self.cursors),
+            states: States::new(self.cursors, self.tokens.clone()),
             pushes: self.pushes,
             clock: self.clock,
             watch: RwLock::new(Arc::from([])),

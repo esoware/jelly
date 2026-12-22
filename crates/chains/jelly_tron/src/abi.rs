@@ -1,6 +1,6 @@
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::abi::AbiDecoderConfig;
-use alloy_sol_types::{SolCall as _, sol};
+use alloy_sol_types::{SolCall as _, SolEvent as _, sol};
 
 use crate::address;
 use crate::error::TronError;
@@ -12,6 +12,7 @@ sol! {
         function decimals() external view returns (uint256);
         function name() external view returns (string);
         function symbol() external view returns (string);
+        event Transfer(address indexed from, address indexed to, uint256 value);
     }
 }
 
@@ -65,6 +66,16 @@ pub(crate) fn decode_transfer(data: &[u8]) -> Result<(address::Body, u128), Tron
     let amount =
         u128::try_from(call.value).map_err(|_| TronError::Overflow { what: "the token amount" })?;
     Ok((address::Body::from_tail(&call.to.into_array()), amount))
+}
+
+pub(crate) fn decode_transfer_log(
+    topics: &[String],
+    data: &str,
+) -> Option<(address::Body, address::Body, U256)> {
+    let topics: Vec<B256> = topics.iter().map(|topic| topic.parse().ok()).collect::<Option<_>>()?;
+    let log = ITRC20::Transfer::decode_raw_log(topics, &returned(data)?).ok()?;
+    let body = |address: Address| address::Body::from_tail(&address.into_array());
+    Some((body(log.from), body(log.to), log.value))
 }
 
 pub(crate) fn decode_balance(word_hex: &str) -> Option<u128> {
