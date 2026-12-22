@@ -50,6 +50,9 @@ pub struct TxRecord {
     pub outcome: TxOutcome,
     pub amount: Amount,
     pub fee: Option<Amount>,
+    /// Read from the whole transaction, so a missing fee is one this row doesn't carry, not one
+    /// still unknown. Never persisted.
+    pub is_whole: bool,
     /// Native-asset deposit for a token account the transfer opened. Held there, not spent.
     pub rent: Option<Amount>,
     pub counterparty: Option<String>,
@@ -83,6 +86,7 @@ impl TxRecord {
                 outcome: TxOutcome::Success,
                 amount,
                 fee: None,
+                is_whole: false,
                 rent: None,
                 counterparty: None,
                 pays_for: None,
@@ -105,6 +109,11 @@ pub struct TxRecordBuilder {
 impl TxRecordBuilder {
     pub const fn fee(mut self, fee: Amount) -> Self {
         self.record.fee = Some(fee);
+        self
+    }
+
+    pub const fn whole(mut self) -> Self {
+        self.record.is_whole = true;
         self
     }
 

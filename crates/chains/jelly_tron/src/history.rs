@@ -237,7 +237,8 @@ impl NativeRow {
                 moved.add(watched, from, to, sun)?;
             }
         }
-        let mut record = moved.record(TRX, address_id, &self.txid, watched)?.outcome(outcome);
+        let mut record =
+            moved.record(TRX, address_id, &self.txid, watched)?.outcome(outcome).whole();
         if is_sender && self.token_transfer(tokens).is_none() {
             record = record.fee(Amount::from_base_units(self.fee_sun()));
         }

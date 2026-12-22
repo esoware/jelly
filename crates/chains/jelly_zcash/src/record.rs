@@ -59,6 +59,9 @@ impl Record {
             Amount::from(self.amount_zat),
         )
         .outcome(outcome);
+        if outcome == TxOutcome::Success {
+            builder = builder.whole();
+        }
         if let Some(fee_zat) = self.fee_zat {
             builder = builder.fee(Amount::from(fee_zat));
         }

@@ -173,7 +173,8 @@ pub(crate) fn tx_record(
         params.txid(tx.compute_txid()),
         direction,
         amount,
-    );
+    )
+    .whole();
     if let Some(parent) = parent {
         builder = builder.pays_for(params.txid(parent));
     }

@@ -1,4 +1,4 @@
-use jelly_core::{Amount, AssetId, TxDetection, TxId, TxOutcome, TxRecord, TxRetraction};
+use jelly_core::{Amount, AssetId, TxId, TxRecord, TxRetraction};
 use rusqlite::params;
 
 use crate::address::AddressOwner;
@@ -11,11 +11,11 @@ pub(crate) const TX: &str = "transaction";
 const UNIQUE_COLUMNS: &str = "address_id, asset, txid";
 
 statements! {
-    /// `?17` marks a UTXO mempool sighting, which clears a stale mined position and block
-    /// time but keeps an unmined row's first-seen time.
+    /// `?17` marks a record read from the whole transaction, so one without a fee takes a stored
+    /// one away.
     ///
-    /// `?18` marks a UTXO transaction read whole, so one that names no fee says another address
-    /// paid it.
+    /// `?18` marks a UTXO mempool sighting, which clears a stale mined position and block time but
+    /// keeps an unmined row's first-seen time.
     UPSERT =
         "INSERT INTO txs \
            (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
@@ -29,13 +29,13 @@ statements! {
            detection = CASE WHEN detection = 'full' THEN detection ELSE excluded.detection END, \
            amount = CASE WHEN detection = 'full' AND excluded.detection = 'balance_delta' \
              THEN amount ELSE excluded.amount END, \
-           fee = CASE WHEN ?18 THEN excluded.fee ELSE COALESCE(excluded.fee, fee) END, \
+           fee = CASE WHEN ?17 THEN excluded.fee ELSE COALESCE(excluded.fee, fee) END, \
            rent = COALESCE(excluded.rent, rent), \
            counterparty = CASE WHEN detection = 'full' AND excluded.detection = 'balance_delta' \
              THEN counterparty ELSE COALESCE(excluded.counterparty, counterparty) END, \
            pays_for = COALESCE(excluded.pays_for, pays_for), \
-           height = CASE WHEN ?17 THEN excluded.height ELSE COALESCE(excluded.height, height) END, \
-           timestamp = CASE WHEN ?17 AND height IS NOT NULL THEN excluded.timestamp \
+           height = CASE WHEN ?18 THEN excluded.height ELSE COALESCE(excluded.height, height) END, \
+           timestamp = CASE WHEN ?18 AND height IS NOT NULL THEN excluded.timestamp \
              ELSE COALESCE(excluded.timestamp, timestamp) END";
 
     /// EVM indexers list the owner's call to a token contract as its own native transaction,
@@ -90,12 +90,10 @@ impl Writer<'_> {
             });
         }
         let height = codec::optional_u64_to_db(record.height, HEIGHT)?;
-        // UTXO sync reports a decoded transaction as successful. A local broadcast reports an
-        // unknown outcome, so it can't undo a mined position.
-        let is_read_whole = owner.chain.is_utxo()
-            && record.outcome == TxOutcome::Success
-            && record.detection == TxDetection::Full;
-        let is_mempool_sighting = is_read_whole && record.height.is_none();
+        // On other chains, a record without a height is one whose block isn't known yet. It can't
+        // undo a mined position.
+        let is_mempool_sighting =
+            record.is_whole && record.height.is_none() && owner.chain.is_utxo();
         let asset = record.asset.key();
         let is_known: bool = sql::required(
             self.connection,
@@ -124,8 +122,8 @@ impl Writer<'_> {
                 height,
                 record.timestamp,
                 self.now_unix_secs,
+                record.is_whole,
                 is_mempool_sighting,
-                is_read_whole,
             ],
         )
         .constrained(TX, UNIQUE_COLUMNS)?;

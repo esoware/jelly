@@ -95,16 +95,16 @@ async fn a_sighting_without_a_rent_keeps_the_one_stored() {
 }
 
 #[tokio::test]
-async fn only_a_bitcoin_family_transaction_read_whole_takes_a_stored_fee_away() {
+async fn only_a_record_of_the_whole_transaction_takes_a_stored_fee_away() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "payers").await;
-    for (chain, outcome, expected) in [
-        (ChainId::Bitcoin, TxOutcome::Success, None),
-        (ChainId::Zcash, TxOutcome::Success, None),
-        (ChainId::Bitcoin, TxOutcome::Unknown, Some(7)),
-        (ChainId::Tron, TxOutcome::Success, Some(7)),
+    for (chain, is_whole, expected) in [
+        (ChainId::Bitcoin, true, None),
+        (ChainId::Tron, true, None),
+        (ChainId::Bitcoin, false, Some(7)),
+        (ChainId::Tron, false, Some(7)),
     ] {
-        let name = format!("{chain}{outcome:?}");
+        let name = format!("{chain}{is_whole}");
         let address = common::address(&harness.store, wallet.id, chain, &name).await;
         let sighting = |fee: Option<u128>| {
             let mut builder = TxRecord::builder(
@@ -113,8 +113,10 @@ async fn only_a_bitcoin_family_transaction_read_whole_takes_a_stored_fee_away() 
                 TxId::new(chain, &name),
                 TxDirection::Outgoing,
                 Amount::from_base_units(1_000),
-            )
-            .outcome(outcome);
+            );
+            if is_whole {
+                builder = builder.whole();
+            }
             if let Some(fee) = fee {
                 builder = builder.fee(Amount::from_base_units(fee));
             }
@@ -195,7 +197,8 @@ async fn a_utxo_returning_to_the_mempool_loses_its_mined_position() {
             TxId::new(chain, "reorganized"),
             TxDirection::Incoming,
             Amount::from_base_units(5_000),
-        );
+        )
+        .whole();
         let first_stored = harness.clock.now_secs().unwrap();
         write(
             &harness.store,
@@ -243,12 +246,33 @@ async fn a_mempool_sighting_keeps_the_time_a_send_was_broadcast() {
     )
     .await
     .unwrap();
-    write(&harness.store, vec![send.build()]).await.unwrap();
+    write(&harness.store, vec![send.whole().build()]).await.unwrap();
 
     let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
     let row = page.rows.first().expect("one row");
     assert_eq!(row.height, None);
     assert_eq!(row.timestamp_unix_secs, Some(1_700_000_000));
+}
+
+#[tokio::test]
+async fn a_whole_tron_record_without_a_block_keeps_the_mined_position() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "unplaced").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Tron, "Towner").await;
+    let sighting = TxRecord::builder(
+        AssetId::Native(ChainId::Tron),
+        address.id,
+        TxId::new(ChainId::Tron, "placed"),
+        TxDirection::Outgoing,
+        Amount::from_base_units(5_000),
+    )
+    .whole();
+    let mined = sighting.clone().confirmed_at(100, Some(1_700_000_000), 110).build();
+    write(&harness.store, vec![mined, sighting.build()]).await.unwrap();
+
+    let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+    let row = page.rows.first().expect("one row");
+    assert_eq!((row.height, row.timestamp_unix_secs), (Some(100), Some(1_700_000_000)));
 }
 
 #[tokio::test]

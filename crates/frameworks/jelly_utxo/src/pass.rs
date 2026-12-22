@@ -58,6 +58,7 @@ impl PendingTx {
         )
         .outcome(record.outcome)
         .detection(record.detection)
+        .whole()
         .confirmed_at(u64::from(at.height), at.unix_seconds, u64::from(tip_height));
         if let Some(fee) = record.fee {
             builder = builder.fee(fee);

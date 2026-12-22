@@ -387,6 +387,7 @@ async fn a_send_this_session_decoded_confirms_without_a_download() {
         assert_eq!(record.direction, TxDirection::Outgoing);
         assert_eq!(record.amount, units(50_000));
         assert_eq!(record.fee, Some(units(FUNDING_SAT - 50_000 - 130_000)));
+        assert!(record.is_whole, "{}", params.chain);
         assert!(emitted.iter().any(|event| matches!(
             *event,
             WalletEvent::BalanceChanged(ref update) if update.balance == units(130_000)
@@ -825,6 +826,7 @@ impl Pooled {
         let progress = harness.sync().await.expect("a pass");
         assert!(progress.is_history_complete, "one pass reads it all");
         let records = harness.records();
+        assert!(records.iter().all(|record| record.is_whole), "a stored fee would stay");
         records
             .into_iter()
             .map(|record| ((record.address_id, record.txid.value().to_owned()), record))

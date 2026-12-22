@@ -156,7 +156,11 @@ async fn removing_a_token_puts_the_fee_of_its_transfer_back_on_the_trx_it_moved(
         harness.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
         let sink = FakeEventSink::new();
         pass(&harness, &sink).await;
-        let mut recorded: Vec<(AssetId, Option<u128>)> = records(&sink.drain())
+        let reported = records(&sink.drain());
+        let is_trx_whole =
+            reported.iter().filter(|record| record.asset == trx).all(|record| record.is_whole);
+        assert!(is_trx_whole, "a stored fee would stay on the TRX row");
+        let mut recorded: Vec<(AssetId, Option<u128>)> = reported
             .iter()
             .map(|record| (record.asset, record.fee.map(Amount::base_units)))
             .collect();

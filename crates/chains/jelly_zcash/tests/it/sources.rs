@@ -261,6 +261,7 @@ async fn synced(adapter: &ZcashAdapter, second: &str, ids: &[i64]) -> Rows {
     let progress = adapter.sync(Deadline::NEVER, &events).await.expect("a pass");
     assert!(progress.is_history_complete, "one pass reads it all");
     let records = events.records();
+    assert!(records.iter().all(|record| record.is_whole), "a stored fee would stay");
     records
         .into_iter()
         .map(|record| ((record.address_id, record.txid.value().to_owned()), record))
