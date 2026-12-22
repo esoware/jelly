@@ -29,6 +29,8 @@ const DELTA_DELAY: Duration = Duration::from_secs(600);
 pub(super) struct Indexing {
     sheet: Sheet,
     news_until: Option<Deadline>,
+    /// Until when a further change of a token the user added isn't news.
+    quiet_until: HashMap<AssetId, Deadline>,
     delta_at: Option<Deadline>,
     reread: Backoff,
     has_read_all: bool,
@@ -52,6 +54,29 @@ impl Indexing {
 
     fn has_news(&self, clock: &dyn Clock) -> bool {
         self.news_until.is_some_and(|until| !until.is_expired(clock))
+    }
+
+    /// The balance of an interest-bearing token, such as Aave's, changes on every pass with no
+    /// transfer behind it. Such a token is news once a sweep, and the rereads find what it moves
+    /// in between.
+    fn has_token_news(&mut self, sheet: &Sheet, inputs: &PassInputs<'_>) -> bool {
+        let mut has_news = false;
+        let changes = self.sheet.tokens.iter().zip(&sheet.tokens);
+        for (token, (before, now)) in inputs.tokens.all().iter().zip(changes) {
+            if before == now {
+                continue;
+            }
+            if token.is_custom() {
+                let quiet_until = self.quiet_until.get(&token.asset());
+                if quiet_until.is_some_and(|until| !until.is_expired(inputs.clock)) {
+                    continue;
+                }
+                let until = inputs.clock.deadline_in(inputs.config.history_sweep);
+                self.quiet_until.insert(token.asset(), until);
+            }
+            has_news = true;
+        }
+        has_news
     }
 
     fn is_due(&self, clock: &dyn Clock) -> bool {
@@ -98,8 +123,8 @@ pub(super) async fn indexed_history(
     for (entry, sheet) in watched.iter().zip(sheets) {
         let address_id = entry.address_id;
         let mut cursor = cursors.get(&address_id).cloned().unwrap_or_default();
-        let has_news = match indexing_by_address.get(&address_id) {
-            Some(last) => last.sheet != *sheet,
+        let has_coin_news = match indexing_by_address.get(&address_id) {
+            Some(last) => (last.sheet.native, last.sheet.nonce) != (sheet.native, sheet.nonce),
             // Across a restart only the judged native balance is remembered.
             None => cursor
                 .native_balance
@@ -107,12 +132,15 @@ pub(super) async fn indexed_history(
                 .is_some_and(|(judged, balance)| balance != judged),
         };
         let state = indexing_by_address.entry(address_id).or_default();
+        let has_token_news = state.has_token_news(sheet, inputs);
         state.sheet = sheet.clone();
         if state.emitted_to != cursor.forward_to {
             state.emitted.clear();
         }
-        if has_news {
+        if has_coin_news || has_token_news {
             state.news_until = Some(inputs.clock.deadline_in(NEWS_WINDOW));
+        }
+        if has_coin_news {
             state.delta_at = Some(inputs.clock.deadline_in(DELTA_DELAY));
         }
         if !state.is_due(inputs.clock) {
@@ -189,6 +217,8 @@ pub(super) async fn indexed_history(
             let mut remembered = record.clone();
             remembered.confirmations = 0;
             if !state.emitted.contains(&remembered) {
+                // A transfer explains the change, so the token's next one is news again.
+                state.quiet_until.remove(&record.asset);
                 cursor.claim(entry.owner, &mut record);
                 inputs.events.emit(WalletEvent::TxDetected(record)).await;
             }

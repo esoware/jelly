@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,7 +7,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CustomToken, ScriptKind,
     TokenFacts, TokenReader as _, TxDirection, TxRecord, WalletEvent,
-    test_util::{FakeEventSink, MemoryCursorStore, assert_refused},
+    test_util::{FakeEventSink, MemoryCursorStore, assert_refused, records},
 };
 use jelly_net::PublicLink;
 use jelly_ton::ENTRY;
@@ -161,6 +162,28 @@ async fn an_added_jetton_that_answers_nonsense_stops_only_its_own_reads() {
 }
 
 #[tokio::test]
+async fn an_added_jetton_a_node_cannot_read_stops_only_its_own_reads() {
+    for is_found in [false, true] {
+        let node = Node::new();
+        if is_found {
+            let mut unreadable = FakeJetton::new(custom().into(), ADDED_SEED);
+            unreadable.status = String::from("active");
+            unreadable.position = json!({"lt":"7","hash":STANDARD.encode([7; 32])});
+            unreadable.pages = [json!([]), json!([])].into();
+            node.state.lock().jettons.push(unreadable);
+        }
+        let adapter =
+            node.adapter_carrying(&[custom()], Arc::<MemoryCursorStore>::clone(&node.cursors));
+        adapter.set_watch_set(&[watched()]).await.unwrap();
+        for _ in 0..2 {
+            let deadline = node.clock.deadline_in(Duration::from_secs(60));
+            let progress = adapter.sync(deadline, &FakeEventSink::new()).await.unwrap();
+            assert!(progress.is_history_complete, "found: {is_found}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_address_that_is_no_jetton_master_is_no_token() {
     let (facts, _) = facts_of(None, None).await;
     assert_eq!(facts.unwrap(), None);
@@ -179,6 +202,55 @@ fn custom() -> CustomToken {
     CustomToken::new(ChainId::Ton, NOT, 9).expect("a spelled master")
 }
 
+fn retracted_txids(events: &[WalletEvent]) -> BTreeSet<String> {
+    events
+        .iter()
+        .filter_map(|event| {
+            if let WalletEvent::TxRetracted(retraction) = event {
+                Some(retraction.txid.value().to_owned())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn gram_txids(records: &[TxRecord]) -> BTreeSet<String> {
+    records
+        .iter()
+        .filter(|record| record.asset == AssetId::Native(ChainId::Ton))
+        .map(|record| record.txid.value().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn adding_a_jetton_leaves_the_receipts_of_others_alone() {
+    let node = Node::new();
+    let watched = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
+    let master = TonAddress::new(0, [8; 32].into()).to_base64_url();
+    let other = CustomToken::new(ChainId::Ton, &master, 9).unwrap();
+    {
+        let mut state = node.state.lock();
+        state.sender = TonAddress::from_base64_url(watched.address.value()).unwrap();
+        state.jettons.push(FakeJetton::new(custom().into(), ADDED_SEED));
+        state.jettons.push(FakeJetton::new(other.into(), 8));
+    }
+    let mut receipts = Vec::new();
+    for tokens in [&[][..], &[other]] {
+        replay_usdt(&node, custom());
+        let adapter = node.adapter_carrying(tokens, Arc::<MemoryCursorStore>::clone(&node.cursors));
+        adapter.set_watch_set(from_ref(&watched)).await.unwrap();
+        let events = FakeEventSink::new();
+        let deadline = node.clock.deadline_in(Duration::from_secs(60));
+        assert!(adapter.sync(deadline, &events).await.unwrap().is_history_complete);
+        let events = events.drain();
+        assert_eq!(retracted_txids(&events), BTreeSet::new(), "an excess no send claims stays");
+        receipts.push(gram_txids(&records(&events)));
+    }
+    assert_eq!(receipts[0].len(), 6);
+    assert_eq!(receipts[0], receipts[1]);
+}
+
 #[tokio::test]
 async fn adding_a_jetton_reads_the_transfers_an_earlier_pass_took_for_plain_payments() {
     let node = Node::new();
@@ -189,7 +261,7 @@ async fn adding_a_jetton_reads_the_transfers_an_earlier_pass_took_for_plain_paym
         state.sender = TonAddress::from_base64_url(watched.address.value()).unwrap();
         state.jettons.push(FakeJetton::new(custom().into(), ADDED_SEED));
     }
-    let mut passes: Vec<Vec<TxRecord>> = Vec::new();
+    let mut passes: Vec<Vec<WalletEvent>> = Vec::new();
     for tokens in [&[][..], &[custom()], &[custom()]] {
         if passes.len() < 2 {
             replay_usdt(&node, custom());
@@ -199,9 +271,11 @@ async fn adding_a_jetton_reads_the_transfers_an_earlier_pass_took_for_plain_paym
         let events = FakeEventSink::new();
         let deadline = node.clock.deadline_in(Duration::from_secs(60));
         assert!(adapter.sync(deadline, &events).await.unwrap().is_history_complete);
-        passes.push(events.records());
+        passes.push(events.drain());
     }
-    let [before, after, settled] = passes.try_into().unwrap();
+    let retracted = retracted_txids(&passes[1]);
+    let [before, after, settled] =
+        passes.iter().map(|events| records(events)).collect::<Vec<_>>().try_into().unwrap();
     let asset = AssetId::Token(custom().into());
     assert!(before.iter().all(|record| record.asset == AssetId::Native(ChainId::Ton)));
     let sent: Vec<u128> = after
@@ -210,6 +284,10 @@ async fn adding_a_jetton_reads_the_transfers_an_earlier_pass_took_for_plain_paym
         .map(|record| record.amount.base_units())
         .collect();
     assert_eq!(sent, [110_000, 120_000]);
+    let kept = gram_txids(&after);
+    let carried: BTreeSet<String> = gram_txids(&before).difference(&kept).cloned().collect();
+    assert_eq!(carried.len(), 5, "two sends, the excess of each, and a notification");
+    assert_eq!(retracted, carried);
     assert!(settled.is_empty(), "the whole history is read once");
 }
 

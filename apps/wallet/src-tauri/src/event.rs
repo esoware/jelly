@@ -26,6 +26,7 @@ pub(crate) struct TxDetected {
     txid: TxId,
     asset: AssetId,
     timestamp_unix_secs: Option<i64>,
+    confirmations: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Type, Event)]
@@ -121,6 +122,7 @@ async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<Wa
                     txid: record.txid,
                     asset: record.asset,
                     timestamp_unix_secs: record.timestamp,
+                    confirmations: record.confirmations,
                 };
                 emit(&handle, &detected);
             }

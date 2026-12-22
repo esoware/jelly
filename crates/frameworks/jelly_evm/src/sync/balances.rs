@@ -86,7 +86,7 @@ fn spent_between(spends: &[Spend], address_id: i64, nonces: Range<u64>) -> Expla
 pub(super) struct Sheet {
     pub(super) native: Option<u128>,
     /// In registry order.
-    tokens: Vec<Option<u128>>,
+    pub(super) tokens: Vec<Option<u128>>,
     pub(super) nonce: Option<u64>,
 }
 

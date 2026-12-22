@@ -8,9 +8,16 @@ import type {
     PriceHistory,
     PriceSnapshot,
     StartupStatus,
+    TokenRecord,
 } from "@/ipc/bindings.gen.ts"
 import { pow10 } from "@/lib/amount.ts"
-import { assetDecimals, assetKey } from "@/lib/chain.ts"
+import {
+    assetDecimals,
+    assetKey,
+    assetSymbol,
+    customRecord,
+    subscribeCustomTokens,
+} from "@/lib/chain.ts"
 import {
     PRICE_DECIMALS,
     fiatValue,
@@ -94,6 +101,14 @@ export function recordStartupStatus(status: StartupStatus): void {
 
 export function useStartupStatus(): StartupStatus | null {
     return useSignal(startupState)
+}
+
+export function useCustomRecord(asset: AssetId): TokenRecord | null {
+    return useSyncExternalStore(subscribeCustomTokens, () => customRecord(asset))
+}
+
+export function useAssetSymbol(asset: AssetId): string {
+    return useSyncExternalStore(subscribeCustomTokens, () => assetSymbol(asset))
 }
 
 const NO_PRICES: Prices = { currency: "usd", quotes: {}, judgedAtUnixSecs: 0 }

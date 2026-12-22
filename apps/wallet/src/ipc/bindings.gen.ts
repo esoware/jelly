@@ -620,6 +620,7 @@ export type TxDetected = {
 	txid: TxId,
 	asset: AssetId,
 	timestampUnixSecs: number | null,
+	confirmations: number,
 };
 
 export type TxDetection = "full" | "balance_delta";

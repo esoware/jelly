@@ -228,6 +228,26 @@ async fn a_wallets_jetton_activity_is_read_from_both_histories() {
 }
 
 #[tokio::test]
+async fn jetton_balances_do_not_wait_for_a_long_wallet_history() {
+    let node = Node::new();
+    replay_usdt(&node, TokenId::UsdtJetton);
+    {
+        let mut state = node.state.lock();
+        let page = state.pages.pop_front().unwrap();
+        state.pages = page.as_array().unwrap().iter().map(|row| json!([row])).collect();
+        state.jetton(TokenId::UsdtJetton).balance = 42;
+    }
+    let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+    for is_read in [false, true] {
+        let events = FakeEventSink::new();
+        let progress =
+            adapter.sync(node.clock.deadline_in(Duration::from_secs(60)), &events).await.unwrap();
+        assert_eq!(progress.is_history_complete, is_read);
+        assert_eq!(usdt_balances(&events), [42]);
+    }
+}
+
+#[tokio::test]
 async fn missing_history_pages_are_errors_not_completed_scans() {
     let node = Node::new();
     {

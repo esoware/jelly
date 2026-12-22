@@ -404,8 +404,14 @@ mod tests {
              "name":"Hidden"},
             {"chainId":8453,"address":"0x6982508145454ce325ddbe47a25d4ec3d2311933","symbol":"X",
              "name":"Elsewhere"}]"#;
-        let (index, _) = index(&[("api.relay.link", relay)], 500);
-        let found = index.search("eth", ChainId::Ethereum).await.unwrap();
+        let (ethereum, _) = index(&[("api.relay.link", relay)], 500);
+        let found = ethereum.search("eth", ChainId::Ethereum).await.unwrap();
+        assert!(found.is_empty(), "{found:?}");
+
+        let relay = r#"[{"chainId":792703809,"address":"11111111111111111111111111111111",
+            "symbol":"SOL","name":"Solana"}]"#;
+        let (solana, _) = index(&[("api.relay.link", relay)], 500);
+        let found = solana.search("sol", ChainId::Solana).await.unwrap();
         assert!(found.is_empty(), "{found:?}");
     }
 

@@ -24,6 +24,8 @@ let assetsByKey: ReadonlyMap<string, AssetMeta> = new Map()
 
 let customByKey: ReadonlyMap<string, TokenRecord> = new Map()
 
+const customListeners = new Set<() => void>()
+
 export function tokenKey(token: Token): string {
     return typeof token === "string"
         ? `token:${token}`
@@ -40,6 +42,16 @@ export function isSameAsset(a: AssetId, b: AssetId): boolean {
 
 export function installCustomTokens(records: readonly TokenRecord[]): void {
     customByKey = new Map(records.map((record) => [tokenKey(record.token), record]))
+    for (const listener of customListeners) {
+        listener()
+    }
+}
+
+export function subscribeCustomTokens(listener: () => void): () => void {
+    customListeners.add(listener)
+    return () => {
+        customListeners.delete(listener)
+    }
 }
 
 export function customToken(asset: AssetId): CustomToken | null {

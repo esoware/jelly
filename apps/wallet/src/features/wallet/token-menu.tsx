@@ -194,9 +194,13 @@ function TokenList({
 }: TokenListProps) {
     const term = query.trim()
     const search = useQuery(tokenQueries.search(chain, useSettled(term)))
+    const found = search.data ?? []
+    const foundContracts = new Set(found.map((hit) => hit.contract))
     const contracts = new Set(entries.map((entry) => entry.contract))
-    const matches = entries.filter((entry) => matchesToken(entry, term.toLowerCase()))
-    const hits = (search.data ?? []).filter((hit) => !contracts.has(hit.contract))
+    const matches = entries.filter(
+        (entry) => matchesToken(entry, term.toLowerCase()) || foundContracts.has(entry.contract),
+    )
+    const hits = found.filter((hit) => !contracts.has(hit.contract))
     const refusal = hasCode(search.error, "invalid_input") ? search.error : null
     const { tokenIndex } = chainMeta(chain)
     const source = tokenIndex === null ? "" : ` Results come from ${tokenIndex}.`

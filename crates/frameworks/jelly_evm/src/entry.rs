@@ -53,10 +53,11 @@ impl ChainEntry for EvmEntry {
 
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {
         let contract = address::parse(self.params.chain, value)?;
-        // Search indexes and Bor list the native coin at these, and as a token it would count
-        // twice.
+        // Search indexes, Bor, and the OP Stack keep the native coin at these, and as a token it
+        // would count twice.
         let is_native = contract.is_zero()
-            || (self.params.has_native_transfer_logs && contract == abi::BOR_NATIVE_TOKEN);
+            || (self.params.has_native_transfer_logs && contract == abi::BOR_NATIVE_TOKEN)
+            || (self.params.has_l1_data_fee && contract == abi::LEGACY_ETH);
         if is_native {
             return Err(AddressError::Invalid { chain: self.params.chain });
         }

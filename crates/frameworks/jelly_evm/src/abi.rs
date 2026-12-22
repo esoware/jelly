@@ -75,6 +75,9 @@ pub(crate) const MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2
 
 pub(crate) const GAS_PRICE_ORACLE: Address = address!("0x420000000000000000000000000000000000000F");
 
+/// Optimism's ETH from before Bedrock. It still answers with native balances but refuses transfers.
+pub(crate) const LEGACY_ETH: Address = address!("0xDeadDeAddeAddEAddeadDEaDDEAdDeaDDeAD0000");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Transfer {
     pub(crate) from: Address,

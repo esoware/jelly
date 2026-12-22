@@ -62,11 +62,12 @@ const KEPT_ON_LOCK_HASHES = new Set([
     hashKey(appQueries.dataDir().queryKey),
 ])
 
-function isNews({ timestampUnixSecs }: TxDetected): boolean {
-    return (
-        timestampUnixSecs === null ||
-        unixSecondsOf(Date.now()) - timestampUnixSecs < SECONDS_PER_DAY
-    )
+const NEWS_CONFIRMATIONS = 1000
+
+function isNews({ timestampUnixSecs, confirmations }: TxDetected): boolean {
+    return timestampUnixSecs === null
+        ? confirmations < NEWS_CONFIRMATIONS
+        : unixSecondsOf(Date.now()) - timestampUnixSecs < SECONDS_PER_DAY
 }
 
 async function announceIncoming(client: QueryClient, detected: TxDetected): Promise<void> {

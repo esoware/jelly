@@ -4,7 +4,7 @@ use alloy::primitives::U256;
 use alloy::sol_types::SolValue as _;
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, TokenFacts, TokenReader as _,
-    TxDirection, WalletEvent, test_util::records,
+    TxDetection, TxDirection, WalletEvent, test_util::records,
 };
 use jelly_evm::{Method, test_util::FakeHistory};
 
@@ -71,6 +71,8 @@ fn a_contract_has_one_spelling_and_the_native_coin_is_not_a_token() {
         entry.token_contract("0x0000000000000000000000000000000000000000").unwrap_err();
         let bor_coin = entry.token_contract("0x0000000000000000000000000000000000001010");
         assert_eq!(bor_coin.is_err(), params.chain == POLYGON.chain, "{}", params.chain);
+        let legacy_eth = entry.token_contract("0xDeadDeAddeAddEAddeadDEaDDEAdDeaDDeAD0000");
+        assert_eq!(legacy_eth.is_err(), params.has_l1_data_fee, "{}", params.chain);
     }
 }
 
@@ -124,6 +126,57 @@ async fn adding_a_token_reads_the_transfers_an_earlier_pass_passed_over() {
         harness.history.as_ref().unwrap().reads().iter().map(|(_, start)| *start).collect();
     assert_eq!(starts[..4], [floor; 4], "both adapters read the whole history");
     assert!(starts[4..].iter().all(|start| *start > floor), "and only once: {starts:?}");
+}
+
+#[tokio::test]
+async fn an_added_token_that_grows_every_pass_neither_floods_the_service_nor_hides_coin() {
+    let history = FakeHistory::new();
+    history.serve(&fixture("etherscan.json", "empty"), &fixture("etherscan.json", "empty"));
+    let harness = Harness::new(Setup::with_history(history)).rebuilt_with(&[ape()]).await;
+    harness.node.quiet(&balances_with(7_000));
+    harness.sync().await.unwrap();
+    let service = harness.history.as_ref().unwrap();
+    let mut read_at = Vec::new();
+    for secs in (30..=630).step_by(30) {
+        let mut balances = sheet(6 * ETH).to_vec();
+        balances.push(Some(7_000 + secs));
+        harness.node.quiet(&balances);
+        harness.clock.advance(Duration::from_secs(30));
+        let before = service.reads().len();
+        harness.sync().await.unwrap();
+        if service.reads().len() > before {
+            read_at.push(secs);
+        }
+        if secs < 630 {
+            assert!(harness.records().is_empty(), "the service may still list the payment");
+        }
+    }
+    assert_eq!(read_at, [30, 60, 90, 120, 180, 300, 540, 630], "one window, then the rereads");
+    let [delta] = harness.records().try_into().expect("the coin no row explains");
+    assert_eq!((delta.asset, delta.detection), (ETHEREUM.native(), TxDetection::BalanceDelta));
+}
+
+#[tokio::test]
+async fn an_added_token_is_news_again_once_a_transfer_explains_its_change() {
+    let empty = fixture("etherscan.json", "empty");
+    let history = FakeHistory::new();
+    history.serve(&empty, &empty);
+    let harness = Harness::new(Setup::with_history(history)).rebuilt_with(&[ape()]).await;
+    harness.node.quiet(&balances_with(0));
+    harness.sync().await.unwrap();
+    let service = harness.history.as_ref().unwrap();
+    service.serve(&empty, &transfer_rows());
+    harness.node.quiet(&balances_with(7_000));
+    harness.sync().await.unwrap();
+
+    harness.clock.advance(Duration::from_secs(130));
+    harness.sync().await.unwrap();
+    let before = service.reads().len();
+    harness.sync().await.unwrap();
+    assert_eq!(service.reads().len(), before, "the window has closed");
+    harness.node.quiet(&balances_with(9_000));
+    harness.sync().await.unwrap();
+    assert_eq!(service.reads().len(), before + 2);
 }
 
 #[tokio::test]

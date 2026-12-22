@@ -1,13 +1,6 @@
 import type { Amount, ChainId, TxDirection, TxEntry } from "@/ipc/bindings.gen.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
-import {
-    assetChain,
-    assetDecimals,
-    assetKey,
-    assetSymbol,
-    chainMeta,
-    formatAssetAmount,
-} from "@/lib/chain.ts"
+import { assetChain, assetDecimals, assetKey, chainMeta, formatAssetAmount } from "@/lib/chain.ts"
 import { fiatValue, formatFiat, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 import { dayKey, formatDay, truncateMiddle } from "@/lib/format.ts"
@@ -21,11 +14,9 @@ export const DIRECTION_TITLES: Record<TxDirection, string> = {
     self: "Self transfer",
 }
 
-export function txTitle(row: TxEntry, shouldNameNative: boolean): string {
+export function txTitle(row: TxEntry, symbol: string, shouldNameNative: boolean): string {
     const title = row.paysFor === null ? DIRECTION_TITLES[row.direction] : "Speed-up"
-    return row.asset.kind === "token" || shouldNameNative
-        ? `${title} ${assetSymbol(row.asset)}`
-        : title
+    return row.asset.kind === "token" || shouldNameNative ? `${title} ${symbol}` : title
 }
 
 export const DIRECTION_PARTIES: Record<TxDirection, string> = {

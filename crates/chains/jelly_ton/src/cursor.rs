@@ -1,5 +1,3 @@
-use std::mem;
-
 use jelly_core::{Amount, CursorBytes, CustomToken, Token};
 use serde::{Deserialize, Serialize};
 use tonlib_core::types::TonAddress;
@@ -31,8 +29,8 @@ impl Walk {
         }
     }
 
-    pub(crate) const fn take_next(&mut self) -> Option<Position> {
-        self.next.take()
+    pub(crate) fn position(&self) -> Option<Position> {
+        self.next.clone()
     }
 
     pub(crate) const fn stop_lt(&self) -> u64 {
@@ -42,6 +40,7 @@ impl Walk {
     pub(crate) const fn mark_read(&mut self, previous: Position) {
         if previous.lt <= self.stop_lt {
             self.latest_lt = self.head_lt;
+            self.next = None;
         } else {
             self.next = Some(previous);
         }
@@ -166,7 +165,7 @@ impl Cursor {
             self.wallet = Walk::default();
             self.returns = Returns::default();
             for jetton in &mut self.jettons {
-                *jetton = JettonCursor::at(jetton.token, mem::take(&mut jetton.wallet));
+                jetton.walk = Walk::default();
             }
         }
         self.jettons.push(JettonCursor::at(token, wallet.to_hex()));
@@ -213,6 +212,7 @@ mod tests {
         let mut cursor = Cursor::default();
         cursor.learn(TokenId::UsdtJetton.into(), &wallet);
         cursor.learn(first.into(), &wallet);
+        cursor.jettons[0].confirm(Amount::from_base_units(5), 800);
         cursor.jettons[1].confirm(Amount::from_base_units(7), 900);
         cursor.wallet = Walk { latest_lt: 900, head_lt: 900, ..Walk::default() };
 
@@ -226,6 +226,7 @@ mod tests {
 
         cursor.learn(second.into(), &wallet);
         assert!(!cursor.wallet.is_at(900));
+        assert!(cursor.jettons[0].is_confirmed_at(800), "a balance needs no walk");
         assert_eq!(cursor.jettons[0].address().unwrap(), wallet, "the lookup is kept");
     }
 

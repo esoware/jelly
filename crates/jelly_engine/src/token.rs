@@ -247,12 +247,13 @@ fn skeleton(label: &str) -> String {
         .collect()
 }
 
-/// The Latin letter `c` is drawn like, among the alphabets and signs that tickers borrow from.
+/// The Latin letter `c` is drawn like, among the alphabets, digits, and signs that tickers borrow
+/// from. `I`, `l`, and `1` pass for one another, so `l` stands for all three.
 const fn latin_twin(c: char) -> char {
     match c {
         // Fullwidth forms sit at a fixed distance from ASCII.
         '\u{ff01}'..='\u{ff5e}' => match char::from_u32(c as u32 - 0xfee0) {
-            Some(ascii) => ascii,
+            Some(ascii) => latin_twin(ascii),
             None => c,
         },
         '\u{410}' | '\u{430}' | '\u{391}' | '\u{3b1}' => 'a',
@@ -260,12 +261,12 @@ const fn latin_twin(c: char) -> char {
         '\u{421}' | '\u{441}' | '\u{3f9}' | '\u{3f2}' => 'c',
         '\u{415}' | '\u{435}' | '\u{395}' => 'e',
         '\u{41d}' | '\u{4bb}' | '\u{397}' => 'h',
-        '\u{406}' | '\u{456}' | '\u{399}' | '\u{3b9}' => 'i',
         '\u{408}' | '\u{458}' => 'j',
         '\u{41a}' | '\u{43a}' | '\u{39a}' | '\u{3ba}' => 'k',
+        'I' | 'i' | '1' | '|' | '\u{406}' | '\u{456}' | '\u{399}' | '\u{3b9}' => 'l',
         '\u{41c}' | '\u{39c}' => 'm',
         '\u{39d}' => 'n',
-        '\u{41e}' | '\u{43e}' | '\u{39f}' | '\u{3bf}' => 'o',
+        '0' | '\u{41e}' | '\u{43e}' | '\u{39f}' | '\u{3bf}' => 'o',
         '\u{420}' | '\u{440}' | '\u{3a1}' | '\u{3c1}' => 'p',
         '$' | '\u{405}' | '\u{455}' => 's',
         '\u{422}' | '\u{442}' | '\u{3a4}' | '\u{3c4}' | '\u{20ae}' => 't',
@@ -294,9 +295,15 @@ mod tests {
             "US\u{200b}DT",
             "\u{ff35}\u{ff33}\u{ff24}\u{ff34}",
             "$OL",
+            "S0L",
+            "LlNK",
+            "L1NK",
+            "L|NK",
+            "\u{ff2c}\u{ff11}\u{ff2e}\u{ff2b}",
         ] {
             let expected = match lookalike {
-                "\u{405}OL" | "$OL" => Some(Coin::Sol),
+                "\u{405}OL" | "$OL" | "S0L" => Some(Coin::Sol),
+                "LlNK" | "L1NK" | "L|NK" | "\u{ff2c}\u{ff11}\u{ff2e}\u{ff2b}" => Some(Coin::Link),
                 // Cyrillic De looks like no Latin letter.
                 "US\u{414}T" => None,
                 _ => Some(Coin::Usdt),

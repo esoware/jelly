@@ -32,10 +32,11 @@ fn is_public(address: IpAddr) -> bool {
             [0x64, 0xff9b, 0, 0, 0, 0, high, low] => {
                 is_public_v4(Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)))
             }
+            // These also carry an IPv4 address: the deprecated IPv4-compatible form, which holds
+            // `::` and `::1` too, a network's own NAT64 prefix from RFC 8215, and 6to4.
+            [0, 0, 0, 0, 0, 0, _, _] | [0x64, 0xff9b, 1, ..] | [0x2002, ..] => false,
             _ => {
-                !(address.is_loopback()
-                    || address.is_unspecified()
-                    || address.is_multicast()
+                !(address.is_multicast()
                     || address.is_unique_local()
                     || address.is_unicast_link_local())
             }
@@ -80,7 +81,10 @@ mod tests {
             "::",
             "::1",
             "::ffff:192.168.1.1",
+            "::192.168.1.1",
             "64:ff9b::c0a8:101",
+            "64:ff9b:1::c0a8:101",
+            "2002:c0a8:101::1",
             "fd00::1",
             "fe80::1",
             "ff02::1",

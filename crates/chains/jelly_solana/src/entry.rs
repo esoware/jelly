@@ -4,6 +4,7 @@ use jelly_core::{
 };
 use jelly_keypair::Ed25519Key;
 use solana_pubkey::Pubkey;
+use solana_system_interface::program::ID as SYSTEM_PROGRAM;
 use zeroize::Zeroizing;
 
 use crate::address::CODEC;
@@ -74,6 +75,15 @@ impl ChainEntry for SolanaEntry {
             None => value.trim(),
         };
         CODEC.validate(target)
+    }
+
+    fn token_contract(&self, value: &str) -> Result<String, AddressError> {
+        let mint = CODEC.validate(value)?.into_value();
+        // Relay lists SOL at the system program.
+        if mint == SYSTEM_PROGRAM.to_string() {
+            return Err(AddressError::Invalid { chain: CHAIN });
+        }
+        Ok(mint)
     }
 
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {

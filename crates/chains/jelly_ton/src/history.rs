@@ -31,6 +31,17 @@ pub(crate) struct Returns {
     orphans: Vec<Orphan>,
 }
 
+impl Returns {
+    /// The wallet returns whose send is still unread, each a receipt unless a send claims it.
+    pub(crate) fn unclaimed(&self) -> Vec<String> {
+        self.orphans
+            .iter()
+            .filter(|orphan| orphan.back.is_wallet_return())
+            .map(|orphan| orphan.txid.clone())
+            .collect()
+    }
+}
+
 /// Kept for the whole return window, even once every part came back, so a reread return
 /// isn't counted as new.
 #[derive(Debug, Serialize, Deserialize)]

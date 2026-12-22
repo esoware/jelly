@@ -44,9 +44,10 @@ import type {
     LogoRecord,
     WalletRecord,
 } from "@/ipc/bindings.gen.ts"
-import { assetChain, assetCoin, assetContract, assetSymbol, customRecord } from "@/lib/chain.ts"
+import { assetChain, assetCoin, assetContract, customRecord } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
 import { firstGrapheme } from "@/lib/format.ts"
+import { useAssetSymbol, useCustomRecord } from "@/store.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 
 interface Brand {
@@ -215,6 +216,8 @@ interface AssetLogoProps {
 }
 
 export function AssetLogo({ asset, shouldShowChain = false, className }: AssetLogoProps) {
+    const symbol = useAssetSymbol(asset)
+    const record = useCustomRecord(asset)
     const coin = assetCoin(asset)
     const chain = assetChain(asset)
     const isOwnChain = coin !== null && COIN_BRANDS[coin] === CHAIN_BRANDS[chain]
@@ -223,9 +226,9 @@ export function AssetLogo({ asset, shouldShowChain = false, className }: AssetLo
     const logo =
         coin === null ? (
             <TokenAvatar
-                symbol={assetSymbol(asset)}
+                symbol={symbol}
                 contract={assetContract(asset) ?? ""}
-                logo={customRecord(asset)?.logo ?? null}
+                logo={record?.logo ?? null}
                 className={logoClassName}
             />
         ) : (

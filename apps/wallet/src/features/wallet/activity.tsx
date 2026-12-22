@@ -8,7 +8,14 @@ import {
     TxDetailDialog,
     useTxFiat,
 } from "@/features/wallet/tx-detail.tsx"
-import type { AddressRecord, ChainId, TxDirection, TxEntry, TxQuery } from "@/ipc/bindings.gen.ts"
+import type {
+    AddressRecord,
+    AssetId,
+    ChainId,
+    TxDirection,
+    TxEntry,
+    TxQuery,
+} from "@/ipc/bindings.gen.ts"
 import { assetChain, assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
 import { HISTORICAL_PRICE_NOTICE } from "@/lib/fiat.ts"
 import { formatClock, truncateMiddle } from "@/lib/format.ts"
@@ -25,6 +32,7 @@ import { addressQueries } from "@/query/address.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { useVisibleAssets } from "@/query/token.ts"
 import { txPageQuery, txQueries } from "@/query/tx.ts"
+import { useAssetSymbol } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
 import { useDialogPayload } from "@/ui/dialog.tsx"
 import { Icon } from "@/ui/icon.tsx"
@@ -108,6 +116,15 @@ function ClearChip({ label, onClear }: ClearChipProps) {
     )
 }
 
+interface AssetChipProps {
+    asset: AssetId
+    onClear: () => void
+}
+
+function AssetChip({ asset, onClear }: AssetChipProps) {
+    return <ClearChip label={useAssetSymbol(asset)} onClear={onClear} />
+}
+
 interface FilterGroupProps {
     label: string
     anyLabel: string
@@ -164,8 +181,8 @@ function FilterMenu({ chain, addresses, filter, onFilterChange }: FilterMenuProp
                 />
             )}
             {filter.asset === null ? null : (
-                <ClearChip
-                    label={assetSymbol(filter.asset)}
+                <AssetChip
+                    asset={filter.asset}
                     onClear={() => {
                         update({ asset: null })
                     }}
@@ -271,6 +288,7 @@ interface TxRowProps {
 }
 
 function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
+    const symbol = useAssetSymbol(row.asset)
     const outcomeText = outcomeLabel(row)
     return (
         <Row render={<button type="button" />} onClick={onOpen}>
@@ -290,7 +308,7 @@ function TxRow({ row, shouldShowChain, onOpen }: TxRowProps) {
                 ) : null}
             </span>
             <span className="flex min-w-0 flex-1 flex-col">
-                <span className="text-body">{txTitle(row, shouldShowChain)}</span>
+                <span className="text-body">{txTitle(row, symbol, shouldShowChain)}</span>
                 <span className="flex min-w-0 items-center gap-2 text-caption text-fg-faint">
                     <span className="flex shrink-0 items-center gap-1.5 tabular-nums empty:hidden">
                         {outcomeText === null ? (

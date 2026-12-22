@@ -22,6 +22,7 @@ import {
     assetChain,
     assetContract,
     assetDecimals,
+    assetSymbol,
     chainMeta,
     chainName,
     explorerTxUrl,
@@ -582,7 +583,7 @@ export function TxDetailDialog({
             <DialogPopup>
                 <TxDetailContent
                     row={row}
-                    title={txTitle(row, shouldNameNative)}
+                    title={txTitle(row, assetSymbol(row.asset), shouldNameNative)}
                     onClose={() => {
                         onOpenChange(false)
                     }}

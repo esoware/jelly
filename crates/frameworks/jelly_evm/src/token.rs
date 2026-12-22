@@ -27,6 +27,10 @@ impl TokenMeta {
         AssetId::Token(self.token)
     }
 
+    pub(crate) const fn is_custom(self) -> bool {
+        matches!(self.token, Token::Custom(_))
+    }
+
     pub(crate) const fn decimals(self) -> u8 {
         self.token.decimals()
     }
@@ -64,11 +68,7 @@ impl TokenTable {
     }
 
     pub(crate) fn custom_contracts(&self) -> Vec<Address> {
-        self.tokens
-            .iter()
-            .filter(|known| matches!(known.token, Token::Custom(_)))
-            .map(|known| known.address)
-            .collect()
+        self.tokens.iter().filter(|known| known.is_custom()).map(|known| known.address).collect()
     }
 
     pub(crate) fn at(&self, address: Address) -> Option<TokenMeta> {
