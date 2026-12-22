@@ -10,7 +10,7 @@ use crate::candle::CandleInterval;
 use crate::chart::{PriceChart, PriceCharts};
 use crate::config::PriceFeedConfig;
 use crate::feed::PriceFeed;
-use crate::fetch::Fetch;
+use crate::fetch::{Fetch, RestingFetch};
 use crate::history::{PriceHistory, PriceHistoryFeed};
 use crate::token_feed::TokenPoller;
 
@@ -38,6 +38,7 @@ impl Prices {
         fetch: Arc<dyn Fetch>,
         clock: Arc<dyn Clock>,
     ) -> (Self, [PriceLoop; 3]) {
+        let fetch: Arc<dyn Fetch> = Arc::new(RestingFetch::new(fetch, Arc::clone(&clock)));
         let (history, history_loader) =
             PriceHistoryFeed::new(config, Arc::clone(&fetch), Arc::clone(&clock));
         let charts = PriceCharts::new(config, Arc::clone(&fetch), Arc::clone(&clock));

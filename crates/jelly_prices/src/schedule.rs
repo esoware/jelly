@@ -154,16 +154,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_held_back_by_a_rest_keeps_the_cadence() {
-        let mut schedule = Schedule::new(13);
-        let resting =
-            PassReport { outcome: PassOutcome::Resting, missing: 9, ..PassReport::default() };
-        assert!(!resting.is_failure(), "waiting is not failing");
-        assert!(schedule.next_delay(resting) >= POLL_INTERVAL);
-        assert_eq!(schedule.failures, 0);
-    }
-
-    #[test]
     fn two_seeds_do_not_produce_the_same_walk() {
         let mut left = Schedule::new(1);
         let mut right = Schedule::new(2);

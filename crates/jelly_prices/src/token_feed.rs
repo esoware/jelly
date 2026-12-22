@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use jelly_core::{Clock, CustomToken, Deadline};
+use jelly_core::{Clock, CustomToken};
 use tokio::sync::watch;
 use tokio::time::sleep;
 
@@ -21,7 +21,6 @@ pub(crate) struct TokenPoller {
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
     schedule: Schedule,
-    resting_until: Deadline,
 }
 
 impl TokenPoller {
@@ -32,7 +31,7 @@ impl TokenPoller {
         clock: Arc<dyn Clock>,
     ) -> Self {
         let schedule = Schedule::seeded(clock.as_ref());
-        Self { feed, tokens, fetch, clock, schedule, resting_until: Deadline::EXPIRED }
+        Self { feed, tokens, fetch, clock, schedule }
     }
 
     pub(crate) async fn run(mut self, mut enabled: watch::Receiver<bool>) {
@@ -63,10 +62,7 @@ impl TokenPoller {
         }
     }
 
-    async fn poll_once(&mut self, requests: &[TokenQuoteRequest]) -> PassReport {
-        if !self.resting_until.is_expired(self.clock.as_ref()) {
-            return PassReport { outcome: PassOutcome::Resting, ..PassReport::default() };
-        }
+    async fn poll_once(&self, requests: &[TokenQuoteRequest]) -> PassReport {
         let failed = PassReport { outcome: PassOutcome::Failed, ..PassReport::default() };
         let mut report = PassReport { outcome: PassOutcome::Answered, ..PassReport::default() };
         let now_unix_secs = match self.clock.now_secs() {
@@ -86,9 +82,6 @@ impl TokenPoller {
                 }
                 Err(error) => {
                     let retry_after = error.retry_after(now_unix_secs);
-                    if let Some(wait) = retry_after {
-                        self.resting_until = self.clock.deadline_in(wait);
-                    }
                     tracing::warn!(target: TARGET, %error, "a token price request failed");
                     return PassReport { retry_after, ..failed };
                 }
@@ -110,7 +103,6 @@ mod tests {
 
     use async_trait::async_trait;
     use jelly_core::{AssetId, ChainId, FiatCurrency, test_util::FakeClock};
-    use jelly_net::{NetError, RetryAfter};
     use parking_lot::Mutex;
     use tokio::task::yield_now;
     use tokio::time::advance;
@@ -119,7 +111,7 @@ mod tests {
     use crate::candle::CandleRequest;
     use crate::config::PriceFeedConfig;
     use crate::error::PriceError;
-    use crate::llama;
+    use crate::fixtures::rate_limited;
     use crate::prices::Prices;
     use crate::quote::QuoteRequest;
 
@@ -159,8 +151,7 @@ mod tests {
             }
             let asked = *self.retry_after.lock();
             if let Some(wait) = asked {
-                let retry_after = Some(RetryAfter::After(wait));
-                return Err(NetError::RateLimited { endpoint: llama::label(), retry_after }.into());
+                return Err(rate_limited(wait));
             }
             let timestamp = now_unix_secs() - *self.price_age_secs.lock();
             let keys = request.url().rsplit_once('/').unwrap().1;
@@ -306,7 +297,7 @@ mod tests {
 
         *fetch.retry_after.lock() = None;
         clock.advance(resting_for);
-        advance(Duration::from_secs(76)).await;
+        advance(resting_for).await;
         settle().await;
         assert_eq!((fetch.asked(), prices.snapshot().len()), (3, 2), "the wait expired");
     }
