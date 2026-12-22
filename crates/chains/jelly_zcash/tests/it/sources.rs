@@ -269,6 +269,30 @@ async fn synced(adapter: &ZcashAdapter, second: &str, ids: &[i64]) -> Rows {
 }
 
 #[tokio::test]
+async fn adding_an_address_never_used_reads_no_settled_transaction_again() {
+    let node = Node::new();
+    let second =
+        ENTRY.address(&second_key(), Some(ScriptKind::P2pkh)).expect("the key has an address");
+    {
+        let mut state = node.state.lock();
+        state.has_history_txs = false;
+        state.height = HEIGHT + 20;
+        state.address_history.insert(second.clone(), Vec::new());
+    }
+    let adapter = node.adapter().await;
+    let before = synced(&adapter, &second, &[1]).await;
+    let first_reads = node.state.lock().single_reads;
+    assert!(first_reads > 0 && !before.is_empty());
+
+    for ids in [&[1, SECOND_ID][..], &[1, SECOND_ID]] {
+        assert_eq!(synced(&adapter, &second, ids).await, before);
+        assert_eq!(node.state.lock().single_reads, first_reads);
+    }
+    synced(&adapter, &second, &[1]).await;
+    assert!(node.state.lock().single_reads > first_reads, "a lost address may have paid a fee");
+}
+
+#[tokio::test]
 async fn a_change_of_addresses_leaves_the_records_a_first_sync_would_make() {
     for (before, after) in [
         (&[1][..], &[1, SECOND_ID][..]),

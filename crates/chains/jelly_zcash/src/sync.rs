@@ -30,6 +30,8 @@ struct Pass<'a> {
     states: &'a States,
     tip: &'a Tip,
     own: &'a [&'a str],
+    /// Asked once per address the user added, whichever histories were read without it.
+    unused: BTreeMap<&'a str, bool>,
     fetched_previous_outputs: &'a mut BTreeMap<OutPoint, TxOut<Zatoshis>>,
     clock: &'a dyn Clock,
     deadline: Deadline,
@@ -55,6 +57,7 @@ pub(crate) async fn run(
         states,
         tip: &tip,
         own: &own,
+        unused: BTreeMap::new(),
         fetched_previous_outputs,
         clock,
         deadline,
@@ -77,9 +80,9 @@ impl Pass<'_> {
         let tip = self.tip;
         let previous = self.states.cursor(entry.address_id).await?;
         let own: BTreeSet<String> = self.own.iter().map(|&address| address.to_owned()).collect();
-        let can_reuse = previous.own == own
-            && previous.tip_height > 0
+        let can_reuse = previous.tip_height > 0
             && previous.tip_height <= tip.height
+            && self.is_read_for_own(&previous.own).await?
             && self.client.block_hash(previous.tip_height).await? == previous.tip_hash;
         let history = self.client.history(&entry.address).await?;
         // Before the rows, so a transaction this build can't decode doesn't hide the balance.
@@ -164,6 +167,28 @@ impl Pass<'_> {
             Cursor::new(tip.height, tip.hash.clone(), records, unverified, is_complete, own);
         self.commit(entry, &cursor, &previous).await?;
         Ok(is_complete)
+    }
+
+    /// Whether records read for `read_for` say what they would for the wallet's addresses now. One
+    /// added since changes none while no transaction names it.
+    async fn is_read_for_own(&mut self, read_for: &BTreeSet<String>) -> Result<bool, ZcashError> {
+        let has_lost_one = read_for.iter().any(|address| !self.own.contains(&address.as_str()));
+        if has_lost_one || read_for.is_empty() {
+            return Ok(false);
+        }
+        for &address in self.own.iter().filter(|address| !read_for.contains(**address)) {
+            let is_unused = if let Some(&known) = self.unused.get(address) {
+                known
+            } else {
+                let answer = self.client.is_unused(address).await?;
+                self.unused.insert(address, answer);
+                answer
+            };
+            if !is_unused {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn record(
