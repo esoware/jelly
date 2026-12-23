@@ -16,24 +16,29 @@ statements! {
     ///
     /// `?18` marks a UTXO mempool sighting, which clears a stale mined position and block time but
     /// keeps an unmined row's first-seen time.
+    ///
+    /// `?19` marks a record read from a token call, and `?20` one that can be a speed-up.
     UPSERT =
         "INSERT INTO txs \
            (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
             fee, rent, counterparty, pays_for, height, timestamp, created_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
          ON CONFLICT (address_id, asset, txid) DO UPDATE SET \
-           direction = CASE WHEN detection = 'full' AND excluded.detection = 'balance_delta' \
+           direction = CASE WHEN detection = 'full' \
+               AND (excluded.detection = 'balance_delta' OR ?19) \
              THEN direction ELSE excluded.direction END, \
            outcome = CASE excluded.outcome WHEN 'unknown' THEN outcome \
              ELSE excluded.outcome END, \
            detection = CASE WHEN detection = 'full' THEN detection ELSE excluded.detection END, \
-           amount = CASE WHEN detection = 'full' AND excluded.detection = 'balance_delta' \
+           amount = CASE WHEN detection = 'full' \
+               AND (excluded.detection = 'balance_delta' OR ?19) \
              THEN amount ELSE excluded.amount END, \
            fee = CASE WHEN ?17 THEN excluded.fee ELSE COALESCE(excluded.fee, fee) END, \
            rent = COALESCE(excluded.rent, rent), \
-           counterparty = CASE WHEN detection = 'full' AND excluded.detection = 'balance_delta' \
+           counterparty = CASE WHEN detection = 'full' \
+               AND (excluded.detection = 'balance_delta' OR ?19) \
              THEN counterparty ELSE COALESCE(excluded.counterparty, counterparty) END, \
-           pays_for = COALESCE(excluded.pays_for, pays_for), \
+           pays_for = CASE WHEN ?20 THEN COALESCE(excluded.pays_for, pays_for) END, \
            height = CASE WHEN ?18 THEN excluded.height ELSE COALESCE(excluded.height, height) END, \
            timestamp = CASE WHEN ?18 AND height IS NOT NULL THEN excluded.timestamp \
              ELSE COALESCE(excluded.timestamp, timestamp) END";
@@ -124,6 +129,8 @@ impl Writer<'_> {
                 self.now_unix_secs,
                 record.is_whole,
                 is_mempool_sighting,
+                record.is_from_call,
+                record.can_be_speed_up,
             ],
         )
         .constrained(TX, UNIQUE_COLUMNS)?;

@@ -364,6 +364,10 @@ impl TonNode for Node {
                             .iter()
                             .find(|jetton| jetton.wallet == address)
                             .expect("only a known jetton wallet is asked for its data");
+                        if jetton.status != "active" {
+                            return Ok(json!({"stack": [], "exit_code": -13,
+                                "block_id": {"seqno": 100}}));
+                        }
                         let master = TonAddress::from_base64_url(jetton.token.contract())
                             .expect("a master address is user-friendly");
                         let owner = jetton.owner.clone().unwrap_or_else(|| state.sender.clone());

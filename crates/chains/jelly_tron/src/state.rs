@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use jelly_core::{CoreError, CursorBytes, CursorScope, CursorStore, ReservationSlot, ScanStream};
 use parking_lot::Mutex;
@@ -28,6 +28,8 @@ const SENDS_VERSION: u8 = 1;
 struct AddressState {
     streams: StreamCursors,
     pending: Vec<Tracked>,
+    /// The stored cursors cover other tokens.
+    has_new_cover: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -119,11 +121,11 @@ impl StreamCursors {
     }
 
     /// Reads the streams that list token transfers again when `custom_tokens` holds one the
-    /// earlier reads passed over.
+    /// earlier reads passed over. Returns whether the tokens changed.
     ///
     /// A removed token took the fees of its transfers off the TRX rows, and only the native stream
     /// lists those.
-    fn cover(&mut self, custom_tokens: &[String]) {
+    fn cover(&mut self, custom_tokens: &[String]) -> bool {
         let is_added = custom_tokens.iter().any(|token| !self.custom_tokens.contains(token));
         let is_removed = self.custom_tokens.iter().any(|token| !custom_tokens.contains(token));
         if is_added || is_removed {
@@ -133,6 +135,7 @@ impl StreamCursors {
             self.token = StreamCursor::default();
         }
         self.custom_tokens = custom_tokens.to_vec();
+        is_added || is_removed
     }
 
     const fn is_complete(&self) -> bool {
@@ -145,6 +148,7 @@ pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     addresses: Mutex<BTreeMap<i64, AddressState>>,
     custom_tokens: Vec<String>,
+    passes: AtomicUsize,
     /// Held from composing a send blob through writing it, so writes land in order.
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
@@ -156,9 +160,16 @@ impl States {
             cursors,
             addresses: Mutex::new(BTreeMap::new()),
             custom_tokens: tokens.custom_keys(),
+            passes: AtomicUsize::new(0),
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
         }
+    }
+
+    /// Each pass starts one address further on, so one that runs out of time doesn't always leave
+    /// out the same ones.
+    pub(crate) fn begin_pass(&self) -> usize {
+        self.passes.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), TronError> {
@@ -205,7 +216,7 @@ impl States {
                     );
                 }
             }
-            state.streams.cover(&self.custom_tokens);
+            state.has_new_cover = state.streams.cover(&self.custom_tokens);
             if let Some(row) = sends.iter().find(|row| row.scope == scope) {
                 if let Some(pending) = row.payload.with_bytes(SendsWire::decode).filter(|entries| {
                     entries.iter().all(|entry| entry.address_id == address_id && entry.is_sent)
@@ -221,7 +232,11 @@ impl States {
         let mut addresses = self.addresses.lock();
         for (address_id, state) in loaded {
             match addresses.entry(address_id) {
-                Entry::Occupied(mut held) => held.get_mut().streams = state.streams,
+                Entry::Occupied(mut held) => {
+                    let held = held.get_mut();
+                    held.streams = state.streams;
+                    held.has_new_cover = state.has_new_cover;
+                }
                 Entry::Vacant(slot) => {
                     slot.insert(state);
                 }
@@ -306,6 +321,14 @@ impl States {
 
     pub(crate) fn retain(&self, address_ids: &[i64]) {
         self.addresses.lock().retain(|id, _| address_ids.contains(id));
+    }
+
+    /// Call before any row of the address goes out, so a pass cut short still says which tokens it
+    /// read with.
+    pub(crate) async fn persist_cover(&self, address_id: i64) -> Result<(), TronError> {
+        let has_new_cover =
+            self.addresses.lock().get(&address_id).is_some_and(|state| state.has_new_cover);
+        if has_new_cover { self.persist_scan(address_id).await } else { Ok(()) }
     }
 
     /// Durable once the transaction carrying this pass's rows commits, not when this returns.
@@ -572,6 +595,21 @@ mod tests {
         assert!(!states.is_complete(7), "the internal transfers are still unread");
         states.set_cursor(7, Stream::Internal, finished);
         assert!(states.is_complete(7));
+    }
+
+    #[tokio::test]
+    async fn a_change_of_tokens_is_recorded_before_the_walk_and_only_once() {
+        let store = Arc::new(MemoryCursorStore::new());
+        let added = CustomToken::new(CHAIN, "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz", 18).unwrap();
+        for (custom, advances) in
+            [(&[][..], 0), (&[added], 1), (&[added], 1), (&[], 2), (&[], 2), (&[added], 3)]
+        {
+            let states =
+                States::new(Arc::<MemoryCursorStore>::clone(&store), &TokenTable::new(custom));
+            states.load(&[7]).await.unwrap();
+            states.persist_cover(7).await.unwrap();
+            assert_eq!(store.advance_count(), advances, "{custom:?}");
+        }
     }
 
     #[tokio::test]

@@ -117,28 +117,31 @@ fn summarize(
     TxSummary { direction, amount, fee, paid_fee, counterparty }
 }
 
-/// A parent mined in the same block counts, since only a child of an unconfirmed parent
-/// can share its block. A child built to speed up a send spends that send's change first.
-fn paid_for(
+/// Whether it only pays the wallet's own coins back to the wallet in one output.
+fn can_be_speed_up(
     params: &UtxoParams,
     tx: &Transaction,
     own_scripts: &[&Script],
     prevouts: &PrevoutMap,
-    confirmed: Option<Confirmed>,
-    heights: &HashMap<Txid, Option<u32>>,
-) -> Option<Txid> {
+) -> bool {
     let is_own = |script: &Script| own_scripts.contains(&params.locking(script).script);
-    let [output] = tx.output.as_slice() else { return None };
-    if tx.is_coinbase()
-        || !is_own(output.script_pubkey.as_script())
-        || !tx.input.iter().all(|txin| {
+    let [output] = tx.output.as_slice() else { return false };
+    !tx.is_coinbase()
+        && is_own(output.script_pubkey.as_script())
+        && tx.input.iter().all(|txin| {
             prevouts
                 .get(txin.previous_output)
                 .is_some_and(|previous| is_own(previous.script_pubkey.as_script()))
         })
-    {
-        return None;
-    }
+}
+
+/// A parent mined in the same block counts, since only a child of an unconfirmed parent
+/// can share its block. A child built to speed up a send spends that send's change first.
+fn unconfirmed_parent(
+    tx: &Transaction,
+    confirmed: Option<Confirmed>,
+    heights: &HashMap<Txid, Option<u32>>,
+) -> Option<Txid> {
     let parent = tx.input.first()?.previous_output.txid;
     let parent_height = *heights.get(&parent)?;
     (parent_height.is_none() || parent_height == confirmed.map(|at| at.height)).then_some(parent)
@@ -162,7 +165,8 @@ pub(crate) fn tx_record(
 ) -> (TxRecord, Option<Amount>) {
     let Viewpoint { address_id, script_pubkey, own_scripts, heights } = *viewpoint;
     let summary = summarize(params, tx, script_pubkey, own_scripts, prevouts);
-    let parent = paid_for(params, tx, own_scripts, prevouts, confirmed, heights);
+    let can_be_speed_up = can_be_speed_up(params, tx, own_scripts, prevouts);
+    let parent = if can_be_speed_up { unconfirmed_parent(tx, confirmed, heights) } else { None };
     let (direction, amount) = match parent {
         Some(_) => (TxDirection::SelfTransfer, Amount::ZERO),
         None => (summary.direction, summary.amount),
@@ -175,6 +179,9 @@ pub(crate) fn tx_record(
         amount,
     )
     .whole();
+    if !can_be_speed_up {
+        builder = builder.not_a_speed_up();
+    }
     if let Some(parent) = parent {
         builder = builder.pays_for(params.txid(parent));
     }
@@ -305,6 +312,42 @@ mod tests {
         let received = of(&BITCOIN, &tx, &prevouts, &change, &own);
         assert_eq!((received.direction, received.amount), (TxDirection::Incoming, units(9_000)));
         assert_eq!(sent.amount.checked_sub(received.amount), Some(units(120_000)));
+    }
+
+    #[test]
+    fn only_a_transaction_that_moves_something_rules_a_speed_up_out() {
+        let first = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+        let second = test_key(&BITCOIN, ScriptKind::P2wpkh, 2);
+        let deposit = tx_paying(&[(first.script_pubkey(), 60_000)]);
+        let child = tx_spending(&deposit, 0, &[(second.script_pubkey(), 59_000)]);
+        let prevouts = PrevoutMap::index([&deposit]);
+        let parent = deposit.compute_txid();
+        let read = |own: &[&TestKey], parent_height: Option<u32>| {
+            let scripts: Vec<ScriptBuf> = own.iter().map(|key| key.script_pubkey()).collect();
+            let own_scripts: Vec<&Script> = scripts.iter().map(ScriptBuf::as_script).collect();
+            let viewpoint = Viewpoint {
+                address_id: 7,
+                script_pubkey: own_scripts[0],
+                own_scripts: &own_scripts,
+                heights: &HashMap::from([(parent, parent_height)]),
+            };
+            let at = Confirmed { height: 102, unix_seconds: None };
+            let (record, _) = tx_record(&BITCOIN, &viewpoint, &child, &prevouts, Some(at), 110);
+            record
+        };
+        let sped_up = read(&[&first, &second], Some(102));
+        assert_eq!(sped_up.pays_for, Some(BITCOIN.txid(parent)));
+        assert!(sped_up.can_be_speed_up);
+
+        let apart = read(&[&first, &second], Some(100));
+        assert_eq!(apart.pays_for, None);
+        assert!(apart.can_be_speed_up, "its parent may have confirmed since");
+
+        for deleted_the_other in [&first, &second] {
+            let record = read(&[deleted_the_other], Some(102));
+            assert_eq!((record.pays_for, record.can_be_speed_up), (None, false));
+            assert!(!record.amount.is_zero(), "it is a payment");
+        }
     }
 
     fn with_tokens(script: &ScriptBuf) -> ScriptBuf {

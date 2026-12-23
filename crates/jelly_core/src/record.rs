@@ -53,11 +53,17 @@ pub struct TxRecord {
     /// Read from the whole transaction, so a missing fee is one this row doesn't carry, not one
     /// still unknown. Never persisted.
     pub is_whole: bool,
+    /// Read from what a token call asked for, which the transfers it logged can differ from. A
+    /// stored row keeps its amount, direction, and counterparty. Never persisted.
+    pub is_from_call: bool,
     /// Native-asset deposit for a token account the transfer opened. Held there, not spent.
     pub rent: Option<Amount>,
     pub counterparty: Option<String>,
     /// The parent, when this is a child-pays-for-parent speed-up that moves nothing else.
     pub pays_for: Option<TxId>,
+    /// False when it moves something a speed-up doesn't, so a stored `pays_for` goes. Never
+    /// persisted.
+    pub can_be_speed_up: bool,
     /// A balance-delta placeholder of the same address and asset that this transaction accounts
     /// for. Never persisted. Writing the record deletes it.
     pub replaces: Option<TxId>,
@@ -87,9 +93,11 @@ impl TxRecord {
                 amount,
                 fee: None,
                 is_whole: false,
+                is_from_call: false,
                 rent: None,
                 counterparty: None,
                 pays_for: None,
+                can_be_speed_up: true,
                 replaces: None,
                 height: None,
                 timestamp: None,
@@ -117,6 +125,11 @@ impl TxRecordBuilder {
         self
     }
 
+    pub const fn read_from_call(mut self) -> Self {
+        self.record.is_from_call = true;
+        self
+    }
+
     pub const fn rent(mut self, rent: Amount) -> Self {
         self.record.rent = Some(rent);
         self
@@ -129,6 +142,11 @@ impl TxRecordBuilder {
 
     pub fn pays_for(mut self, txid: TxId) -> Self {
         self.record.pays_for = Some(txid);
+        self
+    }
+
+    pub const fn not_a_speed_up(mut self) -> Self {
+        self.record.can_be_speed_up = false;
         self
     }
 

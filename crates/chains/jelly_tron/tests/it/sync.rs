@@ -371,15 +371,16 @@ async fn an_expired_deadline_stops_the_pass_before_any_address_work() {
 }
 
 #[derive(Debug)]
-struct SlowHistory {
+struct SlowNode {
     inner: Arc<FakeNode>,
     clock: Arc<FakeClock>,
+    route: Route,
 }
 
 #[async_trait]
-impl TronNode for SlowHistory {
+impl TronNode for SlowNode {
     async fn call(&self, request: &Request) -> Result<Answered, TronError> {
-        if request.route() == Route::NativeHistory {
+        if request.route() == self.route {
             sleep(Duration::from_secs(1)).await;
             self.clock.advance(Duration::from_secs(1));
         }
@@ -404,7 +405,8 @@ async fn a_pass_whose_deadline_falls_during_a_page_returns_the_walk_it_made() {
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
     let clock = Arc::new(FakeClock::default());
     let cursors = Arc::new(MemoryCursorStore::new());
-    let slow = Arc::new(SlowHistory { inner: fake, clock: Arc::clone(&clock) });
+    let slow =
+        Arc::new(SlowNode { inner: fake, clock: Arc::clone(&clock), route: Route::NativeHistory });
     let adapter = TronAdapter::new(
         slow,
         Arc::<MemoryCursorStore>::clone(&cursors),
@@ -428,6 +430,36 @@ async fn a_pass_whose_deadline_falls_during_a_page_returns_the_walk_it_made() {
             .is_some(),
         "the page that was read is kept for the next pass"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn token_balances_stop_at_the_deadline_and_the_next_pass_starts_one_address_on() {
+    let fake = quiet_history(&balances_only(OWNER)).on_matching(
+        Route::Account,
+        TRX_OWNER,
+        account(TRX_OWNER, 5),
+    );
+    let clock = Arc::new(FakeClock::default());
+    let slow = Arc::new(SlowNode {
+        inner: Arc::clone(&fake),
+        clock: Arc::clone(&clock),
+        route: Route::ConstantContract,
+    });
+    let adapter = TronAdapter::new(
+        slow,
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    adapter.set_watch_set(&[watched(1, OWNER), watched(4, TRX_OWNER)]).await.unwrap();
+
+    for expected in [1, 4, 1] {
+        fake.forget_calls();
+        let sink = FakeEventSink::new();
+        adapter.sync(clock.deadline_in(Duration::from_millis(500)), &sink).await.unwrap();
+        assert_eq!(fake.count(Route::ConstantContract), 1, "the second token is left for later");
+        assert!(balances(&sink.drain()).iter().all(|(id, _, _)| *id == expected));
+    }
 }
 
 #[tokio::test]

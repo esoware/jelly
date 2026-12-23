@@ -46,11 +46,13 @@ pub(crate) async fn run(
         follow_up(inputs, tip, events).await?
     };
 
-    for entry in watched {
+    let start = inputs.states.begin_pass() % watched.len();
+    let (left_out, reached) = watched.split_at(start);
+    for entry in reached.iter().chain(left_out) {
         if deadline.is_expired(inputs.clock) {
             break;
         }
-        let balances = balances(inputs, entry, events).await;
+        let balances = balances(inputs, entry, deadline, events).await;
         if deadline.is_expired(inputs.clock) {
             break;
         }
@@ -71,6 +73,7 @@ fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: BlockRef) -> Chai
 async fn balances(
     inputs: &PassInputs<'_>,
     entry: &Watched,
+    deadline: Deadline,
     events: &dyn EventSink,
 ) -> Vec<(AssetId, Amount)> {
     let trx_balance = match inputs.client.account(&entry.address).await {
@@ -88,6 +91,9 @@ async fn balances(
     emit_balance(events, entry.address_id, TRX, trx_balance);
     let mut balances = vec![(TRX, trx_balance)];
     for &token in inputs.tokens.all() {
+        if deadline.is_expired(inputs.clock) {
+            break;
+        }
         match inputs.client.token_balance(&entry.body, token).await {
             Ok(balance) => {
                 emit_balance(events, entry.address_id, AssetId::Token(token), balance);

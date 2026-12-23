@@ -67,12 +67,12 @@ pub(crate) struct JettonCursor {
 }
 
 impl JettonCursor {
-    fn at(token: Token, wallet: String) -> Self {
+    fn at(token: Token, wallet: String, answered: Option<Amount>) -> Self {
         Self {
             token,
             wallet,
-            is_confirmed: false,
-            balance: Amount::ZERO,
+            is_confirmed: answered.is_some(),
+            balance: answered.unwrap_or(Amount::ZERO),
             balance_lt: 0,
             walk: Walk::default(),
         }
@@ -87,6 +87,15 @@ impl JettonCursor {
         Ok(JettonWallet { token: self.token, address: self.address()? })
     }
 
+    /// A master the user added can name any wallet as its own, even one of another jetton, so the
+    /// wallet has to name it back.
+    pub(crate) const fn is_recognized(&self) -> bool {
+        match self.token {
+            Token::Listed(_) => true,
+            Token::Custom(_) => self.is_confirmed,
+        }
+    }
+
     pub(crate) const fn balance(&self) -> Amount {
         self.balance
     }
@@ -95,7 +104,7 @@ impl JettonCursor {
         self.is_confirmed && self.balance_lt == head_lt
     }
 
-    pub(crate) const fn confirm(&mut self, balance: Amount, head_lt: u64) {
+    const fn confirm(&mut self, balance: Amount, head_lt: u64) {
         self.is_confirmed = true;
         self.balance = balance;
         self.balance_lt = head_lt;
@@ -151,27 +160,41 @@ impl Cursor {
     /// Drops the tokens the user removed, and reads the whole history again without them. The
     /// Gram that carried a jetton was recorded only as part of its transfer.
     pub(crate) fn keep(&mut self, custom: &[CustomToken]) {
-        let known = self.jettons.len();
-        self.jettons.retain(|jetton| match jetton.token {
-            Token::Listed(_) => true,
-            Token::Custom(token) => custom.contains(&token),
+        let mut has_hidden_gram = false;
+        self.jettons.retain(|jetton| {
+            let is_kept = match jetton.token {
+                Token::Listed(_) => true,
+                Token::Custom(token) => custom.contains(&token),
+            };
+            has_hidden_gram |= !is_kept && jetton.is_recognized();
+            is_kept
         });
-        if self.jettons.len() < known {
+        if has_hidden_gram {
             self.start_over();
         }
+    }
+
+    /// Reads the whole history again when it was begun without this jetton. `answered` is the
+    /// balance of a wallet that named the jetton back.
+    pub(crate) fn learn(&mut self, token: Token, wallet: &TonAddress, answered: Option<Amount>) {
+        let jetton = JettonCursor::at(token, wallet.to_hex(), answered);
+        if jetton.is_recognized() && self.wallet.has_begun() {
+            self.start_over();
+        }
+        self.jettons.push(jetton);
     }
 
     /// Reads the whole history again when it was begun without this jetton.
-    ///
-    /// The wallet walk recognizes a jetton transfer only by its jetton wallet, and a bounce
-    /// rewrites the send another walk reported, so every walk starts over together.
-    pub(crate) fn learn(&mut self, token: Token, wallet: &TonAddress) {
-        if self.wallet.has_begun() {
+    pub(crate) fn confirm(&mut self, index: usize, balance: Amount, head_lt: u64) {
+        let was_recognized = self.jettons[index].is_recognized();
+        self.jettons[index].confirm(balance, head_lt);
+        if !was_recognized && self.wallet.has_begun() {
             self.start_over();
         }
-        self.jettons.push(JettonCursor::at(token, wallet.to_hex()));
     }
 
+    /// The wallet walk recognizes a jetton transfer only by its jetton wallet, and a bounce
+    /// rewrites the send another walk reported, so every walk starts over together.
     fn start_over(&mut self) {
         self.wallet = Walk::default();
         self.returns = Returns::default();
@@ -181,7 +204,11 @@ impl Cursor {
     }
 
     pub(crate) fn jetton_wallets(&self) -> Result<Vec<JettonWallet>, TonError> {
-        self.jettons.iter().map(JettonCursor::jetton_wallet).collect()
+        self.jettons
+            .iter()
+            .filter(|jetton| jetton.is_recognized())
+            .map(JettonCursor::jetton_wallet)
+            .collect()
     }
 
     pub(crate) fn walk_mut(&mut self, stream: Stream) -> &mut Walk {
@@ -219,10 +246,10 @@ mod tests {
         let [first, second] = [token(1), token(2)];
         let wallet = TonAddress::new(0, [9; 32].into());
         let mut cursor = Cursor::default();
-        cursor.learn(TokenId::UsdtJetton.into(), &wallet);
-        cursor.learn(first.into(), &wallet);
-        cursor.jettons[0].confirm(Amount::from_base_units(5), 800);
-        cursor.jettons[1].confirm(Amount::from_base_units(7), 900);
+        cursor.learn(TokenId::UsdtJetton.into(), &wallet, None);
+        cursor.learn(first.into(), &wallet, Some(Amount::ZERO));
+        cursor.confirm(0, Amount::from_base_units(5), 800);
+        cursor.confirm(1, Amount::from_base_units(7), 900);
         cursor.wallet = Walk { latest_lt: 900, head_lt: 900, ..Walk::default() };
 
         cursor.keep(&[first, second]);
@@ -235,10 +262,34 @@ mod tests {
         assert_eq!(cursor.jettons.len(), 1);
 
         cursor.wallet = Walk { latest_lt: 900, head_lt: 900, ..Walk::default() };
-        cursor.learn(second.into(), &wallet);
+        cursor.learn(second.into(), &wallet, Some(Amount::ZERO));
         assert!(!cursor.wallet.is_at(900));
         assert!(cursor.jettons[0].is_confirmed_at(800), "a balance needs no walk");
         assert_eq!(cursor.jettons[0].address().unwrap(), wallet, "the lookup is kept");
+    }
+
+    #[test]
+    fn an_added_jetton_is_passed_over_until_its_wallet_names_it_back() {
+        let master = TonAddress::new(0, [1; 32].into()).to_base64_url();
+        let added = CustomToken::new(ChainId::Ton, &master, 9).unwrap();
+        let wallet = TonAddress::new(0, [9; 32].into());
+        let read = Walk { latest_lt: 900, head_lt: 900, ..Walk::default() };
+        let mut cursor = Cursor { wallet: read, ..Cursor::default() };
+
+        cursor.learn(added.into(), &wallet, None);
+        assert!(cursor.jetton_wallets().unwrap().is_empty());
+        assert!(cursor.wallet.is_at(900), "nothing is read differently yet");
+        cursor.keep(&[]);
+        assert!(cursor.wallet.is_at(900), "it hid no Gram");
+
+        cursor.learn(added.into(), &wallet, None);
+        cursor.confirm(0, Amount::from_base_units(7), 950);
+        assert_eq!(cursor.jetton_wallets().unwrap().len(), 1);
+        assert!(!cursor.wallet.is_at(900), "its transfers were read as Gram");
+
+        cursor.wallet = Walk { latest_lt: 950, head_lt: 950, ..Walk::default() };
+        cursor.confirm(0, Amount::from_base_units(8), 960);
+        assert!(cursor.wallet.is_at(950), "only the first answer changes what is recognized");
     }
 
     #[test]

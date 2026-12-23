@@ -16,7 +16,7 @@ use crate::connect::{Connect, Identity, IdentityCheck};
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
 use crate::jsonrpc::{JsonRpcBatch, JsonRpcRequest, json_rpc_decode, json_rpc_decode_batch};
-use crate::proxy;
+use crate::proxy::HttpRoute;
 use crate::public_dns::PublicResolver;
 use crate::retry_after::RetryAfter;
 use crate::tls;
@@ -32,7 +32,7 @@ pub struct HttpClient {
     inner: reqwest::Client,
     /// Connects directly, and only to a public address.
     public: reqwest::Client,
-    proxy: Option<ProxySetting>,
+    route: HttpRoute,
 }
 
 /// reqwest's own `Debug` prints the proxy host.
@@ -66,11 +66,15 @@ impl HttpClient {
     }
 
     pub fn new(proxy: Option<&ProxySetting>) -> Result<Self, NetError> {
+        Self::routed(HttpRoute::of(proxy)?)
+    }
+
+    pub(crate) fn routed(route: HttpRoute) -> Result<Self, NetError> {
         let unbuilt = |source| NetError::config("the http client could not be built", source);
-        let inner = proxy::route_client(Self::builder()?, proxy)?.build().map_err(unbuilt)?;
+        let inner = route.apply(Self::builder()?)?.build().map_err(unbuilt)?;
         let public =
             Self::builder()?.no_proxy().dns_resolver(PublicResolver).build().map_err(unbuilt)?;
-        Ok(Self { inner, public, proxy: proxy.cloned() })
+        Ok(Self { inner, public, route })
     }
 
     pub async fn send(
@@ -102,8 +106,7 @@ impl HttpClient {
         url: &Url,
         request: HttpRequest<'_>,
     ) -> Result<HttpResponse, NetError> {
-        let is_direct = proxy::is_direct(self.proxy.as_ref(), url)?;
-        let client = if is_direct { &self.public } else { &self.inner };
+        let client = if self.route.is_direct(url) { &self.public } else { &self.inner };
         send_with(client, label, url.as_str(), request).await
     }
 }

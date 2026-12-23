@@ -169,6 +169,32 @@ async fn removing_a_token_puts_the_fee_of_its_transfer_back_on_the_trx_it_moved(
     }
 }
 
+/// The node answers the first page of the native history and then only refuses.
+#[tokio::test]
+async fn a_token_added_and_removed_around_a_failed_walk_leaves_the_fee_on_its_trx_row() {
+    let trx = AssetId::Native(ChainId::Tron);
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let mut fees = Vec::new();
+    for (tokens, has_failed) in [(&[][..], false), (&[usdd()], true), (&[], false)] {
+        let fake = quiet_history(&balances_only(OWNER));
+        let next = has_failed.then_some("Fp1");
+        fake.always(Route::NativeHistory, history_page(&[&paid_transfer_row()], next));
+        fake.on_matching(Route::NativeHistory, "fingerprint=Fp1", Answer::Status(429));
+        if has_failed {
+            fake.always(Route::TokenHistory, Answer::Status(429));
+            fake.always(Route::InternalHistory, Answer::Status(429));
+        }
+        let harness = Harness::carrying(tokens, &fake, TronConfig::default(), Arc::clone(&cursors));
+        harness.adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+        let sink = FakeEventSink::new();
+        assert_eq!(pass(&harness, &sink).await.is_history_complete, !has_failed);
+        let reported = records(&sink.drain());
+        let row = reported.iter().find(|record| record.asset == trx).expect("the TRX it moved");
+        fees.push(row.fee.map(Amount::base_units));
+    }
+    assert_eq!(fees, [Some(900), None, Some(900)]);
+}
+
 #[tokio::test]
 async fn a_send_of_an_added_token_calls_its_contract_and_never_repeats_its_ticker() {
     let harness = Harness::carrying(

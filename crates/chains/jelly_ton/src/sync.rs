@@ -91,18 +91,15 @@ impl Pass<'_> {
             if cursor.jettons.iter().any(|known| known.token == token) {
                 continue;
             }
-            match self.client.jetton_wallet_address(token, &entry.address, Some(tip)).await {
-                Ok(wallet) => cursor.learn(token, &wallet),
-                Err(error) => {
-                    tracing::warn!(
-                        target: TARGET,
-                        contract = token.contract(),
-                        %error,
-                        "a jetton wallet lookup failed"
-                    );
-                    if !is_refusal(token, &error) {
-                        is_resolved = false;
-                    }
+            if let Err(error) = self.learn(&mut cursor, token, tip).await {
+                tracing::warn!(
+                    target: TARGET,
+                    contract = token.contract(),
+                    %error,
+                    "a jetton wallet lookup failed"
+                );
+                if !is_refusal(token, &error) {
+                    is_resolved = false;
                 }
             }
         }
@@ -130,13 +127,14 @@ impl Pass<'_> {
             self.states.advance(entry.address_id, &cursor).await?;
             self.follow_up(account.sync_utime).await?;
         }
+        let wallet_head_lt = is_resolved.then_some(account.last_transaction_id.lt);
         let mut is_read = is_wallet_read;
         for index in turns(cursor.jettons.len(), self.number) {
             if self.deadline.is_expired(self.clock) {
                 return Ok(false);
             }
             let token = cursor.jettons[index].token;
-            match self.sync_jetton(&reader, &mut cursor, index, tip, is_wallet_read).await {
+            match self.sync_jetton(&reader, &mut cursor, index, tip, wallet_head_lt).await {
                 Ok(is_current) => is_read &= is_current,
                 Err(error) if is_refusal(token, &error) => tracing::warn!(
                     target: TARGET,
@@ -148,6 +146,24 @@ impl Pass<'_> {
             }
         }
         Ok(is_read)
+    }
+
+    async fn learn(&self, cursor: &mut Cursor, token: Token, tip: u64) -> Result<(), TonError> {
+        let owner = &self.entry.address;
+        let wallet = self.client.jetton_wallet_address(token, owner, Some(tip)).await?;
+        let answered = match token {
+            Token::Listed(_) => None,
+            Token::Custom(_) => {
+                match self.client.jetton_balance(&wallet, owner, token, tip).await {
+                    Ok(balance) => Some(balance),
+                    // Nor does a wallet that isn't deployed yet answer.
+                    Err(error) if is_refusal(token, &error) => None,
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        cursor.learn(token, &wallet, answered);
+        Ok(())
     }
 
     async fn follow_up(&self, sync_utime: u32) -> Result<(), TonError> {
@@ -180,13 +196,15 @@ impl Pass<'_> {
     }
 
     /// A long wallet history takes many passes, and the balances don't wait for it.
+    ///
+    /// `wallet_head_lt` is where the wallet walk ends, or `None` while a jetton is unresolved.
     async fn sync_jetton(
         &self,
         reader: &Reader<'_>,
         cursor: &mut Cursor,
         index: usize,
         tip: u64,
-        is_wallet_read: bool,
+        wallet_head_lt: Option<u64>,
     ) -> Result<bool, TonError> {
         let jetton = &mut cursor.jettons[index];
         let wallet = jetton.address()?;
@@ -199,21 +217,26 @@ impl Pass<'_> {
                     .client
                     .jetton_balance(&wallet, &self.entry.address, jetton.token, tip)
                     .await?;
-                jetton.confirm(balance, head_lt);
+                cursor.confirm(index, balance, head_lt);
             }
             AccountState::Uninitialized => jetton.empty(head_lt),
             AccountState::Frozen => {}
         }
+        let jetton = &cursor.jettons[index];
+        let is_recognized = jetton.is_recognized();
         self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
             address_id: self.entry.address_id,
             asset: AssetId::Token(jetton.token),
             balance: jetton.balance(),
         }));
         self.states.advance(self.entry.address_id, cursor).await?;
-        Ok(is_wallet_read
-            && self
-                .walk(reader, cursor, Stream::Jetton(index), &account.last_transaction_id, None)
-                .await?)
+        // Confirming a jetton can start the wallet walk over.
+        let is_wallet_read =
+            wallet_head_lt.is_some_and(|head_lt| cursor.walk_mut(Stream::Wallet).is_at(head_lt));
+        if !is_wallet_read || !is_recognized {
+            return Ok(is_wallet_read);
+        }
+        self.walk(reader, cursor, Stream::Jetton(index), &account.last_transaction_id, None).await
     }
 
     async fn walk(

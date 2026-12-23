@@ -158,6 +158,59 @@ async fn a_speed_up_keeps_the_transaction_it_pays_for_through_later_sightings() 
     let row = page.rows.first().expect("one row");
     assert_eq!(row.pays_for.as_deref(), Some("parent"), "a later sighting cannot unsee it");
     assert_eq!(row.height, Some(2_800_000));
+
+    // The address it paid was deleted, so it is a payment now.
+    let payment = TxRecord::builder(
+        AssetId::Native(ChainId::Litecoin),
+        address.id,
+        TxId::new(ChainId::Litecoin, "child"),
+        TxDirection::Outgoing,
+        Amount::from_base_units(50_000),
+    )
+    .not_a_speed_up()
+    .build();
+    write(&harness.store, vec![payment]).await.unwrap();
+    let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+    let row = page.rows.first().expect("one row");
+    assert_eq!((row.pays_for.as_deref(), row.amount.base_units()), (None, 50_000));
+}
+
+#[tokio::test]
+async fn a_token_call_adds_its_fee_to_the_transfers_it_logged_in_either_order() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "calls").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Tron, "Tcaller").await;
+    let transfer = |txid: &str, units: u128, to: &str| {
+        TxRecord::builder(
+            AssetId::Token(TokenId::UsdtTrc20.into()),
+            address.id,
+            TxId::new(ChainId::Tron, txid),
+            TxDirection::Outgoing,
+            Amount::from_base_units(units),
+        )
+        .counterparty(to)
+    };
+    for (txid, is_call_last) in [("logged-first", true), ("called-first", false)] {
+        // The token charges 3 on top.
+        let logged = transfer(txid, 103, "Tpaid").build();
+        let called =
+            transfer(txid, 100, "Tcalled").fee(Amount::from_base_units(9)).read_from_call().build();
+        let order = if is_call_last { [logged, called] } else { [called, logged] };
+        for record in order {
+            write(&harness.store, vec![record]).await.unwrap();
+        }
+        let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+        let row = rows.iter().find(|row| row.txid == txid).expect("the row");
+        assert_eq!(row.amount.base_units(), 103, "{txid}");
+        assert_eq!(row.fee.map(Amount::base_units), Some(9), "{txid}");
+        assert_eq!(row.counterparty.as_deref(), Some("Tpaid"), "{txid}");
+    }
+
+    let reverted = transfer("logged-first", 0, "Tcalled").outcome(TxOutcome::Failed).build();
+    write(&harness.store, vec![reverted]).await.unwrap();
+    let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+    let row = rows.iter().find(|row| row.txid == "logged-first").expect("the row");
+    assert_eq!((row.outcome, row.amount), (TxOutcome::Failed, Amount::ZERO));
 }
 
 #[tokio::test]

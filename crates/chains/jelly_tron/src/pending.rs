@@ -49,9 +49,15 @@ impl Tracked {
         let outcome =
             if landed.result.is_success() { TxOutcome::Success } else { TxOutcome::Failed };
         let moved = if landed.result.is_success() { self.amount } else { Amount::ZERO };
-        self.record(moved, outcome, Amount::from(landed.fee_sun))
-            .confirmed_at(landed.height, landed.timestamp_millis.map(millis_to_secs), tip_height)
-            .build()
+        let mut record = self.record(moved, outcome, Amount::from(landed.fee_sun)).confirmed_at(
+            landed.height,
+            landed.timestamp_millis.map(millis_to_secs),
+            tip_height,
+        );
+        if landed.result.is_success() && matches!(self.asset, AssetId::Token(_)) {
+            record = record.read_from_call();
+        }
+        record.build()
     }
 
     pub(crate) fn expired_record(&self, head_unix_secs: i64) -> TxRecord {
@@ -169,6 +175,21 @@ mod tests {
         assert_eq!(record.timestamp, Some(9), "milliseconds become seconds");
         assert_eq!(record.confirmations, 1);
         assert_eq!(record.direction, TxDirection::Outgoing);
+    }
+
+    #[test]
+    fn a_landed_token_send_yields_to_the_transfers_it_logged_unless_it_failed() {
+        let landed = |result| Landed { height: 9, timestamp_millis: None, fee_sun: 0, result };
+        let token =
+            Tracked { asset: AssetId::Token(TokenId::UsdtTrc20.into()), ..tracked("aa", 7) };
+        for (entry, result, expected) in [
+            (&token, ContractResult::Success, true),
+            (&token, ContractResult::OutOfEnergy, false),
+            (&tracked("aa", 7), ContractResult::Success, false),
+        ] {
+            let record = entry.landed_record(&landed(result), 9);
+            assert_eq!(record.is_from_call, expected, "{result:?} {:?}", entry.asset);
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::iter;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -221,22 +222,25 @@ fn token_label(name: &str, symbol: &str, logo: Option<TokenLogo>) -> Result<Toke
     Ok(TokenLabel { name, symbol, logo })
 }
 
+/// A leading `$` can be drawn for an `S` or only mark a ticker, so each is read both ways.
 fn twin(label: &str) -> Option<Coin> {
     let label = skeleton(label);
-    if label.is_empty() {
-        return None;
-    }
-    Coin::ALL
-        .into_iter()
-        .find(|coin| skeleton(coin.symbol()) == label || skeleton(coin.display_name()) == label)
+    iter::successors(Some(label.as_str()), |label| label.strip_prefix('$'))
+        .map(|label| label.replace('$', "s"))
+        .filter(|label| !label.is_empty())
+        .find_map(|label| {
+            Coin::ALL.into_iter().find(|coin| {
+                skeleton(coin.symbol()) == label || skeleton(coin.display_name()) == label
+            })
+        })
 }
 
-/// Two labels a reader could take for each other come out the same.
+/// Two labels a reader could take for each other come out the same, but for a `$`.
 fn skeleton(label: &str) -> String {
     label
         .chars()
         .map(latin_twin)
-        .filter(|c| c.is_alphanumeric())
+        .filter(|c| c.is_alphanumeric() || *c == '$')
         .flat_map(char::to_lowercase)
         .collect()
 }
@@ -262,7 +266,7 @@ const fn latin_twin(c: char) -> char {
         '\u{39d}' => 'n',
         '0' | '\u{41e}' | '\u{43e}' | '\u{39f}' | '\u{3bf}' => 'o',
         '\u{420}' | '\u{440}' | '\u{3a1}' | '\u{3c1}' => 'p',
-        '$' | '\u{405}' | '\u{455}' => 's',
+        '\u{405}' | '\u{455}' => 's',
         '\u{422}' | '\u{442}' | '\u{3a4}' | '\u{3c4}' | '\u{20ae}' => 't',
         '\u{3c5}' => 'u',
         '\u{425}' | '\u{445}' | '\u{3a7}' | '\u{3c7}' => 'x',
@@ -288,6 +292,11 @@ mod tests {
             ("\u{ff35}\u{ff33}\u{ff24}\u{ff34}", Some(Coin::Usdt)),
             ("\u{405}OL", Some(Coin::Sol)),
             ("$OL", Some(Coin::Sol)),
+            ("$SOL", Some(Coin::Sol)),
+            ("$USDT", Some(Coin::Usdt)),
+            ("$ U$DT", Some(Coin::Usdt)),
+            ("\u{ff04}USDT", Some(Coin::Usdt)),
+            ("$Tether USD", Some(Coin::Usdt)),
             ("S0L", Some(Coin::Sol)),
             ("LlNK", Some(Coin::Link)),
             ("L1NK", Some(Coin::Link)),
@@ -296,6 +305,8 @@ mod tests {
             // Cyrillic De looks like no Latin letter.
             ("US\u{414}T", None),
             ("APE", None),
+            ("$APE", None),
+            ("$", None),
             ("USDT0", None),
             ("stETH", None),
             ("", None),

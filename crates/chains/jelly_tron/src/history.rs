@@ -191,6 +191,10 @@ impl NativeRow {
         if let Some(other) = counterparty {
             record = record.counterparty(other);
         }
+        // A reverted call logs no transfer, so nothing else says it moved nothing.
+        if outcome != TxOutcome::Failed {
+            record = record.read_from_call();
+        }
         // Only the sender pays the fee the row reports.
         if direction != TxDirection::Incoming {
             record = record.fee(Amount::from_base_units(self.fee_sun()));
@@ -748,6 +752,7 @@ mod tests {
         assert_eq!(sent.counterparty.as_deref(), Some(TRX_RECIPIENT));
         assert_eq!(sent.fee, Some(Amount::from_base_units(13_026_600)));
         assert_eq!(sent.height, Some(100));
+        assert!(sent.is_from_call, "a token with a fee can log another amount");
 
         let longer =
             placed(&token_call("a9059cbb", "ff", "SUCCESS"), 4, TRX_OWNER, 100).expect("a record");
@@ -757,6 +762,7 @@ mod tests {
             placed(&token_call("a9059cbb", "", "REVERT"), 4, TRX_OWNER, 100).expect("a record");
         assert_eq!(reverted.outcome, TxOutcome::Failed);
         assert_eq!(reverted.amount, Amount::ZERO, "a reverted send moved nothing");
+        assert!(!reverted.is_from_call, "no transfer says so");
         assert_eq!(reverted.fee, Some(Amount::from_base_units(13_026_600)));
 
         let received = placed(&token_call("a9059cbb", "", "SUCCESS"), 9, TRX_RECIPIENT, 100)

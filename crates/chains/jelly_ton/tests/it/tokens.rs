@@ -23,8 +23,8 @@ use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    ADDED_SEED, FakeJetton, Node, RECIPIENT, USDT_SECRET, encoded, jetton_request, key,
-    replay_usdt, request, watched, watched_as,
+    ADDED_SEED, FakeJetton, Node, RECIPIENT, USDT_SECRET, USDT_WALLET, encoded, jetton_request,
+    key, replay_usdt, request, watched, watched_as,
 };
 
 const NOT: &str = "EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT";
@@ -252,7 +252,9 @@ async fn adding_a_jetton_leaves_the_receipts_of_others_alone() {
     {
         let mut state = node.state.lock();
         state.jettons.push(FakeJetton::new(custom().into(), ADDED_SEED));
-        state.jettons.push(FakeJetton::new(other.into(), 8));
+        let mut jetton = FakeJetton::new(other.into(), 8);
+        jetton.status = String::from("active");
+        state.jettons.push(jetton);
     }
     let mut receipts = Vec::new();
     for tokens in [&[][..], &[other]] {
@@ -331,6 +333,81 @@ async fn a_change_of_jettons_undone_after_a_pass_cut_short_reads_everything_agai
         assert!(!records(&partial).is_empty(), "it was cut short after some rows");
         assert_eq!(records(&after), records(&before), "{tried:?} in place of {kept:?}");
         assert_eq!(retracted_txids(&after), retracted_txids(&before));
+    }
+}
+
+/// A hostile master names the wallet of a jetton the user holds as its own.
+#[tokio::test]
+async fn an_added_jetton_never_takes_over_the_history_of_the_wallet_it_names() {
+    let watched = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
+    let hostile = AssetId::Token(custom().into());
+    let usdt = AssetId::Token(TokenId::UsdtJetton.into());
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        let mut jetton = FakeJetton::new(custom().into(), ADDED_SEED);
+        jetton.wallet = TonAddress::from_base64_url(USDT_WALLET).unwrap();
+        state.jettons.push(jetton);
+        // The first pass learns only the hostile one.
+        state.jetton(TokenId::UsdtJetton).has_wallets = false;
+    }
+    replay_usdt(&node, TokenId::UsdtJetton);
+    let adapter = node.adapter_carrying(&[custom()], watched).await;
+    let events = FakeEventSink::new();
+    let deadline = node.clock.deadline_in(Duration::from_secs(60));
+    assert!(!adapter.sync(deadline, &events).await.unwrap().is_history_complete);
+    node.state.lock().jetton(TokenId::UsdtJetton).has_wallets = true;
+    let deadline = node.clock.deadline_in(Duration::from_secs(60));
+    assert!(adapter.sync(deadline, &events).await.unwrap().is_history_complete);
+
+    let read = records(&events.drain());
+    assert!(read.iter().all(|record| record.asset != hostile), "{read:?}");
+    let sent: Vec<u128> = read
+        .iter()
+        .filter(|record| record.asset == usdt && record.direction == TxDirection::Outgoing)
+        .map(|record| record.amount.base_units())
+        .collect();
+    assert_eq!(sent, [110_000, 120_000]);
+}
+
+#[tokio::test]
+async fn an_added_jettons_transfers_are_read_once_its_wallet_is_deployed_and_names_it() {
+    let master = TonAddress::new(0, [8; 32].into()).to_base64_url();
+    let other = CustomToken::new(ChainId::Ton, &master, 9).unwrap();
+    // The wallet belongs to the added jetton, or to one the user hasn't added.
+    for (owner, sent) in [(custom(), &[110_000, 120_000][..]), (other, &[])] {
+        let node = Node::new();
+        {
+            let mut state = node.state.lock();
+            state.jettons.push(FakeJetton::new(owner.into(), 8));
+            if owner != custom() {
+                let mut hostile = FakeJetton::new(custom().into(), ADDED_SEED);
+                hostile.wallet = TonAddress::from_base64_url(USDT_WALLET).unwrap();
+                state.jettons.push(hostile);
+            }
+        }
+        replay_usdt(&node, owner);
+        node.state.lock().jetton(owner).status = String::from("uninitialized");
+        let watched = watched_as(USDT_SECRET, ScriptKind::TonV5r1);
+        let adapter = node.adapter_carrying(&[custom()], watched).await;
+        let mut passes = Vec::new();
+        for _ in 0..3 {
+            let events = FakeEventSink::new();
+            let deadline = node.clock.deadline_in(Duration::from_secs(60));
+            adapter.sync(deadline, &events).await.unwrap();
+            passes.push(events.drain());
+            replay_usdt(&node, owner);
+        }
+        let [undeployed, _, settled] = passes.try_into().unwrap();
+        assert_eq!(gram_txids(&records(&undeployed)).len(), 6, "every transaction is read as Gram");
+        let carried: Vec<u128> = records(&settled)
+            .iter()
+            .filter(|record| record.asset == AssetId::Token(custom().into()))
+            .filter(|record| record.direction == TxDirection::Outgoing)
+            .map(|record| record.amount.base_units())
+            .collect();
+        assert_eq!(carried, sent);
+        assert_eq!(retracted_txids(&settled).is_empty(), sent.is_empty());
     }
 }
 

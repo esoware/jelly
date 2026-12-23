@@ -200,8 +200,11 @@ export function LabelFields({
                             setLink(e.target.value)
                         }}
                         onKeyDown={(e) => {
-                            if (e.key === "Enter" && link.trim() !== "") {
-                                e.preventDefault()
+                            if (e.key !== "Enter") {
+                                return
+                            }
+                            e.preventDefault()
+                            if (link.trim() !== "") {
                                 draw.mutate({ kind: "link", value: link.trim() })
                             }
                         }}

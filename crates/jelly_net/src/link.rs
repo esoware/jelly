@@ -71,9 +71,15 @@ impl HttpClient {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use hyper_util::client::proxy::matcher::Matcher;
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::credentials::Credentials;
+    use crate::proxy::HttpRoute;
 
     #[test]
     fn a_link_names_a_public_web_server_over_tls() {
@@ -119,13 +125,51 @@ mod tests {
             url: Url::parse(&format!("https://localhost:{port}/a.json")).unwrap(),
             label: EndpointLabel::new("https", "localhost", None),
         };
-        let client = HttpClient::new(None).unwrap();
-        tokio::select! {
-            fetched = client.fetch(&link, Duration::from_secs(5), 100) => {
-                fetched.unwrap_err();
+        // A system proxy that covers no host or skips this one leaves the connection direct.
+        let skipping = Matcher::builder().all("http://proxy.example").no("localhost").build();
+        for route in [
+            HttpRoute::Direct,
+            HttpRoute::System(Arc::new(Matcher::builder().build())),
+            HttpRoute::System(Arc::new(skipping)),
+        ] {
+            let client = HttpClient::routed(route).unwrap();
+            tokio::select! {
+                fetched = client.fetch(&link, Duration::from_secs(5), 100) => {
+                    fetched.unwrap_err();
+                }
+                _ = listener.accept() => panic!("a private address was connected to"),
             }
-            _ = listener.accept() => panic!("a private address was connected to"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_link_goes_through_the_system_proxy_the_client_was_built_with() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let matcher =
+            Matcher::builder().all(format!("http://us%40er:100%25%3Aoff@{address}")).build();
+        let client = HttpClient::routed(HttpRoute::System(Arc::new(matcher))).unwrap();
+        let link = PublicLink::parse("https://issuer.example/a.json").unwrap();
+        let asked = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(stream).lines();
+            let mut head = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap().filter(|line| !line.is_empty())
+            {
+                head.push(line.to_ascii_lowercase());
+            }
+            head
+        };
+        let limit = Duration::from_secs(5);
+        let (fetched, head) =
+            tokio::join!(client.fetch(&link, limit, 100), tokio::time::timeout(limit, asked));
+        fetched.unwrap_err();
+        let head = head.expect("the proxy is asked");
+        assert_eq!(head[0], "connect issuer.example:443 http/1.1");
+        let credentials =
+            Credentials { username: "us@er".to_owned(), password: "100%:off".to_owned() };
+        let expected = format!("proxy-authorization: {}", credentials.basic()).to_ascii_lowercase();
+        assert!(head.contains(&expected), "{head:?}");
     }
 
     #[test]
