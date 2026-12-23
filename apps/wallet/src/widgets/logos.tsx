@@ -44,7 +44,7 @@ import type {
     LogoRecord,
     WalletRecord,
 } from "@/ipc/bindings.gen.ts"
-import { assetChain, assetCoin, assetContract, customRecord } from "@/lib/chain.ts"
+import { assetChain, assetCoin, customRecord, customToken } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
 import { firstGrapheme } from "@/lib/format.ts"
 import { useAssetSymbol, useCustomRecord } from "@/store.ts"
@@ -136,12 +136,10 @@ function tokenColor(contract: string): string {
 }
 
 export function assetColors(asset: AssetId): AssetColors {
-    const coin = assetCoin(asset)
-    if (coin !== null) {
-        return COIN_BRANDS[coin]
-    }
-    const color = customRecord(asset)?.logo?.color ?? tokenColor(assetContract(asset) ?? "")
-    return { color }
+    const token = customToken(asset)
+    return token === null
+        ? COIN_BRANDS[assetCoin(asset)]
+        : { color: customRecord(asset)?.logo?.color ?? tokenColor(token.contract) }
 }
 
 interface BrandLogoProps {
@@ -218,21 +216,22 @@ interface AssetLogoProps {
 export function AssetLogo({ asset, shouldShowChain = false, className }: AssetLogoProps) {
     const symbol = useAssetSymbol(asset)
     const record = useCustomRecord(asset)
-    const coin = assetCoin(asset)
+    const token = customToken(asset)
     const chain = assetChain(asset)
-    const isOwnChain = coin !== null && COIN_BRANDS[coin] === CHAIN_BRANDS[chain]
-    const isBadged = shouldShowChain && !(asset.kind === "native" && isOwnChain)
+    const isOwnChain =
+        asset.kind === "native" && COIN_BRANDS[assetCoin(asset)] === CHAIN_BRANDS[chain]
+    const isBadged = shouldShowChain && !isOwnChain
     const logoClassName = isBadged ? "size-full" : className
     const logo =
-        coin === null ? (
+        token === null ? (
+            <BrandLogo brand={COIN_BRANDS[assetCoin(asset)]} className={logoClassName} />
+        ) : (
             <TokenAvatar
                 symbol={symbol}
-                contract={assetContract(asset) ?? ""}
+                contract={token.contract}
                 logo={record?.logo ?? null}
                 className={logoClassName}
             />
-        ) : (
-            <BrandLogo brand={COIN_BRANDS[coin]} className={logoClassName} />
         )
 
     return isBadged ? (

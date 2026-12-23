@@ -6,7 +6,9 @@ use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, Deadline, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome,
     WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, records},
+    test_util::{
+        FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances, records,
+    },
 };
 use jelly_tron::{
     Answered, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
@@ -18,7 +20,7 @@ use jelly_tron::{
 use tokio::time::sleep;
 
 use crate::common::{
-    Answer, FakeNode, HISTORY_SWEEP, Harness, TOKEN_HISTORY, TRX, USDT_ASSET, account, balances,
+    Answer, FakeNode, HISTORY_SWEEP, Harness, TOKEN_HISTORY, TRX, USDT_ASSET, account,
     balances_only, base, body_of, fixture, funded, history_page, key_material, pass, quiet_history,
     ready, request, sender, transfer_row, watched, watching_owner,
 };

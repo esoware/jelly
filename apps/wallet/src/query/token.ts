@@ -46,7 +46,7 @@ export const tokenQueries = {
         queryOptions({
             queryKey: ["token-inspection", chain, hit.contract] as const,
             queryFn: () => ipc.inspectToken(chain, hit.contract, hit.name, hit.symbol),
-            staleTime: 0,
+            initialData: hit.inspection ?? undefined,
             gcTime: 0,
             retry: false,
         }),

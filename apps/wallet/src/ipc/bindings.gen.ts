@@ -571,6 +571,8 @@ export type TokenHit = {
 	name: string | null,
 	symbol: string | null,
 	hasLogo: boolean,
+	/**  Set when the search already read the contract and the chain gave both labels. */
+	inspection: TokenInspection | null,
 };
 
 /**

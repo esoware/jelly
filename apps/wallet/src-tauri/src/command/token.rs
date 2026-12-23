@@ -23,12 +23,14 @@ pub(crate) struct TokenHit {
     name: Option<String>,
     symbol: Option<String>,
     has_logo: bool,
+    /// Set when the search already read the contract and the chain gave both labels.
+    inspection: Option<TokenInspection>,
 }
 
 impl From<FoundToken> for TokenHit {
     fn from(found: FoundToken) -> Self {
         let FoundToken { contract, name, symbol, has_logo } = found;
-        Self { contract, name: Some(name), symbol: Some(symbol), has_logo }
+        Self { contract, name: Some(name), symbol: Some(symbol), has_logo, inspection: None }
     }
 }
 
@@ -212,7 +214,10 @@ async fn search(
     let engine = services.engine()?;
     let inspection = engine.inspect_token(chain, &contract, IndexLabels::default());
     let (found, inspection) = tokio::join!(found, inspection);
-    let TokenInspection { name, symbol, .. } = inspection?;
+    let inspection = inspection?;
+    let TokenInspection { name, symbol, .. } = inspection.clone();
+    // Reading it again with the index's labels could only change a missing one.
+    let is_final = name.is_some() && symbol.is_some();
     let listed = found.unwrap_or_default().into_iter().find(|token| token.contract == contract);
     let has_logo = listed.as_ref().is_some_and(|token| token.has_logo);
     let (index_name, index_symbol) = listed.map(|token| (token.name, token.symbol)).unzip();
@@ -221,5 +226,6 @@ async fn search(
         name: name.or(index_name),
         symbol: symbol.or(index_symbol),
         has_logo,
+        inspection: is_final.then_some(inspection),
     }])
 }

@@ -13,7 +13,7 @@ use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, Deadline, EventSink, FeeSelection, ScriptKind, TxDetection, TxDirection,
     TxId, TxOutcome, TxRecord, WalletEvent, confirmations,
-    test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, records},
+    test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_electrum::{Method, test_util::Answer};
 use jelly_utxo::{
@@ -757,21 +757,10 @@ async fn a_balance_update_a_full_queue_dropped_is_sent_again_by_a_later_pass() {
             harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
         }
 
-        let balances: Vec<Amount> = sink
-            .inner
-            .drain()
-            .iter()
-            .filter_map(|event| match *event {
-                WalletEvent::BalanceChanged(ref update) if update.address_id == 7 => {
-                    Some(update.balance)
-                }
-                WalletEvent::BalanceChanged(_)
-                | WalletEvent::TxDetected(_)
-                | WalletEvent::TxUpdated(_)
-                | WalletEvent::TxConfirmed(_)
-                | WalletEvent::TxRetracted(_)
-                | WalletEvent::SyncProgress(_) => None,
-            })
+        let balances: Vec<Amount> = balances(&sink.inner.drain())
+            .into_iter()
+            .filter(|(address_id, _, _)| *address_id == 7)
+            .map(|(_, _, balance)| balance)
             .collect();
         assert!(
             balances.contains(&units(FUNDING_SAT)),

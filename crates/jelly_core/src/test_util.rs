@@ -71,6 +71,19 @@ pub fn records(events: &[WalletEvent]) -> Vec<TxRecord> {
         .collect()
 }
 
+pub fn balances(events: &[WalletEvent]) -> Vec<(i64, AssetId, Amount)> {
+    events
+        .iter()
+        .filter_map(|event| {
+            if let WalletEvent::BalanceChanged(update) = event {
+                Some((update.address_id, update.asset, update.balance))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct FakeClock {
     unix_millis: AtomicU64,

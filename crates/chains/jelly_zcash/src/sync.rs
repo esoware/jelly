@@ -29,7 +29,7 @@ struct Pass<'a> {
     client: &'a ZcashClient,
     states: &'a States,
     tip: &'a Tip,
-    own: &'a [&'a str],
+    own: &'a BTreeSet<String>,
     /// Asked once per address the user added, whichever histories were read without it.
     unused: BTreeMap<&'a str, bool>,
     fetched_previous_outputs: &'a mut BTreeMap<OutPoint, TxOut<Zatoshis>>,
@@ -51,7 +51,7 @@ pub(crate) async fn run(
     let tip = client.tip().await?;
     let tip_height = u64::from(tip.height);
     let progress = ChainSyncProgress::at_tip(CHAIN, tip_height, false);
-    let own: Vec<&str> = watched.iter().map(|entry| entry.address.as_str()).collect();
+    let own: BTreeSet<String> = watched.iter().map(|entry| entry.address.clone()).collect();
     let mut pass = Pass {
         client,
         states,
@@ -79,7 +79,6 @@ impl Pass<'_> {
     async fn sync_address(&mut self, entry: &Watched) -> Result<bool, ZcashError> {
         let tip = self.tip;
         let previous = self.states.cursor(entry.address_id).await?;
-        let own: BTreeSet<String> = self.own.iter().map(|&address| address.to_owned()).collect();
         let can_reuse = previous.tip_height > 0
             && previous.tip_height <= tip.height
             && self.is_read_for_own(&previous.own).await?
@@ -163,8 +162,14 @@ impl Pass<'_> {
             records.retain(|txid, _| current.contains(txid.as_str()));
             unverified.clear();
         }
-        let cursor =
-            Cursor::new(tip.height, tip.hash.clone(), records, unverified, is_complete, own);
+        let cursor = Cursor::new(
+            tip.height,
+            tip.hash.clone(),
+            records,
+            unverified,
+            is_complete,
+            self.own.clone(),
+        );
         self.commit(entry, &cursor, &previous).await?;
         Ok(is_complete)
     }
@@ -172,12 +177,12 @@ impl Pass<'_> {
     /// Whether records read for `read_for` say what they would for the wallet's addresses now. One
     /// added since changes none while no transaction names it.
     async fn is_read_for_own(&mut self, read_for: &BTreeSet<String>) -> Result<bool, ZcashError> {
-        let has_lost_one = read_for.iter().any(|address| !self.own.contains(&address.as_str()));
-        if has_lost_one || read_for.is_empty() {
+        if read_for.is_empty() || !read_for.is_subset(self.own) {
             return Ok(false);
         }
-        for &address in self.own.iter().filter(|address| !read_for.contains(**address)) {
-            let is_unused = if let Some(&known) = self.unused.get(address) {
+        let own = self.own;
+        for address in own.iter().filter(|address| !read_for.contains(*address)) {
+            let is_unused = if let Some(&known) = self.unused.get(address.as_str()) {
                 known
             } else {
                 let answer = self.client.is_unused(address).await?;

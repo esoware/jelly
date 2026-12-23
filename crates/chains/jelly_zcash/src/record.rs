@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord};
 use serde::{Deserialize, Serialize};
@@ -84,11 +84,11 @@ impl Record {
 pub(crate) fn summarize(
     info: &TxInfo,
     address: &str,
-    own: &[&str],
+    own: &BTreeSet<String>,
     previous_outputs: &BTreeMap<OutPoint, TxOut<Zatoshis>>,
 ) -> Result<Record, ZcashError> {
     let owner_of = |output: &TxOut<Zatoshis>| {
-        own.iter().copied().find(|candidate| {
+        own.iter().map(String::as_str).find(|candidate| {
             output.script_pubkey() == &script(candidate) || is_pay_to_pubkey(output, candidate)
         })
     };
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn the_records_of_a_pooled_payment_add_up_to_the_payment() {
         let (first, second, theirs) = (key_address(7), key_address(8), key_address(9));
-        let own = [first.as_str(), second.as_str()];
+        let own = BTreeSet::from([first.clone(), second.clone()]);
         let (info, previous) = pooled(
             &[(&first, 70_000), (&second, 70_000)],
             vec![output(&theirs, 120_000), output(&first, 10_000)],
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn change_to_another_of_the_wallets_addresses_is_its_income() {
         let (change, spender, theirs) = (key_address(7), key_address(8), key_address(9));
-        let own = [change.as_str(), spender.as_str()];
+        let own = BTreeSet::from([change.clone(), spender.clone()]);
         let (info, previous) =
             pooled(&[(&spender, 140_000)], vec![output(&change, 10_000), output(&theirs, 120_000)]);
         let sent = summarize(&info, &spender, &own, &previous).unwrap();

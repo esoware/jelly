@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, EndpointHealth, EndpointOverride,
     FailureKind, SecretText, Transport,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances},
 };
 use jelly_net::{
     Connect, Endpoint, EndpointRegistry, HttpClient, HttpEndpoint, Identity, IdentityCheck as _,
@@ -17,7 +17,7 @@ use jelly_net::{
 use jelly_tron::{PooledNode, TronAdapter, TronIdentity, test_util::OWNER};
 use tokio::time::timeout;
 
-use crate::common::{TRX, balances, fixture, watched};
+use crate::common::{TRX, fixture, watched};
 
 const TRONGRID: &str = "https://api.trongrid.io";
 const TOKENPOCKET: &str = "https://trx.mytokenpocket.vip";

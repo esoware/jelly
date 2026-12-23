@@ -28,8 +28,6 @@ const SENDS_VERSION: u8 = 1;
 struct AddressState {
     streams: StreamCursors,
     pending: Vec<Tracked>,
-    /// The stored cursors cover other tokens.
-    has_new_cover: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -202,6 +200,7 @@ impl States {
             .await
             .map_err(TronError::Cursor)?;
         let mut loaded = BTreeMap::new();
+        let mut covered_ids = Vec::new();
         for &address_id in address_ids {
             let scope = CursorScope::Address(address_id);
             let mut state = AddressState::default();
@@ -216,7 +215,9 @@ impl States {
                     );
                 }
             }
-            state.has_new_cover = state.streams.cover(&self.custom_tokens);
+            if state.streams.cover(&self.custom_tokens) {
+                covered_ids.push(address_id);
+            }
             if let Some(row) = sends.iter().find(|row| row.scope == scope) {
                 if let Some(pending) = row.payload.with_bytes(SendsWire::decode).filter(|entries| {
                     entries.iter().all(|entry| entry.address_id == address_id && entry.is_sent)
@@ -229,18 +230,20 @@ impl States {
             }
             loaded.insert(address_id, state);
         }
-        let mut addresses = self.addresses.lock();
-        for (address_id, state) in loaded {
-            match addresses.entry(address_id) {
-                Entry::Occupied(mut held) => {
-                    let held = held.get_mut();
-                    held.streams = state.streams;
-                    held.has_new_cover = state.has_new_cover;
-                }
-                Entry::Vacant(slot) => {
-                    slot.insert(state);
+        {
+            let mut addresses = self.addresses.lock();
+            for (address_id, state) in loaded {
+                match addresses.entry(address_id) {
+                    Entry::Occupied(mut held) => held.get_mut().streams = state.streams,
+                    Entry::Vacant(slot) => {
+                        slot.insert(state);
+                    }
                 }
             }
+        }
+        // Before any row goes out, so a pass cut short still says which tokens it read with.
+        for address_id in covered_ids {
+            self.persist_scan(address_id).await?;
         }
         Ok(())
     }
@@ -321,14 +324,6 @@ impl States {
 
     pub(crate) fn retain(&self, address_ids: &[i64]) {
         self.addresses.lock().retain(|id, _| address_ids.contains(id));
-    }
-
-    /// Call before any row of the address goes out, so a pass cut short still says which tokens it
-    /// read with.
-    pub(crate) async fn persist_cover(&self, address_id: i64) -> Result<(), TronError> {
-        let has_new_cover =
-            self.addresses.lock().get(&address_id).is_some_and(|state| state.has_new_cover);
-        if has_new_cover { self.persist_scan(address_id).await } else { Ok(()) }
     }
 
     /// Durable once the transaction carrying this pass's rows commits, not when this returns.
@@ -598,7 +593,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_change_of_tokens_is_recorded_before_the_walk_and_only_once() {
+    async fn a_change_of_tokens_is_recorded_by_the_load_and_only_once() {
         let store = Arc::new(MemoryCursorStore::new());
         let added = CustomToken::new(CHAIN, "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz", 18).unwrap();
         for (custom, advances) in
@@ -607,7 +602,6 @@ mod tests {
             let states =
                 States::new(Arc::<MemoryCursorStore>::clone(&store), &TokenTable::new(custom));
             states.load(&[7]).await.unwrap();
-            states.persist_cover(7).await.unwrap();
             assert_eq!(store.advance_count(), advances, "{custom:?}");
         }
     }

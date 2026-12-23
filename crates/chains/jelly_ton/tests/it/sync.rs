@@ -3,7 +3,7 @@ use std::time::Duration;
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, ScanStream, ScriptKind, TokenId, TxDirection, TxRecord, WalletEvent,
-    test_util::{FakeEventSink, assert_refused},
+    test_util::{FakeEventSink, assert_refused, balances},
 };
 use jelly_ton::Method;
 use serde_json::{Value, json};
@@ -15,18 +15,19 @@ use super::common::{
 };
 
 fn usdt_balances(events: &FakeEventSink) -> Vec<u128> {
-    events
-        .drain()
+    balances(&events.drain())
         .into_iter()
-        .filter_map(|event| {
-            if let WalletEvent::BalanceChanged(balance) = event
-                && balance.asset == AssetId::Token(TokenId::UsdtJetton.into())
-            {
-                Some(balance.balance.base_units())
-            } else {
-                None
-            }
-        })
+        .filter(|(_, asset, _)| *asset == AssetId::Token(TokenId::UsdtJetton.into()))
+        .map(|(_, _, balance)| balance.base_units())
+        .collect()
+}
+
+/// The addresses a pass reached, in order.
+fn gram_address_ids(events: &FakeEventSink) -> Vec<i64> {
+    balances(&events.drain())
+        .into_iter()
+        .filter(|(_, asset, _)| *asset == AssetId::Native(ChainId::Ton))
+        .map(|(address_id, _, _)| address_id)
         .collect()
 }
 
@@ -93,20 +94,7 @@ async fn a_failed_jetton_lookup_holds_back_only_the_history_of_its_address() {
         adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
 
     assert!(!progress.is_history_complete);
-    let gram_balances: Vec<i64> = events
-        .drain()
-        .into_iter()
-        .filter_map(|event| {
-            if let WalletEvent::BalanceChanged(balance) = event
-                && balance.asset == AssetId::Native(ChainId::Ton)
-            {
-                Some(balance.address_id)
-            } else {
-                None
-            }
-        })
-        .collect();
-    assert_eq!(gram_balances, [1, 2], "a later address still syncs");
+    assert_eq!(gram_address_ids(&events), [1, 2], "a later address still syncs");
     assert_eq!(node.count(Method::GetTransactions), 0, "no wallet walk without every jetton");
 
     node.state.lock().jettons.insert(1, xaut);
@@ -125,20 +113,7 @@ async fn each_pass_starts_one_address_further_on() {
     for order in [[1, 2], [2, 1], [1, 2]] {
         let events = FakeEventSink::new();
         adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
-        let reached: Vec<i64> = events
-            .drain()
-            .into_iter()
-            .filter_map(|event| {
-                if let WalletEvent::BalanceChanged(update) = event
-                    && update.asset == AssetId::Native(ChainId::Ton)
-                {
-                    Some(update.address_id)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert_eq!(reached, order);
+        assert_eq!(gram_address_ids(&events), order);
     }
 }
 

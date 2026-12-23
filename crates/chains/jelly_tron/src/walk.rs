@@ -24,15 +24,6 @@ pub(crate) async fn run(
     gate: &mut Gate,
     has_own_send: bool,
 ) {
-    if let Err(error) = inputs.states.persist_cover(entry.address_id).await {
-        tracing::warn!(
-            target: TARGET,
-            address_id = entry.address_id,
-            %error,
-            "the tokens this address is read with could not be recorded this pass"
-        );
-        return;
-    }
     let mut walk = AddressWalk {
         inputs: *inputs,
         entry,

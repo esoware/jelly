@@ -3,7 +3,7 @@ use std::sync::Arc;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, TokenFacts,
     TokenReader as _, TxDirection,
-    test_util::{FakeEventSink, MemoryCursorStore, records},
+    test_util::{FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_tron::{
     Route, TronConfig,
@@ -11,8 +11,8 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, Harness, balances, balances_only, detail, funded, history_page, key_material,
-    pass, quiet_history, request, returned, watched, word,
+    Answer, FakeNode, Harness, balances_only, detail, funded, history_page, key_material, pass,
+    quiet_history, request, returned, watched, word,
 };
 
 const USDD: &str = "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz";

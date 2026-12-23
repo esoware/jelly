@@ -74,6 +74,13 @@ export function LabelFields({
         reader.readAsDataURL(file)
     }
 
+    function drawLink(text: string): void {
+        const value = text.trim()
+        if (value !== "") {
+            draw.mutate({ kind: "link", value })
+        }
+    }
+
     return (
         <>
             <div className="flex items-end gap-3">
@@ -181,7 +188,7 @@ export function LabelFields({
                                     isLoading={draw.isPending}
                                     disabled={link.trim() === ""}
                                     onClick={() => {
-                                        draw.mutate({ kind: "link", value: link.trim() })
+                                        drawLink(link)
                                     }}
                                 >
                                     Use
@@ -200,12 +207,9 @@ export function LabelFields({
                             setLink(e.target.value)
                         }}
                         onKeyDown={(e) => {
-                            if (e.key !== "Enter") {
-                                return
-                            }
-                            e.preventDefault()
-                            if (link.trim() !== "") {
-                                draw.mutate({ kind: "link", value: link.trim() })
+                            if (e.key === "Enter") {
+                                e.preventDefault()
+                                drawLink(link)
                             }
                         }}
                     />

@@ -4,7 +4,7 @@ use bitcoin::{ScriptBuf, Transaction};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, FeeLevel, FeeRate, FeeSelection, ScriptKind,
     TxDirection, TxWarningKind, WalletEvent,
-    test_util::{MemoryCursorStore, TxRequestBuilder, records},
+    test_util::{MemoryCursorStore, TxRequestBuilder, balances, records},
 };
 use jelly_electrum::Method;
 use jelly_utxo::{
@@ -32,18 +32,8 @@ fn with_tokens(script: &ScriptBuf) -> ScriptBuf {
     ScriptBuf::from(bytes)
 }
 
-fn balances(events: &[WalletEvent]) -> Vec<Amount> {
-    events
-        .iter()
-        .filter_map(|event| match *event {
-            WalletEvent::BalanceChanged(ref update) => Some(update.balance),
-            WalletEvent::TxDetected(_)
-            | WalletEvent::TxUpdated(_)
-            | WalletEvent::TxConfirmed(_)
-            | WalletEvent::TxRetracted(_)
-            | WalletEvent::SyncProgress(_) => None,
-        })
-        .collect()
+fn amounts(events: &[WalletEvent]) -> Vec<Amount> {
+    balances(events).into_iter().map(|(_, _, balance)| balance).collect()
 }
 
 struct Holding {
@@ -82,7 +72,7 @@ async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent
         holding(Arc::new(MemoryCursorStore::new())).await;
     harness.sync().await.unwrap();
     let emitted = harness.drain();
-    assert_eq!(balances(&emitted), [units(FUNDING_SAT + TOKEN_DUST_SAT)]);
+    assert_eq!(amounts(&emitted), [units(FUNDING_SAT + TOKEN_DUST_SAT)]);
     let record = records(&emitted).into_iter().next().expect("the payment is recorded");
     assert_eq!(record.txid.value(), payment.compute_txid().to_string());
     assert_eq!(record.direction, TxDirection::Incoming);
@@ -161,7 +151,7 @@ async fn a_token_prefix_means_nothing_on_a_chain_without_tokens() {
         .serve(&harness);
     harness.watch(&[watched(&BITCOIN, 7, ours.address())]).await.unwrap();
     harness.sync().await.unwrap();
-    assert_eq!(balances(&harness.drain()), [units(FUNDING_SAT)]);
+    assert_eq!(amounts(&harness.drain()), [units(FUNDING_SAT)]);
 }
 
 /// A well-formed message writes `quantity` in eight bytes.
@@ -216,7 +206,7 @@ async fn a_coin_an_slp_message_names_counts_toward_the_balance_and_is_never_spen
     let holding = slp_holding(&BITCOIN_CASH, slp_send(&100u64.to_be_bytes())).await;
     holding.harness.sync().await.unwrap();
     let emitted = holding.harness.drain();
-    assert_eq!(balances(&emitted), [units(FUNDING_SAT + TOKEN_DUST_SAT)]);
+    assert_eq!(amounts(&emitted), [units(FUNDING_SAT + TOKEN_DUST_SAT)]);
     let record = records(&emitted).into_iter().next().expect("the payment is recorded");
     assert_eq!(record.txid.value(), holding.payment.compute_txid().to_string());
     assert_eq!(

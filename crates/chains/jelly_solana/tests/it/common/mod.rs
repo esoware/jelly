@@ -11,7 +11,7 @@ use jelly_core::{
     TxRecord, TxRequest, TxWarning, TxWarningKind, WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-        endpoint, key_material,
+        balances, endpoint, key_material,
     },
 };
 use jelly_net::NetError;
@@ -553,19 +553,7 @@ impl Harness {
     }
 
     pub(crate) fn balances(&self) -> Vec<(i64, AssetId, Amount)> {
-        self.drain()
-            .into_iter()
-            .filter_map(|event| match event {
-                WalletEvent::BalanceChanged(update) => {
-                    Some((update.address_id, update.asset, update.balance))
-                }
-                WalletEvent::TxDetected(_)
-                | WalletEvent::TxUpdated(_)
-                | WalletEvent::TxConfirmed(_)
-                | WalletEvent::TxRetracted(_)
-                | WalletEvent::SyncProgress(_) => None,
-            })
-            .collect()
+        balances(&self.drain())
     }
 }
 

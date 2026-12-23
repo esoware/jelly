@@ -54,7 +54,8 @@ pub struct TxRecord {
     /// still unknown. Never persisted.
     pub is_whole: bool,
     /// Read from what a token call asked for, which the transfers it logged can differ from. A
-    /// stored row keeps its amount, direction, and counterparty. Never persisted.
+    /// stored row keeps its amount, direction, and counterparty unless the call reverted. Never
+    /// persisted.
     pub is_from_call: bool,
     /// Native-asset deposit for a token account the transfer opened. Held there, not spent.
     pub rent: Option<Amount>,

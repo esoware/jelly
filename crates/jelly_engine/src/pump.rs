@@ -244,9 +244,7 @@ impl Flush {
                     let mut retractions = Vec::new();
                     for Correction { preceding, fix } in corrections {
                         let rows = SyncBatch { txs: preceding, ..SyncBatch::default() };
-                        if !rows.is_empty() {
-                            writes.extend(writer.apply_sync_batch(&rows)?);
-                        }
+                        writes.extend(writer.apply_sync_batch(&rows)?);
                         match fix {
                             Fix::DroppedInclusion(txid) => writer.clear_tx_inclusion(&txid)?,
                             Fix::Retraction(retraction) => {

@@ -3,12 +3,12 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
-    AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CustomToken, ScriptKind,
-    TokenFacts, TokenId, TokenReader as _, TxDirection, TxRecord, WalletEvent,
-    test_util::{FakeEventSink, assert_refused, records},
+    AssetId, ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, CustomToken,
+    ScriptKind, TokenFacts, TokenId, TokenReader as _, TxDirection, TxRecord, WalletEvent,
+    test_util::{FakeEventSink, assert_refused, balances, records},
 };
 use jelly_net::PublicLink;
-use jelly_ton::ENTRY;
+use jelly_ton::{ENTRY, TonAdapter};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tonlib_core::TonHash;
@@ -167,18 +167,12 @@ async fn an_added_jetton_that_answers_nonsense_stops_only_its_own_reads() {
         node.state.lock().jettons.push(hostile);
         let adapter = node.adapter_carrying(&[custom()], watched()).await;
         for _ in 0..2 {
-            let events = FakeEventSink::new();
-            let deadline = node.clock.deadline_in(Duration::from_secs(60));
-            let progress = adapter.sync(deadline, &events).await.unwrap();
+            let (progress, events) = pass(&node, &adapter).await;
             assert!(progress.is_history_complete, "has wallets: {has_wallets}");
-            let mut balances = 0;
-            for event in events.drain() {
-                if let WalletEvent::BalanceChanged(update) = event {
-                    assert_ne!(update.asset, AssetId::Token(custom().into()));
-                    balances += 1;
-                }
-            }
-            assert_eq!(balances, 4, "Gram and the listed jettons");
+            let balances = balances(&events);
+            let added = AssetId::Token(custom().into());
+            assert!(balances.iter().all(|(_, asset, _)| *asset != added));
+            assert_eq!(balances.len(), 4, "Gram and the listed jettons");
         }
     }
 }
@@ -196,8 +190,7 @@ async fn an_added_jetton_a_node_cannot_read_stops_only_its_own_reads() {
         }
         let adapter = node.adapter_carrying(&[custom()], watched()).await;
         for _ in 0..2 {
-            let deadline = node.clock.deadline_in(Duration::from_secs(60));
-            let progress = adapter.sync(deadline, &FakeEventSink::new()).await.unwrap();
+            let (progress, _) = pass(&node, &adapter).await;
             assert!(progress.is_history_complete, "found: {is_found}");
         }
     }
@@ -220,6 +213,21 @@ fn a_jetton_master_has_one_spelling() {
 
 fn custom() -> CustomToken {
     CustomToken::new(ChainId::Ton, NOT, 9).expect("a spelled master")
+}
+
+async fn pass(node: &Node, adapter: &TonAdapter) -> (ChainSyncProgress, Vec<WalletEvent>) {
+    let events = FakeEventSink::new();
+    let deadline = node.clock.deadline_in(Duration::from_secs(60));
+    let progress = adapter.sync(deadline, &events).await.expect("the pass completes");
+    (progress, events.drain())
+}
+
+fn sent_units(records: &[TxRecord], asset: AssetId) -> Vec<u128> {
+    records
+        .iter()
+        .filter(|record| record.asset == asset && record.direction == TxDirection::Outgoing)
+        .map(|record| record.amount.base_units())
+        .collect()
 }
 
 fn retracted_txids(events: &[WalletEvent]) -> BTreeSet<String> {
@@ -260,10 +268,8 @@ async fn adding_a_jetton_leaves_the_receipts_of_others_alone() {
     for tokens in [&[][..], &[other]] {
         replay_usdt(&node, custom());
         let adapter = node.adapter_carrying(tokens, watched.clone()).await;
-        let events = FakeEventSink::new();
-        let deadline = node.clock.deadline_in(Duration::from_secs(60));
-        assert!(adapter.sync(deadline, &events).await.unwrap().is_history_complete);
-        let events = events.drain();
+        let (progress, events) = pass(&node, &adapter).await;
+        assert!(progress.is_history_complete);
         assert_eq!(retracted_txids(&events), BTreeSet::new(), "an excess no send claims stays");
         receipts.push(gram_txids(&records(&events)));
     }
@@ -285,22 +291,15 @@ async fn adding_a_jetton_rereads_its_transfers_and_removing_it_the_gram_they_car
             replay_usdt(&node, custom());
         }
         let adapter = node.adapter_carrying(tokens, watched.clone()).await;
-        let events = FakeEventSink::new();
-        let deadline = node.clock.deadline_in(Duration::from_secs(60));
-        assert!(adapter.sync(deadline, &events).await.unwrap().is_history_complete);
-        passes.push(events.drain());
+        let (progress, events) = pass(&node, &adapter).await;
+        assert!(progress.is_history_complete);
+        passes.push(events);
     }
     let retracted = retracted_txids(&passes[1]);
     let [before, after, settled, removed] =
         passes.iter().map(|events| records(events)).collect::<Vec<_>>().try_into().unwrap();
-    let asset = AssetId::Token(custom().into());
     assert!(before.iter().all(|record| record.asset == AssetId::Native(ChainId::Ton)));
-    let sent: Vec<u128> = after
-        .iter()
-        .filter(|record| record.asset == asset && record.direction == TxDirection::Outgoing)
-        .map(|record| record.amount.base_units())
-        .collect();
-    assert_eq!(sent, [110_000, 120_000]);
+    assert_eq!(sent_units(&after, AssetId::Token(custom().into())), [110_000, 120_000]);
     let kept = gram_txids(&after);
     let carried: BTreeSet<String> = gram_txids(&before).difference(&kept).cloned().collect();
     assert_eq!(carried.len(), 5, "two sends, the excess of each, and a notification");
@@ -353,21 +352,16 @@ async fn an_added_jetton_never_takes_over_the_history_of_the_wallet_it_names() {
     }
     replay_usdt(&node, TokenId::UsdtJetton);
     let adapter = node.adapter_carrying(&[custom()], watched).await;
-    let events = FakeEventSink::new();
-    let deadline = node.clock.deadline_in(Duration::from_secs(60));
-    assert!(!adapter.sync(deadline, &events).await.unwrap().is_history_complete);
+    let (progress, mut events) = pass(&node, &adapter).await;
+    assert!(!progress.is_history_complete);
     node.state.lock().jetton(TokenId::UsdtJetton).has_wallets = true;
-    let deadline = node.clock.deadline_in(Duration::from_secs(60));
-    assert!(adapter.sync(deadline, &events).await.unwrap().is_history_complete);
+    let (progress, later) = pass(&node, &adapter).await;
+    assert!(progress.is_history_complete);
+    events.extend(later);
 
-    let read = records(&events.drain());
+    let read = records(&events);
     assert!(read.iter().all(|record| record.asset != hostile), "{read:?}");
-    let sent: Vec<u128> = read
-        .iter()
-        .filter(|record| record.asset == usdt && record.direction == TxDirection::Outgoing)
-        .map(|record| record.amount.base_units())
-        .collect();
-    assert_eq!(sent, [110_000, 120_000]);
+    assert_eq!(sent_units(&read, usdt), [110_000, 120_000]);
 }
 
 #[tokio::test]
@@ -392,21 +386,12 @@ async fn an_added_jettons_transfers_are_read_once_its_wallet_is_deployed_and_nam
         let adapter = node.adapter_carrying(&[custom()], watched).await;
         let mut passes = Vec::new();
         for _ in 0..3 {
-            let events = FakeEventSink::new();
-            let deadline = node.clock.deadline_in(Duration::from_secs(60));
-            adapter.sync(deadline, &events).await.unwrap();
-            passes.push(events.drain());
+            passes.push(pass(&node, &adapter).await.1);
             replay_usdt(&node, owner);
         }
         let [undeployed, _, settled] = passes.try_into().unwrap();
         assert_eq!(gram_txids(&records(&undeployed)).len(), 6, "every transaction is read as Gram");
-        let carried: Vec<u128> = records(&settled)
-            .iter()
-            .filter(|record| record.asset == AssetId::Token(custom().into()))
-            .filter(|record| record.direction == TxDirection::Outgoing)
-            .map(|record| record.amount.base_units())
-            .collect();
-        assert_eq!(carried, sent);
+        assert_eq!(sent_units(&records(&settled), AssetId::Token(custom().into())), sent);
         assert_eq!(retracted_txids(&settled).is_empty(), sent.is_empty());
     }
 }
@@ -511,9 +496,7 @@ async fn gram_sent_beside_a_jetton_survives_being_read_again() {
     let usdt = AssetId::Token(TokenId::UsdtJetton.into());
     // The pending payment makes the second pass reach back over the batch.
     for assets in [vec![AssetId::Native(ChainId::Ton), usdt], vec![usdt]] {
-        let events = FakeEventSink::new();
-        adapter.sync(node.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
-        let events = events.drain();
+        let (_, events) = pass(&node, &adapter).await;
         let recorded: Vec<AssetId> = records(&events).iter().map(|record| record.asset).collect();
         assert_eq!(recorded, assets);
         assert_eq!(retracted_txids(&events), BTreeSet::new());
@@ -535,9 +518,9 @@ async fn an_added_jetton_is_sent_with_its_contract_in_the_review() {
     adapter.broadcast(&signed).await.unwrap();
 
     let restarted = node.adapter().await;
-    let events = FakeEventSink::new();
     let deadline = node.clock.deadline_in(Duration::from_secs(60));
-    restarted.sync(deadline, &events).await.expect("a removed token's send is still followed");
+    let followed = restarted.sync(deadline, &FakeEventSink::new()).await;
+    followed.expect("a removed token's send is still followed");
 
     let error = Node::new()
         .adapter()

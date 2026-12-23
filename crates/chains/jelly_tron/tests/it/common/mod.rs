@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, ChainSyncProgress, Clock as _, CustomToken,
     Deadline, FailureKind, KeyKind, KeyMaterial, Token, TokenId, TxDetail, TxPreview, TxRequest,
-    TxWarningKind, UnsignedTx, WalletEvent, WatchedAddress,
+    TxWarningKind, UnsignedTx, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
         endpoint, key_material_of,
@@ -475,22 +475,6 @@ pub(crate) fn transfer_row(
             "raw_data":{{"contract":[{{"type":"TransferContract","parameter":{{"value":{{
               "amount":{sun},"owner_address":"{from_hex}","to_address":"{to_hex}"}}}}}}]}}}}"#
     )
-}
-
-pub(crate) fn balances(events: &[WalletEvent]) -> Vec<(i64, AssetId, Amount)> {
-    events
-        .iter()
-        .filter_map(|event| match *event {
-            WalletEvent::BalanceChanged(ref update) => {
-                Some((update.address_id, update.asset, update.balance))
-            }
-            WalletEvent::TxDetected(_)
-            | WalletEvent::TxUpdated(_)
-            | WalletEvent::TxConfirmed(_)
-            | WalletEvent::TxRetracted(_)
-            | WalletEvent::SyncProgress(_) => None,
-        })
-        .collect()
 }
 
 pub(crate) fn detail<'a>(rows: &'a [TxDetail], label: &str) -> Option<&'a str> {

@@ -117,10 +117,6 @@ impl History {
     pub(crate) fn is_same_snapshot(&self, other: &Self) -> bool {
         self.snapshot == other.snapshot
     }
-
-    const fn is_unused(&self) -> bool {
-        self.snapshot.txs == 0 && self.snapshot.unconfirmed_txs == 0 && self.txids.is_empty()
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -417,7 +413,8 @@ impl ZcashClient {
     }
 
     pub(crate) async fn is_unused(&self, address: &str) -> Result<bool, ZcashError> {
-        Ok(self.history_page(address, 1).await?.is_unused())
+        let History { snapshot, txids, .. } = self.history_page(address, 1).await?;
+        Ok(snapshot.txs == 0 && snapshot.unconfirmed_txs == 0 && txids.is_empty())
     }
 
     pub(crate) async fn history(&self, address: &str) -> Result<History, ZcashError> {

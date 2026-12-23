@@ -176,27 +176,18 @@ impl NativeRow {
         tokens: &TokenTable,
     ) -> Option<TxRecordBuilder> {
         let (token, recipient, amount) = self.token_transfer(tokens)?;
-        let (direction, counterparty) =
-            direction(watched, self.sender().as_deref(), Some(recipient.as_str()))?;
+        let sender = self.sender();
+        let is_sender = sender.as_deref() == Some(watched);
         let outcome = self.outcome();
-        let moved = if outcome == TxOutcome::Failed { 0 } else { amount };
-        let mut record = TxRecord::builder(
-            AssetId::Token(token),
-            address_id,
-            TxId::new(CHAIN, &self.txid),
-            direction,
-            Amount::from_base_units(moved),
-        )
-        .outcome(outcome);
-        if let Some(other) = counterparty {
-            record = record.counterparty(other);
-        }
-        // A reverted call logs no transfer, so nothing else says it moved nothing.
-        if outcome != TxOutcome::Failed {
-            record = record.read_from_call();
-        }
+        let units = if outcome == TxOutcome::Failed { 0 } else { amount };
+        let mut moved = Moved::default();
+        moved.add(watched, sender, Some(recipient), units)?;
+        let mut record = moved
+            .record(AssetId::Token(token), address_id, &self.txid, watched)?
+            .outcome(outcome)
+            .read_from_call();
         // Only the sender pays the fee the row reports.
-        if direction != TxDirection::Incoming {
+        if is_sender {
             record = record.fee(Amount::from_base_units(self.fee_sun()));
         }
         Some(record)
@@ -592,19 +583,6 @@ fn canonical(value: &str) -> Option<String> {
     address::Body::parse("history row", value).ok().map(|body| body.to_string())
 }
 
-fn direction(
-    watched: &str,
-    from: Option<&str>,
-    to: Option<&str>,
-) -> Option<(TxDirection, Option<String>)> {
-    match (from == Some(watched), to == Some(watched)) {
-        (true, true) => Some((TxDirection::SelfTransfer, to.map(ToOwned::to_owned))),
-        (true, false) => Some((TxDirection::Outgoing, to.map(ToOwned::to_owned))),
-        (false, true) => Some((TxDirection::Incoming, from.map(ToOwned::to_owned))),
-        (false, false) => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use jelly_core::{TokenId, TxDetection};
@@ -762,7 +740,6 @@ mod tests {
             placed(&token_call("a9059cbb", "", "REVERT"), 4, TRX_OWNER, 100).expect("a record");
         assert_eq!(reverted.outcome, TxOutcome::Failed);
         assert_eq!(reverted.amount, Amount::ZERO, "a reverted send moved nothing");
-        assert!(!reverted.is_from_call, "no transfer says so");
         assert_eq!(reverted.fee, Some(Amount::from_base_units(13_026_600)));
 
         let received = placed(&token_call("a9059cbb", "", "SUCCESS"), 9, TRX_RECIPIENT, 100)

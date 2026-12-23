@@ -46,15 +46,17 @@ impl Tracked {
     }
 
     pub(crate) fn landed_record(&self, landed: &Landed, tip_height: u64) -> TxRecord {
-        let outcome =
-            if landed.result.is_success() { TxOutcome::Success } else { TxOutcome::Failed };
-        let moved = if landed.result.is_success() { self.amount } else { Amount::ZERO };
+        let (outcome, moved) = if landed.result.is_success() {
+            (TxOutcome::Success, self.amount)
+        } else {
+            (TxOutcome::Failed, Amount::ZERO)
+        };
         let mut record = self.record(moved, outcome, Amount::from(landed.fee_sun)).confirmed_at(
             landed.height,
             landed.timestamp_millis.map(millis_to_secs),
             tip_height,
         );
-        if landed.result.is_success() && matches!(self.asset, AssetId::Token(_)) {
+        if matches!(self.asset, AssetId::Token(_)) {
             record = record.read_from_call();
         }
         record.build()
@@ -178,18 +180,17 @@ mod tests {
     }
 
     #[test]
-    fn a_landed_token_send_yields_to_the_transfers_it_logged_unless_it_failed() {
-        let landed = |result| Landed { height: 9, timestamp_millis: None, fee_sun: 0, result };
+    fn only_a_landed_token_send_is_marked_as_read_from_its_call() {
+        let landed = Landed {
+            height: 9,
+            timestamp_millis: None,
+            fee_sun: 0,
+            result: ContractResult::Success,
+        };
         let token =
             Tracked { asset: AssetId::Token(TokenId::UsdtTrc20.into()), ..tracked("aa", 7) };
-        for (entry, result, expected) in [
-            (&token, ContractResult::Success, true),
-            (&token, ContractResult::OutOfEnergy, false),
-            (&tracked("aa", 7), ContractResult::Success, false),
-        ] {
-            let record = entry.landed_record(&landed(result), 9);
-            assert_eq!(record.is_from_call, expected, "{result:?} {:?}", entry.asset);
-        }
+        assert!(token.landed_record(&landed, 9).is_from_call);
+        assert!(!tracked("aa", 7).landed_record(&landed, 9).is_from_call);
     }
 
     #[test]

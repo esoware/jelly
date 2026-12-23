@@ -103,6 +103,22 @@ fn served(token_rows: &str) -> Harness {
     Harness::new(Setup::with_history(history))
 }
 
+async fn assert_each_adapter_read_everything_once(harness: &Harness) {
+    harness.clock.advance(Duration::from_secs(600));
+    harness.sync().await.expect("the pass completes");
+    let floor = ETHEREUM.backfill_floor;
+    let starts: Vec<u64> = harness
+        .history
+        .as_ref()
+        .expect("a history service")
+        .reads()
+        .iter()
+        .map(|(_, start)| *start)
+        .collect();
+    assert_eq!(starts[..4], [floor; 4], "both adapters read the whole history");
+    assert!(starts[4..].iter().all(|start| *start > floor), "and only once: {starts:?}");
+}
+
 #[tokio::test]
 async fn adding_a_token_reads_the_transfers_an_earlier_pass_passed_over() {
     let harness = served(&transfer_rows());
@@ -124,13 +140,7 @@ async fn adding_a_token_reads_the_transfers_an_earlier_pass_passed_over() {
     assert!(events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(update)
         if update.asset == asset && update.balance.base_units() == 7_000)));
 
-    harness.clock.advance(Duration::from_secs(600));
-    harness.sync().await.unwrap();
-    let floor = ETHEREUM.backfill_floor;
-    let starts: Vec<u64> =
-        harness.history.as_ref().unwrap().reads().iter().map(|(_, start)| *start).collect();
-    assert_eq!(starts[..4], [floor; 4], "both adapters read the whole history");
-    assert!(starts[4..].iter().all(|start| *start > floor), "and only once: {starts:?}");
+    assert_each_adapter_read_everything_once(&harness).await;
 }
 
 #[tokio::test]
@@ -142,13 +152,7 @@ async fn removing_a_token_reads_the_whole_history_again_for_the_calls_to_it() {
     let harness = harness.rebuilt_with(&[]).await;
     harness.node.quiet(&sheet(5 * ETH));
     assert!(harness.sync().await.unwrap().is_history_complete);
-    harness.clock.advance(Duration::from_secs(600));
-    harness.sync().await.unwrap();
-    let floor = ETHEREUM.backfill_floor;
-    let starts: Vec<u64> =
-        harness.history.as_ref().unwrap().reads().iter().map(|(_, start)| *start).collect();
-    assert_eq!(starts[..4], [floor; 4], "both adapters read the whole history");
-    assert!(starts[4..].iter().all(|start| *start > floor), "and only once: {starts:?}");
+    assert_each_adapter_read_everything_once(&harness).await;
 }
 
 /// The block the next pass reads the history service from.

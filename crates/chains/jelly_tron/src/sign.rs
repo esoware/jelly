@@ -60,6 +60,10 @@ mod tests {
     use crate::fixtures::{body, header};
     use crate::test_util::{OWNER, OWNER_KEY, RECIPIENT};
 
+    fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Facts, SignedTx), TronError> {
+        super::sign(tx, key, &TokenTable::new(&[]))
+    }
+
     fn material(secret: [u8; 32]) -> KeyMaterial {
         key_material_of(KeyKind::Secp256k1, secret.to_vec())
     }
@@ -93,10 +97,8 @@ mod tests {
     fn signing_is_deterministic_and_the_id_is_the_digest_that_was_signed() {
         let tx = unsigned(OWNER, RECIPIENT, 1_000_000);
         let payload = TronPayload::decode(&tx.payload).expect("a payload");
-        let (facts, first) =
-            sign(&tx, &material(OWNER_KEY), &TokenTable::new(&[])).expect("a signature");
-        let (_, second) =
-            sign(&tx, &material(OWNER_KEY), &TokenTable::new(&[])).expect("a signature");
+        let (facts, first) = sign(&tx, &material(OWNER_KEY)).expect("a signature");
+        let (_, second) = sign(&tx, &material(OWNER_KEY)).expect("a signature");
         assert_eq!(
             first.raw.as_bytes(),
             second.raw.as_bytes(),
@@ -116,8 +118,7 @@ mod tests {
     #[test]
     fn the_recovery_id_is_raw_rather_than_ethereums_offset_v() {
         let tx = unsigned(OWNER, RECIPIENT, 1);
-        let (_, signed) =
-            sign(&tx, &material(OWNER_KEY), &TokenTable::new(&[])).expect("a signature");
+        let (_, signed) = sign(&tx, &material(OWNER_KEY)).expect("a signature");
         let (_, [.., recovery_id]) =
             raw::signed_parts(signed.raw.as_bytes()).expect("one signature");
         assert!(recovery_id <= 3, "a raw recovery id");
@@ -126,8 +127,7 @@ mod tests {
     #[test]
     fn a_key_that_does_not_hold_the_owner_address_is_refused() {
         let tx = unsigned(RECIPIENT, OWNER, 1_000_000);
-        let error = sign(&tx, &material(OWNER_KEY), &TokenTable::new(&[]))
-            .expect_err("the signer must hold the owner");
+        let error = sign(&tx, &material(OWNER_KEY)).expect_err("the signer must hold the owner");
         assert!(matches!(error, TronError::KeyNotOwner), "{error:?}");
     }
 
@@ -136,18 +136,18 @@ mod tests {
         let tx = unsigned(OWNER, RECIPIENT, 1);
         let ed25519 = key_material(KeyKind::Ed25519Seed, 7);
         assert!(matches!(
-            sign(&tx, &ed25519, &TokenTable::new(&[])),
+            sign(&tx, &ed25519),
             Err(TronError::WrongKeyKind { got: KeyKind::Ed25519Seed })
         ));
 
         let zero = key_material(KeyKind::Secp256k1, 0);
         assert!(
-            matches!(sign(&tx, &zero, &TokenTable::new(&[])), Err(TronError::Signing(_))),
+            matches!(sign(&tx, &zero), Err(TronError::Signing(_))),
             "zero is not a valid secret key"
         );
         let short = key_material_of(KeyKind::Secp256k1, vec![1u8; 31]);
         assert!(
-            matches!(sign(&tx, &short, &TokenTable::new(&[])), Err(TronError::Signing(_))),
+            matches!(sign(&tx, &short), Err(TronError::Signing(_))),
             "a secret key is thirty-two bytes"
         );
     }
@@ -156,21 +156,20 @@ mod tests {
     fn nothing_may_be_signed_that_the_preview_does_not_state() {
         let mut tx = unsigned(OWNER, RECIPIENT, 1_000_000);
         tx.preview.amount = Amount::from_base_units(2_000_000);
-        let error = sign(&tx, &material(OWNER_KEY), &TokenTable::new(&[]))
-            .expect_err("only what was previewed");
+        let error = sign(&tx, &material(OWNER_KEY)).expect_err("only what was previewed");
         assert!(matches!(error, TronError::PreviewMismatch), "{error:?}");
 
         let mut wrong_asset = unsigned(OWNER, RECIPIENT, 1_000_000);
         wrong_asset.preview.asset = AssetId::Token(TokenId::UsdtTrc20.into());
         assert!(matches!(
-            sign(&wrong_asset, &material(OWNER_KEY), &TokenTable::new(&[])),
+            sign(&wrong_asset, &material(OWNER_KEY)),
             Err(TronError::PreviewMismatch)
         ));
 
         let mut foreign = unsigned(OWNER, RECIPIENT, 1_000_000);
         foreign.preview.chain = ChainId::Ethereum;
         assert!(matches!(
-            sign(&foreign, &material(OWNER_KEY), &TokenTable::new(&[])),
+            sign(&foreign, &material(OWNER_KEY)),
             Err(TronError::ForeignChain { chain: ChainId::Ethereum })
         ));
     }
@@ -182,7 +181,7 @@ mod tests {
         tx.payload = TxPayload::from_bytes(raw_data);
         // A zero key fails as `Signing` if read before the payload.
         let unusable = key_material(KeyKind::Secp256k1, 0);
-        let error = sign(&tx, &unusable, &TokenTable::new(&[])).expect_err("an unframed payload");
+        let error = sign(&tx, &unusable).expect_err("an unframed payload");
         assert!(matches!(error, TronError::Payload { .. }), "{error:?}");
     }
 }

@@ -206,7 +206,8 @@ async fn a_token_call_adds_its_fee_to_the_transfers_it_logged_in_either_order() 
         assert_eq!(row.counterparty.as_deref(), Some("Tpaid"), "{txid}");
     }
 
-    let reverted = transfer("logged-first", 0, "Tcalled").outcome(TxOutcome::Failed).build();
+    let reverted =
+        transfer("logged-first", 0, "Tcalled").outcome(TxOutcome::Failed).read_from_call().build();
     write(&harness.store, vec![reverted]).await.unwrap();
     let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
     let row = rows.iter().find(|row| row.txid == "logged-first").expect("the row");

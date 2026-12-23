@@ -89,8 +89,8 @@ export function coinMeta(coin: Coin): CoinMeta {
     return entry
 }
 
-export function assetCoin(asset: AssetId): Coin | null {
-    return customToken(asset) === null ? assetMeta(asset).coin : null
+export function assetCoin(asset: AssetId): Coin {
+    return assetMeta(asset).coin
 }
 
 export function assetFromKey(key: string): AssetId | null {
@@ -154,14 +154,14 @@ function shortContract(token: CustomToken): string {
 export function assetSymbol(asset: AssetId): string {
     const token = customToken(asset)
     return token === null
-        ? coinMeta(assetMeta(asset).coin).symbol
+        ? coinMeta(assetCoin(asset)).symbol
         : (customRecord(asset)?.symbol ?? shortContract(token))
 }
 
 export function assetName(asset: AssetId): string {
     const token = customToken(asset)
     return token === null
-        ? coinMeta(assetMeta(asset).coin).name
+        ? coinMeta(assetCoin(asset)).name
         : (customRecord(asset)?.name ?? shortContract(token))
 }
 
@@ -210,7 +210,7 @@ interface AssetGroup {
 }
 
 function isRealWorldAsset(asset: AssetId): boolean {
-    return coinMeta(assetMeta(asset).coin).isRealWorldAsset
+    return coinMeta(assetCoin(asset)).isRealWorldAsset
 }
 
 export function groupAssets(assets: readonly AssetId[]): AssetGroup[] {
