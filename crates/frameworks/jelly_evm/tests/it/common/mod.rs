@@ -424,7 +424,7 @@ impl Harness {
     }
 
     /// The adapter the engine builds after the user changes their tokens, over the same cursors.
-    pub(crate) async fn rebuilt_with(self, tokens: &[CustomToken]) -> Self {
+    pub(crate) fn carrying(self, tokens: &[CustomToken]) -> Self {
         let mut builder = EvmAdapter::builder(
             ETHEREUM,
             Arc::<FakeNode>::clone(&self.node),
@@ -435,7 +435,11 @@ impl Harness {
         if let Some(history) = self.history.clone() {
             builder = builder.history(history);
         }
-        let harness = Self { adapter: builder.build(), ..self };
+        Self { adapter: builder.build(), ..self }
+    }
+
+    pub(crate) async fn rebuilt_with(self, tokens: &[CustomToken]) -> Self {
+        let harness = self.carrying(tokens);
         harness.watch_owner().await.expect("the owner is watched");
         harness
     }

@@ -89,6 +89,18 @@ impl TokenTable {
                 .ok_or_else(foreign),
         }
     }
+
+    /// For a send being replaced, whose token the user may have removed since.
+    pub(crate) fn of_sent(&self, asset: AssetId) -> Result<Option<TokenMeta>, EvmError> {
+        match asset {
+            AssetId::Token(Token::Custom(token)) if token.chain() == self.chain => {
+                TokenMeta::custom(token)
+                    .map(Some)
+                    .ok_or(EvmError::ForeignAsset { asset, chain: self.chain })
+            }
+            AssetId::Native(_) | AssetId::Token(_) => self.of_asset(asset),
+        }
+    }
 }
 
 #[cfg(test)]

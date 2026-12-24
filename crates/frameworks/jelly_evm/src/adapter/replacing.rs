@@ -9,6 +9,7 @@ use super::{EvmAdapter, txid_of};
 use crate::error::EvmError;
 use crate::fee::Overrides;
 use crate::ledger::Tracked;
+use crate::token::TokenTable;
 use crate::watched;
 
 #[derive(Debug)]
@@ -42,12 +43,13 @@ impl Replacing {
         Ok(Overrides { nonce: Some(self.original.nonce), ..Overrides::price_of(fee)? })
     }
 
-    fn speed_up(self, fee: &FeeSelection) -> Result<Draft, EvmError> {
+    fn speed_up(self, tokens: &TokenTable, fee: &FeeSelection) -> Result<Draft, EvmError> {
         let price = self.price(fee)?;
         Ok(Draft {
             from_address_id: self.from_address_id,
             to: Ok(self.original.to),
             asset: self.original.asset,
+            token: tokens.of_sent(self.original.asset)?,
             amount: SendAmount::Exact { value: self.original.amount },
             overrides: Overrides { calldata: self.original.calldata, ..price },
             is_cancel: false,
@@ -61,6 +63,7 @@ impl Replacing {
             from_address_id: self.from_address_id,
             to: Ok(self.original.from),
             asset: native,
+            token: None,
             amount: SendAmount::Exact { value: Amount::ZERO },
             overrides: self.price(fee)?,
             is_cancel: true,
@@ -71,12 +74,12 @@ impl Replacing {
 #[async_trait]
 impl FeeBump for EvmAdapter {
     async fn quote_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, ChainError> {
-        let draft = self.replacing(txid)?.speed_up(fee)?;
+        let draft = self.replacing(txid)?.speed_up(&self.tokens, fee)?;
         Ok(self.resolve(&draft).await?.quote()?)
     }
 
     async fn build_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
-        let draft = self.replacing(txid)?.speed_up(fee)?;
+        let draft = self.replacing(txid)?.speed_up(&self.tokens, fee)?;
         Ok(self.prepare(&draft).await?)
     }
 }

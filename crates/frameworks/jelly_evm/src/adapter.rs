@@ -266,11 +266,11 @@ impl ChainAdapter for EvmAdapter {
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
-        Ok(self.resolve(&Draft::of(request, self.params.chain)?).await?.quote()?)
+        Ok(self.resolve(&Draft::of(request, self.params.chain, &self.tokens)?).await?.quote()?)
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        Ok(self.prepare(&Draft::of(request, self.params.chain)?).await?)
+        Ok(self.prepare(&Draft::of(request, self.params.chain, &self.tokens)?).await?)
     }
 
     /// Signing is the only step that knows both the txid and the sender, so the nonce

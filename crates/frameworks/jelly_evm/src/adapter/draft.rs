@@ -14,7 +14,7 @@ use crate::ledger::Tracked;
 use crate::payload::{self, Shape};
 use crate::rpc::CallObject;
 use crate::send::{self, Plan};
-use crate::token::TokenMeta;
+use crate::token::{TokenMeta, TokenTable};
 
 const TARGET: &str = "jelly::evm::adapter";
 
@@ -24,17 +24,23 @@ pub(super) struct Draft {
     /// Refused only once the sender resolves, so an unknown sender is named first.
     pub(super) to: Result<Address, AddressError>,
     pub(super) asset: AssetId,
+    pub(super) token: Option<TokenMeta>,
     pub(super) amount: SendAmount,
     pub(super) overrides: Overrides,
     pub(super) is_cancel: bool,
 }
 
 impl Draft {
-    pub(super) fn of(request: &TxRequest, chain: ChainId) -> Result<Self, EvmError> {
+    pub(super) fn of(
+        request: &TxRequest,
+        chain: ChainId,
+        tokens: &TokenTable,
+    ) -> Result<Self, EvmError> {
         Ok(Self {
             from_address_id: request.sole_source().ok_or(EvmError::NotOneSource)?,
             to: address::parse(chain, &request.to),
             asset: request.asset,
+            token: tokens.of_asset(request.asset)?,
             amount: request.amount,
             overrides: Overrides::of(request)?,
             is_cancel: false,
@@ -58,7 +64,7 @@ impl EvmAdapter {
         let overrides = &draft.overrides;
         let from = self.sender(draft.from_address_id)?;
         let to = draft.to.map_err(EvmError::InvalidAddress)?;
-        let token = self.tokens.of_asset(draft.asset)?;
+        let token = draft.token;
 
         let (read, market) = self.preflight(from, token, overrides.pins_the_fee()).await?;
 

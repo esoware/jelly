@@ -7,8 +7,6 @@ use url::{Host, Url};
 use crate::error::NetError;
 use crate::http::{HttpClient, HttpRequest};
 
-const IPFS_GATEWAY: &str = "https://ipfs.io/ipfs/";
-
 /// A link from someone with no standing, such as the issuer of a token. It may name only a
 /// public web server, so it can't reach into the user's own network.
 #[derive(Clone, PartialEq, Eq)]
@@ -19,14 +17,7 @@ pub struct PublicLink {
 
 impl PublicLink {
     pub fn parse(text: &str) -> Option<Self> {
-        let trimmed = text.trim();
-        let url = match trimmed.strip_prefix("ipfs://") {
-            Some(path) => {
-                let path = path.strip_prefix("ipfs/").unwrap_or(path);
-                Url::parse(&format!("{IPFS_GATEWAY}{path}")).ok()?
-            }
-            None => Url::parse(trimmed).ok()?,
-        };
+        let url = Url::parse(text.trim()).ok()?;
         let is_public_host = match url.host()? {
             Host::Domain(host) => {
                 let host = host.trim_end_matches('.');
@@ -83,11 +74,7 @@ mod tests {
 
     #[test]
     fn a_link_names_a_public_web_server_over_tls() {
-        for public in [
-            "https://tether.to/usdt-ton.json",
-            " https://cdn.dogs.dev/dogs.json?v=2 ",
-            "ipfs://bafkreibcglldkfdekdkxgumlveoe6qv3pbiceypkwtli33clbzul7leo4m",
-        ] {
+        for public in ["https://tether.to/usdt-ton.json", " https://cdn.dogs.dev/dogs.json?v=2 "] {
             assert!(PublicLink::parse(public).is_some(), "{public}");
         }
         for refused in [
@@ -96,6 +83,7 @@ mod tests {
             "http://tether.to/usdt-ton.json",
             "file:///etc/passwd",
             "data:application/json,{}",
+            "ipfs://bafkreibcglldkfdekdkxgumlveoe6qv3pbiceypkwtli33clbzul7leo4m",
             "https://localhost/a.json",
             "https://printer.local/a.json",
             "https://db.internal./a.json",
@@ -106,14 +94,6 @@ mod tests {
             "https://tether.to:8443/a.json",
         ] {
             assert_eq!(PublicLink::parse(refused), None, "{refused}");
-        }
-    }
-
-    #[test]
-    fn an_ipfs_link_goes_through_the_gateway_with_or_without_its_own_prefix() {
-        for link in ["ipfs://cid/logo.png", "ipfs://ipfs/cid/logo.png"] {
-            let link = PublicLink::parse(link).unwrap();
-            assert_eq!(link.url.as_str(), "https://ipfs.io/ipfs/cid/logo.png");
         }
     }
 

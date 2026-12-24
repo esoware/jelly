@@ -37,7 +37,7 @@ import { AssetLogo, TokenAvatar } from "@/widgets/logos.tsx"
 
 const TOKEN_CHANGE_KEYS = [tokenKeys.root, moneyKeys.root, txKeys.root]
 
-const SEARCH_DELAY_MS = 300
+const SEARCH_DELAY_MS = 500
 
 const SKELETON_ROWS = 3
 
@@ -342,7 +342,8 @@ function DetailPage({ chain, entry, onBack, onEdit }: DetailPageProps) {
                     <span className="flex min-w-0 flex-col">
                         <span className="text-body font-medium">Show in this wallet</span>
                         <span className="text-caption text-fg-muted">
-                            A hidden token leaves balances, activity, and menus.
+                            A hidden token leaves balances, menus, and activity, except for pending
+                            sends.
                         </span>
                     </span>
                     <EntrySwitch entry={entry} />

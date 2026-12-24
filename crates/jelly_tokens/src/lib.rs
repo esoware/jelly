@@ -5,7 +5,6 @@
 
 #![deny(clippy::float_arithmetic)]
 
-mod dexscreener;
 mod error;
 mod fetch;
 mod gecko;

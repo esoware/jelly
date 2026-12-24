@@ -95,6 +95,32 @@ async fn a_sighting_without_a_rent_keeps_the_one_stored() {
 }
 
 #[tokio::test]
+async fn a_height_that_only_stands_in_never_moves_a_stored_one() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "stand-in").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ton, "UQowner").await;
+    let sighting = |tip: Option<u64>| {
+        let builder = TxRecord::builder(
+            AssetId::Native(ChainId::Ton),
+            address.id,
+            TxId::new(ChainId::Ton, "payment"),
+            TxDirection::Outgoing,
+            Amount::from_base_units(5),
+        );
+        match tip {
+            Some(tip) => builder.confirmed_at(tip, Some(1_700_000_000), tip).stand_in_height(),
+            None => builder.seen_at(1_700_000_000),
+        }
+        .build()
+    };
+    for (tip, expected) in [(None, None), (Some(100), Some(100)), (Some(9_000), Some(100))] {
+        write(&harness.store, vec![sighting(tip)]).await.unwrap();
+        let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+        assert_eq!(page.rows[0].height, expected, "{tip:?}");
+    }
+}
+
+#[tokio::test]
 async fn only_a_record_of_the_whole_transaction_takes_a_stored_fee_away() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "payers").await;

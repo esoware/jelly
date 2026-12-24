@@ -17,7 +17,8 @@ statements! {
     /// `?18` marks a UTXO mempool sighting, which clears a stale mined position and block time but
     /// keeps an unmined row's first-seen time.
     ///
-    /// `?19` marks a record that yields to a stored full row, and `?20` one that can be a speed-up.
+    /// `?19` marks a record that yields to a stored full row, `?20` one that can be a speed-up, and
+    /// `?21` one whose height only stands in for a block the provider didn't name.
     UPSERT =
         "INSERT INTO txs \
            (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
@@ -35,7 +36,9 @@ statements! {
            counterparty = CASE WHEN detection = 'full' AND ?19 THEN counterparty \
              ELSE COALESCE(excluded.counterparty, counterparty) END, \
            pays_for = CASE WHEN ?20 THEN COALESCE(excluded.pays_for, pays_for) END, \
-           height = CASE WHEN ?18 THEN excluded.height ELSE COALESCE(excluded.height, height) END, \
+           height = CASE WHEN ?18 THEN excluded.height \
+             WHEN ?21 THEN COALESCE(height, excluded.height) \
+             ELSE COALESCE(excluded.height, height) END, \
            timestamp = CASE WHEN ?18 AND height IS NOT NULL THEN excluded.timestamp \
              ELSE COALESCE(excluded.timestamp, timestamp) END";
 
@@ -130,6 +133,7 @@ impl Writer<'_> {
                 is_mempool_sighting,
                 should_yield,
                 record.can_be_speed_up,
+                record.has_stand_in_height,
             ],
         )
         .constrained(TX, UNIQUE_COLUMNS)?;

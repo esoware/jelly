@@ -69,6 +69,9 @@ pub struct TxRecord {
     /// for. Never persisted. Writing the record deletes it.
     pub replaces: Option<TxId>,
     pub height: Option<u64>,
+    /// The height is only the tip when this was read, since the provider names no block. A stored
+    /// row keeps the height it has. Never persisted.
+    pub has_stand_in_height: bool,
     /// Unix seconds of the block, or of the first sighting while unmined.
     pub timestamp: Option<i64>,
     /// Never persisted. Derived at read time from the tip.
@@ -101,6 +104,7 @@ impl TxRecord {
                 can_be_speed_up: true,
                 replaces: None,
                 height: None,
+                has_stand_in_height: false,
                 timestamp: None,
                 confirmations: 0,
                 detection: TxDetection::Full,
@@ -155,6 +159,11 @@ impl TxRecordBuilder {
         self.record.height = Some(height);
         self.record.timestamp = unix_secs;
         self.record.confirmations = confirmations(Some(height), tip);
+        self
+    }
+
+    pub const fn stand_in_height(mut self) -> Self {
+        self.record.has_stand_in_height = true;
         self
     }
 

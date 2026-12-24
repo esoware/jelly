@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, CustomToken, TokenId, TokenLogo, TxDirection, TxId,
-    TxRecord, TxRetraction,
+    TxOutcome, TxRecord, TxRetraction,
 };
 use jelly_store::{
     StoreError, SyncBatch, TokenLabel, TokenRow, TxFilter, TxGroupFilter, TxPage, TxWrite,
@@ -153,6 +153,55 @@ async fn a_hidden_token_leaves_totals_and_activity_but_not_what_asks_for_it() {
     harness.store.set_token_hidden(wallet.id, token, false).await.unwrap();
     assert_eq!(harness.store.list_txs(all).await.unwrap().rows.len(), 2);
     assert_eq!(harness.store.balance_totals(wallet.id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_pending_send_of_a_hidden_or_removed_token_stays_in_activity_until_it_ends() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "stuck").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xme").await;
+    let sent = |txid: &str, direction, outcome| {
+        let txid = TxId::new(ChainId::Ethereum, txid);
+        TxRecord::builder(ape_asset(), address.id, txid, direction, Amount::from_base_units(5))
+            .outcome(outcome)
+            .seen_at(1_700_000_000)
+            .build()
+    };
+    let shown = async || {
+        let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+        let groups = TxGroupFilter {
+            wallet_id: wallet.id,
+            chain: None,
+            asset: None,
+            txid: None,
+            direction: None,
+            cursor: None,
+        };
+        let groups = harness.store.list_tx_groups(groups).await.unwrap().groups;
+        let leads: Vec<&str> =
+            groups.iter().map(|group| group.members[0].row.txid.as_str()).collect();
+        assert_eq!(txids(&rows), leads);
+        rows.rows.into_iter().map(|row| row.txid).collect::<Vec<_>>()
+    };
+    harness.store.insert_token(wallet.id, row("APE")).await.unwrap();
+    write(
+        &harness,
+        vec![
+            sent("0x01", TxDirection::Outgoing, TxOutcome::Unknown),
+            sent("0x02", TxDirection::Outgoing, TxOutcome::Replaced),
+            sent("0x03", TxDirection::Outgoing, TxOutcome::Failed),
+            sent("0x04", TxDirection::Incoming, TxOutcome::Unknown),
+            record(ape_asset(), address.id, "0x05", 5),
+        ],
+    )
+    .await;
+
+    harness.store.set_token_hidden(wallet.id, ape().into(), true).await.unwrap();
+    assert_eq!(shown().await, ["0x01"]);
+    harness.store.delete_token(wallet.id, ape()).await.unwrap();
+    assert_eq!(shown().await, ["0x01"]);
+    write(&harness, vec![record(ape_asset(), address.id, "0x01", 5)]).await;
+    assert!(shown().await.is_empty());
 }
 
 #[tokio::test]

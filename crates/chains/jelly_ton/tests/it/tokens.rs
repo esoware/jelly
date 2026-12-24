@@ -306,6 +306,10 @@ async fn adding_a_jetton_rereads_its_transfers_and_removing_it_the_gram_they_car
     assert_eq!(retracted, carried);
     assert!(settled.is_empty(), "the whole history is read once");
     assert_eq!(gram_txids(&removed), gram_txids(&before), "removing it brings back what it hid");
+    assert!(
+        [before, after, removed].iter().flatten().all(|record| record.has_stand_in_height),
+        "a reread at a later tip moves no stored height"
+    );
 }
 
 #[tokio::test]

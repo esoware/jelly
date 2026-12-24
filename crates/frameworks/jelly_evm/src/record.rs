@@ -114,6 +114,22 @@ pub(crate) fn placeholder_txid(asset: AssetId, owner: Address, tip: u64) -> TxId
     TxId::new(asset.chain(), format!("delta:{owner}:{tip}"))
 }
 
+/// The other side of the largest transfer one way. A token that takes a fee logs it as a smaller
+/// transfer, in no set order.
+#[derive(Debug, Clone, Copy)]
+struct Party {
+    address: Address,
+    value: u128,
+}
+
+impl Party {
+    fn keep_larger(known: &mut Option<Self>, address: Address, value: u128) {
+        if known.is_none_or(|known| value > known.value) {
+            *known = Some(Self { address, value });
+        }
+    }
+}
+
 /// The store keeps one row per address, asset and txid, so every transfer in a
 /// transaction sums into one record.
 #[derive(Debug)]
@@ -122,8 +138,8 @@ struct Moved {
     received: u128,
     sent: u128,
     to_self: u128,
-    sender: Option<Address>,
-    recipient: Option<Address>,
+    sender: Option<Party>,
+    recipient: Option<Party>,
     confirmed: Option<(u64, Option<i64>)>,
     fee: Option<u128>,
     is_too_wide: bool,
@@ -153,15 +169,13 @@ impl Moved {
     /// The transfer must name the owner on at least one side.
     fn add(&mut self, from: Address, to: Option<Address>, value: u128) {
         let total = if from != self.owner {
-            self.sender.get_or_insert(from);
+            Party::keep_larger(&mut self.sender, from, value);
             &mut self.received
         } else if to == Some(self.owner) {
             &mut self.to_self
         } else {
             match to {
-                Some(recipient) => {
-                    self.recipient.get_or_insert(recipient);
-                }
+                Some(recipient) => Party::keep_larger(&mut self.recipient, recipient, value),
                 None => self.is_creation = true,
             }
             &mut self.sent
@@ -180,8 +194,10 @@ impl Moved {
         if self.is_too_wide {
             return None;
         }
+        let [sender, recipient] =
+            [self.sender, self.recipient].map(|party| party.map(|party| party.address));
         let (direction, amount, counterparty) =
-            match (self.received.cmp(&self.sent), self.sender, self.recipient) {
+            match (self.received.cmp(&self.sent), sender, recipient) {
                 (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => {
                     (TxDirection::Incoming, self.received - self.sent, sender)
                 }
@@ -539,6 +555,31 @@ mod tests {
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.amount.base_units(), 2_000_000);
         assert_eq!(record.counterparty.as_deref(), Some(address(3).to_string().as_str()));
+    }
+
+    #[test]
+    fn the_counterparty_is_the_payments_and_not_the_fee_collectors_in_either_log_order() {
+        let members = vec![watched(1, 1)];
+        let collector = address(9);
+        for [first, second] in
+            [[(collector, 3), (address(2), 97)], [(address(2), 97), (collector, 3)]]
+        {
+            for is_sent in [true, false] {
+                let log = |(party, value), index| {
+                    let (from, to) =
+                        if is_sent { (address(1), party) } else { (party, address(1)) };
+                    let mut log = transfer_log(from, to, value, index);
+                    log.transaction_hash = Some(B256::repeat_byte(7));
+                    log
+                };
+                let logs = [log(first, 4), log(second, 5)];
+                let records = of_logs(&token_table(), None, &members, &logs, 100);
+                assert_eq!(records.len(), 1, "{records:?}");
+                assert_eq!(records[0].amount.base_units(), 100);
+                let expected = address(2).to_string();
+                assert_eq!(records[0].counterparty.as_deref(), Some(expected.as_str()));
+            }
+        }
     }
 
     #[test]

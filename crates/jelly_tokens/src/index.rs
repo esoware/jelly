@@ -11,7 +11,7 @@ use tokio::task::spawn_blocking;
 use crate::error::{LogoError, SearchError};
 use crate::fetch::Fetch;
 use crate::logo;
-use crate::{dexscreener, gecko, relay, stonfi};
+use crate::{gecko, relay, stonfi};
 
 const TARGET: &str = "jelly::tokens";
 
@@ -22,22 +22,20 @@ const MAX_REMEMBERED_LINKS: usize = 2_000;
 
 /// The image hosts of the indexes themselves. A link to any other is dropped, or whoever made a
 /// token could learn who searched for it.
-const LOGO_HOSTS: [&str; 8] = [
+const LOGO_HOSTS: [&str; 6] = [
     "assets.coingecko.com",
     "coin-images.coingecko.com",
     "assets.geckoterminal.com",
     "assets.relay.link",
     "logo.moralis.io",
     "asset.ston.fi",
-    "cdn.dexscreener.com",
-    "dd.dexscreener.com",
 ];
 
 #[derive(Debug, Clone, Copy)]
 enum Index {
     Relay { chain_id: u64 },
     StonFi,
-    DexScreener,
+    GeckoTerminal { network: &'static str },
 }
 
 impl Index {
@@ -51,7 +49,7 @@ impl Index {
             ChainId::Polygon => Some(Self::Relay { chain_id: 137 }),
             ChainId::Avalanche => Some(Self::Relay { chain_id: 43_114 }),
             ChainId::Solana => Some(Self::Relay { chain_id: 792_703_809 }),
-            ChainId::Tron => Some(Self::DexScreener),
+            ChainId::Tron => Some(Self::GeckoTerminal { network: "tron" }),
             ChainId::Ton => Some(Self::StonFi),
             ChainId::Bitcoin
             | ChainId::Litecoin
@@ -69,7 +67,7 @@ pub fn index_name(chain: ChainId) -> Option<&'static str> {
     Index::of(chain).map(|index| match index {
         Index::Relay { .. } => "Relay",
         Index::StonFi => "STON.fi",
-        Index::DexScreener => "DexScreener",
+        Index::GeckoTerminal { .. } => "GeckoTerminal",
     })
 }
 
@@ -127,13 +125,13 @@ impl TokenIndex {
                 relay::question(&term, is_contract, chain_id)
             }
             Index::StonFi => stonfi::question(&term),
-            Index::DexScreener => dexscreener::question(&term),
+            Index::GeckoTerminal { network } => gecko::search_question(&term, network),
         };
         let answer = self.fetch.ask(&question).await?;
         let candidates = match index {
             Index::Relay { chain_id } => relay::read(chain_id, &answer)?,
             Index::StonFi => stonfi::read(&answer)?,
-            Index::DexScreener => dexscreener::read(&term, &answer)?,
+            Index::GeckoTerminal { .. } => gecko::read_search(&term, &answer)?,
         };
         Ok(self.rank(&term, chain, candidates))
     }
@@ -191,11 +189,11 @@ impl TokenIndex {
     }
 
     pub async fn listing(&self, chain: ChainId, contract: &str) -> Listing {
-        let Some(question) = gecko::question(chain, contract) else {
+        let Some(question) = gecko::listing_question(chain, contract) else {
             return Listing::default();
         };
         let answer = match self.fetch.ask(&question).await {
-            Ok(body) => gecko::read(&body).ok(),
+            Ok(body) => gecko::read_listing(&body).ok(),
             // It has never seen the contract trade.
             Err(NetError::Status { status: 404, .. }) => {
                 Some(gecko::Entry { is_listed: false, logo: None })
@@ -260,8 +258,8 @@ mod tests {
 
     const RELAY: &str = include_str!("../tests/fixtures/relay_search.json");
     const STON: &str = include_str!("../tests/fixtures/ston_search.json");
-    const DEXSCREENER: &str = include_str!("../tests/fixtures/dexscreener_search.json");
     const GECKO: &str = include_str!("../tests/fixtures/gecko_token.json");
+    const GECKO_SEARCH: &str = include_str!("../tests/fixtures/gecko_search.json");
 
     const PEPE: &str = "0x6982508145454Ce325dDbE47a25d4ec3d2311933";
 
@@ -304,12 +302,7 @@ mod tests {
 
     fn answering() -> (TokenIndex, Arc<FakeFetch>) {
         index(
-            &[
-                ("api.relay.link", RELAY),
-                ("api.ston.fi", STON),
-                ("api.dexscreener.com", DEXSCREENER),
-                ("api.geckoterminal.com", GECKO),
-            ],
+            &[("api.relay.link", RELAY), ("api.ston.fi", STON), ("api.geckoterminal.com", GECKO)],
             500,
         )
     }
@@ -324,7 +317,7 @@ mod tests {
             (ChainId::Ethereum, &["api.relay.link"][..]),
             (ChainId::Solana, &["api.relay.link"]),
             (ChainId::Ton, &["api.ston.fi"]),
-            (ChainId::Tron, &["api.dexscreener.com"]),
+            (ChainId::Tron, &["api.geckoterminal.com"]),
             (ChainId::Bitcoin, &[]),
         ] {
             let (index, fetch) = answering();
@@ -370,13 +363,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tron_pair_counts_once_for_the_token_it_trades_and_never_for_one_it_quotes() {
-        let (index, _) = answering();
-        let found = index.search("sun", ChainId::Tron).await.unwrap();
-        assert_eq!(
-            contracts(&found),
-            ["TSSMHYeV2uE9qYH95DqyoCuNCzEL1NvU3S", "TAzpJHxxgJd8f5AKjzndEndH3S9pzNUM5W"]
-        );
+    async fn a_tron_search_asks_about_tron_alone_and_leaves_out_what_a_match_is_paired_with() {
+        const SUN: &str = "TSSMHYeV2uE9qYH95DqyoCuNCzEL1NvU3S";
+        const SUNPEPE: &str = "TAzpJHxxgJd8f5AKjzndEndH3S9pzNUM5W";
+        for (term, query, expected) in [
+            ("sun", "sun", &[SUN, SUNPEPE][..]),
+            ("Tron Bull", "Tron%20Bull", &["TAt4ufXFaHZAEV44ev7onThjTnF61SEaEM"]),
+            (SUN, SUN, &[SUN]),
+        ] {
+            let (index, fetch) = index(&[("api.geckoterminal.com", GECKO_SEARCH)], 500);
+            let found = index.search(term, ChainId::Tron).await.unwrap();
+            assert_eq!(contracts(&found), expected, "{term}");
+            assert!(found.iter().all(|token| token.has_logo), "{found:?}");
+            let path = fetch.asked.lock()[0].path.clone();
+            assert!(path.contains(&format!("?query={query}&network=tron&")), "{path}");
+        }
     }
 
     #[tokio::test]
@@ -424,10 +425,13 @@ mod tests {
              "contract_address":"EQCvxJy4eG8hyHBFsZ7eePxrRsUQSFE_jpptRAYBmcG_DOGS"},
             {"kind":"Jetton","meta":{"symbol":"PEPE"},
              "contract_address":"EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT"}]}"#;
-        let pairs = r#"{"pairs":[{"chainId":"tron","info":null,"baseToken":{
-            "address":"TXL6rJbvmjD46zeN1JssfgxvSo99qC8MRT","symbol":"PEPE","name":"Pepe"}}]}"#;
+        let pools = r#"{"data":[],"included":[
+            {"attributes":{"address":"TXL6rJbvmjD46zeN1JssfgxvSo99qC8MRT","symbol":"PEPE",
+             "name":null,"image_url":null}},
+            {"attributes":{"address":"TAzpJHxxgJd8f5AKjzndEndH3S9pzNUM5W","symbol":null,
+             "name":"Pepe","image_url":null}}]}"#;
         let answers =
-            [("api.relay.link", relay), ("api.ston.fi", ston), ("api.dexscreener.com", pairs)];
+            [("api.relay.link", relay), ("api.ston.fi", ston), ("api.geckoterminal.com", pools)];
         let (index, _) = index(&answers, 500);
         for chain in [ChainId::Ethereum, ChainId::Ton, ChainId::Tron] {
             assert_eq!(index.search("pepe", chain).await.unwrap().len(), 1, "{chain:?}");
