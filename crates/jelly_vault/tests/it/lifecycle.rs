@@ -46,6 +46,20 @@ fn the_full_entry_lifecycle_survives_a_lock_and_unlock() {
 }
 
 #[test]
+fn an_entry_replaced_with_what_it_holds_leaves_the_file_alone() {
+    let fixture = TempVault::new(WALLET_ID);
+    let mut vault = fixture.create().expect("create");
+    let scan = || blob(BlobContent::MoneroScanState, 0x33, 8);
+    let id = vault.insert(scan()).expect("insert scan state");
+    // Each write seals under a new nonce, so even the same entries would change the file.
+    let written = fs::read(fixture.path()).expect("read the vault");
+    vault.replace(id, scan()).expect("replace with the same");
+    assert_eq!(fs::read(fixture.path()).expect("read the vault"), written);
+    vault.replace(id, blob(BlobContent::MoneroScanState, 0x34, 8)).expect("replace");
+    assert_ne!(fs::read(fixture.path()).expect("read the vault"), written);
+}
+
+#[test]
 fn every_blob_content_survives_a_reopen() {
     let fixture = TempVault::new(WALLET_ID);
     let mut vault = fixture.create().expect("create");

@@ -194,7 +194,7 @@ impl Vault {
     }
 }
 
-/// Every mutation rewrites the file before it returns and rolls memory back if the write
+/// Every change rewrites the file before it returns and rolls memory back if the write
 /// fails.
 pub struct UnlockedVault {
     handle: Vault,
@@ -280,8 +280,13 @@ impl UnlockedVault {
         Ok(id)
     }
 
+    /// Leaves the file alone when the entry already holds `blob`, as it does after most Monero
+    /// passes.
     pub fn replace(&mut self, id: EntryId, blob: SecretBlob) -> Result<(), VaultError> {
         let slot = self.entries.get_mut(&id).ok_or(VaultError::EntryNotFound(id))?;
+        if *slot == blob {
+            return Ok(());
+        }
         let previous = mem::replace(slot, blob);
         self.persist().inspect_err(|_| {
             self.entries.insert(id, previous);

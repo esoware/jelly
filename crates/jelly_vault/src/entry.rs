@@ -107,6 +107,7 @@ impl BlobContent {
 
 /// Deliberately not `Clone`. Only [`crate::UnlockedVault`] methods that return an owned blob
 /// copy one.
+#[derive(PartialEq, Eq)]
 pub struct SecretBlob {
     content: BlobContent,
     bytes: Zeroizing<Vec<u8>>,
