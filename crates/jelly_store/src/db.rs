@@ -174,7 +174,7 @@ fn open_reader(path: &Path) -> Result<Connection, StoreError> {
 
 #[cfg(test)]
 mod tests {
-    use super::STATEMENT_CACHE_CAPACITY;
+    use super::{DB_FILE, STATEMENT_CACHE_CAPACITY, open_writer};
     use crate::sql::shipped_statements;
 
     #[test]
@@ -183,6 +183,19 @@ mod tests {
         assert!(
             shipped <= STATEMENT_CACHE_CAPACITY,
             "{shipped} statements ship, the cache holds {STATEMENT_CACHE_CAPACITY}"
+        );
+    }
+
+    #[test]
+    fn bug_a_commit_is_flushed_past_the_drive_cache_on_macos() {
+        let scratch = tempfile::tempdir().unwrap();
+        let writer = open_writer(&scratch.path().join(DB_FILE)).unwrap();
+        // Off by default (sqlite.org/pragma.html). On macOS, fsync(2) stops at the drive's cache.
+        let is_full_fsync: bool =
+            writer.query_row("PRAGMA fullfsync", [], |row| row.get(0)).unwrap();
+        assert!(
+            is_full_fsync,
+            "a commit has to survive a power loss, so SQLite must use F_FULLFSYNC where it can"
         );
     }
 }
