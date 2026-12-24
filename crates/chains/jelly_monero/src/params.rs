@@ -34,6 +34,10 @@ pub(crate) const REORG_WINDOW: u64 = 128;
 /// `CRYPTONOTE_MEMPOOL_TX_LIVETIME`.
 pub(crate) const MEMPOOL_BLOCKS: u64 = 2_160;
 
+/// It keeps one from a block a reorganization removed for a week,
+/// `CRYPTONOTE_MEMPOOL_TX_FROM_ALT_BLOCK_LIVETIME`.
+pub(crate) const RETURNED_TX_BLOCKS: u64 = 5_040;
+
 pub(crate) const SCAN_STREAM: ScanStream = ScanStream::MoneroScan;
 
 pub(crate) const SENDS_SLOT: ReservationSlot = ReservationSlot::MoneroSends;

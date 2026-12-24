@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxRecord, WalletEvent,
-    duration_millis,
+    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxConfirmation, TxId,
+    TxRecord, WalletEvent, duration_millis,
 };
 use monero_address::SubaddressIndex;
 use monero_interface::ScannableBlock;
@@ -20,7 +20,7 @@ use crate::error::MoneroError;
 use crate::node::{BlockSource, MoneroNode};
 use crate::params::{ASSET, CHAIN, REORG_WINDOW};
 use crate::pending::follow_up;
-use crate::record::{Scanned, record_block, spends_in};
+use crate::record::{Scanned, late_payment_records, record_block, spends_in};
 use crate::state::{BlockLink, BlockRef, DoubtedOutput, OwnedOutput, ScanState, timelock_now_secs};
 use crate::subaddress::Subaddress;
 use crate::watched::Watched;
@@ -108,7 +108,15 @@ pub(crate) async fn run(
         }
     };
     let tip = pass.node.tip_height().await?;
-    pass.state.lock().set_tip_height(tip);
+    let late_payments = {
+        let mut state = pass.state.lock();
+        state.set_tip_height(tip);
+        let known_tip = state.tip_height();
+        late_payment_records(pass.watched, &mut state, known_tip)
+    };
+    for record in late_payments {
+        pass.events.emit(WalletEvent::TxDetected(record)).await;
+    }
 
     let frontier = pass.state.lock().next_height();
     let scanned = scan_to_tip(pass, carried, tip).await;
@@ -129,9 +137,10 @@ pub(crate) async fn run(
     follow_up(pass, has_acknowledged).await?;
 
     let (synced, balances) = {
-        let guard = pass.state.lock();
+        let mut guard = pass.state.lock();
+        guard.release_orphaned_spends();
         let now_secs = timelock_now_secs(pass.clock.as_ref());
-        (guard.synced_height(), guard.balances(tip, now_secs))
+        (guard.synced_height(), guard.balances(guard.tip_height(), now_secs))
     };
     for update in balance_changes(pass.watched, &carried.announced, &balances) {
         pass.events.emit(WalletEvent::BalanceChanged(update)).await;
@@ -149,6 +158,12 @@ async fn scan_to_tip(pass: &Pass<'_>, carried: &mut Carried, tip: u64) -> Result
     let mut rewinds = 0;
     loop {
         let Some(fork) = scan_forward(pass, carried, tip, overlap).await? else { return Ok(()) };
+        let removed = pass.state.lock().txids_from(fork);
+        for txid in removed {
+            let txid = TxId::new(CHAIN, hex::encode(txid));
+            let dropped = TxConfirmation { txid, confirmations: 0 };
+            pass.events.emit(WalletEvent::TxConfirmed(dropped)).await;
+        }
         rewinds += 1;
         let can_look_under = pass.state.lock().has_block_below(fork);
         if rewinds > MAX_REWINDS || !can_look_under {

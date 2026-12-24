@@ -75,7 +75,7 @@ impl InFlight {
 
     /// A node that is behind says it doesn't hold a transaction in a block it hasn't
     /// read, so the scan has to have passed every block the send could be in.
-    const fn is_dead(&self, state: &ScanState, budget_blocks: u64) -> bool {
+    fn is_dead(&self, state: &ScanState, budget_blocks: u64) -> bool {
         let tip = state.tip_height();
         self.is_out_of_budget(tip, budget_blocks)
             && state.has_scanned(self.sent_at_height.saturating_add(1), tip)
