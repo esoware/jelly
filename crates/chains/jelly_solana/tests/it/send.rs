@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::common::{
     self, ACCOUNTS_PER_OWNER, Answer, Harness, OWNER, PEER, detail, missing_account, native,
-    request, send_max, sent, signed, stock_usdc, system_account, token_account_address,
+    request, send_max, sent, signed, statuses, stock_usdc, system_account, token_account_address,
     token_program_account, usdc, warns, watched,
 };
 
@@ -119,6 +119,32 @@ mod native_transfers {
             "a payment still in flight leaves {left} lamports after both fees, but the send-max \
              offers {max}"
         );
+    }
+
+    #[tokio::test]
+    async fn what_a_pending_send_takes_is_not_there_to_send_until_its_window_closes() {
+        const PAID: u64 = 3_000_000_000;
+        const DAYS_LATER: u64 = common::EXPIRY_HEIGHT + 1_000_000;
+        let harness = Harness::priced().await;
+        let payment = request(PEER, native(), PAID);
+        sent(&harness, &payment).await;
+        let error = harness.adapter.build_tx(&payment).await.expect_err("two do not fit");
+        let ChainError::InsufficientFunds { available, .. } = error else { panic!("{error}") };
+        assert!(available < Amount::from(common::BALANCE_LAMPORTS - PAID), "{available}");
+
+        harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
+        harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(DAYS_LATER)));
+        harness.node.archive_answers(Answer::Unreachable);
+        harness.node.always(
+            Method::GetLatestBlockhash,
+            Answer::ok(&common::contextual(&json!({
+                "blockhash": common::BLOCKHASH,
+                "lastValidBlockHeight": DAYS_LATER + 150,
+            }))),
+        );
+        harness.sync().await.unwrap();
+        assert_eq!(harness.adapter.in_flight(), 1, "no node can say whether it landed");
+        harness.adapter.build_tx(&payment).await.expect("the first can no longer land");
     }
 
     /// Agave's `validate_fee_payer` refuses an account the system program does not own. A phishing

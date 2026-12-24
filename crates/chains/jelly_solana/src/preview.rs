@@ -70,6 +70,10 @@ fn details(plan: &Plan, payload: &SolanaPayload) -> Result<Vec<TxDetail>, Solana
     }
     details.push(TxDetail::new("Total SOL debited", lamports_text(plan.lamports_out()?)));
     details.push(TxDetail::new("SOL balance", lamports_text(plan.balances.lamports)));
+    let in_flight = plan.balances.lamports - plan.available.lamports;
+    if in_flight > 0 {
+        details.push(TxDetail::new("Set aside for pending sends", lamports_text(in_flight)));
+    }
     details.extend(token_details(plan));
     details.extend(message_details(payload));
     Ok(details)
@@ -86,7 +90,7 @@ fn token_details(plan: &Plan) -> Vec<TxDetail> {
         TxDetail::new("Destination token account", format!("{destination}{suffix}")),
         TxDetail::new(
             "Spendable token balance",
-            amount_text(token.asset(), plan.balances.spendable),
+            amount_text(token.asset(), plan.available.spendable),
         ),
     ]
 }

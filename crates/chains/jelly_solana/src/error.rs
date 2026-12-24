@@ -37,6 +37,8 @@ pub enum SolanaError {
     BatchLength { endpoint: EndpointLabel, method: Method, asked: usize, answered: usize },
     #[error("{endpoint}: the node keeps no transactions before slot {first_slot}")]
     PrunedLedger { endpoint: EndpointLabel, first_slot: u64 },
+    #[error("{endpoint}: the blockhash was good until height {expiry_height}, now {block_height}")]
+    StaleBlockhash { endpoint: EndpointLabel, expiry_height: u64, block_height: u64 },
     /// No `#[from]`, so no other [`CoreError`] passes as a storage failure.
     #[error("the cursor store failed")]
     Cursor(#[source] CoreError),
@@ -53,6 +55,8 @@ pub enum SolanaError {
     NotOneSource,
     #[error("The sending address is no longer available in this wallet.")]
     PayerNotWatched,
+    #[error("This address now belongs to a program, so it cannot send or pay a network fee.")]
+    PayerNotAWallet,
     /// Safe to show, since the codec's messages never quote their input.
     #[error("Enter a valid Solana address for {field}. {reason}")]
     InvalidAddress { field: &'static str, reason: AddressError },
@@ -94,6 +98,11 @@ pub enum SolanaError {
         ticker(*token)
     )]
     OffCurveRecipient { token: Token },
+    #[error(
+        "This address belongs to a program, and tokens sent to it would be lost. Paste the recipient's wallet or {}token account address instead.",
+        ticker(*token)
+    )]
+    ProgramRecipient { token: Token },
     #[error("This address is a token record such as a mint, not a wallet or a token account.")]
     NotARecipient,
     #[error(
@@ -184,6 +193,7 @@ impl SolanaError {
             | Self::EmptyAnswer { ref endpoint, .. }
             | Self::BatchLength { ref endpoint, .. }
             | Self::PrunedLedger { ref endpoint, .. }
+            | Self::StaleBlockhash { ref endpoint, .. }
             | Self::SignatureEcho { ref endpoint } => Some(endpoint),
             Self::Rejected(_)
             | Self::Cursor(_)
@@ -193,6 +203,7 @@ impl SolanaError {
             | Self::NotWatched { .. }
             | Self::NotOneSource
             | Self::PayerNotWatched
+            | Self::PayerNotAWallet
             | Self::InvalidAddress { .. }
             | Self::AmountZero
             | Self::AmountTooLarge
@@ -214,6 +225,7 @@ impl SolanaError {
             | Self::MemoRequired { .. }
             | Self::ForeignMint
             | Self::OffCurveRecipient { .. }
+            | Self::ProgramRecipient { .. }
             | Self::NotARecipient
             | Self::ForeignTokenAccount { .. } => None,
         }
@@ -227,6 +239,7 @@ impl SolanaError {
             | Self::EmptyAnswer { .. }
             | Self::BatchLength { .. }
             | Self::PrunedLedger { .. }
+            | Self::StaleBlockhash { .. }
             | Self::SignatureEcho { .. }
             | Self::Rejected(_) => FailureKind::Protocol,
             Self::Cursor(_)
@@ -236,6 +249,7 @@ impl SolanaError {
             | Self::NotWatched { .. }
             | Self::NotOneSource
             | Self::PayerNotWatched
+            | Self::PayerNotAWallet
             | Self::InvalidAddress { .. }
             | Self::AmountZero
             | Self::AmountTooLarge
@@ -257,6 +271,7 @@ impl SolanaError {
             | Self::MemoRequired { .. }
             | Self::ForeignMint
             | Self::OffCurveRecipient { .. }
+            | Self::ProgramRecipient { .. }
             | Self::NotARecipient
             | Self::ForeignTokenAccount { .. } => FailureKind::Client,
         }
@@ -267,7 +282,8 @@ impl SolanaError {
             Self::Net(_)
             | Self::Answer { .. }
             | Self::EmptyAnswer { .. }
-            | Self::BatchLength { .. } => Outcome::Rotate,
+            | Self::BatchLength { .. }
+            | Self::StaleBlockhash { .. } => Outcome::Rotate,
             Self::PrunedLedger { .. } => Outcome::Skip,
             Self::Rpc { code, .. } => code_outcome(code),
             Self::Rejected(_)
@@ -278,6 +294,7 @@ impl SolanaError {
             | Self::NotWatched { .. }
             | Self::NotOneSource
             | Self::PayerNotWatched
+            | Self::PayerNotAWallet
             | Self::InvalidAddress { .. }
             | Self::AmountZero
             | Self::AmountTooLarge
@@ -300,6 +317,7 @@ impl SolanaError {
             | Self::MemoRequired { .. }
             | Self::ForeignMint
             | Self::OffCurveRecipient { .. }
+            | Self::ProgramRecipient { .. }
             | Self::NotARecipient
             | Self::ForeignTokenAccount { .. } => Outcome::Fail,
         }
@@ -356,6 +374,7 @@ impl From<SolanaError> for ChainError {
             | SolanaError::EmptyAnswer { .. }
             | SolanaError::BatchLength { .. }
             | SolanaError::PrunedLedger { .. }
+            | SolanaError::StaleBlockhash { .. }
             | SolanaError::SignatureEcho { .. }
             | SolanaError::UnreadableTokenAccount { .. }) => Self::rpc(error),
 
@@ -368,6 +387,7 @@ impl From<SolanaError> for ChainError {
             error @ (SolanaError::NotWatched { .. }
             | SolanaError::NotOneSource
             | SolanaError::PayerNotWatched
+            | SolanaError::PayerNotAWallet
             | SolanaError::AmountZero
             | SolanaError::AmountTooLarge
             | SolanaError::NotAnInteger { .. }
@@ -380,6 +400,7 @@ impl From<SolanaError> for ChainError {
             | SolanaError::MemoRequired { .. }
             | SolanaError::ForeignMint
             | SolanaError::OffCurveRecipient { .. }
+            | SolanaError::ProgramRecipient { .. }
             | SolanaError::NotARecipient
             | SolanaError::ForeignTokenAccount { .. }) => Self::invalid_input(error),
 

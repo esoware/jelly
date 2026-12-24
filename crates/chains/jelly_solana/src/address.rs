@@ -7,6 +7,9 @@ use crate::error::SolanaError;
 
 pub(crate) const CODEC: &dyn AddressCodec = &SolanaCodec;
 
+/// What thirty-two bytes take in Base58 at most.
+const MAX_ADDRESS_CHARS: usize = 44;
+
 #[derive(Debug)]
 struct SolanaCodec;
 
@@ -21,11 +24,15 @@ impl AddressCodec for SolanaCodec {
     }
 }
 
-/// Program-derived addresses are off the curve by design, so this doesn't check the curve.
+/// Program-derived addresses are off the curve by design, so this doesn't check the curve. The
+/// length comes first because decoding is quadratic, and a node can name an owner of any length.
 fn address_bytes(value: &str) -> Result<[u8; 32], AddressError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
+    }
+    if trimmed.len() > MAX_ADDRESS_CHARS {
+        return Err(AddressError::WrongLength { chain: CHAIN });
     }
     let raw = bs58::decode(trimmed).into_vec().map_err(|error| {
         let position = if let Base58Error::InvalidCharacter { index, .. }

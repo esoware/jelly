@@ -287,6 +287,10 @@ impl SolanaToken {
         if !recipient.is_on_curve() {
             return Err(SolanaError::OffCurveRecipient { token: self.token });
         }
+        // No program can sign for an address on the curve, so it couldn't move the tokens either.
+        if recipient_account.is_some_and(|account| account.owner != SYSTEM_PROGRAM) {
+            return Err(SolanaError::ProgramRecipient { token: self.token });
+        }
         let Some(held) = self.associated(associated_account)? else {
             return Ok(Destination { account: associated, is_open: false });
         };

@@ -4,7 +4,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
@@ -139,6 +139,11 @@ pub(crate) struct States {
     archive_paused_until: Mutex<Option<Deadline>>,
     /// Signatures an endpoint may have, kept once their sends are settled.
     handed_out: Mutex<BTreeSet<String>>,
+    /// What the last pass read, rather than the highest ever, so one wrong answer blocks sends
+    /// only until the next.
+    block_height: AtomicU64,
+    /// The messages built this session, each with its last valid block height.
+    built: Mutex<BTreeMap<Vec<u8>, u64>>,
 }
 
 impl States {
@@ -151,7 +156,53 @@ impl States {
             is_blocked: AtomicBool::new(false),
             archive_paused_until: Mutex::new(None),
             handed_out: Mutex::default(),
+            block_height: AtomicU64::new(0),
+            built: Mutex::default(),
         }
+    }
+
+    pub(crate) fn block_height(&self) -> u64 {
+        self.block_height.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_block_height(&self, block_height: u64) {
+        self.block_height.store(block_height, Ordering::Relaxed);
+    }
+
+    /// False for bytes another build or send already has. The network runs one signature once, so
+    /// a second payment under it would never be made.
+    pub(crate) fn claim_message(&self, message: &[u8], expiry_height: u64) -> bool {
+        let is_tracked = self
+            .addresses
+            .lock()
+            .values()
+            .any(|state| state.pending.iter().any(|held| held.is_signed_message(message)));
+        if is_tracked {
+            return false;
+        }
+        let block_height = self.block_height();
+        let mut built = self.built.lock();
+        built.retain(|_, expiry_height| *expiry_height >= block_height);
+        match built.entry(message.to_vec()) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(free) => {
+                free.insert(expiry_height);
+                true
+            }
+        }
+    }
+
+    /// What an address's sends in flight take of `asset`. One past its last valid height is in
+    /// the balance already or never will be.
+    pub(crate) fn in_flight_spend(&self, address_id: i64, asset: AssetId) -> u64 {
+        let block_height = self.block_height();
+        self.addresses
+            .lock()
+            .get(&address_id)
+            .into_iter()
+            .flat_map(|state| &state.pending)
+            .filter(|held| held.is_sent && held.expiry_height >= block_height)
+            .fold(0, |total, held| total.saturating_add(held.spends(asset)))
     }
 
     pub(crate) fn can_ask_archive(&self, clock: &dyn Clock) -> bool {

@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::common::{
     self, Answer, FakeNode, Harness, OWNER, PEER, native, owner_key, request, sent, statuses,
-    watched,
+    stock_usdc, usdc, watched,
 };
 
 /// What a node behind the cluster answers a first attempt with.
@@ -117,6 +117,26 @@ async fn bug_a_second_identical_payment_is_never_taken_for_the_first() {
         "a second payment on the same blockhash was reported sent under the first one's signature, \
          which the network never runs again"
     );
+}
+
+#[tokio::test]
+async fn identical_payments_reviewed_side_by_side_are_two_transactions_at_one_fee() {
+    let harness = Harness::priced().await;
+    stock_usdc(&harness.node, 50_000_000, true);
+    for asset in [native(), usdc()] {
+        let payment = request(PEER, asset, 1_000);
+        let mut txids = Vec::new();
+        for _ in 0..3 {
+            let quote = harness.adapter.quote_fee(&payment).await.unwrap();
+            let unsigned = harness.adapter.build_tx(&payment).await.unwrap();
+            assert_eq!(unsigned.preview.fee, quote.fee, "{asset:?}");
+            let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
+            let again = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
+            assert_eq!(signed.txid, again.txid, "{asset:?}: one review is one transaction");
+            assert!(!txids.contains(&signed.txid), "{asset:?}: {txids:?}");
+            txids.push(signed.txid);
+        }
+    }
 }
 
 #[tokio::test]

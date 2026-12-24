@@ -29,6 +29,9 @@ pub(crate) struct Tracked {
     pub(crate) amount: u64,
     pub(crate) recipient: String,
     pub(crate) expiry_height: u64,
+    /// The fee and any rent deposit. Zero in a send an older build stored.
+    #[serde(default)]
+    pub(crate) charge_lamports: u64,
     /// Base64. A signed transaction is public, so storing it is safe.
     pub(crate) raw: String,
     #[serde(rename = "sent")]
@@ -42,6 +45,14 @@ impl Tracked {
 
     fn amount(&self) -> Amount {
         Amount::from(self.amount)
+    }
+
+    /// Of `asset`, once this lands.
+    pub(crate) fn spends(&self, asset: AssetId) -> u64 {
+        let is_moved = self.asset == asset && self.recipient != self.payer;
+        let moved = if is_moved { self.amount } else { 0 };
+        let charged = if asset == NATIVE { self.charge_lamports } else { 0 };
+        moved.saturating_add(charged)
     }
 
     fn direction(&self) -> TxDirection {

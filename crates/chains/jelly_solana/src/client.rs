@@ -188,7 +188,12 @@ impl SolanaClient {
         Ok(accounts)
     }
 
-    pub(crate) async fn build_reads(&self, route: &Route) -> Result<BuildReads, SolanaError> {
+    /// A node behind the network hands out a blockhash that is already dead at `block_height`.
+    pub(crate) async fn build_reads(
+        &self,
+        route: &Route,
+        block_height: u64,
+    ) -> Result<BuildReads, SolanaError> {
         let query = CommitmentQuery { commitment: READ_COMMITMENT };
         let mut calls = vec![
             RpcCall::new(Method::GetLatestBlockhash, &(query,)),
@@ -206,6 +211,14 @@ impl SolanaClient {
 
         let blockhash: Contextual<BlockhashInfo> =
             answered.decode_at(0, Method::GetLatestBlockhash)?;
+        let expiry_height = blockhash.value.last_valid_block_height;
+        if expiry_height < block_height {
+            return Err(SolanaError::StaleBlockhash {
+                endpoint: answered.endpoint().clone(),
+                expiry_height,
+                block_height,
+            });
+        }
         let lamports: Contextual<u64> = answered.decode_at(1, Method::GetBalance)?;
         let recipient = account_at(&answered, 2)?;
         let (spendable, destination) = match route.leg {
@@ -295,7 +308,11 @@ impl SolanaClient {
         );
         let answered = self.node.call(&call).await?;
         let result: Contextual<Simulation> = answered.decode(Method::SimulateTransaction)?;
-        if result.value.err.is_some() {
+        if let Some(failure) = result.value.err {
+            // Only for a fee payer the system program doesn't own, which no signature can change.
+            if failure.name() == "InvalidAccountForFee" {
+                return Err(SolanaError::PayerNotAWallet);
+            }
             return Ok(None);
         }
         Ok(result.value.units_consumed.filter(|units| *units > 0))

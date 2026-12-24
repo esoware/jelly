@@ -46,6 +46,7 @@ pub(crate) async fn run(
 ) -> Result<ChainSyncProgress, SolanaError> {
     inputs.states.persist_dirty().await?;
     let tip = inputs.client.tip().await?;
+    inputs.states.set_block_height(tip.block_height);
     if watched.is_empty() {
         return Ok(progress(inputs, watched, tip));
     }
