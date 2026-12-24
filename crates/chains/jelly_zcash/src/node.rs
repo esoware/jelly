@@ -1,10 +1,12 @@
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_core::Transport;
-use jelly_net::{HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
+use jelly_core::{EndpointLabel, FailureKind, Transport};
+use jelly_net::{Endpoint, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, Standing};
+use parking_lot::RwLock;
 use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
@@ -12,12 +14,11 @@ use tokio::time::sleep;
 use crate::config::CHAIN;
 use crate::error::ZcashError;
 use crate::route::Route;
+use crate::status::Status;
 
 const READ: &str = "Zcash read";
 const BROADCAST: &str = "Zcash broadcast";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-// Fits a transaction document holding the hex of a `sign::MAX_TX_BYTES` transaction.
-const MAX_RESPONSE_BYTES: usize = 4_500_000;
 // Zelcore's public Blockbook returns HTTP 429 after about forty reads half a second apart,
 // and keeps up with about thirty a minute.
 const READ_SPACING: Duration = Duration::from_secs(2);
@@ -28,6 +29,19 @@ pub trait ZcashNode: Send + Sync + fmt::Debug {
     async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError>;
     /// One attempt, never repeated.
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError>;
+    /// Has the next [`Route::Status`] pass over an endpoint without this block while another
+    /// one has it.
+    fn expect_height(&self, _height: u32) {}
+}
+
+/// The chain the last status and block hash named. Every other read goes to an endpoint that has
+/// its newest block, so an endpoint that is behind can't hide a transaction the pass should see.
+#[derive(Debug, Default)]
+struct View {
+    expected_height: u32,
+    height: u32,
+    hash: Option<String>,
+    endpoints: BTreeSet<EndpointLabel>,
 }
 
 #[derive(Debug)]
@@ -36,6 +50,16 @@ pub(crate) struct PooledNode {
     // Serializes calls so the pause in `get` spaces reads. A broadcast takes it without the
     // pause, and identity checks run outside it.
     gate: Mutex<()>,
+    view: RwLock<View>,
+}
+
+/// Counts as turned away unread, so the pool offers a broadcast to the next endpoint.
+#[derive(Debug, thiserror::Error)]
+#[error("the endpoint does not have the chain this request needs")]
+struct Behind;
+
+fn behind(endpoint: &HttpEndpoint) -> NetError {
+    NetError::endpoint(endpoint.label(), FailureKind::RateLimited, Behind)
 }
 
 impl PooledNode {
@@ -46,12 +70,101 @@ impl PooledNode {
         {
             return Err(ZcashError::Invalid("Configure a Zcash mainnet Blockbook endpoint."));
         }
-        Ok(Self { pool, gate: Mutex::new(()) })
+        Ok(Self { pool, gate: Mutex::new(()), view: RwLock::default() })
+    }
+
+    fn standing(&self, endpoint: &Endpoint) -> Standing {
+        if self.view.read().endpoints.contains(endpoint.label()) {
+            Standing::Preferred
+        } else {
+            Standing::Fallback
+        }
+    }
+
+    /// Falls back to the best status when no endpoint has the expected block, and leaves it to
+    /// the caller to judge.
+    async fn status(&self) -> Result<Value, ZcashError> {
+        let expected_height = self.view.read().expected_height;
+        let best: RwLock<Option<(Option<u32>, EndpointLabel, Value)>> = RwLock::default();
+        let standing = |endpoint: &Endpoint| self.standing(endpoint);
+        let answered = self
+            .pool
+            .call_ranked(READ, classify, standing, async |endpoint: Arc<HttpEndpoint>| {
+                let document = read(&endpoint, Route::Status, REQUEST_TIMEOUT).await?;
+                let height = Status::read(&document).ok().map(|status| status.height);
+                let mut best = best.write();
+                if best.as_ref().is_none_or(|(known, ..)| *known <= height) {
+                    *best = Some((height, endpoint.label().clone(), document));
+                }
+                if height.is_none_or(|height| height < expected_height) {
+                    return Err(behind(&endpoint));
+                }
+                Ok(())
+            })
+            .await;
+        let Some((height, label, document)) = best.into_inner() else {
+            return Err(answered.map_or_else(ZcashError::from, |()| ZcashError::Protocol));
+        };
+        if let Some(height) = height {
+            *self.view.write() = View {
+                expected_height: expected_height.max(height),
+                height,
+                hash: None,
+                endpoints: BTreeSet::from([label]),
+            };
+        }
+        Ok(document)
+    }
+
+    async fn read_in_view(&self, route: Route<'_>) -> Result<Value, ZcashError> {
+        let standing = |endpoint: &Endpoint| self.standing(endpoint);
+        let (label, value) = self
+            .pool
+            .call_ranked(READ, classify, standing, async |endpoint: Arc<HttpEndpoint>| {
+                self.require_view(&endpoint).await?;
+                let value = read(&endpoint, route, REQUEST_TIMEOUT).await?;
+                // Blockbook names no hash for a block it doesn't have.
+                if matches!(route, Route::BlockHash(_)) && hash_of(&value) == Some("") {
+                    return Err(behind(&endpoint));
+                }
+                Ok((endpoint.label().clone(), value))
+            })
+            .await?;
+        if let Route::BlockHash(height) = route {
+            let mut view = self.view.write();
+            if view.hash.is_none() && view.height == height {
+                view.hash = hash_of(&value).map(str::to_owned);
+                view.endpoints = BTreeSet::from([label]);
+            }
+        }
+        Ok(value)
+    }
+
+    async fn require_view(&self, endpoint: &HttpEndpoint) -> Result<(), NetError> {
+        let (height, hash) = {
+            let view = self.view.read();
+            match &view.hash {
+                Some(hash) if !view.endpoints.contains(endpoint.label()) => {
+                    (view.height, hash.clone())
+                }
+                _ => return Ok(()),
+            }
+        };
+        let answer = read(endpoint, Route::BlockHash(height), REQUEST_TIMEOUT).await?;
+        if hash_of(&answer) != Some(hash.as_str()) {
+            return Err(behind(endpoint));
+        }
+        self.view.write().endpoints.insert(endpoint.label().clone());
+        Ok(())
     }
 }
 
-const fn classify(_: &NetError) -> Outcome {
-    Outcome::Rotate
+fn hash_of(answer: &Value) -> Option<&str> {
+    answer.get("blockHash").and_then(Value::as_str)
+}
+
+fn classify(error: &NetError) -> Outcome {
+    if error.source_of::<Behind>().is_some() { Outcome::Skip } else { Outcome::Rotate }
 }
 
 pub(crate) async fn read(
@@ -69,10 +182,7 @@ async fn fetch(
     query: &str,
     request: HttpRequest<'_>,
 ) -> Result<Value, NetError> {
-    let body = endpoint
-        .send_query(path, query, request.with_max_bytes(MAX_RESPONSE_BYTES))
-        .await?
-        .into_body()?;
+    let body = endpoint.send_query(path, query, request).await?.into_body()?;
     let value: Value = serde_json::from_str(&body)
         .map_err(|_| NetError::protocol(endpoint.label(), "invalid Zcash response"))?;
     if value.get("error").is_some() {
@@ -86,12 +196,11 @@ impl ZcashNode for PooledNode {
     async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError> {
         let _guard = self.gate.lock().await;
         sleep(READ_SPACING).await;
-        Ok(self
-            .pool
-            .call(READ, classify, async |endpoint: Arc<HttpEndpoint>| {
-                read(&endpoint, route, REQUEST_TIMEOUT).await
-            })
-            .await?)
+        if matches!(route, Route::Status) {
+            self.status().await
+        } else {
+            self.read_in_view(route).await
+        }
     }
 
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
@@ -99,6 +208,8 @@ impl ZcashNode for PooledNode {
         let response = self
             .pool
             .broadcast_once(BROADCAST, classify, async |endpoint: Arc<HttpEndpoint>| {
+                // An endpoint stuck on an old block would keep the payment from every other node.
+                self.require_view(&endpoint).await.map_err(|_| behind(&endpoint))?;
                 let request =
                     HttpRequest::post_bytes("text/plain", raw_hex.as_bytes(), REQUEST_TIMEOUT);
                 fetch(&endpoint, "api/v2/sendtx/", "", request).await
@@ -109,6 +220,10 @@ impl ZcashNode for PooledNode {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or(ZcashError::Protocol)
+    }
+
+    fn expect_height(&self, height: u32) {
+        self.view.write().expected_height = height;
     }
 }
 
@@ -122,7 +237,7 @@ mod tests {
         },
     };
     use jelly_net::{
-        Endpoint, HttpClient, HttpConnector, NetRuntime, Network, NoIdentity, PacerPolicy,
+        HttpClient, HttpConnector, NetRuntime, Network, NoIdentity, PacerPolicy,
         test_util::LoopbackHttp,
     };
     use serde_json::json;
@@ -282,5 +397,23 @@ mod tests {
              be spent without it, got {:?}",
             read.err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_missing_the_tip_is_asked_for_no_history_and_offered_no_payment() {
+        let current = blockbook(HEIGHT, HEIGHT).await;
+        let behind = blockbook(HEIGHT - 1, HEIGHT - 1).await;
+        let node = node_over(&[&current, &behind]);
+        let client = ZcashClient::new(Arc::<PooledNode>::clone(&node));
+        assert_eq!(client.tip().await.unwrap().height, HEIGHT);
+        drop(current);
+        node.get(Route::History { address: RECIPIENT, page: 1 }).await.unwrap_err();
+        let refused = node.broadcast("00").await.unwrap_err();
+        assert!(refused.is_unsent(), "{refused:?}");
+        let requests = behind.requests();
+        assert!(!requests.is_empty());
+        for request in requests {
+            assert_eq!(request.path(), format!("/api/v2/block-index/{HEIGHT}"));
+        }
     }
 }

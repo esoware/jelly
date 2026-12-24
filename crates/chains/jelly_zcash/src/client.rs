@@ -14,25 +14,28 @@ use zcash_protocol::{
 use zcash_transparent::bundle::{OutPoint, TxOut};
 
 use crate::address::{CODEC, is_pay_to_pubkey, script};
-use crate::config::{branch_at, is_mainnet_status};
+use crate::config::branch_at;
 use crate::error::ZcashError;
 use crate::node::ZcashNode;
 use crate::payload::{Utxo, hash_bytes, txid_text};
 use crate::route::Route;
 use crate::sign;
 use crate::state::States;
+use crate::status::Status;
 use crate::zat::{add, zatoshis};
 
-const MAX_INDEXER_LAG_BLOCKS: u32 = 10;
 const MAX_DECODED_TXS: usize = 5_000;
 const SINGLE_READS: usize = 2;
 const MAX_FUNDING_PAGES: usize = 10;
-// Zcash targets a block every 75 seconds, so an hour-old tip means a stale endpoint. The
-// lead allows for a local clock that runs behind.
-const MAX_NODE_LAG_SECONDS: i64 = 3_600;
+// Half of the 3,000 seconds a payment lives, which is 40 blocks of 75 seconds, or 120 of 25 since
+// NU7. The lead allows for a local clock that runs behind.
+const MAX_NODE_LAG_SECONDS: i64 = 1_500;
 const MAX_NODE_LEAD_SECONDS: i64 = 120;
 const MAX_HISTORY_PAGES: u32 = 10_000;
 const MAX_UNSPENT_ROWS: usize = 100_000;
+
+pub(crate) const NOT_UP_TO_DATE: ZcashError =
+    ZcashError::Invalid("The Zcash endpoint is not up to date. Try again shortly.");
 
 pub(crate) type TxCache = BTreeMap<String, TxInfo>;
 
@@ -62,12 +65,6 @@ impl Funding {
 pub(crate) struct Tip {
     pub(crate) height: u32,
     pub(crate) hash: String,
-}
-
-struct Status {
-    tip: Tip,
-    backend_height: u32,
-    next_branch: Option<String>,
 }
 
 #[derive(Debug)]
@@ -231,51 +228,43 @@ impl ZcashClient {
         Self { node, decoded: Mutex::default() }
     }
 
-    /// Reads stay available through a network upgrade this build can't sign for.
-    pub(crate) async fn tip(&self) -> Result<Tip, ZcashError> {
-        Ok(self.status().await?.tip)
+    async fn status(&self) -> Result<Status, ZcashError> {
+        Status::read(&self.node.get(Route::Status).await?)
     }
 
-    async fn status(&self) -> Result<Status, ZcashError> {
-        let status = self.node.get(Route::Status).await?;
-        if !is_mainnet_status(&status)
-            || status.pointer("/blockbook/inSync").and_then(Value::as_bool) != Some(true)
-            || status.pointer("/blockbook/initialSync").and_then(Value::as_bool) != Some(false)
-            || status.pointer("/blockbook/inSyncMempool").and_then(Value::as_bool) != Some(true)
-        {
-            return Err(ZcashError::Invalid(
-                "The Zcash endpoint is not synchronized. Try another endpoint.",
-            ));
-        }
-        let height = status
-            .pointer("/blockbook/bestHeight")
-            .and_then(Value::as_u64)
-            .and_then(|height| u32::try_from(height).ok())
-            .ok_or(ZcashError::Protocol)?;
-        let backend_height = status
-            .pointer("/backend/blocks")
-            .and_then(Value::as_u64)
-            .and_then(|height| u32::try_from(height).ok())
-            .ok_or(ZcashError::Protocol)?;
-        if backend_height.checked_sub(height).is_none_or(|lag| lag > MAX_INDEXER_LAG_BLOCKS) {
-            return Err(ZcashError::Invalid(
-                "The Zcash indexer is catching up. Try again shortly.",
-            ));
-        }
-        let hash = self.block_hash(height).await?;
-        let next_branch = status
-            .pointer("/backend/consensus/nextblock")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        Ok(Status { tip: Tip { height, hash }, backend_height, next_branch })
+    async fn tip_at(&self, height: u32) -> Result<Tip, ZcashError> {
+        Ok(Tip { height, hash: self.block_hash(height).await? })
+    }
+
+    /// Reads stay available through a network upgrade this build can't sign for.
+    pub(crate) async fn tip(&self) -> Result<Tip, ZcashError> {
+        let height = self.status().await?.height;
+        self.tip_at(height).await
+    }
+
+    async fn is_fresh(&self, tip: &Tip, clock: &dyn Clock) -> Result<bool, ZcashError> {
+        let block = self.node.get(Route::Block(tip.height)).await?;
+        let block_unix_secs =
+            block.get("time").and_then(Value::as_i64).ok_or(ZcashError::Protocol)?;
+        let now_unix_secs = clock.now_secs()?;
+        Ok(block.get("hash").and_then(Value::as_str) == Some(tip.hash.as_str())
+            && now_unix_secs.saturating_sub(block_unix_secs) <= MAX_NODE_LAG_SECONDS
+            && block_unix_secs.saturating_sub(now_unix_secs) <= MAX_NODE_LEAD_SECONDS)
     }
 
     pub(crate) async fn signing_tip(&self, clock: &dyn Clock) -> Result<SigningTip, ZcashError> {
-        let Status { tip, backend_height, next_branch } = self.status().await?;
-        let next_height = tip.height.checked_add(1).ok_or(ZcashError::Protocol)?;
-        let branch = branch_at(next_height);
-        let backend_next_height = backend_height.checked_add(1).ok_or(ZcashError::Protocol)?;
-        let backend_branch = branch_at(backend_next_height);
+        let mut status = self.status().await?;
+        while !self.is_fresh(&self.tip_at(status.height).await?, clock).await? {
+            self.node.expect_height(status.height + 1);
+            let next = self.status().await?;
+            if next.height <= status.height {
+                return Err(NOT_UP_TO_DATE);
+            }
+            status = next;
+        }
+        let Status { height, backend_height, next_branch } = status;
+        let branch = branch_at(height + 1);
+        let backend_branch = branch_at(backend_height + 1);
         if next_branch != Some(format!("{:08x}", u32::from(backend_branch)))
             || !TxVersion::V5.valid_in_branch(branch)
         {
@@ -288,19 +277,7 @@ impl ZcashClient {
                 "The Zcash indexer is catching up with a network upgrade. Try again shortly.",
             ));
         }
-        let block = self.node.get(Route::Block(tip.height)).await?;
-        let block_unix_secs =
-            block.get("time").and_then(Value::as_i64).ok_or(ZcashError::Protocol)?;
-        let now_unix_secs = clock.now_secs()?;
-        if block.get("hash").and_then(Value::as_str) != Some(tip.hash.as_str())
-            || now_unix_secs.saturating_sub(block_unix_secs) > MAX_NODE_LAG_SECONDS
-            || block_unix_secs.saturating_sub(now_unix_secs) > MAX_NODE_LEAD_SECONDS
-        {
-            return Err(ZcashError::Invalid(
-                "The Zcash endpoint is not up to date. Try again shortly.",
-            ));
-        }
-        Ok(SigningTip { height: tip.height, branch })
+        Ok(SigningTip { height, branch })
     }
 
     pub(crate) async fn block_hash(&self, height: u32) -> Result<String, ZcashError> {
