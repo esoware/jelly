@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use jelly_core::{Amount, Token, TokenFacts};
-use jelly_net::PublicLink;
+use jelly_core::{Amount, Clock, Token, TokenFacts};
+use jelly_net::{NetError, PublicLink};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -16,18 +16,19 @@ use tonlib_core::wallet::versioned::v5::WalletDataV5;
 
 use crate::address::non_bounceable;
 use crate::boc;
-use crate::config::is_mainnet;
 use crate::content::{Content, is_metadata};
 use crate::error::TonError;
 use crate::jetton::master;
 use crate::message;
 use crate::method::Method;
-use crate::node::TonNode;
+use crate::node::{TonNode, newest_block};
 use crate::payload::Payment;
 use crate::tx::AccountTx;
 use crate::wallet::{Version, ton_wallet};
 
 const TRANSACTIONS_PAGE_LIMIT: u32 = 32;
+const MAX_NODE_LAG_SECONDS: i64 = 120;
+const MAX_NODE_LEAD_SECONDS: i64 = 60;
 
 const UNREAD_TOKEN: TonError =
     TonError::Invalid("Jelly could not read this token's details. Try again later.");
@@ -99,6 +100,14 @@ struct Usage {
 }
 
 impl Account {
+    /// Judges the node by the local clock, which can be off as well.
+    pub(crate) fn is_timely(&self, clock: &dyn Clock) -> bool {
+        clock.now_secs().is_ok_and(|now_unix_secs| {
+            let lag_seconds = now_unix_secs - i64::from(self.sync_utime);
+            (-MAX_NODE_LEAD_SECONDS..=MAX_NODE_LAG_SECONDS).contains(&lag_seconds)
+        })
+    }
+
     pub(crate) fn balance_nanogram(&self) -> Result<u64, TonError> {
         decimal_u64(&self.balance)
     }
@@ -164,6 +173,13 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, TonError> {
     serde_json::from_value(value).map_err(|_| TonError::Protocol)
 }
 
+fn account_at(result: Value, tip: u64) -> Result<Account, TonError> {
+    if result.pointer("/block_id/seqno").and_then(Value::as_u64) != Some(tip) {
+        return Err(TonError::Protocol);
+    }
+    decode(result)
+}
+
 fn address_slice(address: &TonAddress) -> Result<String, TonError> {
     let mut builder = CellBuilder::new();
     builder.store_address(address)?;
@@ -203,15 +219,21 @@ impl TonClient {
     }
 
     pub(crate) async fn tip(&self) -> Result<u64, TonError> {
-        let result = self.node.call(Method::GetMasterchainInfo, json!({})).await?;
-        if is_mainnet(&result) != Some(true) {
-            return Err(TonError::Protocol);
-        }
-        result
-            .pointer("/last/seqno")
-            .and_then(Value::as_u64)
-            .filter(|height| *height > 0)
-            .ok_or(TonError::Protocol)
+        let info = self.node.call(Method::GetMasterchainInfo, json!({})).await?;
+        newest_block(&info).ok_or(TonError::Protocol)
+    }
+
+    /// The newest block and the account as of it. Falls back to one `is_usable` refuses.
+    pub(crate) async fn head(
+        &self,
+        address: &TonAddress,
+        is_usable: impl Fn(u64, &Account) -> bool + Send + Sync,
+    ) -> Result<(u64, Account), TonError> {
+        let is_usable = |tip: u64, account: &Value| {
+            account_at(account.clone(), tip).is_ok_and(|account| is_usable(tip, &account))
+        };
+        let (tip, account) = self.node.head(&non_bounceable(address), &is_usable).await?;
+        Ok((tip, account_at(account, tip)?))
     }
 
     pub(crate) async fn account(
@@ -223,11 +245,7 @@ impl TonClient {
             "address": non_bounceable(address),
             "seqno": tip,
         });
-        let result = self.node.call(Method::GetAddressInformation, params).await?;
-        if result.pointer("/block_id/seqno").and_then(Value::as_u64) != Some(tip) {
-            return Err(TonError::Protocol);
-        }
-        decode(result)
+        account_at(self.node.call(Method::GetAddressInformation, params).await?, tip)
     }
 
     pub(crate) async fn is_used(&self, address: &TonAddress) -> Result<bool, TonError> {
@@ -388,19 +406,31 @@ impl TonClient {
 
     /// Newest first, from `position` down. The node named `position`, so an empty page is
     /// refused.
+    ///
+    /// Mainnet's `size_limits_config` lets one message hold 256 KiB, and a row repeats it in
+    /// base64, so a page too large to read is asked for again with fewer rows.
     pub(crate) async fn transactions(
         &self,
         address: &TonAddress,
         position: &Position,
     ) -> Result<Vec<AccountTx>, TonError> {
-        let params = json!({
-            "address": non_bounceable(address),
-            "lt": position.lt.to_string(),
-            "hash": STANDARD.encode(position.hash),
-            "limit": TRANSACTIONS_PAGE_LIMIT,
-            "archival": true,
-        });
-        let rows: Vec<AccountTx> = decode(self.node.call(Method::GetTransactions, params).await?)?;
+        let mut limit = TRANSACTIONS_PAGE_LIMIT;
+        let page = loop {
+            let params = json!({
+                "address": non_bounceable(address),
+                "lt": position.lt.to_string(),
+                "hash": STANDARD.encode(position.hash),
+                "limit": limit,
+                "archival": true,
+            });
+            match self.node.call(Method::GetTransactions, params).await {
+                Err(TonError::Net(NetError::TooLarge { .. })) if limit > 1 => {
+                    limit = (limit / 4).max(1);
+                }
+                page => break page?,
+            }
+        };
+        let rows: Vec<AccountTx> = decode(page)?;
         if rows.is_empty() {
             return Err(TonError::Protocol);
         }

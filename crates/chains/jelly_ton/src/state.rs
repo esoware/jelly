@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -68,6 +68,8 @@ pub(crate) struct States {
     passes: AtomicUsize,
     /// Whether the last pass to reach each address read all of it.
     read: Mutex<BTreeMap<i64, bool>>,
+    asked: Mutex<BTreeSet<(i64, Token)>>,
+    landed: Mutex<BTreeSet<String>>,
 }
 
 impl States {
@@ -79,6 +81,8 @@ impl States {
             pending: RwLock::new(BTreeMap::new()),
             passes: AtomicUsize::new(0),
             read: Mutex::default(),
+            asked: Mutex::default(),
+            landed: Mutex::default(),
         }
     }
 
@@ -94,6 +98,15 @@ impl States {
 
     pub(crate) fn is_read(&self, address_id: i64) -> bool {
         self.read.lock().get(&address_id).copied().unwrap_or(false)
+    }
+
+    /// Whether the jetton's wallet is still to be asked for since the start.
+    pub(crate) fn ask_once(&self, address_id: i64, token: Token) -> bool {
+        self.asked.lock().insert((address_id, token))
+    }
+
+    pub(crate) fn ask_again(&self, address_id: i64, token: Token) {
+        self.asked.lock().remove(&(address_id, token));
     }
 
     pub(crate) fn tokens(&self) -> impl Iterator<Item = Token> {
@@ -216,10 +229,10 @@ impl States {
         tx: &SignedTx,
         clock: &dyn Clock,
     ) -> Result<String, TonError> {
+        const INVALID: TonError = TonError::Invalid("The signed TON payment is not valid.");
         self.ensure_readable()?;
-        let invalid = TonError::Invalid("The signed TON payment is not valid.");
         if tx.chain() != CHAIN {
-            return Err(invalid);
+            return Err(INVALID);
         }
         let presented = SignedBoc::from(tx);
         let (address_id, payment, signed) = self
@@ -231,15 +244,37 @@ impl States {
                 Some((*address_id, entry.payment.clone(), signed.clone()))
             })
             .ok_or(TonError::Invalid("Build the TON payment again before sending."))?;
-        if signed.boc != presented.boc {
-            return Err(invalid);
+        let reserved = async {
+            if signed.boc != presented.boc {
+                return Err(INVALID);
+            }
+            payment.ensure_unexpired(clock)?;
+            payment.validate()?;
+            sign::verify(&payment, &signed)?;
+            self.persist_sent(address_id, &payment, &signed).await
+        };
+        if let Err(error) = reserved.await {
+            // It never left, so it can't hold its address, and a write that landed after all
+            // must not send it at the next start.
+            if !self.has_left(tx) {
+                let _ = self.persist(address_id, None).await;
+                self.release_unsent(&payment);
+            }
+            return Err(error);
         }
-        payment.ensure_unexpired(clock)?;
-        payment.validate()?;
-        sign::verify(&payment, &signed)?;
-        self.persist_sent(address_id, &payment, &signed).await?;
         self.pending.write().insert(address_id, Pending { payment, stage: Stage::Sent(signed) });
         Ok(presented.boc)
+    }
+
+    /// Whether a node may have taken `tx` in an earlier attempt.
+    pub(crate) fn has_left(&self, tx: &SignedTx) -> bool {
+        let hash = tx.txid.value();
+        self.landed.lock().contains(hash)
+            || self
+                .pending
+                .read()
+                .values()
+                .any(|entry| matches!(&entry.stage, Stage::Sent(sent) if sent.hash == hash))
     }
 
     pub(crate) fn release_unsent(&self, payment: &Payment) {
@@ -265,6 +300,11 @@ impl States {
         let scope = CursorScope::Address(address_id);
         self.cursors.reserve(scope, ReservationSlot::TonSends, Sends::encode(pending)).await?;
         Ok(())
+    }
+
+    pub(crate) async fn settle_landed(&self, address_id: i64, txid: &str) -> Result<(), TonError> {
+        self.landed.lock().insert(txid.to_owned());
+        self.settle(address_id).await
     }
 
     pub(crate) async fn settle(&self, address_id: i64) -> Result<(), TonError> {

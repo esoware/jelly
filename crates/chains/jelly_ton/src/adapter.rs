@@ -131,7 +131,9 @@ impl ChainAdapter for TonAdapter {
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let _guard = self.gate.lock().await;
-        let boc = self.states.mark_sent(tx, self.clock.as_ref()).await?;
+        let boc = self.states.mark_sent(tx, self.clock.as_ref()).await.map_err(|error| {
+            if self.states.has_left(tx) { ChainError::unresolved(error) } else { error.into() }
+        })?;
         self.client.broadcast(&boc).await.map_err(ChainError::unresolved)?;
         Ok(tx.txid.clone())
     }

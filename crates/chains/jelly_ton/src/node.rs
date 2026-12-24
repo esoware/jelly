@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::time::sleep;
 
-use crate::config::CHAIN;
+use crate::config::{CHAIN, is_mainnet};
 use crate::error::TonError;
 use crate::method::Method;
 
@@ -18,11 +18,29 @@ const MAX_METADATA_BYTES: usize = 256 * 1024;
 // TON Center allows one request per second without a key, and every endpoint is paced
 // like it. `PooledNode::gate` makes the spacing hold, except for identity checks.
 const REQUEST_SPACING: Duration = Duration::from_millis(1_100);
+const REFUSED_HEAD: &str = "the TON endpoint is behind";
+
+/// Judges a block and an account as of it.
+type IsUsable<'a> = &'a (dyn for<'value> Fn(u64, &'value Value) -> bool + Send + Sync);
 
 #[async_trait]
 pub trait TonNode: Send + Sync + fmt::Debug {
     async fn call(&self, method: Method, params: Value) -> Result<Value, TonError>;
-    /// Submits once.
+    /// The newest block and the account as of it, both from one endpoint. `is_usable` can turn an
+    /// endpoint down for the next, and if it takes none, this is the furthest along. By default,
+    /// there is no other endpoint to ask.
+    async fn head(
+        &self,
+        address: &str,
+        _is_usable: IsUsable<'_>,
+    ) -> Result<(u64, Value), TonError> {
+        let tip = newest_block(&self.call(Method::GetMasterchainInfo, json!({})).await?)
+            .ok_or(TonError::Protocol)?;
+        let params = json!({"address": address, "seqno": tip});
+        Ok((tip, self.call(Method::GetAddressInformation, params).await?))
+    }
+    /// Offers the same bytes to each endpoint until one takes them. The wallet's sequence number
+    /// lets them land only once.
     async fn broadcast(&self, boc: &str) -> Result<(), TonError>;
     /// The document a jetton links to, from its issuer's own server.
     async fn metadata(&self, link: &PublicLink) -> Result<Vec<u8>, TonError>;
@@ -42,10 +60,49 @@ impl PooledNode {
         }
         Ok(Self { pool, http, gate: Mutex::new(()) })
     }
+
+    async fn ask(
+        &self,
+        method: Method,
+        params: Value,
+        classify: fn(&NetError) -> Outcome,
+    ) -> Result<Value, TonError> {
+        let _guard = self.gate.lock().await;
+        Ok(self
+            .pool
+            .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
+                request(&endpoint, method, &params, REQUEST_TIMEOUT).await
+            })
+            .await?)
+    }
 }
 
-const fn classify(_: &NetError) -> Outcome {
-    Outcome::Rotate
+fn classify(error: &NetError) -> Outcome {
+    if matches!(error, NetError::TooLarge { .. }) {
+        Outcome::Fail
+    } else if matches!(error, NetError::Protocol { detail, .. } if *detail == REFUSED_HEAD) {
+        // Its other answers can be sound, and the local clock can be what is off.
+        Outcome::Skip
+    } else {
+        Outcome::Rotate
+    }
+}
+
+/// Every endpoint refuses a message that already landed, so a refusal says nothing about one.
+fn classify_broadcast(error: &NetError) -> Outcome {
+    if matches!(error, NetError::Status { .. } | NetError::Protocol { .. }) {
+        Outcome::Skip
+    } else {
+        classify(error)
+    }
+}
+
+/// Of mainnet only.
+pub(crate) fn newest_block(info: &Value) -> Option<u64> {
+    if is_mainnet(info) != Some(true) {
+        return None;
+    }
+    info.pointer("/last/seqno").and_then(Value::as_u64).filter(|height| *height > 0)
 }
 
 pub(crate) async fn request(
@@ -76,27 +133,43 @@ pub(crate) async fn request(
 #[async_trait]
 impl TonNode for PooledNode {
     async fn call(&self, method: Method, params: Value) -> Result<Value, TonError> {
+        self.ask(method, params, classify).await
+    }
+
+    async fn head(&self, address: &str, is_usable: IsUsable<'_>) -> Result<(u64, Value), TonError> {
         let _guard = self.gate.lock().await;
-        Ok(self
+        let refused = parking_lot::Mutex::new(None::<(u64, Value)>);
+        let read = self
             .pool
-            .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
-                request(&endpoint, method, &params, REQUEST_TIMEOUT).await
+            .call("TON account", classify, async |endpoint: Arc<HttpEndpoint>| {
+                let label = endpoint.label();
+                let info =
+                    request(&endpoint, Method::GetMasterchainInfo, &json!({}), REQUEST_TIMEOUT)
+                        .await?;
+                let tip = newest_block(&info)
+                    .ok_or_else(|| NetError::protocol(label, "missing TON block"))?;
+                let params = json!({"address": address, "seqno": tip});
+                let account =
+                    request(&endpoint, Method::GetAddressInformation, &params, REQUEST_TIMEOUT)
+                        .await?;
+                if is_usable(tip, &account) {
+                    return Ok((tip, account));
+                }
+                let mut refused = refused.lock();
+                if refused.as_ref().is_none_or(|(known, _)| *known < tip) {
+                    *refused = Some((tip, account));
+                }
+                Err(NetError::protocol(label, REFUSED_HEAD))
             })
-            .await?)
+            .await;
+        match (read, refused.into_inner()) {
+            (Err(_), Some(head)) => Ok(head),
+            (read, _) => Ok(read?),
+        }
     }
 
     async fn broadcast(&self, boc: &str) -> Result<(), TonError> {
-        let _guard = self.gate.lock().await;
-        let params = json!({"boc": boc});
-        self.pool
-            .broadcast_once(
-                Method::SendBoc.as_str(),
-                classify,
-                async |endpoint: Arc<HttpEndpoint>| {
-                    request(&endpoint, Method::SendBoc, &params, REQUEST_TIMEOUT).await
-                },
-            )
-            .await?;
+        self.ask(Method::SendBoc, json!({"boc": boc}), classify_broadcast).await?;
         Ok(())
     }
 
