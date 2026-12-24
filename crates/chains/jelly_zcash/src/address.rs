@@ -142,6 +142,10 @@ fn parse(value: &str) -> Result<TransparentAddress, AddressError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
     use super::*;
     use crate::fixtures::{key, key_address};
 
@@ -161,5 +165,18 @@ mod tests {
         assert!(!is_pay_to_pubkey(&pay_to_pubkey(&key(9).public_compressed()), &address));
         let key_hash = TxOut::new(Zatoshis::from_u64(10_000).unwrap(), script(&address));
         assert!(!is_pay_to_pubkey(&key_hash, &address));
+    }
+
+    /// Base58 decoding is quadratic, and a server can name an input's address with any text.
+    #[test]
+    fn bug_text_far_longer_than_an_address_is_refused_without_decoding_it() {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(CODEC.validate(&"z".repeat(4_000_000)).is_err()));
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "expected 4 MB of text to be refused by its length, since the time to decode it grows \
+             with the square of that"
+        );
     }
 }

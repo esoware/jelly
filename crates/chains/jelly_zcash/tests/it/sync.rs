@@ -9,6 +9,7 @@ use jelly_core::{
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances},
 };
 use jelly_keypair::Secp256k1Key;
+use jelly_net::NetError;
 use jelly_zcash::{ENTRY, Route, ZcashAdapter, ZcashError, ZcashNode};
 use serde_json::{Value, json};
 use tokio::time::sleep;
@@ -53,12 +54,16 @@ impl ZcashNode for PacedNode {
     }
 }
 
-fn paced(node: &Arc<Node>) -> ZcashAdapter {
+fn adapter_through(node: &Node, reads: impl ZcashNode + 'static) -> ZcashAdapter {
     ZcashAdapter::new(
-        Arc::new(PacedNode { node: Arc::clone(node) }),
+        Arc::new(reads),
         Arc::<MemoryCursorStore>::clone(&node.cursors),
         Arc::<FakeClock>::clone(&node.clock),
     )
+}
+
+fn paced(node: &Arc<Node>) -> ZcashAdapter {
+    adapter_through(node, PacedNode { node: Arc::clone(node) })
 }
 
 async fn timed_pass(
@@ -361,5 +366,113 @@ async fn bug_an_address_with_more_history_pages_than_one_pass_reads_still_shows_
         !balances(&sink.drain()).is_empty(),
         "expected five passes, time enough for 300 reads, to get through 81 pages and report the \
          balance, but each one started over: {outcomes:?}"
+    );
+}
+
+/// Every endpoint is cooling down by the time the second page of transactions is asked for.
+#[derive(Debug)]
+struct TiringNode {
+    node: Arc<Node>,
+}
+
+#[async_trait]
+impl ZcashNode for TiringNode {
+    async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError> {
+        if matches!(route, Route::HistoryTxs { page: 2.., .. } | Route::Tx(_)) {
+            return Err(NetError::NoneReady { chain: CHAIN, operation: "Zcash read" }.into());
+        }
+        self.node.get(route).await
+    }
+
+    async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
+        self.node.broadcast(raw_hex).await
+    }
+}
+
+#[tokio::test]
+async fn bug_a_pass_a_failed_read_cuts_short_keeps_the_pages_it_read() {
+    let node = Node::new();
+    seed_rewards(&node, 60);
+    let adapter = adapter_through(&node, TiringNode { node: Arc::clone(&node) });
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let sink = FakeEventSink::new();
+    let progress = adapter.sync(Deadline::NEVER, &sink).await;
+    assert_eq!(
+        sink.records().len(),
+        50,
+        "expected the fifty transactions of the page that was read to be kept when the next read \
+         fails, so the next pass goes on from there: {progress:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_payment_mined_after_the_pass_read_its_tip_does_not_fail_the_pass() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.has_history_txs = false;
+        let txid = node.funding.txid().to_string();
+        state.transactions.insert(txid, document(&node.funding, Some(HEIGHT + 1)));
+    }
+    let adapter = node.adapter().await;
+    let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+    assert!(
+        progress.is_ok(),
+        "expected a payment mined one block after the pass read its tip to leave the pass \
+         working when it is read on its own, as it does on a page, got {progress:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_an_address_whose_history_cannot_be_read_does_not_hide_the_next_ones_balance() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        let txid = node.funding.txid().to_string();
+        state.transactions.get_mut(&txid).unwrap()["hex"] = json!("00");
+        state.address_history.insert(RECIPIENT.to_owned(), Vec::new());
+    }
+    let adapter = node.adapter().await;
+    let second = WatchedAddressBuilder::new(2, CHAIN, RECIPIENT).build();
+    adapter.set_watch_set(&[watched(), second]).await.unwrap();
+    let sink = FakeEventSink::new();
+    let mut outcomes = Vec::new();
+    for _ in 0..2 {
+        outcomes.push(adapter.sync(Deadline::NEVER, &sink).await);
+    }
+    let reported: BTreeSet<i64> =
+        balances(&sink.drain()).into_iter().map(|(address_id, ..)| address_id).collect();
+    assert_eq!(
+        reported,
+        BTreeSet::from([1, 2]),
+        "expected both addresses to report a balance while a transaction of the first one can't \
+         be decoded: {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_server_far_behind_does_not_take_back_a_payment_seen_mined() {
+    const BLOCKS_BEHIND: u32 = 2_000;
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    sink.drain();
+    {
+        let mut state = node.state.lock();
+        state.height -= BLOCKS_BEHIND;
+        state.block_age_secs = i64::from(BLOCKS_BEHIND) * 75;
+        state.history.clear();
+        state.balance = String::from("0");
+    }
+    let progress = adapter.sync(Deadline::NEVER, &sink).await;
+    let events = sink.drain();
+    let txid = node.funding.txid().to_string();
+    // Zebra reorganizes at most 1,000 blocks and zcashd 99, so this tip is only behind the last.
+    assert!(
+        !events.iter().any(|event| matches!(event, WalletEvent::TxConfirmed(confirmation)
+            if confirmation.txid.value() == txid && confirmation.confirmations == 0)),
+        "expected a payment with six confirmations to stay mined when a server {BLOCKS_BEHIND} \
+         blocks behind the last one doesn't have it yet, got {progress:?} and {events:?}"
     );
 }
