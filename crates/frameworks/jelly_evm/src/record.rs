@@ -290,7 +290,12 @@ pub(crate) fn of_logs(
         }
         let decoded = match asset {
             AssetId::Native(_) => abi::decode_native_transfer(&log.topics, log.data.as_ref()),
-            AssetId::Token(_) => abi::decode_transfer(&log.topics, log.data.as_ref()),
+            AssetId::Token(_) => {
+                abi::decode_transfer(&log.topics, log.data.as_ref()).or_else(|| {
+                    let contract = tokens.weth9().filter(|contract| *contract == log.address)?;
+                    abi::decode_weth9(contract, &log.topics, log.data.as_ref())
+                })
+            }
         };
         let Some(transfer) = decoded else { continue };
         let Ok(value) = units::to_u128("transfer value", transfer.value) else {
@@ -321,6 +326,8 @@ pub(crate) fn of_logs(
     of_moves(moves, tip)
 }
 
+/// Drops what a stranger sent that moved nothing, for the reason [`of_logs`] does.
+///
 /// A transaction's own row and its internal calls share its hash, so they sum into one
 /// record. A fee in `receipt_fee_wei` replaces the one from the row's gas, which leaves
 /// out the OP Stack's L1 data fee.
@@ -339,22 +346,26 @@ pub(crate) fn of_native(
         if !is_from_me && row.to != Some(entry.owner) {
             continue;
         }
+        let value = if row.is_failed { 0 } else { row.value };
+        if row.is_failed {
+            reverted.insert(row.hash);
+        }
+        if !is_from_me && value == 0 {
+            continue;
+        }
         let moved = moves
             .entry((entry.address_id, asset, row.hash))
             .or_insert_with(|| Moved::new(entry.owner));
-        moved.add(row.from, row.to, if row.is_failed { 0 } else { row.value });
+        moved.add(row.from, row.to, value);
         moved.confirmed = Some((row.block_number, Some(row.timestamp)));
-        if row.is_failed {
-            moved.is_failed = true;
-            reverted.insert(row.hash);
-        }
+        moved.is_failed |= row.is_failed;
         if is_from_me && moved.fee.is_none() {
             moved.fee = sender_fee(receipt_fee_wei, row.hash, row.gas_price, row.gas_used);
         }
     }
     for row in internal {
         let is_mine = row.from == entry.owner || row.to == Some(entry.owner);
-        if !is_mine || row.is_failed || row.is_context_call || reverted.contains(&row.hash) {
+        if !is_mine || !row.moves_coin() || reverted.contains(&row.hash) {
             continue;
         }
         let moved = moves
@@ -364,6 +375,51 @@ pub(crate) fn of_native(
         moved.confirmed.get_or_insert((row.block_number, Some(row.timestamp)));
     }
     of_moves(moves, tip)
+}
+
+/// The transfers of the wrapped coin that no history service lists, because WETH9 logs none for a
+/// wrap or an unwrap.
+///
+/// WETH9 credits the tokens to whoever sends it coin, and sends coin only to whoever gives them up,
+/// so they move against the coin.
+pub(crate) fn weth9_rows(
+    tokens: &TokenTable,
+    entry: &Watched,
+    native: &[NativeRow],
+    internal: &[InternalRow],
+) -> Vec<TokenRow> {
+    let Some(contract) = tokens.weth9() else { return Vec::new() };
+    let is_reverted = |txid: B256| native.iter().any(|sent| sent.hash == txid && sent.is_failed);
+    let sent = native.iter().filter(|row| !row.is_failed).filter_map(|row| {
+        Some(TokenRow {
+            block_number: row.block_number,
+            timestamp: row.timestamp,
+            hash: row.hash,
+            from: row.to?,
+            to: row.from,
+            contract_address: contract,
+            value: row.value,
+            gas_used: row.gas_used,
+            gas_price: row.gas_price,
+        })
+    });
+    let called = internal.iter().filter(|row| row.moves_coin()).filter_map(|row| {
+        Some(TokenRow {
+            block_number: row.block_number,
+            timestamp: row.timestamp,
+            hash: row.hash,
+            from: row.to?,
+            to: row.from,
+            contract_address: contract,
+            value: row.value,
+            gas_used: None,
+            gas_price: None,
+        })
+    });
+    let parties = [(entry.owner, contract), (contract, entry.owner)];
+    sent.chain(called)
+        .filter(|row| parties.contains(&(row.from, row.to)) && !is_reverted(row.hash))
+        .collect()
 }
 
 /// A token row names who the tokens left, not who sent the transaction, because an
@@ -648,6 +704,30 @@ mod tests {
             natives[0].fee.map(Amount::base_units),
             Some(210_000),
             "the owner's own call still records its fee on the native row"
+        );
+    }
+
+    #[test]
+    fn the_wrapped_coin_moves_against_the_coin_its_contract_takes_and_pays() {
+        let weth9 = token_table().weth9().expect("Ethereum's table carries WETH");
+        let wrapped = native_row(1, address(1), Some(weth9), 700);
+        let mut refused = native_row(2, address(1), Some(weth9), 700);
+        refused.is_failed = true;
+        let unwrapping = native_row(3, address(1), Some(weth9), 0);
+        let native = [wrapped, refused, unwrapping, native_row(4, address(1), Some(address(2)), 9)];
+        let internal = [
+            internal_row(2, weth9, Some(address(1)), 50),
+            internal_row(3, weth9, Some(address(1)), 300),
+            internal_row(5, weth9, Some(address(3)), 80),
+        ];
+        let rows = weth9_rows(&token_table(), &watched(1, 1), &native, &internal);
+        let records =
+            of_tokens(&token_table(), &watched(1, 1), &rows, &native, &HashMap::new(), 100);
+        let moved: Vec<(TxDirection, u128)> =
+            records.iter().map(|record| (record.direction, record.amount.base_units())).collect();
+        assert_eq!(moved, [(TxDirection::Incoming, 700), (TxDirection::Outgoing, 300)]);
+        assert!(
+            records.iter().all(|record| record.asset == AssetId::Token(TokenId::WethErc20.into()))
         );
     }
 

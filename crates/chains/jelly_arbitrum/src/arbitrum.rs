@@ -37,6 +37,8 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::XautArbitrum,
     ],
     token_standard: "ERC-20",
+    // WETH here logs a wrap and an unwrap as transfers.
+    weth9: None,
     block_millis: 250,
     watch_floor: Duration::from_secs(6),
     fee_history_blocks: 20,

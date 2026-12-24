@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -111,15 +111,15 @@ async fn a_complete_indexed_read_closes_both_frontiers() {
     );
     assert_eq!(
         cursor.get("backfillFrom").and_then(Value::as_u64),
-        Some(4_281_611),
+        Some(0),
         "an indexer answers the whole history at once, so it is complete"
     );
 
     let reads = harness.history.as_ref().expect("a history service").reads();
     assert_eq!(reads.len(), 2, "one native read and one token read");
     assert!(
-        reads.iter().all(|(_, start)| *start == 4_281_611),
-        "the first read starts at the floor: {reads:?}"
+        reads.iter().all(|(_, start)| *start == 0),
+        "the first read starts at genesis: {reads:?}"
     );
 }
 
@@ -140,8 +140,8 @@ async fn a_truncated_indexed_read_resumes_where_its_shortest_list_stopped() {
     assert_eq!(cursor.get("forwardTo").and_then(Value::as_u64), Some(18_000_001));
     assert_eq!(
         cursor.get("backfillFrom").and_then(Value::as_u64),
-        Some(4_281_611),
-        "the read started at the floor, so everything below what it returned is covered"
+        Some(0),
+        "the read started at genesis, so everything below what it returned is covered"
     );
 
     harness.drain();
@@ -1483,6 +1483,41 @@ impl EvmNode for SlowReceipts {
     async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
         self.inner.broadcast(call).await
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_op_stack_history_too_long_to_price_in_one_pass_is_priced_over_the_next_ones() {
+    let rows = (0..600).map(|index| sent_in(17_000_000 + index)).collect();
+    let indexer = Indexer { head: Mutex::new(TIP), rows };
+    let node = FakeNode::new();
+    node.quiet(&sheets_on(BASE, 1, ETH));
+    let landed =
+        common::receipt("success").replacen('{', &format!(r#"{{"l1Fee":"{L1_FEE_WEI:#x}","#), 1);
+    node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
+    let clock = Arc::new(FakeClock::default());
+    let slow = Arc::new(SlowReceipts { inner: node, clock: Arc::clone(&clock) });
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let adapter = EvmAdapter::builder(BASE, slow, cursors, Arc::<FakeClock>::clone(&clock))
+        .history(Arc::new(indexer))
+        .build();
+    adapter.set_watch_set(&[watched(7, ChainId::Base, OWNER)]).await.unwrap();
+    let events = FakeEventSink::new();
+
+    let mut fees = HashMap::new();
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        let deadline = clock.deadline_in(Duration::from_secs(120));
+        let progress = adapter.sync(deadline, &events).await.expect("the pass completes");
+        fees.extend(events.records().into_iter().map(|record| (record.txid, record.fee)));
+        if progress.is_history_complete {
+            break;
+        }
+    }
+    assert_eq!(passes, 2);
+    assert_eq!(fees.len(), 600);
+    let priced = Amount::from_base_units(65_000 * 20 * GWEI + L1_FEE_WEI);
+    assert!(fees.values().all(|fee| *fee == Some(priced)), "a fee leaves out the L1 data fee");
 }
 
 #[tokio::test(start_paused = true)]

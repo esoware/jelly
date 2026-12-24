@@ -32,7 +32,9 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::UsdsBase,
     ],
     token_standard: "ERC-20",
-    block_millis: 2_000,
+    weth9: Some("0x4200000000000000000000000000000000000006"),
+    // Since the Denim upgrade of 5 November 2026.
+    block_millis: 200,
     watch_floor: Duration::from_secs(6),
     fee_history_blocks: 30,
     // The tip op-geth suggests when blocks have room.

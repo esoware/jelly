@@ -35,6 +35,7 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::XautAvalanche,
     ],
     token_standard: "ERC-20",
+    weth9: Some("0xB31f66AA3C1e785363F0875A1B74E27b85FD66c7"),
     // Since Granite made the minimum block delay dynamic.
     block_millis: 1_000,
     watch_floor: Duration::from_secs(6),

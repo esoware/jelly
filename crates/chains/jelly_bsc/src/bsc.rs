@@ -34,6 +34,7 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::XautBep20,
     ],
     token_standard: "BEP-20",
+    weth9: Some("0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c"),
     // Since the Fermi hard fork of 14 January 2026.
     block_millis: 450,
     watch_floor: Duration::from_secs(6),

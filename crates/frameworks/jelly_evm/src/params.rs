@@ -8,6 +8,9 @@ pub struct EvmParams {
     pub chain_id: u64,
     pub tokens: &'static [TokenId],
     pub token_standard: &'static str,
+    /// The wrapped coin, where its contract is WETH9 or a copy. It logs a wrap as `Deposit` and an
+    /// unwrap as `Withdrawal`, neither with a `Transfer`.
+    pub weth9: Option<&'static str>,
     pub block_millis: u64,
     /// Least time between two passes woken by `newHeads`.
     pub watch_floor: Duration,
@@ -21,6 +24,7 @@ pub struct EvmParams {
     pub confirmations_target: u32,
     /// The widest `eth_getLogs` window and the one the adapter starts at.
     pub log_window_blocks: u64,
+    /// Where the log walk stops. A history service is read from genesis.
     pub backfill_floor: u64,
     /// The node logs native transfers, as Bor does, so the log walk finds native
     /// history without an indexer.
@@ -49,6 +53,12 @@ impl EvmParams {
 
     pub const fn indexer_lag_blocks(&self) -> u64 {
         (INDEXER_LAG_SECS * 1_000).div_ceil(self.block_millis)
+    }
+
+    /// About when the block at `height` was made, for a tip made now.
+    pub(crate) const fn made_at(&self, height: u64, tip: u64, now_unix_secs: i64) -> i64 {
+        let age_millis = tip.saturating_sub(height).saturating_mul(self.block_millis);
+        now_unix_secs.saturating_sub_unsigned(age_millis / 1_000)
     }
 }
 

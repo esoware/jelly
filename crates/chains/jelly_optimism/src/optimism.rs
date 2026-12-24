@@ -35,6 +35,7 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::UsdsOptimism,
     ],
     token_standard: "ERC-20",
+    weth9: Some("0x4200000000000000000000000000000000000006"),
     block_millis: 2_000,
     watch_floor: Duration::from_secs(6),
     fee_history_blocks: 30,

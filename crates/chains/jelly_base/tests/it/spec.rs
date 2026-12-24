@@ -20,9 +20,9 @@ fn the_params_carry_the_eip_155_chain_id_and_bases_figures() {
     assert_eq!(PARAMS.chain_id, 8_453, "0x2105, as the endpoint file says");
     assert_eq!(PARAMS.symbol(), "ETH", "gas is paid in ether");
     assert_eq!(PARAMS.token_standard, "ERC-20");
-    assert_eq!(PARAMS.block_millis, 2_000);
+    assert_eq!(PARAMS.block_millis, 200);
     assert_eq!(PARAMS.confirmations_target, 10);
-    assert_eq!(PARAMS.indexer_lag_blocks(), 1_800);
+    assert_eq!(PARAMS.indexer_lag_blocks(), 18_000);
     assert_eq!(PARAMS.watch_floor, Duration::from_secs(6));
     const { assert!(!PARAMS.has_native_transfer_logs, "ether moves without a log") };
     const { assert!(PARAMS.has_l1_data_fee, "the OP Stack charges L1 data apart from gas") };

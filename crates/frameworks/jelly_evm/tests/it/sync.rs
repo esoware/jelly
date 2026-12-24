@@ -1208,6 +1208,54 @@ async fn bug_a_token_payment_a_reorg_removed_is_no_longer_reported_as_mined() {
     );
 }
 
+/// Nodes at one height can still serve different logs for a while.
+#[tokio::test]
+async fn a_token_payment_a_log_query_leaves_out_keeps_the_block_its_receipt_names() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    let recorded: Vec<Value> = serde_json::from_str(&logs("result")).unwrap();
+    let mut incoming = recorded[0].clone();
+    incoming["blockNumber"] = serde_json::json!(format!("{TIP:#x}"));
+    harness.node.on(Method::GetLogs, Answer::ok(&serde_json::json!([incoming]).to_string()));
+    harness.node.quiet(&sheet(0));
+    harness.sync().await.unwrap();
+    let [paid] = harness.records().try_into().expect("one payment in the newest block");
+
+    harness
+        .node
+        .always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(paid.txid.value(), TIP)));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 2))));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.node.calls_to(Method::GetTransactionReceipt).len(), 1, "it was looked up");
+    let events = harness.drain();
+    assert!(
+        !events.iter().any(|event| matches!(event, WalletEvent::TxConfirmed(_))),
+        "the payment is still mined: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_balance_height_no_later_read_reaches_is_given_up_after_ten_minutes() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(536_000_000)));
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    harness.node.quiet(&sheet(7 * ETH));
+    harness.sync().await.unwrap();
+    assert!(harness.drain().is_empty(), "the read looks older than the judged balance");
+    harness.clock.advance(Duration::from_secs(600));
+    harness.sync().await.unwrap();
+    harness.sync().await.unwrap();
+    let events = harness.drain();
+    assert!(!balances(&events).is_empty(), "the balance is reported again");
+    let received: Vec<u128> =
+        records(&events).iter().map(|record| record.amount.base_units()).collect();
+    assert_eq!(received, [2 * ETH]);
+}
+
 /// Once a private send fails, Flashbots Protect answers a few nonce reads with this one so that
 /// `MetaMask` drops it.
 #[tokio::test]
