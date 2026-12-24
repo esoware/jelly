@@ -305,3 +305,28 @@ async fn bug_deleting_an_address_discards_no_result_of_another_chain() {
         "a late balance of the deleted {CHAIN} address must not take the Ethereum one down with it"
     );
 }
+
+#[tokio::test]
+async fn a_row_the_database_never_takes_discards_no_result_of_another_chain() {
+    let config = EngineConfig { retry_delay: Duration::from_millis(10), ..test_util::config() };
+    let harness = harness_with(config).await;
+    harness.seed_wallet("poisoned").await;
+    let lied_to = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let honest = harness.engine.add_address(ChainId::Ethereum, None, None).await.unwrap();
+
+    let sink = test_util::event_sink(&harness.engine);
+    let mut unstorable = record(lied_to.id, "beyond any block");
+    unstorable.height = Some(u64::MAX);
+    sink.emit(WalletEvent::TxDetected(unstorable)).await;
+    let update = BalanceUpdate {
+        address_id: honest.id,
+        asset: AssetId::Native(ChainId::Ethereum),
+        balance: Amount::from_base_units(7),
+    };
+    sink.emit(WalletEvent::BalanceChanged(update)).await;
+    test_util::settled(&harness.engine).await;
+
+    let balances = harness.engine.list_balances().await.unwrap();
+    assert_eq!(balances.iter().map(|row| row.address_id).collect::<Vec<_>>(), [honest.id]);
+    assert!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.is_empty());
+}

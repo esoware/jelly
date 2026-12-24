@@ -33,19 +33,21 @@ statements! {
     GET_SETTINGS =
         "SELECT passphrase_policy, account_index FROM wallet_settings WHERE wallet_id = ?1";
 
-    /// From `?4` on, each even parameter says whether to write the value after it.
+    /// From `?4` to `?9`, each even parameter says whether to write the value after it.
     UPSERT_CHAIN_STATE =
         "INSERT INTO wallet_chain_state \
-           (wallet_id, chain, enabled, poll_secs, restore_height, synced_height) \
-         VALUES (?1, ?2, COALESCE(?3, 1), ?5, ?7, ?9) \
+           (wallet_id, chain, enabled, is_history_complete, poll_secs, restore_height, \
+            synced_height) \
+         VALUES (?1, ?2, COALESCE(?3, 1), COALESCE(?10, 0), ?5, ?7, ?9) \
          ON CONFLICT (wallet_id, chain) DO UPDATE SET \
            enabled = COALESCE(?3, enabled), \
+           is_history_complete = COALESCE(?10, is_history_complete), \
            poll_secs = CASE ?4 WHEN 1 THEN ?5 ELSE poll_secs END, \
            restore_height = CASE ?6 WHEN 1 THEN ?7 ELSE restore_height END, \
            synced_height = CASE ?8 WHEN 1 THEN ?9 ELSE synced_height END";
 
     LIST_CHAIN_STATE =
-        "SELECT chain, enabled, poll_secs, restore_height, synced_height \
+        "SELECT chain, enabled, poll_secs, restore_height, synced_height, is_history_complete \
          FROM wallet_chain_state WHERE wallet_id = ?1 ORDER BY chain ASC";
 }
 
@@ -80,6 +82,8 @@ pub struct ChainStateRow {
     pub poll_secs: Option<u32>,
     pub restore_height: Option<u64>,
     pub synced_height: Option<u64>,
+    /// The last finished pass left none of the chain's history unread.
+    pub is_history_complete: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -88,6 +92,7 @@ pub struct ChainStatePatch {
     pub poll_secs: Patch<u32>,
     pub restore_height: Patch<u64>,
     pub synced_height: Patch<u64>,
+    pub is_history_complete: Option<bool>,
 }
 
 const COLOR: Column = Column::new(WALLET, "color");
@@ -121,6 +126,7 @@ fn map_state(row: &Row<'_>) -> Result<ChainStateRow, StoreError> {
         poll_secs: codec::optional_int(row, POLL_SECS)?,
         restore_height: codec::optional_int(row, RESTORE_HEIGHT)?,
         synced_height: codec::optional_int(row, SYNCED_HEIGHT)?,
+        is_history_complete: row.get("is_history_complete")?,
     })
 }
 
@@ -215,6 +221,7 @@ impl Writer<'_> {
                 restore_height,
                 patch.synced_height.is_touched(),
                 synced_height,
+                patch.is_history_complete,
             ],
         )
         .referring_to(WALLET, wallet_id)?;

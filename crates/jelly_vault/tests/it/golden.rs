@@ -164,3 +164,12 @@ fn a_vault_sealed_under_a_decomposed_password_opens_with_the_bytes_that_sealed_i
     let blob = unlocked.read_first(BlobKind::SeedEntropy).expect("the seed entropy entry");
     blob.with_bytes(|bytes| assert_eq!(bytes, vec![0x11; 32]));
 }
+
+#[test]
+fn a_vault_sealed_under_a_decomposed_password_opens_in_composed_form_too() {
+    let fixture = TempVault::with_master_key(WALLET_ID, master_key("v3-decomposed.master-key"));
+    fixture.install(&read_golden("v3-decomposed.vault"));
+
+    let mut unlocked = fixture.vault().unlock(&password("caf\u{e9}")).expect("unlock");
+    unlocked.change_password(&password("caf\u{e9}"), &password("next")).expect("rotate");
+}

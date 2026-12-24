@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use jelly_core::{
     AdapterBuilder, AdapterSet, BuildRequest, ChainAdapter, ChainId, Clock, ClockError, CoreError,
     CursorScope, CursorStore, DerivationPath, EventSink, HeldReservation, KeySource,
-    ReservationSlot, ScanAdvance, ScanStream, ScriptKind, test_util::FakeClock,
+    ReservationSlot, ScanAdvance, ScanStream, ScriptKind, duration_millis, test_util::FakeClock,
 };
 use jelly_store::NewAddress;
 use jelly_vault::Argon2Params;
@@ -47,6 +47,12 @@ pub struct BreakableClock {
 impl BreakableClock {
     pub fn advance(&self, by: Duration) {
         self.clock.advance(by);
+    }
+
+    /// Only the wall clock sees a suspend on macOS and Linux.
+    pub fn suspend(&self, by: Duration) {
+        let now_millis = self.clock.now_millis().expect("the fake clock always answers");
+        self.clock.set_unix_millis(now_millis + duration_millis(by));
     }
 
     pub fn set_broken(&self, is_broken: bool) {

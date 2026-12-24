@@ -487,8 +487,11 @@ async fn a_transaction_drops_only_the_placeholder_it_names() {
 fn rewind_to_v2(directory: &Path) {
     let connection = Connection::open(common::db_path(directory)).expect("the file opens");
     connection
-        .execute_batch("DROP TABLE custom_tokens; DROP TABLE hidden_assets;")
-        .expect("the fourth version's tables drop");
+        .execute_batch(
+            "DROP TABLE custom_tokens; DROP TABLE hidden_assets; \
+             ALTER TABLE wallet_chain_state DROP COLUMN is_history_complete;",
+        )
+        .expect("the later versions' tables and column drop");
     connection.pragma_update(None, "user_version", 2).expect("the version is stamped");
 }
 

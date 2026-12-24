@@ -100,9 +100,8 @@ impl WalletEngine {
         // TON's wallet versions share one path family, so only a same-flavor address takes
         // an index.
         let flavor = spec.resolve_script(None, script)?;
-        let mut attempt: u32 = 0;
+        let mut refused: Vec<DerivationPath> = Vec::new();
         loop {
-            attempt += 1;
             let rows = self.inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
             let used_paths =
                 rows.iter().filter(|row| row.script_kind == flavor).filter_map(|row| {
@@ -111,10 +110,12 @@ impl WalletEngine {
                         KeySource::Imported { .. } | KeySource::Subaddress { .. } => None,
                     }
                 });
-            let path = family.path_at(family.next_index(used_paths))?;
+            let path = family.path_at(family.next_index(used_paths.chain(&refused)))?;
+            let held = stored_path(&path);
             let outcome = self.insert_derived(&session, chain, path, script, label.clone()).await;
             match outcome {
-                Err(CoreError::AlreadyExists { .. }) if attempt < ALLOCATION_ATTEMPTS => {}
+                // Another call took the index, or the wallet holds its address as an imported key.
+                Err(CoreError::AlreadyExists { .. }) => refused.push(held),
                 Ok(added) => {
                     self.adopt_used_scripts(&session, &added).await;
                     return Ok(added);
@@ -315,9 +316,9 @@ impl WalletEngine {
     /// Adds the key's other script flavors that the chain shows in use, so funds another
     /// wallet put there show up.
     async fn adopt_used_scripts(&self, session: &Arc<Session>, added: &AddressRecord) {
-        let adopting = timeout(SCRIPT_PROBE_TIMEOUT, self.try_adopt_used_scripts(session, added));
-        match adopting.await {
-            Ok(Ok(())) => {}
+        let adopting = session.until_locked(self.try_adopt_used_scripts(session, added));
+        match timeout(SCRIPT_PROBE_TIMEOUT, adopting).await {
+            Ok(Ok(()) | Err(CoreError::Locked)) => {}
             Ok(Err(error)) => tracing::warn!(
                 target: TARGET,
                 chain = added.chain.as_str(),

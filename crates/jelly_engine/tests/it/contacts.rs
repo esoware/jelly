@@ -134,3 +134,14 @@ async fn bug_a_contact_never_silently_loses_the_comment_its_payment_request_carr
         );
     }
 }
+
+#[tokio::test]
+async fn a_request_that_only_suggests_an_amount_is_saved_as_its_address() {
+    const ADDRESS: &str = "UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx";
+    let harness = harness().await;
+    harness.seed_wallet("book").await;
+
+    let request = format!("ton://transfer/{ADDRESS}?amount=100&text=");
+    let saved = harness.engine.add_contact(ChainId::Ton, &request, "Friend", None).await.unwrap();
+    assert_eq!(saved.address, ADDRESS);
+}

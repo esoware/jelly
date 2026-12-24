@@ -102,9 +102,9 @@ impl WalletEngine {
         contract: &str,
         labels: IndexLabels<'_>,
     ) -> Result<TokenInspection, CoreError> {
-        self.require_session().await?;
+        let session = self.require_session().await?;
         let contract = self.inner.table.token_contract(chain, contract)?;
-        let (token, facts) = self.read_token(chain, &contract).await?;
+        let (token, facts) = session.until_locked(self.read_token(chain, &contract)).await?;
         let suggested = TokenFacts::new(facts.decimals, labels.name, labels.symbol);
         let name = facts.name.or(suggested.name);
         let symbol = facts.symbol.or(suggested.symbol);
@@ -131,7 +131,7 @@ impl WalletEngine {
         if TokenId::at(chain, &contract).is_some() {
             return Err(CoreError::AlreadyExists { entity: "token" });
         }
-        let (read, _) = self.read_token(chain, &contract).await?;
+        let (read, _) = session.until_locked(self.read_token(chain, &contract)).await?;
         if read != token {
             return Err(CoreError::invalid_input(
                 "decimals",
