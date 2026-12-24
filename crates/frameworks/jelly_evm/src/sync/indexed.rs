@@ -328,7 +328,16 @@ async fn records_of(
     }
     let coin = inputs.params.native();
     let mut records = record::of_native(coin, entry, native, internal, receipt_fee_wei, tip);
-    records.extend(record::of_tokens(inputs.tokens, entry, tokens, native, receipt_fee_wei, tip));
+    let mut transfers = record::weth9_rows(inputs.tokens, entry, native, internal);
+    transfers.extend_from_slice(tokens);
+    records.extend(record::of_tokens(
+        inputs.tokens,
+        entry,
+        &transfers,
+        native,
+        receipt_fee_wei,
+        tip,
+    ));
     Ok(Priced { records, unpriced_from })
 }
 

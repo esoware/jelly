@@ -34,6 +34,7 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::XautPolygon,
     ],
     token_standard: "ERC-20",
+    weth9: Some("0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270"),
     // Since the second stage of PIP-86.
     block_millis: 1_500,
     watch_floor: Duration::from_secs(6),

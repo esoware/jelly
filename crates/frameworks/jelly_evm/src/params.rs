@@ -8,6 +8,9 @@ pub struct EvmParams {
     pub chain_id: u64,
     pub tokens: &'static [TokenId],
     pub token_standard: &'static str,
+    /// The wrapped coin, where its contract is WETH9 or a copy. It logs a wrap as `Deposit` and an
+    /// unwrap as `Withdrawal`, neither with a `Transfer`.
+    pub weth9: Option<&'static str>,
     pub block_millis: u64,
     /// Least time between two passes woken by `newHeads`.
     pub watch_floor: Duration,

@@ -41,6 +41,13 @@ mod bor {
 }
 
 sol! {
+    interface IWeth9 {
+        event Deposit(address indexed dst, uint256 wad);
+        event Withdrawal(address indexed src, uint256 wad);
+    }
+}
+
+sol! {
     interface IMulticall3 {
         struct Call3 {
             address target;
@@ -65,6 +72,10 @@ sol! {
 pub(crate) use IMulticall3::Call3Result;
 
 pub(crate) const TRANSFER_TOPIC: B256 = IERC20::Transfer::SIGNATURE_HASH;
+
+pub(crate) const DEPOSIT_TOPIC: B256 = IWeth9::Deposit::SIGNATURE_HASH;
+
+pub(crate) const WITHDRAWAL_TOPIC: B256 = IWeth9::Withdrawal::SIGNATURE_HASH;
 
 pub(crate) const NATIVE_TRANSFER_TOPIC: B256 = bor::IBorNativeToken::LogTransfer::SIGNATURE_HASH;
 
@@ -161,6 +172,16 @@ pub(crate) fn decode_transfer(topics: &[B256], data: &[u8]) -> Option<Transfer> 
     let IERC20::Transfer { from, to, value } =
         IERC20::Transfer::decode_raw_log(topics.iter().copied(), data).ok()?;
     Some(Transfer { from, to, value })
+}
+
+/// A wrap reads as tokens from `contract` and an unwrap as tokens to it.
+pub(crate) fn decode_weth9(contract: Address, topics: &[B256], data: &[u8]) -> Option<Transfer> {
+    let topics = topics.iter().copied();
+    if let Ok(wrap) = IWeth9::Deposit::decode_raw_log(topics.clone(), data) {
+        return Some(Transfer { from: contract, to: wrap.dst, value: wrap.wad });
+    }
+    let unwrap = IWeth9::Withdrawal::decode_raw_log(topics, data).ok()?;
+    Some(Transfer { from: unwrap.src, to: contract, value: unwrap.wad })
 }
 
 pub(crate) fn decode_native_transfer(topics: &[B256], data: &[u8]) -> Option<Transfer> {

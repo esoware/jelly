@@ -47,20 +47,24 @@ fn filters(
     window: Window,
 ) -> Vec<LogFilter> {
     let owner_topics: Vec<B256> = owners.iter().map(|entry| entry.owner.into_word()).collect();
-    let filter = |address: Vec<Address>, event: B256, owner_slot: usize| {
-        let mut topics = vec![Some(vec![event])];
+    let filter = |address: Vec<Address>, events: Vec<B256>, owner_slot: usize| {
+        let mut topics = vec![Some(events)];
         topics.resize(owner_slot, None);
         topics.push(Some(owner_topics.clone()));
         LogFilter { from_block: window.from, to_block: window.to, address, topics }
     };
     let contracts = tokens.contracts();
+    let mut first_party_events = vec![abi::TRANSFER_TOPIC];
+    if tokens.weth9().is_some() {
+        first_party_events.extend([abi::DEPOSIT_TOPIC, abi::WITHDRAWAL_TOPIC]);
+    }
     let mut filters = vec![
-        filter(contracts.clone(), abi::TRANSFER_TOPIC, 1),
-        filter(contracts, abi::TRANSFER_TOPIC, 2),
+        filter(contracts.clone(), first_party_events, 1),
+        filter(contracts, vec![abi::TRANSFER_TOPIC], 2),
     ];
     if params.has_native_transfer_logs {
-        filters.push(filter(vec![abi::BOR_NATIVE_TOKEN], abi::NATIVE_TRANSFER_TOPIC, 2));
-        filters.push(filter(vec![abi::BOR_NATIVE_TOKEN], abi::NATIVE_TRANSFER_TOPIC, 3));
+        filters.push(filter(vec![abi::BOR_NATIVE_TOKEN], vec![abi::NATIVE_TRANSFER_TOPIC], 2));
+        filters.push(filter(vec![abi::BOR_NATIVE_TOKEN], vec![abi::NATIVE_TRANSFER_TOPIC], 3));
     }
     filters
 }

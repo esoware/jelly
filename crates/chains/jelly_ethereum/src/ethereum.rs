@@ -43,6 +43,7 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::PaxgErc20,
     ],
     token_standard: "ERC-20",
+    weth9: Some("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
     block_millis: 12_000,
     watch_floor: Duration::from_secs(5),
     fee_history_blocks: 20,
