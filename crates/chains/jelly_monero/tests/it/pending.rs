@@ -5,8 +5,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CoreError, CursorBytes, CursorScope,
-    CursorStore, FailureKind, FeeSelection, HeldReservation, ReservationSlot, ScanAdvance,
-    ScanStream, SignedTx, TxDirection, TxOutcome, TxRecord, WalletEvent,
+    CursorStore, Deadline, FailureKind, FeeSelection, HeldReservation, ReservationSlot,
+    ScanAdvance, ScanStream, SignedTx, TxDirection, TxOutcome, TxRecord, WalletEvent,
     test_util::{
         ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder,
         records,
@@ -780,5 +780,52 @@ async fn bug_a_refused_resend_keeps_the_inputs_of_a_send_a_node_already_accepted
         (1, None),
         "expected the accepted send to hold its inputs until one of its key images lands on \
          chain, but one node's word released them and reported the payment failed"
+    );
+}
+
+#[tokio::test]
+async fn bug_coins_an_address_sends_itself_keep_an_amount_in_history() {
+    let harness = Harness::new().await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    let landed = harness.tip + 1;
+    harness.node.serve(base_chain(harness.height).landed(landed, 1, &signed).finish());
+    harness.node.set_tip(landed);
+    let (_, events) = harness.sync().await;
+
+    let record = terminal_record(&events, &signed);
+    assert_eq!(record.direction, TxDirection::SelfTransfer);
+    // The engine's `TxEntry::amount` is what came back when a self transfer all returned to one
+    // address.
+    assert!(
+        record.amount >= Amount::from_base_units(1_000),
+        "expected the 1000 piconero the address sent itself to stay in its history, but once the \
+         send landed its amount became {:?}",
+        record.amount
+    );
+}
+
+#[tokio::test]
+async fn bug_a_send_is_not_given_up_before_the_blocks_it_could_be_in_are_scanned() {
+    let harness = Harness::with(MoneroConfig { abandon_after_blocks: 5, ..config() }).await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    let landed = harness.tip + 1;
+    harness.node.serve(
+        base_chain(harness.height).landed(landed, 1, &signed).run(landed + 1, 10, 1).finish(),
+    );
+    harness.node.set_tip(landed + 10);
+    // A ring node that is catching up does not know a transaction mined past its own last block.
+    harness.node.forget(&bytes32(signed.txid.value()));
+
+    let events = FakeEventSink::new();
+    let progress = harness.adapter.sync(Deadline::EXPIRED, &events).await.unwrap();
+    assert!(progress.synced_height < Some(landed), "the pass ran out of time below the send");
+    let reported = records(&events.drain());
+    assert!(
+        failed(&reported).is_none() && in_flight(&harness.adapter) == 1,
+        "expected a send mined in block {landed} to stay in flight until the scan gets there, but \
+         a pass that read only to {:?} reported {:?} and left {} sends in flight",
+        progress.synced_height,
+        failed(&reported).map(|record| record.outcome),
+        in_flight(&harness.adapter)
     );
 }

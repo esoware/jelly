@@ -466,3 +466,128 @@ impl Subaddresses for MoneroAdapter {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use jelly_core::{
+        RawTx, SystemClock, Transport,
+        test_util::{FakeEventSink, MemoryCursorStore},
+    };
+    use jelly_net::{Endpoint, HttpClient, NetRuntime, PacerPolicy, test_util::LoopbackHttp};
+    use monero_wallet::transaction::{Input, Timelock, Transaction, TransactionPrefix};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::daemon::MoneroConnector;
+    use crate::fixtures::account;
+    use crate::node::PooledNode;
+
+    const HEIGHT: u64 = 3_000_000;
+    const GENESIS: &str = "418015bb9ae982a1975da7d79277c2705727a56894ba0fb246adaabb1f4632e3";
+    const SUBMIT: &str = "/send_raw_transaction";
+
+    async fn daemon(
+        height: u64,
+        is_synchronized: bool,
+        submit_status: &'static str,
+    ) -> LoopbackHttp {
+        LoopbackHttp::start(move |request| {
+            let call: Value = serde_json::from_str(&request.body).unwrap_or_default();
+            let body = match (request.path(), call["method"].as_str()) {
+                ("/json_rpc", Some("get_info")) => json!({"jsonrpc": "2.0", "id": 1, "result": {
+                    "status": "OK",
+                    "nettype": "mainnet",
+                    "height": height,
+                    "target_height": if is_synchronized { 0 } else { HEIGHT },
+                    "synchronized": is_synchronized,
+                }}),
+                ("/json_rpc", Some("on_get_block_hash")) => {
+                    json!({"jsonrpc": "2.0", "id": 1, "result": GENESIS})
+                }
+                ("/json_rpc", _) => json!({"id": 0, "error": {"code": -32_700, "message": ""}}),
+                ("/get_height", _) => json!({"status": "OK", "height": height}),
+                ("/get_transactions", _) => {
+                    json!({"status": "OK", "missed_tx": call["txs_hashes"]})
+                }
+                (SUBMIT, _) => json!({"status": submit_status}),
+                _ => return ("404 Not Found", String::new()),
+            };
+            ("200 OK", body.to_string())
+        })
+        .await
+        .expect("a loopback server")
+    }
+
+    /// Born above the chain, so a pass has no block to fetch.
+    async fn adapter(daemons: &[&LoopbackHttp]) -> MoneroAdapter {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let runtime = NetRuntime::with_pacing(Arc::clone(&clock), PacerPolicy::UNTHROTTLED);
+        let client = HttpClient::new(None).expect("an http client");
+        let connector = MoneroConnector::new(client, Duration::from_secs(5));
+        let endpoints = daemons
+            .iter()
+            .map(|daemon| {
+                Endpoint::parse(CHAIN, Transport::MoneroRpc, daemon.url()).expect("a loopback url")
+            })
+            .collect();
+        let pool = runtime.pool(CHAIN, Transport::MoneroRpc, Arc::new(connector), endpoints);
+        let node = Arc::new(PooledNode::new(Arc::new(pool)).expect("a monero pool"));
+        let cursors = Arc::new(MemoryCursorStore::new());
+        MoneroAdapter::builder(node, account(), cursors, clock, HEIGHT)
+            .build()
+            .await
+            .expect("the adapter builds")
+    }
+
+    #[tokio::test]
+    async fn bug_a_send_a_busy_ring_node_turned_away_is_offered_to_another() {
+        // After a restart, monerod's `CHECK_CORE_READY` answers BUSY to a submitted transaction
+        // until it has synced again, but still serves rings. A pool identifies a node only once.
+        let busy = daemon(HEIGHT, true, "BUSY").await;
+        let ready = daemon(HEIGHT, true, "OK").await;
+        let adapter = adapter(&[&busy, &ready]).await;
+        let prefix = TransactionPrefix {
+            additional_timelock: Timelock::None,
+            inputs: vec![Input::Gen(1)],
+            outputs: Vec::new(),
+            extra: Vec::new(),
+        };
+        let tx: Transaction = Transaction::V2 { prefix, proofs: None };
+        adapter.state.lock().sends_mut().track(InFlight {
+            txid: tx.hash(),
+            key_images: Vec::new(),
+            raw: tx.serialize(),
+            sent_at_height: HEIGHT,
+            amount_piconero: 1_000,
+            recipient: "4AAA".to_owned(),
+            subaddress: Subaddress::PRIMARY,
+            endpoint: busy.url().to_owned(),
+        });
+
+        let raw = RawTx::from_bytes(tx.serialize());
+        let txid = TxId::new(CHAIN, hex::encode(tx.hash()));
+        let sent = adapter.broadcast(&SignedTx { raw, txid }).await;
+        for _ in 0..3 {
+            let _outcome = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+        }
+        assert!(
+            ready.requests().iter().any(|request| request.path() == SUBMIT),
+            "expected the ready node to be offered a payment the busy one never read, but nothing \
+             was submitted to it and the broadcast answered {sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_a_node_that_is_still_syncing_is_passed_over_for_one_that_has_synced() {
+        let syncing = daemon(1_000_000, false, "BUSY").await;
+        let synced = daemon(HEIGHT, true, "OK").await;
+        let adapter = adapter(&[&syncing, &synced]).await;
+        let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        assert_eq!(
+            progress.tip_height,
+            Some(HEIGHT - 1),
+            "expected the wallet to follow the node that has synced, but it followed one that \
+             reports itself two million blocks short: {progress:?}"
+        );
+    }
+}

@@ -537,3 +537,47 @@ async fn bug_a_payment_scanned_before_its_subaddress_was_added_is_reported_once_
          restore from the seed, to be reported as a payment to it, got {events:?}"
     );
 }
+
+#[tokio::test]
+async fn bug_a_pass_a_failed_read_cuts_short_keeps_the_blocks_it_scanned() {
+    const BATCH: u64 = 100;
+    let checkpoint_interval = MoneroConfig::default().checkpoint_interval;
+    let settings = MoneroConfig { batch_blocks: BATCH, checkpoint_interval, ..config() };
+    let harness = Harness::unsynced(settings).await;
+    let unread = harness.height + 3 * BATCH;
+    let tip = unread + BATCH - 1;
+    harness.node.set_tip(tip);
+    harness.node.time_out_blocks_when(move |range| *range.end() >= unread);
+    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+    let _outcome = harness.adapter.sync(deadline, &FakeEventSink::new()).await;
+    let scanned = harness.node.blocks_served() as u64;
+    assert_eq!(scanned, 3 * BATCH, "no node served the fourth batch");
+
+    harness.node.time_out_blocks_when(|_| false);
+    let (progress, _) = harness.sync().await;
+    assert_eq!(progress.synced_height, Some(tip));
+    let read_again = harness.node.blocks_served() as u64 - scanned - BATCH;
+    assert!(
+        read_again < BATCH,
+        "expected the next pass to go on from block {unread}, where the last one failed, but it \
+         downloaded {read_again} of the {scanned} blocks already scanned again"
+    );
+}
+
+#[tokio::test]
+async fn bug_blocks_too_heavy_for_one_request_are_asked_for_in_smaller_ones() {
+    let harness = Harness::unsynced(MoneroConfig { batch_blocks: 100, ..config() }).await;
+    // The hundred mainnet blocks from 3110000 take 6.2 MB pruned, which a 1.5 Mbit/s link cannot
+    // receive in the 30 seconds an attempt gets.
+    harness.node.time_out_blocks_when(|range| range.end() - range.start() >= 50);
+    for _ in 0..10 {
+        let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+        let _outcome = harness.adapter.sync(deadline, &FakeEventSink::new()).await;
+    }
+    assert!(
+        harness.node.blocks_served() > 0,
+        "expected a scan whose request timed out to ask for fewer blocks, but {} requests in ten \
+         passes asked for the same hundred and the scan never moved",
+        harness.node.block_calls()
+    );
+}

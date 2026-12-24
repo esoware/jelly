@@ -158,3 +158,16 @@ async fn a_send_from_a_subaddress_is_signed_with_the_key_the_wallet_holds_for_it
         signed.err()
     );
 }
+
+#[tokio::test]
+async fn bug_a_ring_from_a_node_hours_behind_is_refused_before_the_payment_is_approved() {
+    let harness = Harness::new().await;
+    harness.node.set_tip(harness.tip - 100);
+    let built = harness.adapter.build_tx(&harness.request(Some(1_000))).await;
+    let signed = built.map(|unsigned| harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]));
+    assert!(
+        !matches!(signed, Ok(Err(_))),
+        "expected a ring already too old to sign to fail the build, but the user is shown a \
+         payment that can only fail after the password: {signed:?}"
+    );
+}
