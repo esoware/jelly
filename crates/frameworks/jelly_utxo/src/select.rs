@@ -157,9 +157,6 @@ fn fewest(
     candidates: &[Utxo],
     change_floor: Amount,
 ) -> Result<(usize, Priced), UtxoError> {
-    if price(request, target, candidates, change_floor).is_none() {
-        return Err(insufficient(request, target, candidates));
-    }
     let mut input_wu = 0;
     let mut too_few = 0;
     for (count, coin) in (1..).zip(candidates) {
@@ -172,6 +169,9 @@ fn fewest(
             return Ok((count, found));
         }
         too_few = count;
+    }
+    if price(request, target, candidates, change_floor).is_none() {
+        return Err(insufficient(request, target, candidates));
     }
     // Every candidate adds more than its input costs, so apart from rounding a longer
     // run pays whenever a shorter one does.

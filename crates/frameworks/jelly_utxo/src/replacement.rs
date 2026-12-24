@@ -85,6 +85,7 @@ fn plan_replacement(
             .collect();
 
     let planner = Planner {
+        params,
         request,
         original,
         evicted_fee: original.evicted_fee(request.descendant_fee),
@@ -188,6 +189,7 @@ fn fixed_outputs(tx: &Transaction, layout: Layout) -> Vec<(usize, &TxOut)> {
 }
 
 struct Planner<'a> {
+    params: &'a UtxoParams,
     request: &'a ReplacementRequest<'a>,
     original: &'a Original,
     evicted_fee: Amount,
@@ -246,6 +248,12 @@ impl Planner<'_> {
                 return self.reduce(inputs);
             };
             inputs.push(coin);
+            // With change, so the leftover never has to go to the miner for want of room.
+            let (weight, _) = self.requirement(&inputs, true);
+            if weight > self.params.max_standard_weight {
+                inputs.pop();
+                return self.reduce(inputs);
+            }
         }
     }
 
