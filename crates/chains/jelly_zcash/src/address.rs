@@ -16,6 +16,9 @@ use crate::config::CHAIN;
 
 pub(crate) const CODEC: &dyn AddressCodec = &ZcashCodec;
 
+/// The longest is a unified address, about 210 characters with every receiver defined so far.
+const MAX_ADDRESS_LENGTH: usize = 1_024;
+
 #[derive(Debug)]
 struct ZcashCodec;
 
@@ -116,6 +119,10 @@ fn parse(value: &str) -> Result<TransparentAddress, AddressError> {
     let value = value.trim();
     if value.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
+    }
+    // Decoding Base58 takes time quadratic in the length.
+    if value.len() > MAX_ADDRESS_LENGTH {
+        return Err(AddressError::WrongLength { chain: CHAIN });
     }
     // Bech32 allows all uppercase, but `zcash_address` reads only lowercase. A Zcash
     // Base58Check address always has a lowercase letter, so it's never lowered.

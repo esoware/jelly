@@ -364,3 +364,30 @@ async fn bug_a_tip_older_than_a_payments_whole_lifetime_is_refused() {
          {built:?}"
     );
 }
+
+#[tokio::test]
+async fn unconfirmed_change_is_spent_and_someone_elses_unconfirmed_payment_is_named_as_short() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    node.state.lock().coins[0]["confirmations"] = 0.into();
+    assert_refused(
+        &adapter.build_tx(&request()).await.unwrap_err(),
+        "0.01 ZEC of the balance comes from payments that are not confirmed yet. Send it once \
+         they confirm.",
+    );
+    node.state.lock().coins[0]["confirmations"] = 1.into();
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    {
+        let mut state = node.state.lock();
+        let txid = signed.txid.value().to_owned();
+        let sent = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+        state.transactions.insert(txid.clone(), document(&sent, None));
+        state.coins = json!([{"txid":txid,"vout":1,"value":"490000","confirmations":0}]);
+    }
+    let mut request = request();
+    request.amount = SendAmount::Max;
+    let unsigned = adapter.build_tx(&request).await.unwrap();
+    assert_eq!(unsigned.preview.amount.base_units(), 480_000);
+}

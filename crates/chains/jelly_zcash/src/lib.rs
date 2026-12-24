@@ -22,6 +22,7 @@ mod route;
 mod send;
 mod sign;
 mod state;
+mod status;
 mod sync;
 mod watched;
 mod wiring;

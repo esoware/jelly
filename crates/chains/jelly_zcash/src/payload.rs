@@ -10,7 +10,7 @@ use crate::address::{is_key_address, script};
 use crate::config::{DUST_ZAT, MAX_INPUTS, branch_at, expiry_at};
 use crate::entry::ENTRY;
 use crate::error::ZcashError;
-use crate::fee::{MAX_FEE_MULTIPLE, conventional_fee};
+use crate::fee::{conventional_fee, max_fee_multiple};
 use crate::zat::{add, zatoshis};
 
 pub(crate) const INVALID_PAYMENT: ZcashError =
@@ -129,7 +129,7 @@ impl Payment {
             .and_then(|sum_zat| add(sum_zat, self.fee_zat))
             .map_err(|_| INVALID_PAYMENT)?;
         let paid_zat = self.fee_zat.checked_sub(self.dropped_change_zat).ok_or(INVALID_PAYMENT)?;
-        let maximum_zat = with_change_zat * MAX_FEE_MULTIPLE;
+        let maximum_zat = with_change_zat * max_fee_multiple(self.target_height);
         let is_fee_valid = if self.change_zat > 0 {
             self.dropped_change_zat == 0 && paid_zat >= with_change_zat && paid_zat <= maximum_zat
         } else {
