@@ -12,6 +12,7 @@ use crate::config::PriceFeedConfig;
 use crate::feed::PriceFeed;
 use crate::fetch::{Fetch, RestingFetch};
 use crate::history::{PriceHistory, PriceHistoryFeed};
+use crate::switch::wait_until_disabled;
 use crate::token_feed::TokenPoller;
 
 const TARGET: &str = "jelly::prices";
@@ -71,10 +72,13 @@ impl Prices {
     }
 
     pub async fn chart(&self, asset: AssetId, interval: CandleInterval) -> Option<PriceChart> {
-        if !*self.switch.borrow() {
-            return None;
-        }
-        match self.charts.chart(asset, interval, self.quotes.currency()).await {
+        let mut enabled = self.switch.subscribe();
+        let loaded = tokio::select! {
+            biased;
+            _ = wait_until_disabled(&mut enabled) => return None,
+            loaded = self.charts.chart(asset, interval, self.quotes.currency()) => loaded,
+        };
+        match loaded {
             Ok(chart) => Some(chart),
             Err(error) => {
                 tracing::warn!(target: TARGET, %error, "a price chart wasn't loaded");

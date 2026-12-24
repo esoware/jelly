@@ -118,6 +118,22 @@ struct Envelope<T> {
     result: BTreeMap<String, T>,
 }
 
+#[derive(Debug, Deserialize)]
+struct Committed {
+    result: LastCommitted,
+}
+
+#[derive(Debug, Deserialize)]
+struct LastCommitted {
+    last: i64,
+}
+
+/// When the newest closed candle of an OHLC answer opened. Any later candle is still open.
+pub(crate) fn last_closed_unix_secs(body: &str) -> Result<i64, PriceError> {
+    let Committed { result } = serde_json::from_str(body)?;
+    Ok(result.last)
+}
+
 /// Kraken can report an error beside a usable result, so only an empty result with an
 /// error is a refusal.
 pub(crate) fn result<T: DeserializeOwned>(body: &str) -> Result<BTreeMap<String, T>, PriceError> {

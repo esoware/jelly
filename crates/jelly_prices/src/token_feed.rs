@@ -35,6 +35,7 @@ impl TokenPoller {
     }
 
     pub(crate) async fn run(mut self, mut enabled: watch::Receiver<bool>) {
+        let mut tokens = self.tokens.clone();
         loop {
             if !*enabled.borrow_and_update() {
                 self.feed.keep_tokens(&BTreeSet::new());
@@ -42,19 +43,18 @@ impl TokenPoller {
                     return;
                 }
             }
-            let tokens = self.tokens.borrow_and_update().clone();
-            self.feed.keep_tokens(&tokens);
-            let requests = TokenQuoteRequest::for_tokens(&tokens);
-            let delay = if requests.is_empty() {
-                None
-            } else {
-                let report = self.poll_once(&requests).await;
-                Some(self.schedule.next_delay(report))
-            };
+            let in_use = tokens.borrow_and_update().clone();
+            self.feed.keep_tokens(&in_use);
+            let requests = TokenQuoteRequest::for_tokens(&in_use);
+            // Cuts a pass short, since its next request could name a token no longer in use.
             let is_running = tokio::select! {
-                () = sleep(delay.unwrap_or_default()), if delay.is_some() => true,
-                changed = self.tokens.changed() => changed.is_ok(),
+                biased;
                 is_running = wait_until_disabled(&mut enabled) => is_running,
+                changed = tokens.changed() => changed.is_ok(),
+                () = async {
+                    let report = self.poll_once(&requests).await;
+                    sleep(self.schedule.next_delay(report)).await;
+                }, if !requests.is_empty() => true,
             };
             if !is_running {
                 return;

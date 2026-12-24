@@ -60,10 +60,6 @@ impl PriceFeed {
         self.book.send_if_modified(PriceBook::clear);
     }
 
-    fn until_expiry(&self, now_unix_secs: i64) -> Option<Duration> {
-        self.book.borrow().until_expiry(now_unix_secs)
-    }
-
     fn publish(&self, quotes: &Quotes, now_unix_secs: i64) -> Published {
         let mut published = Published::default();
         self.book.send_if_modified(|book| {
@@ -137,9 +133,16 @@ impl PricePoller {
                     return;
                 }
             }
-            let report = self.poll_once().await;
-            let delay = self.schedule.next_delay(report);
-            if !self.expire_while(wait_out(delay, &mut enabled)).await {
+            let is_running = tokio::select! {
+                biased;
+                is_running = wait_until_disabled(&mut enabled) => is_running,
+                () = async {
+                    let report = self.poll_once().await;
+                    let delay = self.schedule.next_delay(report);
+                    self.expire_during(delay).await;
+                } => true,
+            };
+            if !is_running {
                 return;
             }
         }
@@ -189,16 +192,21 @@ impl PricePoller {
         report
     }
 
-    async fn expire_while(&self, waiting: impl Future<Output = bool>) -> bool {
+    /// The token poller publishes into the same book, so every change can bring the next expiry
+    /// closer.
+    async fn expire_during(&self, delay: Duration) {
+        let mut book = self.feed.subscribe();
+        let waiting = sleep(delay);
         tokio::pin!(waiting);
         loop {
             let until_expiry = self
                 .clock
                 .now_secs()
                 .ok()
-                .and_then(|now_unix_secs| self.feed.until_expiry(now_unix_secs));
+                .and_then(|now_unix_secs| book.borrow_and_update().until_expiry(now_unix_secs));
             tokio::select! {
-                is_running = &mut waiting => return is_running,
+                () = &mut waiting => return,
+                Ok(()) = book.changed() => {}
                 () = sleep(until_expiry.unwrap_or_default()), if until_expiry.is_some() => {
                     if let Ok(now_unix_secs) = self.clock.now_secs() {
                         let discarded = self.feed.expire(now_unix_secs);
@@ -256,13 +264,6 @@ fn log_pass(report: &PassReport) {
         discarded = report.discarded,
         "a price pass finished"
     );
-}
-
-async fn wait_out(delay: Duration, enabled: &mut watch::Receiver<bool>) -> bool {
-    tokio::select! {
-        () = sleep(delay) => true,
-        is_running = wait_until_disabled(enabled) => is_running,
-    }
 }
 
 #[cfg(test)]
