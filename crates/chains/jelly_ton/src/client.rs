@@ -108,6 +108,14 @@ impl Account {
         })
     }
 
+    /// The time of the block, unless it is ahead of the clock.
+    pub(crate) fn seen_utime(&self, clock: &dyn Clock) -> u32 {
+        let latest = clock.now_secs().ok().and_then(|now_unix_secs| {
+            u32::try_from(now_unix_secs.saturating_add(MAX_NODE_LEAD_SECONDS)).ok()
+        });
+        latest.map_or(self.sync_utime, |latest| self.sync_utime.min(latest))
+    }
+
     pub(crate) fn balance_nanogram(&self) -> Result<u64, TonError> {
         decimal_u64(&self.balance)
     }

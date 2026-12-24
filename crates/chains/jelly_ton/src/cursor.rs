@@ -14,13 +14,22 @@ const SCAN_VERSION: u8 = 2;
 pub(crate) struct Seen {
     tip: u64,
     lt: u64,
+    utime: u32,
 }
 
 impl Seen {
     /// An earlier block with the same last transaction is as good, and a deleted account has no
-    /// last transaction in a later one.
-    pub(crate) const fn is_newer_than(self, tip: u64, lt: u64) -> bool {
-        tip < self.tip && lt < self.lt
+    /// last transaction in a later one. A lower block with a later time proves this one false.
+    pub(crate) const fn is_newer_than(self, tip: u64, lt: u64, utime: u32) -> bool {
+        tip < self.tip && lt < self.lt && utime <= self.utime
+    }
+
+    fn advanced_to(self, tip: u64, lt: u64, utime: u32) -> Self {
+        if utime > self.utime {
+            Self { tip, lt, utime }
+        } else {
+            Self { tip: tip.max(self.tip), lt, utime: self.utime }
+        }
     }
 }
 
@@ -98,10 +107,13 @@ impl Walk {
     /// Leaves a page that can't be read for later. Says whether a newer head gives the walk
     /// something else to read.
     pub(crate) fn pass_over(&mut self, head: &Position, floor: Option<u64>) -> bool {
-        if head.lt <= self.head_lt {
+        if head.lt == self.head_lt {
             return false;
         }
-        let Some(next) = self.next.take() else {
+        // A head no row was read under can be one the account never had.
+        let Some(next) =
+            self.next.take_if(|next| head.lt > self.head_lt || next.lt == self.head_lt)
+        else {
             return false;
         };
         if next.lt < self.head_lt {
@@ -158,6 +170,8 @@ pub(crate) struct JettonCursor {
     balance_lt: u64,
     #[serde(default)]
     balance_tip: u64,
+    #[serde(default)]
+    balance_utime: u32,
     walk: Walk,
 }
 
@@ -170,6 +184,7 @@ impl JettonCursor {
             balance: answered.unwrap_or(Amount::ZERO),
             balance_lt: 0,
             balance_tip: 0,
+            balance_utime: 0,
             walk: Walk::default(),
         }
     }
@@ -205,11 +220,13 @@ impl JettonCursor {
     }
 
     pub(crate) const fn seen(&self) -> Seen {
-        Seen { tip: self.balance_tip, lt: self.balance_lt }
+        Seen { tip: self.balance_tip, lt: self.balance_lt, utime: self.balance_utime }
     }
 
-    pub(crate) fn mark_seen(&mut self, tip: u64) {
-        self.balance_tip = tip.max(self.balance_tip);
+    pub(crate) fn mark_seen(&mut self, tip: u64, utime: u32) {
+        let Seen { tip, utime, .. } = self.seen().advanced_to(tip, self.balance_lt, utime);
+        self.balance_tip = tip;
+        self.balance_utime = utime;
     }
 
     const fn confirm(&mut self, balance: Amount, head_lt: u64) {
@@ -287,11 +304,11 @@ impl Cursor {
 
     /// Whether an endpoint already answered from after `account`'s last transaction.
     pub(crate) const fn is_ahead_of(&self, tip: u64, account: &Account) -> bool {
-        self.seen.is_newer_than(tip, account.last_transaction_id.lt)
+        self.seen.is_newer_than(tip, account.last_transaction_id.lt, account.sync_utime)
     }
 
-    pub(crate) fn mark_seen(&mut self, tip: u64, lt: u64) {
-        self.seen = Seen { tip: tip.max(self.seen.tip), lt };
+    pub(crate) fn mark_seen(&mut self, tip: u64, lt: u64, utime: u32) {
+        self.seen = self.seen.advanced_to(tip, lt, utime);
     }
 
     pub(crate) fn has_wallet(&self, token: Token, wallet: &TonAddress) -> bool {
@@ -372,6 +389,32 @@ mod tests {
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
         wire.as_object_mut().unwrap().remove("version");
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
+    }
+
+    #[test]
+    fn a_block_the_chain_never_had_refuses_the_real_ones_only_until_their_time_passes_it() {
+        let seen = Seen::default().advanced_to(100, 1_000, 500);
+        assert!(seen.is_newer_than(99, 900, 495), "a lagging node");
+        assert!(!seen.is_newer_than(99, 1_000, 495), "nothing happened in between");
+
+        let false_mark = seen.advanced_to(u64::MAX, u64::MAX, 505);
+        assert!(false_mark.is_newer_than(101, 1_100, 505));
+        assert!(!false_mark.is_newer_than(102, 1_100, 510));
+        let recovered = false_mark.advanced_to(102, 1_100, 510);
+        assert!(recovered.is_newer_than(101, 1_000, 505));
+    }
+
+    #[test]
+    fn a_walk_gives_up_a_head_no_row_was_read_under_for_a_lower_one() {
+        let at = |lt: u64| Position { lt, hash: [1; 32] };
+        let mut walk = Walk::default();
+        walk.begin(&at(9_000), None);
+        assert!(walk.pass_over(&at(500), None));
+        assert_eq!(walk.unread(), Some((at(500), 0)));
+
+        walk.mark_read(at(400), 1);
+        assert!(!walk.pass_over(&at(450), None), "the rows read so far belong to the head");
+        assert_eq!(walk.unread(), Some((at(400), 0)));
     }
 
     #[test]

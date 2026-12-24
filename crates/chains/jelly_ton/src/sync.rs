@@ -126,7 +126,7 @@ impl Pass<'_> {
             asset: AssetId::Native(CHAIN),
             balance: Amount::from(account.balance_nanogram()?),
         }));
-        cursor.mark_seen(tip, head.lt);
+        cursor.mark_seen(tip, head.lt, account.seen_utime(self.clock));
         let is_resolved = self.find_jettons(&mut cursor, tip).await?;
         // Before any row goes out, so a pass cut short still says which tokens it read with.
         self.states.advance(entry.address_id, &cursor).await?;
@@ -347,7 +347,7 @@ impl Pass<'_> {
         let wallet = jetton.address()?;
         let account = self.client.account(&wallet, tip).await?;
         let head = &account.last_transaction_id;
-        if jetton.seen().is_newer_than(tip, head.lt) {
+        if jetton.seen().is_newer_than(tip, head.lt, account.sync_utime) {
             return Ok(self.states.is_read(self.entry.address_id));
         }
         match account.state {
@@ -367,7 +367,7 @@ impl Pass<'_> {
             AccountState::Frozen => {}
         }
         let jetton = &mut cursor.jettons[index];
-        jetton.mark_seen(tip);
+        jetton.mark_seen(tip, account.seen_utime(self.clock));
         let is_recognized = jetton.is_recognized();
         self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
             address_id: self.entry.address_id,
