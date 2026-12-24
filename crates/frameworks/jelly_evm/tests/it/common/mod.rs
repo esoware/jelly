@@ -339,11 +339,20 @@ impl EvmNode for FakeNode {
         Ok(Answered::new(endpoint(), vec![self.answer(call)?]))
     }
 
+    /// Has every block a log query asks about, whatever heights are scripted for other reads.
     async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
         self.wait().await;
+        let window_end = calls.iter().find(|call| call.method() == Method::GetLogs).map(|call| {
+            let filter: serde_json::Value =
+                serde_json::from_str(call.params().get()).expect("a log filter is json");
+            raw(&filter[0]["toBlock"].to_string())
+        });
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
-            results.push(self.answer(call)?);
+            results.push(match &window_end {
+                Some(height) if call.method() == Method::BlockNumber => height.clone(),
+                Some(_) | None => self.answer(call)?,
+            });
         }
         Ok(Answered::new(endpoint(), results))
     }

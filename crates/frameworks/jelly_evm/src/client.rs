@@ -16,6 +16,9 @@ use crate::units;
 
 const TARGET: &str = "jelly::evm::client";
 
+/// Geth reports block zero until its first sync is done.
+const FIRST_SYNCED_BLOCK: u64 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BalanceRead {
     Native { owner: Address },
@@ -97,7 +100,7 @@ impl EvmClient {
     }
 
     pub(crate) async fn block_number(&self) -> Result<u64, EvmError> {
-        let call = RpcCall::bare(Method::BlockNumber);
+        let call = RpcCall::height(FIRST_SYNCED_BLOCK);
         height_at(&self.node.call(&call).await?, 0)
     }
 
@@ -106,9 +109,18 @@ impl EvmClient {
         units::to_u64("gas estimate", self.node.call(&call).await?.decode(Method::EstimateGas)?)
     }
 
-    pub(crate) async fn logs(&self, filter: &LogFilter) -> Result<Vec<LogEntry>, EvmError> {
-        let call = RpcCall::new(Method::GetLogs, &(filter,));
-        self.node.call(&call).await?.decode(Method::GetLogs)
+    /// Also the newest block the answering node had, because some nodes answer a window that ends
+    /// past it with the logs they have. A node that hasn't reached `least` is passed over.
+    pub(crate) async fn logs(
+        &self,
+        filter: &LogFilter,
+        least: u64,
+    ) -> Result<(Vec<LogEntry>, u64), EvmError> {
+        let calls = [RpcCall::height(least), RpcCall::new(Method::GetLogs, &(filter,))];
+        let answered = self.node.batch(&calls).await?;
+        answered.check_count(Method::GetLogs, calls.len())?;
+        let height = height_at(&answered, 0)?;
+        Ok((answered.decode_at(1, Method::GetLogs)?, height))
     }
 
     /// `None` for both a pending and an evicted transaction.
@@ -264,7 +276,7 @@ impl EvmClient {
             &(CallObject::read(MULTICALL3, abi::aggregate3_calldata(calls)), BlockTag::Latest),
         ));
         batch.extend(nonces);
-        batch.push(RpcCall::bare(Method::BlockNumber));
+        batch.push(RpcCall::height(FIRST_SYNCED_BLOCK));
         let answered = self.node.batch(&batch).await?;
         answered.check_count(Method::Call, batch.len())?;
         let height = height_at(&answered, batch.len() - 1)?;
@@ -291,8 +303,14 @@ impl EvmClient {
         &self,
         reads: &[BalanceRead],
     ) -> Result<(Vec<Option<U256>>, u64), EvmError> {
-        let mut calls: Vec<RpcCall> = reads.iter().copied().map(BalanceRead::call).collect();
-        calls.push(RpcCall::bare(Method::BlockNumber));
+        let mut calls: Vec<RpcCall> = reads
+            .iter()
+            .map(|read| match *read {
+                BalanceRead::Token { .. } => read.call().or_unknown(),
+                BalanceRead::Native { .. } | BalanceRead::Nonce { .. } => read.call(),
+            })
+            .collect();
+        calls.push(RpcCall::height(FIRST_SYNCED_BLOCK));
         let answered = self.node.batch(&calls).await?;
         answered.check_count(Method::GetBalance, calls.len())?;
         let rows = reads

@@ -258,11 +258,11 @@ impl ScanCursor {
                 frontier: Frontier::Forward,
             }),
             Some(done) if done >= tip => None,
-            Some(done) => Some(Window {
-                from: (done + 1).saturating_sub(overlap),
-                to: tip.min(done.saturating_add(window)),
-                frontier: Frontier::Forward,
-            }),
+            Some(done) => {
+                let from = (done + 1).saturating_sub(overlap.min(window - 1));
+                let to = tip.min(from.saturating_add(window - 1));
+                Some(Window { from, to, frontier: Frontier::Forward })
+            }
         }
     }
 

@@ -97,7 +97,11 @@ pub(super) async fn log_history(
             };
 
             match read_window(inputs, &group.members, window).await {
-                Ok(logs) => {
+                Ok(None) => {
+                    is_clean = false;
+                    break;
+                }
+                Ok(Some((logs, reached))) => {
                     tracing::debug!(
                         target: TARGET,
                         from = window.from,
@@ -107,19 +111,24 @@ pub(super) async fn log_history(
                         addresses = group.members.len(),
                         "scanned a log window"
                     );
-                    for mut record in
-                        record::of_logs(inputs.tokens, native, &group.members, &logs, tip)
-                    {
-                        name_placeholder(cursors, &group.members, &mut record);
-                        inputs.events.emit(WalletEvent::TxDetected(record)).await;
-                    }
-                    cursor.apply(window);
+                    let records =
+                        record::of_logs(inputs.tokens, native, &group.members, &logs, tip);
                     match window.frontier {
                         Frontier::Forward => {
+                            // A node short of the window's end leaves the rest to the next pass.
+                            forward_left = if reached < window.to { 0 } else { forward_left - 1 };
                             overlap = 0;
-                            forward_left -= 1;
+                            let to = cursor.forward_to.map_or(reached, |done| done.max(reached));
+                            cursor.apply(Window { to, ..window });
                         }
-                        Frontier::Backfill => backfill_left -= 1,
+                        Frontier::Backfill => {
+                            backfill_left -= 1;
+                            cursor.apply(window);
+                        }
+                    }
+                    for mut record in records {
+                        name_placeholder(cursors, &group.members, &mut record);
+                        inputs.events.emit(WalletEvent::TxDetected(record)).await;
                     }
                 }
                 Err(error) if error.is_window_too_wide() => {
@@ -161,16 +170,28 @@ pub(super) async fn log_history(
     size
 }
 
+/// Also how far up the window the nodes had blocks. `None` once the pass is out of time, because
+/// a window read in part covers nothing.
 async fn read_window(
     inputs: &PassInputs<'_>,
     owners: &[Watched],
     window: Window,
-) -> Result<Vec<LogEntry>, EvmError> {
+) -> Result<Option<(Vec<LogEntry>, u64)>, EvmError> {
+    let least = match window.frontier {
+        Frontier::Forward => window.from,
+        Frontier::Backfill => window.to,
+    };
     let mut logs = Vec::new();
+    let mut reached = window.to;
     for filter in filters(inputs.params, inputs.tokens, owners, window) {
-        logs.extend(inputs.client.logs(&filter).await?);
+        let Some(answer) = inputs.in_time(inputs.client.logs(&filter, least)).await else {
+            return Ok(None);
+        };
+        let (found, height) = answer?;
+        logs.extend(found);
+        reached = reached.min(height);
     }
-    Ok(logs)
+    Ok(Some((logs, reached)))
 }
 
 #[cfg(test)]
