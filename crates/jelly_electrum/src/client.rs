@@ -1,11 +1,13 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use bitcoin::{ScriptBuf, Transaction, Txid, block};
-use jelly_core::{EndpointLabel, FeeRate};
-use jelly_net::Identity;
+use jelly_core::{EndpointLabel, FailureKind, FeeRate};
+use jelly_net::{Identity, NetError};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::timeout;
 
 use crate::chain::ElectrumChain;
 use crate::connection::Connection;
@@ -19,6 +21,9 @@ use crate::unspent::Unspent;
 use crate::version::ProtocolVersion;
 
 const TARGET: &str = "jelly::electrum::client";
+
+/// Shorter than the 15 seconds the pool gives an attempt, which it would count as a send.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct ElectrumClient {
     sockets: Box<dyn SocketSource>,
@@ -139,8 +144,17 @@ impl ElectrumClient {
 
     /// Never retries, since a transport failure leaves the outcome unknown. Look the txid
     /// up before resending.
+    ///
+    /// A reconnect that fails is a failed connect however it failed, so the pool can tell that the
+    /// transaction never went out.
     pub async fn broadcast(&self, tx: &Transaction) -> Result<Txid, ElectrumError> {
-        self.connection().await?.broadcast(tx).await
+        let connection = timeout(RECONNECT_TIMEOUT, self.connection())
+            .await
+            .unwrap_or_else(|_| Err(NetError::timed_out(self.label(), RECONNECT_TIMEOUT).into()))
+            .map_err(|error| {
+                ElectrumError::Net(NetError::endpoint(self.label(), FailureKind::Connect, error))
+            })?;
+        connection.broadcast(tx).await
     }
 
     /// Holds the lock across the dial so concurrent callers share one reconnect.

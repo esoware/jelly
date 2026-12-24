@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::EndpointLabel;
-use jelly_net::{JsonRpcBatch, JsonRpcRequest, Socket};
+use jelly_net::{JsonRpcBatch, JsonRpcError, JsonRpcRequest, Socket};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -26,9 +26,13 @@ const QUEUE_DEPTH: usize = 32;
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Blockstream's electrs closes the socket on a larger batch.
 const MAX_BATCH: usize = 20;
-/// `ElectrumX`'s error past its `MAX_SEND`. aiorpcx counts a whole batch against that
-/// limit, so every element past the running total gets it.
-const OVERSIZED_ANSWER: &str = "response too large";
+/// The errors a server gives a batch whose answers are too large together: `ElectrumX`, Blockstream's
+/// electrs, and Fulcrum.
+///
+/// aiorpcx counts a whole batch against `ElectrumX`'s `MAX_SEND`, so every element past the running
+/// total gets the error.
+const OVERSIZED_ANSWERS: [&str; 3] =
+    ["response too large", "response line exceeds max_response_bytes", "Batch limit exceeded"];
 
 pub(crate) struct RpcSocket {
     inner: Arc<Inner>,
@@ -85,7 +89,8 @@ impl RpcSocket {
                     }
                 }
                 Err(ElectrumError::Rpc { ref message, .. })
-                    if batch.len() > 1 && message.starts_with(OVERSIZED_ANSWER) =>
+                    if batch.len() > 1
+                        && OVERSIZED_ANSWERS.iter().any(|error| message.starts_with(error)) =>
                 {
                     let (head, tail) = batch.split_at(batch.len().div_ceil(2));
                     batches.push(tail);
@@ -243,8 +248,11 @@ impl Inner {
     }
 
     fn deliver_single(&self, message: Message) -> Result<(), RetireReason> {
-        // A push's content is ignored, since the sync it wakes re-fetches everything.
         let Some(id) = message.id else {
+            if let Some(error) = message.error {
+                return self.pending.lock().refuse_unnamed(&self.endpoint, &error);
+            }
+            // A push's content is ignored, since the sync it wakes re-fetches everything.
             self.notices.send_modify(|count| *count += 1);
             return Ok(());
         };
@@ -306,13 +314,7 @@ impl Pending {
         message: Message,
     ) -> Result<(), RetireReason> {
         if let Some(error) = message.error {
-            let failure = ElectrumError::Rpc {
-                endpoint: endpoint.clone(),
-                method: self.groups[&route.group_id].method,
-                code: error.code(),
-                message: error.message().to_owned(),
-            };
-            self.finish(route.group_id, Err(failure));
+            self.refuse(endpoint, route.group_id, &error);
             return Ok(());
         }
         let Some(result) = message.result else { return Err(RetireReason::Malformed) };
@@ -324,6 +326,39 @@ impl Pending {
             let _ = group.reply.send(Ok(values));
         }
         Ok(())
+    }
+
+    /// Fulcrum refuses a whole batch with an error whose id is null, while a refused single request
+    /// gets its id back. An error that could mean several batches retires the socket.
+    fn refuse_unnamed(
+        &mut self,
+        endpoint: &EndpointLabel,
+        error: &JsonRpcError,
+    ) -> Result<(), RetireReason> {
+        let has_batch = self.groups.values().any(|group| group.ids.len() > 1);
+        let mut candidates = self
+            .groups
+            .iter()
+            .filter(|(_, group)| !has_batch || group.ids.len() > 1)
+            .map(|(group_id, _)| *group_id);
+        match (candidates.next(), candidates.next()) {
+            (None, _) => Ok(()),
+            (Some(group_id), None) => {
+                self.refuse(endpoint, group_id, error);
+                Ok(())
+            }
+            (Some(_), Some(_)) => Err(RetireReason::Gone),
+        }
+    }
+
+    fn refuse(&mut self, endpoint: &EndpointLabel, group_id: u64, error: &JsonRpcError) {
+        let failure = ElectrumError::Rpc {
+            endpoint: endpoint.clone(),
+            method: self.groups[&group_id].method,
+            code: error.code(),
+            message: error.message().to_owned(),
+        };
+        self.finish(group_id, Err(failure));
     }
 
     fn finish(&mut self, group_id: u64, outcome: Answer) {
@@ -447,6 +482,21 @@ mod tests {
                 Ok(Err(ElectrumError::Protocol { method: Method::ListUnspent, .. }))
             ));
         }
+    }
+
+    #[test]
+    fn an_error_with_a_null_id_is_never_blamed_on_a_request_it_may_not_mean() {
+        let line = r#"{"error":{"code":4,"message":"Batch limit exceeded"},"id":null}"#;
+        let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
+        let mut broadcast = inner.register(Method::Broadcast, 1, vec![1]).unwrap();
+        let mut batch = inner.register(Method::GetTransaction, 2, vec![2, 3]).unwrap();
+        inner.deliver(line.as_bytes()).expect("only the batch can be meant");
+        assert!(matches!(batch.try_recv(), Ok(Err(ElectrumError::Rpc { code: 4, .. }))));
+        broadcast.try_recv().expect_err("the broadcast is still waiting");
+
+        let _first = inner.register(Method::GetHistory, 4, vec![4, 5]).unwrap();
+        let _second = inner.register(Method::ListUnspent, 6, vec![6, 7]).unwrap();
+        inner.deliver(line.as_bytes()).expect_err("either batch can be meant");
     }
 
     /// Fulcrum's whole answer to a batch past its per-IP limits. JSON-RPC 2.0 gives an error whose

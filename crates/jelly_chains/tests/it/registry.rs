@@ -258,3 +258,16 @@ fn a_stored_row_on_a_transport_the_chain_never_uses_is_skipped_when_overrides_lo
     let ethereum = registry.configured(CHAIN).unwrap();
     assert!(ethereum.iter().any(|row| row.endpoint.url() == socket), "ethereum does open sockets");
 }
+
+/// The app deletes a stored row that can't be read, and with it the user's choice to disable one.
+#[test]
+fn a_stored_row_is_kept_for_every_shipped_endpoint_but_not_for_a_url_in_an_old_form() {
+    let registry = registry();
+    for chain in ChainId::ALL {
+        for entry in &registry.defaults(chain).unwrap().endpoints {
+            registry.parse_stored(chain, &entry.url).expect(&entry.url);
+        }
+    }
+    registry.parse_stored(ChainId::Bitcoin, "ssl://xn--bcher-kva.example:50002").unwrap();
+    registry.parse_stored(ChainId::Bitcoin, "ssl://b%C3%BCcher.example:50002").unwrap_err();
+}

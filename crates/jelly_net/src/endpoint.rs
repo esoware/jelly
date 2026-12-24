@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
 
 use jelly_core::{ChainId, EndpointLabel, Transport, wire_enum};
-use url::Url;
+use url::{Host, ParseError, Url};
 
 use crate::error::NetError;
 
@@ -235,7 +236,8 @@ fn canonical_parts(
     }
 
     let raw_host = parsed.host_str().ok_or(UrlRejection::MissingHost)?;
-    let host = raw_host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let named_host = dns_host(raw_host).map_err(|_| UrlRejection::Unparsable)?;
+    let host = named_host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     if host.is_empty() {
         return Err(UrlRejection::MissingHost);
     }
@@ -278,6 +280,16 @@ fn canonical_parts(
     }
 
     Ok(CanonicalParts { url, scheme, host, named_port, port, is_plaintext })
+}
+
+/// The URL standard percent-encodes the host of a scheme like `ssl` or `socks5h`, but DNS and TLS
+/// take only the ASCII form of RFC 5890.
+pub(crate) fn dns_host(host: &str) -> Result<Cow<'_, str>, ParseError> {
+    if host.contains('%') {
+        Ok(Cow::Owned(Host::parse(host)?.to_string()))
+    } else {
+        Ok(Cow::Borrowed(host))
+    }
 }
 
 const fn scheme_of(transport: Transport, is_plaintext: bool) -> &'static str {

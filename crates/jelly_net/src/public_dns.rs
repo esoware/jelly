@@ -48,8 +48,11 @@ fn is_public(address: IpAddr) -> bool {
 fn is_public_v4(address: Ipv4Addr) -> bool {
     let [first, second, ..] = address.octets();
     let is_carrier_shared = first == 100 && (64..128).contains(&second);
+    // The user's own end of DS-Lite and 464XLAT, RFC 7335.
+    let is_translation_client = matches!(address.octets(), [192, 0, 0, 0..8]);
     !(first == 0
         || is_carrier_shared
+        || is_translation_client
         || address.is_private()
         || address.is_loopback()
         || address.is_link_local()

@@ -256,6 +256,24 @@ mod walking {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_broadcast_whose_reconnect_stalls_goes_to_the_next_endpoint() {
+        let txid = tx().compute_txid();
+        let fake = FakeElectrum::new();
+        fake.always(Method::Broadcast, Answer::Result(quoted(&txid.to_string())));
+        let pool = pool_of_two(&fake);
+        let client = pool
+            .call("watch", classify, async |client: Arc<ElectrumClient>| Ok(client))
+            .await
+            .expect("the first endpoint connects");
+        fake.on(Method::HeadersSubscribe, Answer::HangUp);
+        client.watch(&[]).await.expect_err("the first endpoint closes its socket");
+        fake.on(Method::ServerVersion, Answer::Silence);
+
+        assert_eq!(broadcast_on(&pool).await.expect("the second endpoint takes it"), txid);
+        assert_eq!(fake.calls_to(Method::Broadcast).len(), 1);
+    }
+
     /// `ElectrumX` answers a session past its cost limit with aiorpcX's
     /// `EXCESSIVE_RESOURCE_USAGE` before the request's handler runs.
     #[tokio::test(start_paused = true)]

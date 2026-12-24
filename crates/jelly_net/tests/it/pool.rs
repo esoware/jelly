@@ -864,6 +864,49 @@ async fn bug_a_healthy_pin_out_of_tokens_is_waited_for_and_not_passed_over() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_pin_that_stays_out_of_tokens_does_not_use_up_the_walk() {
+    let harness = harness_with(&[], ONE_AT_A_TIME);
+    let pool = pinned_a_beside_b(&harness);
+    assert_eq!(pool.call("head", rotate, echo).await.expect("the pin answers"), ENDPOINT_A);
+
+    let answered = timeout(Duration::from_secs(20), pool.call("head", rotate, echo))
+        .await
+        .expect("other requests can take every token, so the wait for one has a limit");
+    assert_eq!(answered.expect("b is up"), ENDPOINT_B);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_healthy_pin_that_is_cooling_down_or_busy_is_passed_over_at_once() {
+    let harness = harness_with(&[], PacerPolicy { burst: 9, ..ONE_AT_A_TIME });
+    let pool = pinned_a_beside_b(&harness);
+    let pin = &pool.endpoints()[0];
+    for _ in 0..9u8 {
+        harness.health().record_success(pin, Duration::from_millis(10));
+    }
+    let at_once = Duration::from_millis(1);
+
+    let while_busy = pool
+        .call("outer", rotate, async |connection| {
+            if connection.url == ENDPOINT_A {
+                return timeout(at_once, pool.call("inner", rotate, echo)).await.expect("no wait");
+            }
+            Ok(connection.url.clone())
+        })
+        .await;
+    assert_eq!(while_busy.expect("b answers the inner call"), ENDPOINT_B);
+
+    let after_a_failure = pool
+        .call("head", rotate, async |connection| {
+            if connection.url == ENDPOINT_A { Err(refused()) } else { Ok(connection.url.clone()) }
+        })
+        .await;
+    assert_eq!(after_a_failure.expect("b answers"), ENDPOINT_B);
+    assert_eq!(harness.health().entry(pool.chain(), ENDPOINT_A).class, HealthClass::Healthy);
+    let while_cooling = timeout(at_once, pool.call("head", rotate, echo)).await.expect("no wait");
+    assert_eq!(while_cooling.expect("b answers"), ENDPOINT_B);
+}
+
 #[tokio::test]
 async fn bug_a_broadcast_answered_with_503_is_not_repeated_elsewhere() {
     let first = LoopbackHttp::start(|_| ("503 Service Unavailable", String::new()))
