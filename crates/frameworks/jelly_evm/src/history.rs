@@ -149,6 +149,12 @@ pub struct InternalRow {
     pub is_context_call: bool,
 }
 
+impl InternalRow {
+    pub(crate) const fn moves_coin(&self) -> bool {
+        self.value > 0 && !self.is_failed && !self.is_context_call
+    }
+}
+
 impl HistoryRow for InternalRow {
     fn block(&self) -> u64 {
         self.block_number

@@ -74,7 +74,7 @@ impl WindowSize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Placeholder {
-    /// The tip of the pass that first judged the balance it changed from.
+    /// No higher than the block the balance it changed from was first judged at.
     pub(crate) from: u64,
     /// The height in its txid, no lower than the block its balance was read at.
     pub(crate) at: u64,
@@ -100,7 +100,7 @@ pub(crate) struct ScanCursor {
     /// A pass found the address empty with nothing sent, so the backfill has nothing to find,
     /// short of tokens that a relayer moved out.
     pub(crate) has_been_unused: bool,
-    /// The tip of the pass that first judged `native_balance`.
+    /// No higher than the block `native_balance` was first judged at.
     pub(crate) native_since: Option<u64>,
     /// Oldest first, and only those no transaction has named yet.
     pub(crate) placeholders: Vec<Placeholder>,
@@ -188,7 +188,17 @@ impl ScanCursor {
         self.custom_tokens = custom_tokens.to_vec();
     }
 
-    /// A retried judgment records its placeholder under the same tip again.
+    /// The first height from `judged_at` up that names no placeholder yet, because a block can land
+    /// between a balance read and the height read after it.
+    pub(crate) fn placeholder_height(&self, judged_at: u64) -> u64 {
+        let mut height = judged_at;
+        while self.placeholders.iter().any(|known| known.at == height) {
+            height += 1;
+        }
+        height
+    }
+
+    /// A retried judgment records its placeholder under the same height again.
     pub(crate) fn remember(&mut self, placeholder: Placeholder) {
         self.placeholders.retain(|known| known.at != placeholder.at);
         self.placeholders.push(placeholder);
@@ -206,7 +216,7 @@ impl ScanCursor {
             TxDirection::Outgoing => {
                 (false, record.amount.checked_add(record.fee.unwrap_or(Amount::ZERO)))
             }
-            TxDirection::SelfTransfer => return,
+            TxDirection::SelfTransfer => (false, record.fee),
         };
         if record.detection != TxDetection::Full || !matches!(record.asset, AssetId::Native(_)) {
             return;

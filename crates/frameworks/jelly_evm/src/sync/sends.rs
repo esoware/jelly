@@ -270,7 +270,9 @@ fn judge(
                 && tracked.to != tracked.from
                 && let Some(recipient_id) = address_of(watched, tracked.to)
             {
-                let income = record::of_own_income(tracked, recipient_id, receipt, unix_secs, tip);
+                let mined_secs =
+                    unix_secs.map(|now| inputs.params.made_at(landing.height, tip, now));
+                let income = record::of_own_income(tracked, recipient_id, receipt, mined_secs, tip);
                 verdicts.credits.push(Credit {
                     address_id: recipient_id,
                     wei: tracked.amount.base_units(),

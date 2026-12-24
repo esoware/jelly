@@ -321,6 +321,8 @@ pub(crate) fn of_logs(
     of_moves(moves, tip)
 }
 
+/// Drops what a stranger sent that moved nothing, for the reason [`of_logs`] does.
+///
 /// A transaction's own row and its internal calls share its hash, so they sum into one
 /// record. A fee in `receipt_fee_wei` replaces the one from the row's gas, which leaves
 /// out the OP Stack's L1 data fee.
@@ -339,22 +341,26 @@ pub(crate) fn of_native(
         if !is_from_me && row.to != Some(entry.owner) {
             continue;
         }
+        let value = if row.is_failed { 0 } else { row.value };
+        if row.is_failed {
+            reverted.insert(row.hash);
+        }
+        if !is_from_me && value == 0 {
+            continue;
+        }
         let moved = moves
             .entry((entry.address_id, asset, row.hash))
             .or_insert_with(|| Moved::new(entry.owner));
-        moved.add(row.from, row.to, if row.is_failed { 0 } else { row.value });
+        moved.add(row.from, row.to, value);
         moved.confirmed = Some((row.block_number, Some(row.timestamp)));
-        if row.is_failed {
-            moved.is_failed = true;
-            reverted.insert(row.hash);
-        }
+        moved.is_failed |= row.is_failed;
         if is_from_me && moved.fee.is_none() {
             moved.fee = sender_fee(receipt_fee_wei, row.hash, row.gas_price, row.gas_used);
         }
     }
     for row in internal {
         let is_mine = row.from == entry.owner || row.to == Some(entry.owner);
-        if !is_mine || row.is_failed || row.is_context_call || reverted.contains(&row.hash) {
+        if !is_mine || !row.moves_coin() || reverted.contains(&row.hash) {
             continue;
         }
         let moved = moves

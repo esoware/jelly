@@ -4,7 +4,7 @@ use std::time::Duration;
 use alloy::primitives::B256;
 use jelly_core::{AssetId, Backoff, Clock, Deadline, TokenNews, TxId, TxRecord, WalletEvent};
 
-use super::balances::{Explained, Sheet};
+use super::balances::{Explained, Sheet, Sheets};
 use super::{PassInputs, TARGET};
 use crate::cursor::{Frontier, ScanCursor, Window};
 use crate::error::EvmError;
@@ -97,7 +97,7 @@ pub(super) async fn indexed_history(
     inputs: &PassInputs<'_>,
     api: &dyn HistoryApi,
     watched: &[Watched],
-    sheets: &[Sheet],
+    sheets: &Sheets,
     cursors: &mut BTreeMap<i64, ScanCursor>,
     indexing_by_address: &mut HashMap<i64, Indexing>,
     tip: u64,
@@ -108,7 +108,7 @@ pub(super) async fn indexed_history(
     indexing_by_address.retain(|id, _| watched.iter().any(|entry| entry.address_id == *id));
     let mut outcome = Indexed::default();
     let mut read_state = IndexedReadState::Active;
-    for (entry, sheet) in watched.iter().zip(sheets) {
+    for (entry, sheet) in watched.iter().zip(&sheets.rows) {
         let address_id = entry.address_id;
         let mut cursor = cursors.get(&address_id).cloned().unwrap_or_default();
         let has_coin_news = match indexing_by_address.get(&address_id) {

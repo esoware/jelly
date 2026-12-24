@@ -5,8 +5,9 @@ use std::time::Duration;
 use alloy::primitives::U256;
 use jelly_core::{Amount, BalanceUpdate, Clock, Deadline, WalletEvent};
 
+use super::indexed::Indexed;
 use super::sends::{Credit, Spend};
-use super::{PassInputs, TARGET};
+use super::{Carried, PassInputs, TARGET};
 use crate::client::BalanceRead;
 use crate::cursor::ScanCursor;
 use crate::error::EvmError;
@@ -39,6 +40,10 @@ impl Explained {
 /// A node that gives a balance can lag the one that gave the receipt, so a credit waits this long
 /// for the balance to show it.
 const CREDIT_WINDOW: Duration = Duration::from_secs(120);
+
+/// How long the last judged balance outweighs reads that look older than it. A node that lags
+/// catches up in that time. If none does, the judged height or nonce was the wrong one.
+const OUTDATED_WINDOW: Duration = Duration::from_secs(600);
 
 /// Coin on its way from another of the wallet's addresses, which no balance has shown yet.
 #[derive(Debug)]
@@ -98,11 +103,18 @@ impl Sheet {
     }
 }
 
-/// Also the height no sheet is newer than.
+#[derive(Debug)]
+pub(super) struct Sheets {
+    /// In watch order.
+    pub(super) rows: Vec<Sheet>,
+    /// The height no sheet is newer than.
+    pub(super) height: u64,
+}
+
 pub(super) async fn read_sheets(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
-) -> Result<(Vec<Sheet>, u64), EvmError> {
+) -> Result<Sheets, EvmError> {
     let table = inputs.tokens.all();
     let mut reads = Vec::with_capacity(watched.len() * (table.len() + 2));
     for entry in watched {
@@ -115,7 +127,7 @@ pub(super) async fn read_sheets(
     let (answers, height) = inputs.client.balances(&reads).await?;
     let mut answers = answers.into_iter();
     let mut next = || answers.next().expect("the balance read answers every read");
-    let sheets = watched
+    let rows = watched
         .iter()
         .map(|_| Sheet {
             native: narrowed(next(), |word| units::to_u128("native balance", word)),
@@ -126,7 +138,7 @@ pub(super) async fn read_sheets(
             nonce: narrowed(next(), |word| units::to_u64("account nonce", word)),
         })
         .collect();
-    Ok((sheets, height))
+    Ok(Sheets { rows, height })
 }
 
 /// A contract can answer any word, so one too wide leaves the entry unknown instead of
@@ -144,27 +156,52 @@ pub(super) struct Unexplained {
     pub(super) entry: Watched,
     pub(super) previous: u128,
     pub(super) current: u128,
-    /// The tip of the pass that first judged `previous`.
+    /// No higher than the block `previous` was first judged at.
     pub(super) since: u64,
+}
+
+/// Whether `sheet` comes from a node behind the one that gave the last judged balance.
+fn is_outdated(
+    cursor: &ScanCursor,
+    sheet: &Sheet,
+    height: u64,
+    outdated_until: &mut Option<Deadline>,
+    clock: &dyn Clock,
+) -> bool {
+    let looks_older = cursor.native_since.is_some_and(|since| height < since)
+        || cursor.native_nonce.zip(sheet.nonce).is_some_and(|(judged, now)| now < judged);
+    if !looks_older {
+        *outdated_until = None;
+        return false;
+    }
+    let until = outdated_until.get_or_insert_with(|| clock.deadline_in(OUTDATED_WINDOW));
+    !until.is_expired(clock)
 }
 
 /// Receipts and balances may come from different nodes, so a send counts against the
 /// first balance whose nonce shows it mined, not the pass that first saw its receipt.
+///
+/// An outdated sheet isn't reported either, because it can show coin the address has since sent.
 pub(super) fn judge_balances(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
-    sheets: &[Sheet],
+    sheets: &Sheets,
     cursors: &mut BTreeMap<i64, ScanCursor>,
     spends: &[Spend],
-    expected: &mut HashMap<i64, Expected>,
-    explanations: &BTreeMap<i64, Explained>,
+    carried: &mut Carried,
+    indexed: &Indexed,
 ) -> Vec<Unexplained> {
     let table = inputs.tokens.all();
     let native_asset = inputs.params.native();
+    let Carried { expected, outdated_until, .. } = carried;
     let mut unexplained = Vec::new();
 
-    for (entry, sheet) in watched.iter().zip(sheets) {
+    for (entry, sheet) in watched.iter().zip(&sheets.rows) {
         let cursor = cursors.entry(entry.address_id).or_default();
+        let until = outdated_until.entry(entry.address_id).or_default();
+        if is_outdated(cursor, sheet, sheets.height, until, inputs.clock) {
+            continue;
+        }
         if let Some(balance) = sheet.native {
             inputs.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
                 address_id: entry.address_id,
@@ -176,12 +213,13 @@ pub(super) fn judge_balances(
                 (_, None) => Explained::Deferred,
                 // With no judged nonce there's nothing to net against.
                 (None, Some(_)) => Explained::Wholly,
-                // A node behind the one the balance was last judged on.
-                (Some(judged), Some(now)) if now < judged => Explained::Deferred,
+                // A judged nonce above this one was wrong, and says nothing of the sends below it.
                 (Some(judged), Some(now)) => spent_between(spends, entry.address_id, judged..now),
             };
-            let mut explanation =
-                explanations.get(&entry.address_id).map_or(own, |indexed| own.plus(*indexed));
+            let mut explanation = indexed
+                .explanations
+                .get(&entry.address_id)
+                .map_or(own, |indexed| own.plus(*indexed));
             if let Some(previous) = cursor.native_balance
                 && let Explained::Spent(spent) = explanation
                 && let Some(unspent) = balance.checked_add(spent)
@@ -201,8 +239,10 @@ pub(super) fn judge_balances(
             }
             if explanation != Explained::Deferred {
                 expected.remove(&entry.address_id);
-                if cursor.native_balance != Some(balance) {
-                    // The pass stamps it with its tip.
+                if cursor.native_balance != Some(balance)
+                    || cursor.native_since.is_some_and(|since| sheets.height < since)
+                {
+                    // The pass stamps it again.
                     cursor.native_since = None;
                 }
                 cursor.native_balance = Some(balance);

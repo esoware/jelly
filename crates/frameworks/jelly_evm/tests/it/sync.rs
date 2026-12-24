@@ -1208,6 +1208,28 @@ async fn bug_a_token_payment_a_reorg_removed_is_no_longer_reported_as_mined() {
     );
 }
 
+#[tokio::test]
+async fn a_balance_height_no_later_read_reaches_is_given_up_after_ten_minutes() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(536_000_000)));
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    harness.node.quiet(&sheet(7 * ETH));
+    harness.sync().await.unwrap();
+    assert!(harness.drain().is_empty(), "the read looks older than the judged balance");
+    harness.clock.advance(Duration::from_secs(600));
+    harness.sync().await.unwrap();
+    harness.sync().await.unwrap();
+    let events = harness.drain();
+    assert!(!balances(&events).is_empty(), "the balance is reported again");
+    let received: Vec<u128> =
+        records(&events).iter().map(|record| record.amount.base_units()).collect();
+    assert_eq!(received, [2 * ETH]);
+}
+
 /// Once a private send fails, Flashbots Protect answers a few nonce reads with this one so that
 /// `MetaMask` drops it.
 #[tokio::test]

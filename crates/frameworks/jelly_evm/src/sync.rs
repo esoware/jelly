@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
 use self::balances::{Expected, Explained, expect_credits, judge_balances, read_sheets};
-use self::indexed::{Indexing, indexed_history};
+use self::indexed::{Indexed, Indexing, indexed_history};
 use self::logs::log_history;
 use self::sends::{Polled, poll_sends};
 use crate::client::EvmClient;
@@ -66,6 +66,8 @@ pub(crate) struct Carried {
     /// judgment keeps the txid the failed pass gave it.
     deltas: HashMap<i64, u64>,
     expected: HashMap<i64, Expected>,
+    /// How long each address's judged balance still outweighs reads that look older than it.
+    outdated_until: HashMap<i64, Option<Deadline>>,
 }
 
 impl Carried {
@@ -76,6 +78,7 @@ impl Carried {
             indexing_by_address: HashMap::new(),
             deltas: HashMap::new(),
             expected: HashMap::new(),
+            outdated_until: HashMap::new(),
         }
     }
 }
@@ -113,15 +116,14 @@ pub(crate) async fn run(
     store_cursors(inputs, &stored, &cursors).await?;
     let Polled { spends, credits } = poll_sends(inputs, watched, tip, &mut cursors).await?;
     expect_credits(&mut carried.expected, &credits, inputs.clock);
-    let (sheets, sheets_height) = read_sheets(inputs, watched).await?;
-    for (entry, _) in watched.iter().zip(&sheets).filter(|(_, sheet)| sheet.is_unused()) {
+    let sheets = read_sheets(inputs, watched).await?;
+    for (entry, _) in watched.iter().zip(&sheets.rows).filter(|(_, sheet)| sheet.is_unused()) {
         cursors.entry(entry.address_id).or_default().has_been_unused = true;
     }
 
-    let mut explanations = BTreeMap::new();
-    let mut is_indexed = false;
-    if let Some(api) = inputs.history.filter(|_| !carried.is_history_unserved) {
-        let indexed = indexed_history(
+    let mut indexed = Indexed::default();
+    let is_indexed = if let Some(api) = inputs.history.filter(|_| !carried.is_history_unserved) {
+        indexed = indexed_history(
             inputs,
             api,
             watched,
@@ -132,42 +134,40 @@ pub(crate) async fn run(
         )
         .await;
         carried.is_history_unserved = indexed.is_unserved;
-        is_indexed = !indexed.is_unserved;
-        explanations = indexed.explanations;
-    }
+        !indexed.is_unserved
+    } else {
+        false
+    };
     if !is_indexed {
         carried.window = log_history(inputs, watched, &mut cursors, tip, carried.window).await;
         // The log scan records every native transfer eventually, so a delta for a
         // change it hasn't reached yet would record the transfer twice.
         if inputs.params.has_native_transfer_logs {
-            explanations =
+            indexed.explanations =
                 watched.iter().map(|entry| (entry.address_id, Explained::Wholly)).collect();
         }
     }
 
     let native = inputs.params.native();
-    let changes = judge_balances(
-        inputs,
-        watched,
-        &sheets,
-        &mut cursors,
-        &spends,
-        &mut carried.expected,
-        &explanations,
-    );
+    let changes =
+        judge_balances(inputs, watched, &sheets, &mut cursors, &spends, carried, &indexed);
+    // A claim needs `from < height <= at`, so `native_since` is a lower bound on the sheets' block
+    // and `at` an upper one.
     for cursor in cursors.values_mut() {
         if cursor.native_balance.is_some() && cursor.native_since.is_none() {
-            cursor.native_since = Some(tip);
+            cursor.native_since = Some(tip.min(sheets.height));
         }
     }
-    // A claim needs `from < height <= at`, so `at` is an upper bound on the sheets' block and
-    // `native_since` above stays the lower bound `tip`.
-    let judged_at = sheets_height.max(tip);
+    let judged_at = tip.max(sheets.height);
     for change in changes {
-        let at = *carried.deltas.entry(change.entry.address_id).or_insert(judged_at);
+        let cursor = cursors.entry(change.entry.address_id).or_default();
+        let at = *carried
+            .deltas
+            .entry(change.entry.address_id)
+            .or_insert_with(|| cursor.placeholder_height(judged_at));
         let record =
             record::of_balance_delta(&change.entry, native, change.previous, change.current, at);
-        cursors.entry(change.entry.address_id).or_default().remember(Placeholder {
+        cursor.remember(Placeholder {
             from: change.since,
             at,
             is_incoming: change.current > change.previous,
