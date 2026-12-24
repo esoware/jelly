@@ -61,10 +61,18 @@ impl EndpointRegistry {
     /// Stored rows passed the plaintext check when the user added them.
     ///
     /// The store finds a row only by the exact URL in it, so the user couldn't disable or delete one
-    /// whose canonical form has changed since.
+    /// whose canonical form has changed since. A row for a shipped endpoint always matches it by URL,
+    /// though the URL alone can suggest another transport, as a fee service's does.
     pub fn parse_stored(&self, chain: ChainId, url: &str) -> Result<Endpoint, NetError> {
         let endpoint = self.parse_for_chain(chain, url, PlaintextPolicy::Allowed)?;
-        if endpoint.url() == url { Ok(endpoint) } else { Err(UrlRejection::Unparsable.into()) }
+        let is_shipped = self
+            .defaults(chain)
+            .is_ok_and(|defaults| defaults.endpoints.iter().any(|entry| entry.url == url));
+        if is_shipped || endpoint.url() == url {
+            Ok(endpoint)
+        } else {
+            Err(UrlRejection::Unparsable.into())
+        }
     }
 
     fn parse_for_chain(
