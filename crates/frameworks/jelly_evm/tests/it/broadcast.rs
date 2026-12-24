@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, Clock, CursorStore, RawTx, RejectionKind, RetryPolicy,
-    SignedTx, TxId, TxOutcome,
+    ChainAdapter as _, ChainError, ChainId, Clock, CoreError, CursorBytes, CursorScope,
+    CursorStore, HeldReservation, RawTx, RejectionKind, ReservationSlot, RetryPolicy, ScanAdvance,
+    ScanStream, SignedTx, TxId, TxOutcome,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, RefusingCursorStore},
 };
 use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, RpcCall};
@@ -400,4 +401,99 @@ async fn bug_a_send_a_pass_resent_during_its_broadcast_is_still_followed() {
         "the bytes are in a block, so the user must not be told to send again: {sent:?}"
     );
     assert_eq!(adapter.in_flight(), 1, "the send is followed to its receipt");
+}
+
+/// The first reservation is stored only once `released`.
+#[derive(Debug, Default)]
+struct SlowFirstReservation {
+    inner: MemoryCursorStore,
+    has_asked: AtomicBool,
+    asked: Notify,
+    released: Notify,
+}
+
+#[async_trait]
+impl CursorStore for SlowFirstReservation {
+    async fn load_scans(
+        &self,
+        scopes: &[CursorScope],
+        streams: &[ScanStream],
+    ) -> Result<Vec<ScanAdvance>, CoreError> {
+        self.inner.load_scans(scopes, streams).await
+    }
+
+    async fn load_reservations(
+        &self,
+        scopes: &[CursorScope],
+        slots: &[ReservationSlot],
+    ) -> Result<Vec<HeldReservation>, CoreError> {
+        self.inner.load_reservations(scopes, slots).await
+    }
+
+    async fn advance(
+        &self,
+        scope: CursorScope,
+        stream: ScanStream,
+        cursor: CursorBytes,
+    ) -> Result<(), CoreError> {
+        self.inner.advance(scope, stream, cursor).await
+    }
+
+    async fn reserve(
+        &self,
+        scope: CursorScope,
+        slot: ReservationSlot,
+        payload: CursorBytes,
+    ) -> Result<(), CoreError> {
+        if !self.has_asked.swap(true, Ordering::SeqCst) {
+            self.asked.notify_one();
+            self.released.notified().await;
+        }
+        self.inner.reserve(scope, slot, payload).await
+    }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        self.inner.reserve_all(reservations).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_pass_never_sends_a_payment_whose_reservation_is_not_stored_yet() {
+    let node = FakeNode::new();
+    node.quiet(&sheet(5 * ETH));
+    node.always(Method::GetTransactionCount, Answer::ok(&quantity(7)));
+    node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
+    node.always(Method::FeeHistory, Answer::ok(&fixture("fee_history.json", "result")));
+    node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    let store = Arc::new(SlowFirstReservation::default());
+    let clock = Arc::new(FakeClock::default());
+    let adapter = EvmAdapter::builder(
+        ETHEREUM,
+        Arc::<FakeNode>::clone(&node),
+        Arc::<SlowFirstReservation>::clone(&store),
+        Arc::<FakeClock>::clone(&clock),
+    )
+    .build();
+    adapter.set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+    let unsigned = adapter.build_tx(&payment(PEER, 7)).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
+    node.always(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
+
+    let pass = async {
+        store.asked.notified().await;
+        let events = FakeEventSink::new();
+        let budget = Duration::from_secs(60);
+        let _ = timeout(budget, adapter.sync(clock.deadline_in(budget), &events)).await;
+        let sent = node.calls_to(Method::SendRawTransaction).len();
+        store.released.notify_one();
+        sent
+    };
+    let (broadcast, sent_unstored) = tokio::join!(adapter.broadcast(&signed), pass);
+    broadcast.unwrap();
+    assert_eq!(
+        sent_unstored, 0,
+        "the sent set is saved before the bytes go out, since a crash or a failed write here \
+         frees the nonce of a payment that is already on its way"
+    );
 }
