@@ -9,6 +9,7 @@ use zcash_transparent::bundle::{OutPoint, TxOut};
 use crate::address::{CODEC, is_pay_to_pubkey, script};
 use crate::client::TxInfo;
 use crate::config::CHAIN;
+use crate::entry::SPEC;
 use crate::error::ZcashError;
 use crate::payload::Payment;
 use crate::zat::add;
@@ -25,6 +26,10 @@ pub(crate) struct Record {
     counterparty: Option<String>,
     pub(crate) height: Option<u32>,
     timestamp: Option<i64>,
+    /// The last block that can hold the transaction. `None` when it never expires, or was read
+    /// before this was kept.
+    #[serde(default)]
+    expiry_height: Option<u32>,
 }
 
 impl Record {
@@ -42,7 +47,29 @@ impl Record {
             counterparty: (!is_self).then(|| payment.to.clone()),
             height: None,
             timestamp: None,
+            expiry_height: Some(payment.expiry_height),
         }
+    }
+
+    pub(crate) fn is_settled(&self, tip_height: u32) -> bool {
+        self.height
+            .is_some_and(|height| height <= tip_height.saturating_sub(SPEC.settled_confirmations))
+    }
+
+    pub(crate) const fn can_expire(&self) -> bool {
+        self.expiry_height.is_some()
+    }
+
+    pub(crate) fn has_expired(&self, tip_height: u32) -> bool {
+        self.expiry_height.is_some_and(|expiry_height| tip_height > expiry_height)
+    }
+
+    /// An expired transaction moved nothing and paid no fee.
+    pub(crate) fn failed(&self, address_id: i64, tip_height: u32) -> TxRecord {
+        let mut failed = self.tx_record(address_id, tip_height, TxOutcome::Failed);
+        failed.amount = Amount::ZERO;
+        failed.fee = failed.fee.map(|_| Amount::ZERO);
+        failed
     }
 
     pub(crate) fn tx_record(
@@ -181,6 +208,7 @@ pub(crate) fn summarize(
         counterparty,
         height: info.height,
         timestamp: info.block_unix_secs,
+        expiry_height: Some(u32::from(info.tx.expiry_height())).filter(|height| *height > 0),
     })
 }
 

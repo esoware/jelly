@@ -31,6 +31,8 @@ const MAX_FUNDING_PAGES: usize = 10;
 // NU7. The lead allows for a local clock that runs behind.
 const MAX_NODE_LAG_SECONDS: i64 = 1_500;
 const MAX_NODE_LEAD_SECONDS: i64 = 120;
+// At 25 seconds a block, an endpoint this far behind has a tip older than `MAX_NODE_LAG_SECONDS`.
+const MIN_FALSE_LEAD_BLOCKS: u32 = 100;
 const MAX_HISTORY_PAGES: u32 = 10_000;
 const MAX_UNSPENT_ROWS: usize = 100_000;
 
@@ -80,6 +82,14 @@ pub(crate) struct TxInfo {
     pub(crate) block_unix_secs: Option<i64>,
 }
 
+impl TxInfo {
+    /// A block found since the pass read its tip is left to the next pass.
+    pub(crate) fn up_to(mut self, tip_height: u32) -> Self {
+        self.height = self.height.filter(|height| *height <= tip_height);
+        self
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AddressPage {
@@ -107,6 +117,7 @@ struct Snapshot {
 pub(crate) struct History {
     snapshot: Snapshot,
     total_pages: u32,
+    pages_read: u32,
     pub(crate) balance_zat: u64,
     pub(crate) txids: Vec<String>,
 }
@@ -114,6 +125,36 @@ pub(crate) struct History {
 impl History {
     pub(crate) fn is_same_snapshot(&self, other: &Self) -> bool {
         self.snapshot == other.snapshot
+    }
+
+    pub(crate) fn is_continued_from(&self, newest: &Self) -> bool {
+        self.is_same_snapshot(newest)
+            && self.total_pages == newest.total_pages
+            && self.txids.starts_with(&newest.txids)
+    }
+
+    pub(crate) fn next_page(&self) -> Option<u32> {
+        (self.pages_read < self.total_pages).then_some(self.pages_read + 1)
+    }
+
+    pub(crate) fn extend(&mut self, next: Self) -> Result<(), ZcashError> {
+        if next.total_pages != self.total_pages || !next.is_same_snapshot(self) {
+            return Err(ZcashError::Protocol);
+        }
+        self.pages_read += 1;
+        self.txids.extend(next.txids);
+        Ok(())
+    }
+
+    /// Call once no page is left to read.
+    pub(crate) fn check_count(&self) -> Result<(), ZcashError> {
+        let unique: BTreeSet<&str> = self.txids.iter().map(String::as_str).collect();
+        let Snapshot { txs, unconfirmed_txs, .. } = self.snapshot;
+        let expected = txs.checked_add(unconfirmed_txs).ok_or(ZcashError::Protocol)?;
+        if unique.len() != self.txids.len() || unique.len() as u64 != expected {
+            return Err(ZcashError::Protocol);
+        }
+        Ok(())
     }
 }
 
@@ -228,6 +269,10 @@ impl ZcashClient {
         Self { node, decoded: Mutex::default() }
     }
 
+    pub(crate) fn expect_height(&self, height: u32) {
+        self.node.expect_height(height);
+    }
+
     async fn status(&self) -> Result<Status, ZcashError> {
         Status::read(&self.node.get(Route::Status).await?)
     }
@@ -250,6 +295,18 @@ impl ZcashClient {
         Ok(block.get("hash").and_then(Value::as_str) == Some(tip.hash.as_str())
             && now_unix_secs.saturating_sub(block_unix_secs) <= MAX_NODE_LAG_SECONDS
             && block_unix_secs.saturating_sub(now_unix_secs) <= MAX_NODE_LEAD_SECONDS)
+    }
+
+    /// Whether an earlier pass was told a height the chain doesn't have, instead of this endpoint
+    /// trailing the one that pass read.
+    pub(crate) async fn is_past_chain(
+        &self,
+        seen_height: u32,
+        tip: &Tip,
+        clock: &dyn Clock,
+    ) -> Result<bool, ZcashError> {
+        Ok(seen_height.saturating_sub(tip.height) >= MIN_FALSE_LEAD_BLOCKS
+            && self.is_fresh(tip, clock).await?)
     }
 
     pub(crate) async fn signing_tip(&self, clock: &dyn Clock) -> Result<SigningTip, ZcashError> {
@@ -400,6 +457,7 @@ impl ZcashClient {
                 unconfirmed_txs: wire.unconfirmed_txs,
             },
             total_pages: wire.total_pages,
+            pages_read: 1,
             balance_zat,
             txids: wire.txids,
         })
@@ -408,25 +466,6 @@ impl ZcashClient {
     pub(crate) async fn is_unused(&self, address: &str) -> Result<bool, ZcashError> {
         let History { snapshot, txids, .. } = self.history_page(address, 1).await?;
         Ok(snapshot.txs == 0 && snapshot.unconfirmed_txs == 0 && txids.is_empty())
-    }
-
-    pub(crate) async fn history(&self, address: &str) -> Result<History, ZcashError> {
-        let mut merged = self.history_page(address, 1).await?;
-        for page in 2..=merged.total_pages {
-            let next = self.history_page(address, page).await?;
-            if next.total_pages != merged.total_pages || !next.is_same_snapshot(&merged) {
-                return Err(ZcashError::Protocol);
-            }
-            merged.txids.extend(next.txids);
-        }
-        let unique: BTreeSet<&str> = merged.txids.iter().map(String::as_str).collect();
-        let snapshot = &merged.snapshot;
-        let expected =
-            snapshot.txs.checked_add(snapshot.unconfirmed_txs).ok_or(ZcashError::Protocol)?;
-        if unique.len() != merged.txids.len() || unique.len() as u64 != expected {
-            return Err(ZcashError::Protocol);
-        }
-        Ok(merged)
     }
 
     /// Leaves out every transaction it can't use, which the caller then reads on its own.

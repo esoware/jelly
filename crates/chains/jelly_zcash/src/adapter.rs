@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,8 +10,6 @@ use jelly_core::{
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
-use zcash_protocol::value::Zatoshis;
-use zcash_transparent::bundle::{OutPoint, TxOut};
 
 use crate::client::ZcashClient;
 use crate::config::CHAIN;
@@ -23,7 +21,7 @@ use crate::preview;
 use crate::send::{self, Inputs, Resolved};
 use crate::sign;
 use crate::state::States;
-use crate::sync;
+use crate::sync::{self, Progress};
 use crate::watched::{self, Watched};
 
 #[derive(Debug)]
@@ -32,9 +30,7 @@ pub struct ZcashAdapter {
     states: States,
     clock: Arc<dyn Clock>,
     watch: RwLock<Arc<[Watched]>>,
-    /// The map holds previous outputs of history transactions not yet summarized, so a
-    /// transaction with more inputs than one pass can fetch resumes on the next pass.
-    gate: Mutex<BTreeMap<OutPoint, TxOut<Zatoshis>>>,
+    gate: Mutex<Progress>,
     /// Txids an endpoint may have read this session. `states` forgets one once it settles.
     submitted: RwLock<BTreeSet<String>>,
 }
@@ -138,13 +134,13 @@ impl ChainAdapter for ZcashAdapter {
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
         let running = async {
-            let mut fetched_previous_outputs = self.gate.lock().await;
+            let mut progress = self.gate.lock().await;
             let watched = self.watch_set();
             sync::run(
                 &self.client,
                 &self.states,
                 &watched,
-                &mut fetched_previous_outputs,
+                &mut progress,
                 self.clock.as_ref(),
                 deadline,
                 events,
