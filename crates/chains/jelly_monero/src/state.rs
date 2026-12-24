@@ -138,6 +138,11 @@ const fn widened(current: u32, wanted: u32, step: u32) -> u32 {
     if needed > stepped { needed } else { stepped }
 }
 
+pub(crate) struct DoubtedOutput {
+    id: ([u8; 32], u64),
+    pub height: u64,
+}
+
 /// What the sends blob holds.
 ///
 /// No `Debug`, because the rings are keyed by key image.
@@ -257,6 +262,9 @@ pub(crate) struct ScanState {
     settled_through: u64,
     /// Never persisted. A pass compares it to tell that its batch predates a reset.
     generation: u64,
+    /// Never persisted. The ring node's URL, by the key image of an output that node
+    /// didn't find at the position another one gave.
+    doubted: BTreeMap<[u8; 32], String>,
 }
 
 impl fmt::Debug for ScanState {
@@ -292,6 +300,7 @@ impl ScanState {
             sends: Sends::default(),
             settled_through: 0,
             generation: 0,
+            doubted: BTreeMap::new(),
         }
     }
 
@@ -369,6 +378,7 @@ impl ScanState {
         });
         let has_acknowledged = before != terminal.len();
         committed.sends = mem::take(&mut self.sends);
+        committed.doubted = mem::take(&mut self.doubted);
         committed.generation = self.generation;
         *self = committed;
         has_acknowledged
@@ -499,6 +509,47 @@ impl ScanState {
         }
         output.spend = Some(Spend { txid, height });
         Some(index)
+    }
+
+    pub(crate) fn doubt_index(&mut self, key_image: [u8; 32], ring_endpoint: &str) {
+        self.doubted.insert(key_image, ring_endpoint.to_owned());
+    }
+
+    /// The outputs whose position on the blockchain is in doubt, each with the ring node
+    /// that didn't find it there.
+    pub(crate) fn take_doubted(&mut self) -> Vec<(DoubtedOutput, String)> {
+        mem::take(&mut self.doubted)
+            .into_iter()
+            .filter_map(|(key_image, ring_endpoint)| {
+                let output = &self.outputs[*self.by_key_image.get(&key_image)?];
+                let doubted = DoubtedOutput { id: output.id(), height: output.height };
+                Some((doubted, ring_endpoint))
+            })
+            .collect()
+    }
+
+    /// Takes the positions in `reread`, the outputs of the doubted one's whole block, if
+    /// that one moved. A node names only the first position in a block.
+    pub(crate) fn correct_indexes(
+        &mut self,
+        doubted: &DoubtedOutput,
+        reread: Vec<OwnedOutput>,
+    ) -> bool {
+        let moves = |known: &OwnedOutput, reread: &OwnedOutput| {
+            known.output.index_on_blockchain() != reread.output.index_on_blockchain()
+        };
+        let has_moved = reread.iter().any(|output| {
+            output.id() == doubted.id
+                && self.by_id.get(&doubted.id).is_some_and(|&at| moves(&self.outputs[at], output))
+        });
+        if has_moved {
+            for output in reread {
+                if let Some(&position) = self.by_id.get(&output.id()) {
+                    self.outputs[position].output = output.output;
+                }
+            }
+        }
+        has_moved
     }
 
     pub(crate) fn retire_landed(&mut self, txid: &[u8; 32]) -> Result<(), MoneroError> {

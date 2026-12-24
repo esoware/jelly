@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline,
-    EventSink, FeeQuote, KeyMaterial, RetryPolicy, SignedTx, Subaddresses, TxId, TxRequest,
-    UnsignedTx, WatchedAddress, duration_millis, sole_key,
+    ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
+    FeeQuote, KeyMaterial, RetryPolicy, SignedTx, Subaddresses, TxId, TxRequest, UnsignedTx,
+    WatchedAddress, duration_millis, sole_key,
 };
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
@@ -25,7 +25,7 @@ use crate::pending::InFlight;
 use crate::sign::{Signed, parse_signed, sign};
 use crate::state::{ScanState, timelock_now_secs};
 use crate::subaddress::Subaddress;
-use crate::sync::Pass;
+use crate::sync::{Carried, Pass};
 use crate::watched::Watched;
 use crate::{fee, send, sync};
 
@@ -54,9 +54,8 @@ pub struct MoneroAdapter {
     awaiting_broadcast: Mutex<VecDeque<Signed>>,
     fees: AsyncMutex<Option<Cached<FeeLadder>>>,
     distribution: AsyncMutex<Option<Cached<Arc<Distribution>>>>,
-    /// Last announced spendable balance per address id. Its lock also makes `sync`
-    /// single-flight.
-    announced: AsyncMutex<BTreeMap<i64, Amount>>,
+    /// Its lock also makes `sync` single-flight.
+    carried: AsyncMutex<Carried>,
 }
 
 /// Keeps passes off a send until its first attempt is answered, and drops the send again
@@ -148,7 +147,7 @@ impl MoneroAdapterBuilder {
             awaiting_broadcast: Mutex::new(VecDeque::new()),
             fees: AsyncMutex::new(None),
             distribution: AsyncMutex::new(None),
-            announced: AsyncMutex::new(BTreeMap::new()),
+            carried: AsyncMutex::default(),
         })
     }
 }
@@ -372,7 +371,7 @@ impl ChainAdapter for MoneroAdapter {
         deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
-        let mut announced = self.announced.lock().await;
+        let mut carried = self.carried.lock().await;
         let watched = Arc::clone(&self.watched.read());
         let pass = Pass {
             node: &self.node,
@@ -380,12 +379,12 @@ impl ChainAdapter for MoneroAdapter {
             config: &self.config,
             state: &self.state,
             blobs: &self.blobs,
-            clock: self.clock.as_ref(),
+            clock: &self.clock,
             events,
             deadline,
             watched: &watched,
         };
-        Ok(sync::run(&pass, &mut announced).await?)
+        Ok(sync::run(&pass, &mut carried).await?)
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
@@ -428,6 +427,13 @@ impl ChainAdapter for MoneroAdapter {
             && error.is_ring_node_fault()
         {
             self.forget_distribution(&distribution).await;
+        }
+        // The node that served a coin's block may have misplaced it, not the ring node.
+        if matches!(built, Err(MoneroError::Decoys))
+            && let Some(unplaced) =
+                plan.candidates.iter().find(|coin| !chosen.contains_key(&coin.key_image))
+        {
+            self.state.lock().doubt_index(unplaced.key_image, distribution.endpoint());
         }
         // Rings persist before the transaction leaves, so no later build offers the same
         // output with a different ring.

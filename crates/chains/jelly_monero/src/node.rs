@@ -3,7 +3,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jelly_net::{NetError, Outcome, Pool};
+use jelly_net::{Endpoint, NetError, Outcome, Pool, Standing};
 use monero_interface::ScannableBlock;
 use monero_wallet::ed25519::Point;
 use monero_wallet::transaction::Transaction;
@@ -18,6 +18,13 @@ use crate::params::{CHAIN, check_chain};
 
 const TARGET: &str = "jelly::monero::node";
 
+/// An endpoint by its canonical URL.
+#[derive(Debug, Clone, Copy)]
+pub enum BlockSource<'a> {
+    Only(&'a str),
+    AnyBut(&'a str),
+}
+
 /// The library's `Provides*` traits return `impl Trait` and can't be trait objects.
 ///
 /// A ring, the transaction built on it, and every question about that transaction go
@@ -29,6 +36,14 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
     /// Each block builds on the one before and carries the transactions its header
     /// names.
     async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError>;
+
+    /// A second opinion on where a block's outputs are on the blockchain. Nothing in a
+    /// block proves the position a node gives.
+    async fn blocks_from(
+        &self,
+        source: BlockSource<'_>,
+        range: RangeInclusive<u64>,
+    ) -> Result<Vec<ScannableBlock>, MoneroError>;
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError>;
 
@@ -107,6 +122,26 @@ impl MoneroNode for PooledNode {
                 node.scannable_blocks(from..=to).await
             })
             .await?)
+    }
+
+    async fn blocks_from(
+        &self,
+        source: BlockSource<'_>,
+        range: RangeInclusive<u64>,
+    ) -> Result<Vec<ScannableBlock>, MoneroError> {
+        const OPERATION: &str = "monero.blocks_from";
+        let from = height_index(*range.start())?;
+        let to = height_index(*range.end())?;
+        let read = async |node: Arc<DaemonEndpoint>| node.scannable_blocks(from..=to).await;
+        Ok(match source {
+            BlockSource::Only(url) => self.pool.call_at(url, OPERATION, classify, read).await?,
+            BlockSource::AnyBut(url) => {
+                let standing = |endpoint: &Endpoint| {
+                    if endpoint.url() == url { Standing::Excluded } else { Standing::Preferred }
+                };
+                self.pool.call_ranked(OPERATION, classify, standing, read).await?
+            }
+        })
     }
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
@@ -243,7 +278,7 @@ mod tests {
         ChainId, Clock, Transport,
         test_util::{FakeClock, endpoint},
     };
-    use jelly_net::{Connect, Endpoint, Identity, NetRuntime};
+    use jelly_net::{Connect, Identity, NetRuntime};
 
     use super::*;
     use crate::broadcast::BroadcastRefusal;

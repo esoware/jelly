@@ -20,8 +20,8 @@ use jelly_core::{
 };
 use jelly_keypair::{PathTemplate, test_util::test_seed};
 use jelly_monero::{
-    BroadcastReply, Distribution, FeeLadder, MoneroAccount, MoneroAdapter, MoneroConfig,
-    MoneroError, MoneroKeys, MoneroNode, SPEC,
+    BlockSource, BroadcastReply, Distribution, FeeLadder, MoneroAccount, MoneroAdapter,
+    MoneroConfig, MoneroError, MoneroKeys, MoneroNode, SPEC,
 };
 use jelly_net::NetError;
 use monero_address::SubaddressIndex;
@@ -478,6 +478,14 @@ impl MoneroNode for FakeNode {
             range.filter_map(|height| guard.get(&height).cloned()).collect();
         self.blocks_served.fetch_add(blocks.len(), Ordering::SeqCst);
         Ok(blocks)
+    }
+
+    async fn blocks_from(
+        &self,
+        _source: BlockSource<'_>,
+        range: RangeInclusive<u64>,
+    ) -> Result<Vec<ScannableBlock>, MoneroError> {
+        self.blocks(range).await
     }
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
