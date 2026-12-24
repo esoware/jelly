@@ -1,6 +1,7 @@
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::{BlockHash, ScriptBuf, Transaction, Txid, block};
 use jelly_core::{EndpointLabel, FeeRate};
+use jelly_net::NetError;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::Mutex as AsyncMutex;
@@ -20,6 +21,10 @@ use crate::unspent::Unspent;
 use crate::version::{ProtocolVersion, ServerVersion};
 
 const TARGET: &str = "jelly::electrum::connection";
+
+/// aiorpcX, under `ElectrumX`, answers with this before a request reaches its handler. Its
+/// `SERVER_BUSY`, -102, can come after the handler started.
+const EXCESSIVE_RESOURCE_USAGE: i64 = -101;
 
 pub(crate) struct Connection {
     socket: RpcSocket,
@@ -217,6 +222,9 @@ impl Connection {
         let answered: String =
             match self.socket.call(Method::Broadcast, &(serialize_hex(tx),)).await {
                 Ok(answered) => answered,
+                Err(ElectrumError::Rpc { endpoint, code: EXCESSIVE_RESOURCE_USAGE, .. }) => {
+                    return Err(NetError::RateLimited { endpoint, retry_after: None }.into());
+                }
                 Err(ElectrumError::Rpc { endpoint, message, .. }) => {
                     return Err(ElectrumError::Rejected {
                         endpoint,
