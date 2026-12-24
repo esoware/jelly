@@ -6,9 +6,7 @@ use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid, block};
 use jelly_core::{
     Amount, AssetId, ChainSyncProgress, EventSink, TxOutcome, TxRecord, WalletEvent, confirmations,
 };
-use jelly_electrum::{
-    ElectrumClient, ElectrumError, HistoryDigest, HistoryEntry, ServedTx, Unspent,
-};
+use jelly_electrum::{ElectrumClient, HistoryDigest, HistoryEntry, ServedTx, Unspent};
 
 use crate::cursor::{CursorPending, CursorUtxo, SyncCursor};
 use crate::error::UtxoError;
@@ -166,17 +164,13 @@ impl Snapshot {
             watched.iter().map(|entry| entry.script.script_pubkey().to_owned()).collect();
         let known =
             |index: usize| watched[index].cursor.as_ref().map_or_default(SyncCursor::history);
-        let served = served_each(&scripts, async |batch| client.histories(&batch).await).await?;
-        if let Some(error) = served.refusal
-            && served.answers.iter().all(Option::is_none)
-        {
-            return Err(error.into());
-        }
         let mut refused: BTreeSet<usize> = BTreeSet::new();
+        let mut refusal = None;
         let mut histories: Vec<Vec<HistoryEntry>> = Vec::with_capacity(watched.len());
-        for (index, history) in served.answers.into_iter().enumerate() {
-            histories.push(history.unwrap_or_else(|| {
+        for (index, listed) in client.histories(&scripts).await?.into_iter().enumerate() {
+            histories.push(listed.unwrap_or_else(|error| {
                 refused.insert(index);
+                refusal = Some(error);
                 known(index)
             }));
         }
@@ -206,18 +200,20 @@ impl Snapshot {
         // gets verified this pass.
         let changed_scripts: Vec<ScriptBuf> =
             changed.iter().map(|&index| watched[index].script.script_pubkey().to_owned()).collect();
-        let served =
-            served_each(&changed_scripts, async |batch| client.unspents(&batch).await).await?;
         let mut unspents = BTreeMap::new();
-        for (index, listed) in changed.into_iter().zip(served.answers) {
-            if let Some(listed) = listed {
-                unspents.insert(index, listed);
-            } else {
-                refused.insert(index);
-                histories[index] = known(index);
+        for (index, listed) in changed.into_iter().zip(client.unspents(&changed_scripts).await?) {
+            match listed {
+                Ok(listed) => {
+                    unspents.insert(index, listed);
+                }
+                Err(error) => {
+                    refused.insert(index);
+                    refusal = Some(error);
+                    histories[index] = known(index);
+                }
             }
         }
-        if let Some(error) = served.refusal
+        if let Some(error) = refusal
             && refused.len() == watched.len()
         {
             return Err(error.into());
@@ -280,43 +276,6 @@ impl Snapshot {
         }
         Round { txids, heights, later }
     }
-}
-
-struct Served<T> {
-    /// `None` for each address the server refused.
-    answers: Vec<Option<T>>,
-    refusal: Option<ElectrumError>,
-}
-
-/// `ElectrumX` and Blockstream's electrs refuse an address with a long history, and one refusal
-/// fails a whole batch. This halves a refused batch until only those addresses are left without
-/// an answer.
-async fn served_each<T, Fut>(
-    scripts: &[ScriptBuf],
-    ask: impl Fn(Vec<ScriptBuf>) -> Fut,
-) -> Result<Served<T>, ElectrumError>
-where
-    Fut: Future<Output = Result<Vec<T>, ElectrumError>>,
-{
-    let mut answers = Vec::with_capacity(scripts.len());
-    let mut refusal = None;
-    let mut batches = vec![scripts];
-    while let Some(batch) = batches.pop() {
-        match ask(batch.to_vec()).await {
-            Ok(served) => answers.extend(served.into_iter().map(Some)),
-            Err(error @ ElectrumError::Rpc { .. }) => {
-                if batch.len() > 1 {
-                    let (head, tail) = batch.split_at(batch.len() / 2);
-                    batches.extend([tail, head]);
-                } else {
-                    answers.push(None);
-                    refusal = Some(error);
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(Served { answers, refusal })
 }
 
 fn shared_among(
@@ -711,7 +670,7 @@ mod tests {
 
     use bitcoin::consensus::serialize;
     use jelly_core::{ScriptKind, TxDirection, TxId, test_util::FakeEventSink};
-    use jelly_electrum::{Confirmation, Method, test_util::Answer};
+    use jelly_electrum::{Confirmation, ElectrumError, Method, test_util::Answer};
 
     use super::*;
     use crate::fixtures::{FUNDED_SAT, RECEIVED_SAT, Received, received};

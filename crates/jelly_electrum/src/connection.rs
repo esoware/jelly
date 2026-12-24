@@ -22,10 +22,6 @@ use crate::version::{ProtocolVersion, ServerVersion};
 
 const TARGET: &str = "jelly::electrum::connection";
 
-/// aiorpcX, under `ElectrumX`, answers with this before a request reaches its handler. Its
-/// `SERVER_BUSY`, -102, can come after the handler started.
-const EXCESSIVE_RESOURCE_USAGE: i64 = -101;
-
 pub(crate) struct Connection {
     socket: RpcSocket,
     version: ServerVersion,
@@ -107,12 +103,13 @@ impl Connection {
             self.socket.call_many(Method::ScripthashSubscribe, &script_hashes(scripts)).await;
         match statuses {
             Ok(_) => Ok(()),
-            Err(ElectrumError::Rpc { endpoint, code, message, .. }) => {
+            Err(
+                error @ (ElectrumError::Rpc { .. }
+                | ElectrumError::Net(NetError::RateLimited { .. })),
+            ) => {
                 tracing::debug!(
                     target: TARGET,
-                    endpoint = %endpoint,
-                    code,
-                    message,
+                    %error,
                     "a script registration was refused; watching headers only"
                 );
                 Ok(())
@@ -189,15 +186,15 @@ impl Connection {
     pub(crate) async fn histories(
         &self,
         scripts: &[ScriptBuf],
-    ) -> Result<Vec<Vec<HistoryEntry>>, ElectrumError> {
-        self.socket.call_many(Method::GetHistory, &script_hashes(scripts)).await
+    ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
+        self.socket.call_each(Method::GetHistory, &script_hashes(scripts)).await
     }
 
     pub(crate) async fn unspents(
         &self,
         scripts: &[ScriptBuf],
-    ) -> Result<Vec<Vec<Unspent>>, ElectrumError> {
-        self.socket.call_many(Method::ListUnspent, &script_hashes(scripts)).await
+    ) -> Result<Vec<Result<Vec<Unspent>, ElectrumError>>, ElectrumError> {
+        self.socket.call_each(Method::ListUnspent, &script_hashes(scripts)).await
     }
 
     pub(crate) async fn txs(&self, txids: &[Txid]) -> Result<Vec<ServedTx>, ElectrumError> {
@@ -222,9 +219,6 @@ impl Connection {
         let answered: String =
             match self.socket.call(Method::Broadcast, &(serialize_hex(tx),)).await {
                 Ok(answered) => answered,
-                Err(ElectrumError::Rpc { endpoint, code: EXCESSIVE_RESOURCE_USAGE, .. }) => {
-                    return Err(NetError::RateLimited { endpoint, retry_after: None }.into());
-                }
                 Err(ElectrumError::Rpc { endpoint, message, .. }) => {
                     return Err(ElectrumError::Rejected {
                         endpoint,

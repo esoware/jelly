@@ -106,17 +106,19 @@ impl ElectrumClient {
         self.read(async |connection| connection.block_headers(heights).await).await
     }
 
+    /// `ElectrumX` and Blockstream's electrs refuse an address with a long history. That error
+    /// stays with its address, here and in [`Self::unspents`].
     pub async fn histories(
         &self,
         scripts: &[ScriptBuf],
-    ) -> Result<Vec<Vec<HistoryEntry>>, ElectrumError> {
+    ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
         self.read(async |connection| connection.histories(scripts).await).await
     }
 
     pub async fn unspents(
         &self,
         scripts: &[ScriptBuf],
-    ) -> Result<Vec<Vec<Unspent>>, ElectrumError> {
+    ) -> Result<Vec<Result<Vec<Unspent>, ElectrumError>>, ElectrumError> {
         self.read(async |connection| connection.unspents(scripts).await).await
     }
 
