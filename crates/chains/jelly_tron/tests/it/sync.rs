@@ -377,14 +377,15 @@ struct SlowNode {
     inner: Arc<FakeNode>,
     clock: Arc<FakeClock>,
     route: Route,
+    delay: Duration,
 }
 
 #[async_trait]
 impl TronNode for SlowNode {
     async fn call(&self, request: &Request) -> Result<Answered, TronError> {
         if request.route() == self.route {
-            sleep(Duration::from_secs(1)).await;
-            self.clock.advance(Duration::from_secs(1));
+            sleep(self.delay).await;
+            self.clock.advance(self.delay);
         }
         self.inner.call(request).await
     }
@@ -407,8 +408,12 @@ async fn a_pass_whose_deadline_falls_during_a_page_returns_the_walk_it_made() {
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
     let clock = Arc::new(FakeClock::default());
     let cursors = Arc::new(MemoryCursorStore::new());
-    let slow =
-        Arc::new(SlowNode { inner: fake, clock: Arc::clone(&clock), route: Route::NativeHistory });
+    let slow = Arc::new(SlowNode {
+        inner: fake,
+        clock: Arc::clone(&clock),
+        route: Route::NativeHistory,
+        delay: Duration::from_secs(1),
+    });
     let adapter = TronAdapter::new(
         slow,
         Arc::<MemoryCursorStore>::clone(&cursors),
@@ -446,6 +451,7 @@ async fn token_balances_stop_at_the_deadline_and_the_next_pass_starts_one_addres
         inner: Arc::clone(&fake),
         clock: Arc::clone(&clock),
         route: Route::ConstantContract,
+        delay: Duration::from_secs(1),
     });
     let adapter = TronAdapter::new(
         slow,
@@ -696,5 +702,51 @@ async fn the_trx_a_trc20_send_burned_is_on_its_history_record() {
         reported.iter().any(|record| record.txid.value() == TOKEN_TXID
             && record.fee == Some(Amount::from_base_units(13_026_600))),
         "the 13.0266 TRX this send burned is on no record: {reported:?}"
+    );
+}
+
+/// The indexer names no block for a token transfer, so each row costs a lookup, and over Tor each
+/// can take seconds. The engine gives a pass 120 seconds.
+#[tokio::test(start_paused = true)]
+async fn bug_a_page_whose_lookups_outlast_a_pass_is_finished_by_the_passes_after_it() {
+    let rows: Vec<String> = (0..50i64)
+        .map(|index| {
+            format!(
+                r#"{{"transaction_id":"{index:064x}","token_info":{{"address":"{USDT}"}},
+                    "block_timestamp":{},"from":"{TRX_OWNER}","to":"{TOKEN_HISTORY}",
+                    "type":"Transfer","value":"1000000"}}"#,
+                1_786_500_000_000 - index * 3_000
+            )
+        })
+        .collect();
+    let page: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let fake = balances_only(TOKEN_HISTORY)
+        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
+        .on(Route::TokenHistory, history_page(&page, None))
+        .on(Route::TransactionInfoById, Answer::body(r#"{"id":"aa","blockNumber":85200000}"#));
+    let clock = Arc::new(FakeClock::default());
+    let slow = Arc::new(SlowNode {
+        inner: fake,
+        clock: Arc::clone(&clock),
+        route: Route::TransactionInfoById,
+        delay: Duration::from_secs(3),
+    });
+    let adapter = TronAdapter::new(
+        slow,
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    adapter.set_watch_set(&[watched(9, TOKEN_HISTORY)]).await.unwrap();
+
+    let mut passes = Vec::new();
+    for _ in 0..5u8 {
+        let deadline = clock.deadline_in(Duration::from_secs(120));
+        passes.push(adapter.sync(deadline, &FakeEventSink::new()).await);
+    }
+    assert!(
+        passes.iter().flatten().any(|progress| progress.is_history_complete),
+        "one page of fifty transfers is read in the end, since a pass keeps what the one before it \
+         looked up: {passes:?}"
     );
 }

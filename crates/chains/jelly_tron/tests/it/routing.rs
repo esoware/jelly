@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, EndpointHealth, EndpointOverride,
-    FailureKind, SecretText, Transport, WalletEvent,
+    FailureKind, SecretText, SystemClock, Transport, TxOutcome, WalletEvent,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_net::{
@@ -20,7 +20,10 @@ use jelly_tron::{
 };
 use tokio::time::timeout;
 
-use crate::common::{HISTORY_SWEEP, TRX, fixture, key_material, request, watched};
+use crate::common::{
+    HISTORY_SWEEP, TRX, body_of, fixture, head_json, key_material, ready, request, sender,
+    transfer_row, watched,
+};
 
 const TRONGRID: &str = "https://api.trongrid.io";
 const TOKENPOCKET: &str = "https://trx.mytokenpocket.vip";
@@ -160,18 +163,23 @@ impl Hosts {
     }
 
     async fn adapter(&self, endpoints: Vec<Endpoint>, key: Option<&str>) -> TronAdapter {
+        self.adapter_over(Arc::new(MemoryCursorStore::new()), endpoints, key).await
+    }
+
+    async fn adapter_over(
+        &self,
+        cursors: Arc<MemoryCursorStore>,
+        endpoints: Vec<Endpoint>,
+        key: Option<&str>,
+    ) -> TronAdapter {
         let client = HttpClient::new(None).expect("an http client");
         let connector = Redirect { client, local: self.local.clone() };
         let pool =
             self.runtime.pool(ChainId::Tron, Transport::TronHttp, Arc::new(connector), endpoints);
         let node = PooledNode::new(Arc::new(pool), key.map(|key| SecretText::new(key.to_owned())))
             .expect("a tron pool with endpoints");
-        let adapter = TronAdapter::new(
-            Arc::new(node),
-            Arc::new(MemoryCursorStore::new()),
-            Arc::<FakeClock>::clone(&self.clock),
-            &[],
-        );
+        let adapter =
+            TronAdapter::new(Arc::new(node), cursors, Arc::<FakeClock>::clone(&self.clock), &[]);
         adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
         adapter
     }
@@ -445,5 +453,112 @@ async fn bug_a_send_a_busy_node_turned_away_is_offered_to_another_endpoint() {
         "a send one node is too busy to take reaches another within a minute, but all {} attempts \
          went to the busy one",
         offered(PUBLICNODE)
+    );
+}
+
+/// What java-tron's `RateLimiterServlet` answers, with HTTP 200, once a node is out of permits.
+#[tokio::test]
+async fn bug_a_full_node_out_of_resources_is_passed_over_for_the_next() {
+    let hosts = Hosts::serving(&[], |url, path| {
+        (url == PUBLICNODE && path == "/wallet/getblock")
+            .then(|| String::from(r#"{"Error":"lack of computing resources"}"#))
+    })
+    .await;
+    let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
+    let sink = FakeEventSink::new();
+    let mut passes = Vec::new();
+    for _ in 0..3u8 {
+        passes.push(adapter.sync(hosts.clock.deadline_in(Duration::from_secs(30)), &sink).await);
+    }
+    assert!(
+        has_reported_trx(&balances(&sink.drain())),
+        "one busy full node does not keep the wallet from the endpoints that would answer: \
+         {passes:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_send_older_than_a_full_node_keeps_is_not_reported_dead_on_its_silence() {
+    let signer = ready(&sender()).await;
+    let unsigned = signer.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+    let signed = signer.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+    signer.adapter.broadcast(&signed).await.unwrap();
+
+    let a_month_later = Hosts::serving(&[], |url, path| match path {
+        "/wallet/getblock" => Some(head_json(30 * 24 * 60 * 60)),
+        "/wallet/gettransactioninfobyid" if url == TOKENPOCKET => Some(String::from(
+            r#"{"id":"aa","blockNumber":85304915,"blockTimeStamp":1786585812000}"#,
+        )),
+        "/wallet/gettransactionbyid" if url == TOKENPOCKET => {
+            Some(String::from(r#"{"txID":"aa"}"#))
+        }
+        _ => pruned(url, path),
+    })
+    .await;
+    let off = EndpointOverride { is_enabled: false, ..EndpointOverride::new(TRONGRID) };
+    let endpoints = a_month_later.configured(vec![off]);
+    let adapter = a_month_later.adapter_over(signer.cursors, endpoints, None).await;
+    let reported = records(&a_month_later.pass_events(&adapter).await);
+    assert!(
+        reported.iter().all(|record| record.outcome != TxOutcome::Failed),
+        "the send landed, and a user told it failed because one node has dropped its block pays \
+         again: {reported:?}"
+    );
+}
+
+/// java-tron accepts a transaction of 512,000 bytes, and `TronGrid` writes a memo twice in hex, in
+/// `data` and in `raw_data_hex`.
+#[tokio::test]
+async fn bug_a_page_of_the_largest_transactions_the_network_allows_is_read() {
+    const PAYMENTS: usize = 3;
+    let memo = "61".repeat(511_000);
+    let [stranger, owner] = [RECIPIENT, OWNER].map(|address| hex::encode(body_of(address)));
+    let rows: Vec<String> = (0..PAYMENTS)
+        .map(|index| {
+            let txid = format!("{index:064x}");
+            transfer_row(&txid, 1_786_500_000_000, &stranger, &owner, 1).replace(
+                r#""raw_data":{"#,
+                &format!(r#""raw_data_hex":"{memo}","raw_data":{{"data":"{memo}","#),
+            )
+        })
+        .collect();
+    let trongrid = LoopbackHttp::start(move |request| {
+        let body = match request.path() {
+            IDENTITY_PATH => MAINNET_BLOCK_ZERO.to_owned(),
+            path if path.ends_with("/transactions") => {
+                let asked = |name: &str| -> Option<usize> {
+                    let (_, value) = request.head.split_once(name)?;
+                    value.split(['&', ' ']).next()?.parse().ok()
+                };
+                let start = asked("fingerprint=").unwrap_or_default();
+                let end = PAYMENTS.min(start + asked("limit=").expect("a page names its limit"));
+                let page = rows[start..end].join(",");
+                let next = (end < PAYMENTS).then(|| format!(r#""fingerprint":"{end}""#));
+                format!(r#"{{"data":[{page}],"meta":{{{}}}}}"#, next.unwrap_or_default())
+            }
+            _ => fixture!("page_empty").to_owned(),
+        };
+        ("200 OK", body)
+    })
+    .await
+    .expect("a loopback server");
+
+    let mut hosts = Hosts::start(&[]).await;
+    let stand_in = Endpoint::parse(ChainId::Tron, Transport::TronHttp, trongrid.url())
+        .expect("a loopback url");
+    hosts.local.insert(TRONGRID.to_owned(), stand_in);
+    // On a fake clock, the pacer's cooldown after a refusal would never end.
+    hosts.runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
+    let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
+
+    let mut read = BTreeSet::new();
+    for _ in 0..5u8 {
+        let reported = records(&hosts.pass_events(&adapter).await);
+        read.extend(reported.into_iter().map(|record| record.txid.value().to_owned()));
+    }
+    assert_eq!(
+        read.len(),
+        PAYMENTS,
+        "three payments with the longest memo the network takes do not block the history for good"
     );
 }

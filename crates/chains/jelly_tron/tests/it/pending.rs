@@ -16,7 +16,8 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, head_after, key_material, ready, request, sender, watched,
+    Answer, FakeNode, Harness, TRX, block_kept, head_after, key_material, ready, request, sender,
+    watched,
 };
 
 /// Past the expiration of every build in these tests.
@@ -418,5 +419,38 @@ async fn bug_a_send_is_not_reported_dead_before_the_blocks_it_could_be_in_are_so
         [TxOutcome::Success],
         "a send mined in its last block is not first reported failed by a head one block past its \
          expiration"
+    );
+}
+
+/// java-tron's `Manager.switchFork` puts the transactions of a block that lost a fork back in the
+/// pool, and only a block nineteen super representatives built on is final.
+#[tokio::test]
+async fn bug_a_send_a_fork_took_out_of_its_block_is_reported_as_no_longer_in_one() {
+    let fake = sender()
+        .on(Route::NowBlock, head_after(3))
+        .on(Route::NowBlock, head_after(30))
+        .on(Route::NowBlock, head_after(90))
+        .on(
+            Route::TransactionInfoById,
+            Answer::body(r#"{"id":"aa","blockNumber":85304914,"blockTimeStamp":1786585809000}"#),
+        )
+        .on(Route::TransactionInfoById, Answer::body("{}"))
+        .on(Route::TransactionById, Answer::body(r#"{"txID":"aa"}"#));
+    let harness = ready(&fake).await;
+    let signed = sent(&harness).await;
+
+    let sink = FakeEventSink::new();
+    harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+    let mut events = sink.drain();
+    assert_eq!(block_kept(&events, signed.txid.value()), Some(85_304_914), "the send landed");
+    for _ in 0..3u8 {
+        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+        events.extend(sink.drain());
+    }
+    assert_eq!(
+        block_kept(&events, signed.txid.value()),
+        None,
+        "a send back in the pool, with no receipt thirty blocks on, does not go on gaining \
+         confirmations in the block that lost it"
     );
 }
