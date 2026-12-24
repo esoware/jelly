@@ -3,6 +3,7 @@ use jelly_core::{
 };
 use jelly_net::NetError;
 
+use crate::config::CHAIN;
 use crate::preview::trx_text;
 use crate::route::Route;
 
@@ -27,6 +28,8 @@ pub enum TronError {
     Cursor(#[source] CoreError),
     #[error("the signed transaction has no reservation")]
     Untracked,
+    #[error("the pass ran out of time before it could look a transaction up")]
+    OutOfTime,
 
     #[error("{} is not a chain this build serves", chain.display_name())]
     ForeignChain { chain: ChainId },
@@ -46,6 +49,15 @@ pub enum TronError {
 
     #[error("TRON does not allow sending TRX to the address it comes from.")]
     TrxToSelf,
+    #[error(
+        "This address's TRON permissions require another key, so this wallet cannot send from it."
+    )]
+    KeyCannotSignAlone,
+    #[error(
+        "The newest TRON block your endpoints report is too old to send with. Check this \
+         computer's clock, or try another endpoint."
+    )]
+    HeadTooOld,
     #[error("Enter an amount above zero.")]
     AmountZero,
     #[error("The amount exceeds TRON's limit.")]
@@ -117,6 +129,8 @@ impl From<TronError> for ChainError {
             | TronError::NotOneSource
             | TronError::OwnerNotWatched
             | TronError::TrxToSelf
+            | TronError::KeyCannotSignAlone
+            | TronError::HeadTooOld
             | TronError::AmountZero
             | TronError::AmountTooLarge
             | TronError::FeeLimitAboveMaximum { .. }
@@ -129,6 +143,10 @@ impl From<TronError> for ChainError {
             | TronError::WrongKeyKind { .. }
             | TronError::KeyNotOwner
             | TronError::Signing(_)) => Self::signing(error),
+
+            TronError::OutOfTime => {
+                Self::endpoints_down(CHAIN, "a sync pass inside its deadline", Vec::new())
+            }
 
             error @ TronError::Protobuf(_) => Self::internal("tron transaction decode", error),
             error @ TronError::Untracked => Self::internal("tron adapter", error),

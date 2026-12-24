@@ -10,6 +10,9 @@ pub(crate) const PREFIX: u8 = 0x41;
 
 const BODY_BYTES: usize = 21;
 
+/// The longest base58 text of a body and its four checksum bytes.
+const MAX_BASE58_CHARS: usize = 35;
+
 pub(crate) const TAIL_BYTES: usize = 20;
 
 pub(crate) const CODEC: &dyn AddressCodec = &TronCodec;
@@ -88,6 +91,10 @@ impl fmt::Display for Body {
 fn decode_base58(trimmed: &str) -> Result<Body, AddressError> {
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
+    }
+    // Decoding takes time quadratic in the length, and a node's answer can be megabytes long.
+    if trimmed.len() > MAX_BASE58_CHARS {
+        return Err(AddressError::WrongLength { chain: CHAIN });
     }
     let raw = bs58::decode(trimmed)
         .with_check(None)

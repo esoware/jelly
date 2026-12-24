@@ -27,6 +27,9 @@ pub(crate) struct Page<T> {
     pub(crate) data: Vec<T>,
     #[serde(default)]
     meta: PageMeta,
+    /// The stored form of the position below the page, `None` where the stream ends.
+    #[serde(skip)]
+    pub(crate) next: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

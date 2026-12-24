@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter as _, ChainError, ChainId, Clock as _, RetryPolicy, SignedTx, TxId,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, RefusingCursorStore, endpoint},
 };
 use jelly_tron::{
     Answered, Request, Route, TronAdapter, TronError, TronNode,
@@ -119,6 +119,64 @@ async fn a_busy_node_leaves_the_send_being_followed() {
         "{error:?}"
     );
     assert_eq!(harness.adapter.in_flight(), 1, "unknown is not failed");
+}
+
+#[tokio::test]
+async fn a_refusal_after_an_attempt_nobody_answered_leaves_the_send_being_followed() {
+    let fake = funded(100_000_000)
+        .on(Route::BroadcastHex, Answer::Transport)
+        .on(Route::BroadcastHex, Answer::body(r#"{"result":false,"code":"TAPOS_ERROR"}"#));
+    let harness = ready(&fake).await;
+    let signed = signed(&harness).await;
+    for _ in 0..2u8 {
+        let error = harness.adapter.broadcast(&signed).await.expect_err("not accepted");
+        assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
+        assert_eq!(harness.adapter.in_flight(), 1, "the first attempt may have been taken");
+    }
+}
+
+/// java-tron answers `OTHER_ERROR` for any exception, one thrown after it took the transaction
+/// into its pool included.
+#[tokio::test]
+async fn an_answer_that_explains_nothing_leaves_the_send_being_followed() {
+    for refusal in [
+        r#"{"result":false,"code":"OTHER_ERROR","message":"Error: null"}"#,
+        r#"{"result":false,"code":"SOMETHING_NEW"}"#,
+        "{}",
+        "<html>",
+        r#"{"Error":"internal server error"}"#,
+    ] {
+        let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(refusal));
+        let harness = ready(&fake).await;
+        let signed = signed(&harness).await;
+        let error = harness.adapter.broadcast(&signed).await.expect_err("not accepted");
+        assert!(matches!(error, ChainError::Unresolved(_)), "{refusal}: {error:?}");
+        assert_eq!(harness.adapter.in_flight(), 1, "{refusal}");
+    }
+}
+
+#[tokio::test]
+async fn a_send_already_out_stays_unresolved_when_another_attempt_cannot_start() {
+    let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(r#"{"result":true}"#));
+    let store = Arc::new(RefusingCursorStore::default());
+    let adapter = TronAdapter::new(
+        fake,
+        Arc::<RefusingCursorStore>::clone(&store),
+        Arc::new(FakeClock::default()),
+        &[],
+    );
+    adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+    let unsigned = adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+
+    store.reservation_refusal().store(true, Ordering::SeqCst);
+    let unwritten = adapter.broadcast(&signed).await;
+    assert!(matches!(unwritten, Err(ChainError::Unresolved(_))), "{unwritten:?}");
+
+    adapter.set_watch_set(&[]).await.unwrap();
+    let untracked = adapter.broadcast(&signed).await;
+    assert!(matches!(untracked, Err(ChainError::Unresolved(_))), "{untracked:?}");
 }
 
 #[tokio::test]
@@ -324,6 +382,35 @@ impl TronNode for SlowRefusal {
         }
         self.inner.broadcast(preferred, fallback).await
     }
+}
+
+/// The stored record outlives a restart, and the pass after it sends the bytes again.
+#[tokio::test]
+async fn a_refused_send_whose_record_cannot_be_removed_is_still_followed() {
+    let held = Arc::new(SlowRefusal {
+        inner: sender(),
+        is_armed: AtomicBool::new(true),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let store = Arc::new(RefusingCursorStore::default());
+    let adapter = TronAdapter::new(
+        Arc::<SlowRefusal>::clone(&held),
+        Arc::<RefusingCursorStore>::clone(&store),
+        Arc::new(FakeClock::default()),
+        &[],
+    );
+    adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+    let unsigned = adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+    let break_store = async {
+        held.entered.notified().await;
+        store.reservation_refusal().store(true, Ordering::SeqCst);
+        held.release.notify_one();
+    };
+    let (sent, ()) = tokio::join!(adapter.broadcast(&signed), break_store);
+    assert!(matches!(sent, Err(ChainError::Unresolved(_))), "{sent:?}");
+    assert_eq!(adapter.in_flight(), 1);
 }
 
 #[tokio::test]

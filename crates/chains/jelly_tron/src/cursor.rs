@@ -1,6 +1,8 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
-use crate::route::Route;
+use crate::route::{HISTORY_PAGE_ROWS, Route};
 
 /// `TronGrid` can list a row this long after its block, behind rows it listed sooner, and the
 /// sender's history can list an internal transfer's transaction as late.
@@ -27,6 +29,74 @@ impl Stream {
     }
 }
 
+/// Where a stream's next page starts, stored as `fingerprint/reached/rows` without the empty end.
+///
+/// `TronGrid` refuses a fingerprint under any query but the one that gave it out, so rows too large
+/// to read in one page can only be asked for again by time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Position {
+    pub(crate) fingerprint: Option<String>,
+    /// The block time of the last row above. More rows of that block can follow.
+    pub(crate) reached_millis: Option<i64>,
+    /// The size of a page asked for by time, `None` for the stream's usual query.
+    pub(crate) timed_rows: Option<u32>,
+}
+
+impl Position {
+    pub(crate) fn from_stored(stored: Option<&str>) -> Self {
+        let mut parts = stored.unwrap_or_default().split('/');
+        Self {
+            fingerprint: parts.next().filter(|text| !text.is_empty()).map(ToOwned::to_owned),
+            reached_millis: parts.next().and_then(|text| text.parse().ok()),
+            timed_rows: parts.next().and_then(|text| text.parse().ok()),
+        }
+    }
+
+    /// `None` when the page named no next one, which ends the stream.
+    pub(crate) fn after(
+        &self,
+        fingerprint: Option<&str>,
+        oldest_millis: Option<i64>,
+    ) -> Option<Self> {
+        let fingerprint = Some(fingerprint?.to_owned());
+        let reached_millis = oldest_millis.or(self.reached_millis);
+        if self.timed_rows.is_none() {
+            return Some(Self { fingerprint, reached_millis, timed_rows: None });
+        }
+        // One block can fill a page, and only the fingerprint gets past its rows.
+        if reached_millis == self.reached_millis {
+            return Some(Self { fingerprint, ..self.clone() });
+        }
+        Some(Self { fingerprint: None, reached_millis, timed_rows: Some(HISTORY_PAGE_ROWS) })
+    }
+
+    /// `None` when a page of one row was already too large.
+    pub(crate) fn narrowed(&self) -> Option<Self> {
+        let rows = self.timed_rows.unwrap_or(HISTORY_PAGE_ROWS);
+        (rows > 1).then(|| Self {
+            fingerprint: None,
+            reached_millis: self.reached_millis,
+            timed_rows: Some((rows / 10).max(1)),
+        })
+    }
+}
+
+impl fmt::Display for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.fingerprint.as_deref().unwrap_or_default())?;
+        if self.reached_millis.is_some() || self.timed_rows.is_some() {
+            f.write_str("/")?;
+        }
+        if let Some(reached_millis) = self.reached_millis {
+            write!(f, "{reached_millis}")?;
+        }
+        if let Some(rows) = self.timed_rows {
+            write!(f, "/{rows}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StreamCursor {
@@ -37,22 +107,44 @@ pub(crate) struct StreamCursor {
     #[serde(rename = "newestMs")]
     pub(crate) newest_millis: Option<i64>,
     pub(crate) resume: Option<Resume>,
+    /// The stored form of a [`Position`].
     pub(crate) backfill: Option<String>,
     #[serde(rename = "complete")]
     pub(crate) is_complete: bool,
+    /// Rows reported in blocks a fork could still drop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unsettled: Vec<Inclusion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Inclusion {
+    pub(crate) txid: String,
+    pub(crate) height: u64,
+    #[serde(rename = "timestampMs")]
+    pub(crate) timestamp_millis: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Resume {
+    /// The stored form of a [`Position`].
     pub(crate) fingerprint: String,
     /// Becomes the frontier once the walk reaches the old one.
     pub(crate) newest: Option<String>,
     #[serde(rename = "newestMs")]
     pub(crate) newest_millis: Option<i64>,
+    /// The head's time when the walk began. A row listed late since then can sit above
+    /// `fingerprint`.
+    #[serde(rename = "beganMs", default)]
+    pub(crate) began_millis: Option<i64>,
 }
 
 impl StreamCursor {
+    pub(crate) const fn has_frontier(&self) -> bool {
+        self.newest.is_some() || self.newest_millis.is_some()
+    }
+
     pub(crate) fn is_caught_up(&self, txid: &str, timestamp_millis: Option<i64>) -> bool {
         if self.newest.as_deref() == Some(txid) {
             return true;
@@ -86,6 +178,17 @@ impl StreamCursor {
         }
     }
 
+    /// For a walk whose rows are all without a block, so the next one reads every one again.
+    pub(crate) fn hold_forward(&mut self, oldest_millis: i64, tip_millis: i64) {
+        self.newest = None;
+        self.newest_millis = Some(oldest_millis.min(tip_millis.saturating_sub(INDEXER_LAG_MILLIS)));
+    }
+
+    pub(crate) fn note_unsettled(&mut self, inclusion: Inclusion) {
+        self.unsettled.retain(|held| held.txid != inclusion.txid);
+        self.unsettled.push(inclusion);
+    }
+
     pub(crate) fn advance_backfill(&mut self, fingerprint: Option<&str>, row_count: usize) {
         if row_count == 0 {
             self.finish_backfill();
@@ -100,7 +203,10 @@ impl StreamCursor {
 
     pub(crate) fn backfill_from(&mut self, fingerprint: Option<&str>) {
         match fingerprint {
-            Some(cursor) => self.backfill = Some(cursor.to_owned()),
+            Some(cursor) => {
+                self.backfill = Some(cursor.to_owned());
+                self.is_complete = false;
+            }
             None => self.finish_backfill(),
         }
     }
@@ -202,6 +308,12 @@ mod tests {
             fingerprint: String::from("Fp2"),
             newest: Some(String::from("bb")),
             newest_millis: Some(9),
+            began_millis: Some(10),
+        });
+        cursor.note_unsettled(Inclusion {
+            txid: String::from("bb"),
+            height: 3,
+            timestamp_millis: 9,
         });
         let json = serde_json::to_string(&cursor).expect("it encodes");
         assert_eq!(serde_json::from_str::<StreamCursor>(&json).expect("it decodes"), cursor);
@@ -214,6 +326,7 @@ mod tests {
         assert_eq!(stored.newest_millis, Some(7), "the stored key spellings read back");
         assert_eq!(stored.resume.and_then(|resume| resume.newest_millis), Some(9));
         assert!(stored.is_complete);
+        assert_eq!(stored.unsettled, [], "a cursor stored before these were kept still reads");
 
         let mut held = StreamCursor::default();
         held.advance_forward("aa", Some(TIP_MILLIS), TIP_MILLIS);
