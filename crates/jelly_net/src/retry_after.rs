@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use reqwest::header::{HeaderMap, RETRY_AFTER};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryAfter {
     After(Duration),
@@ -16,6 +18,10 @@ impl RetryAfter {
             return value.parse::<u64>().ok().map(|secs| Self::After(Duration::from_secs(secs)));
         }
         imf_fixdate_unix_secs(value).map(Self::AtUnixSecs)
+    }
+
+    pub(crate) fn of(headers: &HeaderMap) -> Option<Self> {
+        headers.get(RETRY_AFTER)?.to_str().ok().and_then(Self::parse)
     }
 
     pub fn resolve(self, now_unix_secs: i64) -> Duration {

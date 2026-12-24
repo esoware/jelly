@@ -59,6 +59,14 @@ pub enum NetError {
     },
 }
 
+/// A gateway also answers 503 after it passed the request on, so unlike a 429 it doesn't show that
+/// nothing was read. RFC 9110 lets it name a wait too.
+#[derive(Debug, thiserror::Error)]
+#[error("http 503")]
+struct Unavailable {
+    retry_after: Option<RetryAfter>,
+}
+
 impl NetError {
     /// `source` must not contain a URL.
     pub fn endpoint<E: StdError + Send + Sync + 'static>(
@@ -71,6 +79,19 @@ impl NetError {
 
     pub fn protocol(label: &EndpointLabel, detail: &'static str) -> Self {
         Self::Protocol { endpoint: label.clone(), detail }
+    }
+
+    /// `status` is an HTTP status other than a success.
+    pub(crate) fn refused(
+        endpoint: EndpointLabel,
+        status: u16,
+        retry_after: Option<RetryAfter>,
+    ) -> Self {
+        match status {
+            429 => Self::RateLimited { endpoint, retry_after },
+            503 => Self::endpoint(&endpoint, FailureKind::Server, Unavailable { retry_after }),
+            _ => Self::Status { endpoint, status },
+        }
     }
 
     pub fn timed_out(label: &EndpointLabel, elapsed: Duration) -> Self {
@@ -145,11 +166,13 @@ impl NetError {
         }
     }
 
-    pub const fn retry_after(&self) -> Option<RetryAfter> {
+    pub fn retry_after(&self) -> Option<RetryAfter> {
         match *self {
             Self::RateLimited { retry_after, .. } => retry_after,
-            Self::Endpoint { .. }
-            | Self::Timeout { .. }
+            Self::Endpoint { ref source, .. } => {
+                source.downcast_ref::<Unavailable>().and_then(|answer| answer.retry_after)
+            }
+            Self::Timeout { .. }
             | Self::Protocol { .. }
             | Self::TooLarge { .. }
             | Self::Status { .. }

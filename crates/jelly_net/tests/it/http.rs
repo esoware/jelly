@@ -2,8 +2,10 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::ProxySetting;
-use jelly_net::{HttpClient, HttpRequest, NetError, UrlRejection, test_util::read_head};
+use jelly_core::{FailureKind, ProxySetting};
+use jelly_net::{
+    HttpClient, HttpRequest, NetError, RetryAfter, UrlRejection, test_util::read_head,
+};
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
@@ -68,6 +70,29 @@ async fn a_redirect_to_a_plaintext_remote_host_is_not_followed() {
         seen.iter().all(|line| !line.contains(REMOTE)),
         "the client sent a plaintext request to a host the policy refuses: {seen:?}"
     );
+}
+
+#[tokio::test]
+async fn a_503_keeps_the_wait_it_names_without_being_a_rate_limit() {
+    let (address, server) = loopback_server(async |mut stream| {
+        read_head(&mut stream).await?;
+        stream
+            .write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nretry-after: 120\r\ncontent-length: 0\r\n\r\n",
+            )
+            .await
+    })
+    .await
+    .expect("a loopback server");
+    let endpoint = endpoint(&format!("http://{address}")).expect("a loopback endpoint");
+    let http = HttpClient::new(None).expect("the client builds");
+
+    let sent = http.send(&endpoint, "", HttpRequest::get(Duration::from_secs(5))).await;
+    server.abort();
+    let refused = sent.expect("an answer").into_body().expect_err("a 503 is no success");
+
+    assert_eq!(refused.kind(), FailureKind::Server);
+    assert_eq!(refused.retry_after(), Some(RetryAfter::After(Duration::from_secs(120))));
 }
 
 const CHUNK_BYTES: usize = 1024;
