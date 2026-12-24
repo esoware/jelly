@@ -1,5 +1,8 @@
-use jelly_core::{Amount, WalletEvent, test_util::records};
-use jelly_monero::{MoneroConfig, test_util::account_balance};
+use jelly_core::{Amount, ChainAdapter as _, WalletEvent, test_util::records};
+use jelly_monero::{
+    MoneroConfig,
+    test_util::{account_balance, key_images},
+};
 use monero_interface::ScannableBlock;
 
 use crate::common::{
@@ -252,5 +255,30 @@ async fn bug_a_node_far_behind_does_not_lock_coins_the_wallet_saw_unlock() {
         announced.iter().all(|balance| *balance == held),
         "expected the balance to stay at {held:?}, since the wallet has scanned {CHAIN_BLOCKS} \
          blocks above the payment itself, but a lagging node changed it to {announced:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_send_whose_block_was_reorganized_away_still_holds_its_coins() {
+    let harness = Harness::new().await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    let landed = harness.tip + 1;
+    harness.node.serve(base_chain(harness.height).landed(landed, 1, &signed).finish());
+    harness.node.set_tip(landed);
+    harness.sync().await;
+
+    // monerod's `pop_block_from_blockchain` returns the block's transactions to its pool, where
+    // wallet2 counts their inputs as spent.
+    harness.node.serve(base_chain(harness.height).run(landed, 3, 9).finish());
+    harness.node.set_tip(landed + 2);
+    harness.sync().await;
+
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(2_000))).await.unwrap();
+    let next = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    let held = key_images(&signed);
+    assert!(
+        key_images(&next).iter().all(|image| !held.contains(image)),
+        "expected the next payment to leave the coin of a send that is back in the mempool, but \
+         both spend it, so the network keeps only one of them"
     );
 }

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
@@ -10,6 +11,8 @@ use jelly_core::{
 };
 use jelly_monero::test_util::{account_balance, in_flight, key_images, refusal};
 use parking_lot::Mutex;
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 use crate::common::{
     ENDPOINT, FakeNode, Harness, config, fixture_adapter, stored_scan, stored_sends,
@@ -335,5 +338,49 @@ async fn bug_a_refusal_from_another_node_keeps_a_send_whose_ring_node_may_have_t
         (ErrorCode::Unresolved, 1),
         "expected the send to stay unresolved with its inputs reserved, since the ring node may \
          relay it, but a second node's refusal released them: {error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_refused_first_attempt_keeps_a_send_an_overlapping_pass_delivered() {
+    let harness = Harness::new().await;
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    harness.node.hook_broadcasts({
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        move |endpoint| {
+            let should_hold = endpoint.is_some();
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                if should_hold {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            })
+        }
+    });
+
+    let overlapping = async {
+        entered.notified().await;
+        harness.node.set_named_unreachable(true);
+        let _ = timeout(Duration::from_secs(60), harness.sync()).await;
+        harness.node.set_named_unreachable(false);
+        harness.node.refuse_with(Some(refusal("invalid input")));
+        release.notify_one();
+    };
+    let (sent, ()) = tokio::join!(harness.adapter.broadcast(&signed), overlapping);
+
+    let delivered = harness.node.published().len();
+    let is_reported_unsent = matches!(sent, Err(ChainError::Rejected(_)));
+    assert!(
+        delivered == 0 || (in_flight(&harness.adapter) == 1 && !is_reported_unsent),
+        "expected a send another node took from a pass to stay in flight, but the refusal the ring \
+         node gave the first attempt released its inputs: {delivered} delivered, {} in flight, and \
+         the broadcast answered {sent:?}",
+        in_flight(&harness.adapter)
     );
 }

@@ -274,10 +274,24 @@ pub(crate) struct FakeNode {
     blocks_served: AtomicUsize,
     known_calls: AtomicUsize,
     before_blocks: Mutex<Option<BlocksHook>>,
+    should_time_out: Mutex<Option<BlocksPredicate>>,
+    before_broadcast: Mutex<Option<BroadcastHook>>,
 }
 
-type BlocksHook =
-    Box<dyn Fn(&RangeInclusive<u64>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+type BlocksHook = Box<dyn Fn(&RangeInclusive<u64>) -> Pause + Send + Sync>;
+
+type BlocksPredicate = Box<dyn Fn(&RangeInclusive<u64>) -> bool + Send + Sync>;
+
+type BroadcastHook = Box<dyn Fn(Option<&str>) -> Pause + Send + Sync>;
+
+fn timed_out() -> MoneroError {
+    MoneroError::Net(NetError::Timeout {
+        endpoint: jelly_core::test_util::endpoint(),
+        elapsed_millis: 30_000,
+    })
+}
 
 impl fmt::Debug for FakeNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -310,17 +324,30 @@ impl FakeNode {
             blocks_served: AtomicUsize::new(0),
             known_calls: AtomicUsize::new(0),
             before_blocks: Mutex::new(None),
+            should_time_out: Mutex::new(None),
+            before_broadcast: Mutex::new(None),
         }
     }
 
     pub(crate) fn hook_blocks(
         &self,
-        hook: impl Fn(&RangeInclusive<u64>) -> Pin<Box<dyn Future<Output = ()> + Send>>
-        + Send
-        + Sync
-        + 'static,
+        hook: impl Fn(&RangeInclusive<u64>) -> Pause + Send + Sync + 'static,
     ) {
         *self.before_blocks.lock() = Some(Box::new(hook));
+    }
+
+    pub(crate) fn time_out_blocks_when(
+        &self,
+        should_time_out: impl Fn(&RangeInclusive<u64>) -> bool + Send + Sync + 'static,
+    ) {
+        *self.should_time_out.lock() = Some(Box::new(should_time_out));
+    }
+
+    pub(crate) fn hook_broadcasts(
+        &self,
+        hook: impl Fn(Option<&str>) -> Pause + Send + Sync + 'static,
+    ) {
+        *self.before_broadcast.lock() = Some(Box::new(hook));
     }
 
     pub(crate) fn serve(&self, blocks: Vec<ScannableBlock>) {
@@ -443,6 +470,9 @@ impl MoneroNode for FakeNode {
             before.await;
         }
         self.block_calls.fetch_add(1, Ordering::SeqCst);
+        if self.should_time_out.lock().as_ref().is_some_and(|should| should(&range)) {
+            return Err(timed_out());
+        }
         let guard = self.blocks.lock();
         let blocks: Vec<ScannableBlock> =
             range.filter_map(|height| guard.get(&height).cloned()).collect();
@@ -466,10 +496,7 @@ impl MoneroNode for FakeNode {
         indexes: &[u64],
     ) -> Result<Vec<Option<[Point; 2]>>, MoneroError> {
         if self.distribution_calls() < self.rings_time_out_until.load(Ordering::SeqCst) {
-            return Err(MoneroError::Net(NetError::Timeout {
-                endpoint: jelly_core::test_util::endpoint(),
-                elapsed_millis: 30_000,
-            }));
+            return Err(timed_out());
         }
         self.ring_endpoints.lock().push(endpoint.to_owned());
         self.refuse_named(Some(endpoint))?;
@@ -493,13 +520,14 @@ impl MoneroNode for FakeNode {
         transaction: &Transaction,
     ) -> Result<BroadcastReply, MoneroError> {
         self.broadcast_endpoints.lock().push(endpoint.map(str::to_owned));
+        let before = self.before_broadcast.lock().as_ref().map(|hook| hook(endpoint));
+        if let Some(before) = before {
+            before.await;
+        }
         self.refuse_named(endpoint)?;
         if endpoint.is_some() && *self.has_named_answers_lost.lock() {
             self.accept(transaction);
-            return Err(MoneroError::Net(NetError::Timeout {
-                endpoint: jelly_core::test_util::endpoint(),
-                elapsed_millis: 30_000,
-            }));
+            return Err(timed_out());
         }
         let refusal = self.refusal.lock().clone();
         if let Some(rejection) = refusal {

@@ -201,3 +201,74 @@ const fn pruned_fee_of(transaction: &Transaction<Pruned>) -> u64 {
 fn timestamp_of(block_time_secs: u64) -> Option<i64> {
     i64::try_from(block_time_secs).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use jelly_core::{ChainId, test_util::WatchedAddressBuilder};
+    use monero_wallet::{WalletOutput, ed25519::Point};
+
+    use super::*;
+    use crate::fixtures::PUBLIC_SPEND;
+
+    const FUNDING_IMAGE: [u8; 32] = [0x5e; 32];
+
+    /// Bytes in the order of `WalletOutput::write`, for an output to subaddress `(0, minor)`.
+    fn output(txid: [u8; 32], index: u8, amount: u64, minor: u32) -> OwnedOutput {
+        let mut bytes = txid.to_vec();
+        bytes.extend_from_slice(&u64::from(index).to_le_bytes());
+        bytes.extend_from_slice(&u64::from(index).to_le_bytes());
+        bytes.extend_from_slice(&Point::biased_hash([index; 32]).compress().to_bytes());
+        bytes.extend_from_slice(&[0; 64]);
+        bytes.extend_from_slice(&amount.to_le_bytes());
+        bytes.push(0);
+        bytes.push(u8::from(minor > 0));
+        if minor > 0 {
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&minor.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0]);
+        let output = WalletOutput::read(&mut bytes.as_slice()).expect("the output decodes");
+        let key_image = if index == 0 { FUNDING_IMAGE } else { [index; 32] };
+        OwnedOutput::new(output, 100, 0, key_image, None)
+    }
+
+    #[test]
+    fn bug_a_payment_beside_one_to_its_own_subaddress_keeps_what_the_stranger_got() {
+        let watched = Watched::from(
+            [(7, 0), (8, 1)]
+                .map(|(id, minor)| {
+                    WatchedAddressBuilder::new(id, ChainId::Monero, "4AAA")
+                        .subaddress(0, minor)
+                        .build()
+                })
+                .as_slice(),
+        );
+        let mut state = ScanState::new(PUBLIC_SPEND, 0, (1, 2));
+        state.record_output(output([0xaa; 32], 0, 10_000, 0));
+
+        // wallet2 can open the exported seed words and pay several addresses in one transaction.
+        let txid = [0xbb; 32];
+        let block = Scanned {
+            block: BlockRef { height: 200, hash: [1; 32] },
+            timestamp_secs: 0,
+            outputs: vec![output(txid, 1, 3_000, 1), output(txid, 2, 1_900, 0)],
+            spends: vec![SpendingTx { txid, key_images: vec![FUNDING_IMAGE], fee_piconero: 100 }],
+        };
+        let records = record_block(&watched, &mut state, block, 200);
+        let total = |direction: TxDirection| -> u128 {
+            records
+                .iter()
+                .filter(|record| record.direction == direction)
+                .map(|record| record.amount.base_units())
+                .sum()
+        };
+        // The engine's `entry_of_group` shows what the outgoing rows of a transaction sent less
+        // what its incoming rows received.
+        assert_eq!(
+            total(TxDirection::Outgoing) - total(TxDirection::Incoming),
+            5_000,
+            "expected Activity to show the 5000 piconero a stranger got beside the 3000 the wallet \
+             paid its own subaddress, got {records:?}"
+        );
+    }
+}
