@@ -1,7 +1,7 @@
 //! Cursors and sends persist as separate blobs, so a scan write can't overwrite a concurrent send.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -146,6 +146,9 @@ pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     addresses: Mutex<BTreeMap<i64, AddressState>>,
     custom_tokens: Vec<String>,
+    claimed_millis: Mutex<BTreeSet<i64>>,
+    /// Outlasts the entries, which go once they settle or leave the watch set.
+    sent_txids: Mutex<BTreeSet<String>>,
     passes: AtomicUsize,
     /// Held from composing a send blob through writing it, so writes land in order.
     write: AsyncMutex<()>,
@@ -158,6 +161,8 @@ impl States {
             cursors,
             addresses: Mutex::new(BTreeMap::new()),
             custom_tokens: tokens.custom_keys(),
+            claimed_millis: Mutex::new(BTreeSet::new()),
+            sent_txids: Mutex::new(BTreeSet::new()),
             passes: AtomicUsize::new(0),
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
@@ -271,11 +276,37 @@ impl States {
         self.addresses.lock().values().map(|state| state.pending.len()).sum()
     }
 
-    /// Keeps an earlier entry's sent mark, so re-signing never undoes a durable record.
+    /// A time no other transaction this wallet built states. Two payments alike in everything else
+    /// would have one id, and the network would take the second for the first.
+    ///
+    /// java-tron never judges the field. It is never past the head's, since the end of a send's
+    /// window is worked out from it.
+    pub(crate) fn claim_timestamp(&self, head_millis: i64) -> i64 {
+        let stored: Vec<i64> = self
+            .addresses
+            .lock()
+            .values()
+            .flat_map(|state| &state.pending)
+            .filter_map(|held| Some(held.header().ok()?.timestamp_millis))
+            .collect();
+        let mut claimed = self.claimed_millis.lock();
+        claimed.extend(stored);
+        let mut timestamp_millis = head_millis;
+        while !claimed.insert(timestamp_millis) {
+            timestamp_millis -= 1;
+        }
+        timestamp_millis
+    }
+
+    /// Keeps an earlier entry's marks, so re-signing never undoes a durable record.
     pub(crate) fn track(&self, mut entry: Tracked) {
         let mut addresses = self.addresses.lock();
         let state = addresses.entry(entry.address_id).or_default();
-        entry.is_sent |= state.pending.iter().any(|held| held.txid == entry.txid && held.is_sent);
+        if let Some(held) = state.pending.iter().find(|held| held.txid == entry.txid) {
+            entry.is_sent |= held.is_sent;
+            entry.is_reoffered |= held.is_reoffered;
+            entry.height = held.height;
+        }
         state.pending.retain(|held| held.txid != entry.txid);
         state.pending.push(entry);
     }
@@ -296,24 +327,66 @@ impl States {
             .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes))
             .await
             .map_err(TronError::Cursor)?;
+        self.sent_txids.lock().insert(txid.to_owned());
         if let Some(state) = self.addresses.lock().get_mut(&address_id) {
             for held in state.pending.iter_mut().filter(|held| held.txid == txid) {
+                held.is_reoffered |= held.is_sent;
                 held.is_sent = true;
             }
         }
         Ok(Some(address_id))
     }
 
-    pub(crate) fn forget(&self, txid: &str) -> Option<i64> {
+    pub(crate) fn has_sent(&self, txid: &str) -> bool {
+        self.sent_txids.lock().contains(txid)
+            || self.pending().iter().any(|held| held.is_sent && held.txid == txid)
+    }
+
+    /// Whether the send is still followed. After this, a refusal of its first attempt proves
+    /// nothing.
+    pub(crate) fn begin_resend(&self, txid: &str) -> bool {
         let mut addresses = self.addresses.lock();
-        for (id, state) in addresses.iter_mut() {
-            let before = state.pending.len();
-            state.pending.retain(|held| held.txid != txid);
-            if state.pending.len() != before {
-                return Some(*id);
-            }
+        let mut pending = addresses.values_mut().flat_map(|state| &mut state.pending);
+        let Some(held) = pending.find(|held| held.txid == txid) else {
+            return false;
+        };
+        held.is_reoffered = true;
+        true
+    }
+
+    /// The address to persist when that changed the entry.
+    pub(crate) fn set_height(&self, txid: &str, height: Option<u64>) -> Option<i64> {
+        let mut addresses = self.addresses.lock();
+        let mut pending = addresses.values_mut().flat_map(|state| &mut state.pending);
+        let held = pending.find(|held| held.txid == txid && held.height != height)?;
+        held.height = height;
+        Some(held.address_id)
+    }
+
+    pub(crate) fn forget(&self, txid: &str) -> Option<i64> {
+        self.take_where(|held| held.txid == txid).map(|held| held.address_id)
+    }
+
+    /// Forgets a send whose only attempt was refused, and returns whether that was so. A send the
+    /// store still names goes out again after a restart, so it stays when the write fails.
+    pub(crate) async fn forget_refused(&self, txid: &str) -> Result<bool, TronError> {
+        let Some(entry) = self.take_where(|held| held.txid == txid && !held.is_reoffered) else {
+            return Ok(false);
+        };
+        if let Err(error) = self.persist_sends(entry.address_id).await {
+            self.track(entry);
+            return Err(error);
         }
-        None
+        self.sent_txids.lock().remove(txid);
+        Ok(true)
+    }
+
+    fn take_where(&self, is_taken: impl Fn(&Tracked) -> bool) -> Option<Tracked> {
+        let mut addresses = self.addresses.lock();
+        addresses.values_mut().find_map(|state| {
+            let index = state.pending.iter().position(&is_taken)?;
+            Some(state.pending.remove(index))
+        })
     }
 
     pub(crate) fn forget_unsent(&self, txid: &str) {

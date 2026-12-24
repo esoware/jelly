@@ -46,6 +46,15 @@ pub enum TronError {
 
     #[error("TRON does not allow sending TRX to the address it comes from.")]
     TrxToSelf,
+    #[error(
+        "This address's TRON permissions require another key, so this wallet cannot send from it."
+    )]
+    KeyCannotSignAlone,
+    #[error(
+        "The newest TRON block your endpoints report is too old to send with. Check this \
+         computer's clock, or try another endpoint."
+    )]
+    HeadTooOld,
     #[error("Enter an amount above zero.")]
     AmountZero,
     #[error("The amount exceeds TRON's limit.")]
@@ -117,6 +126,8 @@ impl From<TronError> for ChainError {
             | TronError::NotOneSource
             | TronError::OwnerNotWatched
             | TronError::TrxToSelf
+            | TronError::KeyCannotSignAlone
+            | TronError::HeadTooOld
             | TronError::AmountZero
             | TronError::AmountTooLarge
             | TronError::FeeLimitAboveMaximum { .. }

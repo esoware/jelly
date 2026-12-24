@@ -8,7 +8,7 @@ use crate::cursor::{Resume, Stream, StreamCursor};
 use crate::error::TronError;
 use crate::gate::{Explained, Gate};
 use crate::history::{InternalRow, NativeRow, Page, Recorded, Row, TokenRow, TokenTx, place};
-use crate::rpc::BlockRef;
+use crate::rpc::{Head, TransactionInfo};
 use crate::sync::PassInputs;
 use crate::watched::Watched;
 
@@ -18,7 +18,7 @@ const TARGET: &str = "jelly::tron::walk";
 pub(crate) async fn run(
     inputs: &PassInputs<'_>,
     entry: &Watched,
-    tip: BlockRef,
+    head: &Head,
     deadline: Deadline,
     events: &dyn EventSink,
     gate: &mut Gate,
@@ -27,7 +27,7 @@ pub(crate) async fn run(
     let mut walk = AddressWalk {
         inputs: *inputs,
         entry,
-        tip,
+        head,
         deadline,
         events,
         gate,
@@ -63,7 +63,7 @@ pub(crate) async fn run(
 struct AddressWalk<'a> {
     inputs: PassInputs<'a>,
     entry: &'a Watched,
-    tip: BlockRef,
+    head: &'a Head,
     deadline: Deadline,
     events: &'a dyn EventSink,
     gate: &'a mut Gate,
@@ -145,7 +145,7 @@ impl AddressWalk<'_> {
             return Ok(());
         }
         if let Some((txid, timestamp_millis)) = newest {
-            cursor.advance_forward(&txid, timestamp_millis, self.tip.timestamp_millis);
+            cursor.advance_forward(&txid, timestamp_millis, self.head.block.timestamp_millis);
         }
         if !is_caught_up && has_ended {
             cursor.finish_backfill();
@@ -257,8 +257,7 @@ impl AddressWalk<'_> {
             && !tx
                 .records(self.entry.address_id, &self.entry.address, self.inputs.tokens)
                 .is_empty()
-            && let Some(whole) =
-                tx.of_receipt(&self.inputs.client.transaction_info(tx.txid()).await?)
+            && let Some(whole) = tx.of_receipt(&self.receipt(tx, is_forward).await?)
         {
             return self.report(Stream::Token, &whole, is_forward).await;
         }
@@ -324,7 +323,7 @@ impl AddressWalk<'_> {
     ) -> Result<(), TronError> {
         let height = match row.height() {
             Some(height) => Some(height),
-            None => self.height_of(row.txid()).await?,
+            None => self.height_of(row, is_forward).await?,
         };
         if height.is_none() {
             self.unplaced_txids.insert(row.txid().to_owned());
@@ -332,7 +331,7 @@ impl AddressWalk<'_> {
             self.fresh.insert(row.txid().to_owned(), timestamp_millis);
         }
         for record in records {
-            let record = place(record, height, row.timestamp_millis(), self.tip.number);
+            let record = place(record, height, row.timestamp_millis(), self.head.block.number);
             if is_forward {
                 self.explained.add(stream, &record);
             }
@@ -341,11 +340,26 @@ impl AddressWalk<'_> {
         Ok(())
     }
 
-    async fn height_of(&self, txid: &str) -> Result<Option<u64>, TronError> {
-        if let Some(height) = self.heights.get(txid) {
+    async fn height_of<T: Recorded + Sync>(
+        &self,
+        row: &T,
+        is_forward: bool,
+    ) -> Result<Option<u64>, TronError> {
+        if let Some(height) = self.heights.get(row.txid()) {
             return Ok(Some(*height));
         }
-        Ok(self.inputs.client.transaction_info(txid).await?.height())
+        Ok(self.receipt(row, is_forward).await?.height())
+    }
+
+    async fn receipt<T: Recorded + Sync>(
+        &self,
+        row: &T,
+        is_forward: bool,
+    ) -> Result<TransactionInfo, TronError> {
+        // A backfill never comes back to a row, so it asks every endpoint before it leaves one
+        // without a block.
+        let mined_millis = row.timestamp_millis().filter(|_| is_forward);
+        Ok(self.inputs.client.receipt(row.txid(), mined_millis, self.head).await?.row)
     }
 }
 

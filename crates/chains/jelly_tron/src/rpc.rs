@@ -1,8 +1,10 @@
 //! java-tron's JSON omits protobuf default values, so a missing number reads as zero.
 
-use jelly_core::wire_enum;
+use jelly_core::{EndpointLabel, confirmations, wire_enum};
 use serde::Deserialize;
 
+use crate::address;
+use crate::entry::SPEC;
 use crate::error::TronError;
 use crate::node::Answered;
 
@@ -11,6 +13,18 @@ pub(crate) struct BlockRef {
     pub(crate) number: u64,
     pub(crate) block_id: [u8; 32],
     pub(crate) timestamp_millis: i64,
+}
+
+impl BlockRef {
+    pub(crate) fn has_settled(&self, height: u64) -> bool {
+        confirmations(Some(height), self.number) >= SPEC.settled_confirmations
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Head {
+    pub(crate) block: BlockRef,
+    pub(crate) endpoint: EndpointLabel,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -36,6 +50,10 @@ struct BlockHeaderRaw {
 }
 
 impl NowBlock {
+    pub(crate) const fn timestamp_millis(&self) -> i64 {
+        self.block_header.raw_data.timestamp
+    }
+
     pub(crate) fn block_ref(&self, answer: &Answered) -> Result<BlockRef, TronError> {
         let raw = hex::decode(&self.block_id).map_err(|_| answer.unusable("block id"))?;
         let block_id: [u8; 32] =
@@ -43,7 +61,7 @@ impl NowBlock {
         Ok(BlockRef {
             number: self.block_header.raw_data.number,
             block_id,
-            timestamp_millis: self.block_header.raw_data.timestamp,
+            timestamp_millis: self.timestamp_millis(),
         })
     }
 }
@@ -56,6 +74,24 @@ pub(crate) struct Account {
     balance: u64,
     #[serde(default)]
     create_time: Option<i64>,
+    #[serde(default)]
+    owner_permission: Option<Permission>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct Permission {
+    #[serde(default)]
+    threshold: i64,
+    #[serde(default)]
+    keys: Vec<PermissionKey>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct PermissionKey {
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    weight: i64,
 }
 
 impl Account {
@@ -65,6 +101,17 @@ impl Account {
 
     pub(crate) const fn is_activated(&self) -> bool {
         self.address.is_some() || self.create_time.is_some() || self.balance > 0
+    }
+
+    /// java-tron's `TransactionCapsule.checkWeight` for a transaction with this one signature and
+    /// no permission id. An account that never set its permissions is its own only key.
+    pub(crate) fn can_sign_alone(&self, key: &address::Body) -> bool {
+        self.owner_permission.as_ref().is_none_or(|permission| {
+            let held = permission.keys.iter().find(|held| {
+                address::Body::parse("permission key", &held.address).is_ok_and(|at| at == *key)
+            });
+            held.is_some_and(|held| held.weight != 0 && held.weight >= permission.threshold)
+        })
     }
 }
 
@@ -312,9 +359,10 @@ impl TransactionRow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::answered;
+    use crate::fixtures::{answered, body as body_of};
     use crate::proto::protocol::transaction::result::ContractResult as VendoredResult;
     use crate::route::Route;
+    use crate::test_util::{OWNER, RECIPIENT};
 
     #[test]
     fn a_message_is_read_whether_it_is_hex_or_plain_words() {
@@ -365,6 +413,31 @@ mod tests {
         let funded: Account =
             answered(Route::Account, r#"{"balance":7}"#).decode().expect("it decodes");
         assert_eq!((funded.balance_sun(), funded.is_activated()), (7, true));
+    }
+
+    #[test]
+    fn a_key_signs_alone_unless_the_owner_permission_asks_for_more_than_its_weight() {
+        let can_sign = |permission: &str| {
+            let body = format!(r#"{{"address":"{OWNER}"{permission}}}"#);
+            let account: Account = answered(Route::Account, &body).decode().expect("it decodes");
+            account.can_sign_alone(&body_of(OWNER))
+        };
+        let permission = |threshold: i64, keys: &[(&str, i64)]| {
+            let keys: Vec<String> = keys
+                .iter()
+                .map(|(address, weight)| format!(r#"{{"address":"{address}","weight":{weight}}}"#))
+                .collect();
+            format!(
+                r#","owner_permission":{{"permission_name":"owner","threshold":{threshold},
+                    "keys":[{}]}}"#,
+                keys.join(",")
+            )
+        };
+        assert!(can_sign(""), "an account that never set its permissions");
+        assert!(can_sign(&permission(1, &[(OWNER, 1)])), "what java-tron writes by default");
+        assert!(can_sign(&permission(2, &[(RECIPIENT, 1), (OWNER, 2)])));
+        assert!(!can_sign(&permission(2, &[(OWNER, 1), (RECIPIENT, 1)])));
+        assert!(!can_sign(&permission(1, &[(RECIPIENT, 1)])), "the account was handed over");
     }
 
     #[test]

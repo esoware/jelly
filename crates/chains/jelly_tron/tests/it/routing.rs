@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, EndpointHealth, EndpointOverride,
-    FailureKind, SecretText, SystemClock, Transport, TxOutcome, WalletEvent,
+    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, EndpointHealth,
+    EndpointOverride, FailureKind, SecretText, SystemClock, Transport, TxOutcome, WalletEvent,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_net::{
@@ -456,6 +456,33 @@ async fn bug_a_send_a_busy_node_turned_away_is_offered_to_another_endpoint() {
     );
 }
 
+/// java-tron answers `NOT_ENOUGH_EFFECTIVE_CONNECTION` for a transaction it took into its pool and
+/// then found no peer to relay to.
+#[tokio::test]
+async fn a_send_refused_after_another_node_turned_it_away_is_still_followed() {
+    let hosts = Hosts::serving(&[], |url, path| match path {
+        "/wallet/getchainparameters" => Some(fixture!("chain_parameters").to_owned()),
+        "/wallet/getaccountresource" => Some(account_resource(0, 0, 0)),
+        "/wallet/broadcasthex" if url == PUBLICNODE => {
+            Some(String::from(r#"{"result":false,"code":"NOT_ENOUGH_EFFECTIVE_CONNECTION"}"#))
+        }
+        "/wallet/broadcasthex" => {
+            Some(String::from(r#"{"result":false,"code":"CONTRACT_VALIDATE_ERROR"}"#))
+        }
+        _ => None,
+    })
+    .await;
+    let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
+    let unsigned = adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+    let sent = adapter.broadcast(&signed).await;
+    assert!(
+        matches!(sent, Err(ChainError::Unresolved(_))),
+        "the first node can still have it mined: {sent:?}"
+    );
+    assert_eq!(adapter.in_flight(), 1);
+}
+
 /// What java-tron's `RateLimiterServlet` answers, with HTTP 200, once a node is out of permits.
 #[tokio::test]
 async fn bug_a_full_node_out_of_resources_is_passed_over_for_the_next() {
@@ -504,6 +531,25 @@ async fn bug_a_send_older_than_a_full_node_keeps_is_not_reported_dead_on_its_sil
         "the send landed, and a user told it failed because one node has dropped its block pays \
          again: {reported:?}"
     );
+}
+
+#[tokio::test]
+async fn an_old_send_no_full_node_has_is_followed_while_the_archive_is_off() {
+    let signer = ready(&sender()).await;
+    let unsigned = signer.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+    let signed = signer.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+    signer.adapter.broadcast(&signed).await.unwrap();
+
+    let a_month_later = Hosts::serving(&[], |url, path| match path {
+        "/wallet/getblock" => Some(head_json(30 * 24 * 60 * 60)),
+        _ => pruned(url, path),
+    })
+    .await;
+    let off = EndpointOverride { is_enabled: false, ..EndpointOverride::new(TRONGRID) };
+    let endpoints = a_month_later.configured(vec![off]);
+    let adapter = a_month_later.adapter_over(signer.cursors, endpoints, None).await;
+    assert_eq!(records(&a_month_later.pass_events(&adapter).await), []);
+    assert_eq!(adapter.in_flight(), 1, "each full node can have dropped the block it landed in");
 }
 
 /// java-tron accepts a transaction of 512,000 bytes, and `TronGrid` writes a memo twice in hex, in

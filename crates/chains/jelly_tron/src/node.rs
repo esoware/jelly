@@ -1,24 +1,34 @@
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_core::{EndpointLabel, SecretText};
+use jelly_core::{EndpointLabel, FailureKind, SecretText};
 use jelly_net::{
     Endpoint, EndpointOrigin, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, Standing,
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use parking_lot::Mutex;
+use serde::{
+    Deserialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use zeroize::Zeroizing;
 
+use crate::broadcast;
 use crate::config::CHAIN;
 use crate::error::TronError;
-use crate::route::{Request, Route};
+use crate::route::{Request, Route, Wanted};
+use crate::rpc::NowBlock;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 const API_KEY_HEADER: &str = "TRON-PRO-API-KEY";
 
 const TRONGRID_HOST: &str = "api.trongrid.io";
+
+/// What java-tron's `RateLimiterServlet` answers instead of reading a request.
+const BUSY_FAULT: &str = "lack of computing resources";
 
 fn is_trongrid(endpoint: &EndpointLabel) -> bool {
     endpoint.scheme() == "https" && endpoint.host() == TRONGRID_HOST
@@ -38,15 +48,17 @@ fn wallet_standing(endpoint: &Endpoint) -> Standing {
     }
 }
 
-/// Only transport failures reach here, and TRON has none that every node would repeat.
-const fn classify(_: &NetError) -> Outcome {
-    Outcome::Rotate
+/// [`NetError::Rpc`] marks an endpoint that works and whose answer another may better.
+const fn classify(error: &NetError) -> Outcome {
+    if matches!(error, NetError::Rpc { .. }) { Outcome::Skip } else { Outcome::Rotate }
 }
 
-/// A broadcast makes one endpoint attempt.
+/// A call answers `{}` to [`Wanted::Transaction`] only when an endpoint that keeps every block
+/// has no such transaction.
 ///
-/// It tries `fallback` on the same endpoint only when `preferred` answers 404 or 405, since any
-/// other failure leaves the outcome unknown.
+/// A broadcast stops at the first endpoint that may have taken the transaction. It tries
+/// `fallback` on the same endpoint only when `preferred` answers 404 or 405, since any other
+/// failure leaves the outcome unknown.
 #[async_trait]
 pub trait TronNode: Send + Sync + fmt::Debug {
     async fn call(&self, request: &Request) -> Result<Answered, TronError>;
@@ -63,17 +75,68 @@ pub struct Answered {
     endpoint: EndpointLabel,
     route: Route,
     body: String,
+    is_reoffer: bool,
 }
 
 impl Answered {
     pub const fn new(endpoint: EndpointLabel, route: Route, body: String) -> Self {
-        Self { endpoint, route, body }
+        Self { endpoint, route, body, is_reoffer: false }
+    }
+
+    pub(crate) const fn endpoint(&self) -> &EndpointLabel {
+        &self.endpoint
+    }
+
+    /// Whether an endpoint before this one was handed the same broadcast.
+    pub(crate) const fn is_reoffer(&self) -> bool {
+        self.is_reoffer
+    }
+
+    fn fault(&self) -> Option<String> {
+        serde_json::from_str::<Fault>(&self.body).ok()?.message()
+    }
+
+    fn is_busy(&self) -> bool {
+        self.fault().is_some_and(|detail| detail.contains(BUSY_FAULT))
+    }
+
+    fn turned_away(&self) -> NetError {
+        NetError::RateLimited { endpoint: self.endpoint.clone(), retry_after: None }
+    }
+
+    /// Why another endpoint should be asked.
+    fn shortfall(&self, wanted: Wanted) -> Option<NetError> {
+        if serde_json::from_str::<IgnoredAny>(&self.body).is_err() {
+            return Some(NetError::protocol(&self.endpoint, "the answer is not JSON"));
+        }
+        if self.is_busy() {
+            return Some(self.turned_away());
+        }
+        let message = if self.fault().is_some() {
+            "the request was refused"
+        } else {
+            match wanted {
+                Wanted::HeadSince { timestamp_millis } => {
+                    let block: NowBlock = serde_json::from_str(&self.body).ok()?;
+                    if block.timestamp_millis() >= timestamp_millis {
+                        return None;
+                    }
+                    "the newest block is old"
+                }
+                Wanted::Transaction if self.is_empty() => "there is no such transaction",
+                Wanted::Anything | Wanted::Transaction => return None,
+            }
+        };
+        let endpoint = self.endpoint.clone();
+        Some(NetError::Rpc { endpoint, code: 200, message: message.to_owned() })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.body.trim() == "{}"
     }
 
     pub(crate) fn decode<T: DeserializeOwned>(&self) -> Result<T, TronError> {
-        if let Ok(fault) = serde_json::from_str::<Fault>(&self.body)
-            && let Some(detail) = fault.message()
-        {
+        if let Some(detail) = self.fault() {
             return Err(TronError::Fault {
                 endpoint: self.endpoint.clone(),
                 route: self.route,
@@ -173,12 +236,27 @@ impl TronNode for PooledNode {
         let route = request.route();
         let standing: fn(&Endpoint) -> Standing =
             if route.is_indexer() { indexer_standing } else { wallet_standing };
-        self.pool
+        // What to return if no endpoint does better.
+        let set_aside: Mutex<Option<Answered>> = Mutex::new(None);
+        let called = self
+            .pool
             .call_ranked(route.as_str(), classify, standing, async |endpoint: Arc<HttpEndpoint>| {
-                self.exchange(&endpoint, request).await
+                let answer = self.exchange(&endpoint, request).await?;
+                let Some(shortfall) = answer.shortfall(request.wanted()) else {
+                    return Ok(answer);
+                };
+                if answer.is_empty() {
+                    // Any other node may have dropped the block.
+                    if is_trongrid(endpoint.label()) {
+                        *set_aside.lock() = Some(answer);
+                    }
+                } else if matches!(shortfall, NetError::Rpc { .. }) {
+                    set_aside.lock().get_or_insert(answer);
+                }
+                Err(shortfall)
             })
-            .await
-            .map_err(TronError::Net)
+            .await;
+        called.or_else(|error| set_aside.into_inner().ok_or(TronError::Net(error)))
     }
 
     async fn broadcast(
@@ -186,18 +264,29 @@ impl TronNode for PooledNode {
         preferred: &Request,
         fallback: &Request,
     ) -> Result<Answered, TronError> {
+        let has_offered = AtomicBool::new(false);
         self.pool
             .broadcast_once_ranked(
                 preferred.route().as_str(),
                 classify,
                 wallet_standing,
-                async |endpoint: Arc<HttpEndpoint>| match self.exchange(&endpoint, preferred).await
-                {
-                    Ok(answer) => Ok(answer),
-                    Err(NetError::Status { status: 404 | 405, .. }) => {
-                        self.exchange(&endpoint, fallback).await
+                async |endpoint: Arc<HttpEndpoint>| {
+                    let is_reoffer = has_offered.load(Ordering::Relaxed);
+                    let exchanged = match self.exchange(&endpoint, preferred).await {
+                        Err(NetError::Status { status: 404 | 405, .. }) => {
+                            self.exchange(&endpoint, fallback).await
+                        }
+                        other => other,
+                    };
+                    let is_unsent = exchanged.as_ref().is_err_and(|error| {
+                        matches!(error.kind(), FailureKind::Connect | FailureKind::Tls)
+                    });
+                    has_offered.fetch_or(!is_unsent, Ordering::Relaxed);
+                    let answer = exchanged?;
+                    if answer.is_busy() || broadcast::is_turned_away(&answer) {
+                        return Err(answer.turned_away());
                     }
-                    Err(other) => Err(other),
+                    Ok(Answered { is_reoffer, ..answer })
                 },
             )
             .await
@@ -210,14 +299,13 @@ mod tests {
     use std::io;
 
     use jelly_core::{
-        ChainId, Clock, FailureKind, Transport,
+        ChainId, Clock, Transport,
         test_util::{FakeClock, endpoint},
     };
     use jelly_net::{Connect, Identity, NetRuntime};
 
     use super::*;
     use crate::fixtures::answered;
-    use crate::rpc::NowBlock;
 
     #[derive(Debug)]
     struct NeverDials;

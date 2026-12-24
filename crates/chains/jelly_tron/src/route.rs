@@ -40,6 +40,16 @@ const MAX_PAGE_ROWS: u32 = 200;
 
 const HISTORY_PAGE_ROWS: u32 = 50;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    Anything,
+    HeadSince {
+        timestamp_millis: i64,
+    },
+    /// A node answers `{}` for a transaction in a block it has dropped, as for one it never saw.
+    Transaction,
+}
+
 /// Path and query stay separate, since an endpoint's URL may carry a query holding an API key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -47,6 +57,7 @@ pub struct Request {
     path: String,
     query: String,
     body: Option<String>,
+    wanted: Wanted,
 }
 
 impl Request {
@@ -66,12 +77,22 @@ impl Request {
         self.body.as_deref()
     }
 
+    pub(crate) const fn wanted(&self) -> Wanted {
+        self.wanted
+    }
+
+    pub(crate) const fn wanting(mut self, wanted: Wanted) -> Self {
+        self.wanted = wanted;
+        self
+    }
+
     fn wallet(route: Route, body: String) -> Self {
         Self {
             route,
             path: format!("/wallet/{}", route.as_str()),
             query: String::new(),
             body: Some(body),
+            wanted: Wanted::Anything,
         }
     }
 
@@ -102,6 +123,7 @@ impl Request {
             path: format!("/v1/accounts/{address}/{list}"),
             query,
             body: None,
+            wanted: Wanted::Anything,
         }
     }
 
