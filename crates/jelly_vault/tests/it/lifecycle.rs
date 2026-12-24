@@ -341,6 +341,16 @@ fn any_password_creates_and_rotates() {
     fixture.vault().unlock(&password("")).expect("unlock under the empty password");
 }
 
+/// NIST SP 800-63B-4 section 3.1.1.2 and RFC 8265 section 4.2.2 normalize passwords to NFC.
+#[test]
+fn bug_a_password_opens_the_vault_in_composed_and_decomposed_form() {
+    let fixture = TempVault::new(WALLET_ID);
+    fixture.vault().create(&password("caf\u{e9}")).expect("create with a composed password");
+
+    let opened = fixture.vault().unlock(&password("cafe\u{301}"));
+    assert!(opened.is_ok(), "the same password in decomposed form must open it: {opened:?}");
+}
+
 #[test]
 fn an_export_checks_the_password_before_it_looks_up_the_entry() {
     let fixture = TempVault::new(WALLET_ID);
@@ -394,6 +404,16 @@ fn only_a_file_sealed_under_its_master_key_authorizes_destruction() {
     fs::rename(fixture.path(), &moved).expect("move the file aside");
     assert!(matches!(fixture.vault().authorize_destruction(), Err(VaultError::FileNotFound(_))));
     assert!(fixture.store().contains(WALLET_ID));
+}
+
+#[test]
+fn bug_a_vault_whose_master_key_is_gone_can_still_be_deleted() {
+    let fixture = TempVault::new(WALLET_ID);
+    fixture.create().expect("create");
+    fixture.store().delete(WALLET_ID).expect("lose the master key");
+
+    let authorized = fixture.vault().authorize_destruction();
+    assert!(authorized.is_ok(), "a lost master key must not block deletion: {authorized:?}");
 }
 
 #[test]

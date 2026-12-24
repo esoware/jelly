@@ -94,6 +94,20 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"second-and-longer");
     }
 
+    /// Windows allows this for a handle that shares deletion if the rename asks for
+    /// `FILE_RENAME_POSIX_SEMANTICS`, as `std::fs::rename` does and `MoveFileExW` doesn't.
+    #[test]
+    fn bug_write_replaces_a_file_another_reader_holds_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wallet.vault");
+        write(&path, b"first").unwrap();
+
+        let _reader = fs::File::open(&path).unwrap();
+        let written = write(&path, b"second");
+        assert!(written.is_ok(), "an open reader must not block a write: {written:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+    }
+
     #[test]
     fn a_stage_never_touches_the_destination_and_an_abandoned_one_is_removed() {
         let directory = tempfile::tempdir().unwrap();
