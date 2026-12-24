@@ -3,7 +3,7 @@ use serde::Serialize;
 
 use crate::abi;
 use crate::address;
-use crate::cursor::Stream;
+use crate::cursor::{Position, Stream};
 
 wire_enum! {
     /// A full-node route is spelled as its java-tron method, which ends its `/wallet` path.
@@ -38,7 +38,11 @@ impl Route {
 /// The most rows a `/v1` history page holds.
 const MAX_PAGE_ROWS: u32 = 200;
 
-const HISTORY_PAGE_ROWS: u32 = 50;
+pub(crate) const HISTORY_PAGE_ROWS: u32 = 50;
+
+/// Every transaction of a block, which java-tron's `ChainConstant.BLOCK_SIZE` limits to 2,000,000
+/// bytes. `TronGrid` writes each byte twice in hex.
+const MAX_BLOCK_ROWS_BYTES: usize = 10_485_760;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wanted {
@@ -58,6 +62,7 @@ pub struct Request {
     query: String,
     body: Option<String>,
     wanted: Wanted,
+    max_response_bytes: usize,
 }
 
 impl Request {
@@ -81,6 +86,10 @@ impl Request {
         self.wanted
     }
 
+    pub(crate) const fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
+    }
+
     pub(crate) const fn wanting(mut self, wanted: Wanted) -> Self {
         self.wanted = wanted;
         self
@@ -93,6 +102,7 @@ impl Request {
             query: String::new(),
             body: Some(body),
             wanted: Wanted::Anything,
+            max_response_bytes: route.max_response_bytes(),
         }
     }
 
@@ -118,12 +128,14 @@ impl Request {
             query.push_str("&fingerprint=");
             query.push_str(cursor);
         }
+        let route = stream.route();
         Self {
-            route: stream.route(),
+            route,
             path: format!("/v1/accounts/{address}/{list}"),
             query,
             body: None,
             wanted: Wanted::Anything,
+            max_response_bytes: route.max_response_bytes(),
         }
     }
 
@@ -209,9 +221,19 @@ impl Request {
         Self::wallet(Route::BroadcastTransaction, body)
     }
 
-    pub(crate) fn history(stream: Stream, address: &str, fingerprint: Option<&str>) -> Self {
-        let query = format!("limit={HISTORY_PAGE_ROWS}&order_by=block_timestamp,desc");
-        Self::indexer(stream, address, query, fingerprint)
+    /// `position` is the stored form of a [`Position`].
+    pub(crate) fn history(stream: Stream, address: &str, position: Option<&str>) -> Self {
+        let Position { fingerprint, reached_millis, timed_rows } = Position::from_stored(position);
+        let rows = timed_rows.unwrap_or(HISTORY_PAGE_ROWS);
+        let mut query = format!("limit={rows}&order_by=block_timestamp,desc");
+        if timed_rows.is_some()
+            && let Some(until_millis) = reached_millis
+        {
+            // Inclusive, so no row that shares the time is passed over.
+            query.push_str("&max_timestamp=");
+            query.push_str(&until_millis.to_string());
+        }
+        Self::indexer(stream, address, query, fingerprint.as_deref())
     }
 
     /// Blocks are three seconds apart, so a millisecond either side holds only this block
@@ -222,7 +244,10 @@ impl Request {
             timestamp_millis.saturating_sub(1),
             timestamp_millis.saturating_add(1)
         );
-        Self::indexer(Stream::Native, address, query, fingerprint)
+        Self {
+            max_response_bytes: MAX_BLOCK_ROWS_BYTES,
+            ..Self::indexer(Stream::Native, address, query, fingerprint)
+        }
     }
 }
 

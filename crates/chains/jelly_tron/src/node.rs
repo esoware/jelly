@@ -53,6 +53,10 @@ const fn classify(error: &NetError) -> Outcome {
     if matches!(error, NetError::Rpc { .. }) { Outcome::Skip } else { Outcome::Rotate }
 }
 
+const fn classify_indexer(error: &NetError) -> Outcome {
+    if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { classify(error) }
+}
+
 /// A call answers `{}` to [`Wanted::Transaction`] only when an endpoint that keeps every block
 /// has no such transaction.
 ///
@@ -222,7 +226,8 @@ impl PooledNode {
             .send_query(
                 request.path(),
                 request.query(),
-                http.with_headers(key_header.as_slice()).with_max_bytes(route.max_response_bytes()),
+                http.with_headers(key_header.as_slice())
+                    .with_max_bytes(request.max_response_bytes()),
             )
             .await?
             .into_body()?;
@@ -233,9 +238,14 @@ impl PooledNode {
 #[async_trait]
 impl TronNode for PooledNode {
     async fn call(&self, request: &Request) -> Result<Answered, TronError> {
+        type Classify = fn(&NetError) -> Outcome;
+        type Rank = fn(&Endpoint) -> Standing;
         let route = request.route();
-        let standing: fn(&Endpoint) -> Standing =
-            if route.is_indexer() { indexer_standing } else { wallet_standing };
+        let (classify, standing): (Classify, Rank) = if route.is_indexer() {
+            (classify_indexer, indexer_standing)
+        } else {
+            (classify, wallet_standing)
+        };
         // What to return if no endpoint does better.
         let set_aside: Mutex<Option<Answered>> = Mutex::new(None);
         let called = self

@@ -3,6 +3,7 @@ use jelly_core::{
 };
 use jelly_net::NetError;
 
+use crate::config::CHAIN;
 use crate::preview::trx_text;
 use crate::route::Route;
 
@@ -27,6 +28,8 @@ pub enum TronError {
     Cursor(#[source] CoreError),
     #[error("the signed transaction has no reservation")]
     Untracked,
+    #[error("the pass ran out of time before it could look a transaction up")]
+    OutOfTime,
 
     #[error("{} is not a chain this build serves", chain.display_name())]
     ForeignChain { chain: ChainId },
@@ -140,6 +143,10 @@ impl From<TronError> for ChainError {
             | TronError::WrongKeyKind { .. }
             | TronError::KeyNotOwner
             | TronError::Signing(_)) => Self::signing(error),
+
+            TronError::OutOfTime => {
+                Self::endpoints_down(CHAIN, "a sync pass inside its deadline", Vec::new())
+            }
 
             error @ TronError::Protobuf(_) => Self::internal("tron transaction decode", error),
             error @ TronError::Untracked => Self::internal("tron adapter", error),

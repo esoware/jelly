@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -601,6 +602,114 @@ async fn bug_a_page_refused_partway_through_a_walk_keeps_the_pages_already_read(
         "a walk refused its second page goes on from there, not from the newest page every time: \
          {reported:?}"
     );
+}
+
+/// Answers as `TronGrid` did on 2026-12-24, when a fingerprint sent with another limit or time bound
+/// than it came from got HTTP 400 and `max_timestamp` was inclusive.
+#[derive(Debug)]
+struct Indexer {
+    inner: Arc<FakeNode>,
+    /// The time and size of each row, newest first.
+    rows: Vec<(i64, usize)>,
+}
+
+impl Indexer {
+    const MAX_BYTES: usize = 1_000;
+
+    fn page(&self, query: &str) -> Result<String, NetError> {
+        let asked = |name: &str| {
+            query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+        };
+        let number = |text: &str| text.parse::<usize>().expect("a number");
+        let bounds = hex::encode(query.split("&fingerprint").next().unwrap_or_default());
+        let start = if let Some(fingerprint) = asked("fingerprint") {
+            let (given_for, start) = fingerprint.split_once('_').expect("a fingerprint");
+            if given_for != bounds {
+                return Err(NetError::Status { endpoint: endpoint(), status: 400 });
+            }
+            number(start)
+        } else {
+            let until: i64 =
+                asked("max_timestamp").map_or(i64::MAX, |text| text.parse().expect("a time"));
+            self.rows.iter().take_while(|(time, _)| *time > until).count()
+        };
+        let end = self.rows.len().min(start + number(asked("limit").expect("a limit")));
+        let listed = &self.rows[start..end];
+        if listed.iter().map(|(_, bytes)| bytes).sum::<usize>() > Self::MAX_BYTES {
+            let max_bytes = Self::MAX_BYTES;
+            return Err(NetError::TooLarge { endpoint: endpoint(), max_bytes });
+        }
+        let rows: Vec<String> = (start..end)
+            .zip(listed)
+            .map(|(index, (time, _))| {
+                transfer_row(&format!("{index:064x}"), *time, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5)
+            })
+            .collect();
+        let next = if end < self.rows.len() {
+            format!(r#""fingerprint":"{bounds}_{end}""#)
+        } else {
+            String::new()
+        };
+        Ok(format!(r#"{{"data":[{}],"meta":{{{next}}}}}"#, rows.join(",")))
+    }
+}
+
+#[async_trait]
+impl TronNode for Indexer {
+    async fn call(&self, request: &Request) -> Result<Answered, TronError> {
+        if request.route() != Route::NativeHistory {
+            return self.inner.call(request).await;
+        }
+        let page = self.page(request.query()).map_err(TronError::Net)?;
+        Ok(Answered::new(endpoint(), request.route(), page))
+    }
+
+    async fn broadcast(
+        &self,
+        preferred: &Request,
+        fallback: &Request,
+    ) -> Result<Answered, TronError> {
+        self.inner.broadcast(preferred, fallback).await
+    }
+}
+
+#[tokio::test]
+async fn large_rows_deep_in_a_history_are_read_and_so_is_everything_around_them() {
+    let rows: Vec<(i64, usize)> = (0..230i64)
+        .map(|index| {
+            // Three of the large rows and a whole page of small ones each share a block.
+            let block = match index {
+                110..=112 => 110,
+                150..=205 => 150,
+                other => other,
+            };
+            let bytes = if (105..=116).contains(&index) { 600 } else { 1 };
+            (1_786_585_000_000 - block * 3_000, bytes)
+        })
+        .collect();
+    let row_count = rows.len();
+    let fake = quiet_history(&balances_only(TRX_OWNER));
+    let clock = Arc::new(FakeClock::default());
+    let adapter = TronAdapter::new(
+        Arc::new(Indexer { inner: fake, rows }),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await.unwrap();
+
+    let sink = FakeEventSink::new();
+    let mut reported = BTreeSet::new();
+    for _ in 0..30u8 {
+        let deadline = clock.deadline_in(Duration::from_secs(30));
+        let progress = adapter.sync(deadline, &sink).await.unwrap();
+        reported.extend(records(&sink.drain()).into_iter().map(|record| record.txid));
+        if progress.is_history_complete {
+            break;
+        }
+        clock.advance(Duration::from_secs(12));
+    }
+    assert_eq!(reported.len(), row_count, "every row is reported once the walk is done");
 }
 
 /// `TronGrid` lists the transactions of blocks that aren't solidified yet unless asked not to, and

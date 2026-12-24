@@ -5,6 +5,8 @@ use jelly_core::{Amount, AssetId, Backoff, Clock, Deadline, TokenNews, TxDirecti
 
 use crate::config::TRX;
 use crate::cursor::{Stream, StreamCursor};
+use crate::history::NativeRow;
+use crate::rpc::TransactionInfo;
 
 /// The indexer usually lists a transfer within a few blocks of the balance showing it. A move
 /// unexplained for longer may never be a transfer, such as staking, so the rereads take over.
@@ -34,6 +36,24 @@ pub(crate) struct Gate {
     token_news: TokenNews,
     rereads: HashMap<Stream, Reread>,
     pub(crate) reported: HashMap<Stream, Reported>,
+    pub(crate) lookups: HashMap<Stream, Lookups>,
+}
+
+/// What was looked up for the rows of a page, kept until the walk past the page is saved, so a
+/// pass that runs out of time on one page leaves less of it to the next.
+#[derive(Debug, Default)]
+pub(crate) struct Lookups {
+    /// Only of settled transactions.
+    pub(crate) receipts: HashMap<String, TransactionInfo>,
+    /// `None` for one the sender's history doesn't list.
+    pub(crate) parents: HashMap<String, Option<NativeRow>>,
+}
+
+impl Lookups {
+    pub(crate) fn forget(&mut self, txid: &str) {
+        self.receipts.remove(txid);
+        self.parents.remove(txid);
+    }
 }
 
 /// Forward rows a stream reported placed, which a walk skips when it reads them again.
@@ -49,6 +69,10 @@ pub(crate) struct Reported {
 impl Reported {
     pub(crate) fn contains(&self, txid: &str) -> bool {
         self.timestamps_by_txid.contains_key(txid)
+    }
+
+    pub(crate) fn forget(&mut self, txid: &str) {
+        self.timestamps_by_txid.remove(txid);
     }
 
     pub(crate) fn forget_unless_stored(&mut self, stored: &StreamCursor) {

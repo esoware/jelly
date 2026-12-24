@@ -4,12 +4,12 @@ use std::mem;
 use jelly_core::{Deadline, EventSink, TxRecordBuilder, WalletEvent};
 use serde::de::DeserializeOwned;
 
-use crate::cursor::{Resume, Stream, StreamCursor};
+use crate::cursor::{Inclusion, Resume, Stream, StreamCursor};
 use crate::error::TronError;
 use crate::gate::{Explained, Gate};
 use crate::history::{InternalRow, NativeRow, Page, Recorded, Row, TokenRow, TokenTx, place};
 use crate::rpc::{Head, TransactionInfo};
-use crate::sync::PassInputs;
+use crate::sync::{PassInputs, take_back_inclusion};
 use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::walk";
@@ -35,6 +35,9 @@ pub(crate) async fn run(
         whole_txids: HashSet::new(),
         unplaced_txids: HashSet::new(),
         fresh: HashMap::new(),
+        listed: HashMap::new(),
+        unsettled: Vec::new(),
+        finished_txids: Vec::new(),
         explained: Explained::default(),
     };
     for stream in Stream::ALL {
@@ -74,6 +77,12 @@ struct AddressWalk<'a> {
     unplaced_txids: HashSet<String>,
     /// The block times of the forward rows this stream's walk reported placed.
     fresh: HashMap<String, i64>,
+    /// The block times of every row on the forward pages this stream's walk read.
+    listed: HashMap<String, Option<i64>>,
+    /// The rows this stream's walk reported in blocks a fork could still drop.
+    unsettled: Vec<Inclusion>,
+    /// The rows of the pages this stream's walk finished.
+    finished_txids: Vec<String>,
     explained: Explained,
 }
 
@@ -84,11 +93,18 @@ impl AddressWalk<'_> {
         let before = cursor.clone();
         self.gate.reported.entry(stream).or_default().forget_unless_stored(&before);
         self.fresh.clear();
+        self.listed.clear();
+        self.unsettled.clear();
+        self.finished_txids.clear();
 
-        self.forward(stream, &mut cursor).await?;
-        // A failed backfill page leaves the cursor before it, so progress up to it still saves.
-        let backfilled =
-            if cursor.is_complete { Ok(()) } else { self.backfill(stream, &mut cursor).await };
+        // A page that fails leaves the cursor before it, so progress up to it still saves.
+        let mut walked = self.forward(stream, &mut cursor).await;
+        if walked.is_ok() && !cursor.is_complete {
+            walked = self.backfill(stream, &mut cursor).await;
+        }
+        for inclusion in mem::take(&mut self.unsettled) {
+            cursor.note_unsettled(inclusion);
+        }
 
         if cursor != before {
             states.set_cursor(address_id, stream, cursor.clone());
@@ -96,7 +112,11 @@ impl AddressWalk<'_> {
             let fresh = mem::take(&mut self.fresh);
             self.gate.reported.entry(stream).or_default().add(cursor, fresh);
         }
-        backfilled
+        let lookups = self.gate.lookups.entry(stream).or_default();
+        for txid in &self.finished_txids {
+            lookups.forget(txid);
+        }
+        walked
     }
 
     fn is_reported(&self, stream: Stream, txid: &str) -> bool {
@@ -108,49 +128,143 @@ impl AddressWalk<'_> {
         stream: Stream,
         cursor: &mut StreamCursor,
     ) -> Result<(), TronError> {
-        let has_prior_frontier = cursor.newest.is_some() || cursor.newest_millis.is_some();
-        let (mut fingerprint, mut newest) = match cursor.resume.take() {
-            Some(Resume { fingerprint, newest, newest_millis }) => {
-                (Some(fingerprint), newest.map(|txid| (txid, newest_millis)))
-            }
-            None => (None, None),
+        let has_prior_frontier = cursor.has_frontier();
+        let tip_millis = self.head.block.timestamp_millis;
+        let is_from_newest = cursor.resume.is_none();
+        let (mut position, mut newest, began_millis) = match cursor.resume.clone() {
+            Some(Resume { fingerprint, newest, newest_millis, began_millis }) => (
+                Some(fingerprint),
+                newest.map(|txid| (txid, newest_millis)),
+                // One stored without it began no earlier than the block of its newest row.
+                began_millis.or(newest_millis).unwrap_or(tip_millis),
+            ),
+            None => (None, None, tip_millis),
         };
+        let mut walked = Ok(());
+        let mut has_read = false;
+        let mut oldest_millis = None;
         let mut is_caught_up = false;
         let mut has_ended = false;
         for _ in 0..self.inputs.config.forward_budget() {
-            let page = self.read_page(stream, fingerprint.as_deref(), Some(&*cursor)).await?;
+            let page = match self.read_page(stream, position.as_deref(), Some(&*cursor)).await {
+                Ok(page) => page,
+                Err(error) => {
+                    walked = Err(error);
+                    break;
+                }
+            };
+            has_read = true;
             // A row with no block pulls the frontier below it, overriding an earlier page.
             if page.has_unplaced || newest.is_none() {
                 newest = page.newest;
             }
+            oldest_millis = page.oldest_millis.or(oldest_millis);
             is_caught_up = page.is_caught_up;
-            fingerprint = page.fingerprint;
-            has_ended = page.row_count == 0 || fingerprint.is_none();
+            position = page.next;
+            has_ended = page.row_count == 0 || position.is_none();
             if is_caught_up || has_ended || self.deadline.is_expired(self.inputs.clock) {
                 break;
             }
         }
+        if !has_read {
+            return walked;
+        }
 
         // Moving the frontier over unreported history would lose it for good, while duplicate
         // records are harmless. A walk short of the frontier saves where it stopped instead.
-        if has_prior_frontier && !is_caught_up && !has_ended {
-            if let Some(fingerprint) = fingerprint {
-                let (txid, timestamp_millis) = newest.unzip();
-                cursor.resume = Some(Resume {
-                    fingerprint,
-                    newest: txid,
-                    newest_millis: timestamp_millis.flatten(),
-                });
+        if has_prior_frontier
+            && !is_caught_up
+            && !has_ended
+            && let Some(position) = position
+        {
+            let (txid, timestamp_millis) = newest.unzip();
+            cursor.resume = Some(Resume {
+                fingerprint: position,
+                newest: txid,
+                newest_millis: timestamp_millis.flatten(),
+                began_millis: Some(began_millis),
+            });
+        } else {
+            cursor.resume = None;
+            if let Some((txid, timestamp_millis)) = newest {
+                cursor.advance_forward(&txid, timestamp_millis, began_millis);
+            } else if !has_prior_frontier && let Some(oldest_millis) = oldest_millis {
+                cursor.hold_forward(oldest_millis, began_millis);
             }
-            return Ok(());
+            if !is_caught_up && has_ended {
+                // A backfill that stopped above more rows knows better than a list that seems to
+                // end sooner, and finds the end by itself.
+                if cursor.backfill.is_none() {
+                    cursor.finish_backfill();
+                }
+            } else if !is_caught_up {
+                cursor.backfill_from(position.as_deref());
+            }
         }
-        if let Some((txid, timestamp_millis)) = newest {
-            cursor.advance_forward(&txid, timestamp_millis, self.head.block.timestamp_millis);
+        if walked.is_ok() && is_from_newest {
+            let listed_since = if has_ended { Some(i64::MIN) } else { oldest_millis };
+            self.settle(stream, cursor, listed_since).await;
         }
-        if !is_caught_up && has_ended {
-            cursor.finish_backfill();
-        } else if !is_caught_up && cursor.backfill.is_none() {
-            cursor.backfill_from(fingerprint.as_deref());
+        walked
+    }
+
+    /// Takes a row back when its block should have settled by now and the list, read down to it,
+    /// has dropped it. A fork can do that to any block that isn't solidified.
+    async fn settle(
+        &mut self,
+        stream: Stream,
+        cursor: &mut StreamCursor,
+        listed_since: Option<i64>,
+    ) {
+        for inclusion in mem::take(&mut cursor.unsettled) {
+            let Inclusion { ref txid, height, timestamp_millis } = inclusion;
+            let has_settled = self.head.block.has_settled(height);
+            if let Some(listed_millis) = self.listed.get(txid) {
+                // One listed in another block was reported again there.
+                if !has_settled && *listed_millis == Some(timestamp_millis) {
+                    cursor.unsettled.push(inclusion);
+                }
+                continue;
+            }
+            if !has_settled || listed_since.is_none_or(|since| timestamp_millis < since) {
+                cursor.unsettled.push(inclusion);
+                continue;
+            }
+            match self.is_still_mined(&inclusion).await {
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => {
+                    take_back_inclusion(self.events, txid).await;
+                    self.gate.reported.entry(stream).or_default().forget(txid);
+                }
+                Ok(None) => cursor.unsettled.push(inclusion),
+                Err(error) => {
+                    tracing::debug!(
+                        target: TARGET,
+                        address_id = self.entry.address_id,
+                        %txid,
+                        %error,
+                        "a row the indexer no longer lists could not be looked up"
+                    );
+                    cursor.unsettled.push(inclusion);
+                }
+            }
+        }
+    }
+
+    /// `None` when the endpoint that answered may just not have the block.
+    async fn is_still_mined(&self, inclusion: &Inclusion) -> Result<Option<bool>, TronError> {
+        self.ensure_time()?;
+        let mined_millis = Some(inclusion.timestamp_millis);
+        let receipt = self.inputs.client.receipt(&inclusion.txid, mined_millis, self.head).await?;
+        Ok(match receipt.row.height() {
+            Some(height) => Some(height == inclusion.height),
+            None => receipt.is_conclusive.then_some(false),
+        })
+    }
+
+    fn ensure_time(&self) -> Result<(), TronError> {
+        if self.deadline.is_expired(self.inputs.clock) {
+            return Err(TronError::OutOfTime);
         }
         Ok(())
     }
@@ -169,7 +283,7 @@ impl AddressWalk<'_> {
                 return Ok(());
             };
             let page = self.read_page(stream, Some(fingerprint), None).await?;
-            cursor.advance_backfill(page.fingerprint.as_deref(), page.row_count);
+            cursor.advance_backfill(page.next.as_deref(), page.row_count);
         }
         Ok(())
     }
@@ -177,26 +291,28 @@ impl AddressWalk<'_> {
     async fn read_page(
         &mut self,
         stream: Stream,
-        fingerprint: Option<&str>,
+        position: Option<&str>,
         frontier: Option<&StreamCursor>,
     ) -> Result<PageRead, TronError> {
         let is_forward = frontier.is_some();
         match stream {
             Stream::Native => {
-                let page: Page<NativeRow> = self.page(stream, fingerprint).await?;
+                let page: Page<NativeRow> = self.page(stream, position).await?;
+                self.note_listed(stream, &page.data, frontier);
                 let fresh_rows = above_frontier(&page.data, frontier);
                 for row in fresh_rows {
                     // A native row lists its internal transfers, so its TRX record is whole.
                     self.whole_txids.insert(row.txid().to_owned());
                     self.report(stream, row, is_forward).await?;
                 }
-                Ok(page_read(&page, fresh_rows.len(), &self.unplaced_txids))
+                Ok(self.finish_page(&page, fresh_rows.len()))
             }
             Stream::Token => {
-                let page: Page<TokenRow> = self.page(stream, fingerprint).await?;
+                let page: Page<TokenRow> = self.page(stream, position).await?;
+                self.note_listed(stream, &page.data, frontier);
                 let fresh_rows = above_frontier(&page.data, frontier);
-                let first = page.data.first().filter(|_| fingerprint.is_some());
-                let last = page.data.last().filter(|_| page.fingerprint().is_some());
+                let first = page.data.first().filter(|_| position.is_some());
+                let last = page.data.last().filter(|_| page.next.is_some());
                 for tx in TokenTx::group(fresh_rows) {
                     // One block's transactions can be listed interleaved.
                     let is_at_edge = [first, last]
@@ -205,25 +321,46 @@ impl AddressWalk<'_> {
                         .any(|edge| edge.timestamp_millis() == tx.timestamp_millis());
                     self.token(&tx, is_at_edge, is_forward).await?;
                 }
-                Ok(page_read(&page, fresh_rows.len(), &self.unplaced_txids))
+                Ok(self.finish_page(&page, fresh_rows.len()))
             }
             Stream::Internal => {
-                let page: Page<InternalRow> = self.page(stream, fingerprint).await?;
+                let page: Page<InternalRow> = self.page(stream, position).await?;
+                self.note_listed(stream, &page.data, frontier);
                 let fresh_rows = above_frontier(&page.data, frontier);
                 for row in fresh_rows {
                     self.internal(row, is_forward).await?;
                 }
-                Ok(page_read(&page, fresh_rows.len(), &self.unplaced_txids))
+                Ok(self.finish_page(&page, fresh_rows.len()))
             }
         }
     }
 
-    async fn page<T: DeserializeOwned>(
+    async fn page<T: DeserializeOwned + Row>(
         &self,
         stream: Stream,
-        fingerprint: Option<&str>,
+        position: Option<&str>,
     ) -> Result<Page<T>, TronError> {
-        self.inputs.client.history(stream, &self.entry.address, fingerprint).await
+        self.inputs.client.history(stream, &self.entry.address, position).await
+    }
+
+    /// A row that moved to another block since it was reported is reported again.
+    fn note_listed<T: Row>(&mut self, stream: Stream, rows: &[T], frontier: Option<&StreamCursor>) {
+        let Some(cursor) = frontier else { return };
+        let reported = self.gate.reported.entry(stream).or_default();
+        for row in rows {
+            let has_moved = cursor.unsettled.iter().any(|held| {
+                held.txid == row.txid() && row.timestamp_millis() != Some(held.timestamp_millis)
+            });
+            if has_moved {
+                reported.forget(row.txid());
+            }
+            self.listed.insert(row.txid().to_owned(), row.timestamp_millis());
+        }
+    }
+
+    fn finish_page<T: Row>(&mut self, page: &Page<T>, fresh_count: usize) -> PageRead {
+        self.finished_txids.extend(page.data.iter().map(|row| row.txid().to_owned()));
+        page_read(page, fresh_count, &self.unplaced_txids)
     }
 
     async fn report<T: Recorded + Sync>(
@@ -257,7 +394,7 @@ impl AddressWalk<'_> {
             && !tx
                 .records(self.entry.address_id, &self.entry.address, self.inputs.tokens)
                 .is_empty()
-            && let Some(whole) = tx.of_receipt(&self.receipt(tx, is_forward).await?)
+            && let Some(whole) = tx.of_receipt(&self.receipt(Stream::Token, tx, is_forward).await?)
         {
             return self.report(Stream::Token, &whole, is_forward).await;
         }
@@ -283,12 +420,7 @@ impl AddressWalk<'_> {
             );
             return Ok(());
         };
-        let Some(parent) = self
-            .inputs
-            .client
-            .parent(txid, timestamp_millis, self.deadline, self.inputs.clock)
-            .await?
-        else {
+        let Some(parent) = self.parent(txid, timestamp_millis).await? else {
             tracing::warn!(
                 target: TARGET,
                 address_id = self.entry.address_id,
@@ -312,6 +444,26 @@ impl AddressWalk<'_> {
         self.emit_placed(Stream::Internal, &parent, vec![record], is_forward).await
     }
 
+    async fn parent(
+        &mut self,
+        txid: &str,
+        timestamp_millis: i64,
+    ) -> Result<Option<NativeRow>, TronError> {
+        let lookups = self.gate.lookups.entry(Stream::Internal).or_default();
+        if let Some(known) = lookups.parents.get(txid) {
+            return Ok(known.clone());
+        }
+        self.ensure_time()?;
+        let PassInputs { client, clock, .. } = self.inputs;
+        let parent = client.parent(txid, timestamp_millis, self.deadline, clock).await?;
+        let height = parent.as_ref().and_then(Recorded::height);
+        if parent.is_none() || height.is_some_and(|height| self.head.block.has_settled(height)) {
+            let lookups = self.gate.lookups.entry(Stream::Internal).or_default();
+            lookups.parents.insert(txid.to_owned(), parent.clone());
+        }
+        Ok(parent)
+    }
+
     /// The store reads a record with no height as pending, so a mined row is placed before it is
     /// reported.
     async fn emit_placed<T: Recorded + Sync>(
@@ -321,17 +473,27 @@ impl AddressWalk<'_> {
         records: Vec<TxRecordBuilder>,
         is_forward: bool,
     ) -> Result<(), TronError> {
+        let tip = self.head.block;
         let height = match row.height() {
             Some(height) => Some(height),
-            None => self.height_of(row, is_forward).await?,
+            None => self.height_of(stream, row, is_forward).await?,
         };
         if height.is_none() {
             self.unplaced_txids.insert(row.txid().to_owned());
-        } else if is_forward && let Some(timestamp_millis) = row.timestamp_millis() {
-            self.fresh.insert(row.txid().to_owned(), timestamp_millis);
+        }
+        if let Some(height) = height
+            && let Some(timestamp_millis) = row.timestamp_millis()
+        {
+            let txid = row.txid().to_owned();
+            if is_forward {
+                self.fresh.insert(txid.clone(), timestamp_millis);
+            }
+            if !tip.has_settled(height) {
+                self.unsettled.push(Inclusion { txid, height, timestamp_millis });
+            }
         }
         for record in records {
-            let record = place(record, height, row.timestamp_millis(), self.head.block.number);
+            let record = place(record, height, row.timestamp_millis(), tip.number);
             if is_forward {
                 self.explained.add(stream, &record);
             }
@@ -341,32 +503,45 @@ impl AddressWalk<'_> {
     }
 
     async fn height_of<T: Recorded + Sync>(
-        &self,
+        &mut self,
+        stream: Stream,
         row: &T,
         is_forward: bool,
     ) -> Result<Option<u64>, TronError> {
         if let Some(height) = self.heights.get(row.txid()) {
             return Ok(Some(*height));
         }
-        Ok(self.receipt(row, is_forward).await?.height())
+        Ok(self.receipt(stream, row, is_forward).await?.height())
     }
 
     async fn receipt<T: Recorded + Sync>(
-        &self,
+        &mut self,
+        stream: Stream,
         row: &T,
         is_forward: bool,
     ) -> Result<TransactionInfo, TronError> {
+        let lookups = self.gate.lookups.entry(stream).or_default();
+        if let Some(known) = lookups.receipts.get(row.txid()) {
+            return Ok(known.clone());
+        }
+        self.ensure_time()?;
         // A backfill never comes back to a row, so it asks every endpoint before it leaves one
         // without a block.
         let mined_millis = row.timestamp_millis().filter(|_| is_forward);
-        Ok(self.inputs.client.receipt(row.txid(), mined_millis, self.head).await?.row)
+        let receipt = self.inputs.client.receipt(row.txid(), mined_millis, self.head).await?.row;
+        if receipt.height().is_some_and(|height| self.head.block.has_settled(height)) {
+            let lookups = self.gate.lookups.entry(stream).or_default();
+            lookups.receipts.insert(row.txid().to_owned(), receipt.clone());
+        }
+        Ok(receipt)
     }
 }
 
 #[derive(Debug)]
 struct PageRead {
     row_count: usize,
-    fingerprint: Option<String>,
+    next: Option<String>,
+    oldest_millis: Option<i64>,
     newest: Option<(String, Option<i64>)>,
     has_unplaced: bool,
     is_caught_up: bool,
@@ -395,7 +570,8 @@ fn page_read<T: Row>(
     };
     PageRead {
         row_count: rows.len(),
-        fingerprint: page.fingerprint().map(ToOwned::to_owned),
+        next: page.next.clone(),
+        oldest_millis: rows.last().and_then(Row::timestamp_millis),
         newest: newest.map(|row| (row.txid().to_owned(), row.timestamp_millis())),
         has_unplaced: oldest_unplaced.is_some(),
         is_caught_up: fresh_count < rows.len(),

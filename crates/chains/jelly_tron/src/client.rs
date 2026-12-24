@@ -2,15 +2,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use jelly_core::{Amount, Clock, Deadline, Token, TokenFacts};
+use jelly_net::NetError;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 
 use crate::abi;
 use crate::address;
-use crate::cursor::Stream;
+use crate::cursor::{Position, Stream};
 use crate::error::TronError;
 use crate::fee::{EnergyReading, OriginShare};
-use crate::history::{NativeRow, Page, Row as _};
+use crate::history::{NativeRow, Page, Row};
 use crate::node::{Answered, TronNode};
 use crate::params::ChainParams;
 use crate::route::{Request, Wanted};
@@ -250,14 +251,29 @@ impl TronClient {
         Ok(Lookup { row: answer.decode()?, is_conclusive })
     }
 
-    pub(crate) async fn history<T: DeserializeOwned>(
+    /// Cuts a page too large to read until it fits.
+    pub(crate) async fn history<T: DeserializeOwned + Row>(
         &self,
         stream: Stream,
         address: &str,
-        fingerprint: Option<&str>,
+        position: Option<&str>,
     ) -> Result<Page<T>, TronError> {
-        let request = Request::history(stream, address, fingerprint);
-        self.node.call(&request).await?.decode()
+        let mut position = Position::from_stored(position);
+        loop {
+            let request = Request::history(stream, address, Some(&position.to_string()));
+            let answer = match self.node.call(&request).await {
+                Err(error @ TronError::Net(NetError::TooLarge { .. })) => {
+                    position = position.narrowed().ok_or(error)?;
+                    continue;
+                }
+                other => other?,
+            };
+            let mut page: Page<T> = answer.decode()?;
+            let oldest_millis = page.data.last().and_then(Row::timestamp_millis);
+            let next = position.after(page.fingerprint(), oldest_millis);
+            page.next = next.as_ref().map(Position::to_string);
+            return Ok(page);
+        }
     }
 
     /// The indexer row of the transaction an internal transfer ran in.
@@ -290,7 +306,7 @@ impl TronClient {
                 return Ok(None);
             }
             if deadline.is_expired(clock) {
-                return Err(answer.unusable("parent transaction"));
+                return Err(TronError::OutOfTime);
             }
             fingerprint = next;
         }
