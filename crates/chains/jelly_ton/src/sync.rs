@@ -8,7 +8,7 @@ use crate::client::{AccountState, Position, TonClient};
 use crate::config::CHAIN;
 use crate::cursor::{Cursor, Stream};
 use crate::error::TonError;
-use crate::history::{Reader, Reading};
+use crate::history::{JettonWallet, Reader, Reading, Returns};
 use crate::pending::{Pending, Stage};
 use crate::state::States;
 use crate::watched::Watched;
@@ -125,6 +125,10 @@ impl Pass<'_> {
                 self.events.emit(WalletEvent::TxDetected(record)).await;
             }
             self.states.advance(entry.address_id, &cursor).await?;
+        }
+        if is_wallet_read
+            || (is_resolved && self.walk_to_payment(&reader, &account.last_transaction_id).await?)
+        {
             self.follow_up(account.sync_utime).await?;
         }
         let wallet_head_lt = is_resolved.then_some(account.last_transaction_id.lt);
@@ -164,6 +168,27 @@ impl Pass<'_> {
         };
         cursor.learn(token, &wallet, answered);
         Ok(())
+    }
+
+    /// A long walk takes many passes and keeps the head it began at, so what happened to a sent
+    /// payment is read from the current head instead. Says whether the read got back to it.
+    async fn walk_to_payment(
+        &self,
+        reader: &Reader<'_>,
+        head: &Position,
+    ) -> Result<bool, TonError> {
+        let Some(before_lt) = self.states.sent_floor(self.entry.address_id) else {
+            return Ok(true);
+        };
+        let mut position = head.clone();
+        let mut returns = Returns::default();
+        for _ in 0..PAGES_PER_PASS {
+            if position.lt <= before_lt || self.deadline.is_expired(self.clock) {
+                break;
+            }
+            position = self.read_page(reader, None, position, before_lt, &mut returns).await?;
+        }
+        Ok(position.lt <= before_lt)
     }
 
     async fn follow_up(&self, sync_utime: u32) -> Result<(), TonError> {
@@ -251,7 +276,6 @@ impl Pass<'_> {
             Stream::Wallet => None,
             Stream::Jetton(index) => Some(cursor.jettons[index].jetton_wallet()?),
         };
-        let address = jetton_wallet.as_ref().map_or(&self.entry.address, |wallet| &wallet.address);
         cursor.walk_mut(stream).begin(head, floor);
         for _ in 0..PAGES_PER_PASS {
             if self.deadline.is_expired(self.clock) {
@@ -260,38 +284,70 @@ impl Pass<'_> {
             let Some(position) = cursor.walk_mut(stream).position() else {
                 break;
             };
-            let rows = self.client.transactions(address, &position).await?;
             let stop_lt = cursor.walk_mut(stream).stop_lt();
-            let mut expected = position;
-            for row in rows {
-                if row.transaction_id != expected {
-                    return Err(TonError::Protocol);
-                }
-                let tx = row.read(address)?;
-                let Reading { records, retractions } = match jetton_wallet {
-                    None => reader.wallet_tx(&tx, &mut cursor.returns)?,
-                    Some(ref wallet) => reader.jetton_tx(&tx, wallet, &mut cursor.returns)?,
-                };
-                for record in records {
-                    let should_settle = jetton_wallet.is_none()
-                        && self.states.is_settled_by(self.entry.address_id, record.txid.value());
-                    self.events.emit(WalletEvent::TxDetected(record)).await;
-                    if should_settle {
-                        self.states.settle(self.entry.address_id).await?;
-                    }
-                }
-                for retraction in retractions {
-                    self.events.emit(WalletEvent::TxRetracted(retraction)).await;
-                }
-                expected = tx.previous;
-                if expected.lt <= stop_lt {
-                    break;
-                }
-            }
-            cursor.walk_mut(stream).mark_read(expected);
+            let wallet = jetton_wallet.as_ref();
+            let previous =
+                self.read_page(reader, wallet, position, stop_lt, &mut cursor.returns).await?;
+            cursor.walk_mut(stream).mark_read(previous);
             self.states.advance(self.entry.address_id, cursor).await?;
         }
         Ok(cursor.walk_mut(stream).is_at(head.lt))
+    }
+
+    /// Returns where the next page starts.
+    async fn read_page(
+        &self,
+        reader: &Reader<'_>,
+        jetton_wallet: Option<&JettonWallet>,
+        position: Position,
+        stop_lt: u64,
+        returns: &mut Returns,
+    ) -> Result<Position, TonError> {
+        let address_id = self.entry.address_id;
+        let address = jetton_wallet.map_or(&self.entry.address, |wallet| &wallet.address);
+        let rows = self.client.transactions(address, &position).await?;
+        let mut expected = position;
+        for row in rows {
+            if row.transaction_id != expected {
+                return Err(TonError::Protocol);
+            }
+            let tx = row.read(address)?;
+            let (Reading { mut records, retractions }, landed) = match jetton_wallet {
+                None => {
+                    (reader.wallet_tx(&tx, returns)?, self.states.sent_as(address_id, &tx.txid))
+                }
+                Some(wallet) => (reader.jetton_tx(&tx, wallet, returns)?, None),
+            };
+            // A jetton payment reads as Gram alone when it failed before the transfer left, or when
+            // the user removed the jetton. The Gram record carries the fee.
+            if let Some(payment) = &landed
+                && records.iter().all(|record| record.asset != payment.asset())
+                && let Some(gram) = records.iter().find(|record| record.txid.value() == tx.txid)
+            {
+                let mut record = gram.clone();
+                record.asset = payment.asset();
+                record.amount =
+                    if gram.outcome == TxOutcome::Failed { Amount::ZERO } else { payment.amount() };
+                record.fee = None;
+                record.is_whole = true;
+                record.counterparty = Some(payment.to.clone());
+                records.push(record);
+            }
+            for record in records {
+                self.events.emit(WalletEvent::TxDetected(record)).await;
+            }
+            for retraction in retractions {
+                self.events.emit(WalletEvent::TxRetracted(retraction)).await;
+            }
+            if landed.is_some() {
+                self.states.settle(address_id).await?;
+            }
+            expected = tx.previous;
+            if expected.lt <= stop_lt {
+                break;
+            }
+        }
+        Ok(expected)
     }
 }
 

@@ -181,11 +181,12 @@ impl States {
             .map(|pending| pending.payment.before_lt)
     }
 
-    pub(crate) fn is_settled_by(&self, address_id: i64, txid: &str) -> bool {
+    pub(crate) fn sent_as(&self, address_id: i64, txid: &str) -> Option<Payment> {
         self.pending
             .read()
             .get(&address_id)
-            .is_some_and(|pending| matches!(&pending.stage, Stage::Sent(sent) if sent.hash == txid))
+            .filter(|pending| matches!(&pending.stage, Stage::Sent(sent) if sent.hash == txid))
+            .map(|pending| pending.payment.clone())
     }
 
     pub(crate) fn hold(&self, address_id: i64, payment: Payment) {

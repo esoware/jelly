@@ -14,7 +14,12 @@ use jelly_net::PublicLink;
 use jelly_ton::{ENTRY, Method, TonAdapter, TonError, TonNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tonlib_core::cell::{Cell, CellBuilder};
+use tonlib_core::cell::dict::predefined_writers::val_writer_ref_cell;
+use tonlib_core::cell::{ArcCell, Cell, CellBuilder, TonCellError};
+use tonlib_core::tlb_types::block::coins::{CurrencyCollection, Grams};
+use tonlib_core::tlb_types::block::message::{CommonMsgInfo, IntMsgInfo, Message};
+use tonlib_core::tlb_types::primitives::either::{EitherRef, EitherRefLayout};
+use tonlib_core::tlb_types::tep::jetton::JettonTransferMessage;
 use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 use tonlib_core::wallet::mnemonic::KeyPair;
@@ -185,6 +190,93 @@ fn cell(address: &TonAddress) -> Value {
 pub(crate) fn encoded(builder: &mut CellBuilder) -> String {
     let boc = builder.build().and_then(|cell| cell.to_boc(false)).expect("the cell serializes");
     STANDARD.encode(boc)
+}
+
+/// A message `from` sends out of its transaction at `lt`.
+pub(crate) fn outbound(
+    from: &TonAddress,
+    to: &TonAddress,
+    nanogram: u32,
+    body: ArcCell,
+    (lt, unix_secs): (u64, u32),
+) -> Result<ArcCell, TonCellError> {
+    let info = CommonMsgInfo::Int(IntMsgInfo {
+        ihr_disabled: true,
+        bounce: false,
+        bounced: false,
+        src: from.to_msg_address(),
+        dest: to.to_msg_address(),
+        value: CurrencyCollection::new(nanogram.into()),
+        ihr_fee: Grams::new(0u32.into()),
+        fwd_fee: Grams::new(0u32.into()),
+        created_lt: lt,
+        created_at: unix_secs,
+    });
+    Message::new(info, body).to_cell().map(Cell::to_arc)
+}
+
+/// The body that makes `owner`'s jetton wallet send `units` to the recipient.
+pub(crate) fn transfer(owner: &TonAddress, units: u32) -> Result<ArcCell, TonCellError> {
+    let recipient = TonAddress::from_base64_url(RECIPIENT).expect("the recipient parses");
+    let transfer = JettonTransferMessage {
+        query_id: 1,
+        amount: units.into(),
+        destination: recipient.to_msg_address(),
+        response_destination: owner.to_msg_address(),
+        custom_payload: None,
+        forward_ton_amount: 1u32.into(),
+        forward_payload: EitherRef {
+            value: Cell::default().to_arc(),
+            layout: EitherRefLayout::Native,
+        },
+    };
+    transfer.to_cell().map(Cell::to_arc)
+}
+
+/// The row of a transaction that follows `previous` in `owner`'s history.
+pub(crate) fn row(
+    owner: &TonAddress,
+    inbound: &ArcCell,
+    outbound: Vec<ArcCell>,
+    previous: &Value,
+    (lt, unix_secs): (u64, u32),
+    is_aborted: bool,
+) -> Result<Value, TonCellError> {
+    let previous_lt = previous["lt"].as_str().and_then(|lt| lt.parse().ok()).expect("an lt");
+    let previous_hash = previous["hash"].as_str().expect("a hash");
+    let previous_hash = STANDARD.decode(previous_hash).expect("the hash is base64");
+    let count = u16::try_from(outbound.len()).expect("a wallet sends at most 255 messages");
+    let mut messages = CellBuilder::new();
+    messages.store_ref_cell_optional(Some(inbound))?.store_dict(
+        15,
+        val_writer_ref_cell,
+        (0u16..).zip(outbound).collect(),
+    )?;
+    // `trans_ord$0000` with no phase but a skipped compute, then `aborted`, no bounce, and
+    // `destroyed`.
+    let mut description = CellBuilder::new();
+    description.store_u16(11, 0)?.store_bit(is_aborted)?.store_u8(2, 0)?;
+    let mut transaction = CellBuilder::new();
+    transaction
+        .store_u8(4, 7)?
+        .store_tonhash(&owner.hash_part)?
+        .store_u64(64, lt)?
+        .store_slice(&previous_hash)?
+        .store_u64(64, previous_lt)?
+        .store_u32(32, unix_secs)?
+        .store_u16(15, count)?
+        .store_u8(4, 0)?
+        .store_child(messages.build()?)?
+        .store_coins(&0u32.into())?
+        .store_bit(false)?
+        .store_child(Cell::default())?
+        .store_child(description.build()?)?;
+    let cell = transaction.build()?;
+    Ok(json!({
+        "utime": unix_secs,
+        "data": STANDARD.encode(cell.to_boc(false)?),
+        "transaction_id": {"lt": lt.to_string(), "hash": STANDARD.encode(cell.cell_hash().as_slice())},
+    }))
 }
 
 /// Replays a mainnet wallet's USDT history as `token`'s.
@@ -438,7 +530,7 @@ impl TonNode for Node {
     }
 }
 
-fn key_of(secret: &str) -> KeyMaterial {
+pub(crate) fn key_of(secret: &str) -> KeyMaterial {
     ENTRY.import_key(secret, None).expect("the secret imports").material
 }
 

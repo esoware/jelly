@@ -144,14 +144,16 @@ impl Writer<'_> {
                 params![record.address_id, asset, placeholder.value()],
             )?;
         }
-        let called = match record.asset {
-            AssetId::Native(_) => match record.counterparty.as_deref() {
-                Some(contract) => self.token_at(owner.wallet_id, owner.chain, contract)?,
-                None => None,
-            },
-            AssetId::Token(token) => Some(token),
+        let contract = match record.asset {
+            AssetId::Native(_) => record.counterparty.as_deref(),
+            AssetId::Token(ref token) => Some(token.contract()),
         };
-        let dropped = match called {
+        // A removed token's row is hidden, so the native row is all that shows.
+        let carried = match contract {
+            Some(contract) => self.token_at(owner.wallet_id, owner.chain, contract)?,
+            None => None,
+        };
+        let dropped = match carried {
             Some(token) => sql::run(
                 self.connection,
                 DROP_REDUNDANT_NATIVE,

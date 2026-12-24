@@ -40,6 +40,9 @@ pub(crate) fn of_receipt(
     if let Some(landing) = receipt.landing() {
         record = record.confirmed_at(landing.height, None, tip);
     }
+    if matches!(tracked.asset, AssetId::Token(_)) {
+        record = record.read_from_call();
+    }
     record.build()
 }
 
@@ -411,7 +414,7 @@ mod tests {
     use jelly_core::{ChainId, TokenId};
 
     use super::*;
-    use crate::fixtures::{POLYGON, address, token_table, watched};
+    use crate::fixtures::{POLYGON, address, held, token_table, watched};
 
     fn transfer_log(from: Address, to: Address, value: u128, index: u8) -> LogEntry {
         LogEntry {
@@ -492,6 +495,23 @@ mod tests {
             gas_used: Some(60_000),
             gas_price: Some(10),
         }
+    }
+
+    #[test]
+    fn only_a_landed_token_send_is_marked_as_read_from_its_call() {
+        let receipt = Receipt {
+            transaction_hash: B256::ZERO,
+            status: Some(1),
+            gas_used: Some(60_000),
+            effective_gas_price: Some(10),
+            l1_fee: None,
+            block_number: Some(100),
+            block_hash: None,
+        };
+        let native = held(address(1), 0, 1_000);
+        let token = Tracked { asset: AssetId::Token(TokenId::LinkErc20.into()), ..native.clone() };
+        assert!(of_receipt(&token, 1, &receipt, 100).is_from_call);
+        assert!(!of_receipt(&native, 1, &receipt, 100).is_from_call);
     }
 
     #[test]

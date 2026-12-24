@@ -4,7 +4,8 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, CustomToken,
-    ScriptKind, TokenFacts, TokenId, TokenReader as _, TxDirection, TxRecord, WalletEvent,
+    ScriptKind, TokenFacts, TokenId, TokenReader as _, TxDirection, TxOutcome, TxRecord,
+    WalletEvent,
     test_util::{FakeEventSink, assert_refused, balances, records},
 };
 use jelly_net::PublicLink;
@@ -12,19 +13,16 @@ use jelly_ton::{ENTRY, TonAdapter};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tonlib_core::TonHash;
-use tonlib_core::cell::dict::predefined_writers::val_writer_ref_cell;
-use tonlib_core::cell::{ArcCell, Cell, CellBuilder, TonCellError};
-use tonlib_core::tlb_types::block::coins::{CurrencyCollection, Grams};
-use tonlib_core::tlb_types::block::message::{CommonMsgInfo, ExtInMsgInfo, IntMsgInfo, Message};
+use tonlib_core::cell::{Cell, CellBuilder, TonCellError};
+use tonlib_core::tlb_types::block::coins::Grams;
+use tonlib_core::tlb_types::block::message::{CommonMsgInfo, ExtInMsgInfo, Message};
 use tonlib_core::tlb_types::block::msg_address::{MsgAddrNone, MsgAddress, MsgAddressExt};
-use tonlib_core::tlb_types::primitives::either::{EitherRef, EitherRefLayout};
-use tonlib_core::tlb_types::tep::jetton::JettonTransferMessage;
 use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    ADDED_SEED, FakeJetton, Node, RECIPIENT, USDT_SECRET, USDT_WALLET, encoded, jetton_request,
-    key, replay_usdt, request, watched, watched_as,
+    ADDED_SEED, FakeJetton, Node, RECIPIENT, USDT_SECRET, USDT_WALLET, ZERO_HASH, encoded,
+    jetton_request, key, outbound, replay_usdt, request, row, transfer, watched, watched_as,
 };
 
 const NOT: &str = "EQAvlWFDxGF2lXm67y4yzC17wYKD9A0guwPkMs1gOsM__NOT";
@@ -400,7 +398,7 @@ async fn an_added_jettons_transfers_are_read_once_its_wallet_is_deployed_and_nam
     }
 }
 
-/// One external message that makes `owner` pay 1 Gram to a non-bounceable address and send USDT.
+/// One external message that makes `owner` pay 1 Gram and send USDT.
 fn batch(
     owner: &TonAddress,
     usdt_wallet: &TonAddress,
@@ -419,67 +417,13 @@ fn batch(
         }),
         Cell::default().to_arc(),
     );
-    let transfer = JettonTransferMessage {
-        query_id: 1,
-        amount: 5_000_000u32.into(),
-        destination: recipient.to_msg_address(),
-        response_destination: owner.to_msg_address(),
-        custom_payload: None,
-        forward_ton_amount: 1u32.into(),
-        forward_payload: EitherRef {
-            value: Cell::default().to_arc(),
-            layout: EitherRefLayout::Native,
-        },
-    };
-    let outbound = |to: &TonAddress, nanogram: u32, bounce: bool, body: ArcCell| {
-        let info = CommonMsgInfo::Int(IntMsgInfo {
-            ihr_disabled: true,
-            bounce,
-            bounced: false,
-            src: owner.to_msg_address(),
-            dest: to.to_msg_address(),
-            value: CurrencyCollection::new(nanogram.into()),
-            ihr_fee: Grams::new(0u32.into()),
-            fwd_fee: Grams::new(0u32.into()),
-            created_lt: lt,
-            created_at: unix_secs,
-        });
-        Message::new(info, body).to_cell().map(Cell::to_arc)
-    };
-    let sent = [
-        (0u16, outbound(&recipient, 1_000_000_000, false, Cell::default().to_arc())?),
-        (1, outbound(usdt_wallet, 50_000_000, true, transfer.to_cell()?.to_arc())?),
+    let at = (lt, unix_secs);
+    let sent = vec![
+        outbound(owner, &recipient, 1_000_000_000, Cell::default().to_arc(), at)?,
+        outbound(owner, usdt_wallet, 50_000_000, transfer(owner, 5_000_000)?, at)?,
     ];
-    let mut messages = CellBuilder::new();
-    messages.store_ref_cell_optional(Some(&inbound.to_cell()?.to_arc()))?.store_dict(
-        15,
-        val_writer_ref_cell,
-        sent.into(),
-    )?;
-    // `trans_storage$0001`, which has no compute phase to fail.
-    let mut description = CellBuilder::new();
-    description.store_u8(4, 1)?;
-    let mut transaction = CellBuilder::new();
-    transaction
-        .store_u8(4, 7)?
-        .store_tonhash(&owner.hash_part)?
-        .store_u64(64, lt)?
-        .store_slice(&[0; 32])?
-        .store_u64(64, 0)?
-        .store_u32(32, unix_secs)?
-        .store_u16(15, 2)?
-        .store_u8(4, 0)?
-        .store_child(messages.build()?)?
-        .store_coins(&0u32.into())?
-        .store_bit(false)?
-        .store_child(Cell::default())?
-        .store_child(description.build()?)?;
-    let cell = transaction.build()?;
-    Ok(json!({
-        "utime": unix_secs,
-        "data": STANDARD.encode(cell.to_boc(false)?),
-        "transaction_id": {"lt": lt.to_string(), "hash": STANDARD.encode(cell.cell_hash().as_slice())},
-    }))
+    let first = json!({"lt": "0", "hash": ZERO_HASH});
+    row(owner, &inbound.to_cell()?.to_arc(), sent, &first, at, false)
 }
 
 #[tokio::test]
@@ -504,6 +448,69 @@ async fn gram_sent_beside_a_jetton_survives_being_read_again() {
         let recorded: Vec<AssetId> = records(&events).iter().map(|record| record.asset).collect();
         assert_eq!(recorded, assets);
         assert_eq!(retracted_txids(&events), BTreeSet::new());
+    }
+}
+
+#[tokio::test]
+async fn a_jetton_send_that_lands_as_gram_alone_still_ends_its_own_row() {
+    let gram = AssetId::Native(ChainId::Ton);
+    let added = AssetId::Token(custom().into());
+    let units = 1_000_000_000;
+    // The user kept the jetton, removed it before the send landed, or kept it and the send failed.
+    for (kept, is_aborted, expected) in [
+        (&[custom()][..], false, vec![(added, TxOutcome::Success, units, true)]),
+        (
+            &[],
+            false,
+            vec![
+                (gram, TxOutcome::Success, 50_000_000, true),
+                (added, TxOutcome::Success, units, false),
+            ],
+        ),
+        (
+            &[custom()],
+            true,
+            vec![(gram, TxOutcome::Failed, 0, true), (added, TxOutcome::Failed, 0, false)],
+        ),
+    ] {
+        let node = Node::new();
+        let mut jetton = FakeJetton::new(custom().into(), ADDED_SEED);
+        jetton.status = String::from("active");
+        jetton.balance = 5_000_000_000;
+        let jetton_wallet = jetton.wallet.clone();
+        node.state.lock().jettons.push(jetton);
+        let adapter = node.adapter_carrying(&[custom()], watched()).await;
+        let tx = adapter.build_tx(&jetton_request(custom(), units)).await.unwrap();
+        let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+        adapter.broadcast(&signed).await.unwrap();
+        {
+            let mut state = node.state.lock();
+            let owner = state.sender.clone();
+            let at = (1_000, u32::try_from(node.clock.now_secs().unwrap()).unwrap());
+            let inbound = Cell::from_boc(signed.raw.as_bytes()).unwrap().to_arc();
+            let body = transfer(&owner, u32::try_from(units).unwrap()).unwrap();
+            let mut sent = vec![outbound(&owner, &jetton_wallet, 50_000_000, body, at).unwrap()];
+            if is_aborted {
+                sent.clear();
+            }
+            let landed = row(&owner, &inbound, sent, &state.position, at, is_aborted).unwrap();
+            state.position = landed["transaction_id"].clone();
+            state.pages = [json!([landed])].into();
+        }
+
+        let adapter = node.adapter_carrying(kept, watched()).await;
+        let (_, events) = pass(&node, &adapter).await;
+        let records = records(&events);
+        assert!(records.iter().all(|record| record.txid == signed.txid && record.height.is_some()));
+        let read: Vec<(AssetId, TxOutcome, u128, bool)> = records
+            .iter()
+            .map(|record| {
+                let units = record.amount.base_units();
+                (record.asset, record.outcome, units, record.fee.is_some())
+            })
+            .collect();
+        assert_eq!(read, expected);
+        adapter.build_tx(&request()).await.expect("the address can send again");
     }
 }
 

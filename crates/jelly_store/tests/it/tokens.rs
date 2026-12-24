@@ -234,9 +234,12 @@ async fn a_native_call_to_a_removed_token_is_kept_and_shown_in_its_place() {
     write(&harness, vec![call.clone(), record(ape_asset(), address.id, "0x01", 5)]).await;
 
     harness.store.delete_token(wallet.id, ape()).await.unwrap();
-    write(&harness, vec![call]).await;
-    let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
-    assert_eq!(page.rows.iter().map(|row| row.asset).collect::<Vec<_>>(), [NATIVE]);
+    // The send confirms once the token is gone, so its own record can come last.
+    for records in [vec![call], vec![record(ape_asset(), address.id, "0x01", 5)]] {
+        write(&harness, records).await;
+        let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+        assert_eq!(page.rows.iter().map(|row| row.asset).collect::<Vec<_>>(), [NATIVE]);
+    }
 }
 
 #[tokio::test]
