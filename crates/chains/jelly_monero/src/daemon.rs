@@ -330,3 +330,39 @@ impl Connect<DaemonEndpoint> for MoneroConnector {
         identity::identify(&self.client, endpoint).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use jelly_core::Transport;
+    use jelly_net::test_util::LoopbackHttp;
+
+    use super::*;
+    use crate::params::CHAIN;
+
+    #[tokio::test]
+    async fn bug_a_transaction_the_daemon_does_not_hold_is_reported_as_unknown() {
+        const NO_BATCHES: &str = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32700,"message":""}}"#;
+        // epee's `serialize_stl_container_t_obj` leaves out an empty container, so monerod
+        // sends no `txs` when it holds none of the transactions asked for.
+        const MISSED: &str = r#"{"credits":0,"missed_tx":["0101010101010101010101010101010101010101010101010101010101010101"],"status":"OK","top_hash":"","untrusted":false}"#;
+        let server = LoopbackHttp::start(|request| {
+            let body = if request.path() == "/json_rpc" { NO_BATCHES } else { MISSED };
+            ("200 OK", body.to_owned())
+        })
+        .await
+        .expect("a loopback server");
+        let endpoint =
+            Endpoint::parse(CHAIN, Transport::MoneroRpc, server.url()).expect("a loopback url");
+        let client = HttpClient::new(None).expect("an http client");
+        let daemon = DaemonEndpoint::open(client, &endpoint, Duration::from_secs(5))
+            .await
+            .expect("the daemon answers");
+
+        let answer = daemon.is_known([1; 32]).await;
+        assert!(
+            matches!(answer, Ok(false)),
+            "expected a transaction in no block and no pool to be unknown, so a dropped send is \
+             resent or given up, got {answer:?}"
+        );
+    }
+}

@@ -777,6 +777,36 @@ mod tests {
         );
     }
 
+    /// The offsets follow `WalletOutput::write`, with the transaction id first and the amount
+    /// after the index (8), blockchain index (8), key (32), key offset (32), and mask (32).
+    fn twin(owned: &OwnedOutput, amount: u64) -> OwnedOutput {
+        let mut bytes = Vec::new();
+        owned.output().write(&mut bytes).expect("writing to a Vec cannot fail");
+        bytes[..32].copy_from_slice(&[0xee; 32]);
+        bytes[144..152].copy_from_slice(&amount.to_le_bytes());
+        let output = WalletOutput::read(&mut bytes.as_slice()).expect("the twin decodes");
+        assert_eq!(output.commitment().amount, amount);
+        OwnedOutput::new(output, owned.height() + 1, 0, owned.key_image(), None)
+    }
+
+    #[test]
+    fn bug_the_larger_of_two_outputs_under_one_key_is_the_one_that_counts() {
+        let mut state = state();
+        let first = recorded_outputs().swap_remove(0);
+        let larger = first.amount() * 1_000;
+        let second = twin(&first, larger);
+        state.record_output(first);
+        state.record_output(second);
+        // wallet2's `process_new_transaction` replaces an unspent output with a larger one
+        // under the same key, since only one of them can ever be spent.
+        assert_eq!(
+            state.account_balance(0, 1_000, 0).total(),
+            Amount::from(larger),
+            "expected the larger output to count, since the smaller one under its key burns it \
+             if spent first"
+        );
+    }
+
     #[test]
     fn the_lock_window_boundary_is_ten_confirmations() {
         assert!(!is_unlocked_at(100, 100));

@@ -1,4 +1,4 @@
-use jelly_core::{Amount, test_util::records};
+use jelly_core::{Amount, WalletEvent, test_util::records};
 use jelly_monero::{MoneroConfig, test_util::account_balance};
 use monero_interface::ScannableBlock;
 
@@ -210,5 +210,47 @@ async fn a_reorganization_deeper_than_the_window_drops_a_payment_the_new_chain_l
         "expected a rescan from the birthday to drop the payment the new chain does not \
          contain, but the wallet still counts {:?}",
         after.total()
+    );
+}
+
+#[tokio::test]
+async fn bug_a_transaction_a_reorganization_removed_is_reported_as_no_longer_in_a_block() {
+    let harness = Harness::new().await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    let landed = harness.tip + 1;
+    harness.node.serve(base_chain(harness.height).landed(landed, 1, &signed).finish());
+    harness.node.set_tip(landed);
+    let (_, events) = harness.sync().await;
+    assert!(
+        records(&events).iter().any(|row| row.txid == signed.txid && row.height == Some(landed)),
+        "the send was reported in block {landed}"
+    );
+
+    harness.node.serve(base_chain(harness.height).run(landed, 3, 9).finish());
+    harness.node.set_tip(landed + 2);
+    let (_, events) = harness.sync().await;
+    // The engine clears a row's block on a `TxConfirmed` of zero confirmations, and counts
+    // confirmations up from the stored height otherwise.
+    assert!(
+        events.iter().any(|event| matches!(event, WalletEvent::TxConfirmed(depth)
+            if depth.txid == signed.txid && depth.confirmations == 0)),
+        "expected the send to lose its block, since block {landed} was replaced by one without \
+         it, but nothing corrected its history: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_node_far_behind_does_not_lock_coins_the_wallet_saw_unlock() {
+    let harness = Harness::new().await;
+    let held = account_balance(&harness.adapter, 0).spendable();
+    assert!(held > Amount::ZERO, "the coins are unlocked");
+
+    harness.node.set_tip(harness.height + 4);
+    let (_, events) = harness.sync().await;
+    let announced = balances_announced(&events, PRIMARY_ID);
+    assert!(
+        announced.iter().all(|balance| *balance == held),
+        "expected the balance to stay at {held:?}, since the wallet has scanned {CHAIN_BLOCKS} \
+         blocks above the payment itself, but a lagging node changed it to {announced:?}"
     );
 }
