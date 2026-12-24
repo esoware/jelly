@@ -364,9 +364,12 @@ pub(crate) fn proxy_refused(error: &NetError) -> IpcError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use jelly_net::UrlRejection;
 
     use super::*;
+    use crate::fixtures::started;
 
     #[test]
     fn a_rejected_url_is_invalid_input_and_a_broken_list_is_internal() {
@@ -382,5 +385,29 @@ mod tests {
         });
         assert_eq!(broken.code, ErrorCode::Internal.into());
         assert!(!broken.message.contains("line 3"), "the parser's words reached the user");
+    }
+
+    #[tokio::test]
+    async fn bug_a_deleted_endpoint_leaves_no_health_record_in_the_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = started(directory.path()).await;
+        let url = "https://rpc.example.test/v2?api_key=PRIVATEKEY";
+        services.add_endpoint(ChainId::Ethereum, url, PlaintextPolicy::LoopbackOnly).await.unwrap();
+        let endpoint = services.find_listed(ChainId::Ethereum, url).unwrap();
+        services.network.health().record_success(&endpoint, Duration::from_millis(120));
+        let saved_by_an_earlier_run = services.network.health().touched();
+        services.engine().unwrap().put_endpoint_health(saved_by_an_earlier_run).await.unwrap();
+
+        services.delete_endpoint_override(ChainId::Ethereum, url).await.unwrap();
+        services.shutdown().await;
+
+        let reopened = started(directory.path()).await;
+        let stored = reopened.engine().unwrap().list_endpoint_health().await.unwrap();
+        reopened.shutdown().await;
+        assert!(
+            stored.is_empty(),
+            "the user deleted this endpoint, so its URL and the key in it should be gone, yet the \
+             wallet database still holds {stored:?}"
+        );
     }
 }
