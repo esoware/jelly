@@ -1,0 +1,48 @@
+{
+    "@type": "ext.transaction",
+    "address": {
+        "@type": "accountAddress",
+        "account_address": "EQCYv992KVNNCKZHSLLJgM2GGzsgL0UgWP24BCQBaAdqSE2I"
+    },
+    "account": "0:98BFDF7629534D08A64748B2C980CD861B3B202F452058FDB804240168076A48",
+    "utime": 1583059348,
+    "data": "te6cckECCAEAAScAA7F5i/33YpU00IpkdIssmAzYYbOyAvRSBY/bgEJAFoB2pIAAADajdoUMHumduM6ctV3+Tkv1xXy3OANSYsdVxspk3dHnM0wg82fAAAA2oupUYBXluRlAAAAgiAECAwEBoAQAgnLiFBniAkRduAF7U0o9im1GJsCGcelKq7t6VV80xkc6YqUd/KlZJo+U3ormuye0BQjRGbYcQmUQU7I30LJYWQgVAREMQQkR4aMAISAFAatJ/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABACYv992KVNNCKZHSLLJgM2GGzsgL0UgWP24BCQBaAdqSER4aMAIAAAAG1G51FAS8tyMcQAUCASAGBwATvgAAA7yE95DVUAATv////7yFy35OMEuaeRY=",
+    "transaction_id": {
+        "@type": "internal.transactionId",
+        "lt": "3754731000001",
+        "hash": "NCITfd2MFM1jaNwVRpJUZSFzBR8BrhIZ4UHwYzFRdUs="
+    },
+    "fee": "4",
+    "storage_fee": "4",
+    "other_fee": "0",
+    "in_msg": {
+        "@type": "ext.message",
+        "hash": "r/37eXhQ0Fzs4vxHp5+aZIey7d5TYL3w3N4s9FZS3Q8=",
+        "source": "Ef8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAU",
+        "destination": "EQCYv992KVNNCKZHSLLJgM2GGzsgL0UgWP24BCQBaAdqSE2I",
+        "value": "1200000000",
+        "extra_currencies": [
+            {
+                "@type": "extraCurrency",
+                "id": 239,
+                "amount": "666666666"
+            },
+            {
+                "@type": "extraCurrency",
+                "id": -17,
+                "amount": "777777777"
+            }
+        ],
+        "fwd_fee": "0",
+        "ihr_fee": "0",
+        "created_lt": "3754728000002",
+        "body_hash": "lqKW0iTyhcZ77pPDD4owkVfw2qNdxbh+QQt4YwoJz8c=",
+        "msg_data": {
+            "@type": "msg.dataRaw",
+            "body": "te6cckEBAQEAAgAAAEysuc0=",
+            "init_state": ""
+        },
+        "message": ""
+    },
+    "out_msgs": []
+}

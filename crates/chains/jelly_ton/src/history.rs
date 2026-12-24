@@ -1020,4 +1020,22 @@ mod tests {
             "the tsTON that left is in no record: {records:?}"
         );
     }
+
+    #[test]
+    fn bug_income_is_never_credited_to_a_contract_the_wallet_paid() {
+        // A relayer delivers a mainnet V5R1 wallet's signed request with 0.08 Gram, and the wallet
+        // passes 0.05 of it on to the contract it calls.
+        let row: AccountTx =
+            serde_json::from_str(include_str!("../tests/fixtures/relayed_call.json")).unwrap();
+        let owner = address("0:0D1B641EA702768F1C9F6C8B07AD3D32CCED70F00B9539B1523744EFCA3170E7");
+        let called = address("0:0DC074AF221F68E258FEF040FEBD63BA8AD325B5C1D414F1C3CA8A5D705D83AE");
+        let records = walk(&reader(&owner, &[]), &mut Returns::default(), from_ref(&row));
+        assert!(
+            records
+                .iter()
+                .filter(|record| record.direction == TxDirection::Incoming)
+                .all(|record| record.counterparty != Some(non_bounceable(&called))),
+            "the contract the wallet called paid it nothing: {records:?}"
+        );
+    }
 }
