@@ -1,12 +1,16 @@
 use std::io;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 use hyper_util::client::proxy::matcher::Matcher;
 use jelly_core::{EndpointLabel, FailureKind, ProxySetting};
 use reqwest::ClientBuilder;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
+use tokio::time::sleep;
 use tokio_rustls::TlsConnector;
 use url::Url;
 
@@ -21,6 +25,9 @@ const UNUSABLE: &str = "the proxy address is not usable";
 const UNMATCHABLE: &str = "the endpoint can't be checked against the system proxy";
 
 const MAX_CONNECT_HEAD_BYTES: usize = 8 * 1024;
+
+/// The Connection Attempt Delay that RFC 8305, section 5, recommends.
+const NEXT_ADDRESS_DELAY: Duration = Duration::from_millis(250);
 
 /// Fixed when the HTTP client is built, since the system proxy can change under it.
 #[derive(Clone)]
@@ -251,11 +258,34 @@ fn route_of(parsed: &Url) -> Option<ProxyRoute> {
 
 /// No timeout, because callers bound the whole connection.
 async fn dial(label: &EndpointLabel, host: &str, port: u16) -> Result<TcpStream, NetError> {
-    let stream = TcpStream::connect((host, port))
+    let stream = connect_to_any(host, port)
         .await
         .map_err(|source| NetError::endpoint(label, FailureKind::Connect, source))?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
+}
+
+/// `TcpStream::connect` tries the next address only once one fails, so a silent one would use up the
+/// caller's whole budget.
+async fn connect_to_any(host: &str, port: u16) -> io::Result<TcpStream> {
+    let mut addresses = lookup_host((host, port)).await?.peekable();
+    let mut attempts = FuturesUnordered::new();
+    let mut failure = io::Error::from(io::ErrorKind::AddrNotAvailable);
+    loop {
+        if let Some(address) = addresses.next() {
+            attempts.push(TcpStream::connect(address));
+        } else if attempts.is_empty() {
+            return Err(failure);
+        }
+        let has_next = addresses.peek().is_some();
+        tokio::select! {
+            Some(attempt) = attempts.next() => match attempt {
+                Ok(stream) => return Ok(stream),
+                Err(source) => failure = source,
+            },
+            () = sleep(NEXT_ADDRESS_DELAY), if has_next => {}
+        }
+    }
 }
 
 /// SOCKS5 CONNECT per RFC 1928, with RFC 1929 password authentication.
