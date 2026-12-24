@@ -11,7 +11,7 @@ use jelly_solana::{Method, SolanaAdapter};
 use serde_json::json;
 
 use crate::common::{
-    Answer, FakeNode, Harness, OWNER, PEER, native, owner_key, request, statuses, watched,
+    Answer, FakeNode, Harness, OWNER, PEER, native, owner_key, request, sent, statuses, watched,
 };
 
 async fn deliver(harness: &Harness) -> Result<SignedTx, ChainError> {
@@ -87,6 +87,27 @@ async fn bug_a_transaction_the_network_already_has_counts_as_sent_by_the_message
     );
     deliver(&harness).await.expect("a refusal that says the payment landed invites no second one");
     assert_eq!(harness.adapter.in_flight(), 1, "the send is followed up");
+}
+
+/// The cluster runs one signature once, so Agave's `get_new_latest_blockhash` has a caller wait for
+/// another blockhash before it repeats a transaction.
+#[tokio::test]
+async fn bug_a_second_identical_payment_is_never_taken_for_the_first() {
+    let harness = Harness::priced().await;
+    let payment = request(PEER, native(), 1_000);
+    let first = sent(&harness, &payment).await;
+
+    let second = async {
+        let unsigned = harness.adapter.build_tx(&payment).await?;
+        let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()])?;
+        harness.adapter.broadcast(&signed).await
+    };
+    assert_ne!(
+        second.await.ok(),
+        Some(first.txid),
+        "a second payment on the same blockhash was reported sent under the first one's signature, \
+         which the network never runs again"
+    );
 }
 
 #[tokio::test]

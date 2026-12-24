@@ -5,10 +5,11 @@ use jelly_core::{
     test_util::WatchedAddressBuilder,
 };
 use jelly_solana::{Method, SolanaConfig, test_util::TokenState};
+use serde_json::json;
 
 use crate::common::{
     self, ACCOUNTS_PER_OWNER, Answer, Harness, OWNER, PEER, detail, missing_account, native,
-    request, send_max, signed, stock_usdc, system_account, token_account_address,
+    request, send_max, sent, signed, stock_usdc, system_account, token_account_address,
     token_program_account, usdc, warns, watched,
 };
 
@@ -99,6 +100,67 @@ mod native_transfers {
             detail(&unsigned.preview.details, "Total SOL debited"),
             detail(&unsigned.preview.details, "SOL balance"),
             "a send-max spends the whole balance"
+        );
+    }
+
+    /// The system program fails a transfer of more lamports than its source holds, and the fee is
+    /// still charged.
+    #[tokio::test]
+    async fn bug_a_send_max_leaves_what_a_pending_send_will_spend() {
+        const PAID: u64 = 3_000_000_000;
+        let harness = Harness::priced().await;
+        sent(&harness, &request(PEER, native(), PAID)).await;
+
+        let quote = harness.adapter.quote_fee(&send_max(PEER, native())).await.unwrap();
+        let max = quote.max_amount.expect("a send-max names its amount").base_units();
+        let left = u128::from(common::BALANCE_LAMPORTS - PAID) - 2 * quote.fee.base_units();
+        assert!(
+            max <= left,
+            "a payment still in flight leaves {left} lamports after both fees, but the send-max \
+             offers {max}"
+        );
+    }
+
+    /// Agave's `validate_fee_payer` refuses an account the system program does not own. A phishing
+    /// site gets one by having its owner sign a `SystemInstruction::Assign`.
+    #[tokio::test]
+    async fn bug_a_send_from_an_account_another_program_owns_is_refused_before_it_is_signed() {
+        let harness = Harness::priced().await;
+        let mut taken = system_account();
+        taken["value"]["owner"] = json!(common::DERIVED);
+        harness.node.at(Method::GetAccountInfo, OWNER, Answer::ok(&taken));
+        let refused = json!({ "err": "InvalidAccountForFee", "unitsConsumed": 0, "logs": [] });
+        harness.node.always(Method::SimulateTransaction, Answer::ok(&common::contextual(&refused)));
+
+        let built = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await;
+        assert!(
+            built.is_err(),
+            "the network takes no transaction this account pays for, so none is built: {built:?}"
+        );
+    }
+
+    /// A blockhash is good for 150 blocks, and a node further behind still hands out its own.
+    #[tokio::test]
+    async fn bug_a_blockhash_the_wallet_has_already_seen_expire_is_refused() {
+        const BLOCKS_BEHIND: u64 = 151;
+        let harness = Harness::priced().await;
+        harness.sync().await.unwrap();
+        harness.node.always(
+            Method::GetLatestBlockhash,
+            Answer::ok(&json!({
+                "context": { "slot": common::SLOT - BLOCKS_BEHIND },
+                "value": {
+                    "blockhash": common::BLOCKHASH,
+                    "lastValidBlockHeight": common::EXPIRY_HEIGHT - BLOCKS_BEHIND,
+                },
+            })),
+        );
+
+        let built = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await;
+        assert!(
+            built.is_err(),
+            "the last pass read a height past this blockhash's last valid one, so the payment can \
+             never land: {built:?}"
         );
     }
 

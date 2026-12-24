@@ -9,15 +9,12 @@ use jelly_solana::{Method, SolanaAdapter, SolanaConfig};
 use serde_json::json;
 
 use crate::common::{
-    self, Answer, FakeNode, Harness, PEER, native, owner_key, request, statuses, stock_usdc, usdc,
+    self, Answer, FakeNode, Harness, PEER, native, owner_key, request, sent, statuses, stock_usdc,
+    usdc,
 };
 
 async fn in_flight(harness: &Harness) -> SignedTx {
-    let unsigned =
-        harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.expect("it builds");
-    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).expect("the owner signs");
-    harness.node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
-    harness.adapter.broadcast(&signed).await.expect("the node takes the bytes");
+    let signed = sent(harness, &request(PEER, native(), 1_000)).await;
     harness.drain();
     harness.node.forget_calls();
     signed

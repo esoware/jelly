@@ -7,8 +7,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _,
-    CustomToken, Deadline, FeeSelection, KeyKind, KeyMaterial, SignedTx, Token, TokenId, TxDetail,
-    TxRecord, TxRequest, TxWarning, TxWarningKind, WalletEvent, WatchedAddress,
+    CustomToken, Deadline, EndpointAttempt, FailureKind, FeeSelection, KeyKind, KeyMaterial,
+    SignedTx, Token, TokenId, TxDetail, TxRecord, TxRequest, TxWarning, TxWarningKind, WalletEvent,
+    WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
         balances, endpoint, key_material,
@@ -153,6 +154,7 @@ impl Call {
 struct Ledger {
     rows: Vec<(String, u64)>,
     is_pruned: bool,
+    is_limited_to_one_page: bool,
 }
 
 impl Ledger {
@@ -170,6 +172,15 @@ impl Ledger {
         let limit = config["limit"].as_u64().expect("a page names its limit");
         let before = config["before"].as_str();
         let until = config["until"].as_str();
+        if self.is_limited_to_one_page && before.is_some() {
+            let limit = EndpointAttempt::new(endpoint(), FailureKind::RateLimited, "rate limited");
+            return Err(SolanaError::Net(NetError::AllFailed {
+                chain: ChainId::Solana,
+                operation: Method::GetSignaturesForAddress.as_str(),
+                attempts: vec![limit],
+                has_sent: false,
+            }));
+        }
         for signature in before.into_iter().chain(until) {
             if !self.rows.iter().any(|(known, _)| known == signature) {
                 return Err(SolanaError::Rpc {
@@ -283,6 +294,13 @@ impl FakeNode {
         self.ledgers.lock().entry(address.to_owned()).or_default().is_pruned = true;
         self.archive_answers(transaction);
         self.always(Method::GetTransaction, Answer::ok(&Value::Null))
+    }
+
+    /// Refuses every page of an address's signatures but its first, as endpoints over their rate
+    /// limits do.
+    pub(crate) fn limit_to_one_page(&self, address: &str) -> &Self {
+        self.ledgers.lock().entry(address.to_owned()).or_default().is_limited_to_one_page = true;
+        self
     }
 
     /// Makes the ordinary nodes report a pruned ledger too.
@@ -757,6 +775,15 @@ pub(crate) async fn signed(harness: &Harness, request: &TxRequest) -> VersionedT
     let unsigned = harness.adapter.build_tx(request).await.expect("the request builds");
     let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).expect("the owner signs");
     wire(&signed)
+}
+
+/// A send the node took, still in flight.
+pub(crate) async fn sent(harness: &Harness, request: &TxRequest) -> SignedTx {
+    let unsigned = harness.adapter.build_tx(request).await.expect("the request builds");
+    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).expect("the owner signs");
+    harness.node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
+    harness.adapter.broadcast(&signed).await.expect("the node takes the bytes");
+    signed
 }
 
 pub(crate) fn wire(signed: &SignedTx) -> VersionedTransaction {
