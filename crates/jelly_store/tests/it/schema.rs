@@ -333,3 +333,13 @@ async fn bug_a_rebuild_that_could_not_finish_is_still_reported_once_an_open_succ
          {opens:?}"
     );
 }
+
+#[tokio::test]
+async fn a_finished_rebuild_is_reported_once() {
+    let closed = common::harness().await.close().await;
+    fs::write(common::db_path(&closed.directory), b"this is not a database").unwrap();
+    let rebuilt = closed.open().await;
+    assert!(matches!(rebuilt.recovered, Recovered::Rebuilt { .. }));
+
+    assert_eq!(rebuilt.close().await.open().await.recovered, Recovered::No);
+}
