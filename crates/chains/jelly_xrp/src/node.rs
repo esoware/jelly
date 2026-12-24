@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::Clock;
-use jelly_net::{HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
+use jelly_net::{BestAnswer, HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
@@ -16,7 +16,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESPONSE_BYTES: usize = 4_000_000;
 const MAX_NODE_LAG_SECONDS: i64 = 120;
 const MAX_NODE_LEAD_SECONDS: i64 = 60;
-const INCONCLUSIVE: &str = "an answer another XRP server may improve on";
 
 #[async_trait]
 pub trait XrpNode: Send + Sync + fmt::Debug {
@@ -78,16 +77,12 @@ impl PooledNode {
     }
 }
 
-fn classify(error: &NetError) -> Outcome {
-    if matches!(error, NetError::Protocol { detail: INCONCLUSIVE, .. }) {
-        Outcome::Skip
-    } else {
-        Outcome::Rotate
-    }
+const fn classify(_error: &NetError) -> Outcome {
+    Outcome::Rotate
 }
 
-fn classify_history(error: &NetError) -> Outcome {
-    if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { classify(error) }
+const fn classify_history(error: &NetError) -> Outcome {
+    if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { Outcome::Rotate }
 }
 
 /// The newest validated ledger read. A higher ledger always closes later, so a lower one that
@@ -213,26 +208,19 @@ fn answer(method: Method, params: &Value, mut response: Value) -> Result<Value, 
 #[async_trait]
 impl XrpNode for PooledNode {
     async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
-        let best: Mutex<Option<(u64, Value)>> = Mutex::new(None);
+        let best = BestAnswer::default();
         let classify = if method == Method::AccountTx { classify_history } else { classify };
         let answered = self
             .pool
             .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
                 let result = request(&endpoint, method, &params, REQUEST_TIMEOUT).await?;
-                let Some(rank) = self.inconclusive_rank(method, &params, &result) else {
-                    return Ok(result);
-                };
-                let mut best = best.lock();
-                if best.as_ref().is_none_or(|(best_rank, _)| *best_rank < rank) {
-                    *best = Some((rank, result));
+                match self.inconclusive_rank(method, &params, &result) {
+                    Some(rank) => Err(best.set_aside(endpoint.label(), rank, result)),
+                    None => Ok(result),
                 }
-                Err(NetError::protocol(endpoint.label(), INCONCLUSIVE))
             })
             .await;
-        let result = match (answered, best.into_inner()) {
-            (Err(_), Some((_, result))) => result,
-            (answered, _) => answered?,
-        };
+        let result = best.settle(answered)?;
         if method == Method::ServerState
             && let Some(close_time) = validated_close_time(&result)
             && let Ok(now_unix_secs) = self.clock.now_secs()
@@ -269,10 +257,7 @@ mod tests {
             assert_refused, key_material_of,
         },
     };
-    use jelly_net::{
-        Endpoint, HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy,
-        test_util::LoopbackHttp,
-    };
+    use jelly_net::test_util::{LoopbackHttp, http_pool};
 
     use super::*;
     use crate::adapter::XrpAdapter;
@@ -317,18 +302,9 @@ mod tests {
     }
 
     fn node(servers: &[&LoopbackHttp], clock: Arc<dyn Clock>) -> Arc<PooledNode> {
-        let http = HttpClient::new(None).expect("an http client");
-        let connector = HttpConnector::new(http, Arc::new(NoIdentity));
-        let endpoints = servers
-            .iter()
-            .map(|server| {
-                Endpoint::parse(CHAIN, Transport::HttpJsonrpc, server.url())
-                    .expect("an endpoint url")
-            })
-            .collect();
-        let runtime = NetRuntime::with_pacing(Arc::clone(&clock), PacerPolicy::UNTHROTTLED);
-        let pool = runtime.pool(CHAIN, Transport::HttpJsonrpc, Arc::new(connector), endpoints);
-        Arc::new(PooledNode::new(Arc::new(pool), clock).expect("an XRP pool"))
+        let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
+        let pool = http_pool(CHAIN, Transport::HttpJsonrpc, Arc::clone(&clock), &urls);
+        Arc::new(PooledNode::new(pool, clock).expect("an XRP pool"))
     }
 
     async fn adapter(servers: &[&LoopbackHttp], clock: Arc<dyn Clock>) -> XrpAdapter {

@@ -2,7 +2,7 @@ use std::mem;
 use std::ops::RangeInclusive;
 
 use alloy::primitives::B256;
-use jelly_core::{TxConfirmation, TxId, TxRecord, WalletEvent};
+use jelly_core::{TxId, TxRecord, WalletEvent};
 
 use super::{PassInputs, TARGET};
 use crate::cursor::{Newest, ScanCursor};
@@ -47,8 +47,7 @@ pub(super) async fn drop_reorganized(
     for txid in &removed {
         tracing::warn!(target: TARGET, %txid, "a reorganization removed a recorded transaction");
         let txid = TxId::new(inputs.params.chain, txid.to_string());
-        let dropped = TxConfirmation { txid, confirmations: 0 };
-        inputs.events.emit(WalletEvent::TxConfirmed(dropped)).await;
+        inputs.events.emit(WalletEvent::TxDropped(txid)).await;
     }
     newest.extend(missing.into_iter().filter(|known| !removed.contains(&known.txid)));
     newest.extend(listed);

@@ -428,20 +428,16 @@ impl States {
 
     /// A refusal speaks only for its own attempt, so a send that may have left another way
     /// stays followed.
-    pub(crate) fn forget_refused(&self, attempt: &FirstAttempt<'_>) -> Option<i64> {
+    fn forget_refused(&self, attempt: &FirstAttempt<'_>) -> Option<Tracked> {
         let address_id = attempt.address_id.filter(|_| attempt.is_alone)?;
         let mut addresses = self.addresses.lock();
         let state = addresses.get_mut(&address_id)?;
         if state.first_attempts.get(&attempt.signature).is_some_and(|held| held.is_overlapped) {
             return None;
         }
-        let before = state.pending.len();
-        state.pending.retain(|held| held.signature != attempt.signature);
-        if state.pending.len() == before {
-            return None;
-        }
+        let index = state.pending.iter().position(|held| held.signature == attempt.signature)?;
         state.is_sends_dirty = true;
-        Some(address_id)
+        Some(state.pending.remove(index))
     }
 
     /// False when the refusal doesn't prove that the bytes never left. A send whose removal can't
@@ -450,18 +446,9 @@ impl States {
         &self,
         attempt: &FirstAttempt<'_>,
     ) -> Result<bool, SolanaError> {
-        let refused = self
-            .addresses
-            .lock()
-            .values()
-            .flat_map(|state| &state.pending)
-            .find(|held| held.signature == attempt.signature)
-            .cloned();
-        let Some(address_id) = self.forget_refused(attempt) else { return Ok(false) };
-        if let Err(error) = self.persist_sends(address_id).await {
-            if let Some(refused) = refused {
-                self.track(refused);
-            }
+        let Some(refused) = self.forget_refused(attempt) else { return Ok(false) };
+        if let Err(error) = self.persist_sends(refused.address_id).await {
+            self.track(refused);
             return Err(error);
         }
         self.handed_out.lock().remove(&attempt.signature);
@@ -921,16 +908,19 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_forgets_only_a_send_no_other_attempt_could_have_forwarded() {
         let (states, _) = states();
+        let released = |attempt: &FirstAttempt<'_>| {
+            states.forget_refused(attempt).map(|refused| refused.address_id)
+        };
         states.track(tracked("first", 7));
         let first = states.first_attempt("first");
         states.mark_sent("first").await.unwrap();
         assert!(states.pending().is_empty(), "a pass leaves a send alone while it is out");
-        assert_eq!(states.forget_refused(&first), Some(7));
+        assert_eq!(released(&first), Some(7));
         drop(first);
 
         states.track(Tracked { is_sent: true, ..tracked("retry", 7) });
         let retry = states.first_attempt("retry");
-        assert_eq!(states.forget_refused(&retry), None, "the earlier attempt may have landed");
+        assert_eq!(released(&retry), None, "the earlier attempt may have landed");
         drop(retry);
 
         states.track(tracked("overlapped", 7));
@@ -938,7 +928,7 @@ mod tests {
         let other = states.first_attempt("overlapped");
         drop(other);
         assert!(states.pending().iter().all(|held| held.signature != "overlapped"));
-        assert_eq!(states.forget_refused(&one), None, "the other attempt may have forwarded it");
+        assert_eq!(released(&one), None, "the other attempt may have forwarded it");
         drop(one);
         assert_eq!(states.pending().len(), 2, "both kept sends are a pass's to follow again");
     }

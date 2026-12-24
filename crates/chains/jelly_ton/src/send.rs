@@ -111,8 +111,7 @@ pub(crate) async fn resolve(
     }
     let cursor = states.cursor(source_id).await?;
     // A state from before the last send would hand out its sequence number again.
-    let is_usable =
-        |tip: u64, account: &Account| account.is_timely(clock) && !cursor.is_ahead_of(tip, account);
+    let is_usable = |tip: u64, account: &Account| cursor.can_follow(tip, account, clock);
     let (tip, account) = client.head(&source.address, is_usable).await?;
     let now_unix_secs = clock.now_secs()?;
     if !is_usable(tip, &account) {

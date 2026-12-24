@@ -1195,8 +1195,7 @@ async fn bug_a_token_payment_a_reorg_removed_is_no_longer_reported_as_mined() {
     }
     let events = harness.drain();
     let is_taken_back = events.iter().any(|event| {
-        matches!(event, WalletEvent::TxConfirmed(depth)
-            if depth.txid == paid.txid && depth.confirmations == 0)
+        matches!(event, WalletEvent::TxDropped(txid) if *txid == paid.txid)
             || matches!(event, WalletEvent::TxDetected(record)
                 if record.txid == paid.txid
                     && matches!(record.outcome, TxOutcome::Replaced | TxOutcome::Failed))
@@ -1229,7 +1228,9 @@ async fn a_token_payment_a_log_query_leaves_out_keeps_the_block_its_receipt_name
     assert_eq!(harness.node.calls_to(Method::GetTransactionReceipt).len(), 1, "it was looked up");
     let events = harness.drain();
     assert!(
-        !events.iter().any(|event| matches!(event, WalletEvent::TxConfirmed(_))),
+        !events.iter().any(|event| {
+            matches!(event, WalletEvent::TxConfirmed(_) | WalletEvent::TxDropped(_))
+        }),
         "the payment is still mined: {events:?}"
     );
 }

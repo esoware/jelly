@@ -198,13 +198,16 @@ pub(crate) async fn reserve(
     ledger: &Mutex<Ledger>,
     writing: &AsyncMutex<()>,
     watched: &[Watched],
-    owner: Address,
     txid: B256,
 ) -> Result<(), EvmError> {
     let _writing = writing.lock().await;
     let not_ours = || EvmError::NotOurs { txid: txid.to_string() };
-    let address_id = address_of(watched, owner).ok_or_else(not_ours)?;
-    let set = SentSet::with(&ledger.lock(), owner, Some(txid));
+    let (address_id, set) = {
+        let ledger = ledger.lock();
+        let owner = ledger.entry(txid).ok_or_else(not_ours)?.from;
+        let address_id = address_of(watched, owner).ok_or_else(not_ours)?;
+        (address_id, SentSet::with(&ledger, owner, Some(txid)))
+    };
     let written = write(cursors, address_id, &set).await;
     let mut ledger = ledger.lock();
     if written.is_err() && !ledger.entry(txid).is_some_and(Tracked::is_sent) {

@@ -3,8 +3,8 @@
 
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use tonlib_core::cell::Cell;
 use tonlib_core::cell::dict::predefined_readers::val_reader_snake_formatted_string;
-use tonlib_core::cell::{Cell, TonCellError};
 
 use crate::dict;
 
@@ -30,16 +30,16 @@ impl Content {
                 let fields = parser.load_maybe_cell_ref().ok()?;
                 let field = |name: &str| {
                     let key = dict::bits(&Sha256::digest(name));
-                    let value = fields.as_ref().map(|root| dict::find(root, &key)).transpose()?;
-                    Ok::<_, TonCellError>(value.flatten().map(|value| read_text(&value)))
+                    let value = fields.as_ref().map(|root| dict::find(root, &key)).transpose();
+                    Some(value.ok()?.flatten().map(|value| read_text(&value)))
                 };
-                let label = |name: &str| Some(field(name).ok()?.filter(|text| !text.is_empty()));
+                let label = |name: &str| Some(field(name)?.filter(|text| !text.is_empty()));
                 Some(Self {
                     name: label("name")?,
                     symbol: label("symbol")?,
                     // One that can't be read stays, so the default never stands in for it.
-                    decimals: field("decimals").ok()?,
-                    uri: field("uri").ok()?,
+                    decimals: field("decimals")?,
+                    uri: field("uri")?,
                 })
             }
             OFF_CHAIN => {

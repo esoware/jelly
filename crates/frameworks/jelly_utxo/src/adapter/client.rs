@@ -4,7 +4,7 @@ use std::sync::Arc;
 use bitcoin::{Transaction, Txid};
 use jelly_core::FeeRate;
 use jelly_electrum::{
-    ElectrumClient, EstimationMode, HistogramBucket, MempoolInfo, classify_broadcast,
+    ElectrumClient, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo, classify_broadcast,
 };
 use jelly_net::{NetError, Pool};
 use parking_lot::Mutex;
@@ -12,10 +12,6 @@ use parking_lot::Mutex;
 use crate::error::{UtxoError, classify};
 use crate::original::Original;
 use crate::pass::{Fetched, Snapshot, WatchedScript};
-
-/// What `jelly_electrum` puts in one batch, so nothing a server answered waits on an answer it
-/// never sends.
-const BATCH: usize = 20;
 
 /// Past this many refusals a pass goes on without the refused addresses.
 const MAX_REFUSALS: usize = 3;
@@ -118,14 +114,14 @@ impl UtxoClient {
         let partial: Mutex<Vec<Snapshot>> = Mutex::new(Vec::new());
         let whole = self
             .call("sync", async |client| {
-                let snapshot = Snapshot::fetch(&client, watched)
-                    .await
-                    .map_err(|error| UtxoError::from_server(client.label(), error))?;
-                let tip = snapshot.tip_height;
+                let tip = client.tip_height().await?;
                 if is_stale(&client, tip, horizon).await? {
                     let error = UtxoError::StaleServer { tip, known: horizon.highest_seen };
                     return Err(UtxoError::from_server(client.label(), error));
                 }
+                let snapshot = Snapshot::fetch(&client, watched, tip)
+                    .await
+                    .map_err(|error| UtxoError::from_server(client.label(), error))?;
                 if snapshot.refused.is_empty() {
                     return Ok(snapshot);
                 }
@@ -141,7 +137,8 @@ impl UtxoClient {
     }
 
     /// Whatever a server answers goes into `fetched` as it arrives, so one too slow for all of it
-    /// still brings the next attempt closer.
+    /// still brings the next attempt closer. In a larger batch, what it answered would wait on what
+    /// it never sends.
     pub(super) async fn fetch_txs(
         &self,
         txids: &[Txid],
@@ -150,7 +147,7 @@ impl UtxoClient {
         let fetched = Mutex::new(fetched);
         self.call("transactions", async |client| {
             let missing = fetched.lock().lacking(txids);
-            for batch in missing.chunks(BATCH) {
+            for batch in missing.chunks(MAX_BATCH) {
                 let served = client.txs(batch).await?;
                 fetched.lock().add(served);
             }
@@ -171,7 +168,7 @@ impl UtxoClient {
                 let headers = headers.lock();
                 heights.iter().filter(|height| !headers.contains_key(*height)).copied().collect()
             };
-            for batch in missing.chunks(BATCH) {
+            for batch in missing.chunks(MAX_BATCH) {
                 let served = client.block_headers(batch).await?;
                 headers.lock().extend(batch.iter().copied().zip(served));
             }

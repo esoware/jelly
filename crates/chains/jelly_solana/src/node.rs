@@ -468,9 +468,7 @@ mod tests {
         ScanStream, SystemClock, Transport,
         test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, endpoint},
     };
-    use jelly_net::{
-        HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy, test_util::LoopbackHttp,
-    };
+    use jelly_net::test_util::{LoopbackHttp, http_pool};
     use serde_json::{Value, json};
 
     use super::*;
@@ -483,16 +481,7 @@ mod tests {
 
     /// Building a pool opens no socket, so nothing is identified.
     fn pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
-        let http = HttpClient::new(None).expect("an http client");
-        let runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
-        let connector = HttpConnector::new(http, Arc::new(NoIdentity));
-        let endpoints = urls
-            .iter()
-            .map(|url| {
-                Endpoint::parse(chain, Transport::HttpJsonrpc, url).expect("an endpoint url")
-            })
-            .collect();
-        Arc::new(runtime.pool(chain, Transport::HttpJsonrpc, Arc::new(connector), endpoints))
+        http_pool(chain, Transport::HttpJsonrpc, Arc::new(SystemClock), urls)
     }
 
     fn node(chain: ChainId, urls: &[&str]) -> Result<PooledNode, SolanaError> {

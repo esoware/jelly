@@ -63,21 +63,18 @@ impl InFlight {
         landed.map(|height| Settled::Landed { height })
     }
 
-    /// Monero transactions never expire, so only a budget can turn a run of "not held"
-    /// answers into giving up.
-    const fn is_out_of_budget(&self, tip_height: u64, budget_blocks: u64) -> bool {
-        self.age_at(tip_height) >= budget_blocks
-    }
-
     const fn age_at(&self, tip_height: u64) -> u64 {
         tip_height.saturating_sub(self.sent_at_height)
     }
 
+    /// Monero transactions never expire, so only a budget can turn a run of "not held"
+    /// answers into giving up.
+    ///
     /// A node that is behind says it doesn't hold a transaction in a block it hasn't
     /// read, so the scan has to have passed every block the send could be in.
     fn is_dead(&self, state: &ScanState, budget_blocks: u64) -> bool {
         let tip = state.tip_height();
-        self.is_out_of_budget(tip, budget_blocks)
+        self.age_at(tip) >= budget_blocks
             && state.has_scanned(self.sent_at_height.saturating_add(1), tip)
     }
 }
@@ -307,11 +304,11 @@ mod tests {
     }
 
     #[test]
-    fn a_budget_is_measured_from_the_height_it_was_sent_at() {
+    fn an_age_is_measured_from_the_height_it_was_sent_at() {
         let send = send(vec![[1; 32]]);
-        assert!(!send.is_out_of_budget(1_000, 720));
-        assert!(!send.is_out_of_budget(1_719, 720));
-        assert!(send.is_out_of_budget(1_720, 720));
+        assert_eq!(send.age_at(999), 0);
+        assert_eq!(send.age_at(1_000), 0);
+        assert_eq!(send.age_at(1_720), 720);
     }
 
     #[test]

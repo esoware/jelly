@@ -67,6 +67,12 @@ impl Unsettled {
         }
     }
 
+    /// Every transaction that can't confirm beside one that spends `spends`.
+    pub(crate) fn conflicts(&self, spends: &[OutPoint]) -> BTreeSet<Txid> {
+        let spenders = spends.iter().flat_map(|outpoint| self.spenders(*outpoint));
+        self.with_descendants(spenders.collect())
+    }
+
     pub(crate) fn descendants(&self, txid: Txid) -> Result<Descendants, UtxoError> {
         let mut txids = self.with_descendants(BTreeSet::from([txid]));
         txids.remove(&txid);

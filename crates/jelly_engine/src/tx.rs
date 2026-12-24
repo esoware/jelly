@@ -145,8 +145,6 @@ impl WalletEngine {
                 (signed.txid, Some(error))
             }
             Err(error) => {
-                // `ChainAdapter::broadcast` answers `Unresolved` whenever the transaction might
-                // still land.
                 if !matches!(error, ChainError::Unresolved(_)) {
                     release(&spent).await;
                 }

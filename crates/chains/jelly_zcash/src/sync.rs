@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxConfirmation,
-    TxId, TxOutcome, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxOutcome,
+    WalletEvent,
 };
 use zcash_primitives::transaction::{Transaction, coinbase::is_coinbase};
 use zcash_protocol::value::Zatoshis;
@@ -10,7 +10,7 @@ use zcash_transparent::bundle::{OutPoint, TxOut};
 
 use crate::client::{History, ListedTx, NOT_UP_TO_DATE, Tip, TxCache, ZcashClient};
 use crate::config::CHAIN;
-use crate::cursor::Cursor;
+use crate::cursor::{Cursor, SCAN_VERSION};
 use crate::error::ZcashError;
 use crate::payload::txid_text;
 use crate::record::{self, Record};
@@ -49,6 +49,8 @@ struct Pass<'a> {
     own: &'a BTreeSet<String>,
     /// Asked once per address the user added, whichever histories were read without it.
     unused: BTreeMap<&'a str, bool>,
+    /// Block hashes by height. Most addresses were last read at the same tip.
+    hashes: BTreeMap<u32, String>,
     progress: &'a mut Progress,
     clock: &'a dyn Clock,
     deadline: Deadline,
@@ -84,6 +86,7 @@ pub(crate) async fn run(
         tip: &tip,
         own: &own,
         unused: BTreeMap::new(),
+        hashes: BTreeMap::from([(tip.height, tip.hash.clone())]),
         progress,
         clock,
         deadline,
@@ -147,7 +150,7 @@ impl Pass<'_> {
         self.progress.read_to.remove(&entry.address_id);
         let is_same_chain = previous.tip_height > 0
             && !is_chain_shorter
-            && self.client.block_hash(previous.tip_height).await? == previous.tip_hash;
+            && self.has_block(previous.tip_height, &previous.tip_hash).await?;
         let can_reuse = is_same_chain && self.is_read_for_own(&previous.own).await?;
         let Some(history) = self.history(entry).await? else {
             return Ok(true);
@@ -186,6 +189,16 @@ impl Pass<'_> {
             Err(ZcashError::Net(_)) if has_new => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    async fn has_block(&mut self, height: u32, hash: &str) -> Result<bool, ZcashError> {
+        if let Some(known) = self.hashes.get(&height) {
+            return Ok(known == hash);
+        }
+        let answer = self.client.block_hash(height).await?;
+        let is_same = answer == hash;
+        self.hashes.insert(height, answer);
+        Ok(is_same)
     }
 
     /// `None` when time runs out first. The next pass goes on from the pages already read.
@@ -269,12 +282,15 @@ impl Pass<'_> {
         if has_unreadable {
             return Err(ZcashError::Protocol);
         }
-        let check = self.client.history_page(&entry.address, 1).await?;
+        // With nothing read since, the only page is as current as another read of it.
+        let is_current = read_pages.is_empty() && fetched_count == 0 && history.is_one_page();
+        // A busy address can change during every pass, so what this one read still counts.
+        let is_unchanged = is_current
+            || history.is_continued_from(&self.client.history_page(&entry.address, 1).await?);
         if self.client.block_hash(tip.height).await? != tip.hash {
             return Err(ZcashError::Protocol);
         }
-        // A busy address can change during every pass, so what this one read still counts.
-        Ok(check.is_same_snapshot(history) && history.txids.starts_with(&check.txids))
+        Ok(is_unchanged)
     }
 
     /// Whether records read for `read_for` say what they would for the wallet's addresses now. One
@@ -370,7 +386,7 @@ impl Pass<'_> {
         let mut dropped = previous.dropped.clone();
         dropped.retain(|txid, _| !records.contains_key(txid));
         for (txid, record) in gone {
-            events.emit(orphaned(&txid)).await;
+            events.emit(WalletEvent::TxDropped(TxId::new(CHAIN, &txid))).await;
             if !record.has_expired(tip_height) {
                 let unknown = record.tx_record(entry.address_id, tip_height, TxOutcome::Unknown);
                 events.emit(WalletEvent::TxDetected(unknown)).await;
@@ -412,7 +428,7 @@ impl Pass<'_> {
             if should_report {
                 let record = Record::from_payment(&send.payment, &signed.txid);
                 let reported = if is_expired {
-                    events.emit(orphaned(&signed.txid)).await;
+                    events.emit(WalletEvent::TxDropped(TxId::new(CHAIN, &signed.txid))).await;
                     record.failed(entry.address_id, tip_height)
                 } else {
                     record.tx_record(entry.address_id, tip_height, TxOutcome::Unknown)
@@ -428,19 +444,16 @@ impl Pass<'_> {
             states.settle(entry.address_id, &finished).await?;
         }
         dropped.retain(|_, record| record.can_expire());
-        let cursor = Cursor::new(
+        let cursor = Cursor {
+            version: SCAN_VERSION,
             tip_height,
-            self.tip.hash.clone(),
+            tip_hash: self.tip.hash.clone(),
             records,
             unverified,
             dropped,
             is_complete,
-            self.own.clone(),
-        );
+            own: self.own.clone(),
+        };
         states.advance(entry.address_id, &cursor).await
     }
-}
-
-fn orphaned(txid: &str) -> WalletEvent {
-    WalletEvent::TxConfirmed(TxConfirmation { txid: TxId::new(CHAIN, txid), confirmations: 0 })
 }

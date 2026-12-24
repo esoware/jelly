@@ -48,9 +48,7 @@ pub(crate) async fn run(
         let (height, account) = if let Some(height) = tip {
             (height, client.account(&entry.address, height).await?)
         } else {
-            let is_usable = |tip: u64, account: &Account| {
-                account.is_timely(clock) && !cursor.is_ahead_of(tip, account)
-            };
+            let is_usable = |tip: u64, account: &Account| cursor.can_follow(tip, account, clock);
             client.head(&entry.address, is_usable).await?
         };
         tip = Some(height);
@@ -149,16 +147,14 @@ impl Pass<'_> {
                 Err(error) => return Err(error),
             }
         }
-        let tokens: Vec<Token> = turns(cursor.jettons.len(), self.number)
-            .map(|index| cursor.jettons[index].token)
-            .collect();
-        for token in tokens {
+        let wallet_head_lt = is_resolved.then_some(head.lt);
+        for index in turns(cursor.jettons.len(), self.number) {
             if self.deadline.is_expired(self.clock) {
                 is_read = false;
                 break;
             }
-            let wallet_head_lt = is_resolved.then_some(head.lt);
-            match self.sync_jetton(&reader, &mut cursor, token, wallet_head_lt).await {
+            let token = cursor.jettons[index].token;
+            match self.sync_jetton(&reader, &mut cursor, index, wallet_head_lt).await {
                 Ok(is_current) => is_read &= is_current,
                 Err(error) if is_answer(&error) => {
                     tracing::warn!(
@@ -334,16 +330,12 @@ impl Pass<'_> {
         &self,
         reader: &Reader<'_>,
         cursor: &mut Cursor,
-        token: Token,
+        index: usize,
         wallet_head_lt: Option<u64>,
     ) -> Result<bool, TonError> {
         let tip = reader.tip;
-        let index = cursor
-            .jettons
-            .iter()
-            .position(|jetton| jetton.token == token)
-            .ok_or(TonError::Internal("a synced jetton is not in its cursor"))?;
         let jetton = &mut cursor.jettons[index];
+        let token = jetton.token;
         let wallet = jetton.address()?;
         let account = self.client.account(&wallet, tip).await?;
         let head = &account.last_transaction_id;

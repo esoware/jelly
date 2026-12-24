@@ -140,7 +140,7 @@ pub(crate) async fn run(
     }
 
     let mut indexed = Indexed::default();
-    let is_indexed = if let Some(api) = inputs.history.filter(|_| !carried.is_history_unserved) {
+    if let Some(api) = inputs.history.filter(|_| !carried.is_history_unserved) {
         indexed = indexed_history(
             inputs,
             api,
@@ -152,10 +152,8 @@ pub(crate) async fn run(
         )
         .await;
         carried.is_history_unserved = indexed.is_unserved;
-        !indexed.is_unserved
-    } else {
-        false
-    };
+    }
+    let is_indexed = inputs.history.is_some() && !carried.is_history_unserved;
     if !is_indexed {
         carried.window = log_history(inputs, watched, &mut cursors, tip, carried.window).await;
         // The log scan records every native transfer eventually, so a delta for a

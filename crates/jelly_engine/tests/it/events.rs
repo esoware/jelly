@@ -81,6 +81,7 @@ async fn next_sightings(
             }
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxConfirmed(_)
+            | WalletEvent::TxDropped(_)
             | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => {}
         }
@@ -148,7 +149,7 @@ async fn a_confirmation_is_forwarded_without_a_row() {
 }
 
 #[tokio::test]
-async fn an_evm_reorg_confirmation_clears_the_mined_position_from_history() {
+async fn an_evm_reorg_clears_the_mined_position_from_history() {
     let harness = harness().await;
     harness.seed_wallet("reorg").await;
     for chain in [ChainId::Ethereum, ChainId::Bsc] {
@@ -178,16 +179,10 @@ async fn an_evm_reorg_confirmation_clears_the_mined_position_from_history() {
         );
 
         harness.clock.advance(Duration::from_secs(60));
-        sink.emit(WalletEvent::TxConfirmed(TxConfirmation {
-            txid: TxId::new(chain, &txid),
-            confirmations: 0,
-        }))
-        .await;
+        sink.emit(WalletEvent::TxDropped(TxId::new(chain, &txid))).await;
         loop {
-            if let WalletEvent::TxConfirmed(confirmation) = events.recv().await.unwrap() {
-                assert_eq!(confirmation.txid.chain(), chain);
-                assert_eq!(confirmation.txid.value(), txid);
-                assert_eq!(confirmation.confirmations, 0);
+            if let WalletEvent::TxDropped(dropped) = events.recv().await.unwrap() {
+                assert_eq!(dropped, TxId::new(chain, &txid));
                 break;
             }
         }
@@ -224,11 +219,7 @@ async fn a_zcash_reorg_clears_the_orphaned_mined_position_from_history() {
     sink.emit(WalletEvent::TxDetected(mined)).await;
     assert_eq!(common::next_detected(&mut events).await, txid);
 
-    sink.emit(WalletEvent::TxConfirmed(TxConfirmation {
-        txid: TxId::new(chain, &txid),
-        confirmations: 0,
-    }))
-    .await;
+    sink.emit(WalletEvent::TxDropped(TxId::new(chain, &txid))).await;
     let orphaned = transfer.seen_at(1_700_000_000).outcome(TxOutcome::Unknown).build();
     sink.emit(WalletEvent::TxDetected(orphaned)).await;
     loop {

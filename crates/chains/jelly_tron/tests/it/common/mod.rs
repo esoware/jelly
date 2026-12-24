@@ -467,7 +467,7 @@ pub(crate) fn history_page(rows: &[&str], fingerprint: Option<&str>) -> Answer {
 }
 
 /// The block the engine keeps for a transaction. A record without one leaves it, and a
-/// `TxConfirmed` of zero confirmations clears it.
+/// `TxDropped` clears it.
 pub(crate) fn block_kept(events: &[WalletEvent], txid: &str) -> Option<u64> {
     let mut kept = None;
     for event in events {
@@ -475,9 +475,8 @@ pub(crate) fn block_kept(events: &[WalletEvent], txid: &str) -> Option<u64> {
             && record.txid.value() == txid
         {
             kept = record.height.or(kept);
-        } else if let WalletEvent::TxConfirmed(depth) = event
-            && depth.txid.value() == txid
-            && depth.confirmations == 0
+        } else if let WalletEvent::TxDropped(dropped) = event
+            && dropped.value() == txid
         {
             kept = None;
         }

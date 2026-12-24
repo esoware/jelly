@@ -126,20 +126,26 @@ impl NetError {
         }
     }
 
-    pub fn is_unreachable(&self) -> bool {
-        match self {
-            Self::Endpoint { kind, .. } => kind.is_unreachable(),
-            Self::AllFailed { attempts, .. } => {
-                !attempts.is_empty() && attempts.iter().all(|attempt| attempt.kind.is_unreachable())
-            }
-            Self::Timeout { .. }
+    /// No endpoint can have read the request.
+    pub const fn is_unsent(&self) -> bool {
+        match *self {
+            Self::Endpoint { kind, .. } => match kind {
+                FailureKind::Connect | FailureKind::Tls | FailureKind::RateLimited => true,
+                FailureKind::Timeout
+                | FailureKind::Transport
+                | FailureKind::Protocol
+                | FailureKind::Server
+                | FailureKind::Client => false,
+            },
+            Self::AllFailed { has_sent, .. } => !has_sent,
+            Self::RateLimited { .. }
             | Self::WrongNetwork { .. }
             | Self::NoEndpoints { .. }
             | Self::NoneReady { .. } => true,
-            Self::Protocol { .. }
+            Self::Timeout { .. }
+            | Self::Protocol { .. }
             | Self::TooLarge { .. }
             | Self::Status { .. }
-            | Self::RateLimited { .. }
             | Self::Rpc { .. }
             | Self::InvalidUrl { .. }
             | Self::Defaults { .. }

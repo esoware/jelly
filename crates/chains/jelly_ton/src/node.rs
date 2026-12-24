@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_net::{HttpClient, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, PublicLink};
+use jelly_net::{
+    BestAnswer, HttpClient, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, PublicLink,
+};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::time::sleep;
@@ -17,8 +19,7 @@ const MAX_RESPONSE_BYTES: usize = 4_000_000;
 const MAX_METADATA_BYTES: usize = 256 * 1024;
 // TON Center allows one request per second without a key, and every endpoint is paced
 // like it. `PooledNode::gate` makes the spacing hold, except for identity checks.
-const REQUEST_SPACING: Duration = Duration::from_millis(1_100);
-const REFUSED_HEAD: &str = "the TON endpoint is behind";
+pub(crate) const REQUEST_SPACING: Duration = Duration::from_millis(1_100);
 
 /// Judges a block and an account as of it.
 type IsUsable<'a> = &'a (dyn for<'value> Fn(u64, &'value Value) -> bool + Send + Sync);
@@ -50,15 +51,30 @@ pub trait TonNode: Send + Sync + fmt::Debug {
 pub(crate) struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
     http: HttpClient,
+    spacing: Duration,
     gate: Mutex<()>,
 }
 
 impl PooledNode {
-    pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>, http: HttpClient) -> Result<Self, TonError> {
+    pub(crate) fn new(
+        pool: Arc<Pool<HttpEndpoint>>,
+        http: HttpClient,
+        spacing: Duration,
+    ) -> Result<Self, TonError> {
         if pool.chain() != CHAIN || pool.endpoints().is_empty() {
             return Err(TonError::Invalid("Configure a TON mainnet endpoint."));
         }
-        Ok(Self { pool, http, gate: Mutex::new(()) })
+        Ok(Self { pool, http, spacing, gate: Mutex::new(()) })
+    }
+
+    async fn request(
+        &self,
+        endpoint: &HttpEndpoint,
+        method: Method,
+        params: &Value,
+    ) -> Result<Value, NetError> {
+        sleep(self.spacing).await;
+        request(endpoint, method, params, REQUEST_TIMEOUT).await
     }
 
     async fn ask(
@@ -71,25 +87,18 @@ impl PooledNode {
         Ok(self
             .pool
             .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
-                request(&endpoint, method, &params, REQUEST_TIMEOUT).await
+                self.request(&endpoint, method, &params).await
             })
             .await?)
     }
 }
 
-fn classify(error: &NetError) -> Outcome {
-    if matches!(error, NetError::TooLarge { .. }) {
-        Outcome::Fail
-    } else if matches!(error, NetError::Protocol { detail, .. } if *detail == REFUSED_HEAD) {
-        // Its other answers can be sound, and the local clock can be what is off.
-        Outcome::Skip
-    } else {
-        Outcome::Rotate
-    }
+const fn classify(error: &NetError) -> Outcome {
+    if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { Outcome::Rotate }
 }
 
 /// Every endpoint refuses a message that already landed, so a refusal says nothing about one.
-fn classify_broadcast(error: &NetError) -> Outcome {
+const fn classify_broadcast(error: &NetError) -> Outcome {
     if matches!(error, NetError::Status { .. } | NetError::Protocol { .. }) {
         Outcome::Skip
     } else {
@@ -111,7 +120,6 @@ pub(crate) async fn request(
     params: &Value,
     timeout: Duration,
 ) -> Result<Value, NetError> {
-    sleep(REQUEST_SPACING).await;
     let document =
         json!({"jsonrpc": "2.0", "id": 1, "method": method.as_str(), "params": params}).to_string();
     let body = endpoint
@@ -138,34 +146,26 @@ impl TonNode for PooledNode {
 
     async fn head(&self, address: &str, is_usable: IsUsable<'_>) -> Result<(u64, Value), TonError> {
         let _guard = self.gate.lock().await;
-        let refused = parking_lot::Mutex::new(None::<(u64, Value)>);
+        let best = BestAnswer::default();
         let read = self
             .pool
             .call("TON account", classify, async |endpoint: Arc<HttpEndpoint>| {
                 let label = endpoint.label();
-                let info =
-                    request(&endpoint, Method::GetMasterchainInfo, &json!({}), REQUEST_TIMEOUT)
-                        .await?;
+                let info = self.request(&endpoint, Method::GetMasterchainInfo, &json!({})).await?;
                 let tip = newest_block(&info)
                     .ok_or_else(|| NetError::protocol(label, "missing TON block"))?;
                 let params = json!({"address": address, "seqno": tip});
                 let account =
-                    request(&endpoint, Method::GetAddressInformation, &params, REQUEST_TIMEOUT)
-                        .await?;
+                    self.request(&endpoint, Method::GetAddressInformation, &params).await?;
                 if is_usable(tip, &account) {
                     return Ok((tip, account));
                 }
-                let mut refused = refused.lock();
-                if refused.as_ref().is_none_or(|(known, _)| *known < tip) {
-                    *refused = Some((tip, account));
-                }
-                Err(NetError::protocol(label, REFUSED_HEAD))
+                // No failure, since its other answers can be sound and the local clock can be what
+                // is off.
+                Err(best.set_aside(label, tip, (tip, account)))
             })
             .await;
-        match (read, refused.into_inner()) {
-            (Err(_), Some(head)) => Ok(head),
-            (read, _) => Ok(read?),
-        }
+        Ok(best.settle(read)?)
     }
 
     async fn broadcast(&self, boc: &str) -> Result<(), TonError> {
@@ -185,9 +185,7 @@ mod tests {
         Amount, AssetId, ChainAdapter as _, Clock as _, SystemClock, Transport,
         test_util::{FakeClock, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder},
     };
-    use jelly_net::{
-        Endpoint, HttpConnector, NetRuntime, NoIdentity, PacerPolicy, test_util::LoopbackHttp,
-    };
+    use jelly_net::test_util::{LoopbackHttp, http_pool};
 
     use super::*;
     use crate::adapter::TonAdapter;
@@ -197,17 +195,9 @@ mod tests {
 
     fn node(servers: &[&LoopbackHttp]) -> Arc<PooledNode> {
         let http = HttpClient::new(None).expect("an http client");
-        let connector = Arc::new(HttpConnector::new(http.clone(), Arc::new(NoIdentity)));
-        let endpoints = servers
-            .iter()
-            .map(|server| {
-                Endpoint::parse(CHAIN, Transport::HttpJsonrpc, server.url())
-                    .expect("an endpoint url")
-            })
-            .collect();
-        let runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
-        let pool = runtime.pool(CHAIN, Transport::HttpJsonrpc, connector, endpoints);
-        Arc::new(PooledNode::new(Arc::new(pool), http).expect("a pool with an endpoint"))
+        let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
+        let pool = http_pool(CHAIN, Transport::HttpJsonrpc, Arc::new(SystemClock), &urls);
+        Arc::new(PooledNode::new(pool, http, Duration::ZERO).expect("a pool with an endpoint"))
     }
 
     #[tokio::test]

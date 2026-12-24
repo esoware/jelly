@@ -10,13 +10,14 @@ use jelly_core::{
 };
 use jelly_evm::{EvmAdapter, EvmError, EvmParams, PooledNode};
 use jelly_net::{
-    Endpoint, HttpClient, HttpConnector, NetRuntime, PacerPolicy, test_util::LoopbackHttp,
+    Endpoint, HttpClient, HttpConnector, NetRuntime, PacerPolicy, test_util,
+    test_util::LoopbackHttp,
 };
 use serde_json::Value;
 
 use crate::common::{
     BASE, BSC, ETH, ETHEREUM, Harness, NETWORKS, OWNER, PEER, Setup, TIP, TIP_HEX, aggregate,
-    fixture, http_pool, http_pool_on, quantity, request, watched, word,
+    fixture, http_pool, quantity, request, watched, word,
 };
 
 #[test]
@@ -127,7 +128,8 @@ async fn native_balance(
 ) -> Result<Option<u128>, ChainError> {
     let clock = Arc::new(SystemClock);
     let urls: Vec<&str> = services.iter().map(|service| service.url()).collect();
-    let pool = http_pool_on(Arc::<SystemClock>::clone(&clock), ChainId::Ethereum, &urls);
+    let as_clock = Arc::<SystemClock>::clone(&clock);
+    let pool = test_util::http_pool(ChainId::Ethereum, Transport::HttpJsonrpc, as_clock, &urls);
     let node = PooledNode::new(ETHEREUM, pool).expect("a node over the services");
     let cursors = Arc::new(MemoryCursorStore::new());
     let deadline = clock.deadline_in(Duration::from_secs(20));

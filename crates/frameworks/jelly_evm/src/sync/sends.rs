@@ -134,6 +134,7 @@ pub(super) async fn poll_sends(
         mut touched,
         records,
         retractions,
+        dropped,
         depths,
         landings,
         replaced,
@@ -153,6 +154,9 @@ pub(super) async fn poll_sends(
     }
     for retraction in retractions {
         inputs.events.emit(WalletEvent::TxRetracted(retraction)).await;
+    }
+    for txid in dropped {
+        inputs.events.emit(WalletEvent::TxDropped(txid)).await;
     }
     for depth in depths {
         inputs.events.emit(WalletEvent::TxConfirmed(depth)).await;
@@ -262,6 +266,7 @@ struct Verdicts {
     touched: BTreeSet<Address>,
     records: Vec<TxRecord>,
     retractions: Vec<TxRetraction>,
+    dropped: Vec<TxId>,
     depths: Vec<TxConfirmation>,
     landings: Vec<(B256, Option<Landing>)>,
     replaced: BTreeSet<B256>,
@@ -380,10 +385,7 @@ fn judge(
                 txid = %entry.txid,
                 "an inclusion was reorganized away and the transaction is pending again"
             );
-            verdicts.depths.push(TxConfirmation {
-                txid: TxId::new(chain, entry.txid.to_string()),
-                confirmations: 0,
-            });
+            verdicts.dropped.push(TxId::new(chain, entry.txid.to_string()));
             verdicts.landings.push((entry.txid, None));
             verdicts.touched.insert(entry.from);
         }

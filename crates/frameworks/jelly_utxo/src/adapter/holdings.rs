@@ -1,7 +1,3 @@
-use std::collections::BTreeSet;
-
-use bitcoin::{OutPoint, Txid};
-
 use crate::adapter::UtxoAdapter;
 use crate::adapter::watched::Watched;
 use crate::cursor::SyncCursor;
@@ -19,14 +15,6 @@ pub(super) struct Holdings {
     pub(super) unsettled: Unsettled,
     /// `None` when a source's coins come from its cursor, which has no tip.
     pub(super) tip: Option<u32>,
-}
-
-impl Holdings {
-    /// Every transaction that can't confirm beside one that spends `spends`.
-    pub(super) fn conflicts(&self, spends: &[OutPoint]) -> BTreeSet<Txid> {
-        let spenders = spends.iter().flat_map(|outpoint| self.unsettled.spenders(*outpoint));
-        self.unsettled.with_descendants(spenders.collect())
-    }
 }
 
 impl UtxoAdapter {

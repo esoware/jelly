@@ -452,10 +452,12 @@ impl TonClient {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use jelly_core::{SystemClock, Transport};
     use jelly_net::{
-        Endpoint, HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy,
-        test_util::LoopbackHttp,
+        HttpClient,
+        test_util::{LoopbackHttp, http_pool},
     };
     use tonlib_core::cell::Cell;
 
@@ -529,11 +531,9 @@ mod tests {
         .await
         .expect("a loopback server");
         let http = HttpClient::new(None).expect("an http client");
-        let runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
-        let connector = Arc::new(HttpConnector::new(http.clone(), Arc::new(NoIdentity)));
-        let endpoint = Endpoint::parse(CHAIN, Transport::HttpJsonrpc, server.url()).unwrap();
-        let pool = runtime.pool(CHAIN, Transport::HttpJsonrpc, connector, vec![endpoint]);
-        let client = TonClient::new(Arc::new(PooledNode::new(Arc::new(pool), http).unwrap()));
+        let clock = Arc::new(SystemClock);
+        let pool = http_pool(CHAIN, Transport::HttpJsonrpc, clock, &[server.url()]);
+        let client = TonClient::new(Arc::new(PooledNode::new(pool, http, Duration::ZERO).unwrap()));
 
         let page = client.transactions(&TonAddress::NULL, &position).await;
         assert!(page.is_ok(), "the walk can never get past this page: {page:?}");

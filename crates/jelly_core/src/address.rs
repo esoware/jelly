@@ -88,6 +88,11 @@ pub enum AddressError {
         chain.display_name()
     )]
     UnsupportedRequest { chain: ChainId },
+    #[error(
+        "This payment request has a comment, and a contact holds only an address. Enter the \
+         address alone and keep the comment in the note."
+    )]
+    HasComment,
 }
 
 /// Unvalidated text such as `m/84'/0'/0'/0/0`. Parse with `jelly_keypair::parse_path` before use.

@@ -6,7 +6,6 @@ use specta::Type;
 use tauri::{AppHandle, State};
 
 use crate::error::IpcError;
-use crate::event::{self, StartupChanged};
 use crate::state::{AppState, StartupStatus};
 use crate::window::{WINDOW_CONTROLS, WindowBackdrop, WindowControls};
 
@@ -86,14 +85,10 @@ pub(crate) async fn get_startup_status(
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn repair_proxy(
-    handle: AppHandle,
     state: State<'_, AppState>,
     proxy: Option<ProxySetting>,
 ) -> Result<(), IpcError> {
-    let repaired = state.repair_proxy(proxy).await;
-    // The startup pump has ended, and the repair can have replaced the database.
-    event::emit(&handle, &StartupChanged(state.status()));
-    repaired
+    state.repair_proxy(proxy).await
 }
 
 wire_enum! {

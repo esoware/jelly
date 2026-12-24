@@ -195,6 +195,7 @@ fn confirmations_in(events: Vec<WalletEvent>) -> Vec<u32> {
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxDetected(_)
+            | WalletEvent::TxDropped(_)
             | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => None,
         })

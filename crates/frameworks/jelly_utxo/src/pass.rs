@@ -18,7 +18,7 @@ use crate::record::{Confirmed, Viewpoint, tx_record};
 use crate::script::SpendableScript;
 use crate::unsettled::Unsettled;
 use crate::unspent::{Funding, RefusedUnspent, verified_unspents};
-use crate::utxo::{Utxo, sum, value_of};
+use crate::utxo::Utxo;
 
 #[derive(Debug, Clone)]
 pub(crate) struct WatchedScript<'a> {
@@ -160,8 +160,8 @@ impl Snapshot {
     pub(crate) async fn fetch(
         client: &ElectrumClient,
         watched: &[WatchedScript<'_>],
+        tip_height: u32,
     ) -> Result<Self, UtxoError> {
-        let tip_height = client.tip_height().await?;
         let scripts: Vec<ScriptBuf> =
             watched.iter().map(|entry| entry.script.script_pubkey().to_owned()).collect();
         let known =
@@ -408,8 +408,8 @@ pub(crate) fn reconcile(
 ) -> PassOutcome {
     let mut addresses = Vec::with_capacity(watched.len());
     let prevouts = PrevoutMap::index(fetched.txs.values());
-    let replaced = replaced_pending(watched, &snapshot.histories, round, &fetched.txs);
     let heights = heights_of(&snapshot.histories);
+    let replaced = replaced_pending(watched, &heights, round, &fetched.txs, &prevouts);
     let funding = Funding {
         params,
         txs: &fetched.txs,
@@ -658,11 +658,11 @@ impl Rival {
 /// hasn't seen it replaced.
 fn replaced_pending(
     watched: &[WatchedScript<'_>],
-    histories: &[Vec<HistoryEntry>],
+    heights: &HashMap<Txid, Option<u32>>,
     round: &Round,
     txs: &BTreeMap<Txid, Transaction>,
+    prevouts: &PrevoutMap,
 ) -> BTreeSet<Txid> {
-    let heights = heights_of(histories);
     let is_mined = |txid: &Txid| heights.get(txid).is_some_and(Option::is_some);
     let mut gone = Unsettled::default();
     let mut rivals: Vec<Rival> = Vec::new();
@@ -677,7 +677,7 @@ fn replaced_pending(
     rivals.extend(read.map(|(txid, tx)| Rival {
         spends: spends_of(tx),
         is_mined: is_mined(txid),
-        fee: fee_of(tx, txs),
+        fee: prevouts.fee_of(tx),
     }));
     let replaced = gone
         .iter()
@@ -689,18 +689,6 @@ fn replaced_pending(
 
 fn spends_of(tx: &Transaction) -> Vec<OutPoint> {
     tx.input.iter().map(|txin| txin.previous_output).collect()
-}
-
-fn fee_of(tx: &Transaction, txs: &BTreeMap<Txid, Transaction>) -> Option<Amount> {
-    let spent: Vec<Amount> = tx
-        .input
-        .iter()
-        .map(|txin| {
-            let OutPoint { txid, vout } = txin.previous_output;
-            txs.get(&txid)?.output.get(vout as usize).map(value_of)
-        })
-        .collect::<Option<_>>()?;
-    sum(spent).checked_sub(sum(tx.output.iter().map(value_of)))
 }
 
 /// A cursor keeps no counterparty, so this names none and the stored row keeps its own.
@@ -781,7 +769,7 @@ mod tests {
         watched: &[WatchedScript<'_>],
         events: &dyn EventSink,
     ) -> Result<PassOutcome, UtxoError> {
-        let snapshot = Snapshot::fetch(client, watched).await?;
+        let snapshot = Snapshot::fetch(client, watched, client.tip_height().await?).await?;
         let mut watched = watched.to_vec();
         snapshot.forget_reshared(&mut watched);
         let watched = watched.as_slice();
@@ -970,7 +958,7 @@ mod tests {
             txid: replacement.compute_txid(),
             confirmation: Confirmation::Confirmed { height: MINED_AT },
         };
-        let histories = [vec![mined], Vec::new()];
+        let heights = heights_of(&[vec![mined], Vec::new()]);
 
         let txs = BTreeMap::from([(replacement.compute_txid(), replacement)]);
         let round = Round {
@@ -979,11 +967,13 @@ mod tests {
             later: BTreeSet::new(),
         };
         assert_eq!(
-            replaced_pending(&watched, &histories, &round, &txs),
+            replaced_pending(&watched, &heights, &round, &txs, &PrevoutMap::index(txs.values())),
             BTreeSet::from([original.compute_txid(), later.compute_txid()])
         );
+        let unread = BTreeMap::new();
         assert!(
-            replaced_pending(&watched, &histories, &round, &BTreeMap::new()).is_empty(),
+            replaced_pending(&watched, &heights, &round, &unread, &PrevoutMap::default())
+                .is_empty(),
             "a transaction gone from the history with nothing seen to conflict with it may \
              still confirm"
         );
@@ -1137,7 +1127,7 @@ mod tests {
         let client = chain.client().await;
         let events = FakeEventSink::new();
         let watched = chain.watched(None);
-        let snapshot = Snapshot::fetch(&client, &watched).await.unwrap();
+        let snapshot = Snapshot::fetch(&client, &watched, TIP).await.unwrap();
 
         let round = snapshot.next_round(&watched, 1);
         let wanted = BTreeSet::from([chain.payment.compute_txid(), newer.compute_txid()]);

@@ -4,8 +4,7 @@ use std::sync::Weak;
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes,
-    CursorScope, ScanAdvance, ScanStream, TxConfirmation, TxId, TxRecord, TxRetraction,
-    WalletEvent,
+    CursorScope, ScanAdvance, ScanStream, TxId, TxRecord, TxRetraction, WalletEvent,
 };
 use jelly_store::{SyncBatch, TxWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -113,7 +112,9 @@ const fn address_of(event: &WalletEvent) -> Option<i64> {
         }
         WalletEvent::TxRetracted(ref retraction) => Some(retraction.address_id),
         WalletEvent::BalanceChanged(update) => Some(update.address_id),
-        WalletEvent::TxConfirmed(_) | WalletEvent::SyncProgress(_) => None,
+        WalletEvent::TxConfirmed(_) | WalletEvent::TxDropped(_) | WalletEvent::SyncProgress(_) => {
+            None
+        }
     }
 }
 
@@ -124,6 +125,7 @@ const fn chain_of(event: &WalletEvent) -> ChainId {
         }
         WalletEvent::TxRetracted(ref retraction) => retraction.txid.chain(),
         WalletEvent::TxConfirmed(ref confirmation) => confirmation.txid.chain(),
+        WalletEvent::TxDropped(ref txid) => txid.chain(),
         WalletEvent::BalanceChanged(update) => update.asset.chain(),
         WalletEvent::SyncProgress(progress) => progress.chain,
     }
@@ -200,7 +202,9 @@ impl Flush {
             WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) => {
                 self.lossless.push(WalletEvent::TxDetected(record));
             }
-            WalletEvent::TxConfirmed(_) | WalletEvent::TxRetracted(_) => self.lossless.push(event),
+            WalletEvent::TxConfirmed(_)
+            | WalletEvent::TxDropped(_)
+            | WalletEvent::TxRetracted(_) => self.lossless.push(event),
         }
     }
 
@@ -212,10 +216,8 @@ impl Flush {
                 WalletEvent::TxDetected(ref record) | WalletEvent::TxUpdated(ref record) => {
                     txs.push(record.clone());
                 }
-                WalletEvent::TxConfirmed(ref confirmation)
-                    if is_dropped_inclusion(confirmation) =>
-                {
-                    let fix = Fix::DroppedInclusion(confirmation.txid.clone());
+                WalletEvent::TxDropped(ref txid) => {
+                    let fix = Fix::DroppedInclusion(txid.clone());
                     corrections.push(Correction { preceding: take(&mut txs), fix });
                 }
                 WalletEvent::TxRetracted(ref retraction) => {
@@ -320,11 +322,6 @@ impl Flush {
     }
 }
 
-/// An adapter reports an inclusion that a reorganization removed as zero confirmations.
-const fn is_dropped_inclusion(confirmation: &TxConfirmation) -> bool {
-    confirmation.confirmations == 0
-}
-
 /// A change to rows already stored, which must land at its point in arrival order.
 #[derive(Debug)]
 struct Correction {
@@ -376,6 +373,7 @@ fn rebroadcast(
             }
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxConfirmed(_)
+            | WalletEvent::TxDropped(_)
             | WalletEvent::SyncProgress(_) => event,
         };
         inner.events.publish(event);
@@ -514,7 +512,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use jelly_core::{EventSink as _, TxDirection};
+    use jelly_core::{EventSink as _, TxConfirmation, TxDirection};
     use jelly_store::TxFilter;
     use tokio::sync::broadcast::{self, error::RecvError};
 
@@ -569,6 +567,7 @@ mod tests {
                 WalletEvent::BalanceChanged(_)
                 | WalletEvent::TxUpdated(_)
                 | WalletEvent::TxConfirmed(_)
+                | WalletEvent::TxDropped(_)
                 | WalletEvent::TxRetracted(_)
                 | WalletEvent::SyncProgress(_) => None,
             })
@@ -592,7 +591,7 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].balance, Amount::from_base_units(3));
         let (dropped, txs) = flush.txs();
-        assert!(dropped.is_empty(), "a confirmation that is not zero clears nothing");
+        assert!(dropped.is_empty(), "a confirmation clears nothing");
         assert_eq!(txs.len(), 2);
         assert_eq!(flush.lossless.len(), 3);
     }
@@ -601,10 +600,8 @@ mod tests {
     fn a_dropped_inclusion_cuts_the_window_where_it_arrived() {
         let mut flush = Flush::default();
         flush.absorb(detected("before"));
-        flush.absorb(Inbound::Event(WalletEvent::TxConfirmed(TxConfirmation {
-            txid: TxId::new(ChainId::Ethereum, "dropped"),
-            confirmations: 0,
-        })));
+        let dropped = TxId::new(ChainId::Ethereum, "dropped");
+        flush.absorb(Inbound::Event(WalletEvent::TxDropped(dropped)));
         flush.absorb(detected("after"));
 
         let (dropped, txs) = flush.txs();
@@ -615,7 +612,7 @@ mod tests {
         assert_eq!(txids(preceding), vec!["before"]);
         assert_eq!(txid.value(), "dropped");
         assert_eq!(txids(&txs), vec!["after"]);
-        assert_eq!(flush.lossless.len(), 3, "the confirmation is still rebroadcast");
+        assert_eq!(flush.lossless.len(), 3, "the drop is still rebroadcast");
     }
 
     #[test]

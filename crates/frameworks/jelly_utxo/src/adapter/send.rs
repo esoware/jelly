@@ -46,7 +46,7 @@ impl Plan {
     }
 
     pub(super) fn conflicts(&self, spends: &[OutPoint]) -> BTreeSet<Txid> {
-        self.holdings.conflicts(spends)
+        self.holdings.unsettled.conflicts(spends)
     }
 
     pub(super) fn contested_warnings(

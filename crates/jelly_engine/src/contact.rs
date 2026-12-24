@@ -1,4 +1,4 @@
-use jelly_core::{ChainId, CoreError, payment_uri};
+use jelly_core::{ChainId, CoreError};
 use jelly_store::{ContactEdit, ContactRow, NewContact};
 use serde::Serialize;
 
@@ -72,24 +72,8 @@ impl WalletEngine {
         Ok(self.inner.store.delete_contact(session.wallet_id(), contact_id).await?)
     }
 
-    /// Refuses a request whose payment needs more than the address, such as the comment an
-    /// exchange credits a deposit by.
     fn contact_address(&self, chain: ChainId, value: &str) -> Result<String, CoreError> {
-        let table = self.inner.table;
-        let address = table.validate_address(chain, value)?.into_value();
-        let target = table.payment_target(chain, value)?;
-        let has_comment =
-            payment_uri(table.spec(chain).uri_scheme, &target).is_some_and(|request| {
-                request.params().any(|(name, value)| name != "amount" && !value.is_empty())
-            });
-        if has_comment {
-            return Err(CoreError::invalid_input(
-                "address",
-                "This payment request has a comment, and a contact holds only an address. Enter \
-                 the address alone and keep the comment in the note.",
-            ));
-        }
-        Ok(address)
+        Ok(self.inner.table.contact_address(chain, value)?.into_value())
     }
 }
 

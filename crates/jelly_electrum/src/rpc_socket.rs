@@ -25,7 +25,7 @@ const READ_CHUNK_BYTES: usize = 65_536;
 const QUEUE_DEPTH: usize = 32;
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Blockstream's electrs closes the socket on a larger batch.
-const MAX_BATCH: usize = 20;
+pub const MAX_BATCH: usize = 20;
 /// The errors a server gives a batch whose answers are too large together: `ElectrumX`, Blockstream's
 /// electrs, and Fulcrum.
 ///

@@ -16,10 +16,11 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::connect::{Connect, Identity, IdentityCheck};
+use crate::connect::{Connect, Identity, IdentityCheck, NoIdentity};
 use crate::dialer::Socket;
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
+use crate::http::{HttpClient, HttpConnector, HttpEndpoint};
 use crate::network::Network;
 use crate::pacer::PacerPolicy;
 use crate::pool::Pool;
@@ -34,6 +35,22 @@ const URL: &str = "wss://ws.invalid";
 pub fn direct_network(chains: ChainEntries) -> Arc<Network> {
     Network::start(Arc::new(FakeClock::default()), Arc::new(MemoryPinStore::new()), None, chains)
         .expect("a network with no proxy starts")
+}
+
+pub fn http_pool(
+    chain: ChainId,
+    transport: Transport,
+    clock: Arc<dyn Clock>,
+    urls: &[&str],
+) -> Arc<Pool<HttpEndpoint>> {
+    let http = HttpClient::new(None).expect("a client without a proxy builds");
+    let connector = HttpConnector::new(http, Arc::new(NoIdentity));
+    let endpoints = urls
+        .iter()
+        .map(|url| Endpoint::parse(chain, transport, url).expect("an endpoint url"))
+        .collect();
+    let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
+    Arc::new(runtime.pool(chain, transport, Arc::new(connector), endpoints))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

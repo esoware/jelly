@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainSyncProgress, Clock as _, Deadline, ScriptKind,
-    TxDirection, TxOutcome, WalletEvent,
+    ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, Deadline, ScriptKind,
+    TxDirection, TxId, TxOutcome, WalletEvent,
     test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances},
 };
 use jelly_keypair::Secp256k1Key;
@@ -117,7 +117,7 @@ async fn pagination_is_complete_and_reorgs_clear_inclusions() {
     }
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
     let events = sink.drain();
-    assert!(events.iter().any(|event| matches!(event, WalletEvent::TxConfirmed(record) if record.txid.value() == txid && record.confirmations == 0)));
+    assert!(events.contains(&WalletEvent::TxDropped(TxId::new(ChainId::Zcash, &txid))));
     assert!(events.iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.txid.value() == node.funding.txid().to_string() && record.height.is_none() && record.outcome == TxOutcome::Success)));
 }
 
@@ -153,10 +153,8 @@ async fn a_partial_pass_after_a_reorg_reports_no_unvisited_history_as_dropped() 
         .drain()
         .into_iter()
         .filter_map(|event| {
-            if let WalletEvent::TxConfirmed(confirmation) = event
-                && confirmation.confirmations == 0
-            {
-                Some(confirmation.txid.value().to_owned())
+            if let WalletEvent::TxDropped(txid) = event {
+                Some(txid.value().to_owned())
             } else {
                 None
             }
@@ -471,8 +469,7 @@ async fn bug_a_server_far_behind_does_not_take_back_a_payment_seen_mined() {
     let txid = node.funding.txid().to_string();
     // Zebra reorganizes at most 1,000 blocks and zcashd 99, so this tip is only behind the last.
     assert!(
-        !events.iter().any(|event| matches!(event, WalletEvent::TxConfirmed(confirmation)
-            if confirmation.txid.value() == txid && confirmation.confirmations == 0)),
+        !events.contains(&WalletEvent::TxDropped(TxId::new(ChainId::Zcash, &txid))),
         "expected a payment with six confirmations to stay mined when a server {BLOCKS_BEHIND} \
          blocks behind the last one doesn't have it yet, got {progress:?} and {events:?}"
     );
@@ -526,7 +523,10 @@ async fn a_mined_payment_an_endpoint_leaves_out_stays_mined() {
     }
     let events = sink.drain();
     let is_about_a_tx = |event: &WalletEvent| {
-        matches!(event, WalletEvent::TxDetected(_) | WalletEvent::TxConfirmed(_))
+        matches!(
+            event,
+            WalletEvent::TxDetected(_) | WalletEvent::TxConfirmed(_) | WalletEvent::TxDropped(_)
+        )
     };
     assert!(!events.iter().any(is_about_a_tx), "{events:?}");
     node.state.lock().history = history;

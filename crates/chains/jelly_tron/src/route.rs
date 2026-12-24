@@ -221,9 +221,8 @@ impl Request {
         Self::wallet(Route::BroadcastTransaction, body)
     }
 
-    /// `position` is the stored form of a [`Position`].
-    pub(crate) fn history(stream: Stream, address: &str, position: Option<&str>) -> Self {
-        let Position { fingerprint, reached_millis, timed_rows } = Position::from_stored(position);
+    pub(crate) fn history(stream: Stream, address: &str, position: &Position) -> Self {
+        let &Position { ref fingerprint, reached_millis, timed_rows } = position;
         let rows = timed_rows.unwrap_or(HISTORY_PAGE_ROWS);
         let mut query = format!("limit={rows}&order_by=block_timestamp,desc");
         if timed_rows.is_some()
@@ -376,20 +375,22 @@ mod tests {
 
     #[test]
     fn a_history_request_keeps_its_arguments_out_of_the_path() {
-        let first = Request::history(Stream::Native, "TQLC", None);
+        let first = Request::history(Stream::Native, "TQLC", &Position::default());
         assert_eq!(first.body(), None, "a history page is a GET");
         assert_eq!(first.path(), "/v1/accounts/TQLC/transactions");
         assert_eq!(first.query(), "limit=50&order_by=block_timestamp,desc");
         assert!(!first.path().contains('?'), "{}", first.path());
 
-        let next = Request::history(Stream::Token, "TQLC", Some("Fp1"));
+        let position = Position::from_stored(Some("Fp1"));
+        let next = Request::history(Stream::Token, "TQLC", &position);
         assert_eq!(next.path(), "/v1/accounts/TQLC/transactions/trc20");
         assert_eq!(next.query(), "limit=50&order_by=block_timestamp,desc&fingerprint=Fp1");
     }
 
     #[test]
     fn internal_transfers_page_like_the_other_streams_and_a_parent_is_read_by_its_block() {
-        let page = Request::history(Stream::Internal, "TQLC", Some("Fp1"));
+        let position = Position::from_stored(Some("Fp1"));
+        let page = Request::history(Stream::Internal, "TQLC", &position);
         assert_eq!(page.route(), Route::InternalHistory);
         assert_eq!(page.body(), None);
         assert_eq!(page.path(), "/v1/accounts/TQLC/internal-transactions");

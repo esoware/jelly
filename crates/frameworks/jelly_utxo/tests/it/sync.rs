@@ -233,7 +233,9 @@ async fn one_pass_reports_the_balance_the_history_and_the_cursor() {
                 if update.address_id == 7 && update.balance == units(FUNDING_SAT)
         )));
         assert!(
-            !emitted.iter().any(|event| matches!(*event, WalletEvent::TxConfirmed(_))),
+            !emitted.iter().any(|event| {
+                matches!(*event, WalletEvent::TxConfirmed(_) | WalletEvent::TxDropped(_))
+            }),
             "a record a hundred blocks down is not one anything is waiting on"
         );
 
@@ -273,6 +275,7 @@ async fn a_confirmation_is_announced_only_while_the_record_is_still_shallow() {
                 WalletEvent::BalanceChanged(_)
                 | WalletEvent::TxUpdated(_)
                 | WalletEvent::TxDetected(_)
+                | WalletEvent::TxDropped(_)
                 | WalletEvent::TxRetracted(_)
                 | WalletEvent::SyncProgress(_) => None,
             })
@@ -895,10 +898,9 @@ async fn bug_a_mined_send_a_reorg_replaced_with_another_is_no_longer_reported_as
 
     let emitted = harness.drain();
     let orphaned = orphaned.compute_txid().to_string();
-    let is_taken_back = emitted.iter().any(|event| {
-        matches!(*event, WalletEvent::TxConfirmed(ref confirmation)
-            if confirmation.txid.value() == orphaned && confirmation.confirmations == 0)
-    }) || records(&emitted)
+    let is_taken_back = emitted.iter().any(
+        |event| matches!(*event, WalletEvent::TxDropped(ref txid) if txid.value() == orphaned),
+    ) || records(&emitted)
         .iter()
         .any(|record| record.txid.value() == orphaned && record.outcome == TxOutcome::Replaced);
     assert!(

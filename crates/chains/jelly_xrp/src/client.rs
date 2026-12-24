@@ -309,7 +309,12 @@ impl XrpClient {
                     let narrower = (limit / 4).max(MIN_HISTORY_PAGE_LIMIT);
                     self.history_page_limit.store(narrower, Ordering::Relaxed);
                 }
-                answered => break answered?,
+                answered => {
+                    let answered = answered?;
+                    let wider = (limit * 2).min(HISTORY_PAGE_LIMIT);
+                    self.history_page_limit.store(wider, Ordering::Relaxed);
+                    break answered;
+                }
             }
         };
         if !covers_range(&result, u64::from(first_ledger), u64::from(last_ledger))

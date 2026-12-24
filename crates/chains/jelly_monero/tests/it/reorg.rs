@@ -232,11 +232,9 @@ async fn bug_a_transaction_a_reorganization_removed_is_reported_as_no_longer_in_
     harness.node.serve(base_chain(harness.height).run(landed, 3, 9).finish());
     harness.node.set_tip(landed + 2);
     let (_, events) = harness.sync().await;
-    // The engine clears a row's block on a `TxConfirmed` of zero confirmations, and counts
-    // confirmations up from the stored height otherwise.
+    // Without a `TxDropped` the engine counts confirmations up from the stored height.
     assert!(
-        events.iter().any(|event| matches!(event, WalletEvent::TxConfirmed(depth)
-            if depth.txid == signed.txid && depth.confirmations == 0)),
+        events.contains(&WalletEvent::TxDropped(signed.txid.clone())),
         "expected the send to lose its block, since block {landed} was replaced by one without \
          it, but nothing corrected its history: {events:?}"
     );

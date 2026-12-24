@@ -101,7 +101,7 @@ fn start_services(app: &App) -> Result<(), AppError> {
     let handle = app.handle().clone();
     let pump = event::startup_pump(handle.clone(), state.phases());
 
-    // The pump ends at the phase `finish` publishes, so joining the two ends the task.
+    // The pump ends once `finish` publishes a success. After a failure `stop_startup` cancels it.
     state.spawn_startup(async move {
         let start = async {
             let outcome = Services::start(ShellConfig::default(), deps).await;

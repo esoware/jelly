@@ -55,6 +55,11 @@ impl ChainTable {
         Ok(self.entry(chain).payment_target(trimmed)?)
     }
 
+    pub fn contact_address(&self, chain: ChainId, value: &str) -> Result<Address, KeyError> {
+        let trimmed = self.refuse_foreign_scheme(chain, value)?;
+        Ok(self.entry(chain).contact_address(trimmed)?)
+    }
+
     pub fn token_contract(&self, chain: ChainId, value: &str) -> Result<String, KeyError> {
         if !self.spec(chain).has_tokens {
             return Err(KeyError::Address(AddressError::NoTokens { chain }));

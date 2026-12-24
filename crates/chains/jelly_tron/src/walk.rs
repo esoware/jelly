@@ -1,15 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
 
-use jelly_core::{Deadline, EventSink, TxRecordBuilder, WalletEvent};
+use jelly_core::{Deadline, EventSink, TxId, TxRecordBuilder, WalletEvent};
 use serde::de::DeserializeOwned;
 
+use crate::config::CHAIN;
 use crate::cursor::{Inclusion, Resume, Stream, StreamCursor};
 use crate::error::TronError;
 use crate::gate::{Explained, Gate};
 use crate::history::{InternalRow, NativeRow, Page, Recorded, Row, TokenRow, TokenTx, place};
 use crate::rpc::{Head, TransactionInfo};
-use crate::sync::{PassInputs, take_back_inclusion};
+use crate::sync::PassInputs;
 use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::walk";
@@ -233,7 +234,7 @@ impl AddressWalk<'_> {
             match self.is_still_mined(&inclusion).await {
                 Ok(Some(true)) => {}
                 Ok(Some(false)) => {
-                    take_back_inclusion(self.events, txid).await;
+                    self.events.emit(WalletEvent::TxDropped(TxId::new(CHAIN, txid))).await;
                     self.gate.reported.entry(stream).or_default().forget(txid);
                 }
                 Ok(None) => cursor.unsettled.push(inclusion),

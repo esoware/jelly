@@ -72,7 +72,7 @@ impl Derivation {
     ) -> Result<PasswordKeys, VaultError> {
         for form in password.forms() {
             let keys = self.password_keys(master, &form, wallet_id)?;
-            if keys.check_commitment(commitment).is_ok() {
+            if keys.has_commitment(commitment) {
                 return Ok(keys);
             }
         }
@@ -86,12 +86,8 @@ pub(crate) struct PasswordKeys {
 }
 
 impl PasswordKeys {
-    fn check_commitment(&self, recorded: &[u8; COMMITMENT_LEN]) -> Result<(), VaultError> {
-        if bool::from(self.commitment.ct_eq(recorded)) {
-            Ok(())
-        } else {
-            Err(VaultError::WrongPassword)
-        }
+    fn has_commitment(&self, recorded: &[u8; COMMITMENT_LEN]) -> bool {
+        self.commitment.ct_eq(recorded).into()
     }
 }
 
@@ -333,12 +329,12 @@ mod tests {
     }
 
     #[test]
-    fn a_differing_commitment_is_a_wrong_password() {
+    fn a_commitment_that_differs_in_one_bit_is_refused() {
         let keys = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID);
-        keys.check_commitment(&keys.commitment).unwrap();
+        assert!(keys.has_commitment(&keys.commitment));
         let mut other = keys.commitment;
         *other.last_mut().unwrap() ^= 1;
-        assert!(matches!(keys.check_commitment(&other), Err(VaultError::WrongPassword)));
+        assert!(!keys.has_commitment(&other));
     }
 
     #[test]

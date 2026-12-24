@@ -84,6 +84,13 @@ impl Lane {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub wait: Duration,
+    /// The endpoint lacks only a token, and so is ready within one interval.
+    pub is_short_of_tokens: bool,
+}
+
 /// Lanes span chains, because a provider's rate limit doesn't know which chain asked.
 #[derive(Debug)]
 pub(crate) struct Pacer {
@@ -111,27 +118,21 @@ impl Pacer {
         Self::ready_lane(&mut lanes, url, &self.policy, now_millis).wait(&self.policy, now_millis)
     }
 
-    pub(crate) fn try_acquire(&self, url: &str) -> Result<OwnedSemaphorePermit, Duration> {
+    pub(crate) fn try_acquire(&self, url: &str) -> Result<OwnedSemaphorePermit, Refusal> {
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
         let lane = Self::ready_lane(&mut lanes, url, &self.policy, now_millis);
         let wait = lane.wait(&self.policy, now_millis);
         if wait > Duration::ZERO {
-            return Err(wait);
+            let is_short_of_tokens =
+                lane.cooldown_until_millis <= now_millis && lane.slots.available_permits() > 0;
+            return Err(Refusal { wait, is_short_of_tokens });
         }
-        let slot =
-            Arc::clone(&lane.slots).try_acquire_owned().map_err(|_| self.policy.min_interval)?;
+        let slot = Arc::clone(&lane.slots)
+            .try_acquire_owned()
+            .map_err(|_| Refusal { wait: self.policy.min_interval, is_short_of_tokens: false })?;
         lane.tokens -= 1;
         Ok(slot)
-    }
-
-    /// Whether an endpoint that was just refused lacks only a token, and so is ready within one
-    /// interval.
-    pub(crate) fn is_short_of_tokens(&self, url: &str) -> bool {
-        let now_millis = self.clock.elapsed_millis();
-        self.lanes.lock().get(url).is_some_and(|lane| {
-            lane.cooldown_until_millis <= now_millis && lane.slots.available_permits() > 0
-        })
     }
 
     /// Leaves a cooldown running. No request goes out during one, so the success belongs to a
@@ -229,8 +230,8 @@ mod tests {
         drop(pacer.try_acquire(URL).expect("token one"));
         drop(pacer.try_acquire(URL).expect("token two"));
 
-        let wait = pacer.try_acquire(URL).expect_err("the burst is spent");
-        assert_eq!(wait, Duration::from_millis(200));
+        let refusal = pacer.try_acquire(URL).expect_err("the burst is spent");
+        assert_eq!(refusal, Refusal { wait: Duration::from_millis(200), is_short_of_tokens: true });
         assert_eq!(pacer.ready_in(URL), Duration::from_millis(200));
 
         clock.advance(Duration::from_millis(200));

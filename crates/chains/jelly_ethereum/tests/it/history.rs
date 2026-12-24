@@ -1,101 +1,18 @@
-use std::sync::Arc;
-use std::time::Duration;
-
-use jelly_core::{
-    ChainEntry, ChainId, Clock as _, SystemClock,
-    test_util::{FakeEventSink, MemoryPinStore, WatchedAddressBuilder},
-};
 use jelly_ethereum::{PARAMS, SPEC, build};
-use jelly_evm::{EvmCodec, EvmEntry, test_util::build_request_with_key};
-use jelly_net::{
-    Network,
-    test_util::{LoopbackHttp, ServedRequest},
-};
-use serde_json::{Value, json};
+use jelly_evm::test_util::{ListedPayment, assert_one_pass_lists};
 
 /// Ethereum's first transaction, of 7 August 2015.
-const TXID: &str = "0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060";
-const BLOCK: u64 = 46_147;
-const PAYEE: &str = "0x5DF9B87991262F6BA471F09758CDE1c0FC1De734";
-
-fn node(request: &ServedRequest) -> (&'static str, String) {
-    let answer = |call: &Value| {
-        let result = match call["method"].as_str().expect("a method name") {
-            "eth_blockNumber" => "0x1976d63",
-            // No Multicall3, so the balances come in a batch.
-            "eth_call" => "0x",
-            _ => "0x1",
-        };
-        json!({ "jsonrpc": "2.0", "id": call["id"], "result": result })
-    };
-    let asked: Value = serde_json::from_str(&request.body).expect("a json-rpc request");
-    let body: Value =
-        asked.as_array().map_or_else(|| answer(&asked), |calls| calls.iter().map(answer).collect());
-    ("200 OK", body.to_string())
-}
-
-/// Answers as Routescan does, which leaves out what is below `startblock`.
-fn history_service(request: &ServedRequest) -> (&'static str, String) {
-    let param = |name: &str| {
-        request
-            .head
-            .split(['?', '&', ' '])
-            .find_map(|pair| pair.strip_prefix(name))
-            .expect("every history request names it")
-    };
-    let start: u64 = param("startblock=").parse().expect("a block height");
-    let rows = if param("action=") == "txlist" && start <= BLOCK {
-        json!([{
-            "blockNumber": BLOCK.to_string(),
-            "timeStamp": "1438918233",
-            "hash": TXID,
-            "from": "0xa1e4380a3b1f749673e270229993ee55f35663b4",
-            "to": PAYEE,
-            "value": "31337",
-            "gasUsed": "21000",
-            "gasPrice": "50000000000000",
-            "isError": "0",
-        }])
-    } else {
-        json!([])
-    };
-    ("200 OK", json!({ "status": "1", "message": "OK", "result": rows }).to_string())
-}
+const PAYMENT: ListedPayment = ListedPayment {
+    txid: "0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060",
+    block: 46_147,
+    timestamp: "1438918233",
+    from: "0xa1e4380a3b1f749673e270229993ee55f35663b4",
+    to: "0x5DF9B87991262F6BA471F09758CDE1c0FC1De734",
+    value: "31337",
+    gas_price: "50000000000000",
+};
 
 #[tokio::test]
 async fn bug_ether_received_before_the_oldest_listed_token_is_in_the_history() {
-    let rpc = LoopbackHttp::start(node).await.unwrap();
-    let history = LoopbackHttp::start(history_service).await.unwrap();
-    let endpoints = json!({
-        "chain": SPEC.chain,
-        "endpoints": [
-            { "url": rpc.url(), "transport": "http_jsonrpc" },
-            { "url": history.url(), "transport": "history_api" },
-        ],
-    });
-    let entry: &dyn ChainEntry = Box::leak(Box::new(EvmEntry {
-        spec: &SPEC,
-        params: &PARAMS,
-        codec: const { &EvmCodec::new(SPEC.chain) },
-        default_endpoints: endpoints.to_string().leak(),
-    }));
-    let network = Network::start(
-        Arc::new(SystemClock),
-        Arc::new(MemoryPinStore::new()),
-        None,
-        Box::leak(Box::new([entry])),
-    )
-    .unwrap();
-    let adapter = build(&network, &build_request_with_key(ChainId::Ethereum, "")).await.unwrap();
-    let watched = WatchedAddressBuilder::new(1, ChainId::Ethereum, PAYEE).build();
-    adapter.set_watch_set(&[watched]).await.unwrap();
-
-    let events = FakeEventSink::new();
-    let deadline = SystemClock.deadline_in(Duration::from_secs(30));
-    let progress = adapter.sync(deadline, &events).await.unwrap();
-
-    assert!(progress.is_history_complete, "one pass should read the whole history: {progress:?}");
-    let txids: Vec<String> =
-        events.records().iter().map(|record| record.txid.value().to_owned()).collect();
-    assert_eq!(txids, [TXID], "the history should hold the payment the service lists");
+    assert_one_pass_lists(&SPEC, &PARAMS, build, 0x0197_6d63, PAYMENT).await;
 }

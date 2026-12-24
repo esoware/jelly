@@ -70,6 +70,15 @@ impl ChainEntry for TonEntry {
         CODEC.validate(value)
     }
 
+    /// An exchange credits a deposit by its comment.
+    fn contact_address(&self, value: &str) -> Result<Address, AddressError> {
+        let destination = TonDestination::parse(value)?;
+        if destination.comment.is_some_and(|comment| !comment.is_empty()) {
+            return Err(AddressError::HasComment);
+        }
+        CODEC.validate(value)
+    }
+
     /// In the bounceable form explorers and issuers print, whatever form was pasted.
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {
         let destination = TonDestination::parse(value)?;

@@ -1,4 +1,4 @@
-use jelly_core::{Amount, CursorBytes, CustomToken, Token};
+use jelly_core::{Amount, Clock, CursorBytes, CustomToken, Token};
 use serde::{Deserialize, Serialize};
 use tonlib_core::types::TonAddress;
 
@@ -133,7 +133,7 @@ impl Walk {
     }
 
     /// Whether every row above `lt` was read, up to a head that was the newest after `utime`.
-    pub(crate) fn has_read_past(&self, lt: u64, utime: u32) -> bool {
+    fn has_read_past(&self, lt: u64, utime: u32) -> bool {
         self.head_utime > utime
             && self.next.as_ref().is_none_or(|next| next.lt <= lt)
             && self.gaps.iter().all(|gap| gap.next.lt <= lt)
@@ -148,7 +148,7 @@ impl Walk {
 
     /// The time of the oldest row read, once only gaps are left.
     pub(crate) fn gap_utime(&self) -> Option<u32> {
-        if self.next.is_some() { None } else { self.gaps.last()?.next_utime }
+        self.gaps.last()?.next_utime
     }
 
     const fn has_begun(&self) -> bool {
@@ -305,6 +305,11 @@ impl Cursor {
     /// Whether an endpoint already answered from after `account`'s last transaction.
     pub(crate) const fn is_ahead_of(&self, tip: u64, account: &Account) -> bool {
         self.seen.is_newer_than(tip, account.last_transaction_id.lt, account.sync_utime)
+    }
+
+    /// Whether `account` is neither too old nor from before one already read.
+    pub(crate) fn can_follow(&self, tip: u64, account: &Account, clock: &dyn Clock) -> bool {
+        account.is_timely(clock) && !self.is_ahead_of(tip, account)
     }
 
     pub(crate) fn mark_seen(&mut self, tip: u64, lt: u64, utime: u32) {

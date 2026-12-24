@@ -299,7 +299,7 @@ impl ChainAdapter for UtxoAdapter {
         // No pass resends a transaction, so one that no server read is simply not sent.
         let is_unresolved =
             error.rejection().is_some_and(|rejection| !rejection.retry.proves_absent())
-                || matches!(error, UtxoError::Net(NetError::AllFailed { has_sent: true, .. }))
+                || matches!(error, UtxoError::Net(ref inner) if !inner.is_unsent())
                 || self.may_be_pending(tx).await;
         let error = error.into_chain_error(self.params.chain);
         Err(if is_unresolved { ChainError::unresolved(error) } else { error })

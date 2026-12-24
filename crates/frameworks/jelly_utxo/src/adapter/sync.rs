@@ -197,8 +197,7 @@ async fn publish(params: &UtxoParams, events: &dyn EventSink, pass: &AddressPass
     let balance = Utxo::total(&pass.coins);
     // A record without a height leaves the one its row holds, so this goes before a settled one.
     for txid in &pass.dropped {
-        let dropped = TxConfirmation { txid: params.txid(*txid), confirmations: 0 };
-        events.emit(WalletEvent::TxConfirmed(dropped)).await;
+        events.emit(WalletEvent::TxDropped(params.txid(*txid))).await;
     }
     for record in &pass.records {
         events.emit(WalletEvent::TxDetected(record.clone())).await;

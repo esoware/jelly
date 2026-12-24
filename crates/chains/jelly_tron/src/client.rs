@@ -260,7 +260,7 @@ impl TronClient {
     ) -> Result<Page<T>, TronError> {
         let mut position = Position::from_stored(position);
         loop {
-            let request = Request::history(stream, address, Some(&position.to_string()));
+            let request = Request::history(stream, address, &position);
             let answer = match self.node.call(&request).await {
                 Err(error @ TronError::Net(NetError::TooLarge { .. })) => {
                     position = position.narrowed().ok_or(error)?;

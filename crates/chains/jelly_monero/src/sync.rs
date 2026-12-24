@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxConfirmation, TxId,
-    TxRecord, WalletEvent, duration_millis,
+    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxRecord,
+    WalletEvent, duration_millis,
 };
 use monero_address::SubaddressIndex;
 use monero_interface::ScannableBlock;
@@ -161,8 +161,7 @@ async fn scan_to_tip(pass: &Pass<'_>, carried: &mut Carried, tip: u64) -> Result
         let removed = pass.state.lock().txids_from(fork);
         for txid in removed {
             let txid = TxId::new(CHAIN, hex::encode(txid));
-            let dropped = TxConfirmation { txid, confirmations: 0 };
-            pass.events.emit(WalletEvent::TxConfirmed(dropped)).await;
+            pass.events.emit(WalletEvent::TxDropped(txid)).await;
         }
         rewinds += 1;
         let can_look_under = pass.state.lock().has_block_below(fork);

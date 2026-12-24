@@ -1,11 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{Clock, FeeRate, Transport, test_util::FakeClock};
-use jelly_net::{
-    Endpoint, HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy,
-    test_util::LoopbackHttp,
-};
+use jelly_core::{FeeRate, Transport, test_util::FakeClock};
+use jelly_net::test_util::{LoopbackHttp, http_pool};
 use jelly_utxo::{Auction, FeeApi as _, MempoolFeeApi, UtxoParams, test_util::auction};
 use tokio::time::timeout;
 
@@ -34,14 +31,8 @@ fn paths(host: &LoopbackHttp) -> Vec<String> {
 }
 
 fn fee_api(params: &UtxoParams, auction: &Auction, url: &str) -> MempoolFeeApi {
-    let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-    let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
-    let client = HttpClient::new(None).expect("a client without a proxy builds");
-    let connector = HttpConnector::new(client, Arc::new(NoIdentity));
-    let endpoint =
-        Endpoint::parse(params.chain, Transport::FeeApi, url).expect("the loopback url parses");
-    let pool = runtime.pool(params.chain, Transport::FeeApi, Arc::new(connector), vec![endpoint]);
-    MempoolFeeApi::new(Arc::new(pool), auction)
+    let clock = Arc::new(FakeClock::default());
+    MempoolFeeApi::new(http_pool(params.chain, Transport::FeeApi, clock, &[url]), auction)
 }
 
 #[tokio::test]

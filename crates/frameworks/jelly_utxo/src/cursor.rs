@@ -78,7 +78,7 @@ pub(crate) struct CursorPending {
 /// own transaction, and 4 for tokens. A history height of zero means the mempool, since
 /// no wallet's history holds the genesis block. The low two pending flag bits are the
 /// direction, 0 for incoming, 1 for outgoing, and 2 for a self-transfer. Bit 2 is for a fee and
-/// bit 3 for a height, and neither was written before they existed.
+/// bit 3 for a height.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SyncCursor {
     /// Not the protocol's `status` hash, since servers order entries within a block

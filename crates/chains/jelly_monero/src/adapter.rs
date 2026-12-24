@@ -479,11 +479,10 @@ impl ChainAdapter for MoneroAdapter {
                 (None, endpoint)
             };
 
-        let delivery = broadcast_through_ring(self.node.as_ref(), &endpoint, &transaction).await;
-        let Delivery { reply, may_be_held_elsewhere } = match delivery {
-            Ok(delivery) => delivery,
-            Err(error) => return Err(ChainError::unresolved(error)),
-        };
+        let Delivery { reply, may_be_held_elsewhere } =
+            broadcast_through_ring(self.node.as_ref(), &endpoint, &transaction)
+                .await
+                .map_err(ChainError::unresolved)?;
         match reply {
             BroadcastReply::Accepted => Ok(TxId::new(CHAIN, hex::encode(txid))),
             BroadcastReply::Refused(rejection) if rejection.retry == RetryPolicy::AlreadyLanded => {

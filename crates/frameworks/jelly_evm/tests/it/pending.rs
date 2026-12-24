@@ -343,6 +343,7 @@ async fn a_receipt_is_reported_once_and_then_the_transaction_is_forgotten() {
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxDetected(_)
+            | WalletEvent::TxDropped(_)
             | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => None,
         })
@@ -393,18 +394,10 @@ async fn an_inclusion_a_reorg_removed_is_reported_pending_again_and_then_re_reco
     harness.node.on(Method::GetTransactionReceipt, Answer::ok("null"));
     harness.sync().await.unwrap();
     let drained = harness.drain();
-    let depth = drained
-        .iter()
-        .find_map(|event| match event {
-            WalletEvent::TxConfirmed(confirmation) => Some(confirmation),
-            WalletEvent::BalanceChanged(_)
-            | WalletEvent::TxUpdated(_)
-            | WalletEvent::TxDetected(_)
-            | WalletEvent::TxRetracted(_)
-            | WalletEvent::SyncProgress(_) => None,
-        })
-        .expect("a confirmation back to zero");
-    assert_eq!(depth.confirmations, 0, "the interface is told it is pending again");
+    assert!(
+        drained.iter().any(|event| matches!(event, WalletEvent::TxDropped(_))),
+        "the interface is told it is pending again: {drained:?}"
+    );
     assert_eq!(harness.adapter.in_flight(), 1, "and it is still watched");
 
     harness.node.on(Method::GetTransactionReceipt, Answer::ok(&receipt("success_reorganized")));
@@ -842,7 +835,9 @@ async fn a_send_seen_in_a_block_keeps_it_once_no_node_remembers() {
     harness.sync().await.unwrap();
     let events = harness.drain();
     assert!(
-        events.iter().all(|event| !matches!(event, WalletEvent::TxConfirmed(_))),
+        !events.iter().any(|event| {
+            matches!(event, WalletEvent::TxConfirmed(_) | WalletEvent::TxDropped(_))
+        }),
         "nothing says its block is gone: {events:?}"
     );
 }

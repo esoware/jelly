@@ -132,11 +132,8 @@ impl EvmAdapter {
 
     async fn reserve(&self, txid: B256) -> Result<(), EvmError> {
         self.ensure_readable()?;
-        let sender = self.ledger.lock().entry(txid).map(|entry| entry.from);
-        let sender = sender.ok_or_else(|| EvmError::NotOurs { txid: txid.to_string() })?;
         let watched = self.watch_set();
-        let cursors = self.cursors.as_ref();
-        sent_set::reserve(cursors, &self.ledger, &self.writing, &watched, sender, txid).await
+        sent_set::reserve(self.cursors.as_ref(), &self.ledger, &self.writing, &watched, txid).await
     }
 
     async fn store_sent_set(&self, owner: Address) -> Result<(), EvmError> {

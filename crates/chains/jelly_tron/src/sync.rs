@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxConfirmation,
-    TxId, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId,
+    WalletEvent,
 };
 
 use crate::broadcast::{self, BroadcastReply};
@@ -117,12 +117,6 @@ fn emit_balance(events: &dyn EventSink, address_id: i64, asset: AssetId, balance
     events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate { address_id, asset, balance }));
 }
 
-/// The engine clears the block of a transaction reported with no confirmations.
-pub(crate) async fn take_back_inclusion(events: &dyn EventSink, txid: &str) {
-    let confirmation = TxConfirmation { txid: TxId::new(CHAIN, txid), confirmations: 0 };
-    events.emit(WalletEvent::TxConfirmed(confirmation)).await;
-}
-
 async fn follow_up(
     inputs: &PassInputs<'_>,
     head: &Head,
@@ -183,7 +177,7 @@ async fn follow_up_send(
     let is_missing = receipt.row.height().is_none() && receipt.is_conclusive;
     let has_lost_block = is_missing && entry.height.is_some_and(|height| tip.has_settled(height));
     if has_lost_block {
-        take_back_inclusion(events, &entry.txid).await;
+        events.emit(WalletEvent::TxDropped(TxId::new(CHAIN, &entry.txid))).await;
     }
     let is_held = !is_missing
         || !is_over

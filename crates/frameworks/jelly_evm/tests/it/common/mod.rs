@@ -21,10 +21,7 @@ use jelly_evm::{
     Answered, EvmAdapter, EvmConfig, EvmError, EvmNode, EvmParams, HistoryApi, Method, RpcCall,
     test_util::FakeHistory,
 };
-use jelly_net::{
-    Endpoint, HttpClient, HttpConnector, HttpEndpoint, NetError, NetRuntime, NoIdentity,
-    PacerPolicy, Pool,
-};
+use jelly_net::{HttpEndpoint, NetError, Pool, test_util};
 use parking_lot::Mutex;
 use serde_json::value::RawValue;
 use tokio::time::sleep;
@@ -585,20 +582,5 @@ pub(crate) const fn usdt() -> AssetId {
 }
 
 pub(crate) fn http_pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
-    http_pool_on(Arc::new(FakeClock::default()), chain, urls)
-}
-
-pub(crate) fn http_pool_on(
-    clock: Arc<dyn Clock>,
-    chain: ChainId,
-    urls: &[&str],
-) -> Arc<Pool<HttpEndpoint>> {
-    let http = HttpClient::new(None).expect("the http client builds");
-    let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
-    let connector = HttpConnector::new(http, Arc::new(NoIdentity));
-    let endpoints = urls
-        .iter()
-        .map(|url| Endpoint::parse(chain, Transport::HttpJsonrpc, url).expect("a valid url"))
-        .collect();
-    Arc::new(runtime.pool(chain, Transport::HttpJsonrpc, Arc::new(connector), endpoints))
+    test_util::http_pool(chain, Transport::HttpJsonrpc, Arc::new(FakeClock::default()), urls)
 }

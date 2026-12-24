@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ZcashError;
 use crate::record::Record;
 
-const SCAN_VERSION: u8 = 3;
+pub(crate) const SCAN_VERSION: u8 = 3;
 
 /// Gave every address in a transaction its whole fee. Only the transaction says which one paid.
 const WHOLE_FEE_VERSION: u8 = 1;
@@ -19,7 +19,7 @@ const SHARED_FEE_VERSION: u8 = 2;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Cursor {
-    version: u8,
+    pub(crate) version: u8,
     pub(crate) tip_height: u32,
     pub(crate) tip_hash: String,
     pub(crate) records: BTreeMap<String, Record>,
@@ -40,40 +40,20 @@ pub(crate) struct Cursor {
 
 impl Default for Cursor {
     fn default() -> Self {
-        Self::new(
-            0,
-            String::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            false,
-            BTreeSet::new(),
-        )
+        Self {
+            version: SCAN_VERSION,
+            tip_height: 0,
+            tip_hash: String::new(),
+            records: BTreeMap::new(),
+            unverified: BTreeMap::new(),
+            dropped: BTreeMap::new(),
+            is_complete: false,
+            own: BTreeSet::new(),
+        }
     }
 }
 
 impl Cursor {
-    pub(crate) const fn new(
-        tip_height: u32,
-        tip_hash: String,
-        records: BTreeMap<String, Record>,
-        unverified: BTreeMap<String, Record>,
-        dropped: BTreeMap<String, Record>,
-        is_complete: bool,
-        own: BTreeSet<String>,
-    ) -> Self {
-        Self {
-            version: SCAN_VERSION,
-            tip_height,
-            tip_hash,
-            records,
-            unverified,
-            dropped,
-            is_complete,
-            own,
-        }
-    }
-
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, ZcashError> {
         let mut cursor: Self = serde_json::from_slice(bytes)
             .map_err(|_| ZcashError::Internal("stored zcash history is unreadable"))?;

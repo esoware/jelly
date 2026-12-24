@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    ChainId, Clock, Deadline, EndpointAttempt, FailureKind, Transport, duration_millis,
+    ChainId, Clock, Deadline, EndpointAttempt, EndpointLabel, FailureKind, Transport,
+    duration_millis,
 };
 use parking_lot::Mutex;
 use tokio::time::sleep;
@@ -15,6 +16,7 @@ use crate::endpoint::{Endpoint, EndpointOrigin};
 use crate::error::{NetError, within};
 use crate::health::HealthClass;
 use crate::http::CONNECT_TIMEOUT;
+use crate::pacer::Refusal;
 use crate::runtime::NetRuntime;
 
 const TARGET: &str = "jelly::net::pool";
@@ -28,6 +30,37 @@ pub enum Outcome {
     Skip,
     /// Every endpoint would refuse this request.
     Fail,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("another endpoint may have a better answer")]
+struct SetAside;
+
+/// What a walk settles for once every endpoint has fallen short.
+#[derive(Debug)]
+pub struct BestAnswer<T>(Mutex<Option<(u64, T)>>);
+
+impl<T> Default for BestAnswer<T> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<T> BestAnswer<T> {
+    /// Keeps the highest ranked, and the first of equals. The attempt has to return the error,
+    /// which takes the pool to the next endpoint without a failure for this one.
+    #[must_use]
+    pub fn set_aside(&self, endpoint: &EndpointLabel, rank: u64, answer: T) -> NetError {
+        let mut best = self.0.lock();
+        if best.as_ref().is_none_or(|(known, _)| *known < rank) {
+            *best = Some((rank, answer));
+        }
+        NetError::endpoint(endpoint, FailureKind::Protocol, SetAside)
+    }
+
+    pub fn settle(self, answered: Result<T, NetError>) -> Result<T, NetError> {
+        answered.or_else(|error| self.0.into_inner().map(|(_, answer)| answer).ok_or(error))
+    }
 }
 
 /// Declaration order is preference order.
@@ -300,10 +333,10 @@ impl<C: Send + Sync + 'static> Pool<C> {
                 }
                 let permit = match self.runtime.pacer().try_acquire(endpoint.url()) {
                     Ok(permit) => permit,
-                    Err(wait) => {
+                    Err(Refusal { wait, is_short_of_tokens }) => {
                         ready_in = Some(ready_in.map_or(wait, |current| current.min(wait)));
-                        is_pin_short_of_tokens |= endpoint.origin() == EndpointOrigin::Pinned
-                            && self.runtime.pacer().is_short_of_tokens(endpoint.url());
+                        is_pin_short_of_tokens |=
+                            is_short_of_tokens && endpoint.origin() == EndpointOrigin::Pinned;
                         paced.push_back(endpoint);
                         continue;
                     }
@@ -320,8 +353,10 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     Err(Failed::Rotate(error)) => (Outcome::Rotate, error),
                     Err(Failed::Dial(error)) => (classify(&error), error),
                     Err(Failed::Request(error)) => {
-                        has_sent |= !is_unsent(&error);
-                        (classify(&error), error)
+                        has_sent |= !error.is_unsent();
+                        let is_set_aside = error.source_of::<SetAside>().is_some();
+                        let outcome = if is_set_aside { Outcome::Skip } else { classify(&error) };
+                        (outcome, error)
                     }
                 };
                 match outcome {
@@ -541,18 +576,6 @@ impl<C: Send + Sync + 'static> Pool<C> {
     }
 }
 
-/// The endpoint was never reached, or turned the request away before reading it.
-const fn is_unsent(error: &NetError) -> bool {
-    match error.kind() {
-        FailureKind::Connect | FailureKind::Tls | FailureKind::RateLimited => true,
-        FailureKind::Timeout
-        | FailureKind::Transport
-        | FailureKind::Protocol
-        | FailureKind::Server
-        | FailureKind::Client => false,
-    }
-}
-
 fn reason(error: &NetError) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();
@@ -632,7 +655,7 @@ mod tests {
             .expect_err("the only endpoint is cooling down");
 
         assert!(matches!(error, NetError::NoneReady { .. }), "{error}");
-        assert!(error.is_unreachable(), "{error}");
+        assert!(error.is_unsent(), "{error}");
         assert!(connector.connects.lock().is_empty(), "nothing was sent");
         assert_eq!(
             runtime.health().entry(ChainId::Ethereum, URL).health.failures,

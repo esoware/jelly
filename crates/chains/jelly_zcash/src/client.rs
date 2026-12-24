@@ -123,7 +123,7 @@ pub(crate) struct History {
 }
 
 impl History {
-    pub(crate) fn is_same_snapshot(&self, other: &Self) -> bool {
+    fn is_same_snapshot(&self, other: &Self) -> bool {
         self.snapshot == other.snapshot
     }
 
@@ -131,6 +131,10 @@ impl History {
         self.is_same_snapshot(newest)
             && self.total_pages == newest.total_pages
             && self.txids.starts_with(&newest.txids)
+    }
+
+    pub(crate) const fn is_one_page(&self) -> bool {
+        self.total_pages <= 1
     }
 
     pub(crate) fn next_page(&self) -> Option<u32> {

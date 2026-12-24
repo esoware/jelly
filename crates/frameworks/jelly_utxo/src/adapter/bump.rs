@@ -7,6 +7,7 @@ use jelly_core::{ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxId, Uns
 
 use crate::adapter::UtxoAdapter;
 use crate::adapter::child_paying::ChildPaying;
+use crate::adapter::holdings::Holdings;
 use crate::adapter::market::FeeContext;
 use crate::adapter::replacing::Replacing;
 use crate::adapter::{quote, send};
@@ -89,13 +90,12 @@ impl UtxoAdapter {
             }
             Bumping::Child(ref child) => (child.min_rate(), child.sources()),
         };
-        let holdings = self.holdings(sources).await?;
+        let Holdings { free: mut coins, unsettled, tip, .. } = self.holdings(sources).await?;
         let mut rivals = BTreeSet::new();
-        let mut coins = holdings.free.clone();
         let evicted = match bumping {
             Bumping::Replace(ref replacing) => {
                 let evicted = replacing.evicted();
-                rivals = holdings.conflicts(&replacing.pending().spends);
+                rivals = unsettled.conflicts(&replacing.pending().spends);
                 rivals.retain(|txid| !evicted.contains(txid));
                 evicted.len() - 1 + self.claims.built_on(&evicted)
             }
@@ -103,14 +103,14 @@ impl UtxoAdapter {
                 // No pass has listed what a send just made pays back.
                 let change = child.change();
                 if !self.state.read().is_listed(&change.outpoint().txid)
-                    && holdings.unsettled.spenders(change.outpoint()).next().is_none()
+                    && unsettled.spenders(change.outpoint()).next().is_none()
                 {
                     coins.extend(self.claims.spendable(from_ref(change)));
                 }
                 0
             }
         };
-        let tip_height = send::tip_height(&self.client, holdings.tip).await?;
+        let tip_height = send::tip_height(&self.client, tip).await?;
         Ok(ResolvedBump { bumping, coins, fee_context, tip_height, floor, evicted, rivals })
     }
 

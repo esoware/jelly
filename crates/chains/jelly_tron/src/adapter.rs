@@ -152,14 +152,7 @@ impl ChainAdapter for TronAdapter {
             clock: self.clock.as_ref(),
         };
         let running = sync::run(&inputs, &watched, &mut gates, deadline, events);
-        let Ok(progress) = timeout(cutoff, running).await else {
-            return Err(ChainError::endpoints_down(
-                CHAIN,
-                "a sync pass inside its deadline",
-                Vec::new(),
-            ));
-        };
-        Ok(progress?)
+        Ok(timeout(cutoff, running).await.map_err(|_| TronError::OutOfTime)??)
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
@@ -200,9 +193,6 @@ impl ChainAdapter for TronAdapter {
     }
 
     /// An ambiguous failure keeps tracking, since the transaction may have reached the network.
-    ///
-    /// The engine takes any error but [`ChainError::Unresolved`] to mean no node can have the
-    /// transaction, from this attempt or an earlier one.
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let chain = tx.chain();
         if chain != CHAIN {

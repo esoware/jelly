@@ -110,16 +110,13 @@ impl Answered {
 
     /// Why another endpoint should be asked.
     fn shortfall(&self, wanted: Wanted) -> Option<NetError> {
-        if serde_json::from_str::<IgnoredAny>(&self.body).is_err() {
-            return Some(NetError::protocol(&self.endpoint, "the answer is not JSON"));
-        }
-        if self.is_busy() {
-            return Some(self.turned_away());
-        }
-        let message = if self.fault().is_some() {
-            "the request was refused"
-        } else {
-            match wanted {
+        let message = match self.fault() {
+            Some(detail) if detail.contains(BUSY_FAULT) => return Some(self.turned_away()),
+            Some(_) => "the request was refused",
+            None if serde_json::from_str::<IgnoredAny>(&self.body).is_err() => {
+                return Some(NetError::protocol(&self.endpoint, "the answer is not JSON"));
+            }
+            None => match wanted {
                 Wanted::HeadSince { timestamp_millis } => {
                     let block: NowBlock = serde_json::from_str(&self.body).ok()?;
                     if block.timestamp_millis() >= timestamp_millis {
@@ -129,7 +126,7 @@ impl Answered {
                 }
                 Wanted::Transaction if self.is_empty() => "there is no such transaction",
                 Wanted::Anything | Wanted::Transaction => return None,
-            }
+            },
         };
         let endpoint = self.endpoint.clone();
         Some(NetError::Rpc { endpoint, code: 200, message: message.to_owned() })

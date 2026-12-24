@@ -45,6 +45,12 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         self.validate_address(value).map(Address::into_value)
     }
 
+    /// The address a contact keeps. Override to refuse a request whose payment needs more than
+    /// that.
+    fn contact_address(&self, value: &str) -> Result<Address, AddressError> {
+        self.validate_address(value)
+    }
+
     /// The one spelling of a token's contract. Called only where the spec has tokens. Override
     /// where a contract is spelled unlike a payee, or to refuse one that is the native coin.
     fn token_contract(&self, value: &str) -> Result<String, AddressError> {

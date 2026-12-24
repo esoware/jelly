@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
 use bitcoin::{OutPoint, Transaction, TxOut};
+use jelly_core::Amount;
+
+use crate::utxo::{sum, value_of};
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct PrevoutMap {
@@ -23,5 +26,15 @@ impl PrevoutMap {
 
     pub(crate) fn get(&self, outpoint: OutPoint) -> Option<&TxOut> {
         self.known.get(&outpoint)
+    }
+
+    /// `None` for a coinbase, or while the funding of an input is unknown.
+    pub(crate) fn fee_of(&self, tx: &Transaction) -> Option<Amount> {
+        let spent: Vec<Amount> = tx
+            .input
+            .iter()
+            .map(|txin| self.get(txin.previous_output).map(value_of))
+            .collect::<Option<_>>()?;
+        sum(spent).checked_sub(sum(tx.output.iter().map(value_of)))
     }
 }
