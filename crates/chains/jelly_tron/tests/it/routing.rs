@@ -6,29 +6,37 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, EndpointHealth, EndpointOverride,
-    FailureKind, SecretText, Transport,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances},
+    FailureKind, SecretText, Transport, WalletEvent,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_net::{
     Connect, Endpoint, EndpointRegistry, HttpClient, HttpEndpoint, Identity, IdentityCheck as _,
     NetError, NetRuntime, PacerPolicy,
     test_util::{LoopbackHttp, ServedRequest},
 };
-use jelly_tron::{PooledNode, TronAdapter, TronIdentity, test_util::OWNER};
+use jelly_tron::{
+    PooledNode, TronAdapter, TronIdentity,
+    test_util::{OWNER, OWNER_KEY, RECIPIENT, USDT, account_resource},
+};
 use tokio::time::timeout;
 
-use crate::common::{TRX, fixture, watched};
+use crate::common::{HISTORY_SWEEP, TRX, fixture, key_material, request, watched};
 
 const TRONGRID: &str = "https://api.trongrid.io";
 const TOKENPOCKET: &str = "https://trx.mytokenpocket.vip";
+const PUBLICNODE: &str = "https://tron-rpc.publicnode.com";
 const KEY: &str = "trongrid-secret";
 const KEY_HEADER: &str = "TRON-PRO-API-KEY";
 const IDENTITY_PATH: &str = "/wallet/getblockbynum";
 const MAINNET_BLOCK_ZERO: &str =
     r#"{"blockID":"00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc"}"#;
 
+type Served = fn(url: &str, path: &str) -> Option<String>;
+
 #[derive(Debug)]
 struct Host {
+    url: String,
+    served: Served,
     can_serve_history: bool,
     is_down: bool,
 }
@@ -37,6 +45,9 @@ impl Host {
     fn reply(&self, path: &str) -> (&'static str, String) {
         if self.is_down {
             return ("500 Internal Server Error", String::from("{}"));
+        }
+        if let Some(body) = (self.served)(&self.url, path) {
+            return ("200 OK", body);
         }
         match path {
             IDENTITY_PATH => ("200 OK", MAINNET_BLOCK_ZERO.to_owned()),
@@ -107,6 +118,10 @@ struct Hosts {
 
 impl Hosts {
     async fn start(down: &[String]) -> Self {
+        Self::serving(down, |_, _| None).await
+    }
+
+    async fn serving(down: &[String], served: Served) -> Self {
         let clock = Arc::new(FakeClock::default());
         let runtime =
             NetRuntime::with_pacing(Arc::<FakeClock>::clone(&clock), PacerPolicy::UNTHROTTLED);
@@ -115,6 +130,8 @@ impl Hosts {
         let mut servers = BTreeMap::new();
         for entry in &registry.defaults(ChainId::Tron).expect("the shipped endpoints").endpoints {
             let host = Host {
+                url: entry.url.clone(),
+                served,
                 can_serve_history: entry.url == TRONGRID,
                 is_down: down.contains(&entry.url),
             };
@@ -160,13 +177,17 @@ impl Hosts {
     }
 
     async fn pass(&self, adapter: &TronAdapter) -> Vec<(i64, AssetId, Amount)> {
+        balances(&self.pass_events(adapter).await)
+    }
+
+    async fn pass_events(&self, adapter: &TronAdapter) -> Vec<WalletEvent> {
         let sink = FakeEventSink::new();
         let deadline = self.clock.deadline_in(Duration::from_secs(30));
         timeout(Duration::from_secs(60), adapter.sync(deadline, &sink))
             .await
             .expect("the pass ends inside a minute")
             .expect("the pass completes");
-        balances(&sink.drain())
+        sink.drain()
     }
 
     fn requests(&self, url: &str) -> Vec<ServedRequest> {
@@ -318,4 +339,111 @@ async fn with_trongrid_turned_off_no_host_is_asked_for_history() {
     let full_nodes = hosts.full_node_paths();
     assert!(!wallet_reads(&full_nodes).is_empty());
     assert_eq!(history_reads(&full_nodes), Vec::<String>::new());
+}
+
+/// On 2026-12-24 the first shipped full node answered `{}` for a transaction or receipt older than
+/// about 25 days, the second for one older than about 100, and `TronGrid` had them all.
+fn pruned(url: &str, path: &str) -> Option<String> {
+    let is_lookup = matches!(path, "/wallet/gettransactionbyid" | "/wallet/gettransactioninfobyid");
+    (is_lookup && url != TRONGRID).then(|| String::from("{}"))
+}
+
+async fn heights_reported(served: Served) -> Vec<Option<u64>> {
+    let hosts = Hosts::serving(&[], served).await;
+    let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
+    let mut heights = Vec::new();
+    for _ in 0..3u8 {
+        let reported = records(&hosts.pass_events(&adapter).await);
+        heights.extend(reported.iter().map(|record| record.height));
+        hosts.clock.advance(HISTORY_SWEEP);
+    }
+    heights
+}
+
+#[tokio::test]
+async fn bug_a_token_transfer_older_than_the_full_nodes_keep_is_recorded_in_its_block() {
+    let heights = heights_reported(|url, path| {
+        pruned(url, path).or_else(|| match path {
+            "/wallet/gettransactioninfobyid" => {
+                Some(String::from(r#"{"id":"ab","blockNumber":80000000,"receipt":{}}"#))
+            }
+            history if history.ends_with("/transactions/trc20") => Some(format!(
+                r#"{{"data":[{{"transaction_id":"ab","token_info":{{"address":"{USDT}"}},
+                    "block_timestamp":1770671000000,"from":"{RECIPIENT}","to":"{OWNER}",
+                    "type":"Transfer","value":"5000000"}}]}}"#
+            )),
+            _ => None,
+        })
+    })
+    .await;
+    assert!(
+        heights.contains(&Some(80_000_000)),
+        "a payment settled months ago is not left without a block, which reads as pending: \
+         {heights:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_an_internal_transfer_older_than_the_full_nodes_keep_is_recorded_in_its_block() {
+    let heights = heights_reported(|url, path| {
+        let paid = format!(
+            r#""data":{{"note":"call","call_value":{{"_":5000000}}}},
+                "from_address":"{USDT}","to_address":"{OWNER}""#
+        );
+        let parent = format!(
+            r#"{{"txID":"ab","blockNumber":80000000,"block_timestamp":1770671000000,
+                "ret":[{{"contractRet":"SUCCESS"}}],"internal_transactions":[{{{paid}}}],
+                "raw_data":{{"contract":[{{"type":"TriggerSmartContract","parameter":{{"value":{{
+                  "owner_address":"{RECIPIENT}","contract_address":"{USDT}"}}}}}}]}}}}"#
+        );
+        pruned(url, path).or_else(|| match path {
+            "/wallet/gettransactionbyid" => Some(parent),
+            history if history.ends_with("/internal-transactions") => Some(format!(
+                r#"{{"data":[{{"tx_id":"ab","block_timestamp":1770671000000,{paid}}}]}}"#
+            )),
+            history if history == format!("/v1/accounts/{RECIPIENT}/transactions") => {
+                Some(format!(r#"{{"data":[{parent}]}}"#))
+            }
+            _ => None,
+        })
+    })
+    .await;
+    assert!(
+        heights.contains(&Some(80_000_000)),
+        "a payout from months ago is reported, not looked up forever on a node that dropped it: \
+         {heights:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_send_a_busy_node_turned_away_is_offered_to_another_endpoint() {
+    let hosts = Hosts::serving(&[], |url, path| match path {
+        "/wallet/getchainparameters" => Some(fixture!("chain_parameters").to_owned()),
+        "/wallet/getaccountresource" => Some(account_resource(0, 0, 0)),
+        "/wallet/gettransactioninfobyid" | "/wallet/gettransactionbyid" => Some(String::from("{}")),
+        "/wallet/broadcasthex" if url == PUBLICNODE => {
+            Some(String::from(r#"{"result":false,"code":"SERVER_BUSY"}"#))
+        }
+        "/wallet/broadcasthex" => Some(String::from(r#"{"result":true}"#)),
+        _ => None,
+    })
+    .await;
+    let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
+    let unsigned = adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+    let _ = adapter.broadcast(&signed).await;
+    for _ in 0..5u8 {
+        hosts.clock.advance(Duration::from_secs(12));
+        hosts.pass(&adapter).await;
+    }
+
+    let offered = |url: &str| {
+        hosts.paths(url).iter().filter(|path| path.as_str() == "/wallet/broadcasthex").count()
+    };
+    assert!(
+        offered(TOKENPOCKET) + offered(TRONGRID) > 0,
+        "a send one node is too busy to take reaches another within a minute, but all {} attempts \
+         went to the busy one",
+        offered(PUBLICNODE)
+    );
 }

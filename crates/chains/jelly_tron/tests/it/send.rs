@@ -312,3 +312,36 @@ async fn a_contract_call_whose_measurement_reverts_is_refused_with_the_nodes_rea
         .expect_err("the measurement reverted");
     assert!(error.to_string().contains("REVERT opcode executed"), "{error}");
 }
+
+#[tokio::test]
+async fn bug_a_send_its_key_can_no_longer_authorize_is_refused_before_anything_is_signed() {
+    // java-tron's `TransactionCapsule.validateSignature` refuses signatures whose weights add up
+    // to less than the owner permission's threshold.
+    let shared = format!(
+        r#"{{"address":"{OWNER}","balance":100000000,"create_time":1542274980000,
+            "owner_permission":{{"permission_name":"owner","threshold":2,"keys":[
+              {{"address":"{OWNER}","weight":1}},{{"address":"{RECIPIENT}","weight":1}}]}}}}"#
+    );
+    let fake = funded(100_000_000)
+        .always(Route::Account, account(RECIPIENT, 5_000_000))
+        .on_matching(Route::Account, OWNER, Answer::body(&shared));
+    let harness = ready(&fake).await;
+    let built = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await;
+    assert!(
+        built.is_err(),
+        "the network refuses a transfer only this key signs, so none is built: {built:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_node_hours_behind_is_refused_instead_of_dating_a_send_in_the_past() {
+    let harness = ready(&funded(100_000_000)).await;
+    let head_millis = 1_786_585_806_000;
+    harness.clock.set_unix_millis(head_millis + 6 * 3_600_000);
+    let built = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await;
+    assert!(
+        built.is_err(),
+        "a ten-minute window counted from a six-hour-old head is over before it is signed: \
+         {built:?}"
+    );
+}

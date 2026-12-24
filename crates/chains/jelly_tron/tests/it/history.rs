@@ -431,3 +431,106 @@ async fn rows_the_engine_dropped_with_their_cursor_are_reported_again() {
         "the stored cursor no longer vouches for the row"
     );
 }
+
+fn txid_of(n: i64) -> String {
+    format!("{n:02x}").repeat(32)
+}
+
+fn received(n: i64) -> String {
+    transfer_row(&txid_of(n), 1_786_575_000_000 + n * 100_000, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5)
+}
+
+async fn reported_by_four_sweeps(harness: &Harness) -> Vec<String> {
+    let sink = FakeEventSink::new();
+    for _ in 0..4u8 {
+        harness.clock.advance(HISTORY_SWEEP);
+        pass(harness, &sink).await;
+    }
+    txids(&records(&sink.drain())).into_iter().map(ToOwned::to_owned).collect()
+}
+
+#[tokio::test]
+async fn bug_a_history_that_was_empty_at_first_is_read_past_the_forward_budget_later() {
+    let [older, newer, newest] = [1, 2, 3].map(received);
+    let fake = quiet_history(&balances_only(TRX_OWNER));
+    let config = TronConfig { forward_pages: 1, ..TronConfig::default() };
+    let harness = watching_owner(&fake, config).await;
+    pass(&harness, &FakeEventSink::new()).await;
+
+    fake.always(
+        Route::NativeHistory,
+        history_page(&[newest.as_str(), newer.as_str()], Some("FpOlder")),
+    )
+    .on_matching(
+        Route::NativeHistory,
+        "fingerprint=FpOlder",
+        history_page(&[older.as_str()], None),
+    );
+    let reported = reported_by_four_sweeps(&harness).await;
+    assert!(
+        reported.contains(&txid_of(1)),
+        "the payment below the newest page is reported by a later pass: {reported:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_walk_finished_hours_later_still_rereads_the_lag_it_began_under() {
+    let [oldest, older, newer, late, newest] = [1, 2, 102, 103, 105].map(received);
+    let fake = quiet_history(&balances_only(TRX_OWNER))
+        .always(Route::NativeHistory, history_page(&[oldest.as_str()], None));
+    let config = TronConfig { forward_pages: 1, ..TronConfig::default() };
+    let harness = watching_owner(&fake, config).await;
+    pass(&harness, &FakeEventSink::new()).await;
+
+    fake.always(
+        Route::NativeHistory,
+        history_page(&[newest.as_str(), newer.as_str()], Some("FpOlder")),
+    );
+    harness.clock.advance(HISTORY_SWEEP);
+    pass(&harness, &FakeEventSink::new()).await;
+
+    fake.always(
+        Route::NativeHistory,
+        history_page(&[&newest, &late, &newer, &older, &oldest].map(String::as_str), None),
+    )
+    .on_matching(
+        Route::NativeHistory,
+        "fingerprint=FpOlder",
+        history_page(&[older.as_str(), oldest.as_str()], None),
+    )
+    .always(Route::NowBlock, head_after(7_200));
+    let reported = reported_by_four_sweeps(&harness).await;
+    assert!(
+        reported.contains(&txid_of(103)),
+        "a payment listed only after the walk read past it is reported, though the walk ends two \
+         hours later: {reported:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_an_empty_page_above_a_known_frontier_does_not_end_an_unfinished_backfill() {
+    let [oldest, older, newest] = [1, 2, 3].map(received);
+    let newest_page = history_page(&[newest.as_str()], Some("FpOlder"));
+    let fake = quiet_history(&balances_only(TRX_OWNER));
+    fake.always(Route::NativeHistory, newest_page.clone())
+        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
+        .on(Route::NativeHistory, newest_page)
+        .on_matching(
+            Route::NativeHistory,
+            "fingerprint=FpOlder",
+            history_page(&[older.as_str()], Some("FpOldest")),
+        )
+        .on_matching(
+            Route::NativeHistory,
+            "fingerprint=FpOldest",
+            history_page(&[oldest.as_str()], None),
+        );
+    let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
+    let harness = watching_owner(&fake, config).await;
+    let reported = reported_by_four_sweeps(&harness).await;
+    assert!(
+        reported.contains(&txid_of(1)),
+        "one empty answer for an address with recorded history does not write off its older rows: \
+         {reported:?}"
+    );
+}

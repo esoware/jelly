@@ -1,11 +1,22 @@
-use jelly_core::{ChainAdapter as _, ChainError, ChainId, RetryPolicy, SignedTx, TxId};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use jelly_core::{
+    ChainAdapter as _, ChainError, ChainId, Clock as _, RetryPolicy, SignedTx, TxId,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
+};
 use jelly_tron::{
-    Route,
+    Answered, Request, Route, TronAdapter, TronError, TronNode,
     test_util::{OWNER, OWNER_KEY, RECIPIENT},
 };
 use serde_json::Value;
+use tokio::sync::Notify;
 
-use crate::common::{Answer, Harness, TRX, body_of, funded, key_material, ready, request};
+use crate::common::{
+    Answer, FakeNode, Harness, TRX, body_of, funded, key_material, ready, request, sender, watched,
+};
 
 async fn signed(harness: &Harness) -> SignedTx {
     let unsigned =
@@ -261,5 +272,99 @@ async fn a_discard_after_the_bytes_have_left_does_not_stop_the_follow_up() {
         harness.adapter.in_flight(),
         1,
         "a transaction that reached an endpoint is followed whatever the interface asks"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_second_identical_payment_is_never_taken_for_the_first() {
+    let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(r#"{"result":true}"#));
+    let harness = ready(&fake).await;
+    let first = signed(&harness).await;
+    harness.adapter.broadcast(&first).await.unwrap();
+
+    harness.clock.advance(Duration::from_secs(30));
+    let second = harness
+        .adapter
+        .build_tx(&request(TRX, RECIPIENT, 1_000_000))
+        .await
+        .and_then(|unsigned| harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]))
+        .map(|signed| signed.txid);
+    assert_ne!(
+        second.ok(),
+        Some(first.txid),
+        "a second payment built on the same head has an id of its own, since the network answers \
+         one under the first's id as a duplicate and never makes it"
+    );
+}
+
+#[derive(Debug)]
+struct SlowRefusal {
+    inner: Arc<FakeNode>,
+    is_armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl TronNode for SlowRefusal {
+    async fn call(&self, request: &Request) -> Result<Answered, TronError> {
+        self.inner.call(request).await
+    }
+
+    async fn broadcast(
+        &self,
+        preferred: &Request,
+        fallback: &Request,
+    ) -> Result<Answered, TronError> {
+        if self.is_armed.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+            let refusal = String::from(r#"{"result":false,"code":"TAPOS_ERROR"}"#);
+            return Ok(Answered::new(endpoint(), preferred.route(), refusal));
+        }
+        self.inner.broadcast(preferred, fallback).await
+    }
+}
+
+#[tokio::test]
+async fn bug_a_refused_first_attempt_never_drops_a_send_an_overlapping_pass_forwarded() {
+    let fake = sender()
+        .on(Route::TransactionInfoById, Answer::body("{}"))
+        .on(Route::TransactionById, Answer::body("{}"));
+    let held = Arc::new(SlowRefusal {
+        inner: Arc::clone(&fake),
+        is_armed: AtomicBool::new(true),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let clock = Arc::new(FakeClock::default());
+    let adapter = TronAdapter::new(
+        Arc::<SlowRefusal>::clone(&held),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    adapter.set_watch_set(&[watched(1, OWNER)]).await.unwrap();
+    let unsigned = adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
+
+    let events = FakeEventSink::new();
+    let deadline = clock.deadline_in(Duration::from_secs(30));
+    let overlapping = async {
+        held.entered.notified().await;
+        let progress = adapter.sync(deadline, &events).await;
+        held.release.notify_one();
+        progress
+    };
+    let (sent, progress) = tokio::join!(adapter.broadcast(&signed), overlapping);
+    progress.unwrap();
+
+    let forwarded = fake.count(Route::BroadcastHex);
+    let is_reported_unsent = matches!(sent, Err(ChainError::Rejected(_)));
+    assert!(
+        forwarded == 0 || (adapter.in_flight() == 1 && !is_reported_unsent),
+        "bytes a resend forwarded stay followed and are not reported as never sent; {forwarded} \
+         resend was accepted, the broadcast answered {sent:?}, and {} sends are still followed",
+        adapter.in_flight()
     );
 }
