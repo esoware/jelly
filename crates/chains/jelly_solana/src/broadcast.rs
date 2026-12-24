@@ -118,8 +118,14 @@ impl BroadcastRefusal {
     }
 }
 
+/// From the text `TransactionError::AlreadyProcessed` displays as, which Agave puts in the message.
+const ALREADY_PROCESSED: &str = "already been processed";
+
 fn classify_preflight(message: &str, preflight: Option<&Preflight>) -> Rejection {
-    let refusal = refusal_of(preflight.and_then(|data| data.err.as_ref()));
+    let refusal = match preflight.and_then(|data| data.err.as_ref()) {
+        None if message.contains(ALREADY_PROCESSED) => BroadcastRefusal::AlreadyProcessed,
+        failure => refusal_of(failure),
+    };
     let logs = preflight.map_or(&[][..], |data| data.logs.as_slice());
     refusal.into_rejection(&detail_line(message, logs))
 }

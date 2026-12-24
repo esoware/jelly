@@ -1,8 +1,8 @@
 //! Scans and sends persist as separate blobs, so a scan write can't overwrite a concurrent
 //! send. Only send writes take the async mutex, since scan writes are already single-flight.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -137,6 +137,8 @@ pub(crate) struct States {
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
     archive_paused_until: Mutex<Option<Deadline>>,
+    /// Signatures an endpoint may have, kept once their sends are settled.
+    handed_out: Mutex<BTreeSet<String>>,
 }
 
 impl States {
@@ -148,6 +150,7 @@ impl States {
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
             archive_paused_until: Mutex::new(None),
+            handed_out: Mutex::default(),
         }
     }
 
@@ -212,6 +215,8 @@ impl States {
                 if let Some(pending) = row.payload.with_bytes(SendsWire::decode).filter(|entries| {
                     entries.iter().all(|entry| entry.address_id == address_id && entry.is_sent)
                 }) {
+                    let signatures = pending.iter().map(|entry| entry.signature.clone());
+                    self.handed_out.lock().extend(signatures);
                     state.pending = pending;
                 } else {
                     self.is_blocked.store(true, Ordering::Release);
@@ -339,6 +344,7 @@ impl States {
             .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes))
             .await
             .map_err(SolanaError::Cursor)?;
+        self.handed_out.lock().insert(signature.to_owned());
         if let Some(state) = self.addresses.lock().get_mut(&address_id) {
             for held in &mut state.pending {
                 if held.signature == signature {
@@ -385,6 +391,41 @@ impl States {
         }
         state.is_sends_dirty = true;
         Some(address_id)
+    }
+
+    /// False when the refusal doesn't prove that the bytes never left. A send whose removal can't
+    /// be written stays followed, because the stored one would be resent after a restart.
+    pub(crate) async fn drop_refused(
+        &self,
+        attempt: &FirstAttempt<'_>,
+    ) -> Result<bool, SolanaError> {
+        let refused = self
+            .addresses
+            .lock()
+            .values()
+            .flat_map(|state| &state.pending)
+            .find(|held| held.signature == attempt.signature)
+            .cloned();
+        let Some(address_id) = self.forget_refused(attempt) else { return Ok(false) };
+        if let Err(error) = self.persist_sends(address_id).await {
+            if let Some(refused) = refused {
+                self.track(refused);
+            }
+            return Err(error);
+        }
+        self.handed_out.lock().remove(&attempt.signature);
+        Ok(true)
+    }
+
+    /// Whether another attempt may have handed the same bytes to an endpoint.
+    pub(crate) fn may_have_left(&self, attempt: &FirstAttempt<'_>) -> bool {
+        if attempt.address_id.is_none() && self.is_blocked.load(Ordering::Acquire) {
+            return true;
+        }
+        let is_overlapped = self.addresses.lock().values().any(|state| {
+            state.first_attempts.get(&attempt.signature).is_some_and(|held| held.is_overlapped)
+        });
+        is_overlapped || self.handed_out.lock().contains(&attempt.signature)
     }
 
     pub(crate) fn forget(&self, signature: &str) -> Option<i64> {

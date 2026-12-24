@@ -134,6 +134,15 @@ pub(crate) struct SignatureRow {
     pub(crate) slot: u64,
 }
 
+/// A [`SignatureRow`] with its outcome.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ListedSend {
+    pub(crate) signature: String,
+    pub(crate) slot: u64,
+    #[serde(default)]
+    pub(crate) err: Option<TransactionFailure>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SignatureStatus {

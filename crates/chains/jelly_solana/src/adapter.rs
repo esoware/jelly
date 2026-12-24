@@ -263,8 +263,17 @@ impl ChainAdapter for SolanaAdapter {
         }
         let signature = tx.txid.value();
         let first_attempt = self.states.first_attempt(signature);
-        if self.states.mark_sent(signature).await?.is_none() {
-            return Err(SolanaError::Untracked.into());
+        let unsent = match self.states.mark_sent(signature).await {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(SolanaError::Untracked),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = unsent {
+            return Err(if self.states.may_have_left(&first_attempt) {
+                ChainError::unresolved(error)
+            } else {
+                error.into()
+            });
         }
         match broadcast::deliver(&self.client, tx.raw.as_bytes(), signature, Attempt::First).await {
             Ok(delivery) => {
@@ -277,11 +286,11 @@ impl ChainAdapter for SolanaAdapter {
                 Ok(tx.txid.clone())
             }
             Err(refused @ SolanaError::Rejected(_)) => {
-                let Some(address_id) = self.states.forget_refused(&first_attempt) else {
-                    return Err(ChainError::unresolved(refused));
-                };
-                self.states.persist_sends(address_id).await?;
-                Err(refused.into())
+                match self.states.drop_refused(&first_attempt).await {
+                    Ok(true) => Err(refused.into()),
+                    Ok(false) => Err(ChainError::unresolved(refused)),
+                    Err(error) => Err(ChainError::unresolved(error)),
+                }
             }
             Err(other) => Err(ChainError::unresolved(other)),
         }

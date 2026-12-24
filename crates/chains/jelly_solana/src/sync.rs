@@ -122,7 +122,14 @@ async fn follow_up(
         for (entry, reading) in sent.iter().zip(readings) {
             let status = reading.status.as_ref();
             let verdict = pending::verdict(status, reading.block_height, entry.expiry_height);
-            if let Some(address_id) = settle(inputs, entry, verdict, tip, events).await {
+            let verdict = if verdict == Verdict::Expired {
+                judge_expired(inputs, entry).await
+            } else {
+                Some(verdict)
+            };
+            if let Some(verdict) = verdict
+                && let Some(address_id) = settle(inputs, entry, verdict, tip, events).await
+            {
                 touched.push(address_id);
             }
             if let Some(status) = status.filter(|status| status.err.is_some()) {
@@ -142,6 +149,34 @@ async fn follow_up(
         inputs.states.persist_sends(address_id).await?;
     }
     Ok(())
+}
+
+/// `None` while no node can show whether the send landed. It stays followed, since a user told
+/// that a landed payment failed pays again.
+async fn judge_expired(inputs: &PassInputs<'_>, entry: &Tracked) -> Option<Verdict> {
+    match inputs.client.listing(entry, Source::Any).await {
+        Ok(listing) => {
+            if let Some(verdict) = listing.verdict(entry) {
+                return Some(verdict);
+            }
+        }
+        Err(error) => tracing::debug!(
+            target: TARGET,
+            signature = %entry.signature,
+            %error,
+            "no endpoint listed the payer's signatures for a send past its window"
+        ),
+    }
+    if !inputs.states.can_ask_archive(inputs.clock) {
+        return None;
+    }
+    inputs
+        .client
+        .listing(entry, Source::Archive)
+        .await
+        .inspect_err(|error| pause_archive(inputs, error))
+        .ok()?
+        .verdict(entry)
 }
 
 async fn settle(

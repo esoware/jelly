@@ -27,7 +27,7 @@ impl Default for SolanaConfig {
 }
 
 impl SolanaConfig {
-    const MAX_SIGNATURE_PAGE: u32 = 1_000;
+    pub(crate) const MAX_SIGNATURE_PAGE: u32 = 1_000;
 
     pub(crate) fn page_size(&self) -> u32 {
         self.signature_page_size.clamp(1, Self::MAX_SIGNATURE_PAGE)

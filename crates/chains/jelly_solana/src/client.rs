@@ -15,6 +15,7 @@ use crate::cursor::{PageRequest, SignaturePage};
 use crate::error::SolanaError;
 use crate::method::Method;
 use crate::node::{Answered, RpcCall, SolanaNode};
+use crate::pending::{Listing, Tracked};
 use crate::route::{Leg, Route};
 use crate::rpc::{
     AccountQuery, BlockhashInfo, Commitment, CommitmentQuery, Contextual, Encoding, PageQuery,
@@ -349,6 +350,42 @@ impl SolanaClient {
             });
         }
         Ok(pages)
+    }
+
+    /// What one node's rooted ledger says of a send, by the signatures it lists for the payer.
+    ///
+    /// `getSignatureStatuses` can't tell, because Agave answers `null` for a signature past its
+    /// ledger and for one its long-term storage failed to look up. Listing reports that failure.
+    pub(crate) async fn listing(
+        &self,
+        entry: &Tracked,
+        source: Source,
+    ) -> Result<Listing, SolanaError> {
+        let query = (CommitmentQuery { commitment: HISTORY_COMMITMENT },);
+        let mut calls = vec![
+            RpcCall::new(Method::GetSlot, &query),
+            RpcCall::new(Method::GetBlockHeight, &query),
+            signatures_call(&entry.payer, SolanaConfig::MAX_SIGNATURE_PAGE, None),
+        ];
+        let answered = match source {
+            Source::Any => {
+                calls.push(first_block_call());
+                self.node.batch_from_one(&calls).await?
+            }
+            Source::Archive => self.node.archive(&calls).await?,
+        };
+        answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
+        Ok(Listing {
+            tip: Tip {
+                slot: answered.decode_at(0, Method::GetSlot)?,
+                block_height: answered.decode_at(1, Method::GetBlockHeight)?,
+            },
+            rows: answered.decode_at(2, Method::GetSignaturesForAddress)?,
+            first_slot: match source {
+                Source::Any => answered.decode_at(3, Method::GetFirstAvailableBlock)?,
+                Source::Archive => Some(0),
+            },
+        })
     }
 
     /// Reads the block height first in the same batch, so each status comes with a height its
