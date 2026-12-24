@@ -107,8 +107,6 @@ pub enum UtxoError {
     },
     #[error("the server is at block {tip}, behind block {known}, which the wallet has seen")]
     StaleServer { tip: u32, known: u32 },
-    #[error("{endpoint}: the server won't serve the history of every address")]
-    HistoryRefused { endpoint: EndpointLabel },
     #[error("{message}")]
     RefusedAddress { message: &'static str },
     #[error("{} does not belong to {}", asset.key(), chain.display_name())]
@@ -187,9 +185,7 @@ impl UtxoError {
         match *self {
             Self::Electrum(ref inner) => inner.label(),
             Self::Net(ref inner) => inner.label(),
-            Self::Server { ref endpoint, .. } | Self::HistoryRefused { ref endpoint } => {
-                Some(endpoint)
-            }
+            Self::Server { ref endpoint, .. } => Some(endpoint),
             Self::InsufficientFunds { .. }
             | Self::Overflow { .. }
             | Self::AboveMaxMoney { .. }
@@ -239,10 +235,9 @@ impl UtxoError {
         match *self {
             Self::Electrum(ref inner) => inner.kind(),
             Self::Net(ref inner) => inner.kind(),
-            Self::Server { .. }
-            | Self::OriginalOverspends { .. }
-            | Self::StaleServer { .. }
-            | Self::HistoryRefused { .. } => FailureKind::Protocol,
+            Self::Server { .. } | Self::OriginalOverspends { .. } | Self::StaleServer { .. } => {
+                FailureKind::Protocol
+            }
             Self::InsufficientFunds { .. }
             | Self::Overflow { .. }
             | Self::AboveMaxMoney { .. }
@@ -293,7 +288,6 @@ impl UtxoError {
             | Self::Server { .. }
             | Self::OriginalOverspends { .. }
             | Self::StaleServer { .. } => Outcome::Rotate,
-            Self::HistoryRefused { .. } => Outcome::Skip,
             Self::InsufficientFunds { .. }
             | Self::Overflow { .. }
             | Self::AboveMaxMoney { .. }
@@ -362,7 +356,6 @@ impl UtxoError {
             | Self::Server { .. }
             | Self::OriginalOverspends { .. }
             | Self::StaleServer { .. }
-            | Self::HistoryRefused { .. }
             | Self::UnpricedDescendant { .. }) => ChainError::rpc(error),
             error @ (Self::NoBumpMethod { .. }
             | Self::ForeignAsset { .. }

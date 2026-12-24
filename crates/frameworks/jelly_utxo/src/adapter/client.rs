@@ -128,7 +128,8 @@ impl UtxoClient {
                 let mut partial = partial.lock();
                 partial.push(snapshot);
                 if partial.len() < MAX_REFUSALS {
-                    return Err(UtxoError::HistoryRefused { endpoint: client.label().clone() });
+                    let detail = "it won't serve the history of every address";
+                    return Err(UtxoError::Net(NetError::passed_over(client.label(), detail)));
                 }
                 Ok(fullest(&mut partial).expect("one was just added"))
             })

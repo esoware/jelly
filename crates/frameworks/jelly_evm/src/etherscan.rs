@@ -331,6 +331,7 @@ const fn classify(error: &NetError) -> Outcome {
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
         | NetError::Rpc { .. }
+        | NetError::PassedOver { .. }
         | NetError::WrongNetwork { .. }
         | NetError::NoEndpoints { .. }
         | NetError::NoneReady { .. }

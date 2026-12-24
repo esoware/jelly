@@ -172,6 +172,7 @@ impl SolanaError {
             | NetError::TooLarge { .. }
             | NetError::Status { .. }
             | NetError::RateLimited { .. }
+            | NetError::PassedOver { .. }
             | NetError::WrongNetwork { .. }
             | NetError::NoEndpoints { .. }
             | NetError::NoneReady { .. }
@@ -347,6 +348,7 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
         | NetError::TooLarge { .. }
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
+        | NetError::PassedOver { .. }
         | NetError::WrongNetwork { .. }
         | NetError::NoEndpoints { .. }
         | NetError::NoneReady { .. }

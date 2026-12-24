@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jelly_core::{
-    ChainId, Clock, Deadline, EndpointAttempt, EndpointLabel, FailureKind, Transport,
-    duration_millis,
+    ChainId, Clock, Deadline, EndpointAttempt, EndpointLabel, Transport, duration_millis,
 };
 use parking_lot::Mutex;
 use tokio::time::sleep;
@@ -32,10 +31,6 @@ pub enum Outcome {
     Fail,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("another endpoint may have a better answer")]
-struct SetAside;
-
 /// What a walk settles for once every endpoint has fallen short.
 #[derive(Debug)]
 pub struct BestAnswer<T>(Mutex<Option<(u64, T)>>);
@@ -48,14 +43,14 @@ impl<T> Default for BestAnswer<T> {
 
 impl<T> BestAnswer<T> {
     /// Keeps the highest ranked, and the first of equals. The attempt has to return the error,
-    /// which takes the pool to the next endpoint without a failure for this one.
+    /// which takes the pool to the next endpoint.
     #[must_use]
     pub fn set_aside(&self, endpoint: &EndpointLabel, rank: u64, answer: T) -> NetError {
         let mut best = self.0.lock();
         if best.as_ref().is_none_or(|(known, _)| *known < rank) {
             *best = Some((rank, answer));
         }
-        NetError::endpoint(endpoint, FailureKind::Protocol, SetAside)
+        NetError::passed_over(endpoint, "another endpoint may have a better answer")
     }
 
     pub fn settle(self, answered: Result<T, NetError>) -> Result<T, NetError> {
@@ -354,8 +349,8 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     Err(Failed::Dial(error)) => (classify(&error), error),
                     Err(Failed::Request(error)) => {
                         has_sent |= !error.is_unsent();
-                        let is_set_aside = error.source_of::<SetAside>().is_some();
-                        let outcome = if is_set_aside { Outcome::Skip } else { classify(&error) };
+                        let is_passed_over = matches!(error, NetError::PassedOver { .. });
+                        let outcome = if is_passed_over { Outcome::Skip } else { classify(&error) };
                         (outcome, error)
                     }
                 };

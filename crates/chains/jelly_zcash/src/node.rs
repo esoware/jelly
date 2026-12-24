@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_core::{EndpointLabel, FailureKind, Transport};
+use jelly_core::{EndpointLabel, Transport};
 use jelly_net::{
     BestAnswer, Endpoint, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, Standing,
 };
@@ -56,13 +56,12 @@ pub(crate) struct PooledNode {
     view: RwLock<View>,
 }
 
-/// Counts as turned away unread, so the pool offers a broadcast to the next endpoint.
-#[derive(Debug, thiserror::Error)]
-#[error("the endpoint does not have the chain this request needs")]
-struct Behind;
-
 fn behind(endpoint: &HttpEndpoint) -> NetError {
-    NetError::endpoint(endpoint.label(), FailureKind::RateLimited, Behind)
+    NetError::passed_over(endpoint.label(), "it does not have the chain this request needs")
+}
+
+const fn rotate(_error: &NetError) -> Outcome {
+    Outcome::Rotate
 }
 
 impl PooledNode {
@@ -95,7 +94,7 @@ impl PooledNode {
         let standing = |endpoint: &Endpoint| self.standing(endpoint);
         let answered = self
             .pool
-            .call_ranked(READ, classify, standing, async |endpoint: Arc<HttpEndpoint>| {
+            .call_ranked(READ, rotate, standing, async |endpoint: Arc<HttpEndpoint>| {
                 let document = read(&endpoint, Route::Status, REQUEST_TIMEOUT).await?;
                 let height = Status::read(&document).ok().map(|status| status.height);
                 let answer = (height, endpoint.label().clone(), document);
@@ -122,7 +121,7 @@ impl PooledNode {
         let standing = |endpoint: &Endpoint| self.standing(endpoint);
         let (label, value) = self
             .pool
-            .call_ranked(READ, classify, standing, async |endpoint: Arc<HttpEndpoint>| {
+            .call_ranked(READ, rotate, standing, async |endpoint: Arc<HttpEndpoint>| {
                 self.require_view(&endpoint).await?;
                 let value = read(&endpoint, route, REQUEST_TIMEOUT).await?;
                 // Blockbook names no hash for a block it doesn't have.
@@ -165,10 +164,6 @@ fn hash_of(answer: &Value) -> Option<&str> {
     answer.get("blockHash").and_then(Value::as_str)
 }
 
-fn classify(error: &NetError) -> Outcome {
-    if error.source_of::<Behind>().is_some() { Outcome::Skip } else { Outcome::Rotate }
-}
-
 pub(crate) async fn read(
     endpoint: &HttpEndpoint,
     route: Route<'_>,
@@ -209,7 +204,7 @@ impl ZcashNode for PooledNode {
         let _guard = self.gate.lock().await;
         let response = self
             .pool
-            .broadcast_once(BROADCAST, classify, async |endpoint: Arc<HttpEndpoint>| {
+            .broadcast_once(BROADCAST, rotate, async |endpoint: Arc<HttpEndpoint>| {
                 // An endpoint stuck on an old block would keep the payment from every other node.
                 self.require_view(&endpoint).await.map_err(|_| behind(&endpoint))?;
                 let request =
@@ -232,7 +227,7 @@ impl ZcashNode for PooledNode {
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        Amount, AssetId, ChainAdapter as _, Clock as _, SystemClock,
+        Amount, AssetId, ChainAdapter as _, Clock as _, FailureKind, SystemClock,
         test_util::{
             FakeEventSink, MemoryCursorStore, MemoryPinStore, TxRequestBuilder,
             WatchedAddressBuilder,
@@ -407,6 +402,10 @@ mod tests {
         node.get(Route::History { address: RECIPIENT, page: 1 }).await.unwrap_err();
         let refused = node.broadcast("00").await.unwrap_err();
         assert!(refused.is_unsent(), "{refused:?}");
+        let ZcashError::Net(NetError::AllFailed { attempts, .. }) = refused else {
+            panic!("unexpected {refused:?}")
+        };
+        assert!(attempts.iter().any(|attempt| attempt.kind == FailureKind::MissingData));
         let requests = behind.requests();
         assert!(!requests.is_empty());
         for request in requests {

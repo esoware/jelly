@@ -452,6 +452,7 @@ fn should_retry_singly(error: &SolanaError) -> bool {
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
         | NetError::Rpc { .. }
+        | NetError::PassedOver { .. }
         | NetError::WrongNetwork { .. }
         | NetError::NoEndpoints { .. }
         | NetError::NoneReady { .. }

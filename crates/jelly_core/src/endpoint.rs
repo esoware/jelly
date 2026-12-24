@@ -69,6 +69,7 @@ wire_enum! {
         Timeout => "timeout",
         Transport => "transport",
         Protocol => "protocol",
+        MissingData => "missing_data",
         RateLimited => "rate_limited",
         Server => "server",
         Client => "client",
@@ -79,7 +80,11 @@ impl FailureKind {
     pub const fn is_unreachable(self) -> bool {
         match self {
             Self::Connect | Self::Tls | Self::Timeout | Self::Transport => true,
-            Self::Protocol | Self::RateLimited | Self::Server | Self::Client => false,
+            Self::Protocol
+            | Self::MissingData
+            | Self::RateLimited
+            | Self::Server
+            | Self::Client => false,
         }
     }
 }

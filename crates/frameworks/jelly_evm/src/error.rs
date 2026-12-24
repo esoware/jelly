@@ -151,6 +151,7 @@ impl EvmError {
             | NetError::TooLarge { .. }
             | NetError::Status { .. }
             | NetError::RateLimited { .. }
+            | NetError::PassedOver { .. }
             | NetError::WrongNetwork { .. }
             | NetError::NoEndpoints { .. }
             | NetError::NoneReady { .. }
@@ -306,6 +307,7 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
         | NetError::TooLarge { .. }
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
+        | NetError::PassedOver { .. }
         | NetError::WrongNetwork { .. }
         | NetError::NoEndpoints { .. }
         | NetError::NoneReady { .. }
@@ -335,6 +337,7 @@ pub(crate) fn classify_logs(error: &NetError) -> Outcome {
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
         | NetError::Rpc { .. }
+        | NetError::PassedOver { .. }
         | NetError::WrongNetwork { .. }
         | NetError::NoEndpoints { .. }
         | NetError::NoneReady { .. }
@@ -362,6 +365,7 @@ pub(crate) fn classify_broadcast(error: &NetError) -> Outcome {
         | NetError::TooLarge { .. }
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
+        | NetError::PassedOver { .. }
         | NetError::WrongNetwork { .. }
         | NetError::NoEndpoints { .. }
         | NetError::NoneReady { .. }

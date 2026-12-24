@@ -60,7 +60,7 @@ impl ProbeReport {
                 FailureKind::Tls => ProbeFailure::Tls,
                 FailureKind::Timeout => ProbeFailure::TimedOut,
                 FailureKind::Transport => ProbeFailure::Dropped,
-                FailureKind::Protocol => ProbeFailure::BadAnswer,
+                FailureKind::Protocol | FailureKind::MissingData => ProbeFailure::BadAnswer,
                 FailureKind::RateLimited => ProbeFailure::RateLimited,
                 FailureKind::Server => ProbeFailure::HttpStatus,
                 FailureKind::Client => ProbeFailure::NotProbed,
@@ -68,9 +68,10 @@ impl ProbeReport {
             NetError::Timeout { .. } => ProbeFailure::TimedOut,
             NetError::Status { .. } => ProbeFailure::HttpStatus,
             NetError::RateLimited { .. } => ProbeFailure::RateLimited,
-            NetError::Protocol { .. } | NetError::TooLarge { .. } | NetError::Rpc { .. } => {
-                ProbeFailure::BadAnswer
-            }
+            NetError::Protocol { .. }
+            | NetError::TooLarge { .. }
+            | NetError::Rpc { .. }
+            | NetError::PassedOver { .. } => ProbeFailure::BadAnswer,
             NetError::NoEndpoints { .. }
             | NetError::NoneReady { .. }
             | NetError::AllFailed { .. }

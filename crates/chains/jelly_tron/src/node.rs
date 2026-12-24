@@ -48,13 +48,12 @@ fn wallet_standing(endpoint: &Endpoint) -> Standing {
     }
 }
 
-/// [`NetError::Rpc`] marks an endpoint that works and whose answer another may better.
-const fn classify(error: &NetError) -> Outcome {
-    if matches!(error, NetError::Rpc { .. }) { Outcome::Skip } else { Outcome::Rotate }
+const fn classify(_error: &NetError) -> Outcome {
+    Outcome::Rotate
 }
 
 const fn classify_indexer(error: &NetError) -> Outcome {
-    if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { classify(error) }
+    if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { Outcome::Rotate }
 }
 
 /// A call answers `{}` to `Wanted::Transaction` only when an endpoint that keeps every block
@@ -108,10 +107,11 @@ impl Answered {
         NetError::RateLimited { endpoint: self.endpoint.clone(), retry_after: None }
     }
 
-    /// Why another endpoint should be asked.
+    /// Why another endpoint should be asked. After [`NetError::PassedOver`], this answer is still
+    /// one to settle for.
     fn shortfall(&self, wanted: Wanted) -> Option<NetError> {
-        let message = match self.fault() {
-            Some(detail) if detail.contains(BUSY_FAULT) => return Some(self.turned_away()),
+        let detail = match self.fault() {
+            Some(fault) if fault.contains(BUSY_FAULT) => return Some(self.turned_away()),
             Some(_) => "the request was refused",
             None if serde_json::from_str::<IgnoredAny>(&self.body).is_err() => {
                 return Some(NetError::protocol(&self.endpoint, "the answer is not JSON"));
@@ -128,8 +128,7 @@ impl Answered {
                 Wanted::Anything | Wanted::Transaction => return None,
             },
         };
-        let endpoint = self.endpoint.clone();
-        Some(NetError::Rpc { endpoint, code: 200, message: message.to_owned() })
+        Some(NetError::passed_over(&self.endpoint, detail))
     }
 
     fn is_empty(&self) -> bool {
@@ -254,7 +253,7 @@ impl TronNode for PooledNode {
                 let is_empty = answer.is_empty();
                 // Any other node may have dropped the block.
                 let can_settle_for = !is_empty || is_trongrid(endpoint.label());
-                if !can_settle_for || !matches!(shortfall, NetError::Rpc { .. }) {
+                if !can_settle_for || !matches!(shortfall, NetError::PassedOver { .. }) {
                     return Err(shortfall);
                 }
                 Err(best.set_aside(endpoint.label(), u64::from(is_empty), answer))
@@ -300,12 +299,7 @@ impl TronNode for PooledNode {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
-
-    use jelly_core::{
-        ChainId, Clock, Transport,
-        test_util::{FakeClock, endpoint},
-    };
+    use jelly_core::{ChainId, Clock, Transport, test_util::FakeClock};
     use jelly_net::{Connect, Identity, NetRuntime};
 
     use super::*;
@@ -337,18 +331,6 @@ mod tests {
             .map(|url| Endpoint::parse(chain, Transport::TronHttp, url).expect("a canonical url"))
             .collect();
         Arc::new(runtime.pool(chain, Transport::TronHttp, Arc::new(NeverDials), endpoints))
-    }
-
-    #[test]
-    fn every_failure_the_pool_sees_rotates_to_another_endpoint() {
-        let failures = [
-            NetError::NoEndpoints { chain: ChainId::Tron },
-            NetError::Status { endpoint: endpoint(), status: 404 },
-            NetError::endpoint(&endpoint(), FailureKind::Connect, io::Error::other("refused")),
-        ];
-        for failure in &failures {
-            assert_eq!(classify(failure), Outcome::Rotate, "{failure:?}");
-        }
     }
 
     #[test]

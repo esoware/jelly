@@ -52,6 +52,7 @@ const ATTEMPT_FAILURES: Record<FailureKind, string> = {
     timeout: "timed out",
     transport: "dropped the connection",
     protocol: "returned an unreadable response",
+    missing_data: "did not have the requested data",
     rate_limited: "received too many requests",
     server: "reported a server error",
     client: "refused the request",

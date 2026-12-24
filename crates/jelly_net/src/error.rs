@@ -32,6 +32,10 @@ pub enum NetError {
     RateLimited { endpoint: EndpointLabel, retry_after: Option<RetryAfter> },
     #[error("{endpoint}: rpc error {code}: {message}")]
     Rpc { endpoint: EndpointLabel, code: i64, message: String },
+    /// The endpoint works, so the walk moves on without a failure for it. An attempt returns this
+    /// only before it submits anything.
+    #[error("{endpoint}: {detail}")]
+    PassedOver { endpoint: EndpointLabel, detail: &'static str },
     #[error("{endpoint}: serves {found}, not {expected}")]
     WrongNetwork { endpoint: EndpointLabel, expected: String, found: String },
     #[error("{}: no endpoint is configured", chain.display_name())]
@@ -81,6 +85,10 @@ impl NetError {
         Self::Protocol { endpoint: label.clone(), detail }
     }
 
+    pub fn passed_over(label: &EndpointLabel, detail: &'static str) -> Self {
+        Self::PassedOver { endpoint: label.clone(), detail }
+    }
+
     /// `status` is an HTTP status other than a success.
     pub(crate) fn refused(
         endpoint: EndpointLabel,
@@ -117,6 +125,7 @@ impl NetError {
                     FailureKind::Client
                 }
             }
+            Self::PassedOver { .. } => FailureKind::MissingData,
             Self::RateLimited { .. } | Self::NoneReady { .. } => FailureKind::RateLimited,
             Self::NoEndpoints { .. }
             | Self::AllFailed { .. }
@@ -134,11 +143,13 @@ impl NetError {
                 FailureKind::Timeout
                 | FailureKind::Transport
                 | FailureKind::Protocol
+                | FailureKind::MissingData
                 | FailureKind::Server
                 | FailureKind::Client => false,
             },
             Self::AllFailed { has_sent, .. } => !has_sent,
             Self::RateLimited { .. }
+            | Self::PassedOver { .. }
             | Self::WrongNetwork { .. }
             | Self::NoEndpoints { .. }
             | Self::NoneReady { .. } => true,
@@ -162,6 +173,7 @@ impl NetError {
             | Self::Status { endpoint, .. }
             | Self::RateLimited { endpoint, .. }
             | Self::Rpc { endpoint, .. }
+            | Self::PassedOver { endpoint, .. }
             | Self::WrongNetwork { endpoint, .. } => Some(endpoint),
             Self::NoEndpoints { .. }
             | Self::NoneReady { .. }
@@ -183,6 +195,7 @@ impl NetError {
             | Self::TooLarge { .. }
             | Self::Status { .. }
             | Self::Rpc { .. }
+            | Self::PassedOver { .. }
             | Self::WrongNetwork { .. }
             | Self::NoEndpoints { .. }
             | Self::NoneReady { .. }
@@ -204,6 +217,7 @@ impl NetError {
             | Self::Status { .. }
             | Self::RateLimited { .. }
             | Self::Rpc { .. }
+            | Self::PassedOver { .. }
             | Self::WrongNetwork { .. }
             | Self::NoEndpoints { .. }
             | Self::NoneReady { .. }
@@ -229,6 +243,7 @@ impl NetError {
             | Self::Status { .. }
             | Self::RateLimited { .. }
             | Self::Rpc { .. }
+            | Self::PassedOver { .. }
             | Self::WrongNetwork { .. }
             | Self::NoEndpoints { .. }
             | Self::NoneReady { .. }
@@ -272,6 +287,7 @@ impl From<NetError> for ChainError {
             | NetError::Status { .. }
             | NetError::RateLimited { .. }
             | NetError::Rpc { .. }
+            | NetError::PassedOver { .. }
             | NetError::WrongNetwork { .. }) => Self::rpc(other),
             // A URL in use already passed `resolve` and the defaults are compiled in, so
             // either failing is a bug. A bad proxy isn't a node's answer either.
