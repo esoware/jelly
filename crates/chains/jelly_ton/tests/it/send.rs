@@ -9,6 +9,7 @@ use jelly_ton::Method;
 use serde_json::{Value, json};
 use tonlib_core::cell::Cell;
 use tonlib_core::tlb_types::block::message::{CommonMsgInfo, Message};
+use tonlib_core::tlb_types::block::msg_address::MsgAddress;
 use tonlib_core::tlb_types::primitives::either::EitherRefLayout;
 use tonlib_core::tlb_types::tep::jetton::JettonTransferMessage;
 use tonlib_core::tlb_types::tlb::TLB as _;
@@ -475,4 +476,36 @@ async fn a_jetton_transfer_without_a_comment_warns_and_only_ton_tokens_are_sent(
         &adapter.build_tx(&jetton_request(TokenId::UsdtTrc20, 10)).await.unwrap_err(),
         "Choose an asset on TON.",
     );
+}
+
+#[tokio::test]
+async fn bug_a_send_to_the_zero_address_never_signs_a_message_without_a_recipient() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let mut request = request();
+    // The account TON users burn to, which MyTonWallet names `BURN_ADDRESS`.
+    request.to = String::from("UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJKZ");
+    let Ok(tx) = adapter.build_tx(&request).await else { return };
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    let (outgoing, _) = v5_message(signed.raw.as_bytes());
+    let CommonMsgInfo::Int(info) = outgoing.info else { panic!("expected an internal message") };
+    assert_eq!(
+        info.dest,
+        MsgAddress::Int(TonAddress::NULL.to_msg_address_int()),
+        "the signed message doesn't pay {}, which the preview names",
+        tx.preview.to
+    );
+}
+
+#[tokio::test]
+async fn bug_a_jetton_transfer_to_the_masterchain_is_refused_before_it_costs_gas() {
+    let node = Node::new();
+    deploy_usdt(&node, 1_000);
+    let adapter = node.adapter().await;
+    let mut request = jetton_request(TokenId::UsdtJetton, 10);
+    request.to = TonAddress::new(-1, [5; 32].into()).to_base64_url_flags(true, false);
+    // USDT's wallet starts a transfer with `check_same_workchain(to_owner_address)`, and TEP-74's
+    // reference wallet with `force_chain(to_owner_address)`. Both throw, and the transfer bounces.
+    let tx = adapter.build_tx(&request).await;
+    assert!(tx.is_err(), "a payment that can only bounce was built: {tx:?}");
 }

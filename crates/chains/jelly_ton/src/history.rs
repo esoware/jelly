@@ -579,7 +579,7 @@ impl Reader<'_> {
 mod tests {
     use std::slice::from_ref;
 
-    use jelly_core::TokenId;
+    use jelly_core::{CustomToken, TokenId};
     use tonlib_core::cell::Cell;
     use tonlib_core::tlb_types::block::msg_address::MsgAddress;
     use tonlib_core::tlb_types::primitives::either::{EitherRef, EitherRefLayout};
@@ -618,6 +618,14 @@ mod tests {
 
     fn fee(record: &TxRecord) -> u128 {
         record.fee.map(Amount::base_units).unwrap()
+    }
+
+    fn moved(records: &[TxRecord], asset: AssetId) -> Vec<(TxDirection, u128)> {
+        records
+            .iter()
+            .filter(|record| record.asset == asset)
+            .map(|record| (record.direction, record.amount.base_units()))
+            .collect()
     }
 
     fn one(records: Vec<TxRecord>) -> TxRecord {
@@ -941,5 +949,75 @@ mod tests {
             (excess.txid.as_str(), TxDirection::Incoming)
         );
         assert_eq!(receipt.amount.base_units(), 96_947_968);
+    }
+
+    #[test]
+    fn bug_a_jetton_send_a_relayer_delivers_reads_as_a_jetton_send() {
+        // A mainnet V5R1 wallet's gasless payment. The signed request arrives as an internal
+        // message, `internal_signed`, and sends 180 USDT and 0.003152 USDT.
+        let row: AccountTx =
+            serde_json::from_str(include_str!("../tests/fixtures/usdt_relayed.json")).unwrap();
+        let owner = address("0:E4632B5999E921B3962BE294EF5D67B2689FCD55C278159C94761F379BD5FC0A");
+        let wallets = usdt("0:B52D3F2201702A84D2B99428551CAE27B6F75D9C767D6C53DEE07C0EEB7AAC36");
+        let records = walk(&reader(&owner, &wallets), &mut Returns::default(), from_ref(&row));
+        assert_eq!(
+            moved(&records, USDT),
+            [(TxDirection::Outgoing, 180_003_152)],
+            "the USDT that left is in no record: {records:?}"
+        );
+    }
+
+    #[test]
+    fn bug_gram_forwarded_with_a_jetton_reads_as_a_receipt() {
+        // A mainnet V4R2 wallet's swap of Gram for USDT, whose notification brings 0.208135332
+        // Gram with it.
+        let row: AccountTx =
+            serde_json::from_str(include_str!("../tests/fixtures/usdt_with_gram.json")).unwrap();
+        let owner = address("0:21089811F82BCFFA7785C16B4228DA7F47CBB328A2241E1488516C4BD10BB1F9");
+        let wallets = usdt("0:49D53A2F81D11FC5D72B2A9D3BC467E025CC0CC8994FF3C6C55B4D2180290322");
+        let tx = row.read(&owner).unwrap();
+        let Reading { records, retractions } =
+            reader(&owner, &wallets).wallet_tx(&tx, &mut Returns::default()).unwrap();
+        assert_eq!(
+            moved(&records, NATIVE),
+            [(TxDirection::Incoming, 208_135_332)],
+            "the Gram that arrived is in no record: {records:?}"
+        );
+        assert!(retractions.is_empty(), "the receipt is taken back");
+    }
+
+    #[test]
+    fn bug_every_excess_of_a_jetton_send_lowers_its_fee_and_none_is_a_receipt() {
+        // A mainnet V5R1 wallet's swap of 0.25 USDT. Four contracts on its way each returned what
+        // they didn't spend, under the transfer's query id.
+        let owner = address("0:51C4988C6EAD3F34886D67BE0B7BA6B6E6977AD2C660A91F02F30AEA8E64C99C");
+        let wallets = usdt("0:8CB770CB3F4E5CCA4ACFEC4472202BCF5CAF0DA48955CBAD9C75C16F1A8DAC56");
+        let reader = reader(&owner, &wallets);
+        let mut returns = Returns::default();
+        let rows = rows(include_str!("../tests/fixtures/usdt_swap_excesses.json"));
+        let sent = one(walk(&reader, &mut returns, &rows));
+        assert_eq!((sent.asset, sent.amount.base_units()), (USDT, 250_000));
+        let receipts = moved(&reader.settle(&mut returns).unwrap(), NATIVE);
+        assert!(receipts.is_empty(), "excesses of the send pass for money received: {receipts:?}");
+        // 955983 + 365000000 attached + 263425 forwarding - (352477256 back - 4 * 51868).
+        assert_eq!(fee(&sent), 13_949_624);
+    }
+
+    #[test]
+    fn bug_burned_jettons_read_as_jettons_that_left() {
+        // A mainnet V4R2 wallet burns 15.410122693 tsTON, TEP-74's `burn#595f07bc`, to unstake.
+        let row: AccountTx =
+            serde_json::from_str(include_str!("../tests/fixtures/jetton_burn.json")).unwrap();
+        let owner = address("0:5FAA6E7B17FBF2A33C0897C1B3908775101B74467AFA4C42EF86419AA0D9A378");
+        let master = "EQC98_qAmNEptUtPc7W6xdHh_ZHrBUFpw5Ft_IzNU20QAJav";
+        let token = Token::Custom(CustomToken::new(CHAIN, master, 9).unwrap());
+        let wallet = address("0:666EADB51397629A9C1699F0C436EDEF3C9ECF0975042869A33AA3D2657BA229");
+        let wallets = [JettonWallet { token, address: wallet }];
+        let records = walk(&reader(&owner, &wallets), &mut Returns::default(), from_ref(&row));
+        assert_eq!(
+            moved(&records, AssetId::Token(token)),
+            [(TxDirection::Outgoing, 15_410_122_693)],
+            "the tsTON that left is in no record: {records:?}"
+        );
     }
 }
