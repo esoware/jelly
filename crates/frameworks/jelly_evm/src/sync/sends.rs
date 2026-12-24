@@ -1,17 +1,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy::primitives::{Address, B256};
-use jelly_core::{AssetId, TxConfirmation, TxId, TxRecord, WalletEvent, confirmations};
+use jelly_core::{
+    AssetId, TxConfirmation, TxId, TxRecord, TxRetraction, WalletEvent, confirmations,
+};
 
 use super::balances::Explained;
 use super::{PassInputs, TARGET, name_placeholder};
-use crate::client::Recheck;
+use crate::client::{Place, Recheck, Sighting};
 use crate::cursor::ScanCursor;
 use crate::error::EvmError;
 use crate::ledger::{InFlight, Observation, Tracked};
+use crate::params::EvmParams;
 use crate::rpc::{Execution, Landing, Receipt};
 use crate::watched::{Watched, address_of};
 use crate::{record, sent_set};
+
+/// Every node still finds a transaction this recent. Past it, silence may only mean that the
+/// node forgot, as 48 Club's does within ten days on BNB Smart Chain.
+const FOUND_FOR_SECS: u64 = 3_600;
+
+const fn found_for_blocks(params: &EvmParams) -> u64 {
+    FOUND_FOR_SECS * 1_000 / params.block_millis
+}
+
+/// The depth past which reth's full node keeps a transaction but not its receipt.
+const RECEIPT_BLOCKS: u32 = 10_064;
 
 fn spent_by(tracked: &Tracked, receipt: &Receipt) -> Explained {
     let Some(fee) = receipt.fee_wei() else { return Explained::Wholly };
@@ -85,6 +99,11 @@ pub(super) async fn poll_sends(
             };
             cursor.claim(entry.tracked.from, &mut record);
             inputs.events.emit(WalletEvent::TxDetected(record)).await;
+            if entry.receipt.as_ref().is_none_or(has_reverted)
+                && let Some(retraction) = income_retraction(watched, &entry.tracked, entry.txid)
+            {
+                inputs.events.emit(WalletEvent::TxRetracted(retraction)).await;
+            }
         }
         if let Some(receipt) = &entry.receipt {
             recovered_spends.push(Spend {
@@ -96,19 +115,31 @@ pub(super) async fn poll_sends(
     }
     let in_flight = inputs.ledger.lock().watching();
     let txids: Vec<B256> = in_flight.iter().map(|entry| entry.txid).collect();
-    let receipts = inputs.client.receipts(&txids).await?;
+    let mut receipts = inputs.client.receipts(&txids).await?;
     let recheck = recheck(inputs, &in_flight, &receipts, tip).await;
+    if let Some(found) = &recheck {
+        for (entry, receipt) in in_flight.iter().zip(&mut receipts) {
+            if let Some(Sighting { has_receipt: false, place: Place::Block(landing), .. }) =
+                found.sighting(entry.txid)
+                && confirmations(Some(landing.height), tip) > RECEIPT_BLOCKS
+            {
+                *receipt = Some(Receipt::unstated(entry.txid, landing));
+            }
+        }
+    }
 
     let Verdicts {
         spends,
         mut credits,
-        touched,
+        mut touched,
         records,
+        retractions,
         depths,
         landings,
         replaced,
         retired,
         resends,
+        unmined,
     } = judge(inputs, watched, &in_flight, &receipts, recheck.as_ref(), tip);
     for mut record in records {
         name_placeholder(cursors, watched, &mut record);
@@ -120,6 +151,9 @@ pub(super) async fn poll_sends(
         }
         inputs.events.emit(WalletEvent::TxDetected(record)).await;
     }
+    for retraction in retractions {
+        inputs.events.emit(WalletEvent::TxRetracted(retraction)).await;
+    }
     for depth in depths {
         inputs.events.emit(WalletEvent::TxConfirmed(depth)).await;
     }
@@ -128,6 +162,14 @@ pub(super) async fn poll_sends(
         let mut ledger = inputs.ledger.lock();
         for (txid, landing) in landings {
             ledger.land(txid, landing);
+        }
+        if let Some(found) = &recheck {
+            let step_blocks = found_for_blocks(inputs.params) / 4;
+            touched.extend(
+                unmined
+                    .into_iter()
+                    .filter_map(|txid| ledger.mark_unmined(txid, found.at_block, step_blocks)),
+            );
         }
         for (txid, receipt) in retired
             .into_iter()
@@ -194,7 +236,7 @@ async fn recheck(
 /// judges the send either way.
 async fn resend(inputs: &PassInputs<'_>, txids: &[B256]) {
     for txid in txids {
-        let raw = inputs.ledger.lock().entry(*txid).and_then(Tracked::sent_bytes).cloned();
+        let raw = inputs.ledger.lock().resend(*txid);
         let Some(raw) = raw else { continue };
         match inputs.client.send_raw(raw.as_ref()).await {
             Ok(_) => tracing::info!(
@@ -219,11 +261,42 @@ struct Verdicts {
     credits: Vec<Credit>,
     touched: BTreeSet<Address>,
     records: Vec<TxRecord>,
+    retractions: Vec<TxRetraction>,
     depths: Vec<TxConfirmation>,
     landings: Vec<(B256, Option<Landing>)>,
     replaced: BTreeSet<B256>,
     retired: Vec<(B256, Receipt)>,
     resends: Vec<B256>,
+    unmined: Vec<B256>,
+}
+
+fn has_reverted(receipt: &Receipt) -> bool {
+    receipt.execution() == Execution::Reverted
+}
+
+/// Takes back the row [`record::of_own_income`] made at the recipient, for a payment that never
+/// arrived.
+fn income_retraction(watched: &[Watched], tracked: &Tracked, txid: B256) -> Option<TxRetraction> {
+    if !matches!(tracked.asset, AssetId::Native(_)) || tracked.to == tracked.from {
+        return None;
+    }
+    let address_id = address_of(watched, tracked.to)?;
+    Some(TxRetraction { address_id, txid: TxId::new(tracked.asset.chain(), txid.to_string()) })
+}
+
+/// Whether a node that doesn't find `tracked` would, had it been mined.
+fn would_be_found(
+    tracked: &Tracked,
+    params: &EvmParams,
+    now_unix_secs: Option<i64>,
+    tip: u64,
+) -> bool {
+    let since_signed = now_unix_secs
+        .zip(tracked.signed_unix_secs)
+        .and_then(|(now, signed)| u64::try_from(now.checked_sub(signed)?).ok());
+    let since_unmined = tracked.unmined_height.and_then(|height| tip.checked_sub(height));
+    since_signed.is_some_and(|secs| secs <= FOUND_FOR_SECS)
+        || since_unmined.is_some_and(|blocks| blocks <= found_for_blocks(params))
 }
 
 fn judge(
@@ -247,13 +320,6 @@ fn judge(
             (confirmations(Some(height), tip) >= target).then_some((tracked.from, tracked.nonce))
         })
         .collect();
-    let is_taken = |tracked: &Tracked, txid: B256| {
-        landed_deep.contains(&(tracked.from, tracked.nonce))
-            || recheck.is_some_and(|found| {
-                found.nonce_of(tracked.from).is_some_and(|nonce| nonce > tracked.nonce)
-                    && found.sighting(txid).is_some_and(|sighting| !sighting.has_receipt)
-            })
-    };
     let mut verdicts = Verdicts::default();
     for (entry, receipt) in in_flight.iter().zip(receipts) {
         let Some(address_id) = address_of(watched, entry.from) else { continue };
@@ -280,6 +346,9 @@ fn judge(
                 });
                 verdicts.records.push(income);
             }
+            if should_report && has_reverted(receipt) {
+                verdicts.retractions.extend(income_retraction(watched, tracked, entry.txid));
+            }
             verdicts.depths.push(TxConfirmation {
                 txid: TxId::new(chain, entry.txid.to_string()),
                 confirmations: depth,
@@ -296,7 +365,16 @@ fn judge(
             });
             continue;
         }
-        if observed == Observation::Unlanded {
+        let sighting = recheck.and_then(|found| found.sighting(entry.txid));
+        let place = sighting.filter(|sighting| !sighting.has_receipt).map(|found| found.place);
+        let is_nonce_taken = recheck
+            .and_then(|found| found.nonce_of(tracked.from))
+            .is_some_and(|nonce| nonce > tracked.nonce);
+        let is_forgotten = is_nonce_taken
+            && place == Some(Place::Nowhere)
+            && !would_be_found(tracked, inputs.params, unix_secs, tip);
+        let is_still_mined = is_forgotten || matches!(place, Some(Place::Block(_)));
+        if observed == Observation::Unlanded && !is_still_mined {
             tracing::warn!(
                 target: TARGET,
                 txid = %entry.txid,
@@ -309,20 +387,24 @@ fn judge(
             verdicts.landings.push((entry.txid, None));
             verdicts.touched.insert(entry.from);
         }
-        if is_taken(tracked, entry.txid) {
+        let is_unmined = matches!(place, Some(Place::Mempool | Place::Nowhere)) && !is_forgotten;
+        if landed_deep.contains(&(tracked.from, tracked.nonce)) || (is_nonce_taken && is_unmined) {
             if verdicts.replaced.insert(entry.txid) {
                 verdicts.records.push(record::of_replaced(tracked, address_id, entry.txid));
+                verdicts.retractions.extend(income_retraction(watched, tracked, entry.txid));
             }
             verdicts.touched.insert(entry.from);
             continue;
         }
-        if recheck
-            .and_then(|found| found.sighting(entry.txid))
-            .is_some_and(|sighting| !sighting.is_known && !sighting.has_receipt)
-        {
-            verdicts.resends.push(entry.txid);
+        if !is_nonce_taken && recheck.is_some() {
+            verdicts.unmined.push(entry.txid);
+            if place == Some(Place::Nowhere) {
+                verdicts.resends.push(entry.txid);
+            }
         }
-        verdicts.spends.push(Spend { address_id, nonce: tracked.nonce, spent: None });
+        // The balance reflects whatever took the nonce, and no node may ever say what that was.
+        let spent = is_forgotten.then_some(Explained::Wholly);
+        verdicts.spends.push(Spend { address_id, nonce: tracked.nonce, spent });
     }
     verdicts
 }
@@ -339,8 +421,8 @@ mod tests {
     #[test]
     fn a_landing_accounts_for_its_fee_and_only_the_native_value_it_paid_away() {
         let send = |asset: AssetId, to: Address| {
-            let intent =
-                Intent { from: address(1), asset, to, amount: Amount::from_base_units(1_000) };
+            let amount = Amount::from_base_units(1_000);
+            let intent = Intent { from: address(1), asset, to, amount, is_send_max: false };
             Tracked::held(intent, 0, FeePair::new(0, 0).expect("a pair"), 0)
         };
         let receipt = |status: Option<u8>| Receipt {
@@ -351,6 +433,7 @@ mod tests {
             l1_fee: None,
             block_number: Some(100),
             block_hash: None,
+            logs: None,
         };
         let native = AssetId::Native(ChainId::Ethereum);
         let paid = send(native, address(2));

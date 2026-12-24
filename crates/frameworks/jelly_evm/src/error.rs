@@ -140,7 +140,9 @@ impl EvmError {
             NetError::Rpc { endpoint, code, message } => {
                 Self::from_rpc(method, endpoint, code, message)
             }
-            NetError::TooLarge { endpoint, .. } if method == Method::GetLogs => {
+            NetError::TooLarge { endpoint, .. } | NetError::Status { endpoint, status: 413 }
+                if method == Method::GetLogs =>
+            {
                 Self::LogWindowTooWide { endpoint }
             }
             other @ (NetError::Endpoint { .. }
@@ -315,16 +317,18 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
 }
 
 /// A window complaint or an oversized answer fails at once so the window shrinks, instead of
-/// costing a request per endpoint.
+/// costing a request per endpoint. OP Labs and `QuickNode` complain with HTTP 413.
 ///
 /// A host that won't serve logs is skipped without a penalty, so it stays up for the balance reads
-/// that follow.
+/// that follow. Hosts also word limits of their own as invalid params.
 pub(crate) fn classify_logs(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { ref message, .. } if is_range_complaint(message) => Outcome::Fail,
         NetError::Rpc { ref message, .. } if is_log_refusal(message) => Outcome::Skip,
-        NetError::TooLarge { .. } => Outcome::Fail,
-        NetError::Status { status: 403, .. } => Outcome::Skip,
+        NetError::TooLarge { .. } | NetError::Status { status: 413, .. } => Outcome::Fail,
+        NetError::Rpc { code: INVALID_PARAMS_CODE, .. } | NetError::Status { status: 403, .. } => {
+            Outcome::Skip
+        }
         NetError::Endpoint { .. }
         | NetError::Timeout { .. }
         | NetError::Protocol { .. }
@@ -397,17 +401,29 @@ fn is_log_refusal(message: &str) -> bool {
 }
 
 /// Gateways such as Pocket Network's can route to a backend far behind the tip, whose
-/// refusal names the block range though the width is fine.
+/// refusal names the block range though the width is fine. Bor calls such a range invalid.
 fn is_behind_head(lowercase: &str) -> bool {
-    lowercase.contains("beyond current head")
+    lowercase.contains("beyond current head") || lowercase.contains("invalid block range params")
 }
 
+/// Contracts older than `REVERT` fail on `INVALID` or a bad jump. Geth and reth word those
+/// differently.
 fn is_revert(message: &str) -> bool {
+    const NEEDLES: [&str; 6] = [
+        "execution reverted",
+        "gas required exceeds allowance",
+        "invalid opcode: invalid",
+        "invalidfeopcode",
+        "invalid jump destination",
+        "evm error: invalidjump",
+    ];
     let text = message.to_ascii_lowercase();
-    text.contains("execution reverted") || text.contains("gas required exceeds allowance")
+    NEEDLES.iter().any(|needle| text.contains(needle))
 }
 
 const GETH_REVERT_CODE: i64 = 3;
+
+const INVALID_PARAMS_CODE: i64 = -32_602;
 
 #[cfg(test)]
 mod tests {

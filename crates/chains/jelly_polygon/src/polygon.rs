@@ -42,6 +42,8 @@ pub const PARAMS: EvmParams = EvmParams {
     // Bor refuses a tip under 25 gwei on mainnet.
     min_priority_fee_wei: 25_000_000_000,
     max_priority_fee_wei: None,
+    // Bor doubles the cap of EIP-7825.
+    max_tx_gas: Some(33_554_432),
     // Past milestone finality, plus room for a public node lagging the one that reported
     // the tip.
     confirmations_target: 16,

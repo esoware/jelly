@@ -1,16 +1,30 @@
-use alloy::consensus::{SignableTransaction as _, Signed};
-use alloy::eips::eip2718::Encodable2718 as _;
+use alloy::consensus::{SignableTransaction as _, Signed, TxEnvelope};
+use alloy::eips::eip2718::{Decodable2718 as _, Encodable2718 as _};
 use alloy::primitives::{Address, B256, Bytes, Signature};
 use jelly_core::{KeyKind, KeyMaterial};
 use jelly_keypair::Secp256k1Key;
 
 use crate::error::EvmError;
 use crate::payload::EvmPayload;
+use crate::units;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Envelope {
     pub(crate) txid: B256,
     pub(crate) raw: Bytes,
+}
+
+impl Envelope {
+    /// The value and the gas at its cap, which the network sets aside until it is mined.
+    pub(crate) fn max_cost_wei(&self) -> Result<u128, EvmError> {
+        let Ok(TxEnvelope::Eip1559(signed)) = TxEnvelope::decode_2718_exact(&self.raw) else {
+            return Err(EvmError::UnreadableState);
+        };
+        let tx = signed.tx();
+        units::cost("max fee", tx.max_fee_per_gas, tx.gas_limit)?
+            .checked_add(units::to_u128("value", tx.value)?)
+            .ok_or(EvmError::FeeOverflow { field: "total cost" })
+    }
 }
 
 /// The caller has already checked `payload`'s chain id against the network's.
@@ -108,6 +122,7 @@ mod tests {
             asset: AssetId::Native(POLYGON.chain),
             to,
             amount: Amount::from_base_units(value),
+            is_send_max: false,
         };
         let key = KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(secret));
         let signed = sign(&EvmPayload::new(tx, intent), &key).expect("signed");

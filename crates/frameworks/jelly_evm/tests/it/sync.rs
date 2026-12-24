@@ -287,7 +287,7 @@ async fn a_send_reported_in_an_earlier_pass_does_not_hide_a_later_native_change(
     let harness = Harness::sent().await;
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
-    let inside_the_window = receipt_for(&format!("0x{}", "22".repeat(32)), TIP - 1);
+    let inside_the_window = receipt_for(&harness.stored_txids().await[0], TIP - 1);
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&inside_the_window));
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(4 * ETH))));
@@ -343,7 +343,7 @@ async fn a_receipt_read_ahead_of_the_balance_is_counted_once_the_balance_shows_t
     harness.sync().await.unwrap();
     harness.drain();
 
-    let inside_the_window = receipt_for(&format!("0x{}", "22".repeat(32)), TIP - 1);
+    let inside_the_window = receipt_for(&harness.stored_txids().await[0], TIP - 1);
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&inside_the_window));
     harness.sync().await.unwrap();
 

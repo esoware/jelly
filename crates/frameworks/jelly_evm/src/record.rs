@@ -19,7 +19,12 @@ pub(crate) fn of_receipt(
     receipt: &Receipt,
     tip: u64,
 ) -> TxRecord {
+    let is_payment = matches!(tracked.asset, AssetId::Token(_)) && tracked.calldata.is_none();
     let outcome = match receipt.execution() {
+        // Some tokens, such as BAT, answer a transfer they refuse with `false` instead of a revert.
+        Execution::Succeeded if is_payment && !receipt.can_have_paid_tokens(tracked.from) => {
+            TxOutcome::Failed
+        }
         Execution::Succeeded => TxOutcome::Success,
         Execution::Reverted => TxOutcome::Failed,
         Execution::Unknown => TxOutcome::Unknown,
@@ -563,6 +568,7 @@ mod tests {
             l1_fee: None,
             block_number: Some(100),
             block_hash: None,
+            logs: None,
         };
         let native = held(address(1), 0, 1_000);
         let token = Tracked { asset: AssetId::Token(TokenId::LinkErc20.into()), ..native.clone() };
