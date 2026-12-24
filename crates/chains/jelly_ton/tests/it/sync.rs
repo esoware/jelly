@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use jelly_core::{
@@ -251,6 +252,58 @@ async fn watched_keys_must_derive_the_source_address() {
     for script in [ScriptKind::TonV4r2, ScriptKind::TonV3r2] {
         adapter.set_watch_set(&[watched_as(SECRET, script)]).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn history_no_endpoint_could_serve_is_read_once_one_can_and_adds_up() {
+    let node = Node::new();
+    replay_usdt(&node, TokenId::UsdtJetton);
+    let page = node.state.lock().pages.pop_front().unwrap();
+    let rows = page.as_array().unwrap();
+    let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+    let events = FakeEventSink::new();
+    // The newest row is the excess of the send below it.
+    for (row, is_served) in [(&rows[1], false), (&rows[0], false), (&rows[0], true)] {
+        {
+            let mut state = node.state.lock();
+            state.position = row["transaction_id"].clone();
+            if is_served {
+                state.oldest_lt = 0;
+                state.pages = [json!(rows[2..])].into();
+            } else {
+                state.oldest_lt =
+                    rows[1]["transaction_id"]["lt"].as_str().unwrap().parse().unwrap();
+                state.pages = [json!([row])].into();
+            }
+        }
+        let outcome = adapter.sync(Deadline::NEVER, &events).await;
+        assert_eq!(outcome.is_ok_and(|progress| progress.is_history_complete), is_served);
+    }
+    let usdt = AssetId::Token(TokenId::UsdtJetton.into());
+    let mut fees = BTreeMap::new();
+    for record in events.records() {
+        if record.asset == usdt && record.direction == TxDirection::Outgoing {
+            fees.insert(record.amount.base_units(), record.fee.unwrap().base_units());
+        }
+    }
+    assert_eq!(fees, [(110_000, 7_458_233), (120_000, 16_191_619)].into());
+}
+
+#[tokio::test]
+async fn an_empty_jetton_wallet_is_asked_for_again_after_a_restart() {
+    let node = Node::new();
+    node.state.lock().jetton(TokenId::UsdtJetton).wallet = TonAddress::new(0, [7; 32].into());
+    node.adapter().await.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    {
+        let mut state = node.state.lock();
+        let usdt = state.jetton(TokenId::UsdtJetton);
+        usdt.wallet = TonAddress::new(0, [1; 32].into());
+        usdt.status = String::from("active");
+        usdt.balance = 42;
+    }
+    let events = FakeEventSink::new();
+    node.adapter().await.sync(Deadline::NEVER, &events).await.unwrap();
+    assert_eq!(usdt_balances(&events), [42]);
 }
 
 #[tokio::test]

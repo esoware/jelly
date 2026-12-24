@@ -3,11 +3,10 @@
 
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use tonlib_core::TonHash;
-use tonlib_core::cell::dict::predefined_readers::{
-    key_reader_256bit, val_reader_snake_formatted_string,
-};
-use tonlib_core::cell::{Cell, CellParser, TonCellError};
+use tonlib_core::cell::dict::predefined_readers::val_reader_snake_formatted_string;
+use tonlib_core::cell::{Cell, TonCellError};
+
+use crate::dict;
 
 /// The standard's own default.
 const DEFAULT_DECIMALS: &str = "9";
@@ -28,19 +27,19 @@ impl Content {
         let mut parser = cell.parser();
         match parser.load_byte().ok()? {
             ON_CHAIN => {
-                let fields = parser.load_dict(256, key_reader_256bit, read_text).ok()?;
+                let fields = parser.load_maybe_cell_ref().ok()?;
                 let field = |name: &str| {
-                    let key: [u8; 32] = Sha256::digest(name).into();
-                    let bytes = fields.get(&TonHash::from(key))?;
-                    Some(String::from_utf8(bytes.clone()).unwrap_or_default())
+                    let key = dict::bits(&Sha256::digest(name));
+                    let value = fields.as_ref().map(|root| dict::find(root, &key)).transpose()?;
+                    Ok::<_, TonCellError>(value.flatten().map(|value| read_text(&value)))
                 };
-                let label = |name: &str| field(name).filter(|text| !text.is_empty());
+                let label = |name: &str| Some(field(name).ok()?.filter(|text| !text.is_empty()));
                 Some(Self {
-                    name: label("name"),
-                    symbol: label("symbol"),
+                    name: label("name")?,
+                    symbol: label("symbol")?,
                     // One that can't be read stays, so the default never stands in for it.
-                    decimals: field("decimals"),
-                    uri: field("uri"),
+                    decimals: field("decimals").ok()?,
+                    uri: field("uri").ok()?,
                 })
             }
             OFF_CHAIN => {
@@ -87,7 +86,7 @@ pub(crate) fn is_metadata(document: &Value) -> bool {
 
 /// Reads one value in another layout, such as an embedded image, as empty instead of losing the
 /// rest.
-#[expect(clippy::unnecessary_wraps, reason = "the dictionary parser takes this signature")]
-fn read_text(parser: &mut CellParser<'_>) -> Result<Vec<u8>, TonCellError> {
-    Ok(val_reader_snake_formatted_string(parser).unwrap_or_default())
+fn read_text(value: &Cell) -> String {
+    let bytes = val_reader_snake_formatted_string(&mut value.parser()).unwrap_or_default();
+    String::from_utf8(bytes).unwrap_or_default()
 }

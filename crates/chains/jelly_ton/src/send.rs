@@ -3,16 +3,15 @@ use jelly_core::{
 };
 
 use crate::address::{TonDestination, non_bounceable};
-use crate::client::{AccountState, TonClient};
+use crate::client::{Account, AccountState, TonClient};
 use crate::config::{CHAIN, MAX_COMMENT_BYTES, MAX_FEE_NANOGRAM};
+use crate::cursor::Cursor;
 use crate::error::TonError;
 use crate::jetton::attached_nanogram;
 use crate::payload::{Payment, Transfer};
 use crate::state::States;
 use crate::watched::Watched;
 
-const MAX_NODE_LAG_SECONDS: i64 = 120;
-const MAX_NODE_LEAD_SECONDS: i64 = 60;
 const VALIDITY_SECONDS: u32 = 300;
 
 const CHOOSE_SOURCE: &str = "Choose a TON source address.";
@@ -104,13 +103,19 @@ pub(crate) async fn resolve(
     if destination.address == source.address {
         return Err(TonError::Invalid("Choose a different recipient address."));
     }
-    let tip = client.tip().await?;
-    let account = client.account(&source.address, tip).await?;
+    // USDT's wallet and TEP-74's reference wallet throw for an owner on another workchain.
+    if jetton.is_some() && destination.address.workchain != 0 {
+        return Err(TonError::Invalid(
+            "A masterchain address cannot receive tokens. Choose another recipient.",
+        ));
+    }
+    let cursor = states.cursor(source_id).await?;
+    // A state from before the last send would hand out its sequence number again.
+    let is_usable =
+        |tip: u64, account: &Account| account.is_timely(clock) && !cursor.is_ahead_of(tip, account);
+    let (tip, account) = client.head(&source.address, is_usable).await?;
     let now_unix_secs = clock.now_secs()?;
-    let sync_unix_secs = i64::from(account.sync_utime);
-    if now_unix_secs - sync_unix_secs > MAX_NODE_LAG_SECONDS
-        || sync_unix_secs - now_unix_secs > MAX_NODE_LEAD_SECONDS
-    {
+    if !is_usable(tip, &account) {
         return Err(TonError::Invalid("The TON node is not up to date. Try again shortly."));
     }
     let (seqno, is_deploy) = account.sequence(&source.pubkey, source.version)?;
@@ -131,7 +136,7 @@ pub(crate) async fn resolve(
     let payment = match jetton {
         None => native_payment(client, &sender, request.amount, destination).await?,
         Some(token) => {
-            jetton_payment(client, states, &sender, request.amount, destination, token).await?
+            jetton_payment(client, &cursor, &sender, request.amount, destination, token).await?
         }
     };
     payment.validate()?;
@@ -201,17 +206,16 @@ async fn native_payment(
 
 async fn jetton_payment(
     client: &TonClient,
-    states: &States,
+    cursor: &Cursor,
     sender: &Sender<'_>,
     amount: SendAmount,
     destination: TonDestination,
     token: Token,
 ) -> Result<Payment, TonError> {
     let owner = &sender.source.address;
-    let cursor = states.cursor(sender.source.address_id).await?;
     let wallet = match cursor.jettons.iter().find(|known| known.token == token) {
-        Some(known) => known.address()?,
-        None => client.jetton_wallet_address(token, owner, Some(sender.tip)).await?,
+        Some(known) if known.is_confirmed() => known.address()?,
+        Some(_) | None => client.jetton_wallet_address(token, owner, Some(sender.tip)).await?,
     };
     let balance = if client.account(&wallet, sender.tip).await?.state == AccountState::Active {
         client.jetton_balance(&wallet, owner, token, sender.tip).await?

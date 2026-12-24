@@ -387,6 +387,29 @@ async fn unreadable_stored_state_blocks_every_build_broadcast_and_pass_and_is_le
 }
 
 #[tokio::test]
+async fn a_payment_that_already_left_stays_unresolved_when_sending_it_again_fails() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let tx = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    node.clock.advance(Duration::from_secs(301));
+    let expired = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(expired, ChainError::Unresolved(_)), "{expired:?}");
+
+    let row: Value = serde_json::from_str(include_str!("../fixtures/settlement.json")).unwrap();
+    {
+        let mut state = node.state.lock();
+        state.position = row["transaction_id"].clone();
+        state.pages.push_back(json!([row]));
+    }
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    let landed = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(landed, ChainError::Unresolved(_)), "{landed:?}");
+    assert_eq!(node.state.lock().submissions.len(), 1);
+}
+
+#[tokio::test]
 async fn bug_a_broadcast_stopped_by_a_failed_write_releases_its_address() {
     let node = Node::new();
     let cursors = Arc::new(RefusingCursorStore::default());
