@@ -1,14 +1,18 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, Clock as _, TxRecord,
+    ChainAdapter as _, Clock as _, TxOutcome, TxRecord,
     test_util::{
-        ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balances, records,
+        ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balances, endpoint,
+        records,
     },
 };
+use jelly_net::NetError;
 use jelly_tron::{
-    Route, TronAdapter, TronConfig,
+    Answered, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
     test_util::{
         OWNER, OWNER_KEY, RECIPIENT, TRX_OWNER, TRX_OWNER_HEX, TRX_RECIPIENT, TRX_RECIPIENT_HEX,
         USDT,
@@ -16,9 +20,9 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances_only, fixture,
-    head_after, history_page, key_material, pass, quiet_history, ready, request, returned, sender,
-    transfer_row, watched, watching_owner, word,
+    Answer, FakeNode, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances_only, block_kept,
+    fixture, head_after, history_page, key_material, pass, quiet_history, ready, request, returned,
+    sender, transfer_row, watched, watching_owner, word,
 };
 
 fn reads(harness: &Harness) -> [usize; 3] {
@@ -532,5 +536,104 @@ async fn bug_an_empty_page_above_a_known_frontier_does_not_end_an_unfinished_bac
         reported.contains(&txid_of(1)),
         "one empty answer for an address with recorded history does not write off its older rows: \
          {reported:?}"
+    );
+}
+
+/// On 2026-12-24, keyless `TronGrid` answered most history pages asked for right after another
+/// with 429.
+#[derive(Debug)]
+struct RefusesBackToBack {
+    inner: Arc<FakeNode>,
+    has_just_answered: AtomicBool,
+}
+
+#[async_trait]
+impl TronNode for RefusesBackToBack {
+    async fn call(&self, request: &Request) -> Result<Answered, TronError> {
+        if request.route() == Route::NativeHistory
+            && self.has_just_answered.fetch_not(Ordering::SeqCst)
+        {
+            let refusal = NetError::RateLimited { endpoint: endpoint(), retry_after: None };
+            return Err(TronError::Net(refusal));
+        }
+        self.inner.call(request).await
+    }
+
+    async fn broadcast(
+        &self,
+        preferred: &Request,
+        fallback: &Request,
+    ) -> Result<Answered, TronError> {
+        self.inner.broadcast(preferred, fallback).await
+    }
+}
+
+#[tokio::test]
+async fn bug_a_page_refused_partway_through_a_walk_keeps_the_pages_already_read() {
+    let [oldest, older, newer] = [1, 2, 3].map(received);
+    let fake = quiet_history(&balances_only(TRX_OWNER))
+        .always(Route::NativeHistory, history_page(&[oldest.as_str()], None));
+    let node =
+        RefusesBackToBack { inner: Arc::clone(&fake), has_just_answered: AtomicBool::new(false) };
+    let clock = Arc::new(FakeClock::default());
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let adapter = TronAdapter::new(
+        Arc::new(node),
+        Arc::<MemoryCursorStore>::clone(&cursors),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await.unwrap();
+    let harness = Harness { fake, cursors, clock, adapter };
+    pass(&harness, &FakeEventSink::new()).await;
+
+    harness
+        .fake
+        .always(Route::NativeHistory, history_page(&[newer.as_str()], Some("FpOlder")))
+        .on_matching(
+            Route::NativeHistory,
+            "fingerprint=FpOlder",
+            history_page(&[older.as_str(), oldest.as_str()], None),
+        );
+    let reported = reported_by_four_sweeps(&harness).await;
+    assert!(
+        reported.contains(&txid_of(2)),
+        "a walk refused its second page goes on from there, not from the newest page every time: \
+         {reported:?}"
+    );
+}
+
+/// `TronGrid` lists the transactions of blocks that aren't solidified yet unless asked not to, and
+/// java-tron's `Manager.switchFork` drops a block that lost a fork.
+#[tokio::test]
+async fn bug_a_payment_a_fork_dropped_is_no_longer_reported_as_mined() {
+    let earlier = received(1);
+    let dropped = transfer_row(&txid_of(2), 1_786_585_767_000, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5);
+    let fake = quiet_history(&balances_only(TRX_OWNER))
+        .always(Route::NativeHistory, history_page(&[&dropped, &earlier].map(String::as_str), None))
+        .always(Route::NowBlock, head_after(-36))
+        .on(Route::TransactionInfoById, Answer::body("{}"))
+        .on(Route::TransactionById, Answer::body("{}"));
+    let harness = watching_owner(&fake, TronConfig::default()).await;
+    let sink = FakeEventSink::new();
+    pass(&harness, &sink).await;
+    let mut events = sink.drain();
+    assert_eq!(block_kept(&events, &txid_of(2)), Some(85_304_900), "two blocks deep");
+
+    fake.always(Route::NativeHistory, history_page(&[earlier.as_str()], None))
+        .always(Route::NowBlock, head_after(600));
+    for _ in 0..4u8 {
+        harness.clock.advance(HISTORY_SWEEP);
+        pass(&harness, &sink).await;
+    }
+    events.extend(sink.drain());
+    let is_taken_back = records(&events).iter().any(|record| {
+        record.txid.value() == txid_of(2)
+            && matches!(record.outcome, TxOutcome::Failed | TxOutcome::Replaced)
+    });
+    assert!(
+        is_taken_back || block_kept(&events, &txid_of(2)).is_none(),
+        "a payment neither the indexer nor any node has two hundred blocks on does not stay \
+         received in block 85304900"
     );
 }
