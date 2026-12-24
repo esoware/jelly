@@ -257,6 +257,34 @@ async fn bug_a_send_the_history_lists_as_validated_stops_blocking_the_account() 
 }
 
 #[tokio::test]
+async fn bug_a_server_behind_the_last_payment_does_not_give_its_sequence_to_the_next() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let signed = send(&adapter).await;
+    {
+        let mut state = node.state.lock();
+        state.ledger = 90_000_001;
+        state.sender.sequence = 8;
+        state.tx = Some(transaction(signed.txid.value(), "tesSUCCESS", 10_000_000, 7_999_990));
+    }
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    {
+        let mut state = node.state.lock();
+        state.ledger = 90_000_000;
+        state.sender.sequence = 7;
+    }
+    let next = adapter.build_tx(&request()).await;
+    let has_reused_sequence = next.as_ref().is_ok_and(|unsigned| {
+        unsigned.preview.details.iter().any(|row| row.label == "Sequence" && row.value == "7")
+    });
+    assert!(
+        !has_reused_sequence,
+        "expected a server one ledger behind the payment that used sequence 7 not to have the \
+         next payment built on that sequence again, got {next:?}"
+    );
+}
+
+#[tokio::test]
 async fn an_expired_send_reports_that_it_was_charged_no_fee() {
     let node = Node::new();
     let adapter = node.adapter().await;

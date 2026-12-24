@@ -86,6 +86,29 @@ async fn bug_an_address_whose_history_cannot_be_read_does_not_hide_the_next_ones
 }
 
 #[tokio::test]
+async fn bug_a_balance_older_than_the_last_one_read_is_not_announced() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    for (ledger, balance_drops) in [(90_000_001, 7_999_990), (90_000_000, 10_000_000)] {
+        {
+            let mut state = node.state.lock();
+            state.ledger = ledger;
+            state.balance_drops = balance_drops;
+        }
+        let _ = adapter.sync(Deadline::NEVER, &sink).await;
+    }
+    let announced: Vec<u128> =
+        balances(&sink.drain()).into_iter().map(|(.., balance)| balance.base_units()).collect();
+    assert_eq!(
+        announced.last(),
+        Some(&7_999_990),
+        "expected the balance of validated ledger 90,000,001 to stand when the next server is \
+         still at 90,000,000, but the passes announced {announced:?}"
+    );
+}
+
+#[tokio::test]
 async fn balances_are_total_xrp_and_history_uses_actual_balance_changes() {
     let node = Node::new();
     node.state.lock().ledger = 90_000_001;
