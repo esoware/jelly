@@ -155,7 +155,7 @@ mod tests {
     use monero_interface::FeeRate;
 
     use super::*;
-    use crate::fee::MoneroPriority;
+    use crate::fee::{MoneroPriority, estimate_fee, estimate_weight};
 
     fn estimate(json: &str) -> FeeEstimateAnswer {
         serde_json::from_str(json).expect("the fixture parses")
@@ -218,6 +218,26 @@ mod tests {
         for rest in &seen[1..] {
             assert!(matches!(rest, MoneroError::Answer { .. }), "{rest:?}");
         }
+    }
+
+    #[test]
+    fn bug_a_quantization_mask_cannot_lift_a_fee_past_the_ceiling() {
+        // Monero's own mask is 10^4 piconero, from `PER_KB_FEE_QUANTIZATION_DECIMALS`. This
+        // one rounds every fee up to 5 XMR.
+        let answer = estimate(
+            r#"{"status":"OK","fees":[20000,80000,320000,4000000],"fee":20000,
+                "quantization_mask":5000000000000}"#,
+        );
+        let ceiling = u128::from(MAX_PICONERO_PER_WEIGHT) * u128::from(estimate_weight(1));
+        let fee = answer
+            .ladder(&endpoint())
+            .ok()
+            .map(|ladder| estimate_fee(ladder.rate(MoneroPriority::Unimportant), 1).base_units());
+        assert!(
+            fee.is_none_or(|fee| fee <= ceiling),
+            "expected a quote that costs more than {ceiling} piconero to be refused, but a \
+             one-input transaction pays {fee:?}"
+        );
     }
 
     #[test]

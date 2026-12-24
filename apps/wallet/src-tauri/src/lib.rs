@@ -2,6 +2,8 @@
 mod command;
 mod error;
 mod event;
+#[cfg(test)]
+mod fixtures;
 mod log;
 mod services;
 mod shell;

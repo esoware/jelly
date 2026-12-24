@@ -12,7 +12,7 @@ use bitcoin::{CompactTarget, OutPoint, TxMerkleNode};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, Deadline, EventSink, FeeSelection, ScriptKind, TxDetection, TxDirection,
-    TxId, TxOutcome, TxRecord, WalletEvent, confirmations,
+    TxId, TxOutcome, TxRecord, TxWarningKind, WalletEvent, confirmations,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_electrum::{Method, test_util::Answer};
@@ -873,4 +873,87 @@ async fn an_upgrade_corrects_the_records_of_addresses_first_synced_apart() {
         rows.extend(wallet.sync(&upgraded, &[7, 8]).await);
         assert_eq!(rows, expected, "{}", params.chain);
     }
+}
+
+#[tokio::test]
+async fn bug_a_mined_send_a_reorg_replaced_with_another_is_no_longer_reported_as_mined() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+    let [orphaned, mined] = [170_000, 160_000]
+        .map(|value| tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), value)]));
+    for tx in [&orphaned, &mined] {
+        harness.drain();
+        Ledger::new()
+            .known(&wallet.funding)
+            .confirmed(&wallet.payment, MINED_AT)
+            .confirmed(tx, MINED_LATER)
+            .serve(&harness);
+        harness.sync().await.unwrap();
+    }
+
+    let emitted = harness.drain();
+    let orphaned = orphaned.compute_txid().to_string();
+    let is_taken_back = emitted.iter().any(|event| {
+        matches!(*event, WalletEvent::TxConfirmed(ref confirmation)
+            if confirmation.txid.value() == orphaned && confirmation.confirmations == 0)
+    }) || records(&emitted)
+        .iter()
+        .any(|record| record.txid.value() == orphaned && record.outcome == TxOutcome::Replaced);
+    assert!(
+        is_taken_back,
+        "both sends spend one coin and only the second is still in the chain, so the first should \
+         stop showing as confirmed, but the pass reported only {emitted:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_coin_one_server_misstated_counts_again_once_a_server_states_it_right() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
+    Ledger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT)
+        .unspent(&wallet.payment, 0, FUNDING_SAT + 1, MINED_AT)
+        .serve(&harness);
+    harness.watch(&[wallet.address()]).await.unwrap();
+    harness.sync().await.unwrap();
+
+    wallet.ledger().serve(&harness);
+    harness.sync().await.unwrap();
+    let reported = balances(&harness.drain()).last().map(|(_, _, balance)| *balance);
+    assert_eq!(
+        reported,
+        Some(units(FUNDING_SAT)),
+        "the pass that dropped the misstated coin should leave it for the next one to read again"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_send_never_silently_spends_the_coin_of_another_still_pending() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+    let send = harness.request(wallet.theirs.address(), 50_000, "2");
+    let first = payload(&harness.adapter.build_tx(&send).await.unwrap()).tx;
+    let spent = first.input[0].previous_output;
+    Ledger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT)
+        .mempool(&first)
+        .unconfirmed(&first, 1, first.output[1].value.to_sat())
+        .serve(&harness);
+    harness.sync().await.unwrap();
+
+    wallet.ledger().serve(&harness);
+    harness.sync().await.unwrap();
+    let is_silent = harness.adapter.build_tx(&send).await.is_ok_and(|unsigned| {
+        payload(&unsigned).tx.input.iter().any(|txin| txin.previous_output == spent)
+            && !unsigned
+                .preview
+                .warnings
+                .iter()
+                .any(|warning| warning.kind == TxWarningKind::Replacement)
+    });
+    assert!(
+        !is_silent,
+        "a server that never took the first send doesn't end it, so a second one that spends its \
+         coin {spent} should be refused or say that it replaces the first"
+    );
 }

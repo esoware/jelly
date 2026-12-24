@@ -1,19 +1,22 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, Clock as _, Deadline, TxDirection, TxOutcome, WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
+    ChainAdapter as _, ChainError, ChainSyncProgress, Clock as _, Deadline, ScriptKind,
+    TxDirection, TxOutcome, WalletEvent,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances},
 };
-use jelly_zcash::{Route, ZcashAdapter, ZcashError, ZcashNode};
+use jelly_keypair::Secp256k1Key;
+use jelly_zcash::{ENTRY, Route, ZcashAdapter, ZcashError, ZcashNode};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 use zcash_transparent::bundle::OutPoint;
 
 use super::common::{
-    HEIGHT, Node, OWNER, RECIPIENT, consolidation, document, pay_to_owner_pubkey, transaction,
-    watched,
+    CHAIN, HEIGHT, Node, OWNER, RECIPIENT, consolidation, document, pay_to_owner_pubkey,
+    transaction, watched,
 };
 
 fn seed_rewards(node: &Node, count: u64) {
@@ -28,6 +31,9 @@ fn seed_rewards(node: &Node, count: u64) {
 
 /// Matches `PooledNode`'s pause before each read.
 const READ_PACE: Duration = Duration::from_secs(2);
+
+/// Matches the engine's budget for one pass.
+const PASS_BUDGET: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 struct PacedNode {
@@ -45,6 +51,22 @@ impl ZcashNode for PacedNode {
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
         self.node.broadcast(raw_hex).await
     }
+}
+
+fn paced(node: &Arc<Node>) -> ZcashAdapter {
+    ZcashAdapter::new(
+        Arc::new(PacedNode { node: Arc::clone(node) }),
+        Arc::<MemoryCursorStore>::clone(&node.cursors),
+        Arc::<FakeClock>::clone(&node.clock),
+    )
+}
+
+async fn timed_pass(
+    node: &Node,
+    adapter: &ZcashAdapter,
+    sink: &FakeEventSink,
+) -> Result<ChainSyncProgress, ChainError> {
+    adapter.sync(node.clock.deadline_in(PASS_BUDGET), sink).await
 }
 
 #[tokio::test]
@@ -188,18 +210,13 @@ async fn a_transaction_with_more_inputs_than_one_pass_can_fetch_is_finished_by_l
         state.transactions.insert(txid.clone(), document(&merged, Some(HEIGHT - 10)));
         state.history.insert(0, txid);
     }
-    let adapter = ZcashAdapter::new(
-        Arc::new(PacedNode { node: Arc::clone(&node) }),
-        Arc::<MemoryCursorStore>::clone(&node.cursors),
-        Arc::<FakeClock>::clone(&node.clock),
-    );
+    let adapter = paced(&node);
     adapter.set_watch_set(&[watched()]).await.unwrap();
     let sink = FakeEventSink::new();
     let mut outcomes = Vec::new();
     for _ in 0..10 {
-        let deadline = node.clock.deadline_in(Duration::from_secs(120));
         let outcome =
-            adapter.sync(deadline, &sink).await.map(|progress| progress.is_history_complete);
+            timed_pass(&node, &adapter, &sink).await.map(|progress| progress.is_history_complete);
         let is_complete = matches!(outcome, Ok(true));
         outcomes.push(outcome);
         if is_complete {
@@ -252,4 +269,97 @@ async fn a_page_and_single_reads_give_the_same_records() {
         seen.push(sink.drain());
     }
     assert_eq!(seen[0], seen[1]);
+}
+
+#[tokio::test]
+async fn bug_an_output_of_zero_to_the_address_does_not_stop_its_sync() {
+    let node = Node::new();
+    let empty = transaction(OutPoint::NULL, OWNER, 0);
+    let txid = empty.txid().to_string();
+    {
+        let mut state = node.state.lock();
+        state.transactions.insert(txid.clone(), document(&empty, Some(HEIGHT)));
+        state.history.insert(0, txid);
+    }
+    let adapter = node.adapter().await;
+    let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+    // Consensus allows an output of zero zatoshis, and Blockbook lists it under its address.
+    assert!(
+        progress.as_ref().is_ok_and(|progress| progress.is_history_complete),
+        "expected a mined transaction paying the address nothing to leave its history syncing, \
+         got {progress:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_an_incoming_payment_that_expires_unmined_is_reported_as_never_landing() {
+    let node = Node::new();
+    let txid = node.funding.txid().to_string();
+    node.state.lock().transactions.insert(txid.clone(), document(&node.funding, None));
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    assert!(sink.records().iter().any(|record| record.txid.value() == txid));
+    {
+        let mut state = node.state.lock();
+        state.height += 60;
+        state.history.clear();
+        state.balance = String::from("0");
+    }
+    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
+    let outcome = sink.records().last().map(|record| record.outcome);
+    // ZIP 203: a transaction can't be mined after its expiry height, here twenty blocks back.
+    assert!(
+        matches!(outcome, Some(TxOutcome::Failed | TxOutcome::Replaced)),
+        "expected a payment that expired in the mempool to be reported as ended, because an \
+         unknown outcome leaves it pending in Activity for good, got {outcome:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_repeated_passes_keep_reading_every_address_of_a_wallet_with_twenty() {
+    let node = Node::new();
+    let mut addresses = vec![watched()];
+    for seed in 1..20u8 {
+        let key = Secp256k1Key::from_secret_bytes(&[seed; 32]).unwrap().key_material();
+        let address = ENTRY.address(&key, Some(ScriptKind::P2pkh)).unwrap();
+        addresses.push(WatchedAddressBuilder::new(i64::from(seed) + 1, CHAIN, &address).build());
+        node.state.lock().address_history.insert(address, Vec::new());
+    }
+    let adapter = paced(&node);
+    adapter.set_watch_set(&addresses).await.unwrap();
+    let sink = FakeEventSink::new();
+    let mut outcomes = vec![timed_pass(&node, &adapter, &sink).await];
+    sink.drain();
+    for _ in 0..5 {
+        outcomes.push(timed_pass(&node, &adapter, &sink).await);
+    }
+    let read: BTreeSet<i64> =
+        balances(&sink.drain()).into_iter().map(|(address_id, ..)| address_id).collect();
+    let unread: Vec<i64> =
+        addresses.iter().map(|entry| entry.id).filter(|id| !read.contains(id)).collect();
+    assert!(
+        unread.is_empty(),
+        "expected five more passes to refresh every balance, but those of addresses {unread:?} \
+         were never read again: {outcomes:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_an_address_with_more_history_pages_than_one_pass_reads_still_shows_its_balance() {
+    let node = Node::new();
+    seed_rewards(&node, 80);
+    node.state.lock().page_size = 1;
+    let adapter = paced(&node);
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let sink = FakeEventSink::new();
+    let mut outcomes = Vec::new();
+    for _ in 0..5 {
+        outcomes.push(timed_pass(&node, &adapter, &sink).await);
+    }
+    assert!(
+        !balances(&sink.drain()).is_empty(),
+        "expected five passes, time enough for 300 reads, to get through 81 pages and report the \
+         balance, but each one started over: {outcomes:?}"
+    );
 }

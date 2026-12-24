@@ -181,6 +181,31 @@ async fn a_send_whose_window_has_closed_is_reported_dead_with_no_fee() {
     assert_eq!(harness.node.count(Method::SendTransaction), 0, "a dead transaction is not resent");
 }
 
+/// Agave answers `null` for a transaction its ledger no longer holds, and a public node keeps a few
+/// days of ledger.
+#[tokio::test]
+async fn bug_a_send_older_than_the_nodes_ledger_is_not_reported_dead_on_its_silence() {
+    let harness = Harness::priced().await;
+    harness.node.always(
+        Method::GetLatestBlockhash,
+        Answer::ok(&common::contextual(&json!({
+            "blockhash": common::BLOCKHASH,
+            "lastValidBlockHeight": common::BLOCK_HEIGHT - 1_000_000,
+        }))),
+    );
+    in_flight(&harness).await;
+
+    harness.node.archive_answers(Answer::Unreachable);
+    harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    assert!(
+        records.iter().all(|record| record.outcome != TxOutcome::Failed),
+        "the send may have landed in a block the node has dropped, and a user told it failed pays \
+         again: {records:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_dead_send_is_left_untimed_when_the_clock_cannot_be_read() {
     let node = FakeNode::new();

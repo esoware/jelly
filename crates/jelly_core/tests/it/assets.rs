@@ -253,3 +253,14 @@ fn a_label_loses_what_would_hide_or_reorder_it() {
     assert_eq!(facts.name.map(|name| name.len()), Some(TokenFacts::MAX_NAME_CHARS));
     assert_eq!(facts.symbol.map(|symbol| symbol.len()), Some(TokenFacts::MAX_SYMBOL_CHARS));
 }
+
+/// `Default_Ignorable_Code_Point` in Unicode's `DerivedCoreProperties.txt`.
+#[test]
+fn bug_a_label_loses_the_musical_format_characters_that_draw_nothing() {
+    for invisible in '\u{1d173}'..='\u{1d17a}' {
+        let within = clean_label(&format!("US{invisible}DT"), 16);
+        assert_eq!(within.as_deref(), Some("USDT"), "a ticker loses {invisible:?}");
+        let alone = clean_label(&invisible.to_string(), 16);
+        assert_eq!(alone, None, "{invisible:?} alone is no label");
+    }
+}

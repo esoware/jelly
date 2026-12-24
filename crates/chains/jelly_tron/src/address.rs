@@ -103,9 +103,14 @@ fn decode_base58(trimmed: &str) -> Result<Body, AddressError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
     use serde::Deserialize;
 
     use super::*;
+    use crate::route::Route;
     use crate::test_util::{OWNER, OWNER_KEY, RECIPIENT};
 
     const RECIPIENT_HEX: &str = "41e28b3cfd4e0e909077821478e9fcb86b84be786e";
@@ -196,6 +201,19 @@ mod tests {
                 .expect("a body")
                 .to_string(),
             OWNER
+        );
+    }
+
+    #[test]
+    fn bug_text_far_longer_than_an_address_is_refused_without_decoding_it() {
+        let longest = "2".repeat(Route::TransactionById.max_response_bytes());
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(Body::parse("history row", &longest).is_err()));
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "text as long as a node's whole answer is refused by its length, since base58 decoding \
+             takes time quadratic in it"
         );
     }
 }

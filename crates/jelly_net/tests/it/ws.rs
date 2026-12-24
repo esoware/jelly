@@ -1,21 +1,17 @@
-use std::io;
-use std::net::SocketAddr;
 use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_core::{ChainId, Transport, test_util::FakeClock};
+use jelly_core::{ChainId, test_util::FakeClock};
 use jelly_net::{
-    Connect as _, Endpoint, Identity, IdentityCheck, NetError, NoIdentity, WsClient, WsConnector,
-    WsSubscription,
-    test_util::{FakeWs, WsAnswer, direct_network, read_head},
+    Endpoint, Identity, IdentityCheck, NetError, RetryAfter, WsClient, WsSubscription,
+    test_util::{FakeWs, WsAnswer},
 };
-use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpListener;
+use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
-use crate::common::rotate;
+use crate::common::{refused_handshake, rotate};
 
 const NO_FLOOR: Duration = Duration::ZERO;
 
@@ -50,6 +46,10 @@ fn clock() -> Arc<FakeClock> {
 
 fn heads() -> WsSubscription {
     WsSubscription::new("eth_subscribe", serde_json::json!(["newHeads"]))
+}
+
+fn logs() -> WsSubscription {
+    WsSubscription::new("eth_subscribe", serde_json::json!(["logs"]))
 }
 
 fn subscribing_fake() -> FakeWs {
@@ -131,8 +131,7 @@ async fn a_notification_wait_does_not_block_new_registrations() {
     client.wait_notice(NO_FLOOR).await.expect("the gap cover");
     let waiting = client.wait_notice(NO_FLOOR);
     tokio::pin!(waiting);
-    let subscriptions =
-        [heads(), WsSubscription::new("eth_subscribe", serde_json::json!(["logs"]))];
+    let subscriptions = [heads(), logs()];
     tokio::select! {
         biased;
         outcome = &mut waiting => panic!("no push was sent: {outcome:?}"),
@@ -159,8 +158,7 @@ async fn registration_during_the_wake_floor_does_not_consume_a_canceled_fresh_wa
     {
         let waiting = client.wait_notice(floor);
         tokio::pin!(waiting);
-        let subscriptions =
-            [heads(), WsSubscription::new("eth_subscribe", serde_json::json!(["logs"]))];
+        let subscriptions = [heads(), logs()];
         tokio::select! {
             biased;
             outcome = &mut waiting => panic!("the floor has not elapsed: {outcome:?}"),
@@ -247,31 +245,14 @@ async fn the_pool_refuses_a_websocket_on_the_wrong_network() {
     assert!(matches!(error, NetError::AllFailed { .. }), "{error}");
 }
 
-async fn handshake_head(address: impl FnOnce(SocketAddr) -> String) -> io::Result<String> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = address(listener.local_addr()?);
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await?;
-        let head = read_head(&mut stream).await?;
-        stream.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n").await?;
-        Ok::<String, io::Error>(head)
-    });
-
-    let network = direct_network(&[]);
-    let dialer = network.ws_dialer().expect("a websocket dialer");
-    let connector = WsConnector::new(dialer, Arc::clone(network.clock()), Arc::new(NoIdentity));
-    let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, &url)
-        .expect("a loopback websocket endpoint");
-
-    let _ = connector.connect(&endpoint).await;
-    server.await.expect("the server task ran")
-}
+const BAD_REQUEST: &str = "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n";
 
 #[tokio::test]
 async fn a_websocket_url_with_a_query_on_its_root_asks_for_the_root_path() {
-    let head = handshake_head(|address| format!("ws://{address}/?api-key=KEY"))
-        .await
-        .expect("the handshake was read");
+    let (head, _) =
+        refused_handshake(|address| format!("ws://{address}/?api-key=KEY"), BAD_REQUEST)
+            .await
+            .expect("the handshake was read");
 
     let request_line = head.lines().next().expect("a request line");
     assert_eq!(
@@ -282,7 +263,7 @@ async fn a_websocket_url_with_a_query_on_its_root_asks_for_the_root_path() {
 
 #[tokio::test]
 async fn the_websocket_handshake_presents_the_credentials_in_the_endpoint_url() {
-    let head = handshake_head(|address| format!("ws://user:secret@{address}"))
+    let (head, _) = refused_handshake(|address| format!("ws://user:secret@{address}"), BAD_REQUEST)
         .await
         .expect("the handshake was read");
 
@@ -310,4 +291,62 @@ async fn the_pool_admits_a_websocket_that_answers_for_its_own_network() {
         .await
         .expect("the endpoint is admitted and registered");
     client.wait_notice(NO_FLOOR).await.expect("the fresh registration is a wake");
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_grown_registration_wakes_the_next_wait() {
+    let fake = subscribing_fake();
+    let client = client(&fake).await;
+    client.register(&[heads()]).await.expect("the registration goes out");
+    client.wait_notice(NO_FLOOR).await.expect("the gap cover");
+
+    client.register(&[heads(), logs()]).await.expect("the addition goes out");
+
+    timeout(Duration::from_secs(5), client.wait_notice(NO_FLOOR))
+        .await
+        .expect("nothing watched the addition until now, so sync has the same gap to cover")
+        .expect("the wake is an activity hint");
+}
+
+#[tokio::test]
+async fn bug_a_canceled_registration_keeps_what_the_server_already_took() {
+    let fake = subscribing_fake();
+    let client = client(&fake).await;
+    let subscriptions = [heads(), logs()];
+    let second_asked = async {
+        while fake.calls_to("eth_subscribe").len() < 2 {
+            yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = second_asked => {}
+        registered = client.register(&subscriptions) => panic!("not cut off: {registered:?}"),
+    }
+
+    client.register(&subscriptions).await.expect("the rest goes out");
+
+    let calls = fake.calls_to("eth_subscribe");
+    let heads_asked = calls.iter().filter(|call| call.params == r#"["newHeads"]"#).count();
+    assert_eq!(
+        heads_asked, 1,
+        "the server took the first subscription before the cancel, so only the rest should go \
+         out: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_websocket_handshake_refused_with_429_is_a_rate_limit() {
+    let (_, refused) = refused_handshake(
+        |address| format!("ws://{address}"),
+        "HTTP/1.1 429 Too Many Requests\r\nretry-after: 120\r\ncontent-length: 0\r\n\r\n",
+    )
+    .await
+    .expect("the handshake was read");
+
+    assert_eq!(
+        refused.retry_after(),
+        Some(RetryAfter::After(Duration::from_secs(120))),
+        "the server asked to be left alone for 120 seconds: {refused}"
+    );
 }

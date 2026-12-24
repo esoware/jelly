@@ -198,6 +198,10 @@ fn unhex(text: &str) -> Result<Vec<u8>, KeyError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
     use jelly_core::test_util::{MARKER, assert_redacted};
     use serde::Deserialize;
 
@@ -350,5 +354,61 @@ mod tests {
         let key =
             decrypt_keystore_v3(&capitalized, &secret_text(&suite.password)).expect("decrypt");
         assert_eq!(key.with_secret_bytes(|secret| hex::encode(secret)), suite.secret);
+    }
+
+    /// geth's `31_byte_key` vector. Before go-ethereum 7cc6b801e0 (September 2016), geth wrote
+    /// version 3 files without the key's leading zero bytes.
+    #[test]
+    fn bug_a_geth_key_file_without_the_leading_zero_byte_decrypts() {
+        let document = r#"{
+            "crypto": {
+                "cipher": "aes-128-ctr",
+                "cipherparams": {"iv": "e0c41130a323adc1446fc82f724bca2f"},
+                "ciphertext": "9517cd5bdbe69076f9bf5057248c6c050141e970efa36ce53692d5d59a3984",
+                "kdf": "scrypt",
+                "kdfparams": {
+                    "dklen": 32,
+                    "n": 2,
+                    "r": 8,
+                    "p": 1,
+                    "salt": "711f816911c92d649fb4c84b047915679933555030b3552c1212609b38208c63"
+                },
+                "mac": "d5e116151c6aa71470e67a7d42c9620c75c4d23229847dcc127794f0732b0db5"
+            },
+            "id": "fecfc4ce-e956-48fd-953b-30f8b52ed66c",
+            "version": 3
+        }"#;
+        let key = decrypt_keystore_v3(document, &secret_text("foo"))
+            .expect("the 31 bytes are the key without its leading zero");
+        assert_eq!(
+            key.with_secret_bytes(|secret| hex::encode(secret)),
+            "00fa7b3db73dc7dfdf8c5fbdb796d741e4488628c41fc4febd9160a866ba0f35"
+        );
+    }
+
+    #[test]
+    fn bug_a_long_salt_cannot_stretch_the_scrypt_work_past_its_cap() {
+        let suite = vectors();
+        // scrypt hashes the whole salt for every 32 bytes of its `128 * r * p` block (RFC 7914
+        // section 6), so this is 2^22 passes over 2^18 bytes.
+        let document = suite
+            .scrypt
+            .replace(r#""n":262144"#, r#""n":2"#)
+            .replace(r#""p":8"#, r#""p":1048576"#)
+            .replace(
+                "ab0c7876052600dd703518d6fc3fe8984592145b591fc8fb5c6d43190334ba19",
+                &"00".repeat(1 << 18),
+            );
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            sender.send(decrypt_keystore_v3(&document, &secret_text(&suite.password)))
+        });
+        let outcome = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a terabyte of work is refused before it starts");
+        assert!(
+            matches!(outcome, Err(KeyError::KeystoreParams | KeyError::KeystoreMalformed)),
+            "{outcome:?}"
+        );
     }
 }

@@ -314,3 +314,26 @@ async fn a_refusal_that_says_it_did_not_land_releases_the_inputs() {
         "the rebuild the refusal asks for needs these inputs back"
     );
 }
+
+#[tokio::test]
+async fn bug_a_refusal_from_another_node_keeps_a_send_whose_ring_node_may_have_taken_it() {
+    let harness = Harness::new().await;
+    harness.node.lose_named_answers();
+    harness.node.refuse_with(Some(refusal("busy")));
+
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    let error = harness.adapter.broadcast(&signed).await.expect_err("no node confirmed it");
+    assert_eq!(
+        harness.node.published(),
+        vec![signed.raw.as_bytes().to_vec()],
+        "the ring node took the bytes and only its answer was lost"
+    );
+
+    assert_eq!(
+        (error.code(), in_flight(&harness.adapter)),
+        (ErrorCode::Unresolved, 1),
+        "expected the send to stay unresolved with its inputs reserved, since the ring node may \
+         relay it, but a second node's refusal released them: {error}"
+    );
+}

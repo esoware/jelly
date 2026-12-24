@@ -5,11 +5,15 @@ use std::sync::atomic::Ordering;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
     ReservationSlot, ScanStream, SendAmount, TxOutcome, WalletEvent,
-    test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, assert_refused},
+    test_util::{
+        ControlledCursorStore, FakeEventSink, MemoryCursorStore, RefusingCursorStore,
+        assert_refused,
+    },
 };
-use zcash_protocol::consensus::{MAIN_NETWORK, NetworkUpgrade, Parameters as _};
+use zcash_primitives::transaction::Transaction;
+use zcash_protocol::consensus::{BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters as _};
 
-use super::common::{Node, key, request, watched};
+use super::common::{Node, document, key, request, watched};
 
 fn assert_held(error: &ChainError) {
     assert!(
@@ -328,4 +332,82 @@ async fn unreadable_stored_state_blocks_every_build_broadcast_and_pass_and_is_le
             assert_eq!(node.state.lock().submissions.len(), 1);
         }
     }
+}
+
+#[tokio::test]
+async fn bug_a_broadcast_no_endpoint_read_fails_outright_and_releases_its_coins() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    node.state.lock().is_rate_limited = true;
+    let error = adapter.broadcast(&signed).await.unwrap_err();
+    let rebuilt = adapter.build_tx(&request()).await;
+    assert!(
+        !matches!(error, ChainError::Unresolved(_)) && rebuilt.is_ok(),
+        "expected a payment no endpoint read to fail outright and free its coins, got {error:?}, \
+         and building it again gave {rebuilt:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_send_a_reorg_removes_after_one_confirmation_is_failed_once_it_expires() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let txid = signed.txid.value().to_owned();
+    let sink = FakeEventSink::new();
+    {
+        let mut state = node.state.lock();
+        let tx = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+        state.height += 1;
+        let mined = document(&tx, Some(state.height));
+        state.transactions.insert(txid.clone(), mined);
+        state.history.insert(0, txid);
+    }
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    {
+        let mut state = node.state.lock();
+        state.hash = "cd".repeat(32);
+        state.history.remove(0);
+    }
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    node.state.lock().height += 60;
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    let outcomes: Vec<TxOutcome> = sink
+        .records()
+        .into_iter()
+        .filter(|record| record.txid == signed.txid)
+        .map(|record| record.outcome)
+        .collect();
+    // `ChainSpec::can_track_sends` promises that passes follow a send until they report its end.
+    assert_eq!(
+        outcomes.last(),
+        Some(&TxOutcome::Failed),
+        "expected a send whose block was orphaned and that then expired to be reported as failed, \
+         got {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_broadcast_stopped_by_a_failed_write_releases_its_coins() {
+    let node = Node::new();
+    let cursors = Arc::new(RefusingCursorStore::default());
+    let adapter = node.adapter_over(Arc::<RefusingCursorStore>::clone(&cursors));
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    cursors.reservation_refusal().store(true, Ordering::SeqCst);
+    let error = adapter.broadcast(&signed).await.unwrap_err();
+    // The engine discards a payment only after a rejection.
+    assert!(!matches!(error, ChainError::Rejected(_)), "{error:?}");
+    cursors.reservation_refusal().store(false, Ordering::SeqCst);
+    let rebuilt = adapter.build_tx(&request()).await;
+    assert!(
+        rebuilt.is_ok(),
+        "expected the coins of a payment that was never submitted to be spendable again after \
+         {error:?}, but building it again failed with {rebuilt:?}"
+    );
 }

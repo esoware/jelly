@@ -15,7 +15,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::common::{
     CHAIN_BLOCKS, ChainBuilder, FakeNode, Harness, NullCursorStore, PRIMARY_ID, account,
-    balance_event_count, balances_announced, base_chain, config, fixture_adapter,
+    balance_event_count, balances_announced, base_chain, config, fixture_adapter, payment,
     progress_event_count, recorded, recorded_block, recorded_height, stored_scan, watched,
 };
 
@@ -504,5 +504,36 @@ async fn a_pass_that_fails_leaves_no_block_fetch_running() {
     assert!(
         !is_stalled.load(Ordering::SeqCst) || is_dropped.load(Ordering::SeqCst),
         "the block request the failed pass started is still running with nobody to stop it"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_payment_scanned_before_its_subaddress_was_added_is_reported_once_it_is() {
+    const SUBADDRESS_ID: i64 = 8;
+    let harness = Harness::new().await;
+    let subaddress = harness.account.address(0, 1);
+    let unsigned = harness.adapter.build_tx(&payment(&subaddress, 1_000)).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    let paid = harness.tip + 1;
+    harness.node.serve(base_chain(harness.height).landed(paid, 1, &signed).finish());
+    harness.node.set_tip(paid);
+    harness.sync().await;
+
+    harness
+        .adapter
+        .set_watch_set(&[
+            watched(PRIMARY_ID, 0, 0, &harness.primary),
+            watched(SUBADDRESS_ID, 0, 1, &subaddress),
+        ])
+        .await
+        .unwrap();
+    let (_, events) = harness.sync().await;
+    assert!(
+        records(&events).iter().any(|record| record.address_id == SUBADDRESS_ID
+            && record.txid == signed.txid
+            && record.direction == TxDirection::Incoming
+            && record.amount == Amount::from_base_units(1_000)),
+        "expected the 1000 piconero scanned before subaddress (0, 1) was added, as after a \
+         restore from the seed, to be reported as a payment to it, got {events:?}"
     );
 }

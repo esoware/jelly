@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CoreError, CursorBytes, CursorScope, CursorStore,
     Deadline, HeldReservation, KeyMaterial, ReservationSlot, ScanAdvance, ScanStream, ScriptKind,
-    SendAmount, TxRecord, TxRequest,
+    SendAmount, TxOutcome, TxRecord, TxRequest,
     test_util::{FakeEventSink, MemoryCursorStore, RefusingCursorStore, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
@@ -311,4 +311,42 @@ async fn a_change_of_addresses_leaves_the_records_a_first_sync_would_make() {
             assert_eq!(rows, expected, "{before:?} {after:?} {has_owner_paid_first}");
         }
     }
+}
+
+#[tokio::test]
+async fn bug_a_pooled_send_that_expires_unmined_is_reported_as_failed_under_every_source() {
+    let (node, adapter, second) = two_sources().await;
+    let unsigned = adapter.build_tx(&pooled(&[1, SECOND_ID], 1_200_000)).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key(), second_key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let tx = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+    let txid = signed.txid.value().to_owned();
+    {
+        let mut state = node.state.lock();
+        state.transactions.insert(txid.clone(), document(&tx, None));
+        state.history.insert(0, txid.clone());
+        state.address_history.insert(second.clone(), vec![txid.clone()]);
+    }
+    let pending = synced(&adapter, &second, &[1, SECOND_ID]).await;
+    assert!(pending.contains_key(&(SECOND_ID, txid.clone())), "both addresses list the send");
+    {
+        let mut state = node.state.lock();
+        state.height += 60;
+        state.history.remove(0);
+        state.address_history.insert(second, Vec::new());
+    }
+    let events = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    let ended: BTreeMap<i64, TxOutcome> = events
+        .records()
+        .into_iter()
+        .filter(|record| record.txid.value() == txid)
+        .map(|record| (record.address_id, record.outcome))
+        .collect();
+    assert_eq!(
+        ended,
+        BTreeMap::from([(1, TxOutcome::Failed), (SECOND_ID, TxOutcome::Failed)]),
+        "expected each address the expired send was recorded under to end as failed, because one \
+         left unknown keeps the whole send pending in Activity"
+    );
 }

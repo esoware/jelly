@@ -123,6 +123,35 @@ async fn a_database_replaced_by_a_start_that_then_fails_is_still_reported() {
 }
 
 #[tokio::test]
+async fn bug_a_database_replaced_by_a_proxy_repair_is_reported() {
+    let directory = tempfile::tempdir().unwrap();
+    let services = Services::start(offline_config(), deps(directory.path())).await.unwrap();
+    let unusable = ProxySetting::Socks5h { url: String::from("nowhere at all") };
+    services.engine().unwrap().set_proxy(Some(unusable)).await.unwrap();
+    services.shutdown().await;
+    let state = AppState::new(deps(directory.path()));
+    state.finish(Services::start(offline_config(), deps(directory.path())).await);
+
+    fs::write(directory.path().join("jelly.sqlite"), b"this is not a database").unwrap();
+    state.repair_proxy(None).await.unwrap();
+    let repaired = state.status();
+
+    let reopened = Services::start(offline_config(), deps(directory.path())).await.unwrap();
+    let next = AppState::new(deps(directory.path()));
+    next.finish(Ok(Arc::clone(&reopened)));
+    let ready = next.status();
+    reopened.shutdown().await;
+
+    let is_told_when_repaired = matches!(repaired, StartupStatus::Failed { rebuilt: Some(_), .. });
+    let is_told_when_reopened = matches!(ready, StartupStatus::Ready { rebuilt: Some(_) });
+    assert!(
+        is_told_when_repaired || is_told_when_reopened,
+        "the repair replaced the wallet database, so its wallets are no longer listed, yet \
+         neither the repair ({repaired:?}) nor the reopened app ({ready:?}) tells the user"
+    );
+}
+
+#[tokio::test]
 async fn a_started_shell_lists_endpoints_for_every_chain_and_quotes_nothing_offline() {
     let directory = tempfile::tempdir().unwrap();
     let services = Services::start(offline_config(), deps(directory.path())).await.unwrap();

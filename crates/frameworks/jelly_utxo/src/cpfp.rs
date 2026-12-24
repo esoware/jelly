@@ -361,4 +361,21 @@ mod tests {
             "{error:?}"
         );
     }
+
+    /// Bitcoin Core's `MiniMiner` mines an ancestor that already pays the rate on its own, then
+    /// scores what is left without it.
+    #[test]
+    fn bug_a_parent_stuck_behind_an_ancestor_that_pays_well_can_still_be_sped_up() {
+        let parent = parent(500_000, 100_000);
+        let stuck = parent.package.parent;
+        let package = Package::new(stuck, vec![pending(9, 20_000, 200)]);
+        let built = build_child(&parent.scene.params, &package, &parent.request(TEN_PER_VB, &[]))
+            .expect("the parent pays one per virtual byte, so ten is an increase");
+        let vsize = weight::vsize(stuck.weight) + weight::vsize(built.selection.weight);
+        let paid = sum([stuck.fee, built.selection.fee]);
+        assert!(
+            paid >= units(vsize * 10),
+            "the parent and the child should pay ten per virtual byte, but pay {paid} over {vsize}"
+        );
+    }
 }

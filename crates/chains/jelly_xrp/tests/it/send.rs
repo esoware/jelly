@@ -160,6 +160,27 @@ async fn disabled_master_keys_and_unauthorized_deposits_are_refused() {
 }
 
 #[tokio::test]
+async fn bug_a_payment_of_up_to_the_base_reserve_can_refill_an_empty_deposit_auth_account() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.recipient.flags = LSF_DEPOSIT_AUTH;
+        state.recipient.balance_drops = 999_990;
+    }
+    let adapter = node.adapter().await;
+    let mut request = request();
+    request.amount = SendAmount::Exact { value: Amount::from_base_units(1_000_000) };
+    // rippled's Payment takes any deposit while the balance and the amount are both at most the
+    // base reserve: xrpl.org/docs/concepts/accounts/depositauth.
+    let built = adapter.build_tx(&request).await;
+    assert!(
+        built.is_ok(),
+        "expected a payment of the base reserve to an account holding less than it to need no \
+         authorization, got {built:?}"
+    );
+}
+
+#[tokio::test]
 async fn unvalidated_accounts_and_excessive_or_malformed_fees_are_refused() {
     let node = Node::new();
     let adapter = node.adapter().await;

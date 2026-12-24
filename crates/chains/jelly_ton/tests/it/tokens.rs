@@ -1,4 +1,6 @@
 use std::collections::BTreeSet;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -12,6 +14,7 @@ use jelly_net::PublicLink;
 use jelly_ton::{ENTRY, TonAdapter};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use tokio::runtime::Builder;
 use tonlib_core::TonHash;
 use tonlib_core::cell::{Cell, CellBuilder, TonCellError};
 use tonlib_core::tlb_types::block::coins::Grams;
@@ -540,4 +543,135 @@ async fn an_added_jetton_is_sent_with_its_contract_in_the_review() {
         .await
         .expect_err("a token this wallet does not carry");
     assert_refused(&error, "Choose an asset on TON.");
+}
+
+/// A bag of cells whose header may claim what `cells` doesn't hold, with four-byte counts, indices,
+/// and offsets.
+fn bag(cell_count: u32, root: u32, cells: &[u8]) -> String {
+    let size = u32::try_from(cells.len()).expect("a test bag is small");
+    let mut bytes = vec![0xb5, 0xee, 0x9c, 0x72, 4, 4];
+    for field in [cell_count, 1, 0, size, root] {
+        bytes.extend_from_slice(&field.to_be_bytes());
+    }
+    bytes.extend_from_slice(cells);
+    STANDARD.encode(bytes)
+}
+
+#[tokio::test]
+async fn bug_a_bag_that_claims_four_billion_cells_is_refused_without_reserving_them() {
+    let (facts, _) = facts_of(Some(&bag(u32::MAX, 0, &[0, 0])), None).await;
+    facts.expect_err("a bag that holds one cell of the four billion it claims");
+}
+
+#[tokio::test]
+async fn bug_a_bag_whose_root_is_no_cell_of_it_is_refused_without_a_panic() {
+    let (facts, _) = facts_of(Some(&bag(1, 5, &[0, 0])), None).await;
+    facts.expect_err("a bag whose root lies past its only cell");
+}
+
+#[tokio::test]
+async fn bug_a_bag_nested_deeper_than_any_cell_is_refused_without_a_stack_overflow() {
+    // TVM's `CellTraits::max_depth` is 1024.
+    let depth: u32 = 60_000;
+    let mut cells = Vec::new();
+    for index in 1..depth {
+        cells.extend_from_slice(&[1, 0]);
+        cells.extend_from_slice(&index.to_be_bytes());
+    }
+    cells.extend_from_slice(&[0, 0]);
+    let (facts, _) = facts_of(Some(&bag(depth, 0, &cells)), None).await;
+    facts.expect_err("a bag no contract can hold");
+}
+
+/// TEP-64's on-chain content, whose dictionary starts at `entries`.
+fn content_of(entries: Cell) -> String {
+    let mut builder = CellBuilder::new();
+    builder
+        .store_byte(0)
+        .and_then(|builder| builder.store_bit(true))
+        .and_then(|builder| builder.store_child(entries))
+        .expect("a prefix, a flag, and a reference fit");
+    encoded(&mut builder)
+}
+
+#[tokio::test]
+async fn bug_a_content_dictionary_with_a_label_longer_than_its_keys_is_refused_without_a_panic() {
+    let mut child = CellBuilder::new();
+    child.store_u8(2, 0b10).unwrap();
+    let mut entries = CellBuilder::new();
+    // `hml_same$11` repeats a bit up to 511 times, though a key has 256.
+    entries.store_u8(2, 0b11).unwrap().store_bit(false).unwrap().store_u16(9, 511).unwrap();
+    entries.store_child(child.build().unwrap()).unwrap();
+    let (facts, _) = facts_of(Some(&content_of(entries.build().unwrap())), None).await;
+    assert!(
+        !matches!(facts, Ok(Some(_))),
+        "an unreadable dictionary passes for a token: {facts:?}"
+    );
+}
+
+#[test]
+fn bug_a_content_dictionary_that_shares_its_branches_is_answered_in_bounded_time() {
+    // TON Center passes on any cell a contract holds. These 257 spell 2^256 keys, since each fork
+    // names one branch twice.
+    let mut entries = CellBuilder::new().store_u8(2, 0).unwrap().build().unwrap();
+    for _ in 0..256 {
+        let branch = entries.to_arc();
+        let mut fork = CellBuilder::new();
+        fork.store_u8(2, 0).unwrap();
+        fork.store_reference(&branch).unwrap().store_reference(&branch).unwrap();
+        entries = fork.build().unwrap();
+    }
+    let content = content_of(entries);
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let runtime = Builder::new_current_thread().build().expect("a runtime starts");
+        let (facts, _) = runtime.block_on(facts_of(Some(&content), None));
+        let _ = sender.send(facts);
+    });
+    let answer = receiver.recv_timeout(Duration::from_secs(2));
+    assert!(answer.is_ok(), "the lookup is still walking the dictionary: {answer:?}");
+}
+
+#[tokio::test]
+async fn bug_a_jetton_send_the_recipients_wallet_refused_fails_however_late_it_is_read() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let two_hours_ago = u32::try_from(node.clock.now_secs().unwrap()).unwrap() - 7_200;
+    {
+        let mut state = node.state.lock();
+        let usdt_wallet = state.jetton(TokenId::UsdtJetton).wallet.clone();
+        let sent = batch(&state.sender, &usdt_wallet, 1_000, two_hours_ago).unwrap();
+        state.position = sent["transaction_id"].clone();
+        state.pages = [json!([sent])].into();
+
+        // A bounce carries `0xffffffff`, then the start of the `internal_transfer` it returns.
+        let mut body = CellBuilder::new();
+        body.store_u32(32, 0xffff_ffff).unwrap();
+        body.store_u32(32, 0x178d_4519).unwrap().store_u64(64, 1).unwrap();
+        let body = body.build().unwrap().to_arc();
+        let recipients_wallet = TonAddress::new(0, [7; 32].into());
+        let at = (1_005, two_hours_ago);
+        let refusal = outbound(&recipients_wallet, &usdt_wallet, 1, body, at).unwrap();
+        let mut refusal = Message::from_cell(&refusal).unwrap();
+        let CommonMsgInfo::Int(info) = &mut refusal.info else {
+            panic!("expected an internal message");
+        };
+        info.bounced = true;
+        let refusal = refusal.to_cell().unwrap().to_arc();
+        let first = json!({"lt": "0", "hash": ZERO_HASH});
+        let returned = row(&usdt_wallet, &refusal, Vec::new(), &first, at, false).unwrap();
+        let jetton = state.jetton(TokenId::UsdtJetton);
+        jetton.status = String::from("active");
+        jetton.position = returned["transaction_id"].clone();
+        jetton.pages = [json!([returned])].into();
+    }
+    let (_, events) = pass(&node, &adapter).await;
+    let usdt = AssetId::Token(TokenId::UsdtJetton.into());
+    let records = records(&events);
+    let last = records.iter().rfind(|record| record.asset == usdt).unwrap();
+    assert_eq!(
+        (last.outcome, last.amount.base_units()),
+        (TxOutcome::Failed, 0),
+        "the USDT that came back still counts as sent"
+    );
 }

@@ -153,3 +153,25 @@ fn a_reported_position_counts_from_the_users_text() {
     assert_eq!(ENTRY.validate_address(OUTSIDE_ALPHABET), malformed);
     assert_eq!(ENTRY.validate_address(&format!("{OUTSIDE_ALPHABET}?amount=1")), malformed);
 }
+
+#[test]
+fn bug_a_legacy_address_of_a_32_byte_script_hash_pays_its_script() {
+    // The mainnet P2SH32 row of Bitcoin Cash Node's `key_io_valid.json`.
+    let legacy = "Brc3AngqMnEgM3xi4ANgu1coWvSRwgXvK3uMxidgWALk72ihur";
+    let script = "aa209597d6599cfcec094a56d68a262f351e1377bd3015f946daf11053301e6501c087";
+    assert_eq!(
+        ENTRY.codec().script_pubkey(legacy).map(hex::encode).as_deref(),
+        Ok(script),
+        "a script hash address with a 32-byte hash pays P2SH32, as in Bitcoin Cash Node"
+    );
+}
+
+#[test]
+fn bug_an_address_without_its_prefix_names_the_character_outside_the_alphabet() {
+    let (_, payload) = OUTSIDE_ALPHABET.split_once(':').unwrap();
+    assert_eq!(
+        ENTRY.validate_address(payload),
+        Err(AddressError::Malformed { chain: ChainId::BitcoinCash, position: payload.len() - 1 }),
+        "only the last character is outside the CashAddr alphabet, so its position is the one named"
+    );
+}

@@ -74,6 +74,21 @@ async fn a_transaction_the_network_already_has_counts_as_sent() {
     assert!(text.contains("\"sent\":true"), "{text}");
 }
 
+/// Agave's message for `AlreadyProcessed`, without the `data` some gateways strip.
+#[tokio::test]
+async fn bug_a_transaction_the_network_already_has_counts_as_sent_by_the_message_alone() {
+    let harness = Harness::priced().await;
+    harness.node.always(
+        Method::SendTransaction,
+        Answer::refused(
+            -32002,
+            "Transaction simulation failed: This transaction has already been processed",
+        ),
+    );
+    deliver(&harness).await.expect("a refusal that says the payment landed invites no second one");
+    assert_eq!(harness.adapter.in_flight(), 1, "the send is followed up");
+}
+
 #[tokio::test]
 async fn an_expired_blockhash_is_reported_as_not_landed() {
     let harness = Harness::priced().await;

@@ -132,3 +132,49 @@ fn shutdown(handle: &AppHandle) {
     });
     tracing::info!(target: TARGET, "jelly stopped");
 }
+
+#[cfg(test)]
+mod tests {
+    use std::iter;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use jelly_core::ChainId;
+    use tokio::task::spawn_blocking;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::fixtures::started;
+
+    #[test]
+    fn bug_the_wallets_are_listed_while_every_chain_waits_on_a_host_lookup() {
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .enable_all()
+            .max_blocking_threads(BLOCKING_THREADS)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let services = started(directory.path()).await;
+            let engine = services.engine().unwrap();
+
+            // Tokio and hyper-util look hosts up on the blocking pool, and a lookup keeps its
+            // thread until the system gives up, even after the connection timed out.
+            let (answers, lookups): (Vec<_>, Vec<_>) =
+                iter::repeat_with(mpsc::channel::<()>).take(ChainId::COUNT).unzip();
+            for lookup in lookups {
+                spawn_blocking(move || lookup.recv());
+            }
+            let listed = timeout(Duration::from_secs(5), engine.list_wallets()).await;
+            drop(answers);
+            drop(engine);
+            services.shutdown().await;
+
+            assert!(
+                listed.is_ok(),
+                "one unanswered host lookup per chain holds all {BLOCKING_THREADS} blocking \
+                 threads, so no command can read the wallet database"
+            );
+        });
+    }
+}

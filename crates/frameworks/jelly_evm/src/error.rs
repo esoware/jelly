@@ -561,4 +561,55 @@ mod tests {
         assert!(is_revert("gas required exceeds allowance (30000000)"));
         assert!(!is_revert("nonce too low"));
     }
+
+    /// The answer of OP Labs' and `QuickNode`'s endpoints to a window over their 10,000 blocks.
+    #[test]
+    fn bug_a_log_window_refused_with_http_413_is_narrowed() {
+        let refusal = || NetError::Status { endpoint: endpoint(), status: 413 };
+        assert!(
+            EvmError::from_net(Method::GetLogs, refusal()).is_window_too_wide(),
+            "the log walk halves its window only for this error"
+        );
+        assert_eq!(classify_logs(&refusal()), Outcome::Fail, "so the window shrinks at once");
+    }
+
+    /// 48 Club's and Tenderly's public nodes, which Jelly ships, word their own limits this way.
+    #[test]
+    fn bug_a_limit_of_one_log_host_does_not_keep_the_query_from_the_others() {
+        for message in [
+            "only the latest 250 blocks are served: fromBlock must be >= 141242122",
+            "invalid params",
+        ] {
+            assert_ne!(
+                classify_logs(&rpc(-32602, message)),
+                Outcome::Fail,
+                "another host serves this query: {message}"
+            );
+        }
+    }
+
+    /// Bor's `errInvalidBlockRange`, which it answers to a window past its head.
+    #[test]
+    fn bug_a_bor_host_behind_the_tip_is_skipped_rather_than_shrinking_the_window() {
+        let behind = || rpc(-32000, "invalid block range params");
+        let error = EvmError::from_net(Method::GetLogs, behind());
+        assert!(!error.is_window_too_wide(), "a narrower window ends at the same tip: {error:?}");
+        assert_eq!(classify_logs(&behind()), Outcome::Skip);
+    }
+
+    /// The wording of geth and reth for `USDT`, whose `SafeMath` asserts instead of reverting.
+    #[test]
+    fn bug_a_call_that_hits_an_invalid_opcode_fails_everywhere_and_is_named_a_revert() {
+        for (code, message) in
+            [(-32000, "invalid opcode: INVALID"), (-32003, "EVM error: InvalidFEOpcode")]
+        {
+            assert_eq!(
+                classify(&rpc(code, message)),
+                Outcome::Fail,
+                "every node runs the call the same way, so none is to blame: {message}"
+            );
+            let error = EvmError::from_net(Method::EstimateGas, rpc(code, message));
+            assert!(matches!(error, EvmError::Reverted { .. }), "{error:?}");
+        }
+    }
 }

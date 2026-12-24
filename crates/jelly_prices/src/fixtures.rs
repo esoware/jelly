@@ -3,6 +3,7 @@ use std::time::Duration;
 use jelly_core::{Coin, FiatCurrency, test_util::endpoint};
 use jelly_net::{NetError, RetryAfter};
 use serde_json::json;
+use tokio::task::yield_now;
 
 use crate::candle::Market;
 use crate::error::PriceError;
@@ -16,6 +17,12 @@ pub(crate) fn planned(tickers: &[Ticker]) -> QuoteRequest {
 pub(crate) fn rate_limited(wait: Duration) -> PriceError {
     let retry_after = Some(RetryAfter::After(wait));
     NetError::RateLimited { endpoint: endpoint(), retry_after }.into()
+}
+
+pub(crate) async fn settle() {
+    for _ in 0..16 {
+        yield_now().await;
+    }
 }
 
 pub(crate) fn rated_currencies() -> Vec<FiatCurrency> {

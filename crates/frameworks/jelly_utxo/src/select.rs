@@ -805,6 +805,17 @@ mod tests {
         );
     }
 
+    /// A P2TR input weighs 57.5 vB and a node rounds the total up, so a coin worth a little more
+    /// than its own weight can still cost more than it holds.
+    #[test]
+    fn bug_a_payment_one_coin_covers_is_not_refused_for_a_dust_coin_beside_it() {
+        let scene = scene(&BITCOIN, ScriptKind::P2tr);
+        let request = scene.selection(100_000, TEN_PER_VB);
+        let coins = scene.coins(&[101_110, 576]);
+        scene.select(&request, &coins[..1]).expect("the large coin pays with nothing left over");
+        scene.select(&request, &coins).expect("a second coin can't make the payment unaffordable");
+    }
+
     #[test]
     fn a_send_max_over_more_coins_than_one_transaction_can_spend_moves_the_most_it_can() {
         let scene = bitcoin_scene();

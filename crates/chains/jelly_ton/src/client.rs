@@ -412,7 +412,15 @@ impl TonClient {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::{SystemClock, Transport};
+    use jelly_net::{
+        Endpoint, HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy,
+        test_util::LoopbackHttp,
+    };
+
     use super::*;
+    use crate::config::CHAIN;
+    use crate::node::PooledNode;
 
     fn fixture(text: &str) -> Vec<Value> {
         let result: Value = serde_json::from_str(text).unwrap();
@@ -457,5 +465,36 @@ mod tests {
         }
         assert_eq!(stack_number(Some(&json!(["num", "0xd2"]))).unwrap(), 210);
         stack_number(Some(&json!(["cell", "0x1"]))).unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn bug_a_page_of_the_largest_messages_the_network_allows_is_read() {
+        // Mainnet's `size_limits_config` allows a message of 2^21 bits, and TON Center writes the
+        // body twice in base64, in `data` and in `in_msg`.
+        let body = "A".repeat((1 << 21) / 6);
+        let position = Position { lt: 9, hash: [0; 32] };
+        let row = json!({
+            "utime": 1,
+            "data": body,
+            "transaction_id": position,
+            "in_msg": {"msg_data": {"body": body}},
+        });
+        let server = LoopbackHttp::start(move |request| {
+            let call: Value = serde_json::from_str(&request.body).expect("a json request");
+            let limit = call["params"]["limit"].as_u64().and_then(|limit| limit.try_into().ok());
+            let page = vec![&row; limit.expect("the call limits its page")];
+            ("200 OK", json!({"ok": true, "result": page}).to_string())
+        })
+        .await
+        .expect("a loopback server");
+        let http = HttpClient::new(None).expect("an http client");
+        let runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
+        let connector = Arc::new(HttpConnector::new(http.clone(), Arc::new(NoIdentity)));
+        let endpoint = Endpoint::parse(CHAIN, Transport::HttpJsonrpc, server.url()).unwrap();
+        let pool = runtime.pool(CHAIN, Transport::HttpJsonrpc, connector, vec![endpoint]);
+        let client = TonClient::new(Arc::new(PooledNode::new(Arc::new(pool), http).unwrap()));
+
+        let page = client.transactions(&TonAddress::NULL, &position).await;
+        assert!(page.is_ok(), "the walk can never get past this page: {page:?}");
     }
 }

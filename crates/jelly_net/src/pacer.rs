@@ -307,6 +307,38 @@ mod tests {
         }
     }
 
+    fn rate_limited_with_one_in_flight() -> Pacer {
+        let pacer = Pacer::new(PacerPolicy::DEFAULT, Arc::new(FakeClock::default()));
+        let in_flight = [pacer.try_acquire(URL), pacer.try_acquire(URL)];
+        assert!(in_flight.iter().all(Result::is_ok), "{in_flight:?}");
+        pacer.record_failure(URL, RetryAfter::parse("120"));
+        pacer
+    }
+
+    #[test]
+    fn bug_an_answer_that_was_already_in_flight_does_not_end_a_retry_after_cooldown() {
+        let pacer = rate_limited_with_one_in_flight();
+        pacer.record_success(URL);
+
+        assert_eq!(
+            pacer.ready_in(URL),
+            Duration::from_secs(120),
+            "the answered request went out before the server asked for 120 seconds of quiet"
+        );
+    }
+
+    #[test]
+    fn bug_a_failure_that_was_already_in_flight_does_not_shorten_a_retry_after_cooldown() {
+        let pacer = rate_limited_with_one_in_flight();
+        pacer.record_failure(URL, None);
+
+        let wait = pacer.ready_in(URL);
+        assert!(
+            wait >= Duration::from_secs(120),
+            "the server asked for 120 seconds, but a later timeout cut that to {wait:?}"
+        );
+    }
+
     #[test]
     fn a_reset_forgets_every_endpoint() {
         let clock = Arc::new(FakeClock::default());

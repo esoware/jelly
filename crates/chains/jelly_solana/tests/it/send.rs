@@ -684,6 +684,29 @@ mod token_transfers {
         }
     }
 
+    /// `spl-token transfer` refuses a recipient the system program does not own, unless told
+    /// `--allow-non-system-account-recipient`.
+    #[tokio::test]
+    async fn bug_a_token_recipient_owned_by_a_program_is_refused_or_warned_about() {
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, true);
+        let program = common::contextual(&serde_json::json!({
+            "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
+            "data": ["AgAAACfxkLHTr5i4znFMROjK3/n4/EXLjl+sQgLv+BENl903", "base64"],
+        }));
+        harness.node.at(Method::GetAccountInfo, common::TOKEN_PROGRAM, Answer::ok(&program));
+
+        let request = request(common::TOKEN_PROGRAM, usdc(), 1_000_000);
+        match harness.adapter.build_tx(&request).await {
+            Err(error) => assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}"),
+            Ok(unsigned) => assert!(
+                warns(&unsigned.preview.warnings, TxWarningKind::AmbiguousAddress),
+                "no wallet holds the token program's address, and the review says only {:?}",
+                unsigned.preview.warnings
+            ),
+        }
+    }
+
     #[tokio::test]
     async fn a_mint_named_as_the_recipient_is_refused() {
         let harness = Harness::priced().await;

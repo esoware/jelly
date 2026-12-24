@@ -112,9 +112,25 @@ impl XrpNode for PooledNode {
 
 #[cfg(test)]
 mod tests {
+    use jelly_core::{
+        Amount, ChainAdapter as _, Clock, Deadline, FeeSelection, SendAmount, SystemClock,
+        Transport, TxRequest,
+        test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder},
+    };
+    use jelly_net::{
+        Endpoint, HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy,
+        test_util::LoopbackHttp,
+    };
+
     use super::*;
+    use crate::adapter::XrpAdapter;
+    use crate::client::XrpClient;
+    use crate::config::{RIPPLE_EPOCH_UNIX_SECONDS, XRP};
 
     const DELETED: &str = "rf2c74F1Z2BrvL1dV7WMHYo6Jyaw446Fre";
+    const OWNER: &str = "rfxdLwsZnoespnTDDb1Xhvbc8EFNdztaoq";
+    const RECIPIENT: &str = "rU893viamSnsfP3zjzM2KPxjqZjXSXK6VF";
+    const TIP: u64 = 90_000_000;
 
     fn history_params() -> Value {
         json!({"account": DELETED, "ledger_index_min": 32_570, "ledger_index_max": 107_774_530})
@@ -143,6 +159,164 @@ mod tests {
         assert_eq!(
             answer(Method::AccountTx, &history_params(), refused),
             Err("incomplete XRP ledger history")
+        );
+    }
+
+    fn node(servers: &[&LoopbackHttp], clock: Arc<dyn Clock>) -> Arc<PooledNode> {
+        let http = HttpClient::new(None).expect("an http client");
+        let connector = HttpConnector::new(http, Arc::new(NoIdentity));
+        let endpoints = servers
+            .iter()
+            .map(|server| {
+                Endpoint::parse(CHAIN, Transport::HttpJsonrpc, server.url())
+                    .expect("an endpoint url")
+            })
+            .collect();
+        let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
+        let pool = runtime.pool(CHAIN, Transport::HttpJsonrpc, Arc::new(connector), endpoints);
+        Arc::new(PooledNode::new(Arc::new(pool)).expect("an XRP pool"))
+    }
+
+    async fn adapter(servers: &[&LoopbackHttp], clock: Arc<dyn Clock>) -> XrpAdapter {
+        let node = node(servers, Arc::clone(&clock));
+        let adapter = XrpAdapter::new(node, Arc::new(MemoryCursorStore::new()), clock);
+        let owner = WatchedAddressBuilder::new(1, CHAIN, OWNER).build();
+        adapter.set_watch_set(&[owner]).await.unwrap();
+        adapter
+    }
+
+    fn synced_to(close_unix_secs: i64) -> Value {
+        json!({"server_state":"full","validated_ledger":{"seq":TIP,"hash":"AB".repeat(32),
+            "reserve_base":1_000_000,"reserve_inc":200_000,
+            "close_time":close_unix_secs - RIPPLE_EPOCH_UNIX_SECONDS}})
+    }
+
+    async fn serving(
+        state: Value,
+        history: impl Fn(&Value) -> Value + Send + 'static,
+    ) -> LoopbackHttp {
+        LoopbackHttp::start(move |request| {
+            let call: Value = serde_json::from_str(&request.body).expect("a json request");
+            let params = &call["params"][0];
+            let method = call["method"].as_str().expect("a method name");
+            let result = if method == Method::ServerState.as_str() {
+                json!({"state":state})
+            } else if method == Method::AccountInfo.as_str() {
+                json!({"validated":true,"ledger_index":TIP,"account_data":{
+                    "Account":params["account"],"Balance":"10000000","Sequence":7,"OwnerCount":0,
+                    "Flags":0}})
+            } else if method == Method::Fee.as_str() {
+                json!({"drops":{"minimum_fee":"10","open_ledger_fee":"10"}})
+            } else if method == Method::AccountTx.as_str() {
+                history(params)
+            } else {
+                panic!("the test needs no {method} call")
+            };
+            ("200 OK", json!({"result":result}).to_string())
+        })
+        .await
+        .expect("a loopback server")
+    }
+
+    fn no_history(_params: &Value) -> Value {
+        panic!("the test reads no history")
+    }
+
+    #[tokio::test]
+    async fn bug_a_server_with_no_validated_ledger_yet_is_rotated_away_from() {
+        let clock = Arc::new(FakeClock::default());
+        // Until rippled has synced, its server_state holds `closed_ledger` in place of
+        // `validated_ledger`.
+        let restarting =
+            serving(json!({"server_state":"connected","closed_ledger":{"seq":3}}), no_history)
+                .await;
+        let synced = serving(synced_to(clock.now_secs().unwrap()), no_history).await;
+        let client = XrpClient::new(node(&[&restarting, &synced], clock));
+        let ledger = client.ledger().await;
+        assert!(
+            ledger.as_ref().is_ok_and(|ledger| u64::from(ledger.seq) == TIP),
+            "expected the synced server to report the validated ledger, got {ledger:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_a_server_stuck_on_an_old_ledger_does_not_stop_sends_a_current_one_can_serve() {
+        let clock = Arc::new(FakeClock::default());
+        let now_unix_secs = clock.now_secs().unwrap();
+        let stuck = serving(synced_to(now_unix_secs - 3_600), no_history).await;
+        let current = serving(synced_to(now_unix_secs), no_history).await;
+        let adapter = adapter(&[&stuck, &current], clock).await;
+        let request = TxRequest {
+            from_address_ids: vec![1],
+            to: RECIPIENT.to_owned(),
+            destination_tag: None,
+            comment: None,
+            should_delete_account: false,
+            asset: XRP,
+            amount: SendAmount::Exact { value: Amount::from_base_units(2_000_000) },
+            fee: FeeSelection::NORMAL,
+            nonce: None,
+            data: None,
+        };
+        let mut quotes = Vec::new();
+        for _ in 0..3 {
+            quotes.push(adapter.quote_fee(&request).await);
+        }
+        assert!(
+            quotes.iter().any(Result::is_ok),
+            "expected the up-to-date server to price the payment, but in three tries it was asked \
+             {} time(s): {quotes:?}",
+            current.requests().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_history_rows_too_large_for_one_full_page_are_still_read() {
+        const MINTS: u64 = 200;
+        // An NFTokenPage lists up to 32 tokens with their URIs. The first 200 rows of mainnet
+        // account rh5EiJXEYczNJgx33rihYLssBuW2W9S1Jx take 4.75 MB.
+        const PAGE_ENTRY_BYTES: usize = 24_000;
+        let minter = serving(synced_to(SystemClock.now_secs().unwrap()), |params| {
+            let number = |value: &Value| value.as_u64().expect("the request names its range");
+            let first = number(&params["ledger_index_min"]);
+            let last = number(&params["ledger_index_max"]);
+            let start = params["marker"]["ledger"].as_u64().unwrap_or(first);
+            let limit = usize::try_from(number(&params["limit"])).expect("a page limit fits");
+            let mut ledgers =
+                (50_000_000..50_000_000 + MINTS).filter(|ledger| (start..=last).contains(ledger));
+            let rows: Vec<Value> = ledgers
+                .by_ref()
+                .take(limit)
+                .map(|ledger| {
+                    json!({"validated":true,"tx":{"hash":format!("{ledger:064X}"),"Account":OWNER,
+                        "TransactionType":"NFTokenMint","Fee":"12","ledger_index":ledger},
+                    "meta":{"TransactionResult":"tesSUCCESS","AffectedNodes":[
+                        {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                            "PreviousFields":{"Balance":"10000012"},
+                            "FinalFields":{"Account":OWNER,"Balance":"10000000"}}},
+                        {"ModifiedNode":{"LedgerEntryType":"NFTokenPage",
+                            "FinalFields":{"NFTokens":"0".repeat(PAGE_ENTRY_BYTES)}}},
+                    ]}})
+                })
+                .collect();
+            let mut result = json!({"account":OWNER,"validated":true,"ledger_index_min":first,
+                "ledger_index_max":last,"transactions":rows});
+            if let Some(unreturned) = ledgers.next() {
+                result["marker"] = json!({"ledger":unreturned,"seq":0});
+            }
+            result
+        })
+        .await;
+        let adapter = adapter(&[&minter], Arc::new(SystemClock)).await;
+        let sink = FakeEventSink::new();
+        let mut passes = Vec::new();
+        for _ in 0..5 {
+            passes.push(adapter.sync(Deadline::NEVER, &sink).await);
+        }
+        assert!(
+            !sink.records().is_empty(),
+            "expected a history whose rows average 24 KB to be read, but five passes read none of \
+             it: {passes:?}"
         );
     }
 }

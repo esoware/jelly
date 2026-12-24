@@ -271,6 +271,29 @@ mod batching {
             fetched.map(|served| served.len()),
         );
     }
+
+    /// Blockstream's electrs caps a response line at 8 MiB. This is its error for the element of a
+    /// batch that would take the line past that.
+    #[tokio::test]
+    async fn bug_a_batch_too_large_for_electrs_as_a_whole_is_asked_again_in_halves() {
+        let fake = FakeElectrum::new();
+        fake.on(
+            Method::GetTransaction,
+            Answer::Error {
+                code: 1,
+                message: "response line exceeds max_response_bytes".to_owned(),
+            },
+        );
+        fake.always(Method::GetTransaction, Answer::Result(quoted(&serialize_hex(&tx()))));
+        let client = fake.client().await.expect("the fake negotiates");
+
+        let fetched = client.txs(&[tx().compute_txid(); 2]).await;
+        assert!(
+            fetched.as_ref().is_ok_and(|served| served.len() == 2),
+            "expected both transactions from an electrs server that refused only to answer them on \
+             one line, but the fetch ended with {fetched:?}"
+        );
+    }
 }
 
 mod pushes {

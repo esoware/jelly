@@ -1132,3 +1132,77 @@ async fn a_list_naming_no_chain_pages_past_a_chain_the_wallet_switched_off() {
     assert_eq!(named.groups.len(), PAGE_SIZE, "a list that names the chain still reads it");
     assert!(named.next_cursor.is_some());
 }
+
+#[tokio::test]
+async fn bug_a_reverted_send_whose_block_a_reorg_removed_is_pending_again_and_not_failed() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "unreverted").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xowner").await;
+    let mut reverted = transfer(address.id, "reverted", TxDirection::Outgoing, 0, 100);
+    reverted.outcome = TxOutcome::Failed;
+    write(&harness.store, vec![reverted]).await.unwrap();
+
+    let txid = TxId::new(ChainId::Ethereum, "reverted");
+    harness.store.transact(move |writer| writer.clear_tx_inclusion(&txid)).await.unwrap();
+
+    let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+    let row = page.rows.first().expect("one row");
+    assert_eq!(row.height, None, "the block is gone");
+    // A revert is the receipt status of the block that ran it (EIP-658).
+    assert!(
+        matches!(row.outcome, TxOutcome::Success | TxOutcome::Unknown),
+        "the revert went with its block, and the next one can still run the transfer, but the row \
+         is {:?}",
+        row.outcome
+    );
+}
+
+#[tokio::test]
+async fn bug_a_send_recorded_after_a_pass_read_it_mined_keeps_the_time_of_its_block() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "late").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xowner").await;
+    let mined = transfer(address.id, "sent", TxDirection::Outgoing, ETH, 100);
+    let block_time = mined.timestamp;
+    let mut send = mined.clone();
+    send.height = None;
+    send.outcome = TxOutcome::Unknown;
+    send.timestamp = block_time.map(|unix_secs| unix_secs - 30);
+    write(&harness.store, vec![mined, send]).await.unwrap();
+
+    let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+    let row = page.rows.first().expect("one row");
+    assert_eq!(row.height, Some(100));
+    assert_eq!(
+        row.timestamp_unix_secs, block_time,
+        "a mined row keeps the block time a pass read, not the time the send was approved"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_pooled_send_recorded_after_a_pass_read_it_keeps_the_share_of_each_address() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "pooled").await;
+    let first = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qfirst").await;
+    let second = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qsecond").await;
+    let paid = |address_id: i64, amount: u128| {
+        share(address_id, "pooled", TxDirection::Outgoing, amount, Some("bc1qpaid"), None)
+    };
+    let mut shares = vec![paid(first.id, 50_000), paid(second.id, 70_000)];
+    for record in &mut shares {
+        record.is_whole = true;
+    }
+    write(&harness.store, shares).await.unwrap();
+    let mut send = paid(first.id, 120_000);
+    send.outcome = TxOutcome::Unknown;
+    write(&harness.store, vec![send]).await.unwrap();
+
+    let page = harness.store.list_tx_groups(group_filter(wallet.id)).await.unwrap();
+    let amounts: Vec<u128> =
+        page.groups[0].members.iter().map(|member| member.row.amount.base_units()).collect();
+    assert_eq!(
+        amounts,
+        [50_000, 70_000],
+        "the shares a pass read add up to the 120,000 paid, whenever the send itself is recorded"
+    );
+}

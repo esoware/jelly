@@ -426,6 +426,17 @@ mod tests {
     }
 
     #[test]
+    fn bug_an_internationalized_electrum_host_becomes_the_name_dns_knows() {
+        // The URL standard leaves the host of a scheme like `ssl` opaque, but DNS takes only the
+        // ASCII form of RFC 5890.
+        let canonical = electrum("ssl://b\u{fc}cher.example:50002").expect("a host and a port");
+        assert_eq!(
+            canonical, "ssl://xn--bcher-kva.example:50002",
+            "the host should take the form a lookup and a certificate use"
+        );
+    }
+
+    #[test]
     fn an_endpoint_joins_a_path_onto_its_canonical_url() {
         let endpoint = Endpoint::parse(
             ChainId::Monero,

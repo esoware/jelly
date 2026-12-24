@@ -390,3 +390,33 @@ async fn unreadable_stored_sends_block_every_build_broadcast_and_pass() {
         );
     }
 }
+
+/// java-tron solidifies a block once 19 of the 27 super representatives build on it, and two calls
+/// to one public gateway can reach nodes some blocks apart.
+#[tokio::test]
+async fn bug_a_send_is_not_reported_dead_before_the_blocks_it_could_be_in_are_solidified() {
+    let fake = sender()
+        .on(Route::NowBlock, head_after(603))
+        .on(Route::NowBlock, head_after(615))
+        .on(Route::TransactionById, Answer::body("{}"))
+        .on(Route::TransactionInfoById, Answer::body("{}"))
+        .on(
+            Route::TransactionInfoById,
+            Answer::body(r#"{"id":"aa","blockNumber":85305113,"fee":265000}"#),
+        );
+    let harness = ready(&fake).await;
+    let _ = sent(&harness).await;
+
+    let sink = FakeEventSink::new();
+    let mut outcomes = Vec::new();
+    for _ in 0..2u8 {
+        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+        outcomes.extend(records(&sink.drain()).into_iter().map(|record| record.outcome));
+    }
+    assert_eq!(
+        outcomes,
+        [TxOutcome::Success],
+        "a send mined in its last block is not first reported failed by a head one block past its \
+         expiration"
+    );
+}

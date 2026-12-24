@@ -765,6 +765,36 @@ mod walking {
         assert_eq!(harness.node.count(Method::GetTransaction), 1, "the held account's transfer");
     }
 
+    /// A transfer in names only the token account, so nothing but that account's walk lists it.
+    #[tokio::test]
+    async fn bug_what_a_token_account_received_before_it_was_closed_is_still_recorded() {
+        let account = token_account_address(PEER, TokenId::UsdcSpl);
+        let transfer =
+            TX_USDC_TRANSFER.replace("2ocS3orPq3jyszjsJ4NozKWyhdotr3csDjAizmkj65aH", &account);
+        let harness = Harness::with(paged());
+        harness.node.quiet();
+        harness.node.always(Method::GetTransaction, Answer::raw(&transfer));
+        harness.node.at(
+            Method::GetAccountInfo,
+            &account,
+            Answer::ok(&common::token_account(PEER, common::USDC_MINT, 1)),
+        );
+        harness.node.seed_signatures(&account, 1);
+        harness.watch(&[watched(9, PEER)]).await.unwrap();
+        assert!(harness.sync().await.unwrap().is_history_complete);
+        harness.drain();
+
+        harness.node.prepend_signatures(&account, 1);
+        harness.node.at(Method::GetAccountInfo, &account, Answer::ok(&common::missing_account()));
+        harness.sync().await.unwrap();
+        let records = harness.records();
+        assert!(
+            records.iter().any(|record| record.txid.value() == "new00000"
+                && record.direction == TxDirection::Incoming),
+            "USDC that arrived before the owner closed the account is recorded: {records:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_signature_that_arrives_later_is_picked_up() {
         let harness = Harness::with(paged());
@@ -1094,6 +1124,30 @@ mod budget {
             .expect("a pass that ran out of time stops with what it has");
         assert_eq!(progress.synced_height, None, "the history is not covered yet");
         assert!(cursors.advance_count() > 0, "the walk the pass made is kept for the next one");
+    }
+
+    #[tokio::test]
+    async fn bug_a_pass_a_failed_read_cuts_short_keeps_the_walk_it_made() {
+        let harness = Harness::new();
+        harness.node.quiet();
+        harness.node.seed_signatures(OWNER, 4);
+        harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        harness.node.at(Method::GetTransaction, "sig00003", Answer::Unreachable);
+        harness.watch_owner().await.unwrap();
+        for _ in 0..2 {
+            let _outcome = harness.sync().await;
+        }
+        let fetched: Vec<String> = harness
+            .node
+            .calls_to(Method::GetTransaction)
+            .into_iter()
+            .map(|call| call.first())
+            .collect();
+        assert_eq!(
+            fetched,
+            ["sig00000", "sig00001", "sig00002", "sig00003", "sig00003"],
+            "the second pass asks only for the transaction the first could not read"
+        );
     }
 
     #[tokio::test]

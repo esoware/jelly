@@ -7,7 +7,7 @@ use jelly_net::{
     Endpoint, EndpointOrigin, HealthClass, HealthTracker, HttpRequest, NetError, ProbeReport,
 };
 
-use crate::common::{harness, rotate};
+use crate::common::{harness, refused_handshake, rotate};
 
 const SECRET: &str = "SECRET";
 const KEYED: &str = "https://rpc.example/v1?api_key=SECRET";
@@ -134,4 +134,18 @@ async fn the_all_endpoints_failed_path_carries_no_key() {
         assert_eq!(attempt.endpoint.host(), "rpc.example");
         assert!(!attempt.message.contains(SECRET));
     }
+}
+
+#[tokio::test]
+async fn bug_a_websocket_handshake_redirected_to_its_own_url_carries_no_key() {
+    let moved = format!(
+        "HTTP/1.1 301 Moved Permanently\r\nlocation: https://rpc.example/v3/{SECRET}/\r\n\
+         content-length: 0\r\n\r\n"
+    );
+    let (_, refused) = refused_handshake(|address| format!("ws://{address}/v3/{SECRET}"), &moved)
+        .await
+        .expect("the handshake was read");
+
+    let rendered = format!("{refused}{refused:?}");
+    assert!(!rendered.contains(SECRET), "the error should leave the location out: {rendered}");
 }

@@ -264,7 +264,8 @@ pub(crate) struct FakeNode {
     ring_endpoints: Mutex<Vec<String>>,
     broadcast_endpoints: Mutex<Vec<Option<String>>>,
     known_endpoints: Mutex<Vec<Option<String>>>,
-    is_named_unreachable: Mutex<bool>,
+    named_failure: Mutex<Option<FailureKind>>,
+    has_named_answers_lost: Mutex<bool>,
     missing_members: Mutex<HashSet<u64>>,
     rings_time_out_until: AtomicUsize,
     fee_calls: AtomicUsize,
@@ -299,7 +300,8 @@ impl FakeNode {
             ring_endpoints: Mutex::new(Vec::new()),
             broadcast_endpoints: Mutex::new(Vec::new()),
             known_endpoints: Mutex::new(Vec::new()),
-            is_named_unreachable: Mutex::new(false),
+            named_failure: Mutex::new(None),
+            has_named_answers_lost: Mutex::new(false),
             missing_members: Mutex::new(HashSet::new()),
             rings_time_out_until: AtomicUsize::new(0),
             fee_calls: AtomicUsize::new(0),
@@ -365,7 +367,16 @@ impl FakeNode {
     }
 
     pub(crate) fn set_named_unreachable(&self, is_unreachable: bool) {
-        *self.is_named_unreachable.lock() = is_unreachable;
+        *self.named_failure.lock() = is_unreachable.then_some(FailureKind::Connect);
+    }
+
+    pub(crate) fn fail_named_with(&self, kind: FailureKind) {
+        *self.named_failure.lock() = Some(kind);
+    }
+
+    /// The named node takes a broadcast, but its answer never arrives.
+    pub(crate) fn lose_named_answers(&self) {
+        *self.has_named_answers_lost.lock() = true;
     }
 
     pub(crate) fn drop_member(&self, position: u64) {
@@ -381,14 +392,22 @@ impl FakeNode {
     }
 
     fn refuse_named(&self, endpoint: Option<&str>) -> Result<(), MoneroError> {
-        if endpoint.is_some() && *self.is_named_unreachable.lock() {
+        let failure = *self.named_failure.lock();
+        if endpoint.is_some()
+            && let Some(kind) = failure
+        {
             return Err(MoneroError::Net(NetError::endpoint(
                 &jelly_core::test_util::endpoint(),
-                FailureKind::Connect,
-                io::Error::other("connection refused"),
+                kind,
+                io::Error::other("the named node failed"),
             )));
         }
         Ok(())
+    }
+
+    fn accept(&self, transaction: &Transaction) {
+        self.published.lock().push(transaction.serialize());
+        self.known_txids.lock().insert(transaction.hash());
     }
 
     pub(crate) fn fee_calls(&self) -> usize {
@@ -475,12 +494,18 @@ impl MoneroNode for FakeNode {
     ) -> Result<BroadcastReply, MoneroError> {
         self.broadcast_endpoints.lock().push(endpoint.map(str::to_owned));
         self.refuse_named(endpoint)?;
+        if endpoint.is_some() && *self.has_named_answers_lost.lock() {
+            self.accept(transaction);
+            return Err(MoneroError::Net(NetError::Timeout {
+                endpoint: jelly_core::test_util::endpoint(),
+                elapsed_millis: 30_000,
+            }));
+        }
         let refusal = self.refusal.lock().clone();
         if let Some(rejection) = refusal {
             return Ok(BroadcastReply::Refused(rejection));
         }
-        self.published.lock().push(transaction.serialize());
-        self.known_txids.lock().insert(transaction.hash());
+        self.accept(transaction);
         Ok(BroadcastReply::Accepted)
     }
 

@@ -4,11 +4,13 @@ use std::sync::atomic::Ordering;
 
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
-    ReservationSlot, ScanStream, TxOutcome, WalletEvent,
+    ReservationSlot, ScanStream, SignedTx, TxOutcome, WalletEvent,
     test_util::{ControlledCursorStore, FakeEventSink, assert_refused},
 };
+use jelly_xrp::XrpAdapter;
+use serde_json::json;
 
-use super::common::{BUSY, Node, key, request, transaction, watched};
+use super::common::{BUSY, Node, OWNER, key, request, transaction, watched};
 
 #[tokio::test]
 async fn refreshing_an_unchanged_watch_set_does_not_restore_a_settled_send() {
@@ -176,6 +178,82 @@ async fn a_validated_success_is_recorded_and_releases_the_sequence() {
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
     assert!(sink.drain().iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.outcome == TxOutcome::Success && record.amount.base_units() == 2_000_000 && record.confirmations == 1)));
     adapter.build_tx(&request()).await.unwrap();
+}
+
+async fn send(adapter: &XrpAdapter) -> SignedTx {
+    let unsigned = adapter.build_tx(&request()).await.expect("the payment builds");
+    let signed = adapter.sign_tx(&unsigned, &[key()]).expect("the payment signs");
+    adapter.broadcast(&signed).await.expect("the server accepts the payment");
+    signed
+}
+
+#[tokio::test]
+async fn bug_a_send_validated_after_the_pass_read_its_tip_does_not_fail_the_pass() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let signed = send(&adapter).await;
+    let mut landed = transaction(signed.txid.value(), "tesSUCCESS", 10_000_000, 7_999_990);
+    {
+        let mut state = node.state.lock();
+        landed["ledger_index"] = (state.ledger + 1).into();
+        state.tx = Some(landed);
+    }
+    let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+    assert!(
+        progress.is_ok(),
+        "expected a payment validated one ledger after the pass read its tip to leave the pass \
+         working, got {progress:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_an_expired_send_the_server_still_holds_unvalidated_is_settled() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let signed = send(&adapter).await;
+    {
+        let mut state = node.state.lock();
+        // rippled's `tx` answers from its transaction cache first, with no `searched_all`, and
+        // each lookup keeps the entry cached.
+        state.tx = Some(json!({"Account":OWNER,"TransactionType":"Payment",
+            "hash":signed.txid.value(),"validated":false,"status":"success"}));
+        state.ledger = 90_001_000;
+    }
+    for _ in 0..3 {
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    }
+    let next = adapter.build_tx(&request()).await;
+    assert!(
+        next.is_ok(),
+        "expected a payment that expired 980 ledgers ago, is in no validated ledger, and left \
+         its sequence unused to stop blocking the account, got {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_send_the_history_lists_as_validated_stops_blocking_the_account() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let signed = send(&adapter).await;
+    {
+        // A server that pruned the send's ledgers answers `tx`, and one with the full history
+        // answers `account_tx`.
+        let mut state = node.state.lock();
+        state.ledger = 90_100_000;
+        state.sender.sequence = 8;
+        state.pages.push_back(json!({"account":OWNER,"validated":true,"ledger_index_min":32_570,
+            "ledger_index_max":90_100_000,"transactions":[
+                transaction(signed.txid.value(), "tesSUCCESS", 10_000_000, 7_999_990)]}));
+    }
+    let sink = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    let landed = sink.records().into_iter().find(|record| record.txid == signed.txid).unwrap();
+    assert_eq!(landed.outcome, TxOutcome::Success);
+    let next = adapter.build_tx(&request()).await;
+    assert!(
+        next.is_ok(),
+        "expected a payment the validated history lists to be finished, got {next:?}"
+    );
 }
 
 #[tokio::test]

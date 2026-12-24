@@ -873,4 +873,15 @@ mod tests {
         assert_eq!(down.amount.base_units(), 200);
         assert_eq!(up.txid.value(), format!("delta:{}:42", address(1)));
     }
+
+    #[test]
+    fn bug_a_strangers_payment_of_nothing_is_never_recorded() {
+        let poisoned = native_row(3, address(2), Some(address(1)), 0);
+        let records = native_records(&[poisoned], &[]);
+        assert!(
+            records.is_empty(),
+            "nothing came in and the owner paid no fee, so all it does is show the sender's \
+             address: {records:?}"
+        );
+    }
 }

@@ -189,7 +189,10 @@ mod tests {
     use std::sync::Arc;
 
     use zcash_primitives::transaction::{Authorized, TransactionData, TxVersion};
-    use zcash_protocol::consensus::{BlockHeight, BranchId, MAIN_NETWORK};
+    use zcash_protocol::{
+        consensus::{BlockHeight, BranchId, MAIN_NETWORK},
+        value::ZatBalance,
+    };
     use zcash_script::script::Code;
     use zcash_transparent::{
         address::Script,
@@ -263,5 +266,53 @@ mod tests {
         let received = summarize(&info, &change, &own, &previous).unwrap();
         assert_eq!((received.direction, received.amount_zat), (TxDirection::Incoming, 10_000));
         assert_eq!(sent.amount_zat - received.amount_zat, 120_000);
+    }
+
+    #[test]
+    fn bug_a_payment_strangers_helped_fund_costs_the_address_only_what_it_put_in() {
+        let (ours, theirs) = (key_address(7), key_address(9));
+        let own = BTreeSet::from([ours.clone()]);
+        let (info, previous) =
+            pooled(&[(&ours, 20_000), (&theirs, 980_000)], vec![output(&theirs, 900_000)]);
+        let record = summarize(&info, &ours, &own, &previous).unwrap();
+        assert_eq!(record.direction, TxDirection::Outgoing);
+        assert_eq!(
+            record.amount_zat + record.fee_zat.unwrap_or_default(),
+            20_000,
+            "expected the amount and fee to add up to the 20000 zatoshis the address spent, not \
+             the whole fee the strangers mostly paid, got {record:?}"
+        );
+    }
+
+    #[test]
+    fn bug_value_removed_from_circulation_is_recorded_as_spent() {
+        let ours = key_address(7);
+        let own = BTreeSet::from([ours.clone()]);
+        let (spending, previous) = pooled(&[(&ours, 100_000)], vec![output(&ours, 38_000)]);
+        // ZIP 233: a v7 transaction can remove value from circulation, which no output shows.
+        let tx = TransactionData::<Authorized>::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            BlockHeight::from_u32(3_700_000),
+            ZatBalance::const_from_i64(62_000),
+            |point| previous.get(point).map(TxOut::value),
+            Zatoshis::const_from_u64(60_000),
+            Zatoshis::const_from_u64(2_000),
+            spending.tx.transparent_bundle().cloned(),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let info = TxInfo { tx: Arc::new(tx), ..spending };
+        let record = summarize(&info, &ours, &own, &previous).unwrap();
+        assert_eq!(
+            (record.direction, record.amount_zat, record.fee_zat),
+            (TxDirection::Outgoing, 60_000, Some(2_000)),
+            "expected the 60000 zatoshis that left the wallet for no one to be spent, not a \
+             transfer to itself that lost only the fee"
+        );
     }
 }

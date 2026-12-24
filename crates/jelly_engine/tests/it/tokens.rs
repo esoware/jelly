@@ -1,4 +1,7 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, Coin, CoreError, CustomToken, Token, TokenFacts,
@@ -6,6 +9,7 @@ use jelly_core::{
 };
 use jelly_engine::{IndexLabels, TokenInspection, TxQuery, test_util};
 use tokio::task::yield_now;
+use tokio::time::{pause, sleep};
 
 use crate::common::{Harness, drain, harness, run_pass};
 
@@ -308,4 +312,27 @@ async fn a_retraction_lands_at_its_place_among_the_records() {
         }
     }
     assert_eq!(retracted, ["0x01"], "one that deletes nothing is not announced");
+}
+
+#[tokio::test]
+async fn bug_a_token_read_in_flight_does_not_keep_the_keys_past_a_lock() {
+    let harness = unlocked().await;
+    let request = harness.builder.last_request();
+    let session_key = &request.account_keys[&ChainId::Monero];
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_reads.store(true, Ordering::SeqCst);
+    let engine = harness.engine.clone();
+    let _adding =
+        tokio::spawn(async move { engine.add_token(ape(), "ApeCoin", "APE", None).await });
+    state.read_started.notified().await;
+
+    let holders_while_open = Arc::strong_count(session_key);
+    harness.engine.lock_wallet().await;
+    pause();
+    sleep(Duration::from_secs(1)).await;
+    assert!(
+        Arc::strong_count(session_key) < holders_while_open,
+        "a locked wallet must drop its session and the seed in it, not keep them for as long as a \
+         node takes to answer"
+    );
 }

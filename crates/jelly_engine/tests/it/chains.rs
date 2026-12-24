@@ -296,3 +296,27 @@ async fn a_build_is_handed_a_cursor_store_that_reaches_the_vault() {
         cursors.load_reservation(CursorScope::Wallet, ReservationSlot::MoneroSends).await.unwrap();
     assert!(held.is_some_and(|bytes| bytes.with_bytes(|read| read == b"key images")));
 }
+
+#[tokio::test]
+async fn bug_a_poll_interval_saved_during_a_rebuild_takes_effect() {
+    let harness = harness().await;
+    harness.builder.install(&[CHAIN]);
+    harness.seed_wallet("chains").await;
+
+    harness.builder.hold_next_build();
+    let engine = harness.engine.clone();
+    let rebuilding = tokio::spawn(async move { test_util::rebuild_adapters(&engine).await });
+    harness.builder.build_started().await;
+    harness.engine.set_poll_interval(CHAIN, Some(1)).await.unwrap();
+    harness.builder.release();
+    rebuilding.await.unwrap().unwrap();
+
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    pause();
+    sleep(Duration::from_secs(20)).await;
+    let ran = test_util::sync_passes(&harness.engine, CHAIN) - passes;
+    assert!(
+        ran >= 10,
+        "a chain polled every second must run about 20 passes in 20 seconds, not {ran}"
+    );
+}

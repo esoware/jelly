@@ -25,6 +25,7 @@ pub(crate) struct Recipient {
     pub(crate) flags: u32,
     pub(crate) is_funded: bool,
     pub(crate) is_authorized: bool,
+    pub(crate) balance_drops: u64,
 }
 
 #[derive(Debug)]
@@ -32,6 +33,7 @@ pub(crate) struct Sender {
     pub(crate) flags: u32,
     pub(crate) sequence: u32,
     pub(crate) is_funded: bool,
+    pub(crate) minted_nftokens: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -62,9 +64,14 @@ impl Default for State {
             reserve_base: 1_000_000,
             reserve_inc: 200_000,
             owner_count: 2,
-            sender: Sender { flags: 0, sequence: 7, is_funded: true },
+            sender: Sender { flags: 0, sequence: 7, is_funded: true, minted_nftokens: None },
             object_pages: VecDeque::new(),
-            recipient: Recipient { flags: 0, is_funded: true, is_authorized: false },
+            recipient: Recipient {
+                flags: 0,
+                is_funded: true,
+                is_authorized: false,
+                balance_drops: 10_000_000,
+            },
             is_validated: true,
             fee: String::from("10"),
             ledger: 90_000_000,
@@ -142,11 +149,14 @@ impl XrpNode for Node {
                     return Ok(json!({"error":"actNotFound","status":"error"}));
                 }
                 let sequence = if is_sender { state.sender.sequence } else { 7 };
+                let balance_drops =
+                    if is_sender { state.balance_drops } else { state.recipient.balance_drops };
                 Ok(
                     json!({"validated":state.is_validated,"ledger_index":state.ledger,"account_data":{
-                        "Account":params["account"],"Balance":state.balance_drops.to_string(),"Sequence":sequence,
+                        "Account":params["account"],"Balance":balance_drops.to_string(),"Sequence":sequence,
                         "OwnerCount":if is_sender {state.owner_count} else {0},
                         "Flags":if is_sender {state.sender.flags} else {state.recipient.flags},
+                        "MintedNFTokens":if is_sender {state.sender.minted_nftokens} else {None},
                     }}),
                 )
             }
@@ -154,9 +164,14 @@ impl XrpNode for Node {
             Method::DepositAuthorized => {
                 Ok(json!({"deposit_authorized":state.recipient.is_authorized}))
             }
-            Method::AccountObjects => Ok(state.object_pages.pop_front().unwrap_or_else(
-                || json!({"account":params["account"],"account_objects":[],"validated":true}),
-            )),
+            // rippled's `limit` counts the objects `deletion_blockers_only` leaves out.
+            Method::AccountObjects => Ok(state.object_pages.pop_front().unwrap_or_else(|| {
+                let first = params["marker"].as_u64().unwrap_or(0);
+                let next = first + params["limit"].as_u64().expect("the request limits its page");
+                let marker = (next < u64::from(state.owner_count)).then_some(next);
+                json!({"account":params["account"],"account_objects":[],"validated":true,
+                    "marker":marker})
+            })),
             Method::Tx => Ok(state.tx.clone().unwrap_or_else(
                 || json!({"error":"txnNotFound","searched_all":state.has_searched_all}),
             )),
