@@ -279,11 +279,13 @@ fn only_litecoin_refuses_an_address_form_by_name() {
     for params in [BITCOIN, BITCOIN_CASH, DOGECOIN] {
         assert!(params.address_refusals.is_empty(), "{}", params.chain);
     }
-    assert_eq!(LITECOIN.address_refusals.len(), 1);
-    let refusal = &LITECOIN.address_refusals[0];
-    assert_eq!(refusal.prefix, "ltcmweb");
-    assert_eq!(refusal.prefix, refusal.prefix.to_ascii_lowercase());
-    assert!(refusal.message.contains("MWEB"), "{}", refusal.message);
+    let prefixes: Vec<&str> =
+        LITECOIN.address_refusals.iter().map(|refusal| refusal.prefix).collect();
+    assert_eq!(prefixes, ["ltcmweb", "ltc1g", "ltc1f"]);
+    for refusal in LITECOIN.address_refusals {
+        assert_eq!(refusal.prefix, refusal.prefix.to_ascii_lowercase());
+        assert!(refusal.message.contains("MWEB"), "{}", refusal.message);
+    }
 }
 
 /// Bitcoin prices a change output at Core's consolidation rate, Litecoin and

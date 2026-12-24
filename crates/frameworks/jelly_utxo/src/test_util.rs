@@ -458,10 +458,20 @@ pub const LITECOIN: UtxoParams = UtxoParams {
         kind: TxWarningKind::AmbiguousAddress,
         message: "This legacy 3... address is valid on both Litecoin and Bitcoin. Confirm the recipient expects Litecoin before sending.",
     }],
-    address_refusals: &[AddressRefusal {
-        prefix: "ltcmweb",
-        message: "Jelly cannot send to or scan Litecoin MWEB addresses. Use a regular Litecoin address.",
-    }],
+    address_refusals: &[
+        AddressRefusal {
+            prefix: "ltcmweb",
+            message: "Jelly cannot send to or scan Litecoin MWEB addresses. Use a regular Litecoin address.",
+        },
+        AddressRefusal {
+            prefix: "ltc1g",
+            message: "This address belongs to Litecoin's MWEB, and nobody holds a key to it. A payment to it would be lost. Use a regular Litecoin address.",
+        },
+        AddressRefusal {
+            prefix: "ltc1f",
+            message: "This address moves coins into Litecoin's MWEB, which Jelly cannot do. Use a regular Litecoin address.",
+        },
+    ],
     fee_ceiling: Amount::from_base_units(2_000_000),
     long_term_fee_rate: FeeRate::from_sat_per_kwu(250),
 };
