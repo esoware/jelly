@@ -125,36 +125,28 @@ impl WsClient {
     pub async fn register(&self, subscriptions: &[WsSubscription]) -> Result<(), NetError> {
         let connection = self.connection().await?;
         let mut guard = self.watching.lock().await;
-        match guard.as_mut() {
-            Some(state) if Arc::ptr_eq(&state.connection, &connection) => {
-                for subscription in subscriptions {
-                    if !state.registered.contains(subscription) {
-                        connection.subscribe(subscription).await?;
-                        state.registered.push(subscription.clone());
-                    }
-                }
-            }
-            _ => {
-                let mut registered = Vec::with_capacity(subscriptions.len());
-                for subscription in subscriptions {
-                    connection.subscribe(subscription).await?;
-                    registered.push(subscription.clone());
-                }
-                let seen = *connection.notices().borrow();
-                let last_wake_millis = guard.as_ref().map_or(0, |state| state.last_wake_millis);
-                *guard = Some(WatchState {
-                    connection: Arc::clone(&connection),
-                    registered,
-                    seen,
-                    last_wake_millis,
-                    is_fresh: true,
-                });
+        let last_wake_millis = guard.as_ref().map_or(0, |state| state.last_wake_millis);
+        let state = match guard.as_mut() {
+            Some(state) if Arc::ptr_eq(&state.connection, &connection) => state,
+            _ => guard.insert(WatchState {
+                connection: Arc::clone(&connection),
+                registered: Vec::with_capacity(subscriptions.len()),
+                seen: *connection.notices().borrow(),
+                last_wake_millis,
+                is_fresh: true,
+            }),
+        };
+        for subscription in subscriptions {
+            if !state.registered.contains(subscription) {
+                connection.subscribe(subscription).await?;
+                state.registered.push(subscription.clone());
+                state.is_fresh = true;
             }
         }
         Ok(())
     }
 
-    /// Returns at once after a fresh registration, so sync covers the unwatched gap.
+    /// Returns at once after a registration added something, so sync covers the unwatched gap.
     /// Canceling keeps unread pushes for the next call.
     pub async fn wait_notice(&self, floor: Duration) -> Result<(), NetError> {
         let _waiting = self.notice_wait.lock().await;
