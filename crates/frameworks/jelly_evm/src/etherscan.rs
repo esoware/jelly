@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use alloy::primitives::Address;
 use async_trait::async_trait;
-use jelly_core::{Clock, Deadline, SecretText, wire_enum};
+use jelly_core::{Clock, Deadline, EndpointLabel, SecretText, wire_enum};
 use jelly_net::{HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
+use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use crate::error::EvmError;
@@ -93,6 +94,8 @@ pub enum HistoryRefusal {
     ChainNotCovered,
     #[error("the api key is over its rate limit")]
     RateLimited,
+    #[error("the service is too busy to answer")]
+    Busy,
     #[error("the service refused the query")]
     BadQuery,
     #[error("the service reported a failure it did not explain")]
@@ -110,7 +113,9 @@ impl HistoryRefusal {
             Self::ChainNotCovered
         } else if text.contains("rate limit") || text.contains("too many") {
             Self::RateLimited
-        } else if text.contains("invalid") || text.contains("error!") {
+        } else if text.contains("too busy") || text.contains("try again later") {
+            Self::Busy
+        } else if ["invalid", "error!", "query timeout"].iter().any(|part| text.contains(part)) {
             Self::BadQuery
         } else {
             Self::Unclassified
@@ -169,7 +174,7 @@ impl EtherscanHistory {
         Self { pool, api_key: None, chain_id: params.chain_id }
     }
 
-    async fn paged<T: DeserializeOwned>(
+    async fn paged<T: DeserializeOwned + Send>(
         &self,
         action: Action,
         address: Address,
@@ -181,16 +186,35 @@ impl EtherscanHistory {
         let mut served = 0;
         let mut size = PAGE_SIZES[0];
         while served < MAX_ROWS && !deadline.is_expired(clock) {
-            let body = match self.fetch(action, address, start_block, served / size + 1, size).await
-            {
-                Ok(body) => body,
-                Err(error @ EvmError::Net(NetError::TooLarge { .. })) => {
-                    size = PAGE_SIZES.into_iter().find(|smaller| *smaller < size).ok_or(error)?;
-                    continue;
+            let fetch = self.fetch(action, address, start_block, served / size + 1, size);
+            // The pool may wait out a rate limit for longer than the pass has left.
+            let left = deadline.remaining(clock).saturating_add(REQUEST_TIMEOUT);
+            let answer = timeout(left, fetch).await.unwrap_or_else(|_| {
+                let (chain, operation) = (self.pool.chain(), action.as_str());
+                Err(EvmError::Net(NetError::NoneReady { chain, operation }))
+            });
+            let (found, bytes) = match answer {
+                Ok(answer) => answer,
+                Err(error) => {
+                    let smaller = PAGE_SIZES.into_iter().find(|smaller| *smaller < size);
+                    if let Some(smaller) = smaller
+                        && matches!(error, EvmError::Net(NetError::TooLarge { .. }))
+                    {
+                        size = smaller;
+                        continue;
+                    }
+                    if served == 0 {
+                        return Err(error);
+                    }
+                    tracing::debug!(
+                        target: TARGET,
+                        %error,
+                        served,
+                        "a history read stopped at a failed page; the pages before it are kept"
+                    );
+                    break;
                 }
-                Err(error) => return Err(error),
             };
-            let found: Page<T> = read_page(&body)?;
             rows.extend(found.rows);
             served += found.served;
             if found.served < size {
@@ -198,7 +222,7 @@ impl EtherscanHistory {
             }
             // Sized by this page's rows with room for them to double, so pages grow back once the
             // large rows are behind, without asking again for one just over the limit.
-            let row_bytes = body.len() / found.served;
+            let row_bytes = bytes / found.served;
             size = PAGE_SIZES
                 .into_iter()
                 .find(|next| served.is_multiple_of(*next) && 2 * next * row_bytes <= MAX_PAGE_BYTES)
@@ -207,14 +231,15 @@ impl EtherscanHistory {
         Ok(HistoryPage::truncated(rows))
     }
 
-    async fn fetch(
+    /// Also the answer's size in bytes.
+    async fn fetch<T: DeserializeOwned + Send>(
         &self,
         action: Action,
         address: Address,
         start_block: u64,
         page: usize,
         size: usize,
-    ) -> Result<String, EvmError> {
+    ) -> Result<(Page<T>, usize), EvmError> {
         // No `endblock`, because any fixed ceiling is one a fast chain eventually passes.
         let mut query = Zeroizing::new(format!(
             "chainid={}&module=account&action={action}&address={address}&startblock={start_block}\
@@ -229,19 +254,37 @@ impl EtherscanHistory {
             .call(action.as_str(), classify, move |endpoint| {
                 let query = query.clone();
                 async move {
-                    endpoint
+                    let body = endpoint
                         .send_query(
                             "",
                             &query,
                             HttpRequest::get(REQUEST_TIMEOUT).with_max_bytes(MAX_PAGE_BYTES),
                         )
                         .await?
-                        .into_body()
+                        .into_body()?;
+                    match read_page(&body) {
+                        Ok(page) => Ok(Ok((page, body.len()))),
+                        Err(error) => match unanswered(&error, endpoint.label()) {
+                            Some(failure) => Err(failure),
+                            None => Ok(Err(error)),
+                        },
+                    }
                 }
             })
             .await
-            .map_err(EvmError::Net)
+            .map_err(EvmError::Net)?
     }
+}
+
+/// The service reports its rate limit and its outages with HTTP 200, which the pool would count as
+/// an answer.
+fn unanswered(error: &EvmError, endpoint: &EndpointLabel) -> Option<NetError> {
+    if matches!(error, EvmError::HistoryRefused(HistoryRefusal::RateLimited | HistoryRefusal::Busy))
+    {
+        return Some(NetError::RateLimited { endpoint: endpoint.clone(), retry_after: None });
+    }
+    matches!(error, EvmError::HistoryShape { .. })
+        .then(|| NetError::protocol(endpoint, "the history answer cannot be read"))
 }
 
 #[async_trait]
@@ -429,7 +472,15 @@ mod tests {
                  plan for full chain coverage.",
                 HistoryRefusal::ChainNotCovered,
             ),
+            (
+                "Unexpected err, timeout occurred or server too busy. Please try again later",
+                HistoryRefusal::Busy,
+            ),
             ("Error! Invalid address format", HistoryRefusal::BadQuery),
+            (
+                "Query Timeout occured. Please select a smaller result dataset",
+                HistoryRefusal::BadQuery,
+            ),
             ("something new", HistoryRefusal::Unclassified),
         ];
         for (detail, expected) in recorded {
@@ -439,6 +490,7 @@ mod tests {
             HistoryRefusal::InvalidKey,
             HistoryRefusal::ChainNotCovered,
             HistoryRefusal::RateLimited,
+            HistoryRefusal::Busy,
             HistoryRefusal::BadQuery,
             HistoryRefusal::Unclassified,
         ] {

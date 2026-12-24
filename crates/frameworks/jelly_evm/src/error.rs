@@ -182,7 +182,8 @@ impl EvmError {
     pub(crate) const fn is_transient(&self) -> bool {
         match *self {
             Self::Net(NetError::Status { status, .. }) => status >= 500,
-            Self::Net(_) | Self::HistoryRefused(HistoryRefusal::RateLimited) => true,
+            Self::Net(_)
+            | Self::HistoryRefused(HistoryRefusal::RateLimited | HistoryRefusal::Busy) => true,
             Self::HistoryRefused(
                 HistoryRefusal::InvalidKey
                 | HistoryRefusal::ChainNotCovered

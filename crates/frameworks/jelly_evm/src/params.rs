@@ -21,6 +21,7 @@ pub struct EvmParams {
     pub confirmations_target: u32,
     /// The widest `eth_getLogs` window and the one the adapter starts at.
     pub log_window_blocks: u64,
+    /// Where the log walk stops. A history service is read from genesis.
     pub backfill_floor: u64,
     /// The node logs native transfers, as Bor does, so the log walk finds native
     /// history without an indexer.

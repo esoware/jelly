@@ -14,6 +14,7 @@ use jelly_core::{
 };
 use parking_lot::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::timeout;
 
 use self::balances::{Expected, Explained, expect_credits, judge_balances, read_sheets};
 use self::indexed::{Indexed, Indexing, indexed_history};
@@ -25,6 +26,7 @@ use crate::cursor::{Placeholder, ScanCursor, WindowSize};
 use crate::error::EvmError;
 use crate::history::HistoryApi;
 use crate::ledger::Ledger;
+use crate::node::REQUEST_TIMEOUT;
 use crate::params::EvmParams;
 use crate::record;
 use crate::token::TokenTable;
@@ -52,6 +54,16 @@ pub(crate) struct PassInputs<'a> {
 impl PassInputs<'_> {
     fn is_out_of_time(&self) -> bool {
         self.deadline.is_expired(self.clock)
+    }
+
+    /// `None` once the pass is out of time. A read under way at the deadline gets as long as one
+    /// request may take, not as long as a walk over slow endpoints, which outlasts the pass's grace.
+    async fn in_time<T>(&self, read: impl Future<Output = T>) -> Option<T> {
+        if self.is_out_of_time() {
+            return None;
+        }
+        let left = self.deadline.remaining(self.clock).saturating_add(REQUEST_TIMEOUT);
+        timeout(left, read).await.ok()
     }
 }
 
@@ -119,6 +131,11 @@ pub(crate) async fn run(
     let sheets = read_sheets(inputs, watched).await?;
     for (entry, _) in watched.iter().zip(&sheets.rows).filter(|(_, sheet)| sheet.is_unused()) {
         cursors.entry(entry.address_id).or_default().has_been_unused = true;
+    }
+    // Wide, because a node can trail the one an earlier pass asked.
+    let highest = tip.max(sheets.height).saturating_add(inputs.params.indexer_lag_blocks());
+    for cursor in cursors.values_mut() {
+        cursor.forget_beyond(highest);
     }
 
     let mut indexed = Indexed::default();

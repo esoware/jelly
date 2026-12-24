@@ -1,4 +1,6 @@
-use alloy::primitives::Address;
+use std::collections::BTreeSet;
+
+use alloy::primitives::{Address, B256};
 use jelly_core::{Amount, AssetId, TxDetection, TxDirection, TxRecord};
 use serde::{Deserialize, Serialize};
 
@@ -107,6 +109,8 @@ pub(crate) struct ScanCursor {
     /// Asset keys of the tokens the user added whose transfers the frontiers cover. A key names
     /// the scale, and a token added again at another one is a new asset with no records.
     pub(crate) custom_tokens: Vec<String>,
+    /// Native transactions `native_balance` already counts that the next indexed read lists again.
+    pub(crate) judged_txids: BTreeSet<B256>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -132,6 +136,8 @@ struct Wire {
     placeholders: Vec<Placeholder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     custom_tokens: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    judged_txids: BTreeSet<B256>,
 }
 
 impl ScanCursor {
@@ -148,6 +154,7 @@ impl ScanCursor {
             native_since: self.native_since,
             placeholders: self.placeholders.clone(),
             custom_tokens: self.custom_tokens.clone(),
+            judged_txids: self.judged_txids.clone(),
         };
         serde_json::to_vec(&wire).expect("a scan cursor is json")
     }
@@ -168,6 +175,7 @@ impl ScanCursor {
             native_since: wire.native_since,
             placeholders: wire.placeholders,
             custom_tokens: wire.custom_tokens,
+            judged_txids: wire.judged_txids,
         })
     }
 
@@ -186,6 +194,13 @@ impl ScanCursor {
             self.is_indexed = false;
         }
         self.custom_tokens = custom_tokens.to_vec();
+    }
+
+    /// Forgets a frontier above `highest`, where one wrong height can have put it. No read would
+    /// move it until the chain gets that far.
+    pub(crate) fn forget_beyond(&mut self, highest: u64) {
+        self.forward_to = self.forward_to.filter(|to| *to <= highest);
+        self.backfill_from = self.backfill_from.filter(|from| *from <= highest);
     }
 
     /// The first height from `judged_at` up that names no placeholder yet, because a block can land
@@ -412,6 +427,25 @@ mod tests {
     }
 
     #[test]
+    fn a_frontier_past_the_chain_is_forgotten_and_the_backfill_goes_on() {
+        let mut cursor = ScanCursor::default();
+        cursor.apply(Window { from: 700, to: 9_000, frontier: Frontier::Forward });
+        cursor.forget_beyond(9_000);
+        assert_eq!(cursor.forward_to, Some(9_000));
+
+        cursor.forget_beyond(1_000);
+        let window = cursor.next_forward(1_000, 100, 12).expect("the newest blocks are read again");
+        assert_eq!((window.from, window.to), (901, 1_000));
+        cursor.apply(window);
+        assert_eq!((cursor.forward_to, cursor.backfill_from), (Some(1_000), Some(700)));
+
+        let mut unread = ScanCursor::default();
+        unread.apply(Window { from: 8_901, to: 9_000, frontier: Frontier::Forward });
+        unread.forget_beyond(1_000);
+        assert_eq!((unread.forward_to, unread.backfill_from), (None, None));
+    }
+
+    #[test]
     fn a_window_of_zero_blocks_still_makes_progress() {
         let cursor = ScanCursor::default();
         let window = cursor.next_forward(10, 0, 0).expect("a window");
@@ -482,6 +516,7 @@ mod tests {
             native_since: Some(20_999_990),
             placeholders: vec![Placeholder { from: 1, at: 2, is_incoming: true, wei: u128::MAX }],
             custom_tokens: vec![String::from("added")],
+            judged_txids: BTreeSet::from([B256::repeat_byte(2)]),
         };
         assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));
         assert_eq!(ScanCursor::decode(b"not json"), None);

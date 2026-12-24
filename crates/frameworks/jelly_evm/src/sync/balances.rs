@@ -247,6 +247,9 @@ pub(super) fn judge_balances(
                 }
                 cursor.native_balance = Some(balance);
                 cursor.native_nonce = nonce;
+                if let Some(txids) = indexed.new_txids.get(&entry.address_id) {
+                    cursor.judged_txids.clone_from(txids);
+                }
             }
         }
         for (token, slot) in table.iter().zip(sheet.tokens.iter().copied()) {
