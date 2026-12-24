@@ -354,6 +354,7 @@ fn native_self_transfer(tx: &TransactionRow, address: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use jelly_core::TokenId;
+    use serde_json::json;
 
     use super::*;
     use crate::fixtures::{listed_tokens, tracked};
@@ -642,6 +643,59 @@ mod tests {
         }
     }
 
+    fn sol_movement(
+        accounts: &[&str],
+        instructions: Vec<ParsedInstruction>,
+        pre_balances: Vec<u64>,
+        post_balances: Vec<u64>,
+    ) -> TxRecord {
+        let tx = TransactionRow {
+            slot: 100,
+            block_time: Some(1_700_000_000),
+            transaction: ParsedTransaction {
+                message: ParsedMessage { account_keys: keys(accounts), instructions },
+            },
+            meta: Some(TransactionMeta { pre_balances, post_balances, ..sample_metadata() }),
+        };
+        let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
+        assert_eq!(records.len(), 1, "{records:?}");
+        records.into_iter().next().expect("one record")
+    }
+
+    #[test]
+    fn bug_a_payment_beside_a_self_transfer_is_recorded_with_what_left_the_address() {
+        let record = sol_movement(
+            &["me", "peer"],
+            vec![transfer("me", 1), transfer("peer", 50_000)],
+            vec![100_000, 0],
+            vec![45_000, 50_000],
+        );
+        assert_eq!(
+            (record.direction, record.amount, record.counterparty.as_deref()),
+            (TxDirection::Outgoing, Amount::from_base_units(50_000), Some("peer")),
+            "the lamport sent back to the address hides none of the 50,000 it paid the peer"
+        );
+    }
+
+    /// A program pays out of an account it owns without a transfer instruction, as when it buys a
+    /// token for SOL.
+    #[test]
+    fn bug_income_is_never_credited_to_an_account_the_address_paid() {
+        let record = sol_movement(
+            &["me", "tip", "pool"],
+            vec![transfer("tip", 1_000)],
+            vec![100_000, 0, 90_000],
+            vec![154_000, 1_000, 30_000],
+        );
+        assert_eq!(record.direction, TxDirection::Incoming);
+        assert_eq!(record.amount, Amount::from_base_units(59_000));
+        assert_eq!(
+            record.counterparty.as_deref(),
+            Some("pool"),
+            "the pool paid the address, and the tip account was paid by it"
+        );
+    }
+
     fn failed_transfer() -> TransactionRow {
         TransactionRow {
             slot: 100,
@@ -684,6 +738,59 @@ mod tests {
                 "{asset:?}: two records for one transaction leave two rows or a flipping amount"
             );
         }
+    }
+
+    /// The token program leaves every balance alone when the source is the destination.
+    #[test]
+    fn bug_a_token_send_to_oneself_reads_the_same_from_its_follow_up_and_from_the_walk() {
+        let mint = TokenId::UsdcSpl.contract();
+        let balances = json!([{
+            "accountIndex": 1,
+            "mint": mint,
+            "owner": "me",
+            "uiTokenAmount": { "amount": "50", "decimals": 6 },
+        }]);
+        let tx: TransactionRow = serde_json::from_value(json!({
+            "slot": 100,
+            "blockTime": 1_700_000_000,
+            "transaction": { "message": {
+                "accountKeys": [{ "pubkey": "me" }, { "pubkey": "mine" }],
+                "instructions": [{
+                    "program": "spl-token",
+                    "parsed": { "type": "transferChecked", "info": {
+                        "authority": "me",
+                        "source": "mine",
+                        "destination": "mine",
+                        "mint": mint,
+                        "tokenAmount": { "amount": "10", "decimals": 6 },
+                    } },
+                }],
+            } },
+            "meta": {
+                "fee": 5_000,
+                "preBalances": [100_000, 2_000],
+                "postBalances": [95_000, 2_000],
+                "preTokenBalances": balances,
+                "postTokenBalances": balances,
+            },
+        }))
+        .expect("a transaction as a node answers it");
+        let sent = Tracked {
+            payer: String::from("me"),
+            asset: AssetId::Token(TokenId::UsdcSpl.into()),
+            amount: 10,
+            recipient: String::from("me"),
+            ..tracked("sig", 7)
+        };
+        let followed = sent.landed_record(100, 100, false);
+        let walked = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
+        let read: Vec<(AssetId, TxDirection, Amount)> =
+            walked.iter().map(|record| (record.asset, record.direction, record.amount)).collect();
+        assert_eq!(
+            read,
+            [(followed.asset, followed.direction, followed.amount)],
+            "one send leaves one row, not its USDC beside a SOL payment of nothing"
+        );
     }
 
     #[test]

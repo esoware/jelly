@@ -432,8 +432,9 @@ fn should_retry_singly(error: &SolanaError) -> bool {
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        ChainId, EndpointAttempt, SystemClock, Transport,
-        test_util::{FakeClock, endpoint},
+        ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _, EndpointAttempt,
+        ScanStream, SystemClock, Transport,
+        test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, endpoint},
     };
     use jelly_net::{
         HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy, test_util::LoopbackHttp,
@@ -441,9 +442,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::adapter::SolanaAdapter;
     use crate::client::{SolanaClient, Source};
     use crate::config::SolanaConfig;
     use crate::cursor::{SignatureCursor, Walk};
+    use crate::fixtures::OWNER;
     use crate::rpc::{Commitment, CommitmentQuery};
 
     /// Building a pool opens no socket, so nothing is identified.
@@ -551,6 +554,32 @@ mod tests {
         .expect("a loopback server")
     }
 
+    /// Answers each call, alone or in a batch, with a result or an error code.
+    async fn answering(
+        answer: impl Fn(&str, &Value) -> Result<Value, i64> + Send + Sync + 'static,
+    ) -> LoopbackHttp {
+        LoopbackHttp::start(move |request| {
+            let document: Value = serde_json::from_str(&request.body).expect("a json request");
+            let respond = |call: &Value| {
+                let id = &call["id"];
+                match answer(call["method"].as_str().expect("a method"), &call["params"]) {
+                    Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    Err(code) => {
+                        let error = json!({ "code": code, "message": "refused" });
+                        json!({ "jsonrpc": "2.0", "id": id, "error": error })
+                    }
+                }
+            };
+            let body = match document.as_array() {
+                Some(calls) => Value::Array(calls.iter().map(respond).collect()),
+                None => respond(&document),
+            };
+            ("200 OK", body.to_string())
+        })
+        .await
+        .expect("a loopback server")
+    }
+
     #[tokio::test]
     async fn an_endpoint_that_refuses_only_batches_answers_one_call_at_a_time() {
         let official =
@@ -603,25 +632,14 @@ mod tests {
             .into_iter()
             .flat_map(|code| cases.map(|case| (code, case)))
         {
-            let server = LoopbackHttp::start(move |request| {
-                let document: Value = serde_json::from_str(&request.body).expect("a json request");
-                let answer = |call: &Value| {
-                    let id = &call["id"];
-                    if call["method"] == Method::GetFirstAvailableBlock.as_str() {
-                        let error = json!({ "code": code, "message": "refused" });
-                        json!({ "jsonrpc": "2.0", "id": id, "error": error })
-                    } else {
-                        json!({ "jsonrpc": "2.0", "id": id, "result": [] })
-                    }
-                };
-                let body = match document.as_array() {
-                    Some(calls) => Value::Array(calls.iter().map(answer).collect()),
-                    None => answer(&document),
-                };
-                ("200 OK", body.to_string())
+            let server = answering(move |method, _| {
+                if method == Method::GetFirstAvailableBlock.as_str() {
+                    Err(code)
+                } else {
+                    Ok(json!([]))
+                }
             })
-            .await
-            .expect("a loopback server");
+            .await;
             let node = node(ChainId::Solana, &[server.url()]).unwrap();
             node.is_batching.store(is_batching, Ordering::SeqCst);
             if is_single {
@@ -641,6 +659,52 @@ mod tests {
             }
             assert!(!walk.finish(0, false).is_complete(), "{case}: no first block ends no history");
         }
+    }
+
+    /// Agave without long-term storage refuses a `before` its ledger no longer holds with `-32020`.
+    #[tokio::test]
+    async fn bug_a_backfill_anchor_the_node_has_pruned_does_not_hold_back_newer_history() {
+        const TRANSACTION: &str = include_str!("../tests/fixtures/tx_native_transfer.json");
+        let server = answering(|method, params| match method {
+            "getSlot" => Ok(json!(10_000_000)),
+            "getBlockHeight" => Ok(json!(9_000_000)),
+            "getFirstAvailableBlock" => Ok(json!(9_500_000)),
+            "getBalance" => Ok(json!({ "value": 0 })),
+            "getAccountInfo" => Ok(json!({ "value": null })),
+            "getTransaction" => Ok(serde_json::from_str(TRANSACTION).expect("a transaction")),
+            "getSignaturesForAddress" if params[1]["before"] == "pruned" => Err(-32020),
+            "getSignaturesForAddress" if params[0] == OWNER.to_string() => {
+                Ok(json!([{ "signature": "newer", "slot": 9_999_999 }]))
+            }
+            _ => Ok(json!([])),
+        })
+        .await;
+        let half_read = json!({ "version": 2, "scan": {
+            "newest": "read",
+            "backfillBefore": "pruned",
+            "throughSlot": 9_600_000,
+            "backfillComplete": false,
+        } });
+        let cursors = Arc::new(MemoryCursorStore::new());
+        cursors
+            .advance(
+                CursorScope::Address(7),
+                ScanStream::SolanaSignatures,
+                CursorBytes::new(half_read.to_string().into_bytes()),
+            )
+            .await
+            .unwrap();
+        let node = node(ChainId::Solana, &[server.url()]).unwrap();
+        let adapter =
+            SolanaAdapter::builder(Arc::new(node), cursors, Arc::new(SystemClock)).build();
+        let owner = WatchedAddressBuilder::new(7, ChainId::Solana, &OWNER.to_string()).build();
+        adapter.set_watch_set(&[owner]).await.unwrap();
+
+        let events = FakeEventSink::new();
+        let outcome = adapter.sync(Deadline::NEVER, &events).await;
+        let recorded: Vec<String> =
+            events.records().iter().map(|record| record.txid.value().to_owned()).collect();
+        assert_eq!(recorded, ["newer"], "only older history waits for an archive: {outcome:?}");
     }
 
     #[tokio::test]
