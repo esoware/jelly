@@ -76,7 +76,7 @@ pub(crate) async fn run(
     pass.state.lock().set_tip_height(tip);
 
     scan_to_tip(pass, tip).await?;
-    follow_up(pass, tip, has_acknowledged).await?;
+    follow_up(pass, has_acknowledged).await?;
 
     let (synced, balances) = {
         let guard = pass.state.lock();

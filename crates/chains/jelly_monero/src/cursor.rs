@@ -4,7 +4,7 @@ use std::sync::Arc;
 use jelly_core::{CursorBytes, CursorScope, CursorStore};
 use monero_wallet::WalletOutput;
 use parking_lot::Mutex;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 
 use crate::error::MoneroError;
 use crate::frame::{ByteCount, Reader, write_text};
@@ -353,6 +353,27 @@ pub(crate) struct Blobs {
     writing_sends: AsyncMutex<()>,
 }
 
+/// Holds every other write of the sends off.
+#[derive(Debug)]
+pub(crate) struct SendsWriter<'a> {
+    cursors: &'a dyn CursorStore,
+    _serialized: AsyncMutexGuard<'a, ()>,
+}
+
+impl SendsWriter<'_> {
+    /// Nothing may be broadcast until this returns `Ok`.
+    pub(crate) async fn write(&self, state: &Mutex<ScanState>) -> Result<(), MoneroError> {
+        let blob = {
+            let state = state.lock();
+            encode_sends(state.public_spend(), state.sends())?
+        };
+        self.cursors
+            .reserve(CursorScope::Wallet, SENDS_SLOT, CursorBytes::new(blob))
+            .await
+            .map_err(MoneroError::Cursor)
+    }
+}
+
 impl Blobs {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>) -> Self {
         Self { cursors, writing_sends: AsyncMutex::new(()) }
@@ -422,17 +443,12 @@ impl Blobs {
             .map_err(MoneroError::Cursor)
     }
 
-    /// Nothing may be broadcast until this returns `Ok`.
+    pub(crate) async fn sends_writer(&self) -> SendsWriter<'_> {
+        SendsWriter { cursors: self.cursors.as_ref(), _serialized: self.writing_sends.lock().await }
+    }
+
     pub(crate) async fn write_sends(&self, state: &Mutex<ScanState>) -> Result<(), MoneroError> {
-        let _serialized = self.writing_sends.lock().await;
-        let blob = {
-            let state = state.lock();
-            encode_sends(state.public_spend(), state.sends())?
-        };
-        self.cursors
-            .reserve(CursorScope::Wallet, SENDS_SLOT, CursorBytes::new(blob))
-            .await
-            .map_err(MoneroError::Cursor)
+        self.sends_writer().await.write(state).await
     }
 }
 

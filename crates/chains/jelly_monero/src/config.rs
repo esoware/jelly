@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use crate::params::MEMPOOL_BLOCKS;
+
 /// Defaults suit public remote nodes, which rate-limit wide block ranges.
 #[derive(Debug, Clone)]
 pub struct MoneroConfig {
@@ -13,6 +15,8 @@ pub struct MoneroConfig {
     pub lookahead_major: u32,
     pub lookahead_minor: u32,
     pub max_payload_age_blocks: u64,
+    /// The last three days of it pass without a resend, so no mempool can still hold a
+    /// send by the time it's given up.
     pub abandon_after_blocks: u64,
 }
 
@@ -27,7 +31,7 @@ impl Default for MoneroConfig {
             lookahead_major: 10,
             lookahead_minor: 200,
             max_payload_age_blocks: 60,
-            abandon_after_blocks: 720,
+            abandon_after_blocks: 2_880,
         }
     }
 }
@@ -39,6 +43,10 @@ impl MoneroConfig {
 
     pub(crate) const fn pass_blocks(&self) -> u64 {
         if self.blocks_per_pass == 0 { 1 } else { self.blocks_per_pass }
+    }
+
+    pub(crate) const fn resend_blocks(&self) -> u64 {
+        self.abandon_after_blocks.saturating_sub(MEMPOOL_BLOCKS)
     }
 
     pub(crate) const fn inputs(&self) -> usize {

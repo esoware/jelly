@@ -8,8 +8,8 @@ use jelly_core::EndpointLabel;
 use jelly_net::{Connect, Endpoint, HttpClient, HttpRequest, Identity, NetError};
 use monero_daemon_rpc::{HttpTransport, MoneroDaemon};
 use monero_interface::{
-    EvaluateUnlocked, InterfaceError, ProvidesDecoys, ProvidesScannableBlocks,
-    ProvidesTransactions, ScannableBlock, TransactionsError,
+    EvaluateUnlocked, InterfaceError, ProvidesDecoys, ProvidesScannableBlocks, ScannableBlock,
+    TransactionsError,
 };
 use monero_wallet::ed25519::Point;
 use monero_wallet::transaction::Transaction;
@@ -24,6 +24,7 @@ use crate::fee::{self, FeeLadder, MoneroPriority};
 use crate::identity;
 use crate::rpc::{
     FeeEstimateAnswer, HeadersAnswer, InfoAnswer, PoolStatsAnswer, SendRawAnswer, TipAnswer,
+    TransactionsAnswer,
 };
 
 const TARGET: &str = "jelly::monero::daemon";
@@ -35,6 +36,9 @@ const FEE_GRACE_BLOCKS: u32 = 10;
 const SMALL_ANSWER_BYTES: usize = 4096;
 
 const HEADERS_ANSWER_BYTES: usize = 16_384;
+
+/// Room for any transaction monerod relays, which weighs at most 149400.
+const TRANSACTION_ANSWER_BYTES: usize = 150_000;
 
 #[derive(Debug, Clone)]
 struct JellyTransport {
@@ -174,12 +178,15 @@ impl DaemonEndpoint {
             .map_err(|error| self.recover_transactions_error(error))
     }
 
+    /// Asked here because the library can't read an answer without a `txs`.
     pub(crate) async fn is_known(&self, txid: [u8; 32]) -> Result<bool, NetError> {
-        match ProvidesTransactions::pruned_transactions(&self.daemon, &[txid]).await {
-            Ok(found) => Ok(!found.is_empty()),
-            Err(TransactionsError::TransactionNotFound) => Ok(false),
-            Err(other) => Err(self.recover_transactions_error(other)),
-        }
+        let txid = hex::encode(txid);
+        let params = json!({ "txs_hashes": [txid], "prune": true });
+        let answer: TransactionsAnswer =
+            self.rpc("get_transactions", &params, TRANSACTION_ANSWER_BYTES).await?;
+        answer.holds(&txid).ok_or_else(|| {
+            MoneroError::answer(self.label(), "the node did not say whether it holds it").into()
+        })
     }
 
     pub(crate) async fn fee_ladder(&self) -> Result<FeeLadder, NetError> {
@@ -253,6 +260,12 @@ impl DaemonEndpoint {
         });
         let answer: SendRawAnswer =
             self.rpc("send_raw_transaction", &params, SMALL_ANSWER_BYTES).await?;
+        if answer.is_busy() {
+            return Err(NetError::RateLimited {
+                endpoint: self.label().clone(),
+                retry_after: None,
+            });
+        }
         Ok(answer.read())
     }
 

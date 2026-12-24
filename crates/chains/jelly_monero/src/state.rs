@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::mem;
 
@@ -147,6 +147,10 @@ pub(crate) struct Sends {
     terminal: Vec<TerminalSend>,
     /// Member positions in ascending order, by the spent output's key image.
     rings: BTreeMap<[u8; 32], Vec<u64>>,
+    /// Never persisted. Sends whose first attempt isn't answered yet.
+    first_attempts: BTreeSet<[u8; 32]>,
+    /// Never persisted. The tip each send was last resent at.
+    resent_at: BTreeMap<[u8; 32], u64>,
 }
 
 impl Sends {
@@ -155,7 +159,7 @@ impl Sends {
         terminal: Vec<TerminalSend>,
         rings: BTreeMap<[u8; 32], Vec<u64>>,
     ) -> Self {
-        let mut sends = Self { in_flight: BTreeMap::new(), terminal, rings };
+        let mut sends = Self { terminal, rings, ..Self::default() };
         for send in in_flight {
             sends.track(send);
         }
@@ -182,8 +186,31 @@ impl Sends {
         self.in_flight.insert(send.txid, send);
     }
 
-    pub(crate) fn forget(&mut self, txid: &[u8; 32]) {
-        self.in_flight.remove(txid);
+    pub(crate) fn forget(&mut self, txid: &[u8; 32]) -> Option<InFlight> {
+        self.in_flight.remove(txid)
+    }
+
+    pub(crate) fn begin_first_attempt(&mut self, send: InFlight) {
+        self.first_attempts.insert(send.txid);
+        self.track(send);
+    }
+
+    pub(crate) fn end_first_attempt(&mut self, txid: &[u8; 32]) {
+        self.first_attempts.remove(txid);
+    }
+
+    /// Leaves out a send whose first attempt is still out. Its reservation may not be
+    /// durable, and handing it to another node would make a refusal of that attempt
+    /// prove nothing.
+    pub(crate) fn to_follow_up(&self) -> impl Iterator<Item = &InFlight> {
+        self.in_flight.values().filter(|send| !self.first_attempts.contains(&send.txid))
+    }
+
+    /// Whether the send is still to be resent at `tip`. A restricted node hides a
+    /// transaction for minutes while Dandelion++ relays it, so asking again in every pass
+    /// would resend it every time.
+    pub(crate) fn claim_resend(&mut self, txid: [u8; 32], tip: u64) -> bool {
+        self.resent_at.insert(txid, tip) != Some(tip)
     }
 
     pub(crate) fn remember_rings(&mut self, chosen: BTreeMap<[u8; 32], Vec<u64>>) -> bool {
@@ -292,6 +319,10 @@ impl ScanState {
 
     pub(crate) const fn set_tip_height(&mut self, height: u64) {
         self.tip_height = height;
+    }
+
+    pub(crate) const fn has_scanned(&self, from: u64, to: u64) -> bool {
+        self.restore_height <= from && to < self.next_height
     }
 
     pub(crate) const fn lookahead(&self) -> (u32, u32) {
@@ -487,6 +518,7 @@ impl ScanState {
             .fold(self.settled_through, u64::max)
             .checked_add(1)
             .ok_or(MoneroError::Internal { context: "monero settlement checkpoint exhausted" })?;
+        self.sends.resent_at.remove(txid);
         if let Some(send) = self.sends.in_flight.remove(txid) {
             self.sends.terminal.push(TerminalSend {
                 txid: send.txid,

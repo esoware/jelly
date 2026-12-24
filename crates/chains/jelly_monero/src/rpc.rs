@@ -83,6 +83,34 @@ pub(crate) struct TipAnswer {
     pub(crate) synchronized: bool,
 }
 
+/// monerod leaves out an array that would be empty.
+#[derive(Debug, Deserialize)]
+pub(crate) struct TransactionsAnswer {
+    status: String,
+    #[serde(default)]
+    txs: Vec<HeldTransaction>,
+    #[serde(default)]
+    missed_tx: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HeldTransaction {
+    tx_hash: String,
+}
+
+impl TransactionsAnswer {
+    /// `None` when the answer doesn't say.
+    pub(crate) fn holds(&self, txid: &str) -> Option<bool> {
+        if self.status != "OK" {
+            return None;
+        }
+        if self.txs.iter().any(|held| held.tx_hash == txid) {
+            return Some(true);
+        }
+        self.missed_tx.iter().any(|missed| missed == txid).then_some(false)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct PoolStatsAnswer {
     pub(crate) status: String,
@@ -145,6 +173,11 @@ impl SendRawAnswer {
             BroadcastRefusal::NotRelayed => self.not_relayed,
             BroadcastRefusal::Unclassified => false,
         }
+    }
+
+    /// monerod answers this from `CHECK_CORE_READY`, before it reads the transaction.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.status == "BUSY"
     }
 
     fn refusal(&self) -> Option<BroadcastRefusal> {
