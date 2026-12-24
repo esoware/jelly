@@ -3,15 +3,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use jelly_core::Clock;
 use jelly_net::{HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use crate::config::CHAIN;
+use crate::config::{CHAIN, RIPPLE_EPOCH_UNIX_SECONDS};
 use crate::error::XrpError;
 use crate::method::Method;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESPONSE_BYTES: usize = 4_000_000;
+const MAX_NODE_LAG_SECONDS: i64 = 120;
+const MAX_NODE_LEAD_SECONDS: i64 = 60;
+const INCONCLUSIVE: &str = "an answer another XRP server may improve on";
 
 #[async_trait]
 pub trait XrpNode: Send + Sync + fmt::Debug {
@@ -25,19 +30,111 @@ pub trait XrpNode: Send + Sync + fmt::Debug {
 #[derive(Debug)]
 pub(crate) struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
+    clock: Arc<dyn Clock>,
+    newest_ledger: NewestLedger,
 }
 
 impl PooledNode {
-    pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>) -> Result<Self, XrpError> {
+    pub(crate) fn new(
+        pool: Arc<Pool<HttpEndpoint>>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, XrpError> {
         if pool.chain() != CHAIN || pool.endpoints().is_empty() {
             return Err(XrpError::Invalid("Configure an XRP mainnet endpoint."));
         }
-        Ok(Self { pool })
+        Ok(Self { pool, clock, newest_ledger: NewestLedger::default() })
+    }
+
+    /// `None` if no other server could do better. Of the rest, the highest ranked stands once every
+    /// server has fallen short.
+    fn inconclusive_rank(&self, method: Method, params: &Value, result: &Value) -> Option<u64> {
+        match method {
+            Method::ServerState => {
+                let seq = validated_seq(result);
+                let is_newest = validated_close_time(result)
+                    .zip(self.clock.now_secs().ok())
+                    .is_some_and(|(close_time, now_unix_secs)| {
+                        is_current(close_time, now_unix_secs)
+                            && !self.newest_ledger.is_ahead_of(seq, close_time)
+                    });
+                (!is_newest).then_some(seq)
+            }
+            Method::Tx => {
+                // Until the range has closed, no server can have searched all of it.
+                let has_closed = params["max_ledger"]
+                    .as_u64()
+                    .is_some_and(|last| last <= self.newest_ledger.seq());
+                let is_proof = result["validated"] == true || result["searched_all"] == true;
+                (has_closed && !is_proof).then(|| u64::from(result["error"].is_null()))
+            }
+            Method::ServerInfo
+            | Method::AccountInfo
+            | Method::AccountObjects
+            | Method::AccountTx
+            | Method::DepositAuthorized
+            | Method::Fee
+            | Method::Submit => None,
+        }
     }
 }
 
-const fn classify(_: &NetError) -> Outcome {
-    Outcome::Rotate
+fn classify(error: &NetError) -> Outcome {
+    if matches!(error, NetError::Protocol { detail: INCONCLUSIVE, .. }) {
+        Outcome::Skip
+    } else {
+        Outcome::Rotate
+    }
+}
+
+fn classify_history(error: &NetError) -> Outcome {
+    if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { classify(error) }
+}
+
+/// The newest validated ledger read. A higher ledger always closes later, so a lower one that
+/// closed later proves this one was wrong and takes its place.
+#[derive(Debug, Default)]
+pub(crate) struct NewestLedger(Mutex<(u64, i64)>);
+
+impl NewestLedger {
+    fn seq(&self) -> u64 {
+        self.0.lock().0
+    }
+
+    fn is_ahead_of(&self, seq: u64, close_time: i64) -> bool {
+        let (newest_seq, newest_close_time) = *self.0.lock();
+        seq < newest_seq && close_time <= newest_close_time
+    }
+
+    /// False if the ledger is behind. A close time ahead of the clock is never kept, since no later
+    /// ledger could correct it.
+    pub(crate) fn admit(&self, seq: u64, close_time: i64, now_unix_secs: i64) -> bool {
+        if self.is_ahead_of(seq, close_time) {
+            return false;
+        }
+        if !is_ahead_of_clock(close_time, now_unix_secs) {
+            *self.0.lock() = (seq, close_time);
+        }
+        true
+    }
+}
+
+fn validated_seq(result: &Value) -> u64 {
+    result["state"]["validated_ledger"]["seq"].as_u64().unwrap_or(0)
+}
+
+fn validated_close_time(result: &Value) -> Option<i64> {
+    result["state"]["validated_ledger"]["close_time"].as_i64()
+}
+
+pub(crate) const fn is_current(close_time: i64, now_unix_secs: i64) -> bool {
+    let close_unix_secs = close_time.saturating_add(RIPPLE_EPOCH_UNIX_SECONDS);
+    now_unix_secs.saturating_sub(close_unix_secs) <= MAX_NODE_LAG_SECONDS
+        && !is_ahead_of_clock(close_time, now_unix_secs)
+}
+
+const fn is_ahead_of_clock(close_time: i64, now_unix_secs: i64) -> bool {
+    let close_unix_secs = close_time.saturating_add(RIPPLE_EPOCH_UNIX_SECONDS);
+    close_unix_secs.saturating_sub(now_unix_secs) > MAX_NODE_LEAD_SECONDS
 }
 
 pub(crate) fn covers_range(result: &Value, first_ledger: u64, last_ledger: u64) -> bool {
@@ -59,7 +156,32 @@ pub(crate) async fn request(
         .into_body()?;
     let response: Value = serde_json::from_str(&body)
         .map_err(|_| NetError::protocol(endpoint.label(), "invalid XRP response"))?;
+    if method == Method::Submit && is_turned_away(&response["result"]) {
+        return Err(NetError::RateLimited {
+            endpoint: endpoint.label().clone(),
+            retry_after: None,
+        });
+    }
     answer(method, params, response).map_err(|detail| NetError::protocol(endpoint.label(), detail))
+}
+
+/// rippled answers with one of these errors before it reads the transaction, and with a tel code
+/// when only the local server won't take it.
+fn is_turned_away(result: &Value) -> bool {
+    result["engine_result"].as_str().is_some_and(|code| code.starts_with("tel"))
+        || matches!(
+            result["error"].as_str(),
+            Some(
+                "tooBusy"
+                    | "slowDown"
+                    | "noNetwork"
+                    | "noCurrent"
+                    | "noClosed"
+                    | "notSynced"
+                    | "amendmentBlocked"
+                    | "unlBlocked"
+            )
+        )
 }
 
 fn answer(method: Method, params: &Value, mut response: Value) -> Result<Value, &'static str> {
@@ -71,6 +193,10 @@ fn answer(method: Method, params: &Value, mut response: Value) -> Result<Value, 
         && !matches!(error, "actNotFound" | "txnNotFound")
     {
         return Err("XRP request refused");
+    }
+    // rippled reports `closed_ledger` in its place until it has synced.
+    if method == Method::ServerState && result.pointer("/state/validated_ledger").is_none() {
+        return Err("no validated XRP ledger");
     }
     // Failing here rotates the pool past a server without the full history. That includes an
     // `actNotFound` answer, since rippled and Clio list a deleted account's history and an
@@ -87,12 +213,33 @@ fn answer(method: Method, params: &Value, mut response: Value) -> Result<Value, 
 #[async_trait]
 impl XrpNode for PooledNode {
     async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
-        Ok(self
+        let best: Mutex<Option<(u64, Value)>> = Mutex::new(None);
+        let classify = if method == Method::AccountTx { classify_history } else { classify };
+        let answered = self
             .pool
             .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
-                request(&endpoint, method, &params, REQUEST_TIMEOUT).await
+                let result = request(&endpoint, method, &params, REQUEST_TIMEOUT).await?;
+                let Some(rank) = self.inconclusive_rank(method, &params, &result) else {
+                    return Ok(result);
+                };
+                let mut best = best.lock();
+                if best.as_ref().is_none_or(|(best_rank, _)| *best_rank < rank) {
+                    *best = Some((rank, result));
+                }
+                Err(NetError::protocol(endpoint.label(), INCONCLUSIVE))
             })
-            .await?)
+            .await;
+        let result = match (answered, best.into_inner()) {
+            (Err(_), Some((_, result))) => result,
+            (answered, _) => answered?,
+        };
+        if method == Method::ServerState
+            && let Some(close_time) = validated_close_time(&result)
+            && let Ok(now_unix_secs) = self.clock.now_secs()
+        {
+            self.newest_ledger.admit(validated_seq(&result), close_time, now_unix_secs);
+        }
+        Ok(result)
     }
 
     async fn broadcast(&self, blob: &str) -> Result<Value, XrpError> {
@@ -115,11 +262,11 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use jelly_core::{
-        Amount, ChainAdapter as _, ChainError, Clock, Deadline, FeeSelection, KeyKind, SendAmount,
+        Amount, ChainAdapter as _, ChainError, Deadline, FeeSelection, KeyKind, SendAmount,
         SystemClock, Transport, TxId, TxRequest,
         test_util::{
             FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-            key_material_of,
+            assert_refused, key_material_of,
         },
     };
     use jelly_net::{
@@ -130,7 +277,7 @@ mod tests {
     use super::*;
     use crate::adapter::XrpAdapter;
     use crate::client::XrpClient;
-    use crate::config::{RIPPLE_EPOCH_UNIX_SECONDS, XRP};
+    use crate::config::XRP;
     use crate::entry::SPEC;
 
     const DELETED: &str = "rf2c74F1Z2BrvL1dV7WMHYo6Jyaw446Fre";
@@ -179,9 +326,9 @@ mod tests {
                     .expect("an endpoint url")
             })
             .collect();
-        let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
+        let runtime = NetRuntime::with_pacing(Arc::clone(&clock), PacerPolicy::UNTHROTTLED);
         let pool = runtime.pool(CHAIN, Transport::HttpJsonrpc, Arc::new(connector), endpoints);
-        Arc::new(PooledNode::new(Arc::new(pool)).expect("an XRP pool"))
+        Arc::new(PooledNode::new(Arc::new(pool), clock).expect("an XRP pool"))
     }
 
     async fn adapter(servers: &[&LoopbackHttp], clock: Arc<dyn Clock>) -> XrpAdapter {
@@ -340,6 +487,42 @@ mod tests {
             "expected the up-to-date server to price the payment, but in three tries it was asked \
              {} time(s): {quotes:?}",
             current.requests().len()
+        );
+    }
+
+    #[test]
+    fn a_ledger_no_server_could_have_reached_blocks_the_real_ones_only_until_the_next_close() {
+        let newest = NewestLedger::default();
+        let now_unix_secs = RIPPLE_EPOCH_UNIX_SECONDS + 1_000;
+        assert!(newest.admit(TIP, 990, now_unix_secs));
+        assert!(!newest.admit(TIP - 1, 986, now_unix_secs), "a lagging server is behind");
+        assert!(newest.admit(u64::from(u32::MAX), 1_000, now_unix_secs));
+        assert!(!newest.admit(TIP + 1, 994, now_unix_secs));
+        assert!(newest.admit(TIP + 2, 1_004, now_unix_secs + 4));
+        assert_eq!(newest.seq(), TIP + 2);
+        assert!(newest.admit(u64::from(u32::MAX), 9_000, now_unix_secs + 4));
+        assert_eq!(newest.seq(), TIP + 2, "a close time ahead of the clock is not kept");
+    }
+
+    #[tokio::test]
+    async fn servers_that_are_all_out_of_date_still_sync_but_price_no_payment() {
+        let clock = Arc::new(FakeClock::default());
+        let stale = synced_to(clock.now_secs().unwrap() - 3_600);
+        let mut staler = stale.clone();
+        staler["validated_ledger"]["seq"] = (TIP - 1).into();
+        let empty = |params: &Value| {
+            json!({"account":OWNER,"validated":true,"transactions":[],
+                "ledger_index_min":params["ledger_index_min"],
+                "ledger_index_max":params["ledger_index_max"]})
+        };
+        let first = serving(staler, empty).await;
+        let second = serving(stale, empty).await;
+        let adapter = adapter(&[&first, &second], clock).await;
+        let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        assert_eq!(progress.tip_height, Some(TIP), "the newest of the stale answers stands");
+        assert_refused(
+            &adapter.quote_fee(&payment()).await.unwrap_err(),
+            "The XRP node is not up to date. Try again shortly.",
         );
     }
 

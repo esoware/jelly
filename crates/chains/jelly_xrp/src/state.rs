@@ -130,6 +130,13 @@ impl States {
         self.pending.read().contains_key(&address_id)
     }
 
+    pub(crate) fn is_awaited(&self, address_id: i64, hash: &str) -> bool {
+        self.pending
+            .read()
+            .get(&address_id)
+            .is_some_and(|entry| matches!(&entry.stage, Stage::Sent(signed) if signed.hash == hash))
+    }
+
     pub(crate) fn hold(&self, address_id: i64, payment: Payment) {
         self.pending.write().insert(address_id, Pending { payment, stage: Stage::Built });
     }
@@ -151,7 +158,8 @@ impl States {
         Ok(())
     }
 
-    /// Persists before returning the blob, so a failed write keeps the payment from leaving.
+    /// Persists before returning the blob, so a failed write keeps the payment from leaving and
+    /// releases it.
     pub(crate) async fn mark_sent(&self, tx: &SignedTx) -> Result<String, XrpError> {
         self.ensure_readable()?;
         let invalid = XrpError::Invalid("The signed XRP payment is not valid.");
@@ -171,7 +179,10 @@ impl States {
         if signed.blob != presented.blob {
             return Err(invalid);
         }
-        self.persist_sent(address_id, &payment, &signed).await?;
+        if let Err(error) = self.persist_sent(address_id, &payment, &signed).await {
+            self.release_unsent(&payment);
+            return Err(error);
+        }
         self.pending.write().insert(address_id, Pending { payment, stage: Stage::Sent(signed) });
         Ok(presented.blob)
     }

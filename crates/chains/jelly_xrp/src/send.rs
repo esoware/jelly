@@ -1,17 +1,13 @@
 use jelly_core::{Clock, FeeSelection, SendAmount, TxRequest};
 
 use crate::address::{XrpDestination, classic_address};
-use crate::client::{AccountRoot, Ledger, NetworkFee, XrpClient};
-use crate::config::{
-    MAX_DELETION_FEE_DROPS, MAX_FEE_DROPS, RIPPLE_EPOCH_UNIX_SECONDS, VALIDITY_LEDGERS, XRP,
-};
+use crate::client::{AccountRoot, Ledger, NODE_BEHIND, NetworkFee, XrpClient};
+use crate::config::{MAX_DELETION_FEE_DROPS, MAX_FEE_DROPS, VALIDITY_LEDGERS, XRP};
 use crate::error::XrpError;
+use crate::node::is_current;
 use crate::payload::{Payment, SendKind};
 use crate::state::States;
 use crate::watched::Watched;
-
-const MAX_NODE_LAG_SECONDS: i64 = 120;
-const MAX_NODE_LEAD_SECONDS: i64 = 60;
 
 const CHOOSE_SOURCE: &str = "Choose an XRP source address.";
 
@@ -82,19 +78,18 @@ pub(crate) async fn resolve(
     {
         return Err(XrpError::Invalid("The address and destination tag do not match."));
     }
+    // rippled reads the zero account as a missing destination.
+    if destination == [0; 20] {
+        return Err(XrpError::Invalid("The XRP Ledger accepts no payments to this address."));
+    }
     let destination_tag = embedded_tag.or(request.destination_tag);
     let to = classic_address(&destination);
     if from == to {
         return Err(XrpError::Invalid("Choose a different XRP recipient address."));
     }
-    let ledger = client.ledger().await?;
-    let close_unix_secs =
-        ledger.close_time.checked_add(RIPPLE_EPOCH_UNIX_SECONDS).ok_or(XrpError::Protocol)?;
-    let now_unix_secs = clock.now_secs()?;
-    if now_unix_secs.saturating_sub(close_unix_secs) > MAX_NODE_LAG_SECONDS
-        || close_unix_secs.saturating_sub(now_unix_secs) > MAX_NODE_LEAD_SECONDS
-    {
-        return Err(XrpError::Invalid("The XRP node is not up to date. Try again shortly."));
+    let ledger = client.newest_ledger(clock).await?;
+    if !is_current(ledger.close_time, clock.now_secs()?) {
+        return Err(NODE_BEHIND);
     }
     if states.is_held(source_id) {
         return Err(XrpError::Busy);
@@ -107,9 +102,6 @@ pub(crate) async fn resolve(
         return Err(XrpError::Invalid(
             "This XRP account has disabled its master key and cannot send from Jelly.",
         ));
-    }
-    if let Some(recipient) = &recipient {
-        check_recipient(client, &from, recipient, destination_tag, &ledger).await?;
     }
     let (fee_drops, normal_fee_drops, reserve_drops) = match kind {
         SendKind::Payment => {
@@ -157,6 +149,9 @@ pub(crate) async fn resolve(
         base_reserve_drops: ledger.reserve_base,
         is_activation: recipient.is_none(),
     };
+    if let Some(recipient) = &recipient {
+        check_recipient(client, &payment, recipient, &ledger).await?;
+    }
     Ok(Resolved { source_id, payment, normal_fee_drops })
 }
 
@@ -179,16 +174,20 @@ fn send_kind(request: &TxRequest) -> Result<SendKind, XrpError> {
 
 async fn check_recipient(
     client: &XrpClient,
-    from: &str,
+    payment: &Payment,
     recipient: &AccountRoot,
-    destination_tag: Option<u32>,
     ledger: &Ledger,
 ) -> Result<(), XrpError> {
-    if recipient.is_destination_tag_required() && destination_tag.is_none() {
+    if recipient.is_destination_tag_required() && payment.destination_tag.is_none() {
         return Err(XrpError::Invalid("This recipient requires a destination tag."));
     }
+    // rippled lets any `Payment` refill a drained account, but never a pseudo-account.
+    let is_refill = matches!(payment.kind, SendKind::Payment)
+        && !recipient.is_pseudo_account()
+        && payment.amount_drops.max(recipient.balance_drops()?) <= ledger.reserve_base;
     if recipient.is_deposit_auth_required()
-        && !client.is_deposit_authorized(from, recipient, ledger).await?
+        && !is_refill
+        && !client.is_deposit_authorized(&payment.from, recipient, ledger).await?
     {
         return Err(XrpError::Invalid(
             "This recipient has not authorized deposits from your XRP account.",
@@ -208,6 +207,11 @@ async fn check_deletable(
     if !has_recipient {
         return Err(XrpError::Invalid(
             "An account deletion can only pay an XRP account that already exists.",
+        ));
+    }
+    if sender.has_unburned_nfts() {
+        return Err(XrpError::Invalid(
+            "NFTs issued by this XRP account still exist. All of them must be burned before it can be deleted.",
         ));
     }
     if sender.is_too_new_to_delete(ledger) {

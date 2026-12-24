@@ -117,6 +117,21 @@ async fn a_deletion_pays_only_an_existing_recipient_that_accepts_it() {
 }
 
 #[tokio::test]
+async fn a_deletion_cannot_refill_an_empty_deposit_auth_account() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.balance_drops = 1_000_000;
+        state.recipient.flags = LSF_DEPOSIT_AUTH;
+        state.recipient.balance_drops = 0;
+    }
+    assert_refused(
+        &node.adapter().await.build_tx(&deletion()).await.unwrap_err(),
+        "This recipient has not authorized deposits from your XRP account.",
+    );
+}
+
+#[tokio::test]
 async fn an_account_used_within_256_ledgers_is_too_new_to_delete() {
     let node = Node::new();
     node.state.lock().sender.sequence = 90_000_000 - 256;

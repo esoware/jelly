@@ -8,7 +8,7 @@ use jelly_core::{
     test_util::{ControlledCursorStore, FakeEventSink, assert_refused},
 };
 use jelly_xrp::XrpAdapter;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::common::{BUSY, Node, OWNER, key, request, transaction, watched};
 
@@ -282,6 +282,47 @@ async fn bug_a_server_behind_the_last_payment_does_not_give_its_sequence_to_the_
         "expected a server one ledger behind the payment that used sequence 7 not to have the \
          next payment built on that sequence again, got {next:?}"
     );
+}
+
+#[tokio::test]
+async fn a_send_validated_above_the_tip_keeps_its_sequence_from_a_server_still_there() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let signed = send(&adapter).await;
+    node.state.lock().tx =
+        Some(transaction(signed.txid.value(), "tesSUCCESS", 10_000_000, 7_999_990));
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    assert_refused(
+        &adapter.build_tx(&request()).await.unwrap_err(),
+        "The XRP node is not up to date. Try again shortly.",
+    );
+}
+
+#[tokio::test]
+async fn an_expired_send_is_never_called_failed_while_the_ledgers_list_it_or_are_half_read() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let signed = send(&adapter).await;
+    let window = |rows: Value, marker: Option<u32>| {
+        json!({"account":OWNER,"validated":true,"ledger_index_min":90_000_001,
+            "ledger_index_max":90_000_020,"transactions":rows,"marker":marker})
+    };
+    {
+        let mut state = node.state.lock();
+        state.ledger = 90_000_021;
+        state.has_searched_all = true;
+        state.pages.push_back(window(json!([]), Some(1)));
+    }
+    let sink = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap_err();
+    assert!(sink.records().is_empty(), "a list cut short proves nothing");
+    assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
+
+    let landed = transaction(signed.txid.value(), "tesSUCCESS", 10_000_000, 7_999_990);
+    node.state.lock().pages.push_back(window(json!([landed]), None));
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    let outcomes: Vec<TxOutcome> = sink.records().iter().map(|record| record.outcome).collect();
+    assert_eq!(outcomes, [TxOutcome::Success]);
 }
 
 #[tokio::test]
