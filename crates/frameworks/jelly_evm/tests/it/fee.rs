@@ -462,3 +462,20 @@ async fn an_arbitrum_payment_pays_the_gas_its_estimate_says_its_l1_data_costs() 
     let quote = harness.adapter.quote_fee(&request(PEER, ARBITRUM.native(), ETH)).await.unwrap();
     assert_eq!(custom_fee(&quote).0, 360_000);
 }
+
+/// `ArbOS` 50 lets a transaction use 32,000,000 gas, and refunds a limit above that.
+#[tokio::test]
+async fn bug_a_gas_limit_arbitrum_takes_is_not_refused_under_ethereums_cap() {
+    let harness = Harness::new(Setup::on(ARBITRUM));
+    harness.watch(&[common::watched(7, ARBITRUM.chain, OWNER)]).await.unwrap();
+    preflight(&harness, 0, 5 * ETH, "result");
+
+    let mut request = request(PEER, ARBITRUM.native(), ETH);
+    request.fee = evm_fee(Some(20_000_000), None, None);
+    let quote = harness.adapter.quote_fee(&request).await;
+    assert!(
+        quote.is_ok(),
+        "Arbitrum runs a transaction with this limit, so it is not above the network's maximum: \
+         {quote:?}"
+    );
+}

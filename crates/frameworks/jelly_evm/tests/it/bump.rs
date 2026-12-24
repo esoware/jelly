@@ -1,7 +1,7 @@
 use alloy::hex;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, FeeLevel, FeeQuote,
-    FeeSelection, SignedTx, TxDirection, TxId, TxOutcome, TxWarningKind, UnsignedTx,
+    FeeSelection, SendAmount, SignedTx, TxDirection, TxId, TxOutcome, TxWarningKind, UnsignedTx,
     test_util::TxRequestBuilder,
 };
 use jelly_evm::Method;
@@ -499,5 +499,26 @@ async fn bug_a_pass_never_sends_out_again_what_the_user_canceled() {
     assert!(
         resent.iter().all(|call| !call.params.contains(&canceled)),
         "the canceled payment went back out, where it can still be mined"
+    );
+}
+
+/// A node asks for the value and the raised cap together, and a send-max left nothing over.
+#[tokio::test]
+async fn bug_a_send_max_can_still_be_sped_up() {
+    let harness = Harness::signer(Setup::default(), NONCE).await;
+    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(21_000)));
+    let mut everything = payment(PEER, NONCE);
+    everything.amount = SendAmount::Max;
+    let signed = harness.send(&everything).await;
+
+    let sent = Sent { harness, signed };
+    let paid = sent
+        .bump(&FeeSelection::NORMAL)
+        .await
+        .map(|replacement| replacement.preview.amount.base_units());
+    assert!(
+        matches!(paid, Ok(paid) if paid == 5 * ETH - 33 * GWEI * 21_000),
+        "a send-max that got stuck pays its higher fee out of the payment, but no price speeds it \
+         up: {paid:?}"
     );
 }

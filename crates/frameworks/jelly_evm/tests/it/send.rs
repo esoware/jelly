@@ -8,7 +8,8 @@ use jelly_evm::Method;
 
 use crate::common::{
     self, Answer, BASE, BSC, ETH, ETHEREUM, GWEI, Harness, L1_FEE_WEI, OWNER, PEER, POLYGON,
-    SECOND, USDC, USDT, detail, evm_fee, pinned, quantity, request, usdt, watched, word,
+    SECOND, TIP, USDC, USDT, detail, evm_fee, pinned, quantity, receipt_for, request, sheet, usdt,
+    watched, word,
 };
 
 fn ready(harness: &Harness, nonce: u64, native_wei: u128, token_units: Option<u128>) {
@@ -748,5 +749,43 @@ async fn bug_a_gap_below_a_sent_nonce_is_still_filled_first_after_a_restart() {
         detail(&next.preview.details, "Nonce"),
         "5",
         "the send at nonce 6 and every later one wait for nonce 5"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_build_never_takes_the_nonce_of_a_send_already_mined() {
+    let harness = Harness::sent().await;
+    let txid = harness.stored_txids().await.remove(0);
+    harness.node.quiet(&sheet(4 * ETH));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, TIP - 100)));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 0, "the send at nonce 12 is mined and settled");
+
+    let next = build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        detail(&next.preview.details, "Nonce"),
+        "13",
+        "a node that trails the chain still counts twelve, but the wallet saw nonce 12 mined, so a \
+         payment that takes it again can never confirm"
+    );
+}
+
+/// Geth's pool checks only the coin a sender's pending transactions cost, so it takes both sends
+/// and the second one reverts in its block.
+#[tokio::test]
+async fn bug_a_token_send_never_silently_spends_what_a_pending_one_will_take() {
+    let harness = Harness::signer(common::Setup::default(), 5).await;
+    harness.node.always(Method::Call, Answer::ok(&word(10_000_000)));
+    harness.send(&pinned(PEER, usdt(), 8_000_000, 30 * GWEI, GWEI, 65_000)).await;
+
+    let second = pinned(SECOND, usdt(), 5_000_000, 30 * GWEI, GWEI, 65_000);
+    let is_silent =
+        build(&harness, &second).await.is_ok_and(|unsigned| unsigned.preview.warnings.is_empty());
+    assert!(
+        !is_silent,
+        "eight of the ten USDT are already on their way out, so a payment of five more should be \
+         refused or warned about before it burns its gas"
     );
 }

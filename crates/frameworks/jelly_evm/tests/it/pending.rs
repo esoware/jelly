@@ -1,18 +1,20 @@
 use std::future::pending;
 use std::sync::Arc;
+use std::time::Duration;
 
 use alloy::hex;
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _, EventSink,
-    ReservationSlot, ScanStream, TxDetection, TxDirection, TxOutcome, WalletEvent, confirmations,
+    Amount, AssetId, ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _,
+    CustomToken, EventSink, ReservationSlot, ScanStream, TxDetection, TxDirection, TxOutcome,
+    WalletEvent, confirmations,
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, records},
 };
 use jelly_evm::{EvmAdapter, Method};
 
 use crate::common::{
-    Answer, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup, TIP,
-    payment, pinned, quantity, receipt, receipt_for, sheet, usdt, watched, word,
+    Answer, BSC, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup, TIP,
+    payment, pinned, quantity, receipt, receipt_for, sheet, sheets_on, usdt, watched, word,
 };
 
 async fn seed_settlement_store(harness: &Harness, cursors: &ControlledCursorStore) -> CursorBytes {
@@ -740,4 +742,98 @@ async fn bug_an_approval_sent_as_calldata_is_not_recorded_as_a_token_payment() {
         .map(|record| record.amount.base_units())
         .sum();
     assert_eq!(moved, 0, "an approval moves no tokens");
+}
+
+/// 48 Club's node, which Jelly ships for BNB Smart Chain, answers null to both lookups of a
+/// transaction ten days old.
+#[tokio::test]
+async fn bug_a_mined_send_older_than_the_node_remembers_is_never_called_replaced() {
+    const CLOSED_SECS: u64 = 14 * 86_400;
+    let harness = Harness::new(Setup::on(BSC).one_window());
+    harness.watch(&[watched(7, ChainId::Bsc, SIGNER)]).await.unwrap();
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
+    harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
+    harness.send(&pinned(PEER, BSC.native(), ETH, 5 * GWEI, GWEI, 21_000)).await;
+
+    harness.clock.advance(Duration::from_secs(CLOSED_SECS));
+    let tip = TIP + CLOSED_SECS * 1_000 / BSC.block_millis;
+    harness.node.quiet(&sheets_on(BSC, 1, 4 * ETH));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    assert!(
+        records.iter().all(|record| record.outcome != TxOutcome::Replaced),
+        "the send may have landed in a block the node no longer looks up, and a user told that it \
+         moved nothing pays again: {records:?}"
+    );
+}
+
+/// EIP-20 says callers must handle a `transfer` that returns `false`. BAT's does so, without
+/// reverting or logging anything, when its balance falls short.
+#[tokio::test]
+async fn bug_a_token_transfer_that_logged_nothing_is_not_recorded_as_sent() {
+    const BAT: &str = "0x0D8775F648430679A709E98d2b0Cb6250d2887EF";
+    let bat = CustomToken::new(ChainId::Ethereum, BAT, 18).unwrap();
+    let harness = Harness::signer(Setup::default(), 12).await.carrying(&[bat]);
+    harness.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+    harness.node.always(Method::Call, Answer::ok(&word(3 * ETH)));
+    let asset = AssetId::Token(bat.into());
+    let signed = harness.send(&pinned(PEER, asset, ETH, 30 * GWEI, GWEI, 65_000)).await;
+
+    let mut balances = sheet(5 * ETH).to_vec();
+    balances.push(Some(3 * ETH));
+    harness.node.quiet(&balances);
+    let landed = receipt_for(signed.txid.value(), TIP - 100).replacen('{', r#"{"logs":[],"#, 1);
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    let moved: u128 = records
+        .iter()
+        .filter(|record| record.asset == asset)
+        .map(|record| record.amount.base_units())
+        .sum();
+    assert_eq!(moved, 0, "the receipt logs no transfer, so the recipient got nothing: {records:?}");
+}
+
+/// Two competing blocks can hold two transactions of one nonce, such as a payment and its speed-up.
+#[tokio::test]
+async fn bug_a_payment_between_own_addresses_that_lost_its_nonce_is_taken_back_at_both() {
+    let harness = Harness::sent().await;
+    let txid = harness.stored_txids().await.remove(0);
+    harness
+        .watch(&[watched(7, ChainId::Ethereum, SIGNER), watched(8, ChainId::Ethereum, PEER)])
+        .await
+        .unwrap();
+    harness.node.quiet(&sheets_on(ETHEREUM, 2, 5 * ETH));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, TIP)));
+    harness.sync().await.unwrap();
+    assert!(
+        harness.records().iter().any(|record| record.address_id == 8),
+        "the payment is recorded at the address it paid too"
+    );
+
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.sync().await.unwrap();
+    let events = harness.drain();
+    let is_taken_back_at = |address_id: i64| {
+        events.iter().any(|event| {
+            matches!(event, WalletEvent::TxDetected(record)
+                if record.address_id == address_id
+                    && record.txid.value() == txid
+                    && matches!(record.outcome, TxOutcome::Replaced | TxOutcome::Failed))
+                || matches!(event, WalletEvent::TxRetracted(retraction)
+                    if retraction.address_id == address_id && retraction.txid.value() == txid)
+        })
+    };
+    assert!(is_taken_back_at(7), "the sender's row ends: {events:?}");
+    assert!(
+        is_taken_back_at(8),
+        "the recipient's row still says the coin arrived, which keeps the whole payment pending \
+         in Activity: {events:?}"
+    );
 }

@@ -1172,3 +1172,67 @@ async fn bug_a_pass_whose_deadline_falls_in_a_slow_log_window_still_reports_its_
          reported and the pass answered {progress:?}"
     );
 }
+
+/// A reorg drops a transaction for good when the new chain holds one that conflicts with it.
+#[tokio::test]
+async fn bug_a_token_payment_a_reorg_removed_is_no_longer_reported_as_mined() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    let recorded: Vec<Value> = serde_json::from_str(&logs("result")).unwrap();
+    let mut incoming = recorded[0].clone();
+    incoming["blockNumber"] = serde_json::json!(format!("{TIP:#x}"));
+    harness.node.on(Method::GetLogs, Answer::ok(&serde_json::json!([incoming]).to_string()));
+    harness.node.quiet(&sheet(0));
+    harness.sync().await.unwrap();
+    let [paid] = harness.records().try_into().expect("one payment in the newest block");
+    assert_eq!((paid.direction, paid.height), (TxDirection::Incoming, Some(TIP)));
+
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    for tip in [TIP + 2, TIP + 4] {
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+        harness.sync().await.unwrap();
+    }
+    let events = harness.drain();
+    let is_taken_back = events.iter().any(|event| {
+        matches!(event, WalletEvent::TxConfirmed(depth)
+            if depth.txid == paid.txid && depth.confirmations == 0)
+            || matches!(event, WalletEvent::TxDetected(record)
+                if record.txid == paid.txid
+                    && matches!(record.outcome, TxOutcome::Replaced | TxOutcome::Failed))
+    });
+    assert!(
+        is_taken_back,
+        "two passes read block {TIP} again and the payment is in no block, but its row keeps \
+         that height and gains confirmations: {events:?}"
+    );
+}
+
+/// Once a private send fails, Flashbots Protect answers a few nonce reads with this one so that
+/// `MetaMask` drops it.
+#[tokio::test]
+async fn bug_one_wrong_nonce_does_not_hide_every_later_payment() {
+    const WRONG_NONCE: u128 = 1_000_000_001;
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(5 * ETH));
+    for nonce in [3, WRONG_NONCE, 3] {
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(nonce)));
+        harness.sync().await.unwrap();
+    }
+    harness.drain();
+
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(7 * ETH))));
+    for pass in 1..=10 {
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + pass))));
+        harness.clock.advance(Duration::from_secs(600));
+        harness.sync().await.unwrap();
+    }
+    let received: u128 = harness.records().iter().map(|record| record.amount.base_units()).sum();
+    assert_eq!(
+        received,
+        2 * ETH,
+        "ten passes agree on nonce 3 and two more coins, but the wallet waits for a node that \
+         counts to the wrong one"
+    );
+}

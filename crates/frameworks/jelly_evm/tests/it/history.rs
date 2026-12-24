@@ -7,17 +7,17 @@ use alloy::primitives::{Address, B256, U256};
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, Clock, Deadline, TokenId, TxDetection,
-    TxDirection, TxOutcome, WalletEvent,
-    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore},
+    TxDirection, TxOutcome, WalletEvent, WatchedAddress,
+    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balances},
 };
 use jelly_evm::{
-    EtherscanHistory, EvmAdapter, EvmConfig, EvmError, HistoryApi, HistoryPage, InternalRow,
-    Method, NativeRow, TokenRow, test_util::FakeHistory,
+    Answered, EtherscanHistory, EvmAdapter, EvmConfig, EvmError, EvmNode, HistoryApi, HistoryPage,
+    InternalRow, Method, NativeRow, RpcCall, TokenRow, test_util::FakeHistory,
 };
 use jelly_net::test_util::{LoopbackHttp, ServedRequest};
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::common::{
     self, ARBITRUM, AVALANCHE, Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness,
@@ -1312,5 +1312,201 @@ async fn bug_a_rate_limit_partway_through_a_history_keeps_the_pages_already_read
     assert!(
         matches!(rows, Ok(3_000..)),
         "three pages of a thousand rows came back before the refusal: {rows:?}"
+    );
+}
+
+/// The blocks of the transactions `passes` passes record, each a sweep after the last.
+async fn recorded_over(
+    passes: usize,
+    clock: &Arc<FakeClock>,
+    history: Arc<dyn HistoryApi>,
+    addresses: &[WatchedAddress],
+) -> HashSet<(i64, u64)> {
+    let node = FakeNode::new();
+    node.quiet(&sheets_on(ETHEREUM, addresses.len(), ETH));
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let adapter = EvmAdapter::builder(ETHEREUM, node, cursors, Arc::<FakeClock>::clone(clock))
+        .history(history)
+        .build();
+    adapter.set_watch_set(addresses).await.expect("the addresses are watched");
+    let events = FakeEventSink::new();
+    for _ in 0..passes {
+        let deadline = clock.deadline_in(Duration::from_secs(120));
+        adapter.sync(deadline, &events).await.expect("the pass completes");
+        clock.advance(EvmConfig::default().history_sweep);
+    }
+    let records = events.records();
+    records.iter().filter_map(|record| Some((record.address_id, record.height?))).collect()
+}
+
+/// Etherscan's documented answer to a query over more rows than it can list in time.
+#[tokio::test]
+async fn bug_an_address_whose_history_cannot_be_listed_does_not_hide_the_next_ones() {
+    const PAID_AT: u64 = 18_000_000;
+    let service = LoopbackHttp::start(|request| {
+        let line = request_line(request);
+        let body = if line.contains(OWNER) {
+            let refusal = "Query Timeout occured. Please select a smaller result dataset";
+            serde_json::json!({"status": "0", "message": "NOTOK", "result": refusal}).to_string()
+        } else if line.contains("action=txlist&") {
+            payment_in(PAID_AT).replace(OWNER, common::SECOND)
+        } else {
+            EMPTY_PAGE.to_owned()
+        };
+        ("200 OK", body)
+    })
+    .await
+    .expect("the loopback service starts");
+    let pool = http_pool(ChainId::Ethereum, &[&format!("{}/api", service.url())]);
+    let history = Arc::new(EtherscanHistory::new(pool, "a-key", ETHEREUM).unwrap());
+    let both =
+        [watched(7, ChainId::Ethereum, OWNER), watched(8, ChainId::Ethereum, common::SECOND)];
+
+    let recorded = recorded_over(5, &Arc::new(FakeClock::default()), history, &both).await;
+    assert!(
+        recorded.contains(&(8, PAID_AT)),
+        "the service lists the second address, but no pass asks about it after the first fails"
+    );
+}
+
+/// Lists one transaction every ten seconds, so twelve use up a pass, and no internal calls or token
+/// transfers.
+///
+/// Like `EtherscanHistory`, it reads nothing of a list once the deadline has passed.
+#[derive(Debug)]
+struct SlowTransactions {
+    rows: Vec<NativeRow>,
+    clock: Arc<FakeClock>,
+}
+
+fn nothing_by<T>(deadline: Deadline, clock: &dyn Clock) -> HistoryPage<T> {
+    if deadline.is_expired(clock) {
+        HistoryPage::truncated(Vec::new())
+    } else {
+        HistoryPage::complete(Vec::new())
+    }
+}
+
+#[async_trait]
+impl HistoryApi for SlowTransactions {
+    async fn native(
+        &self,
+        _address: Address,
+        start_block: u64,
+        deadline: Deadline,
+        clock: &dyn Clock,
+    ) -> Result<HistoryPage<NativeRow>, EvmError> {
+        let mut listed = Vec::new();
+        for row in self.rows.iter().filter(|row| row.block_number >= start_block) {
+            if deadline.is_expired(clock) {
+                return Ok(HistoryPage::truncated(listed));
+            }
+            self.clock.advance(Duration::from_secs(10));
+            listed.push(row.clone());
+        }
+        Ok(HistoryPage::complete(listed))
+    }
+
+    async fn tokens(
+        &self,
+        _address: Address,
+        _start_block: u64,
+        deadline: Deadline,
+        clock: &dyn Clock,
+    ) -> Result<HistoryPage<TokenRow>, EvmError> {
+        Ok(nothing_by(deadline, clock))
+    }
+
+    async fn internal(
+        &self,
+        _address: Address,
+        _start_block: u64,
+        deadline: Deadline,
+        clock: &dyn Clock,
+    ) -> Result<HistoryPage<InternalRow>, EvmError> {
+        Ok(nothing_by(deadline, clock))
+    }
+}
+
+fn sent_in(block: u64) -> NativeRow {
+    NativeRow {
+        block_number: block,
+        timestamp: 1_692_000_000,
+        hash: B256::from(U256::from(block)),
+        from: OWNER.parse().expect("the owner is an address"),
+        to: Some(PEER.parse().expect("the peer is an address")),
+        value: GWEI,
+        gas_used: Some(21_000),
+        gas_price: Some(20 * GWEI),
+        is_failed: false,
+    }
+}
+
+#[tokio::test]
+async fn bug_a_history_whose_transactions_alone_fill_a_pass_is_still_read_to_its_end() {
+    let rows: Vec<NativeRow> = (0..20).map(|index| sent_in(12_000_000 + index * 100_000)).collect();
+    let listed = rows.len();
+    let clock = Arc::new(FakeClock::default());
+    let history = Arc::new(SlowTransactions { rows, clock: Arc::clone(&clock) });
+    let recorded =
+        recorded_over(10, &clock, history, &[watched(7, ChainId::Ethereum, OWNER)]).await;
+    assert_eq!(
+        recorded.len(),
+        listed,
+        "ten passes have time for a hundred and twenty rows, but each one starts over from the \
+         first: {recorded:?}"
+    );
+}
+
+/// Each batch of receipts takes seven seconds, as it can over Tor.
+#[derive(Debug)]
+struct SlowReceipts {
+    inner: Arc<FakeNode>,
+    clock: Arc<FakeClock>,
+}
+
+#[async_trait]
+impl EvmNode for SlowReceipts {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.inner.call(call).await
+    }
+
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
+        if calls.iter().any(|call| call.method() == Method::GetTransactionReceipt) {
+            const DELAY: Duration = Duration::from_secs(7);
+            sleep(DELAY).await;
+            self.clock.advance(DELAY);
+        }
+        self.inner.batch(calls).await
+    }
+
+    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.inner.broadcast(call).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_pass_that_prices_a_long_op_stack_history_still_reports_its_balances() {
+    let rows = (0..600).map(|index| sent_in(17_000_000 + index)).collect();
+    let indexer = Indexer { head: Mutex::new(TIP), rows };
+    let sheet = sheets_on(BASE, 1, ETH);
+    let node = FakeNode::new();
+    node.quiet(&sheet);
+    node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    let clock = Arc::new(FakeClock::default());
+    let slow = Arc::new(SlowReceipts { inner: node, clock: Arc::clone(&clock) });
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let adapter = EvmAdapter::builder(BASE, slow, cursors, Arc::<FakeClock>::clone(&clock))
+        .history(Arc::new(indexer))
+        .build();
+    adapter.set_watch_set(&[watched(7, ChainId::Base, OWNER)]).await.unwrap();
+    let events = FakeEventSink::new();
+
+    let progress = adapter.sync(clock.deadline_in(Duration::from_secs(120)), &events).await;
+    let reported = balances(&events.drain()).len();
+    assert!(
+        progress.is_ok() && reported == sheet.len(),
+        "indexed reads stop at the deadline and a pass always reads balances, but {reported} were \
+         reported and the pass answered {progress:?}"
     );
 }
