@@ -7,6 +7,7 @@ use jelly_net::{NetError, Outcome, Pool};
 use monero_interface::ScannableBlock;
 use monero_wallet::ed25519::Point;
 use monero_wallet::transaction::Transaction;
+use parking_lot::Mutex;
 
 use crate::broadcast::BroadcastReply;
 use crate::daemon::DaemonEndpoint;
@@ -73,14 +74,26 @@ impl PooledNode {
 
 #[async_trait]
 impl MoneroNode for PooledNode {
+    /// A node still catching up answers only when no other does, as when the user runs
+    /// just one.
     async fn tip_height(&self) -> Result<u64, MoneroError> {
-        let index = self
+        let catching_up: Mutex<Option<u64>> = Mutex::new(None);
+        let answered = self
             .pool
             .call("monero.tip_height", classify, async |node: Arc<DaemonEndpoint>| {
-                node.latest_block_number().await
+                let tip = node.tip().await?;
+                if tip.is_synchronized {
+                    return Ok(tip.height);
+                }
+                let mut highest = catching_up.lock();
+                *highest = (*highest).max(Some(tip.height));
+                Err(MoneroError::answer(node.label(), "the node is still syncing").into())
             })
-            .await?;
-        Ok(index as u64)
+            .await;
+        match answered {
+            Ok(height) => Ok(height),
+            Err(error) => catching_up.into_inner().ok_or_else(|| error.into()),
+        }
     }
 
     async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError> {

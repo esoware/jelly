@@ -34,6 +34,9 @@ const TARGET: &str = "jelly::monero::adapter";
 /// Nothing is reserved before broadcast, so dropping the oldest signature leaks nothing.
 const MAX_AWAITING_BROADCAST: usize = 8;
 
+/// A node further behind the scan than this is passed over for a ring.
+const MAX_RING_LAG_BLOCKS: u64 = 10;
+
 const FEE_TTL: Duration = Duration::from_secs(120);
 const DISTRIBUTION_TTL: Duration = Duration::from_secs(600);
 const LOOKAHEAD_STEP: u32 = 50;
@@ -190,8 +193,10 @@ impl MoneroAdapter {
     async fn distribution(&self, major: u32) -> Result<Arc<Distribution>, MoneroError> {
         let mut guard = self.distribution.lock().await;
         let now_millis = self.clock.elapsed_millis();
+        let oldest_height = self.state.lock().tip_height().saturating_sub(MAX_RING_LAG_BLOCKS);
         if let Some(cached) = guard.as_ref()
             && cached.is_fresh(now_millis, DISTRIBUTION_TTL)
+            && cached.value.height() >= oldest_height
         {
             let has_unlocked_since = self.state.lock().has_unlocked_since(
                 major,
@@ -202,7 +207,9 @@ impl MoneroAdapter {
                 return Ok(Arc::clone(&cached.value));
             }
         }
-        let height = self.node.tip_height().await?;
+        // A node refuses a height it hasn't reached, which passes the request on to one
+        // that has.
+        let height = self.node.tip_height().await?.max(oldest_height);
         let fetched = Arc::new(self.node.distribution(height).await?);
         *guard = Some(Cached { value: Arc::clone(&fetched), at_millis: now_millis });
         Ok(fetched)
@@ -575,6 +582,14 @@ mod tests {
             "expected the ready node to be offered a payment the busy one never read, but nothing \
              was submitted to it and the broadcast answered {sent:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_only_node_is_followed_even_while_it_is_still_syncing() {
+        let syncing = daemon(HEIGHT - 5, false, "BUSY").await;
+        let adapter = adapter(&[&syncing]).await;
+        let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        assert_eq!(progress.tip_height, Some(HEIGHT - 6));
     }
 
     #[tokio::test]
