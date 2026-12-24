@@ -407,12 +407,13 @@ fn bitcoin_and_bitcoin_cash_share_block_zero_and_part_at_the_checkpoint() {
     assert_eq!(BITCOIN_CASH.electrum_chain().genesis, BITCOIN.electrum_chain().genesis);
     let bitcoin = BITCOIN.electrum_chain().checkpoint.expect("a checkpoint");
     let bitcoin_cash = BITCOIN_CASH.electrum_chain().checkpoint.expect("a checkpoint");
-    assert_eq!(bitcoin.height, bitcoin_cash.height);
     assert_ne!(bitcoin.hash, bitcoin_cash.hash);
+    assert_eq!(bitcoin.height, 975_000);
     assert_eq!(
         bitcoin.hash.to_string(),
-        "0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5"
+        "00000000000000000001be5a79adba906d80e75f34b8fe8b42983ba127faefd0"
     );
+    assert_eq!(bitcoin_cash.height, 840_000);
     assert_eq!(
         bitcoin_cash.hash.to_string(),
         "000000000000000000b3cfd73dbd87c5e6cae26d89a5956ee78193733f61340e"
