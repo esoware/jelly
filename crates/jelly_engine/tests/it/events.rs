@@ -276,3 +276,32 @@ async fn a_full_sink_drops_and_counts() {
         "a bounded sink of one cannot hold sixty-four"
     );
 }
+
+/// Every adapter reports a balance for each address it was handed, so a pass in flight still
+/// reports one deleted meanwhile.
+#[tokio::test]
+async fn bug_deleting_an_address_discards_no_result_of_another_chain() {
+    let config = EngineConfig { retry_delay: Duration::from_millis(10), ..test_util::config() };
+    let harness = harness_with(config).await;
+    harness.seed_wallet("deleting").await;
+    let deleted = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let kept = harness.engine.add_address(ChainId::Ethereum, None, None).await.unwrap();
+    harness.engine.delete_address(deleted.id).await.unwrap();
+
+    let sink = test_util::event_sink(&harness.engine);
+    let balance = Amount::from_base_units(7);
+    for update in [
+        BalanceUpdate { address_id: deleted.id, asset: asset(), balance },
+        BalanceUpdate { address_id: kept.id, asset: AssetId::Native(ChainId::Ethereum), balance },
+    ] {
+        sink.emit(WalletEvent::BalanceChanged(update)).await;
+    }
+    test_util::settled(&harness.engine).await;
+
+    let balances = harness.engine.list_balances().await.unwrap();
+    assert_eq!(
+        balances.iter().map(|row| (row.address_id, row.amount)).collect::<Vec<_>>(),
+        vec![(kept.id, balance)],
+        "a late balance of the deleted {CHAIN} address must not take the Ethereum one down with it"
+    );
+}

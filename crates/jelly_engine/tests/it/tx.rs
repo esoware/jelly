@@ -9,6 +9,7 @@ use jelly_core::{
     TxWarningKind, WalletEvent, test_util::TxRequestBuilder,
 };
 use jelly_engine::{PreviewDigest, TxQuery, test_util};
+use tokio::time::{pause, timeout};
 
 use crate::common::{
     Harness, OTHER_PASSWORD, PASSWORD, detected_so_far, harness, next_announced, run_pass, secret,
@@ -617,5 +618,94 @@ async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
         rows.iter().flat_map(|row| row.sender_ids.clone()).collect::<Vec<_>>(),
         vec![from],
         "the replacement belongs to the address that paid for the original"
+    );
+}
+
+/// `ChainAdapter::broadcast` answers an ambiguous failure with `Unresolved`, so any other
+/// error says the transaction can never land.
+#[tokio::test]
+async fn bug_a_payment_that_reached_no_node_releases_its_reservation() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.lose_every_endpoint();
+    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
+
+    let refused =
+        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
+    assert!(
+        matches!(refused, Err(CoreError::Chain(ChainError::EndpointsDown { .. }))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        state.discards(),
+        1,
+        "nothing was sent, so the coins must be free for the next try, but the adapter still \
+         holds them"
+    );
+}
+
+/// A node can take a payment and never answer. `TxRecord::timestamp` is the block's time once it's
+/// mined.
+#[tokio::test]
+async fn bug_a_late_sent_record_keeps_the_fee_and_time_the_chain_reported() {
+    const ETHEREUM: ChainId = ChainId::Ethereum;
+    const MINED_AT_UNIX_SECS: i64 = 1_800_000_000;
+    let (harness, from) = ready_on(ETHEREUM).await;
+    let state = harness.builder.state(ETHEREUM);
+    state.leave_unresolved();
+    let paid = Amount::from_base_units(700);
+    let mined = TxRecord::builder(
+        AssetId::Native(ETHEREUM),
+        from,
+        TxId::new(ETHEREUM, "signed-0"),
+        TxDirection::Outgoing,
+        Amount::from_base_units(10_000),
+    )
+    .fee(paid)
+    .counterparty(EVM_RECIPIENT)
+    .confirmed_at(100, Some(MINED_AT_UNIX_SECS), 100)
+    .build();
+    state.record_during_broadcast(harness.engine.clone(), mined);
+
+    let send = TxRequestBuilder::new(
+        from,
+        EVM_RECIPIENT,
+        AssetId::Native(ETHEREUM),
+        Amount::from_base_units(10_000),
+    )
+    .build();
+    let prepared = harness.engine.prepare_tx(send).await.unwrap();
+    harness
+        .engine
+        .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
+        .await
+        .unwrap_err();
+
+    let rows = harness.engine.list_txs(TxQuery::default()).await.unwrap().rows;
+    let row = rows.first().expect("the payment is listed");
+    assert_eq!(
+        (row.height, row.fee, row.timestamp_unix_secs),
+        (Some(100), Some(paid), Some(MINED_AT_UNIX_SECS)),
+        "a mined row shows what the chain charged and the block's time, not the review's estimate \
+         and the time of the send"
+    );
+}
+
+/// One pool walk can take 45 seconds, and one quote can take several.
+#[tokio::test]
+async fn bug_locking_does_not_wait_for_a_fee_quote_in_flight() {
+    let (harness, from) = ready().await;
+    let state = harness.builder.state(CHAIN);
+    state.should_hang_reads.store(true, Ordering::SeqCst);
+    let engine = harness.engine.clone();
+    let _quoting = tokio::spawn(async move { engine.quote_fees(request(from)).await });
+    state.read_started.notified().await;
+
+    pause();
+    let locked = timeout(Duration::from_secs(5), harness.engine.lock_wallet()).await;
+    assert!(
+        locked.is_ok(),
+        "a quote reserves nothing, so the wallet must lock at once, but it is still {:?}",
+        harness.engine.lock_state_now()
     );
 }

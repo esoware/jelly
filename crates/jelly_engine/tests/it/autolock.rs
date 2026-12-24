@@ -1,7 +1,14 @@
+use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{Amount, AssetId, BalanceUpdate, ChainId, CoreError, WalletEvent};
-use jelly_engine::{LockReason, LockState, TxQuery, test_util};
+use jelly_core::{
+    Amount, AssetId, BalanceUpdate, ChainId, CoreError, PhraseLength, WalletColor, WalletEvent,
+    duration_millis, test_util::FakeClock,
+};
+use jelly_engine::{
+    EngineDeps, LockReason, LockState, PassphraseInput, TxQuery, WalletEngine, test_util,
+};
+use jelly_vault::test_util::MemoryKeyStore;
 
 use crate::common::{PASSWORD, harness, record, secret};
 
@@ -146,4 +153,39 @@ async fn the_lock_state_channel_reports_every_transition() {
     test_util::poll_auto_lock(&harness.engine).await;
     states.changed().await.unwrap();
     assert_eq!(states.borrow_and_update().clone(), IDLE);
+}
+
+/// `std::time::Instant` stands still while macOS (`CLOCK_UPTIME_RAW`) or Linux
+/// (`CLOCK_MONOTONIC`) is suspended, so only the wall clock sees the night.
+#[tokio::test]
+async fn bug_a_night_of_suspend_counts_toward_the_auto_lock() {
+    let scratch = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FakeClock::default());
+    let deps = EngineDeps {
+        data_dir: scratch.path().to_path_buf(),
+        clock: Arc::<FakeClock>::clone(&clock),
+        keystore: Arc::new(MemoryKeyStore::new()),
+        builder: Arc::new(test_util::NullAdapterBuilder),
+        table: jelly_chains::chains(),
+    };
+    let engine = WalletEngine::start(test_util::config(), deps).await.unwrap().engine;
+    engine
+        .create_seed_wallet(
+            "asleep",
+            WalletColor::default(),
+            secret(PASSWORD),
+            PhraseLength::Twelve,
+            PassphraseInput::None,
+        )
+        .await
+        .unwrap();
+    engine.set_auto_lock_minutes(15).await.unwrap();
+
+    let night_millis = duration_millis(Duration::from_hours(8));
+    clock.set_unix_millis(FakeClock::DEFAULT_UNIX_MILLIS + night_millis);
+    let touched = engine.touch_session().await;
+    assert!(
+        matches!(touched, Err(CoreError::Locked)),
+        "eight idle hours are past a 15 minute auto-lock, so the wallet must be locked: {touched:?}"
+    );
 }
