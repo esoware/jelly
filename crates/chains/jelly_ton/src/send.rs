@@ -104,6 +104,12 @@ pub(crate) async fn resolve(
     if destination.address == source.address {
         return Err(TonError::Invalid("Choose a different recipient address."));
     }
+    // USDT's wallet and TEP-74's reference wallet throw for an owner on another workchain.
+    if jetton.is_some() && destination.address.workchain != 0 {
+        return Err(TonError::Invalid(
+            "A masterchain address cannot receive tokens. Choose another recipient.",
+        ));
+    }
     let tip = client.tip().await?;
     let account = client.account(&source.address, tip).await?;
     let now_unix_secs = clock.now_secs()?;

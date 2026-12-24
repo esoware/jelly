@@ -1,5 +1,7 @@
 use tonlib_core::cell::{ArcCell, Cell, CellBuilder};
-use tonlib_core::message::{CommonMsgInfo, InternalMessage, TonMessage as _, TransferMessage};
+use tonlib_core::tlb_types::block::coins::{CurrencyCollection, Grams};
+use tonlib_core::tlb_types::block::message::{CommonMsgInfo, IntMsgInfo, Message};
+use tonlib_core::tlb_types::block::msg_address::MsgAddress;
 use tonlib_core::tlb_types::primitives::either::{EitherRef, EitherRefLayout};
 use tonlib_core::tlb_types::tep::jetton::JettonTransferMessage;
 use tonlib_core::tlb_types::tlb::TLB as _;
@@ -76,8 +78,8 @@ fn internal_message(payment: &Payment) -> Result<(ArcCell, u8), TonError> {
             let body = JettonTransferMessage {
                 query_id,
                 amount: amount.base_units().into(),
-                destination: to.to_msg_address(),
-                response_destination: from.to_msg_address(),
+                destination: account(&to),
+                response_destination: account(&from),
                 custom_payload: None,
                 forward_ton_amount: FORWARD_NANOGRAM.into(),
                 forward_payload: EitherRef {
@@ -92,23 +94,29 @@ fn internal_message(payment: &Payment) -> Result<(ArcCell, u8), TonError> {
             (wallet, true, attached_nanogram, mode, body)
         }
     };
-    let message = TransferMessage::new(
-        CommonMsgInfo::InternalMessage(InternalMessage {
+    let message = Message {
+        info: CommonMsgInfo::Int(IntMsgInfo {
             ihr_disabled: true,
             bounce: is_bounceable,
             bounced: false,
-            src: TonAddress::NULL,
-            dest: target,
-            value: value.into(),
-            ihr_fee: 0u32.into(),
-            fwd_fee: 0u32.into(),
+            src: MsgAddress::NONE,
+            dest: account(&target),
+            value: CurrencyCollection::new(value.into()),
+            ihr_fee: Grams::new(0u32.into()),
+            fwd_fee: Grams::new(0u32.into()),
             created_lt: 0,
             created_at: 0,
         }),
-        body.to_arc(),
-    )
-    .build()?;
+        init: None,
+        body: EitherRef { value: body.to_arc(), layout: EitherRefLayout::ToRef },
+    }
+    .to_cell()?;
     Ok((message.to_arc(), mode))
+}
+
+/// `to_msg_address` writes the zero account, which users burn to, as no address at all.
+fn account(address: &TonAddress) -> MsgAddress {
+    MsgAddress::Int(address.to_msg_address_int())
 }
 
 fn comment_body(comment: Option<&str>) -> Result<Cell, TonError> {
