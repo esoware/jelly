@@ -91,7 +91,9 @@ pub(crate) async fn build(
     if plan.candidates.is_empty() {
         return Err(MoneroError::InsufficientFunds {
             asset: ASSET,
-            needed: Amount::from(plan.target_piconero.unwrap_or_default()),
+            needed: plan
+                .target_piconero
+                .map_or_else(|| fee::estimate_fee(plan.rate, 1), Amount::from),
             available: plan.balance.spendable(),
         });
     }

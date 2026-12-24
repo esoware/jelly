@@ -235,7 +235,10 @@ impl MoneroAdapter {
         let from = self.account.address(major, minor);
         let now = timelock_now_secs(self.clock.as_ref());
         let guard = self.state.lock();
-        let spendable_outputs = guard.spendable_outputs(major, ring_height, now);
+        let mut spendable_outputs = guard.spendable_outputs(major, ring_height, now);
+        if parsed.target_piconero.is_none() {
+            spendable_outputs.retain(|owned| fee::is_worth_spending(owned.amount(), rate));
+        }
         let is_truncated = spendable_outputs.len() > self.config.inputs();
         let candidates = spendable_outputs
             .into_iter()
