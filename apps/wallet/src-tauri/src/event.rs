@@ -42,7 +42,7 @@ pub(crate) struct LoadingChainsChanged;
 pub(crate) struct LockChanged(LockState);
 
 #[derive(Debug, Clone, Serialize, Type, Event)]
-pub(crate) struct StartupChanged(StartupStatus);
+pub(crate) struct StartupChanged(pub(crate) StartupStatus);
 
 /// Sent again when the currency changes.
 #[derive(Debug, Clone, Serialize, Type, Event)]
@@ -52,7 +52,7 @@ pub(crate) struct PricesChanged(PriceSnapshot);
 pub(crate) struct PriceHistoryChanged(PriceHistory);
 
 /// The page lacks `core:event:allow-emit`, so it can't forge these.
-fn emit<E>(handle: &AppHandle, event: &E)
+pub(crate) fn emit<E>(handle: &AppHandle, event: &E)
 where
     E: Event + Serialize + Clone,
 {
