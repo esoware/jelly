@@ -78,12 +78,22 @@ pub(crate) async fn resolve(
     let tip = client.signing_tip(clock).await?;
     let target_height = tip.height.checked_add(1).ok_or(ZcashError::Protocol)?;
     let mut coins = Vec::new();
+    let mut unconfirmed_zat = 0;
     for source in &sources {
-        coins.extend(client.coins(&source.address).await?);
+        let held = client.coins(&source.address, states).await?;
+        coins.extend(held.spendable);
+        unconfirmed_zat = add(unconfirmed_zat, held.unconfirmed_zat)?;
     }
     coins.retain(|coin| !states.is_reserved(&coin.txid, coin.index));
     let selection =
-        select(&coins, request.amount, target_height, &to, &change.address, chosen_zat)?;
+        match select(&coins, request.amount, target_height, &to, &change.address, chosen_zat) {
+            Err(ZcashError::Funds { needed_zat, available_zat })
+                if unconfirmed_zat > 0 && available_zat + unconfirmed_zat >= needed_zat =>
+            {
+                return Err(ZcashError::Unconfirmed { amount_zat: unconfirmed_zat });
+            }
+            selected => selected?,
+        };
     let normal_fee_zat = match chosen_zat {
         None => Some(selection.fee_zat),
         Some(_) => select(&coins, request.amount, target_height, &to, &change.address, None)

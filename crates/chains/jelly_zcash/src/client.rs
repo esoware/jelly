@@ -20,6 +20,7 @@ use crate::node::ZcashNode;
 use crate::payload::{Utxo, hash_bytes, txid_text};
 use crate::route::Route;
 use crate::sign;
+use crate::state::States;
 use crate::zat::{add, zatoshis};
 
 const MAX_INDEXER_LAG_BLOCKS: u32 = 10;
@@ -124,6 +125,14 @@ struct Unspent {
     txid: String,
     vout: u32,
     value: String,
+    confirmations: Option<u32>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Coins {
+    pub(crate) spendable: Vec<Utxo>,
+    /// Paid by someone else and still in the mempool, where the payment can expire.
+    pub(crate) unconfirmed_zat: u64,
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, ZcashError> {
@@ -325,10 +334,17 @@ impl ZcashClient {
         decoded.extend(txs.into_iter().map(|(txid, tx)| (txid.to_owned(), Funding::of(tx))));
     }
 
-    pub(crate) async fn coins(&self, address: &str) -> Result<Vec<Utxo>, ZcashError> {
+    pub(crate) async fn coins(&self, address: &str, states: &States) -> Result<Coins, ZcashError> {
         let rows: Vec<Unspent> = decode(self.node.get(Route::Unspent(address)).await?)?;
         if rows.len() > MAX_UNSPENT_ROWS {
             return Err(ZcashError::Protocol);
+        }
+        let (unconfirmed, rows): (Vec<Unspent>, Vec<Unspent>) = rows
+            .into_iter()
+            .partition(|row| row.confirmations == Some(0) && !states.is_own_send(&row.txid));
+        let mut unconfirmed_zat = 0;
+        for row in unconfirmed {
+            unconfirmed_zat = add(unconfirmed_zat, decimal_zat(&row.value)?)?;
         }
         let owned_script = script(address);
         // A page holds fifty transactions and a read takes two seconds, so past a few coins the
@@ -345,7 +361,7 @@ impl ZcashClient {
             }
         }
         let mut points = BTreeSet::new();
-        let mut coins = Vec::with_capacity(rows.len());
+        let mut spendable = Vec::with_capacity(rows.len());
         for row in rows {
             if !points.insert((row.txid.clone(), row.vout)) {
                 return Err(ZcashError::Protocol);
@@ -370,7 +386,7 @@ impl ZcashClient {
             // every payment built here has one. A pay-to-pubkey output needs an unlocking
             // script this adapter never signs.
             if is_key_hash && !funding.is_coinbase && value_zat > 0 {
-                coins.push(Utxo {
+                spendable.push(Utxo {
                     txid: row.txid,
                     index: row.vout,
                     value_zat,
@@ -378,7 +394,7 @@ impl ZcashClient {
                 });
             }
         }
-        Ok(coins)
+        Ok(Coins { spendable, unconfirmed_zat })
     }
 
     pub(crate) async fn history_page(

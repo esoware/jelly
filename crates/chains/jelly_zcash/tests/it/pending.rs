@@ -411,3 +411,36 @@ async fn bug_a_broadcast_stopped_by_a_failed_write_releases_its_coins() {
          {error:?}, but building it again failed with {rebuilt:?}"
     );
 }
+
+#[tokio::test]
+async fn a_payment_an_endpoint_may_have_read_stays_unresolved_however_a_later_attempt_fails() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    let assert_unresolved = async |attempt: &str| {
+        let error = adapter.broadcast(&signed).await.unwrap_err();
+        assert!(matches!(error, ChainError::Unresolved(_)), "{attempt}: {error:?}");
+    };
+    node.state.lock().has_submission_error = true;
+    assert_unresolved("no clear answer").await;
+    node.state.lock().is_rate_limited = true;
+    assert_unresolved("turned away unread").await;
+    assert_held(&adapter.build_tx(&request()).await.unwrap_err());
+    node.state.lock().block_age_secs = 3_601;
+    assert_unresolved("refused before submission").await;
+    adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+    {
+        let mut state = node.state.lock();
+        state.block_age_secs = 0;
+        let tx = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+        let txid = signed.txid.value().to_owned();
+        state.height += 20;
+        let mined = document(&tx, Some(state.height - 19));
+        state.transactions.insert(txid.clone(), mined);
+        state.history.insert(0, txid);
+    }
+    assert_held(&adapter.build_tx(&request()).await.unwrap_err());
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    assert_unresolved("already mined and settled").await;
+}
