@@ -319,7 +319,7 @@ mod tests {
     use crate::fee::{fee_for, rate_that_pays, replacement_floor};
     use crate::fixtures::{
         FLOOR_QUOTE, ONE_PER_VB, Scene, TEN_PER_VB, bitcoin_scene, confirmed, sent_original,
-        unconfirmed,
+        sent_original_from, unconfirmed,
     };
     use crate::preview::preview;
     use crate::script::UtxoScript;
@@ -636,5 +636,19 @@ mod tests {
             build_replacement(&capped, &story.original, &story.request(TEN_PER_VB, &[])),
             Err(UtxoError::FeeCeiling { .. })
         ));
+    }
+
+    #[test]
+    fn bug_a_send_max_that_filled_a_whole_transaction_can_still_be_sped_up() {
+        let scene = bitcoin_scene();
+        let coins = scene.many_coins(1_600, |_| 10_000);
+        let (original, funding) = sent_original_from(&scene, None, ONE_PER_VB, &coins);
+        let story = Story { scene, original, funding };
+
+        let left_out = &coins[story.original.inputs().len()..];
+        assert!(!left_out.is_empty(), "one transaction can't spend every coin");
+        let request = story.request(TEN_PER_VB, left_out);
+        build_replacement(&story.scene.params, &story.original, &request)
+            .expect("the payment can shrink by the added fee when no more coins fit");
     }
 }

@@ -338,8 +338,73 @@ impl PendingTracker for UtxoAdapter {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
+    use jelly_core::{
+        Transport,
+        test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder},
+    };
+    use jelly_electrum::test_util::ENDPOINT_URL;
+    use jelly_net::{Endpoint, NetRuntime, PacerPolicy};
+
     use super::*;
+    use crate::fixtures::{RECEIVED_SAT, Received, received};
+    use crate::test_util::{
+        BITCOIN, BLOCK_UNIX_SECONDS, FakeChain, MINED_AT, TIP, tx_spending, units,
+    };
+    use crate::utxo::Origin;
 
     const fn assert_send_sync<T: Send + Sync>() {}
     const _: () = assert_send_sync::<UtxoAdapter>();
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn bug_a_pass_never_frees_a_spent_coin_while_a_build_still_reads_it_as_unspent() {
+        let Received { ours, theirs, funding, payment } = received();
+        let send = tx_spending(&payment, 0, &[(theirs.script_pubkey(), 100_000)]);
+        let (txid, spent) = (send.compute_txid(), send.input[0].previous_output);
+        let chain = FakeChain::new();
+        chain.server.serves_bitcoin();
+        chain.tip(TIP, BLOCK_UNIX_SECONDS);
+        chain.header(BLOCK_UNIX_SECONDS);
+        chain.history(&[(payment.compute_txid(), i32::try_from(MINED_AT).unwrap()), (txid, 0)]);
+        chain.unspent(&[]);
+        chain.transactions(&[funding, payment, send]);
+
+        let params = UtxoParams { checkpoint: None, ..BITCOIN };
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
+        let runtime = NetRuntime::with_pacing(Arc::clone(&clock), PacerPolicy::UNTHROTTLED);
+        let connector = Arc::new(chain.server.connector(params.electrum_chain()));
+        let endpoint = Endpoint::parse(params.chain, Transport::ElectrumSsl, ENDPOINT_URL).unwrap();
+        let pool = runtime.pool(params.chain, Transport::ElectrumSsl, connector, vec![endpoint]);
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let adapter = UtxoAdapter::new(&params, Arc::new(pool), cursors, clock, None).unwrap();
+        let watched = WatchedAddressBuilder::new(7, params.chain, ours.address()).build();
+        adapter.set_watch_set(&[watched]).await.unwrap();
+        let script = ours.script().clone();
+        let coin = Utxo::new(spent, units(RECEIVED_SAT), script, Some(MINED_AT), Origin::Ordinary);
+        adapter.state.write().record(7, vec![coin], &[], Arc::default());
+        adapter.claims.claim(txid, &[spent]).unwrap();
+
+        let adapter = Arc::new(adapter);
+        let passing = Arc::clone(&adapter);
+        let (pass, offered) = {
+            let reading = adapter.state.read();
+            let pass = tokio::spawn(async move {
+                let deadline = passing.clock.deadline_in(Duration::from_secs(60));
+                passing.sync(deadline, &FakeEventSink::new()).await
+            });
+            // A waiting writer turns new readers away, so this ends once the pass has coins to
+            // publish.
+            while !pass.is_finished() && adapter.state.try_read().is_some() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            (pass, reading.spendable(7, &adapter.claims).unwrap())
+        };
+        pass.await.unwrap().unwrap();
+        assert!(
+            offered.is_empty(),
+            "the send in the mempool should hold its coin until the pass publishes the new coins, \
+             but a build was offered {offered:?}"
+        );
+    }
 }

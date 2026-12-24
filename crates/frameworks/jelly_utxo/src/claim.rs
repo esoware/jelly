@@ -240,4 +240,21 @@ mod tests {
         claims.retain_live(added);
         assert!(claims.is_empty(), "a pass that sees its coin spent releases it as before");
     }
+
+    #[test]
+    fn bug_a_replacement_discarded_before_a_later_one_never_gets_its_coins_back() {
+        let added = OutPoint { txid: fixture_txid(1), vout: 0 };
+        let (first, second) = (fixture_txid(10), fixture_txid(11));
+        let claims = OutpointClaims::default();
+        claims.take_over(first, &[added], &[]);
+        claims.take_over(second, &[added], &[]);
+
+        claims.release(first);
+        claims.release(second);
+        assert_eq!(
+            claims.owner(added),
+            None,
+            "both replacements are discarded, so nothing should hold the coin they added"
+        );
+    }
 }
