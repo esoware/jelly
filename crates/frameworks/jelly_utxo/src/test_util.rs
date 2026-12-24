@@ -399,6 +399,7 @@ pub const BITCOIN: UtxoParams = UtxoParams {
     has_cash_tokens: false,
     has_slp_tokens: false,
     confirmation_watch_depth: 6,
+    block_interval_seconds: 600,
     coinbase_maturity: 100,
     pegout_maturity: 0,
     address_notes: &[],
@@ -451,6 +452,7 @@ pub const LITECOIN: UtxoParams = UtxoParams {
     has_cash_tokens: false,
     has_slp_tokens: false,
     confirmation_watch_depth: 6,
+    block_interval_seconds: 150,
     coinbase_maturity: 100,
     pegout_maturity: 6,
     address_notes: &[AddressNote {
@@ -511,6 +513,7 @@ pub const BITCOIN_CASH: UtxoParams = UtxoParams {
     has_cash_tokens: true,
     has_slp_tokens: true,
     confirmation_watch_depth: 6,
+    block_interval_seconds: 60,
     coinbase_maturity: 100,
     pegout_maturity: 0,
     address_notes: &[
@@ -562,6 +565,7 @@ pub const DOGECOIN: UtxoParams = UtxoParams {
     has_cash_tokens: false,
     has_slp_tokens: false,
     confirmation_watch_depth: 6,
+    block_interval_seconds: 60,
     coinbase_maturity: 240,
     pegout_maturity: 0,
     address_notes: &[],

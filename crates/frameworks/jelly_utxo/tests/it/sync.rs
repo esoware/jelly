@@ -12,7 +12,7 @@ use bitcoin::{CompactTarget, OutPoint, Transaction, TxMerkleNode};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, Deadline, EventSink, FeeSelection, ScriptKind, TxDetection, TxDirection,
-    TxId, TxOutcome, TxRecord, TxWarningKind, WalletEvent, confirmations,
+    TxId, TxOutcome, TxRecord, TxWarningKind, UnsignedTx, WalletEvent, confirmations,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_electrum::{
@@ -30,7 +30,7 @@ use serde_json::Value;
 
 use crate::common::{
     BITCOIN, CHAINS, Harness, LITECOIN, Ledger, MINED_LATER, ScriptLedger, Setup, Wallet,
-    checkpoint_header, genesis_header, kind_of, payload, quoted, synced, watched,
+    checkpoint_header, drain, genesis_header, kind_of, payload, quoted, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 190_000;
@@ -1067,5 +1067,186 @@ async fn bug_what_a_slow_server_answered_in_time_is_kept_for_the_next_pass() {
         "the server answers two batches of twenty before a pass gives up on it, so two passes are \
          enough for 42 transactions, but after five the history is still unread: {:?}",
         outcomes.last()
+    );
+}
+
+#[tokio::test]
+async fn an_address_the_server_refuses_keeps_what_the_last_pass_read() {
+    let busy_txs = r#"null,"error":{"code":1,"message":"history too large"}"#;
+    for refusing in [Method::GetHistory, Method::ListUnspent] {
+        let harness = Harness::new(Setup::on(&BITCOIN));
+        let [busy, ours, theirs] = [3, 1, 2].map(|seed| harness.key(kind_of(&BITCOIN), seed));
+        let funding = tx_paying(&vec![(theirs.script_pubkey(), 10_000); 3]);
+        let pay = |vout, key: &TestKey| {
+            tx_spending(&funding, vout, &[(key.script_pubkey(), 9_000 - u64::from(vout))])
+        };
+        let (first, second, third) = (pay(0, &busy), pay(1, &busy), pay(2, &ours));
+        let ledger = ScriptLedger::new()
+            .known(&funding)
+            .confirmed(&first, MINED_AT, &[&busy])
+            .unspent(&first, 0, MINED_AT);
+        let keys = [&busy, &ours];
+        ledger.serve(&harness, &keys);
+        let addresses =
+            [watched(&BITCOIN, 7, busy.address()), watched(&BITCOIN, 8, ours.address())];
+        harness.watch(&addresses).await.unwrap();
+        harness.sync().await.unwrap();
+        harness.drain();
+
+        let moved = ledger
+            .confirmed(&second, MINED_LATER, &[&busy])
+            .unspent(&second, 0, MINED_LATER)
+            .confirmed(&third, MINED_LATER, &[&ours])
+            .unspent(&third, 0, MINED_LATER);
+        moved.serve(&harness, &keys);
+        let txid = third.compute_txid();
+        let answer = if refusing == Method::GetHistory {
+            format!(r#"[{{"tx_hash":"{txid}","height":{MINED_LATER}}}]"#)
+        } else {
+            format!(r#"[{{"tx_hash":"{txid}","tx_pos":0,"value":8998,"height":{MINED_LATER}}}]"#)
+        };
+        harness.chain.server.always(
+            refusing,
+            Answer::Keyed(BTreeMap::from([
+                (script_hash(&busy.script_pubkey()), busy_txs.to_owned()),
+                (script_hash(&ours.script_pubkey()), answer),
+            ])),
+        );
+        let progress = harness.sync().await.unwrap();
+        assert!(!progress.is_history_complete, "{refusing}: address 7 has more to read");
+        let bitcoin = AssetId::Native(BITCOIN.chain);
+        let reported = balances(&harness.drain());
+        assert_eq!(
+            reported,
+            [(7, bitcoin, units(9_000)), (8, bitcoin, units(8_998))],
+            "{refusing}"
+        );
+
+        moved.serve(&harness, &keys);
+        assert!(harness.sync().await.unwrap().is_history_complete);
+        let reported = balances(&harness.drain());
+        assert_eq!(reported, [(7, bitcoin, units(17_999)), (8, bitcoin, units(8_998))]);
+    }
+}
+
+/// A fork's server can put the wallet's history at a height this chain is hours from.
+#[tokio::test]
+async fn a_height_no_block_has_yet_never_turns_a_current_server_away() {
+    let ahead = TIP + 20;
+    for (is_current, unix_seconds) in [
+        (true, u64::from(BLOCK_UNIX_SECONDS) + 600),
+        (false, u64::from(BLOCK_UNIX_SECONDS) + 7_200),
+    ] {
+        let harness = Harness::new(Setup::on(&BITCOIN));
+        harness.clock.set_unix_millis(unix_seconds * 1_000);
+        let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
+        Ledger::new().known(&wallet.funding).confirmed(&wallet.payment, ahead).serve(&harness);
+        harness.chain.tip(ahead, BLOCK_UNIX_SECONDS);
+        harness.watch(&[wallet.address()]).await.unwrap();
+        harness.sync().await.unwrap();
+        harness.drain();
+
+        wallet.ledger().serve(&harness);
+        let outcome = harness.sync().await;
+        assert_eq!(outcome.is_ok(), is_current, "{outcome:?}");
+        if is_current {
+            let heights: Vec<Option<u64>> =
+                harness.records().into_iter().map(|record| record.height).collect();
+            assert_eq!(heights, [Some(u64::from(MINED_AT))]);
+        }
+    }
+}
+
+fn is_named(unsigned: &UnsignedTx, txid: &str) -> bool {
+    unsigned
+        .preview
+        .warnings
+        .iter()
+        .any(|warning| warning.kind == TxWarningKind::Replacement && warning.message.contains(txid))
+}
+
+#[tokio::test]
+async fn a_coin_a_pending_send_spends_pays_only_what_no_other_coin_can() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT, 60_000]);
+    let send = tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 180_000)]);
+    let contested = send.input[0].previous_output;
+    Ledger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT)
+        .unspent(&wallet.payment, 1, 60_000, MINED_AT)
+        .mempool(&send)
+        .serve(&harness);
+    harness.watch(&[wallet.address()]).await.unwrap();
+    harness.sync().await.unwrap();
+
+    let restarted = Harness::over(Setup::on(&BITCOIN), Arc::clone(&harness.cursors));
+    wallet.ledger().serve(&restarted);
+    restarted.watch(&[wallet.address()]).await.unwrap();
+    restarted.sync().await.unwrap();
+    let txid = send.compute_txid().to_string();
+    for (amount, should_take_it) in [(50_000, false), (150_000, true)] {
+        let request = restarted.request(wallet.theirs.address(), amount, "2");
+        let unsigned = restarted.adapter.build_tx(&request).await.unwrap();
+        let has_taken_it =
+            payload(&unsigned).tx.input.iter().any(|txin| txin.previous_output == contested);
+        assert_eq!(has_taken_it, should_take_it, "{amount}");
+        assert_eq!(is_named(&unsigned, &txid), should_take_it, "{:?}", unsigned.preview.warnings);
+        restarted.adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
+    }
+    let everything =
+        drain(&BITCOIN, wallet.theirs.address(), FeeSelection::Rate { rate: "2".to_owned() });
+    let unsigned = restarted.adapter.build_tx(&everything).await.unwrap();
+    assert_eq!(payload(&unsigned).tx.input.len(), 1, "the maximum leaves it to the pending send");
+    assert!(
+        unsigned.preview.warnings.iter().any(|warning| warning.message.contains("0.0019 BTC")),
+        "{:?}",
+        unsigned.preview.warnings
+    );
+}
+
+#[tokio::test]
+async fn a_send_a_reorg_dropped_keeps_its_coin_from_being_spent_unsaid() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+    let send = tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), 180_000)]);
+    Ledger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT)
+        .confirmed(&send, TIP)
+        .serve(&harness);
+    harness.sync().await.unwrap();
+    wallet.ledger().serve(&harness);
+    harness.sync().await.unwrap();
+
+    let request = harness.request(wallet.theirs.address(), 50_000, "2");
+    let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+    assert!(
+        is_named(&unsigned, &send.compute_txid().to_string()),
+        "a block could still take the send, but the preview says only {:?}",
+        unsigned.preview.warnings
+    );
+}
+
+#[tokio::test]
+async fn a_speed_up_names_the_other_transaction_that_spends_the_same_coin() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+    let [dearer, cheaper] = [170_000, 180_000]
+        .map(|value| tx_spending(&wallet.payment, 0, &[(wallet.theirs.script_pubkey(), value)]));
+    for tx in [&dearer, &cheaper] {
+        Ledger::new()
+            .known(&wallet.funding)
+            .confirmed(&wallet.payment, MINED_AT)
+            .mempool(tx)
+            .serve(&harness);
+        harness.sync().await.unwrap();
+    }
+    let bump = harness.adapter.fee_bump().unwrap();
+    let txid = TxId::new(BITCOIN.chain, cheaper.compute_txid().to_string());
+    let fee = FeeSelection::Rate { rate: "400".to_owned() };
+    let unsigned = bump.build_bump(&txid, &fee).await.unwrap();
+    assert!(
+        is_named(&unsigned, &dearer.compute_txid().to_string()),
+        "{:?}",
+        unsigned.preview.warnings
     );
 }

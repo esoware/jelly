@@ -3,8 +3,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid, block};
-use jelly_core::{Amount, AssetId, ChainSyncProgress, EventSink, TxOutcome, TxRecord, WalletEvent};
-use jelly_electrum::{ElectrumClient, HistoryDigest, HistoryEntry, ServedTx, Unspent};
+use jelly_core::{
+    Amount, AssetId, ChainSyncProgress, EventSink, TxOutcome, TxRecord, WalletEvent, confirmations,
+};
+use jelly_electrum::{
+    ElectrumClient, ElectrumError, HistoryDigest, HistoryEntry, ServedTx, Unspent,
+};
 
 use crate::cursor::{CursorPending, CursorUtxo, SyncCursor};
 use crate::error::UtxoError;
@@ -12,8 +16,9 @@ use crate::params::UtxoParams;
 use crate::prevout::PrevoutMap;
 use crate::record::{Confirmed, Viewpoint, tx_record};
 use crate::script::SpendableScript;
+use crate::unsettled::Unsettled;
 use crate::unspent::{Funding, RefusedUnspent, verified_unspents};
-use crate::utxo::Utxo;
+use crate::utxo::{Utxo, sum, value_of};
 
 #[derive(Debug, Clone)]
 pub(crate) struct WatchedScript<'a> {
@@ -42,7 +47,13 @@ pub(crate) struct PendingTx {
 
 impl From<&PendingTx> for CursorPending {
     fn from(tx: &PendingTx) -> Self {
-        Self { txid: tx.txid, direction: tx.record.direction, spends: tx.spends.clone() }
+        Self {
+            txid: tx.txid,
+            direction: tx.record.direction,
+            spends: tx.spends.clone(),
+            fee: tx.fee,
+            height: None,
+        }
     }
 }
 
@@ -97,9 +108,13 @@ fn step<'a>(entry: &'a WatchedScript<'_>, item: &HistoryEntry) -> Step<'a> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct AddressPass {
+    /// Its place in the watch.
+    pub(crate) index: usize,
     pub(crate) address_id: i64,
     pub(crate) coins: Vec<Utxo>,
     pub(crate) records: Vec<TxRecord>,
+    /// Mined at the last read and in no block now.
+    pub(crate) dropped: Vec<Txid>,
     pub(crate) cursor: SyncCursor,
     pub(crate) is_unchanged: bool,
     pub(crate) refused: Vec<RefusedUnspent>,
@@ -109,13 +124,17 @@ pub(crate) struct AddressPass {
 #[derive(Debug, Clone)]
 pub(crate) struct PassOutcome {
     pub(crate) tip_height: u32,
+    /// Leaves out an address the server refused that no pass has read.
     pub(crate) addresses: Vec<AddressPass>,
+    /// Nothing the server listed is left to decode.
+    pub(crate) is_caught_up: bool,
+    has_refused: bool,
 }
 
 impl PassOutcome {
     /// The engine publishes this. Adapters emit only intermediate progress.
     pub(crate) fn progress(&self, params: &UtxoParams) -> ChainSyncProgress {
-        let is_complete = self.addresses.iter().all(|address| !address.cursor.is_partial());
+        let is_complete = self.is_caught_up && !self.has_refused;
         ChainSyncProgress::at_tip(params.chain, u64::from(self.tip_height), is_complete)
     }
 
@@ -131,6 +150,8 @@ pub(crate) struct Snapshot {
     pub(crate) histories: Vec<Vec<HistoryEntry>>,
     /// Keyed by watch index. An address changed exactly when it has an entry here.
     unspents: BTreeMap<usize, Vec<Unspent>>,
+    /// Addresses the server won't answer for, whose histories are what their cursors read.
+    pub(crate) refused: BTreeSet<usize>,
     /// For each address, its transactions and the wallet's other addresses in them.
     shared: Vec<BTreeSet<(Txid, i64)>>,
 }
@@ -143,13 +164,29 @@ impl Snapshot {
         let tip_height = client.tip_height().await?;
         let scripts: Vec<ScriptBuf> =
             watched.iter().map(|entry| entry.script.script_pubkey().to_owned()).collect();
-        let histories = client.histories(&scripts).await?;
+        let known =
+            |index: usize| watched[index].cursor.as_ref().map_or_default(SyncCursor::history);
+        let served = served_each(&scripts, async |batch| client.histories(&batch).await).await?;
+        if let Some(error) = served.refusal
+            && served.answers.iter().all(Option::is_none)
+        {
+            return Err(error.into());
+        }
+        let mut refused: BTreeSet<usize> = BTreeSet::new();
+        let mut histories: Vec<Vec<HistoryEntry>> = Vec::with_capacity(watched.len());
+        for (index, history) in served.answers.into_iter().enumerate() {
+            histories.push(history.unwrap_or_else(|| {
+                refused.insert(index);
+                known(index)
+            }));
+        }
         let shared = shared_among(watched, &histories);
 
         // A replacement has to know every pending transaction it evicts.
         let changed: Vec<usize> = watched
             .iter()
             .enumerate()
+            .filter(|(index, _)| !refused.contains(index))
             .filter(|(index, entry)| {
                 let history = &histories[*index];
                 let is_current = entry.cursor.as_ref().is_some_and(|cursor| {
@@ -169,9 +206,23 @@ impl Snapshot {
         // gets verified this pass.
         let changed_scripts: Vec<ScriptBuf> =
             changed.iter().map(|&index| watched[index].script.script_pubkey().to_owned()).collect();
-        let listed = client.unspents(&changed_scripts).await?;
-        let unspents: BTreeMap<usize, Vec<Unspent>> = changed.into_iter().zip(listed).collect();
-        Ok(Self { tip_height, histories, unspents, shared })
+        let served =
+            served_each(&changed_scripts, async |batch| client.unspents(&batch).await).await?;
+        let mut unspents = BTreeMap::new();
+        for (index, listed) in changed.into_iter().zip(served.answers) {
+            if let Some(listed) = listed {
+                unspents.insert(index, listed);
+            } else {
+                refused.insert(index);
+                histories[index] = known(index);
+            }
+        }
+        if let Some(error) = served.refusal
+            && refused.len() == watched.len()
+        {
+            return Err(error.into());
+        }
+        Ok(Self { tip_height, histories, unspents, refused, shared })
     }
 
     /// Call before the first round. An address the user added or deleted changes who paid what in
@@ -231,6 +282,43 @@ impl Snapshot {
     }
 }
 
+struct Served<T> {
+    /// `None` for each address the server refused.
+    answers: Vec<Option<T>>,
+    refusal: Option<ElectrumError>,
+}
+
+/// `ElectrumX` and Blockstream's electrs refuse an address with a long history, and one refusal
+/// fails a whole batch. This halves a refused batch until only those addresses are left without
+/// an answer.
+async fn served_each<T, Fut>(
+    scripts: &[ScriptBuf],
+    ask: impl Fn(Vec<ScriptBuf>) -> Fut,
+) -> Result<Served<T>, ElectrumError>
+where
+    Fut: Future<Output = Result<Vec<T>, ElectrumError>>,
+{
+    let mut answers = Vec::with_capacity(scripts.len());
+    let mut refusal = None;
+    let mut batches = vec![scripts];
+    while let Some(batch) = batches.pop() {
+        match ask(batch.to_vec()).await {
+            Ok(served) => answers.extend(served.into_iter().map(Some)),
+            Err(error @ ElectrumError::Rpc { .. }) => {
+                if batch.len() > 1 {
+                    let (head, tail) = batch.split_at(batch.len() / 2);
+                    batches.extend([tail, head]);
+                } else {
+                    answers.push(None);
+                    refusal = Some(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Served { answers, refusal })
+}
+
 fn shared_among(
     watched: &[WatchedScript<'_>],
     histories: &[Vec<HistoryEntry>],
@@ -279,8 +367,12 @@ impl Fetched {
         }
     }
 
+    pub(crate) fn lacking<'a>(&self, txids: impl IntoIterator<Item = &'a Txid>) -> Vec<Txid> {
+        txids.into_iter().filter(|txid| !self.txs.contains_key(*txid)).copied().collect()
+    }
+
     pub(crate) fn missing(&self, round: &Round) -> Vec<Txid> {
-        round.txids.iter().filter(|txid| !self.txs.contains_key(*txid)).copied().collect()
+        self.lacking(&round.txids)
     }
 
     /// Call once nothing of the round itself is missing.
@@ -339,26 +431,41 @@ pub(crate) fn reconcile(
         events.try_emit(WalletEvent::SyncProgress(progress));
     }
     for ((index, entry), history) in watched.iter().enumerate().zip(&snapshot.histories) {
-        // An address without a cursor always counts as changed.
-        let address = match (snapshot.unspents.get(&index), entry.cursor.as_ref()) {
-            (None, Some(cursor)) => restored(entry, cursor, history),
-            (listed, _) => {
-                let listed = listed.map_or(&[][..], Vec::as_slice);
-                let mut address = refreshed(params, entry, history, listed, &read);
+        // An address without a cursor always counts as changed, unless the server refused it.
+        match (snapshot.unspents.get(&index), entry.cursor.as_ref()) {
+            (Some(listed), _) => {
+                let mut address = refreshed(params, index, entry, history, listed, &read);
                 address.cursor.share(&snapshot.shared[index]);
-                address
+                addresses.push(address);
             }
-        };
-        addresses.push(address);
+            (None, Some(cursor)) => {
+                addresses.push(restored(params, index, entry, cursor, history, &replaced));
+            }
+            (None, None) => {}
+        }
     }
 
-    PassOutcome { tip_height: snapshot.tip_height, addresses }
+    let is_caught_up = addresses
+        .iter()
+        .filter(|address| !snapshot.refused.contains(&address.index))
+        .all(|address| !address.cursor.is_partial());
+    PassOutcome {
+        tip_height: snapshot.tip_height,
+        addresses,
+        is_caught_up,
+        has_refused: !snapshot.refused.is_empty(),
+    }
 }
 
+/// A replacement can leave an address out, so its history never moves for the original it still
+/// has to settle.
 fn restored(
+    params: &UtxoParams,
+    index: usize,
     entry: &WatchedScript<'_>,
     cursor: &SyncCursor,
     history: &[HistoryEntry],
+    replaced: &BTreeSet<Txid>,
 ) -> AddressPass {
     // A pass cut short after advancing the cursor can leave a pending transaction the
     // history no longer holds.
@@ -370,12 +477,23 @@ fn restored(
         })
         .cloned()
         .collect();
+    let records: Vec<TxRecord> = cursor
+        .pending()
+        .iter()
+        .filter(|tx| replaced.contains(&tx.txid))
+        .map(|tx| settled(params, entry.address_id, tx))
+        .collect();
+    let is_unchanged = records.is_empty();
+    let mut cursor = cursor.clone();
+    cursor.settle(replaced);
     AddressPass {
+        index,
         address_id: entry.address_id,
         coins: cursor.restore(entry.script),
-        records: Vec::new(),
-        cursor: cursor.clone(),
-        is_unchanged: true,
+        records,
+        dropped: Vec::new(),
+        cursor,
+        is_unchanged,
         refused: Vec::new(),
         pending,
     }
@@ -404,8 +522,11 @@ struct Read<'a> {
 
 /// A pending transaction gone from the history but not seen replaced stays remembered.
 /// A server that never had it, or lacks its replacement, lists neither.
+///
+/// One mined lately is remembered too, since a reorganization can make it pending again.
 fn refreshed(
     params: &UtxoParams,
+    index: usize,
     entry: &WatchedScript<'_>,
     history: &[HistoryEntry],
     listed: &[Unspent],
@@ -422,6 +543,7 @@ fn refreshed(
     };
     let mut records = Vec::new();
     let mut pending = Vec::new();
+    let mut remembered: Vec<CursorPending> = Vec::new();
     let mut read_history = Vec::with_capacity(history.len());
     for item in history {
         let confirmed = item.confirmation.height().map(|height| Confirmed {
@@ -429,11 +551,18 @@ fn refreshed(
             unix_seconds: headers.get(&height).map(|header| i64::from(header.time)),
         });
         match step(entry, item) {
-            Step::Unchanged => {}
-            Step::Pending(tx) => pending.push(tx.clone()),
+            Step::Unchanged => {
+                let known = entry.cursor.iter().flat_map(SyncCursor::pending);
+                remembered.extend(known.filter(|tx| tx.txid == item.txid).cloned());
+            }
+            Step::Pending(tx) => {
+                remembered.push(CursorPending::from(tx));
+                pending.push(tx.clone());
+            }
             Step::Confirm(tx) => {
                 if let Some(at) = confirmed {
                     records.push(tx.confirmed(at, tip_height));
+                    remembered.push(CursorPending { height: Some(at.height), ..tx.into() });
                 }
             }
             Step::Decode if !round.txids.contains(&item.txid) => continue,
@@ -441,37 +570,57 @@ fn refreshed(
                 let tx = &funding.txs[&item.txid];
                 let (record, fee) =
                     tx_record(params, &viewpoint, tx, funding.prevouts, confirmed, tip_height);
+                let decoded = PendingTx {
+                    txid: item.txid,
+                    spends: spends_of(tx),
+                    record: record.clone(),
+                    fee,
+                };
+                remembered.push(CursorPending {
+                    height: item.confirmation.height(),
+                    ..CursorPending::from(&decoded)
+                });
                 if confirmed.is_none() {
-                    pending.push(PendingTx {
-                        txid: item.txid,
-                        spends: tx.input.iter().map(|txin| txin.previous_output).collect(),
-                        record: record.clone(),
-                        fee,
-                    });
+                    pending.push(decoded);
                 }
                 records.push(record);
             }
         }
         read_history.push(*item);
     }
-    let mut remembered: Vec<CursorPending> = pending.iter().map(CursorPending::from).collect();
+    remembered.retain(|tx| {
+        let depth = confirmations(tx.height.map(u64::from), u64::from(tip_height));
+        depth < params.confirmation_watch_depth
+    });
     for left in left_pending(entry) {
         if replaced.contains(&left.txid) {
             records.push(settled(params, entry.address_id, &left));
-        } else if !history.iter().any(|item| item.txid == left.txid) {
-            remembered.push(left);
+        } else if !read_history.iter().any(|item| item.txid == left.txid) {
+            remembered.push(CursorPending { height: None, ..left });
         }
     }
+    let dropped = entry
+        .cursor
+        .iter()
+        .flat_map(SyncCursor::mined)
+        .map(|(txid, _)| txid)
+        .filter(|txid| !heights.contains_key(txid))
+        .collect();
 
     let cursor = if read_history.len() == history.len() {
-        SyncCursor::new(HistoryDigest::of(history), &coins, history, remembered)
+        // Without the digest the next pass asks for the coins again, in case that server states
+        // the refused ones right.
+        let digest = if refused.is_empty() { HistoryDigest::of(history) } else { None };
+        SyncCursor::new(digest, &coins, history, remembered)
     } else {
         SyncCursor::partial(&coins, &read_history, remembered)
     };
     AddressPass {
+        index,
         address_id: entry.address_id,
         coins,
         records,
+        dropped,
         cursor,
         is_unchanged: false,
         refused,
@@ -490,6 +639,21 @@ fn left_pending(entry: &WatchedScript<'_>) -> Vec<CursorPending> {
     left.into_values().collect()
 }
 
+struct Rival {
+    spends: Vec<OutPoint>,
+    is_mined: bool,
+    fee: Option<Amount>,
+}
+
+impl Rival {
+    /// BIP-125 lets only a transaction that pays more replace another, so in a mempool the one
+    /// that pays less is on a server that never took the other.
+    fn beats(&self, tx: &CursorPending) -> bool {
+        self.spends.iter().any(|outpoint| tx.spends.contains(outpoint))
+            && (self.is_mined || self.fee.zip(tx.fee).is_some_and(|(paid, evicted)| paid > evicted))
+    }
+}
+
 /// Only a transaction gone from every history counts. A server that still lists one
 /// hasn't seen it replaced.
 fn replaced_pending(
@@ -498,36 +662,45 @@ fn replaced_pending(
     round: &Round,
     txs: &BTreeMap<Txid, Transaction>,
 ) -> BTreeSet<Txid> {
-    let listed: BTreeSet<Txid> = histories.iter().flatten().map(|item| item.txid).collect();
-    let gone: BTreeMap<Txid, Vec<OutPoint>> = watched
-        .iter()
-        .flat_map(left_pending)
-        .filter(|tx| !listed.contains(&tx.txid))
-        .map(|tx| (tx.txid, tx.spends))
-        .collect();
-    let spent: BTreeSet<OutPoint> = txs
-        .iter()
-        .filter(|(txid, _)| round.txids.contains(*txid) && !gone.contains_key(*txid))
-        .flat_map(|(_, tx)| tx.input.iter().map(|txin| txin.previous_output))
-        .collect();
-    let mut replaced: BTreeSet<Txid> = gone
-        .iter()
-        .filter(|(_, spends)| spends.iter().any(|outpoint| spent.contains(outpoint)))
-        .map(|(txid, _)| *txid)
-        .collect();
-    let mut has_grown = true;
-    while has_grown {
-        has_grown = false;
-        for (txid, spends) in &gone {
-            if !replaced.contains(txid)
-                && spends.iter().any(|outpoint| replaced.contains(&outpoint.txid))
-            {
-                replaced.insert(*txid);
-                has_grown = true;
-            }
+    let heights = heights_of(histories);
+    let is_mined = |txid: &Txid| heights.get(txid).is_some_and(Option::is_some);
+    let mut gone = Unsettled::default();
+    let mut rivals: Vec<Rival> = Vec::new();
+    for tx in watched.iter().flat_map(left_pending) {
+        if heights.contains_key(&tx.txid) {
+            rivals.push(Rival { spends: tx.spends, is_mined: is_mined(&tx.txid), fee: tx.fee });
+        } else {
+            gone.extend([&tx]);
         }
     }
-    replaced
+    let read = txs.iter().filter(|(txid, _)| round.txids.contains(*txid) && !gone.contains(txid));
+    rivals.extend(read.map(|(txid, tx)| Rival {
+        spends: spends_of(tx),
+        is_mined: is_mined(txid),
+        fee: fee_of(tx, txs),
+    }));
+    let replaced = gone
+        .iter()
+        .filter(|tx| rivals.iter().any(|rival| rival.beats(tx)))
+        .map(|tx| tx.txid)
+        .collect();
+    gone.with_descendants(replaced)
+}
+
+fn spends_of(tx: &Transaction) -> Vec<OutPoint> {
+    tx.input.iter().map(|txin| txin.previous_output).collect()
+}
+
+fn fee_of(tx: &Transaction, txs: &BTreeMap<Txid, Transaction>) -> Option<Amount> {
+    let spent: Vec<Amount> = tx
+        .input
+        .iter()
+        .map(|txin| {
+            let OutPoint { txid, vout } = txin.previous_output;
+            txs.get(&txid)?.output.get(vout as usize).map(value_of)
+        })
+        .collect::<Option<_>>()?;
+    sum(spent).checked_sub(sum(tx.output.iter().map(value_of)))
 }
 
 /// A cursor keeps no counterparty, so this names none and the stored row keeps its own.
@@ -549,8 +722,8 @@ mod tests {
     use std::slice::from_ref;
 
     use bitcoin::consensus::serialize;
-    use jelly_core::{ScriptKind, TxDirection, TxId, confirmations, test_util::FakeEventSink};
-    use jelly_electrum::{Confirmation, ElectrumError, Method, test_util::Answer};
+    use jelly_core::{ScriptKind, TxDirection, TxId, test_util::FakeEventSink};
+    use jelly_electrum::{Confirmation, Method, test_util::Answer};
 
     use super::*;
     use crate::fixtures::{FUNDED_SAT, RECEIVED_SAT, Received, received};

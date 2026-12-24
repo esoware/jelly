@@ -46,6 +46,9 @@ pub struct UtxoParams {
     /// An SLP message in output 0 assigns tokens to later outputs.
     pub has_slp_tokens: bool,
     pub confirmation_watch_depth: u32,
+    /// Core's `nPowTargetSpacing`. Too high a figure takes a server that is behind for a current
+    /// one, so a chain about to shorten it uses the shorter.
+    pub block_interval_seconds: u32,
     /// Core's `COINBASE_MATURITY`.
     pub coinbase_maturity: u32,
     /// Litecoin Core's `PEGOUT_MATURITY`, for an output a `HogEx` pays out of MWEB.

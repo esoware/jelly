@@ -109,6 +109,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     has_cash_tokens: false,
     has_slp_tokens: false,
     confirmation_watch_depth: 6,
+    block_interval_seconds: 600,
     coinbase_maturity: 100,
     pegout_maturity: 0,
     address_notes: &[],

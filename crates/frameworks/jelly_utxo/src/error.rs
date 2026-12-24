@@ -105,6 +105,10 @@ pub enum UtxoError {
         #[source]
         source: Box<Self>,
     },
+    #[error("the server is at block {tip}, behind block {known}, which the wallet has seen")]
+    StaleServer { tip: u32, known: u32 },
+    #[error("{endpoint}: the server won't serve the history of every address")]
+    HistoryRefused { endpoint: EndpointLabel },
     #[error("{message}")]
     RefusedAddress { message: &'static str },
     #[error("{} does not belong to {}", asset.key(), chain.display_name())]
@@ -133,6 +137,10 @@ pub enum UtxoError {
     NotATransaction,
     #[error("Transaction {txid} does not spend from this wallet.")]
     NotOurs { txid: Txid },
+    #[error(
+        "Transaction {txid} also spends from an address outside this wallet, so Jelly cannot replace it."
+    )]
+    SharedFunding { txid: Txid },
     #[error("Transaction {txid} is already confirmed.")]
     AlreadyConfirmed { txid: Txid },
     #[error("{txid} pays a script this build cannot name an address for")]
@@ -179,7 +187,9 @@ impl UtxoError {
         match *self {
             Self::Electrum(ref inner) => inner.label(),
             Self::Net(ref inner) => inner.label(),
-            Self::Server { ref endpoint, .. } => Some(endpoint),
+            Self::Server { ref endpoint, .. } | Self::HistoryRefused { ref endpoint } => {
+                Some(endpoint)
+            }
             Self::InsufficientFunds { .. }
             | Self::Overflow { .. }
             | Self::AboveMaxMoney { .. }
@@ -201,6 +211,7 @@ impl UtxoError {
             | Self::MissingPrevout { .. }
             | Self::Payload { .. }
             | Self::OriginalOverspends { .. }
+            | Self::StaleServer { .. }
             | Self::Signing { .. }
             | Self::InvalidTip { .. }
             | Self::Address(_)
@@ -217,6 +228,7 @@ impl UtxoError {
             | Self::NotATxid
             | Self::NotATransaction
             | Self::NotOurs { .. }
+            | Self::SharedFunding { .. }
             | Self::AlreadyConfirmed { .. }
             | Self::UnnameableRecipient { .. }
             | Self::UnpricedDescendant { .. } => None,
@@ -227,7 +239,10 @@ impl UtxoError {
         match *self {
             Self::Electrum(ref inner) => inner.kind(),
             Self::Net(ref inner) => inner.kind(),
-            Self::Server { .. } | Self::OriginalOverspends { .. } => FailureKind::Protocol,
+            Self::Server { .. }
+            | Self::OriginalOverspends { .. }
+            | Self::StaleServer { .. }
+            | Self::HistoryRefused { .. } => FailureKind::Protocol,
             Self::InsufficientFunds { .. }
             | Self::Overflow { .. }
             | Self::AboveMaxMoney { .. }
@@ -264,6 +279,7 @@ impl UtxoError {
             | Self::NotATxid
             | Self::NotATransaction
             | Self::NotOurs { .. }
+            | Self::SharedFunding { .. }
             | Self::AlreadyConfirmed { .. }
             | Self::UnnameableRecipient { .. }
             | Self::UnpricedDescendant { .. } => FailureKind::Client,
@@ -273,7 +289,11 @@ impl UtxoError {
     const fn outcome(&self) -> Outcome {
         match *self {
             Self::Electrum(ref inner) => inner.outcome(),
-            Self::Net(_) | Self::Server { .. } | Self::OriginalOverspends { .. } => Outcome::Rotate,
+            Self::Net(_)
+            | Self::Server { .. }
+            | Self::OriginalOverspends { .. }
+            | Self::StaleServer { .. } => Outcome::Rotate,
+            Self::HistoryRefused { .. } => Outcome::Skip,
             Self::InsufficientFunds { .. }
             | Self::Overflow { .. }
             | Self::AboveMaxMoney { .. }
@@ -310,6 +330,7 @@ impl UtxoError {
             | Self::NotATxid
             | Self::NotATransaction
             | Self::NotOurs { .. }
+            | Self::SharedFunding { .. }
             | Self::AlreadyConfirmed { .. }
             | Self::UnnameableRecipient { .. }
             | Self::UnpricedDescendant { .. } => Outcome::Fail,
@@ -340,6 +361,8 @@ impl UtxoError {
             error @ (Self::InvalidTip { .. }
             | Self::Server { .. }
             | Self::OriginalOverspends { .. }
+            | Self::StaleServer { .. }
+            | Self::HistoryRefused { .. }
             | Self::UnpricedDescendant { .. }) => ChainError::rpc(error),
             error @ (Self::NoBumpMethod { .. }
             | Self::ForeignAsset { .. }
@@ -366,6 +389,7 @@ impl UtxoError {
             | Self::FeeRate { .. }
             | Self::NotATxid
             | Self::NotOurs { .. }
+            | Self::SharedFunding { .. }
             | Self::AlreadyConfirmed { .. }) => ChainError::invalid_input(error),
         }
     }

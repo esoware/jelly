@@ -1,4 +1,4 @@
-use bitcoin::{OutPoint, Script};
+use bitcoin::{OutPoint, Script, Txid};
 use jelly_core::{Amount, AssetId, FeeRate, TxDetail, TxPreview, TxWarning, TxWarningKind};
 
 use crate::error::UtxoError;
@@ -220,6 +220,25 @@ fn warnings(
     }
 
     warnings
+}
+
+pub(crate) fn conflict_warning(txid: Txid) -> TxWarning {
+    TxWarning::new(
+        TxWarningKind::Replacement,
+        format!(
+            "Transaction {txid} is not confirmed yet and needs a coin this payment spends. Only one of the two can confirm."
+        ),
+    )
+}
+
+pub(crate) fn contested_warning(params: &UtxoParams, amount: Amount) -> TxWarning {
+    TxWarning::new(
+        TxWarningKind::Other,
+        format!(
+            "This leaves out {} that an earlier unconfirmed payment spends.",
+            params.chain.format_amount(amount)
+        ),
+    )
 }
 
 /// A child's own rate is high by design, so only the relay floor applies to one.

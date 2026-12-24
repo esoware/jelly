@@ -1,15 +1,16 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bitcoin::Txid;
-use jelly_core::{Amount, confirmations};
+use jelly_core::confirmations;
 use jelly_electrum::HistoryEntry;
 
 use crate::adapter::watched::Watched;
 use crate::claim::OutpointClaims;
-use crate::error::UtxoError;
+use crate::cursor::CursorPending;
 use crate::pass::PendingTx;
-use crate::utxo::{Utxo, sum};
+use crate::unsettled::Unsettled;
+use crate::utxo::Utxo;
 
 #[derive(Debug, Clone, Default)]
 struct AddressState {
@@ -19,23 +20,18 @@ struct AddressState {
     pending: Arc<[PendingTx]>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Descendants {
-    pub(super) fee: Amount,
-    pub(super) count: usize,
-}
-
 /// Each pass rebuilds this from scratch, so the next full pass picks up any cursor a
 /// cut pass advanced.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ChainState {
     tip: Option<u32>,
     addresses: BTreeMap<i64, AddressState>,
+    unsettled: Unsettled,
 }
 
 impl ChainState {
-    pub(super) const fn at_tip(tip_height: u32) -> Self {
-        Self { tip: Some(tip_height), addresses: BTreeMap::new() }
+    pub(super) fn at_tip(tip_height: u32) -> Self {
+        Self { tip: Some(tip_height), ..Self::default() }
     }
 
     pub(super) fn record(
@@ -47,6 +43,14 @@ impl ChainState {
     ) {
         let heights = history.iter().map(|item| (item.txid, item.confirmation.height())).collect();
         self.addresses.insert(address_id, AddressState { coins, heights, pending });
+    }
+
+    pub(super) fn remember<'a>(&mut self, txs: impl IntoIterator<Item = &'a CursorPending>) {
+        self.unsettled.extend(txs);
+    }
+
+    pub(super) const fn unsettled(&self) -> &Unsettled {
+        &self.unsettled
     }
 
     pub(super) const fn tip(&self) -> Option<u32> {
@@ -64,6 +68,14 @@ impl ChainState {
         self.addresses.get(&address_id).map(|state| claims.spendable(&state.coins))
     }
 
+    pub(super) fn has_read(&self, address_id: i64) -> bool {
+        self.addresses.contains_key(&address_id)
+    }
+
+    pub(super) fn is_listed(&self, txid: &Txid) -> bool {
+        self.addresses.values().any(|state| state.heights.contains_key(txid))
+    }
+
     pub(super) fn confirmations(&self, txid: &Txid) -> u32 {
         let height =
             self.addresses.values().find_map(|state| state.heights.get(txid).copied().flatten());
@@ -74,31 +86,6 @@ impl ChainState {
         let mut sightings =
             self.addresses.values().filter_map(|state| state.heights.get(txid)).peekable();
         sightings.peek().is_some() && sightings.all(Option::is_none)
-    }
-
-    pub(super) fn descendants(&self, txid: Txid) -> Result<Descendants, UtxoError> {
-        let mut pending: BTreeMap<Txid, &PendingTx> = BTreeMap::new();
-        for tx in self.addresses.values().flat_map(|state| state.pending.iter()) {
-            pending.entry(tx.txid).or_insert(tx);
-        }
-        let mut evicted: HashSet<Txid> = HashSet::from([txid]);
-        let mut total = Amount::ZERO;
-        let mut has_grown = true;
-        while has_grown {
-            has_grown = false;
-            for tx in pending.values() {
-                if evicted.contains(&tx.txid)
-                    || !tx.spends.iter().any(|outpoint| evicted.contains(&outpoint.txid))
-                {
-                    continue;
-                }
-                let fee = tx.fee.ok_or(UtxoError::UnpricedDescendant { txid: tx.txid })?;
-                total = sum([total, fee]);
-                evicted.insert(tx.txid);
-                has_grown = true;
-            }
-        }
-        Ok(Descendants { fee: total, count: evicted.len() - 1 })
     }
 
     /// Leaves claims alone. The engine resets the watch set before every pass, so

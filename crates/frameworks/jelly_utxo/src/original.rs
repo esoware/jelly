@@ -11,6 +11,7 @@ use crate::utxo::{Origin, Utxo, sum, value_of};
 pub(crate) struct Original {
     txid: Txid,
     tx: Transaction,
+    /// Leaves out any input whose script Jelly can't spend.
     inputs: Vec<Utxo>,
     fee: Amount,
     weight: Weight,
@@ -23,22 +24,21 @@ impl Original {
     pub(crate) fn new(tx: Transaction, funding: &[Transaction]) -> Result<Self, UtxoError> {
         let known = PrevoutMap::index(funding);
         let mut inputs = Vec::with_capacity(tx.input.len());
+        let mut spent = Amount::ZERO;
         for (index, txin) in tx.input.iter().enumerate() {
             let txout =
                 known.get(txin.previous_output).ok_or(UtxoError::MissingPrevout { index })?;
-            inputs.push(Utxo::new(
-                txin.previous_output,
-                value_of(txout),
-                SpendableScript::new(txout.script_pubkey.clone())?,
-                None,
-                Origin::Ordinary,
-            ));
+            let value = value_of(txout);
+            spent = sum([spent, value]);
+            if let Ok(script) = SpendableScript::new(txout.script_pubkey.clone()) {
+                let outpoint = txin.previous_output;
+                inputs.push(Utxo::new(outpoint, value, script, None, Origin::Ordinary));
+            }
         }
 
         let txid = tx.compute_txid();
         let paid = sum(tx.output.iter().map(value_of));
-        let fee =
-            Utxo::total(&inputs).checked_sub(paid).ok_or(UtxoError::OriginalOverspends { txid })?;
+        let fee = spent.checked_sub(paid).ok_or(UtxoError::OriginalOverspends { txid })?;
         let weight = tx.weight();
         Ok(Self { txid, tx, inputs, fee, weight, rate: fee::rate_for(fee, weight) })
     }

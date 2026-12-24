@@ -1,18 +1,21 @@
+use std::collections::BTreeSet;
+
 use bitcoin::consensus::deserialize;
-use bitcoin::{Script, ScriptBuf, Transaction};
+use bitcoin::{OutPoint, Script, ScriptBuf, Transaction, Txid};
 use jelly_core::{
     FeeLevel, FeeRate, KeyMaterial, RawTx, RetryPolicy, SendAmount, SignedTx, TxId, TxPayload,
-    TxRequest, UnsignedTx,
+    TxRequest, TxWarning, UnsignedTx,
 };
 
 use crate::adapter::client::UtxoClient;
+use crate::adapter::holdings::Holdings;
 use crate::adapter::market::FeeContext;
 use crate::adapter::watched::{Watched, sources_of};
 use crate::build::{BuildRequest, BuiltTx, build_tx};
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
 use crate::payload::UtxoPayload;
-use crate::preview::{PreviewQuote, preview};
+use crate::preview::{PreviewQuote, conflict_warning, contested_warning, preview};
 use crate::script::SpendableScript;
 use crate::sign::sign_tx;
 use crate::utxo::Utxo;
@@ -24,7 +27,7 @@ pub(super) struct Plan {
     to: String,
     to_script: ScriptBuf,
     amount: SendAmount,
-    coins: Vec<Utxo>,
+    holdings: Holdings,
     tip_height: u32,
 }
 
@@ -33,14 +36,28 @@ impl Plan {
         params: &UtxoParams,
         client: &UtxoClient,
         sources: Vec<Watched>,
-        coins: Vec<Utxo>,
-        known_tip: Option<u32>,
+        holdings: Holdings,
         request: &TxRequest,
     ) -> Result<Self, UtxoError> {
         let to = params.canonical(&request.to)?;
         let to_script = params.script_pubkey(&to)?;
-        let tip_height = tip_height(client, known_tip).await?;
-        Ok(Self { sources, to, to_script, amount: request.amount, coins, tip_height })
+        let tip_height = tip_height(client, holdings.tip).await?;
+        Ok(Self { sources, to, to_script, amount: request.amount, holdings, tip_height })
+    }
+
+    pub(super) fn conflicts(&self, spends: &[OutPoint]) -> BTreeSet<Txid> {
+        self.holdings.conflicts(spends)
+    }
+
+    pub(super) fn contested_warnings(
+        &self,
+        params: &UtxoParams,
+        conflicts: &BTreeSet<Txid>,
+    ) -> Vec<TxWarning> {
+        if self.is_send_max() && conflicts.is_empty() && !self.holdings.contested.is_empty() {
+            return vec![contested_warning(params, Utxo::total(&self.holdings.contested))];
+        }
+        conflicts.iter().copied().map(conflict_warning).collect()
     }
 
     pub(super) fn to_script(&self) -> &Script {
@@ -63,23 +80,37 @@ pub(super) async fn tip_height(client: &UtxoClient, known: Option<u32>) -> Resul
     }
 }
 
+/// Takes contested coins only when the free ones can't pay. Never taking them would strand the
+/// coins of a payment every node has forgotten.
 pub(super) fn build(
     params: &UtxoParams,
     fee_context: &FeeContext,
     plan: &Plan,
     rate: FeeRate,
 ) -> Result<BuiltTx, UtxoError> {
-    let request = BuildRequest {
-        sources: sources_of(&plan.sources),
-        to: &plan.to,
-        to_script: &plan.to_script,
-        amount: plan.amount,
-        fee_rate: rate,
-        coins: &plan.coins,
-        tip_height: plan.tip_height,
-        relay_floor: fee_context.relay_floor,
+    let Holdings { ref free, ref contested, .. } = plan.holdings;
+    let build_from = |coins: &[Utxo]| {
+        let request = BuildRequest {
+            sources: sources_of(&plan.sources),
+            to: &plan.to,
+            to_script: &plan.to_script,
+            amount: plan.amount,
+            fee_rate: rate,
+            coins,
+            tip_height: plan.tip_height,
+            relay_floor: fee_context.relay_floor,
+        };
+        build_tx(params, &request)
     };
-    build_tx(params, &request)
+    match build_from(free) {
+        Err(
+            UtxoError::InsufficientFunds { .. }
+            | UtxoError::Unconfirmed { .. }
+            | UtxoError::TooManyInputs { .. }
+            | UtxoError::Dust { .. },
+        ) if !contested.is_empty() => build_from(&[free.as_slice(), contested].concat()),
+        built => built,
+    }
 }
 
 /// The preview comes from the payload the signer consumes, so the user approves
