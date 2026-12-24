@@ -219,8 +219,8 @@ impl States {
         .map_err(|_| ZcashError::Internal("a Zcash send is no longer pending"))
     }
 
-    /// Call only when no endpoint can have read the payment, in any attempt. Stores before releasing, so a failed
-    /// write leaves its coins held.
+    /// Call only when no endpoint can have read the payment, in any attempt. Stores before
+    /// releasing, so a failed write leaves its coins held.
     pub(crate) async fn withdraw(&self, payment: &Payment) -> Result<(), ZcashError> {
         self.ensure_readable()?;
         let reservations =
