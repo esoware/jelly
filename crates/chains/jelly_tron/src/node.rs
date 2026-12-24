@@ -6,9 +6,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{EndpointLabel, FailureKind, SecretText};
 use jelly_net::{
-    Endpoint, EndpointOrigin, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, Standing,
+    BestAnswer, Endpoint, EndpointOrigin, HttpEndpoint, HttpRequest, NetError, Outcome, Pool,
+    Standing,
 };
-use parking_lot::Mutex;
 use serde::{
     Deserialize,
     de::{DeserializeOwned, IgnoredAny},
@@ -243,8 +243,7 @@ impl TronNode for PooledNode {
         } else {
             (classify, wallet_standing)
         };
-        // What to return if no endpoint does better.
-        let set_aside: Mutex<Option<Answered>> = Mutex::new(None);
+        let best = BestAnswer::default();
         let called = self
             .pool
             .call_ranked(route.as_str(), classify, standing, async |endpoint: Arc<HttpEndpoint>| {
@@ -252,18 +251,16 @@ impl TronNode for PooledNode {
                 let Some(shortfall) = answer.shortfall(request.wanted()) else {
                     return Ok(answer);
                 };
-                if answer.is_empty() {
-                    // Any other node may have dropped the block.
-                    if is_trongrid(endpoint.label()) {
-                        *set_aside.lock() = Some(answer);
-                    }
-                } else if matches!(shortfall, NetError::Rpc { .. }) {
-                    set_aside.lock().get_or_insert(answer);
+                let is_empty = answer.is_empty();
+                // Any other node may have dropped the block.
+                let can_settle_for = !is_empty || is_trongrid(endpoint.label());
+                if !can_settle_for || !matches!(shortfall, NetError::Rpc { .. }) {
+                    return Err(shortfall);
                 }
-                Err(shortfall)
+                Err(best.set_aside(endpoint.label(), u64::from(is_empty), answer))
             })
             .await;
-        called.or_else(|error| set_aside.into_inner().ok_or(TronError::Net(error)))
+        best.settle(called).map_err(TronError::Net)
     }
 
     async fn broadcast(

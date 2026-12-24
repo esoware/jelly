@@ -50,31 +50,29 @@ pub(crate) struct Pass<'a> {
 }
 
 /// What a pass leaves for the next one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Carried {
     /// Last announced spendable balance per address id.
     announced: BTreeMap<i64, Amount>,
-    /// `None` until a request for a whole batch fails.
-    request_blocks: Option<u64>,
+    request_blocks: u64,
 }
 
 impl Carried {
-    fn request_blocks(&self, config: &MoneroConfig) -> u64 {
-        self.request_blocks.unwrap_or_else(|| config.batch())
+    pub(crate) const fn new(config: &MoneroConfig) -> Self {
+        Self { announced: BTreeMap::new(), request_blocks: config.batch() }
     }
 
     fn note_answer(&mut self, config: &MoneroConfig, took_millis: u64) {
         if took_millis <= duration_millis(QUICK_FETCH) {
-            self.request_blocks =
-                self.request_blocks.map(|blocks| (blocks * 2).min(config.batch()));
+            self.request_blocks = (self.request_blocks * 2).min(config.batch());
         }
     }
 
     /// A batch too heavy for the time limit fails like any other request, so only one that
     /// no node read keeps its size.
-    fn note_failure(&mut self, config: &MoneroConfig, error: &MoneroError) {
+    fn note_failure(&mut self, error: &MoneroError) {
         if !error.is_unsent() {
-            self.request_blocks = Some((self.request_blocks(config) / 2).max(1));
+            self.request_blocks = (self.request_blocks / 2).max(1);
         }
     }
 }
@@ -213,7 +211,7 @@ async fn scan_forward(
     let checkpoint_every_millis = duration_millis(pass.config.checkpoint_interval);
     let mut last_checkpoint_millis = pass.clock.elapsed_millis();
     let mut fetching = JoinSet::new();
-    spawn_fetch(pass, &mut fetching, start, budget_end, carried.request_blocks(pass.config));
+    spawn_fetch(pass, &mut fetching, start, budget_end, carried.request_blocks);
 
     while let Some(joined) = fetching.join_next().await {
         let Fetched { from: asked_from, answer, took_millis } =
@@ -224,7 +222,7 @@ async fn scan_forward(
                 blocks
             }
             Err(error) => {
-                carried.note_failure(pass.config, &error);
+                carried.note_failure(&error);
                 return Err(error);
             }
         };
@@ -237,8 +235,7 @@ async fn scan_forward(
         let batch_end = links.last().expect("a batch with blocks has links").height;
         let frontier = batch_end + 1;
         if frontier <= budget_end && !pass.deadline.is_expired(pass.clock.as_ref()) {
-            let request_blocks = carried.request_blocks(pass.config);
-            spawn_fetch(pass, &mut fetching, frontier, budget_end, request_blocks);
+            spawn_fetch(pass, &mut fetching, frontier, budget_end, carried.request_blocks);
         }
 
         let diverged = pass.state.lock().fork_in(&links);
@@ -311,13 +308,12 @@ fn spawn_fetch(
 /// the node which one is about to be spent.
 async fn recheck_indexes(pass: &Pass<'_>, carried: &Carried) {
     let doubted = pass.state.lock().take_doubted();
-    let request_blocks = carried.request_blocks(pass.config);
     for (output, ring_endpoint) in doubted {
         for source in [BlockSource::Only(&ring_endpoint), BlockSource::AnyBut(&ring_endpoint)] {
             if pass.deadline.is_expired(pass.clock.as_ref()) {
                 return;
             }
-            match reread(pass, &output, source, request_blocks).await {
+            match reread(pass, &output, source, carried.request_blocks).await {
                 Ok(true) => {
                     tracing::info!(
                         target: TARGET,

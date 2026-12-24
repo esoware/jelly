@@ -136,6 +136,7 @@ impl MoneroAdapterBuilder {
                 (self.config.lookahead_major, self.config.lookahead_minor),
             )
             .await?;
+        let carried = AsyncMutex::new(Carried::new(&self.config));
         Ok(MoneroAdapter {
             node: self.node,
             account: Arc::new(self.account),
@@ -147,7 +148,7 @@ impl MoneroAdapterBuilder {
             awaiting_broadcast: Mutex::new(VecDeque::new()),
             fees: AsyncMutex::new(None),
             distribution: AsyncMutex::new(None),
-            carried: AsyncMutex::default(),
+            carried,
         })
     }
 }
@@ -479,7 +480,7 @@ impl ChainAdapter for MoneroAdapter {
                 (None, endpoint)
             };
 
-        let Delivery { reply, may_be_held_elsewhere } =
+        let Delivery { reply, can_be_held_elsewhere } =
             broadcast_through_ring(self.node.as_ref(), &endpoint, &transaction)
                 .await
                 .map_err(ChainError::unresolved)?;
@@ -493,7 +494,7 @@ impl ChainAdapter for MoneroAdapter {
             BroadcastReply::Refused(rejection)
                 if rejection.retry.proves_absent()
                     && first_attempt.is_some()
-                    && !may_be_held_elsewhere =>
+                    && !can_be_held_elsewhere =>
             {
                 let writer = self.blobs.sends_writer().await;
                 let released = self.state.lock().sends_mut().forget(&txid);

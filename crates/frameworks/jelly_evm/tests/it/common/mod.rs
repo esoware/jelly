@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::iter::repeat_n;
+use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -339,6 +340,50 @@ impl FakeNode {
 
 fn raw(json: &str) -> Box<RawValue> {
     RawValue::from_string(json.to_owned()).expect("a scripted answer is json")
+}
+
+/// Takes `delay` over every read that asks for `method`.
+#[derive(Debug)]
+pub(crate) struct SlowCalls {
+    inner: Arc<FakeNode>,
+    clock: Arc<FakeClock>,
+    method: Method,
+    delay: Duration,
+}
+
+impl SlowCalls {
+    pub(crate) fn new(
+        inner: Arc<FakeNode>,
+        clock: &Arc<FakeClock>,
+        method: Method,
+        delay: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self { inner, clock: Arc::clone(clock), method, delay })
+    }
+
+    async fn wait(&self, calls: &[RpcCall]) {
+        if calls.iter().any(|call| call.method() == self.method) {
+            sleep(self.delay).await;
+            self.clock.advance(self.delay);
+        }
+    }
+}
+
+#[async_trait]
+impl EvmNode for SlowCalls {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.wait(from_ref(call)).await;
+        self.inner.call(call).await
+    }
+
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
+        self.wait(calls).await;
+        self.inner.batch(calls).await
+    }
+
+    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.inner.broadcast(call).await
+    }
 }
 
 #[async_trait]

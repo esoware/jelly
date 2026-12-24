@@ -205,7 +205,7 @@ impl UtxoAdapter {
 
     /// The same payment built again from the same coins is the same transaction, so a server can
     /// refuse one that another took before.
-    async fn may_be_pending(&self, tx: &SignedTx) -> bool {
+    async fn can_be_pending(&self, tx: &SignedTx) -> bool {
         let Ok(txid) = tx.txid.value().parse::<Txid>() else { return false };
         self.unsettled().await.map_or(true, |unsettled| unsettled.contains(&txid))
     }
@@ -300,7 +300,7 @@ impl ChainAdapter for UtxoAdapter {
         let is_unresolved =
             error.rejection().is_some_and(|rejection| !rejection.retry.proves_absent())
                 || matches!(error, UtxoError::Net(ref inner) if !inner.is_unsent())
-                || self.may_be_pending(tx).await;
+                || self.can_be_pending(tx).await;
         let error = error.into_chain_error(self.params.chain);
         Err(if is_unresolved { ChainError::unresolved(error) } else { error })
     }

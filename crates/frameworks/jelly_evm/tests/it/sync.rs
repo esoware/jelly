@@ -1,10 +1,8 @@
 use std::collections::HashMap;
-use std::slice::from_ref;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome, WalletEvent,
@@ -14,14 +12,13 @@ use jelly_core::{
         balances, records,
     },
 };
-use jelly_evm::{Answered, EvmAdapter, EvmConfig, EvmError, EvmNode, EvmParams, Method, RpcCall};
+use jelly_evm::{EvmAdapter, EvmConfig, EvmParams, Method};
 use serde_json::Value;
-use tokio::time::sleep;
 
 use crate::common::{
     Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness, L1_FEE_WEI, OPTIMISM, OWNER, PEER,
-    POLYGON, SECOND, SHEET_ENTRIES, SIGNER, Setup, TIP, TIP_HEX, aggregate, evm_fee, fixture,
-    quantity, receipt, receipt_for, sheet, sheet_index, sheets_on, watched, word,
+    POLYGON, SECOND, SHEET_ENTRIES, SIGNER, Setup, SlowCalls, TIP, TIP_HEX, aggregate, evm_fee,
+    fixture, quantity, receipt, receipt_for, sheet, sheet_index, sheets_on, watched, word,
 };
 
 fn logs(key: &str) -> String {
@@ -769,39 +766,6 @@ async fn a_pass_that_cannot_finish_inside_its_budget_is_reported_rather_than_wai
     assert_eq!(operation, "a sync pass inside its deadline");
 }
 
-#[derive(Debug)]
-struct SlowLogs {
-    inner: Arc<FakeNode>,
-    clock: Arc<FakeClock>,
-    delay: Duration,
-}
-
-impl SlowLogs {
-    async fn wait_if_logs(&self, calls: &[RpcCall]) {
-        if calls.iter().any(|call| call.method() == Method::GetLogs) {
-            sleep(self.delay).await;
-            self.clock.advance(self.delay);
-        }
-    }
-}
-
-#[async_trait]
-impl EvmNode for SlowLogs {
-    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
-        self.wait_if_logs(from_ref(call)).await;
-        self.inner.call(call).await
-    }
-
-    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
-        self.wait_if_logs(calls).await;
-        self.inner.batch(calls).await
-    }
-
-    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
-        self.inner.broadcast(call).await
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_pass_whose_deadline_falls_during_a_log_query_returns_the_walk_it_made() {
     static LONG_HISTORY: EvmParams = EvmParams { backfill_floor: TIP - 1_000_000, ..*ETHEREUM };
@@ -810,8 +774,7 @@ async fn a_pass_whose_deadline_falls_during_a_log_query_returns_the_walk_it_made
     node.quiet(&sheet(ETH));
     let clock = Arc::new(FakeClock::default());
     let cursors = Arc::new(MemoryCursorStore::new());
-    let delay = Duration::from_secs(1);
-    let slow = Arc::new(SlowLogs { inner: node, clock: Arc::clone(&clock), delay });
+    let slow = SlowCalls::new(node, &clock, Method::GetLogs, Duration::from_secs(1));
     let adapter = EvmAdapter::builder(
         &LONG_HISTORY,
         slow,
@@ -1156,8 +1119,7 @@ async fn bug_a_pass_whose_deadline_falls_in_a_slow_log_window_still_reports_its_
     let node = FakeNode::new();
     node.quiet(&sheet);
     let clock = Arc::new(FakeClock::default());
-    let delay = Duration::from_secs(7);
-    let slow = Arc::new(SlowLogs { inner: node, clock: Arc::clone(&clock), delay });
+    let slow = SlowCalls::new(node, &clock, Method::GetLogs, Duration::from_secs(7));
     let cursors = Arc::new(MemoryCursorStore::new());
     let adapter =
         EvmAdapter::builder(POLYGON, slow, cursors, Arc::<FakeClock>::clone(&clock)).build();

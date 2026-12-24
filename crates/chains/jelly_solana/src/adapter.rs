@@ -268,7 +268,7 @@ impl ChainAdapter for SolanaAdapter {
         let first_attempt = self.states.first_attempt(signature);
         let marked = self.states.mark_sent(signature).await;
         if let Err(error) = marked.and_then(|held| held.ok_or(SolanaError::Untracked)) {
-            return Err(if self.states.may_have_left(&first_attempt) {
+            return Err(if self.states.can_have_left(&first_attempt) {
                 ChainError::unresolved(error)
             } else {
                 error.into()

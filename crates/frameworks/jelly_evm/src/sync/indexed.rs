@@ -14,9 +14,6 @@ use crate::history::{HistoryApi, HistoryPage, HistoryRow, InternalRow, NativeRow
 use crate::record;
 use crate::watched::Watched;
 
-/// Coin moved before the oldest listed token was deployed, which is where a log walk stops.
-const HISTORY_FLOOR: u64 = 0;
-
 /// Every pass reads the service for this long after a change, however many rows come back. A row
 /// listed late belongs to an earlier change and says nothing about this one.
 const NEWS_WINDOW: Duration = Duration::from_secs(120);
@@ -147,8 +144,8 @@ pub(super) async fn indexed_history(
             continue;
         }
 
-        let indexed_to = cursor.indexed_to(HISTORY_FLOOR);
-        let start = cursor.history_from(HISTORY_FLOOR, overlap);
+        let indexed_to = cursor.indexed_to();
+        let start = cursor.history_from(overlap);
         let read = async {
             let clock = inputs.clock;
             // The read counts only as far as its shortest list and the fees it had time to look
@@ -242,7 +239,7 @@ pub(super) async fn indexed_history(
         let stored_to = cursor.forward_to;
         cursor.apply(Window { from: start, to: covered, frontier: Frontier::Forward });
         cursor.is_indexed = true;
-        let next_start = cursor.history_from(HISTORY_FLOOR, overlap);
+        let next_start = cursor.history_from(overlap);
         // Finding this `forward_to` stored later proves this pass's write only if this read
         // moved it there and the read remembered before left a different one.
         if cursor.forward_to != stored_to && cursor.forward_to != state.emitted_to {

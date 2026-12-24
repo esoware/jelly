@@ -161,21 +161,9 @@ pub(super) struct Unexplained {
 }
 
 /// Whether `sheet` comes from a node behind the one that gave the last judged balance.
-fn is_outdated(
-    cursor: &ScanCursor,
-    sheet: &Sheet,
-    height: u64,
-    outdated_until: &mut Option<Deadline>,
-    clock: &dyn Clock,
-) -> bool {
-    let looks_older = cursor.native_since.is_some_and(|since| height < since)
-        || cursor.native_nonce.zip(sheet.nonce).is_some_and(|(judged, now)| now < judged);
-    if !looks_older {
-        *outdated_until = None;
-        return false;
-    }
-    let until = outdated_until.get_or_insert_with(|| clock.deadline_in(OUTDATED_WINDOW));
-    !until.is_expired(clock)
+fn is_outdated(cursor: &ScanCursor, sheet: &Sheet, height: u64) -> bool {
+    cursor.native_since.is_some_and(|since| height < since)
+        || cursor.native_nonce.zip(sheet.nonce).is_some_and(|(judged, now)| now < judged)
 }
 
 /// Receipts and balances may come from different nodes, so a send counts against the
@@ -198,9 +186,15 @@ pub(super) fn judge_balances(
 
     for (entry, sheet) in watched.iter().zip(&sheets.rows) {
         let cursor = cursors.entry(entry.address_id).or_default();
-        let until = outdated_until.entry(entry.address_id).or_default();
-        if is_outdated(cursor, sheet, sheets.height, until, inputs.clock) {
-            continue;
+        if is_outdated(cursor, sheet, sheets.height) {
+            let until = outdated_until
+                .entry(entry.address_id)
+                .or_insert_with(|| inputs.clock.deadline_in(OUTDATED_WINDOW));
+            if !until.is_expired(inputs.clock) {
+                continue;
+            }
+        } else {
+            outdated_until.remove(&entry.address_id);
         }
         if let Some(balance) = sheet.native {
             inputs.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {

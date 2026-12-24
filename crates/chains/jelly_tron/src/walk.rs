@@ -129,7 +129,7 @@ impl AddressWalk<'_> {
         stream: Stream,
         cursor: &mut StreamCursor,
     ) -> Result<(), TronError> {
-        let has_prior_frontier = cursor.has_frontier();
+        let has_prior_frontier = cursor.newest.is_some() || cursor.newest_millis.is_some();
         let tip_millis = self.head.block.timestamp_millis;
         let is_from_newest = cursor.resume.is_none();
         let (mut position, mut newest, began_millis) = match cursor.resume.clone() {
@@ -298,8 +298,7 @@ impl AddressWalk<'_> {
         let is_forward = frontier.is_some();
         match stream {
             Stream::Native => {
-                let page: Page<NativeRow> = self.page(stream, position).await?;
-                self.note_listed(stream, &page.data, frontier);
+                let page: Page<NativeRow> = self.page(stream, position, frontier).await?;
                 let fresh_rows = above_frontier(&page.data, frontier);
                 for row in fresh_rows {
                     // A native row lists its internal transfers, so its TRX record is whole.
@@ -309,8 +308,7 @@ impl AddressWalk<'_> {
                 Ok(self.finish_page(&page, fresh_rows.len()))
             }
             Stream::Token => {
-                let page: Page<TokenRow> = self.page(stream, position).await?;
-                self.note_listed(stream, &page.data, frontier);
+                let page: Page<TokenRow> = self.page(stream, position, frontier).await?;
                 let fresh_rows = above_frontier(&page.data, frontier);
                 let first = page.data.first().filter(|_| position.is_some());
                 let last = page.data.last().filter(|_| page.next.is_some());
@@ -325,8 +323,7 @@ impl AddressWalk<'_> {
                 Ok(self.finish_page(&page, fresh_rows.len()))
             }
             Stream::Internal => {
-                let page: Page<InternalRow> = self.page(stream, position).await?;
-                self.note_listed(stream, &page.data, frontier);
+                let page: Page<InternalRow> = self.page(stream, position, frontier).await?;
                 let fresh_rows = above_frontier(&page.data, frontier);
                 for row in fresh_rows {
                     self.internal(row, is_forward).await?;
@@ -337,11 +334,15 @@ impl AddressWalk<'_> {
     }
 
     async fn page<T: DeserializeOwned + Row>(
-        &self,
+        &mut self,
         stream: Stream,
         position: Option<&str>,
+        frontier: Option<&StreamCursor>,
     ) -> Result<Page<T>, TronError> {
-        self.inputs.client.history(stream, &self.entry.address, position).await
+        let page: Page<T> =
+            self.inputs.client.history(stream, &self.entry.address, position).await?;
+        self.note_listed(stream, &page.data, frontier);
+        Ok(page)
     }
 
     /// A row that moved to another block since it was reported is reported again.

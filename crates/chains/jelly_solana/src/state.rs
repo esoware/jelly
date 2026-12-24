@@ -456,7 +456,7 @@ impl States {
     }
 
     /// Whether another attempt may have handed the same bytes to an endpoint.
-    pub(crate) fn may_have_left(&self, attempt: &FirstAttempt<'_>) -> bool {
+    pub(crate) fn can_have_left(&self, attempt: &FirstAttempt<'_>) -> bool {
         if attempt.address_id.is_none() && self.is_blocked.load(Ordering::Acquire) {
             return true;
         }

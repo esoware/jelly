@@ -80,7 +80,7 @@ pub(crate) struct Carried {
     deltas: HashMap<i64, u64>,
     expected: HashMap<i64, Expected>,
     /// How long each address's judged balance still outweighs reads that look older than it.
-    outdated_until: HashMap<i64, Option<Deadline>>,
+    outdated_until: HashMap<i64, Deadline>,
 }
 
 impl Carried {

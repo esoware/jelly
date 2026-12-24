@@ -294,9 +294,15 @@ impl ChainAdapter for EvmAdapter {
             txid: TxId::new(self.params.chain, envelope.txid.to_string()),
         };
         let (intent, fee, calldata) = (payload.intent(), payload.fee()?, payload.calldata());
-        let tracked = Tracked::signed(intent, payload.nonce(), fee, calldata, envelope);
         let signed_unix_secs = self.clock.now_secs().ok();
-        self.ledger.lock().record_signed(Tracked { signed_unix_secs, ..tracked });
+        self.ledger.lock().record_signed(Tracked::signed(
+            intent,
+            payload.nonce(),
+            fee,
+            calldata,
+            signed_unix_secs,
+            envelope,
+        ));
         Ok(signed)
     }
 

@@ -394,6 +394,31 @@ async fn a_transaction_id_that_is_not_thirty_two_bytes_is_refused() {
     assert!(matches!(error, ChainError::InvalidInput { .. }), "{error:?}");
 }
 
+/// `node` answers every read, and `asked` is what the adapter talks to.
+async fn signed_payment(
+    node: &FakeNode,
+    asked: Arc<dyn EvmNode>,
+    cursors: Arc<dyn CursorStore>,
+    clock: &Arc<FakeClock>,
+) -> (EvmAdapter, SignedTx) {
+    node.quiet(&sheet(5 * ETH));
+    node.always(Method::GetTransactionCount, Answer::ok(&quantity(7)));
+    node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
+    node.always(Method::FeeHistory, Answer::ok(&fixture("fee_history.json", "result")));
+    node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    let adapter =
+        EvmAdapter::builder(ETHEREUM, asked, cursors, Arc::<FakeClock>::clone(clock)).build();
+    adapter
+        .set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)])
+        .await
+        .expect("the address is watched");
+    let unsigned = adapter.build_tx(&payment(PEER, 7)).await.expect("the payment builds");
+    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).expect("the owner signs");
+    node.always(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
+    (adapter, signed)
+}
+
 /// The first endpoint asked to broadcast answers only once `released`. Any later one takes the
 /// bytes at once, and their block lands before the first one looks at them.
 #[derive(Debug, Default)]
@@ -430,25 +455,11 @@ impl EvmNode for SlowFirstSend {
 #[tokio::test(start_paused = true)]
 async fn bug_a_send_a_pass_resent_during_its_broadcast_is_still_followed() {
     let node = FakeNode::new();
-    node.quiet(&sheet(5 * ETH));
-    node.always(Method::GetTransactionCount, Answer::ok(&quantity(7)));
-    node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
-    node.always(Method::FeeHistory, Answer::ok(&fixture("fee_history.json", "result")));
-    node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    node.always(Method::GetTransactionByHash, Answer::ok("null"));
     let slow = Arc::new(SlowFirstSend { inner: Arc::clone(&node), ..SlowFirstSend::default() });
     let clock = Arc::new(FakeClock::default());
-    let adapter = EvmAdapter::builder(
-        ETHEREUM,
-        Arc::<SlowFirstSend>::clone(&slow),
-        Arc::new(MemoryCursorStore::new()),
-        Arc::<FakeClock>::clone(&clock),
-    )
-    .build();
-    adapter.set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
-    let unsigned = adapter.build_tx(&payment(PEER, 7)).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
-    node.always(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let (adapter, signed) =
+        signed_payment(&node, Arc::<SlowFirstSend>::clone(&slow), cursors, &clock).await;
 
     let pass = async {
         slow.asked.notified().await;
@@ -522,25 +533,11 @@ impl CursorStore for SlowFirstReservation {
 #[tokio::test(start_paused = true)]
 async fn bug_a_pass_never_sends_a_payment_whose_reservation_is_not_stored_yet() {
     let node = FakeNode::new();
-    node.quiet(&sheet(5 * ETH));
-    node.always(Method::GetTransactionCount, Answer::ok(&quantity(7)));
-    node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
-    node.always(Method::FeeHistory, Answer::ok(&fixture("fee_history.json", "result")));
-    node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    node.always(Method::GetTransactionByHash, Answer::ok("null"));
     let store = Arc::new(SlowFirstReservation::default());
     let clock = Arc::new(FakeClock::default());
-    let adapter = EvmAdapter::builder(
-        ETHEREUM,
-        Arc::<FakeNode>::clone(&node),
-        Arc::<SlowFirstReservation>::clone(&store),
-        Arc::<FakeClock>::clone(&clock),
-    )
-    .build();
-    adapter.set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
-    let unsigned = adapter.build_tx(&payment(PEER, 7)).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
-    node.always(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
+    let cursors = Arc::<SlowFirstReservation>::clone(&store);
+    let (adapter, signed) =
+        signed_payment(&node, Arc::<FakeNode>::clone(&node), cursors, &clock).await;
 
     let pass = async {
         store.asked.notified().await;

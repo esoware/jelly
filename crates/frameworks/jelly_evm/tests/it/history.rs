@@ -11,18 +11,18 @@ use jelly_core::{
     test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balances},
 };
 use jelly_evm::{
-    Answered, EtherscanHistory, EvmAdapter, EvmConfig, EvmError, EvmNode, HistoryApi, HistoryPage,
-    InternalRow, Method, NativeRow, RpcCall, TokenRow, test_util::FakeHistory,
+    EtherscanHistory, EvmAdapter, EvmConfig, EvmError, HistoryApi, HistoryPage, InternalRow,
+    Method, NativeRow, TokenRow, test_util::FakeHistory,
 };
 use jelly_net::test_util::{LoopbackHttp, ServedRequest};
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 
 use crate::common::{
     self, ARBITRUM, AVALANCHE, Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness,
-    L1_FEE_WEI, OWNER, PEER, SHEET_ENTRIES, Setup, TIP, TIP_HEX, aggregate, fixture, http_pool,
-    quantity, receipt_for, sheet, sheet_index, sheets_on, watched,
+    L1_FEE_WEI, OWNER, PEER, SHEET_ENTRIES, Setup, SlowCalls, TIP, TIP_HEX, aggregate, fixture,
+    http_pool, quantity, receipt_for, sheet, sheet_index, sheets_on, watched,
 };
 
 /// How long the adapter waits for a row before it records an unexplained coin change.
@@ -1458,49 +1458,33 @@ async fn bug_a_history_whose_transactions_alone_fill_a_pass_is_still_read_to_its
     );
 }
 
-/// Each batch of receipts takes seven seconds, as it can over Tor.
-#[derive(Debug)]
-struct SlowReceipts {
-    inner: Arc<FakeNode>,
-    clock: Arc<FakeClock>,
-}
-
-#[async_trait]
-impl EvmNode for SlowReceipts {
-    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
-        self.inner.call(call).await
-    }
-
-    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
-        if calls.iter().any(|call| call.method() == Method::GetTransactionReceipt) {
-            const DELAY: Duration = Duration::from_secs(7);
-            sleep(DELAY).await;
-            self.clock.advance(DELAY);
-        }
-        self.inner.batch(calls).await
-    }
-
-    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
-        self.inner.broadcast(call).await
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_op_stack_history_too_long_to_price_in_one_pass_is_priced_over_the_next_ones() {
+/// An adapter on Base for an address with 600 sends to price. Each batch of receipts takes seven
+/// seconds, as it can over Tor.
+async fn base_with_a_long_history(receipt: &str) -> (EvmAdapter, Arc<FakeClock>) {
     let rows = (0..600).map(|index| sent_in(17_000_000 + index)).collect();
     let indexer = Indexer { head: Mutex::new(TIP), rows };
     let node = FakeNode::new();
     node.quiet(&sheets_on(BASE, 1, ETH));
-    let landed =
-        common::receipt("success").replacen('{', &format!(r#"{{"l1Fee":"{L1_FEE_WEI:#x}","#), 1);
-    node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
+    node.always(Method::GetTransactionReceipt, Answer::ok(receipt));
     let clock = Arc::new(FakeClock::default());
-    let slow = Arc::new(SlowReceipts { inner: node, clock: Arc::clone(&clock) });
+    let delay = Duration::from_secs(7);
+    let slow = SlowCalls::new(node, &clock, Method::GetTransactionReceipt, delay);
     let cursors = Arc::new(MemoryCursorStore::new());
     let adapter = EvmAdapter::builder(BASE, slow, cursors, Arc::<FakeClock>::clone(&clock))
         .history(Arc::new(indexer))
         .build();
-    adapter.set_watch_set(&[watched(7, ChainId::Base, OWNER)]).await.unwrap();
+    adapter
+        .set_watch_set(&[watched(7, ChainId::Base, OWNER)])
+        .await
+        .expect("the address is watched");
+    (adapter, clock)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_op_stack_history_too_long_to_price_in_one_pass_is_priced_over_the_next_ones() {
+    let landed =
+        common::receipt("success").replacen('{', &format!(r#"{{"l1Fee":"{L1_FEE_WEI:#x}","#), 1);
+    let (adapter, clock) = base_with_a_long_history(&landed).await;
     let events = FakeEventSink::new();
 
     let mut fees = HashMap::new();
@@ -1522,25 +1506,13 @@ async fn an_op_stack_history_too_long_to_price_in_one_pass_is_priced_over_the_ne
 
 #[tokio::test(start_paused = true)]
 async fn bug_a_pass_that_prices_a_long_op_stack_history_still_reports_its_balances() {
-    let rows = (0..600).map(|index| sent_in(17_000_000 + index)).collect();
-    let indexer = Indexer { head: Mutex::new(TIP), rows };
-    let sheet = sheets_on(BASE, 1, ETH);
-    let node = FakeNode::new();
-    node.quiet(&sheet);
-    node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    let clock = Arc::new(FakeClock::default());
-    let slow = Arc::new(SlowReceipts { inner: node, clock: Arc::clone(&clock) });
-    let cursors = Arc::new(MemoryCursorStore::new());
-    let adapter = EvmAdapter::builder(BASE, slow, cursors, Arc::<FakeClock>::clone(&clock))
-        .history(Arc::new(indexer))
-        .build();
-    adapter.set_watch_set(&[watched(7, ChainId::Base, OWNER)]).await.unwrap();
+    let (adapter, clock) = base_with_a_long_history("null").await;
     let events = FakeEventSink::new();
 
     let progress = adapter.sync(clock.deadline_in(Duration::from_secs(120)), &events).await;
     let reported = balances(&events.drain()).len();
     assert!(
-        progress.is_ok() && reported == sheet.len(),
+        progress.is_ok() && reported == sheets_on(BASE, 1, ETH).len(),
         "indexed reads stop at the deadline and a pass always reads balances, but {reported} were \
          reported and the pass answered {progress:?}"
     );

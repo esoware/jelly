@@ -206,7 +206,7 @@ pub(crate) struct Delivery {
     pub reply: BroadcastReply,
     /// The ring node may hold the transaction too, so a refusal from another node says
     /// nothing about it.
-    pub may_be_held_elsewhere: bool,
+    pub can_be_held_elsewhere: bool,
 }
 
 pub(crate) async fn broadcast_through_ring(
@@ -215,7 +215,7 @@ pub(crate) async fn broadcast_through_ring(
     transaction: &Transaction,
 ) -> Result<Delivery, MoneroError> {
     match node.broadcast(Some(endpoint), transaction).await {
-        Ok(reply) => Ok(Delivery { reply, may_be_held_elsewhere: false }),
+        Ok(reply) => Ok(Delivery { reply, can_be_held_elsewhere: false }),
         Err(error) => {
             tracing::debug!(
                 target: TARGET,
@@ -223,7 +223,7 @@ pub(crate) async fn broadcast_through_ring(
                 "the ring node did not answer a broadcast, so another node is offered it"
             );
             let reply = node.broadcast(None, transaction).await?;
-            Ok(Delivery { reply, may_be_held_elsewhere: !error.is_unsent() })
+            Ok(Delivery { reply, can_be_held_elsewhere: !error.is_unsent() })
         }
     }
 }

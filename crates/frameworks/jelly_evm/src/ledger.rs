@@ -64,28 +64,16 @@ impl Tracked {
         }
     }
 
-    pub(crate) const fn signed(
+    pub(crate) fn signed(
         intent: Intent,
         nonce: u64,
         fee: FeePair,
         calldata: Option<Bytes>,
+        signed_unix_secs: Option<i64>,
         envelope: Envelope,
     ) -> Self {
-        let Intent { from, asset, to, amount, is_send_max } = intent;
-        Self {
-            from,
-            nonce,
-            asset,
-            amount,
-            is_send_max,
-            to,
-            fee,
-            calldata,
-            signed_unix_secs: None,
-            unmined_height: None,
-            state: State::Signed { envelope, attempts: 0 },
-            landing: None,
-        }
+        let state = State::Signed { envelope, attempts: 0 };
+        Self { calldata, signed_unix_secs, state, ..Self::held(intent, nonce, fee, 0) }
     }
 
     pub(crate) const fn txid(&self) -> Option<B256> {

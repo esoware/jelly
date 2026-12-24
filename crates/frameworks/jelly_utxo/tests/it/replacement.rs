@@ -831,11 +831,11 @@ async fn bug_a_server_still_listing_the_original_never_settles_its_replacement()
     );
 }
 
-#[tokio::test]
-async fn bug_a_send_an_address_outside_the_wallet_also_funds_is_refused_before_it_is_approved() {
-    let sent = sent(&BITCOIN).await;
-    let elsewhere = sent.harness.key(ScriptKind::P2wpkh, 9);
-    let funding = tx_paying(&[(elsewhere.script_pubkey(), 50_000)]);
+async fn bump_of_a_send_also_funded_by(
+    sent: &Sent,
+    script: ScriptBuf,
+) -> Result<UnsignedTx, ChainError> {
+    let funding = tx_paying(&[(script, 50_000)]);
     let shared = tx_spending_each(
         &[&sent.wallet.payment, &funding]
             .map(|tx| bitcoin::OutPoint { txid: tx.compute_txid(), vout: 0 }),
@@ -848,7 +848,14 @@ async fn bug_a_send_an_address_outside_the_wallet_also_funds_is_refused_before_i
 
     let bump = sent.harness.adapter.fee_bump().expect("the adapter can replace a transaction");
     let txid = TxId::new(BITCOIN.chain, shared.compute_txid().to_string());
-    let outcome = bump.build_bump(&txid, &at(HIGHER)).await;
+    bump.build_bump(&txid, &at(HIGHER)).await
+}
+
+#[tokio::test]
+async fn bug_a_send_an_address_outside_the_wallet_also_funds_is_refused_before_it_is_approved() {
+    let sent = sent(&BITCOIN).await;
+    let elsewhere = sent.harness.key(ScriptKind::P2wpkh, 9);
+    let outcome = bump_of_a_send_also_funded_by(&sent, elsewhere.script_pubkey()).await;
     assert!(
         matches!(outcome, Err(ChainError::InvalidInput { .. })),
         "the wallet has no key for one of the inputs, so it should refuse a replacement it can't \
@@ -885,20 +892,7 @@ async fn bug_the_change_of_an_original_already_replaced_never_funds_the_next_sen
 async fn bug_a_send_with_an_input_jelly_cannot_spend_is_refused_without_blaming_the_servers() {
     let sent = sent(&BITCOIN).await;
     let p2wsh = ScriptBuf::new_p2wsh(&WScriptHash::hash(&[0x51]));
-    let funding = tx_paying(&[(p2wsh, 50_000)]);
-    let shared = tx_spending_each(
-        &[&sent.wallet.payment, &funding]
-            .map(|tx| bitcoin::OutPoint { txid: tx.compute_txid(), vout: 0 }),
-        &[
-            (sent.wallet.theirs.script_pubkey(), PAYMENT_SAT),
-            (sent.wallet.ours.script_pubkey(), 449_000),
-        ],
-    );
-    sent.ledger().known(&funding).known(&shared).serve(&sent.harness);
-
-    let bump = sent.harness.adapter.fee_bump().expect("the adapter can replace a transaction");
-    let txid = TxId::new(BITCOIN.chain, shared.compute_txid().to_string());
-    let outcome = bump.build_bump(&txid, &at(HIGHER)).await;
+    let outcome = bump_of_a_send_also_funded_by(&sent, p2wsh).await;
     assert!(
         matches!(outcome, Err(ChainError::InvalidInput { .. })),
         "every server answers with the same P2WSH input, so none of them is at fault, but the \

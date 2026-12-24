@@ -141,10 +141,6 @@ pub(crate) struct Resume {
 }
 
 impl StreamCursor {
-    pub(crate) const fn has_frontier(&self) -> bool {
-        self.newest.is_some() || self.newest_millis.is_some()
-    }
-
     pub(crate) fn is_caught_up(&self, txid: &str, timestamp_millis: Option<i64>) -> bool {
         if self.newest.as_deref() == Some(txid) {
             return true;

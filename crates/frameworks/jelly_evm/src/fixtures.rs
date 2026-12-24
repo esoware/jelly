@@ -99,7 +99,7 @@ pub(crate) fn txid_of(seed: u8) -> B256 {
 }
 
 pub(crate) fn signed(from: Address, nonce: u64, cap: u128, seed: u8) -> Tracked {
-    Tracked::signed(payment(from, address(9)), nonce, pair(cap), None, envelope(seed))
+    Tracked::signed(payment(from, address(9)), nonce, pair(cap), None, None, envelope(seed))
 }
 
 pub(crate) fn sent_ledger(seed: u8) -> Ledger {

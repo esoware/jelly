@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bitcoin::{ScriptBuf, Transaction, Txid, block};
-use jelly_core::{EndpointLabel, FailureKind, FeeRate};
-use jelly_net::{Identity, NetError};
+use jelly_core::{EndpointLabel, FailureKind, FeeRate, Transport};
+use jelly_net::{Identity, NetError, TimeoutPolicy};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
@@ -22,8 +22,13 @@ use crate::version::ProtocolVersion;
 
 const TARGET: &str = "jelly::electrum::client";
 
-/// Shorter than the 15 seconds the pool gives an attempt, which it would count as a send.
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const _: () = assert!(
+    RECONNECT_TIMEOUT.as_millis()
+        < TimeoutPolicy::for_transport(Transport::ElectrumSsl).per_attempt.as_millis(),
+    "the pool counts an attempt that runs out of time as a send"
+);
 
 pub struct ElectrumClient {
     sockets: Box<dyn SocketSource>,

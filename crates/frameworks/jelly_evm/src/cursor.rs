@@ -10,6 +10,9 @@ use crate::record;
 
 const VERSION: u8 = 1;
 
+/// Coin moved before the oldest listed token was deployed, which is where a log walk stops.
+const HISTORY_FLOOR: u64 = 0;
+
 /// A network whose history source lists no native transfers leaves a placeholder for each one.
 const MAX_PLACEHOLDERS: usize = 64;
 
@@ -315,12 +318,12 @@ impl ScanCursor {
     }
 
     /// How far the history service has already read the whole history.
-    pub(crate) fn indexed_to(&self, floor: u64) -> Option<u64> {
-        self.forward_to.filter(|_| self.is_indexed && self.is_backfill_complete(floor))
+    pub(crate) fn indexed_to(&self) -> Option<u64> {
+        self.forward_to.filter(|_| self.is_indexed && self.is_backfill_complete(HISTORY_FLOOR))
     }
 
-    pub(crate) fn history_from(&self, floor: u64, overlap: u64) -> u64 {
-        self.indexed_to(floor).map_or(floor, |to| to.saturating_sub(overlap).max(floor))
+    pub(crate) fn history_from(&self, overlap: u64) -> u64 {
+        self.indexed_to().map_or(HISTORY_FLOOR, |to| to.saturating_sub(overlap))
     }
 }
 
@@ -332,8 +335,6 @@ mod tests {
 
     use super::*;
     use crate::fixtures::ETHEREUM;
-
-    const FLOOR: u64 = 4_634_748;
 
     fn indexed(cursor: &mut ScanCursor, from: u64, to: u64) {
         cursor.is_indexed = true;
@@ -409,12 +410,12 @@ mod tests {
     #[test]
     fn an_indexed_read_resumes_the_same_overlap_below_the_frontier() {
         let mut cursor = ScanCursor::default();
-        indexed(&mut cursor, FLOOR, 18_000_010);
-        assert_eq!(cursor.history_from(FLOOR, 12), 18_000_010 - 12);
+        indexed(&mut cursor, HISTORY_FLOOR, 18_000_010);
+        assert_eq!(cursor.history_from(12), 18_000_010 - 12);
 
         let mut shallow = ScanCursor::default();
-        indexed(&mut shallow, FLOOR, FLOOR + 3);
-        assert_eq!(shallow.history_from(FLOOR, 12), FLOOR, "the overlap stops at the floor");
+        indexed(&mut shallow, HISTORY_FLOOR, HISTORY_FLOOR + 3);
+        assert_eq!(shallow.history_from(12), HISTORY_FLOOR, "the overlap stops at the floor");
     }
 
     #[test]
@@ -422,19 +423,19 @@ mod tests {
         let [first, second] = ["first", "second"].map(String::from);
         let mut cursor = ScanCursor { native_balance: Some(5), ..ScanCursor::default() };
         cursor.cover(from_ref(&first));
-        indexed(&mut cursor, FLOOR, 18_000_010);
+        indexed(&mut cursor, HISTORY_FLOOR, 18_000_010);
         let read = cursor.clone();
         cursor.cover(from_ref(&first));
         assert_eq!(cursor, read, "nothing changed");
 
         cursor.cover(&[first.clone(), second.clone()]);
-        assert_eq!(cursor.history_from(FLOOR, 12), FLOOR);
+        assert_eq!(cursor.history_from(12), HISTORY_FLOOR);
         assert_eq!((cursor.forward_to, cursor.backfill_from), (None, None), "logs start over too");
         assert_eq!(cursor.native_balance, Some(5), "a judged balance is no token's");
 
-        indexed(&mut cursor, FLOOR, 18_000_010);
+        indexed(&mut cursor, HISTORY_FLOOR, 18_000_010);
         cursor.cover(from_ref(&first));
-        assert_eq!(cursor.history_from(FLOOR, 12), FLOOR);
+        assert_eq!(cursor.history_from(12), HISTORY_FLOOR);
         assert_eq!(cursor.forward_to, Some(18_000_010), "logs list no calls to it");
         cursor.cover(&[first, second]);
         assert_eq!(cursor.forward_to, None, "it missed what happened while it was gone");
@@ -470,21 +471,29 @@ mod tests {
     #[test]
     fn a_truncated_indexer_read_resumes_where_it_stopped_rather_than_at_the_floor() {
         let mut cursor = ScanCursor::default();
-        assert_eq!(cursor.history_from(FLOOR, 0), FLOOR, "a cold cursor reads the whole history");
+        assert_eq!(cursor.history_from(0), HISTORY_FLOOR, "a cold cursor reads the whole history");
 
-        indexed(&mut cursor, FLOOR, 18_000_010);
+        indexed(&mut cursor, HISTORY_FLOOR, 18_000_010);
         assert_eq!(cursor.forward_to, Some(18_000_010));
-        assert_eq!(cursor.backfill_from, Some(FLOOR), "everything below what it read is covered");
-        assert!(cursor.is_backfill_complete(FLOOR));
         assert_eq!(
-            cursor.history_from(FLOOR, 0),
+            cursor.backfill_from,
+            Some(HISTORY_FLOOR),
+            "everything below what it read is covered"
+        );
+        assert!(cursor.is_backfill_complete(HISTORY_FLOOR));
+        assert_eq!(
+            cursor.history_from(0),
             18_000_010,
             "the next read continues instead of repeating ten thousand rows"
         );
 
         indexed(&mut cursor, 18_000_010, 18_000_100);
-        assert_eq!(cursor.history_from(FLOOR, 0), 18_000_100);
-        assert_eq!(cursor.backfill_from, Some(FLOOR), "reading forward never lifts the floor");
+        assert_eq!(cursor.history_from(0), 18_000_100);
+        assert_eq!(
+            cursor.backfill_from,
+            Some(HISTORY_FLOOR),
+            "reading forward never lifts the floor"
+        );
     }
 
     #[test]
@@ -492,8 +501,8 @@ mod tests {
         let mut cursor = ScanCursor::default();
         cursor.apply(Window { from: 18_000_000, to: 18_000_100, frontier: Frontier::Forward });
         assert_eq!(
-            cursor.history_from(FLOOR, 0),
-            FLOOR,
+            cursor.history_from(0),
+            HISTORY_FLOOR,
             "a log walk that only touched the tip has not covered the history"
         );
     }
@@ -501,11 +510,11 @@ mod tests {
     #[test]
     fn history_a_log_walk_covered_is_read_again_from_the_floor() {
         let mut cursor = ScanCursor::default();
-        indexed(&mut cursor, FLOOR, 18_000_010);
+        indexed(&mut cursor, HISTORY_FLOOR, 18_000_010);
         let walked = ScanCursor { forward_to: Some(18_000_100), ..cursor.clone() };
         cursor.take_frontiers(&walked);
-        assert!(cursor.is_backfill_complete(FLOOR));
-        assert_eq!(cursor.history_from(FLOOR, 12), FLOOR, "logs name no native transfer");
+        assert!(cursor.is_backfill_complete(HISTORY_FLOOR));
+        assert_eq!(cursor.history_from(12), HISTORY_FLOOR, "logs name no native transfer");
     }
 
     #[test]

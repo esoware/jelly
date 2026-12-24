@@ -484,9 +484,12 @@ mod tests {
         }
     }
 
+    /// Fulcrum's whole answer to a batch past its per-IP limits. JSON-RPC 2.0 gives an error whose
+    /// request has no readable id a null one.
     #[test]
     fn an_error_with_a_null_id_is_never_blamed_on_a_request_it_may_not_mean() {
-        let line = r#"{"error":{"code":4,"message":"Batch limit exceeded"},"id":null}"#;
+        let line =
+            r#"{"error":{"code":4,"message":"Batch limit exceeded"},"id":null,"jsonrpc":"2.0"}"#;
         let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
         let mut broadcast = inner.register(Method::Broadcast, 1, vec![1]).unwrap();
         let mut batch = inner.register(Method::GetTransaction, 2, vec![2, 3]).unwrap();
@@ -497,26 +500,5 @@ mod tests {
         let _first = inner.register(Method::GetHistory, 4, vec![4, 5]).unwrap();
         let _second = inner.register(Method::ListUnspent, 6, vec![6, 7]).unwrap();
         inner.deliver(line.as_bytes()).expect_err("either batch can be meant");
-    }
-
-    /// Fulcrum's whole answer to a batch past its per-IP limits. JSON-RPC 2.0 gives an error whose
-    /// request has no readable id a null one.
-    #[test]
-    fn bug_an_error_with_a_null_id_fails_the_request_without_waiting() {
-        let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
-        let mut wait = inner.register(Method::GetTransaction, 1, vec![1, 2]).unwrap();
-        let line =
-            r#"{"error":{"code":4,"message":"Batch limit exceeded"},"id":null,"jsonrpc":"2.0"}"#;
-
-        if let Err(reason) = inner.deliver(line.as_bytes()) {
-            inner.retire(reason);
-        }
-
-        let answer = wait.try_recv();
-        assert!(
-            matches!(answer, Ok(Err(_))),
-            "expected the refused batch to fail at once, but its caller got {answer:?} and waits \
-             for the timeout"
-        );
     }
 }

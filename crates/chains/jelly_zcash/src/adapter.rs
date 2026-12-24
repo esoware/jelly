@@ -56,8 +56,8 @@ impl ZcashAdapter {
     }
 
     /// Fails with anything but [`ChainError::Unresolved`] only when this attempt reached no
-    /// endpoint. `may_have_landed` says whether an earlier one could have.
-    async fn submit(&self, tx: &SignedTx, may_have_landed: bool) -> Result<(), ChainError> {
+    /// endpoint. `can_have_landed` says whether an earlier one could have.
+    async fn submit(&self, tx: &SignedTx, can_have_landed: bool) -> Result<(), ChainError> {
         self.states.ensure_readable()?;
         let decoded = sign::decode(tx.raw.as_bytes())
             .ok()
@@ -88,7 +88,7 @@ impl ZcashAdapter {
             return Ok(());
         };
         // No pass resends a payment, so one that no endpoint read is simply not sent.
-        if !may_have_landed && error.is_unsent() && self.states.withdraw(&payment).await.is_ok() {
+        if !can_have_landed && error.is_unsent() && self.states.withdraw(&payment).await.is_ok() {
             self.submitted.write().remove(&presented.txid);
             return Err(error.into());
         }
@@ -190,10 +190,10 @@ impl ChainAdapter for ZcashAdapter {
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let _guard = self.gate.lock().await;
         let txid = tx.txid.value();
-        let may_have_landed = self.submitted.read().contains(txid) || self.states.is_own_send(txid);
-        match self.submit(tx, may_have_landed).await {
+        let can_have_landed = self.submitted.read().contains(txid) || self.states.is_own_send(txid);
+        match self.submit(tx, can_have_landed).await {
             Ok(()) => Ok(tx.txid.clone()),
-            Err(error) if may_have_landed && !matches!(error, ChainError::Unresolved(_)) => {
+            Err(error) if can_have_landed && !matches!(error, ChainError::Unresolved(_)) => {
                 Err(ChainError::unresolved(error))
             }
             Err(error) => Err(error),

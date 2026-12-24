@@ -250,8 +250,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use jelly_core::{
-        Amount, ChainAdapter as _, ChainError, Deadline, FeeSelection, KeyKind, SendAmount,
-        SystemClock, Transport, TxId, TxRequest,
+        Amount, ChainAdapter as _, ChainError, Deadline, KeyKind, SystemClock, Transport, TxId,
+        TxRequest,
         test_util::{
             FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
             assert_refused, key_material_of,
@@ -442,21 +442,9 @@ mod tests {
         let stuck = serving(synced_to(now_unix_secs - 3_600), no_history).await;
         let current = serving(synced_to(now_unix_secs), no_history).await;
         let adapter = adapter(&[&stuck, &current], clock).await;
-        let request = TxRequest {
-            from_address_ids: vec![1],
-            to: RECIPIENT.to_owned(),
-            destination_tag: None,
-            comment: None,
-            should_delete_account: false,
-            asset: XRP,
-            amount: SendAmount::Exact { value: Amount::from_base_units(2_000_000) },
-            fee: FeeSelection::NORMAL,
-            nonce: None,
-            data: None,
-        };
         let mut quotes = Vec::new();
         for _ in 0..3 {
-            quotes.push(adapter.quote_fee(&request).await);
+            quotes.push(adapter.quote_fee(&payment()).await);
         }
         assert!(
             quotes.iter().any(Result::is_ok),
