@@ -35,6 +35,13 @@ fn the_params_carry_the_eip_155_chain_id_and_bases_figures() {
     assert_eq!(PARAMS.log_window_blocks, 10_000);
 }
 
+/// Base has made a block every 200 milliseconds since its Denim upgrade of 5 November 2026.
+#[test]
+fn bug_an_hour_of_blocks_is_read_again_for_a_transfer_the_service_lists_late() {
+    let reread = Duration::from_millis(200 * PARAMS.indexer_lag_blocks());
+    assert!(reread >= Duration::from_hours(1), "an hour should be read again, not {reread:?}");
+}
+
 #[test]
 fn the_tokens_are_coins_carried_elsewhere_with_no_bridged_real_world_asset() {
     assert_eq!(
