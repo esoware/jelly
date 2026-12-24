@@ -123,6 +123,24 @@ impl EvmClient {
         Ok((answered.decode_at(1, Method::GetLogs)?, height))
     }
 
+    /// Which of `txids` are in no block, according to a node that has reached `least`.
+    pub(crate) async fn unmined(&self, txids: &[B256], least: u64) -> Result<Vec<B256>, EvmError> {
+        let mut calls = vec![RpcCall::height(least)];
+        calls
+            .extend(txids.iter().map(|txid| RpcCall::new(Method::GetTransactionReceipt, &(txid,))));
+        let answered = self.node.batch(&calls).await?;
+        answered.check_count(Method::GetTransactionReceipt, calls.len())?;
+        let mut unmined = Vec::new();
+        for (index, txid) in (1..).zip(txids) {
+            let receipt: Option<Receipt> =
+                answered.decode_at(index, Method::GetTransactionReceipt)?;
+            if receipt.is_none_or(|receipt| receipt.landing().is_none()) {
+                unmined.push(*txid);
+            }
+        }
+        Ok(unmined)
+    }
+
     /// `None` for both a pending and an evicted transaction.
     pub(crate) async fn receipts(&self, txids: &[B256]) -> Result<Vec<Option<Receipt>>, EvmError> {
         if txids.is_empty() {

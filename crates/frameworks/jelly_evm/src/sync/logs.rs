@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use alloy::primitives::{Address, B256};
 use jelly_core::WalletEvent;
 
+use super::reorg::{drop_reorganized, positions_of};
 use super::{PassInputs, TARGET, name_placeholder};
 use crate::abi;
 use crate::cursor::{Frontier, ScanCursor, Window, WindowSize};
@@ -115,6 +116,19 @@ pub(super) async fn log_history(
                         record::of_logs(inputs.tokens, native, &group.members, &logs, tip);
                     match window.frontier {
                         Frontier::Forward => {
+                            for entry in &group.members {
+                                let own = records
+                                    .iter()
+                                    .filter(|record| record.address_id == entry.address_id);
+                                drop_reorganized(
+                                    inputs,
+                                    cursors.entry(entry.address_id).or_default(),
+                                    window.from..=reached,
+                                    positions_of(own),
+                                    tip,
+                                )
+                                .await;
+                            }
                             // A node short of the window's end leaves the rest to the next pass.
                             forward_left = if reached < window.to { 0 } else { forward_left - 1 };
                             overlap = 0;

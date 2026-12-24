@@ -5,6 +5,7 @@ use alloy::primitives::B256;
 use jelly_core::{AssetId, Backoff, Clock, Deadline, TokenNews, TxRecord, WalletEvent};
 
 use super::balances::{Explained, Sheet, Sheets};
+use super::reorg::{drop_reorganized, positions_of};
 use super::{PassInputs, TARGET};
 use crate::cursor::{Frontier, ScanCursor, Window};
 use crate::error::EvmError;
@@ -210,11 +211,17 @@ pub(super) async fn indexed_history(
             || internal.is_truncated()
             || tokens.is_truncated()
             || unpriced_from.is_some();
-        let native_rows: Vec<(u64, B256)> = records
-            .iter()
-            .filter(|record| matches!(record.asset, AssetId::Native(_)))
-            .filter_map(|record| Some((record.height?, record.txid.value().parse().ok()?)))
-            .collect();
+        if !is_truncated {
+            let listed = positions_of(records.iter());
+            let removed =
+                drop_reorganized(inputs, &mut cursor, start..=u64::MAX, listed, tip).await;
+            state.emitted.retain(|record| {
+                !removed.iter().any(|txid| txid.to_string() == record.txid.value())
+            });
+        }
+        let native_rows = positions_of(
+            records.iter().filter(|record| matches!(record.asset, AssetId::Native(_))),
+        );
         let mut read_records = HashSet::with_capacity(records.len());
         for mut record in records {
             let mut remembered = record.clone();
@@ -257,11 +264,10 @@ pub(super) async fn indexed_history(
             && sheet.native.is_some()
             && sheet.nonce.is_some()
             && (cursor.native_balance, cursor.native_nonce) != (sheet.native, sheet.nonce);
-        if has_coin_change
-            && native_rows.iter().any(|(_, txid)| !cursor.judged_txids.contains(txid))
+        if has_coin_change && native_rows.iter().any(|row| !cursor.judged_txids.contains(&row.txid))
         {
-            let read_again = native_rows.iter().filter(|(height, _)| *height >= next_start);
-            outcome.new_txids.insert(address_id, read_again.map(|(_, txid)| *txid).collect());
+            let read_again = native_rows.iter().filter(|row| row.height >= next_start);
+            outcome.new_txids.insert(address_id, read_again.map(|row| row.txid).collect());
             state.delta_at = None;
             outcome.explanations.insert(address_id, Explained::Wholly);
         } else if is_truncated || state.is_deferring(inputs.clock) {

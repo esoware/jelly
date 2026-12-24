@@ -85,6 +85,14 @@ pub(crate) struct Placeholder {
     pub(crate) wei: u128,
 }
 
+/// A transaction read so close to the tip that a reorganization can still remove it. Field names
+/// are a disk format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct Newest {
+    pub(crate) height: u64,
+    pub(crate) txid: B256,
+}
+
 /// Keeps the last judged native balance and nonce, so a later pass can tell an
 /// unexplained native change from a cold start.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -109,6 +117,8 @@ pub(crate) struct ScanCursor {
     /// Asset keys of the tokens the user added whose transfers the frontiers cover. A key names
     /// the scale, and a token added again at another one is a new asset with no records.
     pub(crate) custom_tokens: Vec<String>,
+    /// In height order.
+    pub(crate) newest: Vec<Newest>,
     /// Native transactions `native_balance` already counts that the next indexed read lists again.
     pub(crate) judged_txids: BTreeSet<B256>,
 }
@@ -136,6 +146,8 @@ struct Wire {
     placeholders: Vec<Placeholder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     custom_tokens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    newest: Vec<Newest>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     judged_txids: BTreeSet<B256>,
 }
@@ -154,6 +166,7 @@ impl ScanCursor {
             native_since: self.native_since,
             placeholders: self.placeholders.clone(),
             custom_tokens: self.custom_tokens.clone(),
+            newest: self.newest.clone(),
             judged_txids: self.judged_txids.clone(),
         };
         serde_json::to_vec(&wire).expect("a scan cursor is json")
@@ -175,6 +188,7 @@ impl ScanCursor {
             native_since: wire.native_since,
             placeholders: wire.placeholders,
             custom_tokens: wire.custom_tokens,
+            newest: wire.newest,
             judged_txids: wire.judged_txids,
         })
     }
@@ -516,6 +530,7 @@ mod tests {
             native_since: Some(20_999_990),
             placeholders: vec![Placeholder { from: 1, at: 2, is_incoming: true, wei: u128::MAX }],
             custom_tokens: vec![String::from("added")],
+            newest: vec![Newest { height: 21_000_000, txid: B256::repeat_byte(1) }],
             judged_txids: BTreeSet::from([B256::repeat_byte(2)]),
         };
         assert_eq!(ScanCursor::decode(&cursor.encode()), Some(cursor));

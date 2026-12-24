@@ -4,6 +4,7 @@
 mod balances;
 mod indexed;
 mod logs;
+mod reorg;
 mod sends;
 
 use std::collections::{BTreeMap, HashMap};
