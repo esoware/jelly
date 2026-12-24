@@ -1,6 +1,5 @@
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -32,7 +31,7 @@ pub trait XrpNode: Send + Sync + fmt::Debug {
 pub(crate) struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
     clock: Arc<dyn Clock>,
-    newest_ledger: AtomicU64,
+    newest_ledger: NewestLedger,
 }
 
 impl PooledNode {
@@ -43,26 +42,28 @@ impl PooledNode {
         if pool.chain() != CHAIN || pool.endpoints().is_empty() {
             return Err(XrpError::Invalid("Configure an XRP mainnet endpoint."));
         }
-        Ok(Self { pool, clock, newest_ledger: AtomicU64::new(0) })
+        Ok(Self { pool, clock, newest_ledger: NewestLedger::default() })
     }
 
     /// `None` if no other server could do better. Of the rest, the highest ranked stands once every
     /// server has fallen short.
     fn inconclusive_rank(&self, method: Method, params: &Value, result: &Value) -> Option<u64> {
-        let newest_ledger = self.newest_ledger.load(Ordering::Relaxed);
         match method {
             Method::ServerState => {
                 let seq = validated_seq(result);
-                let close_time = result["state"]["validated_ledger"]["close_time"].as_i64();
-                let is_current = close_time.zip(self.clock.now_secs().ok()).is_some_and(
-                    |(close_time, now_unix_secs)| is_current(close_time, now_unix_secs),
-                );
-                (!is_current || seq < newest_ledger).then_some(seq)
+                let is_newest = validated_close_time(result)
+                    .zip(self.clock.now_secs().ok())
+                    .is_some_and(|(close_time, now_unix_secs)| {
+                        is_current(close_time, now_unix_secs)
+                            && !self.newest_ledger.is_ahead_of(seq, close_time)
+                    });
+                (!is_newest).then_some(seq)
             }
             Method::Tx => {
                 // Until the range has closed, no server can have searched all of it.
-                let has_closed =
-                    params["max_ledger"].as_u64().is_some_and(|last| last <= newest_ledger);
+                let has_closed = params["max_ledger"]
+                    .as_u64()
+                    .is_some_and(|last| last <= self.newest_ledger.seq());
                 let is_proof = result["validated"] == true || result["searched_all"] == true;
                 (has_closed && !is_proof).then(|| u64::from(result["error"].is_null()))
             }
@@ -78,22 +79,42 @@ impl PooledNode {
 }
 
 fn classify(error: &NetError) -> Outcome {
-    match *error {
-        NetError::TooLarge { .. } => Outcome::Fail,
-        NetError::Protocol { detail: INCONCLUSIVE, .. } => Outcome::Skip,
-        NetError::Protocol { .. }
-        | NetError::Endpoint { .. }
-        | NetError::Timeout { .. }
-        | NetError::Status { .. }
-        | NetError::RateLimited { .. }
-        | NetError::Rpc { .. }
-        | NetError::WrongNetwork { .. }
-        | NetError::NoEndpoints { .. }
-        | NetError::NoneReady { .. }
-        | NetError::AllFailed { .. }
-        | NetError::InvalidUrl { .. }
-        | NetError::Defaults { .. }
-        | NetError::Config { .. } => Outcome::Rotate,
+    if matches!(error, NetError::Protocol { detail: INCONCLUSIVE, .. }) {
+        Outcome::Skip
+    } else {
+        Outcome::Rotate
+    }
+}
+
+fn classify_history(error: &NetError) -> Outcome {
+    if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { classify(error) }
+}
+
+/// The newest validated ledger read. A higher ledger always closes later, so a lower one that
+/// closed later proves this one was wrong and takes its place.
+#[derive(Debug, Default)]
+pub(crate) struct NewestLedger(Mutex<(u64, i64)>);
+
+impl NewestLedger {
+    fn seq(&self) -> u64 {
+        self.0.lock().0
+    }
+
+    fn is_ahead_of(&self, seq: u64, close_time: i64) -> bool {
+        let (newest_seq, newest_close_time) = *self.0.lock();
+        seq < newest_seq && close_time <= newest_close_time
+    }
+
+    /// False if the ledger is behind. A close time ahead of the clock is never kept, since no later
+    /// ledger could correct it.
+    pub(crate) fn admit(&self, seq: u64, close_time: i64, now_unix_secs: i64) -> bool {
+        if self.is_ahead_of(seq, close_time) {
+            return false;
+        }
+        if !is_ahead_of_clock(close_time, now_unix_secs) {
+            *self.0.lock() = (seq, close_time);
+        }
+        true
     }
 }
 
@@ -101,10 +122,19 @@ fn validated_seq(result: &Value) -> u64 {
     result["state"]["validated_ledger"]["seq"].as_u64().unwrap_or(0)
 }
 
+fn validated_close_time(result: &Value) -> Option<i64> {
+    result["state"]["validated_ledger"]["close_time"].as_i64()
+}
+
 pub(crate) const fn is_current(close_time: i64, now_unix_secs: i64) -> bool {
     let close_unix_secs = close_time.saturating_add(RIPPLE_EPOCH_UNIX_SECONDS);
     now_unix_secs.saturating_sub(close_unix_secs) <= MAX_NODE_LAG_SECONDS
-        && close_unix_secs.saturating_sub(now_unix_secs) <= MAX_NODE_LEAD_SECONDS
+        && !is_ahead_of_clock(close_time, now_unix_secs)
+}
+
+const fn is_ahead_of_clock(close_time: i64, now_unix_secs: i64) -> bool {
+    let close_unix_secs = close_time.saturating_add(RIPPLE_EPOCH_UNIX_SECONDS);
+    close_unix_secs.saturating_sub(now_unix_secs) > MAX_NODE_LEAD_SECONDS
 }
 
 pub(crate) fn covers_range(result: &Value, first_ledger: u64, last_ledger: u64) -> bool {
@@ -184,6 +214,7 @@ fn answer(method: Method, params: &Value, mut response: Value) -> Result<Value, 
 impl XrpNode for PooledNode {
     async fn call(&self, method: Method, params: Value) -> Result<Value, XrpError> {
         let best: Mutex<Option<(u64, Value)>> = Mutex::new(None);
+        let classify = if method == Method::AccountTx { classify_history } else { classify };
         let answered = self
             .pool
             .call(method.as_str(), classify, async |endpoint: Arc<HttpEndpoint>| {
@@ -202,8 +233,11 @@ impl XrpNode for PooledNode {
             (Err(_), Some((_, result))) => result,
             (answered, _) => answered?,
         };
-        if method == Method::ServerState {
-            self.newest_ledger.fetch_max(validated_seq(&result), Ordering::Relaxed);
+        if method == Method::ServerState
+            && let Some(close_time) = validated_close_time(&result)
+            && let Ok(now_unix_secs) = self.clock.now_secs()
+        {
+            self.newest_ledger.admit(validated_seq(&result), close_time, now_unix_secs);
         }
         Ok(result)
     }
@@ -225,6 +259,8 @@ impl XrpNode for PooledNode {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use jelly_core::{
         Amount, ChainAdapter as _, ChainError, Deadline, FeeSelection, KeyKind, SendAmount,
         SystemClock, Transport, TxId, TxRequest,
@@ -452,6 +488,20 @@ mod tests {
              {} time(s): {quotes:?}",
             current.requests().len()
         );
+    }
+
+    #[test]
+    fn a_ledger_no_server_could_have_reached_blocks_the_real_ones_only_until_the_next_close() {
+        let newest = NewestLedger::default();
+        let now_unix_secs = RIPPLE_EPOCH_UNIX_SECONDS + 1_000;
+        assert!(newest.admit(TIP, 990, now_unix_secs));
+        assert!(!newest.admit(TIP - 1, 986, now_unix_secs), "a lagging server is behind");
+        assert!(newest.admit(u64::from(u32::MAX), 1_000, now_unix_secs));
+        assert!(!newest.admit(TIP + 1, 994, now_unix_secs));
+        assert!(newest.admit(TIP + 2, 1_004, now_unix_secs + 4));
+        assert_eq!(newest.seq(), TIP + 2);
+        assert!(newest.admit(u64::from(u32::MAX), 9_000, now_unix_secs + 4));
+        assert_eq!(newest.seq(), TIP + 2, "a close time ahead of the clock is not kept");
     }
 
     #[tokio::test]

@@ -87,7 +87,7 @@ pub(crate) async fn resolve(
     if from == to {
         return Err(XrpError::Invalid("Choose a different XRP recipient address."));
     }
-    let ledger = client.ledger().await?;
+    let ledger = client.newest_ledger(clock).await?;
     if !is_current(ledger.close_time, clock.now_secs()?) {
         return Err(NODE_BEHIND);
     }

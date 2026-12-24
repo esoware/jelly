@@ -31,7 +31,7 @@ pub(crate) async fn run(
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, XrpError> {
     states.ensure_readable()?;
-    let ledger = client.ledger().await?;
+    let ledger = client.newest_ledger(clock).await?;
     let tip = u64::from(ledger.seq);
     let pass = Pass { client, states, ledger, clock, deadline, events };
     let mut is_complete = true;

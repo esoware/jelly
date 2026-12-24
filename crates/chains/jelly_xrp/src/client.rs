@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use jelly_core::Clock;
 use jelly_net::NetError;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 use crate::config::MAX_DROPS;
 use crate::error::XrpError;
 use crate::method::Method;
-use crate::node::{XrpNode, covers_range};
+use crate::node::{NewestLedger, XrpNode, covers_range};
 use crate::payload::Payment;
 use crate::record::{ledger_index, transaction_hash};
 
@@ -31,7 +32,8 @@ pub(crate) const NODE_BEHIND: XrpError =
 #[derive(Debug)]
 pub(crate) struct XrpClient {
     node: Arc<dyn XrpNode>,
-    newest_ledger: AtomicU32,
+    newest_ledger: NewestLedger,
+    reached_ledger: AtomicU32,
     history_page_limit: AtomicU32,
 }
 
@@ -170,13 +172,14 @@ impl XrpClient {
     pub(crate) fn new(node: Arc<dyn XrpNode>) -> Self {
         Self {
             node,
-            newest_ledger: AtomicU32::new(0),
+            newest_ledger: NewestLedger::default(),
+            reached_ledger: AtomicU32::new(0),
             history_page_limit: AtomicU32::new(HISTORY_PAGE_LIMIT),
         }
     }
 
     pub(crate) fn mark_reached(&self, seq: u32) {
-        self.newest_ledger.fetch_max(seq, Ordering::Relaxed);
+        self.reached_ledger.fetch_max(seq, Ordering::Relaxed);
     }
 
     pub(crate) async fn ledger(&self) -> Result<Ledger, XrpError> {
@@ -191,7 +194,15 @@ impl XrpClient {
         {
             return Err(XrpError::Protocol);
         }
-        if ledger.seq < self.newest_ledger.fetch_max(ledger.seq, Ordering::Relaxed) {
+        Ok(ledger)
+    }
+
+    /// Refuses a ledger behind the newest one read.
+    pub(crate) async fn newest_ledger(&self, clock: &dyn Clock) -> Result<Ledger, XrpError> {
+        let ledger = self.ledger().await?;
+        if ledger.seq < self.reached_ledger.load(Ordering::Relaxed)
+            || !self.newest_ledger.admit(ledger.seq.into(), ledger.close_time, clock.now_secs()?)
+        {
             return Err(NODE_BEHIND);
         }
         Ok(ledger)
