@@ -227,7 +227,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
-    use jelly_core::{ChainId, Coin, TokenId, test_util::FakeClock};
+    use jelly_core::{ChainId, Coin, TokenId, duration_millis, test_util::FakeClock};
     use tokio::sync::Barrier;
     use tokio::task::yield_now;
     use tokio::time::timeout;
@@ -337,6 +337,7 @@ mod tests {
         barrier: Option<Barrier>,
         btc_refusals: AtomicUsize,
         retry_after: Option<Duration>,
+        last_committed_unix_secs: Option<i64>,
     }
 
     #[async_trait]
@@ -362,7 +363,11 @@ mod tests {
                 return Err(PriceError::Refused);
             }
             let pair = kraken_market_key(request.market());
-            Ok(body(pair, &[(YESTERDAY_UNIX_SECS, "2"), (TODAY_UNIX_SECS, "3")]))
+            let answer = body(pair, &[(YESTERDAY_UNIX_SECS, "2"), (TODAY_UNIX_SECS, "3")]);
+            let Some(last_unix_secs) = self.last_committed_unix_secs else { return Ok(answer) };
+            let mut answer: serde_json::Value = serde_json::from_str(&answer)?;
+            answer["result"]["last"] = last_unix_secs.into();
+            Ok(answer.to_string())
         }
 
         async fn fetch_tokens(&self, _request: &TokenQuoteRequest) -> Result<String, PriceError> {
@@ -371,10 +376,17 @@ mod tests {
     }
 
     fn loader_on(fetch: &Arc<HistoryFetch>) -> (PriceHistoryFeed, PriceHistoryLoader) {
+        loader_at(fetch, &Arc::new(FakeClock::default()))
+    }
+
+    fn loader_at(
+        fetch: &Arc<HistoryFetch>,
+        clock: &Arc<FakeClock>,
+    ) -> (PriceHistoryFeed, PriceHistoryLoader) {
         PriceHistoryFeed::new(
             &PriceFeedConfig::default(),
             Arc::<HistoryFetch>::clone(fetch),
-            Arc::new(FakeClock::default()),
+            Arc::<FakeClock>::clone(clock),
         )
     }
 
@@ -538,6 +550,84 @@ mod tests {
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count() * 2);
         drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    fn has_day(history: &PriceHistory, asset: AssetId, day_unix_secs: i64) -> bool {
+        history
+            .prices
+            .iter()
+            .filter(|series| series.assets.contains(&asset))
+            .any(|series| series.prices.iter().any(|day| day.day_unix_secs == day_unix_secs))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_series_that_never_loads_does_not_keep_the_others_from_the_next_day() {
+        let ether = AssetId::Native(ChainId::Ethereum);
+        let fetch = Arc::new(HistoryFetch {
+            btc_refusals: AtomicUsize::new(usize::MAX),
+            ..HistoryFetch::default()
+        });
+        let clock = Arc::new(FakeClock::default());
+        let (feed, loader) = loader_at(&fetch, &clock);
+        let mut changes = feed.subscribe();
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(loader.run(enabled));
+
+        sleep(Duration::from_hours(23)).await;
+        assert!(has_day(&feed.snapshot(), ether, YESTERDAY_UNIX_SECS), "ether loaded at once");
+        clock.advance(Duration::from_hours(25));
+        let reloaded = timeout(
+            Duration::from_hours(2),
+            changes.wait_for(|history| has_day(history, ether, TODAY_UNIX_SECS)),
+        )
+        .await;
+        assert!(reloaded.is_ok(), "ether's finished day waits on bitcoin, which keeps failing");
+        drop(switch);
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_day_that_ends_while_the_machine_sleeps_is_loaded_soon_after_it_wakes() {
+        let bitcoin = AssetId::Native(ChainId::Bitcoin);
+        let fetch = Arc::new(HistoryFetch::default());
+        let clock = Arc::new(FakeClock::default());
+        let (feed, loader) = loader_at(&fetch, &clock);
+        let mut changes = feed.subscribe();
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(loader.run(enabled));
+        timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
+
+        // `Instant`, which tokio's timers run on, stands still during a suspend on Linux and macOS.
+        let suspended_millis = duration_millis(Duration::from_hours(25));
+        clock.set_unix_millis(FakeClock::DEFAULT_UNIX_MILLIS + suspended_millis);
+        let reloaded = timeout(
+            Duration::from_hours(2),
+            changes.wait_for(|history| has_day(history, bitcoin, TODAY_UNIX_SECS)),
+        )
+        .await;
+        assert!(reloaded.is_ok(), "the finished day is still missing two hours after waking");
+        drop(switch);
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn bug_a_day_kraken_has_not_closed_has_no_closing_price_on_a_fast_clock() {
+        let bitcoin = AssetId::Native(ChainId::Bitcoin);
+        // Kraken's `last` is the start of the last committed candle, the one before the open one.
+        let fetch = Arc::new(HistoryFetch {
+            last_committed_unix_secs: Some(YESTERDAY_UNIX_SECS),
+            ..HistoryFetch::default()
+        });
+        let clock = Arc::new(FakeClock::default());
+        clock.advance(Duration::from_hours(25));
+        let (feed, loader) = loader_at(&fetch, &clock);
+        loader.load(&mut loader.requests.clone()).await;
+        let history = feed.snapshot();
+        assert!(has_day(&history, bitcoin, YESTERDAY_UNIX_SECS), "the committed day is kept");
+        assert!(
+            !has_day(&history, bitcoin, TODAY_UNIX_SECS),
+            "a price from the middle of the day was published as its close"
+        );
     }
 
     #[tokio::test(start_paused = true)]
