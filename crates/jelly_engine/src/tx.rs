@@ -145,8 +145,9 @@ impl WalletEngine {
                 (signed.txid, Some(error))
             }
             Err(error) => {
-                // Only a refusal proves the transaction can never land.
-                if matches!(error, ChainError::Rejected(_)) {
+                // `ChainAdapter::broadcast` answers `Unresolved` whenever the transaction might
+                // still land.
+                if !matches!(error, ChainError::Unresolved(_)) {
                     release(&spent).await;
                 }
                 return Err(CoreError::Chain(error));
