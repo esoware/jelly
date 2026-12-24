@@ -47,6 +47,68 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
     );
 }
 
+/// Stores nothing more once it has been asked to broadcast.
+#[derive(Debug)]
+struct StoreFailsOnSend {
+    inner: Arc<FakeNode>,
+    store: Arc<RefusingCursorStore>,
+}
+
+#[async_trait]
+impl EvmNode for StoreFailsOnSend {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.inner.call(call).await
+    }
+
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
+        self.inner.batch(calls).await
+    }
+
+    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.store.reservation_refusal().store(true, Ordering::SeqCst);
+        self.inner.broadcast(call).await
+    }
+}
+
+async fn signed_over_a_store_that_fails_on_send() -> (Arc<FakeNode>, EvmAdapter, SignedTx) {
+    let node = FakeNode::new();
+    let store = Arc::new(RefusingCursorStore::default());
+    let failing = StoreFailsOnSend { inner: Arc::clone(&node), store: Arc::clone(&store) };
+    let clock = Arc::new(FakeClock::default());
+    let adapter = EvmAdapter::builder(ETHEREUM, Arc::new(failing), store, clock).build();
+    adapter
+        .set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)])
+        .await
+        .expect("the signer is watched");
+    node.always(Method::GetTransactionCount, Answer::ok(&quantity(7)));
+    node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
+    node.always(Method::FeeHistory, Answer::ok(&fixture("fee_history.json", "result")));
+    let unsigned = adapter.build_tx(&payment(PEER, 7)).await.expect("the payment builds");
+    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).expect("the payment signs");
+    (node, adapter, signed)
+}
+
+/// The stored set still names it, so a pass after a restart would send it again.
+#[tokio::test]
+async fn a_refused_send_the_store_cannot_forget_stays_unresolved_and_followed() {
+    let (node, adapter, signed) = signed_over_a_store_that_fails_on_send().await;
+    node.on(Method::SendRawTransaction, Answer::refused("transaction underpriced"));
+    let refused = adapter.broadcast(&signed).await;
+    assert!(matches!(refused, Err(ChainError::Unresolved(_))), "{refused:?}");
+    assert_eq!(adapter.in_flight(), 1);
+}
+
+#[tokio::test]
+async fn a_retry_that_cannot_be_stored_leaves_the_earlier_attempt_unresolved() {
+    let (node, adapter, signed) = signed_over_a_store_that_fails_on_send().await;
+    node.on(Method::SendRawTransaction, Answer::Unreachable);
+    adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
+    let retried = adapter.broadcast(&signed).await;
+    assert!(matches!(retried, Err(ChainError::Unresolved(_))), "{retried:?}");
+    assert_eq!(node.calls_to(Method::SendRawTransaction).len(), 1);
+    assert_eq!(adapter.in_flight(), 1);
+}
+
 async fn signed() -> (Harness, SignedTx) {
     let harness = Harness::signer(Setup::default(), 7).await;
     let unsigned = harness.adapter.build_tx(&payment(PEER, 7)).await.expect("the payment builds");

@@ -8,7 +8,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::EvmError;
 use crate::fee::FeePair;
-use crate::ledger::{Ledger, Settled, State, Tracked};
+use crate::ledger::{Ledger, Restored, Settled, State, Tracked};
 use crate::rpc::{Landing, Receipt};
 use crate::sign::Envelope;
 use crate::watched::{Watched, address_of};
@@ -24,6 +24,8 @@ struct SentSet {
     version: u8,
     settled: Vec<StoredSettlement>,
     entries: Vec<StoredSend>,
+    #[serde(default)]
+    gaps: Vec<(Address, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +37,10 @@ struct StoredSettlement {
 
 impl SentSet {
     fn of(ledger: &Ledger, from: Address) -> Self {
+        Self::with(ledger, from, None)
+    }
+
+    fn with(ledger: &Ledger, from: Address, reserving: Option<B256>) -> Self {
         Self {
             version: VERSION,
             settled: ledger
@@ -50,9 +56,10 @@ impl SentSet {
                 })
                 .collect(),
             entries: ledger
-                .sent_from(from)
+                .outbound(from, reserving)
                 .map(|(entry, envelope)| StoredSend::of(entry, envelope))
                 .collect(),
+            gaps: ledger.gaps_below_outbound(from, reserving),
         }
     }
 
@@ -65,7 +72,7 @@ impl SentSet {
         (set.version == VERSION).then_some(set)
     }
 
-    fn into_entries(self) -> Result<(Vec<Tracked>, Vec<Settled>), EvmError> {
+    fn into_entries(self) -> Result<Restored, EvmError> {
         let entries = self.entries.into_iter().map(Tracked::try_from).collect::<Result<_, _>>()?;
         let settled = self
             .settled
@@ -87,7 +94,7 @@ impl SentSet {
                 })
             })
             .collect::<Result<_, _>>()?;
-        Ok((entries, settled))
+        Ok(Restored { entries, settled, gaps: self.gaps })
     }
 }
 
@@ -105,6 +112,8 @@ struct StoredSend {
     max_priority_fee_per_gas: Amount,
     #[serde(skip_serializing_if = "Option::is_none")]
     calldata: Option<Bytes>,
+    signed_unix_secs: Option<i64>,
+    unmined_height: Option<u64>,
     raw: Bytes,
     landing: Option<Landing>,
 }
@@ -121,6 +130,8 @@ impl StoredSend {
             max_fee_per_gas: Amount::from_base_units(entry.fee.max_fee_per_gas()),
             max_priority_fee_per_gas: Amount::from_base_units(entry.fee.max_priority_fee_per_gas()),
             calldata: entry.calldata.clone(),
+            signed_unix_secs: entry.signed_unix_secs,
+            unmined_height: entry.unmined_height,
             raw: envelope.raw.clone(),
             landing: entry.landing,
         }
@@ -146,9 +157,11 @@ impl TryFrom<StoredSend> for Tracked {
             to: stored.to,
             fee,
             calldata: stored.calldata,
+            signed_unix_secs: stored.signed_unix_secs,
+            unmined_height: stored.unmined_height,
             state: State::Signed {
                 envelope: Envelope { txid: stored.txid, raw: stored.raw },
-                is_sent: true,
+                attempts: 1,
             },
             landing: stored.landing,
         })
@@ -168,6 +181,36 @@ pub(crate) async fn store(
         return Ok(());
     };
     let set = SentSet::of(&ledger.lock(), owner);
+    write(cursors, address_id, &set).await
+}
+
+/// Saves a send whose bytes are about to go out and only then marks it as sent, so nothing
+/// sends it while a failed write or a crash would still forget it.
+///
+/// Both happen under one lock, because a write between them would leave the send out. A send
+/// that never went out is released when the write fails.
+pub(crate) async fn reserve(
+    cursors: &dyn CursorStore,
+    ledger: &Mutex<Ledger>,
+    writing: &AsyncMutex<()>,
+    watched: &[Watched],
+    owner: Address,
+    txid: B256,
+) -> Result<(), EvmError> {
+    let _writing = writing.lock().await;
+    let not_ours = || EvmError::NotOurs { txid: txid.to_string() };
+    let address_id = address_of(watched, owner).ok_or_else(not_ours)?;
+    let set = SentSet::with(&ledger.lock(), owner, Some(txid));
+    let written = write(cursors, address_id, &set).await;
+    let mut ledger = ledger.lock();
+    if written.is_err() && !ledger.entry(txid).is_some_and(Tracked::is_sent) {
+        ledger.release(txid);
+    }
+    written?;
+    if ledger.mark_sent(txid) { Ok(()) } else { Err(not_ours()) }
+}
+
+async fn write(cursors: &dyn CursorStore, address_id: i64, set: &SentSet) -> Result<(), EvmError> {
     cursors
         .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(set.encode()))
         .await
@@ -180,32 +223,31 @@ pub(crate) async fn load(
     chain: ChainId,
     watched: &[Watched],
     address_ids: &[i64],
-) -> Result<(Vec<Tracked>, Vec<Settled>), EvmError> {
+) -> Result<Restored, EvmError> {
     let scopes: Vec<CursorScope> = address_ids.iter().copied().map(CursorScope::Address).collect();
     let rows = cursors.load_reservations(&scopes, &[SENDS_SLOT]).await.map_err(EvmError::Cursor)?;
-    let mut entries = Vec::new();
-    let mut settled = Vec::new();
+    let mut restored = Restored::default();
     for row in rows {
         let address_id = row.scope.address_id().ok_or(EvmError::UnreadableState)?;
-        let is_watched_here = |tracked: &Tracked| {
-            tracked.asset.chain() == chain
-                && watched.contains(&Watched { address_id, owner: tracked.from })
-        };
-        let (row_entries, row_settled) = row
+        let is_watched_here = |owner: Address| watched.contains(&Watched { address_id, owner });
+        let found = row
             .payload
             .with_bytes(SentSet::decode)
             .and_then(|set| set.into_entries().ok())
-            .filter(|(row_entries, row_settled)| {
-                row_entries
+            .filter(|found| {
+                found
+                    .entries
                     .iter()
-                    .chain(row_settled.iter().map(|entry| &entry.tracked))
-                    .all(is_watched_here)
+                    .chain(found.settled.iter().map(|entry| &entry.tracked))
+                    .all(|tracked| tracked.asset.chain() == chain && is_watched_here(tracked.from))
+                    && found.gaps.iter().all(|&(sender, _)| is_watched_here(sender))
             })
             .ok_or(EvmError::UnreadableState)?;
-        entries.extend(row_entries);
-        settled.extend(row_settled);
+        restored.entries.extend(found.entries);
+        restored.settled.extend(found.settled);
+        restored.gaps.extend(found.gaps);
     }
-    Ok((entries, settled))
+    Ok(restored)
 }
 
 #[cfg(test)]

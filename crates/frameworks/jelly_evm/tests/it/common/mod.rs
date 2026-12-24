@@ -141,8 +141,15 @@ pub(crate) fn fixture(file: &str, key: &str) -> String {
     body.get(key).unwrap_or_else(|| panic!("{file} has no {key}")).to_string()
 }
 
+/// Stands for the transaction the fake node is asked about.
+const ASKED_TXID: &str = "asked txid";
+
+/// The recorded receipt, for whichever transaction the fake node is asked about.
 pub(crate) fn receipt(key: &str) -> String {
-    fixture("get_receipt.json", key)
+    let mut body: serde_json::Value =
+        serde_json::from_str(&fixture("get_receipt.json", key)).expect("a json receipt");
+    body["transactionHash"] = serde_json::json!(ASKED_TXID);
+    body.to_string()
 }
 
 pub(crate) fn gwei_text(wei: u128) -> String {
@@ -315,6 +322,11 @@ impl FakeNode {
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
         match self.take(call.method()) {
+            Answer::Result(json) if json.contains(ASKED_TXID) => {
+                let [asked]: [String; 1] =
+                    serde_json::from_str(call.params().get()).expect("one transaction id");
+                Ok(raw(&json.replace(ASKED_TXID, &asked)))
+            }
             Answer::Result(json) => Ok(raw(&json)),
             Answer::Error { code, message } => Err(EvmError::from_net(
                 call.method(),
