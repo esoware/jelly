@@ -6,7 +6,7 @@ use jelly_net::PublicLink;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
-use tonlib_core::cell::{Cell, CellBuilder};
+use tonlib_core::cell::{ArcCell, CellBuilder};
 use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 use tonlib_core::wallet::version_helper::VersionHelper;
@@ -15,6 +15,7 @@ use tonlib_core::wallet::versioned::v4::WalletDataV4;
 use tonlib_core::wallet::versioned::v5::WalletDataV5;
 
 use crate::address::non_bounceable;
+use crate::boc;
 use crate::config::is_mainnet;
 use crate::content::{Content, is_metadata};
 use crate::error::TonError;
@@ -117,20 +118,20 @@ impl Account {
                     Version::V3r2 => "This TON account does not match a V3R2 wallet.",
                 });
                 let wallet = ton_wallet(pubkey, version);
-                let code = Cell::from_boc(&base64_bytes(&self.code)?)?;
-                if code.cell_hash()
+                let code = boc::root(&base64_bytes(&self.code)?)?;
+                if code.as_ref().cell_hash()
                     != VersionHelper::get_code(version.wallet_version())?.as_ref().cell_hash()
                 {
                     return Err(mismatch);
                 }
-                let data = base64_bytes(&self.data)?;
+                let data = boc::root(&base64_bytes(&self.data)?)?;
                 let read = match version {
-                    Version::V5r1 => WalletDataV5::from_boc(&data).map(|data| {
+                    Version::V5r1 => WalletDataV5::from_cell(&data).map(|data| {
                         (data.seqno, data.wallet_id, data.public_key, data.signature_allowed)
                     }),
-                    Version::V4r2 => WalletDataV4::from_boc(&data)
+                    Version::V4r2 => WalletDataV4::from_cell(&data)
                         .map(|data| (data.seqno, data.wallet_id, data.public_key, true)),
-                    Version::V3r2 => WalletDataV3::from_boc(&data)
+                    Version::V3r2 => WalletDataV3::from_cell(&data)
                         .map(|data| (data.seqno, data.wallet_id, data.public_key, true)),
                 };
                 let Ok((seqno, wallet_id, public_key, is_enabled)) = read else {
@@ -169,7 +170,7 @@ fn address_slice(address: &TonAddress) -> Result<String, TonError> {
     Ok(STANDARD.encode(builder.build()?.to_boc(false)?))
 }
 
-fn stack_cell(entry: Option<&Value>) -> Result<Cell, TonError> {
+fn stack_cell(entry: Option<&Value>) -> Result<ArcCell, TonError> {
     let entry = entry.and_then(Value::as_array).ok_or(TonError::Protocol)?;
     if !matches!(entry.first().and_then(Value::as_str), Some("cell" | "slice")) {
         return Err(TonError::Protocol);
@@ -179,7 +180,7 @@ fn stack_cell(entry: Option<&Value>) -> Result<Cell, TonError> {
         .and_then(|object| object.get("bytes"))
         .and_then(Value::as_str)
         .ok_or(TonError::Protocol)?;
-    Ok(Cell::from_boc(&base64_bytes(bytes)?)?)
+    boc::root(&base64_bytes(bytes)?)
 }
 
 fn stack_address(entry: Option<&Value>) -> Result<TonAddress, TonError> {
@@ -279,7 +280,8 @@ impl TonClient {
             Err(TonError::MethodFailed) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let Some(mut content) = Content::read(&stack_cell(stack.get(3))?) else {
+        let content = stack_cell(stack.get(3))?;
+        let Some(mut content) = Content::read(&content) else {
             return Ok(None);
         };
         let document = async {
@@ -417,6 +419,7 @@ mod tests {
         Endpoint, HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy,
         test_util::LoopbackHttp,
     };
+    use tonlib_core::cell::Cell;
 
     use super::*;
     use crate::config::CHAIN;

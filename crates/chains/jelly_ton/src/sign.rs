@@ -9,6 +9,7 @@ use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 use tonlib_core::wallet::version_helper::VersionHelper;
 
+use crate::boc;
 use crate::config::CHAIN;
 use crate::error::TonError;
 use crate::message;
@@ -59,7 +60,7 @@ pub(crate) fn sign(
 
 /// Expects a validated `payment`.
 pub(crate) fn verify(payment: &Payment, signed: &SignedBoc) -> Result<(), TonError> {
-    let cell = Cell::from_boc(&STANDARD.decode(&signed.boc).map_err(|_| MISMATCH)?)?;
+    let cell = boc::root(&STANDARD.decode(&signed.boc).map_err(|_| MISMATCH)?)?;
     let wallet = ton_wallet(&payment.pubkey, payment.version);
     let external = Message::from_cell(&cell)?;
     let body = &external.body.value;
@@ -67,7 +68,7 @@ pub(crate) fn verify(payment: &Payment, signed: &SignedBoc) -> Result<(), TonErr
     let expected = VersionHelper::sign_msg(wallet.version, &message::body(payment)?, &signature)?;
     if *body.as_ref() != expected
         || signed.hash != normalized_hash(&wallet.address, body)?
-        || wallet.wrap_signed_body(expected, payment.is_deploy)? != cell
+        || wallet.wrap_signed_body(expected, payment.is_deploy)? != *cell
     {
         return Err(MISMATCH);
     }
