@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::fmt;
+use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -54,6 +56,9 @@ pub struct Services {
     /// Held from a reload's table read to its registry write, so a stale reload can't land
     /// after a newer one.
     endpoint_reload: AsyncMutex<()>,
+    /// A URL can carry a credential, so shutdown stores no health for these. A request under way
+    /// at the deletion still records some.
+    deleted_endpoints: Mutex<HashSet<(ChainId, String)>>,
     prices: Prices,
     token_index: TokenIndex,
     rebuilt: Option<DatabaseRebuilt>,
@@ -147,6 +152,7 @@ impl Services {
             network,
             proxy_write: AsyncMutex::new(()),
             endpoint_reload: AsyncMutex::new(()),
+            deleted_endpoints: Mutex::default(),
             prices,
             token_index,
             rebuilt,
@@ -227,7 +233,8 @@ impl Services {
             self.network.registry().resolve(chain, url, plaintext).map_err(url_failure)?;
         let canonical_url = endpoint.url().to_owned();
         let display = endpoint.input().to_owned();
-        self.engine()?.add_endpoint(chain, canonical_url, display).await?;
+        self.engine()?.add_endpoint(chain, canonical_url.clone(), display).await?;
+        self.deleted_endpoints.lock().remove(&(chain, canonical_url));
         self.endpoints_changed().await
     }
 
@@ -237,7 +244,13 @@ impl Services {
         url: &str,
     ) -> Result<(), IpcError> {
         let canonical_url = self.find_listed(chain, url)?.url().to_owned();
-        self.engine()?.delete_endpoint(chain, canonical_url).await?;
+        let engine = self.engine()?;
+        let shipped = self.network.registry().defaults(chain).map_err(unreadable_registry)?;
+        if shipped.endpoints.iter().all(|endpoint| endpoint.url != canonical_url) {
+            self.deleted_endpoints.lock().insert((chain, canonical_url.clone()));
+            engine.delete_endpoint_health(chain, canonical_url.clone()).await?;
+        }
+        engine.delete_endpoint(chain, canonical_url).await?;
         self.endpoints_changed().await
     }
 
@@ -296,7 +309,10 @@ impl Services {
         let Some(engine) = self.engine.lock().take() else {
             return;
         };
-        if let Err(error) = engine.put_endpoint_health(self.network.health().touched()).await {
+        let mut health_records = self.network.health().touched();
+        let deleted = mem::take(&mut *self.deleted_endpoints.lock());
+        health_records.retain(|record| !deleted.contains(&(record.chain, record.url.clone())));
+        if let Err(error) = engine.put_endpoint_health(health_records).await {
             tracing::warn!(target: TARGET, %error, "endpoint health wasn't written");
         }
         if let Err(error) = engine.shutdown().await {
@@ -318,7 +334,11 @@ async fn load_endpoint_overrides(
             continue;
         };
         let transport = jelly_chains::chains().spec(chain).transport_for(&endpoint.url);
-        match engine.delete_endpoint(chain, endpoint.url).await {
+        let deleted = async {
+            engine.delete_endpoint_health(chain, endpoint.url.clone()).await?;
+            engine.delete_endpoint(chain, endpoint.url).await
+        };
+        match deleted.await {
             Ok(()) => tracing::warn!(
                 target: TARGET,
                 chain = chain.as_str(),

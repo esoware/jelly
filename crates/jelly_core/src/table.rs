@@ -68,10 +68,9 @@ impl ChainTable {
         value: &'a str,
     ) -> Result<&'a str, KeyError> {
         let trimmed = value.trim();
-        let own_scheme = self.spec(chain).uri_scheme;
         if let Some((scheme, _)) = trimmed.split_once(':')
-            && !scheme.eq_ignore_ascii_case(own_scheme)
-            && self.entries.iter().any(|entry| scheme.eq_ignore_ascii_case(entry.spec().uri_scheme))
+            && !self.entry(chain).reads_scheme(scheme)
+            && self.entries.iter().any(|entry| entry.reads_scheme(scheme))
         {
             return Err(KeyError::Address(AddressError::WrongNetwork { chain }));
         }

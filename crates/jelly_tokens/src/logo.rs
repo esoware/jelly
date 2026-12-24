@@ -3,12 +3,13 @@ use std::io::Cursor;
 use image::codecs::webp::WebPEncoder;
 use image::imageops::{self, FilterType};
 use image::{
-    ColorType, DynamicImage, ImageDecoder as _, ImageEncoder as _, ImageReader, Limits, Rgba,
-    RgbaImage,
+    ColorType, DynamicImage, GenericImageView, ImageDecoder as _, ImageEncoder as _, ImageFormat,
+    ImageReader, Limits, Rgba, RgbaImage,
 };
 use jelly_core::TokenLogo;
 
 use crate::error::LogoError;
+use crate::webp::{self, Frame, Size};
 
 pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
@@ -16,8 +17,8 @@ pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const EDGE: u32 = 96;
 
 /// Past any real logo, and small enough that a crafted file can't take much memory.
-const MAX_SOURCE_EDGE: u32 = 4_096;
-const MAX_DECODED_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_SOURCE_EDGE: u32 = 4_096;
+pub(crate) const MAX_DECODED_BYTES: u64 = 128 * 1024 * 1024;
 
 const FALLBACK_COLOR: [u8; 3] = [0x71, 0x71, 0x7a];
 
@@ -37,7 +38,23 @@ pub fn draw(bytes: &[u8]) -> Result<TokenLogo, LogoError> {
 
 /// Reads the first frame of an animation, turned the way its camera held it.
 fn decode(bytes: &[u8]) -> Option<DynamicImage> {
-    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let format = image::guess_format(bytes).ok()?;
+    if format != ImageFormat::WebP {
+        return read(bytes, format);
+    }
+    let Frame { file, orientation, canvas, left, top } = webp::first_frame(bytes)?;
+    let mut image = read(&file, format)?;
+    if canvas != (Size { width: image.width(), height: image.height() }) {
+        let mut placed = RgbaImage::new(canvas.width, canvas.height);
+        imageops::replace(&mut placed, &image.into_rgba8(), left.into(), top.into());
+        image = placed.into();
+    }
+    image.apply_orientation(orientation);
+    Some(image)
+}
+
+fn read(bytes: &[u8], format: ImageFormat) -> Option<DynamicImage> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SOURCE_EDGE);
     limits.max_image_height = Some(MAX_SOURCE_EDGE);
@@ -64,7 +81,38 @@ fn square(image: DynamicImage) -> RgbaImage {
         imageops::replace(&mut framed, &source, offset(width), offset(height));
         framed
     };
-    if edge <= EDGE { framed } else { imageops::resize(&framed, EDGE, EDGE, FilterType::Lanczos3) }
+    if edge <= EDGE {
+        return framed;
+    }
+    let shrunk = imageops::resize(&Weighted(&framed), EDGE, EDGE, FilterType::Lanczos3);
+    RgbaImage::from_fn(EDGE, EDGE, |x, y| unweighted(*shrunk.get_pixel(x, y)))
+}
+
+/// Each color times its alpha, which is what `resize` takes. Otherwise the unseen color of a clear
+/// pixel would tint its neighbors.
+struct Weighted<'a>(&'a RgbaImage);
+
+impl GenericImageView for Weighted<'_> {
+    type Pixel = Rgba<u16>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.0.dimensions()
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Rgba<u16> {
+        let Rgba([red, green, blue, alpha]) = *self.0.get_pixel(x, y);
+        Rgba([red, green, blue, u8::MAX].map(|channel| u16::from(channel) * u16::from(alpha)))
+    }
+}
+
+fn unweighted(Rgba([red, green, blue, alpha]): Rgba<u16>) -> Rgba<u8> {
+    const FULL_ALPHA: u32 = 255 * 255;
+    let ratio = |part: u16, whole: u32| {
+        let rounded = (u32::from(part) * 255 + whole / 2).checked_div(whole).unwrap_or(0);
+        u8::try_from(rounded).unwrap_or(u8::MAX)
+    };
+    let [red, green, blue] = [red, green, blue].map(|channel| ratio(channel, alpha.into()));
+    Rgba([red, green, blue, ratio(alpha, FULL_ALPHA)])
 }
 
 /// The most common hue, or the most common shade of a logo with none.
@@ -98,8 +146,6 @@ pub(crate) fn sample() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use image::ImageFormat;
-
     use super::*;
 
     pub(super) fn png(width: u32, height: u32, at: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
@@ -236,6 +282,19 @@ mod tests {
         }
         assert_eq!(draw(&png(8, 8, |_, _| [20, 20, 20, 255])).unwrap().color, "#141414");
         assert_eq!(draw(&png(8, 8, |_, _| [0; 4])).unwrap().color, "#71717a", "nothing is drawn");
+    }
+
+    #[test]
+    fn a_frame_cut_out_of_a_webp_file_looks_as_it_did_in_it() {
+        // Written by libwebp.
+        for file in [
+            &include_bytes!("../tests/fixtures/webp_code_groups.webp")[..],
+            include_bytes!("../tests/fixtures/webp_color_cache.webp"),
+            include_bytes!("../tests/fixtures/webp_animation.webp"),
+        ] {
+            let whole = image::load_from_memory(file).unwrap().into_rgba8();
+            assert_eq!(decode(file).unwrap().into_rgba8(), whole);
+        }
     }
 
     #[test]

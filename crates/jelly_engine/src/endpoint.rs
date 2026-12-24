@@ -43,6 +43,15 @@ impl WalletEngine {
         Ok(self.inner.store.delete_endpoint(chain, url).await?)
     }
 
+    /// Deletes nothing when the endpoint was never used.
+    pub async fn delete_endpoint_health(
+        &self,
+        chain: ChainId,
+        url: String,
+    ) -> Result<(), CoreError> {
+        Ok(self.inner.store.delete_endpoint_health(chain, url).await?)
+    }
+
     pub async fn list_endpoint_health(&self) -> Result<Vec<EndpointHealthRecord>, CoreError> {
         Ok(self.inner.store.list_endpoint_health().await?)
     }

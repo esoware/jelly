@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use jelly_chains::AdapterFactory;
 use jelly_core::ProxySetting;
-use jelly_engine::{DatabaseRebuilt, EngineConfig, StartFailure, StartupError, WalletEngine};
+use jelly_engine::{
+    DatabaseRebuilt, EngineConfig, StartFailure, Started, StartupError, WalletEngine,
+};
 use jelly_net::HttpClient;
 use serde::Serialize;
 use specta::Type;
@@ -140,22 +142,34 @@ impl AppState {
         }
         HttpClient::new(proxy.as_ref()).map_err(|error| proxy_refused(&error))?;
         let deps = self.deps.clone();
+        let phase = self.phase.clone();
         let cancel = self.cancel_startup.clone();
         self.startup
             .spawn(async move {
                 let _repairing = repairing;
-                let started = WalletEngine::start(
+                let outcome = WalletEngine::start(
                     EngineConfig::default(),
                     deps.engine_deps(Arc::new(AdapterFactory::new())),
                 )
-                .await
-                .map_err(|failure| IpcError::from(failure.error))?;
+                .await;
+                let (outcome, replaced) = match outcome {
+                    Ok(Started { engine, rebuilt }) => (Ok(engine), rebuilt),
+                    Err(StartFailure { error, rebuilt }) => (Err(error), rebuilt),
+                };
+                if replaced.is_some() {
+                    phase.send_modify(|phase| {
+                        if let Phase::Failed { rebuilt, .. } = phase {
+                            *rebuilt = replaced;
+                        }
+                    });
+                }
+                let engine = outcome?;
                 let saved = if cancel.is_cancelled() {
                     Err(IpcError::shutting_down())
                 } else {
-                    started.engine.set_proxy(proxy).await.map_err(IpcError::from)
+                    engine.set_proxy(proxy).await.map_err(IpcError::from)
                 };
-                let stopped = started.engine.shutdown().await;
+                let stopped = engine.shutdown().await;
                 saved?;
                 stopped?;
                 Ok(())

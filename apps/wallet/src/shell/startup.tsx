@@ -198,7 +198,8 @@ export function StartupGate({ children }: StartupGateProps) {
     }
 
     const rebuilt = status?.rebuilt ?? null
-    const rebuiltNotice = rebuilt === null ? null : <DatabaseRebuiltDialog rebuilt={rebuilt} />
+    const rebuiltNotice =
+        rebuilt === null ? null : <DatabaseRebuiltDialog key={rebuilt.movedTo} rebuilt={rebuilt} />
 
     if (status?.kind === "failed") {
         return (
