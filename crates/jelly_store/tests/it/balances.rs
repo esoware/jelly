@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use jelly_core::{Amount, AssetId, BalanceUpdate, ChainId, TokenId};
+use jelly_core::{Amount, AssetId, BalanceUpdate, ChainId, CustomToken, TokenId};
 use jelly_store::{Store, StoreError, SyncBatch};
 
 use crate::common;
@@ -61,7 +61,7 @@ async fn totals_add_across_addresses_and_stay_per_asset() {
     let first = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xone").await;
     let second = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xtwo").await;
     let native = AssetId::Native(ChainId::Ethereum);
-    let token = AssetId::Token(TokenId::UsdtErc20);
+    let token = AssetId::Token(TokenId::UsdtErc20.into());
 
     write(
         &harness.store,
@@ -102,4 +102,31 @@ async fn a_total_that_cannot_be_represented_is_refused() {
         "{error:?}"
     );
     assert_eq!(harness.store.list_balances(wallet.id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_added_token_that_claims_an_absurd_balance_leaves_the_other_totals_alone() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "absurd").await;
+    let first = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xone").await;
+    let second = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xtwo").await;
+    let native = AssetId::Native(ChainId::Ethereum);
+    let absurd =
+        CustomToken::new(ChainId::Ethereum, "0x4d224452801ACEd8B2F0aebE155379bb5D594381", 18)
+            .unwrap();
+    let absurd = AssetId::Token(absurd.into());
+    write(
+        &harness.store,
+        vec![
+            update(first.id, native, 5),
+            update(first.id, absurd, u128::MAX),
+            update(second.id, absurd, u128::MAX),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        harness.store.balance_totals(wallet.id).await.unwrap(),
+        BTreeMap::from([(native, Amount::from_base_units(5)), (absurd, Amount::MAX)])
+    );
 }

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jelly_core::{
-    AssetId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, TokenId, wire_enum,
+    AssetId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token, wire_enum,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use tokio::sync::RwLock;
@@ -54,8 +54,9 @@ pub struct AppSettings {
     pub backdrop: BackdropSetting,
     /// The operating system's reduced motion setting is ignored either way.
     pub is_reduced_motion_enabled: bool,
-    /// At most one per chain. A chain with none shows its native coin.
-    pub shown_tokens: Vec<TokenId>,
+    /// At most one per chain. A chain with none shows its native coin, and so does one whose
+    /// token the open wallet doesn't show.
+    pub shown_tokens: Vec<Token>,
     pub fiat_currency: FiatCurrency,
     /// Amounts are entered in units while the price feed is off, whatever this says.
     pub amount_entry: AmountEntry,
@@ -93,7 +94,7 @@ pub(crate) struct StoredSettings {
     pub(crate) proxy: Option<ProxySetting>,
     backdrop: BackdropSetting,
     is_reduced_motion_enabled: bool,
-    shown_tokens: BTreeSet<TokenId>,
+    shown_tokens: BTreeSet<Token>,
     fiat_currency: FiatCurrency,
     amount_entry: AmountEntry,
 }
@@ -309,7 +310,7 @@ fn auto_lock_duration(minutes: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::ChainId;
+    use jelly_core::{ChainId, CustomToken, TokenId};
 
     use super::*;
 
@@ -393,20 +394,41 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_token_is_shown_and_read_back_beside_a_listed_one() {
+        let mut settings = StoredSettings::default();
+        let contract = "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz";
+        let custom = CustomToken::new(ChainId::Tron, contract, 18).unwrap();
+        settings.show_asset(AssetId::Token(custom.into()));
+        settings.show_asset(AssetId::Token(TokenId::UsdcSpl.into()));
+        let saved = serde_json::to_string(&settings).unwrap();
+        let read: StoredSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(
+            read.shown_tokens,
+            BTreeSet::from([Token::Listed(TokenId::UsdcSpl), Token::Custom(custom)])
+        );
+    }
+
+    #[test]
     fn showing_an_asset_replaces_only_its_own_chain() {
         let mut settings = StoredSettings::default();
-        settings.show_asset(AssetId::Token(TokenId::UsdtErc20));
-        settings.show_asset(AssetId::Token(TokenId::UsdcSpl));
-        assert_eq!(settings.shown_tokens, BTreeSet::from([TokenId::UsdtErc20, TokenId::UsdcSpl]));
+        settings.show_asset(AssetId::Token(TokenId::UsdtErc20.into()));
+        settings.show_asset(AssetId::Token(TokenId::UsdcSpl.into()));
+        assert_eq!(
+            settings.shown_tokens,
+            BTreeSet::from([TokenId::UsdtErc20, TokenId::UsdcSpl].map(Token::Listed))
+        );
 
-        settings.show_asset(AssetId::Token(TokenId::UsdcErc20));
-        assert_eq!(settings.shown_tokens, BTreeSet::from([TokenId::UsdcErc20, TokenId::UsdcSpl]));
+        settings.show_asset(AssetId::Token(TokenId::UsdcErc20.into()));
+        assert_eq!(
+            settings.shown_tokens,
+            BTreeSet::from([TokenId::UsdcErc20, TokenId::UsdcSpl].map(Token::Listed))
+        );
 
         settings.show_asset(AssetId::Native(ChainId::Solana));
-        assert_eq!(settings.shown_tokens, BTreeSet::from([TokenId::UsdcErc20]));
+        assert_eq!(settings.shown_tokens, BTreeSet::from([TokenId::UsdcErc20].map(Token::Listed)));
 
         settings.show_asset(AssetId::Native(ChainId::Bitcoin));
-        assert_eq!(settings.shown_tokens, BTreeSet::from([TokenId::UsdcErc20]));
+        assert_eq!(settings.shown_tokens, BTreeSet::from([TokenId::UsdcErc20].map(Token::Listed)));
     }
 
     #[test]

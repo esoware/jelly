@@ -31,7 +31,8 @@ pub(crate) fn of(payment: &Payment) -> TxPreview {
                 ));
             }
         }
-        Transfer::Jetton { attached_nanogram, .. } => {
+        Transfer::Jetton { ref token, attached_nanogram, .. } => {
+            details.push(TxDetail::new("Token contract", token.contract()));
             let attached = CHAIN.format_amount(Amount::from(attached_nanogram));
             warnings.push(TxWarning::new(
                 TxWarningKind::Estimated,

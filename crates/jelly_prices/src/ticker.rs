@@ -19,7 +19,7 @@ impl Ticker {
     }
 
     pub(crate) fn assets(self) -> impl Iterator<Item = AssetId> {
-        AssetId::all().filter(move |asset| Self::of(asset.coin()) == self)
+        AssetId::all().filter(move |asset| asset.coin().map(Self::of) == Some(self))
     }
 }
 

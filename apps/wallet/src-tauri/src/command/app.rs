@@ -1,5 +1,5 @@
 use jelly_core::{
-    AssetId, ChainId, Coin, CustomFee, FeeLevel, ProxySetting, ScriptKind, wire_enum,
+    AssetId, ChainId, Coin, CustomFee, FeeLevel, ProxySetting, ScriptKind, Token, wire_enum,
 };
 use serde::Serialize;
 use specta::Type;
@@ -33,6 +33,9 @@ pub(crate) struct ChainMeta {
     has_destination_tags: bool,
     has_comments: bool,
     has_subaddresses: bool,
+    has_tokens: bool,
+    /// Who answers a token search.
+    token_index: Option<&'static str>,
     can_hold_standalone_keys: bool,
     can_pool_sources: bool,
 }
@@ -53,6 +56,8 @@ pub(crate) struct AssetMeta {
     chain: ChainId,
     coin: Coin,
     decimals: u8,
+    /// `None` for a native coin.
+    contract: Option<&'static str>,
 }
 
 #[tauri::command]
@@ -146,6 +151,8 @@ pub(crate) async fn list_chain_metadata() -> Result<Vec<ChainMeta>, IpcError> {
             has_destination_tags: spec.has_destination_tags,
             has_comments: spec.has_comments,
             has_subaddresses: spec.has_subaddresses,
+            has_tokens: spec.has_tokens,
+            token_index: jelly_tokens::index_name(spec.chain),
             can_hold_standalone_keys: spec.can_hold_standalone_keys(),
             can_pool_sources: spec.chain.is_utxo(),
         }
@@ -168,11 +175,17 @@ pub(crate) async fn list_coin_metadata() -> Result<Vec<CoinMeta>, IpcError> {
 #[tauri::command]
 #[specta::specta]
 pub(crate) async fn list_asset_metadata() -> Result<Vec<AssetMeta>, IpcError> {
-    let metadata = AssetId::all().map(|asset| AssetMeta {
-        asset,
-        chain: asset.chain(),
-        coin: asset.coin(),
-        decimals: asset.decimals(),
+    let metadata = AssetId::all().filter_map(|asset| {
+        Some(AssetMeta {
+            asset,
+            chain: asset.chain(),
+            coin: asset.coin()?,
+            decimals: asset.decimals(),
+            contract: match asset {
+                AssetId::Token(Token::Listed(token)) => Some(token.contract()),
+                AssetId::Token(Token::Custom(_)) | AssetId::Native(_) => None,
+            },
+        })
     });
     Ok(metadata.collect())
 }
@@ -209,6 +222,8 @@ mod tests {
             assert_eq!(metadata.has_destination_tags, spec.has_destination_tags);
             assert_eq!(metadata.has_comments, spec.has_comments);
             assert_eq!(metadata.has_subaddresses, spec.has_subaddresses);
+            assert_eq!(metadata.has_tokens, spec.has_tokens);
+            assert_eq!(metadata.token_index, jelly_tokens::index_name(chain));
             assert_eq!(metadata.can_hold_standalone_keys, spec.can_hold_standalone_keys());
         }
     }
@@ -253,16 +268,19 @@ mod tests {
         for metadata in &all {
             let key = metadata.asset.key();
             assert_eq!(metadata.chain, metadata.asset.chain(), "{key}");
-            assert_eq!(metadata.coin, metadata.asset.coin(), "{key}");
+            assert_eq!(Some(metadata.coin), metadata.asset.coin(), "{key}");
+            let is_token = matches!(metadata.asset, AssetId::Token(_));
+            assert_eq!(metadata.contract.is_some(), is_token, "{key}");
             assert_eq!(metadata.decimals, metadata.asset.decimals(), "{key}");
         }
         let find = |asset| {
             all.iter().find(|metadata| metadata.asset == asset).expect("the asset has metadata")
         };
-        let bep = find(AssetId::Token(TokenId::UsdtBep20));
+        let bep = find(AssetId::Token(TokenId::UsdtBep20.into()));
         assert_eq!(bep.decimals, 18);
         assert_eq!(bep.chain, ChainId::Bsc);
         assert_eq!(bep.coin, Coin::Usdt);
+        assert_eq!(bep.contract, Some("0x55d398326f99059fF775485246999027B3197955"));
         assert_eq!(find(AssetId::Native(ChainId::Bsc)).coin, Coin::Bnb);
         assert_eq!(find(AssetId::Native(ChainId::Arbitrum)).coin, Coin::Eth);
     }

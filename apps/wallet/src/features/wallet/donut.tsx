@@ -6,7 +6,7 @@ import { appendClassName } from "@/lib/class-name.ts"
 import { sliceWeights } from "@/lib/portfolio.ts"
 import type { Allocation } from "@/lib/portfolio.ts"
 import { lerp, mixColors, useMorph } from "@/ui/use-morph.ts"
-import { assetBrand } from "@/widgets/logos.tsx"
+import { assetColors } from "@/widgets/logos.tsx"
 
 const VIEW = 100
 const CENTER = VIEW / 2
@@ -383,7 +383,7 @@ export function Donut({
 
 export function allocationSlices(allocation: Allocation): DonutSlice[] {
     return sliceWeights(allocation).map(({ asset, weight }) => {
-        const brand = assetBrand(asset)
+        const brand = assetColors(asset)
         return {
             id: assetKey(asset),
             weight,

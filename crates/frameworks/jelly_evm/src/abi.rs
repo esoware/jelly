@@ -1,3 +1,5 @@
+use std::str;
+
 use alloy::primitives::{Address, B256, Bytes, U256, address};
 use alloy::sol;
 use alloy::sol_types::{SolCall as _, SolEvent as _};
@@ -8,6 +10,9 @@ sol! {
     interface IERC20 {
         function balanceOf(address owner) external view returns (uint256);
         function transfer(address to, uint256 value) external returns (bool);
+        function decimals() external view returns (uint256);
+        function name() external view returns (string);
+        function symbol() external view returns (string);
         event Transfer(address indexed from, address indexed to, uint256 value);
     }
 }
@@ -57,6 +62,8 @@ sol! {
     }
 }
 
+pub(crate) use IMulticall3::Call3Result;
+
 pub(crate) const TRANSFER_TOPIC: B256 = IERC20::Transfer::SIGNATURE_HASH;
 
 pub(crate) const NATIVE_TRANSFER_TOPIC: B256 = bor::IBorNativeToken::LogTransfer::SIGNATURE_HASH;
@@ -67,6 +74,9 @@ pub(crate) const BOR_NATIVE_TOKEN: Address = address!("0x00000000000000000000000
 pub(crate) const MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
 
 pub(crate) const GAS_PRICE_ORACLE: Address = address!("0x420000000000000000000000000000000000000F");
+
+/// Optimism's ETH from before Bedrock. It still answers with native balances but refuses transfers.
+pub(crate) const LEGACY_ETH: Address = address!("0xDeadDeAddeAddEAddeadDEaDDEAdDeaDDeAD0000");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Transfer {
@@ -82,6 +92,34 @@ pub(crate) fn balance_of_calldata(owner: Address) -> Vec<u8> {
 /// The wallet never builds an approval, because an allowance outlives the send.
 pub(crate) fn transfer_calldata(to: Address, value: U256) -> Vec<u8> {
     IERC20::transferCall { to, value }.abi_encode()
+}
+
+pub(crate) fn decimals_calldata() -> Vec<u8> {
+    IERC20::decimalsCall {}.abi_encode()
+}
+
+pub(crate) fn name_calldata() -> Vec<u8> {
+    IERC20::nameCall {}.abi_encode()
+}
+
+pub(crate) fn symbol_calldata() -> Vec<u8> {
+    IERC20::symbolCall {}.abi_encode()
+}
+
+/// Read as a full word, so a contract that answers more than a `uint8` is refused rather than
+/// truncated.
+pub(crate) fn decode_decimals(returned: &[u8]) -> Option<u8> {
+    u8::try_from(IERC20::decimalsCall::abi_decode_returns(returned).ok()?).ok()
+}
+
+/// Tokens from before ERC-20 settled, such as MKR, answer a zero-padded `bytes32`.
+pub(crate) fn decode_label(returned: &[u8]) -> Option<String> {
+    if let Ok(text) = IERC20::nameCall::abi_decode_returns(returned) {
+        return Some(text);
+    }
+    let word: &[u8; 32] = returned.try_into().ok()?;
+    let end = word.iter().position(|byte| *byte == 0).unwrap_or(word.len());
+    str::from_utf8(&word[..end]).ok().map(str::to_owned)
 }
 
 pub(crate) fn eth_balance_calldata(owner: Address) -> Vec<u8> {
@@ -113,9 +151,7 @@ pub(crate) fn decode_l1_fee(returned: &[u8]) -> Result<U256, EvmError> {
         .map_err(|source| EvmError::AbiDecode { what: "getL1FeeUpperBound", source })
 }
 
-pub(crate) fn decode_aggregate3(
-    returned: &[u8],
-) -> Result<Vec<IMulticall3::Call3Result>, EvmError> {
+pub(crate) fn decode_aggregate3(returned: &[u8]) -> Result<Vec<Call3Result>, EvmError> {
     IMulticall3::aggregate3Call::abi_decode_returns(returned)
         .map_err(|source| EvmError::AbiDecode { what: "aggregate3", source })
 }
@@ -181,6 +217,26 @@ mod tests {
 
         assert!(decode_transfer(&topics[..2], &data).is_none(), "a transfer has three topics");
         assert!(decode_transfer(&topics, &[]).is_none(), "a transfer carries a value word");
+    }
+
+    #[test]
+    fn a_label_reads_as_a_string_or_as_padded_bytes() {
+        let string = IERC20::nameCall::abi_encode_returns(&String::from("Pepe"));
+        assert_eq!(decode_label(&string).as_deref(), Some("Pepe"));
+        let mut word = [0u8; 32];
+        word[..3].copy_from_slice(b"MKR");
+        assert_eq!(decode_label(&word).as_deref(), Some("MKR"));
+        for unreadable in [&[][..], &[0xff; 32], &[1; 20]] {
+            assert_eq!(decode_label(unreadable), None);
+        }
+    }
+
+    #[test]
+    fn decimals_wider_than_a_byte_are_refused_rather_than_truncated() {
+        let answered = |value: u64| U256::from(value).to_be_bytes::<32>();
+        assert_eq!(decode_decimals(&answered(18)), Some(18));
+        assert_eq!(decode_decimals(&answered(256 + 18)), None);
+        assert_eq!(decode_decimals(&[]), None, "an address with no code answers nothing");
     }
 
     /// From Polygon block 95,473,283. The four words after the amount are both

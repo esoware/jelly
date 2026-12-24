@@ -10,7 +10,7 @@ import {
 import { assetKey } from "@/lib/chain.ts"
 import type { Parsed } from "@/lib/format.ts"
 
-export const PRICE_DECIMALS = 8
+export const PRICE_DECIMALS = 12
 
 const PRICE_SIGNIFICANT_DIGITS = 4
 

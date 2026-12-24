@@ -145,6 +145,11 @@ impl Request {
         Self::constant_call(owner, contract, abi::BALANCE_OF_SIGNATURE, abi::balance_of_args(owner))
     }
 
+    /// For a view that takes no arguments and answers alike whoever asks.
+    pub(crate) fn token_view(contract: &address::Body, signature: &'static str) -> Self {
+        Self::constant_call(contract, &contract.to_string(), signature, String::new())
+    }
+
     pub(crate) fn measure_transfer(
         owner: &address::Body,
         contract: &str,

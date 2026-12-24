@@ -15,6 +15,7 @@ mod pin;
 mod schema;
 mod sql;
 mod store;
+mod token;
 mod tx;
 mod wallet;
 
@@ -31,5 +32,6 @@ pub use crate::history::{
 pub use crate::patch::Patch;
 pub use crate::pin::PinRow;
 pub use crate::store::{Store, Writer};
+pub use crate::token::{TokenLabel, TokenRow};
 pub use crate::tx::TxWrite;
 pub use crate::wallet::{ChainStatePatch, ChainStateRow, NewWallet, WalletRow, WalletSettingsRow};

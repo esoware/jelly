@@ -2,8 +2,7 @@ import { queryOptions } from "@tanstack/react-query"
 
 import type { ContactRecord } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
-
-const NAME_ORDER = new Intl.Collator(undefined, { sensitivity: "base", numeric: true })
+import { NAME_ORDER } from "@/lib/format.ts"
 
 export const contactKeys = {
     root: ["contacts"] as const,

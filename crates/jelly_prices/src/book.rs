@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use jelly_core::{AssetId, FiatCurrency};
+use jelly_core::{AssetId, CustomToken, FiatCurrency, Token};
 use serde::Serialize;
 
+use crate::llama::TokenQuote;
 use crate::price::Price;
 use crate::quote::Quotes;
 
@@ -113,6 +114,27 @@ impl PriceBook {
         }
         published.discarded = self.expire(now_unix_secs);
         published
+    }
+
+    pub(crate) fn apply_tokens(&mut self, quotes: &[TokenQuote], now_unix_secs: i64) -> Published {
+        let mut published = Published::default();
+        for &TokenQuote { token, price, as_of_unix_secs } in quotes {
+            if as_of_unix_secs < cutoff_unix_secs(now_unix_secs) {
+                continue;
+            }
+            let usd = Dated { value: price, as_of_unix_secs: as_of_unix_secs.min(now_unix_secs) };
+            published.tally(apply(&mut self.usd_prices, AssetId::Token(token.into()), usd));
+        }
+        published
+    }
+
+    pub(crate) fn keep_tokens(&mut self, tokens: &BTreeSet<CustomToken>) -> bool {
+        let before = self.usd_prices.len();
+        self.usd_prices.retain(|asset, _| match asset {
+            AssetId::Token(Token::Custom(token)) => tokens.contains(token),
+            AssetId::Token(Token::Listed(_)) | AssetId::Native(_) => true,
+        });
+        self.usd_prices.len() != before
     }
 
     pub(crate) fn expire(&mut self, now_unix_secs: i64) -> usize {

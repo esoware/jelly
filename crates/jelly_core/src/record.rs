@@ -50,15 +50,28 @@ pub struct TxRecord {
     pub outcome: TxOutcome,
     pub amount: Amount,
     pub fee: Option<Amount>,
+    /// Read from the whole transaction, so a missing fee is one this row doesn't carry, not one
+    /// still unknown. Never persisted.
+    pub is_whole: bool,
+    /// Read from what a token call asked for, which the transfers it logged can differ from. A
+    /// stored row keeps its amount, direction, and counterparty unless the call reverted. Never
+    /// persisted.
+    pub is_from_call: bool,
     /// Native-asset deposit for a token account the transfer opened. Held there, not spent.
     pub rent: Option<Amount>,
     pub counterparty: Option<String>,
     /// The parent, when this is a child-pays-for-parent speed-up that moves nothing else.
     pub pays_for: Option<TxId>,
+    /// False when it moves something a speed-up doesn't, so a stored `pays_for` goes. Never
+    /// persisted.
+    pub can_be_speed_up: bool,
     /// A balance-delta placeholder of the same address and asset that this transaction accounts
     /// for. Never persisted. Writing the record deletes it.
     pub replaces: Option<TxId>,
     pub height: Option<u64>,
+    /// The height is only the tip when this was read, since the provider names no block. A stored
+    /// row keeps the height it has. Never persisted.
+    pub has_stand_in_height: bool,
     /// Unix seconds of the block, or of the first sighting while unmined.
     pub timestamp: Option<i64>,
     /// Never persisted. Derived at read time from the tip.
@@ -83,11 +96,15 @@ impl TxRecord {
                 outcome: TxOutcome::Success,
                 amount,
                 fee: None,
+                is_whole: false,
+                is_from_call: false,
                 rent: None,
                 counterparty: None,
                 pays_for: None,
+                can_be_speed_up: true,
                 replaces: None,
                 height: None,
+                has_stand_in_height: false,
                 timestamp: None,
                 confirmations: 0,
                 detection: TxDetection::Full,
@@ -108,6 +125,16 @@ impl TxRecordBuilder {
         self
     }
 
+    pub const fn whole(mut self) -> Self {
+        self.record.is_whole = true;
+        self
+    }
+
+    pub const fn read_from_call(mut self) -> Self {
+        self.record.is_from_call = true;
+        self
+    }
+
     pub const fn rent(mut self, rent: Amount) -> Self {
         self.record.rent = Some(rent);
         self
@@ -123,10 +150,20 @@ impl TxRecordBuilder {
         self
     }
 
+    pub const fn not_a_speed_up(mut self) -> Self {
+        self.record.can_be_speed_up = false;
+        self
+    }
+
     pub fn confirmed_at(mut self, height: u64, unix_secs: Option<i64>, tip: u64) -> Self {
         self.record.height = Some(height);
         self.record.timestamp = unix_secs;
         self.record.confirmations = confirmations(Some(height), tip);
+        self
+    }
+
+    pub const fn stand_in_height(mut self) -> Self {
+        self.record.has_stand_in_height = true;
         self
     }
 

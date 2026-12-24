@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
-    FeeQuote, KeyMaterial, PendingTracker, RetryPolicy, SignedTx, TxId, TxRequest, UnsignedTx,
-    WatchedAddress, sole_key,
+    ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, CustomToken,
+    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, RetryPolicy, SignedTx, TokenFacts,
+    TokenReader, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex as AsyncMutex;
@@ -22,10 +22,11 @@ use crate::params::ParamCache;
 use crate::payload::TronPayload;
 use crate::pending::Tracked;
 use crate::send::{self, Inputs};
-use crate::sign;
 use crate::state::States;
 use crate::sync::{self, PassInputs};
+use crate::token::TokenTable;
 use crate::watched::{self, Watched};
+use crate::{address, sign};
 
 const TARGET: &str = "jelly::tron::adapter";
 
@@ -35,6 +36,7 @@ pub struct TronAdapter {
     params: ParamCache,
     states: States,
     clock: Arc<dyn Clock>,
+    tokens: TokenTable,
     watch: RwLock<Arc<[Watched]>>,
     pass: AsyncMutex<HashMap<i64, Gate>>,
 }
@@ -53,13 +55,16 @@ impl TronAdapter {
         node: Arc<dyn TronNode>,
         cursors: Arc<dyn CursorStore>,
         clock: Arc<dyn Clock>,
+        tokens: &[CustomToken],
     ) -> Self {
+        let tokens = TokenTable::new(tokens);
         Self {
             config: TronConfig::default(),
             client: TronClient::new(node),
             params: ParamCache::default(),
-            states: States::new(cursors),
+            states: States::new(cursors, &tokens),
             clock,
+            tokens,
             watch: RwLock::new(Arc::from([])),
             pass: AsyncMutex::new(HashMap::new()),
         }
@@ -93,6 +98,7 @@ impl TronAdapter {
             client: &self.client,
             config: &self.config,
             params: self.params.get(&self.client, self.clock.as_ref()).await,
+            tokens: &self.tokens,
         };
         send::resolve(&inputs, request, sender).await
     }
@@ -137,6 +143,7 @@ impl ChainAdapter for TronAdapter {
             client: &self.client,
             config: &self.config,
             states: &self.states,
+            tokens: &self.tokens,
             clock: self.clock.as_ref(),
         };
         let running = sync::run(&inputs, &watched, &mut gates, deadline, events);
@@ -152,17 +159,17 @@ impl ChainAdapter for TronAdapter {
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
         let plan = self.resolve(request).await?;
-        Ok(plan.quote(request.amount)?)
+        Ok(plan.quote(request.amount, &self.tokens)?)
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
         let plan = self.resolve(request).await?;
-        Ok(plan.unsigned()?)
+        Ok(plan.unsigned(&self.tokens)?)
     }
 
     /// Tracks in memory only, since a build that's never broadcast isn't a transaction.
     fn sign_tx(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, ChainError> {
-        let (facts, signed) = sign::sign(tx, sole_key(keys)?)?;
+        let (facts, signed) = sign::sign(tx, sole_key(keys)?, &self.tokens)?;
         self.states.ensure_readable()?;
         let address_id = self
             .watch_set()
@@ -227,6 +234,18 @@ impl ChainAdapter for TronAdapter {
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
         Some(self)
+    }
+
+    fn token_reader(&self) -> Option<&dyn TokenReader> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl TokenReader for TronAdapter {
+    async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError> {
+        let contract = address::Body::parse("the token", contract)?;
+        Ok(self.client.token_facts(&contract).await?)
     }
 }
 

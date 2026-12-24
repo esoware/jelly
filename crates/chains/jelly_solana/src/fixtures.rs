@@ -1,10 +1,12 @@
-use jelly_core::{AssetId, ChainId, TokenId};
+use std::sync::Arc;
+
+use jelly_core::{AssetId, ChainId, Token, TokenId};
 use solana_pubkey::Pubkey;
 
 use crate::pending::Tracked;
 use crate::rpc::RawAccount;
 use crate::test_util::{TokenState, token_account_data};
-use crate::token::SolanaToken;
+use crate::token::{SolanaToken, TokenTable};
 
 /// A recorded mainnet wallet address.
 pub(crate) const OWNER: Pubkey =
@@ -28,7 +30,17 @@ pub(crate) fn token_account(
 }
 
 pub(crate) fn usdc() -> SolanaToken {
-    SolanaToken::try_from(TokenId::UsdcSpl).expect("usdc is carried")
+    listed(TokenId::UsdcSpl)
+}
+
+pub(crate) fn listed_tokens() -> Arc<[SolanaToken]> {
+    TokenTable::new(&[]).known()
+}
+
+pub(crate) fn listed(id: TokenId) -> SolanaToken {
+    let asset = AssetId::Token(Token::Listed(id));
+    let tokens = listed_tokens();
+    tokens.iter().copied().find(|token| token.asset() == asset).expect("a carried token")
 }
 
 pub(crate) fn tracked(signature: &str, address_id: i64) -> Tracked {

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,18 +12,22 @@ use bitcoin::{CompactTarget, OutPoint, TxMerkleNode};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, Deadline, EventSink, FeeSelection, ScriptKind, TxDetection, TxDirection,
-    TxId, TxOutcome, WalletEvent, confirmations,
-    test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, records},
+    TxId, TxOutcome, TxRecord, WalletEvent, confirmations,
+    test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_electrum::{Method, test_util::Answer};
-use jelly_utxo::test_util::{
-    BLOCK_UNIX_SECONDS, MINED_AT, TIP, claimed, cursor_summary, tx_spending, units,
+use jelly_utxo::{
+    UtxoParams,
+    test_util::{
+        BLOCK_UNIX_SECONDS, MINED_AT, TIP, TestKey, claimed, cursor_summary, test_key, tx_paying,
+        tx_spending, tx_spending_each, units,
+    },
 };
 use serde_json::Value;
 
 use crate::common::{
-    BITCOIN, CHAINS, Harness, LITECOIN, Ledger, MINED_LATER, Setup, Wallet, genesis_header,
-    kind_of, payload, synced, watched,
+    BITCOIN, CHAINS, Harness, LITECOIN, Ledger, MINED_LATER, ScriptLedger, Setup, Wallet,
+    genesis_header, kind_of, payload, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 190_000;
@@ -265,6 +270,7 @@ async fn a_confirmation_is_announced_only_while_the_record_is_still_shallow() {
                 WalletEvent::BalanceChanged(_)
                 | WalletEvent::TxUpdated(_)
                 | WalletEvent::TxDetected(_)
+                | WalletEvent::TxRetracted(_)
                 | WalletEvent::SyncProgress(_) => None,
             })
             .collect();
@@ -381,6 +387,7 @@ async fn a_send_this_session_decoded_confirms_without_a_download() {
         assert_eq!(record.direction, TxDirection::Outgoing);
         assert_eq!(record.amount, units(50_000));
         assert_eq!(record.fee, Some(units(FUNDING_SAT - 50_000 - 130_000)));
+        assert!(record.is_whole, "{}", params.chain);
         assert!(emitted.iter().any(|event| matches!(
             *event,
             WalletEvent::BalanceChanged(ref update) if update.balance == units(130_000)
@@ -750,20 +757,10 @@ async fn a_balance_update_a_full_queue_dropped_is_sent_again_by_a_later_pass() {
             harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
         }
 
-        let balances: Vec<Amount> = sink
-            .inner
-            .drain()
-            .iter()
-            .filter_map(|event| match *event {
-                WalletEvent::BalanceChanged(ref update) if update.address_id == 7 => {
-                    Some(update.balance)
-                }
-                WalletEvent::BalanceChanged(_)
-                | WalletEvent::TxDetected(_)
-                | WalletEvent::TxUpdated(_)
-                | WalletEvent::TxConfirmed(_)
-                | WalletEvent::SyncProgress(_) => None,
-            })
+        let balances: Vec<Amount> = balances(&sink.inner.drain())
+            .into_iter()
+            .filter(|(address_id, _, _)| *address_id == 7)
+            .map(|(_, _, balance)| balance)
             .collect();
         assert!(
             balances.contains(&units(FUNDING_SAT)),
@@ -772,5 +769,108 @@ async fn a_balance_update_a_full_queue_dropped_is_sent_again_by_a_later_pass() {
              {balances:?}",
             params.chain
         );
+    }
+}
+
+/// A stranger pays two addresses at once, and they pay one back together.
+struct Pooled {
+    keys: [TestKey; 2],
+    ledger: ScriptLedger,
+}
+
+impl Pooled {
+    fn new(params: &UtxoParams, has_first_paid_first: bool) -> Self {
+        let kind = kind_of(params);
+        let [first, second, theirs] = [1, 3, 2].map(|seed| test_key(params, kind, seed));
+        let root = tx_paying(&[(theirs.script_pubkey(), 200_000)]);
+        let deposit = tx_spending(
+            &root,
+            0,
+            &[(first.script_pubkey(), 60_000), (second.script_pubkey(), 70_000)],
+        );
+        let mut spent = [0, 1].map(|vout| OutPoint { txid: deposit.compute_txid(), vout });
+        if !has_first_paid_first {
+            spent.reverse();
+        }
+        let outputs = [(theirs.script_pubkey(), 120_000), (first.script_pubkey(), 9_000)];
+        let payment = tx_spending_each(&spent, &outputs);
+        let ledger = ScriptLedger::new()
+            .known(&root)
+            .confirmed(&deposit, MINED_AT, &[&first, &second])
+            .confirmed(&payment, MINED_LATER, &[&first, &second])
+            .unspent(&payment, 1, MINED_LATER);
+        Self { keys: [first, second], ledger }
+    }
+
+    /// The rows the engine's store ends up with after a pass over `ids`.
+    async fn sync(&self, harness: &Harness, ids: &[i64]) -> BTreeMap<(i64, String), TxRecord> {
+        self.ledger.serve(harness, &self.keys.each_ref());
+        let addresses: Vec<_> = [7, 8]
+            .into_iter()
+            .zip(&self.keys)
+            .filter(|(id, _)| ids.contains(id))
+            .map(|(id, key)| watched(&harness.params, id, key.address()))
+            .collect();
+        harness.watch(&addresses).await.expect("the addresses are watched");
+        let progress = harness.sync().await.expect("a pass");
+        assert!(progress.is_history_complete, "one pass reads it all");
+        let records = harness.records();
+        assert!(records.iter().all(|record| record.is_whole), "a stored fee would stay");
+        records
+            .into_iter()
+            .map(|record| ((record.address_id, record.txid.value().to_owned()), record))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_addresses_leaves_the_records_a_first_sync_would_make() {
+    let changes: [(&[i64], &[i64]); 4] =
+        [(&[7], &[7, 8]), (&[8], &[7, 8]), (&[7, 8], &[7]), (&[7, 8], &[8])];
+    for params in CHAINS {
+        for (before, after) in changes {
+            for has_first_paid_first in [true, false] {
+                let wallet = Pooled::new(&params, has_first_paid_first);
+                let expected = wallet.sync(&Harness::new(Setup::on(&params)), after).await;
+
+                let harness = Harness::new(Setup::on(&params));
+                let mut rows = wallet.sync(&harness, before).await;
+                rows.extend(wallet.sync(&harness, after).await);
+                rows.retain(|(address_id, _), _| after.contains(address_id));
+                assert_eq!(rows, expected, "{} {before:?} {after:?}", params.chain);
+
+                harness.forget_calls();
+                assert!(wallet.sync(&harness, after).await.is_empty());
+                assert_eq!(harness.calls(Method::GetTransaction), 0, "they are read again once");
+            }
+        }
+    }
+}
+
+/// Version 6, before a cursor said which transactions the wallet's addresses share.
+const UNSHARED_VERSION: u32 = 6;
+
+#[tokio::test]
+async fn an_upgrade_corrects_the_records_of_addresses_first_synced_apart() {
+    for params in CHAINS {
+        let wallet = Pooled::new(&params, false);
+        let expected = wallet.sync(&Harness::new(Setup::on(&params)), &[7, 8]).await;
+
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let mut rows = BTreeMap::new();
+        for id in [7, 8] {
+            let apart = Harness::new(Setup::on(&params));
+            rows.extend(wallet.sync(&apart, &[id]).await);
+            let scope = CursorScope::Address(id);
+            let cursor = apart.cursors.load_scan(scope, params.scan_stream).await.unwrap().unwrap();
+            let mut bytes = cursor.with_bytes(<[u8]>::to_vec);
+            bytes.truncate(bytes.len() - 4);
+            bytes[..4].copy_from_slice(&UNSHARED_VERSION.to_le_bytes());
+            cursors.advance(scope, params.scan_stream, CursorBytes::new(bytes)).await.unwrap();
+        }
+        assert_ne!(rows, expected);
+        let upgraded = Harness::over(Setup::on(&params), cursors);
+        rows.extend(wallet.sync(&upgraded, &[7, 8]).await);
+        assert_eq!(rows, expected, "{}", params.chain);
     }
 }

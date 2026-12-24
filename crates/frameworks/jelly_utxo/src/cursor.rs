@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bitcoin::hashes::Hash as _;
 use bitcoin::{OutPoint, Txid};
@@ -8,14 +8,18 @@ use jelly_electrum::{HistoryDigest, HistoryEntry};
 use crate::script::SpendableScript;
 use crate::utxo::{Origin, Utxo, to_u64};
 
-/// Any other version decodes as unreadable state, not as a missing cursor.
-const CURSOR_VERSION: u32 = 6;
+/// Any version but these two decodes as unreadable state, not as a missing cursor.
+const CURSOR_VERSION: u32 = 7;
+
+/// Didn't say which transactions the wallet's addresses share, so each of those is read again.
+const UNSHARED_VERSION: u32 = 6;
 
 const COIN_BYTES: usize = 1 + 32 + 4 + 8 + 4;
 const SEEN_BYTES: usize = 32 + 4;
 const PENDING_BYTES: usize = 32 + 1 + 4;
 const OUTPOINT_BYTES: usize = 32 + 4;
-const HEADER_BYTES: usize = 4 + 1 + 4 + 4 + 4;
+const SHARED_BYTES: usize = 32 + 8;
+const HEADER_BYTES: usize = 4 + 1 + 4 + 4 + 4 + 4;
 
 const PARTIAL: u8 = 2;
 
@@ -58,6 +62,8 @@ pub(crate) struct CursorPending {
 /// count     u32
 /// pending   count * { txid [u8; 32], direction u8, count u32,
 ///                     spends count * { txid [u8; 32], vout u32 } }
+/// count     u32
+/// shared    count * { txid [u8; 32], address id i64 }
 /// ```
 ///
 /// Coin flag bits are 0 for confirmed, 1 for coinbase, 2 for peg-out, 3 for the wallet's
@@ -74,6 +80,9 @@ pub(crate) struct SyncCursor {
     coins: Vec<CursorUtxo>,
     seen: BTreeMap<Txid, Option<u32>>,
     pending: Vec<CursorPending>,
+    /// The wallet's other addresses in each seen transaction when it was read. They decide what
+    /// this address's record says it moved and paid.
+    shared: BTreeSet<(Txid, i64)>,
 }
 
 impl SyncCursor {
@@ -98,7 +107,38 @@ impl SyncCursor {
                 .collect(),
             seen: history.iter().map(|item| (item.txid, item.confirmation.height())).collect(),
             pending,
+            shared: BTreeSet::new(),
         }
+    }
+
+    pub(crate) fn share(&mut self, shared: &BTreeSet<(Txid, i64)>) {
+        self.shared =
+            shared.iter().filter(|(txid, _)| self.seen.contains_key(txid)).copied().collect();
+    }
+
+    /// The seen transactions of `history` whose other addresses are no longer the ones in
+    /// `shared`.
+    pub(crate) fn reshared(
+        &self,
+        history: &[HistoryEntry],
+        shared: &BTreeSet<(Txid, i64)>,
+    ) -> BTreeSet<Txid> {
+        let changed: BTreeSet<Txid> =
+            self.shared.symmetric_difference(shared).map(|(txid, _)| *txid).collect();
+        history
+            .iter()
+            .map(|item| item.txid)
+            .filter(|txid| changed.contains(txid) && self.seen.contains_key(txid))
+            .collect()
+    }
+
+    /// Leaves `txids` for the next round to read again.
+    pub(crate) fn forget(&mut self, txids: &BTreeSet<Txid>) {
+        self.digest = None;
+        self.is_partial = true;
+        self.coins.retain(|coin| !txids.contains(&coin.outpoint.txid));
+        self.seen.retain(|txid, _| !txids.contains(txid));
+        self.pending.retain(|tx| !txids.contains(&tx.txid));
     }
 
     pub(crate) fn partial(
@@ -169,7 +209,8 @@ impl SyncCursor {
                 + digest_bytes
                 + self.coins.len() * COIN_BYTES
                 + self.seen.len() * SEEN_BYTES
-                + pending_bytes,
+                + pending_bytes
+                + self.shared.len() * SHARED_BYTES,
         );
         encoded.extend_from_slice(&CURSOR_VERSION.to_le_bytes());
         encoded.push(if self.is_partial { PARTIAL } else { u8::from(self.digest.is_some()) });
@@ -212,12 +253,18 @@ impl SyncCursor {
                 encoded.extend_from_slice(&outpoint.vout.to_le_bytes());
             }
         }
+        encoded.extend_from_slice(&count(self.shared.len()).to_le_bytes());
+        for (txid, address_id) in &self.shared {
+            encoded.extend_from_slice(&txid.to_byte_array());
+            encoded.extend_from_slice(&address_id.to_le_bytes());
+        }
         encoded
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut reader = Reader { bytes };
-        if u32::from_le_bytes(reader.take::<4>()?) != CURSOR_VERSION {
+        let version = u32::from_le_bytes(reader.take::<4>()?);
+        if !matches!(version, CURSOR_VERSION | UNSHARED_VERSION) {
             return None;
         }
         let [flags] = reader.take::<1>()?;
@@ -290,10 +337,19 @@ impl SyncCursor {
             }
             pending.push(CursorPending { txid, direction, spends });
         }
+        let mut shared = BTreeSet::new();
+        if version == CURSOR_VERSION {
+            for _ in 0..u32::from_le_bytes(reader.take::<4>()?) {
+                let txid = Txid::from_byte_array(reader.take::<32>()?);
+                if !shared.insert((txid, i64::from_le_bytes(reader.take::<8>()?))) {
+                    return None;
+                }
+            }
+        }
         if reader.remaining() != 0 {
             return None;
         }
-        Some(Self { digest, is_partial: flags == PARTIAL, coins, seen, pending })
+        Some(Self { digest, is_partial: flags == PARTIAL, coins, seen, pending, shared })
     }
 }
 
@@ -347,7 +403,9 @@ mod tests {
                 OutPoint { txid: fixture_txid(6), vout: 2 },
             ],
         }];
-        let cursor = SyncCursor::new(Some(digest), &coins, &history, pending.clone());
+        let mut cursor = SyncCursor::new(Some(digest), &coins, &history, pending.clone());
+        cursor.share(&BTreeSet::from([(fixture_txid(3), 8), (fixture_txid(9), 8)]));
+        assert_eq!(cursor.shared, BTreeSet::from([(fixture_txid(3), 8)]), "only what it has seen");
 
         let bytes = cursor.encode();
         let back = SyncCursor::decode(&bytes).expect("it decodes");
@@ -363,7 +421,7 @@ mod tests {
         assert!(!back.is_seen_at(fixture_txid(4), TIP - 5), "seen only in the mempool");
         assert!(!back.is_seen_at(fixture_txid(5), TIP - 5), "never seen");
 
-        assert_eq!(bytes.len(), 4 + 1 + 32 + 4 + 3 * 49 + 4 + 2 * 36 + 4 + 37 + 2 * 36);
+        assert_eq!(bytes.len(), 4 + 1 + 32 + 4 + 3 * 49 + 4 + 2 * 36 + 4 + 37 + 2 * 36 + 4 + 40);
 
         assert!(SyncCursor::decode(b"").is_none());
         assert!(SyncCursor::decode(b"not a cursor").is_none());
@@ -374,6 +432,49 @@ mod tests {
         let mut wrong_version = bytes;
         wrong_version[..4].copy_from_slice(&(CURSOR_VERSION + 1).to_le_bytes());
         assert!(SyncCursor::decode(&wrong_version).is_none());
+    }
+
+    #[test]
+    fn a_cursor_from_before_the_shared_transactions_reads_each_of_them_again() {
+        let history = [3, 4].map(|seed| entry(seed, Confirmation::Confirmed { height: TIP }));
+        let cursor = SyncCursor::new(None, &[], &history, Vec::new());
+        let mut bytes = cursor.encode();
+        bytes.truncate(bytes.len() - 4);
+        bytes[..4].copy_from_slice(&UNSHARED_VERSION.to_le_bytes());
+        let back = SyncCursor::decode(&bytes).expect("the version before still reads");
+        assert_eq!(back, cursor);
+        let shared = BTreeSet::from([(fixture_txid(4), 8)]);
+        assert_eq!(back.reshared(&history, &shared), BTreeSet::from([fixture_txid(4)]));
+    }
+
+    #[test]
+    fn only_a_listed_transaction_whose_other_addresses_changed_is_read_again() {
+        let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+        let mined = |seed| entry(seed, Confirmation::Confirmed { height: TIP });
+        let history = [3, 4, 5].map(mined);
+        let coins = [confirmed(&ours, 3, 1_000), confirmed(&ours, 4, 2_000)];
+        let pending = [4, 6].map(|seed| CursorPending {
+            txid: fixture_txid(seed),
+            direction: TxDirection::Outgoing,
+            spends: Vec::new(),
+        });
+        let seen = [mined(3), mined(4), mined(6)];
+        let mut cursor = SyncCursor::new(None, &coins, &seen, pending.to_vec());
+        cursor.share(&BTreeSet::from([3, 4, 6].map(|seed| (fixture_txid(seed), 8))));
+        // Transaction 6 left every history, and only its pending entry can tell it was replaced.
+        let shared = BTreeSet::from([3, 4, 5].map(|seed| (fixture_txid(seed), 9)));
+        let same = BTreeSet::from([(fixture_txid(3), 8), (fixture_txid(4), 8)]);
+        assert!(cursor.reshared(&history, &same).is_empty());
+        let changed = cursor.reshared(&history, &shared);
+        assert_eq!(changed, BTreeSet::from([3, 4].map(fixture_txid)), "5 was never read");
+
+        cursor.forget(&BTreeSet::from([fixture_txid(4)]));
+        assert!(cursor.is_partial());
+        assert!(cursor.is_seen_at(fixture_txid(3), TIP));
+        assert!(!cursor.is_seen_at(fixture_txid(4), TIP));
+        assert_eq!(cursor.balance(), units(1_000), "its coin is verified again");
+        assert_eq!(cursor.pending(), &pending[1..]);
+        assert_eq!(SyncCursor::decode(&cursor.encode()), Some(cursor));
     }
 
     #[test]
@@ -412,8 +513,8 @@ mod tests {
             spends: Vec::new(),
         }];
         let mut bytes = SyncCursor::new(None, &[], &[], pending).encode();
-        let spend_count = bytes.len() - 4;
-        bytes[spend_count..].copy_from_slice(&u32::MAX.to_le_bytes());
+        let spend_count = bytes.len() - 2 * 4;
+        bytes[spend_count..spend_count + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(SyncCursor::decode(&bytes).is_none());
     }
 
@@ -421,7 +522,7 @@ mod tests {
     fn an_empty_history_has_a_cursor_with_no_digest() {
         let cursor = SyncCursor::new(None, &[], &[], Vec::new());
         let bytes = cursor.encode();
-        assert_eq!(bytes.len(), 4 + 1 + 4 + 4 + 4);
+        assert_eq!(bytes.len(), 4 + 1 + 4 + 4 + 4 + 4);
         assert_eq!(SyncCursor::decode(&bytes), Some(cursor.clone()));
         assert!(cursor.matches(None));
         assert_eq!(cursor.balance(), Amount::ZERO);

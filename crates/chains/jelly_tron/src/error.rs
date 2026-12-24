@@ -54,7 +54,7 @@ pub enum TronError {
         "{} needed and only {} available in {}",
         needed.format(asset.decimals()),
         available.format(asset.decimals()),
-        asset.coin().symbol()
+        asset.symbol()
     )]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
 

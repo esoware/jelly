@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use jelly_core::{
-    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, WalletEvent,
+    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxRetraction,
+    WalletEvent,
 };
 use solana_pubkey::Pubkey;
 
@@ -31,6 +32,7 @@ pub(crate) struct PassInputs<'a> {
     pub(crate) client: &'a SolanaClient,
     pub(crate) config: &'a SolanaConfig,
     pub(crate) states: &'a States,
+    pub(crate) tokens: &'a [SolanaToken],
     pub(crate) clock: &'a dyn Clock,
 }
 
@@ -59,7 +61,8 @@ pub(crate) async fn run(
 }
 
 fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: Tip) -> ChainSyncProgress {
-    let is_synced = watched.iter().all(|entry| inputs.states.is_complete(entry.address_id));
+    let is_synced =
+        watched.iter().all(|entry| inputs.states.is_complete(entry.address_id, inputs.tokens));
     ChainSyncProgress::at_tip(CHAIN, tip.slot, is_synced)
 }
 
@@ -69,7 +72,7 @@ async fn emit_balances(
     events: &dyn EventSink,
 ) -> Result<Vec<Holdings>, SolanaError> {
     let owners: Vec<Pubkey> = watched.iter().map(|entry| entry.owner).collect();
-    let holdings_by_owner = inputs.client.holdings(&owners).await?;
+    let holdings_by_owner = inputs.client.holdings(&owners, inputs.tokens).await?;
     for (entry, holdings) in watched.iter().zip(&holdings_by_owner) {
         events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
             address_id: entry.address_id,
@@ -223,7 +226,7 @@ fn targets<'a>(
 ) -> Vec<Target<'a>> {
     let mut targets = Vec::new();
     for (entry, holdings) in watched.iter().zip(holdings) {
-        for (token, account) in entry.accounts() {
+        for (token, account) in entry.accounts(inputs.tokens) {
             let should_walk = token.is_none_or(|token| {
                 let is_held = holdings
                     .tokens
@@ -436,14 +439,23 @@ async fn emit_records<'a>(
         }
         if let Some(transaction) = found {
             for entry in watched {
-                for record in record::of_transaction(
+                let records = record::of_transaction(
                     &transaction,
                     signature,
                     &entry.address,
                     entry.address_id,
+                    inputs.tokens,
                     tip.slot,
-                ) {
+                );
+                let is_token_only =
+                    !records.is_empty() && records.iter().all(|record| record.asset != NATIVE);
+                for record in records {
                     events.emit(WalletEvent::TxDetected(record)).await;
+                }
+                if is_token_only {
+                    let txid = TxId::new(CHAIN, signature);
+                    let retraction = TxRetraction { address_id: entry.address_id, txid };
+                    events.emit(WalletEvent::TxRetracted(retraction)).await;
                 }
             }
         } else {

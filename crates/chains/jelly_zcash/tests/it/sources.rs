@@ -1,12 +1,13 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CoreError, CursorBytes, CursorScope, CursorStore,
-    HeldReservation, KeyMaterial, ReservationSlot, ScanAdvance, ScanStream, ScriptKind, SendAmount,
-    TxRequest,
-    test_util::{MemoryCursorStore, RefusingCursorStore, WatchedAddressBuilder},
+    Deadline, HeldReservation, KeyMaterial, ReservationSlot, ScanAdvance, ScanStream, ScriptKind,
+    SendAmount, TxRecord, TxRequest,
+    test_util::{FakeEventSink, MemoryCursorStore, RefusingCursorStore, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
 use jelly_zcash::{ENTRY, ZcashAdapter};
@@ -15,7 +16,10 @@ use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::BranchId;
 use zcash_transparent::bundle::OutPoint;
 
-use super::common::{CHAIN, HEIGHT, Node, OWNER, document, key, request, transaction, watched};
+use super::common::{
+    CHAIN, HEIGHT, Node, OWNER, RECIPIENT, consolidation, document, key, request, transaction,
+    watched,
+};
 
 const SECOND_ID: i64 = 2;
 const SECOND_COIN_ZAT: u64 = 300_000;
@@ -216,5 +220,95 @@ async fn a_payment_from_no_source_or_an_unwatched_one_is_refused() {
     for sources in [&[][..], &[1, 99][..]] {
         let error = adapter.quote_fee(&pooled(sources, 500_000)).await.unwrap_err();
         assert!(matches!(error, ChainError::InvalidInput { .. }), "{sources:?}: {error:?}");
+    }
+}
+
+/// Both addresses paid the recipient together.
+fn pooled_history(has_owner_paid_first: bool) -> (Arc<Node>, String) {
+    let node = Node::new();
+    let second =
+        ENTRY.address(&second_key(), Some(ScriptKind::P2pkh)).expect("the key has an address");
+    let stranger = transaction(OutPoint::NULL, RECIPIENT, SECOND_COIN_ZAT + 10_000);
+    let point = |tx: &Transaction| OutPoint::new(*tx.txid().as_ref(), 0);
+    let coin = transaction(point(&stranger), &second, SECOND_COIN_ZAT);
+    let mut spent = vec![point(&node.funding), point(&coin)];
+    if !has_owner_paid_first {
+        spent.reverse();
+    }
+    let payment = consolidation(spent, RECIPIENT, 1_290_000);
+    let mut state = node.state.lock();
+    for tx in [&stranger, &coin, &payment] {
+        state.transactions.insert(tx.txid().to_string(), document(tx, Some(HEIGHT - 20)));
+    }
+    state.history.insert(0, payment.txid().to_string());
+    let theirs = vec![payment.txid().to_string(), coin.txid().to_string()];
+    state.address_history.insert(second.clone(), theirs);
+    drop(state);
+    (node, second)
+}
+
+type Rows = BTreeMap<(i64, String), TxRecord>;
+
+/// The rows the engine's store ends up with after a pass over `ids`.
+async fn synced(adapter: &ZcashAdapter, second: &str, ids: &[i64]) -> Rows {
+    let addresses: Vec<_> =
+        [watched(), WatchedAddressBuilder::new(SECOND_ID, CHAIN, second).build()]
+            .into_iter()
+            .filter(|address| ids.contains(&address.id))
+            .collect();
+    adapter.set_watch_set(&addresses).await.expect("the addresses are watched");
+    let events = FakeEventSink::new();
+    let progress = adapter.sync(Deadline::NEVER, &events).await.expect("a pass");
+    assert!(progress.is_history_complete, "one pass reads it all");
+    let records = events.records();
+    assert!(records.iter().all(|record| record.is_whole), "a stored fee would stay");
+    records
+        .into_iter()
+        .map(|record| ((record.address_id, record.txid.value().to_owned()), record))
+        .collect()
+}
+
+#[tokio::test]
+async fn adding_an_address_never_used_reads_no_settled_transaction_again() {
+    let node = Node::new();
+    let second =
+        ENTRY.address(&second_key(), Some(ScriptKind::P2pkh)).expect("the key has an address");
+    {
+        let mut state = node.state.lock();
+        state.has_history_txs = false;
+        state.height = HEIGHT + 20;
+        state.address_history.insert(second.clone(), Vec::new());
+    }
+    let adapter = node.adapter().await;
+    let before = synced(&adapter, &second, &[1]).await;
+    let first_reads = node.state.lock().single_reads;
+    assert!(first_reads > 0 && !before.is_empty());
+
+    for ids in [&[1, SECOND_ID][..], &[1, SECOND_ID]] {
+        assert_eq!(synced(&adapter, &second, ids).await, before);
+        assert_eq!(node.state.lock().single_reads, first_reads);
+    }
+    synced(&adapter, &second, &[1]).await;
+    assert!(node.state.lock().single_reads > first_reads, "a lost address may have paid a fee");
+}
+
+#[tokio::test]
+async fn a_change_of_addresses_leaves_the_records_a_first_sync_would_make() {
+    for (before, after) in [
+        (&[1][..], &[1, SECOND_ID][..]),
+        (&[SECOND_ID], &[1, SECOND_ID]),
+        (&[1, SECOND_ID], &[1]),
+        (&[1, SECOND_ID], &[SECOND_ID]),
+    ] {
+        for has_owner_paid_first in [true, false] {
+            let (fresh, second) = pooled_history(has_owner_paid_first);
+            let expected = synced(&fresh.adapter().await, &second, after).await;
+
+            let (node, _) = pooled_history(has_owner_paid_first);
+            let adapter = node.adapter().await;
+            synced(&adapter, &second, before).await;
+            let rows = synced(&adapter, &second, after).await;
+            assert_eq!(rows, expected, "{before:?} {after:?} {has_owner_paid_first}");
+        }
     }
 }

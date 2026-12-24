@@ -7,7 +7,7 @@ import type { ChainId, ContactRecord } from "@/ipc/bindings.gen.ts"
 import { hasCode, ipc } from "@/ipc/client.ts"
 import { allChains, chainName } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { trimmedOrNull } from "@/lib/format.ts"
+import { firstGrapheme, trimmedOrNull } from "@/lib/format.ts"
 import { addressQueries } from "@/query/address.ts"
 import { chainQueries } from "@/query/chain.ts"
 import { contactKeys, contactQueries } from "@/query/contact.ts"
@@ -32,8 +32,6 @@ import { CHAIN_BRANDS, ChainLogo } from "@/widgets/logos.tsx"
 
 const MAX_INITIALS = 2
 
-const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" })
-
 interface ContactAvatarProps {
     name: string
     chain: ChainId
@@ -45,7 +43,7 @@ function ContactAvatar({ name, chain, size = "md" }: ContactAvatarProps) {
         .trim()
         .split(/\s+/u)
         .slice(0, MAX_INITIALS)
-        .map((word) => [...GRAPHEMES.segment(word)].at(0)?.segment ?? "")
+        .map((word) => firstGrapheme(word) ?? "")
         .join("")
         .toUpperCase()
 

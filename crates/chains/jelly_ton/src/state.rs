@@ -1,17 +1,18 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use jelly_core::{
-    Clock, CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,
-    ScanStream, SignedTx,
+    AssetId, Clock, CursorBytes, CursorScope, CursorStore, CustomToken, HeldReservation,
+    ReservationSlot, ScanAdvance, ScanStream, SignedTx, Token,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::config::CHAIN;
 use crate::cursor::Cursor;
 use crate::error::TonError;
+use crate::jetton::LISTED;
 use crate::payload::Payment;
 use crate::pending::{Pending, SignedBoc, Stage};
 use crate::sign;
@@ -61,13 +62,55 @@ impl Sends {
 #[derive(Debug)]
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
+    custom: Vec<CustomToken>,
     is_blocked: AtomicBool,
     pending: RwLock<BTreeMap<i64, Pending>>,
+    passes: AtomicUsize,
+    /// Whether the last pass to reach each address read all of it.
+    read: Mutex<BTreeMap<i64, bool>>,
 }
 
 impl States {
-    pub(crate) fn new(cursors: Arc<dyn CursorStore>) -> Self {
-        Self { cursors, is_blocked: AtomicBool::new(false), pending: RwLock::new(BTreeMap::new()) }
+    pub(crate) fn new(cursors: Arc<dyn CursorStore>, custom: Vec<CustomToken>) -> Self {
+        Self {
+            cursors,
+            custom,
+            is_blocked: AtomicBool::new(false),
+            pending: RwLock::new(BTreeMap::new()),
+            passes: AtomicUsize::new(0),
+            read: Mutex::default(),
+        }
+    }
+
+    /// Each pass starts one further on, so one that runs out of time doesn't always leave out the
+    /// same addresses and jettons.
+    pub(crate) fn begin_pass(&self) -> usize {
+        self.passes.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_read(&self, address_id: i64, is_read: bool) {
+        self.read.lock().insert(address_id, is_read);
+    }
+
+    pub(crate) fn is_read(&self, address_id: i64) -> bool {
+        self.read.lock().get(&address_id).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn tokens(&self) -> impl Iterator<Item = Token> {
+        let listed = LISTED.into_iter().map(Token::Listed);
+        listed.chain(self.custom.iter().copied().map(Token::Custom))
+    }
+
+    pub(crate) fn jetton_of(&self, asset: AssetId) -> Result<Option<Token>, TonError> {
+        match asset {
+            AssetId::Native(CHAIN) => Ok(None),
+            AssetId::Token(token) if self.tokens().any(|carried| carried == token) => {
+                Ok(Some(token))
+            }
+            AssetId::Native(_) | AssetId::Token(_) => {
+                Err(TonError::Invalid("Choose an asset on TON."))
+            }
+        }
     }
 
     fn block_spending(&self) {
@@ -110,7 +153,9 @@ impl States {
         let cursor = stored
             .map(|stored| stored.with_bytes(Cursor::decode).inspect_err(|_| self.block_spending()))
             .transpose()?;
-        Ok(cursor.unwrap_or_default())
+        let mut cursor = cursor.unwrap_or_default();
+        cursor.keep(&self.custom);
+        Ok(cursor)
     }
 
     pub(crate) async fn advance(&self, address_id: i64, cursor: &Cursor) -> Result<(), TonError> {
@@ -136,11 +181,12 @@ impl States {
             .map(|pending| pending.payment.before_lt)
     }
 
-    pub(crate) fn is_settled_by(&self, address_id: i64, txid: &str) -> bool {
+    pub(crate) fn sent_as(&self, address_id: i64, txid: &str) -> Option<Payment> {
         self.pending
             .read()
             .get(&address_id)
-            .is_some_and(|pending| matches!(&pending.stage, Stage::Sent(sent) if sent.hash == txid))
+            .filter(|pending| matches!(&pending.stage, Stage::Sent(sent) if sent.hash == txid))
+            .map(|pending| pending.payment.clone())
     }
 
     pub(crate) fn hold(&self, address_id: i64, payment: Payment) {

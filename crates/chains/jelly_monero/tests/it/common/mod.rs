@@ -15,6 +15,7 @@ use jelly_core::{
     WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
+        balances,
     },
 };
 use jelly_keypair::{PathTemplate, test_util::test_seed};
@@ -660,18 +661,10 @@ pub(crate) fn row<'a>(details: &'a [TxDetail], label: &str) -> Option<&'a str> {
 }
 
 pub(crate) fn balances_announced(events: &[WalletEvent], address_id: i64) -> Vec<Amount> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            WalletEvent::BalanceChanged(update) if update.address_id == address_id => {
-                Some(update.balance)
-            }
-            WalletEvent::BalanceChanged(_)
-            | WalletEvent::TxUpdated(_)
-            | WalletEvent::TxDetected(_)
-            | WalletEvent::TxConfirmed(_)
-            | WalletEvent::SyncProgress(_) => None,
-        })
+    balances(events)
+        .into_iter()
+        .filter(|(id, _, _)| *id == address_id)
+        .map(|(_, _, balance)| balance)
         .collect()
 }
 

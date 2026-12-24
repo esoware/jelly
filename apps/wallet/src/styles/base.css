@@ -70,8 +70,12 @@
     }
 
     :focus-visible {
-        outline: 2px solid var(--color-fg-muted);
+        outline: 2px solid transparent;
         outline-offset: 2px;
+    }
+
+    [data-keyboard-focus] :focus-visible {
+        outline-color: var(--color-fg-muted);
     }
 
     ::selection {

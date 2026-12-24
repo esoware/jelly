@@ -4,7 +4,8 @@ use std::sync::Weak;
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, CoreError, CursorBytes,
-    CursorScope, ScanAdvance, ScanStream, TxConfirmation, TxId, TxRecord, WalletEvent,
+    CursorScope, ScanAdvance, ScanStream, TxConfirmation, TxId, TxRecord, TxRetraction,
+    WalletEvent,
 };
 use jelly_store::{SyncBatch, TxWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -92,6 +93,7 @@ impl Carry {
                 WalletEvent::TxDetected(ref record) | WalletEvent::TxUpdated(ref record) => {
                     Some(record.address_id)
                 }
+                WalletEvent::TxRetracted(ref retraction) => Some(retraction.address_id),
                 WalletEvent::BalanceChanged(_)
                 | WalletEvent::TxConfirmed(_)
                 | WalletEvent::SyncProgress(_) => None,
@@ -174,14 +176,12 @@ impl Flush {
             WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) => {
                 self.lossless.push(WalletEvent::TxDetected(record));
             }
-            WalletEvent::TxConfirmed(confirmation) => {
-                self.lossless.push(WalletEvent::TxConfirmed(confirmation));
-            }
+            WalletEvent::TxConfirmed(_) | WalletEvent::TxRetracted(_) => self.lossless.push(event),
         }
     }
 
-    fn txs(&self) -> (Vec<DroppedInclusion>, Vec<TxRecord>) {
-        let mut dropped = Vec::new();
+    fn txs(&self) -> (Vec<Correction>, Vec<TxRecord>) {
+        let mut corrections = Vec::new();
         let mut txs = Vec::new();
         for event in &self.lossless {
             match *event {
@@ -191,15 +191,19 @@ impl Flush {
                 WalletEvent::TxConfirmed(ref confirmation)
                     if is_dropped_inclusion(confirmation) =>
                 {
-                    let txid = confirmation.txid.clone();
-                    dropped.push(DroppedInclusion { preceding: take(&mut txs), txid });
+                    let fix = Fix::DroppedInclusion(confirmation.txid.clone());
+                    corrections.push(Correction { preceding: take(&mut txs), fix });
+                }
+                WalletEvent::TxRetracted(ref retraction) => {
+                    let fix = Fix::Retraction(retraction.clone());
+                    corrections.push(Correction { preceding: take(&mut txs), fix });
                 }
                 WalletEvent::BalanceChanged(_)
                 | WalletEvent::TxConfirmed(_)
                 | WalletEvent::SyncProgress(_) => {}
             }
         }
-        (dropped, txs)
+        (corrections, txs)
     }
 
     fn balance_updates(&self) -> Vec<BalanceUpdate> {
@@ -227,23 +231,29 @@ impl Flush {
         }
 
         let balances = self.balance_updates();
-        let (dropped, txs) = self.txs();
+        let (corrections, txs) = self.txs();
         let batch = SyncBatch { txs, balances: balances.clone(), scans: self.advances() };
         let Self { progress, lossless, scans, secrets, .. } = self;
-        let written = if dropped.is_empty() && batch.is_empty() {
-            Ok(Vec::new())
+        let written = if corrections.is_empty() && batch.is_empty() {
+            Ok((Vec::new(), Vec::new()))
         } else {
             inner
                 .store
                 .transact(move |writer| {
                     let mut writes = Vec::new();
-                    for DroppedInclusion { preceding, txid } in dropped {
+                    let mut retractions = Vec::new();
+                    for Correction { preceding, fix } in corrections {
                         let rows = SyncBatch { txs: preceding, ..SyncBatch::default() };
                         writes.extend(writer.apply_sync_batch(&rows)?);
-                        writer.clear_tx_inclusion(&txid)?;
+                        match fix {
+                            Fix::DroppedInclusion(txid) => writer.clear_tx_inclusion(&txid)?,
+                            Fix::Retraction(retraction) => {
+                                retractions.push(writer.retract_native_tx(&retraction)?);
+                            }
+                        }
                     }
                     writes.extend(writer.apply_sync_batch(&batch)?);
-                    Ok(writes)
+                    Ok((writes, retractions))
                 })
                 .await
         };
@@ -254,8 +264,8 @@ impl Flush {
                 // neither.
                 Carry { events: lossless, balances, scans, secrets }
             }
-            Ok(writes) => {
-                rebroadcast(inner, lossless, balances, writes);
+            Ok((writes, retractions)) => {
+                rebroadcast(inner, lossless, balances, writes, retractions);
                 Carry { secrets: write_secrets(inner, secrets).await, ..Carry::default() }
             }
         };
@@ -272,26 +282,41 @@ const fn is_dropped_inclusion(confirmation: &TxConfirmation) -> bool {
     confirmation.confirmations == 0
 }
 
-/// A record without a height keeps the one its row holds, so the clear must land at its
-/// point in arrival order.
+/// A change to rows already stored, which must land at its point in arrival order.
 #[derive(Debug)]
-struct DroppedInclusion {
+struct Correction {
     preceding: Vec<TxRecord>,
-    txid: TxId,
+    fix: Fix,
 }
 
-/// `writes` holds one answer per transaction record in `lossless`, in the same order.
+#[derive(Debug)]
+enum Fix {
+    /// A record without a height keeps the one its row holds.
+    DroppedInclusion(TxId),
+    Retraction(TxRetraction),
+}
+
+/// `writes` holds one answer per transaction record in `lossless` and `retractions` one per
+/// retraction, in the same order.
 fn rebroadcast(
     inner: &Inner,
     lossless: Vec<WalletEvent>,
     balances: Vec<BalanceUpdate>,
     writes: Vec<TxWrite>,
+    retractions: Vec<bool>,
 ) {
     let mut writes = writes.into_iter();
+    let mut retractions = retractions.into_iter();
     for event in lossless {
         let event = match event {
             WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) => {
                 announcement(record, writes.next().expect("the store answers once per record"))
+            }
+            WalletEvent::TxRetracted(_) => {
+                if !retractions.next().expect("the store answers once per retraction") {
+                    continue;
+                }
+                event
             }
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxConfirmed(_)
@@ -486,6 +511,7 @@ mod tests {
                 WalletEvent::BalanceChanged(_)
                 | WalletEvent::TxUpdated(_)
                 | WalletEvent::TxConfirmed(_)
+                | WalletEvent::TxRetracted(_)
                 | WalletEvent::SyncProgress(_) => None,
             })
             .collect()
@@ -524,7 +550,8 @@ mod tests {
         flush.absorb(detected("after"));
 
         let (dropped, txs) = flush.txs();
-        let [DroppedInclusion { preceding, txid }] = dropped.as_slice() else {
+        let [Correction { preceding, fix: Fix::DroppedInclusion(txid) }] = dropped.as_slice()
+        else {
             panic!("expected one dropped inclusion, got {dropped:?}");
         };
         assert_eq!(txids(preceding), vec!["before"]);

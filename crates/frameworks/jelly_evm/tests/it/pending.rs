@@ -340,6 +340,7 @@ async fn a_receipt_is_reported_once_and_then_the_transaction_is_forgotten() {
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxDetected(_)
+            | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => None,
         })
         .expect("a confirmation");
@@ -396,6 +397,7 @@ async fn an_inclusion_a_reorg_removed_is_reported_pending_again_and_then_re_reco
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxDetected(_)
+            | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => None,
         })
         .expect("a confirmation back to zero");

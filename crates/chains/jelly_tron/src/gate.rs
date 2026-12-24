@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
-use jelly_core::{Amount, AssetId, Backoff, Clock, Deadline, TxDirection, TxRecord};
+use jelly_core::{Amount, AssetId, Backoff, Clock, Deadline, TokenNews, TxDirection, TxRecord};
 
 use crate::config::TRX;
 use crate::cursor::{Stream, StreamCursor};
@@ -31,6 +31,7 @@ pub(crate) struct Gate {
     balances: BTreeMap<AssetId, Amount>,
     unexplained: BTreeMap<AssetId, i128>,
     news_until: Option<Deadline>,
+    token_news: TokenNews,
     rereads: HashMap<Stream, Reread>,
     pub(crate) reported: HashMap<Stream, Reported>,
 }
@@ -79,12 +80,13 @@ impl Gate {
             let Some(before) = self.balances.insert(asset, balance) else {
                 continue;
             };
-            if before != balance {
-                let unexplained = self.unexplained.entry(asset).or_default();
-                *unexplained = unexplained
-                    .saturating_add(to_i128_saturating(balance) - to_i128_saturating(before));
-                self.news_until = Some(clock.deadline_in(NEWS_WINDOW));
+            if before == balance || !self.token_news.admit(asset, HISTORY_SWEEP, clock) {
+                continue;
             }
+            let unexplained = self.unexplained.entry(asset).or_default();
+            *unexplained = unexplained
+                .saturating_add(to_i128_saturating(balance) - to_i128_saturating(before));
+            self.news_until = Some(clock.deadline_in(NEWS_WINDOW));
         }
     }
 
@@ -128,6 +130,9 @@ impl Gate {
 
     /// A walk that reported nothing hasn't seen the news yet, even if the moves since cancel out.
     pub(crate) fn reconcile(&mut self, walked: &Explained) {
+        for asset in walked.moved.keys() {
+            self.token_news.explain(*asset);
+        }
         if self.news_until.is_none() {
             return;
         }
@@ -181,7 +186,7 @@ fn to_i128_saturating(amount: Amount) -> i128 {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{TokenId, TxId, test_util::FakeClock};
+    use jelly_core::{ChainId, CustomToken, TokenId, TxId, test_util::FakeClock};
 
     use super::*;
 
@@ -274,6 +279,32 @@ mod tests {
     }
 
     #[test]
+    fn an_added_token_that_moves_every_pass_is_news_once_a_sweep_until_a_transfer_explains_it() {
+        let clock = FakeClock::default();
+        let contract = "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz";
+        let token = AssetId::Token(CustomToken::new(ChainId::Tron, contract, 18).unwrap().into());
+        let mut gate = Gate::default();
+        let mut units = 1_000u64;
+        let mut has_news_after = |gate: &mut Gate, secs: u64| {
+            clock.advance(Duration::from_secs(secs));
+            units += 1;
+            gate.observe(&[(token, Amount::from(units))], &clock);
+            gate.has_news(&clock)
+        };
+        assert!(!has_news_after(&mut gate, 0), "a first balance");
+        assert!(has_news_after(&mut gate, 10));
+        assert!(has_news_after(&mut gate, 50));
+        assert!(!has_news_after(&mut gate, 10), "the window is not pushed forward");
+        assert!(!has_news_after(&mut gate, 530));
+        assert!(has_news_after(&mut gate, 10), "a sweep after the last news");
+
+        let mut transfer = Explained::default();
+        transfer.moved.insert(token, 5);
+        gate.reconcile(&transfer);
+        assert!(has_news_after(&mut gate, 60), "a transfer was behind the last change");
+    }
+
+    #[test]
     fn the_internal_stream_is_read_only_while_trx_moved_unexplained() {
         let clock = FakeClock::default();
         let mut gate = quiet(5, &clock);
@@ -335,7 +366,7 @@ mod tests {
 
     #[test]
     fn a_token_transfer_counts_only_from_the_token_stream() {
-        let usdt = AssetId::Token(TokenId::UsdtTrc20);
+        let usdt = AssetId::Token(TokenId::UsdtTrc20.into());
         let record = TxRecord::builder(
             usdt,
             1,

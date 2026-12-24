@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-token-listing"
+description = "Enables the get_token_listing command without any pre-configured scope."
+commands.allow = ["get_token_listing"]
+
+[[permission]]
+identifier = "deny-get-token-listing"
+description = "Denies the get_token_listing command without any pre-configured scope."
+commands.deny = ["get_token_listing"]

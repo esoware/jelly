@@ -4,7 +4,7 @@
 //! The walk reads newest first, so [`Returns`] holds sends awaiting a return and returns
 //! read before their send.
 
-use jelly_core::{Amount, AssetId, TokenId, TxDirection, TxId, TxOutcome, TxRecord};
+use jelly_core::{Amount, AssetId, Token, TxDirection, TxId, TxOutcome, TxRecord, TxRetraction};
 use serde::{Deserialize, Serialize};
 use tonlib_core::types::TonAddress;
 
@@ -19,7 +19,7 @@ const RETURN_WINDOW_SECONDS: u32 = 3600;
 
 #[derive(Debug)]
 pub(crate) struct JettonWallet {
-    pub(crate) token: TokenId,
+    pub(crate) token: Token,
     pub(crate) address: TonAddress,
 }
 
@@ -29,6 +29,14 @@ pub(crate) struct JettonWallet {
 pub(crate) struct Returns {
     sends: Vec<Sent>,
     orphans: Vec<Orphan>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Reading {
+    pub(crate) records: Vec<TxRecord>,
+    /// Transactions that are no Gram movement of their own, though a read that knew fewer
+    /// jettons or not yet the send may have stored one.
+    pub(crate) retractions: Vec<TxRetraction>,
 }
 
 /// Kept for the whole return window, even once every part came back, so a reread return
@@ -196,21 +204,22 @@ pub(crate) struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    fn token_at(&self, address: &TonAddress) -> Option<TokenId> {
+    fn token_at(&self, address: &TonAddress) -> Option<Token> {
         self.jetton_wallets
             .iter()
             .find(|wallet| wallet.address == *address)
             .map(|wallet| wallet.token)
     }
 
-    pub(crate) fn wallet_tx(
-        &self,
-        tx: &Tx,
-        returns: &mut Returns,
-    ) -> Result<Vec<TxRecord>, TonError> {
-        let mut records = self.expire(tx.utime, returns)?;
+    fn retraction(&self, txid: &str) -> TxRetraction {
+        TxRetraction { address_id: self.address_id, txid: TxId::new(CHAIN, txid) }
+    }
+
+    pub(crate) fn wallet_tx(&self, tx: &Tx, returns: &mut Returns) -> Result<Reading, TonError> {
+        let mut reading =
+            Reading { records: self.expire(tx.utime, returns)?, ..Reading::default() };
         match tx.inbound {
-            Inbound::External => records.extend(self.send(tx, returns)?),
+            Inbound::External => self.send(tx, returns, &mut reading)?,
             Inbound::Internal { ref from, value_nanogram, is_bounced, ref body }
                 if tx.outbound.is_empty() && !tx.phases.is_bounced =>
             {
@@ -223,7 +232,8 @@ impl Reader<'_> {
                     (true, _) => Some(Back::Bounce),
                     // The jetton wallet's own history records this movement.
                     (false, Body::Notification) if self.token_at(from).is_some() => {
-                        return Ok(records);
+                        reading.retractions.push(self.retraction(&tx.txid));
+                        return Ok(reading);
                     }
                     (false, Body::Excesses { query_id }) => Some(Back::Excess { query_id }),
                     (false, _) => None,
@@ -240,14 +250,14 @@ impl Reader<'_> {
                             value_nanogram,
                             fee_nanogram: tx.fee_nanogram,
                         };
-                        records.extend(self.receive(orphan, returns)?);
+                        self.receive(orphan, returns, &mut reading)?;
                     }
-                    None => records.push(self.native(tx)?),
+                    None => reading.records.push(self.native(tx)?),
                 }
             }
-            Inbound::Internal { .. } | Inbound::None => records.push(self.native(tx)?),
+            Inbound::Internal { .. } | Inbound::None => reading.records.push(self.native(tx)?),
         }
-        Ok(records)
+        Ok(reading)
     }
 
     pub(crate) fn jetton_tx(
@@ -255,9 +265,10 @@ impl Reader<'_> {
         tx: &Tx,
         wallet: &JettonWallet,
         returns: &mut Returns,
-    ) -> Result<Vec<TxRecord>, TonError> {
+    ) -> Result<Reading, TonError> {
+        let mut reading = Reading::default();
         let Inbound::Internal { ref from, is_bounced, ref body, .. } = tx.inbound else {
-            return Ok(Vec::new());
+            return Ok(reading);
         };
         match (is_bounced, read_body(body)) {
             (false, Body::InternalTransfer { amount, from: sender })
@@ -275,12 +286,13 @@ impl Reader<'_> {
                     direction,
                     Amount::from_base_units(amount),
                 )
-                .confirmed_at(self.tip, Some(i64::from(tx.utime)), self.tip);
+                .confirmed_at(self.tip, Some(i64::from(tx.utime)), self.tip)
+                .stand_in_height();
                 // A mint names no sender.
                 if sender != TonAddress::NULL {
                     record = record.counterparty(non_bounceable(&sender));
                 }
-                Ok(vec![record.build()])
+                reading.records.push(record.build());
             }
             (true, Body::Bounced { op: INTERNAL_TRANSFER, query_id }) => {
                 let orphan = Orphan {
@@ -293,10 +305,11 @@ impl Reader<'_> {
                     value_nanogram: 0,
                     fee_nanogram: 0,
                 };
-                self.receive(orphan, returns)
+                self.receive(orphan, returns, &mut reading)?;
             }
-            (true | false, _) => Ok(Vec::new()),
+            (true | false, _) => {}
         }
+        Ok(reading)
     }
 
     /// Call after a complete walk. A wallet return that no send claimed is a receipt after all.
@@ -323,28 +336,38 @@ impl Reader<'_> {
             .collect()
     }
 
-    fn receive(&self, orphan: Orphan, returns: &mut Returns) -> Result<Vec<TxRecord>, TonError> {
-        let is_known = returns.sends.iter().any(|sent| {
+    fn receive(
+        &self,
+        orphan: Orphan,
+        returns: &mut Returns,
+        reading: &mut Reading,
+    ) -> Result<(), TonError> {
+        if returns.orphans.iter().any(|known| known.txid == orphan.txid) {
+            return Ok(());
+        }
+        let is_claimed = returns.sends.iter().any(|sent| {
             sent.awaits.iter().any(|part| part.returned_by.as_ref() == Some(&orphan.txid))
-        }) || returns.orphans.iter().any(|known| known.txid == orphan.txid);
-        if is_known {
-            return Ok(Vec::new());
-        }
-        let claimant = returns
-            .sends
-            .iter_mut()
-            .filter(|sent| sent.lt < orphan.lt && sent.absorbs(&orphan))
-            .max_by_key(|sent| sent.lt);
-        if let Some(sent) = claimant {
+        });
+        if !is_claimed {
+            let claimant = returns
+                .sends
+                .iter_mut()
+                .filter(|sent| sent.lt < orphan.lt && sent.absorbs(&orphan))
+                .max_by_key(|sent| sent.lt);
+            let Some(sent) = claimant else {
+                returns.orphans.push(orphan);
+                return Ok(());
+            };
             sent.absorb(&orphan)?;
-            Ok(vec![self.sent_record(sent)])
-        } else {
-            returns.orphans.push(orphan);
-            Ok(Vec::new())
+            reading.records.push(self.sent_record(sent));
         }
+        if orphan.back.is_wallet_return() {
+            reading.retractions.push(self.retraction(&orphan.txid));
+        }
+        Ok(())
     }
 
-    fn send(&self, tx: &Tx, returns: &mut Returns) -> Result<Vec<TxRecord>, TonError> {
+    fn send(&self, tx: &Tx, returns: &mut Returns, reading: &mut Reading) -> Result<(), TonError> {
         let known: Vec<TxRecord> = returns
             .sends
             .iter()
@@ -352,11 +375,14 @@ impl Reader<'_> {
             .map(|sent| self.sent_record(sent))
             .collect();
         if !known.is_empty() {
-            return Ok(known);
+            reading.records.extend(known);
+            return Ok(());
         }
         let is_failed = tx.phases.is_aborted || tx.phases.is_skipped;
         let movements = self.movements(tx)?;
-        let mut records = Vec::with_capacity(movements.len());
+        if movements.iter().all(|(asset, _)| *asset != AssetId::Native(CHAIN)) {
+            reading.retractions.push(self.retraction(&tx.txid));
+        }
         for (asset, movement) in movements {
             let target = match movement.targets.as_slice() {
                 [target] => Some(target.clone()),
@@ -384,23 +410,26 @@ impl Reader<'_> {
                 if orphan.lt > sent.lt && sent.absorbs(orphan) {
                     let orphan = returns.orphans.remove(index);
                     sent.absorb(&orphan)?;
+                    if orphan.back.is_wallet_return() {
+                        reading.retractions.push(self.retraction(&orphan.txid));
+                    }
                 } else {
                     index += 1;
                 }
             }
-            records.push(self.sent_record(&sent));
+            reading.records.push(self.sent_record(&sent));
             if !sent.awaits.is_empty()
                 && sent.utime.saturating_add(RETURN_WINDOW_SECONDS) >= self.sync_utime
             {
                 returns.sends.push(sent);
             }
         }
-        Ok(records)
+        Ok(())
     }
 
     fn movements(&self, tx: &Tx) -> Result<Vec<(AssetId, Movement)>, TonError> {
         let mut native = Movement::default();
-        let mut jettons: Vec<(TokenId, Movement)> = Vec::new();
+        let mut jettons: Vec<(Token, Movement)> = Vec::new();
         for message in &tx.outbound {
             let transfer = match read_body(&message.body) {
                 Body::Transfer { query_id, amount, destination } if amount > 0 => {
@@ -468,7 +497,8 @@ impl Reader<'_> {
         )
         .fee(Amount::from(sent.fee_nanogram))
         .outcome(sent.outcome)
-        .confirmed_at(sent.height, Some(i64::from(sent.utime)), self.tip);
+        .confirmed_at(sent.height, Some(i64::from(sent.utime)), self.tip)
+        .stand_in_height();
         if let Some(counterparty) = &sent.counterparty {
             record = record.counterparty(counterparty);
         }
@@ -489,6 +519,7 @@ impl Reader<'_> {
         .fee(Amount::from(orphan.fee_nanogram))
         .counterparty(non_bounceable(&from))
         .confirmed_at(orphan.height, Some(i64::from(orphan.utime)), self.tip)
+        .stand_in_height()
         .build())
     }
 
@@ -535,7 +566,8 @@ impl Reader<'_> {
         .fee(Amount::from(fee_nanogram))
         .outcome(outcome)
         // The provider doesn't say which block, so the tip at detection stands in.
-        .confirmed_at(self.tip, Some(i64::from(tx.utime)), self.tip);
+        .confirmed_at(self.tip, Some(i64::from(tx.utime)), self.tip)
+        .stand_in_height();
         if let Some(counterparty) = counterparty {
             record = record.counterparty(non_bounceable(&counterparty));
         }
@@ -547,6 +579,7 @@ impl Reader<'_> {
 mod tests {
     use std::slice::from_ref;
 
+    use jelly_core::TokenId;
     use tonlib_core::cell::Cell;
     use tonlib_core::tlb_types::block::msg_address::MsgAddress;
     use tonlib_core::tlb_types::primitives::either::{EitherRef, EitherRefLayout};
@@ -560,14 +593,14 @@ mod tests {
     use crate::tx::AccountTx;
 
     const NATIVE: AssetId = AssetId::Native(CHAIN);
-    const USDT: AssetId = AssetId::Token(TokenId::UsdtJetton);
+    const USDT: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtJetton));
 
     /// A V5R1 send of four messages that all bounced. Fees 807689, forwarding 4 * 44446, and
     /// the 349443 sent, less the 104 the returns brought in above their own fees.
     const BOUNCED_SEND_FEE_NANOGRAM: u128 = 1_334_812;
 
     fn usdt(wallet: &str) -> [JettonWallet; 1] {
-        [JettonWallet { token: TokenId::UsdtJetton, address: address(wallet) }]
+        [JettonWallet { token: TokenId::UsdtJetton.into(), address: address(wallet) }]
     }
 
     fn reader<'a>(owner: &'a TonAddress, jetton_wallets: &'a [JettonWallet]) -> Reader<'a> {
@@ -578,7 +611,7 @@ mod tests {
         let mut records = Vec::new();
         for row in rows {
             let tx = row.read(reader.owner).unwrap();
-            records.extend(reader.wallet_tx(&tx, returns).unwrap());
+            records.extend(reader.wallet_tx(&tx, returns).unwrap().records);
         }
         records
     }
@@ -598,7 +631,7 @@ mod tests {
         let reader = reader(&owner, &[]);
         let rows = rows(include_str!("../tests/fixtures/history.json"));
         let first = rows[0].read(&owner).unwrap();
-        let record = one(reader.wallet_tx(&first, &mut Returns::default()).unwrap());
+        let record = one(reader.wallet_tx(&first, &mut Returns::default()).unwrap().records);
         assert_eq!(
             record.txid.value(),
             "8c1e3433389d4957936307a62d43953f07372ea4d962f13579b036e359d61dec"
@@ -610,7 +643,8 @@ mod tests {
         assert_eq!(record.confirmations, 1);
         assert_eq!(first.previous, rows[1].transaction_id);
         let second = rows[1].read(&owner).unwrap();
-        let self_transfer = one(reader.wallet_tx(&second, &mut Returns::default()).unwrap());
+        let self_transfer =
+            one(reader.wallet_tx(&second, &mut Returns::default()).unwrap().records);
         assert_eq!(self_transfer.direction, TxDirection::SelfTransfer);
         assert_eq!(self_transfer.amount.base_units(), 300_000_000);
     }
@@ -624,7 +658,7 @@ mod tests {
         let owner = address("EQB61bsO2ekfVGrBkk8o8HWqoQkdbht3q2B9VywE4dnv-5Ko");
         let reader = reader(&owner, &[]);
         let tx = row.read(&owner).unwrap();
-        let record = one(reader.wallet_tx(&tx, &mut Returns::default()).unwrap());
+        let record = one(reader.wallet_tx(&tx, &mut Returns::default()).unwrap().records);
         assert_eq!(
             (record.outcome, record.amount.base_units()),
             (TxOutcome::Failed, 0),
@@ -644,7 +678,7 @@ mod tests {
         let owner = address("EQCapl10YPW2yGLt62420qxAZUBOxceNaj4PB-EUA8TzpXWj");
         let reader = reader(&owner, &[]);
         let tx = row.read(&owner).unwrap();
-        let record = one(reader.wallet_tx(&tx, &mut Returns::default()).unwrap());
+        let record = one(reader.wallet_tx(&tx, &mut Returns::default()).unwrap().records);
         assert_eq!(
             record.outcome,
             TxOutcome::Success,
@@ -800,7 +834,7 @@ mod tests {
         let mut records = Vec::new();
         for row in rows(include_str!("../tests/fixtures/usdt_wallet.json")) {
             let tx = row.read(&wallets[0].address).unwrap();
-            records.extend(reader.jetton_tx(&tx, &wallets[0], &mut returns).unwrap());
+            records.extend(reader.jetton_tx(&tx, &wallets[0], &mut returns).unwrap().records);
         }
         let arrived = one(records);
         assert_eq!((arrived.asset, arrived.direction), (USDT, TxDirection::Incoming));
@@ -818,7 +852,7 @@ mod tests {
         let refusing = usdt("0:26052FDC85FD7FA37BD4B16827F52FB1575002991943217EAA6FD78B549C3CAD");
         for row in rows(include_str!("../tests/fixtures/usdt_bounce_wallet.json")) {
             let tx = row.read(&refusing[0].address).unwrap();
-            assert!(reader.jetton_tx(&tx, &refusing[0], &mut returns).unwrap().is_empty());
+            assert!(reader.jetton_tx(&tx, &refusing[0], &mut returns).unwrap().records.is_empty());
         }
     }
 
@@ -835,7 +869,7 @@ mod tests {
         let mut rewrites = Vec::new();
         for row in rows(include_str!("../tests/fixtures/recipient_bounce_wallet.json")) {
             let tx = row.read(&wallets[0].address).unwrap();
-            rewrites.extend(reader.jetton_tx(&tx, &wallets[0], &mut returns).unwrap());
+            rewrites.extend(reader.jetton_tx(&tx, &wallets[0], &mut returns).unwrap().records);
         }
         let failed = one(rewrites);
         assert_eq!(failed.txid, sent.txid);
@@ -866,7 +900,9 @@ mod tests {
         if let Inbound::Internal { ref mut body, .. } = tx.inbound {
             *body = empty.to_cell().unwrap().to_arc();
         }
-        assert!(reader.jetton_tx(&tx, &wallets[0], &mut Returns::default()).unwrap().is_empty());
+        assert!(
+            reader.jetton_tx(&tx, &wallets[0], &mut Returns::default()).unwrap().records.is_empty()
+        );
 
         let owner_rows = rows(include_str!("../tests/fixtures/usdt_owner.json"));
         let mut send = owner_rows[3].read(&owner).unwrap();
@@ -883,7 +919,7 @@ mod tests {
             },
         };
         send.outbound[0].body = nothing.to_cell().unwrap().to_arc();
-        let record = one(reader.wallet_tx(&send, &mut Returns::default()).unwrap());
+        let record = one(reader.wallet_tx(&send, &mut Returns::default()).unwrap().records);
         assert_eq!((record.asset, record.amount.base_units()), (NATIVE, 100_000_000));
     }
 
@@ -895,10 +931,11 @@ mod tests {
         let rows = rows(include_str!("../tests/fixtures/usdt_owner.json"));
         let mut returns = Returns::default();
         let excess = rows[0].read(&owner).unwrap();
-        assert!(reader.wallet_tx(&excess, &mut returns).unwrap().is_empty());
+        assert!(reader.wallet_tx(&excess, &mut returns).unwrap().records.is_empty());
         let mut funding = rows[4].read(&owner).unwrap();
         funding.utime = excess.utime - RETURN_WINDOW_SECONDS - 1;
-        let [receipt, _] = reader.wallet_tx(&funding, &mut returns).unwrap().try_into().unwrap();
+        let [receipt, _] =
+            reader.wallet_tx(&funding, &mut returns).unwrap().records.try_into().unwrap();
         assert_eq!(
             (receipt.txid.value(), receipt.direction),
             (excess.txid.as_str(), TxDirection::Incoming)

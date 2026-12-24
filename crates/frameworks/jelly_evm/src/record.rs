@@ -40,6 +40,9 @@ pub(crate) fn of_receipt(
     if let Some(landing) = receipt.landing() {
         record = record.confirmed_at(landing.height, None, tip);
     }
+    if matches!(tracked.asset, AssetId::Token(_)) {
+        record = record.read_from_call();
+    }
     record.build()
 }
 
@@ -114,6 +117,22 @@ pub(crate) fn placeholder_txid(asset: AssetId, owner: Address, tip: u64) -> TxId
     TxId::new(asset.chain(), format!("delta:{owner}:{tip}"))
 }
 
+/// The other side of the largest transfer one way. A token that takes a fee logs it as a smaller
+/// transfer, in no set order.
+#[derive(Debug, Clone, Copy)]
+struct Party {
+    address: Address,
+    value: u128,
+}
+
+impl Party {
+    fn keep_larger(known: &mut Option<Self>, address: Address, value: u128) {
+        if known.is_none_or(|known| value > known.value) {
+            *known = Some(Self { address, value });
+        }
+    }
+}
+
 /// The store keeps one row per address, asset and txid, so every transfer in a
 /// transaction sums into one record.
 #[derive(Debug)]
@@ -122,8 +141,8 @@ struct Moved {
     received: u128,
     sent: u128,
     to_self: u128,
-    sender: Option<Address>,
-    recipient: Option<Address>,
+    sender: Option<Party>,
+    recipient: Option<Party>,
     confirmed: Option<(u64, Option<i64>)>,
     fee: Option<u128>,
     is_too_wide: bool,
@@ -153,15 +172,13 @@ impl Moved {
     /// The transfer must name the owner on at least one side.
     fn add(&mut self, from: Address, to: Option<Address>, value: u128) {
         let total = if from != self.owner {
-            self.sender.get_or_insert(from);
+            Party::keep_larger(&mut self.sender, from, value);
             &mut self.received
         } else if to == Some(self.owner) {
             &mut self.to_self
         } else {
             match to {
-                Some(recipient) => {
-                    self.recipient.get_or_insert(recipient);
-                }
+                Some(recipient) => Party::keep_larger(&mut self.recipient, recipient, value),
                 None => self.is_creation = true,
             }
             &mut self.sent
@@ -180,8 +197,10 @@ impl Moved {
         if self.is_too_wide {
             return None;
         }
+        let [sender, recipient] =
+            [self.sender, self.recipient].map(|party| party.map(|party| party.address));
         let (direction, amount, counterparty) =
-            match (self.received.cmp(&self.sent), self.sender, self.recipient) {
+            match (self.received.cmp(&self.sent), sender, recipient) {
                 (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => {
                     (TxDirection::Incoming, self.received - self.sent, sender)
                 }
@@ -254,7 +273,7 @@ pub(crate) fn of_logs(
         let asset = match native {
             Some(coin) if log.address == abi::BOR_NATIVE_TOKEN => coin,
             Some(_) | None => match tokens.at(log.address) {
-                Some(token) => AssetId::Token(token.id()),
+                Some(token) => token.asset(),
                 None => continue,
             },
         };
@@ -367,7 +386,7 @@ pub(crate) fn of_tokens(
             continue;
         }
         let moved = moves
-            .entry((entry.address_id, AssetId::Token(token.id()), row.hash))
+            .entry((entry.address_id, token.asset(), row.hash))
             .or_insert_with(|| Moved::new(entry.owner));
         moved.add(row.from, Some(row.to), row.value);
         moved.confirmed = Some((row.block_number, Some(row.timestamp)));
@@ -395,7 +414,7 @@ mod tests {
     use jelly_core::{ChainId, TokenId};
 
     use super::*;
-    use crate::fixtures::{POLYGON, address, token_table, watched};
+    use crate::fixtures::{POLYGON, address, held, token_table, watched};
 
     fn transfer_log(from: Address, to: Address, value: u128, index: u8) -> LogEntry {
         LogEntry {
@@ -429,7 +448,7 @@ mod tests {
     const POL: AssetId = AssetId::Native(ChainId::Polygon);
 
     fn polygon_tokens() -> TokenTable {
-        TokenTable::for_params(&POLYGON)
+        TokenTable::new(&POLYGON, &[])
     }
 
     fn native_row(hash: u8, from: Address, to: Option<Address>, value: u128) -> NativeRow {
@@ -479,6 +498,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_landed_token_send_is_marked_as_read_from_its_call() {
+        let receipt = Receipt {
+            transaction_hash: B256::ZERO,
+            status: Some(1),
+            gas_used: Some(60_000),
+            effective_gas_price: Some(10),
+            l1_fee: None,
+            block_number: Some(100),
+            block_hash: None,
+        };
+        let native = held(address(1), 0, 1_000);
+        let token = Tracked { asset: AssetId::Token(TokenId::LinkErc20.into()), ..native.clone() };
+        assert!(of_receipt(&token, 1, &receipt, 100).is_from_call);
+        assert!(!of_receipt(&native, 1, &receipt, 100).is_from_call);
+    }
+
+    #[test]
     fn a_transfer_between_two_watched_addresses_yields_a_row_for_each() {
         let members = vec![watched(1, 1), watched(2, 2)];
         let logs = vec![transfer_log(address(1), address(2), 500, 7)];
@@ -492,7 +528,7 @@ mod tests {
         assert_eq!(receiver.address_id, 2);
         assert_eq!(receiver.direction, TxDirection::Incoming);
         assert_eq!(receiver.amount.base_units(), 500);
-        assert_eq!(receiver.asset, AssetId::Token(TokenId::LinkErc20));
+        assert_eq!(receiver.asset, AssetId::Token(TokenId::LinkErc20.into()));
         assert_eq!(receiver.detection, TxDetection::Full);
         assert_eq!(receiver.timestamp, Some(1_700_000_000));
         assert_eq!(receiver.fee, None, "a log carries no fee");
@@ -539,6 +575,31 @@ mod tests {
         assert_eq!(record.direction, TxDirection::Incoming);
         assert_eq!(record.amount.base_units(), 2_000_000);
         assert_eq!(record.counterparty.as_deref(), Some(address(3).to_string().as_str()));
+    }
+
+    #[test]
+    fn the_counterparty_is_the_payments_and_not_the_fee_collectors_in_either_log_order() {
+        let members = vec![watched(1, 1)];
+        let collector = address(9);
+        for [first, second] in
+            [[(collector, 3), (address(2), 97)], [(address(2), 97), (collector, 3)]]
+        {
+            for is_sent in [true, false] {
+                let log = |(party, value), index| {
+                    let (from, to) =
+                        if is_sent { (address(1), party) } else { (party, address(1)) };
+                    let mut log = transfer_log(from, to, value, index);
+                    log.transaction_hash = Some(B256::repeat_byte(7));
+                    log
+                };
+                let logs = [log(first, 4), log(second, 5)];
+                let records = of_logs(&token_table(), None, &members, &logs, 100);
+                assert_eq!(records.len(), 1, "{records:?}");
+                assert_eq!(records[0].amount.base_units(), 100);
+                let expected = address(2).to_string();
+                assert_eq!(records[0].counterparty.as_deref(), Some(expected.as_str()));
+            }
+        }
     }
 
     #[test]
@@ -644,7 +705,7 @@ mod tests {
         };
         assert_eq!(of_asset(POL).direction, TxDirection::Incoming);
         assert_eq!(of_asset(POL).amount.base_units(), 9_000);
-        let token = of_asset(AssetId::Token(TokenId::LinkPolygon));
+        let token = of_asset(AssetId::Token(TokenId::LinkPolygon.into()));
         assert_eq!(token.direction, TxDirection::Outgoing);
         assert_eq!(token.txid, of_asset(POL).txid);
     }

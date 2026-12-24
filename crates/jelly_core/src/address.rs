@@ -79,6 +79,8 @@ pub enum AddressError {
     WrongNetwork { chain: ChainId },
     #[error("The {} network does not use output scripts.", chain.display_name())]
     NoScript { chain: ChainId },
+    #[error("Jelly cannot add tokens on {}.", chain.display_name())]
+    NoTokens { chain: ChainId },
     /// A payment URI needs a field Jelly can't send, such as a Solana Pay reference or a
     /// Monero payment ID.
     #[error(

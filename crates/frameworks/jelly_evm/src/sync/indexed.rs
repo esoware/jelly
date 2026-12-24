@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use alloy::primitives::B256;
-use jelly_core::{AssetId, Backoff, Clock, Deadline, TxId, TxRecord, WalletEvent};
+use jelly_core::{AssetId, Backoff, Clock, Deadline, TokenNews, TxId, TxRecord, WalletEvent};
 
 use super::balances::{Explained, Sheet};
 use super::{PassInputs, TARGET};
@@ -29,6 +29,7 @@ const DELTA_DELAY: Duration = Duration::from_secs(600);
 pub(super) struct Indexing {
     sheet: Sheet,
     news_until: Option<Deadline>,
+    token_news: TokenNews,
     delta_at: Option<Deadline>,
     reread: Backoff,
     has_read_all: bool,
@@ -52,6 +53,18 @@ impl Indexing {
 
     fn has_news(&self, clock: &dyn Clock) -> bool {
         self.news_until.is_some_and(|until| !until.is_expired(clock))
+    }
+
+    fn has_token_news(&mut self, sheet: &Sheet, inputs: &PassInputs<'_>) -> bool {
+        let mut has_news = false;
+        let changes = self.sheet.tokens.iter().zip(&sheet.tokens);
+        for (token, (before, now)) in inputs.tokens.all().iter().zip(changes) {
+            let wait = inputs.config.history_sweep;
+            if before != now && self.token_news.admit(token.asset(), wait, inputs.clock) {
+                has_news = true;
+            }
+        }
+        has_news
     }
 
     fn is_due(&self, clock: &dyn Clock) -> bool {
@@ -98,8 +111,8 @@ pub(super) async fn indexed_history(
     for (entry, sheet) in watched.iter().zip(sheets) {
         let address_id = entry.address_id;
         let mut cursor = cursors.get(&address_id).cloned().unwrap_or_default();
-        let has_news = match indexing_by_address.get(&address_id) {
-            Some(last) => last.sheet != *sheet,
+        let has_coin_news = match indexing_by_address.get(&address_id) {
+            Some(last) => (last.sheet.native, last.sheet.nonce) != (sheet.native, sheet.nonce),
             // Across a restart only the judged native balance is remembered.
             None => cursor
                 .native_balance
@@ -107,12 +120,15 @@ pub(super) async fn indexed_history(
                 .is_some_and(|(judged, balance)| balance != judged),
         };
         let state = indexing_by_address.entry(address_id).or_default();
+        let has_token_news = state.has_token_news(sheet, inputs);
         state.sheet = sheet.clone();
         if state.emitted_to != cursor.forward_to {
             state.emitted.clear();
         }
-        if has_news {
+        if has_coin_news || has_token_news {
             state.news_until = Some(inputs.clock.deadline_in(NEWS_WINDOW));
+        }
+        if has_coin_news {
             state.delta_at = Some(inputs.clock.deadline_in(DELTA_DELAY));
         }
         if !state.is_due(inputs.clock) {
@@ -189,6 +205,7 @@ pub(super) async fn indexed_history(
             let mut remembered = record.clone();
             remembered.confirmations = 0;
             if !state.emitted.contains(&remembered) {
+                state.token_news.explain(record.asset);
                 cursor.claim(entry.owner, &mut record);
                 inputs.events.emit(WalletEvent::TxDetected(record)).await;
             }

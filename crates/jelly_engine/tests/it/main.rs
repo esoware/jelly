@@ -14,5 +14,6 @@ mod passphrase;
 mod shutdown;
 mod sources;
 mod sync;
+mod tokens;
 mod tx;
 mod wallets;

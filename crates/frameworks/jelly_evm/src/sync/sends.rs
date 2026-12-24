@@ -360,7 +360,10 @@ mod tests {
             "a send to itself gets its value back"
         );
         assert_eq!(
-            spent_by(&send(AssetId::Token(TokenId::UsdtErc20), address(2)), &receipt(Some(1))),
+            spent_by(
+                &send(AssetId::Token(TokenId::UsdtErc20.into()), address(2)),
+                &receipt(Some(1))
+            ),
             Explained::Spent(210_000),
             "a token transfer moves no native value"
         );

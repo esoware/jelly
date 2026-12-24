@@ -10,4 +10,5 @@ mod format;
 mod history;
 mod pins;
 mod schema;
+mod tokens;
 mod wallets;

@@ -74,12 +74,13 @@ pub(crate) fn run<P: Params>(
 
 #[cfg(test)]
 pub(crate) fn shipped_statements() -> Vec<(&'static str, &'static str)> {
-    use crate::{address, balance, contact, cursor, endpoint, history, pin, tx, wallet};
+    use crate::{address, balance, contact, cursor, endpoint, history, pin, token, tx, wallet};
 
     [
         wallet::STATEMENTS,
         address::STATEMENTS,
         contact::STATEMENTS,
+        token::STATEMENTS,
         balance::STATEMENTS,
         tx::STATEMENTS,
         history::STATEMENTS,

@@ -88,7 +88,8 @@ impl WalletEngine {
                 cursor,
             };
             let page = self.inner.store.list_txs(filter).await?;
-            let entries: Vec<Entry> = page.rows.into_iter().map(Entry::Row).collect();
+            let entries: Vec<Entry> =
+                page.rows.into_iter().map(|row| Entry::Row(Box::new(row))).collect();
             (entries, page.next_cursor)
         } else {
             let filter = TxGroupFilter {
@@ -128,7 +129,7 @@ impl WalletEngine {
 }
 
 enum Entry {
-    Row(TxRow),
+    Row(Box<TxRow>),
     Group(TxGroup),
 }
 
@@ -142,7 +143,7 @@ impl Entry {
 
     fn into_entry(self, tips: &BTreeMap<ChainId, u64>) -> Result<TxEntry, StoreError> {
         match self {
-            Self::Row(row) => Ok(entry_of_row(row, tips)),
+            Self::Row(row) => Ok(entry_of_row(*row, tips)),
             Self::Group(group) => entry_of_group(group, tips),
         }
     }
@@ -180,19 +181,20 @@ fn entry_of_group(group: TxGroup, tips: &BTreeMap<ChainId, u64>) -> Result<TxEnt
     let lead = &members[0].row;
     let overflow = || StoreError::Overflow { entity: "transaction", column: "amount" };
     let is = |member: &&TxMember, wanted: TxDirection| member.row.direction == wanted;
+    let add =
+        |left: Amount, right: Amount| lead.asset.checked_add(left, right).ok_or_else(overflow);
     let total = |wanted: TxDirection| {
-        Amount::checked_sum(
-            members.iter().filter(|member| is(member, wanted)).map(|member| member.row.amount),
-        )
-        .ok_or_else(overflow)
+        members
+            .iter()
+            .filter(|member| is(member, wanted))
+            .map(|member| member.row.amount)
+            .try_fold(Amount::ZERO, add)
     };
     let sent = total(TxDirection::Outgoing)?;
     let arrived = total(TxDirection::Incoming)?;
     let returned = total(TxDirection::SelfTransfer)?;
     let amount = match direction {
-        TxDirection::SelfTransfer if arrived.is_zero() => {
-            sent.checked_add(returned).ok_or_else(overflow)?
-        }
+        TxDirection::SelfTransfer if arrived.is_zero() => add(sent, returned)?,
         // A contract can pay another of the wallet's addresses more than was sent.
         TxDirection::Outgoing => sent.saturating_sub(arrived),
         TxDirection::Incoming | TxDirection::SelfTransfer => arrived,
@@ -268,7 +270,7 @@ fn depth(chain: ChainId, height: Option<u64>, tips: &BTreeMap<ChainId, u64>) -> 
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::TokenId;
+    use jelly_core::{CustomToken, TokenId};
 
     use super::*;
 
@@ -276,7 +278,7 @@ mod tests {
         TxRow {
             address_id,
             chain: ChainId::Solana,
-            asset: AssetId::Token(TokenId::UsdtSpl),
+            asset: AssetId::Token(TokenId::UsdtSpl.into()),
             txid: String::from("opening"),
             direction: TxDirection::Outgoing,
             outcome: TxOutcome::Success,
@@ -317,18 +319,23 @@ mod tests {
     }
 
     #[test]
-    fn a_group_whose_amounts_overflow_is_an_error() {
-        let members = [1, 2]
-            .map(|address_id| TxMember {
-                row: TxRow { amount: Amount::MAX, ..row(address_id, None) },
-                is_counterparty_own: false,
-            })
-            .into();
-        let group = TxGroup { direction: TxDirection::Outgoing, members };
-        assert!(matches!(
-            entry_of_group(group, &BTreeMap::new()),
-            Err(StoreError::Overflow { .. })
-        ));
+    fn a_group_whose_amounts_overflow_is_an_error_unless_the_user_added_the_token() {
+        let entry_of = |asset: AssetId| {
+            let members = [1, 2]
+                .map(|address_id| TxMember {
+                    row: TxRow { asset, amount: Amount::MAX, ..row(address_id, None) },
+                    is_counterparty_own: false,
+                })
+                .into();
+            let group = TxGroup { direction: TxDirection::Outgoing, members };
+            entry_of_group(group, &BTreeMap::new())
+        };
+        let listed = AssetId::Token(TokenId::UsdtSpl.into());
+        assert!(matches!(entry_of(listed), Err(StoreError::Overflow { .. })));
+
+        let mint = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+        let added = CustomToken::new(ChainId::Solana, mint, 5).unwrap();
+        assert_eq!(entry_of(AssetId::Token(added.into())).unwrap().amount, Amount::MAX);
     }
 
     fn entry() -> TxEntry {

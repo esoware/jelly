@@ -39,6 +39,7 @@ const CODE_MESSAGES: Record<IpcError["code"], string> = {
     storage: "Jelly could not access the wallet database.",
     keychain: "Jelly could not access the system keychain.",
     prices_unavailable: "Prices are unavailable right now.",
+    token_search_unavailable: "Token search did not answer. Try again, or paste the contract.",
     panic: INTERNAL_FAILURE,
     internal: INTERNAL_FAILURE,
     transport: "Jelly could not reach the wallet engine.",

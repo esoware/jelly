@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{AssetId, Clock, FiatCurrency, random_bytes};
+use jelly_core::{AssetId, Clock, FiatCurrency};
 use serde::Serialize;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -69,14 +69,13 @@ impl PriceHistoryFeed {
         clock: Arc<dyn Clock>,
     ) -> (Self, PriceHistoryLoader) {
         let feed = Self { history: watch::Sender::new(PriceHistory::default()) };
-        let seed = random_bytes::<8>()
-            .map_or_else(|_| clock.now_millis().unwrap_or(0), |bytes| u64::from_le_bytes(*bytes));
+        let schedule = Schedule::seeded(clock.as_ref());
         let loader = PriceHistoryLoader {
             feed: feed.clone(),
             requests: daily_requests(&config.tickers),
             fetch,
             clock,
-            seed,
+            schedule,
         };
         (feed, loader)
     }
@@ -96,7 +95,7 @@ pub(crate) struct PriceHistoryLoader {
     requests: Vec<CandleRequest>,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
-    seed: u64,
+    schedule: Schedule,
 }
 
 impl PriceHistoryLoader {
@@ -139,7 +138,7 @@ impl PriceHistoryLoader {
 
     async fn load_all(&self) {
         let mut missing = self.requests.clone();
-        let mut schedule = Schedule::new(self.seed);
+        let mut schedule = self.schedule.clone();
         loop {
             let retry_after = self.load(&mut missing).await;
             if missing.is_empty() {
@@ -234,7 +233,9 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::fixtures::{kraken_market_key, ohlc_body};
+    use crate::fetch::RestingFetch;
+    use crate::fixtures::{kraken_market_key, ohlc_body, rate_limited};
+    use crate::llama::TokenQuoteRequest;
     use crate::quote::QuoteRequest;
 
     /// The fake clock's start, a UTC midnight.
@@ -293,7 +294,7 @@ mod tests {
             prices.iter().map(|price| price.day_unix_secs).collect::<Vec<_>>(),
             vec![oldest_unix_secs, YESTERDAY_UNIX_SECS]
         );
-        assert_eq!(prices[1].price.to_string(), "300000000");
+        assert_eq!(prices[1].price.to_string(), "3000000000000");
     }
 
     #[test]
@@ -311,8 +312,8 @@ mod tests {
     fn historical_exchange_rates_use_the_same_days_close_and_correct_direction() {
         let requests = daily_requests(&BTreeSet::from([Ticker::of(Coin::Btc)]));
         for (currency, pair, expected) in [
-            (FiatCurrency::Eur, "ZEURZUSD", "50000000"),
-            (FiatCurrency::Jpy, "ZUSDZJPY", "200000000"),
+            (FiatCurrency::Eur, "ZEURZUSD", "500000000000"),
+            (FiatCurrency::Jpy, "ZUSDZJPY", "2000000000000"),
         ] {
             let request = requests
                 .iter()
@@ -335,6 +336,7 @@ mod tests {
         call_count: AtomicUsize,
         barrier: Option<Barrier>,
         btc_refusals: AtomicUsize,
+        retry_after: Option<Duration>,
     }
 
     #[async_trait]
@@ -348,6 +350,9 @@ mod tests {
             if let Some(barrier) = &self.barrier {
                 barrier.wait().await;
             }
+            if let Some(wait) = self.retry_after {
+                return Err(rate_limited(wait));
+            }
             if request.market() == Market::Asset(Ticker::of(Coin::Btc))
                 && self
                     .btc_refusals
@@ -358,6 +363,10 @@ mod tests {
             }
             let pair = kraken_market_key(request.market());
             Ok(body(pair, &[(YESTERDAY_UNIX_SECS, "2"), (TODAY_UNIX_SECS, "3")]))
+        }
+
+        async fn fetch_tokens(&self, _request: &TokenQuoteRequest) -> Result<String, PriceError> {
+            Err(PriceError::Refused)
         }
     }
 
@@ -393,12 +402,12 @@ mod tests {
         let stablecoin = history
             .prices
             .iter()
-            .find(|series| series.assets.contains(&AssetId::Token(TokenId::UsdtErc20)))
+            .find(|series| series.assets.contains(&AssetId::Token(TokenId::UsdtErc20.into())))
             .unwrap();
         assert_eq!(stablecoin.assets, Ticker::of(Coin::Usdt).assets().collect::<Vec<_>>());
         assert_eq!(stablecoin.prices.len(), 1);
         let encoded = serde_json::to_value(&stablecoin.prices[0]).unwrap();
-        assert_eq!(encoded["price"], "200000000");
+        assert_eq!(encoded["price"], "2000000000000");
         assert_eq!(encoded["dayUnixSecs"], YESTERDAY_UNIX_SECS);
     }
 
@@ -481,7 +490,7 @@ mod tests {
             ..HistoryFetch::default()
         });
         let (_feed, mut loader) = loader_on(&fetch);
-        loader.seed = 7;
+        loader.schedule = Schedule::new(7);
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
 
@@ -548,6 +557,37 @@ mod tests {
         switch.send_replace(true);
         timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count() * 2);
+        drop(switch);
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switching_on_again_still_waits_as_long_as_the_provider_asked() {
+        let resting_for = Duration::from_hours(1);
+        let fetch =
+            Arc::new(HistoryFetch { retry_after: Some(resting_for), ..HistoryFetch::default() });
+        let clock = Arc::new(FakeClock::default());
+        let resting =
+            RestingFetch::new(Arc::<HistoryFetch>::clone(&fetch), Arc::<FakeClock>::clone(&clock));
+        let (_feed, loader) = PriceHistoryFeed::new(
+            &PriceFeedConfig::default(),
+            Arc::new(resting),
+            Arc::<FakeClock>::clone(&clock),
+        );
+        let (switch, enabled) = watch::channel(true);
+        let task = tokio::spawn(loader.run(enabled));
+        sleep(Duration::from_mins(1)).await;
+        let asked = fetch.call_count.load(Ordering::SeqCst);
+        assert!(asked > 0, "the first load asked");
+        for is_enabled in [false, true] {
+            switch.send_replace(is_enabled);
+            sleep(Duration::from_mins(1)).await;
+        }
+        assert_eq!(fetch.call_count.load(Ordering::SeqCst), asked, "the wait was not honored");
+
+        clock.advance(resting_for);
+        sleep(resting_for).await;
+        assert!(fetch.call_count.load(Ordering::SeqCst) > asked, "the wait expired");
         drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
     }

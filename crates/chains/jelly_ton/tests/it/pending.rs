@@ -5,12 +5,19 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope, CursorStore as _,
-    Deadline, ReservationSlot, ScanStream, TxOutcome,
+    Deadline, ReservationSlot, ScanStream, ScriptKind, SignedTx, TokenId, TxOutcome,
     test_util::{ControlledCursorStore, FakeEventSink, assert_refused},
 };
+use jelly_ton::TonAdapter;
 use serde_json::{Value, json};
+use tonlib_core::cell::Cell;
+use tonlib_core::tlb_types::tlb::TLB as _;
+use tonlib_core::types::TonAddress;
 
-use super::common::{Node, key, request, watched};
+use super::common::{
+    Node, RECIPIENT, USDT_SECRET, key, key_of, outbound, replay_usdt, request, row, watched,
+    watched_as,
+};
 
 const BUSY: &str = "Wait for the pending TON payment to finish before sending again.";
 
@@ -146,6 +153,66 @@ async fn a_settled_send_keeps_its_signed_txid_and_releases_the_reservation() {
         .unwrap()
         .unwrap();
     assert!(saved.with_bytes(|bytes| bytes == br#"{"version":1,"pending":null}"#));
+    adapter.build_tx(&request()).await.unwrap();
+}
+
+/// A pass reads three pages, so this history of six takes two.
+async fn send_before_a_long_walk(node: &Arc<Node>) -> (TonAdapter, SignedTx) {
+    replay_usdt(node, TokenId::UsdtJetton);
+    {
+        let mut state = node.state.lock();
+        let page = state.pages.pop_front().expect("the replay queues a page");
+        state.pages =
+            page.as_array().expect("a page is a list").iter().map(|row| json!([row])).collect();
+        // The fake's account data names another key, and an undeployed account has none to check.
+        state.account_status = String::from("uninitialized");
+    }
+    let adapter = node.adapter_watching(watched_as(USDT_SECRET, ScriptKind::TonV5r1)).await;
+    let tx = adapter.build_tx(&request()).await.expect("the wallet can pay");
+    let signed = adapter.sign_tx(&tx, &[key_of(USDT_SECRET)]).expect("its key signs");
+    adapter.broadcast(&signed).await.expect("the node takes it");
+    (adapter, signed)
+}
+
+#[tokio::test]
+async fn a_send_that_never_landed_expires_while_a_long_history_is_still_being_read() {
+    let node = Node::new();
+    let (adapter, signed) = send_before_a_long_walk(&node).await;
+    node.clock.advance(Duration::from_secs(301));
+    let events = FakeEventSink::new();
+    let progress = adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    assert!(!progress.is_history_complete);
+    let records = events.records();
+    let expired = records.iter().find(|record| record.txid == signed.txid).unwrap();
+    assert_eq!(expired.outcome, TxOutcome::Failed);
+    adapter.build_tx(&request()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_send_that_lands_past_the_head_of_a_long_walk_is_resent_until_then_and_settles() {
+    let node = Node::new();
+    let (adapter, signed) = send_before_a_long_walk(&node).await;
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    assert_eq!(node.state.lock().submissions.len(), 2);
+    assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
+    {
+        let mut state = node.state.lock();
+        let owner = state.sender.clone();
+        let recipient = TonAddress::from_base64_url(RECIPIENT).unwrap();
+        let at = (50_000_000_000_001, u32::try_from(node.clock.now_secs().unwrap()).unwrap());
+        let inbound = Cell::from_boc(signed.raw.as_bytes()).unwrap().to_arc();
+        let paid = outbound(&owner, &recipient, 10, Cell::default().to_arc(), at).unwrap();
+        let landed = row(&owner, &inbound, vec![paid], &state.position, at, false).unwrap();
+        state.position = landed["transaction_id"].clone();
+        state.pages.push_back(json!([landed]));
+    }
+    let events = FakeEventSink::new();
+    let progress = adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    assert!(!progress.is_history_complete);
+    let records = events.records();
+    let landed = records.iter().find(|record| record.txid == signed.txid).unwrap();
+    assert_eq!((landed.outcome, landed.amount.base_units()), (TxOutcome::Success, 10));
+    assert_eq!(node.state.lock().submissions.len(), 2);
     adapter.build_tx(&request()).await.unwrap();
 }
 

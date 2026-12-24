@@ -412,6 +412,11 @@ impl ZcashClient {
         })
     }
 
+    pub(crate) async fn is_unused(&self, address: &str) -> Result<bool, ZcashError> {
+        let History { snapshot, txids, .. } = self.history_page(address, 1).await?;
+        Ok(snapshot.txs == 0 && snapshot.unconfirmed_txs == 0 && txids.is_empty())
+    }
+
     pub(crate) async fn history(&self, address: &str) -> Result<History, ZcashError> {
         let mut merged = self.history_page(address, 1).await?;
         for page in 2..=merged.total_pages {

@@ -6,16 +6,18 @@ use crate::config::CHAIN;
 use crate::error::TronError;
 use crate::payload::{Facts, TronPayload};
 use crate::raw;
+use crate::token::TokenTable;
 
 pub(crate) fn sign(
     unsigned: &UnsignedTx,
     key: &KeyMaterial,
+    tokens: &TokenTable,
 ) -> Result<(Facts, SignedTx), TronError> {
     if key.kind() != KeyKind::Secp256k1 {
         return Err(TronError::WrongKeyKind { got: key.kind() });
     }
     let payload = TronPayload::decode(&unsigned.payload)?;
-    let facts = payload.facts()?;
+    let facts = payload.facts(tokens)?;
     matches_preview(unsigned, &facts)?;
 
     let signer = Secp256k1Key::try_from(key)?;
@@ -58,6 +60,10 @@ mod tests {
     use crate::fixtures::{body, header};
     use crate::test_util::{OWNER, OWNER_KEY, RECIPIENT};
 
+    fn sign(tx: &UnsignedTx, key: &KeyMaterial) -> Result<(Facts, SignedTx), TronError> {
+        super::sign(tx, key, &TokenTable::new(&[]))
+    }
+
     fn material(secret: [u8; 32]) -> KeyMaterial {
         key_material_of(KeyKind::Secp256k1, secret.to_vec())
     }
@@ -71,7 +77,7 @@ mod tests {
         )
         .expect("a transfer builds");
         let payload = TronPayload::new(raw_data);
-        let facts = payload.facts().expect("it reads back");
+        let facts = payload.facts(&TokenTable::new(&[])).expect("it reads back");
         let preview = TxPreview {
             chain: ChainId::Tron,
             asset: facts.asset,
@@ -100,7 +106,11 @@ mod tests {
         );
         assert_eq!(first.txid.value(), payload.txid_hex());
         assert_eq!(first.chain(), ChainId::Tron);
-        assert_eq!(facts, payload.facts().expect("it reads back"), "the facts of the signed bytes");
+        assert_eq!(
+            facts,
+            payload.facts(&TokenTable::new(&[])).expect("it reads back"),
+            "the facts of the signed bytes"
+        );
         let wire = hex::encode(first.raw.as_bytes());
         assert!(wire.contains(&hex::encode(payload.raw_data())), "raw_data travels verbatim");
     }
@@ -150,7 +160,7 @@ mod tests {
         assert!(matches!(error, TronError::PreviewMismatch), "{error:?}");
 
         let mut wrong_asset = unsigned(OWNER, RECIPIENT, 1_000_000);
-        wrong_asset.preview.asset = AssetId::Token(TokenId::UsdtTrc20);
+        wrong_asset.preview.asset = AssetId::Token(TokenId::UsdtTrc20.into());
         assert!(matches!(
             sign(&wrong_asset, &material(OWNER_KEY)),
             Err(TronError::PreviewMismatch)

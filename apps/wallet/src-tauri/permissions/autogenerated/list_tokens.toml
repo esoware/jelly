@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-tokens"
+description = "Enables the list_tokens command without any pre-configured scope."
+commands.allow = ["list_tokens"]
+
+[[permission]]
+identifier = "deny-list-tokens"
+description = "Denies the list_tokens command without any pre-configured scope."
+commands.deny = ["list_tokens"]

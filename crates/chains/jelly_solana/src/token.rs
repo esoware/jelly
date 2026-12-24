@@ -1,4 +1,8 @@
-use jelly_core::{AssetId, TokenId};
+use std::sync::Arc;
+
+use borsh::BorshDeserialize;
+use jelly_core::{AssetId, CustomToken, Token, TokenFacts, TokenId};
+use parking_lot::RwLock;
 use solana_pubkey::Pubkey;
 use solana_system_interface::program::ID as SYSTEM_PROGRAM;
 use spl_associated_token_account_interface::address::get_associated_token_address_with_program_id;
@@ -12,7 +16,9 @@ use spl_token_2022_interface::{
     state::{Account, Mint},
 };
 use spl_token_interface::ID as TOKEN_PROGRAM;
+use spl_token_metadata_interface::state::TokenMetadata;
 
+use crate::client::SolanaClient;
 use crate::config::{CHAIN, NATIVE};
 use crate::error::SolanaError;
 use crate::rpc::RawAccount;
@@ -21,40 +27,189 @@ const TOKEN_ACCOUNT_BYTES: u64 = 165;
 const FEE_AND_HOOK_ACCOUNT_BYTES: u64 = 187;
 const HOOK_ACCOUNT_BYTES: u64 = 175;
 
+const METAPLEX_PROGRAM: Pubkey =
+    Pubkey::from_str_const("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
+
 /// In `TokenId::ALL` order. A const, so a mint that doesn't parse fails the build.
 const TOKENS: [SolanaToken; 12] = [
-    SolanaToken::new(TokenId::LinkSpl),
-    SolanaToken::new(TokenId::WbtcSpl),
-    SolanaToken::new(TokenId::EnaSpl),
-    SolanaToken::new(TokenId::PumpSpl),
-    SolanaToken::new(TokenId::JupSpl),
-    SolanaToken::new(TokenId::UsdtSpl),
-    SolanaToken::new(TokenId::UsdcSpl),
-    SolanaToken::new(TokenId::UsdsSpl),
-    SolanaToken::new(TokenId::UsdgSpl),
-    SolanaToken::new(TokenId::PyusdSpl),
-    SolanaToken::new(TokenId::XautSpl),
-    SolanaToken::new(TokenId::PaxgSpl),
+    SolanaToken::listed(TokenId::LinkSpl),
+    SolanaToken::listed(TokenId::WbtcSpl),
+    SolanaToken::listed(TokenId::EnaSpl),
+    SolanaToken::listed(TokenId::PumpSpl),
+    SolanaToken::listed(TokenId::JupSpl),
+    SolanaToken::listed(TokenId::UsdtSpl),
+    SolanaToken::listed(TokenId::UsdcSpl),
+    SolanaToken::listed(TokenId::UsdsSpl),
+    SolanaToken::listed(TokenId::UsdgSpl),
+    SolanaToken::listed(TokenId::PyusdSpl),
+    SolanaToken::listed(TokenId::XautSpl),
+    SolanaToken::listed(TokenId::PaxgSpl),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenProgram {
+    Classic,
+    Token2022,
+}
+
+impl TokenProgram {
+    fn of(program: Pubkey) -> Option<Self> {
+        if program == TOKEN_PROGRAM {
+            Some(Self::Classic)
+        } else if program == TOKEN_2022_PROGRAM {
+            Some(Self::Token2022)
+        } else {
+            None
+        }
+    }
+
+    const fn id(self) -> Pubkey {
+        match self {
+            Self::Classic => TOKEN_PROGRAM,
+            Self::Token2022 => TOKEN_2022_PROGRAM,
+        }
+    }
+}
+
+/// What a mint fixes for good when it is created. The program decides every associated address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MintLayout {
+    program: TokenProgram,
+    decimals: u8,
+    account_bytes: u64,
+}
+
+impl MintLayout {
+    /// `None` for an account that is no mint.
+    fn read(account: &RawAccount) -> Result<Option<Self>, SolanaError> {
+        let Some((program, data)) = TokenProgram::of(account.owner).zip(account.data.as_deref())
+        else {
+            return Ok(None);
+        };
+        let Ok(mint) = StateWithExtensions::<Mint>::unpack(data) else { return Ok(None) };
+        let account_bytes = match program {
+            TokenProgram::Classic => TOKEN_ACCOUNT_BYTES,
+            TokenProgram::Token2022 => {
+                try_calculate_account_len_from_mint_data(data, &[ExtensionType::ImmutableOwner])
+                    .map_err(|_| SolanaError::TokenConfiguration)? as u64
+            }
+        };
+        Ok(Some(Self { program, decimals: mint.base.decimals, account_bytes }))
+    }
+}
+
+/// Refuses what would change the amount that arrives or need more than a plain transfer.
+fn check_transferable(account: &RawAccount) -> Result<(), SolanaError> {
+    let invalid = || SolanaError::TokenConfiguration;
+    if TokenProgram::of(account.owner) == Some(TokenProgram::Classic) {
+        return Ok(());
+    }
+    let data = account.data.as_deref().ok_or_else(invalid)?;
+    let mint = StateWithExtensions::<Mint>::unpack(data).map_err(|_| invalid())?;
+    let extensions = mint.get_extension_types().map_err(|_| invalid())?;
+    if extensions.iter().any(|extension| {
+        !matches!(
+            extension,
+            ExtensionType::MintCloseAuthority
+                | ExtensionType::PermanentDelegate
+                | ExtensionType::TransferFeeConfig
+                | ExtensionType::ConfidentialTransferMint
+                | ExtensionType::ConfidentialTransferFeeConfig
+                | ExtensionType::TransferHook
+                | ExtensionType::MetadataPointer
+                | ExtensionType::TokenMetadata
+        )
+    }) {
+        return Err(invalid());
+    }
+    if extensions.contains(&ExtensionType::TransferFeeConfig) {
+        let fees = mint.get_extension::<TransferFeeConfig>().map_err(|_| invalid())?;
+        for fee in [fees.older_transfer_fee, fees.newer_transfer_fee] {
+            if u16::from(fee.transfer_fee_basis_points) != 0 && u64::from(fee.maximum_fee) != 0 {
+                return Err(invalid());
+            }
+        }
+    }
+    if extensions.contains(&ExtensionType::TransferHook) {
+        let hook = mint.get_extension::<TransferHook>().map_err(|_| invalid())?;
+        if Option::<Pubkey>::from(hook.program_id).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn metaplex_address(mint: &Pubkey) -> Pubkey {
+    let seeds = [b"metadata".as_slice(), METAPLEX_PROGRAM.as_ref(), mint.as_ref()];
+    Pubkey::find_program_address(&seeds, &METAPLEX_PROGRAM).0
+}
+
+/// A Token-2022 mint usually carries its own labels, and every other names them in the account
+/// at [`metaplex_address`]. `None` for an account that is no mint.
+pub(crate) fn facts(
+    mint: &RawAccount,
+    metaplex: Option<&RawAccount>,
+) -> Result<Option<TokenFacts>, SolanaError> {
+    let Some(layout) = MintLayout::read(mint)? else { return Ok(None) };
+    check_transferable(mint)?;
+    let labels = own_labels(mint).or_else(|| metaplex_labels(metaplex?));
+    let (name, symbol) = labels.unzip();
+    Ok(Some(TokenFacts::new(layout.decimals, name.as_deref(), symbol.as_deref())))
+}
+
+fn own_labels(mint: &RawAccount) -> Option<(String, String)> {
+    let mint = StateWithExtensions::<Mint>::unpack(mint.data.as_deref()?).ok()?;
+    let metadata = mint.get_variable_len_extension::<TokenMetadata>().ok()?;
+    Some((metadata.name, metadata.symbol))
+}
+
+/// The leading fields of a Metaplex metadata account. Its strings are padded with zeros.
+#[derive(BorshDeserialize)]
+struct MetaplexHead {
+    _key: u8,
+    _update_authority: [u8; 32],
+    _mint: [u8; 32],
+    name: String,
+    symbol: String,
+}
+
+fn metaplex_labels(account: &RawAccount) -> Option<(String, String)> {
+    if account.owner != METAPLEX_PROGRAM {
+        return None;
+    }
+    let head = MetaplexHead::deserialize(&mut account.data.as_deref()?).ok()?;
+    Some((head.name, head.symbol))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SolanaToken {
-    id: TokenId,
+    token: Token,
     mint: Pubkey,
+    layout: MintLayout,
 }
 
 impl SolanaToken {
-    const fn new(id: TokenId) -> Self {
-        Self { id, mint: Pubkey::from_str_const(id.contract()) }
+    const fn listed(id: TokenId) -> Self {
+        let (program, account_bytes) =
+            if matches!(id, TokenId::UsdgSpl | TokenId::PyusdSpl | TokenId::PaxgSpl) {
+                (TokenProgram::Token2022, FEE_AND_HOOK_ACCOUNT_BYTES)
+            } else if matches!(id, TokenId::PumpSpl) {
+                (TokenProgram::Token2022, HOOK_ACCOUNT_BYTES)
+            } else {
+                (TokenProgram::Classic, TOKEN_ACCOUNT_BYTES)
+            };
+        Self {
+            token: Token::Listed(id),
+            mint: Pubkey::from_str_const(id.contract()),
+            layout: MintLayout { program, decimals: id.decimals(), account_bytes },
+        }
     }
 
-    pub(crate) fn all() -> impl ExactSizeIterator<Item = Self> {
-        TOKENS.into_iter()
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn id(self) -> TokenId {
-        self.id
+    /// `None` for a mint that is gone or came back at another scale, where a balance would read
+    /// as a different amount.
+    fn custom(token: CustomToken, mint: Pubkey, account: &RawAccount) -> Option<Self> {
+        let layout = MintLayout::read(account).ok()??;
+        (layout.decimals == token.decimals()).then_some(Self { token: token.into(), mint, layout })
     }
 
     pub(crate) const fn mint(self) -> Pubkey {
@@ -62,86 +217,30 @@ impl SolanaToken {
     }
 
     pub(crate) const fn program(self) -> Pubkey {
-        if self.is_token_2022() { TOKEN_2022_PROGRAM } else { TOKEN_PROGRAM }
+        self.layout.program.id()
     }
 
     pub(crate) const fn is_token_2022(self) -> bool {
-        self.has_transfer_fee() || matches!(self.id, TokenId::PumpSpl)
-    }
-
-    const fn has_transfer_fee(self) -> bool {
-        matches!(self.id, TokenId::UsdgSpl | TokenId::PyusdSpl | TokenId::PaxgSpl)
+        matches!(self.layout.program, TokenProgram::Token2022)
     }
 
     pub(crate) const fn account_bytes(self) -> u64 {
-        if self.has_transfer_fee() {
-            FEE_AND_HOOK_ACCOUNT_BYTES
-        } else if self.is_token_2022() {
-            HOOK_ACCOUNT_BYTES
-        } else {
-            TOKEN_ACCOUNT_BYTES
-        }
+        self.layout.account_bytes
     }
 
     pub(crate) fn validate_mint(self, account: &RawAccount) -> Result<(), SolanaError> {
-        let invalid = || SolanaError::TokenConfiguration;
-        if account.owner != self.program() {
-            return Err(invalid());
+        if MintLayout::read(account)? != Some(self.layout) {
+            return Err(SolanaError::TokenConfiguration);
         }
-        let data = account.data.as_deref().ok_or_else(invalid)?;
-        let mint = StateWithExtensions::<Mint>::unpack(data).map_err(|_| invalid())?;
-        if mint.base.decimals != self.decimals() {
-            return Err(invalid());
-        }
-        if !self.is_token_2022() {
-            return Ok(());
-        }
-        let extensions = mint.get_extension_types().map_err(|_| invalid())?;
-        if extensions.iter().any(|extension| {
-            !matches!(
-                extension,
-                ExtensionType::MintCloseAuthority
-                    | ExtensionType::PermanentDelegate
-                    | ExtensionType::TransferFeeConfig
-                    | ExtensionType::ConfidentialTransferMint
-                    | ExtensionType::ConfidentialTransferFeeConfig
-                    | ExtensionType::TransferHook
-                    | ExtensionType::MetadataPointer
-                    | ExtensionType::TokenMetadata
-            )
-        }) {
-            return Err(invalid());
-        }
-        if extensions.contains(&ExtensionType::TransferFeeConfig) {
-            let fees = mint.get_extension::<TransferFeeConfig>().map_err(|_| invalid())?;
-            for fee in [fees.older_transfer_fee, fees.newer_transfer_fee] {
-                if u16::from(fee.transfer_fee_basis_points) != 0 && u64::from(fee.maximum_fee) != 0
-                {
-                    return Err(invalid());
-                }
-            }
-        }
-        if extensions.contains(&ExtensionType::TransferHook) {
-            let hook = mint.get_extension::<TransferHook>().map_err(|_| invalid())?;
-            if Option::<Pubkey>::from(hook.program_id).is_some() {
-                return Err(invalid());
-            }
-        }
-        let bytes =
-            try_calculate_account_len_from_mint_data(data, &[ExtensionType::ImmutableOwner])
-                .map_err(|_| invalid())?;
-        if bytes as u64 != self.account_bytes() {
-            return Err(invalid());
-        }
-        Ok(())
+        check_transferable(account)
     }
 
     pub(crate) const fn decimals(self) -> u8 {
-        self.id.decimals()
+        self.layout.decimals
     }
 
     pub(crate) const fn asset(self) -> AssetId {
-        AssetId::Token(self.id)
+        AssetId::Token(self.token)
     }
 
     pub(crate) fn account_of(self, owner: &Pubkey) -> Pubkey {
@@ -163,7 +262,7 @@ impl SolanaToken {
     ) -> Result<u64, SolanaError> {
         match self.held_by(owner, account)? {
             None => Ok(0),
-            Some(held) if held.is_frozen => Err(SolanaError::FrozenSource { token: self.id }),
+            Some(held) if held.is_frozen => Err(SolanaError::FrozenSource { token: self.token }),
             Some(held) => Ok(held.amount),
         }
     }
@@ -175,22 +274,24 @@ impl SolanaToken {
         associated: Pubkey,
         associated_account: Option<&RawAccount>,
     ) -> Result<Destination, SolanaError> {
-        if let Some(account) = recipient_account.filter(|account| is_token_program(account.owner)) {
+        if let Some(account) =
+            recipient_account.filter(|account| TokenProgram::of(account.owner).is_some())
+        {
             let held = TokenAccount::read(account).ok_or(SolanaError::NotARecipient)?;
             if !held.is_of(self) {
-                return Err(SolanaError::ForeignMint { token: self.id });
+                return Err(SolanaError::ForeignMint);
             }
             held.check_receivable(self)?;
             return Ok(Destination { account: recipient, is_open: true });
         }
         if !recipient.is_on_curve() {
-            return Err(SolanaError::OffCurveRecipient { token: self.id });
+            return Err(SolanaError::OffCurveRecipient { token: self.token });
         }
         let Some(held) = self.associated(associated_account)? else {
             return Ok(Destination { account: associated, is_open: false });
         };
         if held.owner != recipient {
-            return Err(SolanaError::ForeignTokenAccount { token: self.id });
+            return Err(SolanaError::ForeignTokenAccount { token: self.token });
         }
         held.check_receivable(self)?;
         Ok(Destination { account: associated, is_open: true })
@@ -213,17 +314,73 @@ impl SolanaToken {
         TokenAccount::read(account)
             .filter(|held| held.is_of(self))
             .map(Some)
-            .ok_or(SolanaError::UnreadableTokenAccount { token: self.id })
+            .ok_or(SolanaError::UnreadableTokenAccount { token: self.token })
     }
 }
 
-impl TryFrom<TokenId> for SolanaToken {
-    type Error = SolanaError;
+/// A token the user added joins once its mint has been read, since its accounts can't be found
+/// without knowing its program.
+#[derive(Debug)]
+pub(crate) struct TokenTable {
+    custom: Vec<(CustomToken, Pubkey)>,
+    known: RwLock<Arc<[SolanaToken]>>,
+}
 
-    fn try_from(id: TokenId) -> Result<Self, SolanaError> {
-        Self::all()
-            .find(|token| token.id == id)
-            .ok_or(SolanaError::ForeignAsset { asset: AssetId::Token(id) })
+impl TokenTable {
+    pub(crate) fn new(custom: &[CustomToken]) -> Self {
+        let custom =
+            custom.iter().filter_map(|token| Some((*token, token.contract().parse().ok()?)));
+        Self { custom: custom.collect(), known: RwLock::new(Arc::from(TOKENS)) }
+    }
+
+    pub(crate) fn known(&self) -> Arc<[SolanaToken]> {
+        Arc::clone(&self.known.read())
+    }
+
+    pub(crate) async fn load(
+        &self,
+        client: &SolanaClient,
+    ) -> Result<Arc<[SolanaToken]>, SolanaError> {
+        let known = self.known();
+        let unread: Vec<(CustomToken, Pubkey)> = self
+            .custom
+            .iter()
+            .copied()
+            .filter(|(token, _)| known.iter().all(|held| held.token != Token::from(*token)))
+            .collect();
+        if unread.is_empty() {
+            return Ok(known);
+        }
+        let mints: Vec<Pubkey> = unread.iter().map(|(_, mint)| *mint).collect();
+        let accounts = client.accounts(&mints).await?;
+        let read = unread.iter().zip(accounts).filter_map(|((token, mint), account)| {
+            SolanaToken::custom(*token, *mint, account.as_ref()?)
+        });
+        let tokens: Arc<[SolanaToken]> = known.iter().copied().chain(read).collect();
+        // Two reads at once find the same mints, so whichever writes last changes nothing.
+        *self.known.write() = Arc::clone(&tokens);
+        Ok(tokens)
+    }
+
+    pub(crate) async fn of_asset(
+        &self,
+        client: &SolanaClient,
+        asset: AssetId,
+    ) -> Result<Option<SolanaToken>, SolanaError> {
+        match asset {
+            NATIVE => Ok(None),
+            AssetId::Token(wanted) if wanted.chain() == CHAIN => {
+                let find = |tokens: &[SolanaToken]| {
+                    tokens.iter().copied().find(|held| held.token == wanted)
+                };
+                let found = match find(&self.known()) {
+                    Some(found) => Some(found),
+                    None => find(&self.load(client).await?),
+                };
+                found.map(Some).ok_or(SolanaError::ForeignAsset { asset })
+            }
+            AssetId::Native(_) | AssetId::Token(_) => Err(SolanaError::ForeignAsset { asset }),
+        }
     }
 }
 
@@ -237,7 +394,7 @@ pub(crate) struct Destination {
 /// extensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TokenAccount {
-    program: Pubkey,
+    program: TokenProgram,
     mint: Pubkey,
     /// A classic account's owner can be reassigned, so it may differ from the one its
     /// associated address came from.
@@ -249,12 +406,10 @@ struct TokenAccount {
 
 impl TokenAccount {
     fn read(account: &RawAccount) -> Option<Self> {
-        if !is_token_program(account.owner) {
-            return None;
-        }
+        let program = TokenProgram::of(account.owner)?;
         let state = StateWithExtensions::<Account>::unpack(account.data.as_deref()?).ok()?;
         Some(Self {
-            program: account.owner,
+            program,
             mint: state.base.mint,
             owner: state.base.owner,
             amount: state.base.amount,
@@ -264,37 +419,22 @@ impl TokenAccount {
     }
 
     fn is_of(&self, token: SolanaToken) -> bool {
-        self.program == token.program() && self.mint == token.mint()
+        self.program == token.layout.program && self.mint == token.mint
     }
 
     const fn check_receivable(&self, token: SolanaToken) -> Result<(), SolanaError> {
         if self.is_frozen {
-            return Err(SolanaError::FrozenDestination { token: token.id });
+            return Err(SolanaError::FrozenDestination { token: token.token });
         }
         if self.is_memo_required {
-            return Err(SolanaError::MemoRequired { token: token.id });
+            return Err(SolanaError::MemoRequired { token: token.token });
         }
         Ok(())
     }
 }
 
-fn is_token_program(program: Pubkey) -> bool {
-    program == TOKEN_PROGRAM || program == TOKEN_2022_PROGRAM
-}
-
-pub(crate) fn asset_token(asset: AssetId) -> Result<Option<SolanaToken>, SolanaError> {
-    match asset {
-        NATIVE => Ok(None),
-        AssetId::Token(id) if id.chain() == CHAIN => SolanaToken::try_from(id).map(Some),
-        other @ (AssetId::Native(_) | AssetId::Token(_)) => {
-            Err(SolanaError::ForeignAsset { asset: other })
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use jelly_core::ChainId;
     use serde_json::Value;
     use spl_token_2022_interface::extension::{
         BaseStateWithExtensionsMut as _, StateWithExtensionsMut,
@@ -302,7 +442,7 @@ mod tests {
 
     use super::*;
     use crate::address;
-    use crate::fixtures::{OFF_CURVE, OWNER, PEER, token_account, usdc};
+    use crate::fixtures::{OFF_CURVE, OWNER, PEER, listed, token_account, usdc};
     use crate::test_util::TokenState;
 
     const LINK_MINT: &str = "LinkhB3afbBKb2EQQu7s7umdZceV3wcvAUJhQAfQ23L";
@@ -321,14 +461,14 @@ mod tests {
 
     fn token_account_address(owner: &str, token: TokenId) -> Result<String, SolanaError> {
         let owner = address::parse("owner", owner)?;
-        Ok(SolanaToken::try_from(token)?.account_of(&owner).to_string())
+        Ok(listed(token).account_of(&owner).to_string())
     }
 
     /// Spelled apart from `TokenId::contract`, so a typo there fails here.
     #[test]
     fn every_carried_token_reads_its_issued_mint() {
-        let carried: Vec<(TokenId, String)> =
-            SolanaToken::all().map(|token| (token.id(), token.mint().to_string())).collect();
+        let carried: Vec<(Token, String)> =
+            TOKENS.iter().map(|token| (token.token, token.mint().to_string())).collect();
         let issued = [
             (TokenId::LinkSpl, LINK_MINT),
             (TokenId::WbtcSpl, WBTC_MINT),
@@ -343,15 +483,14 @@ mod tests {
             (TokenId::XautSpl, XAUT_MINT),
             (TokenId::PaxgSpl, PAXG_MINT),
         ];
-        assert_eq!(carried, issued.map(|(id, mint)| (id, mint.to_owned())));
+        assert_eq!(carried, issued.map(|(id, mint)| (Token::Listed(id), mint.to_owned())));
     }
 
     #[test]
     fn the_registry_carries_every_solana_token_in_declaration_order() {
-        let carried: Vec<TokenId> = SolanaToken::all().map(SolanaToken::id).collect();
-        let declared: Vec<TokenId> =
-            TokenId::ALL.into_iter().filter(|id| id.chain() == CHAIN).collect();
-        assert_eq!(carried, declared);
+        let declared: Vec<Token> =
+            TokenId::ALL.into_iter().filter(|id| id.chain() == CHAIN).map(Token::Listed).collect();
+        assert_eq!(TOKENS.map(|token| token.token).as_slice(), declared);
     }
 
     fn recorded_mint(name: &str) -> RawAccount {
@@ -366,11 +505,11 @@ mod tests {
 
     #[test]
     fn the_recorded_mints_match_the_registry_and_account_sizes() {
-        let pump = SolanaToken::try_from(TokenId::PumpSpl).unwrap();
-        let usdg = SolanaToken::try_from(TokenId::UsdgSpl).unwrap();
-        let usds = SolanaToken::try_from(TokenId::UsdsSpl).unwrap();
-        let pyusd = SolanaToken::try_from(TokenId::PyusdSpl).unwrap();
-        let paxg = SolanaToken::try_from(TokenId::PaxgSpl).unwrap();
+        let pump = listed(TokenId::PumpSpl);
+        let usdg = listed(TokenId::UsdgSpl);
+        let usds = listed(TokenId::UsdsSpl);
+        let pyusd = listed(TokenId::PyusdSpl);
+        let paxg = listed(TokenId::PaxgSpl);
         pump.validate_mint(&recorded_mint("pump")).unwrap();
         assert_eq!(pump.account_bytes(), HOOK_ACCOUNT_BYTES);
         assert_eq!(pump.decimals(), 6);
@@ -403,7 +542,7 @@ mod tests {
     #[test]
     fn current_or_scheduled_transfer_fees_stop_a_build() {
         for (id, name) in FEE_AND_HOOK_MINTS {
-            let token = SolanaToken::try_from(id).unwrap();
+            let token = listed(id);
             for is_newer in [false, true] {
                 let mut account = recorded_mint(name);
                 let mut mint =
@@ -427,7 +566,7 @@ mod tests {
     #[test]
     fn an_active_hook_or_unrecognized_extension_stops_a_build() {
         for (id, name) in FEE_AND_HOOK_MINTS.into_iter().chain([(TokenId::PumpSpl, "pump")]) {
-            let token = SolanaToken::try_from(id).unwrap();
+            let token = listed(id);
             let mut account = recorded_mint(name);
             let mut mint = StateWithExtensionsMut::<Mint>::unpack(mint_data(&mut account)).unwrap();
             mint.get_extension_mut::<TransferHook>().unwrap().program_id = OWNER.into();
@@ -437,7 +576,7 @@ mod tests {
             );
         }
 
-        let token = SolanaToken::try_from(TokenId::UsdgSpl).unwrap();
+        let token = listed(TokenId::UsdgSpl);
         let mut account = recorded_mint("usdg");
         let data = mint_data(&mut account);
         data.extend(u16::from(ExtensionType::DefaultAccountState).to_le_bytes());
@@ -448,7 +587,7 @@ mod tests {
 
     #[test]
     fn wrong_program_scale_or_malformed_mint_stops_a_build() {
-        let token = SolanaToken::try_from(TokenId::UsdgSpl).unwrap();
+        let token = listed(TokenId::UsdgSpl);
         let mut account = recorded_mint("usdg");
         account.owner = TOKEN_PROGRAM;
         assert!(matches!(token.validate_mint(&account), Err(SolanaError::TokenConfiguration)));
@@ -461,7 +600,7 @@ mod tests {
 
     #[test]
     fn a_classic_and_a_token_2022_account_read_alike_with_their_rules() {
-        let usdg = SolanaToken::try_from(TokenId::UsdgSpl).unwrap();
+        let usdg = listed(TokenId::UsdgSpl);
         for (token, state) in [
             (usdc(), TokenState::default()),
             (usdc(), TokenState { is_frozen: true, ..TokenState::default() }),
@@ -511,7 +650,7 @@ mod tests {
         assert_eq!(usdc().associated(Some(&funded)).unwrap(), None, "lamports are no account");
         let held = token_account(&usdc(), &PEER, 3, TokenState::default());
         assert_eq!(usdc().associated(Some(&held)).unwrap().map(|held| held.amount), Some(3));
-        let usdg = SolanaToken::try_from(TokenId::UsdgSpl).unwrap();
+        let usdg = listed(TokenId::UsdgSpl);
         assert!(matches!(
             usdg.associated(Some(&held)),
             Err(SolanaError::UnreadableTokenAccount { .. })
@@ -544,7 +683,7 @@ mod tests {
 
     #[test]
     fn an_associated_address_holding_another_mints_account_stops_the_read() {
-        let usdt = SolanaToken::try_from(TokenId::UsdtSpl).expect("usdt");
+        let usdt = listed(TokenId::UsdtSpl);
         let account = token_account(&usdt, &OWNER, 1, TokenState::default());
         let error = usdc().balance_of(&OWNER, Some(&account)).expect_err("the wrong mint");
         assert!(matches!(error, SolanaError::UnreadableTokenAccount { .. }), "{error:?}");
@@ -561,7 +700,7 @@ mod tests {
         assert_eq!(usdc().balance_of(&OWNER, Some(&frozen)).expect("a balance"), Some(50_000_000));
         assert!(matches!(
             usdc().spendable_by(&OWNER, Some(&frozen)),
-            Err(SolanaError::FrozenSource { token: TokenId::UsdcSpl })
+            Err(SolanaError::FrozenSource { token: Token::Listed(TokenId::UsdcSpl) })
         ));
         let open = token_account(&usdc(), &OWNER, 50_000_000, TokenState::default());
         assert_eq!(
@@ -624,7 +763,7 @@ mod tests {
             Err(SolanaError::FrozenDestination { .. })
         ));
 
-        let usdg = SolanaToken::try_from(TokenId::UsdgSpl).expect("usdg");
+        let usdg = listed(TokenId::UsdgSpl);
         let memo = token_account(
             &usdg,
             &PEER,
@@ -640,12 +779,9 @@ mod tests {
 
     #[test]
     fn a_token_account_of_another_mint_or_a_program_address_is_refused() {
-        let usdt = SolanaToken::try_from(TokenId::UsdtSpl).expect("usdt");
+        let usdt = listed(TokenId::UsdtSpl);
         let other = token_account(&usdt, &PEER, 0, TokenState::default());
-        assert!(matches!(
-            credited(OFF_CURVE, Some(&other), None),
-            Err(SolanaError::ForeignMint { .. })
-        ));
+        assert!(matches!(credited(OFF_CURVE, Some(&other), None), Err(SolanaError::ForeignMint)));
 
         let vault = RawAccount { owner: Pubkey::new_unique(), data: Some(Vec::new()) };
         for account in [None, Some(&vault)] {
@@ -668,18 +804,55 @@ mod tests {
     }
 
     #[test]
-    fn a_token_from_another_chain_is_refused_at_the_edge() {
-        assert!(matches!(
-            SolanaToken::try_from(TokenId::UsdtErc20),
-            Err(SolanaError::ForeignAsset { .. })
-        ));
-        assert_eq!(asset_token(AssetId::Native(ChainId::Solana)).expect("native"), None);
-        asset_token(AssetId::Native(ChainId::Bitcoin)).unwrap_err();
-        asset_token(AssetId::Token(TokenId::UsdtTrc20)).unwrap_err();
+    fn a_mints_own_labels_win_over_its_metaplex_account() {
+        let bonk = recorded_mint("bonk");
+        let metaplex = recorded_mint("bonkMetaplex");
+        let labels = |mint: &RawAccount, metaplex: Option<&RawAccount>| {
+            let facts = facts(mint, metaplex).unwrap().unwrap();
+            (facts.decimals, facts.name, facts.symbol)
+        };
+        let bonk_labels = (5, Some(String::from("Bonk")), Some(String::from("Bonk")));
+        assert_eq!(labels(&bonk, Some(&metaplex)), bonk_labels, "the padding is stripped");
+        assert_eq!(labels(&bonk, None), (5, None, None));
+        let pump_labels = (6, Some(String::from("Pump")), Some(String::from("PUMP")));
+        assert_eq!(labels(&recorded_mint("pump"), Some(&metaplex)), pump_labels);
+
+        let mint: Pubkey = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263".parse().unwrap();
         assert_eq!(
-            asset_token(AssetId::Token(TokenId::UsdcSpl)).expect("a token").map(SolanaToken::id),
-            Some(TokenId::UsdcSpl)
+            metaplex_address(&mint).to_string(),
+            "FDZZbyY9XGpL3CNKUZxLk3wFTTQYL3TkDiDzqxrizcPN"
         );
+    }
+
+    #[test]
+    fn only_a_mint_jelly_can_send_has_facts() {
+        let wallet = RawAccount { owner: SYSTEM_PROGRAM, data: Some(Vec::new()) };
+        let holding = token_account(&usdc(), &PEER, 7, TokenState::default());
+        for no_mint in [&wallet, &holding] {
+            assert_eq!(facts(no_mint, None).unwrap(), None);
+        }
+        let mut hooked = recorded_mint("pump");
+        let mut mint = StateWithExtensionsMut::<Mint>::unpack(mint_data(&mut hooked)).unwrap();
+        mint.get_extension_mut::<TransferHook>().unwrap().program_id = OWNER.into();
+        assert!(matches!(facts(&hooked, None), Err(SolanaError::TokenConfiguration)));
+    }
+
+    #[test]
+    fn a_custom_token_takes_its_program_from_its_mint_and_keeps_its_scale() {
+        for (name, contract, twin) in [
+            ("usds", USDS_MINT, listed(TokenId::UsdsSpl)),
+            ("pump", PUMP_MINT, listed(TokenId::PumpSpl)),
+            ("paxg", PAXG_MINT, listed(TokenId::PaxgSpl)),
+        ] {
+            let mint: Pubkey = contract.parse().unwrap();
+            let custom = CustomToken::new(CHAIN, contract, 6).unwrap();
+            let read = SolanaToken::custom(custom, mint, &recorded_mint(name)).unwrap();
+            assert_eq!((read.mint, read.layout), (twin.mint, twin.layout), "{name}");
+            assert_eq!(read.asset(), AssetId::Token(Token::Custom(custom)));
+
+            let rescaled = CustomToken::new(CHAIN, contract, 9).unwrap();
+            assert_eq!(SolanaToken::custom(rescaled, mint, &recorded_mint(name)), None);
+        }
     }
 
     #[test]

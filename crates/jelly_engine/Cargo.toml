@@ -24,6 +24,7 @@ jelly_vault    = { workspace = true }
 
 arc-swap    = { workspace = true }
 async-trait = { workspace = true }
+base64      = { workspace = true }
 hex         = { workspace = true }
 hmac        = { workspace = true }
 parking_lot = { workspace = true }

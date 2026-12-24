@@ -58,6 +58,7 @@ impl PendingTx {
         )
         .outcome(record.outcome)
         .detection(record.detection)
+        .whole()
         .confirmed_at(u64::from(at.height), at.unix_seconds, u64::from(tip_height));
         if let Some(fee) = record.fee {
             builder = builder.fee(fee);
@@ -130,6 +131,8 @@ pub(crate) struct Snapshot {
     pub(crate) histories: Vec<Vec<HistoryEntry>>,
     /// Keyed by watch index. An address changed exactly when it has an entry here.
     unspents: BTreeMap<usize, Vec<Unspent>>,
+    /// For each address, its transactions and the wallet's other addresses in them.
+    shared: Vec<BTreeSet<(Txid, i64)>>,
 }
 
 impl Snapshot {
@@ -141,6 +144,7 @@ impl Snapshot {
         let scripts: Vec<ScriptBuf> =
             watched.iter().map(|entry| entry.script.script_pubkey().to_owned()).collect();
         let histories = client.histories(&scripts).await?;
+        let shared = shared_among(watched, &histories);
 
         // A replacement has to know every pending transaction it evicts.
         let changed: Vec<usize> = watched
@@ -148,10 +152,10 @@ impl Snapshot {
             .enumerate()
             .filter(|(index, entry)| {
                 let history = &histories[*index];
-                let is_current = entry
-                    .cursor
-                    .as_ref()
-                    .is_some_and(|cursor| cursor.matches(HistoryDigest::of(history)));
+                let is_current = entry.cursor.as_ref().is_some_and(|cursor| {
+                    cursor.matches(HistoryDigest::of(history))
+                        && cursor.reshared(history, &shared[*index]).is_empty()
+                });
                 !is_current
                     || history.iter().any(|item| {
                         !item.confirmation.is_confirmed()
@@ -167,7 +171,21 @@ impl Snapshot {
             changed.iter().map(|&index| watched[index].script.script_pubkey().to_owned()).collect();
         let listed = client.unspents(&changed_scripts).await?;
         let unspents: BTreeMap<usize, Vec<Unspent>> = changed.into_iter().zip(listed).collect();
-        Ok(Self { tip_height, histories, unspents })
+        Ok(Self { tip_height, histories, unspents, shared })
+    }
+
+    /// Call before the first round. An address the user added or deleted changes who paid what in
+    /// the transactions it shares with the others.
+    pub(crate) fn forget_reshared(&self, watched: &mut [WatchedScript<'_>]) {
+        let listed = self.histories.iter().zip(&self.shared);
+        for (entry, (history, shared)) in watched.iter_mut().zip(listed) {
+            if let Some(cursor) = &mut entry.cursor {
+                let reshared = cursor.reshared(history, shared);
+                if !reshared.is_empty() {
+                    cursor.forget(&reshared);
+                }
+            }
+        }
     }
 
     /// Every unverified coin comes first, since a balance and a send need them all, then up to
@@ -211,6 +229,26 @@ impl Snapshot {
         }
         Round { txids, heights, later }
     }
+}
+
+fn shared_among(
+    watched: &[WatchedScript<'_>],
+    histories: &[Vec<HistoryEntry>],
+) -> Vec<BTreeSet<(Txid, i64)>> {
+    let mut holders: BTreeMap<Txid, Vec<usize>> = BTreeMap::new();
+    for (index, history) in histories.iter().enumerate() {
+        for item in history {
+            holders.entry(item.txid).or_default().push(index);
+        }
+    }
+    let mut shared = vec![BTreeSet::new(); histories.len()];
+    for (txid, indexes) in holders {
+        for &index in &indexes {
+            let others = indexes.iter().filter(|other| **other != index);
+            shared[index].extend(others.map(|&other| (txid, watched[other].address_id)));
+        }
+    }
+    shared
 }
 
 #[derive(Debug)]
@@ -305,7 +343,10 @@ pub(crate) fn reconcile(
         let address = match (snapshot.unspents.get(&index), entry.cursor.as_ref()) {
             (None, Some(cursor)) => restored(entry, cursor, history),
             (listed, _) => {
-                refreshed(params, entry, history, listed.map_or(&[], Vec::as_slice), &read)
+                let listed = listed.map_or(&[][..], Vec::as_slice);
+                let mut address = refreshed(params, entry, history, listed, &read);
+                address.cursor.share(&snapshot.shared[index]);
+                address
             }
         };
         addresses.push(address);
@@ -568,6 +609,9 @@ mod tests {
         events: &dyn EventSink,
     ) -> Result<PassOutcome, UtxoError> {
         let snapshot = Snapshot::fetch(client, watched).await?;
+        let mut watched = watched.to_vec();
+        snapshot.forget_reshared(&mut watched);
+        let watched = watched.as_slice();
         let round = snapshot.next_round(watched, usize::MAX);
         let mut fetched = Fetched::default();
         fetched.add(client.txs(&fetched.missing(&round)).await?);

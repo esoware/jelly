@@ -2,7 +2,7 @@ use std::fmt;
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use hyper_util::client::proxy::matcher::Intercept;
-use percent_encoding::percent_decode_str;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use url::Url;
 
 /// Percent-decoded as reqwest decodes userinfo, so every transport sends the same
@@ -38,6 +38,14 @@ impl Credentials {
         let pair = BASE64_STANDARD.decode(header.strip_prefix("Basic ")?).ok()?;
         let (username, password) = str::from_utf8(&pair).ok()?.split_once(':')?;
         Some(Self { username: username.to_owned(), password: password.to_owned() })
+    }
+
+    pub(crate) fn write_to(&self, url: &mut Url) {
+        // `Url` leaves a `%` as it is, so one in a password would read as an escape.
+        let encoded = |part: &str| utf8_percent_encode(part, NON_ALPHANUMERIC).to_string();
+        url.set_username(&encoded(&self.username))
+            .and_then(|()| url.set_password(Some(&encoded(&self.password))))
+            .expect("a proxy address has a host");
     }
 
     pub(crate) fn basic(&self) -> String {

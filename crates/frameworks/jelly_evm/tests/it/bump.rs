@@ -1,12 +1,14 @@
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, FeeLevel, FeeQuote, FeeSelection,
-    SignedTx, TxDirection, TxId, TxOutcome, TxWarningKind, UnsignedTx, test_util::TxRequestBuilder,
+    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, FeeLevel, FeeQuote,
+    FeeSelection, SignedTx, TxDirection, TxId, TxOutcome, TxWarningKind, UnsignedTx,
+    test_util::TxRequestBuilder,
 };
 use jelly_evm::Method;
 
 use crate::common::{
     ARBITRUM, Answer, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY, custom_fee,
-    detail, evm_fee, gwei_text, key_material, payment, quantity, receipt_for, sheet, watched,
+    detail, evm_fee, gwei_text, key_material, payment, pinned, quantity, receipt_for, sheet,
+    watched, word,
 };
 
 const NONCE: u64 = 7;
@@ -171,6 +173,32 @@ async fn a_replacement_at_a_custom_fee_keeps_the_originals_slot_and_call() {
     assert_eq!(detail(details, "Calldata"), "None", "and neither did the call");
     assert_eq!(replacement.preview.to, PEER);
     assert_eq!(replacement.preview.amount.base_units(), ETH);
+}
+
+#[tokio::test]
+async fn a_send_of_a_token_removed_since_can_still_be_sped_up_and_canceled() {
+    let contract = "0x4d224452801ACEd8B2F0aebE155379bb5D594381";
+    let added = CustomToken::new(ChainId::Ethereum, contract, 18).unwrap();
+    let signer = [watched(7, ChainId::Ethereum, SIGNER)];
+    let harness = Harness::signer(Setup::default(), NONCE).await.carrying(&[added]);
+    harness.watch(&signer).await.unwrap();
+    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(65_000)));
+    harness.node.always(Method::Call, Answer::ok(&word(3 * ETH)));
+    let asset = AssetId::Token(added.into());
+    let signed = harness.send(&pinned(PEER, asset, ETH, CAP_WEI, TIP_WEI, 65_000)).await;
+
+    let harness = harness.carrying(&[]);
+    harness.watch(&signer).await.unwrap();
+    let sent = Sent { harness, signed };
+    let replacement = sent.bump(&FeeSelection::NORMAL).await.unwrap().preview;
+    assert_eq!((replacement.asset, replacement.amount.base_units()), (asset, ETH));
+    assert_eq!(replacement.to, PEER);
+    assert_eq!(detail(&replacement.details, "Transaction to"), contract);
+    let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap().preview;
+    assert_eq!(cancel.asset, AssetId::Native(ChainId::Ethereum));
+
+    let fresh = pinned(PEER, asset, ETH, CAP_WEI, TIP_WEI, 65_000);
+    sent.harness.adapter.build_tx(&fresh).await.expect_err("only the sent one still goes out");
 }
 
 #[tokio::test]

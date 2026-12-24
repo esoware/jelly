@@ -20,7 +20,9 @@ import { ipc } from "@/ipc/client.ts"
 import { amountToBigInt } from "@/lib/amount.ts"
 import {
     assetChain,
+    assetContract,
     assetDecimals,
+    assetSymbol,
     chainMeta,
     chainName,
     explorerTxUrl,
@@ -256,6 +258,7 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
     if (row.direction === "incoming" || (row.direction === "self" && receivers.length > 0)) {
         toAddresses = receivers
     }
+    const contract = assetContract(row.asset)
     const explorer = explorerTxUrl(chain, row.txid)
     const canBump = canBumpFee(row)
     const isCancellable = canCancel(row)
@@ -267,6 +270,11 @@ function TxFacts({ row, onBumpFee, onCancel }: TxFactsProps) {
     return (
         <div className="space-y-1 text-caption">
             <TxFact label="Chain">{chainName(chain)}</TxFact>
+            {contract === null ? null : (
+                <TxFact label="Token contract" copy={contract}>
+                    {contract}
+                </TxFact>
+            )}
             <TxFact label="Transaction" copy={row.txid}>
                 {row.txid}
             </TxFact>
@@ -575,7 +583,7 @@ export function TxDetailDialog({
             <DialogPopup>
                 <TxDetailContent
                     row={row}
-                    title={txTitle(row, shouldNameNative)}
+                    title={txTitle(row, assetSymbol(row.asset), shouldNameNative)}
                     onClose={() => {
                         onOpenChange(false)
                     }}

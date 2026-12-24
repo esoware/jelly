@@ -46,12 +46,20 @@ impl Tracked {
     }
 
     pub(crate) fn landed_record(&self, landed: &Landed, tip_height: u64) -> TxRecord {
-        let outcome =
-            if landed.result.is_success() { TxOutcome::Success } else { TxOutcome::Failed };
-        let moved = if landed.result.is_success() { self.amount } else { Amount::ZERO };
-        self.record(moved, outcome, Amount::from(landed.fee_sun))
-            .confirmed_at(landed.height, landed.timestamp_millis.map(millis_to_secs), tip_height)
-            .build()
+        let (outcome, moved) = if landed.result.is_success() {
+            (TxOutcome::Success, self.amount)
+        } else {
+            (TxOutcome::Failed, Amount::ZERO)
+        };
+        let mut record = self.record(moved, outcome, Amount::from(landed.fee_sun)).confirmed_at(
+            landed.height,
+            landed.timestamp_millis.map(millis_to_secs),
+            tip_height,
+        );
+        if matches!(self.asset, AssetId::Token(_)) {
+            record = record.read_from_call();
+        }
+        record.build()
     }
 
     pub(crate) fn expired_record(&self, head_unix_secs: i64) -> TxRecord {
@@ -172,6 +180,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_landed_token_send_is_marked_as_read_from_its_call() {
+        let landed = Landed {
+            height: 9,
+            timestamp_millis: None,
+            fee_sun: 0,
+            result: ContractResult::Success,
+        };
+        let token =
+            Tracked { asset: AssetId::Token(TokenId::UsdtTrc20.into()), ..tracked("aa", 7) };
+        assert!(token.landed_record(&landed, 9).is_from_call);
+        assert!(!tracked("aa", 7).landed_record(&landed, 9).is_from_call);
+    }
+
+    #[test]
     fn a_send_that_expired_records_a_zero_fee_because_nothing_was_charged() {
         let record = tracked("aa", 7).expired_record(millis_to_secs(1_786_599_999_000));
         assert_eq!(record.outcome, TxOutcome::Failed);
@@ -195,7 +217,8 @@ mod tests {
 
     #[test]
     fn a_tracked_send_round_trips_through_its_stored_form() {
-        let token = Tracked { asset: AssetId::Token(TokenId::UsdtTrc20), ..tracked("aa", 7) };
+        let token =
+            Tracked { asset: AssetId::Token(TokenId::UsdtTrc20.into()), ..tracked("aa", 7) };
         let json = serde_json::to_string(&token).expect("it encodes");
         let back: Tracked = serde_json::from_str(&json).expect("it decodes");
         assert_eq!(back, token);

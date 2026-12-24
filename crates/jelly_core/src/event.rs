@@ -42,6 +42,14 @@ pub struct TxConfirmation {
     pub confirmations: u32,
 }
 
+/// A transaction that moved only tokens, so the address holds no native-asset row for it. One is
+/// left from before the wallet carried the token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxRetraction {
+    pub address_id: i64,
+    pub txid: TxId,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalletEvent {
     /// Coalesced by `(address_id, asset)`.
@@ -53,6 +61,8 @@ pub enum WalletEvent {
     TxUpdated(TxRecord),
     /// Lossless and in order.
     TxConfirmed(TxConfirmation),
+    /// Lossless and in order. Repeated whenever the transaction is read again.
+    TxRetracted(TxRetraction),
     /// Coalesced by chain.
     SyncProgress(ChainSyncProgress),
 }

@@ -81,6 +81,7 @@ async fn next_sightings(
             }
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxConfirmed(_)
+            | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => {}
         }
     }

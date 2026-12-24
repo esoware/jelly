@@ -208,7 +208,7 @@ mod tests {
     fn a_network_that_logs_native_transfers_asks_both_sides_of_those_too() {
         let members = vec![watched(1, 1), watched(2, 2)];
         let window = Window { from: 10, to: 20, frontier: Frontier::Forward };
-        let tokens = TokenTable::for_params(&POLYGON);
+        let tokens = TokenTable::new(&POLYGON, &[]);
         let built = filters(&POLYGON, &tokens, &members, window);
         let [tokens_sent, tokens_received, coin_sent, coin_received] = built.as_slice() else {
             panic!("four filters: {built:?}")

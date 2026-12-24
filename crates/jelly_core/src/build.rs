@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -10,6 +10,7 @@ use crate::cursor::CursorStore;
 use crate::error::ChainError;
 use crate::proxy::ProxySetting;
 use crate::secret::{KeyMaterial, SecretText};
+use crate::token::CustomToken;
 use crate::transport::Transport;
 use crate::wire_enum;
 
@@ -32,6 +33,8 @@ pub struct BuildRequest {
     /// below it only costs scan time.
     pub restore_heights: BTreeMap<ChainId, u64>,
     pub account_keys: BTreeMap<ChainId, Arc<KeyMaterial>>,
+    /// On every chain. A token the user hid keeps syncing, so showing it again misses nothing.
+    pub tokens: Vec<CustomToken>,
 }
 
 impl BuildRequest {
@@ -42,6 +45,10 @@ impl BuildRequest {
             Some(key) => key.with_str(|key| read(Some(key.trim()).filter(|key| !key.is_empty()))),
             None => read(None),
         }
+    }
+
+    pub fn custom_tokens(&self, chain: ChainId) -> Vec<CustomToken> {
+        self.tokens.iter().copied().filter(|token| token.chain() == chain).collect()
     }
 
     pub fn restore_height(&self, chain: ChainId) -> u64 {
@@ -62,6 +69,7 @@ impl fmt::Debug for BuildRequest {
             .field("api_keys_for", &self.api_keys.keys())
             .field("restore_heights", &self.restore_heights)
             .field("account_keys_for", &self.account_keys.keys())
+            .field("tokens", &self.tokens)
             .finish()
     }
 }
@@ -121,6 +129,12 @@ impl AdapterSet {
 
     pub fn outcome(&self, chain: ChainId) -> Option<&ChainOutcome> {
         self.outcomes.get(&chain)
+    }
+
+    /// Takes over what `published` holds for `chains`.
+    pub fn adopt(&mut self, published: &Self, chains: &BTreeSet<ChainId>) {
+        let adopted = published.outcomes.iter().filter(|(chain, _)| chains.contains(chain));
+        self.outcomes.extend(adopted.map(|(chain, outcome)| (*chain, outcome.clone())));
     }
 
     pub fn built(&self) -> Vec<ChainId> {

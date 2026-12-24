@@ -25,6 +25,8 @@ pub(crate) struct BalanceChanged;
 pub(crate) struct TxDetected {
     txid: TxId,
     asset: AssetId,
+    timestamp_unix_secs: Option<i64>,
+    confirmations: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Type, Event)]
@@ -116,9 +118,17 @@ async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<Wa
         match events.recv().await {
             Ok(WalletEvent::BalanceChanged(_)) => emit(&handle, &BalanceChanged),
             Ok(WalletEvent::TxDetected(record)) => {
-                emit(&handle, &TxDetected { txid: record.txid, asset: record.asset });
+                let detected = TxDetected {
+                    txid: record.txid,
+                    asset: record.asset,
+                    timestamp_unix_secs: record.timestamp,
+                    confirmations: record.confirmations,
+                };
+                emit(&handle, &detected);
             }
-            Ok(WalletEvent::TxUpdated(_)) => emit(&handle, &TxUpdated),
+            Ok(WalletEvent::TxUpdated(_) | WalletEvent::TxRetracted(_)) => {
+                emit(&handle, &TxUpdated);
+            }
             Ok(WalletEvent::TxConfirmed(_)) => emit(&handle, &TxConfirmed),
             // `LoadingChainsChanged` carries the part the frontend shows.
             Ok(WalletEvent::SyncProgress(_)) => {}

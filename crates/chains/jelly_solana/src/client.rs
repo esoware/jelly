@@ -122,29 +122,66 @@ impl SolanaClient {
     }
 
     /// Reads token accounts by address, because public endpoints refuse
-    /// `getTokenAccountsByOwner` without a key. A group holds whole owners, even past the batch
-    /// size.
-    pub(crate) async fn holdings(&self, owners: &[Pubkey]) -> Result<Vec<Holdings>, SolanaError> {
-        let stride = SolanaToken::all().len() + 1;
-        let per_chunk = (self.batch_size / stride).max(1);
-        let mut holdings = Vec::with_capacity(owners.len());
-        for group in owners.chunks(per_chunk) {
-            let mut calls = Vec::with_capacity(group.len() * stride);
-            for owner in group {
-                calls.push(RpcCall::new(
-                    Method::GetBalance,
-                    &(owner.to_string(), CommitmentQuery { commitment: READ_COMMITMENT }),
-                ));
-                for token in SolanaToken::all() {
-                    calls.push(account_call(&token.account_of(owner)));
-                }
-            }
-            let answered = self.batch(Method::GetBalance, &calls).await?;
-            for (owner, base) in group.iter().zip((0..calls.len()).step_by(stride)) {
-                holdings.push(holdings_at(&answered, owner, base)?);
+    /// `getTokenAccountsByOwner` without a key. A batch holds whole owners unless one alone is
+    /// past the batch size.
+    pub(crate) async fn holdings(
+        &self,
+        owners: &[Pubkey],
+        tokens: &[SolanaToken],
+    ) -> Result<Vec<Holdings>, SolanaError> {
+        let query = CommitmentQuery { commitment: READ_COMMITMENT };
+        let stride = tokens.len() + 1;
+        let reads: Vec<(&Pubkey, Option<SolanaToken>)> = owners
+            .iter()
+            .flat_map(|owner| {
+                iter::once(None)
+                    .chain(tokens.iter().copied().map(Some))
+                    .map(move |token| (owner, token))
+            })
+            .collect();
+        let per_batch = match self.batch_size / stride {
+            0 => self.batch_size,
+            whole_owners => whole_owners * stride,
+        };
+        let mut holdings: Vec<Holdings> = Vec::with_capacity(owners.len());
+        for reads in reads.chunks(per_batch) {
+            let calls: Vec<RpcCall> = reads
+                .iter()
+                .map(|(owner, token)| match token {
+                    None => RpcCall::new(Method::GetBalance, &(owner.to_string(), query)),
+                    Some(token) => account_call(&token.account_of(owner)),
+                })
+                .collect();
+            let answered = self.batch(calls[0].method(), &calls).await?;
+            for (at, &(owner, token)) in reads.iter().enumerate() {
+                let Some(token) = token else {
+                    let lamports: Contextual<u64> = answered.decode_at(at, Method::GetBalance)?;
+                    let tokens = Vec::with_capacity(tokens.len());
+                    holdings.push(Holdings { lamports: lamports.value, tokens });
+                    continue;
+                };
+                let account = account_at(&answered, at)?;
+                let balance = token.balance_of(owner, account.as_ref())?;
+                let owned = holdings.last_mut().expect("an owner's coin is read first");
+                owned.tokens.push(TokenHolding { token, balance });
             }
         }
         Ok(holdings)
+    }
+
+    pub(crate) async fn accounts(
+        &self,
+        addresses: &[Pubkey],
+    ) -> Result<Vec<Option<RawAccount>>, SolanaError> {
+        let mut accounts = Vec::with_capacity(addresses.len());
+        for addresses in addresses.chunks(self.batch_size) {
+            let calls: Vec<RpcCall> = addresses.iter().map(account_call).collect();
+            let answered = self.batch(Method::GetAccountInfo, &calls).await?;
+            for index in 0..calls.len() {
+                accounts.push(account_at(&answered, index)?);
+            }
+        }
+        Ok(accounts)
     }
 
     pub(crate) async fn build_reads(&self, route: &Route) -> Result<BuildReads, SolanaError> {
@@ -403,17 +440,6 @@ fn account_at(answered: &Answered, index: usize) -> Result<Option<RawAccount>, S
     let account: Contextual<Option<RawAccount>> =
         answered.decode_at(index, Method::GetAccountInfo)?;
     Ok(account.value)
-}
-
-fn holdings_at(answered: &Answered, owner: &Pubkey, base: usize) -> Result<Holdings, SolanaError> {
-    let lamports: Contextual<u64> = answered.decode_at(base, Method::GetBalance)?;
-    let mut tokens = Vec::with_capacity(SolanaToken::all().len());
-    for (offset, token) in SolanaToken::all().enumerate() {
-        let account = account_at(answered, base + offset + 1)?;
-        let balance = token.balance_of(owner, account.as_ref())?;
-        tokens.push(TokenHolding { token, balance });
-    }
-    Ok(Holdings { lamports: lamports.value, tokens })
 }
 
 fn unsigned_wire(message: &VersionedMessage) -> Vec<u8> {

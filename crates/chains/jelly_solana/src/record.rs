@@ -33,6 +33,7 @@ pub(crate) fn of_transaction(
     signature: &str,
     address: &str,
     address_id: i64,
+    tokens: &[SolanaToken],
     tip_slot: u64,
 ) -> Vec<TxRecord> {
     let Some(metadata) = tx.meta.as_ref() else { return Vec::new() };
@@ -66,8 +67,8 @@ pub(crate) fn of_transaction(
     }
 
     let mut records = Vec::new();
-    for token in SolanaToken::all() {
-        if let Some(record) = seen.token_record(token) {
+    for token in tokens {
+        if let Some(record) = seen.token_record(*token) {
             records.push(record);
         }
     }
@@ -355,7 +356,7 @@ mod tests {
     use jelly_core::TokenId;
 
     use super::*;
-    use crate::fixtures::tracked;
+    use crate::fixtures::{listed_tokens, tracked};
     use crate::pending::Tracked;
     use crate::rpc::{
         ParsedBody, ParsedMessage, ParsedTransaction, TransactionFailure, UiTokenAmount,
@@ -481,7 +482,7 @@ mod tests {
                 ..sample_metadata()
             }),
         };
-        assert!(of_transaction(&poisoned, "sig", "me", 4, 100).is_empty());
+        assert!(of_transaction(&poisoned, "sig", "me", 4, &listed_tokens(), 100).is_empty());
     }
 
     fn system(kind: &str, info: ParsedInfo) -> ParsedInstruction {
@@ -552,10 +553,10 @@ mod tests {
                 vec![100_000, 2_000, lamports_before, 0],
                 vec![93_000 + lamports_before, 2_000, 2_000, 0],
             );
-            let records = of_transaction(&tx, "sig", "me", 7, 100);
+            let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
             assert_eq!(records.len(), 1, "{records:?}");
             let record = &records[0];
-            assert_eq!(record.asset, AssetId::Token(TokenId::UsdcSpl));
+            assert_eq!(record.asset, AssetId::Token(TokenId::UsdcSpl.into()));
             assert_eq!(record.fee, Some(Amount::from_base_units(5_000)), "the network fee alone");
             assert_eq!(record.rent, Some(Amount::from_base_units(rent_lamports)));
         }
@@ -570,7 +571,7 @@ mod tests {
             vec![100_000, 2_000, 1, 0],
             vec![92_001, 2_000, 2_000, 1_000],
         );
-        let records = of_transaction(&tx, "sig", "me", 7, 100);
+        let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
         assert_eq!(records.len(), 2, "{records:?}");
         let sol = records.iter().find(|record| record.asset == NATIVE).expect("a SOL record");
         assert_eq!(sol.direction, TxDirection::Outgoing);
@@ -610,10 +611,10 @@ mod tests {
                 ..sample_metadata()
             }),
         };
-        let records = of_transaction(&tx, "sig", "me", 7, 100);
+        let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
         assert_eq!(records.len(), 2, "a record of each token and none of SOL: {records:?}");
         let rent_of = |token: TokenId| {
-            records.iter().find(|record| record.asset == AssetId::Token(token))?.rent
+            records.iter().find(|record| record.asset == AssetId::Token(token.into()))?.rent
         };
         assert_eq!(rent_of(TokenId::UsdcSpl), Some(Amount::from_base_units(2_000)));
         assert_eq!(rent_of(TokenId::UsdtSpl), Some(Amount::ZERO));
@@ -632,7 +633,7 @@ mod tests {
             {
                 metadata.post_token_balances.push(balance(3, "me", mint, 1));
             }
-            let records = of_transaction(&tx, "sig", "me", 7, 100);
+            let records = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
             assert_eq!(records.len(), 2, "{untracked:?}: {records:?}");
             let sol = records.iter().find(|record| record.asset == NATIVE).expect("a SOL record");
             assert_eq!(sol.direction, TxDirection::Outgoing);
@@ -661,20 +662,20 @@ mod tests {
     #[test]
     fn a_failed_transaction_gives_the_fee_payer_a_fee_and_everyone_else_nothing() {
         let tx = failed_transfer();
-        let mine = of_transaction(&tx, "sig", "me", 7, 100);
+        let mine = of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 100);
         assert_eq!(mine.len(), 1);
         let record = &mine[0];
         assert_eq!(record.outcome, TxOutcome::Failed);
         assert_eq!(record.amount, Amount::ZERO);
         assert_eq!(record.fee, Some(Amount::from_base_units(5_000)));
-        assert!(of_transaction(&tx, "sig", "peer", 8, 100).is_empty());
+        assert!(of_transaction(&tx, "sig", "peer", 8, &listed_tokens(), 100).is_empty());
     }
 
     #[test]
     fn a_failed_send_reads_the_same_from_its_follow_up_and_from_the_walk() {
-        let walked = of_transaction(&failed_transfer(), "sig", "me", 7, 100);
+        let walked = of_transaction(&failed_transfer(), "sig", "me", 7, &listed_tokens(), 100);
         let walked = walked.first().expect("the fee payer has a record");
-        for asset in [NATIVE, AssetId::Token(TokenId::UsdcSpl)] {
+        for asset in [NATIVE, AssetId::Token(TokenId::UsdcSpl.into())] {
             let sent = Tracked { payer: String::from("me"), asset, ..tracked("sig", 7) };
             let followed = sent.landed_record(100, 100, true);
             assert_eq!(
@@ -695,6 +696,6 @@ mod tests {
             },
             meta: None,
         };
-        assert!(of_transaction(&tx, "sig", "me", 7, 1).is_empty());
+        assert!(of_transaction(&tx, "sig", "me", 7, &listed_tokens(), 1).is_empty());
     }
 }

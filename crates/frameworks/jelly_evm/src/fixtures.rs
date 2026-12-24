@@ -67,7 +67,7 @@ pub(crate) fn watched(address_id: i64, byte: u8) -> Watched {
 }
 
 pub(crate) fn token_table() -> TokenTable {
-    TokenTable::for_params(&ETHEREUM)
+    TokenTable::new(&ETHEREUM, &[])
 }
 
 const NATIVE: AssetId = AssetId::Native(ChainId::Ethereum);

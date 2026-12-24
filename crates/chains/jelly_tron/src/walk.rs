@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use crate::cursor::{Resume, Stream, StreamCursor};
 use crate::error::TronError;
 use crate::gate::{Explained, Gate};
-use crate::history::{InternalRow, NativeRow, Page, Recorded, Row, TokenRow, place};
+use crate::history::{InternalRow, NativeRow, Page, Recorded, Row, TokenRow, TokenTx, place};
 use crate::rpc::BlockRef;
 use crate::sync::PassInputs;
 use crate::watched::Watched;
@@ -195,8 +195,15 @@ impl AddressWalk<'_> {
             Stream::Token => {
                 let page: Page<TokenRow> = self.page(stream, fingerprint).await?;
                 let fresh_rows = above_frontier(&page.data, frontier);
-                for row in fresh_rows {
-                    self.report(stream, row, is_forward).await?;
+                let first = page.data.first().filter(|_| fingerprint.is_some());
+                let last = page.data.last().filter(|_| page.fingerprint().is_some());
+                for tx in TokenTx::group(fresh_rows) {
+                    // One block's transactions can be listed interleaved.
+                    let is_at_edge = [first, last]
+                        .into_iter()
+                        .flatten()
+                        .any(|edge| edge.timestamp_millis() == tx.timestamp_millis());
+                    self.token(&tx, is_at_edge, is_forward).await?;
                 }
                 Ok(page_read(&page, fresh_rows.len(), &self.unplaced_txids))
             }
@@ -231,11 +238,31 @@ impl AddressWalk<'_> {
         if is_forward && self.is_reported(stream, row.txid()) {
             return Ok(());
         }
-        let records = row.records(self.entry.address_id, &self.entry.address);
+        let records = row.records(self.entry.address_id, &self.entry.address, self.inputs.tokens);
         if records.is_empty() {
             return Ok(());
         }
         self.emit_placed(stream, row, records, is_forward).await
+    }
+
+    /// A page can end between two transfers of one transaction, so the receipt names them all.
+    async fn token(
+        &mut self,
+        tx: &TokenTx,
+        is_at_edge: bool,
+        is_forward: bool,
+    ) -> Result<(), TronError> {
+        if is_at_edge
+            && !(is_forward && self.is_reported(Stream::Token, tx.txid()))
+            && !tx
+                .records(self.entry.address_id, &self.entry.address, self.inputs.tokens)
+                .is_empty()
+            && let Some(whole) =
+                tx.of_receipt(&self.inputs.client.transaction_info(tx.txid()).await?)
+        {
+            return self.report(Stream::Token, &whole, is_forward).await;
+        }
+        self.report(Stream::Token, tx, is_forward).await
     }
 
     /// The store keeps one TRX record per transaction, so the record comes from the parent
@@ -272,7 +299,9 @@ impl AddressWalk<'_> {
             return Ok(());
         };
         self.whole_txids.insert(txid.to_owned());
-        let Some(record) = parent.trx_record(self.entry.address_id, &self.entry.address) else {
+        let Some(record) =
+            parent.trx_record(self.entry.address_id, &self.entry.address, self.inputs.tokens)
+        else {
             tracing::warn!(
                 target: TARGET,
                 address_id = self.entry.address_id,

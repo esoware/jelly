@@ -1,10 +1,10 @@
 import type { Amount, AssetId, FiatCurrency, TxDirection } from "@/ipc/bindings.gen.ts"
 import { amountToBigInt, formatAmount, formatAmountCompact } from "@/lib/amount.ts"
-import { assetDecimals, assetSymbol } from "@/lib/chain.ts"
+import { assetDecimals } from "@/lib/chain.ts"
 import { appendClassName } from "@/lib/class-name.ts"
 import { STALE_PRICE_NOTICE, formatFiat } from "@/lib/fiat.ts"
 import { directionSign } from "@/lib/tx.ts"
-import { useFiatCurrency, useFiatValue, useIsFiatStale } from "@/store.ts"
+import { useAssetSymbol, useFiatCurrency, useFiatValue, useIsFiatStale } from "@/store.ts"
 import { TooltipText } from "@/ui/tooltip.tsx"
 
 interface FiatValueProps {
@@ -85,6 +85,7 @@ export function CryptoAmount({
     isCompact,
     className,
 }: CryptoAmountProps) {
+    const symbol = useAssetSymbol(asset)
     const decimals = assetDecimals(asset)
     const raw = amountToBigInt(amount)
     const value = raw === null || direction === undefined ? raw : raw * directionSign(direction)
@@ -101,7 +102,7 @@ export function CryptoAmount({
             )}
         >
             <span>{text}</span>
-            <span>{assetSymbol(asset)}</span>
+            <span>{symbol}</span>
             {hasFiat === true ? (
                 <FiatAmount
                     amount={raw}

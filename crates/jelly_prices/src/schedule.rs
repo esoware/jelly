@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use jelly_core::duration_millis;
+use jelly_core::{Clock, duration_millis, random_bytes};
 
 use crate::feed::PassReport;
 
@@ -19,6 +19,12 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
+    pub(crate) fn seeded(clock: &dyn Clock) -> Self {
+        let seed = random_bytes::<8>()
+            .map_or_else(|_| clock.now_millis().unwrap_or(0), |bytes| u64::from_le_bytes(*bytes));
+        Self::new(seed)
+    }
+
     pub(crate) const fn new(seed: u64) -> Self {
         Self { failures: 0, rng_state: seed }
     }
@@ -145,16 +151,6 @@ mod tests {
         let backoff = schedule.clone().next_delay(nothing_answered(None));
         let brief = Duration::from_secs(1);
         assert_eq!(schedule.next_delay(nothing_answered(Some(brief))), backoff);
-    }
-
-    #[test]
-    fn a_pass_held_back_by_a_rest_keeps_the_cadence() {
-        let mut schedule = Schedule::new(13);
-        let resting =
-            PassReport { outcome: PassOutcome::Resting, missing: 9, ..PassReport::default() };
-        assert!(!resting.is_failure(), "waiting is not failing");
-        assert!(schedule.next_delay(resting) >= POLL_INTERVAL);
-        assert_eq!(schedule.failures, 0);
     }
 
     #[test]

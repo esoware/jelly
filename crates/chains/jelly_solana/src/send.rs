@@ -12,7 +12,7 @@ use crate::payload::SolanaPayload;
 use crate::rent::{RentCache, RentQuote};
 use crate::route::{Leg, Route};
 use crate::state::States;
-use crate::token;
+use crate::token::TokenTable;
 use crate::watched::Watched;
 use crate::{address, preview, sign};
 
@@ -58,12 +58,13 @@ pub(crate) struct Inputs<'a> {
     pub(crate) config: &'a SolanaConfig,
     pub(crate) states: &'a States,
     pub(crate) watched: &'a [Watched],
+    pub(crate) tokens: &'a TokenTable,
     pub(crate) rent: &'a RentCache,
     pub(crate) units: &'a UnitCache,
 }
 
 pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<Plan, SolanaError> {
-    let token = token::asset_token(request.asset)?;
+    let token = inputs.tokens.of_asset(inputs.client, request.asset).await?;
     let chosen_fee = chosen_priority_fee(&request.fee)?;
     let payer = sender(inputs, request.sole_source().ok_or(SolanaError::NotOneSource)?)?;
     let recipient = address::parse("recipient", &request.to)?;

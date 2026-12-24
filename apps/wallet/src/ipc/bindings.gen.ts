@@ -44,6 +44,27 @@ export const commands = {
 	/**  The contact keeps its chain. */
 	updateContact: (contactId: number, address: string, name: string, note: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("update_contact", { contactId, address, name, note })),
 	deleteContact: (contactId: number) => typedError<null, IpcError>(__TAURI_INVOKE("delete_contact", { contactId })),
+	listTokens: () => typedError<WalletTokens, IpcError>(__TAURI_INVOKE("list_tokens")),
+	/**  `term` is a name, a ticker, or a contract. */
+	searchTokens: (chain: ChainId, term: string) => typedError<TokenHit[], IpcError>(__TAURI_INVOKE("search_tokens", { chain, term })),
+	/**  Only for a token the last searches found. */
+	getTokenLogo: (chain: ChainId, contract: string) => typedError<{
+	/**  A `data:` URL, so the webview loads nothing from the network. */
+	image: string,
+	color: string,
+} | null, IpcError>(__TAURI_INVOKE("get_token_logo", { chain, contract })),
+	/**  Reads the contract from the chain itself. `name` and `symbol` are what the search called it. */
+	inspectToken: (chain: ChainId, contract: string, name: string | null, symbol: string | null) => typedError<TokenInspection, IpcError>(__TAURI_INVOKE("inspect_token", { chain, contract, name, symbol })),
+	getTokenListing: (chain: ChainId, contract: string) => typedError<TokenListing, IpcError>(__TAURI_INVOKE("get_token_listing", { chain, contract })),
+	drawTokenLogo: (source: LogoSource) => typedError<LogoRecord, IpcError>(__TAURI_INVOKE("draw_token_logo", { source })),
+	/**
+	 *  `logo` is the image of a [`LogoRecord`]. It's drawn again, since the webview could send
+	 *  anything.
+	 */
+	addToken: (token: CustomToken, name: string, symbol: string, logo: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("add_token", { token, name, symbol, logo })),
+	updateToken: (token: CustomToken, name: string, symbol: string, logo: string | null) => typedError<null, IpcError>(__TAURI_INVOKE("update_token", { token, name, symbol, logo })),
+	removeToken: (token: CustomToken) => typedError<null, IpcError>(__TAURI_INVOKE("remove_token", { token })),
+	setTokenHidden: (token: Token, isHidden: boolean) => typedError<null, IpcError>(__TAURI_INVOKE("set_token_hidden", { token, isHidden })),
 	/**
 	 *  Takes the wallet password even while the wallet is open. The frontend must protect the
 	 *  window while it shows the phrase.
@@ -190,8 +211,11 @@ export type AppSettings = {
 	backdrop: BackdropSetting,
 	/**  The operating system's reduced motion setting is ignored either way. */
 	isReducedMotionEnabled: boolean,
-	/**  At most one per chain. A chain with none shows its native coin. */
-	shownTokens: TokenId[],
+	/**
+	 *  At most one per chain. A chain with none shows its native coin, and so does one whose
+	 *  token the open wallet doesn't show.
+	 */
+	shownTokens: Token[],
 	fiatCurrency: FiatCurrency,
 	/**  Amounts are entered in units while the price feed is off, whatever this says. */
 	amountEntry: AmountEntry,
@@ -202,13 +226,15 @@ export type AssetHistory = {
 	prices: DailyPrice[],
 };
 
-export type AssetId = { kind: "native"; value: ChainId } | { kind: "token"; value: TokenId };
+export type AssetId = { kind: "native"; value: ChainId } | { kind: "token"; value: Token };
 
 export type AssetMeta = {
 	asset: AssetId,
 	chain: ChainId,
 	coin: Coin,
 	decimals: number,
+	/**  `None` for a native coin. */
+	contract: string | null,
 };
 
 export type AssetTotal = {
@@ -269,6 +295,9 @@ export type ChainMeta = {
 	hasDestinationTags: boolean,
 	hasComments: boolean,
 	hasSubaddresses: boolean,
+	hasTokens: boolean,
+	/**  Who answers a token search. */
+	tokenIndex: string | null,
 	canHoldStandaloneKeys: boolean,
 	canPoolSources: boolean,
 };
@@ -311,6 +340,18 @@ export type CustomFee = "rate" |
 "gas_price" | 
 /**  Carried by [`FeeSelection::Solana`]. */
 "priority_fee" | "total";
+
+/**
+ *  A token the user added.
+ * 
+ *  The decimals are part of its identity, so an amount recorded at one scale is never read at
+ *  another.
+ */
+export type CustomToken = {
+	chain: ChainId,
+	contract: string,
+	decimals: number,
+};
 
 export type DailyPrice = {
 	dayUnixSecs: number,
@@ -417,6 +458,16 @@ export type LockReason =
  */
 export type LockState = { kind: "locked"; reason: LockReason } | { kind: "unlocked"; walletId: number; walletName: string };
 
+export type LogoRecord = {
+	/**  A `data:` URL, so the webview loads nothing from the network. */
+	image: string,
+	color: string,
+};
+
+export type LogoSource = 
+/**  The file's bytes as a `data:` URL. */
+{ kind: "file"; value: string } | { kind: "link"; value: string };
+
 export type PassphraseInput = { kind: "none" } | { kind: "stored"; value: string } | { kind: "prompt"; value: string };
 
 export type PassphrasePolicy = "none" | 
@@ -498,7 +549,7 @@ export type SendAmount = { kind: "exact"; value: Amount } | { kind: "max" };
 
 export type ShellErrorCode = 
 /**  No command ran, so retrying is safe. */
-"starting" | "prices_unavailable" | "panic";
+"starting" | "prices_unavailable" | "token_search_unavailable" | "panic";
 
 /**  Never reported for a chain the wallet switched off. */
 export type SkipReason = "no_endpoints" | 
@@ -512,11 +563,45 @@ export type StartupChanged = StartupStatus;
 /**  `Failed` also reports `rebuilt`, since a start can replace the database and then fail. */
 export type StartupStatus = { kind: "starting" } | { kind: "ready"; rebuilt: DatabaseRebuilt | null } | { kind: "failed"; error: IpcError; canRepairProxy: boolean; rebuilt: DatabaseRebuilt | null };
 
+export type Token = TokenId | CustomToken;
+
+/**  A suggestion, which `inspect_token` checks on the chain. */
+export type TokenHit = {
+	contract: string,
+	name: string | null,
+	symbol: string | null,
+	hasLogo: boolean,
+	/**  Set when the search already read the contract and the chain gave both labels. */
+	inspection: TokenInspection | null,
+};
+
 /**
- *  The wallet lists tokens in declaration order. Within a chain, other tokens come first,
- *  then dollar coins, then gold, each group by market cap.
+ *  The tokens Jelly recommends, listed in declaration order. Within a chain, other tokens
+ *  come first, then dollar coins, then gold, each group by market cap.
  */
 export type TokenId = "link_erc20" | "wbtc_erc20" | "weth_erc20" | "uni_erc20" | "shib_erc20" | "ena_erc20" | "aave_erc20" | "ondo_erc20" | "pepe_erc20" | "arb_erc20" | "usdt_erc20" | "usdc_erc20" | "usds_erc20" | "dai_erc20" | "usdg_erc20" | "pyusd_erc20" | "xaut_erc20" | "paxg_erc20" | "link_arbitrum" | "weth_arbitrum" | "ena_arbitrum" | "arb_arbitrum" | "usdt_arbitrum" | "usdc_arbitrum" | "usds_arbitrum" | "usdg_arbitrum" | "pyusd_arbitrum" | "xaut_arbitrum" | "link_base" | "weth_base" | "ena_base" | "usdc_base" | "usds_base" | "link_optimism" | "weth_optimism" | "ena_optimism" | "op_optimism" | "usdt_optimism" | "usdc_optimism" | "usds_optimism" | "link_bep20" | "weth_bep20" | "ena_bep20" | "usdt_bep20" | "usdc_bep20" | "xaut_bep20" | "link_polygon" | "weth_polygon" | "usdt_polygon" | "usdc_polygon" | "pyusd_polygon" | "xaut_polygon" | "link_avalanche" | "weth_avalanche" | "usdt_avalanche" | "usdc_avalanche" | "usds_avalanche" | "xaut_avalanche" | "link_spl" | "wbtc_spl" | "ena_spl" | "pump_spl" | "jup_spl" | "usdt_spl" | "usdc_spl" | "usds_spl" | "usdg_spl" | "pyusd_spl" | "xaut_spl" | "paxg_spl" | "wbtc_trc20" | "usdt_trc20" | "ena_jetton" | "usdt_jetton" | "xaut_jetton";
+
+/**  What the chain answers about a contract, before it is added. */
+export type TokenInspection = {
+	token: CustomToken,
+	name: string | null,
+	symbol: string | null,
+	/**  The coin Jelly ships that this contract is named like, though it is not one of that coin's. */
+	resembles: Coin | null,
+};
+
+export type TokenListing = {
+	/**  `None` when `CoinGecko` didn't answer, which says nothing about the token. */
+	isOnCoingecko: boolean | null,
+	logo: LogoRecord | null,
+};
+
+export type TokenRecord = {
+	token: CustomToken,
+	name: string,
+	symbol: string,
+	logo: LogoRecord | null,
+};
 
 export type Transport = "electrum_ssl" | "http_jsonrpc" | "ws_jsonrpc" | "monero_rpc" | "tron_http" | "blockbook" | 
 /**  mempool.space-style REST API. */
@@ -535,6 +620,8 @@ export type TxDetail = {
 export type TxDetected = {
 	txid: TxId,
 	asset: AssetId,
+	timestampUnixSecs: number | null,
+	confirmations: number,
 };
 
 export type TxDetection = "full" | "balance_delta";
@@ -670,6 +757,12 @@ export type WalletRecord = {
 	passphrasePolicy: PassphrasePolicy,
 	restoreHeights: Partial<{ [key in ChainId]: number }>,
 	enabledChains: ChainId[],
+};
+
+export type WalletTokens = {
+	custom: TokenRecord[],
+	/**  Listed and custom alike. */
+	hidden: Token[],
 };
 
 export type WindowBackdrop = 

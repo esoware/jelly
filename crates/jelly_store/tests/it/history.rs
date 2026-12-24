@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Duration;
 
 use jelly_core::{
@@ -70,7 +71,7 @@ async fn a_sighting_without_a_rent_keeps_the_one_stored() {
     let address = common::address(&harness.store, wallet.id, ChainId::Solana, "owner").await;
     let sighting = |rent: Option<u128>| {
         let mut builder = TxRecord::builder(
-            AssetId::Token(TokenId::UsdtSpl),
+            AssetId::Token(TokenId::UsdtSpl.into()),
             address.id,
             TxId::new(ChainId::Solana, "opening"),
             TxDirection::Outgoing,
@@ -91,6 +92,67 @@ async fn a_sighting_without_a_rent_keeps_the_one_stored() {
     assert_eq!(stored_rent().await, Some(Amount::from_base_units(2_039_280)));
     write(&harness.store, vec![sighting(Some(0))]).await.unwrap();
     assert_eq!(stored_rent().await, Some(Amount::ZERO));
+}
+
+#[tokio::test]
+async fn a_height_that_only_stands_in_never_moves_a_stored_one() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "stand-in").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Ton, "UQowner").await;
+    let sighting = |tip: Option<u64>| {
+        let builder = TxRecord::builder(
+            AssetId::Native(ChainId::Ton),
+            address.id,
+            TxId::new(ChainId::Ton, "payment"),
+            TxDirection::Outgoing,
+            Amount::from_base_units(5),
+        );
+        match tip {
+            Some(tip) => builder.confirmed_at(tip, Some(1_700_000_000), tip).stand_in_height(),
+            None => builder.seen_at(1_700_000_000),
+        }
+        .build()
+    };
+    for (tip, expected) in [(None, None), (Some(100), Some(100)), (Some(9_000), Some(100))] {
+        write(&harness.store, vec![sighting(tip)]).await.unwrap();
+        let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+        assert_eq!(page.rows[0].height, expected, "{tip:?}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_record_of_the_whole_transaction_takes_a_stored_fee_away() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "payers").await;
+    for (chain, is_whole, expected) in [
+        (ChainId::Bitcoin, true, None),
+        (ChainId::Tron, true, None),
+        (ChainId::Bitcoin, false, Some(7)),
+        (ChainId::Tron, false, Some(7)),
+    ] {
+        let name = format!("{chain}{is_whole}");
+        let address = common::address(&harness.store, wallet.id, chain, &name).await;
+        let sighting = |fee: Option<u128>| {
+            let mut builder = TxRecord::builder(
+                AssetId::Native(chain),
+                address.id,
+                TxId::new(chain, &name),
+                TxDirection::Outgoing,
+                Amount::from_base_units(1_000),
+            );
+            if is_whole {
+                builder = builder.whole();
+            }
+            if let Some(fee) = fee {
+                builder = builder.fee(Amount::from_base_units(fee));
+            }
+            builder.build()
+        };
+        write(&harness.store, vec![sighting(Some(7)), sighting(None)]).await.unwrap();
+        let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+        let row = rows.iter().find(|row| row.txid == name).expect("the row");
+        assert_eq!(row.fee.map(Amount::base_units), expected, "{name}");
+    }
 }
 
 #[tokio::test]
@@ -122,6 +184,60 @@ async fn a_speed_up_keeps_the_transaction_it_pays_for_through_later_sightings() 
     let row = page.rows.first().expect("one row");
     assert_eq!(row.pays_for.as_deref(), Some("parent"), "a later sighting cannot unsee it");
     assert_eq!(row.height, Some(2_800_000));
+
+    // The address it paid was deleted, so it is a payment now.
+    let payment = TxRecord::builder(
+        AssetId::Native(ChainId::Litecoin),
+        address.id,
+        TxId::new(ChainId::Litecoin, "child"),
+        TxDirection::Outgoing,
+        Amount::from_base_units(50_000),
+    )
+    .not_a_speed_up()
+    .build();
+    write(&harness.store, vec![payment]).await.unwrap();
+    let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+    let row = page.rows.first().expect("one row");
+    assert_eq!((row.pays_for.as_deref(), row.amount.base_units()), (None, 50_000));
+}
+
+#[tokio::test]
+async fn a_token_call_adds_its_fee_to_the_transfers_it_logged_in_either_order() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "calls").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Tron, "Tcaller").await;
+    let transfer = |txid: &str, units: u128, to: &str| {
+        TxRecord::builder(
+            AssetId::Token(TokenId::UsdtTrc20.into()),
+            address.id,
+            TxId::new(ChainId::Tron, txid),
+            TxDirection::Outgoing,
+            Amount::from_base_units(units),
+        )
+        .counterparty(to)
+    };
+    for (txid, is_call_last) in [("logged-first", true), ("called-first", false)] {
+        // The token charges 3 on top.
+        let logged = transfer(txid, 103, "Tpaid").build();
+        let called =
+            transfer(txid, 100, "Tcalled").fee(Amount::from_base_units(9)).read_from_call().build();
+        let order = if is_call_last { [logged, called] } else { [called, logged] };
+        for record in order {
+            write(&harness.store, vec![record]).await.unwrap();
+        }
+        let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+        let row = rows.iter().find(|row| row.txid == txid).expect("the row");
+        assert_eq!(row.amount.base_units(), 103, "{txid}");
+        assert_eq!(row.fee.map(Amount::base_units), Some(9), "{txid}");
+        assert_eq!(row.counterparty.as_deref(), Some("Tpaid"), "{txid}");
+    }
+
+    let reverted =
+        transfer("logged-first", 0, "Tcalled").outcome(TxOutcome::Failed).read_from_call().build();
+    write(&harness.store, vec![reverted]).await.unwrap();
+    let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
+    let row = rows.iter().find(|row| row.txid == "logged-first").expect("the row");
+    assert_eq!((row.outcome, row.amount), (TxOutcome::Failed, Amount::ZERO));
 }
 
 #[tokio::test]
@@ -161,7 +277,8 @@ async fn a_utxo_returning_to_the_mempool_loses_its_mined_position() {
             TxId::new(chain, "reorganized"),
             TxDirection::Incoming,
             Amount::from_base_units(5_000),
-        );
+        )
+        .whole();
         let first_stored = harness.clock.now_secs().unwrap();
         write(
             &harness.store,
@@ -209,12 +326,33 @@ async fn a_mempool_sighting_keeps_the_time_a_send_was_broadcast() {
     )
     .await
     .unwrap();
-    write(&harness.store, vec![send.build()]).await.unwrap();
+    write(&harness.store, vec![send.whole().build()]).await.unwrap();
 
     let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
     let row = page.rows.first().expect("one row");
     assert_eq!(row.height, None);
     assert_eq!(row.timestamp_unix_secs, Some(1_700_000_000));
+}
+
+#[tokio::test]
+async fn a_whole_tron_record_without_a_block_keeps_the_mined_position() {
+    let harness = common::harness().await;
+    let wallet = common::wallet(&harness.store, "unplaced").await;
+    let address = common::address(&harness.store, wallet.id, ChainId::Tron, "Towner").await;
+    let sighting = TxRecord::builder(
+        AssetId::Native(ChainId::Tron),
+        address.id,
+        TxId::new(ChainId::Tron, "placed"),
+        TxDirection::Outgoing,
+        Amount::from_base_units(5_000),
+    )
+    .whole();
+    let mined = sighting.clone().confirmed_at(100, Some(1_700_000_000), 110).build();
+    write(&harness.store, vec![mined, sighting.build()]).await.unwrap();
+
+    let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
+    let row = page.rows.first().expect("one row");
+    assert_eq!((row.height, row.timestamp_unix_secs), (Some(100), Some(1_700_000_000)));
 }
 
 #[tokio::test]
@@ -345,6 +483,15 @@ async fn a_transaction_drops_only_the_placeholder_it_names() {
     }
 }
 
+/// The third version changed only rows, so undoing the fourth leaves the second's schema.
+fn rewind_to_v2(directory: &Path) {
+    let connection = Connection::open(common::db_path(directory)).expect("the file opens");
+    connection
+        .execute_batch("DROP TABLE custom_tokens; DROP TABLE hidden_assets;")
+        .expect("the fourth version's tables drop");
+    connection.pragma_update(None, "user_version", 2).expect("the version is stamped");
+}
+
 #[tokio::test]
 async fn an_upgrade_drops_the_placeholders_stored_beside_their_transactions() {
     let harness = common::harness().await;
@@ -374,9 +521,7 @@ async fn an_upgrade_drops_the_placeholders_stored_beside_their_transactions() {
         .unwrap();
 
     let closed = harness.close().await;
-    let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
-    connection.pragma_update(None, "user_version", 2).unwrap();
-    drop(connection);
+    rewind_to_v2(&closed.directory);
     let reopened = closed.open().await;
     let mut kept = txids(&reopened.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows);
     kept.sort();
@@ -430,9 +575,7 @@ async fn an_upgrade_leaves_a_bitcoin_family_fee_on_one_row_and_clears_the_zcash_
     write(&harness.store, rows).await.unwrap();
 
     let closed = harness.close().await;
-    let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
-    connection.pragma_update(None, "user_version", 2).unwrap();
-    drop(connection);
+    rewind_to_v2(&closed.directory);
     let reopened = closed.open().await;
     let rows = reopened.store.list_txs(TxFilter::new(wallet.id)).await.unwrap().rows;
     let mut fees: Vec<(&str, i64, Option<u128>)> = rows
@@ -499,7 +642,7 @@ async fn a_call_to_a_token_contract_is_dropped_beside_the_token_row_that_paid_it
     let elsewhere =
         common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xelsewhere").await;
     let eth = AssetId::Native(ChainId::Ethereum);
-    let usdt = AssetId::Token(TokenId::UsdtErc20);
+    let usdt = AssetId::Token(TokenId::UsdtErc20.into());
     let row = |address_id: i64, asset: AssetId, txid: &str, amount: u128, fee: Option<u128>| {
         let counterparty = match asset {
             AssetId::Native(_) => TokenId::UsdtErc20.contract(),
@@ -614,7 +757,7 @@ async fn a_record_whose_asset_is_on_another_chain_is_refused() {
     let wallet = common::wallet(&harness.store, "chains").await;
     let address = common::address(&harness.store, wallet.id, ChainId::Bitcoin, "bc1qchains").await;
     let foreign = TxRecord::builder(
-        AssetId::Token(TokenId::UsdtErc20),
+        AssetId::Token(TokenId::UsdtErc20.into()),
         address.id,
         TxId::new(ChainId::Ethereum, "foreign"),
         TxDirection::Incoming,
@@ -634,7 +777,7 @@ async fn filters_narrow_by_chain_asset_address_txid_and_direction() {
     let eth = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xfilters").await;
 
     let token = TxRecord::builder(
-        AssetId::Token(TokenId::UsdtErc20),
+        AssetId::Token(TokenId::UsdtErc20.into()),
         eth.id,
         TxId::new(ChainId::Ethereum, "token"),
         TxDirection::Outgoing,
@@ -669,7 +812,8 @@ async fn filters_narrow_by_chain_asset_address_txid_and_direction() {
     let by_chain = TxFilter { chain: Some(ChainId::Bitcoin), ..base.clone() };
     assert_eq!(harness.store.list_txs(by_chain).await.unwrap().rows.len(), 2);
 
-    let by_asset = TxFilter { asset: Some(AssetId::Token(TokenId::UsdtErc20)), ..base.clone() };
+    let by_asset =
+        TxFilter { asset: Some(AssetId::Token(TokenId::UsdtErc20.into())), ..base.clone() };
     assert_eq!(txids(&harness.store.list_txs(by_asset).await.unwrap().rows), vec!["token"]);
 
     let by_address = TxFilter { address_id: Some(eth.id), ..base.clone() };

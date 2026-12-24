@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use jelly_core::{Amount, TokenId};
+use jelly_core::{Amount, Token, TokenFacts};
+use jelly_net::PublicLink;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -15,6 +16,7 @@ use tonlib_core::wallet::versioned::v5::WalletDataV5;
 
 use crate::address::non_bounceable;
 use crate::config::is_mainnet;
+use crate::content::{Content, is_metadata};
 use crate::error::TonError;
 use crate::jetton::master;
 use crate::message;
@@ -25,6 +27,9 @@ use crate::tx::AccountTx;
 use crate::wallet::{Version, ton_wallet};
 
 const TRANSACTIONS_PAGE_LIMIT: u32 = 32;
+
+const UNREAD_TOKEN: TonError =
+    TonError::Invalid("Jelly could not read this token's details. Try again later.");
 
 #[derive(Debug)]
 pub(crate) struct TonClient {
@@ -251,8 +256,13 @@ impl TonClient {
         let is_at_tip = tip.is_none_or(|tip| {
             result.pointer("/block_id/seqno").and_then(Value::as_u64) == Some(tip)
         });
-        if !is_at_tip || result["exit_code"].as_i64() != Some(0) {
+        if !is_at_tip {
             return Err(TonError::Protocol);
+        }
+        match result["exit_code"].as_i64() {
+            Some(0) => {}
+            Some(_) => return Err(TonError::MethodFailed),
+            None => return Err(TonError::Protocol),
         }
         match result.get_mut("stack").map(Value::take) {
             Some(Value::Array(stack)) => Ok(stack),
@@ -260,34 +270,83 @@ impl TonClient {
         }
     }
 
+    pub(crate) async fn token_facts(
+        &self,
+        master: &TonAddress,
+    ) -> Result<Option<TokenFacts>, TonError> {
+        let stack = match self.run_get_method(master, "get_jetton_data", json!([]), None).await {
+            Ok(stack) => stack,
+            Err(TonError::MethodFailed) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(mut content) = Content::read(&stack_cell(stack.get(3))?) else {
+            return Ok(None);
+        };
+        let document = async {
+            match content.uri.as_deref() {
+                Some(uri) if !content.is_whole() => self.document(uri).await,
+                Some(_) | None => None,
+            }
+        };
+        let (document, wallet) = tokio::join!(document, self.wallet_address(master, master, None));
+        match document {
+            Some(document) => content.fill(&document),
+            // Labels are a courtesy, but a guessed scale would misstate every amount.
+            None if content.uri.is_some() && !content.has_decimals() => return Err(UNREAD_TOKEN),
+            None => {}
+        }
+        let decimals = content.decimals().ok_or(UNREAD_TOKEN)?;
+        // A wallet can only follow a jetton that names each owner's wallet.
+        match wallet {
+            Ok(_) => {}
+            Err(TonError::MethodFailed) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let Content { name, symbol, .. } = content;
+        Ok(Some(TokenFacts::new(decimals, name.as_deref(), symbol.as_deref())))
+    }
+
+    async fn document(&self, uri: &str) -> Option<Value> {
+        let bytes = self.node.metadata(&PublicLink::parse(uri)?).await.ok()?;
+        serde_json::from_slice(&bytes).ok().filter(is_metadata)
+    }
+
     pub(crate) async fn jetton_wallet_address(
         &self,
-        token: TokenId,
+        token: Token,
         owner: &TonAddress,
         tip: Option<u64>,
     ) -> Result<TonAddress, TonError> {
-        let master = master(token)?;
+        self.wallet_address(&master(token)?, owner, tip).await
+    }
+
+    async fn wallet_address(
+        &self,
+        master: &TonAddress,
+        owner: &TonAddress,
+        tip: Option<u64>,
+    ) -> Result<TonAddress, TonError> {
         let stack = json!([["tvm.Slice", address_slice(owner)?]]);
-        let result = self.run_get_method(&master, "get_wallet_address", stack, tip).await?;
-        stack_address(result.first())
+        let result = self.run_get_method(master, "get_wallet_address", stack, tip).await?;
+        stack_address(result.first()).map_err(|_| TonError::MethodFailed)
     }
 
     pub(crate) async fn jetton_balance(
         &self,
         wallet: &TonAddress,
         owner: &TonAddress,
-        token: TokenId,
+        token: Token,
         tip: u64,
     ) -> Result<Amount, TonError> {
         let master = master(token)?;
         let result = self.run_get_method(wallet, "get_wallet_data", json!([]), Some(tip)).await?;
-        let balance = stack_number(result.first())?;
-        let named_owner = stack_address(result.get(1))?;
-        let named_master = stack_address(result.get(2))?;
-        if named_owner != *owner || named_master != master {
-            return Err(TonError::Protocol);
-        }
-        Ok(Amount::from_base_units(balance))
+        let read = || {
+            let balance = stack_number(result.first())?;
+            let is_named =
+                stack_address(result.get(1))? == *owner && stack_address(result.get(2))? == master;
+            is_named.then_some(balance).ok_or(TonError::Protocol)
+        };
+        read().map(Amount::from_base_units).map_err(|_| TonError::MethodFailed)
     }
 
     pub(crate) async fn estimate_fee_nanogram(&self, payment: &Payment) -> Result<u64, TonError> {

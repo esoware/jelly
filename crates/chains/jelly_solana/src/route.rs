@@ -63,7 +63,9 @@ impl Route {
     pub(crate) const fn shape(&self) -> Shape {
         let kind = match self.leg {
             Leg::Native => TransferKind::Native,
-            Leg::Token { token, .. } if token.is_token_2022() => TransferKind::Token2022,
+            Leg::Token { token, .. } if token.is_token_2022() => {
+                TransferKind::Token2022 { mint: token.mint() }
+            }
             Leg::Token { .. } => TransferKind::Token,
         };
         Shape { kind, is_account_creation: self.is_account_creation() }
@@ -159,7 +161,10 @@ impl Route {
 pub(crate) enum TransferKind {
     Native,
     Token,
-    Token2022,
+    /// What a transfer runs depends on the mint's extensions.
+    Token2022 {
+        mint: Pubkey,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,7 +183,7 @@ mod tests {
 
     use super::*;
     use crate::fee::UnitSource;
-    use crate::fixtures::{OWNER, PEER, usdc};
+    use crate::fixtures::{OWNER, PEER, listed, usdc};
     use crate::program;
 
     fn units(limit: u32) -> ComputeUnits {
@@ -211,13 +216,18 @@ mod tests {
 
     #[test]
     fn usdg_uses_its_own_program_and_a_signed_zero_transfer_fee() {
-        let token = SolanaToken::try_from(TokenId::UsdgSpl).unwrap();
+        let token = listed(TokenId::UsdgSpl);
         let mut route = Route::token(OWNER, PEER, token);
         assert_eq!(
             route.shape(),
-            Shape { kind: TransferKind::Token2022, is_account_creation: true }
+            Shape {
+                kind: TransferKind::Token2022 { mint: token.mint() },
+                is_account_creation: true
+            }
         );
         assert_ne!(route.shape(), Route::token(OWNER, PEER, usdc()).shape());
+        let other = listed(TokenId::PyusdSpl);
+        assert_ne!(route.shape(), Route::token(OWNER, PEER, other).shape(), "each mint is its own");
         for has_destination in [false, true] {
             route.has_destination_account = has_destination;
             let instructions = route.instructions(2_500_000, units(80_000), 0);

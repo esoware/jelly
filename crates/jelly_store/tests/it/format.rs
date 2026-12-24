@@ -71,7 +71,7 @@ async fn every_vocabulary_is_stored_as_the_string_the_workspace_speaks() {
         .unwrap();
 
     let record = TxRecord::builder(
-        AssetId::Token(TokenId::UsdtErc20),
+        AssetId::Token(TokenId::UsdtErc20.into()),
         address.id,
         TxId::new(ChainId::Ethereum, "spelledtx"),
         TxDirection::SelfTransfer,

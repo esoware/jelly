@@ -131,8 +131,8 @@ impl ComputeUnits {
             (TransferKind::Native, _) => 1_000,
             (TransferKind::Token, false) => 20_000,
             (TransferKind::Token, true) => 45_000,
-            (TransferKind::Token2022, false) => 30_000,
-            (TransferKind::Token2022, true) => 80_000,
+            (TransferKind::Token2022 { .. }, false) => 30_000,
+            (TransferKind::Token2022 { .. }, true) => 80_000,
         };
         Self { limit, source: UnitSource::Compiled }
     }

@@ -32,6 +32,18 @@ jelly_commands! {
         update_contact,
         delete_contact,
     ],
+    token: [
+        list_tokens,
+        search_tokens,
+        get_token_logo,
+        inspect_token,
+        get_token_listing,
+        draw_token_logo,
+        add_token,
+        update_token,
+        remove_token,
+        set_token_hidden,
+    ],
     export: [
         export_seed_phrase,
         export_seed_passphrase,

@@ -116,7 +116,7 @@ export function CurrencyView() {
             <div className="space-y-3">
                 <Field
                     label="Currency"
-                    hint="Prices come from Kraken in US dollars and are converted at its dollar exchange rate."
+                    hint="Prices come from Kraken in US dollars and are converted at its dollar exchange rate. DefiLlama prices the tokens you add, so it learns which ones you show."
                 >
                     <Select
                         value={selected}

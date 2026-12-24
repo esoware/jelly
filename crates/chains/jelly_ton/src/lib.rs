@@ -6,6 +6,7 @@ mod adapter;
 mod address;
 mod client;
 mod config;
+mod content;
 mod cursor;
 mod entry;
 mod error;

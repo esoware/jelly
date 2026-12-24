@@ -39,7 +39,11 @@ mod balances {
         for id in [7, 8] {
             assert!(balances.contains(&(id, native(), Amount::from(common::BALANCE_LAMPORTS))));
             assert!(balances.contains(&(id, usdc(), Amount::ZERO)));
-            assert!(balances.contains(&(id, AssetId::Token(TokenId::UsdtSpl), Amount::ZERO)));
+            assert!(balances.contains(&(
+                id,
+                AssetId::Token(TokenId::UsdtSpl.into()),
+                Amount::ZERO
+            )));
         }
     }
 
@@ -107,7 +111,7 @@ mod balances {
         harness.sync().await.unwrap();
         assert!(harness.balances().contains(&(
             7,
-            AssetId::Token(token),
+            AssetId::Token(token.into()),
             Amount::from_base_units(1_234_567),
         )));
     }
@@ -263,7 +267,7 @@ mod records {
 
         let records = harness.records();
         assert_eq!(records.len(), 2, "a USDT record for each side and no SOL record: {records:?}");
-        let usdt = AssetId::Token(TokenId::UsdtSpl);
+        let usdt = AssetId::Token(TokenId::UsdtSpl.into());
         let sent = records.iter().find(|record| record.address_id == 8).expect("the send");
         assert_eq!((sent.asset, sent.direction), (usdt, TxDirection::Outgoing));
         assert_eq!(sent.amount, Amount::from_base_units(1_131_686));
@@ -334,7 +338,7 @@ mod records {
         harness.sync().await.unwrap();
         let records = harness.records();
         assert!(
-            records.iter().any(|record| record.asset == AssetId::Token(token)
+            records.iter().any(|record| record.asset == AssetId::Token(token.into())
                 && record.direction == TxDirection::Incoming
                 && record.detection == TxDetection::Full
                 && record.amount == Amount::from_base_units(17_313_300)),

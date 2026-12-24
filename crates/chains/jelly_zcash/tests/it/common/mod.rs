@@ -124,6 +124,8 @@ pub(crate) struct State {
     pub(crate) address_coins: BTreeMap<String, Value>,
     pub(crate) transactions: BTreeMap<String, Value>,
     pub(crate) history: Vec<String>,
+    /// Histories of addresses other than the owner's.
+    pub(crate) address_history: BTreeMap<String, Vec<String>>,
     pub(crate) balance: String,
     pub(crate) unconfirmed_balance: String,
     pub(crate) has_submission_error: bool,
@@ -165,6 +167,7 @@ impl Node {
                     (txid.clone(), document(&funding, Some(HEIGHT - 5))),
                 ]),
                 history: vec![txid],
+                address_history: BTreeMap::new(),
                 balance: String::from("1000000"),
                 unconfirmed_balance: String::from("0"),
                 has_submission_error: false,
@@ -228,9 +231,11 @@ impl ZcashNode for Node {
                 state.transactions.get(txid).cloned().ok_or(ZcashError::Protocol)
             }
             Route::HistoryTxs { .. } if !state.has_history_txs => Err(ZcashError::Protocol),
-            Route::HistoryTxs { page, .. } => {
+            Route::HistoryTxs { address, page } => {
                 let rows: Vec<Value> = state
-                    .history
+                    .address_history
+                    .get(address)
+                    .unwrap_or(&state.history)
                     .iter()
                     .skip((page - 1) * 50)
                     .take(50)
@@ -238,14 +243,14 @@ impl ZcashNode for Node {
                     .collect();
                 Ok(json!({"page":page,"transactions":rows}))
             }
-            Route::History { page, .. } => {
+            Route::History { address, page } => {
                 state.history_pages.push(page);
+                let history = state.address_history.get(address).unwrap_or(&state.history);
                 let start = (page as usize - 1) * state.page_size;
-                let ids: Vec<&String> =
-                    state.history.iter().skip(start).take(state.page_size).collect();
+                let ids: Vec<&String> = history.iter().skip(start).take(state.page_size).collect();
                 Ok(
-                    json!({"page":page,"totalPages":state.history.len().div_ceil(state.page_size).max(1),"address":OWNER,
-                    "balance":state.balance,"unconfirmedBalance":state.unconfirmed_balance,"txs":state.history.len() + state.missing_history_count,
+                    json!({"page":page,"totalPages":history.len().div_ceil(state.page_size).max(1),"address":address,
+                    "balance":state.balance,"unconfirmedBalance":state.unconfirmed_balance,"txs":history.len() + state.missing_history_count,
                     "unconfirmedTxs":0,"txids":ids}),
                 )
             }

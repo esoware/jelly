@@ -141,7 +141,7 @@ mod tests {
             Some(ref held) => (
                 held.destination.clone(),
                 Transfer::Jetton {
-                    token: TokenId::UsdtJetton,
+                    token: TokenId::UsdtJetton.into(),
                     wallet: address(&vector.to).to_hex(),
                     amount: Amount::from_base_units(held.amount.parse().unwrap()),
                     query_id: held.query_id,

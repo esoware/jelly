@@ -7,11 +7,15 @@ import type {
     ChainMeta,
     Coin,
     CoinMeta,
+    CustomToken,
     KeySource,
     ScriptKind,
-    TokenId,
+    Token,
+    TokenRecord,
 } from "@/ipc/bindings.gen.ts"
 import { formatAmount } from "@/lib/amount.ts"
+import { truncateMiddle } from "@/lib/format.ts"
+import { createSignal } from "@/lib/signal.ts"
 
 let chainsById: ReadonlyMap<ChainId, ChainMeta> = new Map()
 
@@ -19,12 +23,32 @@ let coinsById: ReadonlyMap<Coin, CoinMeta> = new Map()
 
 let assetsByKey: ReadonlyMap<string, AssetMeta> = new Map()
 
+export const customTokens = createSignal<ReadonlyMap<string, TokenRecord>>(new Map())
+
+export function tokenKey(token: Token): string {
+    return typeof token === "string"
+        ? `token:${token}`
+        : `custom:${token.chain}:${String(token.decimals)}:${token.contract}`
+}
+
 export function assetKey(asset: AssetId): string {
-    return `${asset.kind}:${asset.value}`
+    return asset.kind === "native" ? `native:${asset.value}` : tokenKey(asset.value)
 }
 
 export function isSameAsset(a: AssetId, b: AssetId): boolean {
-    return a.kind === b.kind && a.value === b.value
+    return assetKey(a) === assetKey(b)
+}
+
+export function installCustomTokens(records: readonly TokenRecord[]): void {
+    customTokens.set(new Map(records.map((record) => [tokenKey(record.token), record])))
+}
+
+export function customToken(asset: AssetId): CustomToken | null {
+    return asset.kind === "token" && typeof asset.value !== "string" ? asset.value : null
+}
+
+export function customRecord(asset: AssetId): TokenRecord | null {
+    return customTokens.get().get(assetKey(asset)) ?? null
 }
 
 export function installCatalog(
@@ -49,7 +73,7 @@ export function chainMeta(chain: ChainId): ChainMeta {
     return entry
 }
 
-export function assetMeta(asset: AssetId): AssetMeta {
+function assetMeta(asset: AssetId): AssetMeta {
     const entry = assetsByKey.get(assetKey(asset))
     if (entry === undefined) {
         throw new Error(`The catalog has no asset ${assetKey(asset)}`)
@@ -57,8 +81,7 @@ export function assetMeta(asset: AssetId): AssetMeta {
     return entry
 }
 
-function assetCoin(asset: AssetId): CoinMeta {
-    const { coin } = assetMeta(asset)
+export function coinMeta(coin: Coin): CoinMeta {
     const entry = coinsById.get(coin)
     if (entry === undefined) {
         throw new Error(`The catalog has no coin ${coin}`)
@@ -66,8 +89,15 @@ function assetCoin(asset: AssetId): CoinMeta {
     return entry
 }
 
+export function assetCoin(asset: AssetId): Coin {
+    return assetMeta(asset).coin
+}
+
 export function assetFromKey(key: string): AssetId | null {
-    return assetsByKey.get(key)?.asset ?? null
+    const record = customTokens.get().get(key)
+    return record === undefined
+        ? (assetsByKey.get(key)?.asset ?? null)
+        : { kind: "token", value: record.token }
 }
 
 export function isChainId(value: string): value is ChainId {
@@ -111,27 +141,48 @@ export function nativeAsset(chain: ChainId): AssetId {
 }
 
 export function assetDecimals(asset: AssetId): number {
-    return assetMeta(asset).decimals
+    return customToken(asset)?.decimals ?? assetMeta(asset).decimals
+}
+
+const CONTRACT_HEAD_CHARS = 6
+const CONTRACT_TAIL_CHARS = 4
+
+function shortContract(token: CustomToken): string {
+    return truncateMiddle(token.contract, CONTRACT_HEAD_CHARS, CONTRACT_TAIL_CHARS)
 }
 
 export function assetSymbol(asset: AssetId): string {
-    return assetCoin(asset).symbol
+    const token = customToken(asset)
+    return token === null
+        ? coinMeta(assetCoin(asset)).symbol
+        : (customRecord(asset)?.symbol ?? shortContract(token))
 }
 
 export function assetName(asset: AssetId): string {
-    return assetCoin(asset).name
+    const token = customToken(asset)
+    return token === null
+        ? coinMeta(assetCoin(asset)).name
+        : (customRecord(asset)?.name ?? shortContract(token))
 }
 
 export function assetChain(asset: AssetId): ChainId {
-    return assetMeta(asset).chain
+    return customToken(asset)?.chain ?? assetMeta(asset).chain
 }
 
-export function shownAsset(chain: ChainId, shownTokens: readonly TokenId[]): AssetId {
-    const token = shownTokens.find((entry) => assetChain({ kind: "token", value: entry }) === chain)
-    return token === undefined ? nativeAsset(chain) : { kind: "token", value: token }
+export function assetContract(asset: AssetId): string | null {
+    return customToken(asset)?.contract ?? assetMeta(asset).contract
 }
 
-export function withShownAsset(shownTokens: readonly TokenId[], asset: AssetId): TokenId[] {
+export function shownAsset(
+    chain: ChainId,
+    shownTokens: readonly Token[],
+    assets: readonly AssetId[],
+): AssetId {
+    const shownKeys = new Set(shownTokens.map((token) => tokenKey(token)))
+    return assets.find((asset) => shownKeys.has(assetKey(asset))) ?? nativeAsset(chain)
+}
+
+export function withShownAsset(shownTokens: readonly Token[], asset: AssetId): Token[] {
     const chain = assetChain(asset)
     const others = shownTokens.filter(
         (token) => assetChain({ kind: "token", value: token }) !== chain,
@@ -147,7 +198,7 @@ export function formatAssetAmount(amount: Amount, asset: AssetId): string {
     return `${formatAmount(amount, assetDecimals(asset))} ${assetLabel(asset)}`
 }
 
-export function assetsForChain(chain: ChainId): AssetId[] {
+export function shippedAssets(chain: ChainId): AssetId[] {
     return [...assetsByKey.values()]
         .filter((entry) => entry.chain === chain)
         .map((entry) => entry.asset)
@@ -158,21 +209,17 @@ interface AssetGroup {
     assets: readonly AssetId[]
 }
 
+function isRealWorldAsset(asset: AssetId): boolean {
+    return coinMeta(assetCoin(asset)).isRealWorldAsset
+}
+
 export function groupAssets(assets: readonly AssetId[]): AssetGroup[] {
+    const listed = assets.filter((asset) => asset.kind === "token" && customToken(asset) === null)
     const groups: AssetGroup[] = [
         { label: undefined, assets: assets.filter((asset) => asset.kind === "native") },
-        {
-            label: "Tokens",
-            assets: assets.filter(
-                (asset) => asset.kind === "token" && !assetCoin(asset).isRealWorldAsset,
-            ),
-        },
-        {
-            label: "Real world assets",
-            assets: assets.filter(
-                (asset) => asset.kind === "token" && assetCoin(asset).isRealWorldAsset,
-            ),
-        },
+        { label: "Tokens", assets: listed.filter((asset) => !isRealWorldAsset(asset)) },
+        { label: "Real world assets", assets: listed.filter((asset) => isRealWorldAsset(asset)) },
+        { label: "Added by you", assets: assets.filter((asset) => customToken(asset) !== null) },
     ]
     return groups.filter((group) => group.assets.length > 0)
 }

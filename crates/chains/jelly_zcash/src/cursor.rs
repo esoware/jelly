@@ -1,5 +1,4 @@
-use std::collections::BTreeMap;
-use std::mem;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jelly_core::CursorBytes;
 use serde::{Deserialize, Serialize};
@@ -9,8 +8,7 @@ use crate::record::Record;
 
 const SCAN_VERSION: u8 = 2;
 
-/// Gave every address in a transaction its whole fee. Only the transaction says which one paid,
-/// so each is read again.
+/// Gave every address in a transaction its whole fee. Only the transaction says which one paid.
 const WHOLE_FEE_VERSION: u8 = 1;
 
 /// Stored per address as the `zcash.transactions` scan cursor, so field names are a disk
@@ -22,16 +20,20 @@ pub(crate) struct Cursor {
     pub(crate) tip_height: u32,
     pub(crate) tip_hash: String,
     pub(crate) records: BTreeMap<String, Record>,
-    /// Read against a tip a reorg replaced. Never reused. A complete pass fetches each again
-    /// or reports it dropped.
+    /// Read against a tip a reorg replaced, or for a wallet with other addresses. Never reused. A
+    /// complete pass fetches each again or reports it dropped.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) unverified: BTreeMap<String, Record>,
     pub(crate) is_complete: bool,
+    /// The wallet's addresses `records` were read for, which decide who paid each fee. A cursor
+    /// from before they were kept names none, so it's read again.
+    #[serde(default)]
+    pub(crate) own: BTreeSet<String>,
 }
 
 impl Default for Cursor {
     fn default() -> Self {
-        Self::new(0, String::new(), BTreeMap::new(), BTreeMap::new(), false)
+        Self::new(0, String::new(), BTreeMap::new(), BTreeMap::new(), false, BTreeSet::new())
     }
 }
 
@@ -42,8 +44,9 @@ impl Cursor {
         records: BTreeMap<String, Record>,
         unverified: BTreeMap<String, Record>,
         is_complete: bool,
+        own: BTreeSet<String>,
     ) -> Self {
-        Self { version: SCAN_VERSION, tip_height, tip_hash, records, unverified, is_complete }
+        Self { version: SCAN_VERSION, tip_height, tip_hash, records, unverified, is_complete, own }
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, ZcashError> {
@@ -52,9 +55,7 @@ impl Cursor {
         match cursor.version {
             SCAN_VERSION => {}
             WHOLE_FEE_VERSION => {
-                let records = mem::take(&mut cursor.records);
-                cursor.unverified.extend(records);
-                for record in cursor.unverified.values_mut() {
+                for record in cursor.records.values_mut().chain(cursor.unverified.values_mut()) {
                     record.fee_zat = None;
                 }
                 cursor.version = SCAN_VERSION;
@@ -98,13 +99,14 @@ mod tests {
             "records":{"incoming":record("incoming"),"outgoing":record("outgoing")},
             "unverified":{"dropped":record("self")}});
         let cursor = Cursor::decode(&serde_json::to_vec(&stored).unwrap()).unwrap();
-        assert!(cursor.records.is_empty(), "{cursor:?}");
-        let unverified: Vec<(&str, Option<u64>)> = cursor
-            .unverified
+        let held: Vec<(&str, Option<u64>)> = cursor
+            .records
             .iter()
+            .chain(&cursor.unverified)
             .map(|(txid, record)| (txid.as_str(), record.fee_zat))
             .collect();
-        assert_eq!(unverified, [("dropped", None), ("incoming", None), ("outgoing", None)]);
+        assert_eq!(held, [("incoming", None), ("outgoing", None), ("dropped", None)]);
+        assert!(cursor.own.is_empty(), "which no wallet matches");
         let encoded = cursor.encode().with_bytes(<[u8]>::to_vec);
         assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap()["version"], SCAN_VERSION);
     }

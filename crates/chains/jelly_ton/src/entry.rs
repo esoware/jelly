@@ -7,7 +7,7 @@ use jelly_keypair::{
 };
 use zeroize::Zeroizing;
 
-use crate::address::CODEC;
+use crate::address::{CODEC, TonDestination};
 use crate::config::CHAIN;
 use crate::seed::{decode_ton_seed, is_ton_seed_shape};
 use crate::wallet::{Version, wallet_address};
@@ -42,6 +42,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     has_destination_tags: false,
     has_comments: true,
     has_subaddresses: false,
+    has_tokens: true,
     needs_account_key: false,
 };
 
@@ -67,6 +68,15 @@ impl ChainEntry for TonEntry {
         // The codec reads the whole `ton://transfer/` request, whose comment often identifies
         // the payment.
         CODEC.validate(value)
+    }
+
+    /// In the bounceable form explorers and issuers print, whatever form was pasted.
+    fn token_contract(&self, value: &str) -> Result<String, AddressError> {
+        let destination = TonDestination::parse(value)?;
+        if destination.comment.is_some() {
+            return Err(AddressError::UnsupportedRequest { chain: CHAIN });
+        }
+        Ok(destination.address.to_base64_url_flags(false, false))
     }
 
     fn payment_target(&self, value: &str) -> Result<String, AddressError> {

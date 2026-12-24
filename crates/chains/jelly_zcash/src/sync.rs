@@ -29,7 +29,9 @@ struct Pass<'a> {
     client: &'a ZcashClient,
     states: &'a States,
     tip: &'a Tip,
-    own: &'a [&'a str],
+    own: &'a BTreeSet<String>,
+    /// Asked once per address the user added, whichever histories were read without it.
+    unused: BTreeMap<&'a str, bool>,
     fetched_previous_outputs: &'a mut BTreeMap<OutPoint, TxOut<Zatoshis>>,
     clock: &'a dyn Clock,
     deadline: Deadline,
@@ -49,12 +51,13 @@ pub(crate) async fn run(
     let tip = client.tip().await?;
     let tip_height = u64::from(tip.height);
     let progress = ChainSyncProgress::at_tip(CHAIN, tip_height, false);
-    let own: Vec<&str> = watched.iter().map(|entry| entry.address.as_str()).collect();
+    let own: BTreeSet<String> = watched.iter().map(|entry| entry.address.clone()).collect();
     let mut pass = Pass {
         client,
         states,
         tip: &tip,
         own: &own,
+        unused: BTreeMap::new(),
         fetched_previous_outputs,
         clock,
         deadline,
@@ -78,6 +81,7 @@ impl Pass<'_> {
         let previous = self.states.cursor(entry.address_id).await?;
         let can_reuse = previous.tip_height > 0
             && previous.tip_height <= tip.height
+            && self.is_read_for_own(&previous.own).await?
             && self.client.block_hash(previous.tip_height).await? == previous.tip_hash;
         let history = self.client.history(&entry.address).await?;
         // Before the rows, so a transaction this build can't decode doesn't hide the balance.
@@ -158,9 +162,38 @@ impl Pass<'_> {
             records.retain(|txid, _| current.contains(txid.as_str()));
             unverified.clear();
         }
-        let cursor = Cursor::new(tip.height, tip.hash.clone(), records, unverified, is_complete);
+        let cursor = Cursor::new(
+            tip.height,
+            tip.hash.clone(),
+            records,
+            unverified,
+            is_complete,
+            self.own.clone(),
+        );
         self.commit(entry, &cursor, &previous).await?;
         Ok(is_complete)
+    }
+
+    /// Whether records read for `read_for` say what they would for the wallet's addresses now. One
+    /// added since changes none while no transaction names it.
+    async fn is_read_for_own(&mut self, read_for: &BTreeSet<String>) -> Result<bool, ZcashError> {
+        if read_for.is_empty() || !read_for.is_subset(self.own) {
+            return Ok(false);
+        }
+        let own = self.own;
+        for address in own.iter().filter(|address| !read_for.contains(*address)) {
+            let is_unused = if let Some(&known) = self.unused.get(address.as_str()) {
+                known
+            } else {
+                let answer = self.client.is_unused(address).await?;
+                self.unused.insert(address, answer);
+                answer
+            };
+            if !is_unused {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn record(

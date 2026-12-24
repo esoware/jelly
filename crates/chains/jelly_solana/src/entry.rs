@@ -4,6 +4,9 @@ use jelly_core::{
 };
 use jelly_keypair::Ed25519Key;
 use solana_pubkey::Pubkey;
+use solana_system_interface::program::ID as SYSTEM_PROGRAM;
+use spl_token_2022_interface::native_mint::ID as NATIVE_MINT_2022;
+use spl_token_interface::native_mint::ID as NATIVE_MINT;
 use zeroize::Zeroizing;
 
 use crate::address::CODEC;
@@ -38,6 +41,7 @@ pub const SPEC: ChainSpec = ChainSpec {
     has_destination_tags: false,
     has_comments: false,
     has_subaddresses: false,
+    has_tokens: true,
     needs_account_key: false,
 };
 
@@ -73,6 +77,19 @@ impl ChainEntry for SolanaEntry {
             None => value.trim(),
         };
         CODEC.validate(target)
+    }
+
+    fn token_contract(&self, value: &str) -> Result<String, AddressError> {
+        let mint = CODEC.validate(value)?.into_value();
+        // Relay lists SOL at the system program. A native mint's accounts hold their balance as
+        // lamports, which would read as rent.
+        if [SYSTEM_PROGRAM, NATIVE_MINT, NATIVE_MINT_2022]
+            .iter()
+            .any(|coin| coin.to_string() == mint)
+        {
+            return Err(AddressError::Invalid { chain: CHAIN });
+        }
+        Ok(mint)
     }
 
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {

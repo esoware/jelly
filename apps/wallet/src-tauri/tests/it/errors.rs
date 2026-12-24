@@ -31,8 +31,8 @@ async fn engine_on(directory: &Path) -> WalletEngine {
 }
 
 #[test]
-fn the_interface_code_is_the_domain_code_plus_the_three_shell_states() {
-    assert_eq!(ShellErrorCode::COUNT, 3);
+fn the_interface_code_is_the_domain_code_plus_the_four_shell_states() {
+    assert_eq!(ShellErrorCode::COUNT, 4);
     for code in ErrorCode::ALL {
         let widened = IpcErrorCode::from(code);
         assert_eq!(
@@ -52,8 +52,8 @@ fn the_interface_code_is_the_domain_code_plus_the_three_shell_states() {
         .collect();
     assert_eq!(
         shell_codes,
-        ["starting", "prices_unavailable", "panic"],
-        "only these three are the shell's own"
+        ["starting", "prices_unavailable", "token_search_unavailable", "panic"],
+        "only these four are the shell's own"
     );
 }
 
@@ -149,7 +149,11 @@ async fn every_error_code_has_a_producer() {
         CoreError::Chain(ChainError::protocol_too_new(ChainId::Bitcoin, "1.9")),
     ];
     let mapped = refusals.into_iter().chain(mapped_errors).map(IpcError::from);
-    seen_codes.extend(mapped.chain([IpcError::prices_unavailable()]).map(|error| error.code));
+    seen_codes.extend(
+        mapped
+            .chain([IpcError::prices_unavailable(), IpcError::token_search_unavailable()])
+            .map(|error| error.code),
+    );
 
     let panicked: Result<(), _> = spawn_blocking(|| panic!("a command's work failed")).await;
     seen_codes.insert(IpcError::from(panicked.expect_err("the task panicked")).code);
@@ -171,8 +175,8 @@ fn a_failure_with_typed_facts_carries_them_in_its_detail() {
         available: Amount::from_base_units(1),
     });
     assert_eq!(
-        funds.detail,
-        Some(IpcErrorDetail::InsufficientFunds {
+        funds.detail.as_deref(),
+        Some(&IpcErrorDetail::InsufficientFunds {
             asset: AssetId::Native(ChainId::Bitcoin),
             needed: Amount::from_base_units(2),
             available: Amount::from_base_units(1),
@@ -188,7 +192,8 @@ fn a_failure_with_typed_facts_carries_them_in_its_detail() {
             "the endpoint did not answer",
         )],
     ));
-    let Some(IpcErrorDetail::EndpointsDown { chain, attempts }) = down.detail else {
+    let Some(IpcErrorDetail::EndpointsDown { chain, attempts }) = down.detail.map(|detail| *detail)
+    else {
         panic!("an endpoints-down failure carries its attempts");
     };
     assert_eq!(chain, ChainId::Bitcoin);
@@ -203,8 +208,8 @@ fn a_failure_with_typed_facts_carries_them_in_its_detail() {
         "min relay fee not met",
     )));
     assert_eq!(
-        rejected.detail,
-        Some(IpcErrorDetail::Rejected {
+        rejected.detail.as_deref(),
+        Some(&IpcErrorDetail::Rejected {
             rejection: RejectionKind::BelowRelayFee,
             retry: RetryPolicy::DidNotLand,
         })
@@ -212,12 +217,15 @@ fn a_failure_with_typed_facts_carries_them_in_its_detail() {
 
     let schema = IpcError::from(StartupError::SchemaTooNew { found: 9, supported: 1 });
     assert_eq!(schema.code, ErrorCode::Storage.into());
-    assert_eq!(schema.detail, Some(IpcErrorDetail::SchemaTooNew { found: 9, supported: 1 }));
+    assert_eq!(
+        schema.detail.as_deref(),
+        Some(&IpcErrorDetail::SchemaTooNew { found: 9, supported: 1 })
+    );
 
     let protocol = IpcError::from(ChainError::protocol_too_new(ChainId::Litecoin, "1.9"));
     assert_eq!(
-        protocol.detail,
-        Some(IpcErrorDetail::ProtocolTooNew {
+        protocol.detail.as_deref(),
+        Some(&IpcErrorDetail::ProtocolTooNew {
             chain: ChainId::Litecoin,
             version: String::from("1.9"),
         })
@@ -232,8 +240,8 @@ fn a_failure_with_typed_facts_carries_them_in_its_detail() {
         reason: Some(SkipReason::NoEndpoints),
     });
     assert_eq!(
-        skipped.detail,
-        Some(IpcErrorDetail::NoAdapter {
+        skipped.detail.as_deref(),
+        Some(&IpcErrorDetail::NoAdapter {
             chain: ChainId::Solana,
             reason: Some(SkipReason::NoEndpoints),
         })

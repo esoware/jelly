@@ -8,7 +8,8 @@ use jelly_core::{
 use jelly_keypair::{Secp256k1Key, export_web3_key, import_web3_key, recognize_web3_key};
 use zeroize::Zeroizing;
 
-use crate::address::EvmCodec;
+use crate::abi;
+use crate::address::{self, EvmCodec};
 use crate::params::EvmParams;
 
 pub struct EvmEntry {
@@ -48,6 +49,19 @@ impl ChainEntry for EvmEntry {
             return Err(AddressError::UnsupportedRequest { chain: self.params.chain });
         }
         self.codec.validate(target)
+    }
+
+    fn token_contract(&self, value: &str) -> Result<String, AddressError> {
+        let contract = address::parse(self.params.chain, value)?;
+        // Search indexes, Bor, and the OP Stack keep the native coin at these, and as a token it
+        // would count twice.
+        let is_native = contract.is_zero()
+            || (self.params.has_native_transfer_logs && contract == abi::BOR_NATIVE_TOKEN)
+            || (self.params.has_l1_data_fee && contract == abi::LEGACY_ETH);
+        if is_native {
+            return Err(AddressError::Invalid { chain: self.params.chain });
+        }
+        Ok(contract.to_checksum(None))
     }
 
     fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {

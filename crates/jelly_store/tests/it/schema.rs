@@ -114,6 +114,8 @@ async fn the_vocabularies_that_grow_are_not_pinned_by_the_schema() {
         "scan_cursors",
         "addresses",
         "contacts",
+        "custom_tokens",
+        "hidden_assets",
         "wallet_chain_state",
         "endpoint_overrides",
         "endpoint_health",
@@ -182,6 +184,30 @@ async fn the_shipped_schema_enforces_its_checks() {
         Some(ffi::SQLITE_CONSTRAINT_CHECK),
         "{nameless}"
     );
+
+    for (label, values) in [
+        ("an empty name", "'0xa', 18, '', 'A', NULL, NULL"),
+        ("an empty ticker", "'0xa', 18, 'A', '', NULL, NULL"),
+        ("more decimals than an amount holds", "'0xa', 39, 'A', 'A', NULL, NULL"),
+        ("a logo without its color", "'0xa', 18, 'A', 'A', x'01', NULL"),
+        ("a color that is not hex", "'0xa', 18, 'A', 'A', x'01', 'red'"),
+    ] {
+        let refused = connection
+            .execute(
+                &format!(
+                    "INSERT INTO custom_tokens \
+                       (wallet_id, chain, contract, decimals, name, symbol, logo, color) \
+                     VALUES (1, 'ethereum', {values})"
+                ),
+                [],
+            )
+            .expect_err(label);
+        assert_eq!(
+            refused.sqlite_extended_error_code(),
+            Some(ffi::SQLITE_CONSTRAINT_CHECK),
+            "{label}: {refused}"
+        );
+    }
 
     let short_pin = connection
         .execute(

@@ -1,13 +1,15 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_core::{Clock, Deadline, FiatCurrency, random_bytes};
+use jelly_core::{Clock, CustomToken, FiatCurrency};
 use tokio::sync::watch;
 use tokio::time::sleep;
 
 use crate::book::{PriceBook, PriceSnapshot, Published};
 use crate::config::PriceFeedConfig;
 use crate::fetch::Fetch;
+use crate::llama::TokenQuote;
 use crate::quote::{QuoteRequest, Quotes};
 use crate::schedule::Schedule;
 use crate::switch::{wait_until_disabled, wait_until_enabled};
@@ -27,15 +29,13 @@ impl PriceFeed {
         clock: Arc<dyn Clock>,
     ) -> (Self, PricePoller) {
         let feed = Self { book: watch::Sender::new(PriceBook::new(currency)) };
-        let seed = random_bytes::<8>()
-            .map_or_else(|_| clock.now_millis().unwrap_or(0), |bytes| u64::from_le_bytes(*bytes));
+        let schedule = Schedule::seeded(clock.as_ref());
         let poller = PricePoller {
             feed: feed.clone(),
             request: QuoteRequest::for_tickers(&config.tickers),
             fetch,
             clock,
-            schedule: Schedule::new(seed),
-            resting_until: Deadline::EXPIRED,
+            schedule,
         };
         (feed, poller)
     }
@@ -73,6 +73,14 @@ impl PriceFeed {
         published
     }
 
+    pub(crate) fn publish_tokens(&self, quotes: &[TokenQuote], now_unix_secs: i64) {
+        self.book.send_if_modified(|book| book.apply_tokens(quotes, now_unix_secs).has_changes());
+    }
+
+    pub(crate) fn keep_tokens(&self, tokens: &BTreeSet<CustomToken>) {
+        self.book.send_if_modified(|book| book.keep_tokens(tokens));
+    }
+
     fn expire(&self, now_unix_secs: i64) -> usize {
         let mut discarded = 0;
         self.book.send_if_modified(|book| {
@@ -87,7 +95,6 @@ impl PriceFeed {
 pub(crate) enum PassOutcome {
     #[default]
     NotSent,
-    Resting,
     Failed,
     Answered,
 }
@@ -119,7 +126,6 @@ pub(crate) struct PricePoller {
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
     schedule: Schedule,
-    resting_until: Deadline,
 }
 
 impl PricePoller {
@@ -139,7 +145,7 @@ impl PricePoller {
         }
     }
 
-    async fn poll_once(&mut self) -> PassReport {
+    async fn poll_once(&self) -> PassReport {
         let now_unix_secs = match self.clock.now_secs() {
             Ok(now_unix_secs) => now_unix_secs,
             Err(error) => {
@@ -149,9 +155,6 @@ impl PricePoller {
         };
         let (outcome, quotes, retry_after) = match &self.request {
             None => (PassOutcome::NotSent, Quotes::default(), None),
-            Some(_) if !self.resting_until.is_expired(self.clock.as_ref()) => {
-                (PassOutcome::Resting, Quotes::default(), None)
-            }
             Some(request) => {
                 let answer = self.fetch.fetch_quotes(request).await;
                 match answer.and_then(|body| request.decode(&body)) {
@@ -161,9 +164,6 @@ impl PricePoller {
                     }
                     Err(error) => {
                         let retry_after = error.retry_after(now_unix_secs);
-                        if let Some(wait) = retry_after {
-                            self.resting_until = self.clock.deadline_in(wait);
-                        }
                         tracing::warn!(target: TARGET, %error, "a price request failed");
                         (PassOutcome::Failed, Quotes::default(), retry_after)
                     }
@@ -267,17 +267,16 @@ async fn wait_out(delay: Duration, enabled: &mut watch::Receiver<bool>) -> bool 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::fmt;
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
     use jelly_core::{
-        AssetId, ChainId, Coin, FailureKind, TokenId,
-        test_util::{FailingClock, FakeClock},
+        AssetId, ChainId, Coin, FailureKind, Token, TokenId,
+        test_util::{FailingClock, FakeClock, endpoint},
     };
-    use jelly_net::{NetError, RetryAfter};
+    use jelly_net::NetError;
     use parking_lot::Mutex;
     use tokio::task::yield_now;
     use tokio::time::advance;
@@ -286,15 +285,15 @@ mod tests {
     use crate::book::DISCARD_AFTER;
     use crate::candle::CandleRequest;
     use crate::error::PriceError;
-    use crate::fixtures::{kraken_key, kraken_rate_key, rated_currencies};
-    use crate::kraken;
+    use crate::fixtures::{kraken_key, kraken_rate_key, rate_limited, rated_currencies};
+    use crate::llama::TokenQuoteRequest;
     use crate::ticker::Ticker;
 
     const BTC: AssetId = AssetId::Native(ChainId::Bitcoin);
     const ETH: AssetId = AssetId::Native(ChainId::Ethereum);
     const BNB: AssetId = AssetId::Native(ChainId::Bsc);
     const XMR: AssetId = AssetId::Native(ChainId::Monero);
-    const USDT_TRON: AssetId = AssetId::Token(TokenId::UsdtTrc20);
+    const USDT_TRON: AssetId = AssetId::Token(Token::Listed(TokenId::UsdtTrc20));
 
     const PRICED_ASSETS: usize = AssetId::COUNT;
 
@@ -311,7 +310,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_pass_prices_every_asset() {
-        let mut harness = answering_everything();
+        let harness = answering_everything();
         let report = harness.poller.poll_once().await;
 
         assert_eq!(report.outcome, PassOutcome::Answered);
@@ -326,7 +325,7 @@ mod tests {
         assert_eq!(snapshot.currency(), FiatCurrency::Usd);
         assert_eq!(snapshot.len(), PRICED_ASSETS);
         let btc = snapshot.get(BTC).expect("bitcoin is priced");
-        assert_eq!(btc.price.to_string(), "10000000000");
+        assert_eq!(btc.price.to_string(), "100000000000000");
         assert_eq!(btc.as_of_unix_secs, harness.started_unix_secs);
         assert!(snapshot.get(BNB).is_some(), "bnb is priced");
         assert!(snapshot.get(XMR).is_some(), "monero is priced");
@@ -335,7 +334,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pass_sends_one_request_for_every_ticker_and_rate() {
-        let mut harness = answering_everything();
+        let harness = answering_everything();
         harness.poller.poll_once().await;
 
         assert_eq!(
@@ -346,13 +345,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_price_in_another_currency_is_the_dollar_price_times_the_rate() {
-        let mut harness = answering_everything();
+        let harness = answering_everything();
         harness.poller.poll_once().await;
 
         let cases = [
-            (FiatCurrency::Eur, "5000000000"),
-            (FiatCurrency::Jpy, "20000000000"),
-            (FiatCurrency::Usd, "10000000000"),
+            (FiatCurrency::Eur, "50000000000000"),
+            (FiatCurrency::Jpy, "200000000000000"),
+            (FiatCurrency::Usd, "100000000000000"),
         ];
         for (currency, expected) in cases {
             harness.feed.set_currency(currency);
@@ -369,7 +368,7 @@ mod tests {
 
     #[tokio::test]
     async fn switching_currency_reprices_at_once_without_a_request() {
-        let mut harness = answering_everything();
+        let harness = answering_everything();
         harness.poller.poll_once().await;
         let mut watcher = harness.feed.subscribe();
         watcher.borrow_and_update();
@@ -388,7 +387,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_its_rate_a_currency_shows_no_price_at_all() {
-        let mut harness = harness(ScriptedFetch::new(|_| {
+        let harness = harness(ScriptedFetch::new(|_| {
             Reply::Body(kraken_body(&[(Ticker::of(Coin::Btc), "100.0")]))
         }));
         let report = harness.poller.poll_once().await;
@@ -409,7 +408,7 @@ mod tests {
     async fn a_converted_price_is_as_old_as_its_older_quote() {
         let is_rating = Arc::new(AtomicBool::new(true));
         let script = everything_at("100.0");
-        let mut harness = harness(ScriptedFetch::new({
+        let harness = harness(ScriptedFetch::new({
             let is_rating = Arc::clone(&is_rating);
             move |request| {
                 if is_rating.load(Ordering::SeqCst) {
@@ -438,32 +437,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_provider_that_asks_to_be_left_alone_is_left_alone() {
-        let mut harness =
-            harness(ScriptedFetch::new(|_| Reply::RateLimited(Duration::from_secs(600))));
-
-        let first = harness.poller.poll_once().await;
-        assert_eq!(first.outcome, PassOutcome::Failed);
-        assert_eq!(first.retry_after, Some(Duration::from_secs(600)));
-        assert!(first.is_failure());
-
-        harness.fetch.clear_calls();
-        harness.clock.advance(Duration::from_secs(120));
-        let second = harness.poller.poll_once().await;
-        assert_eq!(second.outcome, PassOutcome::Resting);
-        assert!(!second.is_failure(), "waiting is not failing");
-        assert_eq!(harness.fetch.count(), 0, "the wait was not honored");
-
-        harness.clock.advance(Duration::from_secs(600));
-        let third = harness.poller.poll_once().await;
-        assert_eq!(third.outcome, PassOutcome::Failed);
-        assert_eq!(third.retry_after, Some(Duration::from_secs(600)));
-        assert_eq!(harness.fetch.count(), 1, "the wait expired");
-    }
-
-    #[tokio::test]
     async fn a_partial_answer_prices_only_what_it_names() {
-        let mut harness = harness(ScriptedFetch::new(|_| {
+        let harness = harness(ScriptedFetch::new(|_| {
             Reply::Body(kraken_body(&[(Ticker::of(Coin::Eth), "4218.07")]))
         }));
 
@@ -483,14 +458,14 @@ mod tests {
         assert!(snapshot.get(BTC).is_none(), "bitcoin wore ether's price");
         assert_eq!(
             snapshot.get(ETH).map(|record| record.price.to_string()),
-            Some("421807000000".into())
+            Some("4218070000000000".into())
         );
     }
 
     #[tokio::test]
     async fn a_repeated_price_refreshes_the_record_and_a_moved_one_changes_it() {
         let dial = Dial::new("1.0");
-        let mut harness = harness(ScriptedFetch::new(dial.script()));
+        let harness = harness(ScriptedFetch::new(dial.script()));
         let mut watcher = harness.feed.subscribe();
 
         harness.poller.poll_once().await;
@@ -518,13 +493,13 @@ mod tests {
         assert_eq!(moved.refreshed, RATED_CURRENCIES, "the rates held still");
         assert_eq!(
             harness.feed.snapshot().get(BTC).map(|record| record.price.to_string()),
-            Some("200000000".into())
+            Some("2000000000000".into())
         );
     }
 
     #[tokio::test]
     async fn a_record_too_old_to_show_is_dropped() {
-        let mut harness = answering_everything();
+        let harness = answering_everything();
         harness.poller.poll_once().await;
         assert_eq!(harness.feed.snapshot().len(), PRICED_ASSETS);
 
@@ -540,7 +515,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pass_that_answered_nothing_leaves_what_is_known_alone() {
-        let mut harness = answering_everything();
+        let harness = answering_everything();
         harness.poller.poll_once().await;
         let held = harness.feed.snapshot();
 
@@ -577,7 +552,7 @@ mod tests {
     #[tokio::test]
     async fn a_feed_asked_for_nothing_sends_nothing() {
         let config = PriceFeedConfig { tickers: BTreeSet::new() };
-        let mut harness = harness_with(&config, ScriptedFetch::new(everything_at("100.0")));
+        let harness = harness_with(&config, ScriptedFetch::new(everything_at("100.0")));
 
         let report = harness.poller.poll_once().await;
         assert_eq!(report.outcome, PassOutcome::NotSent);
@@ -588,7 +563,7 @@ mod tests {
     #[tokio::test]
     async fn a_pass_that_cannot_read_the_clock_fails_without_a_request() {
         let fetch = ScriptedFetch::new(everything_at("100.0"));
-        let (feed, mut poller) = PriceFeed::new(
+        let (feed, poller) = PriceFeed::new(
             &PriceFeedConfig::default(),
             FiatCurrency::Usd,
             Arc::<ScriptedFetch>::clone(&fetch),
@@ -607,7 +582,7 @@ mod tests {
         let config = PriceFeedConfig { tickers: BTreeSet::from([Ticker::of(Coin::Btc)]) };
         let fetch =
             ScriptedFetch::new(|_| Reply::Body(kraken_body(&[(Ticker::of(Coin::Ltc), "96.31")])));
-        let mut harness = harness_with(&config, fetch);
+        let harness = harness_with(&config, fetch);
 
         let report = harness.poller.poll_once().await;
         assert_eq!(report.outcome, PassOutcome::Answered);
@@ -621,7 +596,7 @@ mod tests {
     #[tokio::test]
     async fn the_newest_quote_wins_after_the_wall_clock_steps_back() {
         let dial = Dial::new("1.0");
-        let mut harness = harness(ScriptedFetch::new(dial.script()));
+        let harness = harness(ScriptedFetch::new(dial.script()));
         harness.poller.poll_once().await;
 
         let corrected_millis = FakeClock::DEFAULT_UNIX_MILLIS - 3_600_000;
@@ -631,7 +606,7 @@ mod tests {
         assert_eq!(report.quoted, Ticker::all().count());
 
         let btc = harness.feed.snapshot().get(BTC).expect("bitcoin is priced");
-        assert_eq!(btc.price.to_string(), "200000000", "the newest quote was dropped");
+        assert_eq!(btc.price.to_string(), "2000000000000", "the newest quote was dropped");
         assert_eq!(btc.as_of_unix_secs, harness.clock.now_secs().expect("a sane fake clock"));
     }
 
@@ -786,10 +761,6 @@ mod tests {
         fn count(&self) -> usize {
             self.calls.lock().len()
         }
-
-        fn clear_calls(&self) {
-            self.calls.lock().clear();
-        }
     }
 
     #[async_trait]
@@ -803,7 +774,6 @@ mod tests {
                 tickers: request.tickers().to_vec(),
                 currencies: request.currencies(),
             });
-            let label = kraken::label();
             let reply = if self.is_muted.load(Ordering::SeqCst) {
                 Reply::Unreachable
             } else {
@@ -811,16 +781,17 @@ mod tests {
             };
             match reply {
                 Reply::Body(body) => Ok(body),
-                Reply::RateLimited(wait) => Err(PriceError::Net(NetError::RateLimited {
-                    endpoint: label,
-                    retry_after: Some(RetryAfter::After(wait)),
-                })),
+                Reply::RateLimited(wait) => Err(rate_limited(wait)),
                 Reply::Unreachable => Err(PriceError::Net(NetError::endpoint(
-                    &label,
+                    &endpoint(),
                     FailureKind::Connect,
                     io::Error::other("refused by the test"),
                 ))),
             }
+        }
+
+        async fn fetch_tokens(&self, _request: &TokenQuoteRequest) -> Result<String, PriceError> {
+            Err(PriceError::Refused)
         }
     }
 

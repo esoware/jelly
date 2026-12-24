@@ -28,8 +28,12 @@ pub(crate) fn of(plan: &Plan, facts: &Facts) -> TxPreview {
 
 fn details(plan: &Plan, facts: &Facts) -> Vec<TxDetail> {
     let cost = &plan.cost;
+    let contract = match facts.asset.coin() {
+        Some(coin) => format!("{} transfer", coin.symbol()),
+        None => String::from("Transfer of a token you added"),
+    };
     let mut details = vec![
-        TxDetail::new("Contract", format!("{} transfer", facts.asset.coin().symbol())),
+        TxDetail::new("Contract", contract),
         TxDetail::new("Transaction id", plan.payload.txid_hex()),
         TxDetail::new(
             "Reference block",
@@ -123,7 +127,7 @@ fn warnings(plan: &Plan, facts: &Facts) -> Vec<TxWarning> {
             format!(
                 "Sending {} does not activate {} on TRON. The recipient will also need TRX to move \
                  the tokens.",
-                facts.asset.coin().symbol(),
+                facts.asset.symbol(),
                 facts.recipient
             ),
         ));

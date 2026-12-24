@@ -1,4 +1,4 @@
-use jelly_core::{Amount, AssetId, TokenId, TxDetection, TxId, TxOutcome, TxRecord};
+use jelly_core::{Amount, AssetId, TxDetection, TxId, TxOutcome, TxRecord, TxRetraction};
 use rusqlite::params;
 
 use crate::address::AddressOwner;
@@ -11,28 +11,35 @@ pub(crate) const TX: &str = "transaction";
 const UNIQUE_COLUMNS: &str = "address_id, asset, txid";
 
 statements! {
-    /// `?17` marks a UTXO mempool sighting, which clears a stale mined position and block
-    /// time but keeps an unmined row's first-seen time.
+    /// `?17` marks a record read from the whole transaction, so one without a fee takes a stored
+    /// one away.
+    ///
+    /// `?18` marks a UTXO mempool sighting, which clears a stale mined position and block time but
+    /// keeps an unmined row's first-seen time.
+    ///
+    /// `?19` marks a record that yields to a stored full row, `?20` one that can be a speed-up, and
+    /// `?21` one whose height only stands in for a block the provider didn't name.
     UPSERT =
         "INSERT INTO txs \
            (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
             fee, rent, counterparty, pays_for, height, timestamp, created_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
          ON CONFLICT (address_id, asset, txid) DO UPDATE SET \
-           direction = CASE WHEN detection = 'full' AND excluded.detection = 'balance_delta' \
-             THEN direction ELSE excluded.direction END, \
+           direction = CASE WHEN detection = 'full' AND ?19 THEN direction \
+             ELSE excluded.direction END, \
            outcome = CASE excluded.outcome WHEN 'unknown' THEN outcome \
              ELSE excluded.outcome END, \
            detection = CASE WHEN detection = 'full' THEN detection ELSE excluded.detection END, \
-           amount = CASE WHEN detection = 'full' AND excluded.detection = 'balance_delta' \
-             THEN amount ELSE excluded.amount END, \
-           fee = COALESCE(excluded.fee, fee), \
+           amount = CASE WHEN detection = 'full' AND ?19 THEN amount ELSE excluded.amount END, \
+           fee = CASE WHEN ?17 THEN excluded.fee ELSE COALESCE(excluded.fee, fee) END, \
            rent = COALESCE(excluded.rent, rent), \
-           counterparty = CASE WHEN detection = 'full' AND excluded.detection = 'balance_delta' \
-             THEN counterparty ELSE COALESCE(excluded.counterparty, counterparty) END, \
-           pays_for = COALESCE(excluded.pays_for, pays_for), \
-           height = CASE WHEN ?17 THEN excluded.height ELSE COALESCE(excluded.height, height) END, \
-           timestamp = CASE WHEN ?17 AND height IS NOT NULL THEN excluded.timestamp \
+           counterparty = CASE WHEN detection = 'full' AND ?19 THEN counterparty \
+             ELSE COALESCE(excluded.counterparty, counterparty) END, \
+           pays_for = CASE WHEN ?20 THEN COALESCE(excluded.pays_for, pays_for) END, \
+           height = CASE WHEN ?18 THEN excluded.height \
+             WHEN ?21 THEN COALESCE(height, excluded.height) \
+             ELSE COALESCE(excluded.height, height) END, \
+           timestamp = CASE WHEN ?18 AND height IS NOT NULL THEN excluded.timestamp \
              ELSE COALESCE(excluded.timestamp, timestamp) END";
 
     /// EVM indexers list the owner's call to a token contract as its own native transaction,
@@ -57,6 +64,8 @@ statements! {
     EXISTS =
         "SELECT EXISTS (SELECT 1 FROM txs \
            WHERE chain = ?1 AND txid = ?2 AND wallet_id = ?3 AND asset = ?4)";
+
+    RETRACT = "DELETE FROM txs WHERE address_id = ?1 AND asset = ?2 AND txid = ?3";
 
     CLEAR_INCLUSION =
         "UPDATE txs SET height = NULL, timestamp = NULL WHERE chain = ?1 AND txid = ?2";
@@ -85,12 +94,13 @@ impl Writer<'_> {
             });
         }
         let height = codec::optional_u64_to_db(record.height, HEIGHT)?;
-        // UTXO sync reports a decoded mempool transaction as successful. A local broadcast
-        // reports an unknown outcome, so it can't undo a mined position.
-        let is_mempool_sighting = owner.chain.is_utxo()
-            && record.height.is_none()
-            && record.outcome == TxOutcome::Success
-            && record.detection == TxDetection::Full;
+        // On other chains, a record without a height is one whose block isn't known yet. It can't
+        // undo a mined position.
+        let is_mempool_sighting =
+            record.is_whole && record.height.is_none() && owner.chain.is_utxo();
+        // A reverted call logged no transfer to yield to.
+        let should_yield = record.detection == TxDetection::BalanceDelta
+            || (record.is_from_call && record.outcome != TxOutcome::Failed);
         let asset = record.asset.key();
         let is_known: bool = sql::required(
             self.connection,
@@ -119,7 +129,11 @@ impl Writer<'_> {
                 height,
                 record.timestamp,
                 self.now_unix_secs,
+                record.is_whole,
                 is_mempool_sighting,
+                should_yield,
+                record.can_be_speed_up,
+                record.has_stand_in_height,
             ],
         )
         .constrained(TX, UNIQUE_COLUMNS)?;
@@ -130,14 +144,16 @@ impl Writer<'_> {
                 params![record.address_id, asset, placeholder.value()],
             )?;
         }
-        let called = match record.asset {
-            AssetId::Native(_) => TokenId::ALL.into_iter().find(|token| {
-                token.chain() == owner.chain
-                    && record.counterparty.as_deref() == Some(token.contract())
-            }),
-            AssetId::Token(token) => Some(token),
+        let contract = match record.asset {
+            AssetId::Native(_) => record.counterparty.as_deref(),
+            AssetId::Token(ref token) => Some(token.contract()),
         };
-        let dropped = match called {
+        // A removed token's row is hidden, so the native row is all that shows.
+        let carried = match contract {
+            Some(contract) => self.token_at(owner.wallet_id, owner.chain, contract)?,
+            None => None,
+        };
+        let dropped = match carried {
             Some(token) => sql::run(
                 self.connection,
                 DROP_REDUNDANT_NATIVE,
@@ -154,6 +170,15 @@ impl Writer<'_> {
         };
         let is_redundant = matches!(record.asset, AssetId::Native(_)) && dropped > 0;
         Ok(if is_known || is_redundant { TxWrite::Updated } else { TxWrite::Inserted })
+    }
+
+    /// Whether there was a row to delete.
+    pub fn retract_native_tx(&self, retraction: &TxRetraction) -> Result<bool, StoreError> {
+        let TxRetraction { address_id, txid } = retraction;
+        let native = AssetId::Native(txid.chain()).key();
+        let deleted =
+            sql::run(self.connection, RETRACT, params![address_id, native, txid.value()])?;
+        Ok(deleted > 0)
     }
 
     /// A reorg is chain-wide, so this clears every wallet's rows of `txid`.

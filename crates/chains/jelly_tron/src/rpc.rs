@@ -253,6 +253,19 @@ pub(crate) struct TransactionInfo {
     fee: u64,
     #[serde(default)]
     receipt: Receipt,
+    #[serde(rename = "log", default)]
+    logs: Vec<EventLog>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct EventLog {
+    /// Without the `41` that starts every other address a node writes in hex.
+    #[serde(default)]
+    pub(crate) address: String,
+    #[serde(default)]
+    pub(crate) topics: Vec<String>,
+    #[serde(default)]
+    pub(crate) data: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -272,6 +285,10 @@ impl TransactionInfo {
 
     pub(crate) const fn fee_sun(&self) -> u64 {
         self.fee
+    }
+
+    pub(crate) fn logs(&self) -> &[EventLog] {
+        &self.logs
     }
 
     /// A native transfer's receipt has no result.

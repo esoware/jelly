@@ -8,11 +8,13 @@ mod error;
 mod health;
 mod http;
 mod jsonrpc;
+mod link;
 mod network;
 mod pacer;
 mod pool;
 mod probe;
 mod proxy;
+mod public_dns;
 mod registry;
 mod retry_after;
 mod runtime;
@@ -34,6 +36,7 @@ pub use crate::http::{HttpClient, HttpConnector, HttpEndpoint, HttpRequest, Http
 pub use crate::jsonrpc::{
     JsonRpcBatch, JsonRpcError, JsonRpcRequest, JsonRpcResponse, json_rpc_decode, json_rpc_outcome,
 };
+pub use crate::link::PublicLink;
 pub use crate::network::{Network, PreparedProxy};
 pub use crate::pacer::PacerPolicy;
 pub use crate::pool::{Outcome, Pool, Standing, TimeoutPolicy};

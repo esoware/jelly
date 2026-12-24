@@ -11,6 +11,7 @@ use crate::event::{ChainSyncProgress, EventSink};
 use crate::fee::{FeeQuote, FeeSelection};
 use crate::secret::KeyMaterial;
 use crate::send::{SignedTx, TxRequest, UnsignedTx};
+use crate::token::TokenReader;
 use crate::txid::TxId;
 
 #[async_trait]
@@ -67,6 +68,11 @@ pub trait ChainAdapter: Send + Sync + fmt::Debug {
     }
 
     fn script_probe(&self) -> Option<&dyn ScriptProbe> {
+        None
+    }
+
+    /// `Some` exactly where the spec has tokens.
+    fn token_reader(&self) -> Option<&dyn TokenReader> {
         None
     }
 }

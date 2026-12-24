@@ -15,6 +15,7 @@ mod error;
 mod event;
 mod fee;
 mod fiat;
+mod news;
 mod phrase;
 mod pin;
 mod proxy;
@@ -61,9 +62,12 @@ pub use crate::entry::{ChainEntry, ImportedKey};
 pub use crate::error::{
     BoxedSource, ChainError, CoreError, ErrorCode, KeyError, Rejection, RejectionKind, RetryPolicy,
 };
-pub use crate::event::{BalanceUpdate, ChainSyncProgress, EventSink, TxConfirmation, WalletEvent};
+pub use crate::event::{
+    BalanceUpdate, ChainSyncProgress, EventSink, TxConfirmation, TxRetraction, WalletEvent,
+};
 pub use crate::fee::{CustomFee, FeeLevel, FeeQuote, FeeSelection, LevelFee};
 pub use crate::fiat::FiatCurrency;
+pub use crate::news::TokenNews;
 pub use crate::phrase::{PhraseLength, phrase_words};
 pub use crate::pin::{PinStore, SpkiPin};
 pub use crate::proxy::ProxySetting;
@@ -79,7 +83,9 @@ pub use crate::send::{
 };
 pub use crate::spec::ChainSpec;
 pub use crate::table::ChainTable;
-pub use crate::token::TokenId;
+pub use crate::token::{
+    CustomToken, Token, TokenFacts, TokenId, TokenLogo, TokenReader, clean_label,
+};
 pub use crate::transport::Transport;
 pub use crate::txid::{PendingTxId, TxId};
 pub use crate::uri::{PaymentUri, payment_uri};

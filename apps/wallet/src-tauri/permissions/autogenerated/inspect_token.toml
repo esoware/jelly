@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-inspect-token"
+description = "Enables the inspect_token command without any pre-configured scope."
+commands.allow = ["inspect_token"]
+
+[[permission]]
+identifier = "deny-inspect-token"
+description = "Denies the inspect_token command without any pre-configured scope."
+commands.deny = ["inspect_token"]

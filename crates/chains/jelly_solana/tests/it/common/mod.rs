@@ -7,11 +7,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _,
-    Deadline, FeeSelection, KeyKind, KeyMaterial, SignedTx, TokenId, TxDetail, TxRecord, TxRequest,
-    TxWarning, TxWarningKind, WalletEvent, WatchedAddress,
+    CustomToken, Deadline, FeeSelection, KeyKind, KeyMaterial, SignedTx, Token, TokenId, TxDetail,
+    TxRecord, TxRequest, TxWarning, TxWarningKind, WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-        endpoint, key_material,
+        balances, endpoint, key_material,
     },
 };
 use jelly_net::NetError;
@@ -496,6 +496,14 @@ impl Harness {
     }
 
     pub(crate) fn over(config: SolanaConfig, cursors: Arc<MemoryCursorStore>) -> Self {
+        Self::carrying(&[], config, cursors)
+    }
+
+    pub(crate) fn carrying(
+        tokens: &[CustomToken],
+        config: SolanaConfig,
+        cursors: Arc<MemoryCursorStore>,
+    ) -> Self {
         let clock = Arc::new(FakeClock::default());
         let node = FakeNode::new();
         let adapter = SolanaAdapter::builder(
@@ -504,6 +512,7 @@ impl Harness {
             Arc::<FakeClock>::clone(&clock),
         )
         .config(config)
+        .tokens(tokens.to_vec())
         .build();
         Self { adapter, node, cursors, clock, events: FakeEventSink::new() }
     }
@@ -544,26 +553,18 @@ impl Harness {
     }
 
     pub(crate) fn balances(&self) -> Vec<(i64, AssetId, Amount)> {
-        self.drain()
-            .into_iter()
-            .filter_map(|event| match event {
-                WalletEvent::BalanceChanged(update) => {
-                    Some((update.address_id, update.asset, update.balance))
-                }
-                WalletEvent::TxDetected(_)
-                | WalletEvent::TxUpdated(_)
-                | WalletEvent::TxConfirmed(_)
-                | WalletEvent::SyncProgress(_) => None,
-            })
-            .collect()
+        balances(&self.drain())
     }
 }
 
 /// Derived here rather than taken from the code under test.
 pub(crate) fn token_account_address(owner: &str, token: TokenId) -> String {
+    associated_address(owner, token.contract(), token_program(token))
+}
+
+pub(crate) fn associated_address(owner: &str, mint: &str, program: Pubkey) -> String {
     let owner = pubkey(owner);
-    let mint = pubkey(token.contract());
-    let program = token_program(token);
+    let mint = pubkey(mint);
     let (address, _bump) = Pubkey::find_program_address(
         &[owner.as_ref(), program.as_ref(), mint.as_ref()],
         &pubkey(ASSOCIATED_TOKEN_PROGRAM),
@@ -571,7 +572,7 @@ pub(crate) fn token_account_address(owner: &str, token: TokenId) -> String {
     address.to_string()
 }
 
-fn pubkey(address: &str) -> Pubkey {
+pub(crate) fn pubkey(address: &str) -> Pubkey {
     address.parse().expect("a fixture address is base58")
 }
 
@@ -610,7 +611,7 @@ pub(crate) const fn native() -> AssetId {
 }
 
 pub(crate) const fn usdc() -> AssetId {
-    AssetId::Token(TokenId::UsdcSpl)
+    AssetId::Token(Token::Listed(TokenId::UsdcSpl))
 }
 
 pub(crate) fn request(to: &str, asset: AssetId, amount: u64) -> TxRequest {
@@ -666,6 +667,16 @@ pub(crate) fn token_account_in(owner: &str, mint: &str, amount: u64, state: Toke
         .find(|token| token.contract() == mint)
         .expect("a mint this build carries");
     let program = token_program(token);
+    held_account(owner, mint, program, amount, state)
+}
+
+pub(crate) fn held_account(
+    owner: &str,
+    mint: &str,
+    program: Pubkey,
+    amount: u64,
+    state: TokenState,
+) -> Value {
     let data = token_account_data(&program, &pubkey(mint), &pubkey(owner), amount, state);
     contextual(&json!({
         "lamports": 2_039_280,
@@ -698,10 +709,8 @@ pub(crate) fn stock_token(node: &FakeNode, token: TokenId, amount: u64, should_c
         },
     );
     if is_token_2022(token) {
-        let recorded: Value = serde_json::from_str(include_str!("../../fixtures/mints.json"))
-            .expect("the recorded mints are json");
-        let mint = recorded.get(token.coin().as_str()).expect("a recorded mint for the token");
-        node.at(Method::GetAccountInfo, token.contract(), Answer::ok(&contextual(mint)));
+        let mint = recorded_mint(token.coin().as_str());
+        node.at(Method::GetAccountInfo, token.contract(), Answer::ok(&mint));
     }
     // Mainnet charges 6,960 lamports a byte, counting 128 bytes of account overhead.
     let rent_lamports = (account_bytes(token) + 128) * 6_960;
@@ -711,6 +720,12 @@ pub(crate) fn stock_token(node: &FakeNode, token: TokenId, amount: u64, should_c
         Answer::ok(&json!(rent_lamports)),
     );
     node.at(Method::GetMinimumBalanceForRentExemption, "0", Answer::ok(&json!(890_880)));
+}
+
+pub(crate) fn recorded_mint(name: &str) -> Value {
+    let recorded: Value = serde_json::from_str(include_str!("../../fixtures/mints.json"))
+        .expect("the recorded mints are json");
+    contextual(recorded.get(name).expect("a recorded mint"))
 }
 
 pub(crate) fn statuses(rows: &[Option<(u64, &str, bool)>]) -> Value {

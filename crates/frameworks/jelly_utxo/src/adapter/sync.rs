@@ -49,6 +49,7 @@ impl UtxoAdapter {
             })
             .collect();
         let snapshot = self.client.snapshot(&scripts).await?;
+        snapshot.forget_reshared(&mut scripts);
         let is_late = deadline.is_expired(self.clock.as_ref());
         loop {
             let round = snapshot.next_round(&scripts, ROUND_TXS);

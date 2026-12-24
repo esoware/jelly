@@ -10,9 +10,9 @@ use jelly_core::{
     ChainAdapter, ChainError, ChainId, ChainOutcome, ChainSyncProgress, CursorBytes, CursorScope,
     CursorStore, Deadline, EventSink, FeeBump, FeeQuote, FeeRate, FeeSelection, KeyKind,
     KeyMaterial, PendingTracker, PhraseLength, RawTx, Rejection, RejectionKind, RetryPolicy,
-    ScanStream, ScriptProbe, SecretText, SendAmount, SignedTx, SkipReason, Subaddresses, TxCancel,
-    TxDirection, TxId, TxPayload, TxPreview, TxRecord, TxRequest, UnsignedTx, WalletColor,
-    WalletEvent, WatchedAddress,
+    ScanStream, ScriptProbe, SecretText, SendAmount, SignedTx, SkipReason, Subaddresses,
+    TokenFacts, TokenReader, TxCancel, TxDirection, TxId, TxPayload, TxPreview, TxRecord,
+    TxRequest, UnsignedTx, WalletColor, WalletEvent, WatchedAddress,
 };
 use jelly_engine::{
     CreatedWallet, EngineConfig, EngineDeps, PassphraseInput, WalletEngine,
@@ -153,6 +153,7 @@ pub(crate) struct FakeState {
     pub(crate) used_addresses: Mutex<Vec<String>>,
     pub(crate) probes: Mutex<Vec<Vec<String>>>,
     pub(crate) should_fail_probe: AtomicBool,
+    pub(crate) token_facts: Mutex<Option<TokenFacts>>,
 }
 
 impl FakeState {
@@ -443,6 +444,17 @@ impl ChainAdapter for FakeAdapter {
 
     fn script_probe(&self) -> Option<&dyn ScriptProbe> {
         Some(self)
+    }
+
+    fn token_reader(&self) -> Option<&dyn TokenReader> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl TokenReader for FakeAdapter {
+    async fn token_facts(&self, _contract: &str) -> Result<Option<TokenFacts>, ChainError> {
+        Ok(self.state.token_facts.lock().clone())
     }
 }
 

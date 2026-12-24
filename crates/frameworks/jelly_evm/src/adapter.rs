@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
-    FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx, TxCancel, TxId, TxRequest,
-    UnsignedTx, WatchedAddress, sole_key,
+    ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, CustomToken,
+    Deadline, EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx,
+    TokenFacts, TokenReader, TxCancel, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use jelly_net::{Pool, WsClient, WsSubscription};
 use parking_lot::{Mutex, RwLock};
@@ -29,7 +29,7 @@ use crate::params::EvmParams;
 use crate::sync::{self, Carried, PassInputs};
 use crate::token::TokenTable;
 use crate::watched::{self, Watched};
-use crate::{send, sent_set, sign};
+use crate::{address, send, sent_set, sign};
 
 pub struct EvmAdapter {
     params: &'static EvmParams,
@@ -77,6 +77,7 @@ impl EvmAdapter {
             config: EvmConfig::default(),
             history: None,
             pushes: None,
+            tokens: Vec::new(),
         }
     }
 
@@ -149,6 +150,7 @@ pub struct EvmAdapterBuilder {
     config: EvmConfig,
     history: Option<Arc<dyn HistoryApi>>,
     pushes: Option<Arc<Pool<WsClient>>>,
+    tokens: Vec<CustomToken>,
 }
 
 impl EvmAdapterBuilder {
@@ -171,6 +173,12 @@ impl EvmAdapterBuilder {
         self
     }
 
+    #[must_use]
+    pub fn tokens(mut self, tokens: Vec<CustomToken>) -> Self {
+        self.tokens = tokens;
+        self
+    }
+
     pub fn build(self) -> EvmAdapter {
         let params = self.params;
         let carried = Carried::new(params, &self.config);
@@ -178,7 +186,7 @@ impl EvmAdapterBuilder {
             params,
             config: self.config,
             client: EvmClient::new(self.node, params.chain),
-            tokens: TokenTable::for_params(params),
+            tokens: TokenTable::new(params, &self.tokens),
             history: self.history,
             pushes: self.pushes,
             cursors: self.cursors,
@@ -258,11 +266,11 @@ impl ChainAdapter for EvmAdapter {
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
-        Ok(self.resolve(&Draft::of(request, self.params.chain)?).await?.quote()?)
+        Ok(self.resolve(&Draft::of(request, self.params.chain, &self.tokens)?).await?.quote()?)
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        Ok(self.prepare(&Draft::of(request, self.params.chain)?).await?)
+        Ok(self.prepare(&Draft::of(request, self.params.chain, &self.tokens)?).await?)
     }
 
     /// Signing is the only step that knows both the txid and the sender, so the nonce
@@ -342,6 +350,19 @@ impl ChainAdapter for EvmAdapter {
 
     fn pending_tracker(&self) -> Option<&dyn PendingTracker> {
         Some(self)
+    }
+
+    fn token_reader(&self) -> Option<&dyn TokenReader> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl TokenReader for EvmAdapter {
+    async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError> {
+        let contract =
+            address::parse(self.params.chain, contract).map_err(EvmError::InvalidAddress)?;
+        Ok(self.client.token_facts(contract).await?)
     }
 }
 

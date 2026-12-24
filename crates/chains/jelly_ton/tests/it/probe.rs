@@ -84,7 +84,7 @@ async fn a_failed_jetton_lookup_fails_the_probe_only_when_nothing_else_shows_use
     let owner = TonAddress::from_base64_url(candidates[0].value()).unwrap();
     node.state.lock().used = vec![jetton_wallet_of(TokenId::EnaJetton, &owner)];
     let xaut = node.state.lock().jettons.remove(1);
-    assert_eq!(xaut.token, TokenId::XautJetton);
+    assert_eq!(xaut.token, TokenId::XautJetton.into());
 
     let used = adapter.script_probe().unwrap().used(&candidates[..1]).await.unwrap();
     assert_eq!(used, [candidates[0].clone()], "the ENA wallet past the failed lookup shows use");

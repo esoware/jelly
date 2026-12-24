@@ -3,8 +3,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jelly_core::{
     Address, Amount, ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore,
-    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SignedTx, TxId,
-    TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    CustomToken, Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SignedTx,
+    Token, TokenFacts, TokenReader, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -14,7 +14,7 @@ use crate::address::TonDestination;
 use crate::client::TonClient;
 use crate::config::CHAIN;
 use crate::error::TonError;
-use crate::jetton::JETTONS;
+use crate::jetton::LISTED;
 use crate::node::TonNode;
 use crate::payload::Payment;
 use crate::preview;
@@ -38,10 +38,11 @@ impl TonAdapter {
         node: Arc<dyn TonNode>,
         cursors: Arc<dyn CursorStore>,
         clock: Arc<dyn Clock>,
+        tokens: Vec<CustomToken>,
     ) -> Self {
         Self {
             client: TonClient::new(node),
-            states: States::new(cursors),
+            states: States::new(cursors, tokens),
             clock,
             watch: RwLock::new(Arc::from([])),
             gate: Mutex::new(()),
@@ -142,6 +143,19 @@ impl ChainAdapter for TonAdapter {
     fn script_probe(&self) -> Option<&dyn ScriptProbe> {
         Some(self)
     }
+
+    fn token_reader(&self) -> Option<&dyn TokenReader> {
+        Some(self)
+    }
+}
+
+/// Takes no gate, since it reads no sync state.
+#[async_trait]
+impl TokenReader for TonAdapter {
+    async fn token_facts(&self, contract: &str) -> Result<Option<TokenFacts>, ChainError> {
+        let master = TonDestination::parse(contract).map_err(ChainError::invalid_address)?.address;
+        Ok(self.client.token_facts(&master).await?)
+    }
 }
 
 #[async_trait]
@@ -170,11 +184,11 @@ impl ScriptProbe for TonAdapter {
             let owner = TonDestination::parse(address.value()).map_err(|_| invalid)?.address;
             let mut is_used = self.client.is_used(&owner).await?;
             let mut failed_lookup = None;
-            for jetton in JETTONS {
+            for token in LISTED.map(Token::Listed) {
                 if is_used {
                     break;
                 }
-                match self.client.jetton_wallet_address(jetton.token, &owner, None).await {
+                match self.client.jetton_wallet_address(token, &owner, None).await {
                     Ok(wallet) => is_used = self.client.is_used(&wallet).await?,
                     Err(error) => failed_lookup = Some(error),
                 }

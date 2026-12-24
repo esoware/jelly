@@ -7,18 +7,20 @@ use serde::{Serialize, Serializer};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Price(#[cfg_attr(feature = "ipc", specta(type = String))] u128);
 
-const SCALE: u128 = 100_000_000;
+const SCALE: u128 = 1_000_000_000_000;
 
 const _: () = assert!(
-    SCALE == 10u128.pow(8) && Price::DECIMALS == 8,
+    SCALE == 10u128.pow(12) && Price::DECIMALS == 12,
     "the scale is one currency unit at Price::DECIMALS"
 );
 
 impl Price {
+    /// Enough for a token worth a billionth of a dollar to keep three digits.
+    ///
     /// `PRICE_DECIMALS` in `apps/wallet/src/lib/fiat.ts` must match.
-    pub const DECIMALS: u8 = 8;
+    pub const DECIMALS: u8 = 12;
 
-    const CEILING: Self = Self(100_000_000_000_000_000);
+    const CEILING: Self = Self(1_000_000_000 * SCALE);
 
     /// Truncates past [`Price::DECIMALS`], so a shown price never exceeds the quote.
     pub(crate) fn quote(raw: &str) -> Result<Self, QuoteRejection> {
@@ -92,22 +94,22 @@ mod tests {
     }
 
     const QUOTES: [(&str, &str); 10] = [
-        ("118432.55", "11843255000000"),
-        ("4218.07", "421807000000"),
-        ("214", "21400000000"),
-        ("0.99987", "99987000"),
-        ("1", "100000000"),
-        ("0.00000001", "1"),
-        ("0.2456789999", "24567899"),
-        ("0.999999999", "99999999"),
-        ("  42.5  ", "4250000000"),
-        ("1000000000", "100000000000000000"),
+        ("118432.55", "118432550000000000"),
+        ("4218.07", "4218070000000000"),
+        ("214", "214000000000000"),
+        ("0.99987", "999870000000"),
+        ("1", "1000000000000"),
+        ("0.000000000001", "1"),
+        ("0.24567899999999", "245678999999"),
+        ("0.9999999999999", "999999999999"),
+        ("  42.5  ", "42500000000000"),
+        ("1000000000", "1000000000000000000000"),
     ];
 
     const REFUSALS: [(&str, QuoteRejection); 12] = [
         ("0", QuoteRejection::Zero),
         ("0.00", QuoteRejection::Zero),
-        ("0.000000001", QuoteRejection::Zero),
+        ("0.0000000000001", QuoteRejection::Zero),
         ("", QuoteRejection::NotADecimal),
         ("-1.5", QuoteRejection::NotADecimal),
         ("n/a", QuoteRejection::NotADecimal),
@@ -138,40 +140,40 @@ mod tests {
     #[test]
     fn the_ceiling_is_the_last_price_accepted() {
         assert_eq!(Price::quote("1000000000"), Ok(Price::CEILING));
-        assert_eq!(Price::quote("1000000000.00000001"), Err(QuoteRejection::OutOfRange));
+        assert_eq!(Price::quote("1000000000.000000000001"), Err(QuoteRejection::OutOfRange));
         assert_eq!(formatted(Price::CEILING), "1000000000");
     }
 
     #[test]
     fn an_exact_parse_refuses_what_a_quote_truncates() {
         assert_eq!(
-            Amount::parse("0.123456789", Price::DECIMALS),
-            Err(DecimalError::TooPrecise { max: 8, got: 9 })
+            Amount::parse("0.1234567890123", Price::DECIMALS),
+            Err(DecimalError::TooPrecise { max: 12, got: 13 })
         );
         assert_eq!(
-            Price::quote("0.123456789").map(|price| price.to_string()),
-            Ok("12345678".into())
+            Price::quote("0.1234567890123").map(|price| price.to_string()),
+            Ok("123456789012".into())
         );
     }
 
     #[test]
     fn the_wire_form_is_base_units_as_a_string() {
-        let price = Price(11_843_255_000_000);
+        let price = Price(118_432_550_000_000_000);
         let json = serde_json::to_string(&price).expect("a price serializes");
-        assert_eq!(json, "\"11843255000000\"");
+        assert_eq!(json, "\"118432550000000000\"");
         assert_eq!(json, format!("\"{price}\""));
     }
 
     #[test]
     fn a_conversion_is_truncated_and_refuses_zero_and_overflow() {
-        let btc = Price(8_485_680_000_000);
-        let yen_per_dollar = Price(15_740_700_000);
+        let btc = Price(84_856_800_000_000_000);
+        let yen_per_dollar = Price(157_407_000_000_000);
         assert_eq!(btc.convert(yen_per_dollar).map(formatted), Some("13357054.3176".into()));
 
-        let tron = Price(33_431_800);
-        let euro_per_dollar = Price(88_956_891);
-        // 0.334318 times 0.88956891 is 0.29739889885338.
-        assert_eq!(tron.convert(euro_per_dollar), Some(Price(29_739_889)));
+        let tron = Price(334_318_000_000);
+        let euro_per_dollar = Price(889_568_914_903);
+        // 0.334318 times 0.889568914903 is 0.297398900492541154.
+        assert_eq!(tron.convert(euro_per_dollar), Some(Price(297_398_900_492)));
 
         assert_eq!(Price(1).convert(euro_per_dollar), None);
         assert_eq!(Price(u128::MAX).convert(yen_per_dollar), None);
@@ -179,14 +181,20 @@ mod tests {
 
     #[test]
     fn an_inverse_is_truncated_and_refuses_zero() {
-        assert_eq!(Price::quote("1.12414").map(Price::inverse), Ok(Some(Price(88_956_891))));
-        assert_eq!(Price(100_000_000).inverse(), Some(Price(100_000_000)));
-        assert_eq!(Price::CEILING.inverse(), None);
+        assert_eq!(Price::quote("1.12414").map(Price::inverse), Ok(Some(Price(889_568_914_903))));
+        assert_eq!(Price(SCALE).inverse(), Some(Price(SCALE)));
+        assert_eq!(Price::CEILING.inverse(), Some(Price(1_000)));
+        assert_eq!(Price(u128::MAX).inverse(), None);
     }
 
     #[test]
-    fn a_quote_refuses_anything_but_digits_past_the_eighth_fraction_digit() {
-        for raw in ["1.2345678901e-05", "1.123456789e9", "1.000000001.5", "1.123456789 junk"] {
+    fn a_quote_refuses_anything_but_digits_past_the_last_fraction_digit_it_keeps() {
+        for raw in [
+            "1.23456789012345e-05",
+            "1.1234567890123e9",
+            "1.0000000000001.5",
+            "1.1234567890123 junk",
+        ] {
             assert_eq!(Price::quote(raw), Err(QuoteRejection::NotADecimal), "{raw}");
         }
     }

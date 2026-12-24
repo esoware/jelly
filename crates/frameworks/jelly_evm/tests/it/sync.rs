@@ -10,7 +10,8 @@ use jelly_core::{
     CursorStore as _, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome, WalletEvent,
     confirmations,
     test_util::{
-        FakeClock, FakeEventSink, MemoryCursorStore, RefusingCursorStore, TxRequestBuilder, records,
+        FakeClock, FakeEventSink, MemoryCursorStore, RefusingCursorStore, TxRequestBuilder,
+        balances, records,
     },
 };
 use jelly_evm::{Answered, EvmAdapter, EvmConfig, EvmError, EvmNode, EvmParams, Method, RpcCall};
@@ -35,9 +36,9 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
     // The sender-side filter goes first and gets the recorded window.
     harness.node.on(Method::GetLogs, Answer::ok(&logs("result")));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
-    let mut balances = sheet(5 * ETH);
-    balances[sheet_index(ETHEREUM, TokenId::UsdtErc20)] = Some(2_500_000);
-    harness.node.always(Method::Call, Answer::ok(&aggregate(&balances)));
+    let mut answered = sheet(5 * ETH);
+    answered[sheet_index(ETHEREUM, TokenId::UsdtErc20)] = Some(2_500_000);
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&answered)));
 
     let progress = harness.sync().await.unwrap();
     assert_eq!(progress.chain, ChainId::Ethereum);
@@ -45,18 +46,9 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
     assert_eq!(progress.synced_height, Some(TIP));
 
     let drained = harness.drain();
-    let balances: Vec<_> = drained
-        .iter()
-        .filter_map(|event| match event {
-            WalletEvent::BalanceChanged(update) => Some(update),
-            WalletEvent::TxDetected(_)
-            | WalletEvent::TxUpdated(_)
-            | WalletEvent::TxConfirmed(_)
-            | WalletEvent::SyncProgress(_) => None,
-        })
-        .collect();
+    let balances = balances(&drained);
     assert_eq!(balances.len(), SHEET_ENTRIES, "one coin and every token");
-    assert_eq!(balances[0].balance.base_units(), 5 * ETH);
+    assert_eq!(balances[0].2.base_units(), 5 * ETH);
 
     let records = records(&drained);
     assert_eq!(
@@ -66,7 +58,7 @@ async fn one_pass_reads_the_tip_the_history_and_the_balances_and_stores_a_cursor
     );
     let incoming = &records[0];
     assert_eq!(incoming.direction, TxDirection::Incoming);
-    assert_eq!(incoming.asset, AssetId::Token(TokenId::UsdtErc20));
+    assert_eq!(incoming.asset, AssetId::Token(TokenId::UsdtErc20.into()));
     assert_eq!(incoming.amount.base_units(), 2_500_000);
     assert_eq!(incoming.counterparty.as_deref(), Some(PEER));
     assert_eq!(incoming.height, Some(18_000_000));
@@ -874,7 +866,7 @@ async fn every_carried_token_is_in_the_log_filters_and_reports_its_balance() {
     let events = harness.drain();
     for (token, units) in added {
         assert!(events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(update)
-            if update.asset == AssetId::Token(token) && update.balance.base_units() == units)));
+            if update.asset == AssetId::Token(token.into()) && update.balance.base_units() == units)));
     }
     assert!(!events.iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.detection == TxDetection::BalanceDelta)));
 }
@@ -917,7 +909,7 @@ async fn each_carried_token_reports_its_balance_and_its_logged_transfers() {
         incoming["data"] = serde_json::json!(format!("0x{:064x}", amount.base_units()));
         harness.node.on(Method::GetLogs, Answer::ok(&serde_json::json!([incoming]).to_string()));
         harness.sync().await.unwrap();
-        let asset = AssetId::Token(token);
+        let asset = AssetId::Token(token.into());
         let events = harness.drain();
         assert!(events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(update)
             if update.asset == asset && update.balance == amount)));

@@ -93,7 +93,7 @@ async fn an_indexed_pass_records_native_and_token_history_and_asks_for_no_logs()
 
     let token = records
         .iter()
-        .find(|record| record.asset == AssetId::Token(TokenId::UsdtErc20))
+        .find(|record| record.asset == AssetId::Token(TokenId::UsdtErc20.into()))
         .expect("a token row");
     assert_eq!(token.amount.base_units(), 2_500_000);
 }
@@ -1002,7 +1002,7 @@ async fn a_token_transfer_someone_else_sent_is_recorded_without_their_fee() {
     let records = harness.records();
     let token = records
         .iter()
-        .find(|record| record.asset == AssetId::Token(TokenId::UsdtErc20))
+        .find(|record| record.asset == AssetId::Token(TokenId::UsdtErc20.into()))
         .expect("the token transfer is recorded");
     assert_eq!(
         token.fee, None,
@@ -1036,7 +1036,7 @@ async fn a_token_transfer_the_owner_sent_carries_its_fee_and_explains_the_coin_i
         records.iter().find(|record| record.asset == asset).expect("a record of the asset")
     };
     let fee_wei = 65_000 * 20_000_000_000;
-    let sent = of_asset(AssetId::Token(TokenId::UsdtErc20));
+    let sent = of_asset(AssetId::Token(TokenId::UsdtErc20.into()));
     assert_eq!(sent.direction, TxDirection::Outgoing);
     assert_eq!(sent.amount.base_units(), 1_000_000);
     assert_eq!(sent.counterparty.as_deref(), Some(PEER));
@@ -1115,7 +1115,7 @@ async fn an_op_stack_send_is_priced_by_its_receipt_rather_than_its_gas() {
     let of_asset = |asset: AssetId| {
         records.iter().find(|record| record.asset == asset).expect("a record of the asset")
     };
-    let token = of_asset(AssetId::Token(TokenId::UsdcBase));
+    let token = of_asset(AssetId::Token(TokenId::UsdcBase.into()));
     assert_eq!(token.fee.map(Amount::base_units), Some(fee_wei), "{records:?}");
     let native: Vec<_> =
         records.iter().filter(|record| record.asset == AssetId::Native(ChainId::Base)).collect();

@@ -1,5 +1,5 @@
 use jelly_chains::chains;
-use jelly_core::{AddressError, ChainId, KeyError, KeyKind, test_util::key_material};
+use jelly_core::{AddressError, ChainId, KeyError, KeyKind, TokenId, test_util::key_material};
 use jelly_keypair::test_util::BIP84_WIF;
 
 /// The all-abandon BIP-39 test phrase at `m/44'/60'/0'/0/0`.
@@ -36,6 +36,19 @@ fn every_entry_sits_at_its_own_chains_position() {
         assert_eq!(entry.spec().chain, chain);
         assert_eq!(chains().entry(chain).spec().chain, chain);
         assert_eq!(chains().spec(chain).chain, chain);
+    }
+}
+
+/// The app opens a contract in the explorer the way it opens an address, and finds the listed
+/// token behind a search result by its exact spelling.
+#[test]
+fn every_listed_contract_is_spelled_as_its_chain_spells_it_and_reads_as_an_address() {
+    for token in TokenId::ALL {
+        let (chain, contract) = (token.chain(), token.contract());
+        let spelled = chains().token_contract(chain, contract).expect("the contract is valid");
+        assert_eq!(spelled, contract, "{token:?}");
+        assert!(chains().spec(chain).explorer_address_url.is_some(), "{chain:?}");
+        chains().validate_address(chain, contract).expect("the explorer takes the contract");
     }
 }
 

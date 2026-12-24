@@ -8,9 +8,10 @@ import type {
     PriceHistory,
     PriceSnapshot,
     StartupStatus,
+    TokenRecord,
 } from "@/ipc/bindings.gen.ts"
 import { pow10 } from "@/lib/amount.ts"
-import { assetDecimals, assetKey } from "@/lib/chain.ts"
+import { assetDecimals, assetKey, assetSymbol, customRecord, customTokens } from "@/lib/chain.ts"
 import {
     PRICE_DECIMALS,
     fiatValue,
@@ -20,36 +21,8 @@ import {
 } from "@/lib/fiat.ts"
 import type { Prices, Quote } from "@/lib/fiat.ts"
 import { MS_PER_SECOND, SECONDS_PER_DAY, unixSecondsOf } from "@/lib/format.ts"
-
-interface Signal<T> {
-    get: () => T
-    set: (next: T) => void
-    subscribe: (listener: () => void) => () => void
-}
-
-function createSignal<T>(initial: T): Signal<T> {
-    let current = initial
-    const listeners = new Set<() => void>()
-
-    return {
-        get: () => current,
-        set: (next) => {
-            if (Object.is(next, current)) {
-                return
-            }
-            current = next
-            for (const listener of listeners) {
-                listener()
-            }
-        },
-        subscribe: (listener) => {
-            listeners.add(listener)
-            return () => {
-                listeners.delete(listener)
-            }
-        },
-    }
-}
+import { createSignal } from "@/lib/signal.ts"
+import type { Signal } from "@/lib/signal.ts"
 
 function useSignal<T>(signal: Signal<T>): T {
     return useSyncExternalStore(signal.subscribe, signal.get, signal.get)
@@ -94,6 +67,14 @@ export function recordStartupStatus(status: StartupStatus): void {
 
 export function useStartupStatus(): StartupStatus | null {
     return useSignal(startupState)
+}
+
+export function useCustomRecord(asset: AssetId): TokenRecord | null {
+    return useSyncExternalStore(customTokens.subscribe, () => customRecord(asset))
+}
+
+export function useAssetSymbol(asset: AssetId): string {
+    return useSyncExternalStore(customTokens.subscribe, () => assetSymbol(asset))
 }
 
 const NO_PRICES: Prices = { currency: "usd", quotes: {}, judgedAtUnixSecs: 0 }
