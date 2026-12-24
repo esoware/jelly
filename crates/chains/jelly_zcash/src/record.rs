@@ -15,7 +15,7 @@ use crate::payload::Payment;
 use crate::zat::add;
 
 /// Stored in the `zcash.transactions` scan cursor, so field names are a disk format.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
     txid: String,

@@ -535,6 +535,64 @@ async fn a_mined_payment_an_endpoint_leaves_out_stays_mined() {
 }
 
 #[tokio::test]
+async fn a_settled_payment_is_reported_once_a_session() {
+    let node = Node::new();
+    node.state.lock().height += 200;
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    let mut reported = Vec::new();
+    for _ in 0..3 {
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        reported.push(sink.records().len());
+        sink.drain();
+        node.state.lock().height += 1;
+    }
+    assert_eq!(reported, [1, 0, 0]);
+
+    let restarted = node.adapter().await;
+    restarted.sync(Deadline::NEVER, &sink).await.unwrap();
+    assert_eq!(sink.records().len(), 1, "a new session can't tell what became of the rows");
+}
+
+/// Taking a transaction back clears its height under every address that has it.
+#[tokio::test]
+async fn a_payment_taken_back_under_one_address_is_reported_again_under_the_other() {
+    let other = WatchedAddressBuilder::new(2, CHAIN, RECIPIENT).build();
+    for addresses in [[watched(), other.clone()], [other, watched()]] {
+        let node = Node::new();
+        let txid = node.funding.txid().to_string();
+        {
+            let mut state = node.state.lock();
+            state.height += 200;
+            state.address_history.insert(RECIPIENT.to_owned(), vec![txid.clone()]);
+        }
+        let adapter = node.adapter().await;
+        adapter.set_watch_set(&addresses).await.unwrap();
+        let sink = FakeEventSink::new();
+        for _ in 0..2 {
+            adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        }
+        sink.drain();
+        {
+            let mut state = node.state.lock();
+            state.hash = "cd".repeat(32);
+            state.history.clear();
+        }
+        for _ in 0..2 {
+            adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        }
+        let mut events = sink.drain().into_iter();
+        let dropped = WalletEvent::TxDropped(TxId::new(CHAIN, &txid));
+        assert!(events.any(|event| event == dropped));
+        assert!(
+            events.any(|event| matches!(event, WalletEvent::TxDetected(record)
+                if record.address_id == 2 && record.height == Some(u64::from(HEIGHT - 5)))),
+            "the other address still lists it"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_payment_a_reorg_undid_is_dropped_once_a_later_pass_reads_it_all() {
     let node = Node::new();
     let orphan = transaction(OutPoint::NULL, OWNER, 50_000);

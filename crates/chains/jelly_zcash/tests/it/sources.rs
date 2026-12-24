@@ -249,8 +249,9 @@ fn pooled_history(has_owner_paid_first: bool) -> (Arc<Node>, String) {
 
 type Rows = BTreeMap<(i64, String), TxRecord>;
 
-/// The rows the engine's store ends up with after a pass over `ids`.
-async fn synced(adapter: &ZcashAdapter, second: &str, ids: &[i64]) -> Rows {
+/// Leaves in `rows` what the engine's store ends up with after a pass over `ids`. It keeps the row
+/// of a record no pass repeats, and deletes an address's rows with it.
+async fn sync_into(rows: &mut Rows, adapter: &ZcashAdapter, second: &str, ids: &[i64]) {
     let addresses: Vec<_> =
         [watched(), WatchedAddressBuilder::new(SECOND_ID, CHAIN, second).build()]
             .into_iter()
@@ -262,10 +263,12 @@ async fn synced(adapter: &ZcashAdapter, second: &str, ids: &[i64]) -> Rows {
     assert!(progress.is_history_complete, "one pass reads it all");
     let records = events.records();
     assert!(records.iter().all(|record| record.is_whole), "a stored fee would stay");
-    records
-        .into_iter()
-        .map(|record| ((record.address_id, record.txid.value().to_owned()), record))
-        .collect()
+    rows.retain(|(address_id, _), _| ids.contains(address_id));
+    rows.extend(
+        records
+            .into_iter()
+            .map(|record| ((record.address_id, record.txid.value().to_owned()), record)),
+    );
 }
 
 #[tokio::test]
@@ -280,15 +283,18 @@ async fn adding_an_address_never_used_reads_no_settled_transaction_again() {
         state.address_history.insert(second.clone(), Vec::new());
     }
     let adapter = node.adapter().await;
-    let before = synced(&adapter, &second, &[1]).await;
+    let mut rows = Rows::new();
+    sync_into(&mut rows, &adapter, &second, &[1]).await;
+    let before = rows.clone();
     let first_reads = node.state.lock().single_reads;
     assert!(first_reads > 0 && !before.is_empty());
 
     for ids in [&[1, SECOND_ID][..], &[1, SECOND_ID]] {
-        assert_eq!(synced(&adapter, &second, ids).await, before);
+        sync_into(&mut rows, &adapter, &second, ids).await;
+        assert_eq!(rows, before);
         assert_eq!(node.state.lock().single_reads, first_reads);
     }
-    synced(&adapter, &second, &[1]).await;
+    sync_into(&mut rows, &adapter, &second, &[1]).await;
     assert!(node.state.lock().single_reads > first_reads, "a lost address may have paid a fee");
 }
 
@@ -302,12 +308,15 @@ async fn a_change_of_addresses_leaves_the_records_a_first_sync_would_make() {
     ] {
         for has_owner_paid_first in [true, false] {
             let (fresh, second) = pooled_history(has_owner_paid_first);
-            let expected = synced(&fresh.adapter().await, &second, after).await;
+            let mut expected = Rows::new();
+            sync_into(&mut expected, &fresh.adapter().await, &second, after).await;
 
             let (node, _) = pooled_history(has_owner_paid_first);
             let adapter = node.adapter().await;
-            synced(&adapter, &second, before).await;
-            let rows = synced(&adapter, &second, after).await;
+            let mut rows = Rows::new();
+            for ids in [before, after] {
+                sync_into(&mut rows, &adapter, &second, ids).await;
+            }
             assert_eq!(rows, expected, "{before:?} {after:?} {has_owner_paid_first}");
         }
     }
@@ -327,7 +336,8 @@ async fn bug_a_pooled_send_that_expires_unmined_is_reported_as_failed_under_ever
         state.history.insert(0, txid.clone());
         state.address_history.insert(second.clone(), vec![txid.clone()]);
     }
-    let pending = synced(&adapter, &second, &[1, SECOND_ID]).await;
+    let mut pending = Rows::new();
+    sync_into(&mut pending, &adapter, &second, &[1, SECOND_ID]).await;
     assert!(pending.contains_key(&(SECOND_ID, txid.clone())), "both addresses list the send");
     {
         let mut state = node.state.lock();

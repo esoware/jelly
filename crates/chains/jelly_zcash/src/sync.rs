@@ -40,6 +40,9 @@ pub(crate) struct Progress {
     read_to: BTreeMap<i64, u32>,
     /// Where the next pass starts, so an address that uses up a pass can't starve the others.
     next_address_id: Option<i64>,
+    /// Settled transactions already reported under each address. Taking one back clears its rows
+    /// under every address, so then it's reported again wherever it's still listed.
+    reported: BTreeSet<(i64, String)>,
 }
 
 struct Pass<'a> {
@@ -365,7 +368,7 @@ impl Pass<'_> {
     }
 
     async fn commit(
-        &self,
+        &mut self,
         entry: &Watched,
         previous: &Cursor,
         draft: Draft,
@@ -387,6 +390,7 @@ impl Pass<'_> {
         dropped.retain(|txid, _| !records.contains_key(txid));
         for (txid, record) in gone {
             events.emit(WalletEvent::TxDropped(TxId::new(CHAIN, &txid))).await;
+            self.forget_reported(&txid);
             if !record.has_expired(tip_height) {
                 let unknown = record.tx_record(entry.address_id, tip_height, TxOutcome::Unknown);
                 events.emit(WalletEvent::TxDetected(unknown)).await;
@@ -401,7 +405,13 @@ impl Pass<'_> {
             let failed = record.failed(entry.address_id, tip_height);
             events.emit(WalletEvent::TxDetected(failed)).await;
         }
-        for record in records.values() {
+        for (txid, record) in &records {
+            let is_repeated = record.is_settled(tip_height)
+                && !self.progress.reported.insert((entry.address_id, txid.clone()));
+            // The stored cursor holds only records whose rows were stored before it.
+            if is_repeated && previous.records.get(txid) == Some(record) {
+                continue;
+            }
             let mined = record.tx_record(entry.address_id, tip_height, TxOutcome::Success);
             events.emit(WalletEvent::TxDetected(mined)).await;
         }
@@ -429,6 +439,7 @@ impl Pass<'_> {
                 let record = Record::from_payment(&send.payment, &signed.txid);
                 let reported = if is_expired {
                     events.emit(WalletEvent::TxDropped(TxId::new(CHAIN, &signed.txid))).await;
+                    self.forget_reported(&signed.txid);
                     record.failed(entry.address_id, tip_height)
                 } else {
                     record.tx_record(entry.address_id, tip_height, TxOutcome::Unknown)
@@ -455,5 +466,9 @@ impl Pass<'_> {
             own: self.own.clone(),
         };
         states.advance(entry.address_id, &cursor).await
+    }
+
+    fn forget_reported(&mut self, txid: &str) {
+        self.progress.reported.retain(|(_, reported)| reported != txid);
     }
 }
