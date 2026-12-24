@@ -9,6 +9,7 @@ use jelly_engine::{
     EngineDeps, LockReason, LockState, PassphraseInput, TxQuery, WalletEngine, test_util,
 };
 use jelly_vault::test_util::MemoryKeyStore;
+use tokio::time::{pause, sleep};
 
 use crate::common::{PASSWORD, harness, record, secret};
 
@@ -188,4 +189,16 @@ async fn bug_a_night_of_suspend_counts_toward_the_auto_lock() {
         matches!(touched, Err(CoreError::Locked)),
         "eight idle hours are past a 15 minute auto-lock, so the wallet must be locked: {touched:?}"
     );
+}
+
+#[tokio::test]
+async fn an_open_wallet_locks_by_itself_soon_after_a_suspend() {
+    let harness = harness().await;
+    harness.seed_wallet("asleep").await;
+    harness.engine.set_auto_lock_minutes(15).await.unwrap();
+    harness.clock.suspend(Duration::from_hours(8));
+
+    pause();
+    sleep(Duration::from_mins(1)).await;
+    assert_eq!(harness.engine.lock_state_now(), IDLE);
 }

@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::{ChainEntry, ChainId, ChainTable, Clock, CoreError, KeyMaterial, wire_enum};
@@ -15,11 +14,15 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::sleep;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::error::blocking;
+use crate::error::{blocking, task_error};
 use crate::seed::SeedKeys;
 use crate::{WalletEngine, WalletRecord};
 
 const TARGET: &str = "jelly::engine::session";
+
+/// A sleep stands still along with a suspended machine, so the idle watcher reads the clocks
+/// again at least this often.
+const IDLE_RECHECK: Duration = Duration::from_secs(30);
 
 wire_enum! {
     #[cfg_attr(feature = "ipc", derive(specta::Type))]
@@ -52,6 +55,29 @@ impl LockState {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Moment {
+    elapsed_millis: u64,
+    unix_millis: Option<u64>,
+}
+
+impl Moment {
+    fn now(clock: &dyn Clock) -> Self {
+        Self { elapsed_millis: clock.elapsed_millis(), unix_millis: clock.now_millis().ok() }
+    }
+
+    /// The longer of the two readings. The monotonic clock stands still while macOS or Linux is
+    /// suspended, and the wall clock can be set back.
+    fn since(self, earlier: Self) -> Duration {
+        let elapsed = self.elapsed_millis.saturating_sub(earlier.elapsed_millis);
+        let on_the_wall = self
+            .unix_millis
+            .zip(earlier.unix_millis)
+            .map_or(0, |(now, then)| now.saturating_sub(then));
+        Duration::from_millis(elapsed.max(on_the_wall))
+    }
+}
+
 /// Nothing outside it holds the vault or keys, except adapters' account keys until lock,
 /// so dropping it drops every secret.
 pub(crate) struct Session {
@@ -62,7 +88,7 @@ pub(crate) struct Session {
     /// blocks inline reads on their runtime worker.
     vault: Arc<RwLock<UnlockedVault>>,
     keys: SeedKeys,
-    last_activity_millis: AtomicU64,
+    last_activity: RwLock<Moment>,
     pub(crate) tasks: TaskTracker,
     pub(crate) cancel: CancellationToken,
 }
@@ -86,7 +112,7 @@ impl Session {
             table,
             vault: Arc::new(RwLock::new(vault)),
             keys,
-            last_activity_millis: AtomicU64::new(clock.elapsed_millis()),
+            last_activity: RwLock::new(Moment::now(clock)),
             tasks: TaskTracker::new(),
             cancel: CancellationToken::new(),
         }
@@ -97,12 +123,23 @@ impl Session {
     }
 
     pub(crate) fn touch(&self, clock: &dyn Clock) {
-        self.last_activity_millis.store(clock.elapsed_millis(), Ordering::SeqCst);
+        *self.last_activity.write() = Moment::now(clock);
     }
 
     pub(crate) fn idle(&self, clock: &dyn Clock) -> Duration {
-        let last = self.last_activity_millis.load(Ordering::SeqCst);
-        Duration::from_millis(clock.elapsed_millis().saturating_sub(last))
+        Moment::now(clock).since(*self.last_activity.read())
+    }
+
+    /// Gives up as soon as the wallet locks, so a slow node can't hold up the lock or keep the
+    /// caller's hold on the keys past it. Not for a broadcast, which has to learn its outcome.
+    pub(crate) async fn until_locked<T, E>(
+        &self,
+        work: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, CoreError>
+    where
+        CoreError: From<E>,
+    {
+        Ok(self.cancel.run_until_cancelled(work).await.ok_or(CoreError::Locked)??)
     }
 
     pub(crate) fn entry(&self, chain: ChainId) -> &'static dyn ChainEntry {
@@ -153,13 +190,25 @@ impl Session {
     }
 
     /// Every write rewrites the whole encrypted file, so it runs on the blocking pool.
+    ///
+    /// Retirement waits for the writes under way and refuses any later one, because the next
+    /// session rewrites the file from the copy it opened and would erase what they add.
     pub(crate) async fn vault_write<T, F>(&self, access: F) -> Result<T, CoreError>
     where
         F: FnOnce(&mut UnlockedVault) -> Result<T, VaultError> + Send + 'static,
         T: Send + 'static,
     {
         let vault = Arc::clone(&self.vault);
-        blocking(move || access(&mut vault.write())).await
+        let tasks = self.tasks.clone();
+        self.tasks
+            .spawn_blocking(move || {
+                if tasks.is_closed() {
+                    return Err(CoreError::Locked);
+                }
+                Ok(access(&mut vault.write())?)
+            })
+            .await
+            .map_err(task_error)?
     }
 
     /// The access re-derives the key with Argon2id, so it runs on the blocking pool.
@@ -394,7 +443,7 @@ impl WalletEngine {
                 drop(engine);
                 let expiry = async {
                     match left {
-                        Some(left) => sleep(left).await,
+                        Some(left) => sleep(left.min(IDLE_RECHECK)).await,
                         None => pending().await,
                     }
                 };
