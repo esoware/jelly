@@ -22,6 +22,7 @@ use jelly_core::CoreError;
 use jelly_engine::WalletEngine;
 use serde::{Serialize, Serializer};
 use specta::Type;
+use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use zeroize::Zeroizing;
 
@@ -30,6 +31,10 @@ use crate::services::Services;
 use crate::state::AppState;
 
 const TARGET: &str = "jelly::app::command";
+
+/// Deriving a key from a password can allocate 256 MiB, and so can drawing an image. The blocking
+/// pool alone would let hundreds run at once.
+static LARGE_WORK: Semaphore = Semaphore::const_new(16);
 
 #[derive(Type)]
 #[specta(transparent, inline)]
@@ -63,6 +68,25 @@ where
 {
     let engine = state.engine().await?;
     tokio::spawn(work(engine)).await?.map_err(IpcError::from)
+}
+
+/// For work that derives a key from a password.
+async fn with_password<T, Fut>(
+    state: &AppState,
+    work: impl FnOnce(WalletEngine) -> Fut,
+) -> Result<T, IpcError>
+where
+    Fut: Future<Output = Result<T, CoreError>> + Send + 'static,
+    T: Send + 'static,
+{
+    with_engine(state, |engine| {
+        let work = work(engine);
+        async move {
+            let _slot = LARGE_WORK.acquire().await.expect("the semaphore is never closed");
+            work.await
+        }
+    })
+    .await
 }
 
 async fn with_services<T, Fut>(

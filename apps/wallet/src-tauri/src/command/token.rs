@@ -8,7 +8,7 @@ use specta::Type;
 use tauri::State;
 use tokio::task::spawn_blocking;
 
-use crate::command::{with_engine, with_services};
+use crate::command::{LARGE_WORK, with_engine, with_services};
 use crate::error::IpcError;
 use crate::services::Services;
 use crate::state::AppState;
@@ -188,7 +188,9 @@ async fn drawn_again(logo: Option<String>) -> Result<Option<TokenLogo>, IpcError
 }
 
 async fn draw(image: String) -> Result<TokenLogo, IpcError> {
+    let slot = LARGE_WORK.acquire().await.expect("the semaphore is never closed");
     let drawn = spawn_blocking(move || {
+        let _slot = slot;
         let encoded = image.rsplit_once(',').map_or(image.as_str(), |(_, encoded)| encoded);
         let bytes = BASE64.decode(encoded).map_err(|_| LogoError::Unreadable)?;
         jelly_tokens::draw(&bytes)

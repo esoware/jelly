@@ -13,8 +13,9 @@ use crate::{event, log, surface, window};
 
 const TARGET: &str = "jelly::app";
 
-/// Bounds concurrent password derivations, each of which can allocate 256 MiB.
-const BLOCKING_THREADS: usize = 16;
+/// Every database read needs one of these threads, and so does every host lookup, which keeps its
+/// thread until the system gives up. With DNS down, the chains and the price feed hold dozens.
+const BLOCKING_THREADS: usize = 512;
 
 /// Under the local, non-roaming app data directory, since the database and its WAL must
 /// stay off a roaming profile.
