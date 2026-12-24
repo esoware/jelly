@@ -48,6 +48,11 @@ impl FeeEstimateAnswer {
                 [scale(unimportant)?, scale(normal)?, scale(elevated)?]
             }
         };
+        // Monero's own mask is 10^4. Rounding up to one this large adds no more than the
+        // ceiling charges for one unit of weight.
+        if self.quantization_mask > MAX_PICONERO_PER_WEIGHT {
+            return Err(MoneroError::answer(endpoint, "the node rounds fees up too far"));
+        }
         let ladder = FeeLadder::new(per_weight, self.quantization_mask)
             .ok_or_else(|| MoneroError::answer(endpoint, "the node quoted a zero fee"))?;
         for rate in ladder.rates() {
@@ -68,6 +73,42 @@ pub(crate) struct InfoAnswer {
     pub(crate) status: String,
     pub(crate) height: u64,
     pub(crate) block_weight_limit: u64,
+}
+
+/// Read apart from [`InfoAnswer`], so a tip needs none of the fields a fee does.
+#[derive(Debug, Deserialize)]
+pub(crate) struct TipAnswer {
+    pub(crate) status: String,
+    pub(crate) height: u64,
+    pub(crate) synchronized: bool,
+}
+
+/// monerod leaves out an array that would be empty.
+#[derive(Debug, Deserialize)]
+pub(crate) struct TransactionsAnswer {
+    status: String,
+    #[serde(default)]
+    txs: Vec<HeldTransaction>,
+    #[serde(default)]
+    missed_tx: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HeldTransaction {
+    tx_hash: String,
+}
+
+impl TransactionsAnswer {
+    /// `None` when the answer doesn't say.
+    pub(crate) fn holds(&self, txid: &str) -> Option<bool> {
+        if self.status != "OK" {
+            return None;
+        }
+        if self.txs.iter().any(|held| held.tx_hash == txid) {
+            return Some(true);
+        }
+        self.missed_tx.iter().any(|missed| missed == txid).then_some(false)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,6 +173,11 @@ impl SendRawAnswer {
             BroadcastRefusal::NotRelayed => self.not_relayed,
             BroadcastRefusal::Unclassified => false,
         }
+    }
+
+    /// monerod answers this from `CHECK_CORE_READY`, before it reads the transaction.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.status == "BUSY"
     }
 
     fn refusal(&self) -> Option<BroadcastRefusal> {

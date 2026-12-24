@@ -3,9 +3,13 @@ use jelly_net::{
     Endpoint, HttpClient, HttpRequest, IDENTITY_TIMEOUT, Identity, JsonRpcRequest, NetError,
     json_rpc_decode,
 };
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 const MAINNET: &str = "mainnet";
+
+/// Forks of Monero call their own network `mainnet` too.
+const GENESIS_BLOCK_ID: &str = "418015bb9ae982a1975da7d79277c2705727a56894ba0fb246adaabb1f4632e3";
 
 #[derive(Debug, Deserialize)]
 struct Info {
@@ -18,13 +22,31 @@ pub(crate) async fn identify(
     client: &HttpClient,
     endpoint: &Endpoint,
 ) -> Result<Identity, NetError> {
-    let request = JsonRpcRequest::new(1, "get_info", &[(); 0])?;
+    let info: Info = ask(client, endpoint, "get_info", &[(); 0]).await?;
+    let verdict = verdict(endpoint.label(), &info)?;
+    if matches!(verdict, Identity::Mismatch { .. }) {
+        return Ok(verdict);
+    }
+    let genesis: String = ask(client, endpoint, "on_get_block_hash", &[0]).await?;
+    if genesis == GENESIS_BLOCK_ID {
+        Ok(verdict)
+    } else {
+        Ok(Identity::Mismatch { expected: GENESIS_BLOCK_ID.to_owned(), found: genesis })
+    }
+}
+
+async fn ask<T: DeserializeOwned>(
+    client: &HttpClient,
+    endpoint: &Endpoint,
+    method: &str,
+    params: &(impl Serialize + Sync),
+) -> Result<T, NetError> {
+    let request = JsonRpcRequest::new(1, method, params)?;
     let body = client
         .send(endpoint, "/json_rpc", HttpRequest::post_json(request.as_str(), IDENTITY_TIMEOUT))
         .await?
         .into_body()?;
-    let info: Info = json_rpc_decode(endpoint.label(), &body)?;
-    verdict(endpoint.label(), &info)
+    json_rpc_decode(endpoint.label(), &body)
 }
 
 /// monerod has reported `nettype` since 2018, so a daemon that omits it proves nothing.

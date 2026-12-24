@@ -3,10 +3,11 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jelly_net::{NetError, Outcome, Pool};
+use jelly_net::{Endpoint, NetError, Outcome, Pool, Standing};
 use monero_interface::ScannableBlock;
 use monero_wallet::ed25519::Point;
 use monero_wallet::transaction::Transaction;
+use parking_lot::Mutex;
 
 use crate::broadcast::BroadcastReply;
 use crate::daemon::DaemonEndpoint;
@@ -15,10 +16,19 @@ use crate::error::MoneroError;
 use crate::fee::FeeLadder;
 use crate::params::{CHAIN, check_chain};
 
+const TARGET: &str = "jelly::monero::node";
+
+/// An endpoint by its canonical URL.
+#[derive(Debug, Clone, Copy)]
+pub enum BlockSource<'a> {
+    Only(&'a str),
+    AnyBut(&'a str),
+}
+
 /// The library's `Provides*` traits return `impl Trait` and can't be trait objects.
 ///
 /// A ring, the transaction built on it, and every question about that transaction go
-/// to the endpoint that served the ring, and to another only when it can't be reached.
+/// to the endpoint that served the ring, and to another only when it gives no answer.
 #[async_trait]
 pub trait MoneroNode: Send + Sync + fmt::Debug {
     async fn tip_height(&self) -> Result<u64, MoneroError>;
@@ -26,6 +36,14 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
     /// Each block builds on the one before and carries the transactions its header
     /// names.
     async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError>;
+
+    /// A second opinion on where a block's outputs are on the blockchain. Nothing in a
+    /// block proves the position a node gives.
+    async fn blocks_from(
+        &self,
+        source: BlockSource<'_>,
+        range: RangeInclusive<u64>,
+    ) -> Result<Vec<ScannableBlock>, MoneroError>;
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError>;
 
@@ -73,14 +91,26 @@ impl PooledNode {
 
 #[async_trait]
 impl MoneroNode for PooledNode {
+    /// A node still catching up answers only when no other does, as when the user runs
+    /// just one.
     async fn tip_height(&self) -> Result<u64, MoneroError> {
-        let index = self
+        let catching_up: Mutex<Option<u64>> = Mutex::new(None);
+        let answered = self
             .pool
             .call("monero.tip_height", classify, async |node: Arc<DaemonEndpoint>| {
-                node.latest_block_number().await
+                let tip = node.tip().await?;
+                if tip.is_synchronized {
+                    return Ok(tip.height);
+                }
+                let mut highest = catching_up.lock();
+                *highest = (*highest).max(Some(tip.height));
+                Err(MoneroError::answer(node.label(), "the node is still syncing").into())
             })
-            .await?;
-        Ok(index as u64)
+            .await;
+        match answered {
+            Ok(height) => Ok(height),
+            Err(error) => catching_up.into_inner().ok_or_else(|| error.into()),
+        }
     }
 
     async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError> {
@@ -92,6 +122,26 @@ impl MoneroNode for PooledNode {
                 node.scannable_blocks(from..=to).await
             })
             .await?)
+    }
+
+    async fn blocks_from(
+        &self,
+        source: BlockSource<'_>,
+        range: RangeInclusive<u64>,
+    ) -> Result<Vec<ScannableBlock>, MoneroError> {
+        const OPERATION: &str = "monero.blocks_from";
+        let from = height_index(*range.start())?;
+        let to = height_index(*range.end())?;
+        let read = async |node: Arc<DaemonEndpoint>| node.scannable_blocks(from..=to).await;
+        Ok(match source {
+            BlockSource::Only(url) => self.pool.call_at(url, OPERATION, classify, read).await?,
+            BlockSource::AnyBut(url) => {
+                let standing = |endpoint: &Endpoint| {
+                    if endpoint.url() == url { Standing::Excluded } else { Standing::Preferred }
+                };
+                self.pool.call_ranked(OPERATION, classify, standing, read).await?
+            }
+        })
     }
 
     async fn fee_ladder(&self) -> Result<FeeLadder, MoneroError> {
@@ -151,14 +201,30 @@ impl MoneroNode for PooledNode {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct Delivery {
+    pub reply: BroadcastReply,
+    /// The ring node may hold the transaction too, so a refusal from another node says
+    /// nothing about it.
+    pub may_be_held_elsewhere: bool,
+}
+
 pub(crate) async fn broadcast_through_ring(
     node: &dyn MoneroNode,
     endpoint: &str,
     transaction: &Transaction,
-) -> Result<BroadcastReply, MoneroError> {
+) -> Result<Delivery, MoneroError> {
     match node.broadcast(Some(endpoint), transaction).await {
-        Err(error) if error.is_unreachable() => node.broadcast(None, transaction).await,
-        answered => answered,
+        Ok(reply) => Ok(Delivery { reply, may_be_held_elsewhere: false }),
+        Err(error) => {
+            tracing::debug!(
+                target: TARGET,
+                %error,
+                "the ring node did not answer a broadcast, so another node is offered it"
+            );
+            let reply = node.broadcast(None, transaction).await?;
+            Ok(Delivery { reply, may_be_held_elsewhere: !error.is_unsent() })
+        }
     }
 }
 
@@ -212,7 +278,7 @@ mod tests {
         ChainId, Clock, Transport,
         test_util::{FakeClock, endpoint},
     };
-    use jelly_net::{Connect, Endpoint, Identity, NetRuntime};
+    use jelly_net::{Connect, Identity, NetRuntime};
 
     use super::*;
     use crate::broadcast::BroadcastRefusal;

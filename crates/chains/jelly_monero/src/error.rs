@@ -209,8 +209,17 @@ impl MoneroError {
         }
     }
 
-    pub(crate) fn is_unreachable(&self) -> bool {
-        matches!(self, Self::Net(inner) if inner.is_unreachable())
+    /// No node can have read the request.
+    pub(crate) const fn is_unsent(&self) -> bool {
+        matches!(
+            self,
+            Self::Net(
+                NetError::AllFailed { has_sent: false, .. }
+                    | NetError::NoneReady { .. }
+                    | NetError::NoEndpoints { .. }
+                    | NetError::WrongNetwork { .. }
+            )
+        )
     }
 
     const fn kind(&self) -> FailureKind {

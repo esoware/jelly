@@ -471,6 +471,19 @@ async fn a_send_no_node_holds_is_resent_until_its_budget_runs_out() {
 }
 
 #[tokio::test]
+async fn a_send_no_node_admits_to_holding_is_resent_once_a_block() {
+    let harness = Harness::new().await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    for (tip, expected) in [(harness.tip, 2), (harness.tip, 2), (harness.tip + 1, 3)] {
+        harness.node.serve(base_chain(harness.height).run(harness.tip + 1, 1, 1).finish());
+        harness.node.set_tip(tip);
+        harness.node.forget(&bytes32(signed.txid.value()));
+        harness.sync().await;
+        assert_eq!(harness.node.published().len(), expected, "at block {tip}");
+    }
+}
+
+#[tokio::test]
 async fn a_send_its_ring_node_still_holds_is_never_resent() {
     let harness = Harness::with(MoneroConfig { abandon_after_blocks: 5, ..config() }).await;
     harness.send(Some(1_000)).await;

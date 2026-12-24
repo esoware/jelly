@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::common::{
-    ENDPOINT, FakeNode, Harness, config, fixture_adapter, stored_scan, stored_sends,
+    ENDPOINT, FakeNode, Harness, base_chain, config, fixture_adapter, stored_scan, stored_sends,
 };
 
 #[tokio::test]
@@ -221,6 +221,50 @@ async fn retrying_after_reservation_persistence_fails_never_sends_untracked_byte
             }
         }
     }
+}
+
+#[tokio::test]
+async fn a_refused_send_whose_release_cannot_be_stored_stays_unresolved() {
+    let mut harness = Harness::new().await;
+    let cursors = Arc::new(FailOnceReservationStore {
+        stored: Arc::clone(&harness.cursors),
+        node: Arc::clone(&harness.node),
+        should_fail_reserve: AtomicBool::new(false),
+        reserved_before_broadcast: Mutex::new(None),
+    });
+    harness.adapter = fixture_adapter(
+        Arc::<FakeNode>::clone(&harness.node),
+        Arc::<FailOnceReservationStore>::clone(&cursors),
+        Arc::<FakeClock>::clone(&harness.clock),
+        config(),
+    )
+    .await;
+    harness.node.refuse_with(Some(refusal("fee too low")));
+    harness.node.hook_broadcasts(move |_| {
+        cursors.should_fail_reserve.store(true, Ordering::SeqCst);
+        Box::pin(async {})
+    });
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    let error = harness.adapter.broadcast(&signed).await.expect_err("the node refused it");
+    assert_eq!(
+        (error.code(), in_flight(&harness.adapter)),
+        (ErrorCode::Unresolved, 1),
+        "the stored reservation would have the next session send it again: {error}"
+    );
+}
+
+#[tokio::test]
+async fn a_send_that_already_landed_is_never_answered_as_if_it_had_not_gone_out() {
+    let harness = Harness::new().await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    let landed = harness.tip + 1;
+    harness.node.serve(base_chain(harness.height).landed(landed, 1, &signed).finish());
+    harness.node.set_tip(landed);
+    harness.sync().await;
+    assert_eq!(in_flight(&harness.adapter), 0, "the scan settled it");
+    let error = harness.adapter.broadcast(&signed).await.expect_err("it is no longer in flight");
+    assert_eq!(error.code(), ErrorCode::Unresolved, "{error}");
 }
 
 #[tokio::test]
