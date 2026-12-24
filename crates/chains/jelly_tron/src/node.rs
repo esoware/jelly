@@ -57,7 +57,7 @@ const fn classify_indexer(error: &NetError) -> Outcome {
     if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { classify(error) }
 }
 
-/// A call answers `{}` to [`Wanted::Transaction`] only when an endpoint that keeps every block
+/// A call answers `{}` to `Wanted::Transaction` only when an endpoint that keeps every block
 /// has no such transaction.
 ///
 /// A broadcast stops at the first endpoint that may have taken the transaction. It tries
