@@ -10,6 +10,8 @@ use crate::config::MAX_DROPS;
 use crate::error::XrpError;
 use crate::method::Method;
 use crate::node::{XrpNode, covers_range};
+use crate::payload::Payment;
+use crate::record::{ledger_index, transaction_hash};
 
 const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
 const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
@@ -173,6 +175,10 @@ impl XrpClient {
         }
     }
 
+    pub(crate) fn mark_reached(&self, seq: u32) {
+        self.newest_ledger.fetch_max(seq, Ordering::Relaxed);
+    }
+
     pub(crate) async fn ledger(&self) -> Result<Ledger, XrpError> {
         let result = self.node.call(Method::ServerState, json!({})).await?;
         let ledger: Ledger =
@@ -305,6 +311,32 @@ impl XrpClient {
         };
         let marker = result.get_mut("marker").map(Value::take).filter(|value| !value.is_null());
         Ok(HistoryPage { rows, marker })
+    }
+
+    /// The payment's row, or `None` once a server that holds every ledger it could be in has listed
+    /// them without it.
+    pub(crate) async fn applied_row(
+        &self,
+        payment: &Payment,
+        hash: &str,
+    ) -> Result<Option<Value>, XrpError> {
+        let mut first_ledger = payment.first_ledger;
+        loop {
+            let page = self.history(&payment.from, first_ledger, payment.last_ledger, None).await?;
+            let reached_ledger = page.rows.last().map(ledger_index).transpose()?;
+            for row in page.rows {
+                if transaction_hash(&row)?.eq_ignore_ascii_case(hash) {
+                    return Ok(Some(row));
+                }
+            }
+            if page.marker.is_none() {
+                return Ok(None);
+            }
+            // Resuming from a marker can skip a row, as `Cursor::mark_read` explains.
+            first_ledger = reached_ledger
+                .filter(|reached| (first_ledger + 1..=payment.last_ledger).contains(reached))
+                .ok_or(XrpError::Protocol)?;
+        }
     }
 
     /// rippled's `searched_all` covers only `first_ledger..=last_ledger`.
