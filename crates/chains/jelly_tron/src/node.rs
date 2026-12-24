@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_core::{EndpointLabel, FailureKind, SecretText};
+use jelly_core::{EndpointLabel, SecretText};
 use jelly_net::{
     BestAnswer, Endpoint, EndpointOrigin, HttpEndpoint, HttpRequest, NetError, Outcome, Pool,
     Standing,
@@ -281,9 +281,7 @@ impl TronNode for PooledNode {
                         }
                         other => other,
                     };
-                    let is_unsent = exchanged.as_ref().is_err_and(|error| {
-                        matches!(error.kind(), FailureKind::Connect | FailureKind::Tls)
-                    });
+                    let is_unsent = exchanged.as_ref().is_err_and(NetError::is_unsent);
                     has_offered.fetch_or(!is_unsent, Ordering::Relaxed);
                     let answer = exchanged?;
                     if answer.is_busy() || broadcast::is_turned_away(&answer) {
@@ -300,7 +298,10 @@ impl TronNode for PooledNode {
 #[cfg(test)]
 mod tests {
     use jelly_core::{ChainId, Clock, Transport, test_util::FakeClock};
-    use jelly_net::{Connect, Identity, NetRuntime};
+    use jelly_net::{
+        Connect, Identity, NetRuntime,
+        test_util::{LoopbackHttp, http_pool},
+    };
 
     use super::*;
     use crate::fixtures::answered;
@@ -340,6 +341,28 @@ mod tests {
 
         let empty = PooledNode::new(pool(ChainId::Tron, &[]), None);
         assert!(matches!(empty, Err(TronError::Net(NetError::NoEndpoints { .. }))));
+    }
+
+    /// An endpoint that may have taken the bytes makes a later refusal prove nothing.
+    #[tokio::test]
+    async fn only_an_endpoint_that_read_a_broadcast_counts_as_offered_it() {
+        let turned_away = r#"{"result":false,"code":"NOT_ENOUGH_EFFECTIVE_CONNECTION"}"#;
+        for (status, body, is_reoffer) in
+            [("429 Too Many Requests", "{}", false), ("200 OK", turned_away, true)]
+        {
+            let first = LoopbackHttp::start(move |_| (status, body.to_owned())).await.unwrap();
+            let second =
+                LoopbackHttp::start(|_| ("200 OK", r#"{"result":true}"#.to_owned())).await.unwrap();
+            let clock = Arc::new(FakeClock::default());
+            let urls = [first.url(), second.url()];
+            let pool = http_pool(CHAIN, Transport::TronHttp, clock, &urls);
+            let node = PooledNode::new(pool, None).unwrap();
+            let [preferred, fallback] =
+                [Request::broadcast_hex(b"signed"), Request::broadcast_json("{}".to_owned())];
+            let answer = node.broadcast(&preferred, &fallback).await.unwrap();
+            assert_eq!(answer.is_reoffer(), is_reoffer, "{status}");
+            assert_eq!(first.requests().len(), 1, "{status}");
+        }
     }
 
     #[test]
