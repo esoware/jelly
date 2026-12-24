@@ -2,8 +2,9 @@ use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitcoin::Transaction;
+use bitcoin::hashes::Hash as _;
 use bitcoin::transaction::Version;
+use bitcoin::{ScriptBuf, Transaction, WScriptHash};
 use jelly_core::{
     ChainAdapter as _, ChainError, FeeQuote, FeeRate, FeeSelection, ScriptKind, SignedTx, TxId,
     TxOutcome, TxWarningKind, UnsignedTx,
@@ -877,5 +878,30 @@ async fn bug_the_change_of_an_original_already_replaced_never_funds_the_next_sen
         !is_orphan,
         "the network took the replacement, so {replaced} and its change are gone, but the next \
          payment spends that change"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_send_with_an_input_jelly_cannot_spend_is_refused_without_blaming_the_servers() {
+    let sent = sent(&BITCOIN).await;
+    let p2wsh = ScriptBuf::new_p2wsh(&WScriptHash::hash(&[0x51]));
+    let funding = tx_paying(&[(p2wsh, 50_000)]);
+    let shared = tx_spending_each(
+        &[&sent.wallet.payment, &funding]
+            .map(|tx| bitcoin::OutPoint { txid: tx.compute_txid(), vout: 0 }),
+        &[
+            (sent.wallet.theirs.script_pubkey(), PAYMENT_SAT),
+            (sent.wallet.ours.script_pubkey(), 449_000),
+        ],
+    );
+    sent.ledger().known(&funding).known(&shared).serve(&sent.harness);
+
+    let bump = sent.harness.adapter.fee_bump().expect("the adapter can replace a transaction");
+    let txid = TxId::new(BITCOIN.chain, shared.compute_txid().to_string());
+    let outcome = bump.build_bump(&txid, &at(HIGHER)).await;
+    assert!(
+        matches!(outcome, Err(ChainError::InvalidInput { .. })),
+        "every server answers with the same P2WSH input, so none of them is at fault, but the \
+         bump was given up as a failure of theirs: {outcome:?}"
     );
 }
