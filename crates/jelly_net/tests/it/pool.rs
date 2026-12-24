@@ -6,8 +6,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{ChainId, Clock, EndpointLabel, FailureKind, Transport, test_util::FakeClock};
 use jelly_net::{
-    Connect, Endpoint, EndpointOrigin, HealthClass, Identity, NetError, NetRuntime, Outcome,
-    PacerPolicy, Pool, Standing, TimeoutPolicy, json_rpc_outcome,
+    Connect, Endpoint, EndpointOrigin, HealthClass, HttpClient, HttpConnector, HttpEndpoint,
+    HttpRequest, Identity, NetError, NetRuntime, NoIdentity, Outcome, PacerPolicy, Pool, Standing,
+    TimeoutPolicy, json_rpc_outcome, test_util::LoopbackHttp,
 };
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
@@ -819,4 +820,80 @@ async fn a_call_at_a_removed_or_disqualified_endpoint_is_unreachable() {
         .expect_err("a serves another network");
     assert!(matches!(error, NetError::WrongNetwork { .. }), "{error}");
     assert!(error.is_unreachable());
+}
+
+fn pinned_a_beside_b(harness: &Harness) -> Pool<FakeConnection> {
+    let pinned = endpoint(ENDPOINT_A).expect("a canonical url").with_origin(EndpointOrigin::Pinned);
+    harness.pool_over(vec![pinned, endpoint(ENDPOINT_B).expect("a canonical url")])
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_pin_that_failed_once_goes_first_again_after_a_day() {
+    let harness = harness(&[]);
+    let pool = pinned_a_beside_b(&harness);
+    harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
+    let answered = pool.call("head", rotate, echo).await.expect("b answers while the pin is down");
+    assert_eq!(answered, ENDPOINT_B);
+
+    harness.connector.refused_urls.lock().clear();
+    harness.connector.clock.advance(Duration::from_hours(24));
+
+    assert_eq!(
+        pool.call("head", rotate, echo).await.expect("both endpoints are up"),
+        ENDPOINT_A,
+        "one failure a day ago should not keep a pinned endpoint behind a default one"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_healthy_pin_out_of_tokens_is_waited_for_and_not_passed_over() {
+    let harness = harness_with(&[], ONE_AT_A_TIME);
+    let pool = pinned_a_beside_b(&harness);
+    assert_eq!(pool.call("head", rotate, echo).await.expect("the pin answers"), ENDPOINT_A);
+
+    let (answered, ()) = tokio::join!(
+        pool.call("head", rotate, echo),
+        advance_while_asleep(&harness, Duration::from_millis(200)),
+    );
+
+    assert_eq!(
+        answered.expect("both endpoints are up"),
+        ENDPOINT_A,
+        "the pin has not failed and is ready in 200 milliseconds, so no other endpoint should \
+         learn of the request"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_broadcast_answered_with_503_is_not_repeated_elsewhere() {
+    let first = LoopbackHttp::start(|_| ("503 Service Unavailable", String::new()))
+        .await
+        .expect("a loopback server");
+    let second =
+        LoopbackHttp::start(|_| ("200 OK", String::new())).await.expect("a loopback server");
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
+    let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
+    let http = HttpClient::new(None).expect("the client builds");
+    let pool = runtime.pool(
+        ChainId::Ethereum,
+        Transport::HttpJsonrpc,
+        Arc::new(HttpConnector::new(http, Arc::new(NoIdentity))),
+        [&first, &second].map(|server| endpoint(server.url()).expect("a loopback url")).to_vec(),
+    );
+
+    let sent = pool
+        .broadcast_once("broadcast", rotate, async |node: Arc<HttpEndpoint>| {
+            let request = HttpRequest::post_json("{}", Duration::from_secs(5));
+            node.send("", request).await?.into_body()
+        })
+        .await;
+
+    // Envoy also answers 503 when the node behind it took the request and then dropped the
+    // connection, its UC response flag.
+    assert_eq!(
+        (first.requests().len(), second.requests().len()),
+        (1, 0),
+        "a 503 does not prove the transaction went unread, so only the first endpoint should \
+         get it: {sent:?}"
+    );
 }

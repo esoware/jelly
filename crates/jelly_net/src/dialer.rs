@@ -78,6 +78,12 @@ impl Dialer {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use jelly_core::Transport;
+    use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
+    use tokio::time::timeout;
+
     use super::*;
 
     #[test]
@@ -97,5 +103,41 @@ mod tests {
             assert!(!rendered.contains("private-password"), "{rendered}");
             assert!(!rendered.contains("proxy.example"), "{rendered}");
         }
+    }
+
+    #[tokio::test]
+    async fn bug_an_address_that_never_answers_leaves_time_for_the_hosts_next_one() {
+        let addresses: Vec<SocketAddr> =
+            lookup_host(("localhost", 0)).await.expect("localhost resolves").collect();
+        // A machine with only one loopback address has no next one.
+        let [mut silent, next] = addresses[..] else { return };
+        let listener = TcpListener::bind(next).await.expect("a loopback port");
+        let port = listener.local_addr().expect("an address").port();
+        silent.set_port(port);
+        let socket = if silent.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() };
+        let socket = socket.expect("a socket");
+        socket.bind(silent).expect("the port is free on the other address");
+        let _full = socket.listen(1).expect("a listener that never accepts");
+        let mut waiting = Vec::new();
+        while let Ok(Ok(stream)) =
+            timeout(Duration::from_millis(100), TcpStream::connect(silent)).await
+        {
+            waiting.push(stream);
+        }
+
+        let dialer = Dialer::ca_validated(None, Duration::from_secs(1)).expect("a dialer");
+        let url = format!("ws://localhost:{port}");
+        let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, &url)
+            .expect("a loopback websocket endpoint");
+        let connected = dialer.connect(&endpoint).await.map(drop);
+        drop(waiting);
+
+        // RFC 8305, section 5, recommends trying the next address after 250 milliseconds.
+        assert!(
+            connected.is_ok(),
+            "{} never answers, so {} should be tried in time: {connected:?}",
+            silent.ip(),
+            next.ip()
+        );
     }
 }
