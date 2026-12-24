@@ -20,6 +20,12 @@ use crate::common::{TempVault, blob, ids_of_kind};
 const WALLET_ID: &str = "jelly-golden-wallet";
 const PASSWORD: &str = "correct horse battery staple";
 
+/// Sealed `v3-decomposed.vault` before passwords were normalized.
+///
+/// The fixture stands for every vault whose password is not in composed form, and once
+/// passwords are normalized it cannot be recorded again.
+const DECOMPOSED_PASSWORD: &str = "cafe\u{301}";
+
 /// Ids are random at write time, so entries are looked up by kind.
 const CONTENTS: [(BlobKind, BlobContent, u8, usize); 5] = [
     (BlobKind::SeedEntropy, BlobContent::SeedEntropy, 0x11, 32),
@@ -40,14 +46,14 @@ fn read_golden(name: &str) -> Vec<u8> {
     })
 }
 
-fn master_key() -> [u8; 32] {
-    let text = String::from_utf8(read_golden("v3.master-key")).expect("the key file is text");
+fn master_key(name: &str) -> [u8; 32] {
+    let text = String::from_utf8(read_golden(name)).expect("the key file is text");
     let bytes = hex::decode(text.trim()).expect("the key file is hex");
     <[u8; 32]>::try_from(bytes.as_slice()).expect("the key file holds 32 bytes")
 }
 
 fn staged(wallet_id: &str) -> TempVault {
-    let fixture = TempVault::with_master_key(wallet_id, master_key());
+    let fixture = TempVault::with_master_key(wallet_id, master_key("v3.master-key"));
     fixture.install(&read_golden("v3.vault"));
     fixture
 }
@@ -144,4 +150,17 @@ fn the_committed_vault_can_be_rewritten_and_reopened() {
     let reopened = fixture.vault().unlock(&password(PASSWORD)).expect("reopen");
     assert_eq!(reopened.entry_count(), CONTENTS.len() + 1);
     reopened.read(added).expect("read").with_bytes(|bytes| assert_eq!(bytes, vec![0x66; 32]));
+}
+
+#[test]
+fn a_vault_sealed_under_a_decomposed_password_opens_with_the_bytes_that_sealed_it() {
+    let fixture = TempVault::with_master_key(WALLET_ID, master_key("v3-decomposed.master-key"));
+    fixture.install(&read_golden("v3-decomposed.vault"));
+
+    let unlocked = fixture
+        .vault()
+        .unlock(&password(DECOMPOSED_PASSWORD))
+        .expect("the password that sealed the vault still opens it, byte for byte");
+    let blob = unlocked.read_first(BlobKind::SeedEntropy).expect("the seed entropy entry");
+    blob.with_bytes(|bytes| assert_eq!(bytes, vec![0x11; 32]));
 }

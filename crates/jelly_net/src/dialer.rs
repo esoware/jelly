@@ -107,17 +107,28 @@ mod tests {
 
     #[tokio::test]
     async fn bug_an_address_that_never_answers_leaves_time_for_the_hosts_next_one() {
-        let addresses: Vec<SocketAddr> =
+        let resolved: Vec<SocketAddr> =
             lookup_host(("localhost", 0)).await.expect("localhost resolves").collect();
-        // A machine with only one loopback address has no next one.
-        let [mut silent, next] = addresses[..] else { return };
-        let listener = TcpListener::bind(next).await.expect("a loopback port");
+        // Loopback is the only host a test reaches offline, so the case exists only where
+        // `localhost` has a second address and this machine can bind every one of them.
+        let [first, next, others @ ..] = &resolved[..] else { return };
+        let Ok(listener) = TcpListener::bind(next).await else { return };
         let port = listener.local_addr().expect("an address").port();
+        let mut answering = vec![listener];
+        for other in others {
+            let mut address = *other;
+            address.set_port(port);
+            let Ok(listener) = TcpListener::bind(address).await else { return };
+            answering.push(listener);
+        }
+        let mut silent = *first;
         silent.set_port(port);
         let socket = if silent.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() };
-        let socket = socket.expect("a socket");
-        socket.bind(silent).expect("the port is free on the other address");
-        let _full = socket.listen(1).expect("a listener that never accepts");
+        let Ok(socket) = socket else { return };
+        if socket.bind(silent).is_err() {
+            return;
+        }
+        let Ok(_full) = socket.listen(1) else { return };
         let mut waiting = Vec::new();
         while let Ok(Ok(stream)) =
             timeout(Duration::from_millis(100), TcpStream::connect(silent)).await
@@ -131,6 +142,7 @@ mod tests {
             .expect("a loopback websocket endpoint");
         let connected = dialer.connect(&endpoint).await.map(drop);
         drop(waiting);
+        drop(answering);
 
         // RFC 8305, section 5, recommends trying the next address after 250 milliseconds.
         assert!(
