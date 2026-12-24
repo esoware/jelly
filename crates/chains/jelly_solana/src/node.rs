@@ -536,10 +536,18 @@ mod tests {
 
     /// Answers one call at a time, and refuses any method not in `results`.
     async fn serving(results: &'static [(Method, &'static str)]) -> LoopbackHttp {
+        refusing_batches("429 Too Many Requests", results).await
+    }
+
+    /// Like `serving`, but refuses a batch with `status`.
+    async fn refusing_batches(
+        status: &'static str,
+        results: &'static [(Method, &'static str)],
+    ) -> LoopbackHttp {
         LoopbackHttp::start(move |request| {
             let call: Value = serde_json::from_str(&request.body).expect("a json request");
             if call.is_array() {
-                return ("429 Too Many Requests", String::from("{}"));
+                return (status, String::from("{}"));
             }
             let served = results.iter().find(|(method, _)| call["method"] == method.as_str());
             match served {
@@ -705,6 +713,30 @@ mod tests {
         let recorded: Vec<String> =
             events.records().iter().map(|record| record.txid.value().to_owned()).collect();
         assert_eq!(recorded, ["newer"], "only older history waits for an archive: {outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn bug_an_endpoint_whose_answer_cannot_be_read_is_passed_over_for_the_next() {
+        let broken = answering(|_, _| Ok(Value::Null)).await;
+        let working = answering(|_, _| Ok(json!(7))).await;
+        let node = node(ChainId::Solana, &[broken.url(), working.url()]).unwrap();
+        let tip = SolanaClient::new(Arc::new(node), &SolanaConfig::default()).tip().await;
+        assert!(
+            tip.as_ref().is_ok_and(|tip| tip.slot == 7),
+            "a slot of null is no answer, and the next endpoint has one: {tip:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_a_batch_refused_with_http_413_is_sent_one_call_at_a_time() {
+        let server = refusing_batches("413 Payload Too Large", &[(Method::GetSlot, "7")]).await;
+        let node = node(ChainId::Solana, &[server.url()]).unwrap();
+        let answered = node.batch(&[slot_call(), slot_call()]).await;
+        assert!(
+            answered.as_ref().is_ok_and(|answered| answered.results.len() == 2),
+            "the endpoint answers each call alone, and refuses the same batch in every pass: \
+             {answered:?}"
+        );
     }
 
     #[tokio::test]

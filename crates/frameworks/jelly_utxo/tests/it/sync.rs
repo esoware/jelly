@@ -8,14 +8,17 @@ use async_trait::async_trait;
 use bitcoin::block::{Header, Version};
 use bitcoin::consensus::serialize;
 use bitcoin::hashes::Hash as _;
-use bitcoin::{CompactTarget, OutPoint, TxMerkleNode};
+use bitcoin::{CompactTarget, OutPoint, Transaction, TxMerkleNode};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, Deadline, EventSink, FeeSelection, ScriptKind, TxDetection, TxDirection,
     TxId, TxOutcome, TxRecord, TxWarningKind, WalletEvent, confirmations,
     test_util::{ControlledCursorStore, FakeEventSink, MemoryCursorStore, balances, records},
 };
-use jelly_electrum::{Method, test_util::Answer};
+use jelly_electrum::{
+    Method,
+    test_util::{Answer, script_hash},
+};
 use jelly_utxo::{
     UtxoParams,
     test_util::{
@@ -27,7 +30,7 @@ use serde_json::Value;
 
 use crate::common::{
     BITCOIN, CHAINS, Harness, LITECOIN, Ledger, MINED_LATER, ScriptLedger, Setup, Wallet,
-    genesis_header, kind_of, payload, synced, watched,
+    checkpoint_header, genesis_header, kind_of, payload, quoted, synced, watched,
 };
 
 const FUNDING_SAT: u64 = 190_000;
@@ -955,5 +958,114 @@ async fn bug_a_send_never_silently_spends_the_coin_of_another_still_pending() {
         !is_silent,
         "a server that never took the first send doesn't end it, so a second one that spends its \
          coin {spent} should be refused or say that it replaces the first"
+    );
+}
+
+/// `ElectrumX` refuses a script with more than about `MAX_SEND / 99` transactions, 10,100 by
+/// default, and Blockstream's electrs one with more than 500.
+#[tokio::test]
+async fn bug_an_address_whose_history_is_refused_does_not_hide_the_next_ones_balance() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
+    let busy = harness.key(kind_of(&BITCOIN), 3);
+    ScriptLedger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT, &[&wallet.ours])
+        .unspent(&wallet.payment, 0, MINED_AT)
+        .serve(&harness, &[&busy, &wallet.ours]);
+    let listed =
+        format!(r#"[{{"tx_hash":"{}","height":{MINED_AT}}}]"#, wallet.payment.compute_txid());
+    // The fake writes this in place of a result, so it ends that field and adds the error.
+    let refused = r#"null,"error":{"code":1,"message":"history too large"}"#;
+    harness.chain.server.always(
+        Method::GetHistory,
+        Answer::Keyed(BTreeMap::from([
+            (script_hash(&busy.script_pubkey()), refused.to_owned()),
+            (script_hash(&wallet.ours.script_pubkey()), listed),
+        ])),
+    );
+    let addresses =
+        [watched(&BITCOIN, 7, busy.address()), watched(&BITCOIN, 8, wallet.ours.address())];
+    harness.watch(&addresses).await.unwrap();
+
+    let outcome = harness.sync().await;
+    let reported = balances(&harness.drain());
+    assert!(
+        reported.contains(&(8, AssetId::Native(BITCOIN.chain), units(FUNDING_SAT))),
+        "the server refuses only address 7's history, so address 8 should still report its \
+         balance, but the pass reported {reported:?} and ended with {outcome:?}"
+    );
+}
+
+/// Electrum switches away from a server more than one block behind the chain it has seen
+/// (`_server_is_lagging` in `network.py`).
+#[tokio::test]
+async fn bug_a_server_far_behind_the_last_pass_never_brings_a_spent_coin_back() {
+    let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+    let spend = tx_spending(
+        &wallet.payment,
+        0,
+        &[(wallet.theirs.script_pubkey(), 50_000), (wallet.ours.script_pubkey(), 130_000)],
+    );
+    Ledger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT)
+        .confirmed(&spend, MINED_LATER)
+        .unspent(&spend, 1, 130_000, MINED_LATER)
+        .serve(&harness);
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    let blocks_behind = 75;
+    wallet.ledger().serve(&harness);
+    harness.chain.tip(TIP - blocks_behind, BLOCK_UNIX_SECONDS - blocks_behind * 600);
+    let outcome = harness.sync().await;
+    let reported = balances(&harness.drain());
+    assert!(
+        reported.iter().all(|(_, _, balance)| *balance == units(130_000)),
+        "the last pass saw the coin spent 50 blocks below its tip, and a server {blocks_behind} \
+         blocks behind that tip can't undo it, but the pass counts the coin again: {reported:?} \
+         {outcome:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_what_a_slow_server_answered_in_time_is_kept_for_the_next_pass() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let [ours, theirs] = [1, 2].map(|seed| harness.key(kind_of(&BITCOIN), seed));
+    let funding = tx_paying(&vec![(theirs.script_pubkey(), 2_000); 41]);
+    let payments: Vec<Transaction> =
+        (0..41).map(|vout| tx_spending(&funding, vout, &[(ours.script_pubkey(), 1_000)])).collect();
+    payments
+        .iter()
+        .fold(Ledger::new(), |ledger, payment| ledger.confirmed(payment, MINED_AT))
+        .serve(&harness);
+    // A timeout drops the connection, and each new one asks for these again.
+    let proof = [genesis_header(&BITCOIN), checkpoint_header(&BITCOIN).unwrap()];
+    let proof = proof.map(|header| quoted(&header)).to_vec();
+    harness.chain.server.always(Method::BlockHeader, Answer::Each(proof));
+    harness.watch(&[watched(&BITCOIN, 7, ours.address())]).await.unwrap();
+
+    let batch = Answer::Keyed(
+        payments
+            .iter()
+            .chain([&funding])
+            .map(|tx| (tx.compute_txid().to_string(), quoted(&hex::encode(serialize(tx)))))
+            .collect(),
+    );
+    harness.chain.server.always(Method::GetTransaction, Answer::Silence);
+    let mut outcomes = Vec::new();
+    for _ in 0..5 {
+        for _ in 0..2 {
+            harness.chain.server.on(Method::GetTransaction, batch.clone());
+        }
+        harness.clock.advance(Duration::from_secs(60));
+        outcomes.push(harness.sync().await);
+    }
+    assert!(
+        outcomes.iter().flatten().any(|progress| progress.is_history_complete),
+        "the server answers two batches of twenty before a pass gives up on it, so two passes are \
+         enough for 42 transactions, but after five the history is still unread: {:?}",
+        outcomes.last()
     );
 }

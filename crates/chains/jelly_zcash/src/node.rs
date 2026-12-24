@@ -121,15 +121,65 @@ mod tests {
             WatchedAddressBuilder,
         },
     };
-    use jelly_net::{HttpConnector, Network};
+    use jelly_net::{
+        Endpoint, HttpClient, HttpConnector, NetRuntime, Network, NoIdentity, PacerPolicy,
+        test_util::LoopbackHttp,
+    };
+    use serde_json::json;
     use zcash_primitives::transaction::Transaction;
     use zcash_protocol::consensus::BranchId;
 
     use super::*;
     use crate::adapter::ZcashAdapter;
+    use crate::client::ZcashClient;
+    use crate::config::branch_at;
     use crate::entry::{ENTRY, SPEC};
     use crate::fixtures::RECIPIENT;
     use crate::identity::ZcashIdentity;
+
+    const HEIGHT: u32 = 3_514_158;
+
+    fn node_over(servers: &[&LoopbackHttp]) -> Arc<PooledNode> {
+        let connector = HttpConnector::new(HttpClient::new(None).unwrap(), Arc::new(NoIdentity));
+        let endpoints = servers
+            .iter()
+            .map(|server| Endpoint::parse(CHAIN, Transport::Blockbook, server.url()).unwrap())
+            .collect();
+        let runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
+        let pool = runtime.pool(CHAIN, Transport::Blockbook, Arc::new(connector), endpoints);
+        Arc::new(PooledNode::new(Arc::new(pool)).unwrap())
+    }
+
+    fn block_hash(height: u32) -> String {
+        format!("{height:064x}")
+    }
+
+    /// Has indexed up to `height` from a backend at `backend_height`. The block at `HEIGHT` was
+    /// mined just now, and each one before it 75 seconds earlier.
+    async fn blockbook(height: u32, backend_height: u32) -> LoopbackHttp {
+        let now_unix_secs = SystemClock.now_secs().unwrap();
+        let branch = format!("{:08x}", u32::from(branch_at(backend_height + 1)));
+        LoopbackHttp::start(move |request| {
+            let (route, last) = request.path().rsplit_once('/').unwrap();
+            let held = last.parse().ok().filter(|asked: &u32| *asked <= height);
+            let answer = match (route, held) {
+                ("/api", _) => json!({
+                    "blockbook":{"coin":"Zcash","bestHeight":height,"initialSync":false,
+                        "inSync":height == backend_height,"inSyncMempool":true},
+                    "backend":{"chain":"main","blocks":backend_height,
+                        "consensus":{"nextblock":branch}}}),
+                ("/api/v2/block-index", Some(asked)) => json!({"blockHash":block_hash(asked)}),
+                // Blockbook answers a height above its own with HTTP 200 and no error.
+                ("/api/v2/block-index", None) => json!({"blockHash":""}),
+                ("/api/v2/block", Some(asked)) => json!({"hash":block_hash(asked),
+                    "time":now_unix_secs - 75 * i64::from(HEIGHT - asked)}),
+                _ => json!({"error":"Block not found"}),
+            };
+            ("200 OK", answer.to_string())
+        })
+        .await
+        .unwrap()
+    }
 
     #[tokio::test]
     #[ignore = "Reads the public Zcash mainnet endpoints without signing or broadcasting."]
@@ -170,5 +220,67 @@ mod tests {
         let quote = adapter.quote_fee(&request).await.unwrap();
         assert!(quote.fee.base_units() >= 10_000);
         assert!(quote.max_amount.is_some());
+    }
+
+    #[tokio::test]
+    async fn bug_a_server_still_synchronizing_is_passed_over_for_a_synchronized_one() {
+        let synchronizing = blockbook(HEIGHT - 5_000, HEIGHT).await;
+        let synchronized = blockbook(HEIGHT, HEIGHT).await;
+        let tip = ZcashClient::new(node_over(&[&synchronizing, &synchronized])).tip().await;
+        assert!(
+            tip.as_ref().is_ok_and(|tip| tip.height == HEIGHT),
+            "expected the synchronized server to report the tip, but it was asked {} time(s): \
+             {tip:?}",
+            synchronized.requests().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_a_server_stuck_on_an_old_block_does_not_stop_sends_a_current_one_can_serve() {
+        // Blockbook reports itself in sync with a stuck backend, however old the newest block is.
+        let stuck = blockbook(HEIGHT - 96, HEIGHT - 96).await;
+        let current = blockbook(HEIGHT, HEIGHT).await;
+        let client = ZcashClient::new(node_over(&[&stuck, &current]));
+        let mut tips = Vec::new();
+        for _ in 0..2 {
+            tips.push(client.signing_tip(&SystemClock).await);
+        }
+        assert!(
+            tips.iter().any(Result::is_ok),
+            "expected the up-to-date server to give a send its tip, but in two tries it was asked \
+             {} time(s): {tips:?}",
+            current.requests().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_a_server_without_the_block_asked_for_is_passed_over_for_one_that_has_it() {
+        let behind = blockbook(HEIGHT - 1, HEIGHT - 1).await;
+        let current = blockbook(HEIGHT, HEIGHT).await;
+        let client = ZcashClient::new(node_over(&[&behind, &current]));
+        let hash = client.block_hash(HEIGHT).await;
+        assert!(
+            hash.as_ref().is_ok_and(|hash| *hash == block_hash(HEIGHT)),
+            "expected the server that has the block to name its hash, but it was asked {} \
+             time(s): {hash:?}",
+            current.requests().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_the_document_of_a_transaction_as_large_as_a_block_allows_is_read() {
+        // Blockbook repeats every input beside the transaction's hex. Its document of mainnet
+        // transaction c860a7e881d9291ab464fc52ec9213f69d071cc1cc540ea84fd05679b5bae6ed, which has
+        // 13,538 inputs in 1,996,848 bytes, is this long.
+        const DOCUMENT_BYTES: usize = 9_749_794;
+        let document = json!({"hex":"0".repeat(DOCUMENT_BYTES)}).to_string();
+        let server = LoopbackHttp::start(move |_| ("200 OK", document.clone())).await.unwrap();
+        let read = node_over(&[&server]).get(Route::Tx(&"ab".repeat(32))).await;
+        assert!(
+            read.is_ok(),
+            "expected a transaction the network allows to be read, because a coin it pays can't \
+             be spent without it, got {:?}",
+            read.err()
+        );
     }
 }
