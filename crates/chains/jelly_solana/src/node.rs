@@ -17,8 +17,12 @@ use serde_json::value::{RawValue, to_raw_value};
 
 use crate::broadcast::BroadcastReply;
 use crate::config::CHAIN;
-use crate::error::{self, INVALID_REQUEST, PARSE_ERROR, SolanaError};
+use crate::error::{self, ANCHOR_NOT_FOUND, INVALID_REQUEST, PARSE_ERROR, SolanaError};
 use crate::method::Method;
+use crate::rpc::{
+    BlockhashInfo, Contextual, PrioritizationFee, RawAccount, SignatureRow, SignatureStatus,
+    Simulation, TransactionRow,
+};
 
 const TARGET: &str = "jelly::solana::node";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -108,7 +112,8 @@ impl Answered {
 /// `call` tries endpoints until one answers, `batch` keeps call order, and `broadcast` tries
 /// one endpoint only, so a transport failure leaves the outcome unknown.
 ///
-/// An endpoint that refuses `getFirstAvailableBlock` answers it `null`, in a batch too.
+/// An endpoint that refuses `getFirstAvailableBlock` answers it `null`, in a batch too. So does one
+/// asked for the signatures before one its ledger doesn't hold.
 #[async_trait]
 pub trait SolanaNode: Send + Sync + fmt::Debug {
     async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError>;
@@ -193,7 +198,7 @@ impl PooledNode {
                 let request = request.clone();
                 async move {
                     let answer = endpoint.rpc(&request, REQUEST_TIMEOUT).await;
-                    let result = null_if_refused(method, answer)?;
+                    let result = readable(endpoint.label(), method, answer)?;
                     Ok(Answered::new(endpoint.label().clone(), vec![result]))
                 }
             })
@@ -329,15 +334,42 @@ impl SolanaNode for PooledNode {
     }
 }
 
-fn null_if_refused(
+/// Checked while the pool can still pass over the endpoint.
+fn readable(
+    endpoint: &EndpointLabel,
     method: Method,
     answer: Result<Box<RawValue>, NetError>,
 ) -> Result<Box<RawValue>, NetError> {
-    match answer {
-        Err(NetError::Rpc { .. }) if method == Method::GetFirstAvailableBlock => {
-            Ok(RawValue::NULL.to_owned())
+    let result = match (method, answer) {
+        (Method::GetFirstAvailableBlock, Err(NetError::Rpc { .. }))
+        | (Method::GetSignaturesForAddress, Err(NetError::Rpc { code: ANCHOR_NOT_FOUND, .. })) => {
+            return Ok(RawValue::NULL.to_owned());
         }
-        answer => answer,
+        (_, answer) => answer?,
+    };
+    check_shape(method, &result)
+        .map_err(|source| SolanaError::unreadable(endpoint, method, &source))?;
+    Ok(result)
+}
+
+fn check_shape(method: Method, result: &RawValue) -> serde_json::Result<()> {
+    fn reads<T: DeserializeOwned>(result: &RawValue) -> serde_json::Result<()> {
+        serde_json::from_str::<T>(result.get()).map(drop)
+    }
+    match method {
+        Method::GetGenesisHash | Method::SendTransaction => reads::<String>(result),
+        Method::GetFirstAvailableBlock => reads::<Option<u64>>(result),
+        Method::GetSlot | Method::GetBlockHeight | Method::GetMinimumBalanceForRentExemption => {
+            reads::<u64>(result)
+        }
+        Method::GetBalance => reads::<Contextual<u64>>(result),
+        Method::GetAccountInfo => reads::<Contextual<Option<RawAccount>>>(result),
+        Method::GetLatestBlockhash => reads::<Contextual<BlockhashInfo>>(result),
+        Method::GetRecentPrioritizationFees => reads::<Vec<PrioritizationFee>>(result),
+        Method::GetSignaturesForAddress => reads::<Vec<SignatureRow>>(result),
+        Method::GetSignatureStatuses => reads::<Contextual<Vec<Option<SignatureStatus>>>>(result),
+        Method::GetTransaction => reads::<Option<TransactionRow>>(result),
+        Method::SimulateTransaction => reads::<Contextual<Simulation>>(result),
     }
 }
 
@@ -357,8 +389,8 @@ async fn answer_on(
         match endpoint.rpc_batch(&JsonRpcBatch::new(items), REQUEST_TIMEOUT).await {
             // The official endpoint answers any batch of two or more as rate limited, however
             // idle the caller was, and takes the same calls one at a time. A real limit refuses
-            // the single call too.
-            Err(NetError::RateLimited { .. }) => {
+            // the single call too. A 413 refuses the document for its size.
+            Err(NetError::RateLimited { .. } | NetError::Status { status: 413, .. }) => {
                 let (first, rest) = items.split_first().expect("a batch carries at least one call");
                 let mut answers = answer_each(endpoint, from_ref(first)).await?;
                 singles.lock().insert(endpoint.label().clone());
@@ -371,7 +403,7 @@ async fn answer_on(
     let results = calls
         .iter()
         .zip(answers)
-        .map(|(call, answer)| null_if_refused(call.method(), answer))
+        .map(|(call, answer)| readable(endpoint.label(), call.method(), answer))
         .collect::<Result<_, _>>()?;
     Ok(Answered::new(endpoint.label().clone(), results))
 }

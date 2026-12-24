@@ -18,8 +18,8 @@ use crate::node::{Answered, RpcCall, SolanaNode};
 use crate::route::{Leg, Route};
 use crate::rpc::{
     AccountQuery, BlockhashInfo, Commitment, CommitmentQuery, Contextual, Encoding, PageQuery,
-    PrioritizationFee, RawAccount, SendQuery, SignatureStatus, SimulateQuery, Simulation,
-    StatusQuery, TransactionRow, TxQuery,
+    PrioritizationFee, RawAccount, SendQuery, SignatureRow, SignatureStatus, SimulateQuery,
+    Simulation, StatusQuery, TransactionRow, TxQuery,
 };
 use crate::token::{Destination, SolanaToken};
 
@@ -104,6 +104,15 @@ impl SolanaClient {
         Self { node, batch_size: config.batch_size() }
     }
 
+    pub(crate) const fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
+    /// A batch holds whole owners unless one alone is past the batch size.
+    pub(crate) fn owners_per_batch(&self, tokens: &[SolanaToken]) -> usize {
+        (self.batch_size / (tokens.len() + 1)).max(1)
+    }
+
     async fn batch(&self, method: Method, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
         let answered = self.node.batch(calls).await?;
         answered.check_count(method, calls.len())?;
@@ -122,15 +131,13 @@ impl SolanaClient {
     }
 
     /// Reads token accounts by address, because public endpoints refuse
-    /// `getTokenAccountsByOwner` without a key. A batch holds whole owners unless one alone is
-    /// past the batch size.
+    /// `getTokenAccountsByOwner` without a key.
     pub(crate) async fn holdings(
         &self,
         owners: &[Pubkey],
         tokens: &[SolanaToken],
     ) -> Result<Vec<Holdings>, SolanaError> {
         let query = CommitmentQuery { commitment: READ_COMMITMENT };
-        let stride = tokens.len() + 1;
         let reads: Vec<(&Pubkey, Option<SolanaToken>)> = owners
             .iter()
             .flat_map(|owner| {
@@ -139,12 +146,8 @@ impl SolanaClient {
                     .map(move |token| (owner, token))
             })
             .collect();
-        let per_batch = match self.batch_size / stride {
-            0 => self.batch_size,
-            whole_owners => whole_owners * stride,
-        };
         let mut holdings: Vec<Holdings> = Vec::with_capacity(owners.len());
-        for reads in reads.chunks(per_batch) {
+        for reads in reads.chunks(self.batch_size) {
             let calls: Vec<RpcCall> = reads
                 .iter()
                 .map(|(owner, token)| match token {
@@ -308,42 +311,42 @@ impl SolanaClient {
         requests: &[(&str, PageRequest)],
         source: Source,
     ) -> Result<Vec<SignaturePage>, SolanaError> {
+        let mut calls = Vec::with_capacity(requests.len() + 1);
+        for (address, page) in requests {
+            calls.push(signatures_call(address, page.limit, page.before.as_deref()));
+        }
+        let (answered, first_slot) = match source {
+            Source::Any => {
+                calls.push(first_block_call());
+                let answered = self.batch(Method::GetSignaturesForAddress, &calls).await?;
+                let first_slot: Option<u64> =
+                    answered.decode_at(requests.len(), Method::GetFirstAvailableBlock)?;
+                (answered, first_slot)
+            }
+            Source::Archive => {
+                let answered = self.node.archive(&calls).await?;
+                answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
+                (answered, Some(0))
+            }
+        };
         let mut pages = Vec::with_capacity(requests.len());
-        for group in requests.chunks(self.batch_size) {
-            let mut calls = Vec::with_capacity(group.len() + 1);
-            for (address, page) in group {
-                calls.push(RpcCall::new(
-                    Method::GetSignaturesForAddress,
-                    &(
-                        address,
-                        PageQuery {
-                            limit: page.limit,
-                            commitment: HISTORY_COMMITMENT,
-                            before: page.before.as_deref(),
-                        },
-                    ),
-                ));
-            }
-            let (answered, first_slot) = match source {
-                Source::Any => {
-                    calls.push(RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]));
-                    let answered = self.batch(Method::GetSignaturesForAddress, &calls).await?;
-                    let first_slot: Option<u64> =
-                        answered.decode_at(group.len(), Method::GetFirstAvailableBlock)?;
-                    (answered, first_slot)
+        for (index, (_, page)) in requests.iter().enumerate() {
+            let rows: Option<Vec<SignatureRow>> =
+                answered.decode_at(index, Method::GetSignaturesForAddress)?;
+            pages.push(match (rows, source) {
+                (Some(rows), Source::Archive) => SignaturePage::new(rows, page, first_slot),
+                (Some(rows), Source::Any) => {
+                    let is_own_slot = answered.is_same_endpoint(index, requests.len());
+                    SignaturePage::new(rows, page, first_slot.filter(|_| is_own_slot))
                 }
-                Source::Archive => {
-                    let answered = self.node.archive(&calls).await?;
-                    answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
-                    (answered, Some(0))
+                (None, Source::Any) => SignaturePage::unanchored(page),
+                (None, Source::Archive) => {
+                    return Err(SolanaError::EmptyAnswer {
+                        endpoint: answered.endpoint().clone(),
+                        method: Method::GetSignaturesForAddress,
+                    });
                 }
-            };
-            for (index, (_, page)) in group.iter().enumerate() {
-                let rows = answered.decode_at(index, Method::GetSignaturesForAddress)?;
-                let is_own_slot =
-                    source == Source::Archive || answered.is_same_endpoint(index, group.len());
-                pages.push(SignaturePage::new(rows, page, first_slot.filter(|_| is_own_slot)));
-            }
+            });
         }
         Ok(pages)
     }
@@ -434,6 +437,15 @@ pub(crate) fn account_subscription(account: &Pubkey) -> WsSubscription {
 
 fn account_call(account: &Pubkey) -> RpcCall {
     RpcCall::new(Method::GetAccountInfo, &(account.to_string(), ACCOUNT_QUERY))
+}
+
+fn signatures_call(address: &str, limit: u32, before: Option<&str>) -> RpcCall {
+    let query = PageQuery { limit, commitment: HISTORY_COMMITMENT, before };
+    RpcCall::new(Method::GetSignaturesForAddress, &(address, query))
+}
+
+fn first_block_call() -> RpcCall {
+    RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0])
 }
 
 fn account_at(answered: &Answered, index: usize) -> Result<Option<RawAccount>, SolanaError> {

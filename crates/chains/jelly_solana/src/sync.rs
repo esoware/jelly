@@ -1,10 +1,12 @@
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use jelly_core::{
-    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxRetraction,
-    WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId,
+    TxRetraction, WalletEvent,
 };
 use solana_pubkey::Pubkey;
+use tokio::time::timeout;
 
 use crate::broadcast::Attempt;
 use crate::client::{Holdings, SolanaClient, Source, Tip};
@@ -12,8 +14,8 @@ use crate::config::{CHAIN, NATIVE, SolanaConfig};
 use crate::cursor::{PageRequest, Walk};
 use crate::error::SolanaError;
 use crate::pending::{self, Tracked, Verdict};
-use crate::rpc::SignatureRow;
-use crate::state::States;
+use crate::rpc::{SignatureRow, TransactionRow};
+use crate::state::{States, TokenAccountSeen};
 use crate::token::SolanaToken;
 use crate::watched::Watched;
 use crate::{broadcast, record};
@@ -54,8 +56,10 @@ pub(crate) async fn run(
     if !deadline.is_expired(inputs.clock) {
         follow_up(inputs, tip, events).await?;
     }
-    if !deadline.is_expired(inputs.clock) {
-        walk(inputs, watched, &holdings, tip, deadline, events).await?;
+    if deadline.is_expired(inputs.clock)
+        || !walk(inputs, watched, &holdings, tip, deadline, events).await?
+    {
+        return Ok(ChainSyncProgress::at_tip(CHAIN, tip.slot, false));
     }
     Ok(progress(inputs, watched, tip))
 }
@@ -66,26 +70,31 @@ fn progress(inputs: &PassInputs<'_>, watched: &[Watched], tip: Tip) -> ChainSync
     ChainSyncProgress::at_tip(CHAIN, tip.slot, is_synced)
 }
 
+/// Reports each batch as it arrives, so one refused later doesn't cost the balances before it.
 async fn emit_balances(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
     events: &dyn EventSink,
 ) -> Result<Vec<Holdings>, SolanaError> {
-    let owners: Vec<Pubkey> = watched.iter().map(|entry| entry.owner).collect();
-    let holdings_by_owner = inputs.client.holdings(&owners, inputs.tokens).await?;
-    for (entry, holdings) in watched.iter().zip(&holdings_by_owner) {
-        events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: entry.address_id,
-            asset: NATIVE,
-            balance: Amount::from(holdings.lamports),
-        }));
-        for holding in &holdings.tokens {
+    let mut holdings_by_owner = Vec::with_capacity(watched.len());
+    for entries in watched.chunks(inputs.client.owners_per_batch(inputs.tokens)) {
+        let owners: Vec<Pubkey> = entries.iter().map(|entry| entry.owner).collect();
+        let read = inputs.client.holdings(&owners, inputs.tokens).await?;
+        for (entry, holdings) in entries.iter().zip(&read) {
             events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
                 address_id: entry.address_id,
-                asset: holding.token.asset(),
-                balance: Amount::from(holding.balance.unwrap_or(0)),
+                asset: NATIVE,
+                balance: Amount::from(holdings.lamports),
             }));
+            for holding in &holdings.tokens {
+                events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
+                    address_id: entry.address_id,
+                    asset: holding.token.asset(),
+                    balance: Amount::from(holding.balance.unwrap_or(0)),
+                }));
+            }
         }
+        holdings_by_owner.extend(read);
     }
     Ok(holdings_by_owner)
 }
@@ -212,13 +221,15 @@ struct Target<'a> {
     entry: &'a Watched,
     token: Option<SolanaToken>,
     account: String,
+    is_held: bool,
 }
 
 /// A node lists a signature only under the accounts its transaction names, so token
 /// accounts are walked beside the owner.
 ///
 /// One the owner doesn't hold is skipped once read through, since the instruction that
-/// creates it names the owner.
+/// creates it names the owner. One that was open until lately is still walked, because a transfer
+/// into it named only the account.
 fn targets<'a>(
     inputs: &PassInputs<'_>,
     watched: &'a [Watched],
@@ -227,21 +238,26 @@ fn targets<'a>(
     let mut targets = Vec::new();
     for (entry, holdings) in watched.iter().zip(holdings) {
         for (token, account) in entry.accounts(inputs.tokens) {
-            let should_walk = token.is_none_or(|token| {
-                let is_held = holdings
+            let is_held = token.is_none_or(|token| {
+                holdings
                     .tokens
                     .iter()
-                    .any(|holding| holding.token == token && holding.balance.is_some());
-                is_held || !inputs.states.scan(entry.address_id, Some(token)).is_complete()
+                    .any(|holding| holding.token == token && holding.balance.is_some())
             });
-            if should_walk {
-                targets.push(Target { entry, token, account: account.to_string() });
+            let has_unread = token.is_some_and(|token| {
+                inputs.states.token_account(entry.address_id, token.asset()).is_some()
+                    || !inputs.states.scan(entry.address_id, Some(token)).is_complete()
+            });
+            if is_held || has_unread {
+                targets.push(Target { entry, token, account: account.to_string(), is_held });
             }
         }
     }
     targets
 }
 
+/// Answers whether every account was read through. Whatever cuts the pass short, the rows it
+/// recorded keep their progress.
 async fn walk(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -249,7 +265,7 @@ async fn walk(
     tip: Tip,
     deadline: Deadline,
     events: &dyn EventSink,
-) -> Result<(), SolanaError> {
+) -> Result<bool, SolanaError> {
     let targets = targets(inputs, watched, holdings);
     let mut walks: Vec<Walk> = targets
         .iter()
@@ -258,21 +274,105 @@ async fn walk(
             Walk::new(cursor, inputs.config, tip.slot)
         })
         .collect();
-    let mut can_ask_archive = inputs.states.can_ask_archive(inputs.clock);
+    let listed = list(inputs, watched, &targets, &mut walks, tip, deadline, events).await;
 
+    let found = interleave(&walks);
+    let is_archived = |signature: &str| walks.iter().any(|walk| walk.is_archived(signature));
+    let Emitted { dealt_with, unserved, moved, failure } =
+        emit_records(inputs, watched, &found, is_archived, tip, deadline, events).await;
+    // With nothing recorded, the next pass starts where this one did.
+    if dealt_with.is_empty()
+        && let Some(error) = failure
+    {
+        return Err(error);
+    }
+
+    let mut is_read_through = true;
+    let mut changed: Vec<i64> = Vec::new();
+    for (target, walk) in targets.iter().zip(walks) {
+        let rows = walk.rows();
+        let count =
+            rows.iter().take_while(|row| dealt_with.contains(row.signature.as_str())).count();
+        let is_next_unserved =
+            rows.get(count).is_some_and(|row| unserved.contains(row.signature.as_str()));
+        let has_dealt_with_all = walk.has_looked() && count == rows.len();
+        let cursor = walk.finish(count, is_next_unserved);
+        let is_done = has_dealt_with_all && cursor.is_complete();
+        is_read_through &= is_done;
+        let address_id = target.entry.address_id;
+        if let Some(asset) = target.token.map(SolanaToken::asset) {
+            let before = inputs.states.token_account(address_id, asset);
+            let after = match before {
+                _ if target.is_held => Some(TokenAccountSeen::Open),
+                Some(TokenAccountSeen::Open) => Some(TokenAccountSeen::ClosedAt(tip.slot)),
+                Some(TokenAccountSeen::ClosedAt(slot))
+                    if is_done && tip.slot.saturating_sub(slot) > UNROOTED_SLOTS =>
+                {
+                    None
+                }
+                before => before,
+            };
+            if after != before {
+                inputs.states.set_token_account(address_id, asset, after);
+                changed.push(address_id);
+            }
+        }
+        if inputs.states.scan(address_id, target.token) != cursor {
+            inputs.states.set_scan(address_id, target.token, cursor);
+            changed.push(address_id);
+        }
+    }
+    // An account opened and closed since the last pass shows only in what the owner signed.
+    for (address_id, asset) in moved {
+        let is_walked = targets.iter().any(|target| {
+            target.entry.address_id == address_id
+                && target.token.is_some_and(|token| token.asset() == asset)
+        });
+        if !is_walked {
+            let seen = Some(TokenAccountSeen::ClosedAt(tip.slot));
+            inputs.states.set_token_account(address_id, asset, seen);
+            changed.push(address_id);
+            is_read_through = false;
+        }
+    }
+    changed.sort_unstable();
+    changed.dedup();
+    for address_id in changed {
+        inputs.states.persist_scan(address_id).await?;
+    }
+    listed?;
+    failure.map_or(Ok(is_read_through), Err)
+}
+
+/// Takes at most half of what the pass has left, so the rows it finds still get recorded.
+async fn list(
+    inputs: &PassInputs<'_>,
+    watched: &[Watched],
+    targets: &[Target<'_>],
+    walks: &mut [Walk],
+    tip: Tip,
+    deadline: Deadline,
+    events: &dyn EventSink,
+) -> Result<(), SolanaError> {
+    let deadline = inputs.clock.deadline_in(deadline.remaining(inputs.clock) / 2);
+    let mut can_ask_archive = inputs.states.can_ask_archive(inputs.clock);
     loop {
-        let (asking, requests) = next_pages(&targets, &mut walks, Source::Any);
+        let (mut asking, requests) = next_pages(targets, walks, Source::Any);
         let mut has_asked = !requests.is_empty();
-        if has_asked {
-            let pages = inputs.client.signature_pages(&requests, Source::Any).await?;
-            for (walk, page) in asking.into_iter().zip(pages) {
+        let batch_size = inputs.client.batch_size();
+        for (walks, requests) in asking.chunks_mut(batch_size).zip(requests.chunks(batch_size)) {
+            if deadline.is_expired(inputs.clock) {
+                return Ok(());
+            }
+            let pages = inputs.client.signature_pages(requests, Source::Any).await?;
+            for (walk, page) in walks.iter_mut().zip(pages) {
                 walk.accept(page);
             }
         }
 
         // Once a pass, after the ordinary pages, so a walk that just ran off a pruned ledger goes
         // on in the same round. Together the pages list no more rows than `emit_records` reads.
-        let (asking, mut requests) = next_pages(&targets, &mut walks, Source::Archive);
+        let (asking, mut requests) = next_pages(targets, walks, Source::Archive);
         if can_ask_archive && !requests.is_empty() {
             can_ask_archive = false;
             has_asked = true;
@@ -294,39 +394,10 @@ async fn walk(
             }
         }
         if !has_asked {
-            break;
+            return Ok(());
         }
         events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
-        if deadline.is_expired(inputs.clock) {
-            break;
-        }
     }
-
-    let found = interleave(&walks);
-    let is_archived = |signature: &str| walks.iter().any(|walk| walk.is_archived(signature));
-    let Emitted { dealt_with, unserved } =
-        emit_records(inputs, watched, &found, is_archived, tip, deadline, events).await?;
-
-    // An address's targets are adjacent, so `dedup` leaves one write per address.
-    let mut moved: Vec<i64> = Vec::new();
-    for (target, walk) in targets.iter().zip(walks) {
-        let rows = walk.rows();
-        let count =
-            rows.iter().take_while(|row| dealt_with.contains(row.signature.as_str())).count();
-        let is_next_unserved =
-            rows.get(count).is_some_and(|row| unserved.contains(row.signature.as_str()));
-        let cursor = walk.finish(count, is_next_unserved);
-        let address_id = target.entry.address_id;
-        if inputs.states.scan(address_id, target.token) != cursor {
-            inputs.states.set_scan(address_id, target.token, cursor);
-            moved.push(address_id);
-        }
-    }
-    moved.dedup();
-    for address_id in moved {
-        inputs.states.persist_scan(address_id).await?;
-    }
-    Ok(())
 }
 
 fn next_pages<'t, 'w>(
@@ -354,35 +425,50 @@ fn pause_archive(inputs: &PassInputs<'_>, error: &SolanaError) {
     inputs.states.pause_archive(inputs.clock);
 }
 
-/// Round-robin, so a pass that runs out of time still moves every walk.
+/// Round-robin, so a pass that runs out of time still moves every walk. The newest of each round
+/// goes first.
 fn interleave(walks: &[Walk]) -> Vec<SignatureRow> {
     let deepest = walks.iter().map(|walk| walk.rows().len()).max().unwrap_or(0);
     let mut seen: HashSet<&str> = HashSet::new();
     let mut found: Vec<SignatureRow> = Vec::new();
     for depth in 0..deepest {
-        for walk in walks {
-            if let Some(row) = walk.rows().get(depth)
-                && seen.insert(row.signature.as_str())
-            {
-                found.push(row.clone());
-            }
-        }
+        let mut round: Vec<&SignatureRow> = walks
+            .iter()
+            .filter_map(|walk| walk.rows().get(depth))
+            .filter(|row| seen.insert(row.signature.as_str()))
+            .collect();
+        round.sort_by_key(|row| Reverse(row.slot));
+        found.extend(round.into_iter().cloned());
     }
     found
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Emitted<'a> {
     dealt_with: HashSet<&'a str>,
     /// Listed by an ordinary node, though none has the transaction and no archive read got it.
     unserved: HashSet<&'a str>,
+    /// Each token a record moved, with its address.
+    moved: Vec<(i64, AssetId)>,
+    /// What stopped the reading.
+    failure: Option<SolanaError>,
+}
+
+enum Served {
+    Transaction(Box<TransactionRow>),
+    /// No endpoint keeps it.
+    Nowhere,
+    /// The endpoint hasn't rooted it yet.
+    NotYet,
+    /// Only an archive node may have it, and none answered.
+    Unanswered,
 }
 
 /// A missing transaction counts as dealt with only once an archive node lacks it too. A new one
 /// may just not be rooted on the node that answered, and an old one is past most nodes' ledgers.
 ///
-/// A transaction past the version cap fails the pass, so no cursor moves past history this
-/// build can't read.
+/// A read that fails everywhere, as one past the version cap does, stops the pass there, so no
+/// cursor moves past history this build can't read.
 async fn emit_records<'a>(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -391,9 +477,8 @@ async fn emit_records<'a>(
     tip: Tip,
     deadline: Deadline,
     events: &dyn EventSink,
-) -> Result<Emitted<'a>, SolanaError> {
-    let mut dealt_with = HashSet::with_capacity(rows.len());
-    let mut unserved = HashSet::new();
+) -> Emitted<'a> {
+    let mut emitted = Emitted::default();
     let mut archive_reads = 0;
     for row in rows {
         if deadline.is_expired(inputs.clock) {
@@ -401,71 +486,107 @@ async fn emit_records<'a>(
         }
         let signature = row.signature.as_str();
         let is_archive_row = is_archived(signature);
-        let is_recent = tip.slot.saturating_sub(row.slot) <= UNROOTED_SLOTS;
-        let mut found = if is_archive_row {
-            None
-        } else {
-            inputs.client.transaction(signature, Source::Any).await?
-        };
-        if found.is_none() && (is_archive_row || !is_recent) {
-            let archived = if archive_reads < ARCHIVE_READS_PER_PASS
-                && inputs.states.can_ask_archive(inputs.clock)
-            {
-                archive_reads += 1;
-                inputs
-                    .client
-                    .transaction(signature, Source::Archive)
-                    .await
-                    .inspect_err(|error| pause_archive(inputs, error))
-                    .ok()
-            } else {
-                None
-            };
-            let Some(archived) = archived else {
-                if !is_archive_row {
-                    unserved.insert(signature);
-                }
-                continue;
-            };
-            found = archived;
-        }
-        if found.is_none() && is_recent {
-            tracing::debug!(
-                target: TARGET,
-                %signature,
-                "the endpoint has not rooted this transaction yet; the next pass asks again"
-            );
-            continue;
-        }
-        if let Some(transaction) = found {
-            for entry in watched {
-                let records = record::of_transaction(
-                    &transaction,
-                    signature,
-                    &entry.address,
-                    entry.address_id,
-                    inputs.tokens,
-                    tip.slot,
-                );
-                let is_token_only =
-                    !records.is_empty() && records.iter().all(|record| record.asset != NATIVE);
-                for record in records {
-                    events.emit(WalletEvent::TxDetected(record)).await;
-                }
-                if is_token_only {
-                    let txid = TxId::new(CHAIN, signature);
-                    let retraction = TxRetraction { address_id: entry.address_id, txid };
-                    events.emit(WalletEvent::TxRetracted(retraction)).await;
-                }
+        let read = read_transaction(inputs, row, is_archive_row, tip, &mut archive_reads);
+        // One that outlasts the pass's grace would cost the progress of the rows before it.
+        let Ok(served) = timeout(deadline.remaining(inputs.clock), read).await else { break };
+        match served {
+            Ok(Served::Transaction(transaction)) => {
+                let moved = emit(inputs, watched, signature, &transaction, tip, events).await;
+                emitted.moved.extend(moved);
             }
-        } else {
-            tracing::debug!(
+            Ok(Served::Nowhere) => tracing::debug!(
                 target: TARGET,
                 %signature,
                 "no endpoint keeps this transaction, so it cannot be recorded"
-            );
+            ),
+            Ok(Served::NotYet) => {
+                tracing::debug!(
+                    target: TARGET,
+                    %signature,
+                    "the endpoint has not rooted this transaction yet; the next pass asks again"
+                );
+                continue;
+            }
+            Ok(Served::Unanswered) => {
+                if !is_archive_row {
+                    emitted.unserved.insert(signature);
+                }
+                continue;
+            }
+            Err(error) => {
+                emitted.failure = Some(error);
+                break;
+            }
         }
-        dealt_with.insert(signature);
+        emitted.dealt_with.insert(signature);
     }
-    Ok(Emitted { dealt_with, unserved })
+    emitted
+}
+
+async fn read_transaction(
+    inputs: &PassInputs<'_>,
+    row: &SignatureRow,
+    is_archive_row: bool,
+    tip: Tip,
+    archive_reads: &mut usize,
+) -> Result<Served, SolanaError> {
+    let signature = row.signature.as_str();
+    let is_recent = tip.slot.saturating_sub(row.slot) <= UNROOTED_SLOTS;
+    if !is_archive_row {
+        if let Some(found) = inputs.client.transaction(signature, Source::Any).await? {
+            return Ok(Served::Transaction(Box::new(found)));
+        }
+        if is_recent {
+            return Ok(Served::NotYet);
+        }
+    }
+    if *archive_reads >= ARCHIVE_READS_PER_PASS || !inputs.states.can_ask_archive(inputs.clock) {
+        return Ok(Served::Unanswered);
+    }
+    *archive_reads += 1;
+    Ok(match inputs.client.transaction(signature, Source::Archive).await {
+        Ok(Some(found)) => Served::Transaction(Box::new(found)),
+        Ok(None) if is_recent => Served::NotYet,
+        Ok(None) => Served::Nowhere,
+        Err(error) => {
+            pause_archive(inputs, &error);
+            Served::Unanswered
+        }
+    })
+}
+
+/// Answers the tokens it moved for each address.
+async fn emit(
+    inputs: &PassInputs<'_>,
+    watched: &[Watched],
+    signature: &str,
+    transaction: &TransactionRow,
+    tip: Tip,
+    events: &dyn EventSink,
+) -> Vec<(i64, AssetId)> {
+    let mut moved = Vec::new();
+    for entry in watched {
+        let records = record::of_transaction(
+            transaction,
+            signature,
+            &entry.address,
+            entry.address_id,
+            inputs.tokens,
+            tip.slot,
+        );
+        let is_token_only =
+            !records.is_empty() && records.iter().all(|record| record.asset != NATIVE);
+        for record in records {
+            if record.asset != NATIVE {
+                moved.push((entry.address_id, record.asset));
+            }
+            events.emit(WalletEvent::TxDetected(record)).await;
+        }
+        if is_token_only {
+            let txid = TxId::new(CHAIN, signature);
+            let retraction = TxRetraction { address_id: entry.address_id, txid };
+            events.emit(WalletEvent::TxRetracted(retraction)).await;
+        }
+    }
+    moved
 }

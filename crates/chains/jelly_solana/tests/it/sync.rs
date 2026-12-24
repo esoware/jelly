@@ -795,6 +795,60 @@ mod walking {
         );
     }
 
+    /// Walks the owner alone but for `account`, whose every transaction is a USDC transfer in.
+    async fn receiving(account: &str) -> Harness {
+        let transfer =
+            TX_USDC_TRANSFER.replace("2ocS3orPq3jyszjsJ4NozKWyhdotr3csDjAizmkj65aH", account);
+        let harness = Harness::with(paged());
+        harness.node.quiet();
+        harness.node.always(Method::GetTransaction, Answer::raw(&transfer));
+        harness.watch(&[watched(9, PEER)]).await.expect("the address is watched");
+        harness
+    }
+
+    fn recorded(harness: &Harness) -> Vec<String> {
+        harness.records().iter().map(|record| record.txid.value().to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_closed_token_account_is_walked_until_everything_before_it_closed_is_rooted() {
+        let account = token_account_address(PEER, TokenId::UsdcSpl);
+        let harness = receiving(&account).await;
+        let held = common::token_account(PEER, common::USDC_MINT, 1);
+        harness.node.at(Method::GetAccountInfo, &account, Answer::ok(&held));
+        harness.sync().await.unwrap();
+
+        harness.node.at(Method::GetAccountInfo, &account, Answer::ok(&common::missing_account()));
+        harness.sync().await.unwrap();
+        assert!(recorded(&harness).is_empty());
+
+        harness.node.seed_signatures(&account, 1);
+        harness.sync().await.unwrap();
+        assert_eq!(recorded(&harness), ["sig00000"], "rooted after the account closed");
+
+        harness.node.always(Method::GetSlot, Answer::ok(&json!(common::SLOT + 2_000)));
+        harness.sync().await.unwrap();
+        harness.node.forget_calls();
+        harness.sync().await.unwrap();
+        let walked = harness.node.calls_to(Method::GetSignaturesForAddress);
+        assert_eq!(walked.len(), 1, "only the owner is left: {walked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_token_account_opened_and_closed_between_passes_is_walked() {
+        let account = token_account_address(PEER, TokenId::UsdcSpl);
+        let harness = receiving(&account).await;
+        harness.sync().await.unwrap();
+
+        harness.node.seed_signatures(PEER, 1);
+        harness.node.seed_signatures(&account, 1).prepend_signatures(&account, 1);
+        harness.sync().await.unwrap();
+        assert_eq!(recorded(&harness), ["sig00000"], "what the owner signed");
+        harness.sync().await.unwrap();
+        let later = recorded(&harness);
+        assert!(later.iter().any(|txid| txid == "new00000"), "{later:?}");
+    }
+
     #[tokio::test]
     async fn a_signature_that_arrives_later_is_picked_up() {
         let harness = Harness::with(paged());

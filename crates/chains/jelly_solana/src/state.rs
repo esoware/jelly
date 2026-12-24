@@ -27,10 +27,21 @@ const SCAN_VERSION: u8 = 2;
 const SENDS_VERSION: u8 = 1;
 const ARCHIVE_PAUSE: Duration = Duration::from_secs(60);
 
+/// Stored in the scan blob, so the names are a disk format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TokenAccountSeen {
+    Open,
+    /// The slot it was first found closed at. What came in before may not be rooted yet.
+    ClosedAt(u64),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AddressState {
     scan: SignatureCursor,
     token_scans: BTreeMap<String, SignatureCursor>,
+    /// Tokens whose account may have received something no walk has read.
+    token_accounts: BTreeMap<String, TokenAccountSeen>,
     pending: Vec<Tracked>,
     first_attempts: BTreeMap<String, FirstAttempts>,
     is_scan_dirty: bool,
@@ -50,6 +61,7 @@ impl AddressState {
             Some(AssetId::Native(_) | AssetId::Token(Token::Listed(_))) | None => true,
         });
         if self.token_scans.len() < walked {
+            self.token_accounts.retain(|key, _| self.token_scans.contains_key(key));
             self.scan = SignatureCursor::default();
             self.is_scan_dirty = true;
         }
@@ -79,6 +91,8 @@ struct ScanWire {
     scan: SignatureCursor,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tokens: BTreeMap<String, SignatureCursor>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    token_accounts: BTreeMap<String, TokenAccountSeen>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -183,6 +197,7 @@ impl States {
                 if let Some(wire) = row.cursor.with_bytes(ScanWire::decode) {
                     state.scan = wire.scan;
                     state.token_scans = wire.tokens;
+                    state.token_accounts = wire.token_accounts;
                 } else {
                     tracing::warn!(
                         target: TARGET,
@@ -212,6 +227,7 @@ impl States {
                     let current = held.get_mut();
                     current.scan = state.scan;
                     current.token_scans = state.token_scans;
+                    current.token_accounts = state.token_accounts;
                     current.is_scan_dirty = state.is_scan_dirty;
                 }
                 Entry::Vacant(free) => {
@@ -246,6 +262,29 @@ impl States {
                 state.token_scans.insert(token.asset().key(), scan);
             }
         }
+    }
+
+    pub(crate) fn token_account(
+        &self,
+        address_id: i64,
+        token: AssetId,
+    ) -> Option<TokenAccountSeen> {
+        self.addresses.lock().get(&address_id)?.token_accounts.get(&token.key()).copied()
+    }
+
+    pub(crate) fn set_token_account(
+        &self,
+        address_id: i64,
+        token: AssetId,
+        seen: Option<TokenAccountSeen>,
+    ) {
+        let mut addresses = self.addresses.lock();
+        let state = addresses.entry(address_id).or_default();
+        state.is_scan_dirty = true;
+        match seen {
+            Some(seen) => state.token_accounts.insert(token.key(), seen),
+            None => state.token_accounts.remove(&token.key()),
+        };
     }
 
     pub(crate) fn is_complete(&self, address_id: i64, tokens: &[SolanaToken]) -> bool {
@@ -397,6 +436,7 @@ impl States {
             version: SCAN_VERSION,
             scan: state.scan.clone(),
             tokens: state.token_scans.clone(),
+            token_accounts: state.token_accounts.clone(),
         }) else {
             return Ok(());
         };
@@ -406,8 +446,8 @@ impl States {
             .await
             .map_err(SolanaError::Cursor)?;
         if let Some(state) = self.addresses.lock().get_mut(&address_id)
-            && state.scan == snapshot.scan
-            && state.token_scans == snapshot.tokens
+            && (&state.scan, &state.token_scans, &state.token_accounts)
+                == (&snapshot.scan, &snapshot.tokens, &snapshot.token_accounts)
         {
             state.is_scan_dirty = false;
         }

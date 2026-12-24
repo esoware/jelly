@@ -15,6 +15,8 @@ pub(crate) const PREFLIGHT_FAILED: i64 = -32002;
 pub(crate) const SIGNATURE_VERIFY_FAILED: i64 = -32003;
 const SIGNATURE_LENGTH_MISMATCH: i64 = -32013;
 const UNSUPPORTED_TRANSACTION_VERSION: i64 = -32015;
+/// Agave's `FilterTransactionNotFound`.
+pub(crate) const ANCHOR_NOT_FOUND: i64 = -32020;
 
 /// No variant may carry key material, a URL, or a query string, so `Debug` output is safe
 /// to log.
