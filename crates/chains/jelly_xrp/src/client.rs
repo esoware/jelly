@@ -1,5 +1,7 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+use jelly_net::NetError;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -18,10 +20,17 @@ const DELETION_SEQUENCE_GAP: u32 = 256;
 const OBJECTS_PAGE_LIMIT: u32 = 400;
 const MAX_OBJECT_PAGES: usize = 3;
 const HISTORY_PAGE_LIMIT: u32 = 200;
+// rippled raises a lower limit to this.
+const MIN_HISTORY_PAGE_LIMIT: u32 = 10;
+
+pub(crate) const NODE_BEHIND: XrpError =
+    XrpError::Invalid("The XRP node is not up to date. Try again shortly.");
 
 #[derive(Debug)]
 pub(crate) struct XrpClient {
     node: Arc<dyn XrpNode>,
+    newest_ledger: AtomicU32,
+    history_page_limit: AtomicU32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -143,7 +152,11 @@ fn drops_at(result: &Value, pointer: &str) -> Result<u64, XrpError> {
 
 impl XrpClient {
     pub(crate) fn new(node: Arc<dyn XrpNode>) -> Self {
-        Self { node }
+        Self {
+            node,
+            newest_ledger: AtomicU32::new(0),
+            history_page_limit: AtomicU32::new(HISTORY_PAGE_LIMIT),
+        }
     }
 
     pub(crate) async fn ledger(&self) -> Result<Ledger, XrpError> {
@@ -157,6 +170,9 @@ impl XrpClient {
             || ledger.hash.len() != 64
         {
             return Err(XrpError::Protocol);
+        }
+        if ledger.seq < self.newest_ledger.fetch_max(ledger.seq, Ordering::Relaxed) {
+            return Err(NODE_BEHIND);
         }
         Ok(ledger)
     }
@@ -250,12 +266,21 @@ impl XrpClient {
         let mut params = json!({
             "account": address, "ledger_index_min": first_ledger,
             "ledger_index_max": last_ledger, "forward": true, "binary": false,
-            "limit": HISTORY_PAGE_LIMIT,
         });
         if let Some(marker) = marker {
             params["marker"] = marker.clone();
         }
-        let mut result = self.node.call(Method::AccountTx, params).await?;
+        let mut result = loop {
+            let limit = self.history_page_limit.load(Ordering::Relaxed);
+            params["limit"] = limit.into();
+            match self.node.call(Method::AccountTx, params.clone()).await {
+                Err(XrpError::Net(NetError::TooLarge { .. })) if limit > MIN_HISTORY_PAGE_LIMIT => {
+                    let narrower = (limit / 4).max(MIN_HISTORY_PAGE_LIMIT);
+                    self.history_page_limit.store(narrower, Ordering::Relaxed);
+                }
+                answered => break answered?,
+            }
+        };
         if !covers_range(&result, u64::from(first_ledger), u64::from(last_ledger))
             || result["account"] != address
         {

@@ -1,17 +1,13 @@
 use jelly_core::{Clock, FeeSelection, SendAmount, TxRequest};
 
 use crate::address::{XrpDestination, classic_address};
-use crate::client::{AccountRoot, Ledger, NetworkFee, XrpClient};
-use crate::config::{
-    MAX_DELETION_FEE_DROPS, MAX_FEE_DROPS, RIPPLE_EPOCH_UNIX_SECONDS, VALIDITY_LEDGERS, XRP,
-};
+use crate::client::{AccountRoot, Ledger, NODE_BEHIND, NetworkFee, XrpClient};
+use crate::config::{MAX_DELETION_FEE_DROPS, MAX_FEE_DROPS, VALIDITY_LEDGERS, XRP};
 use crate::error::XrpError;
+use crate::node::is_current;
 use crate::payload::{Payment, SendKind};
 use crate::state::States;
 use crate::watched::Watched;
-
-const MAX_NODE_LAG_SECONDS: i64 = 120;
-const MAX_NODE_LEAD_SECONDS: i64 = 60;
 
 const CHOOSE_SOURCE: &str = "Choose an XRP source address.";
 
@@ -88,13 +84,8 @@ pub(crate) async fn resolve(
         return Err(XrpError::Invalid("Choose a different XRP recipient address."));
     }
     let ledger = client.ledger().await?;
-    let close_unix_secs =
-        ledger.close_time.checked_add(RIPPLE_EPOCH_UNIX_SECONDS).ok_or(XrpError::Protocol)?;
-    let now_unix_secs = clock.now_secs()?;
-    if now_unix_secs.saturating_sub(close_unix_secs) > MAX_NODE_LAG_SECONDS
-        || close_unix_secs.saturating_sub(now_unix_secs) > MAX_NODE_LEAD_SECONDS
-    {
-        return Err(XrpError::Invalid("The XRP node is not up to date. Try again shortly."));
+    if !is_current(ledger.close_time, clock.now_secs()?) {
+        return Err(NODE_BEHIND);
     }
     if states.is_held(source_id) {
         return Err(XrpError::Busy);
