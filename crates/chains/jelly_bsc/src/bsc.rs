@@ -41,6 +41,7 @@ pub const PARAMS: EvmParams = EvmParams {
     // The base fee is near zero, so the tip decides inclusion.
     min_priority_fee_wei: 50_000_000,
     max_priority_fee_wei: None,
+    max_tx_gas: Some(16_777_216),
     // Past finality, plus room for a public node lagging the one that reported the tip.
     confirmations_target: 15,
     log_window_blocks: 1_000,

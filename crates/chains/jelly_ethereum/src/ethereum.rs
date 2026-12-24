@@ -49,6 +49,7 @@ pub const PARAMS: EvmParams = EvmParams {
     // Builders skip a transaction tipping under about 0.1 gwei.
     min_priority_fee_wei: 100_000_000,
     max_priority_fee_wei: None,
+    max_tx_gas: Some(16_777_216),
     // Covers a short reorg and a public node lagging the one that reported the tip.
     confirmations_target: 12,
     log_window_blocks: 1_000,

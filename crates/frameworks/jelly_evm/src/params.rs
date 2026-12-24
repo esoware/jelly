@@ -16,6 +16,8 @@ pub struct EvmParams {
     /// For a network where a few large tips lift the sampled median far above the
     /// node's fee oracle.
     pub max_priority_fee_wei: Option<u128>,
+    /// EIP-7825's cap, above which the network refuses a transaction.
+    pub max_tx_gas: Option<u64>,
     /// Depth at which a tracked send stops being watched and a nonce another
     /// transaction took counts as final.
     pub confirmations_target: u32,

@@ -219,7 +219,7 @@ mod tests {
             is_nonce_pinned: false,
             market,
             fee,
-            gas: GasLimit::new(21_000, GasSource::UserOverride).expect("a limit"),
+            gas: GasLimit::new(21_000, GasSource::UserOverride, &ETHEREUM).expect("a limit"),
             calldata: None,
             native_balance_wei: 5 * GWEI,
             replaces: None,

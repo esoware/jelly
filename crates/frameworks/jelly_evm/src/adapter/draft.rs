@@ -186,7 +186,7 @@ impl EvmAdapter {
         native_balance_wei: u128,
     ) -> Result<GasLimit, EvmError> {
         if let Some(limit) = overrides.gas_limit {
-            return GasLimit::new(limit, GasSource::UserOverride);
+            return GasLimit::new(limit, GasSource::UserOverride, self.params);
         }
         let call = CallObject {
             from: Some(from),
@@ -197,7 +197,7 @@ impl EvmAdapter {
         let estimate = self.client.estimate_gas(&call).await.map_err(|error| {
             if matches!(error, EvmError::Reverted { .. }) { EvmError::WouldFail } else { error }
         })?;
-        GasLimit::estimated(estimate)
+        GasLimit::estimated(estimate, self.params)
     }
 
     pub(super) async fn prepare(&self, draft: &Draft) -> Result<UnsignedTx, EvmError> {

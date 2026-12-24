@@ -173,9 +173,6 @@ pub(crate) enum GasSource {
 
 const TRANSFER_GAS: u64 = 21_000;
 
-/// EIP-7825's per-transaction cap, live on Ethereum since Fusaka.
-const MAX_TX_GAS: u64 = 16_777_216;
-
 /// The estimate reflects state now, not at inclusion. An ERC-20 transfer to an address
 /// whose balance empties in between writes a fresh storage slot and costs about 20k more
 /// gas.
@@ -190,19 +187,25 @@ pub(crate) struct GasLimit {
 }
 
 impl GasLimit {
-    pub(crate) const fn new(limit: u64, source: GasSource) -> Result<Self, EvmError> {
-        if limit > MAX_TX_GAS {
-            return Err(EvmError::GasAboveCap { gas_limit: limit, cap_gas: MAX_TX_GAS });
+    pub(crate) const fn new(
+        limit: u64,
+        source: GasSource,
+        params: &EvmParams,
+    ) -> Result<Self, EvmError> {
+        if let Some(cap_gas) = params.max_tx_gas
+            && limit > cap_gas
+        {
+            return Err(EvmError::GasAboveCap { gas_limit: limit, cap_gas });
         }
         Ok(Self { limit, expected: limit, source })
     }
 
     /// A 21000 estimate is a plain transfer, which always uses exactly that.
-    pub(crate) fn estimated(estimate: u64) -> Result<Self, EvmError> {
-        let gas = Self::new(estimate, GasSource::Estimated)?;
+    pub(crate) fn estimated(estimate: u64, params: &EvmParams) -> Result<Self, EvmError> {
+        let gas = Self::new(estimate, GasSource::Estimated, params)?;
         let padding_pct = if estimate <= TRANSFER_GAS { 0 } else { GAS_PADDING_PCT };
-        let padded = estimate * (100 + padding_pct) / 100;
-        Ok(Self { limit: padded.min(MAX_TX_GAS), ..gas })
+        let padded = estimate.saturating_add(estimate.saturating_mul(padding_pct) / 100);
+        Ok(Self { limit: params.max_tx_gas.map_or(padded, |cap_gas| padded.min(cap_gas)), ..gas })
     }
 
     pub(crate) const fn limit(self) -> u64 {
@@ -484,30 +487,34 @@ mod tests {
 
     #[test]
     fn a_gas_limit_is_padded_and_capped_at_the_eip_7825_ceiling() {
-        let gas = GasLimit::estimated(65_000).expect("a limit");
+        const MAX_TX_GAS: u64 = 16_777_216;
+        let gas = GasLimit::estimated(65_000, &ETHEREUM).expect("a limit");
         assert_eq!(gas.limit(), 78_000);
         assert_eq!(gas.expected(), 65_000, "the fee to expect is priced on the estimate");
         assert_eq!(gas.source(), GasSource::Estimated);
 
-        let transfer = GasLimit::estimated(21_000).expect("a limit");
+        let transfer = GasLimit::estimated(21_000, &ETHEREUM).expect("a limit");
         assert_eq!(transfer.limit(), 21_000, "a transfer that runs no code is never padded");
         assert_eq!(transfer.expected(), 21_000);
 
-        GasLimit::new(MAX_TX_GAS, GasSource::UserOverride).unwrap();
+        GasLimit::new(MAX_TX_GAS, GasSource::UserOverride, &ETHEREUM).unwrap();
         assert!(matches!(
-            GasLimit::new(MAX_TX_GAS + 1, GasSource::UserOverride),
+            GasLimit::new(MAX_TX_GAS + 1, GasSource::UserOverride, &ETHEREUM),
             Err(EvmError::GasAboveCap { cap_gas, .. }) if cap_gas == MAX_TX_GAS
         ));
         for estimate in [MAX_TX_GAS - 1, MAX_TX_GAS] {
-            let capped = GasLimit::estimated(estimate).expect("a valid estimate");
+            let capped = GasLimit::estimated(estimate, &ETHEREUM).expect("a valid estimate");
             assert_eq!(capped.limit(), MAX_TX_GAS, "only the padding is capped");
             assert_eq!(capped.expected(), estimate);
         }
         assert!(matches!(
-            GasLimit::estimated(MAX_TX_GAS + 1),
+            GasLimit::estimated(MAX_TX_GAS + 1, &ETHEREUM),
             Err(EvmError::GasAboveCap { cap_gas, .. }) if cap_gas == MAX_TX_GAS
         ));
-        assert!(matches!(GasLimit::estimated(u64::MAX), Err(EvmError::GasAboveCap { .. })));
+        assert!(matches!(
+            GasLimit::estimated(u64::MAX, &ETHEREUM),
+            Err(EvmError::GasAboveCap { .. })
+        ));
     }
 
     #[test]
