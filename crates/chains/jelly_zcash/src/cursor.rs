@@ -6,10 +6,13 @@ use serde::{Deserialize, Serialize};
 use crate::error::ZcashError;
 use crate::record::Record;
 
-const SCAN_VERSION: u8 = 2;
+const SCAN_VERSION: u8 = 3;
 
 /// Gave every address in a transaction its whole fee. Only the transaction says which one paid.
 const WHOLE_FEE_VERSION: u8 = 1;
+
+/// Gave an address the whole fee of a transaction that strangers helped to fund.
+const SHARED_FEE_VERSION: u8 = 2;
 
 /// Stored per address as the `zcash.transactions` scan cursor, so field names are a disk
 /// format.
@@ -25,8 +28,8 @@ pub(crate) struct Cursor {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) unverified: BTreeMap<String, Record>,
     pub(crate) is_complete: bool,
-    /// The wallet's addresses `records` were read for, which decide who paid each fee. A cursor
-    /// from before they were kept names none, so it's read again.
+    /// The wallet's addresses `records` were read for, which decide who paid each fee. Naming none
+    /// has every record read again.
     #[serde(default)]
     pub(crate) own: BTreeSet<String>,
 }
@@ -53,17 +56,19 @@ impl Cursor {
         let mut cursor: Self = serde_json::from_slice(bytes)
             .map_err(|_| ZcashError::Internal("stored zcash history is unreadable"))?;
         match cursor.version {
-            SCAN_VERSION => {}
+            SCAN_VERSION => return Ok(cursor),
             WHOLE_FEE_VERSION => {
                 for record in cursor.records.values_mut().chain(cursor.unverified.values_mut()) {
                     record.fee_zat = None;
                 }
-                cursor.version = SCAN_VERSION;
             }
+            SHARED_FEE_VERSION => {}
             _ => {
                 return Err(ZcashError::Internal("stored zcash history has an unsupported format"));
             }
         }
+        cursor.own.clear();
+        cursor.version = SCAN_VERSION;
         Ok(cursor)
     }
 
@@ -109,5 +114,16 @@ mod tests {
         assert!(cursor.own.is_empty(), "which no wallet matches");
         let encoded = cursor.encode().with_bytes(<[u8]>::to_vec);
         assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap()["version"], SCAN_VERSION);
+    }
+
+    #[test]
+    fn a_second_version_cursor_reads_every_transaction_again() {
+        let stored = json!({"version":2,"tip_height":1,"tip_hash":"ab","is_complete":true,
+            "records":{"mined":{"txid":"mined","direction":"outgoing","amount_zat":0,"fee_zat":3,
+                "counterparty":null,"height":1,"timestamp":null}},
+            "own":["the address a stranger helped to pay"]});
+        let cursor = Cursor::decode(&serde_json::to_vec(&stored).unwrap()).unwrap();
+        assert!(cursor.own.is_empty(), "which no wallet matches");
+        assert_eq!(cursor.records["mined"].height, Some(1));
     }
 }
