@@ -136,8 +136,8 @@ impl TokenIndex {
         Ok(self.rank(&term, chain, candidates))
     }
 
-    /// Closest labels first, then those with a logo, which few copies have, then the index's own
-    /// order.
+    /// Closest labels first, then those the index has a logo for, which few copies have, then the
+    /// index's own order.
     fn rank(&self, term: &str, chain: ChainId, candidates: Vec<Candidate>) -> Vec<FoundToken> {
         let mut seen = BTreeSet::new();
         let mut ranked = Vec::new();
@@ -146,6 +146,8 @@ impl TokenIndex {
             links.clear();
         }
         for candidate in candidates {
+            // GeckoTerminal answers `missing.png` where it has none.
+            let is_pictured = candidate.logo.as_ref().is_some_and(|logo| logo.contains("://"));
             let Some((found, link)) = self.admit(chain, candidate) else { continue };
             if !seen.insert(found.contract.clone()) {
                 continue;
@@ -153,12 +155,14 @@ impl TokenIndex {
             if let Some(link) = link {
                 links.insert((chain, found.contract.clone()), link);
             }
-            ranked.push(found);
+            ranked.push((found, is_pictured));
         }
         drop(links);
-        ranked.sort_by_cached_key(|found| (Reverse(closeness(term, found)), !found.has_logo));
+        ranked.sort_by_cached_key(|(found, is_pictured)| {
+            (Reverse(closeness(term, found)), !is_pictured)
+        });
         ranked.truncate(MAX_RESULTS);
-        ranked
+        ranked.into_iter().map(|(found, _)| found).collect()
     }
 
     fn admit(
