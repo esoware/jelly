@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error as _;
 use std::fmt;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use tokio::time::sleep;
 
 use crate::connect::{Connect, Identity};
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Endpoint, EndpointOrigin};
 use crate::error::{NetError, within};
 use crate::health::HealthClass;
 use crate::http::CONNECT_TIMEOUT;
@@ -269,14 +269,16 @@ impl<C: Send + Sync + 'static> Pool<C> {
         }
         let deadline = self.clock().deadline_in(self.timeouts.walk);
         let mut sleep_left = self.timeouts.walk;
+        let mut pin_wait_left = self.timeouts.per_attempt;
         let mut attempts: Vec<EndpointAttempt> = Vec::new();
         let mut has_sent = false;
         let mut ready_in: Option<Duration>;
 
         loop {
-            let mut paced: Vec<&Endpoint> = Vec::new();
+            let mut paced: VecDeque<&Endpoint> = VecDeque::new();
             ready_in = None;
-            for endpoint in queue {
+            let mut is_pin_short_of_tokens = false;
+            while let Some(endpoint) = queue.pop_front() {
                 if has_sent && rotation == Rotation::Once {
                     break;
                 }
@@ -286,11 +288,23 @@ impl<C: Send + Sync + 'static> Pool<C> {
                 if self.is_disqualified(endpoint) {
                     continue;
                 }
+                // Our own pacing is no failure of the pin, so no other host learns of the request.
+                if is_pin_short_of_tokens
+                    && endpoint.origin() != EndpointOrigin::Pinned
+                    && let Some(wait) = ready_in
+                    && let Some(left) = pin_wait_left.checked_sub(wait)
+                {
+                    pin_wait_left = left;
+                    queue.push_front(endpoint);
+                    break;
+                }
                 let permit = match self.runtime.pacer().try_acquire(endpoint.url()) {
                     Ok(permit) => permit,
                     Err(wait) => {
                         ready_in = Some(ready_in.map_or(wait, |current| current.min(wait)));
-                        paced.push(endpoint);
+                        is_pin_short_of_tokens |= endpoint.origin() == EndpointOrigin::Pinned
+                            && self.runtime.pacer().is_short_of_tokens(endpoint.url());
+                        paced.push_back(endpoint);
                         continue;
                     }
                 };
@@ -335,6 +349,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
             }
             sleep(wait).await;
             sleep_left -= wait;
+            paced.append(&mut queue);
             queue = paced;
         }
 
@@ -473,7 +488,7 @@ impl<C: Send + Sync + 'static> Pool<C> {
     /// Health beats origin, so a pin that's down can't block every request. An untried
     /// endpoint counts as healthy, so a proven fallback can't starve an unasked preferred
     /// one.
-    fn ordered(&self, standing: impl Fn(&Endpoint) -> Standing) -> Vec<&Endpoint> {
+    fn ordered(&self, standing: impl Fn(&Endpoint) -> Standing) -> VecDeque<&Endpoint> {
         let mut keyed: Vec<_> = self
             .endpoints
             .iter()

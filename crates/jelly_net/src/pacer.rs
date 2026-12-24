@@ -125,14 +125,25 @@ impl Pacer {
         Ok(slot)
     }
 
+    /// Whether an endpoint that was just refused lacks only a token, and so is ready within one
+    /// interval.
+    pub(crate) fn is_short_of_tokens(&self, url: &str) -> bool {
+        let now_millis = self.clock.elapsed_millis();
+        self.lanes.lock().get(url).is_some_and(|lane| {
+            lane.cooldown_until_millis <= now_millis && lane.slots.available_permits() > 0
+        })
+    }
+
+    /// Leaves a cooldown running. No request goes out during one, so the success belongs to a
+    /// request sent before it began.
     pub(crate) fn record_success(&self, url: &str) {
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
         let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
         lane.consecutive_failures = 0;
-        lane.cooldown_until_millis = 0;
     }
 
+    /// A request that fails during a cooldown was sent before it began, so the longer wait holds.
     pub(crate) fn record_failure(&self, url: &str, retry_after: Option<RetryAfter>) {
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let now_millis = self.clock.elapsed_millis();
@@ -144,7 +155,8 @@ impl Pacer {
             || backoff(&self.policy, lane.consecutive_failures, jitter),
             |value| value.resolve(now_unix_secs),
         );
-        lane.cooldown_until_millis = now_millis.saturating_add(duration_millis(wait));
+        lane.cooldown_until_millis =
+            lane.cooldown_until_millis.max(now_millis.saturating_add(duration_millis(wait)));
     }
 
     pub(crate) fn reset(&self) {
