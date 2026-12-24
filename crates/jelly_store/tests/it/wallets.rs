@@ -121,6 +121,7 @@ async fn chain_state_tells_keeping_a_column_from_clearing_it() {
                 poll_secs: Patch::Set(30),
                 restore_height: Patch::Set(3_000_000),
                 synced_height: Patch::Set(2_999_999),
+                is_history_complete: Some(true),
             },
         )
         .await
@@ -131,6 +132,7 @@ async fn chain_state_tells_keeping_a_column_from_clearing_it() {
     assert_eq!(row.poll_secs, Some(30));
     assert_eq!(row.restore_height, Some(3_000_000));
     assert_eq!(row.synced_height, Some(2_999_999));
+    assert!(row.is_history_complete);
 
     harness
         .store
@@ -145,6 +147,7 @@ async fn chain_state_tells_keeping_a_column_from_clearing_it() {
     assert!(!kept.enabled);
     assert_eq!(kept.poll_secs, Some(30));
     assert_eq!(kept.restore_height, Some(3_000_000));
+    assert!(kept.is_history_complete);
 
     harness
         .store

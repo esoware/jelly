@@ -30,8 +30,6 @@ struct BuildPlan {
     request: BuildRequest,
     /// Chains whose adapter and loop go on as they are.
     kept: BTreeSet<ChainId>,
-    poll_secs: BTreeMap<ChainId, u32>,
-    synced_heights: BTreeMap<ChainId, u64>,
 }
 
 #[derive(Debug, Default)]
@@ -115,6 +113,9 @@ pub(crate) struct Chains {
     shown_tokens: watch::Sender<BTreeSet<CustomToken>>,
     /// Held from reading what's shown to publishing it, so the newest read is published last.
     pub(crate) showing: AsyncMutex<()>,
+    /// Held from reading the poll intervals to starting loops with them, so the newest read
+    /// starts the last ones.
+    pacing: AsyncMutex<()>,
     pub(crate) status: StatusBoard,
 }
 
@@ -216,6 +217,7 @@ impl WalletEngine {
             ..ChainStatePatch::default()
         };
         self.inner.store.set_chain_state(session.wallet_id(), chain, patch).await?;
+        let _latest = self.inner.chains.pacing.lock().await;
         let states = self.inner.store.list_chain_states(session.wallet_id()).await?;
         self.inner.session.while_current(&session, || {
             let set = self.inner.chains.adapters();
@@ -272,10 +274,8 @@ impl WalletEngine {
         let session = self.inner.session.current().ok_or(CoreError::Locked)?;
         // Read only now, so it holds the change behind every request taken above. Those still
         // waiting get their own try if it fails.
-        let plan = self
-            .build_plan(&session, &outdated)
-            .await
-            .inspect_err(|_| self.inner.chains.outdated.lock().extend(&outdated))?;
+        let retry_later = |_: &CoreError| self.inner.chains.outdated.lock().extend(&outdated);
+        let plan = self.build_plan(&session, &outdated).await.inspect_err(retry_later)?;
 
         // The send guard is held through publication, so the build sees every reservation
         // a send on the old set made.
@@ -289,14 +289,23 @@ impl WalletEngine {
             .run_until_cancelled(self.inner.builder.build(&plan.request))
             .await
             .ok_or(CoreError::Locked)?;
+        // Read after the build, which an interval saved meanwhile doesn't wait for.
+        let _latest = self.inner.chains.pacing.lock().await;
+        let states = self
+            .inner
+            .store
+            .list_chain_states(session.wallet_id())
+            .await
+            .map_err(CoreError::from)
+            .inspect_err(retry_later)?;
         // Publish the set before its heights and loops, so anything reacting to them finds
         // the adapter.
         self.inner.session.while_current(&session, || {
             set.adopt(&self.inner.chains.adapters(), &plan.kept);
             let set = Arc::new(set);
             self.inner.chains.adapters.store(Arc::clone(&set));
-            self.preload_heights(&plan, &set);
-            self.start_sync_tasks(&set, &plan.kept, &plan.poll_secs, &session);
+            self.preload_progress(&plan.request.chains, &states, &set);
+            self.start_sync_tasks(&set, &plan.kept, &poll_overrides(&states), &session);
         })?;
         self.show_tokens(&session).await
     }
@@ -331,8 +340,8 @@ impl WalletEngine {
         });
     }
 
-    fn preload_heights(&self, plan: &BuildPlan, set: &AdapterSet) {
-        for chain in &plan.request.chains {
+    fn preload_progress(&self, built: &[ChainId], states: &[ChainStateRow], set: &AdapterSet) {
+        for chain in built {
             if set.outcome(*chain).is_none() {
                 tracing::warn!(
                     target: TARGET,
@@ -341,9 +350,14 @@ impl WalletEngine {
                 );
             }
         }
-        for (&chain, &height) in &plan.synced_heights {
-            self.inner.chains.status.preload_height(chain, height);
-            self.inner.chains.slot(chain).preload_announced_tip(height);
+        for state in states {
+            if let Some(height) = state.synced_height {
+                self.inner.chains.status.preload_height(state.chain, height);
+                self.inner.chains.slot(state.chain).preload_announced_tip(height);
+            }
+            if state.is_history_complete {
+                self.inner.chains.status.preload_complete_history(state.chain);
+            }
         }
     }
 
@@ -373,11 +387,6 @@ impl WalletEngine {
                 tokens,
             },
             kept: kept.into_iter().collect(),
-            poll_secs: poll_overrides(&states),
-            synced_heights: states
-                .iter()
-                .filter_map(|row| row.synced_height.map(|height| (row.chain, height)))
-                .collect(),
         })
     }
 
@@ -425,6 +434,7 @@ mod tests {
             poll_secs: None,
             restore_height: None,
             synced_height: None,
+            is_history_complete: false,
         }
     }
 

@@ -19,6 +19,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         drop_placeholders(connection)
     },
     |connection| connection.execute_batch(V4),
+    |connection| connection.execute_batch(V5),
 ];
 
 const V1: &str = "
@@ -217,6 +218,13 @@ CREATE TABLE hidden_assets (
   asset     TEXT    NOT NULL,
   PRIMARY KEY (wallet_id, asset)
 ) STRICT, WITHOUT ROWID;
+";
+
+/// Whether the last finished pass read all of the chain's history, which its height can't say. An
+/// older file doesn't know, so each of its chains counts as loading until its next pass.
+const V5: &str = "
+ALTER TABLE wallet_chain_state ADD COLUMN is_history_complete INTEGER NOT NULL DEFAULT 0
+  CHECK (is_history_complete IN (0,1));
 ";
 
 /// Drops the balance-delta placeholders that earlier builds stored beside the transaction they
