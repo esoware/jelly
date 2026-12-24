@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
-    CursorStore as _, ScanStream, ScriptKind, TokenId, TxDirection, TxRecord, WalletEvent,
+    CursorStore as _, CustomToken, Deadline, ScanStream, ScriptKind, TokenId, TxDirection,
+    TxRecord, WalletEvent,
     test_util::{FakeEventSink, assert_refused, balances},
 };
 use jelly_ton::Method;
@@ -10,8 +11,8 @@ use serde_json::{Value, json};
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    Node, SECRET, USDT_OWNER, USDT_SECRET, USDT_WALLET, ZERO_HASH, history_watched, replay_usdt,
-    watched, watched_as,
+    FakeJetton, Node, SECRET, USDT_OWNER, USDT_SECRET, USDT_WALLET, ZERO_HASH, history_watched,
+    replay_usdt, three_passes, watched, watched_as,
 };
 
 fn usdt_balances(events: &FakeEventSink) -> Vec<u128> {
@@ -250,4 +251,100 @@ async fn watched_keys_must_derive_the_source_address() {
     for script in [ScriptKind::TonV4r2, ScriptKind::TonV3r2] {
         adapter.set_watch_set(&[watched_as(SECRET, script)]).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn bug_a_history_page_the_node_cannot_serve_does_not_hide_the_jetton_balances() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.position = json!({"lt":"1000","hash":ZERO_HASH});
+        state.oldest_lt = 2_000;
+        let jetton = state.jetton(TokenId::UsdtJetton);
+        jetton.status = String::from("active");
+        jetton.balance = 42;
+    }
+    let adapter = node.adapter().await;
+    let events = FakeEventSink::new();
+    let outcomes = three_passes(&adapter, &events).await;
+    assert!(
+        usdt_balances(&events).contains(&42),
+        "the balances don't wait for the history: {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_page_the_node_no_longer_holds_does_not_hold_back_newer_history() {
+    let node = Node::new();
+    let adapter = node.adapter_watching(history_watched()).await;
+    let rows: Vec<Value> = serde_json::from_str(include_str!("../fixtures/history.json")).unwrap();
+    {
+        let mut state = node.state.lock();
+        state.position = rows[1]["transaction_id"].clone();
+        state.oldest_lt = state.position["lt"].as_str().unwrap().parse().unwrap();
+        state.pages = [json!([rows[1]])].into();
+    }
+    let _ = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+    {
+        let mut state = node.state.lock();
+        state.position = rows[0]["transaction_id"].clone();
+        state.pages = vec![json!(rows[..2]); 9].into();
+    }
+    let events = FakeEventSink::new();
+    let outcomes = three_passes(&adapter, &events).await;
+    assert!(
+        events.records().iter().any(|record| record.amount.base_units() == 1_490_072_745),
+        "only the older history waits for a node that holds it: {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_node_behind_the_last_one_never_brings_an_old_balance_back() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let row: Value = serde_json::from_str(include_str!("../fixtures/settlement.json")).unwrap();
+    {
+        let mut state = node.state.lock();
+        state.position = row["transaction_id"].clone();
+        state.pages.push_back(json!([row]));
+    }
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    {
+        let mut state = node.state.lock();
+        state.tip -= 1;
+        state.position = json!({"lt":"0","hash":ZERO_HASH});
+        state.balance_nanogram = 1;
+    }
+    let events = FakeEventSink::new();
+    let outcome = adapter.sync(Deadline::NEVER, &events).await;
+    let read = balances(&events.drain());
+    assert!(
+        read.iter().all(|(_, _, balance)| balance.base_units() != 1),
+        "this balance is from before a transaction the last pass read: {read:?}, {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_wrong_jetton_wallet_from_one_node_does_not_hide_the_balance_for_good() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        let usdt = state.jetton(TokenId::UsdtJetton);
+        usdt.status = String::from("active");
+        usdt.balance = 42;
+        let master = CustomToken::new(ChainId::Ton, TokenId::UsdtJetton.contract(), 6).unwrap();
+        let mut wrong = FakeJetton::new(master.into(), 8);
+        wrong.status = String::from("active");
+        wrong.owner = Some(TonAddress::new(0, [7; 32].into()));
+        state.jettons.insert(0, wrong);
+    }
+    let adapter = node.adapter().await;
+    let _ = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+    node.state.lock().jettons.rotate_left(1);
+    let events = FakeEventSink::new();
+    let outcomes = three_passes(&adapter, &events).await;
+    assert!(
+        usdt_balances(&events).contains(&42),
+        "every node now names the right wallet, but nobody asks again: {outcomes:?}"
+    );
 }

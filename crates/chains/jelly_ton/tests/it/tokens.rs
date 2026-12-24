@@ -1,20 +1,24 @@
 use std::collections::BTreeSet;
-use std::sync::mpsc;
+use std::future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
     AssetId, ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, CustomToken,
     ScriptKind, TokenFacts, TokenId, TokenReader as _, TxDirection, TxOutcome, TxRecord,
-    WalletEvent,
-    test_util::{FakeEventSink, assert_refused, balances, records},
+    WalletEvent, duration_millis,
+    test_util::{FakeEventSink, MemoryCursorStore, assert_refused, balances, records},
 };
 use jelly_net::PublicLink;
-use jelly_ton::{ENTRY, TonAdapter};
+use jelly_ton::{ENTRY, Method, TonAdapter, TonError, TonNode};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::runtime::Builder;
+use tokio::time::timeout;
 use tonlib_core::TonHash;
 use tonlib_core::cell::{Cell, CellBuilder, TonCellError};
 use tonlib_core::tlb_types::block::coins::Grams;
@@ -673,5 +677,66 @@ async fn bug_a_jetton_send_the_recipients_wallet_refused_fails_however_late_it_i
         (last.outcome, last.amount.base_units()),
         (TxOutcome::Failed, 0),
         "the USDT that came back still counts as sent"
+    );
+}
+
+/// As slow as a node can be over Tor. A call still open at the cutoff is never answered.
+#[derive(Debug)]
+struct SlowNode {
+    node: Arc<Node>,
+    cutoff_millis: AtomicU64,
+}
+
+#[async_trait]
+impl TonNode for SlowNode {
+    async fn call(&self, method: Method, params: Value) -> Result<Value, TonError> {
+        self.node.clock.advance(Duration::from_secs(7));
+        if self.node.clock.elapsed_millis() > self.cutoff_millis.load(Ordering::SeqCst) {
+            future::pending::<()>().await;
+        }
+        self.node.call(method, params).await
+    }
+
+    async fn broadcast(&self, boc: &str) -> Result<(), TonError> {
+        self.node.broadcast(boc).await
+    }
+
+    async fn metadata(&self, link: &PublicLink) -> Result<Vec<u8>, TonError> {
+        self.node.metadata(link).await
+    }
+}
+
+#[tokio::test]
+async fn bug_jettons_too_many_to_look_up_in_one_pass_are_all_found_over_several() {
+    let node = Node::new();
+    let tokens: Vec<CustomToken> = (10..18)
+        .map(|seed| {
+            let master = TonAddress::new(0, [seed; 32].into()).to_base64_url();
+            let token = CustomToken::new(ChainId::Ton, &master, 9).unwrap();
+            node.state.lock().jettons.push(FakeJetton::new(token.into(), seed));
+            token
+        })
+        .collect();
+    let slow = Arc::new(SlowNode { node: Arc::clone(&node), cutoff_millis: AtomicU64::new(0) });
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let clock = Arc::clone(&node.clock);
+    let adapter = TonAdapter::new(Arc::<SlowNode>::clone(&slow), cursors, clock, tokens.clone());
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let events = FakeEventSink::new();
+    for _ in 0..3 {
+        // The engine's `pass_budget`.
+        let deadline = node.clock.deadline_in(Duration::from_secs(120));
+        let cutoff = node.clock.elapsed_millis() + duration_millis(deadline.cutoff(&*node.clock));
+        slow.cutoff_millis.store(cutoff, Ordering::SeqCst);
+        let _ = timeout(Duration::from_secs(1), adapter.sync(deadline, &events)).await;
+    }
+    let read = balances(&events.drain());
+    let missing: Vec<&CustomToken> = tokens
+        .iter()
+        .filter(|&&token| !read.iter().any(|(_, asset, _)| *asset == AssetId::Token(token.into())))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "each pass loses the lookups of the one before and starts over: {missing:?}"
     );
 }

@@ -267,4 +267,21 @@ mod tests {
         assert!(send.outbound[0].is_bounceable);
         assert_eq!(send.outbound[0].value_nanogram, 50_000_000);
     }
+
+    #[test]
+    fn bug_a_payment_that_brings_an_extra_currency_is_read() {
+        // A mainnet payment of 1.2 Gram that also brings currencies 239 and -17. block.tlb keeps
+        // those in `dict:(HashmapE 32 (VarUInteger 32))`, one bit and a reference, and the rest of
+        // the message follows.
+        let row: AccountTx =
+            serde_json::from_str(include_str!("../tests/fixtures/extra_currency.json")).unwrap();
+        let tx = row.read(&address("EQCYv992KVNNCKZHSLLJgM2GGzsgL0UgWP24BCQBaAdqSE2I"));
+        assert!(
+            matches!(
+                tx,
+                Ok(Tx { inbound: Inbound::Internal { value_nanogram: 1_200_000_000, .. }, .. })
+            ),
+            "a payment of 1.2 Gram stops every pass at its row: {tx:?}"
+        );
+    }
 }
