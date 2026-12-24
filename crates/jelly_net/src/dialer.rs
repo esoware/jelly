@@ -68,11 +68,10 @@ impl Dialer {
         if endpoint.is_plaintext() {
             return Ok(tunnel);
         }
-        let connector = match &self.trust {
-            Trust::CaValidated(connector) => connector.clone(),
-            Trust::Pinned(pinned) => TlsConnector::from(pinned.client_config(port)),
-        };
-        Ok(Box::new(tls::handshake(&connector, label, host, tunnel).await?))
+        Ok(Box::new(match &self.trust {
+            Trust::CaValidated(connector) => tls::handshake(connector, label, host, tunnel).await?,
+            Trust::Pinned(pinned) => pinned.handshake(label, host, port, tunnel).await?,
+        }))
     }
 }
 

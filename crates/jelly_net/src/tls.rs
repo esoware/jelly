@@ -1,6 +1,7 @@
 use std::sync::{Arc, OnceLock};
 
 use jelly_core::{ChainId, Clock, EndpointLabel, FailureKind, PinStore, SpkiPin};
+use parking_lot::Mutex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{VerifierBuilderError, WebPkiServerVerifier};
 use rustls::crypto::{CryptoProvider, ring, verify_tls13_signature_with_raw_key};
@@ -83,22 +84,33 @@ impl PinnedTls {
         Ok(Self { builder, ca: ca_verifier()?, pins, clock, chain })
     }
 
-    pub(crate) fn client_config(&self, port: u16) -> Arc<ClientConfig> {
-        let verifier = TofuVerifier {
+    /// Records a new key only once the handshake is done, because the certificate comes before the
+    /// signature that proves the server holds its key.
+    pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        label: &EndpointLabel,
+        host: &str,
+        port: u16,
+        stream: S,
+    ) -> Result<TlsStream<S>, NetError> {
+        let verifier = Arc::new(TofuVerifier {
             ca: Arc::clone(&self.ca),
             provider: Arc::clone(crypto_provider()),
             pins: Arc::clone(&self.pins),
             clock: Arc::clone(&self.clock),
             chain: self.chain,
             port,
-        };
+            presented: Mutex::new(None),
+        });
         let config = self
             .builder
             .clone()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_custom_certificate_verifier(Arc::<TofuVerifier>::clone(&verifier))
             .with_no_client_auth();
-        Arc::new(config)
+        let stream = handshake(&TlsConnector::from(Arc::new(config)), label, host, stream).await?;
+        verifier.record().map_err(|source| NetError::endpoint(label, FailureKind::Tls, source))?;
+        Ok(stream)
     }
 }
 
@@ -139,6 +151,14 @@ fn verdict<'a>(
 }
 
 #[derive(Debug)]
+struct Presented {
+    host: String,
+    sha256: [u8; 32],
+    is_ca_valid: bool,
+}
+
+/// Serves one handshake.
+#[derive(Debug)]
 struct TofuVerifier {
     ca: Arc<WebPkiServerVerifier>,
     provider: Arc<CryptoProvider>,
@@ -146,6 +166,40 @@ struct TofuVerifier {
     clock: Arc<dyn Clock>,
     chain: ChainId,
     port: u16,
+    presented: Mutex<Option<Presented>>,
+}
+
+impl TofuVerifier {
+    fn is_new(&self, presented: &Presented) -> Result<bool, rustls::Error> {
+        let Presented { host, sha256, is_ca_valid } = presented;
+        let recorded = self.pins.get(self.chain, host, self.port).map_err(|_| no_pin_store())?;
+        match verdict(recorded.as_ref(), sha256, *is_ca_valid) {
+            Verdict::Known => Ok(false),
+            Verdict::Record => Ok(true),
+            // Key hashes are safe to log, and a report needs both.
+            Verdict::Refused(pin) => Err(rustls::Error::General(format!(
+                "the tls key for {host} changed: pinned {pin}, presented {}",
+                hex::encode(sha256)
+            ))),
+        }
+    }
+
+    /// Judges the key again, since another handshake may have recorded one in the meantime.
+    fn record(&self) -> Result<(), rustls::Error> {
+        let Some(presented) = self.presented.lock().take() else { return Ok(()) };
+        if self.is_new(&presented)? {
+            let first_seen = self.clock.now_secs().unwrap_or_default();
+            let pin = SpkiPin { sha256: presented.sha256, first_seen_unix_secs: first_seen };
+            self.pins
+                .put(self.chain, &presented.host, self.port, pin)
+                .map_err(|_| no_pin_store())?;
+        }
+        Ok(())
+    }
+}
+
+fn no_pin_store() -> rustls::Error {
+    rustls::Error::General("pin store unavailable".to_owned())
 }
 
 impl ServerCertVerifier for TofuVerifier {
@@ -157,33 +211,17 @@ impl ServerCertVerifier for TofuVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let presented = spki_sha256(end_entity.as_ref()).ok_or(CertificateError::BadEncoding)?;
+        let sha256 = spki_sha256(end_entity.as_ref()).ok_or(CertificateError::BadEncoding)?;
         let host = server_name.to_str().to_ascii_lowercase();
         let is_ca_valid = self
             .ca
             .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
             .is_ok();
-        let recorded = self
-            .pins
-            .get(self.chain, &host, self.port)
-            .map_err(|_| rustls::Error::General("pin store unavailable".to_owned()))?;
-
-        match verdict(recorded.as_ref(), &presented, is_ca_valid) {
-            Verdict::Known => Ok(ServerCertVerified::assertion()),
-            Verdict::Record => {
-                let first_seen = self.clock.now_secs().unwrap_or_default();
-                let pin = SpkiPin { sha256: presented, first_seen_unix_secs: first_seen };
-                self.pins
-                    .put(self.chain, &host, self.port, pin)
-                    .map_err(|_| rustls::Error::General("pin store unavailable".to_owned()))?;
-                Ok(ServerCertVerified::assertion())
-            }
-            // Key hashes are safe to log, and a report needs both.
-            Verdict::Refused(pin) => Err(rustls::Error::General(format!(
-                "the tls key for {host} changed: pinned {pin}, presented {}",
-                hex::encode(presented)
-            ))),
+        let presented = Presented { host, sha256, is_ca_valid };
+        if self.is_new(&presented)? {
+            *self.presented.lock() = Some(presented);
         }
+        Ok(ServerCertVerified::assertion())
     }
 
     /// Checks against the key alone, because rustls's own check parses the whole
