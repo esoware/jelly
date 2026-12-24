@@ -2,6 +2,7 @@ use std::fmt;
 
 use argon2::{Algorithm, Argon2, Version};
 use secrecy::{ExposeSecret as _, SecretString};
+use unicode_normalization::UnicodeNormalization as _;
 use zeroize::Zeroizing;
 
 use crate::error::VaultError;
@@ -20,6 +21,31 @@ impl VaultPassword {
     pub const fn new(value: SecretString) -> Self {
         Self(value)
     }
+
+    /// The form vaults are sealed under, since two keyboards can type one password as different
+    /// bytes.
+    pub(crate) fn composed(&self) -> Self {
+        Self(collect_exact(self.0.expose_secret().nfc()))
+    }
+
+    /// Earlier builds sealed a vault under the bytes as typed, so it opens under those too.
+    pub(crate) fn forms(&self) -> Vec<Self> {
+        let typed = self.0.expose_secret();
+        let mut forms = vec![self.composed()];
+        for form in [SecretString::from(typed), collect_exact(typed.nfd())] {
+            if forms.iter().all(|known| known.0.expose_secret() != form.expose_secret()) {
+                forms.push(Self(form));
+            }
+        }
+        forms
+    }
+}
+
+/// Sizing the buffer up front means it never reallocates and leaves an unwiped copy.
+fn collect_exact(chars: impl Iterator<Item = char> + Clone) -> SecretString {
+    let mut collected = String::with_capacity(chars.clone().map(char::len_utf8).sum());
+    collected.extend(chars);
+    SecretString::from(collected)
 }
 
 impl fmt::Debug for VaultPassword {

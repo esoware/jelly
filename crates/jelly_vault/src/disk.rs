@@ -24,9 +24,15 @@ pub(crate) fn create(destination: &Path, bytes: &[u8]) -> Result<(), VaultError>
 
 pub(crate) fn write(destination: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let directory = parent_of(destination);
-    stage(directory, bytes)?
-        .persist(destination)
+    let staged = stage(directory, bytes)?
+        .into_temp_path()
+        .keep()
         .map_err(|error| VaultError::io(destination, error.error))?;
+    // Not `persist`, which on Windows can't replace a file another program holds open.
+    fs::rename(&staged, destination).map_err(|error| {
+        let _ = fs::remove_file(&staged);
+        VaultError::io(destination, error)
+    })?;
     sync_dir(directory);
     Ok(())
 }

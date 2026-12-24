@@ -52,7 +52,7 @@ pub(crate) struct Derivation {
 }
 
 impl Derivation {
-    pub(crate) fn password_keys(
+    fn password_keys(
         &self,
         master: &MasterKey,
         password: &VaultPassword,
@@ -60,6 +60,23 @@ impl Derivation {
     ) -> Result<PasswordKeys, VaultError> {
         let hash = hash_password(password, &self.kdf_salt, self.kdf_params)?;
         Ok(combine_factors(master, &hash, &self.hkdf_salt, wallet_id))
+    }
+
+    /// Tries every form of `password` until one yields `commitment`.
+    pub(crate) fn proven_keys(
+        &self,
+        master: &MasterKey,
+        password: &VaultPassword,
+        wallet_id: &str,
+        commitment: &[u8; COMMITMENT_LEN],
+    ) -> Result<PasswordKeys, VaultError> {
+        for form in password.forms() {
+            let keys = self.password_keys(master, &form, wallet_id)?;
+            if keys.check_commitment(commitment).is_ok() {
+                return Ok(keys);
+            }
+        }
+        Err(VaultError::WrongPassword)
     }
 }
 
@@ -69,10 +86,7 @@ pub(crate) struct PasswordKeys {
 }
 
 impl PasswordKeys {
-    pub(crate) fn check_commitment(
-        &self,
-        recorded: &[u8; COMMITMENT_LEN],
-    ) -> Result<(), VaultError> {
+    fn check_commitment(&self, recorded: &[u8; COMMITMENT_LEN]) -> Result<(), VaultError> {
         if bool::from(self.commitment.ct_eq(recorded)) {
             Ok(())
         } else {
@@ -122,7 +136,7 @@ impl SessionKeys {
             kdf_salt: *random_bytes::<KDF_SALT_LEN>()?,
             hkdf_salt: *random_bytes::<HKDF_SALT_LEN>()?,
         };
-        let password_keys = derivation.password_keys(master, password, wallet_id)?;
+        let password_keys = derivation.password_keys(master, &password.composed(), wallet_id)?;
         let mac_key = header_mac_key(master, &derivation.hkdf_salt, wallet_id);
         Ok(Self::new(&password_keys, mac_key, derivation))
     }
