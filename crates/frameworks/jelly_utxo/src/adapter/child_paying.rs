@@ -8,13 +8,13 @@ use crate::cpfp::{ChildRequest, Package, Unconfirmed, build_child};
 use crate::error::UtxoError;
 use crate::original::Original;
 use crate::params::UtxoParams;
-use crate::utxo::Utxo;
+use crate::utxo::{Origin, Utxo, value_of};
 
 #[derive(Debug, Clone)]
 pub(super) struct ChildPaying {
     package: Package,
     sources: Vec<Watched>,
-    change: OutPoint,
+    change: Utxo,
 }
 
 impl ChildPaying {
@@ -38,11 +38,22 @@ impl ChildPaying {
             .find_map(|(index, txout)| owner_of(&txout.script_pubkey).map(|owner| (index, owner)))
             .ok_or(UtxoError::NoChange { txid })?;
         let vout = u32::try_from(index).expect("a decoded transaction has under 2^32 outputs");
+        let change = Utxo::new(
+            OutPoint { txid, vout },
+            value_of(&outputs[index]),
+            owner.script.clone(),
+            None,
+            Origin::Ordinary,
+        );
         Ok(Self {
             package: Package::new(Unconfirmed::from(original), ancestors),
             sources: sources_led_by(Some(owner), spenders),
-            change: OutPoint { txid, vout },
+            change,
         })
+    }
+
+    pub(super) const fn change(&self) -> &Utxo {
+        &self.change
     }
 
     pub(super) fn sources(&self) -> &[Watched] {
@@ -63,7 +74,7 @@ impl ChildPaying {
     ) -> Result<BuiltTx, UtxoError> {
         let change = coins
             .iter()
-            .find(|coin| coin.outpoint() == self.change)
+            .find(|coin| coin.outpoint() == self.change.outpoint())
             .ok_or(UtxoError::ChangeSpent { txid: self.package.parent() })?;
         let request = ChildRequest {
             fee_rate: rate,

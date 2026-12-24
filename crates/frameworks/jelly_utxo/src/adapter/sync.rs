@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use jelly_core::{
     AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline, EventSink,
@@ -7,6 +8,7 @@ use jelly_core::{
 };
 
 use crate::adapter::UtxoAdapter;
+use crate::adapter::client::Horizon;
 use crate::adapter::state::ChainState;
 use crate::adapter::watched::Watched;
 use crate::cursor::SyncCursor;
@@ -20,7 +22,7 @@ const TARGET: &str = "jelly::utxo::sync";
 /// The history one round decodes before it saves. A first sync of a busy address takes many.
 const ROUND_TXS: usize = 400;
 
-/// Small enough that a slow server answers inside the pool's per-attempt timeout.
+/// Small enough that the deadline is checked often.
 const TX_CHUNK: usize = 100;
 const HEADER_CHUNK: usize = 200;
 
@@ -48,12 +50,27 @@ impl UtxoAdapter {
                 pending: pending.remove(&entry.address_id).unwrap_or_default(),
             })
             .collect();
-        let snapshot = self.client.snapshot(&scripts).await?;
+        // Two servers a block apart are both current.
+        let last_tip = self.state.read().tip().map(|tip| tip.saturating_sub(1));
+        let mined = scripts
+            .iter()
+            .filter_map(|entry| entry.cursor.as_ref())
+            .flat_map(SyncCursor::mined)
+            .map(|(_, height)| height)
+            .max();
+        let horizon = Horizon {
+            highest_seen: last_tip.max(mined).unwrap_or(0),
+            // Without a clock no tip counts as young.
+            now_unix_seconds: self.clock.now_secs().unwrap_or(i64::MAX),
+            block_interval_seconds: params.block_interval_seconds,
+        };
+        let snapshot = self.client.snapshot(&scripts, horizon).await?;
         snapshot.forget_reshared(&mut scripts);
         let is_late = deadline.is_expired(self.clock.as_ref());
         loop {
             let round = snapshot.next_round(&scripts, ROUND_TXS);
             if !self.fetch_round(&round, fetched, deadline).await? {
+                self.is_behind.store(!is_late, Ordering::Release);
                 let tip = u64::from(snapshot.tip_height);
                 return Ok((!is_late).then(|| ChainSyncProgress::at_tip(params.chain, tip, false)));
             }
@@ -61,10 +78,12 @@ impl UtxoAdapter {
             fetched.keep_later(&round);
 
             let progress = outcome.progress(params);
+            let is_caught_up = outcome.is_caught_up;
             let live = outcome.live_outpoints();
             let mut state = ChainState::at_tip(outcome.tip_height);
-            let read = outcome.addresses.into_iter().zip(&snapshot.histories);
-            for (entry, (pass, history)) in scripts.iter_mut().zip(read) {
+            for pass in outcome.addresses {
+                let entry = &mut scripts[pass.index];
+                let history = &snapshot.histories[pass.index];
                 for refused in &pass.refused {
                     tracing::warn!(
                         target: TARGET,
@@ -80,12 +99,15 @@ impl UtxoAdapter {
                 }
                 let kept: Arc<[PendingTx]> = pass.pending.into();
                 state.record(pass.address_id, pass.coins, history, Arc::clone(&kept));
+                state.remember(pass.cursor.pending());
                 entry.cursor = Some(pass.cursor);
                 entry.pending = kept;
             }
-            self.claims.retain_live(&live);
             *self.state.write() = state;
-            if progress.is_history_complete || deadline.is_expired(self.clock.as_ref()) {
+            // After the state, or a build could read a spent coin whose claim is already gone.
+            self.claims.retain_live(&live);
+            if is_caught_up || deadline.is_expired(self.clock.as_ref()) {
+                self.is_behind.store(!is_caught_up, Ordering::Release);
                 return Ok(Some(progress));
             }
         }
@@ -102,13 +124,13 @@ impl UtxoAdapter {
             if deadline.is_expired(self.clock.as_ref()) {
                 return Ok(false);
             }
-            fetched.add(self.client.txs(chunk).await?);
+            self.client.fetch_txs(chunk, fetched).await?;
         }
         for chunk in fetched.missing_parents(round).chunks(TX_CHUNK) {
             if deadline.is_expired(self.clock.as_ref()) {
                 return Ok(false);
             }
-            fetched.add(self.client.txs(chunk).await?);
+            self.client.fetch_txs(chunk, fetched).await?;
         }
         let missing: Vec<u32> = round
             .heights
@@ -120,8 +142,7 @@ impl UtxoAdapter {
             if deadline.is_expired(self.clock.as_ref()) {
                 return Ok(false);
             }
-            let headers = self.client.headers(chunk).await?;
-            fetched.headers.extend(chunk.iter().copied().zip(headers));
+            self.client.fetch_headers(chunk, fetched).await?;
         }
         Ok(true)
     }
@@ -174,6 +195,11 @@ impl UtxoAdapter {
 /// the last one.
 async fn publish(params: &UtxoParams, events: &dyn EventSink, pass: &AddressPass) {
     let balance = Utxo::total(&pass.coins);
+    // A record without a height leaves the one its row holds, so this goes before a settled one.
+    for txid in &pass.dropped {
+        let dropped = TxConfirmation { txid: params.txid(*txid), confirmations: 0 };
+        events.emit(WalletEvent::TxConfirmed(dropped)).await;
+    }
     for record in &pass.records {
         events.emit(WalletEvent::TxDetected(record.clone())).await;
         if record.confirmations > 0 && record.confirmations <= params.confirmation_watch_depth {

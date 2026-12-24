@@ -8,9 +8,11 @@ use jelly_core::{
 };
 use jelly_electrum::{ElectrumClient, Method, test_util::Answer};
 use jelly_net::{Connect, Endpoint, Identity, NetError};
-use jelly_utxo::UtxoParams;
+use jelly_utxo::{UtxoParams, test_util::MINED_AT};
 
-use crate::common::{BITCOIN, CHAINS, Harness, LITECOIN, Setup, Wallet, kind_of, quoted, synced};
+use crate::common::{
+    BITCOIN, CHAINS, Harness, LITECOIN, Ledger, Setup, Wallet, decode, kind_of, quoted, synced,
+};
 
 const FUNDING_SAT: u64 = 500_000;
 const PAYMENT_SAT: u64 = 100_000;
@@ -120,6 +122,29 @@ async fn a_server_that_answers_with_a_different_transaction_id_leaves_the_send_u
             params.chain
         );
     }
+}
+
+/// The user pays again because the server a pass reached never took the first send.
+#[tokio::test]
+async fn a_refusal_of_a_send_another_server_took_leaves_it_unresolved() {
+    let (harness, wallet, tx) = signed(&BITCOIN).await;
+    let sent = decode(tx.raw.as_bytes());
+    Ledger::new()
+        .known(&wallet.funding)
+        .confirmed(&wallet.payment, MINED_AT)
+        .mempool(&sent)
+        .serve(&harness);
+    harness.sync().await.unwrap();
+    wallet.ledger().serve(&harness);
+    harness.sync().await.unwrap();
+
+    let request = harness.request(wallet.theirs.address(), PAYMENT_SAT, "2");
+    let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+    let again = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
+    assert_eq!(again.txid, tx.txid, "the same coin, payment, and fee");
+    refuse(&harness, "min relay fee not met, 100 < 141");
+    let error = harness.adapter.broadcast(&again).await.unwrap_err();
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error}");
 }
 
 const CONNECT_WAIT: Duration = Duration::from_secs(5);

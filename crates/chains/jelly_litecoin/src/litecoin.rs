@@ -104,6 +104,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     has_cash_tokens: false,
     has_slp_tokens: false,
     confirmation_watch_depth: 6,
+    block_interval_seconds: 150,
     coinbase_maturity: 100,
     pegout_maturity: 6,
     address_notes: &[AddressNote {
@@ -112,11 +113,23 @@ pub const PARAMS: UtxoParams = UtxoParams {
         message: "This legacy 3... address is valid on both Litecoin and Bitcoin. Confirm the recipient expects Litecoin before sending.",
     }],
     // An MWEB address isn't an output script, and Electrum's scripthash index can't see
-    // its extension block.
-    address_refusals: &[AddressRefusal {
-        prefix: "ltcmweb",
-        message: "Jelly cannot send to or scan Litecoin MWEB addresses. Use a regular Litecoin address.",
-    }],
+    // its extension block. `g` and `f` are witness versions 8 and 9, Litecoin Core's
+    // `MWEB_HOG_ADDR_WITNESS_VERSION` and `MWEB_PEGIN_WITNESS_VERSION`. No key signs for
+    // either.
+    address_refusals: &[
+        AddressRefusal {
+            prefix: "ltcmweb",
+            message: "Jelly cannot send to or scan Litecoin MWEB addresses. Use a regular Litecoin address.",
+        },
+        AddressRefusal {
+            prefix: "ltc1g",
+            message: "This address belongs to Litecoin's MWEB, and nobody holds a key to it. A payment to it would be lost. Use a regular Litecoin address.",
+        },
+        AddressRefusal {
+            prefix: "ltc1f",
+            message: "This address moves coins into Litecoin's MWEB, which Jelly cannot do. Use a regular Litecoin address.",
+        },
+    ],
     fee_ceiling: Amount::from_base_units(2_000_000),
     // The relay floor, not Core's higher consolidation rate, so coin selection
     // doesn't overprice change.

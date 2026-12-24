@@ -905,3 +905,23 @@ async fn bug_a_send_with_an_input_jelly_cannot_spend_is_refused_without_blaming_
          bump was given up as a failure of theirs: {outcome:?}"
     );
 }
+
+#[tokio::test]
+async fn the_change_of_an_original_comes_back_once_its_replacement_is_discarded() {
+    let sent = sent(&BITCOIN).await;
+    sent.ledger()
+        .mempool(&sent.original)
+        .unconfirmed(&sent.original, CHANGE_VOUT, change_of(&sent.original))
+        .serve(&sent.harness);
+    sent.harness.sync().await.unwrap();
+    let replacement = sent.bump(HIGHER).await.unwrap();
+    sent.harness.sync().await.unwrap();
+
+    let request = sent.harness.request(sent.wallet.theirs.address(), 50_000, RATE);
+    let error = sent.harness.adapter.build_tx(&request).await.unwrap_err();
+    assert!(matches!(error, ChainError::InsufficientFunds { .. }), "{error}");
+    let tracker = sent.harness.adapter.pending_tracker().unwrap();
+    tracker.discard(&replacement).await.unwrap();
+    let next = payload(&sent.harness.adapter.build_tx(&request).await.unwrap());
+    assert_eq!(next.tx.input[0].previous_output.txid, sent.original.compute_txid());
+}
