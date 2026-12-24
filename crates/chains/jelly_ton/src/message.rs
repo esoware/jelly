@@ -19,7 +19,7 @@ const SEND_PAY_FEES_SEPARATELY: u8 = 1;
 const SEND_IGNORE_ERRORS: u8 = 2;
 const SEND_CARRY_ALL_BALANCE: u8 = 128;
 /// TEP-74 notifies the recipient only when a transfer forwards a nonzero amount.
-const FORWARD_NANOGRAM: u32 = 1;
+pub(crate) const FORWARD_NANOGRAM: u32 = 1;
 const COMMENT_HEAD_BYTES: usize = 123;
 const COMMENT_TAIL_BYTES: usize = 127;
 
