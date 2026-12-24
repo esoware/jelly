@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, CursorScope, CursorStore as _, Deadline, ScanStream,
+    ChainAdapter as _, ChainError, ChainId, CursorScope, CursorStore as _, Deadline, ScanStream,
     WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances},
 };
 use jelly_xrp::{Method, XrpAdapter, XrpError, XrpNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use super::common::{Node, OWNER, transaction, watched};
+use super::common::{Node, OWNER, RECIPIENT, transaction, watched};
 
 #[tokio::test]
 async fn history_pages_resume_across_adapter_restarts() {
@@ -62,6 +62,27 @@ async fn a_truncated_history_range_cannot_look_complete() {
     let error = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
     assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
     assert_eq!(node.cursors.advance_count(), 0);
+}
+
+#[tokio::test]
+async fn bug_an_address_whose_history_cannot_be_read_does_not_hide_the_next_ones_balance() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let second = WatchedAddressBuilder::new(2, ChainId::Xrp, RECIPIENT).build();
+    adapter.set_watch_set(&[watched(), second]).await.unwrap();
+    let sink = FakeEventSink::new();
+    for _ in 0..3 {
+        node.state.lock().pages.push_back(json!({"account":OWNER,"validated":true,
+            "ledger_index_min":89_000_000,"ledger_index_max":90_000_000,"transactions":[]}));
+        let _ = adapter.sync(Deadline::NEVER, &sink).await;
+    }
+    let updated: HashSet<i64> =
+        balances(&sink.drain()).into_iter().map(|(address_id, ..)| address_id).collect();
+    assert_eq!(
+        updated,
+        HashSet::from([1, 2]),
+        "expected both addresses to report a balance while the first one's history cannot be read"
+    );
 }
 
 #[tokio::test]

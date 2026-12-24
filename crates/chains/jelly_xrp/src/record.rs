@@ -226,4 +226,30 @@ mod tests {
         assert_eq!(record.amount, Amount::ZERO);
         assert_eq!(record.fee, Some(Amount::from(12u64)));
     }
+
+    /// Mainnet `OfferCreate` 2831F2BF5A8441B1CE7167852F9FBFAEBE418CB265943725E175C8514C217F1B. The
+    /// `Delegate` pays the `Fee`: xrpl.org/docs/references/protocol/transactions/common-fields.
+    #[test]
+    fn bug_a_transaction_its_delegate_paid_for_moves_no_xrp_of_the_account() {
+        let account = "rEkWpCeherNQv9CDkYw6ZicYHuJuAgLRbt";
+        let delegate = "rf3Xo1DxCCMCwtLcqd887qBvRagQoacgUe";
+        let row = json!({"validated":true,"ledger_index":108_738_788,
+        "hash":"2831F2BF5A8441B1CE7167852F9FBFAEBE418CB265943725E175C8514C217F1B",
+        "Account":account,"Delegate":delegate,"TransactionType":"OfferCreate","Fee":"12",
+        "meta":{"TransactionResult":"tesSUCCESS","AffectedNodes":[
+            {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                "PreviousFields":{"Balance":"40389492"},
+                "FinalFields":{"Account":delegate,"Balance":"40389480"}}},
+            {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                "PreviousFields":{"Sequence":108_475_166},
+                "FinalFields":{"Account":account,"Balance":"1578506696"}}},
+        ]}});
+        let watched = Watched { address_id: 1, address: account.to_owned() };
+        let record = of_transaction(&row, &watched, 108_738_788).unwrap();
+        assert!(
+            record.as_ref().is_none_or(|record| record.amount.is_zero()),
+            "expected a transaction that left the account's balance alone to move nothing, got \
+             {record:?}"
+        );
+    }
 }
