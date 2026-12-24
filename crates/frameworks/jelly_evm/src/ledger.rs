@@ -29,6 +29,7 @@ pub(crate) struct Tracked {
     pub(crate) nonce: u64,
     pub(crate) asset: AssetId,
     pub(crate) amount: Amount,
+    pub(crate) is_send_max: bool,
     /// The recipient the user named, not the token contract.
     pub(crate) to: Address,
     pub(crate) fee: FeePair,
@@ -46,12 +47,13 @@ pub(crate) struct Tracked {
 
 impl Tracked {
     pub(crate) const fn held(intent: Intent, nonce: u64, fee: FeePair, now_millis: u64) -> Self {
-        let Intent { from, asset, to, amount } = intent;
+        let Intent { from, asset, to, amount, is_send_max } = intent;
         Self {
             from,
             nonce,
             asset,
             amount,
+            is_send_max,
             to,
             fee,
             calldata: None,
@@ -69,12 +71,13 @@ impl Tracked {
         calldata: Option<Bytes>,
         envelope: Envelope,
     ) -> Self {
-        let Intent { from, asset, to, amount } = intent;
+        let Intent { from, asset, to, amount, is_send_max } = intent;
         Self {
             from,
             nonce,
             asset,
             amount,
+            is_send_max,
             to,
             fee,
             calldata,
@@ -140,6 +143,14 @@ pub(crate) struct InFlight {
     pub(crate) from: Address,
 }
 
+/// What a sender's own sends will still take from a balance read before they are mined.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Outgoing {
+    pub(crate) native_wei: u128,
+    pub(crate) token_units: u128,
+    pub(crate) sends: u128,
+}
+
 /// What a store keeps of a ledger.
 #[derive(Debug, Default)]
 pub(crate) struct Restored {
@@ -201,6 +212,45 @@ impl Ledger {
             .filter(|&&(sender, gap)| sender == from && gap >= unused && !holds(gap))
             .map(|&(_, gap)| gap)
             .fold(unused.max(past_held), u64::min)
+    }
+
+    pub(crate) fn has_sends_besides(&self, from: Address, nonce: Option<u64>) -> bool {
+        self.outbound(from, None).any(|(entry, _)| Some(entry.nonce) != nonce)
+    }
+
+    /// Leaves out the sends below `mined_nonce`, whose spends the balance already reflects,
+    /// and those at `replaced_nonce`. Only one transaction can take a nonce, so each counts
+    /// for the dearest of its sends.
+    pub(crate) fn outgoing(
+        &self,
+        from: Address,
+        asset: AssetId,
+        mined_nonce: u64,
+        replaced_nonce: u64,
+    ) -> Result<Outgoing, EvmError> {
+        let mut by_nonce: BTreeMap<u64, (u128, u128)> = BTreeMap::new();
+        for (entry, envelope) in self.outbound(from, None) {
+            if entry.nonce < mined_nonce || entry.nonce == replaced_nonce {
+                continue;
+            }
+            let is_payment = entry.calldata.is_none() && entry.to != from;
+            let token_units = match asset {
+                AssetId::Token(_) if is_payment && entry.asset == asset => {
+                    entry.amount.base_units()
+                }
+                AssetId::Native(_) | AssetId::Token(_) => 0,
+            };
+            let (dearest_wei, most_units) = by_nonce.entry(entry.nonce).or_default();
+            *dearest_wei = envelope.max_cost_wei()?.max(*dearest_wei);
+            *most_units = token_units.max(*most_units);
+        }
+        Ok(by_nonce.into_values().fold(Outgoing::default(), |total, (native_wei, token_units)| {
+            Outgoing {
+                native_wei: total.native_wei.saturating_add(native_wei),
+                token_units: total.token_units.saturating_add(token_units),
+                sends: total.sends + 1,
+            }
+        }))
     }
 
     pub(crate) fn replacement_floor(

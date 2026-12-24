@@ -54,11 +54,12 @@ impl FeePair {
     }
 
     /// Geth and its forks require both halves at least 10 percent higher, and one wei
-    /// short is a refusal.
+    /// short is a refusal. An equal half is one too, zero included.
     pub(crate) fn replacement_floor(self) -> Result<Self, EvmError> {
+        let raised = |field, wei| Ok(units::scale_pct_up(field, wei, 110)?.max(1));
         Self::new(
-            units::scale_pct_up("max fee per gas", self.max_fee_per_gas, 110)?,
-            units::scale_pct_up("max priority fee per gas", self.max_priority_fee_per_gas, 110)?,
+            raised("max fee per gas", self.max_fee_per_gas)?,
+            raised("max priority fee per gas", self.max_priority_fee_per_gas)?,
         )
     }
 
@@ -237,7 +238,8 @@ impl Overrides {
             .data
             .as_deref()
             .map(|text| units::parse_hex("calldata", text).map(Bytes::from))
-            .transpose()?;
+            .transpose()?
+            .filter(|calldata| !calldata.is_empty());
         Ok(Self { nonce: request.nonce, calldata, ..Self::price_of(&request.fee)? })
     }
 

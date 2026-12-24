@@ -420,7 +420,7 @@ mod tests {
     fn a_landing_accounts_for_its_fee_and_only_the_native_value_it_paid_away() {
         let send = |asset: AssetId, to: Address| {
             let amount = Amount::from_base_units(1_000);
-            let intent = Intent { from: address(1), asset, to, amount };
+            let intent = Intent { from: address(1), asset, to, amount, is_send_max: false };
             Tracked::held(intent, 0, FeePair::new(0, 0).expect("a pair"), 0)
         };
         let receipt = |status: Option<u8>| Receipt {

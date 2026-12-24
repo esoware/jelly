@@ -79,7 +79,8 @@ pub(crate) fn pair(cap: u128) -> FeePair {
 }
 
 pub(crate) fn payment(from: Address, to: Address) -> Intent {
-    Intent { from, asset: NATIVE, to, amount: Amount::from_base_units(1) }
+    let amount = Amount::from_base_units(1);
+    Intent { from, asset: NATIVE, to, amount, is_send_max: false }
 }
 
 pub(crate) fn held(from: Address, nonce: u64, cap: u128) -> Tracked {

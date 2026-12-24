@@ -28,6 +28,8 @@ pub(crate) struct Intent {
     pub(crate) asset: AssetId,
     pub(crate) to: Address,
     pub(crate) amount: Amount,
+    /// The coin was sent whole, so a dearer replacement pays its fee out of the amount.
+    pub(crate) is_send_max: bool,
 }
 
 impl EvmPayload {
@@ -170,6 +172,7 @@ mod tests {
                 asset: AssetId::Native(ChainId::Ethereum),
                 to: address(2),
                 amount: Amount::from_base_units(COIN),
+                is_send_max: false,
             },
         )
     }
@@ -213,6 +216,7 @@ mod tests {
                 asset: AssetId::Token(TokenId::UsdtErc20.into()),
                 to: recipient,
                 amount: Amount::from_base_units(2_500_000),
+                is_send_max: false,
             },
         );
         assert_eq!(payload.call_target(), Some(token.address()), "the transaction calls the token");
@@ -261,6 +265,7 @@ mod tests {
                 asset,
                 to: address(2),
                 amount: Amount::from_base_units(5),
+                is_send_max: false,
             };
             EvmPayload::new(transaction(&ETHEREUM, 7, 50_000, pair(30, 1), &shape), intent)
         };

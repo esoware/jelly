@@ -106,6 +106,8 @@ struct StoredSend {
     txid: B256,
     asset: AssetId,
     amount: Amount,
+    #[serde(default)]
+    is_send_max: bool,
     to: Address,
     /// Decimal strings, so the numbers a replacement must beat survive a restart exactly.
     max_fee_per_gas: Amount,
@@ -126,6 +128,7 @@ impl StoredSend {
             txid: envelope.txid,
             asset: entry.asset,
             amount: entry.amount,
+            is_send_max: entry.is_send_max,
             to: entry.to,
             max_fee_per_gas: Amount::from_base_units(entry.fee.max_fee_per_gas()),
             max_priority_fee_per_gas: Amount::from_base_units(entry.fee.max_priority_fee_per_gas()),
@@ -154,6 +157,7 @@ impl TryFrom<StoredSend> for Tracked {
             nonce: stored.nonce,
             asset: stored.asset,
             amount: stored.amount,
+            is_send_max: stored.is_send_max,
             to: stored.to,
             fee,
             calldata: stored.calldata,

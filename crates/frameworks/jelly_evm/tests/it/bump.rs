@@ -502,6 +502,33 @@ async fn bug_a_pass_never_sends_out_again_what_the_user_canceled() {
     );
 }
 
+#[tokio::test]
+async fn a_cancel_is_never_refused_for_what_the_other_pending_sends_will_take() {
+    let sent = sent().await;
+    let mut second =
+        pinned(PEER, AssetId::Native(ChainId::Ethereum), 3 * ETH, CAP_WEI, TIP_WEI, 21_000);
+    second.nonce = Some(NONCE + 1);
+    sent.harness.send(&second).await;
+
+    sent.harness.node.always(Method::GetBalance, Answer::ok(&quantity(ETH)));
+    let cancel = sent.cancel(&FeeSelection::NORMAL).await;
+    assert!(cancel.is_ok(), "it only lowers what the pending sends take: {cancel:?}");
+}
+
+#[tokio::test]
+async fn speeding_up_a_send_max_never_sends_coin_that_came_in_since() {
+    let harness = Harness::signer(Setup::default(), NONCE).await;
+    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(21_000)));
+    let mut everything = payment(PEER, NONCE);
+    everything.amount = SendAmount::Max;
+    let signed = harness.send(&everything).await;
+
+    harness.node.always(Method::GetBalance, Answer::ok(&quantity(9 * ETH)));
+    let sent = Sent { harness, signed };
+    let replacement = sent.bump(&FeeSelection::NORMAL).await.unwrap();
+    assert_eq!(replacement.preview.amount.base_units(), 5 * ETH - CAP_WEI * 21_000);
+}
+
 /// A node asks for the value and the raised cap together, and a send-max left nothing over.
 #[tokio::test]
 async fn bug_a_send_max_can_still_be_sped_up() {
