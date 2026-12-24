@@ -26,6 +26,7 @@ pub(crate) struct Recipient {
     pub(crate) is_funded: bool,
     pub(crate) is_authorized: bool,
     pub(crate) balance_drops: u64,
+    pub(crate) amm_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -71,6 +72,7 @@ impl Default for State {
                 is_funded: true,
                 is_authorized: false,
                 balance_drops: 10_000_000,
+                amm_id: None,
             },
             is_validated: true,
             fee: String::from("10"),
@@ -157,6 +159,7 @@ impl XrpNode for Node {
                         "OwnerCount":if is_sender {state.owner_count} else {0},
                         "Flags":if is_sender {state.sender.flags} else {state.recipient.flags},
                         "MintedNFTokens":if is_sender {state.sender.minted_nftokens} else {None},
+                        "AMMID":if is_sender {None} else {state.recipient.amm_id.as_deref()},
                     }}),
                 )
             }

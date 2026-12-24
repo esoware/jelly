@@ -16,9 +16,9 @@ const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
 const REFERENCE_FEE_DROPS: u64 = 10;
 const DELETION_SEQUENCE_GAP: u32 = 256;
-// rippled's page cap. It won't delete an account that owns over 1000 objects.
-const OBJECTS_PAGE_LIMIT: u32 = 400;
-const MAX_OBJECT_PAGES: usize = 3;
+// rippled won't delete an account that owns over 1000 objects. A page holds at most 400 and counts
+// the objects its filter leaves out.
+const OBJECT_PAGE_LIMITS: [u32; 3] = [400, 400, 200];
 const HISTORY_PAGE_LIMIT: u32 = 200;
 // rippled raises a lower limit to this.
 const MIN_HISTORY_PAGE_LIMIT: u32 = 10;
@@ -60,6 +60,11 @@ pub(crate) struct AccountRoot {
     first_nftoken_sequence: Option<u32>,
     #[serde(rename = "MintedNFTokens")]
     minted_nftokens: Option<u32>,
+    #[serde(rename = "BurnedNFTokens")]
+    burned_nftokens: Option<u32>,
+    /// rippled sets at most one of the three, on an account no key controls.
+    #[serde(rename = "AMMID", alias = "VaultID", alias = "LoanBrokerID")]
+    pseudo_account_id: Option<String>,
 }
 
 impl AccountRoot {
@@ -73,6 +78,15 @@ impl AccountRoot {
 
     pub(crate) const fn is_deposit_auth_required(&self) -> bool {
         self.flags & LSF_DEPOSIT_AUTH != 0
+    }
+
+    pub(crate) const fn is_pseudo_account(&self) -> bool {
+        self.pseudo_account_id.is_some()
+    }
+
+    /// An NFT someone else holds is in no object list of its issuer.
+    pub(crate) fn has_unburned_nfts(&self) -> bool {
+        self.minted_nftokens.unwrap_or(0) != self.burned_nftokens.unwrap_or(0)
     }
 
     /// rippled fails `AccountDelete` with `tecTOO_SOON` while the Sequence, or
@@ -225,10 +239,10 @@ impl XrpClient {
         ledger: &Ledger,
     ) -> Result<bool, XrpError> {
         let mut marker: Option<Value> = None;
-        for _ in 0..MAX_OBJECT_PAGES {
+        for limit in OBJECT_PAGE_LIMITS {
             let mut params = json!({
                 "account": address, "ledger_hash": ledger.hash,
-                "deletion_blockers_only": true, "limit": OBJECTS_PAGE_LIMIT,
+                "deletion_blockers_only": true, "limit": limit,
             });
             if let Some(marker) = marker.take() {
                 params["marker"] = marker;
