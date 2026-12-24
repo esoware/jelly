@@ -604,4 +604,17 @@ mod tests {
         assert!(narrow.is_at_floor());
         assert_eq!(narrow.shrink().blocks(), 32);
     }
+
+    #[test]
+    fn bug_a_self_transfer_names_the_placeholder_its_fee_left() {
+        let owner = Address::repeat_byte(1);
+        let mut cursor = ScanCursor::default();
+        cursor.remember(Placeholder { from: 100, at: 110, is_incoming: false, wei: 10 });
+        let mut to_self = native(TxDirection::SelfTransfer, 1_000, 10, 105);
+        cursor.claim(owner, &mut to_self);
+        assert!(
+            to_self.replaces.is_some(),
+            "the coin came straight back, so the fee is all that left the balance"
+        );
+    }
 }

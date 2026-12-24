@@ -1,13 +1,16 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter as _, ChainError, ChainId, Clock, CursorStore, RawTx, RejectionKind, RetryPolicy,
     SignedTx, TxId, TxOutcome,
-    test_util::{FakeClock, RefusingCursorStore},
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, RefusingCursorStore},
 };
-use jelly_evm::{EvmAdapter, Method};
+use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, RpcCall};
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 use crate::common::{
     Answer, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY, TIP, detail,
@@ -326,4 +329,75 @@ async fn a_transaction_id_that_is_not_thirty_two_bytes_is_refused() {
         SignedTx { raw: RawTx::from_bytes(vec![0x02]), txid: TxId::new(ChainId::Ethereum, "0xab") };
     let error = harness.adapter.broadcast(&malformed).await.expect_err("not an id");
     assert!(matches!(error, ChainError::InvalidInput { .. }), "{error:?}");
+}
+
+/// The first endpoint asked to broadcast answers only once `released`. Any later one takes the
+/// bytes at once, and their block lands before the first one looks at them.
+#[derive(Debug, Default)]
+struct SlowFirstSend {
+    inner: Arc<FakeNode>,
+    has_asked: AtomicBool,
+    asked: Notify,
+    released: Notify,
+}
+
+#[async_trait]
+impl EvmNode for SlowFirstSend {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.inner.call(call).await
+    }
+
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
+        self.inner.batch(calls).await
+    }
+
+    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        if !self.has_asked.swap(true, Ordering::SeqCst) {
+            self.asked.notify_one();
+            self.released.notified().await;
+            if !self.inner.calls_to(Method::SendRawTransaction).is_empty() {
+                let refusal = Answer::refused("nonce too low: next nonce 8, tx nonce 7");
+                self.inner.on(Method::SendRawTransaction, refusal);
+            }
+        }
+        self.inner.broadcast(call).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_send_a_pass_resent_during_its_broadcast_is_still_followed() {
+    let node = FakeNode::new();
+    node.quiet(&sheet(5 * ETH));
+    node.always(Method::GetTransactionCount, Answer::ok(&quantity(7)));
+    node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
+    node.always(Method::FeeHistory, Answer::ok(&fixture("fee_history.json", "result")));
+    node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    let slow = Arc::new(SlowFirstSend { inner: Arc::clone(&node), ..SlowFirstSend::default() });
+    let clock = Arc::new(FakeClock::default());
+    let adapter = EvmAdapter::builder(
+        ETHEREUM,
+        Arc::<SlowFirstSend>::clone(&slow),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+    )
+    .build();
+    adapter.set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+    let unsigned = adapter.build_tx(&payment(PEER, 7)).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
+    node.always(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
+
+    let pass = async {
+        slow.asked.notified().await;
+        let events = FakeEventSink::new();
+        let budget = Duration::from_secs(60);
+        let _ = timeout(budget, adapter.sync(clock.deadline_in(budget), &events)).await;
+        slow.released.notify_one();
+    };
+    let (sent, ()) = tokio::join!(adapter.broadcast(&signed), pass);
+    assert!(
+        !matches!(sent, Err(ChainError::Rejected(_))),
+        "the bytes are in a block, so the user must not be told to send again: {sent:?}"
+    );
+    assert_eq!(adapter.in_flight(), 1, "the send is followed to its receipt");
 }

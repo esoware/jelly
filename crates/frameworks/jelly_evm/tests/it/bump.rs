@@ -1,3 +1,4 @@
+use alloy::hex;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, CustomToken, FeeLevel, FeeQuote,
     FeeSelection, SignedTx, TxDirection, TxId, TxOutcome, TxWarningKind, UnsignedTx,
@@ -6,9 +7,9 @@ use jelly_core::{
 use jelly_evm::Method;
 
 use crate::common::{
-    ARBITRUM, Answer, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY, custom_fee,
-    detail, evm_fee, gwei_text, key_material, payment, pinned, quantity, receipt_for, sheet,
-    watched, word,
+    ARBITRUM, AVALANCHE, Answer, DEEP_ETHEREUM, ETH, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY,
+    custom_fee, detail, evm_fee, fixture, gwei_text, key_material, payment, pinned, quantity,
+    receipt_for, sheet, watched, word,
 };
 
 const NONCE: u64 = 7;
@@ -458,4 +459,45 @@ async fn a_transaction_id_that_is_not_one_is_refused_before_anything_is_fetched(
     bump.quote_bump(&broken, &FeeSelection::NORMAL).await.unwrap_err();
     bump.build_bump(&broken, &FeeSelection::NORMAL).await.unwrap_err();
     assert!(sent.harness.node.calls().is_empty(), "nothing was fetched");
+}
+
+/// Geth's pool, which coreth shares, refuses a replacement unless both halves are strictly above
+/// the original's, zero included.
+#[tokio::test]
+async fn bug_a_replacement_of_a_send_that_tips_nothing_pays_a_tip() {
+    let harness = Harness::new(Setup::on(AVALANCHE));
+    harness.watch(&[watched(7, ChainId::Avalanche, SIGNER)]).await.unwrap();
+    harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
+    harness.node.always(Method::EstimateGas, Answer::ok(&quantity(21_000)));
+    harness
+        .node
+        .always(Method::FeeHistory, Answer::ok(&fixture("fee_history.json", "empty_blocks")));
+    let original = pinned(PEER, AVALANCHE.native(), ETH, GWEI, 0, 21_000);
+    let signed = harness.send(&original).await;
+
+    let bump = harness.adapter.fee_bump().expect("avalanche can replace a transaction");
+    let quote = bump.quote_bump(&signed.txid, &FeeSelection::NORMAL).await.unwrap();
+    let (_, _, tip) = custom_fee(&quote);
+    assert!(tip > 0, "a replacement whose tip is no higher than the original's zero is refused");
+}
+
+#[tokio::test]
+async fn bug_a_pass_never_sends_out_again_what_the_user_canceled() {
+    let sent = sent_with(Setup::default().one_window()).await;
+    let harness = &sent.harness;
+    let cancel = sent.cancel(&FeeSelection::NORMAL).await.unwrap();
+    sent.send(&cancel).await;
+    harness.node.forget_calls();
+
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    harness.node.always(Method::SendRawTransaction, Answer::refused("already known"));
+    harness.sync().await.unwrap();
+    let canceled = hex::encode(sent.signed.raw.as_bytes());
+    let resent = harness.node.calls_to(Method::SendRawTransaction);
+    assert!(
+        resent.iter().all(|call| !call.params.contains(&canceled)),
+        "the canceled payment went back out, where it can still be mined"
+    );
 }

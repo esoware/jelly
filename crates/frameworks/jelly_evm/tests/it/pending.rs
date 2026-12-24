@@ -12,7 +12,7 @@ use jelly_evm::{EvmAdapter, Method};
 
 use crate::common::{
     Answer, DEEP_ETHEREUM, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup, TIP,
-    payment, quantity, receipt, receipt_for, sheet, watched,
+    payment, pinned, quantity, receipt, receipt_for, sheet, usdt, watched, word,
 };
 
 async fn seed_settlement_store(harness: &Harness, cursors: &ControlledCursorStore) -> CursorBytes {
@@ -686,4 +686,58 @@ async fn an_unreadable_stored_sent_set_blocks_every_operation_and_is_never_overw
         );
         assert_eq!(restarted.stored_sent_set().await, Some(saved.clone()));
     }
+}
+
+/// reth's full node keeps every transaction but prunes receipts more than 10,064 blocks old.
+#[tokio::test]
+async fn bug_a_mined_send_whose_receipt_was_pruned_is_never_called_replaced() {
+    let harness = Harness::sent().await;
+    harness.node.quiet(&sheet(4 * ETH));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    let mined = format!(r#"{{"blockNumber":"{:#x}"}}"#, TIP - 20_000);
+    harness.node.always(Method::GetTransactionByHash, Answer::ok(&mined));
+
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    assert!(
+        records.iter().all(|record| record.outcome != TxOutcome::Replaced),
+        "the node has the send in a block, so it paid its recipient: {records:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_receipt_for_another_transaction_does_not_lock_the_wallet_out_after_a_restart() {
+    let harness = Harness::sent().await;
+    harness.node.quiet(&sheet(4 * ETH));
+    let foreign = receipt_for(&format!("0x{}", "ab".repeat(32)), TIP - 100);
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&foreign));
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
+    harness.sync().await.unwrap();
+
+    let restarted = harness.carrying(&[]);
+    let watched = restarted.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await;
+    assert!(watched.is_ok(), "one endpoint's wrong answer blocks every operation: {watched:?}");
+}
+
+#[tokio::test]
+async fn bug_an_approval_sent_as_calldata_is_not_recorded_as_a_token_payment() {
+    let harness = Harness::signer(Setup::default().one_window(), 12).await;
+    harness.node.always(Method::Call, Answer::ok(&word(10_000_000)));
+    let approve = format!("0x095ea7b3{:0>64}{:064x}", PEER.trim_start_matches("0x"), 1);
+    let mut approval = pinned(PEER, usdt(), 2_500_000, 30 * GWEI, GWEI, 65_000);
+    approval.data = Some(approve);
+    let signed = harness.send(&approval).await;
+
+    harness.node.quiet(&sheet(5 * ETH));
+    let landed = receipt_for(signed.txid.value(), TIP - 100);
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&landed));
+    harness.sync().await.unwrap();
+    let moved: u128 = harness
+        .records()
+        .iter()
+        .filter(|record| record.asset == usdt())
+        .map(|record| record.amount.base_units())
+        .sum();
+    assert_eq!(moved, 0, "an approval moves no tokens");
 }

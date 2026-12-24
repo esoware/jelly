@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256, U256};
@@ -19,9 +20,9 @@ use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::common::{
-    self, AVALANCHE, Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness, L1_FEE_WEI, OWNER,
-    PEER, SHEET_ENTRIES, Setup, TIP, TIP_HEX, aggregate, fixture, http_pool, quantity, receipt_for,
-    sheet, sheet_index, sheets_on, watched,
+    self, ARBITRUM, AVALANCHE, Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness,
+    L1_FEE_WEI, OWNER, PEER, SHEET_ENTRIES, Setup, TIP, TIP_HEX, aggregate, fixture, http_pool,
+    quantity, receipt_for, sheet, sheet_index, sheets_on, watched,
 };
 
 /// How long the adapter waits for a row before it records an unexplained coin change.
@@ -1204,4 +1205,112 @@ async fn a_keyless_service_is_sent_no_key() {
     assert!(line.contains("action=txlist&"), "{line}");
     assert!(line.contains("&startblock=10&"), "{line}");
     assert!(!line.contains("apikey"), "{line}");
+}
+
+#[tokio::test]
+async fn bug_one_wrong_tip_does_not_move_the_history_read_past_the_chain() {
+    const ANOTHER_NETWORKS_TIP: u64 = 536_000_000;
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    harness.sync().await.unwrap();
+    for tip in [ANOTHER_NETWORKS_TIP, TIP + 5] {
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+        harness.clock.advance(EvmConfig::default().history_sweep);
+        harness.sync().await.unwrap();
+    }
+
+    let (_, start) = *history.reads().last().expect("the sweep read the service");
+    assert!(start <= TIP + 5, "the read starts at {start}, so no later payment is ever listed");
+}
+
+/// Withdrawn stake arrives without a transaction, so no list ever names it.
+#[tokio::test]
+async fn bug_a_row_that_explained_one_change_does_not_explain_the_next_after_a_restart() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    harness.sync().await.unwrap();
+    history.serve(&payment_in(TIP), &fixture("etherscan.json", "empty"));
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH))));
+    harness.sync().await.unwrap();
+
+    let restarted = restart(&harness, &history);
+    restarted.set_watch_set(&[watched(7, ChainId::Ethereum, OWNER)]).await.unwrap();
+    restarted.sync(harness.deadline(), &harness.events).await.unwrap();
+    harness.drain();
+
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(9 * ETH))));
+    restarted.sync(harness.deadline(), &harness.events).await.unwrap();
+    harness.clock.advance(DELTA_DELAY);
+    restarted.sync(harness.deadline(), &harness.events).await.unwrap();
+    let deltas: Vec<_> = harness
+        .records()
+        .into_iter()
+        .filter(|record| record.detection == TxDetection::BalanceDelta)
+        .map(|record| record.amount.base_units())
+        .collect();
+    assert_eq!(deltas, [3 * ETH], "the listed payment was one coin and already judged");
+}
+
+#[tokio::test]
+async fn bug_a_key_the_history_service_rejects_leaves_the_history_to_logs() {
+    let history = FakeHistory::new();
+    history.refuse(&fixture("etherscan.json", "bad_key"));
+    let harness = Harness::new(Setup { history: Some(history), ..Setup::on(ARBITRUM) });
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheets_on(ARBITRUM, 1, ETH));
+    harness.sync().await.unwrap();
+    harness.sync().await.unwrap();
+    assert!(
+        !harness.node.calls_to(Method::GetLogs).is_empty(),
+        "without a key the wallet reads token transfers from logs, and a revoked one is no better"
+    );
+}
+
+/// Etherscan's documented answer when it runs out of time for a query.
+#[tokio::test]
+async fn bug_a_busy_history_service_defers_a_change_like_any_other_outage() {
+    let (harness, history) = quiet_indexer(5 * ETH).await;
+    harness.sync().await.unwrap();
+    let busy = "Unexpected err, timeout occurred or server too busy. Please try again later";
+    let refusal = serde_json::json!({"status": "0", "message": "NOTOK", "result": busy});
+    history.refuse(&refusal.to_string());
+
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(6 * ETH))));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    assert!(records.is_empty(), "the service may still list the payment: {records:?}");
+}
+
+/// Etherscan's free plan allows three calls a second.
+#[tokio::test]
+async fn bug_a_rate_limit_partway_through_a_history_keeps_the_pages_already_read() {
+    const ROWS: usize = 4_500;
+    let has_refused = AtomicBool::new(false);
+    let service = LoopbackHttp::start(move |request| {
+        let line = request_line(request);
+        let (page, size) = (page_of(line), param_of(line, "offset="));
+        if page == 4 && !has_refused.swap(true, Ordering::SeqCst) {
+            return ("200 OK", fixture("etherscan.json", "rate_limited"));
+        }
+        let rows: Vec<Value> = ((page - 1) * size..ROWS.min(page * size))
+            .map(|index| {
+                let block = 18_000_000 + index as u64;
+                token_row(block, B256::from(U256::from(index)), common::USDT, "1000000")
+            })
+            .collect();
+        ("200 OK", serde_json::json!({"status": "1", "message": "OK", "result": rows}).to_string())
+    })
+    .await
+    .expect("the loopback service starts");
+    let pool = http_pool(ChainId::Ethereum, &[&format!("{}/api", service.url())]);
+    let history = EtherscanHistory::new(pool, "a-key", ETHEREUM).unwrap();
+    let owner: Address = OWNER.parse().unwrap();
+
+    let clock = FakeClock::default();
+    let read = timeout(Duration::from_secs(20), history.tokens(owner, 0, Deadline::NEVER, &clock))
+        .await
+        .expect("the read finished inside its budget");
+    let rows = read.as_ref().map(|page| page.rows().len());
+    assert!(
+        matches!(rows, Ok(3_000..)),
+        "three pages of a thousand rows came back before the refusal: {rows:?}"
+    );
 }
