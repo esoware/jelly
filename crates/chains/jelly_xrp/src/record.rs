@@ -252,4 +252,53 @@ mod tests {
              {record:?}"
         );
     }
+
+    /// Mainnet `Payment` AF88CF86A4CA480BB74AE0BF3C848EE5135385DBA9BC7C458D36A2614261CF83, a swap
+    /// of XRP for EVR. No payment to oneself moves only XRP, since rippled answers temREDUNDANT.
+    #[test]
+    fn bug_xrp_spent_on_another_currency_is_recorded_as_having_left_the_account() {
+        let account = "rHzDQZ4eCaBubGMJye8W2HBKLvJgNrAYSG";
+        let row = json!({"validated":true,"ledger_index":109_210_563,
+        "hash":"AF88CF86A4CA480BB74AE0BF3C848EE5135385DBA9BC7C458D36A2614261CF83",
+        "Account":account,"Destination":account,"TransactionType":"Payment","Fee":"12",
+        "SendMax":"5000010","Amount":{"currency":"EVR",
+            "issuer":"ra9g3LAJm9xJu8Awe7oWzR6VXFB1mpFtSe","value":"354.94303425"},
+        "meta":{"TransactionResult":"tesSUCCESS","AffectedNodes":[
+            {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                "PreviousFields":{"Balance":"41400010"},
+                "FinalFields":{"Account":account,"Balance":"36400000"}}},
+        ]}});
+        let watched = Watched { address_id: 1, address: account.to_owned() };
+        let record = of_transaction(&row, &watched, 109_210_563).unwrap().unwrap();
+        assert_eq!(
+            (record.direction, record.amount.base_units()),
+            (TxDirection::Outgoing, 4_999_998),
+            "expected the XRP the swap spent to have left the account, not to be a transfer \
+             between its own addresses"
+        );
+    }
+
+    /// Any account may finish an escrow, and `Owner` names the one that funded it:
+    /// xrpl.org/docs/references/protocol/transactions/types/escrowfinish.
+    #[test]
+    fn bug_a_finished_escrow_is_credited_to_the_account_that_funded_it() {
+        let funder = "rJQQbfdD5tKvitt9JAuvA16qWB8NZ8SrUF";
+        let finisher = "rPw6JAdM9BGwH4y4LxJQBDybaGNhFLCspU";
+        let row = json!({"validated":true,"hash":"3C".repeat(32),"ledger_index":50_000,
+        "Account":finisher,"Owner":funder,"OfferSequence":7,"TransactionType":"EscrowFinish",
+        "Fee":"12","meta":{"TransactionResult":"tesSUCCESS","AffectedNodes":[
+            {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                "PreviousFields":{"Balance":"1000000"},
+                "FinalFields":{"Account":OWNER,"Balance":"26000000"}}},
+            {"DeletedNode":{"LedgerEntryType":"Escrow",
+                "FinalFields":{"Account":funder,"Destination":OWNER,"Amount":"25000000"}}},
+        ]}});
+        let record = of_transaction(&row, &owner(), 50_000).unwrap().unwrap();
+        assert_eq!(
+            record.counterparty.as_deref(),
+            Some(funder),
+            "expected the XRP to come from the account that put it in escrow, not from the \
+             stranger that submitted the finish"
+        );
+    }
 }

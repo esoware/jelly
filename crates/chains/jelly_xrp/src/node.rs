@@ -112,10 +112,15 @@ impl XrpNode for PooledNode {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use jelly_core::{
-        Amount, ChainAdapter as _, Clock, Deadline, FeeSelection, SendAmount, SystemClock,
-        Transport, TxRequest,
-        test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder},
+        Amount, ChainAdapter as _, ChainError, Clock, Deadline, FeeSelection, KeyKind, SendAmount,
+        SystemClock, Transport, TxId, TxRequest,
+        test_util::{
+            FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
+            key_material_of,
+        },
     };
     use jelly_net::{
         Endpoint, HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy,
@@ -126,9 +131,11 @@ mod tests {
     use crate::adapter::XrpAdapter;
     use crate::client::XrpClient;
     use crate::config::{RIPPLE_EPOCH_UNIX_SECONDS, XRP};
+    use crate::entry::SPEC;
 
     const DELETED: &str = "rf2c74F1Z2BrvL1dV7WMHYo6Jyaw446Fre";
     const OWNER: &str = "rfxdLwsZnoespnTDDb1Xhvbc8EFNdztaoq";
+    const OWNER_SECRET: &str = "a5576c0f63da10e584568c8d134569ff44017b0a249eb70657127ae04f38cc77";
     const RECIPIENT: &str = "rU893viamSnsfP3zjzM2KPxjqZjXSXK6VF";
     const TIP: u64 = 90_000_000;
 
@@ -191,35 +198,101 @@ mod tests {
             "close_time":close_unix_secs - RIPPLE_EPOCH_UNIX_SECONDS}})
     }
 
-    async fn serving(
-        state: Value,
-        history: impl Fn(&Value) -> Value + Send + 'static,
-    ) -> LoopbackHttp {
+    async fn answering(answer: impl Fn(Method, &Value) -> Value + Send + 'static) -> LoopbackHttp {
         LoopbackHttp::start(move |request| {
             let call: Value = serde_json::from_str(&request.body).expect("a json request");
-            let params = &call["params"][0];
-            let method = call["method"].as_str().expect("a method name");
-            let result = if method == Method::ServerState.as_str() {
-                json!({"state":state})
-            } else if method == Method::AccountInfo.as_str() {
-                json!({"validated":true,"ledger_index":TIP,"account_data":{
-                    "Account":params["account"],"Balance":"10000000","Sequence":7,"OwnerCount":0,
-                    "Flags":0}})
-            } else if method == Method::Fee.as_str() {
-                json!({"drops":{"minimum_fee":"10","open_ledger_fee":"10"}})
-            } else if method == Method::AccountTx.as_str() {
-                history(params)
-            } else {
-                panic!("the test needs no {method} call")
-            };
+            let method = call["method"].as_str().and_then(Method::parse).expect("a known method");
+            let result = answer(method, &call["params"][0]);
             ("200 OK", json!({"result":result}).to_string())
         })
         .await
         .expect("a loopback server")
     }
 
+    fn account_info(params: &Value, ledger: u64) -> Value {
+        json!({"validated":true,"ledger_index":ledger,"account_data":{
+            "Account":params["account"],"Balance":"10000000","Sequence":7,"OwnerCount":0,
+            "Flags":0}})
+    }
+
+    fn fee() -> Value {
+        json!({"drops":{"minimum_fee":"10","open_ledger_fee":"10"}})
+    }
+
+    async fn serving(
+        state: Value,
+        history: impl Fn(&Value) -> Value + Send + 'static,
+    ) -> LoopbackHttp {
+        answering(move |method, params| match method {
+            Method::ServerState => json!({"state":state}),
+            Method::AccountInfo => account_info(params, TIP),
+            Method::Fee => fee(),
+            Method::AccountTx => history(params),
+            Method::ServerInfo
+            | Method::AccountObjects
+            | Method::DepositAuthorized
+            | Method::Tx
+            | Method::Submit => panic!("the test needs no {method} call"),
+        })
+        .await
+    }
+
     fn no_history(_params: &Value) -> Value {
         panic!("the test reads no history")
+    }
+
+    /// Holds the last `held_ledgers` of a network at `tip` that never applies a payment.
+    async fn following(
+        tip: &Arc<AtomicU64>,
+        held_ledgers: u64,
+        engine_result: &'static str,
+    ) -> LoopbackHttp {
+        let tip = Arc::clone(tip);
+        answering(move |method, params| {
+            let number = |name: &str| params[name].as_u64().expect("the request names its range");
+            let last_held = tip.load(Ordering::SeqCst);
+            let first_held = last_held - held_ledgers;
+            match method {
+                Method::ServerState => {
+                    let mut state = synced_to(FakeClock::default().now_secs().unwrap());
+                    state["validated_ledger"]["seq"] = last_held.into();
+                    json!({"state":state})
+                }
+                Method::AccountInfo => account_info(params, last_held),
+                Method::Fee => fee(),
+                Method::AccountTx => json!({"account":params["account"],"validated":true,
+                    "ledger_index_min":number("ledger_index_min").max(first_held),
+                    "ledger_index_max":number("ledger_index_max"),"transactions":[]}),
+                Method::Tx => {
+                    let has_searched_all =
+                        number("min_ledger") >= first_held && number("max_ledger") <= last_held;
+                    json!({"error":"txnNotFound","searched_all":has_searched_all})
+                }
+                Method::Submit => json!({"engine_result":engine_result}),
+                Method::ServerInfo | Method::AccountObjects | Method::DepositAuthorized => {
+                    panic!("a payment needs no {method} call")
+                }
+            }
+        })
+        .await
+    }
+
+    fn payment() -> TxRequest {
+        TxRequestBuilder::new(1, RECIPIENT, XRP, Amount::from_base_units(2_000_000)).build()
+    }
+
+    async fn send(adapter: &XrpAdapter) -> Result<TxId, ChainError> {
+        let key = key_material_of(KeyKind::Secp256k1, hex::decode(OWNER_SECRET).unwrap());
+        let unsigned = adapter.build_tx(&payment()).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[key]).unwrap();
+        adapter.broadcast(&signed).await
+    }
+
+    async fn run_passes(adapter: &XrpAdapter, clock: &FakeClock) {
+        for _ in 0..5 {
+            clock.advance(Duration::from_secs(SPEC.poll_secs.into()));
+            adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -267,6 +340,49 @@ mod tests {
             "expected the up-to-date server to price the payment, but in three tries it was asked \
              {} time(s): {quotes:?}",
             current.requests().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_a_payment_a_busy_server_turned_away_is_offered_to_another_one() {
+        let tip = Arc::new(AtomicU64::new(TIP));
+        // A tel code is an error of the local server, and another one could take the payment:
+        // xrpl.org/docs/references/protocol/transactions/transaction-results/tel-codes.
+        let busy = following(&tip, TIP, "telINSUF_FEE_P").await;
+        let idle = following(&tip, TIP, "tesSUCCESS").await;
+        let clock = Arc::new(FakeClock::default());
+        let adapter = adapter(&[&busy, &idle], Arc::<FakeClock>::clone(&clock)).await;
+        let _ = send(&adapter).await;
+        run_passes(&adapter, &clock).await;
+        let submissions = |server: &LoopbackHttp| {
+            let submit = json!(Method::Submit).to_string();
+            server.requests().iter().filter(|request| request.body.contains(&submit)).count()
+        };
+        assert!(
+            submissions(&idle) > 0,
+            "expected the other server to be offered the payment before it expires, but the busy \
+             one was asked all {} times",
+            submissions(&busy)
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_an_expired_send_a_pruned_server_cannot_rule_out_is_settled_by_one_that_can() {
+        let tip = Arc::new(AtomicU64::new(TIP));
+        // rippled's example config recommends keeping 512 ledgers, and `searched_all` is false for
+        // a range that is not all there: xrpl.org's `tx` method.
+        let pruned = following(&tip, 512, "tesSUCCESS").await;
+        let full = following(&tip, TIP, "tesSUCCESS").await;
+        let clock = Arc::new(FakeClock::default());
+        let adapter = adapter(&[&pruned, &full], Arc::<FakeClock>::clone(&clock)).await;
+        send(&adapter).await.unwrap();
+        tip.fetch_add(1_000, Ordering::SeqCst);
+        run_passes(&adapter, &clock).await;
+        let next = adapter.build_tx(&payment()).await;
+        assert!(
+            next.is_ok(),
+            "expected a payment that expired 980 ledgers ago to stop blocking the account once \
+             the server that holds every ledger is asked for it, got {next:?}"
         );
     }
 

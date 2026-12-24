@@ -181,6 +181,23 @@ async fn bug_a_payment_of_up_to_the_base_reserve_can_refill_an_empty_deposit_aut
 }
 
 #[tokio::test]
+async fn bug_a_payment_to_the_zero_account_is_refused_before_it_is_signed() {
+    let node = Node::new();
+    node.state.lock().recipient.is_funded = false;
+    let adapter = node.adapter().await;
+    let mut request = request();
+    // The account whose 20 bytes are all zero. rippled's Payment reads it as no destination and
+    // answers temDST_NEEDED.
+    request.to = String::from("rrrrrrrrrrrrrrrrrrrrrhoLvTp");
+    let built = adapter.build_tx(&request).await;
+    assert!(
+        built.is_err(),
+        "expected a payment that every server refuses as malformed not to be offered for \
+         signing, got {built:?}"
+    );
+}
+
+#[tokio::test]
 async fn unvalidated_accounts_and_excessive_or_malformed_fees_are_refused() {
     let node = Node::new();
     let adapter = node.adapter().await;
