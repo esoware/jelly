@@ -397,6 +397,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bug_a_copy_does_not_outrank_a_token_whose_logo_jelly_leaves_unfetched() {
+        // How Relay answers "dai" on BNB Smart Chain, with Binance-Peg Dai first.
+        let relay = r#"[
+            {"chainId":56,"address":"0x1af3f329e8be154074d8769d1ffa4ee058b1dbc3","symbol":"DAI",
+             "name":"Dai Stablecoin","metadata":{"logoURI":"https://raw.githubusercontent.com/a.png"}},
+            {"chainId":56,"address":"0xfb7191b1b3ad0ee94e4af96d44bde13790a064cc","symbol":"DAI",
+             "name":"Dai Token","metadata":{"logoURI":"https://assets.geckoterminal.com/b"}}]"#;
+        let (index, _) = index(&[("api.relay.link", relay)], 500);
+        let found = index.search("dai", ChainId::Bsc).await.unwrap();
+        let ranked: Vec<(&str, bool)> =
+            found.iter().map(|token| (token.name.as_str(), token.has_logo)).collect();
+        assert_eq!(
+            ranked,
+            [("Dai Stablecoin", false), ("Dai Token", true)],
+            "the index has a logo for both, so its own order decides"
+        );
+    }
+
+    #[tokio::test]
     async fn the_native_coin_another_chain_and_a_token_without_a_ticker_are_not_results() {
         let relay = r#"[
             {"chainId":1,"address":"0x0000000000000000000000000000000000000000","symbol":"ETH",
