@@ -61,6 +61,11 @@ impl ChainEntry for XrpEntry {
         include_str!("../endpoints.json")
     }
 
+    fn reads_scheme(&self, scheme: &str) -> bool {
+        // Wallets wrote `ripple:` before `xrpl:`.
+        [SPEC.uri_scheme, "ripple"].iter().any(|own| scheme.eq_ignore_ascii_case(own))
+    }
+
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
         // The default would drop the destination tag an `xrpl:` request carries.
         CODEC.validate(value)

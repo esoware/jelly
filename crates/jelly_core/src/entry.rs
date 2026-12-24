@@ -25,6 +25,12 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
     /// The contents of the chain's `endpoints.json`.
     fn default_endpoints(&self) -> &'static str;
 
+    /// Whether `scheme` opens this chain's payment URIs. Override where wallets write more than
+    /// one.
+    fn reads_scheme(&self, scheme: &str) -> bool {
+        scheme.eq_ignore_ascii_case(self.spec().uri_scheme)
+    }
+
     /// Accepts a bare address or a payment URI, ignoring its parameters. Override to refuse a
     /// request that needs something Jelly can't send.
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
