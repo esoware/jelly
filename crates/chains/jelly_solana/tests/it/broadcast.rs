@@ -2,17 +2,26 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter as _, ChainError, ChainId, Clock as _, CursorScope, CursorStore as _, RawTx,
     RejectionKind, ReservationSlot, RetryPolicy, SignedTx, TxId,
-    test_util::{FakeClock, FakeEventSink, RefusingCursorStore},
+    test_util::{FakeClock, FakeEventSink, RefusingCursorStore, endpoint},
 };
-use jelly_solana::{Method, SolanaAdapter};
+use jelly_solana::{
+    Answered, BroadcastReply, Method, RpcCall, SolanaAdapter, SolanaError, SolanaNode,
+};
 use serde_json::json;
 
 use crate::common::{
-    Answer, FakeNode, Harness, OWNER, PEER, native, owner_key, request, sent, statuses, watched,
+    self, Answer, FakeNode, Harness, OWNER, PEER, native, owner_key, request, sent, statuses,
+    stock_usdc, usdc, watched,
 };
+
+/// What a node behind the cluster answers a first attempt with.
+const BEHIND: &str = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32002,
+    "message":"Transaction simulation failed: Blockhash not found",
+    "data":{"err":"BlockhashNotFound","logs":[]}}}"#;
 
 async fn deliver(harness: &Harness) -> Result<SignedTx, ChainError> {
     let unsigned =
@@ -108,6 +117,26 @@ async fn bug_a_second_identical_payment_is_never_taken_for_the_first() {
         "a second payment on the same blockhash was reported sent under the first one's signature, \
          which the network never runs again"
     );
+}
+
+#[tokio::test]
+async fn identical_payments_reviewed_side_by_side_are_two_transactions_at_one_fee() {
+    let harness = Harness::priced().await;
+    stock_usdc(&harness.node, 50_000_000, true);
+    for asset in [native(), usdc()] {
+        let payment = request(PEER, asset, 1_000);
+        let mut txids = Vec::new();
+        for _ in 0..3 {
+            let quote = harness.adapter.quote_fee(&payment).await.unwrap();
+            let unsigned = harness.adapter.build_tx(&payment).await.unwrap();
+            assert_eq!(unsigned.preview.fee, quote.fee, "{asset:?}");
+            let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
+            let again = harness.adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
+            assert_eq!(signed.txid, again.txid, "{asset:?}: one review is one transaction");
+            assert!(!txids.contains(&signed.txid), "{asset:?}: {txids:?}");
+            txids.push(signed.txid);
+        }
+    }
 }
 
 #[tokio::test]
@@ -249,20 +278,100 @@ async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
     );
 }
 
+/// What a caller is told frees the coins of a send, so a plain error has to mean no node has it.
+mod after_an_earlier_attempt {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_retry_that_cannot_be_recorded_is_unresolved() {
+        let node = FakeNode::new();
+        node.priced();
+        let store = Arc::new(RefusingCursorStore::default());
+        let adapter = SolanaAdapter::builder(
+            Arc::<FakeNode>::clone(&node),
+            Arc::<RefusingCursorStore>::clone(&store),
+            Arc::new(FakeClock::default()),
+        )
+        .build();
+        adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
+        let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
+        let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
+        node.always(Method::SendTransaction, Answer::Unreachable);
+        adapter.broadcast(&signed).await.unwrap_err();
+
+        store.reservation_refusal().store(true, Ordering::SeqCst);
+        let error = adapter.broadcast(&signed).await.unwrap_err();
+        assert!(matches!(error, ChainError::Unresolved(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_send_that_has_settled_is_unresolved() {
+        let harness = Harness::priced().await;
+        let signed = sent(&harness, &request(PEER, native(), 1_000)).await;
+        let landed = statuses(&[Some((common::SLOT, "confirmed", false))]);
+        harness.node.always(Method::GetSignatureStatuses, Answer::ok(&landed));
+        harness.sync().await.unwrap();
+        assert_eq!(harness.adapter.in_flight(), 0);
+
+        let error = harness.adapter.broadcast(&signed).await.unwrap_err();
+        assert!(matches!(error, ChainError::Unresolved(_)), "{error}");
+    }
+}
+
+/// The stored send is resent after a restart, so the caller can't be told that it's gone.
+#[tokio::test]
+async fn a_refused_send_that_cannot_be_dropped_from_the_store_is_unresolved_and_followed() {
+    let node = Arc::new(FullDisk { inner: FakeNode::new(), store: Arc::default() });
+    node.inner.priced();
+    let adapter = SolanaAdapter::builder(
+        Arc::<FullDisk>::clone(&node),
+        Arc::<RefusingCursorStore>::clone(&node.store),
+        Arc::new(FakeClock::default()),
+    )
+    .build();
+    adapter.set_watch_set(&[watched(7, OWNER)]).await.unwrap();
+    let unsigned = adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[owner_key()]).unwrap();
+
+    let error = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(error, ChainError::Unresolved(_)), "{error}");
+    assert_eq!(adapter.in_flight(), 1, "a pass finds out what became of it");
+}
+
+/// Refuses every send, and the store refuses every write from then on.
+#[derive(Debug)]
+struct FullDisk {
+    inner: Arc<FakeNode>,
+    store: Arc<RefusingCursorStore>,
+}
+
+#[async_trait]
+impl SolanaNode for FullDisk {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
+        self.inner.call(call).await
+    }
+
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        self.inner.batch(calls).await
+    }
+
+    async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+        self.inner.archive(calls).await
+    }
+
+    async fn broadcast(&self, _call: &RpcCall) -> Result<BroadcastReply, SolanaError> {
+        self.store.reservation_refusal().store(true, Ordering::SeqCst);
+        BroadcastReply::read(&endpoint(), BEHIND)
+    }
+}
+
 mod overlapping_pass {
     use std::sync::atomic::AtomicBool;
 
-    use async_trait::async_trait;
-    use jelly_core::test_util::{MemoryCursorStore, endpoint};
-    use jelly_solana::{Answered, BroadcastReply, RpcCall, SolanaError, SolanaNode};
+    use jelly_core::test_util::MemoryCursorStore;
     use tokio::sync::Notify;
 
     use super::*;
-
-    /// What a node behind the cluster answers a first attempt with.
-    const BEHIND: &str = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32002,
-        "message":"Transaction simulation failed: Blockhash not found",
-        "data":{"err":"BlockhashNotFound","logs":[]}}}"#;
 
     /// Holds a send's first attempt until released, then refuses it. Every other call, a resend
     /// included, reaches the scripted node.

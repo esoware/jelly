@@ -18,6 +18,8 @@ const TRANSFERS: [&str; 2] = ["transfer", "transferWithSeed"];
 const FUNDING: [&str; 4] =
     ["createAccount", "createAccountWithSeed", "transfer", "transferWithSeed"];
 
+const TOKEN_TRANSFERS: [&str; 3] = ["transfer", "transferChecked", "transferCheckedWithFee"];
+
 struct Seen<'a> {
     tx: &'a TransactionRow,
     metadata: &'a TransactionMeta,
@@ -83,17 +85,20 @@ impl Seen<'_> {
     fn token_record(&self, token: SolanaToken) -> Option<TxRecord> {
         let mint = token.mint().to_string();
         let delta = token_delta(self.metadata, self.address, &mint);
-        if delta == 0 {
-            return None;
-        }
-        let counterparty = token_counterparty(self.metadata, self.address, &mint, delta);
+        let (direction, amount, counterparty) = if delta == 0 {
+            let amount = self.token_self_transfer(&mint)?;
+            (TxDirection::SelfTransfer, u128::from(amount), Some(self.address.to_owned()))
+        } else {
+            let party = token_counterparty(self.metadata, self.address, &mint, delta);
+            (direction(delta, party.as_deref(), self.address), delta.unsigned_abs(), party)
+        };
         let rent_lamports: u128 =
             self.opened_accounts(&mint).map(|(_, lamports)| u128::from(lamports)).sum();
         let record = self
             .record(Parts {
                 asset: token.asset(),
-                direction: direction(delta, counterparty.as_deref(), self.address),
-                amount: Amount::from_base_units(delta.unsigned_abs()),
+                direction,
+                amount: Amount::from_base_units(amount),
                 counterparty,
                 is_decoded: has_token_transfer(self.tx),
                 outcome: TxOutcome::Success,
@@ -101,6 +106,26 @@ impl Seen<'_> {
             .rent(Amount::from_base_units(rent_lamports))
             .build();
         Some(record)
+    }
+
+    /// Between two accounts the address owns, or one and itself, which leaves no delta.
+    fn token_self_transfer(&self, mint: &str) -> Option<u64> {
+        let keys = &self.tx.transaction.message.account_keys;
+        let metadata = self.metadata;
+        let is_own = |account: &str| {
+            metadata.pre_token_balances.iter().chain(&metadata.post_token_balances).any(|held| {
+                held.mint == mint
+                    && held.owner.as_deref() == Some(self.address)
+                    && keys.get(held.account_index).is_some_and(|key| key.pubkey == account)
+            })
+        };
+        all_instructions(self.tx)
+            .filter(|instruction| is_token_transfer(instruction))
+            .filter_map(|instruction| instruction.parsed.as_ref()?.info.as_ref())
+            .filter(|info| info.source.as_deref().is_some_and(is_own))
+            .filter(|info| info.destination.as_deref().is_some_and(is_own))
+            .filter_map(ParsedInfo::token_units)
+            .find(|amount| *amount > 0)
     }
 
     /// Rent that `token_records` carry belongs to moving the tokens. It's added back to the
@@ -119,7 +144,8 @@ impl Seen<'_> {
             }
         }
         let moved = native_delta(self.metadata, index, is_fee_payer) + rent_lamports;
-        let self_transfer = native_self_transfer(self.tx, self.address);
+        let self_transfer =
+            if moved == 0 { native_self_transfer(self.tx, self.address) } else { None };
         let is_fee_only = token_records.is_empty();
         if moved == 0 && self_transfer.is_none() && !(is_fee_payer && is_fee_only) {
             return None;
@@ -127,7 +153,7 @@ impl Seen<'_> {
         let (direction, amount, counterparty, is_decoded) = if let Some(lamports) = self_transfer {
             (TxDirection::SelfTransfer, u128::from(lamports), Some(self.address.to_owned()), true)
         } else {
-            let named = decoded_native_counterparty(self.tx, self.address, &opened);
+            let named = decoded_native_counterparty(self.tx, self.address, moved, &opened);
             let is_decoded = named.is_some();
             let party = named
                 .or_else(|| native_counterparty(self.metadata, keys, self.address, moved, &opened));
@@ -308,38 +334,34 @@ fn system_info<'a>(instruction: &'a ParsedInstruction, kinds: &[&str]) -> Option
     body.info.as_ref()
 }
 
-fn has_token_transfer(tx: &TransactionRow) -> bool {
-    all_instructions(tx).any(|instruction| {
-        matches!(instruction.program.as_deref(), Some("spl-token" | "spl-token-2022"))
-            && instruction.parsed.as_ref().is_some_and(|body| {
-                matches!(
-                    body.kind.as_str(),
-                    "transfer" | "transferChecked" | "transferCheckedWithFee"
-                )
-            })
-    })
+fn is_token_transfer(instruction: &ParsedInstruction) -> bool {
+    matches!(instruction.program.as_deref(), Some("spl-token" | "spl-token-2022"))
+        && instruction
+            .parsed
+            .as_ref()
+            .is_some_and(|body| TOKEN_TRANSFERS.contains(&body.kind.as_str()))
 }
 
+fn has_token_transfer(tx: &TransactionRow) -> bool {
+    all_instructions(tx).any(is_token_transfer)
+}
+
+/// Only from a transfer that went the way of `our_delta`.
 fn decoded_native_counterparty(
     tx: &TransactionRow,
     address: &str,
+    our_delta: i128,
     skipped: &[&str],
 ) -> Option<String> {
-    for info in all_instructions(tx).filter_map(|instruction| system_info(instruction, &TRANSFERS))
-    {
-        let source = info.source.as_deref();
-        let destination = info.destination.as_deref();
-        if destination.is_some_and(|account| skipped.contains(&account)) {
-            continue;
-        }
-        if source == Some(address) && destination != Some(address) {
-            return destination.map(str::to_owned);
-        }
-        if destination == Some(address) && source != Some(address) {
-            return source.map(str::to_owned);
-        }
-    }
-    None
+    all_instructions(tx)
+        .filter_map(|instruction| system_info(instruction, &TRANSFERS))
+        .filter_map(|info| {
+            let source = info.source.as_deref()?;
+            let destination = info.destination.as_deref()?;
+            Some(if our_delta > 0 { (destination, source) } else { (source, destination) })
+        })
+        .find(|&(ours, party)| ours == address && party != address && !skipped.contains(&party))
+        .map(|(_, party)| party.to_owned())
 }
 
 fn native_self_transfer(tx: &TransactionRow, address: &str) -> Option<u64> {
@@ -501,6 +523,8 @@ mod tests {
                 destination: None,
                 lamports: Some(lamports),
                 new_account: Some(created.to_owned()),
+                amount: None,
+                token_amount: None,
             },
         )
     }
@@ -513,6 +537,8 @@ mod tests {
                 destination: Some(destination.to_owned()),
                 lamports: Some(lamports),
                 new_account: None,
+                amount: None,
+                token_amount: None,
             },
         )
     }

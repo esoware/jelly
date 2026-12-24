@@ -73,6 +73,14 @@ impl Pricing {
         }
     }
 
+    /// The same fee over another limit.
+    #[must_use]
+    pub(crate) fn spread(self, priority_fee_lamports: u64, compute_unit_limit: u32) -> Self {
+        let micro_lamports_per_unit = price_within(priority_fee_lamports, compute_unit_limit)
+            .unwrap_or(self.micro_lamports_per_unit);
+        Self { micro_lamports_per_unit, ..self }
+    }
+
     /// The ceiling exists because the samples are the one fee input a remote host chooses.
     pub(crate) fn sampled(
         samples: &[PrioritizationFee],
@@ -142,6 +150,11 @@ impl ComputeUnits {
         Self { source: UnitSource::Cached, ..self }
     }
 
+    #[must_use]
+    pub(crate) const fn one_more(self) -> Self {
+        Self { limit: self.limit + 1, ..self }
+    }
+
     pub(crate) const fn limit(self) -> u32 {
         self.limit
     }
@@ -157,6 +170,9 @@ impl ComputeUnits {
 
 /// Consumption depends on which instructions run, not on the amount or counterparty, so
 /// one measurement serves the shape.
+///
+/// Opening a token account is the exception, since the runtime charges 1,500 units for each bump
+/// seed it tries, so that is measured for every recipient.
 #[derive(Debug, Default)]
 pub(crate) struct UnitCache {
     entries: Mutex<Vec<(Shape, ComputeUnits)>>,
@@ -168,6 +184,9 @@ impl UnitCache {
     }
 
     pub(crate) fn put(&self, shape: Shape, units: ComputeUnits) {
+        if shape.is_account_creation {
+            return;
+        }
         let mut entries = self.entries.lock();
         if entries.iter().any(|(seen, _)| *seen == shape) {
             return;

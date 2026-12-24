@@ -203,6 +203,27 @@ async fn bug_a_send_older_than_the_nodes_ledger_is_not_reported_dead_on_its_sile
     );
 }
 
+/// An endpoint can answer `null` for the status of a transaction it lists.
+#[tokio::test]
+async fn a_send_with_no_status_that_is_listed_for_its_payer_is_reported_landed() {
+    let harness = Harness::priced().await;
+    let signed = in_flight(&harness).await;
+    harness.node.at(
+        Method::GetSignaturesForAddress,
+        common::OWNER,
+        Answer::ok(&json!([{ "signature": signed.txid.value(), "slot": 7, "err": null }])),
+    );
+    harness.node.always(Method::GetTransaction, Answer::Unreachable);
+    harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
+    harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT + 1)));
+
+    harness.sync().await.expect_err("the walk cannot read the transaction");
+    let records = harness.records();
+    let landed: Vec<_> = records.iter().map(|record| (record.outcome, record.height)).collect();
+    assert_eq!(landed, [(TxOutcome::Success, Some(7))]);
+    assert_eq!(harness.adapter.in_flight(), 0);
+}
+
 #[tokio::test]
 async fn a_dead_send_is_left_untimed_when_the_clock_cannot_be_read() {
     let node = FakeNode::new();

@@ -15,11 +15,12 @@ use crate::cursor::{PageRequest, SignaturePage};
 use crate::error::SolanaError;
 use crate::method::Method;
 use crate::node::{Answered, RpcCall, SolanaNode};
+use crate::pending::{Listing, Tracked};
 use crate::route::{Leg, Route};
 use crate::rpc::{
     AccountQuery, BlockhashInfo, Commitment, CommitmentQuery, Contextual, Encoding, PageQuery,
-    PrioritizationFee, RawAccount, SendQuery, SignatureStatus, SimulateQuery, Simulation,
-    StatusQuery, TransactionRow, TxQuery,
+    PrioritizationFee, RawAccount, SendQuery, SignatureRow, SignatureStatus, SimulateQuery,
+    Simulation, StatusQuery, TransactionRow, TxQuery,
 };
 use crate::token::{Destination, SolanaToken};
 
@@ -104,6 +105,15 @@ impl SolanaClient {
         Self { node, batch_size: config.batch_size() }
     }
 
+    pub(crate) const fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
+    /// A batch holds whole owners unless one alone is past the batch size.
+    pub(crate) fn owners_per_batch(&self, tokens: &[SolanaToken]) -> usize {
+        (self.batch_size / (tokens.len() + 1)).max(1)
+    }
+
     async fn batch(&self, method: Method, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
         let answered = self.node.batch(calls).await?;
         answered.check_count(method, calls.len())?;
@@ -122,15 +132,13 @@ impl SolanaClient {
     }
 
     /// Reads token accounts by address, because public endpoints refuse
-    /// `getTokenAccountsByOwner` without a key. A batch holds whole owners unless one alone is
-    /// past the batch size.
+    /// `getTokenAccountsByOwner` without a key.
     pub(crate) async fn holdings(
         &self,
         owners: &[Pubkey],
         tokens: &[SolanaToken],
     ) -> Result<Vec<Holdings>, SolanaError> {
         let query = CommitmentQuery { commitment: READ_COMMITMENT };
-        let stride = tokens.len() + 1;
         let reads: Vec<(&Pubkey, Option<SolanaToken>)> = owners
             .iter()
             .flat_map(|owner| {
@@ -139,12 +147,8 @@ impl SolanaClient {
                     .map(move |token| (owner, token))
             })
             .collect();
-        let per_batch = match self.batch_size / stride {
-            0 => self.batch_size,
-            whole_owners => whole_owners * stride,
-        };
         let mut holdings: Vec<Holdings> = Vec::with_capacity(owners.len());
-        for reads in reads.chunks(per_batch) {
+        for reads in reads.chunks(self.batch_size) {
             let calls: Vec<RpcCall> = reads
                 .iter()
                 .map(|(owner, token)| match token {
@@ -184,7 +188,12 @@ impl SolanaClient {
         Ok(accounts)
     }
 
-    pub(crate) async fn build_reads(&self, route: &Route) -> Result<BuildReads, SolanaError> {
+    /// A node behind the network hands out a blockhash that is already dead at `block_height`.
+    pub(crate) async fn build_reads(
+        &self,
+        route: &Route,
+        block_height: u64,
+    ) -> Result<BuildReads, SolanaError> {
         let query = CommitmentQuery { commitment: READ_COMMITMENT };
         let mut calls = vec![
             RpcCall::new(Method::GetLatestBlockhash, &(query,)),
@@ -202,6 +211,14 @@ impl SolanaClient {
 
         let blockhash: Contextual<BlockhashInfo> =
             answered.decode_at(0, Method::GetLatestBlockhash)?;
+        let expiry_height = blockhash.value.last_valid_block_height;
+        if expiry_height < block_height {
+            return Err(SolanaError::StaleBlockhash {
+                endpoint: answered.endpoint().clone(),
+                expiry_height,
+                block_height,
+            });
+        }
         let lamports: Contextual<u64> = answered.decode_at(1, Method::GetBalance)?;
         let recipient = account_at(&answered, 2)?;
         let (spendable, destination) = match route.leg {
@@ -291,7 +308,11 @@ impl SolanaClient {
         );
         let answered = self.node.call(&call).await?;
         let result: Contextual<Simulation> = answered.decode(Method::SimulateTransaction)?;
-        if result.value.err.is_some() {
+        if let Some(failure) = result.value.err {
+            // Only for a fee payer the system program doesn't own, which no signature can change.
+            if failure.name() == "InvalidAccountForFee" {
+                return Err(SolanaError::PayerNotAWallet);
+            }
             return Ok(None);
         }
         Ok(result.value.units_consumed.filter(|units| *units > 0))
@@ -308,44 +329,80 @@ impl SolanaClient {
         requests: &[(&str, PageRequest)],
         source: Source,
     ) -> Result<Vec<SignaturePage>, SolanaError> {
+        let mut calls = Vec::with_capacity(requests.len() + 1);
+        for (address, page) in requests {
+            calls.push(signatures_call(address, page.limit, page.before.as_deref()));
+        }
+        let (answered, first_slot) = match source {
+            Source::Any => {
+                calls.push(first_block_call());
+                let answered = self.batch(Method::GetSignaturesForAddress, &calls).await?;
+                let first_slot: Option<u64> =
+                    answered.decode_at(requests.len(), Method::GetFirstAvailableBlock)?;
+                (answered, first_slot)
+            }
+            Source::Archive => {
+                let answered = self.node.archive(&calls).await?;
+                answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
+                (answered, Some(0))
+            }
+        };
         let mut pages = Vec::with_capacity(requests.len());
-        for group in requests.chunks(self.batch_size) {
-            let mut calls = Vec::with_capacity(group.len() + 1);
-            for (address, page) in group {
-                calls.push(RpcCall::new(
-                    Method::GetSignaturesForAddress,
-                    &(
-                        address,
-                        PageQuery {
-                            limit: page.limit,
-                            commitment: HISTORY_COMMITMENT,
-                            before: page.before.as_deref(),
-                        },
-                    ),
-                ));
-            }
-            let (answered, first_slot) = match source {
-                Source::Any => {
-                    calls.push(RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0]));
-                    let answered = self.batch(Method::GetSignaturesForAddress, &calls).await?;
-                    let first_slot: Option<u64> =
-                        answered.decode_at(group.len(), Method::GetFirstAvailableBlock)?;
-                    (answered, first_slot)
+        for (index, (_, page)) in requests.iter().enumerate() {
+            let rows: Option<Vec<SignatureRow>> =
+                answered.decode_at(index, Method::GetSignaturesForAddress)?;
+            pages.push(match (rows, source) {
+                (Some(rows), Source::Archive) => SignaturePage::new(rows, page, first_slot),
+                (Some(rows), Source::Any) => {
+                    let is_own_slot = answered.is_same_endpoint(index, requests.len());
+                    SignaturePage::new(rows, page, first_slot.filter(|_| is_own_slot))
                 }
-                Source::Archive => {
-                    let answered = self.node.archive(&calls).await?;
-                    answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
-                    (answered, Some(0))
+                (None, Source::Any) => SignaturePage::unanchored(page),
+                (None, Source::Archive) => {
+                    return Err(SolanaError::EmptyAnswer {
+                        endpoint: answered.endpoint().clone(),
+                        method: Method::GetSignaturesForAddress,
+                    });
                 }
-            };
-            for (index, (_, page)) in group.iter().enumerate() {
-                let rows = answered.decode_at(index, Method::GetSignaturesForAddress)?;
-                let is_own_slot =
-                    source == Source::Archive || answered.is_same_endpoint(index, group.len());
-                pages.push(SignaturePage::new(rows, page, first_slot.filter(|_| is_own_slot)));
-            }
+            });
         }
         Ok(pages)
+    }
+
+    /// What one node's rooted ledger says of a send, by the signatures it lists for the payer.
+    ///
+    /// `getSignatureStatuses` can't tell, because Agave answers `null` for a signature past its
+    /// ledger and for one its long-term storage failed to look up. Listing reports that failure.
+    pub(crate) async fn listing(
+        &self,
+        entry: &Tracked,
+        source: Source,
+    ) -> Result<Listing, SolanaError> {
+        let query = (CommitmentQuery { commitment: HISTORY_COMMITMENT },);
+        let mut calls = vec![
+            RpcCall::new(Method::GetSlot, &query),
+            RpcCall::new(Method::GetBlockHeight, &query),
+            signatures_call(&entry.payer, SolanaConfig::MAX_SIGNATURE_PAGE, None),
+        ];
+        let answered = match source {
+            Source::Any => {
+                calls.push(first_block_call());
+                self.node.batch_from_one(&calls).await?
+            }
+            Source::Archive => self.node.archive(&calls).await?,
+        };
+        answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
+        Ok(Listing {
+            tip: Tip {
+                slot: answered.decode_at(0, Method::GetSlot)?,
+                block_height: answered.decode_at(1, Method::GetBlockHeight)?,
+            },
+            rows: answered.decode_at(2, Method::GetSignaturesForAddress)?,
+            first_slot: match source {
+                Source::Any => answered.decode_at(3, Method::GetFirstAvailableBlock)?,
+                Source::Archive => Some(0),
+            },
+        })
     }
 
     /// Reads the block height first in the same batch, so each status comes with a height its
@@ -434,6 +491,15 @@ pub(crate) fn account_subscription(account: &Pubkey) -> WsSubscription {
 
 fn account_call(account: &Pubkey) -> RpcCall {
     RpcCall::new(Method::GetAccountInfo, &(account.to_string(), ACCOUNT_QUERY))
+}
+
+fn signatures_call(address: &str, limit: u32, before: Option<&str>) -> RpcCall {
+    let query = PageQuery { limit, commitment: HISTORY_COMMITMENT, before };
+    RpcCall::new(Method::GetSignaturesForAddress, &(address, query))
+}
+
+fn first_block_call() -> RpcCall {
+    RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0])
 }
 
 fn account_at(answered: &Answered, index: usize) -> Result<Option<RawAccount>, SolanaError> {
