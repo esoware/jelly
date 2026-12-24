@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::credentials::Credentials;
 use crate::dialer::Socket;
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Endpoint, dns_host};
 use crate::error::NetError;
 use crate::tls;
 
@@ -86,20 +86,22 @@ fn intercepted(matcher: &Matcher, url: &Url) -> Option<Url> {
 /// address must be `http` or `https`.
 fn named_url(proxy: &ProxySetting) -> Result<Option<Url>, NetError> {
     let unusable = |source| NetError::config(UNUSABLE, source);
+    let unsupported = || NetError::config(UNUSABLE, io::Error::from(io::ErrorKind::Unsupported));
     let parsed = match proxy {
         ProxySetting::System => return Ok(None),
         ProxySetting::Socks5h { url } => {
             let trimmed = url.trim();
             let unschemed = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
-            Url::parse(&format!("socks5h://{unschemed}")).map_err(unusable)?
+            let mut parsed = Url::parse(&format!("socks5h://{unschemed}")).map_err(unusable)?;
+            let host =
+                dns_host(parsed.host_str().unwrap_or_default()).map_err(unusable)?.into_owned();
+            parsed.set_host(Some(&host)).map_err(unusable)?;
+            parsed
         }
         ProxySetting::Http { url } => {
             let parsed = http_address(url).map_err(unusable)?;
             if !matches!(parsed.scheme(), "http" | "https") {
-                return Err(NetError::config(
-                    UNUSABLE,
-                    io::Error::from(io::ErrorKind::Unsupported),
-                ));
+                return Err(unsupported());
             }
             parsed
         }
@@ -107,7 +109,24 @@ fn named_url(proxy: &ProxySetting) -> Result<Option<Url>, NetError> {
     if parsed.host_str().is_none_or(str::is_empty) {
         return Err(unusable(url::ParseError::EmptyHost));
     }
+    if !is_read_by_reqwest(&parsed) {
+        return Err(unsupported());
+    }
     Ok(Some(parsed))
+}
+
+/// reqwest gives a proxy address to this matcher, whose grammar is stricter than [`Url`]'s, and
+/// connects directly when the matcher can't read it.
+fn is_read_by_reqwest(proxy: &Url) -> bool {
+    let matcher = Matcher::builder().all(proxy.as_str()).build();
+    ["http://target.invalid", "https://target.invalid"].into_iter().all(|target| {
+        matcher.intercept(&target.parse().expect("a uri")).is_some_and(|read| {
+            let read = read.uri();
+            read.scheme_str() == Some(proxy.scheme())
+                && read.host() == proxy.host_str()
+                && read.port_u16() == proxy.port()
+        })
+    })
 }
 
 pub(crate) async fn route_socket(
@@ -301,8 +320,11 @@ async fn socks5_connect(
     let mut head = [0u8; 4];
     read_exact(label, stream, &mut head).await?;
     let [version, reply, _, address_type] = head;
-    if version != 0x05 || reply != 0x00 {
-        return Err(NetError::protocol(label, "the proxy refused the connect request"));
+    if version != 0x05 {
+        return Err(NetError::protocol(label, "the proxy answered with another socks version"));
+    }
+    if reply != 0x00 {
+        return Err(untunneled(label, format!("the proxy answered with socks reply {reply:#04x}")));
     }
     let trailing_bytes = match address_type {
         0x01 => 6,
@@ -358,10 +380,17 @@ async fn http_connect(
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| NetError::protocol(label, "the proxy reply has no status"))?;
-    if !matches!(status, 200..300) {
-        return Err(NetError::protocol(label, "the proxy refused the connect request"));
+    match status {
+        200..300 => Ok(()),
+        // How a proxy says that it couldn't reach the target.
+        500..600 => Err(untunneled(label, format!("the proxy answered with http {status}"))),
+        _ => Err(NetError::protocol(label, "the proxy refused the connect request")),
     }
-    Ok(())
+}
+
+/// The proxy opened no connection to the target, so nothing reached it.
+fn untunneled(label: &EndpointLabel, detail: String) -> NetError {
+    NetError::endpoint(label, FailureKind::Connect, io::Error::other(detail))
 }
 
 /// Flushes, because TLS to an `https` proxy can hold written bytes back.
@@ -563,6 +592,31 @@ mod tests {
         let broken = ProxySetting::Socks5h { url: "not a url".to_owned() };
         let refused = proxy_route(&broken, &tls_endpoint());
         assert!(matches!(refused, Err(NetError::Config { context: UNUSABLE, .. })), "{refused:?}");
+    }
+
+    #[test]
+    fn a_named_proxy_reqwest_cant_read_is_refused_rather_than_bypassed() {
+        for host in ["proxy{1}.example", "proxy`.example", "proxy\"", "proxy%7B.example", "a%2Fb"] {
+            for named in [
+                ProxySetting::Socks5h { url: format!("socks5h://{host}:9050") },
+                ProxySetting::Http { url: format!("http://{host}:8080") },
+            ] {
+                assert!(HttpRoute::of(Some(&named)).is_err(), "{named:?}");
+                proxy_route(&named, &tls_endpoint()).expect_err(host);
+            }
+        }
+    }
+
+    #[test]
+    fn a_socks_proxy_host_takes_the_form_dns_knows() {
+        for (typed, host) in
+            [("127.0.0.1\u{200b}", "127.0.0.1"), ("b\u{fc}cher.example", "xn--bcher-kva.example")]
+        {
+            let named = ProxySetting::Socks5h { url: format!("socks5h://tor:pass@{typed}:9050") };
+            let route = proxy_route(&named, &tls_endpoint()).expect(host).expect("a route");
+            assert_eq!((route.host.as_str(), route.port), (host, 9050));
+            assert!(route.credentials.is_some());
+        }
     }
 
     #[test]

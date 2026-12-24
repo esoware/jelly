@@ -59,8 +59,12 @@ impl EndpointRegistry {
     }
 
     /// Stored rows passed the plaintext check when the user added them.
-    pub fn parse_stored(&self, chain: ChainId, input: &str) -> Result<Endpoint, NetError> {
-        self.parse_for_chain(chain, input, PlaintextPolicy::Allowed)
+    ///
+    /// The store finds a row only by the exact URL in it, so the user couldn't disable or delete one
+    /// whose canonical form has changed since.
+    pub fn parse_stored(&self, chain: ChainId, url: &str) -> Result<Endpoint, NetError> {
+        let endpoint = self.parse_for_chain(chain, url, PlaintextPolicy::Allowed)?;
+        if endpoint.url() == url { Ok(endpoint) } else { Err(UrlRejection::Unparsable.into()) }
     }
 
     fn parse_for_chain(
