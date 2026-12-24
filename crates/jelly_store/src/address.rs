@@ -52,6 +52,11 @@ statements! {
 
     /// Writes take the wallet and chain from the address row, never from the caller.
     OWNER = "SELECT wallet_id, chain FROM addresses WHERE id = ?1";
+
+    /// `AUTOINCREMENT` never reuses an id, so a row that is gone for an issued one was deleted.
+    IS_DELETED =
+        "SELECT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'addresses' AND seq >= ?1) \
+           AND NOT EXISTS (SELECT 1 FROM addresses WHERE id = ?1)";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +195,17 @@ impl Writer<'_> {
             })
         })?
         .ok_or_else(|| StoreError::not_found(ADDRESS, address_id))
+    }
+
+    /// False for an id never issued, so a write that names one is still refused.
+    pub fn is_address_deleted(&self, address_id: i64) -> Result<bool, StoreError> {
+        sql::required(
+            self.connection,
+            IS_DELETED,
+            params![address_id],
+            |row| row.get(0).map_err(StoreError::from),
+            "a deletion check returned no row",
+        )
     }
 
     pub(crate) fn set_address_label(
