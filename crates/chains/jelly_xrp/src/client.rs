@@ -19,6 +19,8 @@ const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
 const REFERENCE_FEE_DROPS: u64 = 10;
 const DELETION_SEQUENCE_GAP: u32 = 256;
+// The servers behind one address can be this far apart while all of them are current.
+const MAX_LEDGER_LAG: u64 = 2;
 // rippled won't delete an account that owns over 1000 objects. A page holds at most 400 and counts
 // the objects its filter leaves out.
 const OBJECT_PAGE_LIMITS: [u32; 3] = [400, 400, 200];
@@ -197,12 +199,14 @@ impl XrpClient {
         Ok(ledger)
     }
 
-    /// Refuses a ledger behind the newest one read.
+    /// Refuses one that lacks a payment the wallet saw land, since the next payment would get the
+    /// same sequence.
     pub(crate) async fn newest_ledger(&self, clock: &dyn Clock) -> Result<Ledger, XrpError> {
         let ledger = self.ledger().await?;
-        if ledger.seq < self.reached_ledger.load(Ordering::Relaxed)
-            || !self.newest_ledger.admit(ledger.seq.into(), ledger.close_time, clock.now_secs()?)
-        {
+        let seq = u64::from(ledger.seq);
+        let is_current = self.newest_ledger.admit(seq, ledger.close_time, clock.now_secs()?)
+            || self.newest_ledger.seq().saturating_sub(seq) <= MAX_LEDGER_LAG;
+        if !is_current || ledger.seq < self.reached_ledger.load(Ordering::Relaxed) {
             return Err(NODE_BEHIND);
         }
         Ok(ledger)

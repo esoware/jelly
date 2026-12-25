@@ -137,6 +137,10 @@ pub(crate) struct States {
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
     archive_paused_until: Mutex<Option<Deadline>>,
+    /// Where the next pass starts to list, or the first account if the last pass listed them all.
+    first_listed: Mutex<Option<String>>,
+    /// The accounts whose whole history was read when a pass last got to them.
+    read_through: Mutex<BTreeSet<String>>,
     /// Signatures an endpoint may have, kept once their sends are settled.
     handed_out: Mutex<BTreeSet<String>>,
     /// What the last pass read, rather than the highest ever, so one wrong answer blocks sends
@@ -155,6 +159,8 @@ impl States {
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
             archive_paused_until: Mutex::new(None),
+            first_listed: Mutex::new(None),
+            read_through: Mutex::default(),
             handed_out: Mutex::default(),
             block_height: AtomicU64::new(0),
             built: Mutex::default(),
@@ -212,6 +218,22 @@ impl States {
 
     pub(crate) fn pause_archive(&self, clock: &dyn Clock) {
         *self.archive_paused_until.lock() = Some(clock.deadline_in(ARCHIVE_PAUSE));
+    }
+
+    pub(crate) fn first_listed(&self) -> Option<String> {
+        self.first_listed.lock().clone()
+    }
+
+    pub(crate) fn set_first_listed(&self, account: Option<&str>) {
+        *self.first_listed.lock() = account.map(str::to_owned);
+    }
+
+    pub(crate) fn read_through(&self) -> BTreeSet<String> {
+        self.read_through.lock().clone()
+    }
+
+    pub(crate) fn set_read_through(&self, accounts: BTreeSet<String>) {
+        *self.read_through.lock() = accounts;
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), SolanaError> {

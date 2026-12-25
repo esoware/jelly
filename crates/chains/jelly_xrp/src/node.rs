@@ -91,7 +91,7 @@ const fn classify_history(error: &NetError) -> Outcome {
 pub(crate) struct NewestLedger(Mutex<(u64, i64)>);
 
 impl NewestLedger {
-    fn seq(&self) -> u64 {
+    pub(crate) fn seq(&self) -> u64 {
         self.0.lock().0
     }
 

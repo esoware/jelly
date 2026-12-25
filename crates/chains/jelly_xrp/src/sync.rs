@@ -70,11 +70,13 @@ impl Pass<'_> {
         let account = client.account(&entry.address, ledger).await?;
         let balance_drops =
             account.as_ref().map(AccountRoot::balance_drops).transpose()?.unwrap_or(0);
-        events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: entry.address_id,
-            asset: XRP,
-            balance: Amount::from(balance_drops),
-        }));
+        if states.admit_balance(entry.address_id, ledger, clock.now_secs()?) {
+            events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
+                address_id: entry.address_id,
+                asset: XRP,
+                balance: Amount::from(balance_drops),
+            }));
+        }
         // Read first, so an unreadable cursor blocks spending before anything is resubmitted.
         let mut cursor = states.cursor(entry.address_id).await?;
         let followed_up = self.follow_up(entry).await;
@@ -91,9 +93,10 @@ impl Pass<'_> {
                 let Some(record) = record::of_transaction(row, entry, ledger.seq)? else {
                     continue;
                 };
-                let is_awaited = states.is_awaited(entry.address_id, record.txid.value());
+                let awaited = states.awaited(entry.address_id, record.txid.value());
                 events.emit(WalletEvent::TxDetected(record)).await;
-                if is_awaited {
+                if let Some(payment) = awaited {
+                    client.mark_reached(ledger_index(row)?.min(payment.last_ledger));
                     states.settle(entry.address_id).await?;
                 }
             }

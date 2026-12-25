@@ -4,6 +4,7 @@ use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId, TxOutcome,
     WalletEvent,
 };
+use tokio::sync::OnceCell;
 use zcash_primitives::transaction::{Transaction, coinbase::is_coinbase};
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::bundle::{OutPoint, TxOut};
@@ -49,6 +50,8 @@ struct Pass<'a> {
     client: &'a ZcashClient,
     states: &'a States,
     tip: &'a Tip,
+    /// Read only once an address was last read at a higher tip.
+    fresh_tip_age_secs: OnceCell<Option<i64>>,
     own: &'a BTreeSet<String>,
     /// Asked once per address the user added, whichever histories were read without it.
     unused: BTreeMap<&'a str, bool>,
@@ -87,6 +90,7 @@ pub(crate) async fn run(
         client,
         states,
         tip: &tip,
+        fresh_tip_age_secs: OnceCell::new(),
         own: &own,
         unused: BTreeMap::new(),
         hashes: BTreeMap::from([(tip.height, tip.hash.clone())]),
@@ -144,7 +148,9 @@ impl Pass<'_> {
         if is_chain_shorter {
             // A reorganization hardly ever ends below the tip it replaced, so this endpoint is most
             // likely missing blocks that an earlier pass read.
-            if !self.client.is_past_chain(previous.tip_height, tip, self.clock).await? {
+            let read_age = || self.client.fresh_age_secs(tip, self.clock);
+            let fresh_age_secs = *self.fresh_tip_age_secs.get_or_try_init(read_age).await?;
+            if !fresh_age_secs.is_some_and(|age| tip.disproves(previous.tip_height, age)) {
                 self.client.expect_height(previous.tip_height);
                 return Err(NOT_UP_TO_DATE);
             }

@@ -71,6 +71,7 @@ wire_enum! {
         Protocol => "protocol",
         MissingData => "missing_data",
         RateLimited => "rate_limited",
+        Unavailable => "unavailable",
         Server => "server",
         Client => "client",
     }
@@ -83,6 +84,7 @@ impl FailureKind {
             Self::Protocol
             | Self::MissingData
             | Self::RateLimited
+            | Self::Unavailable
             | Self::Server
             | Self::Client => false,
         }

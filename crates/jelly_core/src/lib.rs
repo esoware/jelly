@@ -15,6 +15,7 @@ mod error;
 mod event;
 mod fee;
 mod fiat;
+mod lag;
 mod news;
 mod phrase;
 mod pin;
@@ -67,6 +68,7 @@ pub use crate::event::{
 };
 pub use crate::fee::{CustomFee, FeeLevel, FeeQuote, FeeSelection, LevelFee};
 pub use crate::fiat::FiatCurrency;
+pub use crate::lag::is_too_young_to_lag;
 pub use crate::news::TokenNews;
 pub use crate::phrase::{PhraseLength, phrase_words};
 pub use crate::pin::{PinStore, SpkiPin};

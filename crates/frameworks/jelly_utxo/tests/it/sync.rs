@@ -1214,6 +1214,21 @@ async fn a_height_no_block_has_yet_never_turns_a_current_server_away() {
     }
 }
 
+#[tokio::test]
+async fn bug_a_tip_a_few_blocks_too_high_does_not_shut_out_the_servers_that_state_it_right() {
+    let (harness, _) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+    harness.clock.set_unix_millis((u64::from(BLOCK_UNIX_SECONDS) + 300) * 1_000);
+    harness.chain.tip(TIP + 8, BLOCK_UNIX_SECONDS);
+    harness.sync().await.unwrap();
+    harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
+    let progress = harness.sync().await;
+    assert!(
+        progress.as_ref().is_ok_and(|progress| progress.tip_height == Some(u64::from(TIP))),
+        "a server whose newest block is five minutes old can't be seven blocks behind, got \
+         {progress:?}"
+    );
+}
+
 fn is_named(unsigned: &UnsignedTx, txid: &str) -> bool {
     unsigned
         .preview

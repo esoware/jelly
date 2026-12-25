@@ -91,7 +91,7 @@ async fn a_503_keeps_the_wait_it_names_without_being_a_rate_limit() {
     server.abort();
     let refused = sent.expect("an answer").into_body().expect_err("a 503 is no success");
 
-    assert_eq!(refused.kind(), FailureKind::Server);
+    assert_eq!(refused.kind(), FailureKind::Unavailable);
     assert_eq!(refused.retry_after(), Some(RetryAfter::After(Duration::from_secs(120))));
 }
 

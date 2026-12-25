@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use jelly_core::Clock;
+use jelly_core::{Clock, is_too_young_to_lag};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use zcash_primitives::transaction::{Transaction, TxVersion, coinbase::is_coinbase};
 use zcash_protocol::{
-    consensus::BranchId,
+    consensus::{BlockHeight, BranchId, MAIN_NETWORK, pow_target_spacing},
     value::{MAX_MONEY, Zatoshis},
 };
 use zcash_transparent::bundle::{OutPoint, TxOut};
@@ -31,8 +31,6 @@ const MAX_FUNDING_PAGES: usize = 10;
 // NU7. The lead allows for a local clock that runs behind.
 const MAX_NODE_LAG_SECONDS: i64 = 1_500;
 const MAX_NODE_LEAD_SECONDS: i64 = 120;
-// At 25 seconds a block, an endpoint this far behind has a tip older than `MAX_NODE_LAG_SECONDS`.
-const MIN_FALSE_LEAD_BLOCKS: u32 = 100;
 const MAX_HISTORY_PAGES: u32 = 10_000;
 const MAX_UNSPENT_ROWS: usize = 100_000;
 
@@ -67,6 +65,20 @@ impl Funding {
 pub(crate) struct Tip {
     pub(crate) height: u32,
     pub(crate) hash: String,
+}
+
+impl Tip {
+    /// Whether an earlier pass was told a height the chain doesn't have, instead of this endpoint
+    /// trailing the one that pass read.
+    pub(crate) fn disproves(&self, seen_height: u32, fresh_age_secs: i64) -> bool {
+        let next_height = BlockHeight::from_u32(self.height + 1);
+        let spacing_secs = pow_target_spacing(&MAIN_NETWORK, next_height).as_secs();
+        is_too_young_to_lag(
+            seen_height.saturating_sub(self.height),
+            fresh_age_secs,
+            u32::try_from(spacing_secs).expect("a block takes minutes at most"),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -291,31 +303,24 @@ impl ZcashClient {
         self.tip_at(height).await
     }
 
-    async fn is_fresh(&self, tip: &Tip, clock: &dyn Clock) -> Result<bool, ZcashError> {
+    /// `None` unless the tip is as recent as a current endpoint's.
+    pub(crate) async fn fresh_age_secs(
+        &self,
+        tip: &Tip,
+        clock: &dyn Clock,
+    ) -> Result<Option<i64>, ZcashError> {
         let block = self.node.get(Route::Block(tip.height)).await?;
         let block_unix_secs =
             block.get("time").and_then(Value::as_i64).ok_or(ZcashError::Protocol)?;
-        let now_unix_secs = clock.now_secs()?;
-        Ok(block.get("hash").and_then(Value::as_str) == Some(tip.hash.as_str())
-            && now_unix_secs.saturating_sub(block_unix_secs) <= MAX_NODE_LAG_SECONDS
-            && block_unix_secs.saturating_sub(now_unix_secs) <= MAX_NODE_LEAD_SECONDS)
-    }
-
-    /// Whether an earlier pass was told a height the chain doesn't have, instead of this endpoint
-    /// trailing the one that pass read.
-    pub(crate) async fn is_past_chain(
-        &self,
-        seen_height: u32,
-        tip: &Tip,
-        clock: &dyn Clock,
-    ) -> Result<bool, ZcashError> {
-        Ok(seen_height.saturating_sub(tip.height) >= MIN_FALSE_LEAD_BLOCKS
-            && self.is_fresh(tip, clock).await?)
+        let age_secs = clock.now_secs()?.saturating_sub(block_unix_secs);
+        let is_tip = block.get("hash").and_then(Value::as_str) == Some(tip.hash.as_str());
+        let is_fresh = (-MAX_NODE_LEAD_SECONDS..=MAX_NODE_LAG_SECONDS).contains(&age_secs);
+        Ok((is_tip && is_fresh).then_some(age_secs))
     }
 
     pub(crate) async fn signing_tip(&self, clock: &dyn Clock) -> Result<SigningTip, ZcashError> {
         let mut status = self.status().await?;
-        while !self.is_fresh(&self.tip_at(status.height).await?, clock).await? {
+        while self.fresh_age_secs(&self.tip_at(status.height).await?, clock).await?.is_none() {
             self.node.expect_height(status.height + 1);
             let next = self.status().await?;
             if next.height <= status.height {

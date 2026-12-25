@@ -285,6 +285,49 @@ async fn bug_a_server_behind_the_last_payment_does_not_give_its_sequence_to_the_
 }
 
 #[tokio::test]
+async fn a_send_the_history_lists_keeps_its_sequence_from_a_server_a_ledger_behind() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let signed = send(&adapter).await;
+    {
+        let mut state = node.state.lock();
+        state.ledger = 90_000_001;
+        state.sender.sequence = 8;
+        state.pages.push_back(json!({"account":OWNER,"validated":true,"ledger_index_min":32_570,
+            "ledger_index_max":90_000_001,"transactions":[
+                transaction(signed.txid.value(), "tesSUCCESS", 10_000_000, 7_999_990)]}));
+    }
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    adapter.quote_fee(&request()).await.expect("the payment is settled");
+    {
+        let mut state = node.state.lock();
+        state.ledger = 90_000_000;
+        state.sender.sequence = 7;
+    }
+    assert_refused(
+        &adapter.build_tx(&request()).await.unwrap_err(),
+        "The XRP node is not up to date. Try again shortly.",
+    );
+}
+
+#[tokio::test]
+async fn bug_a_server_a_ledger_behind_the_last_read_still_syncs_and_prices_a_payment() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    node.state.lock().ledger -= 1;
+    let quote = adapter.quote_fee(&request()).await;
+    assert!(quote.is_ok(), "the ledger it answers from is seconds old, got {quote:?}");
+    adapter.sync(Deadline::NEVER, &sink).await.expect("nor does a pass fail for it");
+    node.state.lock().ledger -= 2;
+    assert_refused(
+        &adapter.quote_fee(&request()).await.unwrap_err(),
+        "The XRP node is not up to date. Try again shortly.",
+    );
+}
+
+#[tokio::test]
 async fn a_send_validated_above_the_tip_keeps_its_sequence_from_a_server_still_there() {
     let node = Node::new();
     let adapter = node.adapter().await;

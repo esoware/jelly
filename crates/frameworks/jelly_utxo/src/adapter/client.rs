@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bitcoin::{Transaction, Txid};
-use jelly_core::FeeRate;
+use jelly_core::{FeeRate, is_too_young_to_lag};
 use jelly_electrum::{
     ElectrumClient, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo, classify_broadcast,
 };
@@ -15,12 +15,6 @@ use crate::pass::{Fetched, Snapshot, WatchedScript};
 
 /// Past this many refusals a pass goes on without the refused addresses.
 const MAX_REFUSALS: usize = 3;
-
-/// Blocks come at random, so a shorter lag says nothing about which side is wrong.
-const MIN_JUDGED_LAG: u32 = 10;
-
-/// Ten blocks in a quarter of the time they should take is a one in thousands chance.
-const MAX_BLOCK_RATE: i64 = 4;
 
 /// What a server's tip is judged against.
 #[derive(Debug, Clone, Copy)]
@@ -197,20 +191,20 @@ fn fullest(partial: &mut Vec<Snapshot>) -> Option<Snapshot> {
     Some(partial.swap_remove(fewest))
 }
 
-/// A wrong server can state a height the chain hasn't reached. The tip of one that is truly
-/// behind is as old as the blocks it lacks, so a younger tip proves the height seen wrong.
+/// A wrong server can state a height the chain hasn't reached, and a tip too young to be that far
+/// behind shows it did.
 async fn is_stale(
     client: &ElectrumClient,
     tip_height: u32,
     horizon: Horizon,
 ) -> Result<bool, UtxoError> {
     let Horizon { highest_seen, now_unix_seconds, block_interval_seconds } = horizon;
-    let lag = highest_seen.saturating_sub(tip_height);
-    if lag <= MIN_JUDGED_LAG {
-        return Ok(lag > 0);
+    let lag_blocks = highest_seen.saturating_sub(tip_height);
+    if lag_blocks == 0 {
+        return Ok(false);
     }
     let headers = client.block_headers(&[tip_height]).await?;
     let mined_unix_seconds = headers.first().map_or(0, |header| i64::from(header.time));
     let age_seconds = now_unix_seconds.saturating_sub(mined_unix_seconds);
-    Ok(age_seconds >= i64::from(lag) * i64::from(block_interval_seconds) / MAX_BLOCK_RATE)
+    Ok(!is_too_young_to_lag(lag_blocks, age_seconds, block_interval_seconds))
 }

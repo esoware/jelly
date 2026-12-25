@@ -163,6 +163,7 @@ const fn widened(current: u32, wanted: u32, step: u32) -> u32 {
 }
 
 pub(crate) struct DoubtedOutput {
+    key_image: [u8; 32],
     id: ([u8; 32], u64),
     pub height: u64,
 }
@@ -637,15 +638,19 @@ impl ScanState {
 
     /// The outputs whose position on the blockchain is in doubt, each with the ring node
     /// that didn't find it there.
-    pub(crate) fn take_doubted(&mut self) -> Vec<(DoubtedOutput, String)> {
-        mem::take(&mut self.doubted)
-            .into_iter()
-            .filter_map(|(key_image, ring_endpoint)| {
+    pub(crate) fn doubted(&self) -> Vec<(DoubtedOutput, String)> {
+        self.doubted
+            .iter()
+            .filter_map(|(&key_image, ring_endpoint)| {
                 let output = &self.outputs[*self.by_key_image.get(&key_image)?];
-                let doubted = DoubtedOutput { id: output.id(), height: output.height };
-                Some((doubted, ring_endpoint))
+                let doubted = DoubtedOutput { key_image, id: output.id(), height: output.height };
+                Some((doubted, ring_endpoint.clone()))
             })
             .collect()
+    }
+
+    pub(crate) fn settle_doubt(&mut self, doubted: &DoubtedOutput) {
+        self.doubted.remove(&doubted.key_image);
     }
 
     /// Takes the positions in `reread`, the outputs of the doubted one's whole block, if

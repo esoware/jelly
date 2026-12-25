@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId,
@@ -292,8 +292,8 @@ fn targets<'a>(
     targets
 }
 
-/// Answers whether every account was read through. Whatever cuts the pass short, the rows it
-/// recorded keep their progress.
+/// Answers whether every account was read through, by this pass or by the last one that got to it.
+/// Whatever cuts the pass short, the rows it recorded keep their progress.
 async fn walk(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -302,7 +302,10 @@ async fn walk(
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<bool, SolanaError> {
-    let targets = targets(inputs, watched, holdings);
+    let mut targets = targets(inputs, watched, holdings);
+    let first = inputs.states.first_listed();
+    let start = targets.iter().position(|target| Some(&target.account) == first.as_ref());
+    targets.rotate_left(start.unwrap_or_default());
     let mut walks: Vec<Walk> = targets
         .iter()
         .map(|target| {
@@ -323,17 +326,21 @@ async fn walk(
         return Err(error);
     }
 
-    let mut is_read_through = true;
+    let read_before = inputs.states.read_through();
+    let mut read_through = BTreeSet::new();
     for (target, walk) in targets.iter().zip(walks) {
         let rows = walk.rows();
         let count =
             rows.iter().take_while(|row| dealt_with.contains(row.signature.as_str())).count();
         let is_next_unserved =
             rows.get(count).is_some_and(|row| unserved.contains(row.signature.as_str()));
-        let has_dealt_with_all = walk.has_looked() && count == rows.len();
+        let has_looked = walk.has_looked();
+        let has_dealt_with_all = has_looked && count == rows.len();
         let cursor = walk.finish(count, is_next_unserved);
         let is_done = has_dealt_with_all && cursor.is_complete();
-        is_read_through &= is_done;
+        if is_done || (!has_looked && read_before.contains(&target.account)) {
+            read_through.insert(target.account.clone());
+        }
         let address_id = target.entry.address_id;
         if let Some(asset) = target.token.map(SolanaToken::asset) {
             let before = inputs.states.token_account(address_id, asset);
@@ -355,6 +362,8 @@ async fn walk(
             inputs.states.set_scan(address_id, target.token, cursor);
         }
     }
+    let mut is_read_through = read_through.len() == targets.len();
+    inputs.states.set_read_through(read_through);
     // An account opened and closed since the last pass shows only in what the owner signed.
     for (address_id, asset) in moved {
         let is_walked = targets.iter().any(|target| {
@@ -372,7 +381,8 @@ async fn walk(
     failure.map_or(Ok(is_read_through), Err)
 }
 
-/// Takes at most half of what the pass has left, so the rows it finds still get recorded.
+/// Takes at most half of what the pass has left, so the rows it finds still get recorded. The next
+/// pass goes on from the accounts this one left out.
 async fn list(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -388,11 +398,16 @@ async fn list(
         let (mut asking, requests) = next_pages(targets, walks, Source::Any);
         let mut has_asked = !requests.is_empty();
         let batch_size = inputs.client.batch_size();
-        for (walks, requests) in asking.chunks_mut(batch_size).zip(requests.chunks(batch_size)) {
+        let batches = asking.chunks_mut(batch_size).zip(requests.chunks(batch_size));
+        for (index, (walks, batch)) in batches.enumerate() {
             if deadline.is_expired(inputs.clock) {
+                inputs.states.set_first_listed(Some(batch[0].0));
                 return Ok(());
             }
-            let pages = inputs.client.signature_pages(requests, Source::Any).await?;
+            // Before it asks, so a batch that fails on every pass can't hold up the ones after it.
+            let (next, _) = requests.get((index + 1) * batch_size).unwrap_or(&requests[0]);
+            inputs.states.set_first_listed(Some(next));
+            let pages = inputs.client.signature_pages(batch, Source::Any).await?;
             for (walk, page) in walks.iter_mut().zip(pages) {
                 walk.accept(page);
             }
@@ -422,6 +437,7 @@ async fn list(
             }
         }
         if !has_asked {
+            inputs.states.set_first_listed(None);
             return Ok(());
         }
         events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));

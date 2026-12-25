@@ -1170,11 +1170,13 @@ mod budget {
         node.quiet();
         node.seed_signatures(OWNER, signatures);
         node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
-        adapter_over(node, Duration::from_secs(1), |method| method == Method::GetTransaction)
+        let is_slow = |method| method == Method::GetTransaction;
+        adapter_over(node, SolanaConfig::default(), Duration::from_secs(1), is_slow)
     }
 
     fn adapter_over(
         inner: Arc<FakeNode>,
+        config: SolanaConfig,
         delay: Duration,
         is_slow: fn(Method) -> bool,
     ) -> (SolanaAdapter, Arc<FakeClock>, Arc<MemoryCursorStore>) {
@@ -1186,6 +1188,7 @@ mod budget {
             Arc::<MemoryCursorStore>::clone(&cursors),
             Arc::<FakeClock>::clone(&clock),
         )
+        .config(config)
         .build();
         (adapter, clock, cursors)
     }
@@ -1292,7 +1295,8 @@ mod budget {
         node.always(Method::GetAccountInfo, Answer::ok(&common::missing_account()));
         node.seed_signatures(PEER, 1);
         node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
-        let (adapter, clock, _) = adapter_over(node, CALL_INTERVAL, |_| true);
+        let (adapter, clock, _) =
+            adapter_over(node, SolanaConfig::default(), CALL_INTERVAL, |_| true);
         let others = (2..=30u8)
             .map(|seed| watched(i64::from(seed), &Pubkey::new_from_array([seed; 32]).to_string()));
         let addresses: Vec<_> = iter::once(watched(1, PEER)).chain(others).collect();
@@ -1306,6 +1310,29 @@ mod budget {
             !events.records().is_empty(),
             "a payment on the first address's first page is recorded within five whole passes"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bug_an_endpoint_too_slow_to_list_every_account_in_a_pass_gets_to_the_last_one() {
+        let node = FakeNode::new();
+        node.quiet();
+        node.seed_signatures(PEER, 1);
+        node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        let config = SolanaConfig { max_batch: 1, ..SolanaConfig::default() };
+        let is_slow = |method| method == Method::GetSignaturesForAddress;
+        let (adapter, clock, _) = adapter_over(node, config, Duration::from_secs(20), is_slow);
+        let addresses = [watched(7, OWNER), watched(8, RECORDED), watched(9, PEER)];
+        adapter.set_watch_set(&addresses).await.unwrap();
+
+        // Half of a pass is time for two accounts.
+        let events = FakeEventSink::new();
+        let mut is_complete = false;
+        for _ in 0..3 * ACCOUNTS_PER_OWNER {
+            let deadline = clock.deadline_in(Duration::from_secs(60));
+            is_complete = adapter.sync(deadline, &events).await.unwrap().is_history_complete;
+        }
+        assert!(!events.records().is_empty(), "no pass asked about the last address");
+        assert!(is_complete, "every account was read, though not all by one pass");
     }
 
     #[tokio::test]

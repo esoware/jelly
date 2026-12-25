@@ -476,34 +476,39 @@ async fn bug_a_server_far_behind_does_not_take_back_a_payment_seen_mined() {
 }
 
 #[tokio::test]
-async fn an_endpoint_a_block_behind_changes_nothing() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let sink = FakeEventSink::new();
-    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-    sink.drain();
-    {
-        let mut state = node.state.lock();
-        state.height -= 1;
-        state.history.clear();
-        state.balance = String::from("0");
+async fn an_endpoint_a_few_blocks_behind_changes_nothing() {
+    for (blocks_behind, block_age_secs) in [(1, 0), (8, 600)] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        let sink = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        sink.drain();
+        {
+            let mut state = node.state.lock();
+            state.height -= blocks_behind;
+            state.block_age_secs = block_age_secs;
+            state.history.clear();
+            state.balance = String::from("0");
+        }
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap_err();
+        assert!(sink.is_empty(), "{blocks_behind}: {:?}", sink.drain());
     }
-    adapter.sync(Deadline::NEVER, &sink).await.unwrap_err();
-    assert!(sink.is_empty(), "{:?}", sink.drain());
 }
 
 #[tokio::test]
 async fn a_tip_the_chain_never_reached_does_not_stop_later_passes() {
-    let node = Node::new();
-    node.state.lock().height += 5_000;
-    let adapter = node.adapter().await;
-    let sink = FakeEventSink::new();
-    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-    sink.drain();
-    node.state.lock().height -= 5_000;
-    let progress = adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-    assert_eq!(progress.synced_height, Some(u64::from(HEIGHT)));
-    assert_eq!(sink.records().len(), 1);
+    for false_lead_blocks in [5_000, 99, 8] {
+        let node = Node::new();
+        node.state.lock().height += false_lead_blocks;
+        let adapter = node.adapter().await;
+        let sink = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        sink.drain();
+        node.state.lock().height -= false_lead_blocks;
+        let progress = adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        assert_eq!(progress.synced_height, Some(u64::from(HEIGHT)));
+        assert_eq!(sink.records().len(), 1);
+    }
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@ use monero_interface::ScannableBlock;
 use monero_wallet::{ScanError, Scanner};
 use parking_lot::Mutex;
 use tokio::task::{JoinSet, spawn_blocking};
+use tokio::time::timeout;
 
 use crate::account::MoneroAccount;
 use crate::balance::MoneroBalance;
@@ -131,7 +132,7 @@ pub(crate) async fn run(
         }
         return Err(error);
     }
-    recheck_indexes(pass, carried).await;
+    recheck_indexes(pass).await;
     follow_up(pass, has_acknowledged).await?;
 
     let (synced, balances) = {
@@ -304,25 +305,31 @@ fn spawn_fetch(
 /// Asks two nodes again where a coin is on the blockchain: the one that didn't find it
 /// where the scan was told, then any other, in case that one contradicts itself.
 ///
-/// It reads a run of blocks as the scan does, since asking for the coin alone would show
-/// the node which one is about to be spent.
-async fn recheck_indexes(pass: &Pass<'_>, carried: &Carried) {
-    let doubted = pass.state.lock().take_doubted();
+/// A coin no node answered for stays in doubt until the next pass.
+async fn recheck_indexes(pass: &Pass<'_>) {
+    let doubted = pass.state.lock().doubted();
     for (output, ring_endpoint) in doubted {
+        let mut has_answer = false;
         for source in [BlockSource::Only(&ring_endpoint), BlockSource::AnyBut(&ring_endpoint)] {
             if pass.deadline.is_expired(pass.clock.as_ref()) {
                 return;
             }
-            match reread(pass, &output, source, carried.request_blocks).await {
-                Ok(true) => {
-                    tracing::info!(
-                        target: TARGET,
-                        height = output.height,
-                        "a monero output was placed wrongly on the blockchain; corrected"
-                    );
-                    break;
+            // The sends are followed up next, whatever a slow node does here.
+            let left = pass.deadline.remaining(pass.clock.as_ref());
+            let Ok(answer) = timeout(left, reread(pass, &output, source)).await else { return };
+            match answer {
+                Ok(Some(is_corrected)) => {
+                    has_answer = true;
+                    if is_corrected {
+                        tracing::info!(
+                            target: TARGET,
+                            height = output.height,
+                            "a monero output was placed wrongly on the blockchain; corrected"
+                        );
+                        break;
+                    }
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(error) => tracing::debug!(
                     target: TARGET,
                     %error,
@@ -330,16 +337,22 @@ async fn recheck_indexes(pass: &Pass<'_>, carried: &Carried) {
                 ),
             }
         }
+        if has_answer {
+            pass.state.lock().settle_doubt(&output);
+        }
     }
 }
 
-/// Whether it corrected the output's position.
+/// Whether it corrected the output's position, or `None` if the node left out its block.
+///
+/// Asking for the coin's block alone would show the node which coin is about to be spent. The
+/// range never changes, since the blocks two ranges share would narrow it down.
 async fn reread(
     pass: &Pass<'_>,
     output: &DoubtedOutput,
     source: BlockSource<'_>,
-    request_blocks: u64,
-) -> Result<bool, MoneroError> {
+) -> Result<Option<bool>, MoneroError> {
+    let request_blocks = pass.config.batch();
     let (restore_height, tip, lookahead) = {
         let state = pass.state.lock();
         (state.restore_height(), state.tip_height(), state.lookahead())
@@ -354,7 +367,7 @@ async fn reread(
     .await
     .map_err(|_| MoneroError::ScanTask)??;
     let block = scanned.into_iter().find(|scanned| scanned.block.height == output.height);
-    Ok(block.is_some_and(|block| pass.state.lock().correct_indexes(output, block.outputs)))
+    Ok(block.map(|block| pass.state.lock().correct_indexes(output, block.outputs)))
 }
 
 /// Each subaddress costs a point multiplication, so callers run this on a blocking

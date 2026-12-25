@@ -80,7 +80,8 @@ pub(crate) async fn run(
 fn is_answer(error: &TonError) -> bool {
     match error {
         TonError::Net(NetError::AllFailed { attempts, .. }) => attempts.iter().any(|attempt| {
-            !attempt.kind.is_unreachable() && attempt.kind != FailureKind::RateLimited
+            !attempt.kind.is_unreachable()
+                && !matches!(attempt.kind, FailureKind::RateLimited | FailureKind::Unavailable)
         }),
         TonError::Net(NetError::TooLarge { .. })
         | TonError::Protocol
@@ -507,6 +508,7 @@ mod tests {
             (failed(&[FailureKind::Protocol]), true),
             (failed(&[FailureKind::Timeout, FailureKind::Server]), true),
             (failed(&[FailureKind::Connect, FailureKind::RateLimited]), false),
+            (failed(&[FailureKind::Unavailable]), false),
             (TonError::Net(NetError::NoneReady { chain: CHAIN, operation: "sync" }), false),
             (TonError::Protocol, true),
             (TonError::MethodFailed, true),

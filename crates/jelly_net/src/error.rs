@@ -111,7 +111,7 @@ impl NetError {
     ) -> Self {
         match status {
             429 => Self::RateLimited { endpoint, retry_after },
-            503 => Self::endpoint(&endpoint, FailureKind::Server, Unavailable { retry_after }),
+            503 => Self::endpoint(&endpoint, FailureKind::Unavailable, Unavailable { retry_after }),
             _ => Self::Status { endpoint, status },
         }
     }
@@ -158,6 +158,7 @@ impl NetError {
                 | FailureKind::Transport
                 | FailureKind::Protocol
                 | FailureKind::MissingData
+                | FailureKind::Unavailable
                 | FailureKind::Server
                 | FailureKind::Client => false,
             },

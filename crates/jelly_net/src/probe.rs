@@ -62,7 +62,7 @@ impl ProbeReport {
                 FailureKind::Transport => ProbeFailure::Dropped,
                 FailureKind::Protocol | FailureKind::MissingData => ProbeFailure::BadAnswer,
                 FailureKind::RateLimited => ProbeFailure::RateLimited,
-                FailureKind::Server => ProbeFailure::HttpStatus,
+                FailureKind::Unavailable | FailureKind::Server => ProbeFailure::HttpStatus,
                 FailureKind::Client => ProbeFailure::NotProbed,
             },
             NetError::Timeout { .. } => ProbeFailure::TimedOut,

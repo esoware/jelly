@@ -54,6 +54,7 @@ const ATTEMPT_FAILURES: Record<FailureKind, string> = {
     protocol: "returned an unreadable response",
     missing_data: "did not have the requested data",
     rate_limited: "received too many requests",
+    unavailable: "was unavailable",
     server: "reported a server error",
     client: "refused the request",
 }
