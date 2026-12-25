@@ -86,6 +86,18 @@ async fn bug_an_address_whose_history_cannot_be_read_does_not_hide_the_next_ones
 }
 
 #[tokio::test]
+async fn a_pass_with_no_endpoint_ready_stops_at_the_first_address() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let second = WatchedAddressBuilder::new(2, ChainId::Xrp, RECIPIENT).build();
+    adapter.set_watch_set(&[watched(), second]).await.unwrap();
+    node.state.lock().has_no_endpoint_ready = true;
+    let failed = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+    assert!(matches!(failed, Err(ChainError::EndpointsDown { .. })), "{failed:?}");
+    assert_eq!(node.calls_to(Method::AccountInfo).len(), 1);
+}
+
+#[tokio::test]
 async fn bug_a_balance_older_than_the_last_one_read_is_not_announced() {
     let node = Node::new();
     let adapter = node.adapter().await;

@@ -7,6 +7,7 @@ use jelly_core::{
     FeeSelection, KeyKind, KeyMaterial, ReservationSlot, SendAmount, TxRequest, WatchedAddress,
     test_util::{FakeClock, MemoryCursorStore, WatchedAddressBuilder, key_material_of},
 };
+use jelly_net::NetError;
 use jelly_xrp::{Method, XrpAdapter, XrpError, XrpNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -47,6 +48,7 @@ pub(crate) struct State {
     pub(crate) object_pages: VecDeque<Value>,
     pub(crate) recipient: Recipient,
     pub(crate) is_validated: bool,
+    pub(crate) has_no_endpoint_ready: bool,
     pub(crate) fee: String,
     pub(crate) ledger: u32,
     pub(crate) has_submission_error: bool,
@@ -75,6 +77,7 @@ impl Default for State {
                 amm_id: None,
             },
             is_validated: true,
+            has_no_endpoint_ready: false,
             fee: String::from("10"),
             ledger: 90_000_000,
             has_submission_error: false,
@@ -142,6 +145,9 @@ impl XrpNode for Node {
                     "reserve_inc":state.reserve_inc,
                     "close_time":now_unix_secs - RIPPLE_EPOCH_UNIX_SECONDS,
                 }}}))
+            }
+            Method::AccountInfo if state.has_no_endpoint_ready => {
+                Err(NetError::NoneReady { chain: ChainId::Xrp, operation: method.as_str() }.into())
             }
             Method::AccountInfo => {
                 let is_sender = params["account"] == OWNER;

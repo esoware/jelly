@@ -43,7 +43,14 @@ pub(crate) async fn run(
         }
         match pass.sync_address(entry).await {
             Ok(is_read) => is_complete &= is_read,
-            Err(error) => failure = failure.or(Some(error)),
+            Err(error) => {
+                // The other addresses would only ask the same endpoints again.
+                let is_unreached = matches!(&error, XrpError::Net(net) if net.is_unsent());
+                failure = failure.or(Some(error));
+                if is_unreached {
+                    break;
+                }
+            }
         }
     }
     failure.map_or_else(|| Ok(ChainSyncProgress::at_tip(CHAIN, tip, is_complete)), Err)
