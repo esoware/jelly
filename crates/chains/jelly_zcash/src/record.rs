@@ -108,8 +108,8 @@ impl Record {
 /// Each record is what its address lost or gained. The fee goes to the owner of the first wallet
 /// input, so the records add up to what left the wallet.
 ///
-/// Anyone else who helped fund the transaction split its fee with the wallet in a way it doesn't
-/// say, so the wallet's share stays inside the amount.
+/// Strangers who helped fund it split its fee in a way it doesn't say, so the wallet's share stays
+/// inside the amount.
 pub(crate) fn summarize(
     info: &TxInfo,
     address: &str,

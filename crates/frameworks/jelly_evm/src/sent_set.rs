@@ -188,11 +188,9 @@ pub(crate) async fn store(
     write(cursors, address_id, &set).await
 }
 
-/// Saves a send whose bytes are about to go out and only then marks it as sent, so nothing
-/// sends it while a failed write or a crash would still forget it.
-///
-/// Both happen under one lock, because a write between them would leave the send out. A send
-/// that never went out is released when the write fails.
+/// Saves a send before marking it as sent, so nothing sends it while a failed write or a crash
+/// would still forget it. One lock covers both, because a write between them would leave the
+/// send out.
 pub(crate) async fn reserve(
     cursors: &dyn CursorStore,
     ledger: &Mutex<Ledger>,

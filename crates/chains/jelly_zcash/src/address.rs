@@ -120,7 +120,7 @@ fn parse(value: &str) -> Result<TransparentAddress, AddressError> {
     if value.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
     }
-    // Decoding Base58 takes time quadratic in the length.
+    // Base58 decoding is quadratic, and a server can name an input's address with any text.
     if value.len() > MAX_ADDRESS_LENGTH {
         return Err(AddressError::WrongLength { chain: CHAIN });
     }
@@ -174,7 +174,6 @@ mod tests {
         assert!(!is_pay_to_pubkey(&key_hash, &address));
     }
 
-    /// Base58 decoding is quadratic, and a server can name an input's address with any text.
     #[test]
     fn bug_text_far_longer_than_an_address_is_refused_without_decoding_it() {
         let (sender, receiver) = mpsc::channel();

@@ -47,7 +47,6 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
     );
 }
 
-/// Stores nothing more once it has been asked to broadcast.
 #[derive(Debug)]
 struct StoreFailsOnSend {
     inner: Arc<FakeNode>,
@@ -79,7 +78,6 @@ async fn signed_over_a_store_that_fails_on_send() -> (Arc<FakeNode>, EvmAdapter,
     (node, adapter, signed)
 }
 
-/// The stored set still names it, so a pass after a restart would send it again.
 #[tokio::test]
 async fn a_refused_send_the_store_cannot_forget_stays_unresolved_and_followed() {
     let (node, adapter, signed) = signed_over_a_store_that_fails_on_send().await;
@@ -385,7 +383,6 @@ async fn a_transaction_id_that_is_not_thirty_two_bytes_is_refused() {
     assert!(matches!(error, ChainError::InvalidInput { .. }), "{error:?}");
 }
 
-/// `node` answers every read, and `asked` is what the adapter talks to.
 async fn signed_payment(
     node: &FakeNode,
     asked: Arc<dyn EvmNode>,
@@ -410,8 +407,6 @@ async fn signed_payment(
     (adapter, signed)
 }
 
-/// The first endpoint asked to broadcast answers only once `released`. Any later one takes the
-/// bytes at once, and their block lands before the first one looks at them.
 #[derive(Debug, Default)]
 struct SlowFirstSend {
     inner: Arc<FakeNode>,
@@ -467,7 +462,6 @@ async fn bug_a_send_a_pass_resent_during_its_broadcast_is_still_followed() {
     assert_eq!(adapter.in_flight(), 1, "the send is followed to its receipt");
 }
 
-/// The first reservation is stored only once `released`.
 #[derive(Debug, Default)]
 struct SlowFirstReservation {
     inner: MemoryCursorStore,

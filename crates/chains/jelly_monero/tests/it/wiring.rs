@@ -58,8 +58,7 @@ async fn an_endpoint_on_a_transport_the_chain_does_not_use_is_not_probed() {
 
 #[tokio::test]
 async fn bug_a_daemon_of_another_chain_is_not_verified_as_monero() {
-    // Wownero is a Monero fork whose daemon also reports `mainnet`. Monero's block zero is
-    // 418015bb9ae982a1975da7d79277c2705727a56894ba0fb246adaabb1f4632e3.
+    // Wownero is a Monero fork whose daemon also reports `mainnet`.
     const WOWNERO_GENESIS: &str =
         "a3fd635dd5cb55700317783469ba749b5259f0eeac2420ab2c27eb3ff5ffdc5c";
     let server = LoopbackHttp::start(|request| {

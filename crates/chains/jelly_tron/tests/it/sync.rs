@@ -705,8 +705,7 @@ async fn the_trx_a_trc20_send_burned_is_on_its_history_record() {
     );
 }
 
-/// The indexer names no block for a token transfer, so each row costs a lookup, and over Tor each
-/// can take seconds. The engine gives a pass 120 seconds.
+/// Each row costs a lookup, which can take seconds over Tor. The engine gives a pass 120 seconds.
 #[tokio::test(start_paused = true)]
 async fn bug_a_page_whose_lookups_outlast_a_pass_is_finished_by_the_passes_after_it() {
     let rows: Vec<String> = (0..50i64)

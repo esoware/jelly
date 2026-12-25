@@ -137,8 +137,6 @@ pub(crate) struct FakeState {
     pub(crate) should_hang_sync: AtomicBool,
     pub(crate) should_hang_reads: AtomicBool,
     pub(crate) read_started: Notify,
-    /// Keeps `wait_activity` from waiting until a pass runs, as unread history does on a UTXO
-    /// chain.
     pub(crate) has_unread_history: AtomicBool,
     pub(crate) is_behind: AtomicBool,
     emits_for: Mutex<Option<i64>>,
@@ -187,7 +185,6 @@ impl FakeState {
         *self.delete_on_broadcast.lock() = Some((engine, address_id));
     }
 
-    /// Stands for a pass that finds the transaction while the node's answer is still on its way.
     pub(crate) fn record_during_broadcast(&self, engine: WalletEngine, record: TxRecord) {
         *self.record_on_broadcast.lock() = Some((engine, record));
     }
@@ -215,7 +212,6 @@ impl FakeState {
         self.is_unresolved.store(true, Ordering::SeqCst);
     }
 
-    /// Every broadcast fails before any node reads a byte of it.
     pub(crate) fn lose_every_endpoint(&self) {
         self.is_unreachable.store(true, Ordering::SeqCst);
     }

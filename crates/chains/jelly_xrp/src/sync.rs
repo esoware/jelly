@@ -45,8 +45,7 @@ pub(crate) async fn run(
         match pass.sync_address(entry).await {
             Ok(is_read) => is_complete &= is_read,
             Err(error) => {
-                // The other addresses would only ask the same endpoints again, but one that lacks
-                // this history can still serve them.
+                // An endpoint that only lacks this history can still serve the other addresses.
                 let has_answered = matches!(
                     &error,
                     XrpError::Net(NetError::AllFailed { attempts, .. })
@@ -125,8 +124,7 @@ impl Pass<'_> {
         let applied =
             match client.tx(&signed.hash, payment.first_ledger, payment.last_ledger).await? {
                 TxLookup::Validated(row) => Some(row),
-                // Past LastLedgerSequence no later ledger can include it. rippled answers `tx` from
-                // its cache first, so an unvalidated copy says nothing about the ledgers.
+                // rippled answers `tx` from its cache first, so an unvalidated copy proves nothing.
                 TxLookup::NotFound { has_searched_all: true } | TxLookup::Unvalidated
                     if has_expired =>
                 {

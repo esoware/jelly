@@ -55,8 +55,7 @@ impl ZcashAdapter {
         Arc::clone(&self.watch.read())
     }
 
-    /// Fails with anything but [`ChainError::Unresolved`] only when this attempt reached no
-    /// endpoint. `can_have_landed` says whether an earlier one could have.
+    /// Any error but [`ChainError::Unresolved`] means no endpoint read this attempt.
     async fn submit(&self, tx: &SignedTx, can_have_landed: bool) -> Result<(), ChainError> {
         self.states.ensure_readable()?;
         let decoded = sign::decode(tx.raw.as_bytes())

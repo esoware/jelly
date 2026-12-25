@@ -26,7 +26,7 @@ const UNMATCHABLE: &str = "the endpoint can't be checked against the system prox
 
 const MAX_CONNECT_HEAD_BYTES: usize = 8 * 1024;
 
-/// The Connection Attempt Delay that RFC 8305, section 5, recommends.
+/// The Connection Attempt Delay of RFC 8305, section 5.
 const NEXT_ADDRESS_DELAY: Duration = Duration::from_millis(250);
 
 /// Fixed when the HTTP client is built, since the system proxy can change under it.
@@ -122,8 +122,7 @@ fn named_url(proxy: &ProxySetting) -> Result<Option<Url>, NetError> {
     Ok(Some(parsed))
 }
 
-/// reqwest gives a proxy address to this matcher, whose grammar is stricter than [`Url`]'s, and
-/// connects directly when the matcher can't read it.
+/// reqwest connects directly when its matcher, stricter than [`Url`], can't read the address.
 fn is_read_by_reqwest(proxy: &Url) -> bool {
     let matcher = Matcher::builder().all(proxy.as_str()).build();
     ["http://target.invalid", "https://target.invalid"].into_iter().all(|target| {
@@ -265,8 +264,7 @@ async fn dial(label: &EndpointLabel, host: &str, port: u16) -> Result<TcpStream,
     Ok(stream)
 }
 
-/// `TcpStream::connect` tries the next address only once one fails, so a silent one would use up the
-/// caller's whole budget.
+/// `TcpStream::connect` tries the next address only once one fails, however long it stays silent.
 async fn connect_to_any(host: &str, port: u16) -> io::Result<TcpStream> {
     let mut addresses = lookup_host((host, port)).await?.peekable();
     let mut attempts = FuturesUnordered::new();
@@ -418,7 +416,6 @@ async fn http_connect(
     }
 }
 
-/// The proxy opened no connection to the target, so nothing reached it.
 fn untunneled(label: &EndpointLabel, detail: String) -> NetError {
     NetError::endpoint(label, FailureKind::Connect, io::Error::other(detail))
 }

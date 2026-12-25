@@ -119,7 +119,6 @@ mod tests {
     #[derive(Debug, Default)]
     struct RefusingFetch {
         candle_requests: AtomicUsize,
-        /// Each refusal waits for a permit and gives it back.
         held_refusals: Option<Semaphore>,
     }
 

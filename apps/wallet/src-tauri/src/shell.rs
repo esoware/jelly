@@ -13,8 +13,7 @@ use crate::{event, log, surface, window};
 
 const TARGET: &str = "jelly::app";
 
-/// Every database read needs one of these threads, and so does every host lookup, which keeps its
-/// thread until the system gives up. With DNS down, the chains and the price feed hold dozens.
+/// Host lookups hold dozens of these while DNS is down, and every database read needs one.
 const BLOCKING_THREADS: usize = 512;
 
 /// Under the local, non-roaming app data directory, since the database and its WAL must
@@ -159,8 +158,6 @@ mod tests {
             let services = started(directory.path()).await;
             let engine = services.engine().unwrap();
 
-            // Tokio and hyper-util look hosts up on the blocking pool, and a lookup keeps its
-            // thread until the system gives up, even after the connection timed out.
             let (answers, lookups): (Vec<_>, Vec<_>) =
                 iter::repeat_with(mpsc::channel::<()>).take(ChainId::COUNT).unzip();
             for lookup in lookups {

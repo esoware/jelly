@@ -57,7 +57,6 @@ impl EvmParams {
         (INDEXER_LAG_SECS * 1_000).div_ceil(self.block_millis)
     }
 
-    /// About when the block at `height` was made, for a tip made now.
     pub(crate) const fn made_at(&self, height: u64, tip: u64, now_unix_secs: i64) -> i64 {
         let age_millis = tip.saturating_sub(height).saturating_mul(self.block_millis);
         now_unix_secs.saturating_sub_unsigned(age_millis / 1_000)

@@ -315,8 +315,6 @@ async fn a_contract_call_whose_measurement_reverts_is_refused_with_the_nodes_rea
 
 #[tokio::test]
 async fn bug_a_send_its_key_can_no_longer_authorize_is_refused_before_anything_is_signed() {
-    // java-tron's `TransactionCapsule.validateSignature` refuses signatures whose weights add up
-    // to less than the owner permission's threshold.
     let shared = format!(
         r#"{{"address":"{OWNER}","balance":100000000,"create_time":1542274980000,
             "owner_permission":{{"permission_name":"owner","threshold":2,"keys":[

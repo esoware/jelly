@@ -25,7 +25,7 @@ pub enum LogoError {
     NotDownloaded,
     #[error("Choose an image under 5 MB.")]
     TooLarge,
-    #[error("This image could not be read. Use a PNG, JPEG, WebP, or GIF file.")]
+    #[error("This image could not be read. Use a PNG, JPEG, or GIF file.")]
     Unreadable,
 }
 

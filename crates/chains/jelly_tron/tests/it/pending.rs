@@ -422,8 +422,7 @@ async fn bug_a_send_is_not_reported_dead_before_the_blocks_it_could_be_in_are_so
     );
 }
 
-/// java-tron's `Manager.switchFork` puts the transactions of a block that lost a fork back in the
-/// pool, and only a block nineteen super representatives built on is final.
+/// java-tron's `Manager.switchFork` puts the transactions of a dropped block back in the pool.
 #[tokio::test]
 async fn bug_a_send_a_fork_took_out_of_its_block_is_reported_as_no_longer_in_one() {
     let fake = sender()

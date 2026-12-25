@@ -609,7 +609,7 @@ async fn bug_a_page_refused_partway_through_a_walk_keeps_the_pages_already_read(
 #[derive(Debug)]
 struct Indexer {
     inner: Arc<FakeNode>,
-    /// The time and size of each row, newest first.
+    /// Newest first.
     rows: Vec<(i64, usize)>,
 }
 

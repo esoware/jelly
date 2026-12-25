@@ -68,8 +68,6 @@ pub(crate) struct Tip {
 }
 
 impl Tip {
-    /// Whether an earlier pass was told a height the chain doesn't have, instead of this endpoint
-    /// trailing the one that pass read.
     pub(crate) fn disproves(&self, seen_height: u32, fresh_age_secs: i64) -> bool {
         let next_height = BlockHeight::from_u32(self.height + 1);
         let spacing_secs = pow_target_spacing(&MAIN_NETWORK, next_height).as_secs();
@@ -162,7 +160,6 @@ impl History {
         Ok(())
     }
 
-    /// Call once no page is left to read.
     pub(crate) fn check_count(&self) -> Result<(), ZcashError> {
         let unique: BTreeSet<&str> = self.txids.iter().map(String::as_str).collect();
         let Snapshot { txs, unconfirmed_txs, .. } = self.snapshot;
@@ -303,7 +300,6 @@ impl ZcashClient {
         self.tip_at(height).await
     }
 
-    /// `None` unless the tip is as recent as a current endpoint's.
     pub(crate) async fn fresh_age_secs(
         &self,
         tip: &Tip,

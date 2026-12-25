@@ -36,15 +36,13 @@ impl RpcCall {
         Self::new(method, &[(); 0])
     }
 
-    /// Asks for the newest block, which only a node that has reached `least` can answer.
-    ///
-    /// Asked first in a batch, it bounds what the calls after it can have seen.
+    /// A node short of `least` is passed over. Asked first in a batch, this bounds what the calls
+    /// after it can have seen.
     pub(crate) fn height(least: u64) -> Self {
         Self { least_height: least, ..Self::bare(Method::BlockNumber) }
     }
 
-    /// For a call into a contract that can fail on every node. In a batch, its failure comes back
-    /// as null.
+    /// For a contract call that can fail on every node. In a batch, its failure comes back as null.
     #[must_use]
     pub(crate) fn or_unknown(self) -> Self {
         Self { can_be_unknown: true, ..self }
@@ -270,8 +268,7 @@ impl EvmNode for PooledNode {
     }
 }
 
-/// A node that ran one contract call can run them all, so the one that failed beside it is to blame
-/// itself.
+/// A node that ran one contract call can run them all, so a call that failed beside it is at fault.
 fn results_of(
     calls: &[RpcCall],
     endpoint: &EndpointLabel,

@@ -259,8 +259,6 @@ mod walking {
         }
     }
 
-    /// `ElectrumX` answers a session past its cost limit with aiorpcX's
-    /// `EXCESSIVE_RESOURCE_USAGE` before the request's handler runs.
     #[tokio::test(start_paused = true)]
     async fn bug_a_broadcast_electrumx_turned_away_unread_goes_to_the_next_endpoint() {
         let txid = tx().compute_txid();

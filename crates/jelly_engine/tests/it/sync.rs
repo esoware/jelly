@@ -370,8 +370,6 @@ async fn a_chain_is_loading_before_its_first_pass_finishes() {
     assert!(harness.engine.loading_chains().borrow().contains(&CHAIN));
 }
 
-/// A UTXO adapter answers `wait_activity` at once until a pass has read the rest of a long
-/// history, and with no address left no pass ever does.
 #[tokio::test]
 async fn bug_a_chain_whose_last_address_was_deleted_waits_out_its_poll_interval() {
     let harness = harness().await;

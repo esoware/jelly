@@ -1151,7 +1151,6 @@ async fn bug_a_reverted_send_whose_block_a_reorg_removed_is_pending_again_and_no
     let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
     let row = page.rows.first().expect("one row");
     assert_eq!(row.height, None, "the block is gone");
-    // A revert is the receipt status of the block that ran it (EIP-658).
     assert!(
         matches!(row.outcome, TxOutcome::Success | TxOutcome::Unknown),
         "the revert went with its block, and the next one can still run the transfer, but the row \

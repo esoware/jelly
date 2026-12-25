@@ -203,8 +203,7 @@ impl UtxoAdapter {
         send::deliver(&self.params, &self.client, tx).await
     }
 
-    /// The same payment built again from the same coins is the same transaction, so a server can
-    /// refuse one that another took before.
+    /// A rebuilt payment can have the same txid, so a refused one may already be on another server.
     async fn can_be_pending(&self, tx: &SignedTx) -> bool {
         let Ok(txid) = tx.txid.value().parse::<Txid>() else { return false };
         self.unsettled().await.map_or(true, |unsettled| unsettled.contains(&txid))
@@ -381,8 +380,7 @@ mod tests {
                 let deadline = passing.clock.deadline_in(Duration::from_secs(60));
                 passing.sync(deadline, &FakeEventSink::new()).await
             });
-            // A waiting writer turns new readers away, so this ends once the pass has coins to
-            // publish.
+            // A waiting writer turns new readers away, so this ends when the pass has to publish.
             while !pass.is_finished() && adapter.state.try_read().is_some() {
                 thread::sleep(Duration::from_millis(1));
             }

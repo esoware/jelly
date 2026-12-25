@@ -226,7 +226,6 @@ impl EtherscanHistory {
         Ok(HistoryPage::truncated(rows))
     }
 
-    /// Also the answer's size in bytes.
     async fn fetch<T: DeserializeOwned + Send>(
         &self,
         action: Action,
@@ -271,8 +270,7 @@ impl EtherscanHistory {
     }
 }
 
-/// The service reports its rate limit and its outages with HTTP 200, which the pool would count as
-/// an answer.
+/// The service reports rate limits and outages with HTTP 200, which the pool counts as an answer.
 fn unanswered(error: &EvmError, endpoint: &EndpointLabel) -> Option<NetError> {
     if matches!(error, EvmError::HistoryRefused(HistoryRefusal::RateLimited)) {
         return Some(NetError::rate_limited(endpoint));

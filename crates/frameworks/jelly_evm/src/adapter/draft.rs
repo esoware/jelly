@@ -26,7 +26,7 @@ pub(super) struct Draft {
     pub(super) asset: AssetId,
     pub(super) token: Option<TokenMeta>,
     pub(super) amount: SendAmount,
-    /// The most a send-max may pay, so speeding one up doesn't add coin that came in since.
+    /// Keeps a sped-up send-max from adding coin that came in since.
     pub(super) at_most: Option<Amount>,
     pub(super) overrides: Overrides,
     pub(super) is_cancel: bool,
@@ -128,7 +128,6 @@ impl EvmAdapter {
         } else {
             0
         };
-        // Each send still on its way out owes a data fee too.
         let native_wei = native_wei.saturating_sub(data_fee_wei.saturating_mul(outgoing.sends));
 
         // Calldata replaces the transfer, so no known amount moves.

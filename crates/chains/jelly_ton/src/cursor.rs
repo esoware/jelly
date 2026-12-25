@@ -8,7 +8,7 @@ use crate::history::{JettonWallet, Returns};
 
 const SCAN_VERSION: u8 = 2;
 
-/// How far along an account was read. The next endpoint can answer from an earlier block.
+/// The next endpoint can answer from an earlier block.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Seen {
@@ -51,7 +51,7 @@ pub(crate) struct Walk {
     gaps: Vec<Gap>,
 }
 
-/// A stretch that starts at a page no endpoint could serve. Newer history doesn't wait for it.
+/// Starts at a page no endpoint could serve. Newer history doesn't wait for it.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Gap {
@@ -74,7 +74,6 @@ impl Walk {
         }
     }
 
-    /// The next page to read, and the `lt` its stretch ends at.
     pub(crate) fn unread(&self) -> Option<(Position, u64)> {
         let gap = self.gaps.last().map(|gap| (&gap.next, gap.stop_lt));
         self.next
@@ -84,7 +83,6 @@ impl Walk {
             .map(|(next, stop_lt)| (next.clone(), stop_lt))
     }
 
-    /// Takes where the next page starts and the time of the last row read.
     pub(crate) fn mark_read(&mut self, previous: Position, utime: u32) {
         if self.next.is_some() {
             if previous.lt <= self.stop_lt {
@@ -104,8 +102,6 @@ impl Walk {
         }
     }
 
-    /// Leaves a page that can't be read for later. Says whether a newer head gives the walk
-    /// something else to read.
     pub(crate) fn pass_over(&mut self, head: &Position, floor: Option<u64>) -> bool {
         if head.lt == self.head_lt {
             return false;
@@ -125,28 +121,23 @@ impl Walk {
         true
     }
 
-    /// Call after `begin` with the same head.
     pub(crate) const fn mark_head(&mut self, head_lt: u64, utime: u32) {
         if self.head_lt == head_lt {
             self.head_utime = utime;
         }
     }
 
-    /// Whether every row above `lt` was read, up to a head that was the newest after `utime`.
     fn has_read_past(&self, lt: u64, utime: u32) -> bool {
         self.head_utime > utime
             && self.next.as_ref().is_none_or(|next| next.lt <= lt)
             && self.gaps.iter().all(|gap| gap.next.lt <= lt)
     }
 
-    /// Once every row from `head_lt` down to the newest gap was read, the highest `lt` in it, or
-    /// zero without a gap.
     pub(crate) fn unread_below(&self, head_lt: u64) -> Option<u64> {
         let is_read = self.next.is_none() && self.latest_lt >= head_lt;
         is_read.then(|| self.gaps.last().map_or(0, |gap| gap.next.lt))
     }
 
-    /// The time of the oldest row read, once only gaps are left.
     pub(crate) fn gap_utime(&self) -> Option<u32> {
         self.gaps.last()?.next_utime
     }
@@ -302,12 +293,10 @@ impl Cursor {
         }
     }
 
-    /// Whether an endpoint already answered from after `account`'s last transaction.
     pub(crate) const fn is_ahead_of(&self, tip: u64, account: &Account) -> bool {
         self.seen.is_newer_than(tip, account.last_transaction_id.lt, account.sync_utime)
     }
 
-    /// Whether `account` is neither too old nor from before one already read.
     pub(crate) fn can_follow(&self, tip: u64, account: &Account, clock: &dyn Clock) -> bool {
         account.is_timely(clock) && !self.is_ahead_of(tip, account)
     }
@@ -351,7 +340,6 @@ impl Cursor {
         }
     }
 
-    /// Drops the jetton sends that no unread bounce can belong to.
     pub(crate) fn drop_final_sends(&mut self) {
         let Self { returns, jettons, .. } = self;
         returns.drop_jetton_sends(|token, lt, last_return_utime| {

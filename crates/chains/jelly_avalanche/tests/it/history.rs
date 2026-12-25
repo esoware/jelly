@@ -1,7 +1,6 @@
 use jelly_avalanche::{PARAMS, SPEC, build};
 use jelly_evm::test_util::{ListedPayment, assert_one_pass_lists};
 
-/// A payment on the C-Chain's first day, 23 September 2020.
 const PAYMENT: ListedPayment = ListedPayment {
     txid: "0xf2842bb5762dced8c3ea4995fef202b719d909a325698b9a5aab9a6655c8fed4",
     block: 5,

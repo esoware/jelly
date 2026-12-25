@@ -15,8 +15,7 @@ pub struct MoneroConfig {
     pub lookahead_major: u32,
     pub lookahead_minor: u32,
     pub max_payload_age_blocks: u64,
-    /// The last three days of it pass without a resend, so no mempool can still hold a
-    /// send by the time it's given up.
+    /// Resends stop `MEMPOOL_BLOCKS` earlier, so no mempool still holds a send given up.
     pub abandon_after_blocks: u64,
 }
 

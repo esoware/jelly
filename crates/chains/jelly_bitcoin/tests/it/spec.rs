@@ -14,8 +14,7 @@ fn the_shipped_endpoints_use_exactly_the_specs_transports() {
     assert_eq!(used, declared);
 }
 
-/// `EcashHeight` in `chainparams.cpp` of ecash-com/bitcoin, live since 2026-10-29. Not the eCash
-/// that split from Bitcoin Cash.
+/// `EcashHeight` in ecash-com/bitcoin's `chainparams.cpp`, not the eCash from Bitcoin Cash.
 #[test]
 fn bug_the_checkpoint_follows_the_ecash_split() {
     const ECASH_SPLIT_HEIGHT: u32 = 973_728;

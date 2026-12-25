@@ -234,7 +234,6 @@ pub(crate) struct Plan {
     pub(crate) blockhash: Hash,
     pub(crate) expiry_height: u64,
     pub(crate) lamports: u64,
-    /// What the sends still in flight leave of the balances.
     pub(crate) available: Balances,
     pub(crate) account_rent: RentQuote,
     pub(crate) token_account_rent: Option<RentQuote>,

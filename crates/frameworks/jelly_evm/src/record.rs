@@ -382,11 +382,8 @@ pub(crate) fn of_native(
     of_moves(moves, tip)
 }
 
-/// The transfers of the wrapped coin that no history service lists, because WETH9 logs none for a
-/// wrap or an unwrap.
-///
-/// WETH9 credits the tokens to whoever sends it coin, and sends coin only to whoever gives them up,
-/// so they move against the coin.
+/// No history service lists a wrap or an unwrap as a token transfer. WETH9 moves the tokens against
+/// the coin it takes or pays.
 pub(crate) fn weth9_rows(
     tokens: &TokenTable,
     entry: &Watched,

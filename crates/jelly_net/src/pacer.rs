@@ -87,7 +87,6 @@ impl Lane {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Refusal {
     pub wait: Duration,
-    /// The endpoint lacks only a token, and so is ready within one interval.
     pub is_short_of_tokens: bool,
 }
 
@@ -135,8 +134,7 @@ impl Pacer {
         Ok(slot)
     }
 
-    /// Leaves a cooldown running. No request goes out during one, so the success belongs to a
-    /// request sent before it began.
+    /// Leaves a cooldown running, since the request went out before it began.
     pub(crate) fn record_success(&self, url: &str) {
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();

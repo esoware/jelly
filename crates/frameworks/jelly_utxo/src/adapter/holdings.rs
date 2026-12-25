@@ -9,29 +9,24 @@ use crate::error::UtxoError;
 use crate::unsettled::Unsettled;
 use crate::utxo::Utxo;
 
-/// What the sources hold that no build has claimed.
 #[derive(Debug, Clone)]
 pub(super) struct Holdings {
     pub(super) free: Vec<Utxo>,
-    /// The last server lists these as unspent, but a transaction that could still confirm spends
-    /// them. A payment may take one only if it says so.
+    /// Listed as unspent, but spent by a transaction that could still confirm. A payment that takes
+    /// one has to say so.
     pub(super) contested: Vec<Utxo>,
     pub(super) unsettled: Unsettled,
-    /// `None` when a source's coins come from its cursor, which has no tip.
     pub(super) tip: Option<u32>,
 }
 
 impl UtxoAdapter {
-    /// The transactions of every address no pass has read yet come from its cursor.
     pub(super) async fn unsettled(&self) -> Result<Unsettled, UtxoError> {
         Ok(self.holdings(&[]).await?.unsettled)
     }
 
-    /// Reads coins, claims, and tip under one lock, so a build can't pair one pass's coins with
-    /// another pass's height or with claims a later one released.
+    /// Reads coins, claims, and tip under one lock, so a build never mixes those of two passes.
     ///
-    /// What an unconfirmed transaction pays is left out once a conflicting one could confirm
-    /// instead.
+    /// Leaves out what an unconfirmed transaction pays while a conflicting one could still confirm.
     pub(super) async fn holdings(&self, sources: &[Watched]) -> Result<Holdings, UtxoError> {
         let watched = self.watch_set();
         let unread: Vec<&Watched> = {

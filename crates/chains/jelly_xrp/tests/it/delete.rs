@@ -174,8 +174,7 @@ async fn bug_an_issuer_whose_nfts_are_still_held_by_others_cannot_be_deleted() {
     let node = Node::new();
     node.state.lock().sender.minted_nftokens = Some(3);
     let adapter = node.adapter().await;
-    // rippled's AccountDelete fails with tecHAS_OBLIGATIONS while MintedNFTokens differs from
-    // BurnedNFTokens, and the issuer owns no object that says so.
+    // AccountDelete is tecHAS_OBLIGATIONS while MintedNFTokens differs from BurnedNFTokens.
     let built = adapter.build_tx(&deletion()).await;
     assert!(
         matches!(built, Err(ChainError::InvalidInput { .. })),
@@ -189,7 +188,7 @@ async fn bug_an_account_that_owns_over_a_thousand_objects_cannot_be_deleted() {
     let node = Node::new();
     node.state.lock().owner_count = 1_100;
     let adapter = node.adapter().await;
-    // rippled's AccountDelete answers tefTOO_BIG above 1000 objects, even if none is a blocker.
+    // AccountDelete is tefTOO_BIG above 1000 objects, even if none is a blocker.
     let built = adapter.build_tx(&deletion()).await;
     assert!(
         matches!(built, Err(ChainError::InvalidInput { .. })),

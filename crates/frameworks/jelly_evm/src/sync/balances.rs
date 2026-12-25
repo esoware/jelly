@@ -41,8 +41,7 @@ impl Explained {
 /// for the balance to show it.
 const CREDIT_WINDOW: Duration = Duration::from_secs(120);
 
-/// How long the last judged balance outweighs reads that look older than it. A node that lags
-/// catches up in that time. If none does, the judged height or nonce was the wrong one.
+/// A node that lags catches up in this time. If none does, the judged height or nonce was wrong.
 const OUTDATED_WINDOW: Duration = Duration::from_secs(600);
 
 /// Coin on its way from another of the wallet's addresses, which no balance has shown yet.
@@ -105,7 +104,6 @@ impl Sheet {
 
 #[derive(Debug)]
 pub(super) struct Sheets {
-    /// In watch order.
     pub(super) rows: Vec<Sheet>,
     /// The height no sheet is newer than.
     pub(super) height: u64,
@@ -160,7 +158,6 @@ pub(super) struct Unexplained {
     pub(super) since: u64,
 }
 
-/// Whether `sheet` comes from a node behind the one that gave the last judged balance.
 fn is_outdated(cursor: &ScanCursor, sheet: &Sheet, height: u64) -> bool {
     cursor.native_since.is_some_and(|since| height < since)
         || cursor.native_nonce.zip(sheet.nonce).is_some_and(|(judged, now)| now < judged)

@@ -21,15 +21,13 @@ const MAX_METADATA_BYTES: usize = 256 * 1024;
 // like it. `PooledNode::gate` makes the spacing hold, except for identity checks.
 pub(crate) const REQUEST_SPACING: Duration = Duration::from_millis(1_100);
 
-/// Judges a block and an account as of it.
 type IsUsable<'a> = &'a (dyn for<'value> Fn(u64, &'value Value) -> bool + Send + Sync);
 
 #[async_trait]
 pub trait TonNode: Send + Sync + fmt::Debug {
     async fn call(&self, method: Method, params: Value) -> Result<Value, TonError>;
-    /// The newest block and the account as of it, both from one endpoint. `is_usable` can turn an
-    /// endpoint down for the next, and if it takes none, this is the furthest along. By default,
-    /// there is no other endpoint to ask.
+    /// Both from one endpoint, the furthest along if `is_usable` takes none. The default has no
+    /// other endpoint to ask.
     async fn head(
         &self,
         address: &str,
@@ -40,8 +38,7 @@ pub trait TonNode: Send + Sync + fmt::Debug {
         let params = json!({"address": address, "seqno": tip});
         Ok((tip, self.call(Method::GetAddressInformation, params).await?))
     }
-    /// Offers the same bytes to each endpoint until one takes them. The wallet's sequence number
-    /// lets them land only once.
+    /// May reach several endpoints. The wallet's sequence number lets the bytes land only once.
     async fn broadcast(&self, boc: &str) -> Result<(), TonError>;
     /// The document a jetton links to, from its issuer's own server.
     async fn metadata(&self, link: &PublicLink) -> Result<Vec<u8>, TonError>;
@@ -106,7 +103,6 @@ const fn classify_broadcast(error: &NetError) -> Outcome {
     }
 }
 
-/// Of mainnet only.
 pub(crate) fn newest_block(info: &Value) -> Option<u64> {
     if is_mainnet(info) != Some(true) {
         return None;
@@ -160,8 +156,7 @@ impl TonNode for PooledNode {
                 if is_usable(tip, &account) {
                     return Ok((tip, account));
                 }
-                // No failure, since its other answers can be sound and the local clock can be what
-                // is off.
+                // No failure, since the local clock can be what is off.
                 Err(best.set_aside(label, tip, (tip, account)))
             })
             .await;
@@ -211,8 +206,7 @@ mod tests {
                 .unwrap();
         let node = node(&[&refusing, &working]);
         for _ in 0..3 {
-            // The first endpoint answers what a pass reads between two resends, once its cooldown
-            // after a refusal is over.
+            // Past its cooldown, the first endpoint answers a pass's reads between two resends.
             sleep(Duration::from_millis(5)).await;
             for _ in 0..4 {
                 node.pool.call("read", classify, async |_| Ok(())).await.unwrap();
@@ -226,8 +220,6 @@ mod tests {
         );
     }
 
-    /// Its newest block is `tip`. Block `TIP` is from `now_unix_secs` and any other from an hour
-    /// before.
     async fn serving(tip: u64, now_unix_secs: i64) -> LoopbackHttp {
         LoopbackHttp::start(move |request| {
             let call: Value = serde_json::from_str(&request.body).expect("a json request");

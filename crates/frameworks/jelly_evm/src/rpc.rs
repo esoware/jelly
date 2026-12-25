@@ -113,7 +113,7 @@ pub(crate) struct ReceiptLog {
 }
 
 impl Receipt {
-    /// For a mined transaction whose receipt is gone, so how it ran is unknown.
+    /// For a mined transaction whose receipt is gone.
     pub(crate) const fn unstated(transaction_hash: B256, landing: Landing) -> Self {
         Self {
             transaction_hash,
@@ -127,8 +127,7 @@ impl Receipt {
         }
     }
 
-    /// False only when the receipt lists its logs and none can be a token transfer from `payer`.
-    /// Tokens from before ERC-20 settled log the payer as data.
+    /// Tokens from before ERC-20 settled log the payer as data, not as a topic.
     pub(crate) fn can_have_paid_tokens(&self, payer: Address) -> bool {
         self.logs.as_ref().is_none_or(|logs| {
             logs.iter().any(|log| {
@@ -167,7 +166,7 @@ pub(crate) struct Landing {
     pub(crate) block_hash: Option<B256>,
 }
 
-/// Where `eth_getTransactionByHash` has a transaction. `block_number` is null in the mempool.
+/// `block_number` is null in the mempool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct KnownTx {

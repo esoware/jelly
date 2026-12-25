@@ -549,8 +549,7 @@ async fn an_added_jetton_is_sent_with_its_contract_in_the_review() {
     assert_refused(&error, "Choose an asset on TON.");
 }
 
-/// A bag of cells whose header may claim what `cells` doesn't hold, with four-byte counts, indices,
-/// and offsets.
+/// With four-byte counts, indices, and offsets.
 fn bag(cell_count: u32, root: u32, cells: &[u8]) -> String {
     let size = u32::try_from(cells.len()).expect("a test bag is small");
     let mut bytes = vec![0xb5, 0xee, 0x9c, 0x72, 4, 4];
@@ -587,7 +586,7 @@ async fn bug_a_bag_nested_deeper_than_any_cell_is_refused_without_a_stack_overfl
     facts.expect_err("a bag no contract can hold");
 }
 
-/// TEP-64's on-chain content, whose dictionary starts at `entries`.
+/// TEP-64's on-chain content.
 fn content_of(entries: Cell) -> String {
     let mut builder = CellBuilder::new();
     builder
@@ -615,8 +614,7 @@ async fn bug_a_content_dictionary_with_a_label_longer_than_its_keys_is_refused_w
 
 #[test]
 fn bug_a_content_dictionary_that_shares_its_branches_is_answered_in_bounded_time() {
-    // TON Center passes on any cell a contract holds. These 257 spell 2^256 keys, since each fork
-    // names one branch twice.
+    // These 257 cells spell 2^256 keys, since each fork names one branch twice.
     let mut entries = CellBuilder::new().store_u8(2, 0).unwrap().build().unwrap();
     for _ in 0..256 {
         let branch = entries.to_arc();
@@ -680,7 +678,7 @@ async fn bug_a_jetton_send_the_recipients_wallet_refused_fails_however_late_it_i
     );
 }
 
-/// As slow as a node can be over Tor. A call still open at the cutoff is never answered.
+/// As slow as a node can be over Tor.
 #[derive(Debug)]
 struct SlowNode {
     node: Arc<Node>,

@@ -34,7 +34,6 @@ const TARGET: &str = "jelly::monero::adapter";
 /// Nothing is reserved before broadcast, so dropping the oldest signature leaks nothing.
 const MAX_AWAITING_BROADCAST: usize = 8;
 
-/// A node further behind the scan than this is passed over for a ring.
 const MAX_RING_LAG_BLOCKS: u64 = 10;
 
 const FEE_TTL: Duration = Duration::from_secs(120);
@@ -58,8 +57,6 @@ pub struct MoneroAdapter {
     carried: AsyncMutex<Carried>,
 }
 
-/// Keeps passes off a send until its first attempt is answered, and drops the send again
-/// if its reservation was never stored.
 struct FirstAttempt<'a> {
     state: &'a Mutex<ScanState>,
     txid: [u8; 32],
@@ -225,8 +222,7 @@ impl MoneroAdapter {
                 return Ok(Arc::clone(&cached.value));
             }
         }
-        // A node refuses a height it hasn't reached, which passes the request on to one
-        // that has.
+        // A node that hasn't reached this height refuses it, and the pool asks the next one.
         let height = self.node.tip_height().await?.max(oldest_height);
         let fetched = Arc::new(self.node.distribution(height).await?);
         *guard = Some(Cached { value: Arc::clone(&fetched), at_millis: now_millis });
@@ -299,8 +295,6 @@ impl MoneroAdapter {
         guard.remove(position)
     }
 
-    /// `None` when this session has no such signature left to send.
-    ///
     /// Must finish before the broadcast. A crash between sending and recording would
     /// leave the inputs unreserved for a second send.
     async fn reserve(
@@ -469,8 +463,7 @@ impl ChainAdapter for MoneroAdapter {
                     .find(|send| send.txid == txid)
                     .map(|send| send.endpoint.clone())
                     .ok_or_else(|| {
-                        // A settled send may have landed, and one whose first attempt is still
-                        // out may yet.
+                        // It may have landed, or may yet if its first attempt is still out.
                         if sends.sent_from(&txid).is_some() {
                             ChainError::unresolved(MoneroError::NotSignedHere)
                         } else {
@@ -489,8 +482,7 @@ impl ChainAdapter for MoneroAdapter {
             BroadcastReply::Refused(rejection) if rejection.retry == RetryPolicy::AlreadyLanded => {
                 Ok(TxId::new(CHAIN, hex::encode(txid)))
             }
-            // Only the first attempt's refusal, and only if no node before it may have
-            // read the transaction, proves that none holds it.
+            // A refusal proves that no node holds it only if none could have read it before.
             BroadcastReply::Refused(rejection)
                 if rejection.retry.proves_absent()
                     && first_attempt.is_some()
@@ -603,7 +595,6 @@ mod tests {
         (runtime, PooledNode::new(Arc::new(pool)).expect("a monero pool"))
     }
 
-    /// Born above the chain, so a pass has no block to fetch.
     async fn adapter(daemons: &[&LoopbackHttp]) -> MoneroAdapter {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let (_, node) = pooled(daemons);
@@ -617,8 +608,8 @@ mod tests {
 
     #[tokio::test]
     async fn bug_a_send_a_busy_ring_node_turned_away_is_offered_to_another() {
-        // After a restart, monerod's `CHECK_CORE_READY` answers BUSY to a submitted transaction
-        // until it has synced again, but still serves rings. A pool identifies a node only once.
+        // Until it has synced, monerod's `CHECK_CORE_READY` answers BUSY to a submitted
+        // transaction, but it still serves rings.
         let busy = daemon(HEIGHT, true, "BUSY").await;
         let ready = daemon(HEIGHT, true, "OK").await;
         let adapter = adapter(&[&busy, &ready]).await;

@@ -35,7 +35,6 @@ pub(crate) struct Tracked {
     pub(crate) fee: FeePair,
     /// Filled in at signing.
     pub(crate) calldata: Option<Bytes>,
-    /// Filled in at signing. It can't have been mined before this.
     pub(crate) signed_unix_secs: Option<i64>,
     /// A height at which its nonce was still free.
     pub(crate) unmined_height: Option<u64>,
@@ -131,7 +130,6 @@ pub(crate) struct InFlight {
     pub(crate) from: Address,
 }
 
-/// What a sender's own sends will still take from a balance read before they are mined.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Outgoing {
     pub(crate) native_wei: u128,
@@ -139,7 +137,6 @@ pub(crate) struct Outgoing {
     pub(crate) sends: u128,
 }
 
-/// What a store keeps of a ledger.
 #[derive(Debug, Default)]
 pub(crate) struct Restored {
     pub(crate) entries: Vec<Tracked>,
@@ -206,9 +203,8 @@ impl Ledger {
         self.outbound(from, None).any(|(entry, _)| Some(entry.nonce) != nonce)
     }
 
-    /// Leaves out the sends below `mined_nonce`, whose spends the balance already reflects,
-    /// and those at `replaced_nonce`. Only one transaction can take a nonce, so each counts
-    /// for the dearest of its sends.
+    /// The balance already reflects the sends below `mined_nonce`. Only one transaction can take
+    /// a nonce, so each nonce counts for the dearest of its sends.
     pub(crate) fn outgoing(
         &self,
         from: Address,
@@ -287,8 +283,6 @@ impl Ledger {
         true
     }
 
-    /// The bytes of a send for a node that doesn't know it, marked as sent once more.
-    ///
     /// `None` when a later send took the same nonce, because the user took this one back.
     pub(crate) fn resend(&mut self, txid: B256) -> Option<Bytes> {
         let index = self.entries.iter().position(|entry| entry.txid() == Some(txid))?;
@@ -430,7 +424,6 @@ impl Ledger {
             .collect()
     }
 
-    /// Whether its bytes may have reached a node, even if it has settled since.
     pub(crate) fn was_sent(&self, txid: B256) -> bool {
         self.entry(txid).is_some_and(Tracked::is_sent)
             || self.settled.iter().any(|entry| entry.txid == txid)
@@ -446,8 +439,7 @@ impl Ledger {
         }
     }
 
-    /// Keeps `height` when it says much more than the one already kept, and returns the sender
-    /// whose stored sends now trail it.
+    /// Returns the sender whose stored sends are now out of date.
     pub(crate) fn mark_unmined(
         &mut self,
         txid: B256,
@@ -462,7 +454,6 @@ impl Ledger {
         Some(entry.from)
     }
 
-    /// What has been sent from an address, and `reserving`, which is about to be.
     pub(crate) fn outbound(
         &self,
         from: Address,
@@ -480,8 +471,7 @@ impl Ledger {
         })
     }
 
-    /// The nonces those sends wait for. A build that holds one is gone after a restart, so
-    /// its nonce counts.
+    /// A build that holds a nonce is gone after a restart, so that nonce counts as a gap.
     pub(crate) fn gaps_below_outbound(
         &self,
         from: Address,

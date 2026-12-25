@@ -48,8 +48,7 @@ impl FeeEstimateAnswer {
                 [scale(unimportant)?, scale(normal)?, scale(elevated)?]
             }
         };
-        // Monero's own mask is 10^4. Rounding up to one this large adds no more than the
-        // ceiling charges for one unit of weight.
+        // Rounding up to a mask at the ceiling adds at most one weight unit's fee.
         if self.quantization_mask > MAX_PICONERO_PER_WEIGHT {
             return Err(MoneroError::answer(endpoint, "the node rounds fees up too far"));
         }
@@ -99,7 +98,6 @@ struct HeldTransaction {
 }
 
 impl TransactionsAnswer {
-    /// `None` when the answer doesn't say.
     pub(crate) fn holds(&self, txid: &str) -> Option<bool> {
         if self.status != "OK" {
             return None;
@@ -268,8 +266,7 @@ mod tests {
 
     #[test]
     fn bug_a_quantization_mask_cannot_lift_a_fee_past_the_ceiling() {
-        // Monero's own mask is 10^4 piconero, from `PER_KB_FEE_QUANTIZATION_DECIMALS`. This
-        // one rounds every fee up to 5 XMR.
+        // monerod's own mask is 10^4, from `PER_KB_FEE_QUANTIZATION_DECIMALS`. This is 5 XMR.
         let answer = estimate(
             r#"{"status":"OK","fees":[20000,80000,320000,4000000],"fee":20000,
                 "quantization_mask":5000000000000}"#,

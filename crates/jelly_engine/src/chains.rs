@@ -113,8 +113,7 @@ pub(crate) struct Chains {
     shown_tokens: watch::Sender<BTreeSet<CustomToken>>,
     /// Held from reading what's shown to publishing it, so the newest read is published last.
     pub(crate) showing: AsyncMutex<()>,
-    /// Held from reading the poll intervals to starting loops with them, so the newest read
-    /// starts the last ones.
+    /// Held from reading the poll intervals until their loops start, so the newest read wins.
     pacing: AsyncMutex<()>,
     pub(crate) status: StatusBoard,
 }

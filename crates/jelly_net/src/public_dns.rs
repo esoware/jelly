@@ -98,7 +98,6 @@ mod tests {
 
     #[test]
     fn bug_the_address_a_machine_gives_itself_on_an_ipv6_only_network_is_not_public() {
-        // RFC 7335: 192.0.0.0/29 numbers the user's end of DS-Lite and 464XLAT.
         for private in ["192.0.0.1", "192.0.0.2"] {
             assert!(
                 !is_public(private.parse().unwrap()),

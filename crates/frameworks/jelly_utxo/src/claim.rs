@@ -15,8 +15,7 @@ pub(crate) struct OutpointClaims {
 #[derive(Debug, Default)]
 struct Ledger {
     claims: Vec<Claim>,
-    /// By the build that evicts them. These outlive its claim, since a pass can see its coins
-    /// spent by a transaction it evicts.
+    /// By build. These outlive its claim, since a pass can see its coins spent by one it evicts.
     evictions: BTreeMap<Txid, BTreeSet<Txid>>,
 }
 
@@ -24,8 +23,7 @@ struct Ledger {
 struct Claim {
     owner: Txid,
     spends: Vec<Spend>,
-    /// A later replacement. What this one spends stays spent until that broadcasts, so releasing
-    /// that puts this back.
+    /// The displaced send stands until the replacement broadcasts, so releasing that restores it.
     displaced_by: Option<Txid>,
 }
 
@@ -129,7 +127,7 @@ impl OutpointClaims {
         self.ledger.lock().evictions.values().flatten().copied().collect()
     }
 
-    /// How many builds spend what `txids` pay. A pass that sees one drops its claim.
+    /// Counts only builds no pass has seen, since a pass that sees one drops its claim.
     pub(crate) fn built_on(&self, txids: &BTreeSet<Txid>) -> usize {
         let ledger = self.ledger.lock();
         ledger

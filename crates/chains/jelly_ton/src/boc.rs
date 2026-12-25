@@ -50,7 +50,7 @@ fn check(bytes: &[u8]) -> Option<()> {
     if root_count != 1 || root >= cell_count || cell_count > MAX_CELLS {
         return None;
     }
-    // A cell refers only to later ones, so one pass finds how deep each is nested.
+    // A cell may refer only to later ones.
     let mut depths = vec![0u16; cell_count];
     for index in 0..cell_count {
         let descriptor = unread.number(1)?;
@@ -88,7 +88,6 @@ mod tests {
 
     use super::*;
 
-    /// A chain of empty cells `depth` references long.
     fn chain(depth: u16) -> Vec<u8> {
         let mut cell = CellBuilder::new().build().unwrap();
         for _ in 0..depth {

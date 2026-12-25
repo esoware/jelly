@@ -162,7 +162,6 @@ impl HistoryApi for FakeHistory {
     }
 }
 
-/// A native payment, spelled as a history service spells it.
 #[derive(Debug, Clone, Copy)]
 pub struct ListedPayment {
     pub txid: &'static str,
@@ -175,7 +174,6 @@ pub struct ListedPayment {
 }
 
 impl ListedPayment {
-    /// Answers as Routescan does, which leaves out what is below `startblock`.
     fn history(&self, request: &ServedRequest) -> Value {
         let param = |name: &str| request.param(name).expect("every history request names it");
         let start: u64 = param("startblock").parse().expect("a block height");
@@ -196,7 +194,6 @@ impl ListedPayment {
     }
 }
 
-/// Syncs `payment.to` once, on a network at `tip` whose history service lists only `payment`.
 pub async fn assert_one_pass_lists(
     spec: &'static ChainSpec,
     params: &'static EvmParams,

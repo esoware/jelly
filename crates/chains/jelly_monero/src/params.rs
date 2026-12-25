@@ -30,12 +30,10 @@ pub(crate) const MAX_HARDFORK_VERSION: u8 = 16;
 /// reorganized anywhere near this deep.
 pub(crate) const REORG_WINDOW: u64 = 128;
 
-/// monerod drops a transaction from its mempool after three days,
-/// `CRYPTONOTE_MEMPOOL_TX_LIVETIME`.
+/// monerod's `CRYPTONOTE_MEMPOOL_TX_LIVETIME`, three days.
 pub(crate) const MEMPOOL_BLOCKS: u64 = 2_160;
 
-/// It keeps one from a block a reorganization removed for a week,
-/// `CRYPTONOTE_MEMPOOL_TX_FROM_ALT_BLOCK_LIVETIME`.
+/// monerod's `CRYPTONOTE_MEMPOOL_TX_FROM_ALT_BLOCK_LIVETIME`, a week.
 pub(crate) const RETURNED_TX_BLOCKS: u64 = 5_040;
 
 pub(crate) const SCAN_STREAM: ScanStream = ScanStream::MoneroScan;

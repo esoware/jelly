@@ -43,7 +43,6 @@ impl WalletEngine {
         Ok(self.inner.store.delete_endpoint(chain, url).await?)
     }
 
-    /// Deletes nothing when the endpoint was never used.
     pub async fn delete_endpoint_health(
         &self,
         chain: ChainId,

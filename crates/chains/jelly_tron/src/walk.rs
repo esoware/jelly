@@ -78,11 +78,8 @@ struct AddressWalk<'a> {
     unplaced_txids: HashSet<String>,
     /// The block times of the forward rows this stream's walk reported placed.
     fresh: HashMap<String, i64>,
-    /// The block times of every row on the forward pages this stream's walk read.
     listed: HashMap<String, Option<i64>>,
-    /// The rows this stream's walk reported in blocks a fork could still drop.
     unsettled: Vec<Inclusion>,
-    /// The rows of the pages this stream's walk finished.
     finished_txids: Vec<String>,
     explained: Explained,
 }
@@ -192,8 +189,7 @@ impl AddressWalk<'_> {
                 cursor.hold_forward(oldest_millis, began_millis);
             }
             if !is_caught_up && has_ended {
-                // A backfill that stopped above more rows knows better than a list that seems to
-                // end sooner, and finds the end by itself.
+                // A backfill stopped above more rows, whatever a list that ends sooner says.
                 if cursor.backfill.is_none() {
                     cursor.finish_backfill();
                 }
@@ -208,8 +204,7 @@ impl AddressWalk<'_> {
         walked
     }
 
-    /// Takes a row back when its block should have settled by now and the list, read down to it,
-    /// has dropped it. A fork can do that to any block that isn't solidified.
+    /// A fork can drop any block that isn't solidified, and its rows with it.
     async fn settle(
         &mut self,
         stream: Stream,
@@ -344,7 +339,6 @@ impl AddressWalk<'_> {
         Ok(page)
     }
 
-    /// A row that moved to another block since it was reported is reported again.
     fn note_listed<T: Row>(&mut self, stream: Stream, rows: &[T], frontier: Option<&StreamCursor>) {
         let Some(cursor) = frontier else { return };
         let reported = self.gate.reported.entry(stream).or_default();
@@ -526,8 +520,7 @@ impl AddressWalk<'_> {
             return Ok(known.clone());
         }
         self.ensure_time()?;
-        // A backfill never comes back to a row, so it asks every endpoint before it leaves one
-        // without a block.
+        // A backfill never comes back to a row, so it asks every endpoint.
         let mined_millis = row.timestamp_millis().filter(|_| is_forward);
         let receipt = self.inputs.client.receipt(row.txid(), mined_millis, self.head).await?.row;
         if receipt.height().is_some_and(|height| self.head.block.has_settled(height)) {

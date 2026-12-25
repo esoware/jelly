@@ -405,8 +405,6 @@ impl LoopbackHttp {
         Ok(Self { url, requests, _server: server })
     }
 
-    /// Answers each JSON-RPC call, alone or in a batch, with a result or an error's code and
-    /// message.
     pub async fn json_rpc(
         answer: impl Fn(&str, &Value) -> Result<Value, (i64, &'static str)> + Send + 'static,
     ) -> io::Result<Self> {

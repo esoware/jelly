@@ -9,7 +9,7 @@ use tokio::sync::watch;
 pub(crate) struct ChainHeights {
     pub(crate) synced_height: Option<u64>,
     pub(crate) tip_height: Option<u64>,
-    /// The heights can't say so, since a pass can reach the tip with history left unread.
+    /// A pass can reach the tip with history left unread.
     is_history_complete: bool,
 }
 
@@ -48,7 +48,6 @@ impl StatusBoard {
         });
     }
 
-    /// A chain loads until a pass, in this session or an earlier one, has read all its history.
     pub(crate) fn expect_first_pass(&self, chain: ChainId) {
         if !self.chains.lock().get(&chain).is_some_and(|heights| heights.is_history_complete) {
             self.set_loading(chain, true);

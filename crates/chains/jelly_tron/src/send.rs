@@ -18,8 +18,7 @@ use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::send";
 
-/// A head this far behind the local clock leaves half the default window. Blocks are three seconds
-/// apart, so the rest allows for a clock that is a little off.
+/// A head this far behind the local clock leaves half the default window.
 const MAX_HEAD_AGE_MILLIS: i64 = 300_000;
 
 /// Holds only what the bytes can't state. The rest is read back through
@@ -64,8 +63,6 @@ pub(crate) struct Inputs<'a> {
     pub(crate) clock: &'a dyn Clock,
 }
 
-/// `stamp` picks the time the transaction states from the head's.
-///
 /// The reads are sequential because the endpoint pacer admits only a small burst.
 pub(crate) async fn resolve(
     inputs: &Inputs<'_>,

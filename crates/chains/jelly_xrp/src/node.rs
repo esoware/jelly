@@ -44,8 +44,6 @@ impl PooledNode {
         Ok(Self { pool, clock, newest_ledger: NewestLedger::default() })
     }
 
-    /// `None` if no other server could do better. Of the rest, the highest ranked stands once every
-    /// server has fallen short.
     fn inconclusive_rank(&self, method: Method, params: &Value, result: &Value) -> Option<u64> {
         match method {
             Method::ServerState => {
@@ -59,7 +57,7 @@ impl PooledNode {
                 (!is_newest).then_some(seq)
             }
             Method::Tx => {
-                // Until the range has closed, no server can have searched all of it.
+                // No server can have searched all of an open range.
                 let has_closed = params["max_ledger"]
                     .as_u64()
                     .is_some_and(|last| last <= self.newest_ledger.seq());
@@ -85,8 +83,7 @@ const fn classify_history(error: &NetError) -> Outcome {
     if matches!(error, NetError::TooLarge { .. }) { Outcome::Fail } else { Outcome::Rotate }
 }
 
-/// The newest validated ledger read. A higher ledger always closes later, so a lower one that
-/// closed later proves this one was wrong and takes its place.
+/// A higher ledger always closes later, so a lower one that closed later proves this one wrong.
 #[derive(Debug, Default)]
 pub(crate) struct NewestLedger(Mutex<(u64, i64)>);
 
@@ -100,8 +97,7 @@ impl NewestLedger {
         seq < newest_seq && close_time <= newest_close_time
     }
 
-    /// False if the ledger is behind. A close time ahead of the clock is never kept, since no later
-    /// ledger could correct it.
+    /// Keeps no close time ahead of the clock, since no later ledger could correct it.
     pub(crate) fn admit(&self, seq: u64, close_time: i64, now_unix_secs: i64) -> bool {
         if self.is_ahead_of(seq, close_time) {
             return false;
@@ -132,8 +128,7 @@ const fn is_ahead_of_clock(close_time: i64, now_unix_secs: i64) -> bool {
     close_unix_secs.saturating_sub(now_unix_secs) > MAX_NODE_LEAD_SECONDS
 }
 
-/// An `actNotFound` answer covers none, since rippled and Clio list a deleted account's history and
-/// an empty one for an account that never existed.
+/// `actNotFound` covers nothing: rippled and Clio list even a deleted or unknown account.
 pub(crate) fn covers_range(params: &Value, result: &Value) -> bool {
     let first_ledger = |range: &Value| range["ledger_index_min"].as_u64();
     result["validated"] == true
@@ -167,8 +162,7 @@ pub(crate) async fn request(
     Ok(result)
 }
 
-/// rippled answers with one of these errors before it reads the transaction, and with a tel code
-/// when only the local server won't take it.
+/// rippled sends these errors before it reads the transaction. A tel code is a local refusal.
 fn is_turned_away(result: &Value) -> bool {
     result["engine_result"].as_str().is_some_and(|code| code.starts_with("tel"))
         || matches!(
@@ -361,7 +355,6 @@ mod tests {
         panic!("the test reads no history")
     }
 
-    /// Holds the last `held_ledgers` of a network at `tip` that never applies a payment.
     async fn following(
         tip: &Arc<AtomicU64>,
         held_ledgers: u64,
@@ -418,8 +411,6 @@ mod tests {
     #[tokio::test]
     async fn bug_a_server_with_no_validated_ledger_yet_is_rotated_away_from() {
         let clock = Arc::new(FakeClock::default());
-        // Until rippled has synced, its server_state holds `closed_ledger` in place of
-        // `validated_ledger`.
         let restarting =
             serving(json!({"server_state":"connected","closed_ledger":{"seq":3}}), no_history)
                 .await;
@@ -520,8 +511,6 @@ mod tests {
     #[tokio::test]
     async fn bug_a_payment_a_busy_server_turned_away_is_offered_to_another_one() {
         let tip = Arc::new(AtomicU64::new(TIP));
-        // A tel code is an error of the local server, and another one could take the payment:
-        // xrpl.org/docs/references/protocol/transactions/transaction-results/tel-codes.
         let busy = following(&tip, TIP, "telINSUF_FEE_P").await;
         let idle = following(&tip, TIP, "tesSUCCESS").await;
         let clock = Arc::new(FakeClock::default());
@@ -543,8 +532,7 @@ mod tests {
     #[tokio::test]
     async fn bug_an_expired_send_a_pruned_server_cannot_rule_out_is_settled_by_one_that_can() {
         let tip = Arc::new(AtomicU64::new(TIP));
-        // rippled's example config recommends keeping 512 ledgers, and `searched_all` is false for
-        // a range that is not all there: xrpl.org's `tx` method.
+        // rippled's example config recommends keeping 512 ledgers.
         let pruned = following(&tip, 512, "tesSUCCESS").await;
         let full = following(&tip, TIP, "tesSUCCESS").await;
         let clock = Arc::new(FakeClock::default());
@@ -563,8 +551,7 @@ mod tests {
     #[tokio::test]
     async fn bug_history_rows_too_large_for_one_full_page_are_still_read() {
         const MINTS: u64 = 200;
-        // An NFTokenPage lists up to 32 tokens with their URIs. The first 200 rows of mainnet
-        // account rh5EiJXEYczNJgx33rihYLssBuW2W9S1Jx take 4.75 MB.
+        // The first 200 rows of mainnet account rh5EiJXEYczNJgx33rihYLssBuW2W9S1Jx take 4.75 MB.
         const PAGE_ENTRY_BYTES: usize = 24_000;
         let minter = serving(synced_to(SystemClock.now_secs().unwrap()), |params| {
             let number = |value: &Value| value.as_u64().expect("the request names its range");

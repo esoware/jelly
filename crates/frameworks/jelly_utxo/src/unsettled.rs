@@ -7,16 +7,15 @@ use crate::cursor::CursorPending;
 use crate::error::UtxoError;
 use crate::utxo::sum;
 
-/// Every transaction of the wallet that could still confirm, whichever servers list it.
+/// The wallet's pending and lately mined transactions, whichever servers list them.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Unsettled {
     txs: BTreeMap<Txid, CursorPending>,
 }
 
-/// What a replacement pushes out of the mempool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Eviction {
-    /// The original and everything that spends its outputs.
+    /// Includes the original.
     pub(crate) txids: BTreeSet<Txid>,
     pub(crate) descendant_fee: Amount,
 }
@@ -41,7 +40,6 @@ impl Unsettled {
         self.txs.values().filter(move |tx| tx.spends.contains(&outpoint)).map(|tx| tx.txid)
     }
 
-    /// Those that share a coin with another, so only one of them can confirm.
     pub(crate) fn rivals(&self) -> BTreeSet<Txid> {
         let mut spenders: BTreeMap<OutPoint, Vec<Txid>> = BTreeMap::new();
         for tx in self.txs.values() {
@@ -52,7 +50,6 @@ impl Unsettled {
         spenders.into_values().filter(|txids| txids.len() > 1).flatten().collect()
     }
 
-    /// `txids` and everything that spends their outputs, so can't confirm without them.
     pub(crate) fn with_descendants(&self, mut txids: BTreeSet<Txid>) -> BTreeSet<Txid> {
         loop {
             let grown: Vec<Txid> = self
@@ -69,7 +66,6 @@ impl Unsettled {
         }
     }
 
-    /// Every transaction that can't confirm beside one that spends `spends`.
     pub(crate) fn conflicts(&self, spends: &[OutPoint]) -> BTreeSet<Txid> {
         let spenders = spends.iter().flat_map(|outpoint| self.spenders(*outpoint));
         self.with_descendants(spenders.collect())

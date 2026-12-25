@@ -765,7 +765,6 @@ mod walking {
         assert_eq!(harness.node.count(Method::GetTransaction), 1, "the held account's transfer");
     }
 
-    /// A transfer in names only the token account, so nothing but that account's walk lists it.
     #[tokio::test]
     async fn bug_what_a_token_account_received_before_it_was_closed_is_still_recorded() {
         let account = token_account_address(PEER, TokenId::UsdcSpl);
@@ -795,7 +794,6 @@ mod walking {
         );
     }
 
-    /// Walks the owner alone but for `account`, whose every transaction is a USDC transfer in.
     async fn receiving(account: &str) -> Harness {
         let transfer =
             TX_USDC_TRANSFER.replace("2ocS3orPq3jyszjsJ4NozKWyhdotr3csDjAizmkj65aH", account);
@@ -1124,8 +1122,6 @@ mod budget {
     use super::*;
     use crate::common::FakeNode;
 
-    /// Takes `delay` for each call that `is_slow`, on both the runtime timer and the adapter's
-    /// clock.
     #[derive(Debug)]
     struct SlowNode {
         inner: Arc<FakeNode>,
@@ -1267,8 +1263,7 @@ mod budget {
         );
     }
 
-    /// The official endpoint allows 50 calls of `getAccountInfo` in ten seconds, and five addresses
-    /// are 60 token accounts.
+    /// The official endpoint allows 50 calls of `getAccountInfo` in ten seconds.
     #[tokio::test]
     async fn bug_balances_read_before_a_refused_batch_are_still_reported() {
         let max_batch = u32::try_from(ACCOUNTS_PER_OWNER).unwrap();
@@ -1324,7 +1319,6 @@ mod budget {
         let addresses = [watched(7, OWNER), watched(8, RECORDED), watched(9, PEER)];
         adapter.set_watch_set(&addresses).await.unwrap();
 
-        // Half of a pass is time for two accounts.
         let events = FakeEventSink::new();
         let mut is_complete = false;
         for _ in 0..3 * ACCOUNTS_PER_OWNER {

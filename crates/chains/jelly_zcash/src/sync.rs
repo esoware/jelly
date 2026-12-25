@@ -28,21 +28,17 @@ const MAX_FETCHES_PER_PASS: usize = 100;
 // Zebra undoes at most this many blocks in a reorganization, and zcashd fewer.
 const MAX_REORG_BLOCKS: u32 = 1_000;
 
-/// What one pass leaves for the next. A pass can be dropped at any read, so it's kept up to date
-/// in place.
+/// Kept up to date in place, since a pass can be dropped at any read.
 #[derive(Debug, Default)]
 pub(crate) struct Progress {
-    /// Previous outputs of history transactions not yet summarized, so a transaction with more
-    /// inputs than one pass can fetch resumes on the next pass.
+    /// Lets a transaction with more inputs than one pass can fetch resume on the next pass.
     previous_outputs: BTreeMap<OutPoint, TxOut<Zatoshis>>,
-    /// Histories with more pages or transactions than one pass can read.
     histories: BTreeMap<i64, History>,
-    /// The tip each address was last read up to.
     read_to: BTreeMap<i64, u32>,
-    /// Where the next pass starts, so an address that uses up a pass can't starve the others.
+    /// Rotates, so an address that uses up a pass can't starve the others.
     next_address_id: Option<i64>,
-    /// The addresses each settled transaction was already reported under. Taking one back clears its
-    /// rows under every address, so then it's reported again wherever it's still listed.
+    /// The addresses each settled transaction was reported under. Taking one back clears its rows
+    /// under every address, so each reports it again.
     reported: BTreeMap<String, BTreeSet<i64>>,
 }
 
@@ -50,12 +46,10 @@ struct Pass<'a> {
     client: &'a ZcashClient,
     states: &'a States,
     tip: &'a Tip,
-    /// Read only once an address was last read at a higher tip.
     fresh_tip_age_secs: OnceCell<Option<i64>>,
     own: &'a BTreeSet<String>,
     /// Asked once per address the user added, whichever histories were read without it.
     unused: BTreeMap<&'a str, bool>,
-    /// Block hashes by height. Most addresses were last read at the same tip.
     hashes: BTreeMap<u32, String>,
     progress: &'a mut Progress,
     clock: &'a dyn Clock,
@@ -147,7 +141,7 @@ impl Pass<'_> {
         let is_chain_shorter = previous.tip_height > tip.height;
         if is_chain_shorter {
             // A reorganization hardly ever ends below the tip it replaced, so this endpoint is most
-            // likely missing blocks that an earlier pass read.
+            // likely behind.
             let read_age = || self.client.fresh_age_secs(tip, self.clock);
             let fresh_age_secs = *self.fresh_tip_age_secs.get_or_try_init(read_age).await?;
             if !fresh_age_secs.is_some_and(|age| tip.disproves(previous.tip_height, age)) {
@@ -210,15 +204,13 @@ impl Pass<'_> {
         Ok(is_same)
     }
 
-    /// `None` when time runs out first. The next pass goes on from the pages already read.
     async fn history(&mut self, entry: &Watched) -> Result<Option<History>, ZcashError> {
         let address_id = entry.address_id;
         let newest = self.client.history_page(&entry.address, 1).await?;
         if newest.next_page().is_none() {
             newest.check_count()?;
         }
-        // Before the rest, so neither a long history nor a transaction this build can't decode
-        // hides the balance.
+        // First, so a long history or an undecodable transaction doesn't hide the balance.
         self.events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
             address_id,
             asset: AssetId::Native(CHAIN),
@@ -240,7 +232,6 @@ impl Pass<'_> {
         Ok(Some(history))
     }
 
-    /// Returns whether it read every transaction and none changed meanwhile.
     async fn read(
         &mut self,
         entry: &Watched,

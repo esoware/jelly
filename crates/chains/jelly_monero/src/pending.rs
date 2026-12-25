@@ -70,8 +70,8 @@ impl InFlight {
     /// Monero transactions never expire, so only a budget can turn a run of "not held"
     /// answers into giving up.
     ///
-    /// A node that is behind says it doesn't hold a transaction in a block it hasn't
-    /// read, so the scan has to have passed every block the send could be in.
+    /// A node that is behind denies a send mined past its tip, so the scan must have passed
+    /// every block it could be in.
     fn is_dead(&self, state: &ScanState, budget_blocks: u64) -> bool {
         let tip = state.tip_height();
         self.age_at(tip) >= budget_blocks
@@ -203,8 +203,7 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
 
 /// Resending the identical bytes is safe because the network deduplicates by txid.
 ///
-/// A refusal settles nothing, because it proves nothing about an earlier attempt. If a
-/// conflicting transaction caused it, the scan sees that one once it's mined.
+/// A refusal settles nothing, because a node may hold the bytes from an earlier attempt.
 async fn resend(pass: &Pass<'_>, send: &InFlight, via: Option<&str>) {
     let Ok(transaction) = parse_signed(&send.raw) else {
         tracing::warn!(

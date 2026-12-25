@@ -18,7 +18,6 @@ use crate::common::{
     stock_usdc, usdc, watched,
 };
 
-/// What a node behind the cluster answers a first attempt with.
 const BEHIND: &str = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32002,
     "message":"Transaction simulation failed: Blockhash not found",
     "data":{"err":"BlockhashNotFound","logs":[]}}}"#;
@@ -83,7 +82,6 @@ async fn a_transaction_the_network_already_has_counts_as_sent() {
     assert!(text.contains("\"sent\":true"), "{text}");
 }
 
-/// Agave's message for `AlreadyProcessed`, without the `data` some gateways strip.
 #[tokio::test]
 async fn bug_a_transaction_the_network_already_has_counts_as_sent_by_the_message_alone() {
     let harness = Harness::priced().await;
@@ -98,8 +96,6 @@ async fn bug_a_transaction_the_network_already_has_counts_as_sent_by_the_message
     assert_eq!(harness.adapter.in_flight(), 1, "the send is followed up");
 }
 
-/// The cluster runs one signature once, so Agave's `get_new_latest_blockhash` has a caller wait for
-/// another blockhash before it repeats a transaction.
 #[tokio::test]
 async fn bug_a_second_identical_payment_is_never_taken_for_the_first() {
     let harness = Harness::priced().await;
@@ -278,7 +274,7 @@ async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
     );
 }
 
-/// What a caller is told frees the coins of a send, so a plain error has to mean no node has it.
+/// A plain error frees the coins of a send, so it has to mean that no node has it.
 mod after_an_earlier_attempt {
     use super::*;
 
@@ -318,7 +314,6 @@ mod after_an_earlier_attempt {
     }
 }
 
-/// The stored send is resent after a restart, so the caller can't be told that it's gone.
 #[tokio::test]
 async fn a_refused_send_that_cannot_be_dropped_from_the_store_is_unresolved_and_followed() {
     let node = Arc::new(FullDisk { inner: FakeNode::new(), store: Arc::default() });
@@ -338,7 +333,6 @@ async fn a_refused_send_that_cannot_be_dropped_from_the_store_is_unresolved_and_
     assert_eq!(adapter.in_flight(), 1, "a pass finds out what became of it");
 }
 
-/// Refuses every send, and the store refuses every write from then on.
 #[derive(Debug)]
 struct FullDisk {
     inner: Arc<FakeNode>,

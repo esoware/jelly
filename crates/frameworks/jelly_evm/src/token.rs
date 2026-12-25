@@ -69,7 +69,6 @@ impl TokenTable {
         self.tokens.iter().map(|token| token.address).collect()
     }
 
-    /// The network's [`EvmParams::weth9`], if the table carries it.
     pub(crate) const fn weth9(&self) -> Option<Address> {
         self.weth9
     }

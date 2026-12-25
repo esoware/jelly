@@ -85,7 +85,6 @@ impl Sent {
             .expect("the wallet's own key signs")
     }
 
-    /// What the chain held before the send.
     fn ledger(&self) -> Ledger {
         Ledger::new().known(&self.wallet.funding).confirmed(&self.wallet.payment, MINED_AT)
     }
@@ -822,7 +821,6 @@ async fn bug_a_server_still_listing_the_original_never_settles_its_replacement()
         sent.harness.sync().await.unwrap();
     }
 
-    // BIP-125 rule 3 lets only a transaction that pays more replace another.
     let settled = outcomes_of(&sent.harness, signed.txid.value());
     assert!(
         !settled.contains(&TxOutcome::Replaced),

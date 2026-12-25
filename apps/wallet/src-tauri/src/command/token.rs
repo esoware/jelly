@@ -16,8 +16,7 @@ use crate::state::AppState;
 
 const TARGET: &str = "jelly::app::token";
 
-/// Drawing an image can allocate 256 MiB, and the blocking pool alone would let hundreds run at
-/// once.
+/// Each one can allocate 256 MiB, and the blocking pool alone would run hundreds at once.
 static DRAWINGS: Semaphore = Semaphore::const_new(8);
 
 /// A suggestion, which `inspect_token` checks on the chain.

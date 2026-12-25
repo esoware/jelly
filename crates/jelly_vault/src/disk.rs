@@ -100,8 +100,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"second-and-longer");
     }
 
-    /// Windows allows this for a handle that shares deletion if the rename asks for
-    /// `FILE_RENAME_POSIX_SEMANTICS`, as `std::fs::rename` does and `MoveFileExW` doesn't.
+    /// `std::fs::rename` asks Windows for `FILE_RENAME_POSIX_SEMANTICS`. `MoveFileExW` doesn't.
     #[test]
     fn bug_write_replaces_a_file_another_reader_holds_open() {
         let directory = tempfile::tempdir().unwrap();

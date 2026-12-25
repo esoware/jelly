@@ -20,7 +20,6 @@ pub(crate) struct Plan {
     pub(crate) token: Option<TokenHolding>,
     pub(crate) amount: Amount,
     pub(crate) should_send_max: bool,
-    /// What the send this one speeds up pays, when this one pays less.
     pub(crate) reduced_from: Option<Amount>,
     pub(crate) nonce: u64,
     pub(crate) is_nonce_pinned: bool,

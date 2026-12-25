@@ -59,9 +59,8 @@ const fn classify_indexer(error: &NetError) -> Outcome {
 /// A call answers `{}` to `Wanted::Transaction` only when an endpoint that keeps every block
 /// has no such transaction.
 ///
-/// A broadcast stops at the first endpoint that may have taken the transaction. It tries
-/// `fallback` on the same endpoint only when `preferred` answers 404 or 405, since any other
-/// failure leaves the outcome unknown.
+/// A broadcast tries `fallback` on the same endpoint only when `preferred` answers 404 or 405,
+/// since any other failure leaves the outcome unknown.
 #[async_trait]
 pub trait TronNode: Send + Sync + fmt::Debug {
     async fn call(&self, request: &Request) -> Result<Answered, TronError>;
@@ -90,7 +89,6 @@ impl Answered {
         &self.endpoint
     }
 
-    /// Whether an endpoint before this one was handed the same broadcast.
     pub(crate) const fn is_reoffer(&self) -> bool {
         self.is_reoffer
     }
@@ -107,8 +105,7 @@ impl Answered {
         NetError::rate_limited(&self.endpoint)
     }
 
-    /// Why another endpoint should be asked. After [`NetError::PassedOver`], this answer is still
-    /// one to settle for.
+    /// After [`NetError::PassedOver`], this answer is still one to settle for.
     fn shortfall(&self, wanted: Wanted) -> Option<NetError> {
         let detail = match self.fault() {
             Some(fault) if fault.contains(BUSY_FAULT) => return Some(self.turned_away()),
@@ -343,7 +340,6 @@ mod tests {
         assert!(matches!(empty, Err(TronError::Net(NetError::NoEndpoints { .. }))));
     }
 
-    /// An endpoint that may have taken the bytes makes a later refusal prove nothing.
     #[tokio::test]
     async fn only_an_endpoint_that_read_a_broadcast_counts_as_offered_it() {
         let turned_away = r#"{"result":false,"code":"NOT_ENOUGH_EFFECTIVE_CONNECTION"}"#;

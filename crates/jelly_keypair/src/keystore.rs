@@ -377,8 +377,7 @@ mod tests {
         assert_eq!(key.with_secret_bytes(|secret| hex::encode(secret)), suite.secret);
     }
 
-    /// geth's `31_byte_key` vector. Before go-ethereum 7cc6b801e0 (September 2016), geth wrote
-    /// version 3 files without the key's leading zero bytes.
+    /// geth's `31_byte_key` vector.
     #[test]
     fn bug_a_geth_key_file_without_the_leading_zero_byte_decrypts() {
         let document = r#"{
@@ -446,8 +445,7 @@ mod tests {
     #[test]
     fn bug_a_long_salt_cannot_stretch_the_scrypt_work_past_its_cap() {
         let suite = vectors();
-        // scrypt hashes the whole salt for every 32 bytes of its `128 * r * p` block (RFC 7914
-        // section 6), so this is 2^22 passes over 2^18 bytes.
+        // 2^22 passes over a salt of 2^18 bytes.
         let document = suite
             .scrypt
             .replace(r#""n":262144"#, r#""n":2"#)

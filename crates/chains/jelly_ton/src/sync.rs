@@ -44,7 +44,7 @@ pub(crate) async fn run(
         }
         let entry = &watched[index];
         let cursor = states.cursor(entry.address_id).await?;
-        // Every address of a pass is read at one block, which the first picks an endpoint for.
+        // Every address of a pass is read at one block.
         let (height, account) = if let Some(height) = tip {
             (height, client.account(&entry.address, height).await?)
         } else {
@@ -110,8 +110,6 @@ fn turns(count: usize, start: usize) -> impl Iterator<Item = usize> {
 }
 
 impl Pass<'_> {
-    /// A step the node can't answer leaves the others their turn, and the first failure is
-    /// reported at the end.
     async fn sync_address(
         &self,
         mut cursor: Cursor,
@@ -176,7 +174,6 @@ impl Pass<'_> {
         failure.map_or(Ok(is_read), Err)
     }
 
-    /// Says whether every jetton's wallet is known.
     async fn find_jettons(&self, cursor: &mut Cursor, tip: u64) -> Result<bool, TonError> {
         let address_id = self.entry.address_id;
         let mut is_resolved = true;
@@ -194,7 +191,7 @@ impl Pass<'_> {
                 continue;
             }
             match self.learn(cursor, token, tip).await {
-                // Each one found stays found if the pass ends before the last.
+                // Saved one by one, since the pass can end before the last.
                 Ok(()) => self.states.advance(address_id, cursor).await?,
                 Err(error) => {
                     tracing::warn!(
@@ -233,7 +230,6 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// Reads the wallet's own history and settles a sent payment.
     async fn sync_wallet(
         &self,
         reader: &Reader<'_>,
@@ -378,7 +374,6 @@ impl Pass<'_> {
         self.walk(reader, cursor, Stream::Jetton(index), head, None).await
     }
 
-    /// Says whether the whole history is read.
     async fn walk(
         &self,
         reader: &Reader<'_>,
@@ -424,7 +419,6 @@ impl Pass<'_> {
         failure.map_or_else(|| Ok(cursor.walk_mut(stream).is_at(head.lt)), Err)
     }
 
-    /// Returns where the next page starts, and the time of the last row read.
     async fn read_page(
         &self,
         reader: &Reader<'_>,

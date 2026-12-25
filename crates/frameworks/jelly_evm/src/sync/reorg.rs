@@ -15,11 +15,8 @@ pub(super) fn positions_of<'a>(records: impl Iterator<Item = &'a TxRecord>) -> V
         .collect()
 }
 
-/// Reports the transactions a reorganization has removed since an earlier read found them near the
-/// tip, and returns their txids.
-///
-/// `listed`, a new read of the blocks in `read`, leaves such a transaction out, and a node that has
-/// those blocks finds it in none.
+/// `listed` is a new read of the blocks in `read`. A transaction it leaves out counts as removed
+/// only once a node that has those blocks finds it in none.
 pub(super) async fn drop_reorganized(
     inputs: &PassInputs<'_>,
     cursor: &mut ScanCursor,

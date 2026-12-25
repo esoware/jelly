@@ -22,7 +22,6 @@ const TARGET: &str = "jelly::utxo::sync";
 /// The history one round decodes before it saves. A first sync of a busy address takes many.
 const ROUND_TXS: usize = 400;
 
-/// Small enough that the deadline is checked often.
 const TX_CHUNK: usize = 100;
 const HEADER_CHUNK: usize = 200;
 

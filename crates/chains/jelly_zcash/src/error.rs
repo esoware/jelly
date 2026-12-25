@@ -48,7 +48,6 @@ pub enum ZcashError {
 }
 
 impl ZcashError {
-    /// Whether no endpoint can have read the request.
     pub(crate) const fn is_unsent(&self) -> bool {
         matches!(self, Self::Net(inner) if inner.is_unsent())
     }

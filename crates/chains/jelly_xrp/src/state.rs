@@ -68,7 +68,6 @@ pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     is_blocked: AtomicBool,
     pending: RwLock<BTreeMap<i64, Pending>>,
-    /// The ledger each address's balance was last read at.
     balance_ledgers: Mutex<BTreeMap<i64, NewestLedger>>,
 }
 
@@ -145,7 +144,6 @@ impl States {
             .map(|entry| entry.payment)
     }
 
-    /// False if the address's balance was already read at a newer ledger.
     pub(crate) fn admit_balance(
         &self,
         address_id: i64,
@@ -180,8 +178,7 @@ impl States {
         Ok(())
     }
 
-    /// Persists before returning the blob, so a failed write keeps the payment from leaving and
-    /// releases it.
+    /// Persists before returning the blob, so a failed write keeps the payment from leaving.
     pub(crate) async fn mark_sent(&self, tx: &SignedTx) -> Result<String, XrpError> {
         self.ensure_readable()?;
         let invalid = XrpError::Invalid("The signed XRP payment is not valid.");

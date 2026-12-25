@@ -314,7 +314,7 @@ impl ChainAdapter for EvmAdapter {
         }
         let txid = txid_of(&tx.txid)?;
         if let Err(stopped) = self.reserve(txid).await {
-            // An earlier attempt may have reached a node, whatever stopped this one.
+            // An earlier attempt may have reached a node.
             return Err(if self.ledger.lock().was_sent(txid) {
                 ChainError::unresolved(stopped)
             } else {

@@ -24,7 +24,6 @@ const OLDEST_SCAN_VERSION: u16 = 2;
 const SENDS_MAGIC: &[u8; 8] = b"JLYXMRIF";
 const SENDS_VERSION: u16 = 2;
 
-/// Lacks the senders of settled sends.
 const SENDS_VERSION_WITHOUT_SENDERS: u16 = 1;
 
 const IS_SPENT: u8 = 1;
@@ -409,7 +408,6 @@ pub(crate) struct Blobs {
     writing_sends: AsyncMutex<()>,
 }
 
-/// Holds every other write of the sends off.
 #[derive(Debug)]
 pub(crate) struct SendsWriter<'a> {
     cursors: &'a dyn CursorStore,
@@ -685,7 +683,6 @@ mod tests {
         let restored = decode_scan(&scan, PUBLIC_SPEND).expect("it restores");
         assert_eq!(restored.outputs().len(), state.outputs().len());
 
-        // It had no sender count, which sits right before the ring count.
         let mut sends = encode_sends(PUBLIC_SPEND, state.sends()).expect("it serializes");
         sends[8..10].copy_from_slice(&1u16.to_le_bytes());
         let ring_bytes: usize =

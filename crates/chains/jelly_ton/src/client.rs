@@ -100,7 +100,6 @@ struct Usage {
 }
 
 impl Account {
-    /// Judges the node by the local clock, which can be off as well.
     pub(crate) fn is_timely(&self, clock: &dyn Clock) -> bool {
         clock.now_secs().is_ok_and(|now_unix_secs| {
             let lag_seconds = now_unix_secs - i64::from(self.sync_utime);
@@ -108,7 +107,6 @@ impl Account {
         })
     }
 
-    /// The time of the block, unless it is ahead of the clock.
     pub(crate) fn seen_utime(&self, clock: &dyn Clock) -> u32 {
         let latest = clock.now_secs().ok().and_then(|now_unix_secs| {
             u32::try_from(now_unix_secs.saturating_add(MAX_NODE_LEAD_SECONDS)).ok()
@@ -231,7 +229,7 @@ impl TonClient {
         newest_block(&info).ok_or(TonError::Protocol)
     }
 
-    /// The newest block and the account as of it. Falls back to one `is_usable` refuses.
+    /// Falls back to an account `is_usable` refuses.
     pub(crate) async fn head(
         &self,
         address: &TonAddress,
@@ -415,8 +413,7 @@ impl TonClient {
     /// Newest first, from `position` down. The node named `position`, so an empty page is
     /// refused.
     ///
-    /// Mainnet's `size_limits_config` lets one message hold 256 KiB, and a row repeats it in
-    /// base64, so a page too large to read is asked for again with fewer rows.
+    /// A page can be too large: mainnet's `size_limits_config` lets one message hold 256 KiB.
     pub(crate) async fn transactions(
         &self,
         address: &TonAddress,
@@ -512,8 +509,7 @@ mod tests {
 
     #[tokio::test]
     async fn bug_a_page_of_the_largest_messages_the_network_allows_is_read() {
-        // Mainnet's `size_limits_config` allows a message of 2^21 bits, and TON Center writes the
-        // body twice in base64, in `data` and in `in_msg`.
+        // `size_limits_config` allows a message of 2^21 bits, and TON Center writes the body twice.
         let body = "A".repeat((1 << 21) / 6);
         let position = Position { lt: 9, hash: [0; 32] };
         let row = json!({

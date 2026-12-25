@@ -119,8 +119,8 @@ impl Answered {
 /// `call` tries endpoints until one answers, `batch` keeps call order, and `broadcast` tries
 /// one endpoint only, so a transport failure leaves the outcome unknown.
 ///
-/// An endpoint that refuses `getFirstAvailableBlock` answers it `null`, in a batch too. So does one
-/// asked for the signatures before one its ledger doesn't hold.
+/// A refused `getFirstAvailableBlock` answers `null`, in a batch too. So does a signature page
+/// whose `before` the endpoint's ledger doesn't hold.
 #[async_trait]
 pub trait SolanaNode: Send + Sync + fmt::Debug {
     async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError>;
@@ -404,7 +404,7 @@ async fn answer_on(
         match endpoint.rpc_batch(&JsonRpcBatch::new(items), REQUEST_TIMEOUT).await {
             // The official endpoint answers any batch of two or more as rate limited, however
             // idle the caller was, and takes the same calls one at a time. A real limit refuses
-            // the single call too. A 413 refuses the document for its size.
+            // the single call too.
             Err(NetError::RateLimited { .. } | NetError::Status { status: 413, .. }) => {
                 let (first, rest) = items.split_first().expect("a batch carries at least one call");
                 let mut answers = answer_each(endpoint, from_ref(first)).await?;
@@ -576,7 +576,6 @@ mod tests {
         refusing_batches("429 Too Many Requests", results).await
     }
 
-    /// Like `serving`, but refuses a batch with `status`.
     async fn refusing_batches(
         status: &'static str,
         results: &'static [(Method, &'static str)],
@@ -599,7 +598,6 @@ mod tests {
         .expect("a loopback server")
     }
 
-    /// Answers each call, alone or in a batch, with a result or an error code.
     async fn answering(
         answer: impl Fn(&str, &Value) -> Result<Value, i64> + Send + Sync + 'static,
     ) -> LoopbackHttp {
@@ -749,7 +747,6 @@ mod tests {
         );
     }
 
-    /// A blockhash is good for 150 blocks, and a node further behind still hands out its own.
     #[tokio::test]
     async fn bug_a_blockhash_the_wallet_has_already_seen_expire_is_asked_of_the_next_endpoint() {
         const BLOCK_HEIGHT: u64 = 1_000;

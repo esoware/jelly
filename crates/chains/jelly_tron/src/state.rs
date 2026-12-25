@@ -276,8 +276,8 @@ impl States {
         self.addresses.lock().values().map(|state| state.pending.len()).sum()
     }
 
-    /// A time no other transaction this wallet built states. Two payments alike in everything else
-    /// would have one id, and the network would take the second for the first.
+    /// Two payments alike in everything but this would have one id, and the network would take the
+    /// second for the first.
     ///
     /// java-tron never judges the field. It is never past the head's, since the end of a send's
     /// window is worked out from it.
@@ -340,8 +340,6 @@ impl States {
             || self.pending().iter().any(|held| held.is_sent && held.txid == txid)
     }
 
-    /// Whether the send is still followed. After this, a refusal of its first attempt proves
-    /// nothing.
     pub(crate) fn begin_resend(&self, txid: &str) -> bool {
         let mut addresses = self.addresses.lock();
         let mut pending = addresses.values_mut().flat_map(|state| &mut state.pending);
@@ -352,7 +350,6 @@ impl States {
         true
     }
 
-    /// The address to persist when that changed the entry.
     pub(crate) fn set_height(&self, txid: &str, height: Option<u64>) -> Option<i64> {
         let mut addresses = self.addresses.lock();
         let mut pending = addresses.values_mut().flat_map(|state| &mut state.pending);
@@ -365,8 +362,7 @@ impl States {
         self.take_where(|held| held.txid == txid).map(|held| held.address_id)
     }
 
-    /// Forgets a send whose only attempt was refused, and returns whether that was so. A send the
-    /// store still names goes out again after a restart, so it stays when the write fails.
+    /// A send the store still names goes out again after a restart, so it stays if the write fails.
     pub(crate) async fn forget_refused(&self, txid: &str) -> Result<bool, TronError> {
         let Some(entry) = self.take_where(|held| held.txid == txid && !held.is_reoffered) else {
             return Ok(false);

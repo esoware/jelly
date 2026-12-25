@@ -77,7 +77,6 @@ async fn reusing_a_ring_asks_only_the_node_the_distribution_came_from() {
     assert!(endpoints.windows(2).all(|pair| pair[0] == pair[1]));
 }
 
-/// Synced from a node that misplaced the coins, with every node honest since.
 async fn misplaced() -> Harness {
     let harness = Harness::unsynced(config()).await;
     // monero-interface's `ScannableBlock` says that nothing checks this index.

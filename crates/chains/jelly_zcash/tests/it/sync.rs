@@ -368,7 +368,6 @@ async fn bug_an_address_with_more_history_pages_than_one_pass_reads_still_shows_
     );
 }
 
-/// Every endpoint is cooling down by the time the second page of transactions is asked for.
 #[derive(Debug)]
 struct TiringNode {
     node: Arc<Node>,
@@ -559,7 +558,6 @@ async fn a_settled_payment_is_reported_once_a_session() {
     assert_eq!(sink.records().len(), 1, "a new session can't tell what became of the rows");
 }
 
-/// Taking a transaction back clears its height under every address that has it.
 #[tokio::test]
 async fn a_payment_taken_back_under_one_address_is_reported_again_under_the_other() {
     let other = WatchedAddressBuilder::new(2, CHAIN, RECIPIENT).build();

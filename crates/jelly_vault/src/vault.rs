@@ -280,8 +280,7 @@ impl UnlockedVault {
         Ok(id)
     }
 
-    /// Leaves the file alone when the entry already holds `blob`, as it does after most Monero
-    /// passes.
+    /// Most Monero passes put back the blob the entry already holds.
     pub fn replace(&mut self, id: EntryId, blob: SecretBlob) -> Result<(), VaultError> {
         let slot = self.entries.get_mut(&id).ok_or(VaultError::EntryNotFound(id))?;
         if *slot == blob {

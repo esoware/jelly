@@ -28,7 +28,6 @@ pub(crate) struct Page<T> {
     pub(crate) data: Vec<T>,
     #[serde(default)]
     meta: PageMeta,
-    /// `None` where the stream ends.
     #[serde(skip)]
     pub(crate) next: Option<Position>,
 }

@@ -226,7 +226,6 @@ mod batching {
         assert_eq!(fake.calls_to(Method::GetHistory).len(), scripts.len());
     }
 
-    /// aiorpcX answers every element with this once a session has cost too much.
     #[tokio::test]
     async fn a_server_that_wants_fewer_requests_is_not_taken_to_refuse_the_addresses() {
         let fake = FakeElectrum::new();
@@ -308,8 +307,7 @@ mod batching {
         );
     }
 
-    /// Blockstream's electrs caps a response line at 8 MiB. This is its error for the element of a
-    /// batch that would take the line past that.
+    /// Blockstream's electrs caps a response line at 8 MiB.
     #[tokio::test]
     async fn bug_a_batch_too_large_for_electrs_as_a_whole_is_asked_again_in_halves() {
         let fake = FakeElectrum::new();

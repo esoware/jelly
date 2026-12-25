@@ -20,8 +20,7 @@ use crate::runtime::NetRuntime;
 
 const TARGET: &str = "jelly::net::pool";
 
-/// How long a walk that has an answer to settle for sleeps for a better one. It outlasts the first
-/// cooldowns of an endpoint that just failed, but not those of one that is down.
+/// Outlasts the first cooldowns after a failure, but not those of an endpoint that is down.
 const SETTLE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +34,6 @@ pub enum Outcome {
     Fail,
 }
 
-/// What a walk settles for once every endpoint has fallen short.
 #[derive(Debug)]
 pub struct BestAnswer<T>(Mutex<Option<(u64, T)>>);
 
@@ -46,8 +44,7 @@ impl<T> Default for BestAnswer<T> {
 }
 
 impl<T> BestAnswer<T> {
-    /// Keeps the highest ranked, and the first of equals. The attempt has to return the error,
-    /// which takes the pool to the next endpoint.
+    /// The attempt has to return the error, which takes the pool to the next endpoint.
     #[must_use]
     pub fn set_aside(&self, endpoint: &EndpointLabel, rank: u64, answer: T) -> NetError {
         let mut best = self.0.lock();

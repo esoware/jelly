@@ -278,8 +278,7 @@ fn has_reverted(receipt: &Receipt) -> bool {
     receipt.execution() == Execution::Reverted
 }
 
-/// Takes back the row [`record::of_own_income`] made at the recipient, for a payment that never
-/// arrived.
+/// Takes back the row [`record::of_own_income`] made for a payment that never arrived.
 fn income_retraction(watched: &[Watched], tracked: &Tracked, txid: B256) -> Option<TxRetraction> {
     if !matches!(tracked.asset, AssetId::Native(_)) || tracked.to == tracked.from {
         return None;
@@ -288,7 +287,6 @@ fn income_retraction(watched: &[Watched], tracked: &Tracked, txid: B256) -> Opti
     Some(TxRetraction { address_id, txid: TxId::new(tracked.asset.chain(), txid.to_string()) })
 }
 
-/// Whether a node that doesn't find `tracked` would, had it been mined.
 fn would_be_found(
     tracked: &Tracked,
     params: &EvmParams,

@@ -342,7 +342,6 @@ async fn bug_someone_elses_unconfirmed_payment_is_not_spent() {
     }
     let adapter = node.adapter().await;
     let built = adapter.build_tx(&request()).await;
-    // ZIP 315 waits ten confirmations for an untrusted output and three for the wallet's own.
     assert!(
         built.is_err(),
         "expected no payment to be built on a stranger's transaction that is still in the \
@@ -353,8 +352,7 @@ async fn bug_someone_elses_unconfirmed_payment_is_not_spent() {
 #[tokio::test]
 async fn bug_a_tip_older_than_a_payments_whole_lifetime_is_refused() {
     let node = Node::new();
-    // ZIP 203: a payment expires after about 50 minutes of blocks, so the network is already
-    // past the expiry of one built on a tip 3500 seconds old.
+    // ZIP 203: a payment expires after about 50 minutes of blocks.
     node.state.lock().block_age_secs = 3_500;
     let adapter = node.adapter().await;
     let built = adapter.build_tx(&request()).await;

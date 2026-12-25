@@ -61,7 +61,7 @@ where
     }
 }
 
-/// Startup owns this task. A proxy repair can still change a failed phase.
+/// Outlasts a failed phase, which a proxy repair can still change.
 pub(crate) async fn startup_pump(handle: AppHandle, mut phases: watch::Receiver<Phase>) {
     loop {
         let (status, is_ready) = {

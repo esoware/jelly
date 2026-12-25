@@ -132,7 +132,6 @@ pub(crate) struct State {
     pub(crate) unconfirmed_balance: String,
     pub(crate) has_submission_error: bool,
     pub(crate) has_wrong_txid: bool,
-    /// Every endpoint turns a submission away unread, as with HTTP 429.
     pub(crate) is_rate_limited: bool,
     pub(crate) page_size: usize,
     pub(crate) missing_history_count: usize,

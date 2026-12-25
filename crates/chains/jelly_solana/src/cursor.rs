@@ -364,7 +364,6 @@ impl Walk {
         self.found.extend(rows);
     }
 
-    /// Whether any page came back.
     pub(crate) const fn has_looked(&self) -> bool {
         !self.page_ends.is_empty()
     }

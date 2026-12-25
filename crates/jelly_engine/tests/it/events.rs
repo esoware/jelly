@@ -268,8 +268,6 @@ async fn a_full_sink_drops_and_counts() {
     );
 }
 
-/// Every adapter reports a balance for each address it was handed, so a pass in flight still
-/// reports one deleted meanwhile.
 #[tokio::test]
 async fn bug_deleting_an_address_discards_no_result_of_another_chain() {
     let config = EngineConfig { retry_delay: Duration::from_millis(10), ..test_util::config() };

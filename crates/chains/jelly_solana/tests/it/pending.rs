@@ -178,8 +178,6 @@ async fn a_send_whose_window_has_closed_is_reported_dead_with_no_fee() {
     assert_eq!(harness.node.count(Method::SendTransaction), 0, "a dead transaction is not resent");
 }
 
-/// Agave answers `null` for a transaction its ledger no longer holds, and a public node keeps a few
-/// days of ledger.
 #[tokio::test]
 async fn bug_a_send_older_than_the_nodes_ledger_is_not_reported_dead_on_its_silence() {
     let harness = Harness::priced().await;
@@ -203,7 +201,6 @@ async fn bug_a_send_older_than_the_nodes_ledger_is_not_reported_dead_on_its_sile
     );
 }
 
-/// An endpoint can answer `null` for the status of a transaction it lists.
 #[tokio::test]
 async fn a_send_with_no_status_that_is_listed_for_its_payer_is_reported_landed() {
     let harness = Harness::priced().await;

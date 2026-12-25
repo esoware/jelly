@@ -88,8 +88,7 @@ pub(crate) struct Placeholder {
     pub(crate) wei: u128,
 }
 
-/// A transaction read so close to the tip that a reorganization can still remove it. Field names
-/// are a disk format.
+/// A transaction a reorganization can still remove. Field names are a disk format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Newest {
     pub(crate) height: u64,
@@ -120,7 +119,6 @@ pub(crate) struct ScanCursor {
     /// Asset keys of the tokens the user added whose transfers the frontiers cover. A key names
     /// the scale, and a token added again at another one is a new asset with no records.
     pub(crate) custom_tokens: Vec<String>,
-    /// In height order.
     pub(crate) newest: Vec<Newest>,
     /// Native transactions `native_balance` already counts that the next indexed read lists again.
     pub(crate) judged_txids: BTreeSet<B256>,
@@ -213,15 +211,14 @@ impl ScanCursor {
         self.custom_tokens = custom_tokens.to_vec();
     }
 
-    /// Forgets a frontier above `highest`, where one wrong height can have put it. No read would
-    /// move it until the chain gets that far.
+    /// One wrong height can put a frontier where no read moves it until the chain gets that far.
     pub(crate) fn forget_beyond(&mut self, highest: u64) {
         self.forward_to = self.forward_to.filter(|to| *to <= highest);
         self.backfill_from = self.backfill_from.filter(|from| *from <= highest);
     }
 
-    /// The first height from `judged_at` up that names no placeholder yet, because a block can land
-    /// between a balance read and the height read after it.
+    /// Two judgments can share a height, because a block can land between a balance read and the
+    /// height read after it.
     pub(crate) fn placeholder_height(&self, judged_at: u64) -> u64 {
         let mut height = judged_at;
         while self.placeholders.iter().any(|known| known.at == height) {

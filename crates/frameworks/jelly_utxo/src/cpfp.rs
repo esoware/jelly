@@ -1,7 +1,7 @@
 //! The child fee follows Electrum's `get_child_fee_from_total_feerate`, except that the
 //! package includes every unconfirmed ancestor that pays less than the rate asked for.
 //!
-//! A miner scores the child with those and takes the others without it.
+//! A miner takes the others without the child.
 
 use std::iter::once;
 
@@ -51,13 +51,12 @@ impl Package {
         self.parent.txid
     }
 
-    /// The parent and the ancestors that hold it below `rate`.
     fn lifted(&self, rate: FeeRate) -> Lifted {
         let ancestors = self.ancestors.iter().filter(|ancestor| ancestor.rate() < rate);
         Lifted::of(once(&self.parent).chain(ancestors))
     }
 
-    /// The highest rate the parent gets mined at as it stands.
+    /// What the parent gets mined at without a child.
     pub(crate) fn rate(&self) -> FeeRate {
         let mut slowest_first = self.ancestors.clone();
         slowest_first.sort_by_key(Unconfirmed::rate);
@@ -397,8 +396,7 @@ mod tests {
         );
     }
 
-    /// Bitcoin Core's `MiniMiner` mines an ancestor that already pays the rate on its own, then
-    /// scores what is left without it.
+    /// Bitcoin Core's `MiniMiner` mines an ancestor that already pays the rate on its own.
     #[test]
     fn bug_a_parent_stuck_behind_an_ancestor_that_pays_well_can_still_be_sped_up() {
         let parent = parent(500_000, 100_000);

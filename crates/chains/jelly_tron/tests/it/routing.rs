@@ -456,8 +456,6 @@ async fn bug_a_send_a_busy_node_turned_away_is_offered_to_another_endpoint() {
     );
 }
 
-/// java-tron answers `NOT_ENOUGH_EFFECTIVE_CONNECTION` for a transaction it took into its pool and
-/// then found no peer to relay to.
 #[tokio::test]
 async fn a_send_refused_after_another_node_turned_it_away_is_still_followed() {
     let hosts = Hosts::serving(&[], |url, path| match path {
@@ -483,7 +481,6 @@ async fn a_send_refused_after_another_node_turned_it_away_is_still_followed() {
     assert_eq!(adapter.in_flight(), 1);
 }
 
-/// What java-tron's `RateLimiterServlet` answers, with HTTP 200, once a node is out of permits.
 #[tokio::test]
 async fn bug_a_full_node_out_of_resources_is_passed_over_for_the_next() {
     let hosts = Hosts::serving(&[], |url, path| {
@@ -552,8 +549,7 @@ async fn an_old_send_no_full_node_has_is_followed_while_the_archive_is_off() {
     assert_eq!(adapter.in_flight(), 1, "each full node can have dropped the block it landed in");
 }
 
-/// java-tron accepts a transaction of 512,000 bytes, and `TronGrid` writes a memo twice in hex, in
-/// `data` and in `raw_data_hex`.
+/// java-tron accepts a transaction of 512,000 bytes, and `TronGrid` writes a memo twice in hex.
 #[tokio::test]
 async fn bug_a_page_of_the_largest_transactions_the_network_allows_is_read() {
     const PAYMENTS: usize = 3;

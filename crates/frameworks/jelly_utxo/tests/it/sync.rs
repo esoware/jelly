@@ -999,8 +999,7 @@ async fn bug_an_address_whose_history_is_refused_does_not_hide_the_next_ones_bal
     );
 }
 
-/// Electrum switches away from a server more than one block behind the chain it has seen
-/// (`_server_is_lagging` in `network.py`).
+/// Electrum's `_server_is_lagging` also drops a server more than one block behind.
 #[tokio::test]
 async fn bug_a_server_far_behind_the_last_pass_never_brings_a_spent_coin_back() {
     let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;

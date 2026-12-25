@@ -302,8 +302,7 @@ impl Services {
             return;
         };
         let mut health_records = self.network.health().touched();
-        // A URL can carry a credential, and a request under way when the user deleted its endpoint
-        // still recorded health for it.
+        // A request can outlive its deleted endpoint, whose URL can carry a credential.
         health_records.retain(|record| self.find_listed(record.chain, &record.url).is_ok());
         if let Err(error) = engine.put_endpoint_health(health_records).await {
             tracing::warn!(target: TARGET, %error, "endpoint health wasn't written");

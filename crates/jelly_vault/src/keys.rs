@@ -62,7 +62,6 @@ impl Derivation {
         Ok(combine_factors(master, &hash, &self.hkdf_salt, wallet_id))
     }
 
-    /// Tries every form of `password` until one yields `commitment`.
     pub(crate) fn proven_keys(
         &self,
         master: &MasterKey,

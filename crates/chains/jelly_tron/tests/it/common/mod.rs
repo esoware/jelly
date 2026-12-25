@@ -466,8 +466,7 @@ pub(crate) fn history_page(rows: &[&str], fingerprint: Option<&str>) -> Answer {
     Answer::body(&format!(r#"{{"data":[{}],"meta":{{{next}}}}}"#, rows.join(",")))
 }
 
-/// The block the engine keeps for a transaction. A record without one leaves it, and a
-/// `TxDropped` clears it.
+/// The block the engine keeps for a transaction.
 pub(crate) fn block_kept(events: &[WalletEvent], txid: &str) -> Option<u64> {
     let mut kept = None;
     for event in events {

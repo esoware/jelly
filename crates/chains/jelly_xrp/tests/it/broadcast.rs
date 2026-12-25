@@ -54,7 +54,6 @@ async fn bug_a_broadcast_stopped_by_a_failed_write_stops_blocking_the_account() 
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
     cursors.reservation_refusal().store(true, Ordering::SeqCst);
     let error = adapter.broadcast(&signed).await.unwrap_err();
-    // `ChainAdapter::broadcast` keeps the reservation only after an unresolved failure.
     assert!(!matches!(error, ChainError::Unresolved(_)), "{error:?}");
     cursors.reservation_refusal().store(false, Ordering::SeqCst);
     let next = adapter.build_tx(&request()).await;

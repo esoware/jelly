@@ -504,8 +504,7 @@ async fn bug_a_jetton_transfer_to_the_masterchain_is_refused_before_it_costs_gas
     let adapter = node.adapter().await;
     let mut request = jetton_request(TokenId::UsdtJetton, 10);
     request.to = TonAddress::new(-1, [5; 32].into()).to_base64_url_flags(true, false);
-    // USDT's wallet starts a transfer with `check_same_workchain(to_owner_address)`, and TEP-74's
-    // reference wallet with `force_chain(to_owner_address)`. Both throw, and the transfer bounces.
+    // USDT's `check_same_workchain` and TEP-74's `force_chain` throw, and the transfer bounces.
     let tx = adapter.build_tx(&request).await;
     assert!(tx.is_err(), "a payment that can only bounce was built: {tx:?}");
 }

@@ -20,8 +20,8 @@ use crate::rpc::{
     TransactionInfo, TransactionRow,
 };
 
-/// How old a transaction can be with every full node still sure to have it. java-tron's `DbLite`
-/// starts a lite node with its last 65,536 blocks, a little over two days.
+/// Every full node still has blocks this old. java-tron's `DbLite` starts a lite node with its last
+/// 65,536, a little over two days.
 const KEPT_MILLIS: i64 = 86_400_000;
 
 /// Stops an indexer whose fingerprints never run out. 1000 rows is far more than one
@@ -188,8 +188,7 @@ impl TronClient {
         Ok(contract)
     }
 
-    /// `mined_millis` is about when the transaction was mined, or `None` to ask every endpoint
-    /// before finding nothing.
+    /// Without `mined_millis`, asks every endpoint before finding nothing.
     pub(crate) async fn receipt(
         &self,
         txid: &str,
@@ -251,7 +250,6 @@ impl TronClient {
         Ok(Lookup { row: answer.decode()?, is_conclusive })
     }
 
-    /// Cuts a page too large to read until it fits.
     pub(crate) async fn history<T: DeserializeOwned + Row>(
         &self,
         stream: Stream,

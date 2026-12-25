@@ -13,7 +13,6 @@ pub(crate) struct Status {
 }
 
 impl Status {
-    /// Fails unless the endpoint is synchronized.
     pub(crate) fn read(document: &Value) -> Result<Self, ZcashError> {
         if !is_mainnet_status(document)
             || document.pointer("/blockbook/inSync").and_then(Value::as_bool) != Some(true)

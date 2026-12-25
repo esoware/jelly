@@ -128,7 +128,7 @@ struct LastCommitted {
     last: i64,
 }
 
-/// When the newest closed candle of an OHLC answer opened. Any later candle is still open.
+/// Kraken's `last` is when the newest closed candle opened. Any later one is still open.
 pub(crate) fn last_closed_unix_secs(body: &str) -> Result<i64, PriceError> {
     let Committed { result } = serde_json::from_str(body)?;
     Ok(result.last)

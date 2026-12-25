@@ -20,8 +20,7 @@ use crate::{WalletEngine, WalletRecord};
 
 const TARGET: &str = "jelly::engine::session";
 
-/// A sleep stands still along with a suspended machine, so the idle watcher reads the clocks
-/// again at least this often.
+/// A sleep stands still while the machine is suspended, so the clocks are reread this often.
 const IDLE_RECHECK: Duration = Duration::from_secs(30);
 
 wire_enum! {
@@ -66,8 +65,7 @@ impl Moment {
         Self { elapsed_millis: clock.elapsed_millis(), unix_millis: clock.now_millis().ok() }
     }
 
-    /// The longer of the two readings. The monotonic clock stands still while macOS or Linux is
-    /// suspended, and the wall clock can be set back.
+    /// macOS and Linux stop the monotonic clock in a suspend, and the wall clock can be set back.
     fn since(self, earlier: Self) -> Duration {
         let elapsed = self.elapsed_millis.saturating_sub(earlier.elapsed_millis);
         let on_the_wall = self
@@ -130,8 +128,7 @@ impl Session {
         Moment::now(clock).since(*self.last_activity.read())
     }
 
-    /// Gives up as soon as the wallet locks, so a slow node can't hold up the lock or keep the
-    /// caller's hold on the keys past it. Not for a broadcast, which has to learn its outcome.
+    /// Not for a broadcast, which has to learn its outcome.
     pub(crate) async fn until_locked<T, E>(
         &self,
         work: impl Future<Output = Result<T, E>>,
@@ -191,8 +188,7 @@ impl Session {
 
     /// Every write rewrites the whole encrypted file, so it runs on the blocking pool.
     ///
-    /// Retirement waits for the writes under way and refuses any later one, because the next
-    /// session rewrites the file from the copy it opened and would erase what they add.
+    /// A write after retirement would be lost, since the next session rewrites its own copy.
     pub(crate) async fn vault_write<T, F>(&self, access: F) -> Result<T, CoreError>
     where
         F: FnOnce(&mut UnlockedVault) -> Result<T, VaultError> + Send + 'static,

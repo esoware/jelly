@@ -1,9 +1,8 @@
 /// Whether a tip is too young to be `lag_blocks` behind, which proves the height it trails wrong.
 ///
-/// The tip of a server that is truly behind is as old as the blocks it lacks. Those can come fast
-/// by chance, and the fewer they are the likelier that is. Ten have to come in a quarter of the
-/// time they should take, and fewer in a smaller share of it, which each happens less than twice in
-/// a thousand. A single block can come at any moment, so a lag of one proves nothing.
+/// Blocks can come fast by chance, and the fewer the likelier. Ten have to come in a quarter of the
+/// time they should take, and fewer in a smaller share of it. Each happens less than twice in a
+/// thousand.
 pub fn is_too_young_to_lag(
     lag_blocks: u32,
     tip_age_seconds: i64,

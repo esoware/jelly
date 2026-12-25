@@ -108,8 +108,7 @@ mod tests {
     async fn bug_an_address_that_never_answers_leaves_time_for_the_hosts_next_one() {
         let resolved: Vec<SocketAddr> =
             lookup_host(("localhost", 0)).await.expect("localhost resolves").collect();
-        // Loopback is the only host a test reaches offline, so the case exists only where
-        // `localhost` has a second address and this machine can bind every one of them.
+        // Needs a second address of `localhost`, the only host a test reaches offline.
         let [first, next, others @ ..] = &resolved[..] else { return };
         let Ok(listener) = TcpListener::bind(next).await else { return };
         let port = listener.local_addr().expect("an address").port();
@@ -143,7 +142,6 @@ mod tests {
         drop(waiting);
         drop(answering);
 
-        // RFC 8305, section 5, recommends trying the next address after 250 milliseconds.
         assert!(
             connected.is_ok(),
             "{} never answers, so {} should be tried in time: {connected:?}",

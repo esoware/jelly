@@ -212,8 +212,6 @@ async fn a_token_account_named_as_the_recipient_is_the_one_the_fee_is_sampled_ov
     assert_eq!(last, json!([[common::OWNER, source, PEER]]));
 }
 
-/// The runtime charges 1,500 units for each bump seed the associated token program tries.
-///
 /// Mainnet simulates an opening USDC send at 15,423 units for bump 254, which [`PEER`] has, and at
 /// 19,923 for bump 251.
 #[tokio::test]

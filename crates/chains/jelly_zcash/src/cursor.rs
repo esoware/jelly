@@ -28,7 +28,7 @@ pub(crate) struct Cursor {
     /// no reorg can have undone.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) unverified: BTreeMap<String, Record>,
-    /// Gone from the history. Each stays until it's listed again or no block can hold it any more.
+    /// Gone from the history but can still expire. Each stays until it's listed again or expires.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) dropped: BTreeMap<String, Record>,
     pub(crate) is_complete: bool,

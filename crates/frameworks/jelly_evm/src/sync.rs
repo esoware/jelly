@@ -57,8 +57,8 @@ impl PassInputs<'_> {
         self.deadline.is_expired(self.clock)
     }
 
-    /// `None` once the pass is out of time. A read under way at the deadline gets as long as one
-    /// request may take, not as long as a walk over slow endpoints, which outlasts the pass's grace.
+    /// A read under way at the deadline gets one request's time, because a walk over slow endpoints
+    /// outlasts the pass's grace.
     async fn in_time<T>(&self, read: impl Future<Output = T>) -> Option<T> {
         if self.is_out_of_time() {
             return None;
@@ -71,15 +71,14 @@ impl PassInputs<'_> {
 #[derive(Debug)]
 pub(crate) struct Carried {
     window: WindowSize,
-    /// Set when the service's plan doesn't cover this network. Passes read logs until
-    /// the adapter is rebuilt.
+    /// Set when the service's plan doesn't cover this network or it refuses the key. Passes read
+    /// logs until the adapter is rebuilt.
     is_history_unserved: bool,
     indexing_by_address: HashMap<i64, Indexing>,
     /// The height each address's unstored balance delta was first recorded at, so a retried
     /// judgment keeps the txid the failed pass gave it.
     deltas: HashMap<i64, u64>,
     expected: HashMap<i64, Expected>,
-    /// How long each address's judged balance still outweighs reads that look older than it.
     outdated_until: HashMap<i64, Deadline>,
 }
 

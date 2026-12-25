@@ -171,7 +171,6 @@ async fn bug_a_key_the_server_never_proved_it_holds_is_not_pinned() {
         .expect_err("the handshake is signed by a key the certificate does not hold");
     server.abort();
 
-    // RFC 8446, section 4.4.3: only CertificateVerify proves the server holds the key.
     assert_eq!(
         pins.get(ChainId::Bitcoin, "127.0.0.1", port).unwrap(),
         None,

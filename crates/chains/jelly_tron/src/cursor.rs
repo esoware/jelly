@@ -29,7 +29,7 @@ impl Stream {
     }
 }
 
-/// Where a stream's next page starts, stored as `fingerprint/reached/rows` without the empty end.
+/// Stored as `fingerprint/reached/rows` without the empty end.
 ///
 /// `TronGrid` refuses a fingerprint under any query but the one that gave it out, so rows too large
 /// to read in one page can only be asked for again by time.
@@ -39,7 +39,7 @@ pub(crate) struct Position {
     pub(crate) fingerprint: Option<String>,
     /// The block time of the last row above. More rows of that block can follow.
     pub(crate) reached_millis: Option<i64>,
-    /// The size of a page asked for by time, `None` for the stream's usual query.
+    /// `None` for the stream's usual query.
     pub(crate) timed_rows: Option<u32>,
 }
 
@@ -61,7 +61,6 @@ impl From<Position> for String {
 }
 
 impl Position {
-    /// `None` when the page named no next one, which ends the stream.
     pub(crate) fn after(
         &self,
         fingerprint: Option<&str>,
@@ -79,7 +78,6 @@ impl Position {
         Some(Self { fingerprint: None, reached_millis, timed_rows: Some(HISTORY_PAGE_ROWS) })
     }
 
-    /// `None` when a page of one row was already too large.
     pub(crate) fn narrowed(&self) -> Option<Self> {
         let rows = self.timed_rows.unwrap_or(HISTORY_PAGE_ROWS);
         (rows > 1).then(|| Self {
@@ -142,8 +140,7 @@ pub(crate) struct Resume {
     pub(crate) newest: Option<String>,
     #[serde(rename = "newestMs")]
     pub(crate) newest_millis: Option<i64>,
-    /// The head's time when the walk began. A row listed late since then can sit above
-    /// `position`.
+    /// By the head's time. A row listed late since then can sit above `position`.
     #[serde(rename = "beganMs", default)]
     pub(crate) began_millis: Option<i64>,
 }
@@ -182,7 +179,7 @@ impl StreamCursor {
         }
     }
 
-    /// For a walk whose rows are all without a block, so the next one reads every one again.
+    /// For a walk that placed no row in a block, so the next one reads them all again.
     pub(crate) fn hold_forward(&mut self, oldest_millis: i64, tip_millis: i64) {
         self.newest = None;
         self.newest_millis = Some(oldest_millis.min(tip_millis.saturating_sub(INDEXER_LAG_MILLIS)));

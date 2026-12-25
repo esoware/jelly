@@ -77,7 +77,6 @@ mod tests {
         }
     }
 
-    /// Base58 decoding is quadratic, and a node can answer an account's owner of any length.
     #[test]
     fn bug_an_address_far_too_long_is_refused_without_decoding_all_of_it() {
         let (sender, receiver) = mpsc::channel();

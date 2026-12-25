@@ -78,7 +78,6 @@ async fn one_address_is_valid_on_both_networks_and_the_asset_is_not() {
     }
 }
 
-/// Answers each JSON-RPC call with a result spelled as JSON, or with an error message.
 async fn rpc_service(
     answer: impl Fn(&str, &str) -> Result<String, &'static str> + Send + 'static,
 ) -> LoopbackHttp {
@@ -90,7 +89,6 @@ async fn rpc_service(
     .expect("the loopback service starts")
 }
 
-/// Every address holds five coins and nothing else has happened.
 fn healthy(method: &str, params: &str) -> Result<String, &'static str> {
     Ok(match method {
         "eth_blockNumber" => TIP_HEX.to_owned(),
@@ -107,7 +105,6 @@ fn healthy(method: &str, params: &str) -> Result<String, &'static str> {
     })
 }
 
-/// The native balance one pass over `services` reports, in the order the pool prefers them.
 async fn native_balance(
     services: &[&LoopbackHttp],
     tokens: Vec<CustomToken>,
@@ -170,9 +167,7 @@ async fn bug_an_endpoint_whose_answer_cannot_be_read_is_passed_over_for_the_next
     );
 }
 
-/// An adapter over `services`, in the order the pool prefers them, that follows the owner.
-///
-/// Its endpoints prove their network the way shipped ones do.
+/// The endpoints prove their network the way shipped ones do.
 async fn following(network: &'static EvmParams, services: &[&LoopbackHttp]) -> EvmAdapter {
     let clock = Arc::new(SystemClock);
     let http = HttpClient::new(None).expect("the http client builds");
@@ -203,7 +198,6 @@ async fn pass(adapter: &EvmAdapter) -> FakeEventSink {
     events
 }
 
-/// `healthy` on `network`, whose newest block is `head`.
 fn synced(
     network: &EvmParams,
     head: u64,
@@ -218,8 +212,7 @@ fn synced(
     }
 }
 
-/// Geth reports block zero until its first sync is done, and its answers are unusable until then:
-/// go-ethereum issue 2936.
+/// Geth reports block zero until its first sync is done: go-ethereum issue 2936.
 #[tokio::test]
 async fn bug_an_endpoint_still_on_its_first_sync_is_passed_over_for_the_next() {
     let syncing = rpc_service(|method, params| match method {
@@ -250,8 +243,8 @@ fn quoted_height(params: &str, bound: &str) -> u64 {
     u64::from_str_radix(text, 16).expect("a block height")
 }
 
-/// Pocket Network's gateway, which Jelly ships, routes some requests to nodes behind the tip. A few
-/// of those answer a window that ends past their head with the logs they have, not an error.
+/// A few nodes behind Pocket Network's gateway, which Jelly ships, answer a window that ends past
+/// their head with the logs they have, not an error.
 #[tokio::test]
 async fn bug_a_transfer_the_node_asked_for_logs_had_not_reached_is_still_recorded() {
     const PAID_AT: u64 = TIP - 12;
@@ -294,7 +287,6 @@ async fn bug_a_transfer_the_node_asked_for_logs_had_not_reached_is_still_recorde
     );
 }
 
-/// WETH9 logs `Withdrawal(src, wad)` when it is unwrapped and no `Transfer`.
 #[tokio::test]
 async fn bug_unwrapped_ether_reads_as_weth_that_left() {
     const WITHDRAWAL: &str = "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65";

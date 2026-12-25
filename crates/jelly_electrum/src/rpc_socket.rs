@@ -26,11 +26,10 @@ const QUEUE_DEPTH: usize = 32;
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Blockstream's electrs closes the socket on a larger batch.
 pub const MAX_BATCH: usize = 20;
-/// The errors a server gives a batch whose answers are too large together: `ElectrumX`, Blockstream's
-/// electrs, and Fulcrum.
+/// What `ElectrumX`, Blockstream's electrs, and Fulcrum answer to a batch that is too large.
 ///
-/// aiorpcx counts a whole batch against `ElectrumX`'s `MAX_SEND`, so every element past the running
-/// total gets the error.
+/// aiorpcx counts a whole batch against `ElectrumX`'s `MAX_SEND`, so every element past the
+/// running total gets the error.
 const OVERSIZED_ANSWERS: [&str; 3] =
     ["response too large", "response line exceeds max_response_bytes", "Batch limit exceeded"];
 /// aiorpcX, under `ElectrumX`, answers with this before a request reaches its handler. Its
@@ -91,7 +90,6 @@ impl RpcSocket {
         Ok(results)
     }
 
-    /// The server's refusal of one element stays with it. Anything else fails the call.
     pub(crate) async fn call_each<P: Serialize + Sync, T: DeserializeOwned>(
         &self,
         method: Method,
@@ -109,7 +107,6 @@ impl RpcSocket {
         Ok(results)
     }
 
-    /// Asks again, in halves, for the elements whose answers were too large together.
     async fn answers<P: Serialize + Sync, T: DeserializeOwned>(
         &self,
         method: Method,
@@ -213,7 +210,6 @@ impl RetireReason {
     }
 }
 
-/// `Err` inside is the server's error for that element.
 type Answer = Result<Box<RawValue>, ElectrumError>;
 type Answers = Result<Vec<Answer>, ElectrumError>;
 
@@ -357,8 +353,7 @@ impl Pending {
         Ok(())
     }
 
-    /// Fulcrum refuses a whole batch with an error whose id is null, while a refused single request
-    /// gets its id back. An error that could mean several batches retires the socket.
+    /// Fulcrum refuses a whole batch with a null id, but a single request with its own id.
     fn refuse_unnamed(
         &mut self,
         endpoint: &EndpointLabel,
@@ -522,8 +517,7 @@ mod tests {
         }
     }
 
-    /// Fulcrum's whole answer to a batch past its per-IP limits. JSON-RPC 2.0 gives an error whose
-    /// request has no readable id a null one.
+    /// Fulcrum's whole answer to a batch past its per-IP limits.
     #[test]
     fn an_error_with_a_null_id_is_never_blamed_on_a_request_it_may_not_mean() {
         let line =

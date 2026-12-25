@@ -46,7 +46,7 @@ pub(crate) struct CursorUtxo {
     pub(crate) has_tokens: bool,
 }
 
-/// A transaction that could still confirm, or that a reorganization could still take back.
+/// Can also be a mined transaction that a reorganization could still take back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CursorPending {
     pub(crate) txid: Txid,
@@ -174,7 +174,6 @@ impl SyncCursor {
         self.seen.iter().filter_map(|(txid, height)| Some((*txid, (*height)?)))
     }
 
-    /// What it has read of the address's history.
     pub(crate) fn history(&self) -> Vec<HistoryEntry> {
         let confirmation = |height: Option<u32>| {
             height.map_or(Confirmation::Mempool { has_unconfirmed_parents: false }, |height| {

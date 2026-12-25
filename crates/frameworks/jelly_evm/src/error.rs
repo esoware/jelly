@@ -407,8 +407,7 @@ fn is_behind_head(lowercase: &str) -> bool {
     lowercase.contains("beyond current head") || lowercase.contains("invalid block range params")
 }
 
-/// Contracts older than `REVERT` fail on `INVALID` or a bad jump. Geth and reth word those
-/// differently.
+/// Contracts older than `REVERT` fail on `INVALID` or a bad jump, in geth's or reth's wording.
 fn is_revert(message: &str) -> bool {
     const NEEDLES: [&str; 6] = [
         "execution reverted",
@@ -580,7 +579,6 @@ mod tests {
         assert!(!is_revert("nonce too low"));
     }
 
-    /// The answer of OP Labs' and `QuickNode`'s endpoints to a window over their 10,000 blocks.
     #[test]
     fn bug_a_log_window_refused_with_http_413_is_narrowed() {
         let refusal = || NetError::Status { endpoint: endpoint(), status: 413 };
@@ -591,7 +589,7 @@ mod tests {
         assert_eq!(classify_logs(&refusal()), Outcome::Fail, "so the window shrinks at once");
     }
 
-    /// 48 Club's and Tenderly's public nodes, which Jelly ships, word their own limits this way.
+    /// How 48 Club's and Tenderly's public nodes word their own limits.
     #[test]
     fn bug_a_limit_of_one_log_host_does_not_keep_the_query_from_the_others() {
         for message in [
@@ -606,7 +604,7 @@ mod tests {
         }
     }
 
-    /// Bor's `errInvalidBlockRange`, which it answers to a window past its head.
+    /// Bor's `errInvalidBlockRange`.
     #[test]
     fn bug_a_bor_host_behind_the_tip_is_skipped_rather_than_shrinking_the_window() {
         let behind = || rpc(-32000, "invalid block range params");

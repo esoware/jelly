@@ -39,8 +39,7 @@ pub(crate) struct JettonWallet {
 pub(crate) struct Returns {
     sends: Vec<Sent>,
     orphans: Vec<Orphan>,
-    /// A return belongs to the nearest send before it, so none claims a send this old while a
-    /// nearer one may be unread.
+    /// No send this old claims a return yet, since a nearer one may still be unread.
     #[serde(skip)]
     unread_lt: u64,
 }
@@ -51,8 +50,6 @@ impl Returns {
         self.unread_lt = u64::MAX;
     }
 
-    /// `is_final` takes a token, the `lt` of a send, and the last second its return can land in.
-    ///
     /// Only the jetton wallet's own history shows a refusal by the recipient's wallet, and it can
     /// be read long after the send.
     pub(crate) fn drop_jetton_sends(&mut self, is_final: impl Fn(Token, u64, u32) -> bool) {
@@ -174,8 +171,8 @@ impl Orphan {
 }
 
 impl Sent {
-    /// An excess comes out of the Gram its own send attached. Many wallets give every transfer the
-    /// same query id, so one that returns more than is still out belongs to another send.
+    /// Many wallets give every transfer the same query id, so an excess larger than the Gram still
+    /// out belongs to another send.
     fn absorbs(&self, orphan: &Orphan) -> bool {
         let is_within_fee = match orphan.back {
             Back::Excess { .. } => orphan.refund_nanogram() <= self.fee_nanogram,
@@ -258,7 +255,6 @@ impl Movement {
     }
 }
 
-/// A message to one of the owner's jetton wallets that takes jettons out of it.
 struct Withdrawal {
     token: Token,
     query_id: u64,
@@ -415,8 +411,6 @@ impl Reader<'_> {
         Ok(reading)
     }
 
-    /// Gives the returns a walk left over to the sends known before it. Rows up to `unread_lt`
-    /// are still unread.
     pub(crate) fn claim(&self, returns: &mut Returns, unread_lt: u64) -> Result<Reading, TonError> {
         let mut reading = Reading::default();
         returns.unread_lt = unread_lt;
@@ -551,8 +545,7 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// A signed request that `relayer` delivered with `value_nanogram`, such as a V5R1 wallet's
-    /// `internal_signed`.
+    /// Such as a V5R1 wallet's `internal_signed` request.
     fn relayed(
         &self,
         tx: &Tx,
@@ -1164,8 +1157,7 @@ mod tests {
 
     #[test]
     fn bug_a_jetton_send_a_relayer_delivers_reads_as_a_jetton_send() {
-        // A mainnet V5R1 wallet's gasless payment. The signed request arrives as an internal
-        // message, `internal_signed`, and sends 180 USDT and 0.003152 USDT.
+        // A mainnet V5R1 wallet's gasless payment of 180 USDT and 0.003152 USDT.
         let row: AccountTx =
             serde_json::from_str(include_str!("../tests/fixtures/usdt_relayed.json")).unwrap();
         let owner = address("0:E4632B5999E921B3962BE294EF5D67B2689FCD55C278159C94761F379BD5FC0A");
@@ -1180,8 +1172,7 @@ mod tests {
 
     #[test]
     fn bug_gram_forwarded_with_a_jetton_reads_as_a_receipt() {
-        // A mainnet V4R2 wallet's swap of Gram for USDT, whose notification brings 0.208135332
-        // Gram with it.
+        // A mainnet V4R2 wallet's swap of Gram for USDT.
         let row: AccountTx =
             serde_json::from_str(include_str!("../tests/fixtures/usdt_with_gram.json")).unwrap();
         let owner = address("0:21089811F82BCFFA7785C16B4228DA7F47CBB328A2241E1488516C4BD10BB1F9");
@@ -1199,8 +1190,7 @@ mod tests {
 
     #[test]
     fn bug_every_excess_of_a_jetton_send_lowers_its_fee_and_none_is_a_receipt() {
-        // A mainnet V5R1 wallet's swap of 0.25 USDT. Four contracts on its way each returned what
-        // they didn't spend, under the transfer's query id.
+        // A mainnet V5R1 wallet's swap of 0.25 USDT, with an excess from each of four contracts.
         let owner = address("0:51C4988C6EAD3F34886D67BE0B7BA6B6E6977AD2C660A91F02F30AEA8E64C99C");
         let wallets = usdt("0:8CB770CB3F4E5CCA4ACFEC4472202BCF5CAF0DA48955CBAD9C75C16F1A8DAC56");
         let reader = reader(&owner, &wallets);
@@ -1234,8 +1224,7 @@ mod tests {
 
     #[test]
     fn bug_income_is_never_credited_to_a_contract_the_wallet_paid() {
-        // A relayer delivers a mainnet V5R1 wallet's signed request with 0.08 Gram, and the wallet
-        // passes 0.05 of it on to the contract it calls.
+        // A relayer brings a mainnet V5R1 wallet 0.08 Gram, and it passes 0.05 on to `called`.
         let row: AccountTx =
             serde_json::from_str(include_str!("../tests/fixtures/relayed_call.json")).unwrap();
         let owner = address("0:0D1B641EA702768F1C9F6C8B07AD3D32CCED70F00B9539B1523744EFCA3170E7");

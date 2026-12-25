@@ -241,8 +241,7 @@ fn settled_confirmations_match_each_chains_finality() {
     }
 }
 
-/// Base has made a block every 200 ms since its Denim upgrade:
-/// <https://docs.base.org/upgrades/denim/200ms-blocks>.
+/// Base's 200 ms blocks: <https://docs.base.org/upgrades/denim/200ms-blocks>.
 #[test]
 fn bug_base_gives_a_late_indexer_an_hour_of_real_blocks() {
     let waited_secs = jelly_base::PARAMS.indexer_lag_blocks() * 200 / 1_000;

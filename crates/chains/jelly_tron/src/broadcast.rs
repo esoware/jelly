@@ -163,7 +163,6 @@ struct Response {
     txid: Option<String>,
 }
 
-/// Any other endpoint may still take what this one refused.
 pub(crate) fn is_turned_away(answer: &Answered) -> bool {
     matches!(
         BroadcastReply::read(answer),

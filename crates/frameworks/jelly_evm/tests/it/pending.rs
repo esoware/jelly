@@ -684,7 +684,6 @@ async fn an_unreadable_stored_sent_set_blocks_every_operation_and_is_never_overw
     }
 }
 
-/// reth's full node keeps every transaction but prunes receipts more than 10,064 blocks old.
 #[tokio::test]
 async fn bug_a_mined_send_whose_receipt_was_pruned_is_never_called_replaced() {
     let harness = Harness::sent().await;
@@ -738,8 +737,6 @@ async fn bug_an_approval_sent_as_calldata_is_not_recorded_as_a_token_payment() {
     assert_eq!(moved, 0, "an approval moves no tokens");
 }
 
-/// 48 Club's node, which Jelly ships for BNB Smart Chain, answers null to both lookups of a
-/// transaction ten days old.
 #[tokio::test]
 async fn bug_a_mined_send_older_than_the_node_remembers_is_never_called_replaced() {
     const CLOSED_SECS: u64 = 14 * 86_400;
@@ -842,8 +839,7 @@ async fn a_send_seen_in_a_block_keeps_it_once_no_node_remembers() {
     );
 }
 
-/// EIP-20 says callers must handle a `transfer` that returns `false`. BAT's does so, without
-/// reverting or logging anything, when its balance falls short.
+/// EIP-20 makes callers handle a `transfer` that returns `false`. BAT's does so and logs nothing.
 #[tokio::test]
 async fn bug_a_token_transfer_that_logged_nothing_is_not_recorded_as_sent() {
     const BAT: &str = "0x0D8775F648430679A709E98d2b0Cb6250d2887EF";

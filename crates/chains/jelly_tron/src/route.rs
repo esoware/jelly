@@ -40,8 +40,7 @@ const MAX_PAGE_ROWS: u32 = 200;
 
 pub(crate) const HISTORY_PAGE_ROWS: u32 = 50;
 
-/// Every transaction of a block, which java-tron's `ChainConstant.BLOCK_SIZE` limits to 2,000,000
-/// bytes. `TronGrid` writes each byte twice in hex.
+/// java-tron's `ChainConstant.BLOCK_SIZE` is 2,000,000 bytes. `TronGrid` writes each twice in hex.
 const MAX_BLOCK_ROWS_BYTES: usize = 10_485_760;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

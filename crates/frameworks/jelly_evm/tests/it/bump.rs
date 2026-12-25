@@ -461,8 +461,6 @@ async fn a_transaction_id_that_is_not_one_is_refused_before_anything_is_fetched(
     assert!(sent.harness.node.calls().is_empty(), "nothing was fetched");
 }
 
-/// Geth's pool, which coreth shares, refuses a replacement unless both halves are strictly above
-/// the original's, zero included.
 #[tokio::test]
 async fn bug_a_replacement_of_a_send_that_tips_nothing_pays_a_tip() {
     let harness = Harness::new(Setup::on(AVALANCHE));
@@ -529,7 +527,6 @@ async fn speeding_up_a_send_max_never_sends_coin_that_came_in_since() {
     assert_eq!(replacement.preview.amount.base_units(), 5 * ETH - CAP_WEI * 21_000);
 }
 
-/// A node asks for the value and the raised cap together, and a send-max left nothing over.
 #[tokio::test]
 async fn bug_a_send_max_can_still_be_sped_up() {
     let harness = Harness::signer(Setup::default(), NONCE).await;

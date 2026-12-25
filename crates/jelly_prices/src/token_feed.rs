@@ -126,7 +126,6 @@ mod tests {
         retry_after: Mutex<Option<Duration>>,
         /// How long ago the provider last saw the tokens trade.
         price_age_secs: Mutex<i64>,
-        /// Holds back the next answer until it is notified.
         held_answer: Mutex<Option<Arc<Notify>>>,
         kraken_retry_after: Mutex<Option<Duration>>,
     }

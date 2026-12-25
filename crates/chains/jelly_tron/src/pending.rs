@@ -29,7 +29,7 @@ pub(crate) struct Tracked {
     /// The block it was last reported in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) height: Option<u64>,
-    /// Whether an endpoint can have got these bytes from more than one attempt.
+    /// Offered in more than one attempt, so a refusal of one proves nothing.
     #[serde(skip)]
     pub(crate) is_reoffered: bool,
 }

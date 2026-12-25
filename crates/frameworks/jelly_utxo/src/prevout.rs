@@ -28,7 +28,6 @@ impl PrevoutMap {
         self.known.get(&outpoint)
     }
 
-    /// `None` for a coinbase, or while the funding of an input is unknown.
     pub(crate) fn fee_of(&self, tx: &Transaction) -> Option<Amount> {
         let spent: Vec<Amount> = tx
             .input

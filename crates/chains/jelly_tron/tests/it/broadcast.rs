@@ -135,8 +135,6 @@ async fn a_refusal_after_an_attempt_nobody_answered_leaves_the_send_being_follow
     }
 }
 
-/// java-tron answers `OTHER_ERROR` for any exception, one thrown after it took the transaction
-/// into its pool included.
 #[tokio::test]
 async fn an_answer_that_explains_nothing_leaves_the_send_being_followed() {
     for refusal in [
@@ -384,7 +382,6 @@ impl TronNode for SlowRefusal {
     }
 }
 
-/// The stored record outlives a restart, and the pass after it sends the bytes again.
 #[tokio::test]
 async fn a_refused_send_whose_record_cannot_be_removed_is_still_followed() {
     let held = Arc::new(SlowRefusal {

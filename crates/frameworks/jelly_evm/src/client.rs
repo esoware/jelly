@@ -85,7 +85,6 @@ pub(crate) enum Place {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Preflight {
     pub(crate) nonce: u64,
-    /// Counts what the balances already reflect. Read only on request.
     pub(crate) mined_nonce: Option<u64>,
     pub(crate) native_balance_wei: u128,
     pub(crate) token: Option<TokenHolding>,
@@ -113,8 +112,8 @@ impl EvmClient {
         units::to_u64("gas estimate", self.node.call(&call).await?.decode(Method::EstimateGas)?)
     }
 
-    /// Also the newest block the answering node had, because some nodes answer a window that ends
-    /// past it with the logs they have. A node that hasn't reached `least` is passed over.
+    /// Also the answering node's height, because some nodes answer a window that ends past it with
+    /// the logs they have.
     pub(crate) async fn logs(
         &self,
         filter: &LogFilter,
@@ -127,7 +126,6 @@ impl EvmClient {
         Ok((answered.decode_at(1, Method::GetLogs)?, height))
     }
 
-    /// Which of `txids` are in no block, according to a node that has reached `least`.
     pub(crate) async fn unmined(&self, txids: &[B256], least: u64) -> Result<Vec<B256>, EvmError> {
         let mut calls = vec![RpcCall::height(least)];
         calls
@@ -145,8 +143,7 @@ impl EvmClient {
         Ok(unmined)
     }
 
-    /// `None` for both a pending and an evicted transaction, and where the node answered with
-    /// another transaction's receipt.
+    /// `None` for both a pending and an evicted transaction.
     pub(crate) async fn receipts(&self, txids: &[B256]) -> Result<Vec<Option<Receipt>>, EvmError> {
         if txids.is_empty() {
             return Ok(Vec::new());

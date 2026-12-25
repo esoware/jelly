@@ -55,8 +55,7 @@ pub(crate) fn record_block(
     records
 }
 
-/// Payments recorded while their address wasn't watched, as after a restore from the
-/// seed, or was watched under an id since deleted.
+/// For addresses the scan passed unwatched, as after a restore, or under an id since deleted.
 pub(crate) fn late_payment_records(
     watched: &Watched,
     state: &mut ScanState,
@@ -99,11 +98,10 @@ pub(crate) fn late_payment_records(
         .collect()
 }
 
-/// Amounts in piconero, by transaction and the subaddress paid.
+/// Amounts in piconero.
 #[derive(Debug, Default)]
 struct Receipts {
     received: BTreeMap<([u8; 32], Subaddress), u128>,
-    /// What is left to report as payments in.
     payments: BTreeMap<([u8; 32], Subaddress), u128>,
 }
 
@@ -136,8 +134,6 @@ fn record_receipts(watched: &Watched, state: &mut ScanState, block: &mut Scanned
     receipts
 }
 
-/// Whether a send's own record covers what it paid `subaddress`.
-///
 /// Change goes to the account's primary address, and the store keeps one row per address
 /// and transaction.
 fn is_home(watched: &Watched, sender: Subaddress, subaddress: Subaddress) -> bool {
@@ -187,9 +183,8 @@ fn payment_record(
 /// A send of ours stays under the subaddress the engine filed it under when it went
 /// out, or the engine's row never resolves.
 ///
-/// It nets only against what came home. What went to another of its account's
-/// subaddresses is a payment in there, which the engine takes off the amount sent, and a
-/// payment to another account leaves like any other.
+/// What it paid the account's other subaddresses stays in the amount sent, because the
+/// engine takes their incoming rows off it.
 fn record_spends(
     watched: &Watched,
     state: &mut ScanState,
@@ -293,7 +288,7 @@ mod tests {
 
     const FUNDING_IMAGE: [u8; 32] = [0x5e; 32];
 
-    /// Bytes in the order of `WalletOutput::write`, for an output to subaddress `(0, minor)`.
+    /// Bytes in the order of `WalletOutput::write`.
     fn output(txid: [u8; 32], index: u8, amount: u64, minor: u32) -> OwnedOutput {
         let mut bytes = txid.to_vec();
         bytes.extend_from_slice(&u64::from(index).to_le_bytes());
@@ -343,8 +338,7 @@ mod tests {
                 .map(|record| record.amount.base_units())
                 .sum()
         };
-        // The engine's `entry_of_group` shows what the outgoing rows of a transaction sent less
-        // what its incoming rows received.
+        // The engine's `entry_of_group` shows the outgoing rows less the incoming ones.
         assert_eq!(
             total(TxDirection::Outgoing) - total(TxDirection::Incoming),
             5_000,

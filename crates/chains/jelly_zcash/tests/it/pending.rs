@@ -382,7 +382,6 @@ async fn bug_a_send_a_reorg_removes_after_one_confirmation_is_failed_once_it_exp
         .filter(|record| record.txid == signed.txid)
         .map(|record| record.outcome)
         .collect();
-    // `ChainSpec::can_track_sends` promises that passes follow a send until they report its end.
     assert_eq!(
         outcomes.last(),
         Some(&TxOutcome::Failed),

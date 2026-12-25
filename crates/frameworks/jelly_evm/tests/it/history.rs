@@ -1313,7 +1313,6 @@ async fn bug_a_rate_limit_partway_through_a_history_keeps_the_pages_already_read
     );
 }
 
-/// The blocks of the transactions `passes` passes record, each a sweep after the last.
 async fn recorded_over(
     passes: usize,
     clock: &Arc<FakeClock>,
@@ -1367,9 +1366,6 @@ async fn bug_an_address_whose_history_cannot_be_listed_does_not_hide_the_next_on
     );
 }
 
-/// Lists one transaction every ten seconds, so twelve use up a pass, and no internal calls or token
-/// transfers.
-///
 /// Like `EtherscanHistory`, it reads nothing of a list once the deadline has passed.
 #[derive(Debug)]
 struct SlowTransactions {
@@ -1456,8 +1452,7 @@ async fn bug_a_history_whose_transactions_alone_fill_a_pass_is_still_read_to_its
     );
 }
 
-/// An adapter on Base for an address with 600 sends to price. Each batch of receipts takes seven
-/// seconds, as it can over Tor.
+/// Each batch of receipts takes seven seconds, as it can over Tor.
 async fn base_with_a_long_history(receipt: &str) -> (EvmAdapter, Arc<FakeClock>) {
     let rows = (0..600).map(|index| sent_in(17_000_000 + index)).collect();
     let indexer = Indexer { head: Mutex::new(TIP), rows };

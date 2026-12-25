@@ -15,7 +15,7 @@ pub(crate) struct Envelope {
 }
 
 impl Envelope {
-    /// The value and the gas at its cap, which the network sets aside until it is mined.
+    /// What the network sets aside until it is mined.
     pub(crate) fn max_cost_wei(&self) -> Result<u128, EvmError> {
         let Ok(TxEnvelope::Eip1559(signed)) = TxEnvelope::decode_2718_exact(&self.raw) else {
             return Err(EvmError::UnreadableState);

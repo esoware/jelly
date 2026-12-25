@@ -114,8 +114,7 @@ pub const PARAMS: UtxoParams = UtxoParams {
     }],
     // An MWEB address isn't an output script, and Electrum's scripthash index can't see
     // its extension block. `g` and `f` are witness versions 8 and 9, Litecoin Core's
-    // `MWEB_HOG_ADDR_WITNESS_VERSION` and `MWEB_PEGIN_WITNESS_VERSION`. No key signs for
-    // either.
+    // `MWEB_HOG_ADDR_WITNESS_VERSION` and `MWEB_PEGIN_WITNESS_VERSION`.
     address_refusals: &[
         AddressRefusal {
             prefix: "ltcmweb",

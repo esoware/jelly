@@ -401,7 +401,6 @@ impl FakeNode {
         *self.named_failure.lock() = Some(kind);
     }
 
-    /// The named node takes a broadcast, but its answer never arrives.
     pub(crate) fn lose_named_answers(&self) {
         *self.has_named_answers_lost.lock() = true;
     }

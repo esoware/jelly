@@ -192,8 +192,7 @@ impl PricePoller {
         report
     }
 
-    /// The token poller publishes into the same book, so every change can bring the next expiry
-    /// closer.
+    /// The token poller publishes into the same book, which can bring the next expiry closer.
     async fn expire_during(&self, delay: Duration) {
         let mut book = self.feed.subscribe();
         let waiting = sleep(delay);

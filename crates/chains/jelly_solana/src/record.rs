@@ -346,7 +346,6 @@ fn has_token_transfer(tx: &TransactionRow) -> bool {
     all_instructions(tx).any(is_token_transfer)
 }
 
-/// Only from a transfer that went the way of `our_delta`.
 fn decoded_native_counterparty(
     tx: &TransactionRow,
     address: &str,
@@ -703,8 +702,7 @@ mod tests {
         );
     }
 
-    /// A program pays out of an account it owns without a transfer instruction, as when it buys a
-    /// token for SOL.
+    /// A program pays SOL out of an account it owns without a transfer instruction.
     #[test]
     fn bug_income_is_never_credited_to_an_account_the_address_paid() {
         let record = sol_movement(
@@ -766,7 +764,6 @@ mod tests {
         }
     }
 
-    /// The token program leaves every balance alone when the source is the destination.
     #[test]
     fn bug_a_token_send_to_oneself_reads_the_same_from_its_follow_up_and_from_the_walk() {
         let mint = TokenId::UsdcSpl.contract();

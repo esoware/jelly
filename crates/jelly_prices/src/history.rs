@@ -134,8 +134,7 @@ impl PriceHistoryLoader {
         }
     }
 
-    /// Reads the clock again and again, since a timer stands still while a Linux or macOS
-    /// machine is suspended.
+    /// Rereads the clock, since a timer stands still while Linux or macOS is suspended.
     async fn wait_for_another_day(&self) {
         let mut first_day = None;
         loop {
@@ -229,7 +228,6 @@ impl PriceHistoryLoader {
 struct LoadedSeries {
     market: Market,
     prices: Vec<DailyPrice>,
-    /// False while the local clock is past a day that Kraken hasn't closed.
     has_every_day: bool,
 }
 
@@ -627,7 +625,6 @@ mod tests {
         let task = tokio::spawn(loader.run(enabled));
         timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
 
-        // `Instant`, which tokio's timers run on, stands still during a suspend on Linux and macOS.
         let suspended_millis = duration_millis(Duration::from_hours(25));
         clock.set_unix_millis(FakeClock::DEFAULT_UNIX_MILLIS + suspended_millis);
         let reloaded = timeout(
@@ -643,7 +640,6 @@ mod tests {
     #[tokio::test]
     async fn bug_a_day_kraken_has_not_closed_has_no_closing_price_on_a_fast_clock() {
         let bitcoin = AssetId::Native(ChainId::Bitcoin);
-        // Kraken's `last` is the start of the last committed candle, the one before the open one.
         let fetch = Arc::new(HistoryFetch {
             last_committed_unix_secs: Some(YESTERDAY_UNIX_SECS),
             ..HistoryFetch::default()

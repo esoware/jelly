@@ -22,8 +22,7 @@ pub(crate) fn timelock_now_secs(clock: &dyn Clock) -> u64 {
 pub(crate) struct Spend {
     pub txid: [u8; 32],
     pub height: u64,
-    /// A reorganization removed the block at `height`, which put the transaction back in
-    /// the mempool.
+    /// A reorganization removed its block, which put the transaction back in the mempool.
     pub is_orphaned: bool,
 }
 
@@ -45,7 +44,7 @@ pub(crate) enum Recorded {
     Fresh,
     Again,
     /// A second output under a key already seen, the burning bug. Only one of them is
-    /// spendable, and this one is worth more than the one that counted until now.
+    /// spendable.
     Raised {
         by: u64,
     },
@@ -58,7 +57,6 @@ pub(crate) struct OwnedOutput {
     timestamp_secs: u64,
     key_image: [u8; 32],
     spend: Option<Spend>,
-    /// The address id whose history accounts for it.
     reported_to: Option<i64>,
 }
 
@@ -175,14 +173,13 @@ pub(crate) struct DoubtedOutput {
 pub(crate) struct Sends {
     in_flight: BTreeMap<[u8; 32], InFlight>,
     terminal: Vec<TerminalSend>,
-    /// The sender of every send that outlived its [`TerminalSend`], since a rescan has to
-    /// file it under the same address again.
+    /// Outlives each [`TerminalSend`], since a rescan has to file the send there again.
     senders: BTreeMap<[u8; 32], Subaddress>,
     /// Member positions in ascending order, by the spent output's key image.
     rings: BTreeMap<[u8; 32], Vec<u64>>,
-    /// Never persisted. Sends whose first attempt isn't answered yet.
+    /// Never persisted.
     first_attempts: BTreeSet<[u8; 32]>,
-    /// Never persisted. The tip each send was last resent at.
+    /// Never persisted.
     resent_at: BTreeMap<[u8; 32], u64>,
 }
 
@@ -237,16 +234,14 @@ impl Sends {
         self.first_attempts.remove(txid);
     }
 
-    /// Leaves out a send whose first attempt is still out. Its reservation may not be
-    /// durable, and handing it to another node would make a refusal of that attempt
-    /// prove nothing.
+    /// A send still in its first attempt may not be durable yet, and a resend would make a
+    /// refusal of that attempt prove nothing.
     pub(crate) fn to_follow_up(&self) -> impl Iterator<Item = &InFlight> {
         self.in_flight.values().filter(|send| !self.first_attempts.contains(&send.txid))
     }
 
-    /// Whether the send is still to be resent at `tip`. A restricted node hides a
-    /// transaction for minutes while Dandelion++ relays it, so asking again in every pass
-    /// would resend it every time.
+    /// Once per tip, because a restricted node hides a transaction for minutes while
+    /// Dandelion++ relays it.
     pub(crate) fn claim_resend(&mut self, txid: [u8; 32], tip: u64) -> bool {
         self.resent_at.insert(txid, tip) != Some(tip)
     }
@@ -277,8 +272,7 @@ impl Sends {
     }
 }
 
-/// Every block from `restore_height` up to `next_height` was scanned, with no gap, and
-/// `outputs` holds what they paid and spent.
+/// Every block from `restore_height` up to `next_height` was scanned, with no gap.
 ///
 /// The `by_*` tables derive from `outputs`, and [`ScanState::reindex`] rebuilds them,
 /// so a restore trusts only the vector.
@@ -286,12 +280,11 @@ pub(crate) struct ScanState {
     public_spend: [u8; 32],
     restore_height: u64,
     next_height: u64,
-    /// The last tip a node claimed, which can be behind or made up.
     node_tip_height: u64,
     lookahead_major: u32,
     lookahead_minor: u32,
     outputs: Vec<OwnedOutput>,
-    /// Only the output that counts, where several share one key and so one key image.
+    /// Only the output that counts, where several share one key.
     by_key_image: HashMap<[u8; 32], usize>,
     /// Only outputs that count.
     by_subaddress: BTreeMap<Subaddress, Vec<usize>>,
@@ -304,8 +297,7 @@ pub(crate) struct ScanState {
     settled_through: u64,
     /// Never persisted. A pass compares it to tell that its batch predates a reset.
     generation: u64,
-    /// Never persisted. The ring node's URL, by the key image of an output that node
-    /// didn't find at the position another one gave.
+    /// Never persisted. The ring node that didn't find an output, by the output's key image.
     doubted: BTreeMap<[u8; 32], String>,
 }
 
@@ -363,8 +355,7 @@ impl ScanState {
         }
     }
 
-    /// The highest block known to exist. Locks, budgets, and ages are judged at it, so a
-    /// node behind the scan takes nothing back.
+    /// Never below the last block scanned, so a node that is behind locks no output again.
     pub(crate) fn tip_height(&self) -> u64 {
         self.recent_blocks
             .back()
@@ -506,7 +497,6 @@ impl ScanState {
         self.recent_blocks.front().is_some_and(|oldest| oldest.height < height)
     }
 
-    /// The wallet's transactions in blocks from `height` up.
     pub(crate) fn txids_from(&self, height: u64) -> BTreeSet<[u8; 32]> {
         let received = self
             .outputs
@@ -585,8 +575,7 @@ impl ScanState {
         Some(index)
     }
 
-    /// Frees the outputs of a transaction a reorganization removed, once no mempool can
-    /// still hold it and the scan hasn't seen it mined again.
+    /// An orphaned transaction can still be mined again while a mempool holds it.
     pub(crate) fn release_orphaned_spends(&mut self) {
         let Some(scanned) = self.recent_blocks.back().map(|last| last.height) else { return };
         let mut has_released = false;
@@ -603,8 +592,7 @@ impl ScanState {
         }
     }
 
-    /// Marks every output reported to the id its address has now. Returns the ones that
-    /// weren't, each with what it added beyond a smaller output under its key.
+    /// Each position comes with what its output added beyond a smaller one under its key.
     pub(crate) fn take_unreported(&mut self, watched: &Watched) -> Vec<(usize, u64)> {
         let mut unreported = BTreeSet::new();
         for (position, output) in self.outputs.iter_mut().enumerate() {
@@ -636,8 +624,6 @@ impl ScanState {
         self.doubted.insert(key_image, ring_endpoint.to_owned());
     }
 
-    /// The outputs whose position on the blockchain is in doubt, each with the ring node
-    /// that didn't find it there.
     pub(crate) fn doubted(&self) -> Vec<(DoubtedOutput, String)> {
         self.doubted
             .iter()
@@ -653,8 +639,7 @@ impl ScanState {
         self.doubted.remove(&doubted.key_image);
     }
 
-    /// Takes the positions in `reread`, the outputs of the doubted one's whole block, if
-    /// that one moved. A node names only the first position in a block.
+    /// A node gives only a block's first position, so if one output moved, the whole block did.
     pub(crate) fn correct_indexes(
         &mut self,
         doubted: &DoubtedOutput,
@@ -1012,8 +997,7 @@ mod tests {
         let second = twin(&first, larger);
         state.record_output(first);
         state.record_output(second);
-        // wallet2's `process_new_transaction` replaces an unspent output with a larger one
-        // under the same key, since only one of them can ever be spent.
+        // wallet2's `process_new_transaction` replaces an unspent output with a larger one.
         assert_eq!(
             state.account_balance(0, 1_000, 0).total(),
             Amount::from(larger),

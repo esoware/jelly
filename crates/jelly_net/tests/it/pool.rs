@@ -995,8 +995,7 @@ async fn bug_a_broadcast_answered_with_503_is_not_repeated_elsewhere() {
         })
         .await;
 
-    // Envoy also answers 503 when the node behind it took the request and then dropped the
-    // connection, its UC response flag.
+    // Envoy's UC flag: a 503 after the node behind it took the request and dropped the connection.
     assert_eq!(
         (first.requests().len(), second.requests().len()),
         (1, 0),

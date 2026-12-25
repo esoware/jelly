@@ -25,8 +25,7 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
     /// The contents of the chain's `endpoints.json`.
     fn default_endpoints(&self) -> &'static str;
 
-    /// Whether `scheme` opens this chain's payment URIs. Override where wallets write more than
-    /// one.
+    /// Override where wallets write more than one scheme.
     fn reads_scheme(&self, scheme: &str) -> bool {
         scheme.eq_ignore_ascii_case(self.spec().uri_scheme)
     }
@@ -45,8 +44,7 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
         self.validate_address(value).map(Address::into_value)
     }
 
-    /// The address a contact keeps. Override to refuse a request whose payment needs more than
-    /// that.
+    /// Override to refuse a request whose payment needs more than an address.
     fn contact_address(&self, value: &str) -> Result<Address, AddressError> {
         self.validate_address(value)
     }

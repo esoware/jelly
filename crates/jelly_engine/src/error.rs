@@ -6,8 +6,7 @@ use jelly_vault::VaultError;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::{JoinError, spawn_blocking};
 
-/// Deriving a key from a password can allocate 256 MiB, and the blocking pool alone would let
-/// hundreds run at once.
+/// Each one can allocate 256 MiB, and the blocking pool alone would run hundreds at once.
 static DERIVATIONS: Semaphore = Semaphore::const_new(8);
 
 /// Startup never panics, so every failure it can hit is a variant here.

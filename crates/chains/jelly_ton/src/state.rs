@@ -100,7 +100,6 @@ impl States {
         self.read.lock().get(&address_id).copied().unwrap_or(false)
     }
 
-    /// Whether the jetton's wallet is still to be asked for since the start.
     pub(crate) fn ask_once(&self, address_id: i64, token: Token) -> bool {
         self.asked.lock().insert((address_id, token))
     }
@@ -254,8 +253,7 @@ impl States {
             self.persist_sent(address_id, &payment, &signed).await
         };
         if let Err(error) = reserved.await {
-            // It never left, so it can't hold its address, and a write that landed after all
-            // must not send it at the next start.
+            // The failed write may have landed, and must not send the payment at the next start.
             if !self.has_left(tx) {
                 let _ = self.persist(address_id, None).await;
                 self.release_unsent(&payment);
@@ -266,7 +264,6 @@ impl States {
         Ok(presented.boc)
     }
 
-    /// Whether a node may have taken `tx` in an earlier attempt.
     pub(crate) fn has_left(&self, tx: &SignedTx) -> bool {
         let hash = tx.txid.value();
         self.landed.lock().contains(hash)

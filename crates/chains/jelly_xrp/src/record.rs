@@ -91,8 +91,7 @@ pub(crate) fn of_transaction(
     if delta_drops == 0 && !is_sent_by_owner && !is_fee_paid_by_owner {
         return Ok(None);
     }
-    // rippled refuses a payment to oneself that moves only XRP, so one that changes the balance
-    // traded XRP for another currency.
+    // An XRP-only payment to oneself is temREDUNDANT, so a balance change means a swap.
     let direction = if delta_drops > 0 {
         TxDirection::Incoming
     } else if delta_drops == 0 && is_sent_by_owner && destination == Some(owner) {
@@ -241,8 +240,7 @@ mod tests {
         assert_eq!(record.fee, Some(Amount::from(12u64)));
     }
 
-    /// Mainnet `OfferCreate` 2831F2BF5A8441B1CE7167852F9FBFAEBE418CB265943725E175C8514C217F1B. The
-    /// `Delegate` pays the `Fee`: xrpl.org/docs/references/protocol/transactions/common-fields.
+    /// Mainnet row. Fee rule: xrpl.org/docs/references/protocol/transactions/common-fields.
     #[test]
     fn bug_a_transaction_its_delegate_paid_for_moves_no_xrp_of_the_account() {
         let account = "rEkWpCeherNQv9CDkYw6ZicYHuJuAgLRbt";
@@ -282,8 +280,7 @@ mod tests {
         assert_eq!(record.fee, Some(Amount::from(12u64)));
     }
 
-    /// Mainnet `Payment` AF88CF86A4CA480BB74AE0BF3C848EE5135385DBA9BC7C458D36A2614261CF83, a swap
-    /// of XRP for EVR. No payment to oneself moves only XRP, since rippled answers temREDUNDANT.
+    /// Mainnet row.
     #[test]
     fn bug_xrp_spent_on_another_currency_is_recorded_as_having_left_the_account() {
         let account = "rHzDQZ4eCaBubGMJye8W2HBKLvJgNrAYSG";
@@ -307,8 +304,6 @@ mod tests {
         );
     }
 
-    /// Any account may finish an escrow, and `Owner` names the one that funded it:
-    /// xrpl.org/docs/references/protocol/transactions/types/escrowfinish.
     #[test]
     fn bug_a_finished_escrow_is_credited_to_the_account_that_funded_it() {
         let funder = "rJQQbfdD5tKvitt9JAuvA16qWB8NZ8SrUF";

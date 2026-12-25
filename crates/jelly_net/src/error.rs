@@ -32,15 +32,9 @@ pub enum NetError {
     RateLimited { endpoint: EndpointLabel, retry_after: Option<RetryAfter> },
     #[error("{endpoint}: rpc error {code}: {message}")]
     Rpc { endpoint: EndpointLabel, code: i64, message: String },
-    /// The endpoint works, so the walk moves on without a failure for it. An attempt returns this
-    /// only before it submits anything.
+    /// Not the endpoint's failure. An attempt returns this only before it submits anything.
     #[error("{endpoint}: {detail}")]
-    PassedOver {
-        endpoint: EndpointLabel,
-        detail: &'static str,
-        /// The caller can settle for what the endpoint answered.
-        has_answer: bool,
-    },
+    PassedOver { endpoint: EndpointLabel, detail: &'static str, has_answer: bool },
     #[error("{endpoint}: serves {found}, not {expected}")]
     WrongNetwork { endpoint: EndpointLabel, expected: String, found: String },
     #[error("{}: no endpoint is configured", chain.display_name())]
@@ -68,8 +62,7 @@ pub enum NetError {
     },
 }
 
-/// A gateway also answers 503 after it passed the request on, so unlike a 429 it doesn't show that
-/// nothing was read. RFC 9110 lets it name a wait too.
+/// Unlike a 429, a gateway can send a 503 after it passed the request on.
 #[derive(Debug, thiserror::Error)]
 #[error("http 503")]
 struct Unavailable {
@@ -98,12 +91,10 @@ impl NetError {
         Self::PassedOver { endpoint: label.clone(), detail, has_answer: false }
     }
 
-    /// For an attempt that keeps the endpoint's answer in case no other has a better one.
     pub fn set_aside(label: &EndpointLabel, detail: &'static str) -> Self {
         Self::PassedOver { endpoint: label.clone(), detail, has_answer: true }
     }
 
-    /// `status` is an HTTP status other than a success.
     pub(crate) fn refused(
         endpoint: EndpointLabel,
         status: u16,
@@ -149,7 +140,7 @@ impl NetError {
         }
     }
 
-    /// No endpoint can have acted on the request, though one that was passed over has read it.
+    /// An endpoint may have read the request, but none can have acted on it.
     pub const fn is_unsent(&self) -> bool {
         match *self {
             Self::Endpoint { kind, .. } => match kind {

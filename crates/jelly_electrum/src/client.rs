@@ -106,8 +106,7 @@ impl ElectrumClient {
         self.read(async |connection| connection.block_headers(heights).await).await
     }
 
-    /// `ElectrumX` and Blockstream's electrs refuse an address with a long history. That error
-    /// stays with its address, here and in [`Self::unspents`].
+    /// `ElectrumX` and Blockstream's electrs refuse an address with a long history.
     pub async fn histories(
         &self,
         scripts: &[ScriptBuf],
@@ -152,8 +151,7 @@ impl ElectrumClient {
     /// Never retries, since a transport failure leaves the outcome unknown. Look the txid
     /// up before resending.
     ///
-    /// A reconnect that fails is a failed connect however it failed, so the pool can tell that the
-    /// transaction never went out.
+    /// Any failed reconnect counts as `Connect`, so the pool knows the transaction never went out.
     pub async fn broadcast(&self, tx: &Transaction) -> Result<Txid, ElectrumError> {
         let connection = timeout(RECONNECT_TIMEOUT, self.connection())
             .await

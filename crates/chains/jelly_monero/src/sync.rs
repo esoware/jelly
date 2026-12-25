@@ -34,8 +34,7 @@ const MAX_REWINDS: u32 = 5;
 
 const PROGRESS_EVERY_BLOCKS: u64 = 200;
 
-/// A request answered this fast can take twice the blocks and still arrive well inside
-/// the thirty seconds an attempt gets.
+/// Twice the blocks still arrive well inside the thirty seconds an attempt gets.
 const QUICK_FETCH: Duration = Duration::from_secs(7);
 
 pub(crate) struct Pass<'a> {
@@ -50,10 +49,8 @@ pub(crate) struct Pass<'a> {
     pub watched: &'a Watched,
 }
 
-/// What a pass leaves for the next one.
 #[derive(Debug)]
 pub(crate) struct Carried {
-    /// Last announced spendable balance per address id.
     announced: BTreeMap<i64, Amount>,
     request_blocks: u64,
 }
@@ -69,8 +66,7 @@ impl Carried {
         }
     }
 
-    /// A batch too heavy for the time limit fails like any other request, so only one that
-    /// no node read keeps its size.
+    /// A batch too heavy for the time limit fails like any other request.
     fn note_failure(&mut self, error: &MoneroError) {
         if !error.is_unsent() {
             self.request_blocks = (self.request_blocks / 2).max(1);
@@ -302,10 +298,7 @@ fn spawn_fetch(
     });
 }
 
-/// Asks two nodes again where a coin is on the blockchain: the one that didn't find it
-/// where the scan was told, then any other, in case that one contradicts itself.
-///
-/// A coin no node answered for stays in doubt until the next pass.
+/// Asks another node too, in case the ring node contradicts itself.
 async fn recheck_indexes(pass: &Pass<'_>) {
     let doubted = pass.state.lock().doubted();
     for (output, ring_endpoint) in doubted {
@@ -343,8 +336,6 @@ async fn recheck_indexes(pass: &Pass<'_>) {
     }
 }
 
-/// Whether it corrected the output's position, or `None` if the node left out its block.
-///
 /// Asking for the coin's block alone would show the node which coin is about to be spent. The
 /// range never changes, since the blocks two ranges share would narrow it down.
 async fn reread(

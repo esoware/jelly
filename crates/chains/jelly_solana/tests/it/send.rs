@@ -103,8 +103,6 @@ mod native_transfers {
         );
     }
 
-    /// The system program fails a transfer of more lamports than its source holds, and the fee is
-    /// still charged.
     #[tokio::test]
     async fn bug_a_send_max_leaves_what_a_pending_send_will_spend() {
         const PAID: u64 = 3_000_000_000;
@@ -147,8 +145,7 @@ mod native_transfers {
         harness.adapter.build_tx(&payment).await.expect("the first can no longer land");
     }
 
-    /// Agave's `validate_fee_payer` refuses an account the system program does not own. A phishing
-    /// site gets one by having its owner sign a `SystemInstruction::Assign`.
+    /// A phishing site takes such an account by having its owner sign `SystemInstruction::Assign`.
     #[tokio::test]
     async fn bug_a_send_from_an_account_another_program_owns_is_refused_before_it_is_signed() {
         let harness = Harness::priced().await;
@@ -165,7 +162,6 @@ mod native_transfers {
         );
     }
 
-    /// A send confirms within seconds, and the pass that settles it can be eight seconds away.
     #[tokio::test]
     async fn bug_a_send_the_balance_already_shows_is_not_taken_from_it_again() {
         const PAID: u64 = 3_000_000_000;
@@ -786,8 +782,7 @@ mod token_transfers {
         }
     }
 
-    /// `spl-token transfer` refuses a recipient the system program does not own, unless told
-    /// `--allow-non-system-account-recipient`.
+    /// `spl-token transfer` refuses it too, without `--allow-non-system-account-recipient`.
     #[tokio::test]
     async fn bug_a_token_recipient_owned_by_a_program_is_refused_or_warned_about() {
         let harness = Harness::priced().await;

@@ -73,7 +73,6 @@ impl Pricing {
         }
     }
 
-    /// The same fee over another limit.
     #[must_use]
     pub(crate) fn spread(self, priority_fee_lamports: u64, compute_unit_limit: u32) -> Self {
         let micro_lamports_per_unit = price_within(priority_fee_lamports, compute_unit_limit)
@@ -172,7 +171,7 @@ impl ComputeUnits {
 /// one measurement serves the shape.
 ///
 /// Opening a token account is the exception, since the runtime charges 1,500 units for each bump
-/// seed it tries, so that is measured for every recipient.
+/// seed it tries.
 #[derive(Debug, Default)]
 pub(crate) struct UnitCache {
     entries: Mutex<Vec<(Shape, ComputeUnits)>>,

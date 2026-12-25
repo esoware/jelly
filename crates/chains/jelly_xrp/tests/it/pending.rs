@@ -213,8 +213,7 @@ async fn bug_an_expired_send_the_server_still_holds_unvalidated_is_settled() {
     let signed = send(&adapter).await;
     {
         let mut state = node.state.lock();
-        // rippled's `tx` answers from its transaction cache first, with no `searched_all`, and
-        // each lookup keeps the entry cached.
+        // rippled's cached answer has no `searched_all`, and each lookup keeps it cached.
         state.tx = Some(json!({"Account":OWNER,"TransactionType":"Payment",
             "hash":signed.txid.value(),"validated":false,"status":"success"}));
         state.ledger = 90_001_000;
@@ -236,8 +235,7 @@ async fn bug_a_send_the_history_lists_as_validated_stops_blocking_the_account() 
     let adapter = node.adapter().await;
     let signed = send(&adapter).await;
     {
-        // A server that pruned the send's ledgers answers `tx`, and one with the full history
-        // answers `account_tx`.
+        // A pruned server answers `tx` here, and one with the full history `account_tx`.
         let mut state = node.state.lock();
         state.ledger = 90_100_000;
         state.sender.sequence = 8;

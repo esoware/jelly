@@ -174,7 +174,6 @@ pub(crate) fn decode_transfer(topics: &[B256], data: &[u8]) -> Option<Transfer> 
     Some(Transfer { from, to, value })
 }
 
-/// A wrap reads as tokens from `contract` and an unwrap as tokens to it.
 pub(crate) fn decode_weth9(contract: Address, topics: &[B256], data: &[u8]) -> Option<Transfer> {
     let topics = topics.iter().copied();
     if let Ok(wrap) = IWeth9::Deposit::decode_raw_log(topics.clone(), data) {

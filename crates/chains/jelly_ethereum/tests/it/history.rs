@@ -1,7 +1,7 @@
 use jelly_ethereum::{PARAMS, SPEC, build};
 use jelly_evm::test_util::{ListedPayment, assert_one_pass_lists};
 
-/// Ethereum's first transaction, of 7 August 2015.
+/// Ethereum's first transaction.
 const PAYMENT: ListedPayment = ListedPayment {
     txid: "0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060",
     block: 46_147,

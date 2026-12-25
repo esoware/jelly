@@ -84,7 +84,7 @@ pub(crate) struct Balances {
 pub(crate) struct BuildReads {
     pub(crate) blockhash: BlockhashInfo,
     pub(crate) lamports: u64,
-    /// What the sends the balances don't show yet leave of them.
+    /// Less what the sends the balances don't show yet will take.
     pub(crate) available: Balances,
     pub(crate) recipient_program: Option<Pubkey>,
     pub(crate) destination: Option<Destination>,
@@ -112,7 +112,6 @@ impl SolanaClient {
         self.batch_size
     }
 
-    /// A batch holds whole owners unless one alone is past the batch size.
     pub(crate) fn owners_per_batch(&self, tokens: &[SolanaToken]) -> usize {
         (self.batch_size / (tokens.len() + 1)).max(1)
     }
@@ -390,10 +389,8 @@ impl SolanaClient {
         Ok(pages)
     }
 
-    /// What one node's rooted ledger says of a send, by the signatures it lists for the payer.
-    ///
-    /// `getSignatureStatuses` can't tell, because Agave answers `null` for a signature past its
-    /// ledger and for one its long-term storage failed to look up. Listing reports that failure.
+    /// Not `getSignatureStatuses`, because Agave answers `null` for a signature past its ledger and
+    /// for one its long-term storage failed to look up. Listing reports that failure.
     pub(crate) async fn listing(
         &self,
         entry: &Tracked,

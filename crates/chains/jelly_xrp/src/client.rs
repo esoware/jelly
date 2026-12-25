@@ -19,10 +19,9 @@ const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
 const REFERENCE_FEE_DROPS: u64 = 10;
 const DELETION_SEQUENCE_GAP: u32 = 256;
-// The servers behind one address can be this far apart while all of them are current.
+// Up-to-date servers behind one address can be this far apart.
 const MAX_LEDGER_LAG: u64 = 2;
-// rippled won't delete an account that owns over 1000 objects. A page holds at most 400 and counts
-// the objects its filter leaves out.
+// AccountDelete's 1000-object limit, in pages of at most 400 that count filtered-out objects.
 const OBJECT_PAGE_LIMITS: [u32; 3] = [400, 400, 200];
 const HISTORY_PAGE_LIMIT: u32 = 200;
 // rippled raises a lower limit to this.
@@ -199,8 +198,7 @@ impl XrpClient {
         Ok(ledger)
     }
 
-    /// Refuses one that lacks a payment the wallet saw land, since the next payment would get the
-    /// same sequence.
+    /// A ledger older than a landed payment would give the next one the same sequence.
     pub(crate) async fn newest_ledger(&self, clock: &dyn Clock) -> Result<Ledger, XrpError> {
         let ledger = self.ledger().await?;
         let seq = u64::from(ledger.seq);
@@ -331,8 +329,7 @@ impl XrpClient {
         Ok(HistoryPage { rows, marker })
     }
 
-    /// The payment's row, or `None` once a server that holds every ledger it could be in has listed
-    /// them without it.
+    /// `None` proves the payment never applied.
     pub(crate) async fn applied_row(
         &self,
         payment: &Payment,

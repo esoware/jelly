@@ -539,7 +539,6 @@ async fn settings_do_not_need_an_open_wallet() {
     assert_eq!(after.auto_lock_minutes, settings.auto_lock_minutes + 1);
 }
 
-/// A platform credential store can wait on a prompt.
 #[derive(Debug, Default)]
 struct PromptingKeyStore {
     store: MemoryKeyStore,

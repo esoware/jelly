@@ -249,8 +249,8 @@ fn pooled_history(has_owner_paid_first: bool) -> (Arc<Node>, String) {
 
 type Rows = BTreeMap<(i64, String), TxRecord>;
 
-/// Leaves in `rows` what the engine's store ends up with after a pass over `ids`. It keeps the row
-/// of a record no pass repeats, and deletes an address's rows with it.
+/// Mirrors the engine's store, which keeps the row of a record no pass repeats and deletes an
+/// address's rows with it.
 async fn sync_into(rows: &mut Rows, adapter: &ZcashAdapter, second: &str, ids: &[i64]) {
     let addresses: Vec<_> =
         [watched(), WatchedAddressBuilder::new(SECOND_ID, CHAIN, second).build()]

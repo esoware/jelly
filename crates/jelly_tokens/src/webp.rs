@@ -1,7 +1,5 @@
-//! Writes the first frame of a WebP file into a file of its own, without any metadata.
-//!
 //! `image-webp` allocates the sizes a file claims before it checks them, and the `image` crate
-//! passes it no limit. So it only ever gets a file from here, whose sizes were checked.
+//! passes it no limit. So it only ever gets a file written here, whose sizes were checked.
 //!
 //! <https://www.rfc-editor.org/rfc/rfc9649#section-2>
 
@@ -10,12 +8,19 @@ use std::iter;
 use image::metadata::Orientation;
 
 use crate::logo::{MAX_DECODED_BYTES, MAX_SOURCE_EDGE};
-use crate::lossless;
 
 const FILE_HEADER_BYTES: usize = 12;
 const FRAME_HEADER_BYTES: usize = 16;
 const HAS_ANIMATION: u8 = 1 << 1;
 const HAS_ALPHA: u8 = 1 << 4;
+
+/// How `image-webp` 0.2.4 starts every lossless image, stored logos included: one group of prefix
+/// codes and no color cache.
+const OWN_START: [u8; 5] = [0xcd, 0x55, 0x20, 0x22, 0x02];
+
+/// `image-webp` 0.2.4 builds a table for every prefix code a lossless stream declares, used or not.
+/// The most is 69,952 bytes for a group of 82 bits, whose green code has 2,048 lengths of 11.
+const MAX_TABLE_BYTES_PER_STREAM_BYTE: u64 = 7_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Size {
@@ -23,13 +28,11 @@ pub(crate) struct Size {
     pub(crate) height: u32,
 }
 
-/// A still image, or the first of an animation.
 #[derive(Debug)]
 pub(crate) struct Frame {
     pub(crate) file: Vec<u8>,
     pub(crate) orientation: Orientation,
     pub(crate) canvas: Size,
-    /// Where on the canvas it goes.
     pub(crate) left: u32,
     pub(crate) top: u32,
 }
@@ -58,7 +61,6 @@ pub(crate) fn first_frame(bytes: &[u8]) -> Option<Frame> {
     is_sound.then_some(Frame { file, orientation, canvas, left, top })
 }
 
-/// Puts the first image among the chunks in a file of its own.
 fn still(body: &[u8]) -> Option<(Vec<u8>, Size)> {
     let mut alpha = None;
     for (name, image) in chunks(body) {
@@ -66,16 +68,13 @@ fn still(body: &[u8]) -> Option<(Vec<u8>, Size)> {
             b"ALPH" => alpha = Some(image),
             b"VP8L" => {
                 let size = lossless_size(image)?;
-                let is_safe = is_drawable(size) && has_small_tables(&image[5..], size);
+                let is_safe = is_drawable(size) && image[5..].starts_with(&OWN_START);
                 return is_safe.then(|| (file(&[(name, image)]), size));
             }
             b"VP8 " => {
                 let size = lossy_size(image)?;
-                let is_safe = is_drawable(size)
-                    && alpha.is_none_or(|alpha: &[u8]| {
-                        let is_compressed = alpha.first().is_some_and(|info| info & 0b11 == 1);
-                        !is_compressed || has_small_tables(&alpha[1..], size)
-                    });
+                let is_safe =
+                    is_drawable(size) && alpha.is_none_or(|alpha| has_small_tables(alpha, size));
                 return is_safe.then(|| match alpha {
                     None => (file(&[(name, image)]), size),
                     Some(alpha) => {
@@ -107,12 +106,12 @@ fn is_drawable(Size { width, height }: Size) -> bool {
     [width, height].iter().all(|edge| (1..=MAX_SOURCE_EDGE).contains(edge))
 }
 
-/// The pixels of a stream count too.
-fn has_small_tables(stream: &[u8], Size { width, height }: Size) -> bool {
+fn has_small_tables(alpha: &[u8], Size { width, height }: Size) -> bool {
+    let is_compressed = alpha.first().is_some_and(|info| info & 0b11 == 1);
     let pixel_bytes = 4 * u64::from(width) * u64::from(height);
-    MAX_DECODED_BYTES
-        .checked_sub(pixel_bytes)
-        .is_some_and(|most_bytes| lossless::has_tables_within(stream, width, height, most_bytes))
+    let stream_bytes = u64::try_from(alpha.len()).expect("a logo is a few megabytes at most");
+    let table_bytes = MAX_TABLE_BYTES_PER_STREAM_BYTE * stream_bytes;
+    !is_compressed || pixel_bytes + table_bytes <= MAX_DECODED_BYTES
 }
 
 const fn alpha_header(Size { width, height }: Size) -> [u8; 10] {

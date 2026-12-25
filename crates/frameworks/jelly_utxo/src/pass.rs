@@ -106,12 +106,10 @@ fn step<'a>(entry: &'a WatchedScript<'_>, item: &HistoryEntry) -> Step<'a> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct AddressPass {
-    /// Its place in the watch.
     pub(crate) index: usize,
     pub(crate) address_id: i64,
     pub(crate) coins: Vec<Utxo>,
     pub(crate) records: Vec<TxRecord>,
-    /// Mined at the last read and in no block now.
     pub(crate) dropped: Vec<Txid>,
     pub(crate) cursor: SyncCursor,
     pub(crate) refused: Vec<RefusedUnspent>,
@@ -121,9 +119,7 @@ pub(crate) struct AddressPass {
 #[derive(Debug, Clone)]
 pub(crate) struct PassOutcome {
     pub(crate) tip_height: u32,
-    /// Leaves out an address the server refused that no pass has read.
     pub(crate) addresses: Vec<AddressPass>,
-    /// Nothing the server listed is left to decode.
     pub(crate) is_caught_up: bool,
     has_refused: bool,
 }
@@ -147,7 +143,7 @@ pub(crate) struct Snapshot {
     pub(crate) histories: Vec<Vec<HistoryEntry>>,
     /// Keyed by watch index. An address changed exactly when it has an entry here.
     unspents: BTreeMap<usize, Vec<Unspent>>,
-    /// Addresses the server won't answer for, whose histories are what their cursors read.
+    /// Their `histories` come from their cursors, not from the server.
     pub(crate) refused: BTreeSet<usize>,
     /// For each address, its transactions and the wallet's other addresses in them.
     shared: Vec<BTreeSet<(Txid, i64)>>,
@@ -416,8 +412,7 @@ pub(crate) fn reconcile(
     }
 }
 
-/// A replacement can leave an address out, so its history never moves for the original it still
-/// has to settle.
+/// A replacement can leave an address out, so nothing new in its history settles the original.
 fn restored(
     params: &UtxoParams,
     index: usize,
@@ -479,8 +474,6 @@ struct Read<'a> {
 
 /// A pending transaction gone from the history but not seen replaced stays remembered.
 /// A server that never had it, or lacks its replacement, lists neither.
-///
-/// One mined lately is remembered too, since a reorganization can make it pending again.
 fn refreshed(
     params: &UtxoParams,
     index: usize,
@@ -565,8 +558,7 @@ fn refreshed(
         .collect();
 
     let cursor = if read_history.len() == history.len() {
-        // Without the digest the next pass asks for the coins again, in case that server states
-        // the refused ones right.
+        // Without a digest the next pass asks again for the coins this server misstated.
         let digest = if refused.is_empty() { HistoryDigest::of(history) } else { None };
         SyncCursor::new(digest, &coins, history, remembered)
     } else {
@@ -602,8 +594,8 @@ struct Rival {
 }
 
 impl Rival {
-    /// BIP-125 lets only a transaction that pays more replace another, so in a mempool the one
-    /// that pays less is on a server that never took the other.
+    /// BIP-125 lets only a transaction that pays more replace another, so a server that lists the
+    /// cheaper one never took the other.
     fn beats(&self, tx: &CursorPending) -> bool {
         self.spends.iter().any(|outpoint| tx.spends.contains(outpoint))
             && (self.is_mined || self.fee.zip(tx.fee).is_some_and(|(paid, evicted)| paid > evicted))

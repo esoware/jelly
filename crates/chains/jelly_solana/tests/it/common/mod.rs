@@ -297,8 +297,6 @@ impl FakeNode {
         self.always(Method::GetTransaction, Answer::ok(&Value::Null))
     }
 
-    /// Refuses every page of an address's signatures but its first, as endpoints over their rate
-    /// limits do.
     pub(crate) fn limit_to_one_page(&self, address: &str) -> &Self {
         self.ledgers.lock().entry(address.to_owned()).or_default().is_limited_to_one_page = true;
         self
@@ -778,7 +776,6 @@ pub(crate) async fn signed(harness: &Harness, request: &TxRequest) -> VersionedT
     wire(&signed)
 }
 
-/// A send the node took, still in flight.
 pub(crate) async fn sent(harness: &Harness, request: &TxRequest) -> SignedTx {
     let unsigned = harness.adapter.build_tx(request).await.expect("the request builds");
     let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).expect("the owner signs");

@@ -149,8 +149,6 @@ async fn the_lock_state_channel_reports_every_transition() {
     assert_eq!(states.borrow_and_update().clone(), IDLE);
 }
 
-/// `std::time::Instant` stands still while macOS (`CLOCK_UPTIME_RAW`) or Linux
-/// (`CLOCK_MONOTONIC`) is suspended, so only the wall clock sees the night.
 #[tokio::test]
 async fn bug_a_night_of_suspend_counts_toward_the_auto_lock() {
     let harness = harness().await;

@@ -242,7 +242,6 @@ async fn a_stored_endpoint_on_a_transport_its_chain_never_uses_is_deleted_at_sta
     }
 }
 
-/// Shutdown stores health only for a listed endpoint.
 async fn add_my_node(services: &Services) {
     let engine = services.engine().expect("the engine runs");
     engine

@@ -175,7 +175,6 @@ async fn send_before_a_long_walk(node: &Arc<Node>) -> (TonAdapter, SignedTx) {
     (adapter, signed)
 }
 
-/// Puts the send at the head of its wallet's history, and returns its row.
 fn land(node: &Node, signed: &SignedTx) -> Value {
     let mut state = node.state.lock();
     let owner = state.sender.clone();

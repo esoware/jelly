@@ -265,8 +265,7 @@ async fn bug_a_send_whose_block_was_reorganized_away_still_holds_its_coins() {
     harness.node.set_tip(landed);
     harness.sync().await;
 
-    // monerod's `pop_block_from_blockchain` returns the block's transactions to its pool, where
-    // wallet2 counts their inputs as spent.
+    // monerod's `pop_block_from_blockchain` returns the block's transactions to its pool.
     harness.node.serve(base_chain(harness.height).run(landed, 3, 9).finish());
     harness.node.set_tip(landed + 2);
     harness.sync().await;

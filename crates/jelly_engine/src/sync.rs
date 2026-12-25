@@ -83,8 +83,6 @@ impl ChainLoop {
         }
     }
 
-    /// Whether there was an address to sync.
-    ///
     /// Canceling the supervision token drops the pass at an await. Committed batches stay
     /// atomic, and uncommitted work resumes from the last cursor.
     async fn pass(

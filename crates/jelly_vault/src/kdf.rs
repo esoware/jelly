@@ -23,8 +23,7 @@ impl VaultPassword {
         Self(value)
     }
 
-    /// The form vaults are sealed under, since two keyboards can type one password as different
-    /// bytes.
+    /// Vaults are sealed under NFC, since keyboards can type one password as different bytes.
     pub(crate) fn composed(&self) -> Self {
         Self(SecretString::from(collect_secret(self.0.expose_secret().nfc()).as_str()))
     }

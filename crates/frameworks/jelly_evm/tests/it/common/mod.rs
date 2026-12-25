@@ -139,10 +139,8 @@ pub(crate) fn fixture(file: &str, key: &str) -> String {
     body.get(key).unwrap_or_else(|| panic!("{file} has no {key}")).to_string()
 }
 
-/// Stands for the transaction the fake node is asked about.
 const ASKED_TXID: &str = "asked txid";
 
-/// The recorded receipt, for whichever transaction the fake node is asked about.
 pub(crate) fn receipt(key: &str) -> String {
     let mut body: serde_json::Value =
         serde_json::from_str(&fixture("get_receipt.json", key)).expect("a json receipt");
@@ -342,7 +340,6 @@ fn raw(json: &str) -> Box<RawValue> {
     RawValue::from_string(json.to_owned()).expect("a scripted answer is json")
 }
 
-/// Takes `delay` over every read that asks for `method`.
 #[derive(Debug)]
 pub(crate) struct SlowCalls {
     inner: Arc<FakeNode>,

@@ -84,8 +84,7 @@ impl PinnedTls {
         Ok(Self { builder, ca: ca_verifier()?, pins, clock, chain })
     }
 
-    /// Records a new key only once the handshake is done, because the certificate comes before the
-    /// signature that proves the server holds its key.
+    /// Records a key only after the handshake, whose signature proves that the server holds it.
     pub(crate) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         label: &EndpointLabel,
@@ -157,7 +156,6 @@ struct Presented {
     is_ca_valid: bool,
 }
 
-/// Serves one handshake.
 #[derive(Debug)]
 struct TofuVerifier {
     ca: Arc<WebPkiServerVerifier>,
@@ -184,7 +182,7 @@ impl TofuVerifier {
         }
     }
 
-    /// Judges the key again, since another handshake may have recorded one in the meantime.
+    /// Judges again, since another handshake may have recorded a key in the meantime.
     fn record(&self) -> Result<(), rustls::Error> {
         let Some(presented) = self.presented.lock().take() else { return Ok(()) };
         if self.is_new(&presented)? {

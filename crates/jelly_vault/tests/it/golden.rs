@@ -20,10 +20,7 @@ use crate::common::{TempVault, blob, ids_of_kind};
 const WALLET_ID: &str = "jelly-golden-wallet";
 const PASSWORD: &str = "correct horse battery staple";
 
-/// Sealed `v3-decomposed.vault` before passwords were normalized.
-///
-/// The fixture stands for every vault whose password is not in composed form, and once
-/// passwords are normalized it cannot be recorded again.
+/// Sealed `v3-decomposed.vault` before passwords were normalized, so it can't be recorded again.
 const DECOMPOSED_PASSWORD: &str = "cafe\u{301}";
 
 /// Ids are random at write time, so entries are looked up by kind.

@@ -397,7 +397,6 @@ fn own_sheets(signer: u128, peer: u128) -> Answer {
     Answer::ok(&aggregate(&[sheet(signer), sheet(peer)].concat()))
 }
 
-/// Answers a pass's tip read and then the height its balance read ends on.
 fn heights(harness: &Harness, tip: u64, at_balances: u64) {
     for height in [tip, at_balances] {
         harness.node.on(Method::BlockNumber, Answer::ok(&quantity(u128::from(height))));
@@ -408,7 +407,6 @@ async fn paid_to_own_address() -> (Harness, String) {
     paid_to_own_address_after_balances_at(TIP).await
 }
 
-/// The first pass's balances come from a node whose head is `height`.
 async fn paid_to_own_address_after_balances_at(height: u64) -> (Harness, String) {
     let harness = Harness::sent().await;
     let txid = harness.stored_txids().await.remove(0);
@@ -1000,7 +998,6 @@ async fn a_backfill_walks_down_over_successive_passes() {
     assert_eq!(lowest_from_block(), None, "nothing is left to walk");
 }
 
-/// `mainnet.optimism.io` refuses a window wider than 10,000 blocks.
 #[tokio::test]
 async fn bug_a_pass_far_behind_the_tip_never_asks_for_more_blocks_than_the_network_serves() {
     let harness = Harness::new(Setup::on(OPTIMISM));
@@ -1044,8 +1041,6 @@ async fn bug_a_balance_from_a_node_behind_the_last_one_is_no_payment() {
     assert_eq!(records.len(), 1, "two coins came in once and none went out: {records:?}");
 }
 
-/// A block can land between a balance read and the height read after it, so the next pass finds
-/// that block's payment at the same height.
 #[tokio::test]
 async fn bug_two_changes_judged_at_one_height_are_both_recorded() {
     let harness = Harness::new(Setup::default().one_window());
@@ -1135,7 +1130,6 @@ async fn bug_a_pass_whose_deadline_falls_in_a_slow_log_window_still_reports_its_
     );
 }
 
-/// The next log query leaves the payment out.
 async fn paid_in_the_newest_block() -> (Harness, TxRecord) {
     let harness = Harness::new(Setup::default().one_window());
     harness.watch_owner().await.expect("the owner is watched");
@@ -1149,7 +1143,6 @@ async fn paid_in_the_newest_block() -> (Harness, TxRecord) {
     (harness, paid)
 }
 
-/// A reorg drops a transaction for good when the new chain holds one that conflicts with it.
 #[tokio::test]
 async fn bug_a_token_payment_a_reorg_removed_is_no_longer_reported_as_mined() {
     let (harness, paid) = paid_in_the_newest_block().await;

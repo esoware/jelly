@@ -17,7 +17,6 @@ use crate::params::{CHAIN, check_chain};
 
 const TARGET: &str = "jelly::monero::node";
 
-/// An endpoint by its canonical URL.
 #[derive(Debug, Clone, Copy)]
 pub enum BlockSource<'a> {
     Only(&'a str),
@@ -36,8 +35,7 @@ pub trait MoneroNode: Send + Sync + fmt::Debug {
     /// names.
     async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError>;
 
-    /// A second opinion on where a block's outputs are on the blockchain. Nothing in a
-    /// block proves the position a node gives.
+    /// For a second opinion, since nothing in a block proves the output positions a node gives.
     async fn blocks_from(
         &self,
         source: BlockSource<'_>,
@@ -90,8 +88,7 @@ impl PooledNode {
 
 #[async_trait]
 impl MoneroNode for PooledNode {
-    /// A node still catching up answers only when no other does, as when the user runs
-    /// just one.
+    /// Falls back to a node still catching up, since a user may run just one.
     async fn tip_height(&self) -> Result<u64, MoneroError> {
         let best = BestAnswer::default();
         let answered = self
@@ -198,8 +195,7 @@ impl MoneroNode for PooledNode {
 #[derive(Debug)]
 pub(crate) struct Delivery {
     pub reply: BroadcastReply,
-    /// The ring node may hold the transaction too, so a refusal from another node says
-    /// nothing about it.
+    /// The ring node may hold the transaction, so another node's refusal proves nothing.
     pub can_be_held_elsewhere: bool,
 }
 

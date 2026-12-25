@@ -34,7 +34,6 @@ pub(super) struct Indexing {
     delta_at: Option<Deadline>,
     reread: Backoff,
     has_read_all: bool,
-    /// When the last read failed, until one succeeds.
     failed_millis: Option<u64>,
     /// What earlier reads emitted, which a read skips when it finds the same record again.
     ///
@@ -80,7 +79,6 @@ impl Indexing {
 #[derive(Debug, Default)]
 pub(super) struct Indexed {
     pub(super) explanations: BTreeMap<i64, Explained>,
-    /// The [`ScanCursor::judged_txids`] of each address whose balance change a new row explains.
     pub(super) new_txids: BTreeMap<i64, BTreeSet<B256>>,
     pub(super) is_unserved: bool,
 }
@@ -281,7 +279,6 @@ const RECEIPT_BATCH: usize = 20;
 #[derive(Debug)]
 struct Priced {
     records: Vec<TxRecord>,
-    /// The block of the first transaction the pass had no time to look up the fee of.
     unpriced_from: Option<u64>,
 }
 

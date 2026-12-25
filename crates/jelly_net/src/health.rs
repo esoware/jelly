@@ -46,8 +46,7 @@ const fn last_seen_unix_secs(health: &EndpointHealth) -> Option<i64> {
     }
 }
 
-/// Drifts toward the baseline while nothing is heard from the endpoint. The record keeps the score
-/// as of its last outcome, so the age is counted once.
+/// The record keeps the score as of its last outcome, so the age is counted once.
 fn decayed_score(health: &EndpointHealth, now_unix_secs: i64) -> u16 {
     let age_secs =
         last_seen_unix_secs(health).map_or(0, |seen| now_unix_secs.saturating_sub(seen).max(0));
@@ -162,7 +161,6 @@ impl HealthTracker {
         );
     }
 
-    /// Leaves out a record that was only restored, since the store already holds it.
     pub fn touched(&self) -> Vec<EndpointHealthRecord> {
         let records = self.records.lock();
         ChainId::ALL

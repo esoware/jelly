@@ -33,9 +33,7 @@ struct ResolvedBump {
     fee_context: FeeContext,
     tip_height: u32,
     floor: FeeRate,
-    /// How many later transactions the original takes with it.
     evicted: usize,
-    /// Others that spend a coin of the original's, as an earlier replacement does.
     rivals: BTreeSet<Txid>,
 }
 
@@ -100,7 +98,7 @@ impl UtxoAdapter {
                 evicted.len() - 1 + self.claims.built_on(evicted)
             }
             Bumping::Child(ref child) => {
-                // No pass has listed what a send just made pays back.
+                // No pass has listed the change of a send just made.
                 let change = child.change();
                 if !self.state.read().is_listed(&change.outpoint().txid)
                     && unsettled.spenders(change.outpoint()).next().is_none()

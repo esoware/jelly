@@ -188,8 +188,7 @@ pub(super) async fn log_history(
     size
 }
 
-/// Also how far up the window the nodes had blocks. `None` once the pass is out of time, because
-/// a window read in part covers nothing.
+/// `None` once the pass is out of time, because a window read in part covers nothing.
 async fn read_window(
     inputs: &PassInputs<'_>,
     owners: &[Watched],

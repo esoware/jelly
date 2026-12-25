@@ -193,8 +193,7 @@ pub(crate) fn estimate_fee(rate: FeeRate, input_count: usize) -> Amount {
     Amount::from_base_units(rate.calculate_fee_from_weight(estimate_weight(input_count)))
 }
 
-/// wallet2's rule for an output that costs more to spend than it holds, such as the empty
-/// change of a sweep.
+/// wallet2's rule. A sweep leaves empty change, which costs more to spend than it holds.
 pub(crate) fn is_worth_spending(amount_piconero: u64, rate: FeeRate) -> bool {
     let input_weight = estimate_weight(2) - estimate_weight(1);
     u128::from(amount_piconero) > u128::from(rate.per_weight()) * u128::from(input_weight)

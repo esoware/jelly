@@ -282,8 +282,7 @@ fn canonical_parts(
     Ok(CanonicalParts { url, scheme, host, named_port, port, is_plaintext })
 }
 
-/// The URL standard percent-encodes the host of a scheme like `ssl` or `socks5h`, but DNS and TLS
-/// take only the ASCII form of RFC 5890.
+/// The URL standard percent-encodes `ssl` and `socks5h` hosts. DNS and TLS take RFC 5890 ASCII.
 pub(crate) fn dns_host(host: &str) -> Result<Cow<'_, str>, ParseError> {
     if host.contains('%') {
         Ok(Cow::Owned(Host::parse(host)?.to_string()))
@@ -439,8 +438,6 @@ mod tests {
 
     #[test]
     fn bug_an_internationalized_electrum_host_becomes_the_name_dns_knows() {
-        // The URL standard leaves the host of a scheme like `ssl` opaque, but DNS takes only the
-        // ASCII form of RFC 5890.
         let canonical = electrum("ssl://b\u{fc}cher.example:50002").expect("a host and a port");
         assert_eq!(
             canonical, "ssl://xn--bcher-kva.example:50002",

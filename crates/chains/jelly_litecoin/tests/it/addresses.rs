@@ -130,8 +130,7 @@ fn every_litecoin_form_this_build_spends_passes_the_gate_untouched() {
     }
 }
 
-/// LIP-0002's anyone-can-spend `ExtAddr`, this one from block 3235608. Litecoin Core's
-/// `MWEB_HOG_ADDR_WITNESS_VERSION` is 8.
+/// LIP-0002's anyone-can-spend `ExtAddr`, this one from block 3235608.
 #[test]
 fn bug_an_mweb_extension_address_is_refused_as_a_recipient() {
     let extension = "ltc1g7gus7ahr39y36jvc6309uqv68zqtwm94tfd4nx0kgm5p23k296msh38ugn";

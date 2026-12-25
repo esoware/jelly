@@ -621,8 +621,6 @@ async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
     );
 }
 
-/// `ChainAdapter::broadcast` answers an ambiguous failure with `Unresolved`, so any other
-/// error says the transaction can never land.
 #[tokio::test]
 async fn bug_a_payment_that_reached_no_node_releases_its_reservation() {
     let (harness, from) = ready().await;
@@ -644,8 +642,6 @@ async fn bug_a_payment_that_reached_no_node_releases_its_reservation() {
     );
 }
 
-/// A node can take a payment and never answer. `TxRecord::timestamp` is the block's time once it's
-/// mined.
 #[tokio::test]
 async fn bug_a_late_sent_record_keeps_the_fee_and_time_the_chain_reported() {
     const ETHEREUM: ChainId = ChainId::Ethereum;
@@ -691,7 +687,6 @@ async fn bug_a_late_sent_record_keeps_the_fee_and_time_the_chain_reported() {
     );
 }
 
-/// One pool walk can take 45 seconds, and one quote can take several.
 #[tokio::test]
 async fn bug_locking_does_not_wait_for_a_fee_quote_in_flight() {
     let (harness, from) = ready().await;

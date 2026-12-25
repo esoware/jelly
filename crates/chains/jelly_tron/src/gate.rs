@@ -39,8 +39,7 @@ pub(crate) struct Gate {
     pub(crate) lookups: HashMap<Stream, Lookups>,
 }
 
-/// What was looked up for the rows of a page, kept until the walk past the page is saved, so a
-/// pass that runs out of time on one page leaves less of it to the next.
+/// Kept across passes, so a page whose lookups outlast one pass is finished by the next ones.
 #[derive(Debug, Default)]
 pub(crate) struct Lookups {
     /// Only of settled transactions.

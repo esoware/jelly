@@ -36,7 +36,6 @@ pub fn draw(bytes: &[u8]) -> Result<TokenLogo, LogoError> {
     Ok(TokenLogo { webp, color: format!("#{red:02x}{green:02x}{blue:02x}") })
 }
 
-/// Reads the first frame of an animation, turned the way its camera held it.
 fn decode(bytes: &[u8]) -> Option<DynamicImage> {
     let format = image::guess_format(bytes).ok()?;
     if format != ImageFormat::WebP {
@@ -88,8 +87,7 @@ fn square(image: DynamicImage) -> RgbaImage {
     RgbaImage::from_fn(EDGE, EDGE, |x, y| unweighted(*shrunk.get_pixel(x, y)))
 }
 
-/// Each color times its alpha, which is what `resize` takes. Otherwise the unseen color of a clear
-/// pixel would tint its neighbors.
+/// `resize` ignores alpha, so the unseen color of a clear pixel would tint its neighbors.
 struct Weighted<'a>(&'a RgbaImage);
 
 impl GenericImageView for Weighted<'_> {
@@ -286,15 +284,9 @@ mod tests {
 
     #[test]
     fn a_frame_cut_out_of_a_webp_file_looks_as_it_did_in_it() {
-        // Written by libwebp.
-        for file in [
-            &include_bytes!("../tests/fixtures/webp_code_groups.webp")[..],
-            include_bytes!("../tests/fixtures/webp_color_cache.webp"),
-            include_bytes!("../tests/fixtures/webp_animation.webp"),
-        ] {
-            let whole = image::load_from_memory(file).unwrap().into_rgba8();
-            assert_eq!(decode(file).unwrap().into_rgba8(), whole);
-        }
+        let file = include_bytes!("../tests/fixtures/webp_animation.webp");
+        let whole = image::load_from_memory(file).unwrap().into_rgba8();
+        assert_eq!(decode(file).unwrap().into_rgba8(), whole);
     }
 
     #[test]
@@ -309,6 +301,8 @@ mod tests {
         assert_eq!(draw(&vec![0; MAX_IMAGE_BYTES + 1]), Err(LogoError::TooLarge));
         let vast = png(4_097, 1, |_, _| [1, 2, 3, 255]);
         assert_eq!(draw(&vast), Err(LogoError::Unreadable), "a small file can hold a vast image");
+        let from_libwebp = include_bytes!("../tests/fixtures/webp_lossless.webp");
+        assert_eq!(draw(from_libwebp), Err(LogoError::Unreadable), "only our own may be lossless");
     }
 
     #[cfg(any(windows, target_os = "linux"))]
@@ -331,27 +325,31 @@ mod tests {
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn bug_prefix_codes_that_no_pixel_uses_take_little_memory() {
+        const HAS_ALPHA: u8 = 0b1_0000;
         // RFC 9649, 3.7.2.2.2: the largest group in use sets how many a file holds. libwebp keeps
         // only those in use, here the last one.
         const GROUPS: usize = 65_536;
         const CODES_PER_GROUP: usize = 5;
-        const SIZE_ALPHA_AND_VERSION: &str = "00000000000000 00000000000000 0 000";
         const NO_TRANSFORM_NO_CACHE_BUT_GROUPS: &str = "0 0 1 000";
         const LAST_GROUP: &str = "0 10111111111 10111111111 1000 1000 1000";
         // Lengths of 1 to 9 and twice 10, which fill a table of 1,024 entries.
         const PREFIX_CODE: &str = "0 0101 000000000110110110110110000110001001001001 1 100 1001 \
                                    000 001 010 011 100 101 1100 1101 1110 1111 1111";
-        let start = [SIZE_ALPHA_AND_VERSION, NO_TRANSFORM_NO_CACHE_BUT_GROUPS, LAST_GROUP].concat();
+        let start = [NO_TRANSFORM_NO_CACHE_BUT_GROUPS, LAST_GROUP].concat();
         let digits = |text: &str| text.replace(' ', "").into_bytes();
         let bits = [digits(&start), digits(PREFIX_CODE).repeat(GROUPS * CODES_PER_GROUP)].concat();
-        let mut lossless = vec![0x2f];
-        lossless.extend(
-            bits.chunks(8).map(|eight| {
-                eight.iter().rev().fold(0, |byte, digit| (byte << 1) | (digit - b'0'))
-            }),
-        );
-        lossless.extend([0; 16]);
-        assert_takes_little_memory(&webp(&[chunk(*b"VP8L", &lossless)]));
+        let mut stream: Vec<u8> = bits
+            .chunks(8)
+            .map(|eight| eight.iter().rev().fold(0, |byte, digit| (byte << 1) | (digit - b'0')))
+            .collect();
+        stream.extend([0; 16]);
+
+        let one_pixel = [0x2f, 0, 0, 0, 0];
+        let image = chunk(*b"VP8L", &[&one_pixel, &stream[..]].concat());
+        assert_takes_little_memory(&webp(&[image]));
+
+        let alpha = chunk(*b"ALPH", &[&[1], &stream[..]].concat());
+        assert_takes_little_memory(&webp(&[one_pixel_canvas(HAS_ALPHA), alpha, lossy_frame(1)]));
     }
 
     #[test]

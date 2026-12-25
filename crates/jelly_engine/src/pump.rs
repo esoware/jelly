@@ -59,8 +59,7 @@ impl Carry {
         self
     }
 
-    /// Writes each chain's rows on their own first, so one that the database refuses costs no
-    /// other chain its rows.
+    /// Writes each chain's rows on their own first, so a refused row costs no other chain its own.
     ///
     /// Forgets the reconstructible scans of the lost rows' addresses so the next pass
     /// rescans them. Other streams keep their last committed checkpoint for the next pass
@@ -336,15 +335,12 @@ enum Fix {
     Retraction(TxRetraction),
 }
 
-/// The store's answers, each kind in arrival order.
+/// `rebroadcast` pairs `writes` and `retractions` with the events by arrival order.
 #[derive(Debug, Default)]
 struct Written {
-    /// A pass still reports an address deleted while it runs. The database refuses its rows, so
-    /// they are left out.
+    /// A pass still reports an address deleted while it runs, and the database refuses its rows.
     deleted: BTreeSet<i64>,
-    /// One per transaction record of an address that isn't deleted.
     writes: Vec<TxWrite>,
-    /// One per retraction.
     retractions: Vec<bool>,
 }
 

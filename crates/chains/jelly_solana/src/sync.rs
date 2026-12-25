@@ -152,8 +152,7 @@ async fn follow_up(
     Ok(())
 }
 
-/// `None` while no node can show whether the send landed. It stays followed, since a user told
-/// that a landed payment failed pays again.
+/// `None` keeps the send followed, since a user told that a landed payment failed pays again.
 async fn judge_expired(inputs: &PassInputs<'_>, entry: &Tracked) -> Option<Verdict> {
     match inputs.client.listing(entry, Source::Any).await {
         Ok(listing) => {
@@ -293,7 +292,6 @@ fn targets<'a>(
 }
 
 /// Answers whether every account was read through, by this pass or by the last one that got to it.
-/// Whatever cuts the pass short, the rows it recorded keep their progress.
 async fn walk(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -319,7 +317,6 @@ async fn walk(
     let is_archived = |signature: &str| walks.iter().any(|walk| walk.is_archived(signature));
     let Emitted { dealt_with, unserved, moved, failure } =
         emit_records(inputs, watched, &found, is_archived, tip, deadline, events).await;
-    // With nothing recorded, the next pass starts where this one did.
     if dealt_with.is_empty()
         && let Some(error) = failure
     {
@@ -381,8 +378,7 @@ async fn walk(
     failure.map_or(Ok(is_read_through), Err)
 }
 
-/// Takes at most half of what the pass has left, so the rows it finds still get recorded. The next
-/// pass goes on from the accounts this one left out.
+/// Takes at most half of what the pass has left, so the rows it finds still get recorded.
 async fn list(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -469,8 +465,7 @@ fn pause_archive(inputs: &PassInputs<'_>, error: &SolanaError) {
     inputs.states.pause_archive(inputs.clock);
 }
 
-/// Round-robin, so a pass that runs out of time still moves every walk. The newest of each round
-/// goes first.
+/// Round-robin, so a pass that runs out of time still moves every walk.
 fn interleave(walks: &[Walk]) -> Vec<SignatureRow> {
     let deepest = walks.iter().map(|walk| walk.rows().len()).max().unwrap_or(0);
     let mut seen: HashSet<&str> = HashSet::new();
@@ -492,27 +487,21 @@ struct Emitted<'a> {
     dealt_with: HashSet<&'a str>,
     /// Listed by an ordinary node, though none has the transaction and no archive read got it.
     unserved: HashSet<&'a str>,
-    /// Each token a record moved, with its address.
     moved: Vec<(i64, AssetId)>,
-    /// What stopped the reading.
     failure: Option<SolanaError>,
 }
 
 enum Served {
     Transaction(Box<TransactionRow>),
-    /// No endpoint keeps it.
     Nowhere,
-    /// The endpoint hasn't rooted it yet.
     NotYet,
-    /// Only an archive node may have it, and none answered.
     Unanswered,
 }
 
 /// A missing transaction counts as dealt with only once an archive node lacks it too. A new one
 /// may just not be rooted on the node that answered, and an old one is past most nodes' ledgers.
 ///
-/// A read that fails everywhere, as one past the version cap does, stops the pass there, so no
-/// cursor moves past history this build can't read.
+/// A failed read stops the pass there, so no cursor moves past history this build can't read.
 async fn emit_records<'a>(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
@@ -599,7 +588,6 @@ async fn read_transaction(
     })
 }
 
-/// Answers the tokens it moved for each address.
 async fn emit(
     inputs: &PassInputs<'_>,
     watched: &[Watched],

@@ -169,8 +169,7 @@ impl DaemonEndpoint {
         self.checked_at(height, answer).await
     }
 
-    /// monerod refuses a height it hasn't reached as it does a bad request, so only its tip tells
-    /// a node that is catching up from a broken one.
+    /// monerod refuses a height past its tip like a bad request, so only the tip tells them apart.
     async fn checked_at<T: Send>(
         &self,
         height: usize,
@@ -384,8 +383,7 @@ mod tests {
     #[tokio::test]
     async fn bug_a_transaction_the_daemon_does_not_hold_is_reported_as_unknown() {
         const NO_BATCHES: &str = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32700,"message":""}}"#;
-        // epee's `serialize_stl_container_t_obj` leaves out an empty container, so monerod
-        // sends no `txs` when it holds none of the transactions asked for.
+        // epee's `serialize_stl_container_t_obj` leaves out an empty container, here `txs`.
         const MISSED: &str = r#"{"credits":0,"missed_tx":["0101010101010101010101010101010101010101010101010101010101010101"],"status":"OK","top_hash":"","untrusted":false}"#;
         let server = LoopbackHttp::start(|request| {
             let body = if request.path() == "/json_rpc" { NO_BATCHES } else { MISSED };

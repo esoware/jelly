@@ -82,7 +82,6 @@ pub struct ChainStateRow {
     pub poll_secs: Option<u32>,
     pub restore_height: Option<u64>,
     pub synced_height: Option<u64>,
-    /// The last finished pass left none of the chain's history unread.
     pub is_history_complete: bool,
 }
 

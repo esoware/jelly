@@ -137,16 +137,13 @@ pub(crate) struct States {
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
     archive_paused_until: Mutex<Option<Deadline>>,
-    /// Where the next pass starts to list, or the first account if the last pass listed them all.
+    /// Where the next pass starts to list.
     first_listed: Mutex<Option<String>>,
-    /// The accounts whose whole history was read when a pass last got to them.
     read_through: Mutex<BTreeSet<String>>,
     /// Signatures an endpoint may have, kept once their sends are settled.
     handed_out: Mutex<BTreeSet<String>>,
-    /// What the last pass read, rather than the highest ever, so one wrong answer blocks sends
-    /// only until the next.
+    /// The last read, not the highest ever, so one wrong answer blocks sends only until the next.
     block_height: AtomicU64,
-    /// The messages built this session, each with its last valid block height.
     built: Mutex<BTreeMap<Vec<u8>, u64>>,
 }
 
@@ -175,8 +172,7 @@ impl States {
         self.block_height.store(block_height, Ordering::Relaxed);
     }
 
-    /// False for bytes another build or send already has. The network runs one signature once, so
-    /// a second payment under it would never be made.
+    /// The network runs one signature once, so a second payment in the same bytes is never made.
     pub(crate) fn claim_message(&self, message: &[u8], expiry_height: u64) -> bool {
         let is_tracked = self
             .addresses
@@ -198,8 +194,7 @@ impl States {
         }
     }
 
-    /// The sends a balance may not show yet. One past its last valid height is in it already or
-    /// never will be.
+    /// A send past its last valid height is in the balance already or never will be.
     pub(crate) fn in_flight(&self, address_id: i64) -> Vec<Tracked> {
         let block_height = self.block_height();
         self.addresses
@@ -463,8 +458,8 @@ impl States {
         Some(state.pending.remove(index))
     }
 
-    /// False when the refusal doesn't prove that the bytes never left. A send whose removal can't
-    /// be written stays followed, because the stored one would be resent after a restart.
+    /// A send whose removal can't be written stays followed, because the stored one would be
+    /// resent after a restart.
     pub(crate) async fn drop_refused(
         &self,
         attempt: &FirstAttempt<'_>,
@@ -478,7 +473,6 @@ impl States {
         Ok(true)
     }
 
-    /// Whether another attempt may have handed the same bytes to an endpoint.
     pub(crate) fn can_have_left(&self, attempt: &FirstAttempt<'_>) -> bool {
         if attempt.address_id.is_none() && self.is_blocked.load(Ordering::Acquire) {
             return true;

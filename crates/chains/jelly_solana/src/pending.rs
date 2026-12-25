@@ -10,10 +10,9 @@ use crate::config::{NATIVE, SolanaConfig};
 use crate::rpc::{ListedSend, SignatureStatus};
 use crate::sign;
 
-/// How many blocks a blockhash stays good for.
 const BLOCKHASH_BLOCKS: u64 = 150;
 
-/// Turns blocks into slots far past what mainnet skips, which is about one slot in twenty.
+/// Far past what mainnet needs, since it skips about one slot in twenty.
 const MAX_SLOTS_PER_BLOCK: u64 = 2;
 
 /// About ten minutes, for a stretch that skipped more.
@@ -47,7 +46,6 @@ impl Tracked {
         Amount::from(self.amount)
     }
 
-    /// Of `asset`, once this lands.
     pub(crate) fn spends(&self, asset: AssetId) -> u64 {
         let is_moved = self.asset == asset && self.recipient != self.payer;
         let moved = if is_moved { self.amount } else { 0 };
@@ -129,8 +127,7 @@ pub(crate) enum Verdict {
         is_settled: bool,
     },
     InFlight,
-    /// Past the last valid block height without landing. From a status alone it's only a guess,
-    /// since a node has none for a send its ledger no longer reaches.
+    /// Only a guess from a missing status, since a node has none for a send past its ledger.
     Expired,
 }
 
@@ -150,13 +147,11 @@ pub(crate) fn verdict(
     }
 }
 
-/// The signatures one node's rooted ledger has for a payer, newest first and cut off at
-/// [`SolanaConfig::MAX_SIGNATURE_PAGE`].
+/// Rooted rows of one payer, newest first, cut off at [`SolanaConfig::MAX_SIGNATURE_PAGE`].
 #[derive(Debug, Clone)]
 pub(crate) struct Listing {
     pub(crate) tip: Tip,
     pub(crate) rows: Vec<ListedSend>,
-    /// The oldest slot the node still has, if it said.
     pub(crate) first_slot: Option<u64>,
 }
 

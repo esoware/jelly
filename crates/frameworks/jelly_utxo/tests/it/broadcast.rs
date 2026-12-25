@@ -124,7 +124,6 @@ async fn a_server_that_answers_with_a_different_transaction_id_leaves_the_send_u
     }
 }
 
-/// The user pays again because the server a pass reached never took the first send.
 #[tokio::test]
 async fn a_refusal_of_a_send_another_server_took_leaves_it_unresolved() {
     let (harness, wallet, tx) = signed(&BITCOIN).await;

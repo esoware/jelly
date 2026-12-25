@@ -13,10 +13,8 @@ use crate::error::{UtxoError, classify};
 use crate::original::Original;
 use crate::pass::{Fetched, Snapshot, WatchedScript};
 
-/// Past this many refusals a pass goes on without the refused addresses.
 const MAX_REFUSALS: usize = 3;
 
-/// What a server's tip is judged against.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Horizon {
     pub(super) highest_seen: u32,
@@ -95,11 +93,10 @@ impl UtxoClient {
         self.call("watch", async |client| Ok(client)).await
     }
 
-    /// A server behind what the wallet has seen would give back coins that a transaction mined
-    /// since has spent. It may only be catching up, so it is passed over rather than failed.
+    /// A server that is behind would give back coins spent since. It may only be catching up, so it
+    /// is passed over rather than failed.
     ///
-    /// Limits on an address's history differ between servers, so one that refuses an address is
-    /// passed over while another might serve them all.
+    /// Servers limit an address's history differently, so another may serve one this one refuses.
     pub(super) async fn snapshot(
         &self,
         watched: &[WatchedScript<'_>],
@@ -131,9 +128,8 @@ impl UtxoClient {
         whole.or_else(|error| fullest(&mut partial.lock()).ok_or(error))
     }
 
-    /// Whatever a server answers goes into `fetched` as it arrives, so one too slow for all of it
-    /// still brings the next attempt closer. In a larger batch, what it answered would wait on what
-    /// it never sends.
+    /// `fetched` fills a batch at a time, so a server too slow for all of it still brings the next
+    /// attempt closer.
     pub(super) async fn fetch_txs(
         &self,
         txids: &[Txid],
@@ -151,7 +147,6 @@ impl UtxoClient {
         .await
     }
 
-    /// Keeps what arrives as [`Self::fetch_txs`] does.
     pub(super) async fn fetch_headers(
         &self,
         heights: &[u32],
@@ -191,8 +186,7 @@ fn fullest(partial: &mut Vec<Snapshot>) -> Option<Snapshot> {
     Some(partial.swap_remove(fewest))
 }
 
-/// A wrong server can state a height the chain hasn't reached, and a tip too young to be that far
-/// behind shows it did.
+/// An earlier server may have overstated `highest_seen`, as a tip too young to lag that far shows.
 async fn is_stale(
     client: &ElectrumClient,
     tip_height: u32,

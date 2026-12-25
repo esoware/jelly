@@ -31,13 +31,12 @@ pub trait ZcashNode: Send + Sync + fmt::Debug {
     async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError>;
     /// One attempt, never repeated.
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError>;
-    /// Has the next [`Route::Status`] pass over an endpoint without this block while another
-    /// one has it.
+    /// The next [`Route::Status`] prefers an endpoint that has this block.
     fn expect_height(&self, _height: u32) {}
 }
 
-/// The chain the last status and block hash named. Every other read goes to an endpoint that has
-/// its newest block, so an endpoint that is behind can't hide a transaction the pass should see.
+/// Every read goes to an endpoint that has this block, so one that is behind can't hide a
+/// transaction the pass should see.
 #[derive(Debug, Default)]
 struct View {
     expected_height: u32,
@@ -86,8 +85,7 @@ impl PooledNode {
         }
     }
 
-    /// Falls back to the best status when no endpoint has the expected block, and leaves it to
-    /// the caller to judge.
+    /// Falls back to the best status below the expected height, which the caller judges.
     async fn status(&self) -> Result<Value, ZcashError> {
         let expected_height = self.view.read().expected_height;
         let best = BestAnswer::default();
@@ -261,8 +259,6 @@ mod tests {
         format!("{height:064x}")
     }
 
-    /// Has indexed up to `height` from a backend at `backend_height`. The block at `HEIGHT` was
-    /// mined just now, and each one before it 75 seconds earlier.
     async fn blockbook(height: u32, backend_height: u32) -> LoopbackHttp {
         let now_unix_secs = SystemClock.now_secs().unwrap();
         let branch = format!("{:08x}", u32::from(branch_at(backend_height + 1)));
@@ -376,9 +372,8 @@ mod tests {
 
     #[tokio::test]
     async fn bug_the_document_of_a_transaction_as_large_as_a_block_allows_is_read() {
-        // Blockbook repeats every input beside the transaction's hex. Its document of mainnet
-        // transaction c860a7e881d9291ab464fc52ec9213f69d071cc1cc540ea84fd05679b5bae6ed, which has
-        // 13,538 inputs in 1,996,848 bytes, is this long.
+        // Blockbook's document of the 1,996,848 bytes of mainnet transaction
+        // c860a7e881d9291ab464fc52ec9213f69d071cc1cc540ea84fd05679b5bae6ed.
         const DOCUMENT_BYTES: usize = 9_749_794;
         let document = json!({"hex":"0".repeat(DOCUMENT_BYTES)}).to_string();
         let server = LoopbackHttp::start(move |_| ("200 OK", document.clone())).await.unwrap();

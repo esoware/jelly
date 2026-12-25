@@ -80,8 +80,7 @@ pub(super) async fn tip_height(client: &UtxoClient, known: Option<u32>) -> Resul
     }
 }
 
-/// Takes contested coins only when the free ones can't pay. Never taking them would strand the
-/// coins of a payment every node has forgotten.
+/// Never taking contested coins would strand those of a payment every node has forgotten.
 pub(super) fn build(
     params: &UtxoParams,
     fee_context: &FeeContext,

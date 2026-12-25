@@ -10,7 +10,6 @@ mod fetch;
 mod gecko;
 mod index;
 mod logo;
-mod lossless;
 mod relay;
 mod stonfi;
 mod webp;

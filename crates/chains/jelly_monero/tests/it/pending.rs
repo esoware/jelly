@@ -697,7 +697,6 @@ async fn bug_a_rescan_keeps_a_settled_send_under_the_address_it_was_sent_from() 
     let subaddresses = harness.adapter.subaddresses().expect("monero mints subaddresses");
     subaddresses.register_window(9, 9).await.unwrap();
     let (_, rescanned) = harness.sync().await;
-    // The store keys a row by address, and Activity adds up the rows of one transaction.
     let filed = filed_under(&rescanned, &paid);
     assert!(
         filed.iter().all(|address_id| *address_id == PRIMARY_ID),
@@ -730,8 +729,7 @@ async fn bug_a_ring_node_that_answers_only_with_errors_hands_the_follow_up_to_an
 async fn bug_a_sweep_does_not_pay_to_spend_the_empty_change_of_the_last_one() {
     let (harness, _) = cross_funded().await;
     let unsigned = harness.adapter.build_tx(&harness.request(None)).await.unwrap();
-    // wallet2's `create_transactions_all` skips every output worth less than its own input
-    // costs.
+    // wallet2's `create_transactions_all` skips an output worth less than its input costs.
     assert_eq!(
         row(&unsigned.preview.details, "Inputs"),
         Some("1"),
@@ -770,8 +768,7 @@ async fn bug_a_transfer_from_a_subaddress_to_itself_is_not_reported_as_a_payment
         .filter(|record| record.txid == signed.txid && record.address_id == SUBADDRESS_ID)
         .map(|record| record.direction)
         .collect();
-    // The store keeps one row per address and transaction, and the last record sets its
-    // direction.
+    // The last record sets the direction of the store's one row per address and transaction.
     assert_eq!(
         reported.last(),
         Some(&TxDirection::SelfTransfer),
@@ -807,8 +804,6 @@ async fn bug_coins_an_address_sends_itself_keep_an_amount_in_history() {
 
     let record = terminal_record(&events, &signed);
     assert_eq!(record.direction, TxDirection::SelfTransfer);
-    // The engine's `TxEntry::amount` is what came back when a self transfer all returned to one
-    // address.
     assert!(
         record.amount >= Amount::from_base_units(1_000),
         "expected the 1000 piconero the address sent itself to stay in its history, but once the \

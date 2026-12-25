@@ -106,8 +106,7 @@ pub(crate) fn open(
                 target: "jelly::store",
                 "the wallet database was unusable and was replaced"
             );
-            // If a fresh file fails too, the directory is at fault and another rebuild won't
-            // help.
+            // If a fresh file fails too, the directory is at fault.
             (open_checked(&path)?, Some(moved_to))
         }
         Err(other) => return Err(other),
@@ -146,7 +145,7 @@ fn move_damaged_aside(path: &Path, now_unix_secs: i64) -> Result<PathBuf, StoreE
     Ok(moved_to)
 }
 
-/// The file a rebuild moved aside before it could finish, on a full disk for example.
+/// The file moved aside by a rebuild that didn't finish.
 fn last_damaged(directory: &Path) -> Result<Option<PathBuf>, StoreError> {
     let unreadable =
         |source| StoreError::Io { context: "looking for a database moved aside", source };
@@ -226,7 +225,6 @@ mod tests {
     fn bug_a_commit_is_flushed_past_the_drive_cache_on_macos() {
         let scratch = tempfile::tempdir().unwrap();
         let writer = open_writer(&scratch.path().join(DB_FILE)).unwrap();
-        // Off by default (sqlite.org/pragma.html). On macOS, fsync(2) stops at the drive's cache.
         let is_full_fsync: bool =
             writer.query_row("PRAGMA fullfsync", [], |row| row.get(0)).unwrap();
         assert!(
