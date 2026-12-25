@@ -233,7 +233,7 @@ const EMPTY_PAGE: &str = r#"{"status":"0","message":"No transactions found","res
 
 async fn history_service(pages: Vec<String>) -> LoopbackHttp {
     LoopbackHttp::start(move |request| {
-        let page = page_of(request_line(request));
+        let page = param_of(request, "page");
         let body = pages.get(page - 1).map_or(EMPTY_PAGE, String::as_str);
         ("200 OK", body.to_owned())
     })
@@ -249,13 +249,9 @@ fn request_lines(service: &LoopbackHttp) -> Vec<String> {
     service.requests().iter().map(|request| request_line(request).to_owned()).collect()
 }
 
-fn page_of(line: &str) -> usize {
-    param_of(line, "page=")
-}
-
-fn param_of(line: &str, name: &str) -> usize {
-    line.split(['?', '&', ' '])
-        .find_map(|pair| pair.strip_prefix(name))
+fn param_of(request: &ServedRequest, name: &str) -> usize {
+    request
+        .param(name)
         .and_then(|text| text.parse().ok())
         .expect("every history request names its page and its size")
 }
@@ -308,7 +304,8 @@ async fn a_full_history_page_with_an_unreadable_row_does_not_end_the_walk() {
     let clock = FakeClock::default();
     let tokens = history.tokens(owner, 0, Deadline::NEVER, &clock);
     let read = timeout(Duration::from_secs(20), tokens).await;
-    let asked: Vec<usize> = request_lines(&service).iter().map(|line| page_of(line)).collect();
+    let asked: Vec<usize> =
+        service.requests().iter().map(|request| param_of(request, "page")).collect();
     let page = read.expect("the read finished inside its budget").expect("the service answered");
 
     let reaches_page_two = page.rows().iter().any(|row| row.hash == later);
@@ -333,9 +330,8 @@ const READ_SECONDS: u64 = 40;
 async fn calldata_service(calldata: Vec<usize>, clock: Arc<FakeClock>) -> LoopbackHttp {
     LoopbackHttp::start(move |request| {
         clock.advance(Duration::from_secs(1));
-        let line = request_line(request);
-        let size = param_of(line, "offset=");
-        let asked = calldata.iter().zip(0u64..).skip((page_of(line) - 1) * size).take(size);
+        let (page, size) = (param_of(request, "page"), param_of(request, "offset"));
+        let asked = calldata.iter().zip(0u64..).skip((page - 1) * size).take(size);
         if asked.clone().map(|(bytes, _)| bytes).sum::<usize>() >= OVER_A_PAGE {
             return ("200 OK", " ".repeat(OVER_A_PAGE));
         }
@@ -364,7 +360,7 @@ async fn read_tokens(calldata: Vec<usize>) -> (HistoryPage<TokenRow>, Vec<usize>
         .await
         .expect("the read finished inside its budget")
         .expect("the service answered");
-    let sizes = request_lines(&service).iter().map(|line| param_of(line, "offset=")).collect();
+    let sizes = service.requests().iter().map(|request| param_of(request, "offset")).collect();
     (page, sizes)
 }
 
@@ -401,13 +397,16 @@ async fn a_bsc_history_read_is_not_capped_below_the_current_height() {
         .await
         .expect("the read finished inside its budget")
         .expect("the service answered");
-    let lines = request_lines(&service);
-    let line = &lines[0];
+    let requests = service.requests();
 
-    let end = line.split(['?', '&', ' ']).find_map(|pair| pair.strip_prefix("endblock="));
-    let is_capped_below_the_tip = end
+    let is_capped_below_the_tip = requests[0]
+        .param("endblock")
         .is_some_and(|text| matches!(text.parse::<u64>(), Ok(block) if block < BSC_HEIGHT_IN_2026));
-    assert!(!is_capped_below_the_tip, "the read ends below where the chain already is: {line}");
+    assert!(
+        !is_capped_below_the_tip,
+        "the read ends below where the chain already is: {:?}",
+        requests[0]
+    );
 }
 
 #[derive(Debug)]
@@ -1285,8 +1284,7 @@ async fn bug_a_rate_limit_partway_through_a_history_keeps_the_pages_already_read
     const ROWS: usize = 4_500;
     let has_refused = AtomicBool::new(false);
     let service = LoopbackHttp::start(move |request| {
-        let line = request_line(request);
-        let (page, size) = (page_of(line), param_of(line, "offset="));
+        let (page, size) = (param_of(request, "page"), param_of(request, "offset"));
         if page == 4 && !has_refused.swap(true, Ordering::SeqCst) {
             return ("200 OK", fixture("etherscan.json", "rate_limited"));
         }

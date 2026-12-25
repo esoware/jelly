@@ -107,10 +107,8 @@ pub enum EvmError {
     HistoryKeyMissing,
     #[error("the history api refused the request: {0}")]
     HistoryRefused(HistoryRefusal),
-    #[error(
-        "the history api answered in a shape this build cannot read at line {line} column {column}"
-    )]
-    HistoryShape { line: usize, column: usize },
+    #[error("the history api answered in a shape this build cannot read")]
+    HistoryShape,
 
     #[error("evm signing needs a secp256k1 key, not {got}")]
     WrongKeyKind { got: KeyKind },
@@ -185,8 +183,7 @@ impl EvmError {
     pub(crate) const fn is_transient(&self) -> bool {
         match *self {
             Self::Net(NetError::Status { status, .. }) => status >= 500,
-            Self::Net(_)
-            | Self::HistoryRefused(HistoryRefusal::RateLimited | HistoryRefusal::Busy) => true,
+            Self::Net(_) | Self::HistoryRefused(HistoryRefusal::RateLimited) => true,
             Self::HistoryRefused(
                 HistoryRefusal::InvalidKey
                 | HistoryRefusal::ChainNotCovered
@@ -225,7 +222,7 @@ impl EvmError {
             | Self::AbiDecode { .. }
             | Self::Payload { .. }
             | Self::HistoryKeyMissing
-            | Self::HistoryShape { .. }
+            | Self::HistoryShape
             | Self::WrongKeyKind { .. }
             | Self::WrongKeyLength { .. }
             | Self::KeyNotOwner
@@ -253,7 +250,7 @@ impl From<EvmError> for ChainError {
             | EvmError::NoContract { .. }
             | EvmError::AbiDecode { .. }
             | EvmError::HistoryRefused(_)
-            | EvmError::HistoryShape { .. }
+            | EvmError::HistoryShape
             | EvmError::ValueTooWide { .. }) => Self::rpc(error),
 
             error @ (EvmError::ForeignChain { .. }

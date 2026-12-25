@@ -94,7 +94,7 @@ impl UtxoAdapter {
                     );
                 }
                 publish(params, events, &pass).await;
-                if !pass.is_unchanged && entry.cursor.as_ref() != Some(&pass.cursor) {
+                if entry.cursor.as_ref() != Some(&pass.cursor) {
                     self.store_cursor(pass.address_id, &pass.cursor).await?;
                 }
                 let kept: Arc<[PendingTx]> = pass.pending.into();

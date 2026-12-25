@@ -1,6 +1,7 @@
 use std::fmt;
 
 use argon2::{Algorithm, Argon2, Version};
+use jelly_core::collect_secret;
 use secrecy::{ExposeSecret as _, SecretString};
 use unicode_normalization::UnicodeNormalization as _;
 use zeroize::Zeroizing;
@@ -25,27 +26,20 @@ impl VaultPassword {
     /// The form vaults are sealed under, since two keyboards can type one password as different
     /// bytes.
     pub(crate) fn composed(&self) -> Self {
-        Self(collect_exact(self.0.expose_secret().nfc()))
+        Self(SecretString::from(collect_secret(self.0.expose_secret().nfc()).as_str()))
     }
 
     /// Earlier builds sealed a vault under the bytes as typed, so it opens under those too.
     pub(crate) fn forms(&self) -> Vec<Self> {
         let typed = self.0.expose_secret();
         let mut forms = vec![self.composed()];
-        for form in [SecretString::from(typed), collect_exact(typed.nfd())] {
+        for form in [typed, collect_secret(typed.nfd()).as_str()].map(SecretString::from) {
             if forms.iter().all(|known| known.0.expose_secret() != form.expose_secret()) {
                 forms.push(Self(form));
             }
         }
         forms
     }
-}
-
-/// Sizing the buffer up front means it never reallocates and leaves an unwiped copy.
-fn collect_exact(chars: impl Iterator<Item = char> + Clone) -> SecretString {
-    let mut collected = String::with_capacity(chars.clone().map(char::len_utf8).sum());
-    collected.extend(chars);
-    SecretString::from(collected)
 }
 
 impl fmt::Debug for VaultPassword {

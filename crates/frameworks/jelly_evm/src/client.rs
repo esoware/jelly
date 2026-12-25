@@ -61,7 +61,8 @@ impl BalanceRead {
 pub(crate) struct Recheck {
     pub(crate) at_block: u64,
     pub(crate) nonces: Vec<(Address, u64)>,
-    pub(crate) sightings: Vec<Sighting>,
+    /// Leaves out a transaction whose receipt names its block.
+    pub(crate) places: Vec<(B256, Place)>,
 }
 
 impl Recheck {
@@ -69,16 +70,9 @@ impl Recheck {
         self.nonces.iter().find(|(known, _)| *known == owner).map(|(_, nonce)| *nonce)
     }
 
-    pub(crate) fn sighting(&self, txid: B256) -> Option<Sighting> {
-        self.sightings.iter().find(|sighting| sighting.txid == txid).copied()
+    pub(crate) fn place_of(&self, txid: B256) -> Option<Place> {
+        self.places.iter().find(|(known, _)| *known == txid).map(|(_, place)| *place)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Sighting {
-    pub(crate) txid: B256,
-    pub(crate) has_receipt: bool,
-    pub(crate) place: Place,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,7 +202,7 @@ impl EvmClient {
             let nonce: U256 = answered.decode_at(position, Method::GetTransactionCount)?;
             nonces.push((*owner, units::to_u64("account nonce", nonce)?));
         }
-        let mut sightings = Vec::with_capacity(txids.len());
+        let mut places = Vec::with_capacity(txids.len());
         for (index, txid) in txids.iter().enumerate() {
             let at = owners.len() + index * 2;
             let receipt: Option<Receipt> = answered.decode_at(at, Method::GetTransactionReceipt)?;
@@ -223,19 +217,19 @@ impl EvmClient {
                     "it names another transaction",
                 ));
             }
-            sightings.push(Sighting {
-                txid: *txid,
-                has_receipt: receipt.is_some_and(|receipt| receipt.landing().is_some()),
-                place: match known {
-                    None => Place::Nowhere,
-                    Some(KnownTx { block_number: None, .. }) => Place::Mempool,
-                    Some(KnownTx { block_number: Some(height), block_hash, .. }) => {
-                        Place::Block(Landing { height, block_hash })
-                    }
-                },
-            });
+            if receipt.is_some_and(|receipt| receipt.landing().is_some()) {
+                continue;
+            }
+            let place = match known {
+                None => Place::Nowhere,
+                Some(KnownTx { block_number: None, .. }) => Place::Mempool,
+                Some(KnownTx { block_number: Some(height), block_hash, .. }) => {
+                    Place::Block(Landing { height, block_hash })
+                }
+            };
+            places.push((*txid, place));
         }
-        Ok(Recheck { at_block, nonces, sightings })
+        Ok(Recheck { at_block, nonces, places })
     }
 
     /// Also the height the answering node reports after the reads, which no balance is newer

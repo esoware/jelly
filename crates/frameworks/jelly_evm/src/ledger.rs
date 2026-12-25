@@ -537,16 +537,7 @@ mod tests {
     use crate::fixtures::{address, held, payment, sent_ledger, signed, txid_of};
 
     fn receipt_at(landing: Landing) -> Receipt {
-        Receipt {
-            transaction_hash: B256::ZERO,
-            status: Some(1),
-            gas_used: None,
-            effective_gas_price: None,
-            l1_fee: None,
-            block_number: Some(landing.height),
-            block_hash: landing.block_hash,
-            logs: None,
-        }
+        Receipt { status: Some(1), ..Receipt::unstated(B256::ZERO, landing) }
     }
 
     fn observe_and_land<'r>(

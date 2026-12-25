@@ -381,7 +381,7 @@ mod tests {
         assert_eq!(first.query(), "limit=50&order_by=block_timestamp,desc");
         assert!(!first.path().contains('?'), "{}", first.path());
 
-        let position = Position::from_stored(Some("Fp1"));
+        let position = Position::from("Fp1".to_owned());
         let next = Request::history(Stream::Token, "TQLC", &position);
         assert_eq!(next.path(), "/v1/accounts/TQLC/transactions/trc20");
         assert_eq!(next.query(), "limit=50&order_by=block_timestamp,desc&fingerprint=Fp1");
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn internal_transfers_page_like_the_other_streams_and_a_parent_is_read_by_its_block() {
-        let position = Position::from_stored(Some("Fp1"));
+        let position = Position::from("Fp1".to_owned());
         let page = Request::history(Stream::Internal, "TQLC", &position);
         assert_eq!(page.route(), Route::InternalHistory);
         assert_eq!(page.body(), None);

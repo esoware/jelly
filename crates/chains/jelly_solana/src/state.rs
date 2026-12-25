@@ -381,7 +381,7 @@ impl States {
 
     /// Marks memory only after the write succeeds, so a send whose record failed is never
     /// resent. The mark lands before the write lock drops, so no later blob leaves it out.
-    pub(crate) async fn mark_sent(&self, signature: &str) -> Result<Option<i64>, SolanaError> {
+    pub(crate) async fn mark_sent(&self, signature: &str) -> Result<(), SolanaError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
         let composed = self
@@ -390,7 +390,7 @@ impl States {
             .iter()
             .find(|(_, state)| state.pending.iter().any(|held| held.signature == signature))
             .map(|(id, state)| (*id, SendsWire::encode(&state.pending, Some(signature))));
-        let Some((address_id, bytes)) = composed else { return Ok(None) };
+        let (address_id, bytes) = composed.ok_or(SolanaError::Untracked)?;
         self.cursors
             .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes))
             .await
@@ -403,7 +403,7 @@ impl States {
                 }
             }
         }
-        Ok(Some(address_id))
+        Ok(())
     }
 
     pub(crate) fn first_attempt(&self, signature: &str) -> FirstAttempt<'_> {
@@ -892,9 +892,9 @@ mod tests {
         states.track(tracked("one", 7));
         states.track(tracked("two", 9));
         assert_eq!(states.pending_count(), 2);
-        assert_eq!(states.mark_sent("one").await.expect("the send is recorded"), Some(7));
+        states.mark_sent("one").await.expect("the send is recorded");
         assert!(states.pending().iter().any(|entry| entry.signature == "one" && entry.is_sent));
-        assert_eq!(states.mark_sent("missing").await.expect("nothing to record"), None);
+        assert!(matches!(states.mark_sent("missing").await, Err(SolanaError::Untracked)));
         let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.expect("a load");
         assert!(fresh.pending().iter().all(|entry| entry.signature == "one" && entry.is_sent));
@@ -946,7 +946,7 @@ mod tests {
     async fn resigning_a_sent_signature_preserves_its_durable_tracking() {
         let (states, store) = states();
         states.track(tracked("one", 7));
-        assert_eq!(states.mark_sent("one").await.unwrap(), Some(7));
+        states.mark_sent("one").await.unwrap();
         let before = States::new(Arc::<MemoryCursorStore>::clone(&store), Vec::new());
         before.load(&[7]).await.unwrap();
         assert_eq!(before.pending(), vec![Tracked { is_sent: true, ..tracked("one", 7) }]);

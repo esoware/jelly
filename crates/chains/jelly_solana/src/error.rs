@@ -35,8 +35,6 @@ pub enum SolanaError {
     EmptyAnswer { endpoint: EndpointLabel, method: Method },
     #[error("{endpoint}: a batch of {asked} {method} calls answered with {answered}")]
     BatchLength { endpoint: EndpointLabel, method: Method, asked: usize, answered: usize },
-    #[error("{endpoint}: the node keeps no transactions before slot {first_slot}")]
-    PrunedLedger { endpoint: EndpointLabel, first_slot: u64 },
     #[error("{endpoint}: the blockhash was good until height {expiry_height}, now {block_height}")]
     StaleBlockhash { endpoint: EndpointLabel, expiry_height: u64, block_height: u64 },
     /// No `#[from]`, so no other [`CoreError`] passes as a storage failure.
@@ -193,7 +191,6 @@ impl SolanaError {
             | Self::Answer { ref endpoint, .. }
             | Self::EmptyAnswer { ref endpoint, .. }
             | Self::BatchLength { ref endpoint, .. }
-            | Self::PrunedLedger { ref endpoint, .. }
             | Self::StaleBlockhash { ref endpoint, .. }
             | Self::SignatureEcho { ref endpoint } => Some(endpoint),
             Self::Rejected(_)
@@ -239,7 +236,6 @@ impl SolanaError {
             | Self::Answer { .. }
             | Self::EmptyAnswer { .. }
             | Self::BatchLength { .. }
-            | Self::PrunedLedger { .. }
             | Self::StaleBlockhash { .. }
             | Self::SignatureEcho { .. }
             | Self::Rejected(_) => FailureKind::Protocol,
@@ -285,7 +281,6 @@ impl SolanaError {
             | Self::EmptyAnswer { .. }
             | Self::BatchLength { .. }
             | Self::StaleBlockhash { .. } => Outcome::Rotate,
-            Self::PrunedLedger { .. } => Outcome::Skip,
             Self::Rpc { code, .. } => code_outcome(code),
             Self::Rejected(_)
             | Self::Cursor(_)
@@ -375,7 +370,6 @@ impl From<SolanaError> for ChainError {
             | SolanaError::Answer { .. }
             | SolanaError::EmptyAnswer { .. }
             | SolanaError::BatchLength { .. }
-            | SolanaError::PrunedLedger { .. }
             | SolanaError::StaleBlockhash { .. }
             | SolanaError::SignatureEcho { .. }
             | SolanaError::UnreadableTokenAccount { .. }) => Self::rpc(error),

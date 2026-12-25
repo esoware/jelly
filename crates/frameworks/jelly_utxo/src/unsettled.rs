@@ -13,10 +13,12 @@ pub(crate) struct Unsettled {
     txs: BTreeMap<Txid, CursorPending>,
 }
 
+/// What a replacement pushes out of the mempool.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Descendants {
+pub(crate) struct Eviction {
+    /// The original and everything that spends its outputs.
     pub(crate) txids: BTreeSet<Txid>,
-    pub(crate) fee: Amount,
+    pub(crate) descendant_fee: Amount,
 }
 
 impl Unsettled {
@@ -73,13 +75,13 @@ impl Unsettled {
         self.with_descendants(spenders.collect())
     }
 
-    pub(crate) fn descendants(&self, txid: Txid) -> Result<Descendants, UtxoError> {
-        let mut txids = self.with_descendants(BTreeSet::from([txid]));
-        txids.remove(&txid);
+    pub(crate) fn eviction(&self, original: Txid) -> Result<Eviction, UtxoError> {
+        let txids = self.with_descendants(BTreeSet::from([original]));
         let fees: Vec<Amount> = txids
             .iter()
+            .filter(|txid| **txid != original)
             .map(|txid| self.txs[txid].fee.ok_or(UtxoError::UnpricedDescendant { txid: *txid }))
             .collect::<Result<_, _>>()?;
-        Ok(Descendants { txids, fee: sum(fees) })
+        Ok(Eviction { txids, descendant_fee: sum(fees) })
     }
 }

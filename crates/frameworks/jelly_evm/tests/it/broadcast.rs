@@ -75,16 +75,7 @@ async fn signed_over_a_store_that_fails_on_send() -> (Arc<FakeNode>, EvmAdapter,
     let store = Arc::new(RefusingCursorStore::default());
     let failing = StoreFailsOnSend { inner: Arc::clone(&node), store: Arc::clone(&store) };
     let clock = Arc::new(FakeClock::default());
-    let adapter = EvmAdapter::builder(ETHEREUM, Arc::new(failing), store, clock).build();
-    adapter
-        .set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)])
-        .await
-        .expect("the signer is watched");
-    node.always(Method::GetTransactionCount, Answer::ok(&quantity(7)));
-    node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
-    node.always(Method::FeeHistory, Answer::ok(&fixture("fee_history.json", "result")));
-    let unsigned = adapter.build_tx(&payment(PEER, 7)).await.expect("the payment builds");
-    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).expect("the payment signs");
+    let (adapter, signed) = signed_payment(&node, Arc::new(failing), store, &clock).await;
     (node, adapter, signed)
 }
 

@@ -373,17 +373,13 @@ impl Pending {
         match (candidates.next(), candidates.next()) {
             (None, _) => Ok(()),
             (Some(group_id), None) => {
-                self.refuse(endpoint, group_id, error);
+                let Group { method, ref ids, .. } = self.groups[&group_id];
+                let answers = ids.iter().map(|_| Err(refusal(endpoint, method, error))).collect();
+                self.finish(group_id, Ok(answers));
                 Ok(())
             }
             (Some(_), Some(_)) => Err(RetireReason::Gone),
         }
-    }
-
-    fn refuse(&mut self, endpoint: &EndpointLabel, group_id: u64, error: &JsonRpcError) {
-        let Group { method, ref ids, .. } = self.groups[&group_id];
-        let answers = ids.iter().map(|_| Err(refusal(endpoint, method, error))).collect();
-        self.finish(group_id, Ok(answers));
     }
 
     fn finish(&mut self, group_id: u64, outcome: Answers) {
@@ -428,7 +424,7 @@ struct Route {
 
 fn refusal(endpoint: &EndpointLabel, method: Method, error: &JsonRpcError) -> ElectrumError {
     if error.code() == EXCESSIVE_RESOURCE_USAGE {
-        return NetError::RateLimited { endpoint: endpoint.clone(), retry_after: None }.into();
+        return NetError::rate_limited(endpoint).into();
     }
     ElectrumError::Rpc {
         endpoint: endpoint.clone(),

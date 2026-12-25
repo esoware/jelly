@@ -295,13 +295,14 @@ impl SolanaNode for PooledNode {
                 let (first_block, items) = (first_block.clone(), items.clone());
                 async move {
                     let label = endpoint.label().clone();
-                    let first_slot = endpoint.rpc(&first_block, REQUEST_TIMEOUT).await?;
+                    let first_slot: u64 = endpoint.rpc(&first_block, REQUEST_TIMEOUT).await?;
                     if first_slot > 0 {
                         let recheck_at = clock.deadline_in(PRUNED_RECHECK);
                         ledgers.lock().insert(label.clone(), Ledger::Pruned { recheck_at });
-                        return Err(
-                            SolanaError::PrunedLedger { endpoint: label, first_slot }.into()
-                        );
+                        return Err(NetError::passed_over(
+                            &label,
+                            "it does not keep the whole ledger",
+                        ));
                     }
                     ledgers.lock().insert(label, Ledger::Whole);
                     answer_on(&endpoint, calls, &items, singles, is_batching).await
@@ -588,23 +589,8 @@ mod tests {
     async fn answering(
         answer: impl Fn(&str, &Value) -> Result<Value, i64> + Send + Sync + 'static,
     ) -> LoopbackHttp {
-        LoopbackHttp::start(move |request| {
-            let document: Value = serde_json::from_str(&request.body).expect("a json request");
-            let respond = |call: &Value| {
-                let id = &call["id"];
-                match answer(call["method"].as_str().expect("a method"), &call["params"]) {
-                    Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                    Err(code) => {
-                        let error = json!({ "code": code, "message": "refused" });
-                        json!({ "jsonrpc": "2.0", "id": id, "error": error })
-                    }
-                }
-            };
-            let body = match document.as_array() {
-                Some(calls) => Value::Array(calls.iter().map(respond).collect()),
-                None => respond(&document),
-            };
-            ("200 OK", body.to_string())
+        LoopbackHttp::json_rpc(move |method, params| {
+            answer(method, params).map_err(|code| (code, "refused"))
         })
         .await
         .expect("a loopback server")

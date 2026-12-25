@@ -5,7 +5,7 @@ use jelly_core::{Deadline, EventSink, TxId, TxRecordBuilder, WalletEvent};
 use serde::de::DeserializeOwned;
 
 use crate::config::CHAIN;
-use crate::cursor::{Inclusion, Resume, Stream, StreamCursor};
+use crate::cursor::{Inclusion, Position, Resume, Stream, StreamCursor};
 use crate::error::TronError;
 use crate::gate::{Explained, Gate};
 use crate::history::{InternalRow, NativeRow, Page, Recorded, Row, TokenRow, TokenTx, place};
@@ -95,7 +95,6 @@ impl AddressWalk<'_> {
         self.gate.reported.entry(stream).or_default().forget_unless_stored(&before);
         self.fresh.clear();
         self.listed.clear();
-        self.unsettled.clear();
         self.finished_txids.clear();
 
         // A page that fails leaves the cursor before it, so progress up to it still saves.
@@ -133,8 +132,8 @@ impl AddressWalk<'_> {
         let tip_millis = self.head.block.timestamp_millis;
         let is_from_newest = cursor.resume.is_none();
         let (mut position, mut newest, began_millis) = match cursor.resume.clone() {
-            Some(Resume { fingerprint, newest, newest_millis, began_millis }) => (
-                Some(fingerprint),
+            Some(Resume { position, newest, newest_millis, began_millis }) => (
+                Some(position),
                 newest.map(|txid| (txid, newest_millis)),
                 // One stored without it began no earlier than the block of its newest row.
                 began_millis.or(newest_millis).unwrap_or(tip_millis),
@@ -147,7 +146,7 @@ impl AddressWalk<'_> {
         let mut is_caught_up = false;
         let mut has_ended = false;
         for _ in 0..self.inputs.config.forward_budget() {
-            let page = match self.read_page(stream, position.as_deref(), Some(&*cursor)).await {
+            let page = match self.read_page(stream, position.as_ref(), Some(&*cursor)).await {
                 Ok(page) => page,
                 Err(error) => {
                     walked = Err(error);
@@ -180,7 +179,7 @@ impl AddressWalk<'_> {
         {
             let (txid, timestamp_millis) = newest.unzip();
             cursor.resume = Some(Resume {
-                fingerprint: position,
+                position,
                 newest: txid,
                 newest_millis: timestamp_millis.flatten(),
                 began_millis: Some(began_millis),
@@ -199,7 +198,7 @@ impl AddressWalk<'_> {
                     cursor.finish_backfill();
                 }
             } else if !is_caught_up {
-                cursor.backfill_from(position.as_deref());
+                cursor.backfill_from(position);
             }
         }
         if walked.is_ok() && is_from_newest {
@@ -279,12 +278,12 @@ impl AddressWalk<'_> {
             if cursor.is_complete || self.deadline.is_expired(self.inputs.clock) {
                 return Ok(());
             }
-            let Some(fingerprint) = cursor.backfill.as_deref() else {
+            let Some(position) = cursor.backfill.as_ref() else {
                 cursor.finish_backfill();
                 return Ok(());
             };
-            let page = self.read_page(stream, Some(fingerprint), None).await?;
-            cursor.advance_backfill(page.next.as_deref(), page.row_count);
+            let page = self.read_page(stream, Some(position), None).await?;
+            cursor.advance_backfill(page.next, page.row_count);
         }
         Ok(())
     }
@@ -292,7 +291,7 @@ impl AddressWalk<'_> {
     async fn read_page(
         &mut self,
         stream: Stream,
-        position: Option<&str>,
+        position: Option<&Position>,
         frontier: Option<&StreamCursor>,
     ) -> Result<PageRead, TronError> {
         let is_forward = frontier.is_some();
@@ -336,7 +335,7 @@ impl AddressWalk<'_> {
     async fn page<T: DeserializeOwned + Row>(
         &mut self,
         stream: Stream,
-        position: Option<&str>,
+        position: Option<&Position>,
         frontier: Option<&StreamCursor>,
     ) -> Result<Page<T>, TronError> {
         let page: Page<T> =
@@ -542,7 +541,7 @@ impl AddressWalk<'_> {
 #[derive(Debug)]
 struct PageRead {
     row_count: usize,
-    next: Option<String>,
+    next: Option<Position>,
     oldest_millis: Option<i64>,
     newest: Option<(String, Option<i64>)>,
     has_unplaced: bool,

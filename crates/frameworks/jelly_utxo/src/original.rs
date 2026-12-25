@@ -24,21 +24,17 @@ impl Original {
     pub(crate) fn new(tx: Transaction, funding: &[Transaction]) -> Result<Self, UtxoError> {
         let known = PrevoutMap::index(funding);
         let mut inputs = Vec::with_capacity(tx.input.len());
-        let mut spent = Amount::ZERO;
         for (index, txin) in tx.input.iter().enumerate() {
             let txout =
                 known.get(txin.previous_output).ok_or(UtxoError::MissingPrevout { index })?;
-            let value = value_of(txout);
-            spent = sum([spent, value]);
             if let Ok(script) = SpendableScript::new(txout.script_pubkey.clone()) {
                 let outpoint = txin.previous_output;
-                inputs.push(Utxo::new(outpoint, value, script, None, Origin::Ordinary));
+                inputs.push(Utxo::new(outpoint, value_of(txout), script, None, Origin::Ordinary));
             }
         }
 
         let txid = tx.compute_txid();
-        let paid = sum(tx.output.iter().map(value_of));
-        let fee = spent.checked_sub(paid).ok_or(UtxoError::OriginalOverspends { txid })?;
+        let fee = known.fee_of(&tx).ok_or(UtxoError::OriginalOverspends { txid })?;
         let weight = tx.weight();
         Ok(Self { txid, tx, inputs, fee, weight, rate: fee::rate_for(fee, weight) })
     }

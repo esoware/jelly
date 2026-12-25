@@ -168,6 +168,8 @@ async fn follow_up_send(
     let has_expired = pending::has_expired(&tip, mined_millis);
     // Bytes that can't be read can't be told dead either.
     let last_height = entry.header().map_or(u64::MAX, |header| pending::last_height(&header, &tip));
+    // Until the last block it can be in solidifies, a node a few blocks behind can miss it, or a
+    // fork can put it there.
     let is_over = has_expired && tip.has_settled(last_height);
     let receipt = if is_over {
         inputs.client.receipt_everywhere(&entry.txid, mined_millis, head).await?
@@ -182,7 +184,7 @@ async fn follow_up_send(
     let is_held = !is_missing
         || !is_over
         || inputs.client.holds_transaction(&entry.txid, mined_millis, head).await?;
-    match pending::verdict(&receipt.row, is_held, &tip, last_height) {
+    match pending::verdict(&receipt.row, is_held, &tip) {
         Verdict::Landed { landed, is_settled } => {
             events.emit(WalletEvent::TxDetected(entry.landed_record(&landed, tip.number))).await;
             if !landed.result.is_success() {

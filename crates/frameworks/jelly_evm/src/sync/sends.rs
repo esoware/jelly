@@ -7,7 +7,7 @@ use jelly_core::{
 
 use super::balances::Explained;
 use super::{PassInputs, TARGET, name_placeholder};
-use crate::client::{Place, Recheck, Sighting};
+use crate::client::{Place, Recheck};
 use crate::cursor::ScanCursor;
 use crate::error::EvmError;
 use crate::ledger::{InFlight, Observation, Tracked};
@@ -119,8 +119,7 @@ pub(super) async fn poll_sends(
     let recheck = recheck(inputs, &in_flight, &receipts, tip).await;
     if let Some(found) = &recheck {
         for (entry, receipt) in in_flight.iter().zip(&mut receipts) {
-            if let Some(Sighting { has_receipt: false, place: Place::Block(landing), .. }) =
-                found.sighting(entry.txid)
+            if let Some(Place::Block(landing)) = found.place_of(entry.txid)
                 && confirmations(Some(landing.height), tip) > RECEIPT_BLOCKS
             {
                 *receipt = Some(Receipt::unstated(entry.txid, landing));
@@ -370,8 +369,7 @@ fn judge(
             });
             continue;
         }
-        let sighting = recheck.and_then(|found| found.sighting(entry.txid));
-        let place = sighting.filter(|sighting| !sighting.has_receipt).map(|found| found.place);
+        let place = recheck.and_then(|found| found.place_of(entry.txid));
         let is_nonce_taken = recheck
             .and_then(|found| found.nonce_of(tracked.from))
             .is_some_and(|nonce| nonce > tracked.nonce);
@@ -389,7 +387,7 @@ fn judge(
             verdicts.landings.push((entry.txid, None));
             verdicts.touched.insert(entry.from);
         }
-        let is_unmined = matches!(place, Some(Place::Mempool | Place::Nowhere)) && !is_forgotten;
+        let is_unmined = place.is_some() && !is_still_mined;
         if landed_deep.contains(&(tracked.from, tracked.nonce)) || (is_nonce_taken && is_unmined) {
             if verdicts.replaced.insert(entry.txid) {
                 verdicts.records.push(record::of_replaced(tracked, address_id, entry.txid));
@@ -428,14 +426,10 @@ mod tests {
             Tracked::held(intent, 0, FeePair::new(0, 0).expect("a pair"), 0)
         };
         let receipt = |status: Option<u8>| Receipt {
-            transaction_hash: B256::ZERO,
             status,
             gas_used: Some(21_000),
             effective_gas_price: Some(10),
-            l1_fee: None,
-            block_number: Some(100),
-            block_hash: None,
-            logs: None,
+            ..Receipt::unstated(B256::ZERO, Landing { height: 100, block_hash: None })
         };
         let native = AssetId::Native(ChainId::Ethereum);
         let paid = send(native, address(2));

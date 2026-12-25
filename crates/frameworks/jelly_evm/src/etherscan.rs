@@ -49,9 +49,7 @@ pub(crate) struct Page<T> {
 }
 
 pub(crate) fn read_page<T: DeserializeOwned>(body: &str) -> Result<Page<T>, EvmError> {
-    let response: Response<'_> = serde_json::from_str(body).map_err(|source| {
-        EvmError::HistoryShape { line: source.line(), column: source.column() }
-    })?;
+    let response: Response<'_> = serde_json::from_str(body).map_err(|_| EvmError::HistoryShape)?;
     let Some(result) = response.result else {
         return Err(EvmError::HistoryRefused(HistoryRefusal::classify(&response.message)));
     };
@@ -73,9 +71,7 @@ pub(crate) fn read_page<T: DeserializeOwned>(body: &str) -> Result<Page<T>, EvmE
         }
         return Ok(Page { rows, served });
     }
-    let detail: String = serde_json::from_str(result.get()).map_err(|source| {
-        EvmError::HistoryShape { line: source.line(), column: source.column() }
-    })?;
+    let detail: String = serde_json::from_str(result.get()).map_err(|_| EvmError::HistoryShape)?;
     if response.status == "0" && response.message.to_ascii_lowercase().contains("no transactions") {
         return Ok(Page { rows: Vec::new(), served: 0 });
     }
@@ -92,10 +88,8 @@ pub enum HistoryRefusal {
     InvalidKey,
     #[error("the api key's plan does not cover this network")]
     ChainNotCovered,
-    #[error("the api key is over its rate limit")]
+    #[error("the service is over its rate limit or too busy to answer")]
     RateLimited,
-    #[error("the service is too busy to answer")]
-    Busy,
     #[error("the service refused the query")]
     BadQuery,
     #[error("the service reported a failure it did not explain")]
@@ -111,10 +105,11 @@ impl HistoryRefusal {
             Self::InvalidKey
         } else if text.contains("not supported for this chain") {
             Self::ChainNotCovered
-        } else if text.contains("rate limit") || text.contains("too many") {
+        } else if ["rate limit", "too many", "too busy", "try again later"]
+            .iter()
+            .any(|part| text.contains(part))
+        {
             Self::RateLimited
-        } else if text.contains("too busy") || text.contains("try again later") {
-            Self::Busy
         } else if ["invalid", "error!", "query timeout"].iter().any(|part| text.contains(part)) {
             Self::BadQuery
         } else {
@@ -279,11 +274,10 @@ impl EtherscanHistory {
 /// The service reports its rate limit and its outages with HTTP 200, which the pool would count as
 /// an answer.
 fn unanswered(error: &EvmError, endpoint: &EndpointLabel) -> Option<NetError> {
-    if matches!(error, EvmError::HistoryRefused(HistoryRefusal::RateLimited | HistoryRefusal::Busy))
-    {
-        return Some(NetError::RateLimited { endpoint: endpoint.clone(), retry_after: None });
+    if matches!(error, EvmError::HistoryRefused(HistoryRefusal::RateLimited)) {
+        return Some(NetError::rate_limited(endpoint));
     }
-    matches!(error, EvmError::HistoryShape { .. })
+    matches!(error, EvmError::HistoryShape)
         .then(|| NetError::protocol(endpoint, "the history answer cannot be read"))
 }
 
@@ -475,7 +469,7 @@ mod tests {
             ),
             (
                 "Unexpected err, timeout occurred or server too busy. Please try again later",
-                HistoryRefusal::Busy,
+                HistoryRefusal::RateLimited,
             ),
             ("Error! Invalid address format", HistoryRefusal::BadQuery),
             (
@@ -491,7 +485,6 @@ mod tests {
             HistoryRefusal::InvalidKey,
             HistoryRefusal::ChainNotCovered,
             HistoryRefusal::RateLimited,
-            HistoryRefusal::Busy,
             HistoryRefusal::BadQuery,
             HistoryRefusal::Unclassified,
         ] {
@@ -513,9 +506,9 @@ mod tests {
     }
 
     #[test]
-    fn a_body_that_is_not_the_response_shape_reports_a_position_and_no_text() {
+    fn a_body_that_is_not_the_response_shape_reports_none_of_its_text() {
         let error = read_page::<NativeRow>("<html>502 bad gateway</html>").expect_err("not json");
-        assert!(matches!(error, EvmError::HistoryShape { .. }), "{error:?}");
+        assert!(matches!(error, EvmError::HistoryShape), "{error:?}");
         let rendered = format!("{error} {error:?}");
         assert!(!rendered.contains("html"), "{rendered}");
         assert!(!rendered.contains("gateway"), "{rendered}");

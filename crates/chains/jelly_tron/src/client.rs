@@ -256,9 +256,9 @@ impl TronClient {
         &self,
         stream: Stream,
         address: &str,
-        position: Option<&str>,
+        position: Option<&Position>,
     ) -> Result<Page<T>, TronError> {
-        let mut position = Position::from_stored(position);
+        let mut position = position.cloned().unwrap_or_default();
         loop {
             let request = Request::history(stream, address, &position);
             let answer = match self.node.call(&request).await {
@@ -270,8 +270,7 @@ impl TronClient {
             };
             let mut page: Page<T> = answer.decode()?;
             let oldest_millis = page.data.last().and_then(Row::timestamp_millis);
-            let next = position.after(page.fingerprint(), oldest_millis);
-            page.next = next.as_ref().map(Position::to_string);
+            page.next = position.after(page.fingerprint(), oldest_millis);
             return Ok(page);
         }
     }

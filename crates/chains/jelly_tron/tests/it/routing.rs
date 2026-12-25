@@ -572,12 +572,9 @@ async fn bug_a_page_of_the_largest_transactions_the_network_allows_is_read() {
         let body = match request.path() {
             IDENTITY_PATH => MAINNET_BLOCK_ZERO.to_owned(),
             path if path.ends_with("/transactions") => {
-                let asked = |name: &str| -> Option<usize> {
-                    let (_, value) = request.head.split_once(name)?;
-                    value.split(['&', ' ']).next()?.parse().ok()
-                };
-                let start = asked("fingerprint=").unwrap_or_default();
-                let end = PAYMENTS.min(start + asked("limit=").expect("a page names its limit"));
+                let asked = |name: &str| -> Option<usize> { request.param(name)?.parse().ok() };
+                let start = asked("fingerprint").unwrap_or_default();
+                let end = PAYMENTS.min(start + asked("limit").expect("a page names its limit"));
                 let page = rows[start..end].join(",");
                 let next = (end < PAYMENTS).then(|| format!(r#""fingerprint":"{end}""#));
                 format!(r#"{{"data":[{page}],"meta":{{{}}}}}"#, next.unwrap_or_default())

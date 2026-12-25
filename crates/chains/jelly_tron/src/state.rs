@@ -311,7 +311,7 @@ impl States {
         state.pending.push(entry);
     }
 
-    pub(crate) async fn mark_sent(&self, txid: &str) -> Result<Option<i64>, TronError> {
+    pub(crate) async fn mark_sent(&self, txid: &str) -> Result<(), TronError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
         let found = self
@@ -320,9 +320,7 @@ impl States {
             .iter()
             .find(|(_, state)| state.pending.iter().any(|held| held.txid == txid))
             .map(|(id, state)| (*id, SendsWire::encode(&state.pending, Some(txid))));
-        let Some((address_id, bytes)) = found else {
-            return Ok(None);
-        };
+        let (address_id, bytes) = found.ok_or(TronError::Untracked)?;
         self.cursors
             .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes))
             .await
@@ -334,7 +332,7 @@ impl States {
                 held.is_sent = true;
             }
         }
-        Ok(Some(address_id))
+        Ok(())
     }
 
     pub(crate) fn has_sent(&self, txid: &str) -> bool {
@@ -441,6 +439,7 @@ mod tests {
 
     use super::*;
     use crate::config::CHAIN;
+    use crate::cursor::Position;
     use crate::fixtures::tracked;
 
     fn states() -> (States, Arc<MemoryCursorStore>) {
@@ -456,7 +455,7 @@ mod tests {
         native.advance_forward("aa", Some(9), 1_786_585_806_000);
         states.set_cursor(7, Stream::Native, native.clone());
         let mut token = StreamCursor::default();
-        token.advance_backfill(Some("Fp1"), 1);
+        token.advance_backfill(Some(Position::from("Fp1".to_owned())), 1);
         states.set_cursor(7, Stream::Token, token.clone());
         states.track(Tracked { is_sent: true, ..tracked("one", 7) });
         states.persist_scan(7).await.expect("progress is recorded");
@@ -551,9 +550,9 @@ mod tests {
         states.track(tracked("one", 7));
         states.track(tracked("two", 9));
         assert_eq!(states.pending_count(), 2);
-        assert_eq!(states.mark_sent("one").await.expect("it is written"), Some(7));
+        states.mark_sent("one").await.expect("it is written");
         assert!(states.pending().iter().any(|entry| entry.txid == "one" && entry.is_sent));
-        assert_eq!(states.mark_sent("missing").await.expect("nothing to write"), None);
+        assert!(matches!(states.mark_sent("missing").await, Err(TronError::Untracked)));
 
         assert_eq!(states.forget("two"), Some(9));
         assert_eq!(states.forget("two"), None);
@@ -587,7 +586,7 @@ mod tests {
     async fn resigning_a_sent_txid_preserves_its_durable_tracking() {
         let (states, store) = states();
         states.track(tracked("one", 7));
-        assert_eq!(states.mark_sent("one").await.unwrap(), Some(7));
+        states.mark_sent("one").await.unwrap();
 
         states.track(tracked("one", 7));
         states.forget_unsent("one");

@@ -199,8 +199,7 @@ impl ChainAdapter for TronAdapter {
             return Err(TronError::ForeignChain { chain }.into());
         }
         let txid = tx.txid.value();
-        let marked = self.states.mark_sent(txid).await;
-        if let Err(error) = marked.and_then(|held| held.ok_or(TronError::Untracked)) {
+        if let Err(error) = self.states.mark_sent(txid).await {
             let has_sent = self.states.has_sent(txid);
             return Err(if has_sent { ChainError::unresolved(error) } else { error.into() });
         }

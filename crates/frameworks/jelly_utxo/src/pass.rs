@@ -114,7 +114,6 @@ pub(crate) struct AddressPass {
     /// Mined at the last read and in no block now.
     pub(crate) dropped: Vec<Txid>,
     pub(crate) cursor: SyncCursor,
-    pub(crate) is_unchanged: bool,
     pub(crate) refused: Vec<RefusedUnspent>,
     pub(crate) pending: Vec<PendingTx>,
 }
@@ -442,7 +441,6 @@ fn restored(
         .filter(|tx| replaced.contains(&tx.txid))
         .map(|tx| settled(params, entry.address_id, tx))
         .collect();
-    let is_unchanged = records.is_empty();
     let mut cursor = cursor.clone();
     cursor.settle(replaced);
     AddressPass {
@@ -452,7 +450,6 @@ fn restored(
         records,
         dropped: Vec::new(),
         cursor,
-        is_unchanged,
         refused: Vec::new(),
         pending,
     }
@@ -581,7 +578,6 @@ fn refreshed(
         records,
         dropped,
         cursor,
-        is_unchanged: false,
         refused,
         pending,
     }
@@ -754,7 +750,6 @@ mod tests {
         assert_eq!(outcome.addresses.len(), 1);
         let address = &outcome.addresses[0];
         assert_eq!(address.address_id, 7);
-        assert!(!address.is_unchanged);
         assert_eq!(Utxo::total(&address.coins), units(RECEIVED_SAT));
         assert_eq!(address.coins.len(), 1);
         let coin = &address.coins[0];
@@ -827,7 +822,6 @@ mod tests {
             run(&BITCOIN, &client, &chain.watched(Some(cursor.clone())), &events).await.unwrap();
 
         let address = &outcome.addresses[0];
-        assert!(address.is_unchanged);
         assert!(address.records.is_empty(), "nothing was refetched, so nothing was reclassified");
         assert_eq!(Utxo::total(&address.coins), units(RECEIVED_SAT));
         assert_eq!(address.coins.len(), 1);
@@ -863,14 +857,13 @@ mod tests {
             .collect();
         let quiet = run(&BITCOIN, &client, &known, &events).await.unwrap();
         let address = &quiet.addresses[0];
-        assert!(address.is_unchanged);
+        assert_eq!(address.cursor, decoded.cursor);
         assert_eq!(address.pending, decoded.pending, "the pending set carries over");
 
         chain.serve_two_rounds();
         let later = chain.watched(Some(decoded.cursor));
         let refetched = run(&BITCOIN, &client, &later, &events).await.unwrap();
         let address = &refetched.addresses[0];
-        assert!(!address.is_unchanged);
         assert_eq!(address.pending, decoded.pending);
     }
 
@@ -947,7 +940,6 @@ mod tests {
         let events = FakeEventSink::new();
         let outcome = run(&BITCOIN, &client, &chain.watched(Some(stale)), &events).await.unwrap();
         let address = &outcome.addresses[0];
-        assert!(!address.is_unchanged);
         assert_eq!(address.records.len(), 1);
     }
 

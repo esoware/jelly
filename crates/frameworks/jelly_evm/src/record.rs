@@ -394,8 +394,9 @@ pub(crate) fn weth9_rows(
     internal: &[InternalRow],
 ) -> Vec<TokenRow> {
     let Some(contract) = tokens.weth9() else { return Vec::new() };
-    let is_reverted = |txid: B256| native.iter().any(|sent| sent.hash == txid && sent.is_failed);
-    let sent = native.iter().filter(|row| !row.is_failed).filter_map(|row| {
+    let reverted: HashSet<B256> =
+        native.iter().filter(|row| row.is_failed).map(|row| row.hash).collect();
+    let sent = native.iter().filter_map(|row| {
         Some(TokenRow {
             block_number: row.block_number,
             timestamp: row.timestamp,
@@ -423,7 +424,7 @@ pub(crate) fn weth9_rows(
     });
     let parties = [(entry.owner, contract), (contract, entry.owner)];
     sent.chain(called)
-        .filter(|row| parties.contains(&(row.from, row.to)) && !is_reverted(row.hash))
+        .filter(|row| parties.contains(&(row.from, row.to)) && !reverted.contains(&row.hash))
         .collect()
 }
 
@@ -476,6 +477,7 @@ mod tests {
 
     use super::*;
     use crate::fixtures::{POLYGON, address, held, token_table, watched};
+    use crate::rpc::Landing;
 
     fn transfer_log(from: Address, to: Address, value: u128, index: u8) -> LogEntry {
         LogEntry {
@@ -561,14 +563,10 @@ mod tests {
     #[test]
     fn only_a_landed_token_send_is_marked_as_read_from_its_call() {
         let receipt = Receipt {
-            transaction_hash: B256::ZERO,
             status: Some(1),
             gas_used: Some(60_000),
             effective_gas_price: Some(10),
-            l1_fee: None,
-            block_number: Some(100),
-            block_hash: None,
-            logs: None,
+            ..Receipt::unstated(B256::ZERO, Landing { height: 100, block_hash: None })
         };
         let native = held(address(1), 0, 1_000);
         let token = Tracked { asset: AssetId::Token(TokenId::LinkErc20.into()), ..native.clone() };

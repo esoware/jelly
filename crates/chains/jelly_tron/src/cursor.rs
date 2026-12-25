@@ -33,7 +33,8 @@ impl Stream {
 ///
 /// `TronGrid` refuses a fingerprint under any query but the one that gave it out, so rows too large
 /// to read in one page can only be asked for again by time.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
 pub(crate) struct Position {
     pub(crate) fingerprint: Option<String>,
     /// The block time of the last row above. More rows of that block can follow.
@@ -42,16 +43,24 @@ pub(crate) struct Position {
     pub(crate) timed_rows: Option<u32>,
 }
 
-impl Position {
-    pub(crate) fn from_stored(stored: Option<&str>) -> Self {
-        let mut parts = stored.unwrap_or_default().split('/');
+impl From<String> for Position {
+    fn from(stored: String) -> Self {
+        let mut parts = stored.split('/');
         Self {
             fingerprint: parts.next().filter(|text| !text.is_empty()).map(ToOwned::to_owned),
             reached_millis: parts.next().and_then(|text| text.parse().ok()),
             timed_rows: parts.next().and_then(|text| text.parse().ok()),
         }
     }
+}
 
+impl From<Position> for String {
+    fn from(position: Position) -> Self {
+        position.to_string()
+    }
+}
+
+impl Position {
     /// `None` when the page named no next one, which ends the stream.
     pub(crate) fn after(
         &self,
@@ -107,8 +116,7 @@ pub(crate) struct StreamCursor {
     #[serde(rename = "newestMs")]
     pub(crate) newest_millis: Option<i64>,
     pub(crate) resume: Option<Resume>,
-    /// The stored form of a [`Position`].
-    pub(crate) backfill: Option<String>,
+    pub(crate) backfill: Option<Position>,
     #[serde(rename = "complete")]
     pub(crate) is_complete: bool,
     /// Rows reported in blocks a fork could still drop.
@@ -128,14 +136,14 @@ pub(crate) struct Inclusion {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Resume {
-    /// The stored form of a [`Position`].
-    pub(crate) fingerprint: String,
+    #[serde(rename = "fingerprint")]
+    pub(crate) position: Position,
     /// Becomes the frontier once the walk reaches the old one.
     pub(crate) newest: Option<String>,
     #[serde(rename = "newestMs")]
     pub(crate) newest_millis: Option<i64>,
     /// The head's time when the walk began. A row listed late since then can sit above
-    /// `fingerprint`.
+    /// `position`.
     #[serde(rename = "beganMs", default)]
     pub(crate) began_millis: Option<i64>,
 }
@@ -185,11 +193,11 @@ impl StreamCursor {
         self.unsettled.push(inclusion);
     }
 
-    pub(crate) fn advance_backfill(&mut self, fingerprint: Option<&str>, row_count: usize) {
+    pub(crate) fn advance_backfill(&mut self, next: Option<Position>, row_count: usize) {
         if row_count == 0 {
             self.finish_backfill();
         } else {
-            self.backfill_from(fingerprint);
+            self.backfill_from(next);
         }
     }
 
@@ -197,13 +205,12 @@ impl StreamCursor {
         self.is_complete = true;
     }
 
-    pub(crate) fn backfill_from(&mut self, fingerprint: Option<&str>) {
-        match fingerprint {
-            Some(cursor) => {
-                self.backfill = Some(cursor.to_owned());
-                self.is_complete = false;
-            }
-            None => self.finish_backfill(),
+    pub(crate) fn backfill_from(&mut self, next: Option<Position>) {
+        if next.is_none() {
+            self.finish_backfill();
+        } else {
+            self.backfill = next;
+            self.is_complete = false;
         }
     }
 }
@@ -267,16 +274,20 @@ mod tests {
         }
     }
 
+    fn position(stored: &str) -> Position {
+        Position::from(stored.to_owned())
+    }
+
     #[test]
     fn an_empty_page_ends_the_backfill_and_a_fingerprint_continues_it() {
         let mut cursor = StreamCursor::default();
-        cursor.advance_backfill(Some("Fp1"), 2);
-        assert_eq!(cursor.backfill.as_deref(), Some("Fp1"));
+        cursor.advance_backfill(Some(position("Fp1")), 2);
+        assert_eq!(cursor.backfill, Some(position("Fp1")));
         assert!(!cursor.is_complete);
 
-        cursor.advance_backfill(Some("Fp2"), 0);
+        cursor.advance_backfill(Some(position("Fp2")), 0);
         assert!(cursor.is_complete, "a fingerprint with no rows is the end of the stream");
-        assert_eq!(cursor.backfill.as_deref(), Some("Fp1"), "the last useful cursor is kept");
+        assert_eq!(cursor.backfill, Some(position("Fp1")), "the last useful cursor is kept");
 
         let mut dry = StreamCursor::default();
         dry.advance_backfill(None, 3);
@@ -286,8 +297,8 @@ mod tests {
     #[test]
     fn a_backfill_starts_wherever_the_forward_walk_stopped() {
         let mut started = StreamCursor::default();
-        started.backfill_from(Some("Fp1"));
-        assert_eq!(started.backfill.as_deref(), Some("Fp1"));
+        started.backfill_from(Some(position("Fp1")));
+        assert_eq!(started.backfill, Some(position("Fp1")));
         assert!(!started.is_complete);
 
         let mut ended = StreamCursor::default();
@@ -299,9 +310,9 @@ mod tests {
     fn a_cursor_round_trips_through_its_stored_form() {
         let mut cursor = StreamCursor::default();
         cursor.advance_forward("aa", Some(7), TIP_MILLIS);
-        cursor.advance_backfill(Some("Fp1"), 1);
+        cursor.advance_backfill(Some(position("Fp1")), 1);
         cursor.resume = Some(Resume {
-            fingerprint: String::from("Fp2"),
+            position: position("Fp2/9/5"),
             newest: Some(String::from("bb")),
             newest_millis: Some(9),
             began_millis: Some(10),
@@ -320,7 +331,9 @@ mod tests {
         )
         .expect("a stored cursor");
         assert_eq!(stored.newest_millis, Some(7), "the stored key spellings read back");
-        assert_eq!(stored.resume.and_then(|resume| resume.newest_millis), Some(9));
+        let resume = stored.resume.expect("a walk to resume");
+        assert_eq!(resume.newest_millis, Some(9));
+        assert_eq!(resume.position.fingerprint.as_deref(), Some("Fp2"));
         assert!(stored.is_complete);
         assert_eq!(stored.unsettled, [], "a cursor stored before these were kept still reads");
 

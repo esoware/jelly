@@ -261,10 +261,7 @@ impl DaemonEndpoint {
         let answer: SendRawAnswer =
             self.rpc("send_raw_transaction", &params, SMALL_ANSWER_BYTES).await?;
         if answer.is_busy() {
-            return Err(NetError::RateLimited {
-                endpoint: self.label().clone(),
-                retry_after: None,
-            });
+            return Err(NetError::rate_limited(self.label()));
         }
         Ok(answer.read())
     }

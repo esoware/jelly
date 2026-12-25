@@ -70,12 +70,12 @@ impl UtxoAdapter {
         let original = self.pending_original(txid).await?;
         let bumping = match method {
             BumpMethod::Replace => {
-                let descendants = self.unsettled().await?.descendants(original.txid())?;
+                let eviction = self.unsettled().await?.eviction(original.txid())?;
                 Bumping::Replace(Replacing::resolve(
                     &self.params,
                     &self.watch_set(),
                     original,
-                    descendants,
+                    eviction,
                 )?)
             }
             BumpMethod::ChildPaysForParent => {
@@ -97,7 +97,7 @@ impl UtxoAdapter {
                 let evicted = replacing.evicted();
                 rivals = unsettled.conflicts(&replacing.pending().spends);
                 rivals.retain(|txid| !evicted.contains(txid));
-                evicted.len() - 1 + self.claims.built_on(&evicted)
+                evicted.len() - 1 + self.claims.built_on(evicted)
             }
             Bumping::Child(ref child) => {
                 // No pass has listed what a send just made pays back.
@@ -155,7 +155,7 @@ impl UtxoAdapter {
                 drop(pass);
                 let owner = payload.unsigned_txid();
                 self.claims.take_over(owner, &payload.outpoints(), &pending.spends);
-                self.claims.evict(owner, &replacing.evicted() | &resolved.rivals);
+                self.claims.evict(owner, replacing.evicted() | &resolved.rivals);
             }
             Bumping::Child(_) => {
                 self.claims.claim(payload.unsigned_txid(), &payload.outpoints())?;

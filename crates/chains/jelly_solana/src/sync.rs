@@ -324,7 +324,6 @@ async fn walk(
     }
 
     let mut is_read_through = true;
-    let mut changed: Vec<i64> = Vec::new();
     for (target, walk) in targets.iter().zip(walks) {
         let rows = walk.rows();
         let count =
@@ -350,12 +349,10 @@ async fn walk(
             };
             if after != before {
                 inputs.states.set_token_account(address_id, asset, after);
-                changed.push(address_id);
             }
         }
         if inputs.states.scan(address_id, target.token) != cursor {
             inputs.states.set_scan(address_id, target.token, cursor);
-            changed.push(address_id);
         }
     }
     // An account opened and closed since the last pass shows only in what the owner signed.
@@ -367,15 +364,10 @@ async fn walk(
         if !is_walked {
             let seen = Some(TokenAccountSeen::ClosedAt(tip.slot));
             inputs.states.set_token_account(address_id, asset, seen);
-            changed.push(address_id);
             is_read_through = false;
         }
     }
-    changed.sort_unstable();
-    changed.dedup();
-    for address_id in changed {
-        inputs.states.persist_scan(address_id).await?;
-    }
+    inputs.states.persist_dirty().await?;
     listed?;
     failure.map_or(Ok(is_read_through), Err)
 }

@@ -76,7 +76,7 @@ pub use crate::record::{
     TxDetection, TxDirection, TxOutcome, TxRecord, TxRecordBuilder, confirmations,
 };
 pub use crate::script::ScriptKind;
-pub use crate::secret::{KeyKind, KeyMaterial, SecretText};
+pub use crate::secret::{KeyKind, KeyMaterial, SecretText, collect_secret};
 pub use crate::send::{
     RawTx, SendAmount, SignedTx, TxDetail, TxPayload, TxPreview, TxRequest, TxWarning,
     TxWarningKind, UnsignedTx,

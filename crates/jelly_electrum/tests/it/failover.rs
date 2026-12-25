@@ -235,43 +235,28 @@ mod walking {
     #[tokio::test(start_paused = true)]
     async fn bug_a_broadcast_whose_reconnect_fails_goes_to_the_next_endpoint() {
         let txid = tx().compute_txid();
-        let fake = FakeElectrum::new();
-        fake.always(Method::Broadcast, Answer::Result(quoted(&txid.to_string())));
-        let pool = pool_of_two(&fake);
-        let client = pool
-            .call("watch", classify, async |client: Arc<ElectrumClient>| Ok(client))
-            .await
-            .expect("the first endpoint connects");
-        fake.on(Method::HeadersSubscribe, Answer::HangUp);
-        client.watch(&[]).await.expect_err("the first endpoint closes its socket");
-        fake.on(Method::ServerVersion, Answer::HangUp);
+        for reconnected in [Answer::HangUp, Answer::Silence] {
+            let fake = FakeElectrum::new();
+            fake.always(Method::Broadcast, Answer::Result(quoted(&txid.to_string())));
+            let pool = pool_of_two(&fake);
+            let client = pool
+                .call("watch", classify, async |client: Arc<ElectrumClient>| Ok(client))
+                .await
+                .expect("the first endpoint connects");
+            fake.on(Method::HeadersSubscribe, Answer::HangUp);
+            client.watch(&[]).await.expect_err("the first endpoint closes its socket");
+            fake.on(Method::ServerVersion, reconnected.clone());
 
-        let sent = broadcast_on(&pool).await;
-        assert_eq!(
-            sent.as_ref().ok(),
-            Some(&txid),
-            "expected the second endpoint to take the transaction, since the first one was never \
-             sent it, but {} broadcasts went out and the send ended with {sent:?}",
-            fake.calls_to(Method::Broadcast).len(),
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_broadcast_whose_reconnect_stalls_goes_to_the_next_endpoint() {
-        let txid = tx().compute_txid();
-        let fake = FakeElectrum::new();
-        fake.always(Method::Broadcast, Answer::Result(quoted(&txid.to_string())));
-        let pool = pool_of_two(&fake);
-        let client = pool
-            .call("watch", classify, async |client: Arc<ElectrumClient>| Ok(client))
-            .await
-            .expect("the first endpoint connects");
-        fake.on(Method::HeadersSubscribe, Answer::HangUp);
-        client.watch(&[]).await.expect_err("the first endpoint closes its socket");
-        fake.on(Method::ServerVersion, Answer::Silence);
-
-        assert_eq!(broadcast_on(&pool).await.expect("the second endpoint takes it"), txid);
-        assert_eq!(fake.calls_to(Method::Broadcast).len(), 1);
+            let sent = broadcast_on(&pool).await;
+            assert_eq!(
+                sent.as_ref().ok(),
+                Some(&txid),
+                "expected the second endpoint to take the transaction, since the first one was \
+                 never sent it, but its reconnect met {reconnected:?} and the send ended with \
+                 {sent:?}"
+            );
+            assert_eq!(fake.calls_to(Method::Broadcast).len(), 1);
+        }
     }
 
     /// `ElectrumX` answers a session past its cost limit with aiorpcX's

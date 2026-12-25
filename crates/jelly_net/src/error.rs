@@ -85,6 +85,10 @@ impl NetError {
         Self::Protocol { endpoint: label.clone(), detail }
     }
 
+    pub fn rate_limited(label: &EndpointLabel) -> Self {
+        Self::RateLimited { endpoint: label.clone(), retry_after: None }
+    }
+
     pub fn passed_over(label: &EndpointLabel, detail: &'static str) -> Self {
         Self::PassedOver { endpoint: label.clone(), detail }
     }

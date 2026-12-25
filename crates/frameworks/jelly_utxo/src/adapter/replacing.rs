@@ -12,7 +12,7 @@ use crate::fee::check_relay_floor;
 use crate::original::Original;
 use crate::params::UtxoParams;
 use crate::replacement::{ReplacementRequest, build_replacement, min_replacement_rate};
-use crate::unsettled::Descendants;
+use crate::unsettled::Eviction;
 use crate::utxo::Utxo;
 
 /// Misidentifying the change only shifts which output pays the higher fee, never
@@ -23,7 +23,7 @@ pub(super) struct Replacing {
     sources: Vec<Watched>,
     recipient: ScriptBuf,
     recipient_address: String,
-    descendants: Descendants,
+    eviction: Eviction,
 }
 
 impl Replacing {
@@ -31,7 +31,7 @@ impl Replacing {
         params: &UtxoParams,
         watched: &[Watched],
         original: Original,
-        descendants: Descendants,
+        eviction: Eviction,
     ) -> Result<Self, UtxoError> {
         let txid = original.txid();
         let pays = |entry: &Watched, script: &Script| entry.script.script_pubkey() == script;
@@ -59,14 +59,14 @@ impl Replacing {
         let sources = sources_led_by(change, spenders);
         let recipient_address =
             params.address_of(&recipient).ok_or(UtxoError::UnnameableRecipient { txid })?;
-        Ok(Self { original, sources, recipient, recipient_address, descendants })
+        Ok(Self { original, sources, recipient, recipient_address, eviction })
     }
 
     pub(super) fn min_rate(&self, fee_context: &FeeContext) -> Result<FeeRate, UtxoError> {
         min_replacement_rate(
             fee_context.incremental_relay_fee,
             &self.original,
-            self.descendants.fee,
+            self.eviction.descendant_fee,
         )
     }
 
@@ -91,11 +91,8 @@ impl Replacing {
         }
     }
 
-    /// The original and everything that spends its outputs.
-    pub(super) fn evicted(&self) -> BTreeSet<Txid> {
-        let mut evicted = self.descendants.txids.clone();
-        evicted.insert(self.original.txid());
-        evicted
+    pub(super) const fn evicted(&self) -> &BTreeSet<Txid> {
+        &self.eviction.txids
     }
 
     /// The minimum leaves out what the descendants paid, which the planner adds to the fee.
@@ -119,7 +116,7 @@ impl Replacing {
             to_script: &self.recipient,
             extras,
             tip_height,
-            descendant_fee: self.descendants.fee,
+            descendant_fee: self.eviction.descendant_fee,
             incremental_relay_fee: fee_context.incremental_relay_fee,
         };
         build_replacement(params, &self.original, &request)

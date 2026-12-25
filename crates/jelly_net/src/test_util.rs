@@ -8,7 +8,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use jelly_core::test_util::{FakeClock, MemoryPinStore};
 use jelly_core::{ChainId, Clock, EndpointLabel, Transport};
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
@@ -332,9 +332,22 @@ pub struct ServedRequest {
 }
 
 impl ServedRequest {
+    fn target(&self) -> &str {
+        self.head.split(' ').nth(1).expect("the request line names a target")
+    }
+
     pub fn path(&self) -> &str {
-        let target = self.head.split(' ').nth(1).expect("the request line names a target");
+        let target = self.target();
         target.split_once('?').map_or(target, |(path, _)| path)
+    }
+
+    pub fn param(&self, name: &str) -> Option<&str> {
+        let (_, query) = self.target().split_once('?')?;
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(field, _)| *field == name)
+            .map(|(_, value)| value)
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -390,6 +403,32 @@ impl LoopbackHttp {
             }
         });
         Ok(Self { url, requests, _server: server })
+    }
+
+    /// Answers each JSON-RPC call, alone or in a batch, with a result or an error's code and
+    /// message.
+    pub async fn json_rpc(
+        answer: impl Fn(&str, &Value) -> Result<Value, (i64, &'static str)> + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start(move |request| {
+            let respond = |call: &Value| {
+                let method = call["method"].as_str().expect("a call names its method");
+                let mut answered = json!({ "jsonrpc": "2.0", "id": call["id"] });
+                match answer(method, &call["params"]) {
+                    Ok(result) => answered["result"] = result,
+                    Err((code, message)) => {
+                        answered["error"] = json!({ "code": code, "message": message });
+                    }
+                }
+                answered
+            };
+            let asked: Value = serde_json::from_str(&request.body).expect("a json-rpc request");
+            let body: Value = asked
+                .as_array()
+                .map_or_else(|| respond(&asked), |calls| calls.iter().map(respond).collect());
+            ("200 OK", body.to_string())
+        })
+        .await
     }
 
     pub fn url(&self) -> &str {

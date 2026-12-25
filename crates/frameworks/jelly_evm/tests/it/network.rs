@@ -78,27 +78,13 @@ async fn one_address_is_valid_on_both_networks_and_the_asset_is_not() {
     }
 }
 
-/// Answers each JSON-RPC call with a result, or with an error message.
+/// Answers each JSON-RPC call with a result spelled as JSON, or with an error message.
 async fn rpc_service(
     answer: impl Fn(&str, &str) -> Result<String, &'static str> + Send + 'static,
 ) -> LoopbackHttp {
-    LoopbackHttp::start(move |request| {
-        let respond = |call: &Value| {
-            let method = call["method"].as_str().expect("a method");
-            let body = match answer(method, &call["params"].to_string()) {
-                Ok(result) => format!(r#""result":{result}"#),
-                Err(message) => format!(r#""error":{{"code":-32000,"message":"{message}"}}"#),
-            };
-            format!(r#"{{"jsonrpc":"2.0","id":{},{body}}}"#, call["id"])
-        };
-        let asked: Value = serde_json::from_str(&request.body).expect("a json-rpc request");
-        let answered = match asked.as_array() {
-            Some(calls) => {
-                format!("[{}]", calls.iter().map(respond).collect::<Vec<_>>().join(","))
-            }
-            None => respond(&asked),
-        };
-        ("200 OK", answered)
+    LoopbackHttp::json_rpc(move |method, params| {
+        let result = answer(method, &params.to_string()).map_err(|message| (-32000, message))?;
+        Ok(serde_json::from_str(&result).expect("a result is json"))
     })
     .await
     .expect("the loopback service starts")

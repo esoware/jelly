@@ -105,14 +105,8 @@ pub(crate) enum Verdict {
     Expired,
 }
 
-/// `last_height` is the last block the send can be in. Until that solidifies, a node a few blocks
-/// behind can miss it, or a fork can put it there.
-pub(crate) fn verdict(
-    info: &TransactionInfo,
-    is_held: bool,
-    tip: &BlockRef,
-    last_height: u64,
-) -> Verdict {
+/// `is_held` while a block could still take the send.
+pub(crate) fn verdict(info: &TransactionInfo, is_held: bool, tip: &BlockRef) -> Verdict {
     if let Some(height) = info.height() {
         let landed = Landed {
             height,
@@ -122,10 +116,7 @@ pub(crate) fn verdict(
         };
         return Verdict::Landed { landed, is_settled: tip.has_settled(height) };
     }
-    if is_held || !tip.has_settled(last_height) {
-        return Verdict::InFlight;
-    }
-    Verdict::Expired
+    if is_held { Verdict::InFlight } else { Verdict::Expired }
 }
 
 /// Counted from the block the header names by its low sixteen bits, so a missed slot or a head far
@@ -163,7 +154,7 @@ mod tests {
     #[test]
     fn a_receipt_means_it_landed_and_it_settles_once_it_is_deep_enough() {
         let receipt = info(r#"{"id":"aa","blockNumber":100,"blockTimeStamp":1000,"fee":265000}"#);
-        let shallow = verdict(&receipt, false, &tip(100, 0), 1_000_000);
+        let shallow = verdict(&receipt, false, &tip(100, 0));
         let Verdict::Landed { landed, is_settled } = shallow else {
             panic!("a receipt is a landing");
         };
@@ -172,21 +163,15 @@ mod tests {
         assert_eq!(landed.result, ContractResult::Success);
         assert!(!is_settled, "one block deep is not solidified");
 
-        let deep = verdict(&receipt, false, &tip(118, 0), 1_000_000);
+        let deep = verdict(&receipt, false, &tip(118, 0));
         assert!(matches!(deep, Verdict::Landed { is_settled: true, .. }));
     }
 
     #[test]
-    fn no_receipt_is_in_flight_while_a_node_holds_it_or_the_window_is_open() {
+    fn no_receipt_is_in_flight_only_while_the_send_is_held() {
         let missing = info("{}");
-        assert_eq!(verdict(&missing, true, &tip(9_000, 0), 1_000), Verdict::InFlight);
-        assert_eq!(verdict(&missing, false, &tip(1_000, 0), 1_000), Verdict::InFlight);
-        assert_eq!(verdict(&missing, false, &tip(1_017, 0), 1_000), Verdict::InFlight);
-        assert_eq!(
-            verdict(&missing, false, &tip(1_018, 0), 1_000),
-            Verdict::Expired,
-            "nineteen blocks deep is solidified"
-        );
+        assert_eq!(verdict(&missing, true, &tip(9_000, 0)), Verdict::InFlight);
+        assert_eq!(verdict(&missing, false, &tip(9_000, 0)), Verdict::Expired);
     }
 
     #[test]
@@ -208,7 +193,7 @@ mod tests {
         let receipt = info(
             r#"{"id":"aa","blockNumber":9,"blockTimeStamp":9000,"fee":345000,"receipt":{"result":"OUT_OF_ENERGY"}}"#,
         );
-        let Verdict::Landed { landed, .. } = verdict(&receipt, false, &tip(9, 0), 1) else {
+        let Verdict::Landed { landed, .. } = verdict(&receipt, false, &tip(9, 0)) else {
             panic!("a receipt is a landing");
         };
         let record = tracked("aa", 7).landed_record(&landed, 9);

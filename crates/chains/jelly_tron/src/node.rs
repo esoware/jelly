@@ -104,7 +104,7 @@ impl Answered {
     }
 
     fn turned_away(&self) -> NetError {
-        NetError::RateLimited { endpoint: self.endpoint.clone(), retry_after: None }
+        NetError::rate_limited(&self.endpoint)
     }
 
     /// Why another endpoint should be asked. After [`NetError::PassedOver`], this answer is still

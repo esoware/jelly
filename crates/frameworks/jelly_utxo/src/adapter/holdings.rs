@@ -1,3 +1,7 @@
+use std::collections::HashSet;
+
+use bitcoin::OutPoint;
+
 use crate::adapter::UtxoAdapter;
 use crate::adapter::watched::Watched;
 use crate::cursor::SyncCursor;
@@ -57,9 +61,10 @@ impl UtxoAdapter {
 
         let doomed = unsettled.with_descendants(doomed);
         coins.retain(|coin| coin.is_confirmed() || !doomed.contains(&coin.outpoint().txid));
-        let (contested, free) = coins
-            .into_iter()
-            .partition(|coin| unsettled.spenders(coin.outpoint()).next().is_some());
+        let spent: HashSet<OutPoint> =
+            unsettled.iter().flat_map(|tx| &tx.spends).copied().collect();
+        let (contested, free) =
+            coins.into_iter().partition(|coin| spent.contains(&coin.outpoint()));
         Ok(Holdings { free, contested, unsettled, tip })
     }
 }

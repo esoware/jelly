@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
-    CursorStore as _, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome, WalletEvent,
-    confirmations,
+    CursorStore as _, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome, TxRecord,
+    WalletEvent, confirmations,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, RefusingCursorStore, TxRequestBuilder,
         balances, records,
@@ -1135,18 +1135,24 @@ async fn bug_a_pass_whose_deadline_falls_in_a_slow_log_window_still_reports_its_
     );
 }
 
-/// A reorg drops a transaction for good when the new chain holds one that conflicts with it.
-#[tokio::test]
-async fn bug_a_token_payment_a_reorg_removed_is_no_longer_reported_as_mined() {
+/// The next log query leaves the payment out.
+async fn paid_in_the_newest_block() -> (Harness, TxRecord) {
     let harness = Harness::new(Setup::default().one_window());
-    harness.watch_owner().await.unwrap();
-    let recorded: Vec<Value> = serde_json::from_str(&logs("result")).unwrap();
+    harness.watch_owner().await.expect("the owner is watched");
+    let recorded: Vec<Value> = serde_json::from_str(&logs("result")).expect("recorded logs");
     let mut incoming = recorded[0].clone();
     incoming["blockNumber"] = serde_json::json!(format!("{TIP:#x}"));
     harness.node.on(Method::GetLogs, Answer::ok(&serde_json::json!([incoming]).to_string()));
     harness.node.quiet(&sheet(0));
-    harness.sync().await.unwrap();
+    harness.sync().await.expect("the pass reads the payment");
     let [paid] = harness.records().try_into().expect("one payment in the newest block");
+    (harness, paid)
+}
+
+/// A reorg drops a transaction for good when the new chain holds one that conflicts with it.
+#[tokio::test]
+async fn bug_a_token_payment_a_reorg_removed_is_no_longer_reported_as_mined() {
+    let (harness, paid) = paid_in_the_newest_block().await;
     assert_eq!((paid.direction, paid.height), (TxDirection::Incoming, Some(TIP)));
 
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
@@ -1172,15 +1178,7 @@ async fn bug_a_token_payment_a_reorg_removed_is_no_longer_reported_as_mined() {
 /// Nodes at one height can still serve different logs for a while.
 #[tokio::test]
 async fn a_token_payment_a_log_query_leaves_out_keeps_the_block_its_receipt_names() {
-    let harness = Harness::new(Setup::default().one_window());
-    harness.watch_owner().await.unwrap();
-    let recorded: Vec<Value> = serde_json::from_str(&logs("result")).unwrap();
-    let mut incoming = recorded[0].clone();
-    incoming["blockNumber"] = serde_json::json!(format!("{TIP:#x}"));
-    harness.node.on(Method::GetLogs, Answer::ok(&serde_json::json!([incoming]).to_string()));
-    harness.node.quiet(&sheet(0));
-    harness.sync().await.unwrap();
-    let [paid] = harness.records().try_into().expect("one payment in the newest block");
+    let (harness, paid) = paid_in_the_newest_block().await;
 
     harness
         .node

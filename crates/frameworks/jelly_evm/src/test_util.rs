@@ -177,15 +177,9 @@ pub struct ListedPayment {
 impl ListedPayment {
     /// Answers as Routescan does, which leaves out what is below `startblock`.
     fn history(&self, request: &ServedRequest) -> Value {
-        let param = |name: &str| {
-            request
-                .head
-                .split(['?', '&', ' '])
-                .find_map(|pair| pair.strip_prefix(name))
-                .expect("every history request names it")
-        };
-        let start: u64 = param("startblock=").parse().expect("a block height");
-        if param("action=") != "txlist" || start > self.block {
+        let param = |name: &str| request.param(name).expect("every history request names it");
+        let start: u64 = param("startblock").parse().expect("a block height");
+        if param("action") != "txlist" || start > self.block {
             return json!([]);
         }
         json!([{
@@ -202,17 +196,6 @@ impl ListedPayment {
     }
 }
 
-fn node_answer(call: &Value, chain_id: u64, tip: u64) -> Value {
-    let result = match call["method"].as_str().expect("a method name") {
-        "eth_chainId" => format!("{chain_id:#x}"),
-        "eth_blockNumber" => format!("{tip:#x}"),
-        // No Multicall3, so the balances come in a batch.
-        "eth_call" => "0x".to_owned(),
-        _ => "0x1".to_owned(),
-    };
-    json!({ "jsonrpc": "2.0", "id": call["id"], "result": result })
-}
-
 /// Syncs `payment.to` once, on a network at `tip` whose history service lists only `payment`.
 pub async fn assert_one_pass_lists(
     spec: &'static ChainSpec,
@@ -221,13 +204,14 @@ pub async fn assert_one_pass_lists(
     tip: u64,
     payment: ListedPayment,
 ) {
-    let rpc = LoopbackHttp::start(move |request| {
-        let asked: Value = serde_json::from_str(&request.body).expect("a json-rpc request");
-        let answer = |call: &Value| node_answer(call, params.chain_id, tip);
-        let body: Value = asked
-            .as_array()
-            .map_or_else(|| answer(&asked), |calls| calls.iter().map(answer).collect());
-        ("200 OK", body.to_string())
+    let rpc = LoopbackHttp::json_rpc(move |method, _| {
+        Ok(Value::String(match method {
+            "eth_chainId" => format!("{:#x}", params.chain_id),
+            "eth_blockNumber" => format!("{tip:#x}"),
+            // No Multicall3, so the balances come in a batch.
+            "eth_call" => "0x".to_owned(),
+            _ => "0x1".to_owned(),
+        }))
     })
     .await
     .expect("a loopback node");

@@ -152,10 +152,7 @@ pub(crate) async fn request(
     let response: Value = serde_json::from_str(&body)
         .map_err(|_| NetError::protocol(endpoint.label(), "invalid XRP response"))?;
     if method == Method::Submit && is_turned_away(&response["result"]) {
-        return Err(NetError::RateLimited {
-            endpoint: endpoint.label().clone(),
-            retry_after: None,
-        });
+        return Err(NetError::rate_limited(endpoint.label()));
     }
     answer(method, params, response).map_err(|detail| NetError::protocol(endpoint.label(), detail))
 }
