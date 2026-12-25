@@ -154,7 +154,21 @@ pub(crate) async fn request(
     if method == Method::Submit && is_turned_away(&response["result"]) {
         return Err(NetError::rate_limited(endpoint.label()));
     }
-    answer(method, params, response).map_err(|detail| NetError::protocol(endpoint.label(), detail))
+    let result =
+        answer(method, response).map_err(|detail| NetError::protocol(endpoint.label(), detail))?;
+    if method == Method::AccountTx && !has_history(params, &result) {
+        return Err(NetError::passed_over(endpoint.label(), "incomplete XRP ledger history"));
+    }
+    Ok(result)
+}
+
+/// An `actNotFound` answer has none, since rippled and Clio list a deleted account's history and an
+/// empty one for an account that never existed.
+fn has_history(params: &Value, result: &Value) -> bool {
+    params["ledger_index_min"]
+        .as_u64()
+        .zip(params["ledger_index_max"].as_u64())
+        .is_some_and(|(first, last)| covers_range(result, first, last))
 }
 
 /// rippled answers with one of these errors before it reads the transaction, and with a tel code
@@ -176,7 +190,7 @@ fn is_turned_away(result: &Value) -> bool {
         )
 }
 
-fn answer(method: Method, params: &Value, mut response: Value) -> Result<Value, &'static str> {
+fn answer(method: Method, mut response: Value) -> Result<Value, &'static str> {
     let result = response.get_mut("result").ok_or("missing XRP result")?.take();
     if !result.is_object() {
         return Err("invalid XRP result");
@@ -189,15 +203,6 @@ fn answer(method: Method, params: &Value, mut response: Value) -> Result<Value, 
     // rippled reports `closed_ledger` in its place until it has synced.
     if method == Method::ServerState && result.pointer("/state/validated_ledger").is_none() {
         return Err("no validated XRP ledger");
-    }
-    // Failing here rotates the pool past a server without the full history. That includes an
-    // `actNotFound` answer, since rippled and Clio list a deleted account's history and an
-    // empty one for an account that never existed.
-    if method == Method::AccountTx {
-        let wanted = params["ledger_index_min"].as_u64().zip(params["ledger_index_max"].as_u64());
-        if wanted.is_none_or(|(first, last)| !covers_range(&result, first, last)) {
-            return Err("incomplete XRP ledger history");
-        }
     }
     Ok(result)
 }
@@ -279,23 +284,22 @@ mod tests {
         let info = json!({"result": {"account": DELETED, "error": "actNotFound", "error_code": 19,
             "error_message": "Account not found.", "ledger_index": 107_774_530,
             "validated": true, "status": "error"}});
-        let read = answer(Method::AccountInfo, &json!({"account": DELETED}), info).unwrap();
+        let read = answer(Method::AccountInfo, info).unwrap();
         assert_eq!(read["error"], "actNotFound");
 
         let history = json!({"result": {"account": DELETED, "ledger_index_max": 107_774_530,
             "ledger_index_min": 32_570, "limit": 10, "transactions": [], "validated": true,
             "status": "success"}});
-        answer(Method::AccountTx, &history_params(), history).unwrap();
+        let listed = answer(Method::AccountTx, history).unwrap();
+        assert!(has_history(&history_params(), &listed));
     }
 
     #[test]
     fn a_server_that_will_not_list_a_missing_accounts_history_is_rotated_away_from() {
         let refused = json!({"result": {"account": DELETED, "error": "actNotFound",
             "status": "error", "validated": true}});
-        assert_eq!(
-            answer(Method::AccountTx, &history_params(), refused),
-            Err("incomplete XRP ledger history")
-        );
+        let read = answer(Method::AccountTx, refused).unwrap();
+        assert!(!has_history(&history_params(), &read));
     }
 
     fn node(servers: &[&LoopbackHttp], clock: Arc<dyn Clock>) -> Arc<PooledNode> {
@@ -448,6 +452,28 @@ mod tests {
             "expected the up-to-date server to price the payment, but in three tries it was asked \
              {} time(s): {quotes:?}",
             current.requests().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_a_server_without_the_whole_history_is_still_the_first_asked() {
+        let since = |first_ledger: u64| {
+            move |params: &Value| {
+                json!({"account":params["account"],"validated":true,"transactions":[],
+                    "ledger_index_min":first_ledger,"ledger_index_max":params["ledger_index_max"]})
+            }
+        };
+        let recent = serving(Value::Null, since(100_000_000)).await;
+        let whole = serving(Value::Null, since(32_570)).await;
+        let node = node(&[&recent, &whole], Arc::new(FakeClock::default()));
+        node.call(Method::AccountInfo, history_params()).await.expect("the first one answers");
+        for _ in 0..2 {
+            node.call(Method::AccountTx, history_params()).await.expect("the second one has it");
+        }
+        assert_eq!(
+            (recent.requests().len(), whole.requests().len()),
+            (3, 2),
+            "a server that only lacks old ledgers has not failed, so the next read asks it first"
         );
     }
 

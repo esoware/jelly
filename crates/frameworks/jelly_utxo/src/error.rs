@@ -105,8 +105,6 @@ pub enum UtxoError {
         #[source]
         source: Box<Self>,
     },
-    #[error("the server is at block {tip}, behind block {known}, which the wallet has seen")]
-    StaleServer { tip: u32, known: u32 },
     #[error("{message}")]
     RefusedAddress { message: &'static str },
     #[error("{} does not belong to {}", asset.key(), chain.display_name())]
@@ -207,7 +205,6 @@ impl UtxoError {
             | Self::MissingPrevout { .. }
             | Self::Payload { .. }
             | Self::OriginalOverspends { .. }
-            | Self::StaleServer { .. }
             | Self::Signing { .. }
             | Self::InvalidTip { .. }
             | Self::Address(_)
@@ -235,9 +232,7 @@ impl UtxoError {
         match *self {
             Self::Electrum(ref inner) => inner.kind(),
             Self::Net(ref inner) => inner.kind(),
-            Self::Server { .. } | Self::OriginalOverspends { .. } | Self::StaleServer { .. } => {
-                FailureKind::Protocol
-            }
+            Self::Server { .. } | Self::OriginalOverspends { .. } => FailureKind::Protocol,
             Self::InsufficientFunds { .. }
             | Self::Overflow { .. }
             | Self::AboveMaxMoney { .. }
@@ -284,10 +279,7 @@ impl UtxoError {
     const fn outcome(&self) -> Outcome {
         match *self {
             Self::Electrum(ref inner) => inner.outcome(),
-            Self::Net(_)
-            | Self::Server { .. }
-            | Self::OriginalOverspends { .. }
-            | Self::StaleServer { .. } => Outcome::Rotate,
+            Self::Net(_) | Self::Server { .. } | Self::OriginalOverspends { .. } => Outcome::Rotate,
             Self::InsufficientFunds { .. }
             | Self::Overflow { .. }
             | Self::AboveMaxMoney { .. }
@@ -355,7 +347,6 @@ impl UtxoError {
             error @ (Self::InvalidTip { .. }
             | Self::Server { .. }
             | Self::OriginalOverspends { .. }
-            | Self::StaleServer { .. }
             | Self::UnpricedDescendant { .. }) => ChainError::rpc(error),
             error @ (Self::NoBumpMethod { .. }
             | Self::ForeignAsset { .. }

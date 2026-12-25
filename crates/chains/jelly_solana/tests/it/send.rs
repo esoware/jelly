@@ -165,29 +165,28 @@ mod native_transfers {
         );
     }
 
-    /// A blockhash is good for 150 blocks, and a node further behind still hands out its own.
+    /// A send confirms within seconds, and the pass that settles it can be eight seconds away.
     #[tokio::test]
-    async fn bug_a_blockhash_the_wallet_has_already_seen_expire_is_refused() {
-        const BLOCKS_BEHIND: u64 = 151;
+    async fn bug_a_send_the_balance_already_shows_is_not_taken_from_it_again() {
+        const PAID: u64 = 3_000_000_000;
+        const LEFT: u64 = common::BALANCE_LAMPORTS - PAID - 10_000;
         let harness = Harness::priced().await;
-        harness.sync().await.unwrap();
-        harness.node.always(
-            Method::GetLatestBlockhash,
-            Answer::ok(&json!({
-                "context": { "slot": common::SLOT - BLOCKS_BEHIND },
-                "value": {
-                    "blockhash": common::BLOCKHASH,
-                    "lastValidBlockHeight": common::EXPIRY_HEIGHT - BLOCKS_BEHIND,
-                },
-            })),
-        );
+        sent(&harness, &request(PEER, native(), PAID)).await;
+        harness.node.always(Method::GetBalance, Answer::ok(&common::contextual(&json!(LEFT))));
+        let next = request(PEER, native(), LEFT / 2);
+        let landed_at = |slot, level| Answer::ok(&statuses(&[Some((slot, level, false))]));
 
-        let built = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await;
-        assert!(
-            built.is_err(),
-            "the last pass read a height past this blockhash's last valid one, so the payment can \
-             never land: {built:?}"
-        );
+        for (slot, level) in [(common::SLOT + 1, "confirmed"), (common::SLOT, "processed")] {
+            harness.node.always(Method::GetSignatureStatuses, landed_at(slot, level));
+            let built = harness.adapter.build_tx(&next).await;
+            assert!(
+                matches!(built, Err(ChainError::InsufficientFunds { .. })),
+                "{level} in slot {slot}, which the balance may not show: {built:?}"
+            );
+        }
+
+        harness.node.always(Method::GetSignatureStatuses, landed_at(common::SLOT, "confirmed"));
+        harness.adapter.build_tx(&next).await.expect("half of what is left");
     }
 
     #[tokio::test]
@@ -563,6 +562,21 @@ mod token_transfers {
             detail(&unsigned.preview.details, "Compute unit limit").as_deref(),
             Some("36000")
         );
+    }
+
+    #[tokio::test]
+    async fn bug_a_token_send_the_balance_already_shows_is_not_taken_from_it_again() {
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, false);
+        sent(&harness, &request(PEER, usdc(), 30_000_000)).await;
+        let next = request(PEER, usdc(), 15_000_000);
+        stock_usdc(&harness.node, 20_000_000, false);
+        let built = harness.adapter.build_tx(&next).await;
+        assert!(matches!(built, Err(ChainError::InsufficientFunds { .. })), "{built:?}");
+
+        let landed = statuses(&[Some((common::SLOT, "confirmed", false))]);
+        harness.node.always(Method::GetSignatureStatuses, Answer::ok(&landed));
+        harness.adapter.build_tx(&next).await.expect("20 USDC are left");
     }
 
     #[tokio::test]

@@ -851,6 +851,49 @@ async fn the_best_answer_set_aside_stands_once_no_endpoint_improves_on_it() {
     }
 }
 
+async fn set_aside_by_b(harness: &Harness) -> Result<String, NetError> {
+    let best = BestAnswer::default();
+    let answered = harness
+        .pool
+        .call("head", rotate, async |connection| {
+            if connection.url == ENDPOINT_A {
+                return Ok(connection.url.clone());
+            }
+            let label = EndpointLabel::from_url(&connection.url);
+            Err(best.set_aside(&label, 0, connection.url.clone()))
+        })
+        .await;
+    best.settle(answered)
+}
+
+const fn backing_off_for(backoff: Duration) -> PacerPolicy {
+    PacerPolicy { backoff_floor: backoff, backoff_ceiling: backoff, ..PacerPolicy::UNTHROTTLED }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_an_answer_to_settle_for_does_not_wait_out_the_cooldown_of_an_endpoint_that_is_down() {
+    let harness = harness_with(&[ENDPOINT_A, ENDPOINT_B], backing_off_for(Duration::from_secs(40)));
+    harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
+    for walk in ["the walk that finds a down", "the walk during its cooldown"] {
+        let settled = timeout(Duration::from_secs(3), set_aside_by_b(&harness)).await;
+        let settled = settled.unwrap_or_else(|_| panic!("{walk} held b's answer back"));
+        assert_eq!(settled.expect("b answered"), ENDPOINT_B, "{walk}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_better_answer_a_moment_away_is_waited_for() {
+    let cooldown = Duration::from_millis(500);
+    let harness = harness_with(&[ENDPOINT_A, ENDPOINT_B], backing_off_for(cooldown));
+    harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
+    assert_eq!(harness.pool.call("head", rotate, echo).await.expect("b answers"), ENDPOINT_B);
+
+    harness.connector.refused_urls.lock().clear();
+    let (settled, ()) =
+        tokio::join!(set_aside_by_b(&harness), advance_while_asleep(&harness, cooldown));
+    assert_eq!(settled.expect("both endpoints are up"), ENDPOINT_A);
+}
+
 fn pinned_a_beside_b(harness: &Harness) -> Pool<FakeConnection> {
     let pinned = endpoint(ENDPOINT_A).expect("a canonical url").with_origin(EndpointOrigin::Pinned);
     harness.pool_over(vec![pinned, endpoint(ENDPOINT_B).expect("a canonical url")])

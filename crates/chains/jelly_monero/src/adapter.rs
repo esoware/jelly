@@ -551,6 +551,8 @@ mod tests {
     const HEIGHT: u64 = 3_000_000;
     const GENESIS: &str = "418015bb9ae982a1975da7d79277c2705727a56894ba0fb246adaabb1f4632e3";
     const SUBMIT: &str = "/send_raw_transaction";
+    /// monerod's epee answer to a range that ends past its tip, a lone `status` of `Failed`.
+    const FAILED: &str = "\x01\x11\x01\x01\x01\x01\x02\x01\x01\x04\x06status\x0a\x18Failed";
 
     async fn daemon(
         height: u64,
@@ -576,6 +578,9 @@ mod tests {
                     json!({"status": "OK", "missed_tx": call["txs_hashes"]})
                 }
                 (SUBMIT, _) => json!({"status": submit_status}),
+                ("/get_blocks.bin" | "/get_output_distribution.bin", _) => {
+                    return ("200 OK", FAILED.to_owned());
+                }
                 _ => return ("404 Not Found", String::new()),
             };
             ("200 OK", body.to_string())
@@ -584,10 +589,8 @@ mod tests {
         .expect("a loopback server")
     }
 
-    /// Born above the chain, so a pass has no block to fetch.
-    async fn adapter(daemons: &[&LoopbackHttp]) -> MoneroAdapter {
-        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let runtime = NetRuntime::with_pacing(Arc::clone(&clock), PacerPolicy::UNTHROTTLED);
+    fn pooled(daemons: &[&LoopbackHttp]) -> (Arc<NetRuntime>, PooledNode) {
+        let runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
         let client = HttpClient::new(None).expect("an http client");
         let connector = MoneroConnector::new(client, Duration::from_secs(5));
         let endpoints = daemons
@@ -597,7 +600,14 @@ mod tests {
             })
             .collect();
         let pool = runtime.pool(CHAIN, Transport::MoneroRpc, Arc::new(connector), endpoints);
-        let node = Arc::new(PooledNode::new(Arc::new(pool)).expect("a monero pool"));
+        (runtime, PooledNode::new(Arc::new(pool)).expect("a monero pool"))
+    }
+
+    /// Born above the chain, so a pass has no block to fetch.
+    async fn adapter(daemons: &[&LoopbackHttp]) -> MoneroAdapter {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let (_, node) = pooled(daemons);
+        let node = Arc::new(node);
         let cursors = Arc::new(MemoryCursorStore::new());
         MoneroAdapter::builder(node, account(), cursors, clock, HEIGHT)
             .build()
@@ -663,5 +673,21 @@ mod tests {
             "expected the wallet to follow the node that has synced, but it followed one that \
              reports itself two million blocks short: {progress:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn bug_a_node_that_is_catching_up_is_not_failed_for_the_blocks_it_lacks() {
+        let syncing = daemon(HEIGHT - 5, false, "BUSY").await;
+        let synced = daemon(HEIGHT, true, "OK").await;
+        let (runtime, node) = pooled(&[&syncing, &synced]);
+        let tip = node.tip_height().await.unwrap();
+        node.blocks(tip - 1..=tip).await.expect_err("the fake serves no blocks");
+        node.distribution(tip).await.expect_err("nor a distribution");
+        let failures = |daemon: &LoopbackHttp| {
+            let endpoint = Endpoint::parse(CHAIN, Transport::MoneroRpc, daemon.url()).unwrap();
+            runtime.health().entry(CHAIN, endpoint.url()).health.failures
+        };
+        assert_eq!(failures(&syncing), 0, "it lacks only what it has yet to download");
+        assert_ne!(failures(&synced), 0, "a node at the tip has no such excuse");
     }
 }

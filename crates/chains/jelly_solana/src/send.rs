@@ -75,11 +75,10 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         Some(token) => Route::token(payer, recipient, token),
     };
     let sampled_accounts = route.writable_accounts();
-    // Before the balance, so a send that lands in between counts twice rather than not at all.
-    let lamports_in_flight = inputs.states.in_flight_spend(address_id, NATIVE);
-    let amount_in_flight = inputs.states.in_flight_spend(address_id, request.asset);
+    // Before the balance, so one that a pass settles in between isn't missed.
+    let sends = inputs.states.in_flight(address_id);
     let (reads, optional) = tokio::join!(
-        inputs.client.build_reads(&route, inputs.states.block_height()),
+        inputs.client.build_reads(&route, inputs.states.block_height(), &sends),
         inputs.client.optional_reads(&route)
     );
     let reads = reads?;
@@ -99,10 +98,10 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         inputs.client.optional_reads(&route).await
     };
 
-    let balances = reads.balances;
+    let Balances { lamports, spendable } = reads.balances;
     let available = Balances {
-        lamports: balances.lamports.saturating_sub(lamports_in_flight),
-        spendable: balances.spendable.saturating_sub(amount_in_flight),
+        lamports: lamports.saturating_sub(reads.in_flight.lamports),
+        spendable: spendable.saturating_sub(reads.in_flight.spendable),
     };
     let account_rent = inputs.rent.quote(0, optional.account_rent_lamports);
     let token_account_rent = token.filter(|_| route.is_account_creation()).map(|token| {
@@ -139,7 +138,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         market,
         blockhash: reads.blockhash.blockhash,
         expiry_height: reads.blockhash.last_valid_block_height,
-        balances,
+        balances: reads.balances,
         available,
         account_rent,
         token_account_rent,

@@ -90,10 +90,16 @@ pub(crate) struct SendQuery {
     pub(crate) preflight_commitment: Commitment,
 }
 
-/// `context.slot` goes unread, since the requested commitment decides a value's age.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Contextual<T> {
+    #[serde(default)]
+    pub(crate) context: ReadContext,
     pub(crate) value: T,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub(crate) struct ReadContext {
+    pub(crate) slot: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

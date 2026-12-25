@@ -68,10 +68,7 @@ impl RpcCall {
             | Method::GetBalance
             | Method::GetTransactionCount
             | Method::EstimateGas => reads::<U256>(answer),
-            Method::BlockNumber => serde_json::from_str::<U256>(answer.get())
-                .ok()
-                .and_then(|height| u64::try_from(height).ok())
-                .is_some_and(|height| height >= self.least_height),
+            Method::BlockNumber => height_of(answer).is_some(),
             Method::Call => reads::<Bytes>(answer),
             Method::FeeHistory => reads::<FeeHistory>(answer),
             Method::GetLogs => reads::<Vec<LogEntry>>(answer),
@@ -87,11 +84,21 @@ impl RpcCall {
         endpoint: &EndpointLabel,
         answer: Box<RawValue>,
     ) -> Result<Box<RawValue>, NetError> {
-        if self.accepts(&answer) {
-            return Ok(answer);
+        if !self.accepts(&answer) {
+            return Err(NetError::protocol(endpoint, "the answer cannot be used"));
         }
-        Err(NetError::protocol(endpoint, "the answer cannot be used"))
+        let is_behind = self.method == Method::BlockNumber
+            && height_of(&answer).is_some_and(|height| height < self.least_height);
+        if is_behind {
+            let detail = "it has not reached the block this request needs";
+            return Err(NetError::passed_over(endpoint, detail));
+        }
+        Ok(answer)
     }
+}
+
+fn height_of(answer: &RawValue) -> Option<u64> {
+    serde_json::from_str::<U256>(answer.get()).ok()?.try_into().ok()
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +326,18 @@ mod tests {
 
         let bare = RpcCall::bare(Method::BlockNumber);
         assert_eq!(bare.params().get(), "[]");
+    }
+
+    #[test]
+    fn a_node_short_of_the_height_asked_for_is_passed_over_and_not_failed() {
+        let call = RpcCall::height(10);
+        let read = |answer: &str| {
+            let answer = RawValue::from_string(answer.to_owned()).expect("valid json");
+            call.checked(&endpoint(), answer)
+        };
+        read(r#""0xa""#).expect("it has just reached the height");
+        assert!(matches!(read(r#""0x9""#), Err(NetError::PassedOver { .. })));
+        assert!(matches!(read("null"), Err(NetError::Protocol { .. })));
     }
 
     fn answered(results: &[&str]) -> Answered {

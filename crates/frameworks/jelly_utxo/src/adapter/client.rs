@@ -102,7 +102,7 @@ impl UtxoClient {
     }
 
     /// A server behind what the wallet has seen would give back coins that a transaction mined
-    /// since has spent.
+    /// since has spent. It may only be catching up, so it is passed over rather than failed.
     ///
     /// Limits on an address's history differ between servers, so one that refuses an address is
     /// passed over while another might serve them all.
@@ -116,8 +116,8 @@ impl UtxoClient {
             .call("sync", async |client| {
                 let tip = client.tip_height().await?;
                 if is_stale(&client, tip, horizon).await? {
-                    let error = UtxoError::StaleServer { tip, known: horizon.highest_seen };
-                    return Err(UtxoError::from_server(client.label(), error));
+                    let detail = "it is behind a block the wallet has seen";
+                    return Err(UtxoError::Net(NetError::passed_over(client.label(), detail)));
                 }
                 let snapshot = Snapshot::fetch(&client, watched, tip)
                     .await
@@ -129,7 +129,7 @@ impl UtxoClient {
                 partial.push(snapshot);
                 if partial.len() < MAX_REFUSALS {
                     let detail = "it won't serve the history of every address";
-                    return Err(UtxoError::Net(NetError::passed_over(client.label(), detail)));
+                    return Err(UtxoError::Net(NetError::set_aside(client.label(), detail)));
                 }
                 Ok(fullest(&mut partial).expect("one was just added"))
             })
@@ -213,4 +213,40 @@ async fn is_stale(
     let mined_unix_seconds = headers.first().map_or(0, |header| i64::from(header.time));
     let age_seconds = now_unix_seconds.saturating_sub(mined_unix_seconds);
     Ok(age_seconds >= i64::from(lag) * i64::from(block_interval_seconds) / MAX_BLOCK_RATE)
+}
+
+#[cfg(test)]
+mod tests {
+    use jelly_core::{Transport, test_util::FakeClock};
+    use jelly_electrum::test_util::bitcoin_chain;
+    use jelly_net::{Endpoint, NetRuntime, PacerPolicy};
+
+    use super::*;
+    use crate::test_util::{BITCOIN, BLOCK_UNIX_SECONDS, FakeChain, TIP};
+
+    const URL: &str = "ssl://node.invalid:50002";
+
+    #[tokio::test]
+    async fn bug_a_server_a_few_blocks_behind_is_passed_over_and_not_failed() {
+        let chain = FakeChain::new();
+        chain.server.serves_bitcoin();
+        chain.tip(TIP, BLOCK_UNIX_SECONDS);
+        let runtime =
+            NetRuntime::with_pacing(Arc::new(FakeClock::default()), PacerPolicy::UNTHROTTLED);
+        let connector = Arc::new(chain.server.connector(bitcoin_chain()));
+        let endpoint = Endpoint::parse(BITCOIN.chain, Transport::ElectrumSsl, URL).unwrap();
+        let pool =
+            runtime.pool(BITCOIN.chain, Transport::ElectrumSsl, connector, vec![endpoint.clone()]);
+        let client = UtxoClient::new(Arc::new(pool));
+        let horizon = |highest_seen| Horizon {
+            highest_seen,
+            now_unix_seconds: i64::from(BLOCK_UNIX_SECONDS),
+            block_interval_seconds: BITCOIN.block_interval_seconds,
+        };
+
+        client.snapshot(&[], horizon(TIP + 3)).await.expect_err("it lacks three blocks");
+        let health = runtime.health().entry(BITCOIN.chain, endpoint.url()).health;
+        assert_eq!(health.failures, 0, "it is only catching up: {health:?}");
+        client.snapshot(&[], horizon(TIP)).await.expect("it has caught up");
+    }
 }

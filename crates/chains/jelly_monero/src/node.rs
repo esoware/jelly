@@ -3,11 +3,10 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jelly_net::{Endpoint, NetError, Outcome, Pool, Standing};
+use jelly_net::{BestAnswer, Endpoint, NetError, Outcome, Pool, Standing};
 use monero_interface::ScannableBlock;
 use monero_wallet::ed25519::Point;
 use monero_wallet::transaction::Transaction;
-use parking_lot::Mutex;
 
 use crate::broadcast::BroadcastReply;
 use crate::daemon::DaemonEndpoint;
@@ -94,7 +93,7 @@ impl MoneroNode for PooledNode {
     /// A node still catching up answers only when no other does, as when the user runs
     /// just one.
     async fn tip_height(&self) -> Result<u64, MoneroError> {
-        let catching_up: Mutex<Option<u64>> = Mutex::new(None);
+        let best = BestAnswer::default();
         let answered = self
             .pool
             .call("monero.tip_height", classify, async |node: Arc<DaemonEndpoint>| {
@@ -102,15 +101,10 @@ impl MoneroNode for PooledNode {
                 if tip.is_synchronized {
                     return Ok(tip.height);
                 }
-                let mut highest = catching_up.lock();
-                *highest = (*highest).max(Some(tip.height));
-                Err(MoneroError::answer(node.label(), "the node is still syncing").into())
+                Err(best.set_aside(node.label(), tip.height, tip.height))
             })
             .await;
-        match answered {
-            Ok(height) => Ok(height),
-            Err(error) => catching_up.into_inner().ok_or_else(|| error.into()),
-        }
+        Ok(best.settle(answered)?)
     }
 
     async fn blocks(&self, range: RangeInclusive<u64>) -> Result<Vec<ScannableBlock>, MoneroError> {

@@ -158,15 +158,30 @@ impl DaemonEndpoint {
         &self,
         range: RangeInclusive<usize>,
     ) -> Result<Vec<ScannableBlock>, NetError> {
-        ProvidesScannableBlocks::contiguous_scannable_blocks(&self.daemon, range)
-            .await
-            .map_err(|error| self.transport.recover(&error))
+        let end = *range.end();
+        match ProvidesScannableBlocks::contiguous_scannable_blocks(&self.daemon, range).await {
+            Ok(blocks) => Ok(blocks),
+            Err(error) => Err(self.refusal(end, self.transport.recover(&error)).await),
+        }
     }
 
     pub(crate) async fn output_distribution(&self, height: usize) -> Result<Vec<u64>, NetError> {
-        ProvidesDecoys::ringct_output_distribution(&self.daemon, ..=height)
-            .await
-            .map_err(|error| self.transport.recover(&error))
+        match ProvidesDecoys::ringct_output_distribution(&self.daemon, ..=height).await {
+            Ok(distribution) => Ok(distribution),
+            Err(error) => Err(self.refusal(height, self.transport.recover(&error)).await),
+        }
+    }
+
+    /// monerod refuses a height it hasn't reached as it does a bad request, so only its tip tells
+    /// a node that is catching up from a broken one.
+    async fn refusal(&self, height: usize, error: NetError) -> NetError {
+        let is_behind = matches!(error, NetError::Protocol { .. })
+            && self.tip().await.is_ok_and(|tip| tip.height < height as u64);
+        if is_behind {
+            NetError::passed_over(self.label(), "it has not reached the block this request needs")
+        } else {
+            error
+        }
     }
 
     pub(crate) async fn ring_members(

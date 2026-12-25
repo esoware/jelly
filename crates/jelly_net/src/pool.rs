@@ -20,6 +20,10 @@ use crate::runtime::NetRuntime;
 
 const TARGET: &str = "jelly::net::pool";
 
+/// How long a walk that has an answer to settle for sleeps for a better one. It outlasts the first
+/// cooldowns of an endpoint that just failed, but not those of one that is down.
+const SETTLE_WAIT: Duration = Duration::from_secs(2);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// The error is the endpoint's answer.
@@ -50,7 +54,7 @@ impl<T> BestAnswer<T> {
         if best.as_ref().is_none_or(|(known, _)| *known < rank) {
             *best = Some((rank, answer));
         }
-        NetError::passed_over(endpoint, "another endpoint may have a better answer")
+        NetError::set_aside(endpoint, "another endpoint may have a better answer")
     }
 
     pub fn settle(self, answered: Result<T, NetError>) -> Result<T, NetError> {
@@ -349,8 +353,14 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     Err(Failed::Dial(error)) => (classify(&error), error),
                     Err(Failed::Request(error)) => {
                         has_sent |= !error.is_unsent();
-                        let is_passed_over = matches!(error, NetError::PassedOver { .. });
-                        let outcome = if is_passed_over { Outcome::Skip } else { classify(&error) };
+                        let outcome = if let NetError::PassedOver { has_answer, .. } = error {
+                            if has_answer {
+                                sleep_left = sleep_left.min(SETTLE_WAIT);
+                            }
+                            Outcome::Skip
+                        } else {
+                            classify(&error)
+                        };
                         (outcome, error)
                     }
                 };

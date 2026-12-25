@@ -1131,6 +1131,51 @@ async fn an_address_the_server_refuses_keeps_what_the_last_pass_read() {
     }
 }
 
+#[tokio::test]
+async fn bug_a_refused_address_keeps_the_coins_of_a_transaction_it_shared_with_a_deleted_one() {
+    let harness = Harness::new(Setup::on(&BITCOIN));
+    let [busy, sibling, ours, theirs] =
+        [3, 4, 1, 2].map(|seed| harness.key(kind_of(&BITCOIN), seed));
+    let funding = tx_paying(&[(theirs.script_pubkey(), 20_000)]);
+    let outputs = [(busy.script_pubkey(), 9_000), (sibling.script_pubkey(), 8_000)];
+    let shared = tx_spending(&funding, 0, &outputs);
+    let ledger = ScriptLedger::new()
+        .known(&funding)
+        .confirmed(&shared, MINED_AT, &[&busy, &sibling])
+        .unspent(&shared, 0, MINED_AT)
+        .unspent(&shared, 1, MINED_AT);
+    let keys = [&busy, &sibling, &ours];
+    ledger.serve(&harness, &keys);
+    let [busy_row, sibling_row, ours_row] = [(7, &busy), (8, &sibling), (9, &ours)]
+        .map(|(id, key)| watched(&BITCOIN, id, key.address()));
+    harness.watch(&[busy_row.clone(), sibling_row, ours_row.clone()]).await.unwrap();
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    harness.watch(&[busy_row, ours_row]).await.unwrap();
+    harness.chain.server.always(
+        Method::GetHistory,
+        Answer::Keyed(BTreeMap::from([
+            (
+                script_hash(&busy.script_pubkey()),
+                r#"null,"error":{"code":1,"message":"history too large"}"#.to_owned(),
+            ),
+            (script_hash(&ours.script_pubkey()), "[]".to_owned()),
+        ])),
+    );
+    let bitcoin = AssetId::Native(BITCOIN.chain);
+    let expected = [(7, bitcoin, units(9_000)), (9, bitcoin, units(0))];
+    for pass in ["the pass after the deletion", "the next one, from the stored cursor"] {
+        let progress = harness.sync().await.unwrap();
+        assert!(!progress.is_history_complete, "{pass}: address 7 is still refused");
+        assert_eq!(balances(&harness.drain()), expected, "{pass}");
+    }
+
+    ledger.serve(&harness, &keys);
+    assert!(harness.sync().await.unwrap().is_history_complete);
+    assert_eq!(balances(&harness.drain()), expected);
+}
+
 /// A fork's server can put the wallet's history at a height this chain is hours from.
 #[tokio::test]
 async fn a_height_no_block_has_yet_never_turns_a_current_server_away() {

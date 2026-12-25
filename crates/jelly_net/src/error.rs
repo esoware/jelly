@@ -35,7 +35,12 @@ pub enum NetError {
     /// The endpoint works, so the walk moves on without a failure for it. An attempt returns this
     /// only before it submits anything.
     #[error("{endpoint}: {detail}")]
-    PassedOver { endpoint: EndpointLabel, detail: &'static str },
+    PassedOver {
+        endpoint: EndpointLabel,
+        detail: &'static str,
+        /// The caller can settle for what the endpoint answered.
+        has_answer: bool,
+    },
     #[error("{endpoint}: serves {found}, not {expected}")]
     WrongNetwork { endpoint: EndpointLabel, expected: String, found: String },
     #[error("{}: no endpoint is configured", chain.display_name())]
@@ -90,7 +95,12 @@ impl NetError {
     }
 
     pub fn passed_over(label: &EndpointLabel, detail: &'static str) -> Self {
-        Self::PassedOver { endpoint: label.clone(), detail }
+        Self::PassedOver { endpoint: label.clone(), detail, has_answer: false }
+    }
+
+    /// For an attempt that keeps the endpoint's answer in case no other has a better one.
+    pub fn set_aside(label: &EndpointLabel, detail: &'static str) -> Self {
+        Self::PassedOver { endpoint: label.clone(), detail, has_answer: true }
     }
 
     /// `status` is an HTTP status other than a success.

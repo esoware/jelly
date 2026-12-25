@@ -35,8 +35,6 @@ pub enum SolanaError {
     EmptyAnswer { endpoint: EndpointLabel, method: Method },
     #[error("{endpoint}: a batch of {asked} {method} calls answered with {answered}")]
     BatchLength { endpoint: EndpointLabel, method: Method, asked: usize, answered: usize },
-    #[error("{endpoint}: the blockhash was good until height {expiry_height}, now {block_height}")]
-    StaleBlockhash { endpoint: EndpointLabel, expiry_height: u64, block_height: u64 },
     /// No `#[from]`, so no other [`CoreError`] passes as a storage failure.
     #[error("the cursor store failed")]
     Cursor(#[source] CoreError),
@@ -191,7 +189,6 @@ impl SolanaError {
             | Self::Answer { ref endpoint, .. }
             | Self::EmptyAnswer { ref endpoint, .. }
             | Self::BatchLength { ref endpoint, .. }
-            | Self::StaleBlockhash { ref endpoint, .. }
             | Self::SignatureEcho { ref endpoint } => Some(endpoint),
             Self::Rejected(_)
             | Self::Cursor(_)
@@ -236,7 +233,6 @@ impl SolanaError {
             | Self::Answer { .. }
             | Self::EmptyAnswer { .. }
             | Self::BatchLength { .. }
-            | Self::StaleBlockhash { .. }
             | Self::SignatureEcho { .. }
             | Self::Rejected(_) => FailureKind::Protocol,
             Self::Cursor(_)
@@ -279,8 +275,7 @@ impl SolanaError {
             Self::Net(_)
             | Self::Answer { .. }
             | Self::EmptyAnswer { .. }
-            | Self::BatchLength { .. }
-            | Self::StaleBlockhash { .. } => Outcome::Rotate,
+            | Self::BatchLength { .. } => Outcome::Rotate,
             Self::Rpc { code, .. } => code_outcome(code),
             Self::Rejected(_)
             | Self::Cursor(_)
@@ -370,7 +365,6 @@ impl From<SolanaError> for ChainError {
             | SolanaError::Answer { .. }
             | SolanaError::EmptyAnswer { .. }
             | SolanaError::BatchLength { .. }
-            | SolanaError::StaleBlockhash { .. }
             | SolanaError::SignatureEcho { .. }
             | SolanaError::UnreadableTokenAccount { .. }) => Self::rpc(error),
 

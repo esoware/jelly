@@ -20,8 +20,8 @@ use crate::config::CHAIN;
 use crate::error::{self, ANCHOR_NOT_FOUND, INVALID_REQUEST, PARSE_ERROR, SolanaError};
 use crate::method::Method;
 use crate::rpc::{
-    BlockhashInfo, Contextual, PrioritizationFee, RawAccount, SignatureRow, SignatureStatus,
-    Simulation, TransactionRow,
+    BlockhashInfo, Commitment, CommitmentQuery, Contextual, PrioritizationFee, RawAccount,
+    SignatureRow, SignatureStatus, Simulation, TransactionRow,
 };
 
 const TARGET: &str = "jelly::solana::node";
@@ -35,13 +35,20 @@ const PRUNED_RECHECK: Duration = Duration::from_secs(600);
 pub struct RpcCall {
     method: Method,
     params: Box<RawValue>,
+    least_expiry_height: u64,
 }
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
     pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
         let params = to_raw_value(params).expect("rpc parameters are plain json values");
-        Self { method, params }
+        Self { method, params, least_expiry_height: 0 }
+    }
+
+    /// A node behind the network hands out a blockhash that is already dead at `block_height`.
+    pub(crate) fn blockhash(commitment: Commitment, block_height: u64) -> Self {
+        let query = (CommitmentQuery { commitment },);
+        Self { least_expiry_height: block_height, ..Self::new(Method::GetLatestBlockhash, &query) }
     }
 
     pub const fn method(&self) -> Method {
@@ -198,7 +205,7 @@ impl PooledNode {
                 let request = request.clone();
                 async move {
                     let answer = endpoint.rpc(&request, REQUEST_TIMEOUT).await;
-                    let result = readable(endpoint.label(), method, answer)?;
+                    let result = usable(endpoint.label(), call, answer)?;
                     Ok(Answered::new(endpoint.label().clone(), vec![result]))
                 }
             })
@@ -336,11 +343,12 @@ impl SolanaNode for PooledNode {
 }
 
 /// Checked while the pool can still pass over the endpoint.
-fn readable(
+fn usable(
     endpoint: &EndpointLabel,
-    method: Method,
+    call: &RpcCall,
     answer: Result<Box<RawValue>, NetError>,
 ) -> Result<Box<RawValue>, NetError> {
+    let method = call.method();
     let result = match (method, answer) {
         (Method::GetFirstAvailableBlock, Err(NetError::Rpc { .. }))
         | (Method::GetSignaturesForAddress, Err(NetError::Rpc { code: ANCHOR_NOT_FOUND, .. })) => {
@@ -350,6 +358,12 @@ fn readable(
     };
     check_shape(method, &result)
         .map_err(|source| SolanaError::unreadable(endpoint, method, &source))?;
+    let is_dead = method == Method::GetLatestBlockhash
+        && serde_json::from_str::<Contextual<BlockhashInfo>>(result.get())
+            .is_ok_and(|read| read.value.last_valid_block_height < call.least_expiry_height);
+    if is_dead {
+        return Err(NetError::passed_over(endpoint, "its newest blockhash has already expired"));
+    }
     Ok(result)
 }
 
@@ -404,7 +418,7 @@ async fn answer_on(
     let results = calls
         .iter()
         .zip(answers)
-        .map(|(call, answer)| readable(endpoint.label(), call.method(), answer))
+        .map(|(call, answer)| usable(endpoint.label(), call, answer))
         .collect::<Result<_, _>>()?;
     Ok(Answered::new(endpoint.label().clone(), results))
 }
@@ -479,7 +493,7 @@ mod tests {
     use crate::config::SolanaConfig;
     use crate::cursor::{SignatureCursor, Walk};
     use crate::fixtures::OWNER;
-    use crate::rpc::{Commitment, CommitmentQuery};
+    use crate::route::Route;
 
     /// Building a pool opens no socket, so nothing is identified.
     fn pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
@@ -733,6 +747,45 @@ mod tests {
             tip.as_ref().is_ok_and(|tip| tip.slot == 7),
             "a slot of null is no answer, and the next endpoint has one: {tip:?}"
         );
+    }
+
+    /// A blockhash is good for 150 blocks, and a node further behind still hands out its own.
+    #[tokio::test]
+    async fn bug_a_blockhash_the_wallet_has_already_seen_expire_is_asked_of_the_next_endpoint() {
+        const BLOCK_HEIGHT: u64 = 1_000;
+        let handing_out = |expiry_height: u64| {
+            answering(move |method, _| {
+                Ok(match method {
+                    "getLatestBlockhash" => json!({ "context": { "slot": 1 }, "value": {
+                        "blockhash": "HezQLwwK3aecM7H2cRSqFhidamdAHUNXcUgiyP7FcTjA",
+                        "lastValidBlockHeight": expiry_height,
+                    } }),
+                    "getBalance" => json!({ "context": { "slot": 1 }, "value": 0 }),
+                    _ => json!({ "context": { "slot": 1 }, "value": null }),
+                })
+            })
+        };
+        let route = Route::native(OWNER, OWNER);
+        for is_batching in [true, false] {
+            let behind = handing_out(BLOCK_HEIGHT - 1).await;
+            let current = handing_out(BLOCK_HEIGHT + 150).await;
+            let read = async |urls: &[&str]| {
+                let node = node(ChainId::Solana, urls).unwrap();
+                node.is_batching.store(is_batching, Ordering::SeqCst);
+                let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
+                client.build_reads(&route, BLOCK_HEIGHT, &[]).await
+            };
+
+            let reads = read(&[behind.url(), current.url()]).await;
+            assert!(
+                reads.as_ref().is_ok_and(|reads| {
+                    reads.blockhash.last_valid_block_height == BLOCK_HEIGHT + 150
+                }),
+                "batching: {is_batching}, the second endpoint has a live one: {reads:?}"
+            );
+            let reads = read(&[behind.url()]).await;
+            assert!(reads.is_err(), "a payment on a dead blockhash can never land: {reads:?}");
+        }
     }
 
     #[tokio::test]

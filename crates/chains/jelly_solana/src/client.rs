@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use jelly_core::AssetId;
 use jelly_net::WsSubscription;
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
@@ -10,7 +11,7 @@ use solana_signature::Signature;
 use solana_transaction::versioned::VersionedTransaction;
 
 use crate::broadcast::{Attempt, BroadcastReply};
-use crate::config::SolanaConfig;
+use crate::config::{NATIVE, SolanaConfig};
 use crate::cursor::{PageRequest, SignaturePage};
 use crate::error::SolanaError;
 use crate::method::Method;
@@ -83,6 +84,8 @@ pub(crate) struct Balances {
 pub(crate) struct BuildReads {
     pub(crate) blockhash: BlockhashInfo,
     pub(crate) balances: Balances,
+    /// What the sends that `balances` don't show yet take of them.
+    pub(crate) in_flight: Balances,
     pub(crate) recipient_program: Option<Pubkey>,
     pub(crate) destination: Option<Destination>,
 }
@@ -188,15 +191,15 @@ impl SolanaClient {
         Ok(accounts)
     }
 
-    /// A node behind the network hands out a blockhash that is already dead at `block_height`.
     pub(crate) async fn build_reads(
         &self,
         route: &Route,
         block_height: u64,
+        sends: &[Tracked],
     ) -> Result<BuildReads, SolanaError> {
         let query = CommitmentQuery { commitment: READ_COMMITMENT };
         let mut calls = vec![
-            RpcCall::new(Method::GetLatestBlockhash, &(query,)),
+            RpcCall::blockhash(READ_COMMITMENT, block_height),
             RpcCall::new(Method::GetBalance, &(route.payer.to_string(), query)),
             account_call(&route.recipient),
         ];
@@ -207,42 +210,59 @@ impl SolanaClient {
                 calls.push(account_call(&token.mint()));
             }
         }
+        let statuses_index = calls.len();
+        if !sends.is_empty() {
+            let signatures: Vec<&str> = sends.iter().map(|send| send.signature.as_str()).collect();
+            calls.push(statuses_call(&signatures));
+        }
         let answered = self.batch(Method::GetLatestBlockhash, &calls).await?;
 
         let blockhash: Contextual<BlockhashInfo> =
             answered.decode_at(0, Method::GetLatestBlockhash)?;
-        let expiry_height = blockhash.value.last_valid_block_height;
-        if expiry_height < block_height {
-            return Err(SolanaError::StaleBlockhash {
-                endpoint: answered.endpoint().clone(),
-                expiry_height,
-                block_height,
-            });
-        }
+        let statuses = if sends.is_empty() {
+            Vec::new()
+        } else {
+            statuses_at(&answered, statuses_index, sends.len())?
+        };
+        // Each read can come from another node, so only the slots tell whether it has a send.
+        let in_flight = |asset: AssetId, read_slot: u64| {
+            sends
+                .iter()
+                .zip(&statuses)
+                .filter(|(_, status)| {
+                    !status
+                        .as_ref()
+                        .is_some_and(|status| status.is_settled() && status.slot <= read_slot)
+                })
+                .fold(0_u64, |total, (send, _)| total.saturating_add(send.spends(asset)))
+        };
         let lamports: Contextual<u64> = answered.decode_at(1, Method::GetBalance)?;
+        let lamports_in_flight = in_flight(NATIVE, lamports.context.slot);
         let recipient = account_at(&answered, 2)?;
-        let (spendable, destination) = match route.leg {
-            Leg::Native => (lamports.value, None),
+        let (spendable, spendable_in_flight, destination) = match route.leg {
+            Leg::Native => (lamports.value, lamports_in_flight, None),
             Leg::Token { token, destination: associated, .. } => {
                 let associated_account = account_at(&answered, 3)?;
-                let source = account_at(&answered, 4)?;
+                let source: Contextual<Option<RawAccount>> =
+                    answered.decode_at(4, Method::GetAccountInfo)?;
                 if token.is_token_2022() {
                     let mint = account_at(&answered, 5)?;
                     token.validate_mint(mint.as_ref().ok_or(SolanaError::TokenConfiguration)?)?;
                 }
-                let spendable = token.spendable_by(&route.payer, source.as_ref())?;
+                let spendable = token.spendable_by(&route.payer, source.value.as_ref())?;
                 let destination = token.destination(
                     route.recipient,
                     recipient.as_ref(),
                     associated,
                     associated_account.as_ref(),
                 )?;
-                (spendable, Some(destination))
+                (spendable, in_flight(token.asset(), source.context.slot), Some(destination))
             }
         };
         Ok(BuildReads {
             blockhash: blockhash.value,
             balances: Balances { lamports: lamports.value, spendable },
+            in_flight: Balances { lamports: lamports_in_flight, spendable: spendable_in_flight },
             recipient_program: recipient.map(|account| account.owner),
             destination,
         })
@@ -418,27 +438,13 @@ impl SolanaClient {
                     Method::GetBlockHeight,
                     &(CommitmentQuery { commitment: READ_COMMITMENT },),
                 ),
-                RpcCall::new(
-                    Method::GetSignatureStatuses,
-                    &(group, StatusQuery { search_transaction_history: true }),
-                ),
+                statuses_call(group),
             ];
             let answered = self.node.batch_from_one(&calls).await?;
             answered.check_count(Method::GetSignatureStatuses, calls.len())?;
             let block_height: u64 = answered.decode_at(0, Method::GetBlockHeight)?;
-            let statuses: Contextual<Vec<Option<SignatureStatus>>> =
-                answered.decode_at(1, Method::GetSignatureStatuses)?;
-            if statuses.value.len() != group.len() {
-                return Err(SolanaError::BatchLength {
-                    endpoint: answered.endpoint().clone(),
-                    method: Method::GetSignatureStatuses,
-                    asked: group.len(),
-                    answered: statuses.value.len(),
-                });
-            }
-            found.extend(
-                statuses.value.into_iter().map(|status| StatusReading { status, block_height }),
-            );
+            let statuses = statuses_at(&answered, 1, group.len())?;
+            found.extend(statuses.into_iter().map(|status| StatusReading { status, block_height }));
         }
         Ok(found)
     }
@@ -498,6 +504,11 @@ fn signatures_call(address: &str, limit: u32, before: Option<&str>) -> RpcCall {
     RpcCall::new(Method::GetSignaturesForAddress, &(address, query))
 }
 
+fn statuses_call(signatures: &[&str]) -> RpcCall {
+    let query = StatusQuery { search_transaction_history: true };
+    RpcCall::new(Method::GetSignatureStatuses, &(signatures, query))
+}
+
 fn first_block_call() -> RpcCall {
     RpcCall::new(Method::GetFirstAvailableBlock, &[(); 0])
 }
@@ -506,6 +517,24 @@ fn account_at(answered: &Answered, index: usize) -> Result<Option<RawAccount>, S
     let account: Contextual<Option<RawAccount>> =
         answered.decode_at(index, Method::GetAccountInfo)?;
     Ok(account.value)
+}
+
+fn statuses_at(
+    answered: &Answered,
+    index: usize,
+    asked: usize,
+) -> Result<Vec<Option<SignatureStatus>>, SolanaError> {
+    let statuses: Contextual<Vec<Option<SignatureStatus>>> =
+        answered.decode_at(index, Method::GetSignatureStatuses)?;
+    if statuses.value.len() != asked {
+        return Err(SolanaError::BatchLength {
+            endpoint: answered.endpoint().clone(),
+            method: Method::GetSignatureStatuses,
+            asked,
+            answered: statuses.value.len(),
+        });
+    }
+    Ok(statuses.value)
 }
 
 fn unsigned_wire(message: &VersionedMessage) -> Vec<u8> {

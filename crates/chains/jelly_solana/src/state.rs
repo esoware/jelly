@@ -192,9 +192,9 @@ impl States {
         }
     }
 
-    /// What an address's sends in flight take of `asset`. One past its last valid height is in
-    /// the balance already or never will be.
-    pub(crate) fn in_flight_spend(&self, address_id: i64, asset: AssetId) -> u64 {
+    /// The sends a balance may not show yet. One past its last valid height is in it already or
+    /// never will be.
+    pub(crate) fn in_flight(&self, address_id: i64) -> Vec<Tracked> {
         let block_height = self.block_height();
         self.addresses
             .lock()
@@ -202,7 +202,8 @@ impl States {
             .into_iter()
             .flat_map(|state| &state.pending)
             .filter(|held| held.is_sent && held.expiry_height >= block_height)
-            .fold(0, |total, held| total.saturating_add(held.spends(asset)))
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn can_ask_archive(&self, clock: &dyn Clock) -> bool {

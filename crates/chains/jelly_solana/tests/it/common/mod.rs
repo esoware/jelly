@@ -255,6 +255,7 @@ impl FakeNode {
         self.always(Method::GetMinimumBalanceForRentExemption, Answer::ok(&json!(890_880)));
         self.always(Method::GetRecentPrioritizationFees, Answer::raw(RECENT_FEES));
         self.always(Method::SimulateTransaction, Answer::ok(&simulation(450)));
+        self.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
         self
     }
 
