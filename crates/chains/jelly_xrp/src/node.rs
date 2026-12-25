@@ -256,7 +256,7 @@ mod tests {
         TxRequest,
         test_util::{
             FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
-            assert_refused, key_material_of,
+            assert_refused, balances, key_material_of,
         },
     };
     use jelly_net::test_util::{LoopbackHttp, http_pool};
@@ -475,6 +475,19 @@ mod tests {
             (3, 2),
             "a server that only lacks old ledgers has not failed, so the next read asks it first"
         );
+    }
+
+    #[tokio::test]
+    async fn bug_a_server_without_the_whole_history_still_reports_every_balance() {
+        let recent = following(&Arc::new(AtomicU64::new(TIP)), 512, "tesSUCCESS").await;
+        let adapter = adapter(&[&recent], Arc::new(FakeClock::default())).await;
+        let both = [(1, OWNER), (2, RECIPIENT)]
+            .map(|(id, address)| WatchedAddressBuilder::new(id, CHAIN, address).build());
+        adapter.set_watch_set(&both).await.unwrap();
+        let sink = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &sink).await.expect_err("it lacks the old ledgers");
+        let balance = Amount::from_base_units(10_000_000);
+        assert_eq!(balances(&sink.drain()), [(1, XRP, balance), (2, XRP, balance)]);
     }
 
     #[test]

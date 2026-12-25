@@ -1,7 +1,8 @@
 use jelly_core::{
-    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxDirection, TxId,
-    TxOutcome, TxRecord, WalletEvent,
+    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, FailureKind, TxDirection,
+    TxId, TxOutcome, TxRecord, WalletEvent,
 };
+use jelly_net::NetError;
 
 use crate::client::{AccountRoot, Ledger, TxLookup, XrpClient};
 use crate::config::{CHAIN, XRP};
@@ -44,8 +45,15 @@ pub(crate) async fn run(
         match pass.sync_address(entry).await {
             Ok(is_read) => is_complete &= is_read,
             Err(error) => {
-                // The other addresses would only ask the same endpoints again.
-                let is_unreached = matches!(&error, XrpError::Net(net) if net.is_unsent());
+                // The other addresses would only ask the same endpoints again, but one that lacks
+                // this history can still serve them.
+                let has_answered = matches!(
+                    &error,
+                    XrpError::Net(NetError::AllFailed { attempts, .. })
+                        if attempts.iter().any(|attempt| attempt.kind == FailureKind::MissingData)
+                );
+                let is_unreached =
+                    !has_answered && matches!(&error, XrpError::Net(net) if net.is_unsent());
                 failure = failure.or(Some(error));
                 if is_unreached {
                     break;
