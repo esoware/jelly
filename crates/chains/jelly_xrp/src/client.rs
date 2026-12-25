@@ -317,9 +317,7 @@ impl XrpClient {
                 }
             }
         };
-        if !covers_range(&result, u64::from(first_ledger), u64::from(last_ledger))
-            || result["account"] != address
-        {
+        if !covers_range(&params, &result) || result["account"] != address {
             return Err(XrpError::Protocol);
         }
         let Some(Value::Array(rows)) = result.get_mut("transactions").map(Value::take) else {

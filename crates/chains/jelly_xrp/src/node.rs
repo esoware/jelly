@@ -132,10 +132,15 @@ const fn is_ahead_of_clock(close_time: i64, now_unix_secs: i64) -> bool {
     close_unix_secs.saturating_sub(now_unix_secs) > MAX_NODE_LEAD_SECONDS
 }
 
-pub(crate) fn covers_range(result: &Value, first_ledger: u64, last_ledger: u64) -> bool {
+/// An `actNotFound` answer covers none, since rippled and Clio list a deleted account's history and
+/// an empty one for an account that never existed.
+pub(crate) fn covers_range(params: &Value, result: &Value) -> bool {
+    let first_ledger = |range: &Value| range["ledger_index_min"].as_u64();
     result["validated"] == true
-        && result["ledger_index_min"].as_u64().is_some_and(|first| first <= first_ledger)
-        && result["ledger_index_max"] == last_ledger
+        && first_ledger(result)
+            .zip(first_ledger(params))
+            .is_some_and(|(listed, wanted)| listed <= wanted)
+        && result["ledger_index_max"] == params["ledger_index_max"]
 }
 
 pub(crate) async fn request(
@@ -156,19 +161,10 @@ pub(crate) async fn request(
     }
     let result =
         answer(method, response).map_err(|detail| NetError::protocol(endpoint.label(), detail))?;
-    if method == Method::AccountTx && !has_history(params, &result) {
+    if method == Method::AccountTx && !covers_range(params, &result) {
         return Err(NetError::passed_over(endpoint.label(), "incomplete XRP ledger history"));
     }
     Ok(result)
-}
-
-/// An `actNotFound` answer has none, since rippled and Clio list a deleted account's history and an
-/// empty one for an account that never existed.
-fn has_history(params: &Value, result: &Value) -> bool {
-    params["ledger_index_min"]
-        .as_u64()
-        .zip(params["ledger_index_max"].as_u64())
-        .is_some_and(|(first, last)| covers_range(result, first, last))
 }
 
 /// rippled answers with one of these errors before it reads the transaction, and with a tel code
@@ -291,7 +287,7 @@ mod tests {
             "ledger_index_min": 32_570, "limit": 10, "transactions": [], "validated": true,
             "status": "success"}});
         let listed = answer(Method::AccountTx, history).unwrap();
-        assert!(has_history(&history_params(), &listed));
+        assert!(covers_range(&history_params(), &listed));
     }
 
     #[test]
@@ -299,7 +295,7 @@ mod tests {
         let refused = json!({"result": {"account": DELETED, "error": "actNotFound",
             "status": "error", "validated": true}});
         let read = answer(Method::AccountTx, refused).unwrap();
-        assert!(!has_history(&history_params(), &read));
+        assert!(!covers_range(&history_params(), &read));
     }
 
     fn node(servers: &[&LoopbackHttp], clock: Arc<dyn Clock>) -> Arc<PooledNode> {
@@ -457,14 +453,9 @@ mod tests {
 
     #[tokio::test]
     async fn bug_a_server_without_the_whole_history_is_still_the_first_asked() {
-        let since = |first_ledger: u64| {
-            move |params: &Value| {
-                json!({"account":params["account"],"validated":true,"transactions":[],
-                    "ledger_index_min":first_ledger,"ledger_index_max":params["ledger_index_max"]})
-            }
-        };
-        let recent = serving(Value::Null, since(100_000_000)).await;
-        let whole = serving(Value::Null, since(32_570)).await;
+        let tip = Arc::new(AtomicU64::new(TIP));
+        let recent = following(&tip, 512, "tesSUCCESS").await;
+        let whole = following(&tip, TIP, "tesSUCCESS").await;
         let node = node(&[&recent, &whole], Arc::new(FakeClock::default()));
         node.call(Method::AccountInfo, history_params()).await.expect("the first one answers");
         for _ in 0..2 {

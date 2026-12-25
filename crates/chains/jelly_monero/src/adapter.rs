@@ -683,10 +683,8 @@ mod tests {
         let tip = node.tip_height().await.unwrap();
         node.blocks(tip - 1..=tip).await.expect_err("the fake serves no blocks");
         node.distribution(tip).await.expect_err("nor a distribution");
-        let failures = |daemon: &LoopbackHttp| {
-            let endpoint = Endpoint::parse(CHAIN, Transport::MoneroRpc, daemon.url()).unwrap();
-            runtime.health().entry(CHAIN, endpoint.url()).health.failures
-        };
+        let failures =
+            |daemon: &LoopbackHttp| runtime.health().entry(CHAIN, daemon.url()).health.failures;
         assert_eq!(failures(&syncing), 0, "it lacks only what it has yet to download");
         assert_ne!(failures(&synced), 0, "a node at the tip has no such excuse");
     }

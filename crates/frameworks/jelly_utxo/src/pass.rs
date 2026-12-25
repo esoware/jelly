@@ -225,12 +225,9 @@ impl Snapshot {
     ///
     /// No round reads a refused address again, so its cursor keeps them until a server serves it.
     pub(crate) fn forget_reshared(&self, watched: &mut [WatchedScript<'_>]) {
-        let listed = self.histories.iter().zip(&self.shared);
-        for (index, (entry, (history, shared))) in watched.iter_mut().zip(listed).enumerate() {
-            if let Some(cursor) = &mut entry.cursor
-                && !self.refused.contains(&index)
-            {
-                let reshared = cursor.reshared(history, shared);
+        for &index in self.unspents.keys() {
+            if let Some(cursor) = &mut watched[index].cursor {
+                let reshared = cursor.reshared(&self.histories[index], &self.shared[index]);
                 if !reshared.is_empty() {
                     cursor.forget(&reshared);
                 }

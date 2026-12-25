@@ -53,7 +53,7 @@ pub enum NetError {
         chain: ChainId,
         operation: &'static str,
         attempts: Vec<EndpointAttempt>,
-        /// False when no endpoint can have read the request.
+        /// False when no endpoint can have acted on the request.
         has_sent: bool,
     },
     #[error("invalid endpoint url: {reason}")]
@@ -149,7 +149,7 @@ impl NetError {
         }
     }
 
-    /// No endpoint can have read the request.
+    /// No endpoint can have acted on the request, though one that was passed over has read it.
     pub const fn is_unsent(&self) -> bool {
         match *self {
             Self::Endpoint { kind, .. } => match kind {

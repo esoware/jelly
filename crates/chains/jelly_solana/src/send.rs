@@ -98,17 +98,12 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         inputs.client.optional_reads(&route).await
     };
 
-    let Balances { lamports, spendable } = reads.balances;
-    let available = Balances {
-        lamports: lamports.saturating_sub(reads.in_flight.lamports),
-        spendable: spendable.saturating_sub(reads.in_flight.spendable),
-    };
     let account_rent = inputs.rent.quote(0, optional.account_rent_lamports);
     let token_account_rent = token.filter(|_| route.is_account_creation()).map(|token| {
         inputs.rent.quote(token.account_bytes(), optional.token_account_rent_lamports)
     });
 
-    let probe = probe_amount(request, available.spendable);
+    let probe = probe_amount(request, reads.available.spendable);
     let units = compute_units(inputs, &route, probe).await?;
     let market = FeeLevel::ALL.map(|level| {
         Pricing::sampled(
@@ -123,7 +118,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         Chosen::Level(level) => level_pricing(market, level),
     };
     let amount = match request.amount {
-        SendAmount::Max => send_max_amount(route.leg, &available, pricing, units)?,
+        SendAmount::Max => send_max_amount(route.leg, &reads.available, pricing, units)?,
         SendAmount::Exact { value } => {
             u64::try_from(value.base_units()).map_err(|_| SolanaError::AmountTooLarge)?
         }
@@ -138,8 +133,8 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         market,
         blockhash: reads.blockhash.blockhash,
         expiry_height: reads.blockhash.last_valid_block_height,
-        balances: reads.balances,
-        available,
+        lamports: reads.lamports,
+        available: reads.available,
         account_rent,
         token_account_rent,
         recipient_program: reads.recipient_program,
@@ -238,8 +233,8 @@ pub(crate) struct Plan {
     pub(crate) market: [Pricing; 3],
     pub(crate) blockhash: Hash,
     pub(crate) expiry_height: u64,
-    pub(crate) balances: Balances,
-    /// What the sends still in flight leave of `balances`.
+    pub(crate) lamports: u64,
+    /// What the sends still in flight leave of the balances.
     pub(crate) available: Balances,
     pub(crate) account_rent: RentQuote,
     pub(crate) token_account_rent: Option<RentQuote>,

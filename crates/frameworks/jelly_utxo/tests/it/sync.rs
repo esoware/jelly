@@ -1176,6 +1176,16 @@ async fn bug_a_refused_address_keeps_the_coins_of_a_transaction_it_shared_with_a
     assert_eq!(balances(&harness.drain()), expected);
 }
 
+/// The harness's clock is frozen, so a server that failed would never leave its cooldown.
+#[tokio::test(start_paused = true)]
+async fn bug_a_server_a_few_blocks_behind_is_passed_over_and_not_failed() {
+    let (harness, _) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
+    harness.chain.tip(TIP - 3, BLOCK_UNIX_SECONDS);
+    harness.sync().await.expect_err("it lacks blocks the last pass saw");
+    harness.chain.tip(TIP, BLOCK_UNIX_SECONDS);
+    harness.sync().await.expect("it has caught up");
+}
+
 /// A fork's server can put the wallet's history at a height this chain is hours from.
 #[tokio::test]
 async fn a_height_no_block_has_yet_never_turns_a_current_server_away() {

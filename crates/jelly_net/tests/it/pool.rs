@@ -96,12 +96,7 @@ async fn an_accepted_answer_credits_the_endpoint() {
 
 #[tokio::test(start_paused = true)]
 async fn a_skipped_endpoint_is_passed_over_without_a_penalty() {
-    let policy = PacerPolicy {
-        backoff_floor: Duration::from_secs(5),
-        backoff_ceiling: Duration::from_secs(5),
-        ..PacerPolicy::UNTHROTTLED
-    };
-    let harness = harness_with(&[ENDPOINT_A, ENDPOINT_B], policy);
+    let harness = harness_with(&[ENDPOINT_A, ENDPOINT_B], backing_off_for(Duration::from_secs(5)));
 
     let answered = harness
         .pool

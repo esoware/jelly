@@ -351,17 +351,15 @@ impl<C: Send + Sync + 'static> Pool<C> {
                     }
                     Err(Failed::Rotate(error)) => (Outcome::Rotate, error),
                     Err(Failed::Dial(error)) => (classify(&error), error),
+                    Err(Failed::Request(error @ NetError::PassedOver { has_answer, .. })) => {
+                        if has_answer {
+                            sleep_left = sleep_left.min(SETTLE_WAIT);
+                        }
+                        (Outcome::Skip, error)
+                    }
                     Err(Failed::Request(error)) => {
                         has_sent |= !error.is_unsent();
-                        let outcome = if let NetError::PassedOver { has_answer, .. } = error {
-                            if has_answer {
-                                sleep_left = sleep_left.min(SETTLE_WAIT);
-                            }
-                            Outcome::Skip
-                        } else {
-                            classify(&error)
-                        };
-                        (outcome, error)
+                        (classify(&error), error)
                     }
                 };
                 match outcome {

@@ -83,9 +83,9 @@ pub(crate) struct Balances {
 #[derive(Debug, Clone)]
 pub(crate) struct BuildReads {
     pub(crate) blockhash: BlockhashInfo,
-    pub(crate) balances: Balances,
-    /// What the sends that `balances` don't show yet take of them.
-    pub(crate) in_flight: Balances,
+    pub(crate) lamports: u64,
+    /// What the sends the balances don't show yet leave of them.
+    pub(crate) available: Balances,
     pub(crate) recipient_program: Option<Pubkey>,
     pub(crate) destination: Option<Destination>,
 }
@@ -225,7 +225,7 @@ impl SolanaClient {
             statuses_at(&answered, statuses_index, sends.len())?
         };
         // Each read can come from another node, so only the slots tell whether it has a send.
-        let in_flight = |asset: AssetId, read_slot: u64| {
+        let available = |balance: u64, asset: AssetId, read_slot: u64| {
             sends
                 .iter()
                 .zip(&statuses)
@@ -234,13 +234,13 @@ impl SolanaClient {
                         .as_ref()
                         .is_some_and(|status| status.is_settled() && status.slot <= read_slot)
                 })
-                .fold(0_u64, |total, (send, _)| total.saturating_add(send.spends(asset)))
+                .fold(balance, |left, (send, _)| left.saturating_sub(send.spends(asset)))
         };
         let lamports: Contextual<u64> = answered.decode_at(1, Method::GetBalance)?;
-        let lamports_in_flight = in_flight(NATIVE, lamports.context.slot);
+        let available_lamports = available(lamports.value, NATIVE, lamports.context.slot);
         let recipient = account_at(&answered, 2)?;
-        let (spendable, spendable_in_flight, destination) = match route.leg {
-            Leg::Native => (lamports.value, lamports_in_flight, None),
+        let (spendable, destination) = match route.leg {
+            Leg::Native => (available_lamports, None),
             Leg::Token { token, destination: associated, .. } => {
                 let associated_account = account_at(&answered, 3)?;
                 let source: Contextual<Option<RawAccount>> =
@@ -249,20 +249,21 @@ impl SolanaClient {
                     let mint = account_at(&answered, 5)?;
                     token.validate_mint(mint.as_ref().ok_or(SolanaError::TokenConfiguration)?)?;
                 }
-                let spendable = token.spendable_by(&route.payer, source.value.as_ref())?;
+                let balance = token.spendable_by(&route.payer, source.value.as_ref())?;
+                let spendable = available(balance, token.asset(), source.context.slot);
                 let destination = token.destination(
                     route.recipient,
                     recipient.as_ref(),
                     associated,
                     associated_account.as_ref(),
                 )?;
-                (spendable, in_flight(token.asset(), source.context.slot), Some(destination))
+                (spendable, Some(destination))
             }
         };
         Ok(BuildReads {
             blockhash: blockhash.value,
-            balances: Balances { lamports: lamports.value, spendable },
-            in_flight: Balances { lamports: lamports_in_flight, spendable: spendable_in_flight },
+            lamports: lamports.value,
+            available: Balances { lamports: available_lamports, spendable },
             recipient_program: recipient.map(|account| account.owner),
             destination,
         })
