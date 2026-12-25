@@ -12,7 +12,7 @@ use jelly_vault::{BlobContent, BlobKind, SecretBlob, UnlockedVault, Vault, Vault
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::error::blocking;
+use crate::error::{blocking, derivation_slot};
 use crate::wallet::PassphraseInput;
 
 /// Every existing wallet's verifier was computed under this exact string, so changing it
@@ -94,7 +94,9 @@ pub(crate) async fn provision(
     password: VaultPassword,
     secrets: SeedSecrets,
 ) -> Result<UnlockedVault, CoreError> {
+    let slot = derivation_slot().await;
     blocking(move || {
+        let _slot = slot;
         let mut vault = handle.create(&password)?;
         let SeedSecrets { entropy, passphrase, verifier } = secrets;
         vault.insert(SecretBlob::new(BlobContent::SeedEntropy, entropy))?;
@@ -115,7 +117,9 @@ pub(crate) async fn unlock_vault_and_keys(
     supplied: Option<SecretText>,
     table: &'static ChainTable,
 ) -> Result<(UnlockedVault, SeedKeys), CoreError> {
+    let slot = derivation_slot().await;
     blocking(move || {
+        let _slot = slot;
         let vault = handle.unlock(&password)?;
         let seed = open_seed(&vault, settings.passphrase_policy, supplied)?;
         let keys = SeedKeys::derive(seed, settings.account_index, table)?;

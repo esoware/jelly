@@ -3,7 +3,12 @@ use std::io;
 use jelly_core::{BoxedSource, CoreError};
 use jelly_store::StoreError;
 use jelly_vault::VaultError;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::{JoinError, spawn_blocking};
+
+/// Deriving a key from a password can allocate 256 MiB, and the blocking pool alone would let
+/// hundreds run at once.
+static DERIVATIONS: Semaphore = Semaphore::const_new(8);
 
 /// Startup never panics, so every failure it can hit is a variant here.
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +100,11 @@ impl From<VaultError> for StartupError {
 
 pub(crate) fn task_error(error: JoinError) -> CoreError {
     CoreError::internal("an engine background task did not finish", error)
+}
+
+/// The blocking closure has to hold it, since dropping the caller doesn't stop the derivation.
+pub(crate) async fn derivation_slot() -> SemaphorePermit<'static> {
+    DERIVATIONS.acquire().await.expect("the semaphore is never closed")
 }
 
 pub(crate) async fn blocking<T, E>(

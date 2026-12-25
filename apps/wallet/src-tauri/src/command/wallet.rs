@@ -5,7 +5,7 @@ use serde::Serialize;
 use specta::Type;
 use tauri::State;
 
-use crate::command::{RevealedSecret, with_engine, with_password};
+use crate::command::{RevealedSecret, with_engine};
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -41,7 +41,7 @@ pub(crate) async fn create_seed_wallet(
     passphrase: PassphraseInput,
 ) -> Result<CreatedWallet, IpcError> {
     let password = SecretString::from(password);
-    with_password(&state, async move |engine| {
+    with_engine(&state, async move |engine| {
         engine
             .create_seed_wallet(&name, color, password, words, passphrase)
             .await
@@ -62,7 +62,7 @@ pub(crate) async fn import_seed_wallet(
 ) -> Result<(), IpcError> {
     let password = SecretString::from(password);
     let phrase = SecretText::new(phrase);
-    with_password(&state, async move |engine| {
+    with_engine(&state, async move |engine| {
         engine.import_seed_wallet(&name, color, password, phrase, passphrase).await.map(|_| ())
     })
     .await
@@ -79,7 +79,7 @@ pub(crate) async fn unlock_wallet(
 ) -> Result<(), IpcError> {
     let password = SecretString::from(password);
     let passphrase = passphrase.map(SecretText::new);
-    with_password(&state, async move |engine| {
+    with_engine(&state, async move |engine| {
         engine.unlock_wallet(wallet_id, password, passphrase).await.map(|_| ())
     })
     .await
@@ -104,7 +104,7 @@ pub(crate) async fn change_password(
 ) -> Result<(), IpcError> {
     let current_password = SecretString::from(current_password);
     let new_password = SecretString::from(new_password);
-    with_password(&state, async move |engine| {
+    with_engine(&state, async move |engine| {
         engine.change_password(current_password, new_password).await
     })
     .await

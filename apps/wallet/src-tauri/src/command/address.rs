@@ -3,7 +3,7 @@ use jelly_engine::AddressRecord;
 use secrecy::SecretString;
 use tauri::State;
 
-use crate::command::{open_explorer, with_engine, with_password};
+use crate::command::{open_explorer, with_engine};
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -88,7 +88,7 @@ pub(crate) async fn import_private_key(
 ) -> Result<(), IpcError> {
     let input = SecretText::new(input);
     let key_password = key_password.map(SecretString::from);
-    with_password(&state, async move |engine| {
+    with_engine(&state, async move |engine| {
         engine.import_private_key(chain, input, key_password, script, label).await.map(|_| ())
     })
     .await
@@ -126,7 +126,7 @@ pub(crate) async fn delete_key(
     confirmation: String,
 ) -> Result<(), IpcError> {
     let password = SecretString::from(password);
-    with_password(&state, async move |engine| {
+    with_engine(&state, async move |engine| {
         engine.delete_key(address_id, password, &confirmation).await
     })
     .await

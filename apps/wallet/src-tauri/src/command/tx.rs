@@ -3,7 +3,7 @@ use jelly_engine::{PreparedTx, PreviewDigest, TxPage, TxQuery};
 use secrecy::SecretString;
 use tauri::State;
 
-use crate::command::{open_explorer, with_engine, with_password};
+use crate::command::{open_explorer, with_engine};
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -42,7 +42,7 @@ pub(crate) async fn submit_tx(
     preview_digest: PreviewDigest,
 ) -> Result<TxId, IpcError> {
     let password = SecretString::from(password);
-    with_password(&state, async move |engine| {
+    with_engine(&state, async move |engine| {
         engine.submit_tx(pending_id, password, preview_digest).await
     })
     .await

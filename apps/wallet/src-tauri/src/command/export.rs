@@ -2,7 +2,7 @@ use jelly_core::ChainId;
 use secrecy::SecretString;
 use tauri::{State, WebviewWindow};
 
-use crate::command::{RevealedSecret, TARGET, with_password};
+use crate::command::{RevealedSecret, TARGET, with_engine};
 use crate::error::IpcError;
 use crate::state::AppState;
 
@@ -15,7 +15,7 @@ pub(crate) async fn export_seed_phrase(
     password: String,
 ) -> Result<RevealedSecret, IpcError> {
     let password = SecretString::from(password);
-    with_password(&state, async move |engine| {
+    with_engine(&state, async move |engine| {
         engine.export_seed_phrase(password).await.map(RevealedSecret::from)
     })
     .await
@@ -28,7 +28,7 @@ pub(crate) async fn export_seed_passphrase(
     password: String,
 ) -> Result<RevealedSecret, IpcError> {
     let password = SecretString::from(password);
-    with_password(&state, async move |engine| {
+    with_engine(&state, async move |engine| {
         engine.export_seed_passphrase(password).await.map(RevealedSecret::from)
     })
     .await
@@ -41,7 +41,7 @@ pub(crate) async fn export_seed_entropy_hex(
     password: String,
 ) -> Result<RevealedSecret, IpcError> {
     let password = SecretString::from(password);
-    with_password(&state, async move |engine| {
+    with_engine(&state, async move |engine| {
         engine.export_seed_entropy_hex(password).await.map(RevealedSecret::from)
     })
     .await
@@ -55,7 +55,7 @@ pub(crate) async fn export_account_seed(
     password: String,
 ) -> Result<RevealedSecret, IpcError> {
     let password = SecretString::from(password);
-    with_password(&state, async move |engine| {
+    with_engine(&state, async move |engine| {
         engine.export_account_seed(chain, password).await.map(RevealedSecret::from)
     })
     .await
@@ -69,7 +69,7 @@ pub(crate) async fn export_private_key(
     password: String,
 ) -> Result<RevealedSecret, IpcError> {
     let password = SecretString::from(password);
-    with_password(&state, async move |engine| {
+    with_engine(&state, async move |engine| {
         engine.export_private_key(address_id, password).await.map(RevealedSecret::from)
     })
     .await

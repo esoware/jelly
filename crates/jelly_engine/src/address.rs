@@ -18,6 +18,7 @@ use serde::Serialize;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
+use crate::error::derivation_slot;
 use crate::session::Session;
 use crate::{WalletEngine, derive};
 
@@ -221,9 +222,11 @@ impl WalletEngine {
         let password =
             key_password.map(|password| SecretText::new(password.expose_secret().to_owned()));
         let table = self.inner.table;
+        let slot = derivation_slot().await;
         // A keystore file's KDF can run for a second.
         let key = session
             .derive(move |session| {
+                let _slot = slot;
                 let ImportedKey { material, named_script } =
                     input.with_str(|input| import_key(table, chain, input, password.as_ref()))?;
                 StandaloneKey::new(session.entry(chain), material, script.or(named_script))

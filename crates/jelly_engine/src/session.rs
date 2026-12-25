@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::sleep;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-use crate::error::{blocking, task_error};
+use crate::error::{blocking, derivation_slot, task_error};
 use crate::seed::SeedKeys;
 use crate::{WalletEngine, WalletRecord};
 
@@ -218,7 +218,12 @@ impl Session {
         T: Send + 'static,
     {
         let vault = Arc::clone(&self.vault);
-        blocking(move || access(&vault.read())).await
+        let slot = derivation_slot().await;
+        blocking(move || {
+            let _slot = slot;
+            access(&vault.read())
+        })
+        .await
     }
 
     /// `jelly_vault` performs the check itself, so a caller can't skip it.
