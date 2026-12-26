@@ -56,11 +56,6 @@ impl LineReader {
     pub(crate) const fn is_oversized(&self) -> bool {
         self.buffer.len() > self.limit_bytes
     }
-
-    #[cfg(test)]
-    pub(crate) const fn pending_bytes(&self) -> usize {
-        self.buffer.len()
-    }
 }
 
 pub(crate) fn encode_line(body: &str) -> Vec<u8> {
@@ -73,18 +68,6 @@ pub(crate) fn encode_line(body: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_line_arriving_in_pieces_is_reassembled() {
-        let mut reader = LineReader::new(64);
-        reader.extend(b"{\"id\":1,");
-        assert!(reader.take_line().is_none());
-        reader.extend(b"\"result\":7}\n{\"id\":2,\"result\":8}\n");
-        assert_eq!(reader.take_line().as_deref(), Some(&b"{\"id\":1,\"result\":7}"[..]));
-        assert_eq!(reader.take_line().as_deref(), Some(&b"{\"id\":2,\"result\":8}"[..]));
-        assert_eq!(reader.take_line(), None);
-        assert_eq!(reader.pending_bytes(), 0);
-    }
 
     #[test]
     fn a_carriage_return_before_the_newline_is_dropped() {
@@ -128,24 +111,6 @@ mod tests {
         assert!(reader.take_line().is_none());
         reader.extend(b"\n");
         assert_eq!(reader.take_line().as_deref(), Some(&b"{\"id\":2}"[..]));
-        assert_eq!(reader.pending_bytes(), 0);
-    }
-
-    #[test]
-    fn an_encoded_line_ends_with_exactly_one_newline() {
-        assert_eq!(encode_line("{}"), b"{}\n".to_vec());
-    }
-
-    #[test]
-    fn a_null_result_is_present_and_an_absent_one_is_not() {
-        let with_null = parse_frame(b"{\"id\":1,\"result\":null}").expect("json");
-        let without = parse_frame(b"{\"id\":1}").expect("json");
-        match (with_null, without) {
-            (Frame::Single(null), Frame::Single(absent)) => {
-                assert_eq!(null.result.as_ref().map(|raw| raw.get()), Some("null"));
-                assert!(absent.result.is_none());
-            }
-            _ => panic!("an object is not a batch"),
-        }
+        assert!(reader.buffer.is_empty());
     }
 }

@@ -26,9 +26,6 @@ interface TypedConfirmDialogProps extends DialogStateProps {
 }
 
 export function TypedConfirmDialog({
-    open,
-    onOpenChange,
-    onOpenChangeComplete,
     title,
     description,
     confirmationText,
@@ -37,6 +34,7 @@ export function TypedConfirmDialog({
     isBusy,
     error,
     onConfirm,
+    ...dialog
 }: TypedConfirmDialogProps) {
     const [confirmation, setConfirmation] = useState("")
     const [password, setPassword] = useState("")
@@ -44,9 +42,7 @@ export function TypedConfirmDialog({
 
     return (
         <FormDialog
-            open={open}
-            onOpenChange={onOpenChange}
-            onOpenChangeComplete={onOpenChangeComplete}
+            {...dialog}
             title={title}
             description={description}
             size="sm"
@@ -108,33 +104,25 @@ interface DeleteWallet {
 
 interface DeleteWalletDialogProps extends DialogStateProps {
     wallet: WalletRecord
-    onDeleted: (walletId: number) => void
+    onDeleted?: (() => void) | undefined
 }
 
-export function DeleteWalletDialog({
-    open,
-    onOpenChange,
-    onOpenChangeComplete,
-    wallet,
-    onDeleted,
-}: DeleteWalletDialogProps) {
+export function DeleteWalletDialog({ wallet, onDeleted, ...dialog }: DeleteWalletDialogProps) {
     const destroy = useIpcMutation<null, DeleteWallet>({
         mutationFn: (variables) => ipc.deleteWallet(variables.id, variables.confirmation),
         invalidates: [walletKeys.root, walletQueries.lockState().queryKey],
         shouldRefreshOnError: true,
         successToast: "Wallet deleted",
         errorTitle: "Could not delete the wallet",
-        onDone: (_data, variables) => {
-            onOpenChange(false)
-            onDeleted(variables.id)
+        onDone: () => {
+            dialog.onOpenChange(false)
+            onDeleted?.()
         },
     })
 
     return (
         <TypedConfirmDialog
-            open={open}
-            onOpenChange={onOpenChange}
-            onOpenChangeComplete={onOpenChangeComplete}
+            {...dialog}
             title={`Delete ${wallet.name}`}
             description="This deletes the wallet and its keys from this device. Back up your seed phrase, passphrase, and any standalone keys first, or you may lose access to your funds."
             confirmationText={wallet.name}

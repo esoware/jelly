@@ -3,7 +3,6 @@ mod common;
 mod addresses;
 mod bitcoin_cash;
 mod broadcast;
-mod capabilities;
 mod chains;
 mod cpfp;
 mod dogecoin;

@@ -8,39 +8,6 @@ import type {
     IpcError as IpcErrorPayload,
 } from "@/ipc/bindings.gen.ts"
 
-const IPC_ERROR_CODES: Readonly<Record<IpcErrorCode, true>> = {
-    starting: true,
-    locked: true,
-    wrong_password: true,
-    wrong_passphrase: true,
-    passphrase_required: true,
-    not_found: true,
-    already_exists: true,
-    invalid_input: true,
-    invalid_address: true,
-    insufficient_funds: true,
-    endpoints_down: true,
-    rpc: true,
-    no_adapter: true,
-    unsupported: true,
-    confirmation_required: true,
-    unknown_pending_tx: true,
-    rebuild_required: true,
-    rejected: true,
-    unresolved: true,
-    signing: true,
-    protocol_too_new: true,
-    address_mismatch: true,
-    storage: true,
-    keychain: true,
-    prices_unavailable: true,
-    token_search_unavailable: true,
-    panic: true,
-    internal: true,
-}
-
-const TRANSPORT_DIAGNOSTIC = "IPC transport failed without a message"
-
 const UNRECOGNIZED_DIAGNOSTIC = "IPC rejection was not an error payload"
 
 export class IpcError extends Error {
@@ -66,7 +33,6 @@ function isIpcErrorPayload(value: unknown): value is IpcErrorPayload {
         value !== null &&
         "code" in value &&
         typeof value.code === "string" &&
-        Object.hasOwn(IPC_ERROR_CODES, value.code) &&
         "message" in value &&
         typeof value.message === "string" &&
         "detail" in value
@@ -99,11 +65,7 @@ function unwrapped<A extends unknown[], T>(
 ): (...args: A) => Promise<T> {
     return async (...args) => {
         const result = await command(...args).catch((error: unknown) => {
-            const message =
-                error instanceof Error && error.message.length > 0
-                    ? error.message
-                    : TRANSPORT_DIAGNOSTIC
-            throw new IpcError("transport", message, null, { cause: error })
+            throw new IpcError("transport", String(error), null, { cause: error })
         })
         if (result.status === "ok") {
             return result.data
@@ -204,7 +166,6 @@ export const ipc = {
     getDataDir: unwrapped(commands.getDataDir),
     getStartupStatus: unwrapped(commands.getStartupStatus),
     repairProxy: unwrapped(commands.repairProxy),
-    getPlatform: unwrapped(commands.getPlatform),
     getWindowBackdrop: unwrapped(commands.getWindowBackdrop),
     getWindowControls: unwrapped(commands.getWindowControls),
     listChainMetadata: unwrapped(commands.listChainMetadata),

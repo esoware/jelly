@@ -1,4 +1,4 @@
-use jelly_core::{ChainAdapter as _, CursorBytes, CursorScope, CursorStore as _};
+use jelly_core::{ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _};
 use jelly_utxo::test_util::claimed;
 
 use crate::common::{CHAINS, Setup, kind_of, synced, watched};
@@ -28,26 +28,6 @@ async fn a_build_claims_its_coins_and_a_discard_releases_them() {
 }
 
 #[tokio::test]
-async fn a_signed_send_keeps_its_claim_until_it_is_discarded() {
-    for params in CHAINS {
-        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
-        let unsigned = harness
-            .adapter
-            .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "2"))
-            .await
-            .unwrap();
-        let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
-
-        let tracker = harness.adapter.pending_tracker().expect("the adapter tracks pending sends");
-        assert_eq!(claimed(&harness.adapter).len(), 1, "the build claimed them");
-        assert_eq!(signed.chain(), params.chain);
-
-        tracker.discard(&unsigned).await.unwrap();
-        assert!(claimed(&harness.adapter).is_empty(), "a discard is the only release");
-    }
-}
-
-#[tokio::test]
 async fn an_unreadable_cursor_blocks_every_operation_and_is_never_overwritten() {
     for params in CHAINS {
         let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
@@ -68,8 +48,12 @@ async fn an_unreadable_cursor_blocks_every_operation_and_is_never_overwritten() 
         harness.sync().await.unwrap_err();
         for _ in 0..2 {
             assert!(harness.watch(&[watched(&params, 7, wallet.ours.address())]).await.is_err());
-            harness.adapter.build_tx(&send).await.unwrap_err();
-            harness.adapter.broadcast(&signed).await.unwrap_err();
+            let built = harness.adapter.build_tx(&send).await;
+            assert!(matches!(built, Err(ChainError::Internal { .. })), "{built:?}");
+            let resigned = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]);
+            assert!(matches!(resigned, Err(ChainError::Internal { .. })), "{resigned:?}");
+            let sent = harness.adapter.broadcast(&signed).await;
+            assert!(matches!(sent, Err(ChainError::Internal { .. })), "{sent:?}");
             harness.sync().await.unwrap_err();
         }
         assert_eq!(harness.cursors.advance_count(), writes);

@@ -22,8 +22,6 @@ allow-wildcard-paths = true
 # so they aren't banned. jelly_net never constructs them and hands tls_backend_preconfigured a
 # ClientConfig with only the webpki roots.
 deny = [
-  { name = "aws-lc-rs" },
-  { name = "aws-lc-sys" },
   { name = "openssl-sys" },
   { name = "native-tls" },
 ]

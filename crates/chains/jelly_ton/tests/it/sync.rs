@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    FakeJetton, Node, SECRET, USDT_OWNER, USDT_SECRET, USDT_WALLET, ZERO_HASH, history_watched,
+    FakeJetton, Node, USDT_OWNER, USDT_SECRET, USDT_WALLET, ZERO_HASH, history_watched,
     replay_usdt, three_passes, watched, watched_as,
 };
 
@@ -249,9 +249,6 @@ async fn watched_keys_must_derive_the_source_address() {
         &adapter.set_watch_set(&[address]).await.unwrap_err(),
         "The TON source address does not match its wallet key.",
     );
-    for script in [ScriptKind::TonV4r2, ScriptKind::TonV3r2] {
-        adapter.set_watch_set(&[watched_as(SECRET, script)]).await.unwrap();
-    }
 }
 
 #[tokio::test]
@@ -369,12 +366,9 @@ async fn bug_a_node_behind_the_last_one_never_brings_an_old_balance_back() {
         state.balance_nanogram = 1;
     }
     let events = FakeEventSink::new();
-    let outcome = adapter.sync(Deadline::NEVER, &events).await;
-    let read = balances(&events.drain());
-    assert!(
-        read.iter().all(|(_, _, balance)| balance.base_units() != 1),
-        "this balance is from before a transaction the last pass read: {read:?}, {outcome:?}"
-    );
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    let read = events.drain();
+    assert!(read.is_empty(), "this is from before a transaction the last pass read: {read:?}");
 }
 
 #[tokio::test]

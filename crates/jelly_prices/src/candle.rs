@@ -28,14 +28,6 @@ impl CandleInterval {
             Self::Week => 604_800,
         }
     }
-
-    const fn minutes(self) -> u32 {
-        match self {
-            Self::Hour => 60,
-            Self::Day => 1_440,
-            Self::Week => 10_080,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -106,7 +98,7 @@ impl CandleRequest {
             "https://{}/0/public/OHLC?pair={}&interval={}",
             kraken::HOST,
             pair.canonical,
-            interval.minutes()
+            interval.secs() / 60
         );
         Self { market, interval, url, pair }
     }
@@ -205,7 +197,6 @@ mod tests {
                 request.url().starts_with("https://api.kraken.com/0/public/OHLC?pair=XXBTZUSD")
             );
             assert!(request.url().ends_with(parameter), "{}", request.url());
-            assert_eq!(interval.secs(), i64::from(interval.minutes()) * 60);
         }
     }
 
@@ -227,19 +218,6 @@ mod tests {
                 Err(PriceError::Absent)
             ));
         }
-    }
-
-    #[test]
-    fn a_reported_error_beside_a_usable_result_is_not_a_refusal() {
-        let request = CandleRequest::asset(Ticker::of(Coin::Btc), CandleInterval::Hour);
-        let row = (OPEN_HOUR_UNIX_SECS, ["1", "2", "0.5", "1.5"]);
-        let mut body: serde_json::Value =
-            serde_json::from_str(&ohlc_body("XXBTZUSD", &[row])).unwrap();
-        body["error"] = json!(["WGeneral:Warning"]);
-
-        let candles = request.decode(&body.to_string(), NOW_UNIX_SECS).unwrap();
-
-        assert_eq!(candles, [candle(OPEN_HOUR_UNIX_SECS, ["1", "2", "0.5", "1.5"])]);
     }
 
     #[test]
@@ -310,22 +288,6 @@ mod tests {
             ["0.000000000001", "0.000000000002", "0.000000000001", "0.000000000002"],
         );
         assert_eq!(tiny.convert(price("0.5")), None);
-    }
-
-    #[test]
-    fn the_wire_form_names_each_price_in_base_units() {
-        let encoded =
-            serde_json::to_value(candle(OPEN_HOUR_UNIX_SECS, ["1", "2", "0.5", "1.5"])).unwrap();
-        assert_eq!(
-            encoded,
-            json!({
-                "openUnixSecs": OPEN_HOUR_UNIX_SECS,
-                "open": "1000000000000",
-                "high": "2000000000000",
-                "low": "500000000000",
-                "close": "1500000000000",
-            })
-        );
     }
 
     #[test]

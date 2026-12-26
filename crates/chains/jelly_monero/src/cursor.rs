@@ -257,7 +257,7 @@ fn decode_scan(blob: &[u8], public_spend: [u8; 32]) -> Result<ScanState, MoneroE
     let output_count = reader.u32()?;
     let mut outputs = Vec::new();
     for _ in 0..output_count {
-        let length = read_length(&mut reader)?;
+        let length = reader.u32()? as usize;
         let mut frame = reader.take(length)?;
         let output = WalletOutput::read(&mut frame)
             .map_err(|_| MoneroError::Blob { what: "an output does not decode" })?;
@@ -305,7 +305,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
     if reader.array32()? != public_spend {
         return Err(MoneroError::Blob { what: "it belongs to a different monero account" });
     }
-    let send_count = read_length(&mut reader)?;
+    let send_count = reader.u32()? as usize;
     // Can't underflow, since the header was read.
     if send_count > (blob.len() - SENDS_HEADER_BYTES) / SEND_FIXED_BYTES {
         return Err(ends_early());
@@ -316,7 +316,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
         let sent_at_height = reader.u64()?;
         let amount_piconero = reader.u64()?;
         let subaddress = Subaddress::new(reader.u32()?, reader.u32()?);
-        let image_count = read_length(&mut reader)?;
+        let image_count = reader.u32()? as usize;
         if image_count > blob.len() / 32 {
             return Err(ends_early());
         }
@@ -326,7 +326,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
         }
         let recipient = reader.text(MoneroError::Blob { what: "a recipient is not text" })?;
         let endpoint = reader.text(MoneroError::Blob { what: "a ring endpoint is not text" })?;
-        let raw_length = read_length(&mut reader)?;
+        let raw_length = reader.u32()? as usize;
         let raw = reader.take(raw_length)?.to_vec();
         in_flight.push(InFlight {
             txid,
@@ -339,7 +339,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
             endpoint,
         });
     }
-    let terminal_count = read_length(&mut reader)?;
+    let terminal_count = reader.u32()? as usize;
     if terminal_count > blob.len() / TERMINAL_FIXED_BYTES {
         return Err(ends_early());
     }
@@ -374,7 +374,7 @@ fn decode_sends(blob: &[u8], public_spend: [u8; 32]) -> Result<Sends, MoneroErro
             senders.insert(txid, Subaddress::new(reader.u32()?, reader.u32()?));
         }
     }
-    let ring_count = read_length(&mut reader)?;
+    let ring_count = reader.u32()? as usize;
     if ring_count > blob.len() / RING_FIXED_BYTES {
         return Err(ends_early());
     }
@@ -514,11 +514,6 @@ const fn ends_early() -> MoneroError {
     MoneroError::Blob { what: "it ends early" }
 }
 
-fn read_length(reader: &mut Reader<'_>) -> Result<usize, MoneroError> {
-    usize::try_from(reader.u32()?)
-        .map_err(|_| MoneroError::Blob { what: "a length is out of range" })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,7 +534,7 @@ mod tests {
             subaddress: Subaddress::new(0, 3),
             endpoint: "https://node.invalid:18081".to_owned(),
         });
-        state.retire_failed(&[0xde; 32]).expect("a checkpoint");
+        state.retire_failed(&[0xde; 32]);
         state.note_block(BlockRef { height: 2_400_498, hash: [0xa1; 32] });
         state.note_block(BlockRef { height: 2_400_499, hash: [0xa2; 32] });
         state.sends_mut().track(InFlight {
@@ -692,24 +687,6 @@ mod tests {
         let restored = decode_sends(&sends, PUBLIC_SPEND).expect("it restores");
         assert_eq!(restored.rings(), state.sends().rings());
         assert_eq!(restored.in_flight_count(), 1);
-    }
-
-    #[test]
-    fn the_scan_blob_holds_no_send() {
-        let state = state();
-        let blob = encode_scan(&state).expect("it serializes");
-        let raw = vec![9u8; 64];
-        assert!(
-            !blob.windows(raw.len()).any(|window| window == raw.as_slice()),
-            "a signed transaction reached the scan blob"
-        );
-        assert!(
-            encode_sends(PUBLIC_SPEND, state.sends())
-                .expect("it serializes")
-                .windows(raw.len())
-                .any(|window| window == raw.as_slice()),
-            "the sends blob is where it belongs"
-        );
     }
 
     #[test]

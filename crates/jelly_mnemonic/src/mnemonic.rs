@@ -37,10 +37,6 @@ impl Mnemonic {
             .map_err(key_error)
     }
 
-    pub fn word_count(&self) -> usize {
-        self.0.word_count()
-    }
-
     pub fn phrase(&self) -> Zeroizing<String> {
         join_words(self.0.words().map(str::chars))
     }
@@ -69,7 +65,7 @@ impl Mnemonic {
 
 impl fmt::Debug for Mnemonic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Mnemonic({} words, <redacted>)", self.word_count())
+        write!(f, "Mnemonic({} words, <redacted>)", self.0.word_count())
     }
 }
 

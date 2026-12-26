@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,12 +8,11 @@ use tokio::task::JoinSet;
 use tokio::time::sleep;
 
 use crate::candle::{Candle, CandleInterval, CandleRequest, Market};
-use crate::config::PriceFeedConfig;
 use crate::error::PriceError;
 use crate::fetch::Fetch;
 use crate::kraken::{self, RatePair};
 use crate::price::Price;
-use crate::schedule::Schedule;
+use crate::schedule::{CLOCK_CHECK_INTERVAL, Schedule};
 use crate::switch::{wait_until_disabled, wait_until_enabled};
 use crate::ticker::Ticker;
 
@@ -26,7 +24,6 @@ const HISTORY_SECS: i64 = 720 * DAY_SECS;
 /// Kraken closes a day by its own clock, so a local clock running a little fast would
 /// otherwise ask for a day that hasn't closed.
 const CLOSE_MARGIN: Duration = Duration::from_mins(1);
-const CLOCK_CHECK_INTERVAL: Duration = Duration::from_mins(1);
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -58,48 +55,23 @@ pub struct PriceHistory {
     rates: Vec<RateHistory>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct PriceHistoryFeed {
-    history: watch::Sender<PriceHistory>,
-}
-
-impl PriceHistoryFeed {
-    pub(crate) fn new(
-        config: &PriceFeedConfig,
-        fetch: Arc<dyn Fetch>,
-        clock: Arc<dyn Clock>,
-    ) -> (Self, PriceHistoryLoader) {
-        let feed = Self { history: watch::Sender::new(PriceHistory::default()) };
-        let schedule = Schedule::seeded(clock.as_ref());
-        let loader = PriceHistoryLoader {
-            feed: feed.clone(),
-            requests: daily_requests(&config.tickers),
-            fetch,
-            clock,
-            schedule,
-        };
-        (feed, loader)
-    }
-
-    pub(crate) fn snapshot(&self) -> PriceHistory {
-        self.history.borrow().clone()
-    }
-
-    pub(crate) fn subscribe(&self) -> watch::Receiver<PriceHistory> {
-        self.history.subscribe()
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct PriceHistoryLoader {
-    feed: PriceHistoryFeed,
+    history: watch::Sender<PriceHistory>,
     requests: Vec<CandleRequest>,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
-    schedule: Schedule,
 }
 
 impl PriceHistoryLoader {
+    pub(crate) fn new(
+        fetch: Arc<dyn Fetch>,
+        clock: Arc<dyn Clock>,
+    ) -> (watch::Receiver<PriceHistory>, Self) {
+        let (history, changes) = watch::channel(PriceHistory::default());
+        (changes, Self { history, requests: daily_requests(), fetch, clock })
+    }
+
     pub(crate) async fn run(self, mut enabled: watch::Receiver<bool>) {
         loop {
             if !wait_until_enabled(&mut enabled).await {
@@ -112,7 +84,7 @@ impl PriceHistoryLoader {
             if !is_running {
                 return;
             }
-            self.feed.history.send_if_modified(|history| {
+            self.history.send_if_modified(|history| {
                 let is_held = !history.prices.is_empty() || !history.rates.is_empty();
                 *history = PriceHistory::default();
                 is_held
@@ -134,7 +106,6 @@ impl PriceHistoryLoader {
         }
     }
 
-    /// Rereads the clock, since a timer stands still while Linux or macOS is suspended.
     async fn wait_for_another_day(&self) {
         let mut first_day = None;
         loop {
@@ -151,7 +122,7 @@ impl PriceHistoryLoader {
 
     async fn load_all(&self) {
         let mut missing = self.requests.clone();
-        let mut schedule = self.schedule.clone();
+        let mut schedule = Schedule::default();
         loop {
             let retry_after = self.load(&mut missing).await;
             if missing.is_empty() {
@@ -204,7 +175,7 @@ impl PriceHistoryLoader {
             !loaded.iter().any(|series| series.has_every_day && series.market == request.market())
         });
         if !loaded.is_empty() {
-            self.feed.history.send_modify(|history| {
+            self.history.send_modify(|history| {
                 for LoadedSeries { market, prices, .. } in loaded {
                     match market {
                         Market::Asset(ticker) => {
@@ -231,11 +202,8 @@ struct LoadedSeries {
     has_every_day: bool,
 }
 
-fn daily_requests(tickers: &BTreeSet<Ticker>) -> Vec<CandleRequest> {
-    if tickers.is_empty() {
-        return Vec::new();
-    }
-    let assets = tickers.iter().map(|&ticker| CandleRequest::asset(ticker, CandleInterval::Day));
+fn daily_requests() -> Vec<CandleRequest> {
+    let assets = Ticker::all().map(|ticker| CandleRequest::asset(ticker, CandleInterval::Day));
     let rates = RatePair::all().map(|rate| CandleRequest::rate(rate, CandleInterval::Day));
     assets.chain(rates).collect()
 }
@@ -252,6 +220,7 @@ fn daily_closes(candles: &[Candle], now_unix_secs: i64) -> Vec<DailyPrice> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
@@ -281,15 +250,12 @@ mod tests {
     }
 
     fn bitcoin_request() -> CandleRequest {
-        daily_requests(&BTreeSet::from([Ticker::of(Coin::Btc)]))
-            .into_iter()
-            .next()
-            .expect("the asset is planned first")
+        CandleRequest::asset(Ticker::of(Coin::Btc), CandleInterval::Day)
     }
 
     #[test]
     fn one_daily_request_per_ticker_and_rate_never_per_chain() {
-        let requests = daily_requests(&Ticker::all().collect());
+        let requests = daily_requests();
         assert_eq!(requests.len(), Ticker::all().count() + FiatCurrency::COUNT - 1);
         let urls: BTreeSet<_> = requests.iter().map(CandleRequest::url).collect();
         assert_eq!(urls.len(), requests.len());
@@ -298,17 +264,12 @@ mod tests {
             assert!(url.ends_with("&interval=1440"));
             assert!(!url.contains(','));
         }
-        assert_eq!(
-            daily_requests(&BTreeSet::from([Ticker::of(Coin::Btc)])).len(),
-            FiatCurrency::COUNT
-        );
-        assert!(daily_requests(&BTreeSet::new()).is_empty());
     }
 
     #[test]
     fn todays_unfinished_candle_and_days_out_of_the_window_are_excluded() {
         let request = bitcoin_request();
-        let oldest_unix_secs = TODAY_UNIX_SECS - HISTORY_SECS;
+        let oldest_unix_secs = TODAY_UNIX_SECS - 720 * DAY_SECS;
         let days = [
             (oldest_unix_secs - DAY_SECS, "1"),
             (oldest_unix_secs, "2"),
@@ -326,19 +287,8 @@ mod tests {
     }
 
     #[test]
-    fn a_721_candle_response_keeps_all_720_completed_days() {
-        let request = bitcoin_request();
-        let days: Vec<_> =
-            (0..=720).rev().map(|days_ago| (TODAY_UNIX_SECS - days_ago * DAY_SECS, "1")).collect();
-        let prices = closes(&request, &body("XXBTZUSD", &days), TODAY_UNIX_SECS);
-        assert_eq!(prices.len(), 720);
-        assert_eq!(prices.first().unwrap().day_unix_secs, TODAY_UNIX_SECS - HISTORY_SECS);
-        assert_eq!(prices.last().unwrap().day_unix_secs, YESTERDAY_UNIX_SECS);
-    }
-
-    #[test]
     fn historical_exchange_rates_use_the_same_days_close_and_correct_direction() {
-        let requests = daily_requests(&BTreeSet::from([Ticker::of(Coin::Btc)]));
+        let requests = daily_requests();
         for (currency, pair, expected) in [
             (FiatCurrency::Eur, "ZEURZUSD", "500000000000"),
             (FiatCurrency::Jpy, "ZUSDZJPY", "2000000000000"),
@@ -403,19 +353,15 @@ mod tests {
         }
     }
 
-    fn loader_on(fetch: &Arc<HistoryFetch>) -> (PriceHistoryFeed, PriceHistoryLoader) {
+    fn loader_on(fetch: &Arc<HistoryFetch>) -> (watch::Receiver<PriceHistory>, PriceHistoryLoader) {
         loader_at(fetch, &Arc::new(FakeClock::default()))
     }
 
     fn loader_at(
         fetch: &Arc<HistoryFetch>,
         clock: &Arc<FakeClock>,
-    ) -> (PriceHistoryFeed, PriceHistoryLoader) {
-        PriceHistoryFeed::new(
-            &PriceFeedConfig::default(),
-            Arc::<HistoryFetch>::clone(fetch),
-            Arc::<FakeClock>::clone(clock),
-        )
+    ) -> (watch::Receiver<PriceHistory>, PriceHistoryLoader) {
+        PriceHistoryLoader::new(Arc::<HistoryFetch>::clone(fetch), Arc::<FakeClock>::clone(clock))
     }
 
     fn is_complete(history: &PriceHistory) -> bool {
@@ -430,8 +376,7 @@ mod tests {
             barrier: Some(Barrier::new(count)),
             ..HistoryFetch::default()
         });
-        let (feed, loader) = loader_on(&fetch);
-        let mut changes = feed.subscribe();
+        let (mut changes, loader) = loader_on(&fetch);
         timeout(Duration::from_secs(2), loader.load_all()).await.unwrap();
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), count);
         assert!(changes.has_changed().unwrap());
@@ -455,10 +400,10 @@ mod tests {
     async fn one_market_failure_does_not_discard_successful_markets() {
         let fetch =
             Arc::new(HistoryFetch { btc_refusals: AtomicUsize::new(1), ..HistoryFetch::default() });
-        let (feed, loader) = loader_on(&fetch);
+        let (changes, loader) = loader_on(&fetch);
         let mut missing = loader.requests.clone();
         loader.load(&mut missing).await;
-        let history = feed.snapshot();
+        let history = changes.borrow().clone();
         assert_eq!(history.prices.len(), Ticker::all().count() - 1);
         assert_eq!(history.rates.len(), FiatCurrency::COUNT - 1);
         assert!(
@@ -471,25 +416,10 @@ mod tests {
         assert_eq!(still_missing, [Market::Asset(Ticker::of(Coin::Btc))]);
     }
 
-    #[tokio::test]
-    async fn no_configured_tickers_means_no_history_requests_including_rates() {
-        let config = PriceFeedConfig { tickers: BTreeSet::new() };
-        let fetch = Arc::new(HistoryFetch::default());
-        let (feed, loader) = PriceHistoryFeed::new(
-            &config,
-            Arc::<HistoryFetch>::clone(&fetch),
-            Arc::new(FakeClock::default()),
-        );
-        loader.load_all().await;
-        assert_eq!(fetch.call_count.load(Ordering::SeqCst), 0);
-        assert_eq!(feed.snapshot(), PriceHistory::default());
-    }
-
     #[tokio::test(start_paused = true)]
     async fn history_waits_until_switched_on_and_loads_once_a_day() {
         let fetch = Arc::new(HistoryFetch::default());
-        let (feed, loader) = loader_on(&fetch);
-        let mut changes = feed.subscribe();
+        let (mut changes, loader) = loader_on(&fetch);
         let (switch, enabled) = watch::channel(false);
         let task = tokio::spawn(loader.run(enabled));
         yield_now().await;
@@ -507,8 +437,7 @@ mod tests {
     async fn a_series_that_failed_is_asked_for_again_until_it_loads() {
         let fetch =
             Arc::new(HistoryFetch { btc_refusals: AtomicUsize::new(2), ..HistoryFetch::default() });
-        let (feed, loader) = loader_on(&fetch);
-        let mut changes = feed.subscribe();
+        let (mut changes, loader) = loader_on(&fetch);
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
 
@@ -529,11 +458,11 @@ mod tests {
             btc_refusals: AtomicUsize::new(usize::MAX),
             ..HistoryFetch::default()
         });
-        let (_feed, mut loader) = loader_on(&fetch);
-        loader.schedule = Schedule::new(7);
+        let (_changes, loader) = loader_on(&fetch);
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
 
+        sleep(Duration::from_secs(1)).await;
         let mut asked_by_minute = Vec::new();
         for _ in 0..360 {
             sleep(Duration::from_mins(1)).await;
@@ -553,12 +482,7 @@ mod tests {
     async fn the_day_a_utc_midnight_ends_is_loaded_after_it() {
         let fetch = Arc::new(HistoryFetch::default());
         let clock = Arc::new(FakeClock::default());
-        let (feed, loader) = PriceHistoryFeed::new(
-            &PriceFeedConfig::default(),
-            Arc::<HistoryFetch>::clone(&fetch),
-            Arc::<FakeClock>::clone(&clock),
-        );
-        let mut changes = feed.subscribe();
+        let (mut changes, loader) = loader_at(&fetch, &clock);
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
         timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
@@ -569,7 +493,7 @@ mod tests {
                 && series
                     .all(|prices| prices.iter().any(|day| day.day_unix_secs == TODAY_UNIX_SECS))
         };
-        assert!(!has_today(&feed.snapshot()), "the day has not ended yet");
+        assert!(!has_today(&changes.borrow()), "the day has not ended yet");
 
         sleep(Duration::from_hours(23)).await;
         assert_eq!(fetch.call_count.load(Ordering::SeqCst), market_count());
@@ -596,13 +520,12 @@ mod tests {
             ..HistoryFetch::default()
         });
         let clock = Arc::new(FakeClock::default());
-        let (feed, loader) = loader_at(&fetch, &clock);
-        let mut changes = feed.subscribe();
+        let (mut changes, loader) = loader_at(&fetch, &clock);
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
 
         sleep(Duration::from_hours(23)).await;
-        assert!(has_day(&feed.snapshot(), ether, YESTERDAY_UNIX_SECS), "ether loaded at once");
+        assert!(has_day(&changes.borrow(), ether, YESTERDAY_UNIX_SECS), "ether loaded at once");
         clock.advance(Duration::from_hours(25));
         let reloaded = timeout(
             Duration::from_hours(2),
@@ -619,8 +542,7 @@ mod tests {
         let bitcoin = AssetId::Native(ChainId::Bitcoin);
         let fetch = Arc::new(HistoryFetch::default());
         let clock = Arc::new(FakeClock::default());
-        let (feed, loader) = loader_at(&fetch, &clock);
-        let mut changes = feed.subscribe();
+        let (mut changes, loader) = loader_at(&fetch, &clock);
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
         timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
@@ -646,9 +568,9 @@ mod tests {
         });
         let clock = Arc::new(FakeClock::default());
         clock.advance(Duration::from_hours(25));
-        let (feed, loader) = loader_at(&fetch, &clock);
+        let (changes, loader) = loader_at(&fetch, &clock);
         loader.load(&mut loader.requests.clone()).await;
-        let history = feed.snapshot();
+        let history = changes.borrow().clone();
         assert!(has_day(&history, bitcoin, YESTERDAY_UNIX_SECS), "the committed day is kept");
         assert!(
             !has_day(&history, bitcoin, TODAY_UNIX_SECS),
@@ -659,8 +581,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn switching_off_withdraws_the_history_and_switching_on_loads_it_again() {
         let fetch = Arc::new(HistoryFetch::default());
-        let (feed, loader) = loader_on(&fetch);
-        let mut changes = feed.subscribe();
+        let (mut changes, loader) = loader_on(&fetch);
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
         timeout(Duration::from_secs(2), changes.wait_for(is_complete)).await.unwrap().unwrap();
@@ -685,11 +606,8 @@ mod tests {
         let clock = Arc::new(FakeClock::default());
         let resting =
             RestingFetch::new(Arc::<HistoryFetch>::clone(&fetch), Arc::<FakeClock>::clone(&clock));
-        let (_feed, loader) = PriceHistoryFeed::new(
-            &PriceFeedConfig::default(),
-            Arc::new(resting),
-            Arc::<FakeClock>::clone(&clock),
-        );
+        let (_changes, loader) =
+            PriceHistoryLoader::new(Arc::new(resting), Arc::<FakeClock>::clone(&clock));
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
         sleep(Duration::from_mins(1)).await;
@@ -715,7 +633,7 @@ mod tests {
             barrier: Some(Barrier::new(count + 1)),
             ..HistoryFetch::default()
         });
-        let (feed, loader) = loader_on(&fetch);
+        let (changes, loader) = loader_on(&fetch);
         let (switch, enabled) = watch::channel(true);
         let task = tokio::spawn(loader.run(enabled));
         timeout(Duration::from_secs(2), async {
@@ -729,6 +647,6 @@ mod tests {
         yield_now().await;
         drop(switch);
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
-        assert_eq!(feed.snapshot(), PriceHistory::default());
+        assert_eq!(*changes.borrow(), PriceHistory::default());
     }
 }

@@ -9,8 +9,6 @@ use crate::error::NetError;
 
 pub(crate) type ChainEntries = &'static [&'static dyn ChainEntry];
 
-const TARGET: &str = "jelly::net::registry";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointStatus {
     pub endpoint: Endpoint,
@@ -26,7 +24,7 @@ struct LoadedOverride {
 #[derive(Debug)]
 pub struct EndpointRegistry {
     chains: ChainEntries,
-    defaults: HashMap<ChainId, Result<DefaultEndpoints, &'static str>>,
+    defaults: HashMap<ChainId, DefaultEndpoints>,
     overrides: RwLock<HashMap<ChainId, Vec<LoadedOverride>>>,
 }
 
@@ -51,18 +49,14 @@ impl EndpointRegistry {
     }
 
     pub fn defaults(&self, chain: ChainId) -> Result<&DefaultEndpoints, NetError> {
-        match self.defaults.get(&chain) {
-            Some(Ok(file)) => Ok(file),
-            Some(Err(detail)) => Err(NetError::Defaults { chain, detail }),
-            None => Err(NetError::NoEndpoints { chain }),
-        }
+        self.defaults.get(&chain).ok_or(NetError::NoEndpoints { chain })
     }
 
     /// Stored rows passed the plaintext check when the user added them.
     ///
     /// The store finds a row by exact URL, so one whose canonical form changed couldn't be deleted.
     /// Shipped rows match by URL alone, since a fee service's suggests another transport.
-    pub fn parse_stored(&self, chain: ChainId, url: &str) -> Result<Endpoint, NetError> {
+    fn parse_stored(&self, chain: ChainId, url: &str) -> Result<Endpoint, NetError> {
         let endpoint = self.parse_for_chain(chain, url, PlaintextPolicy::Allowed)?;
         let is_shipped = self
             .defaults(chain)
@@ -88,32 +82,25 @@ impl EndpointRegistry {
         Endpoint::parse_with(chain, transport, input, plaintext)
     }
 
-    pub fn load_overrides(&self, rows: impl IntoIterator<Item = (ChainId, EndpointOverride)>) {
+    pub fn load_overrides(
+        &self,
+        rows: impl IntoIterator<Item = (ChainId, EndpointOverride)>,
+    ) -> Vec<(ChainId, String, NetError)> {
         let mut by_chain: HashMap<ChainId, Vec<LoadedOverride>> = HashMap::new();
+        let mut refused = Vec::new();
         for (chain, row) in rows {
-            if let Some(loaded) = self.load(chain, row) {
-                by_chain.entry(chain).or_default().push(loaded);
+            match self.parse_stored(chain, &row.url) {
+                Ok(parsed) => {
+                    let origin =
+                        if row.is_pinned { EndpointOrigin::Pinned } else { EndpointOrigin::User };
+                    let endpoint = parsed.with_origin(origin);
+                    by_chain.entry(chain).or_default().push(LoadedOverride { row, endpoint });
+                }
+                Err(error) => refused.push((chain, row.url, error)),
             }
         }
         *self.overrides.write() = by_chain;
-    }
-
-    fn load(&self, chain: ChainId, row: EndpointOverride) -> Option<LoadedOverride> {
-        let parsed = match self.parse_stored(chain, &row.url) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                tracing::warn!(
-                    target: TARGET,
-                    chain = chain.as_str(),
-                    %error,
-                    "an unusable stored endpoint was skipped"
-                );
-                return None;
-            }
-        };
-        let origin = if row.is_pinned { EndpointOrigin::Pinned } else { EndpointOrigin::User };
-        let endpoint = parsed.with_input(&row.display).with_origin(origin);
-        Some(LoadedOverride { row, endpoint })
+        refused
     }
 
     pub fn configured(&self, chain: ChainId) -> Result<Vec<EndpointStatus>, NetError> {

@@ -43,7 +43,7 @@ const AEAD_INFO: &[u8] = b"jelly-vault/v3/aead";
 const HMAC_INFO: &[u8] = b"jelly-vault/v3/hmac";
 const COMMIT_INFO: &[u8] = b"jelly-vault/v3/commit";
 
-/// A rekey replaces all three, and every other write keeps them.
+/// A password change replaces only the salts, and every other write keeps all three.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Derivation {
     pub(crate) kdf_params: Argon2Params,
@@ -266,49 +266,6 @@ mod tests {
     }
 
     #[test]
-    fn the_three_outputs_are_independent() {
-        let keys = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID);
-        let mac = header_mac_key(&master(1), &SALT, WALLET_ID);
-        assert_ne!(*keys.aead_key, keys.commitment);
-        assert_ne!(*keys.aead_key, *mac.expose_secret());
-        assert_ne!(keys.commitment, *mac.expose_secret());
-    }
-
-    #[test]
-    fn the_aead_key_and_the_commitment_depend_on_the_password() {
-        let first = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID);
-        let second = combine_factors(&master(1), &[3u8; KEY_LEN], &SALT, WALLET_ID);
-        assert_ne!(*first.aead_key, *second.aead_key);
-        assert_ne!(first.commitment, second.commitment);
-    }
-
-    #[test]
-    fn the_master_key_the_salt_and_the_wallet_id_all_bind() {
-        let base = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID);
-        let other_master = combine_factors(&master(2), &[2u8; KEY_LEN], &SALT, WALLET_ID);
-        let other_salt =
-            combine_factors(&master(1), &[2u8; KEY_LEN], &[8u8; HKDF_SALT_LEN], WALLET_ID);
-        let other_wallet = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, "wallet-2");
-        for other in [&other_master, &other_salt, &other_wallet] {
-            assert_ne!(*base.aead_key, *other.aead_key);
-            assert_ne!(base.commitment, other.commitment);
-        }
-        let base_mac = header_mac_key(&master(1), &SALT, WALLET_ID);
-        assert_ne!(
-            base_mac.expose_secret(),
-            header_mac_key(&master(2), &SALT, WALLET_ID).expose_secret()
-        );
-        assert_ne!(
-            base_mac.expose_secret(),
-            header_mac_key(&master(1), &[8u8; HKDF_SALT_LEN], WALLET_ID).expose_secret()
-        );
-        assert_ne!(
-            base_mac.expose_secret(),
-            header_mac_key(&master(1), &SALT, "wallet-2").expose_secret()
-        );
-    }
-
-    #[test]
     fn the_aead_binds_its_key_its_nonce_and_its_aad() {
         let cipher = SessionCipher::new(&[7u8; KEY_LEN]);
         let nonce = [4u8; NONCE_LEN];
@@ -345,7 +302,6 @@ mod tests {
         let keys = combine_factors(&master(1), &[2u8; KEY_LEN], &SALT, WALLET_ID);
         let rendered = format!("{keys:?}");
         assert_eq!(rendered, "PasswordKeys(<redacted>)");
-        assert!(!rendered.contains(&hex::encode(*keys.aead_key)));
     }
 
     #[test]

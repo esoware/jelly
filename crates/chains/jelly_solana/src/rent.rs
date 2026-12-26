@@ -26,7 +26,8 @@ impl RentQuote {
     }
 
     const fn ceiling(bytes: u64) -> Self {
-        Self { lamports: rent_ceiling(bytes), source: RentSource::Ceiling }
+        let lamports = (bytes + ACCOUNT_STORAGE_OVERHEAD_BYTES) * LAMPORTS_PER_BYTE_YEAR_CEILING;
+        Self { lamports, source: RentSource::Ceiling }
     }
 
     pub(crate) const fn lamports(self) -> u64 {
@@ -36,10 +37,6 @@ impl RentQuote {
     pub(crate) const fn is_ceiling(self) -> bool {
         matches!(self.source, RentSource::Ceiling)
     }
-}
-
-const fn rent_ceiling(bytes: u64) -> u64 {
-    (bytes + ACCOUNT_STORAGE_OVERHEAD_BYTES) * LAMPORTS_PER_BYTE_YEAR_CEILING
 }
 
 /// The rate moves only at a feature activation, so a session-long cache is safe.
@@ -53,21 +50,13 @@ impl RentCache {
         self.entries.lock().iter().find(|(size, _)| *size == bytes).map(|(_, lamports)| *lamports)
     }
 
-    fn put(&self, bytes: u64, lamports: u64) {
-        let mut entries = self.entries.lock();
-        if entries.iter().any(|(size, _)| *size == bytes) {
-            return;
-        }
-        entries.push((bytes, lamports));
-    }
-
     pub(crate) fn quote(&self, bytes: u64, answered: Option<u64>) -> RentQuote {
         if let Some(lamports) = self.get(bytes) {
             return RentQuote::from_node(lamports);
         }
         match answered {
             Some(lamports) => {
-                self.put(bytes, lamports);
+                self.entries.lock().push((bytes, lamports));
                 RentQuote::from_node(lamports)
             }
             None => RentQuote::ceiling(bytes),
@@ -82,8 +71,8 @@ mod tests {
 
     #[test]
     fn the_ceiling_is_the_pre_simd_0437_figure_for_the_two_sizes_that_matter() {
-        assert_eq!(rent_ceiling(0), 890_880);
-        assert_eq!(rent_ceiling(usdc().account_bytes()), 2_039_280);
+        assert_eq!(RentQuote::ceiling(0).lamports(), 890_880);
+        assert_eq!(RentQuote::ceiling(usdc().account_bytes()).lamports(), 2_039_280);
     }
 
     #[test]

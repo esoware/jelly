@@ -1,4 +1,3 @@
-#![deny(clippy::float_arithmetic)]
 mod connect;
 mod credentials;
 mod defaults;
@@ -35,6 +34,7 @@ pub use crate::health::{HealthClass, HealthTracker};
 pub use crate::http::{HttpClient, HttpConnector, HttpEndpoint, HttpRequest, HttpResponse};
 pub use crate::jsonrpc::{
     JsonRpcBatch, JsonRpcError, JsonRpcRequest, JsonRpcResponse, json_rpc_decode, json_rpc_outcome,
+    unparsed,
 };
 pub use crate::link::PublicLink;
 pub use crate::network::{Network, PreparedProxy};
@@ -44,4 +44,4 @@ pub use crate::probe::{ProbeFailure, ProbeReport, probe, probe_reachable};
 pub use crate::registry::{EndpointRegistry, EndpointStatus};
 pub use crate::retry_after::RetryAfter;
 pub use crate::runtime::NetRuntime;
-pub use crate::ws::{WsClient, WsConnector, WsSubscription};
+pub use crate::ws::{DialedSockets, WsClient, WsConnector, WsSockets, WsSubscription};

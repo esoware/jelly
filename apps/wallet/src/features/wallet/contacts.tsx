@@ -101,36 +101,30 @@ export function ContactPicker({ chain, value, anchor, onPick }: ContactPickerPro
                         {rows.map((row) => (
                             <MenuItem
                                 key={row.id}
+                                className="py-1"
                                 onClick={() => {
                                     onPick(row.address)
                                 }}
                             >
-                                <span className="flex min-w-0 flex-1 items-center gap-2 py-1">
-                                    <ContactAvatar name={row.name} chain={row.chain} size="sm" />
-                                    <span className="flex min-w-0 flex-1 flex-col">
-                                        <span className="flex min-w-0 items-baseline gap-2">
-                                            <span className="max-w-full shrink-0 truncate">
-                                                {row.name}
-                                            </span>
-                                            {row.note === null ? null : (
-                                                <span className="min-w-0 truncate text-caption text-fg-faint">
-                                                    {row.note}
-                                                </span>
-                                            )}
+                                <ContactAvatar name={row.name} chain={row.chain} size="sm" />
+                                <span className="flex min-w-0 flex-1 flex-col">
+                                    <span className="flex min-w-0 items-baseline gap-2">
+                                        <span className="max-w-full shrink-0 truncate">
+                                            {row.name}
                                         </span>
-                                        <MiddleTruncate
-                                            value={row.address}
-                                            hasTooltip={false}
-                                            className="font-mono text-caption text-fg-muted"
-                                        />
+                                        {row.note === null ? null : (
+                                            <span className="min-w-0 truncate text-caption text-fg-faint">
+                                                {row.note}
+                                            </span>
+                                        )}
                                     </span>
-                                    {row.id === picked?.id ? (
-                                        <Icon
-                                            name="check"
-                                            className="size-icon-md shrink-0 text-fg-muted"
-                                        />
-                                    ) : null}
+                                    <MiddleTruncate
+                                        value={row.address}
+                                        hasTooltip={false}
+                                        className="font-mono text-caption text-fg-muted"
+                                    />
                                 </span>
+                                {row.id === picked?.id ? <Icon name="check" /> : null}
                             </MenuItem>
                         ))}
                     </MenuGroup>
@@ -244,14 +238,7 @@ interface ContactDialogProps extends DialogStateProps {
     defaultChain: ChainId
 }
 
-function ContactDialog({
-    open,
-    onOpenChange,
-    onOpenChangeComplete,
-    contact,
-    chains,
-    defaultChain,
-}: ContactDialogProps) {
+function ContactDialog({ contact, chains, defaultChain, ...dialog }: ContactDialogProps) {
     const contacts = useQuery(contactQueries.all())
     const [chain, setChain] = useState<ChainId>(contact?.chain ?? defaultChain)
     const [name, setName] = useState(contact?.name ?? "")
@@ -294,7 +281,7 @@ function ContactDialog({
         invalidates: [contactKeys.root],
         successToast: contact === null ? "Contact saved" : "Contact updated",
         onDone: () => {
-            onOpenChange(false)
+            dialog.onOpenChange(false)
         },
     })
 
@@ -307,9 +294,7 @@ function ContactDialog({
 
     return (
         <FormDialog
-            open={open}
-            onOpenChange={onOpenChange}
-            onOpenChangeComplete={onOpenChangeComplete}
+            {...dialog}
             title={contact === null ? "New contact" : "Edit contact"}
             description={contact === null ? NEW_DESCRIPTION : undefined}
             submitLabel={contact === null ? "Add" : "Save"}
@@ -408,8 +393,7 @@ export function ContactsView() {
 
     const rows = contacts.data ?? []
     const query = search.trim().toLowerCase()
-    const matchingContacts =
-        query === "" ? rows : rows.filter((contact) => matchesSearch(contact, query))
+    const matchingContacts = rows.filter((contact) => matchesSearch(contact, query))
     const groups = allChains()
         .map((chain) => ({
             chain,

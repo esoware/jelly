@@ -1,6 +1,13 @@
 import type { Amount, ChainId, TxDirection, TxEntry } from "@/ipc/bindings.gen.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
-import { assetChain, assetDecimals, assetKey, chainMeta, formatAssetAmount } from "@/lib/chain.ts"
+import {
+    assetChain,
+    assetDecimals,
+    assetKey,
+    assetLabel,
+    chainMeta,
+    formatAssetAmount,
+} from "@/lib/chain.ts"
 import { fiatValue, formatFiat, priceForAsset } from "@/lib/fiat.ts"
 import type { Prices } from "@/lib/fiat.ts"
 import { dayKey, formatDay, truncateMiddle } from "@/lib/format.ts"
@@ -58,8 +65,7 @@ type TxListEntry =
     | { kind: "day"; key: string; label: string }
     | { kind: "tx"; key: string; row: TxEntry }
 
-export function txListEntries(rows: readonly TxEntry[]): TxListEntry[] {
-    const now = new Date()
+export function txListEntries(rows: readonly TxEntry[], now: Date): TxListEntry[] {
     const entries: TxListEntry[] = []
     let currentDay: string | null = null
     for (const row of rows) {
@@ -98,7 +104,7 @@ export function hasNotRun(row: TxEntry): boolean {
 
 export function isAmountUnknown(row: TxEntry): boolean {
     return (
-        row.detection === "balance_delta" ||
+        (row.detection === "balance_delta" && row.outcome === "unknown") ||
         (row.paysFor === null &&
             row.confirmations <= 0 &&
             !hasNotRun(row) &&
@@ -131,6 +137,9 @@ export function canCancel(row: TxEntry): boolean {
 }
 
 export function describeIncomingTx(row: TxEntry, prices: Prices): string {
+    if (isAmountUnknown(row)) {
+        return `Amount pending - ${assetLabel(row.asset)}`
+    }
     const value = fiatValue(row.amount, assetDecimals(row.asset), priceForAsset(row.asset, prices))
     const fiat = value === null ? "" : ` (${formatFiat(value, prices.currency)})`
     const txid = truncateMiddle(row.txid, TXID_HEAD_CHARS, TXID_TAIL_CHARS)

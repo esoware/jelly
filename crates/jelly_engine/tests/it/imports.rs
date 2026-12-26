@@ -27,10 +27,7 @@ async fn import(
 }
 
 fn is_named_a_seed_phrase(outcome: &Result<AddressRecord, CoreError>) -> bool {
-    matches!(
-        outcome,
-        Err(CoreError::InvalidInput { field: "key", detail }) if detail == SEED_PHRASE
-    )
+    matches!(outcome, Err(CoreError::InvalidInput { detail }) if detail == SEED_PHRASE)
 }
 
 #[tokio::test]
@@ -45,7 +42,7 @@ async fn a_seed_phrase_is_named_rather_than_read_as_a_key() {
 
 #[tokio::test]
 async fn a_twenty_four_word_seed_phrase_is_named_rather_than_read_as_a_monero_seed() {
-    assert_eq!(Mnemonic::parse(TWENTY_FOUR_WORDS).unwrap().word_count(), 24);
+    assert_eq!(Mnemonic::parse(TWENTY_FOUR_WORDS).unwrap().phrase().split(' ').count(), 24);
     let harness = harness().await;
     harness.seed_wallet("keys").await;
     for chain in [ChainId::Bitcoin, ChainId::Ethereum] {
@@ -59,22 +56,9 @@ async fn a_twenty_four_word_seed_phrase_is_named_rather_than_read_as_a_monero_se
 }
 
 #[tokio::test]
-async fn a_colon_numbered_seed_phrase_is_named_rather_than_refused_as_an_unknown_format() {
-    let harness = harness().await;
-    harness.seed_wallet("keys").await;
-    let numbered: Vec<String> =
-        TEST_PHRASE.split(' ').enumerate().map(|(i, word)| format!("{}: {word}", i + 1)).collect();
-    let refused = import(&harness, ChainId::Bitcoin, &numbered.join("\n")).await;
-    assert!(
-        is_named_a_seed_phrase(&refused),
-        "expected a seed phrase numbered `1: word` to be named as one, got {refused:?}"
-    );
-}
-
-#[tokio::test]
 async fn a_seed_phrase_that_is_no_ton_seed_is_named_on_ton() {
     let twenty_four = format!("{} art", ["abandon"; 23].join(" "));
-    assert_eq!(Mnemonic::parse(&twenty_four).unwrap().word_count(), 24);
+    assert_eq!(Mnemonic::parse(&twenty_four).unwrap().phrase().split(' ').count(), 24);
     let harness = harness().await;
     harness.seed_wallet("keys").await;
     for phrase in [TEST_PHRASE, twenty_four.as_str()] {

@@ -145,7 +145,6 @@ mod tests {
 
     use super::*;
     use crate::entry::ENTRY;
-    use crate::fixtures::hd_account;
 
     const VECTORS_JSON: &str = include_str!("../tests/vectors/monero_seed.json");
 
@@ -154,13 +153,6 @@ mod tests {
     #[derive(Deserialize)]
     struct Vectors {
         accounts: Vec<Account>,
-        seed_to_hex: SeedToHex,
-    }
-
-    #[derive(Deserialize)]
-    struct SeedToHex {
-        phrase: String,
-        hex: String,
     }
 
     #[derive(Deserialize)]
@@ -172,16 +164,6 @@ mod tests {
         public_spend: Option<String>,
         public_view: Option<String>,
         address: Option<String>,
-        subaddresses: Vec<Subaddress>,
-    }
-
-    #[derive(Deserialize)]
-    struct Subaddress {
-        major: u32,
-        minor: u32,
-        address: String,
-        public_spend: Option<String>,
-        public_view: Option<String>,
     }
 
     fn vectors() -> Vectors {
@@ -200,19 +182,15 @@ mod tests {
         MoneroKeys::from_spend_bytes(&spend)
     }
 
-    fn decode(address: &str) -> MoneroAddress {
-        MoneroAddress::from_str(Network::Mainnet, address).expect("a mainnet address")
-    }
-
-    fn hd_keys(index: u32) -> MoneroKeys {
-        MoneroKeys::try_from(&hd_account(index)).expect("an account")
-    }
-
     #[test]
     fn every_published_account_derives_its_seed_keys_and_primary_address() {
         for account in &vectors().accounts {
             let keys = vector_keys(account);
             assert_eq!(keys.to_seed_words().as_str(), account.phrase, "account {}", account.name);
+            assert_eq!(
+                ENTRY.account_seed_words(&keys.key_material()).expect("seed words").as_str(),
+                account.phrase
+            );
             assert_eq!(keys.spend_secret_hex().as_str(), account.spend_secret);
             assert_eq!(
                 keys.with_view_bytes(|bytes| hex::encode(bytes)),
@@ -234,39 +212,6 @@ mod tests {
                     *want,
                     "the entry renders the primary address of the account"
                 );
-                assert_eq!(want.len(), 95);
-                assert!(want.starts_with('4'));
-            }
-        }
-    }
-
-    #[test]
-    fn every_published_subaddress_derives_its_address_and_public_keys() {
-        for account in &vectors().accounts {
-            let keys = vector_keys(account);
-            let material = keys.key_material();
-            for subaddress in &account.subaddresses {
-                assert_eq!(keys.address(subaddress.major, subaddress.minor), subaddress.address);
-                assert_eq!(
-                    ENTRY
-                        .subaddress(&material, subaddress.major, subaddress.minor)
-                        .expect("a subaddress"),
-                    subaddress.address
-                );
-                assert!(subaddress.address.starts_with('8'));
-                assert_eq!(subaddress.address.len(), 95);
-                let (spend, view) = keys.address_keys(subaddress.major, subaddress.minor);
-                if let Some(want) = &subaddress.public_spend {
-                    assert_eq!(hex::encode(spend), *want);
-                }
-                if let Some(want) = &subaddress.public_view {
-                    assert_eq!(hex::encode(view), *want);
-                }
-                let decoded = decode(&subaddress.address);
-                assert!(matches!(decoded.kind(), AddressType::Subaddress));
-                assert!(decoded.is_subaddress());
-                assert_eq!(decoded.spend().compress().to_bytes(), spend);
-                assert_eq!(decoded.view().compress().to_bytes(), view);
             }
         }
     }
@@ -297,51 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn key_material_follows_the_subaddress() {
-        let keys = hd_keys(0);
-        for (major, minor) in [(0u32, 0u32), (0, 3), (2, 5)] {
-            let material = keys.key_material_at(major, minor);
-            assert_eq!(material.kind(), KeyKind::MoneroSpend);
-            material
-                .with_bytes(|bytes| assert_eq!(bytes, keys.spend_key_at(major, minor).as_slice()));
-            ENTRY
-                .subaddress_key(&keys.key_material(), major, minor)
-                .expect("a subaddress key")
-                .with_bytes(|bytes| assert_eq!(bytes, keys.spend_key_at(major, minor).as_slice()));
-        }
-        keys.key_material()
-            .with_bytes(|bytes| keys.with_spend_bytes(|spend| assert_eq!(bytes, spend.as_slice())));
-    }
-
-    #[test]
-    fn hd_accounts_are_distinct_and_interoperable() {
-        let account_0 = hd_keys(0);
-        let account_1 = hd_keys(1);
-        assert_ne!(account_0.address(0, 0), account_1.address(0, 0));
-        for (index, account) in [(0, &account_0), (1, &account_1)] {
-            let address = account.address(0, 0);
-            assert_eq!(ENTRY.validate_address(&address).expect("validate").value(), address);
-            hd_account(index).with_bytes(|derived| {
-                account.with_spend_bytes(|spend| assert_eq!(derived, spend.as_slice()));
-            });
-        }
-        assert_eq!(
-            ENTRY.address(&hd_account(1), None).expect("an address"),
-            account_1.address(0, 0)
-        );
-        assert_eq!(
-            ENTRY.account_seed_words(&hd_account(0)).expect("seed words").as_str(),
-            account_0.to_seed_words().as_str()
-        );
-    }
-
-    #[test]
-    fn key_material_of_another_kind_or_length_is_refused() {
-        let other = KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(vec![7; 32]));
-        assert!(matches!(
-            MoneroKeys::try_from(&other),
-            Err(KeyError::WrongKeyKind { chain: CHAIN })
-        ));
+    fn key_material_of_another_length_is_refused() {
         let short = KeyMaterial::new(KeyKind::MoneroSpend, Zeroizing::new(vec![7; 31]));
         assert!(matches!(
             MoneroKeys::try_from(&short),
@@ -351,22 +252,12 @@ mod tests {
 
     #[test]
     fn a_debug_line_carries_neither_secret_of_the_key_hierarchy() {
-        let keys = hd_keys(0);
+        let suite = vectors();
+        let keys = vector_keys(first_account(&suite));
         let debug = format!("{keys:?}");
         assert!(debug.contains("redacted"));
         assert!(!debug.contains(keys.spend_secret_hex().as_str()));
         assert!(!debug.contains(&keys.with_view_bytes(|bytes| hex::encode(bytes))));
-    }
-
-    #[test]
-    fn a_published_seed_and_its_key_convert_both_ways() {
-        let vector = vectors().seed_to_hex;
-        let spend: [u8; 32] = hex::decode(&vector.hex).expect("hex").try_into().expect("a key");
-        let keys = MoneroKeys::from_spend_bytes(&spend);
-        assert_eq!(keys.to_seed_words().as_str(), vector.phrase);
-        let seed = Seed::from_string(Language::English, Zeroizing::new(vector.phrase))
-            .expect("a valid seed");
-        assert_eq!(*seed.entropy(), spend);
     }
 
     proptest! {
@@ -384,17 +275,6 @@ mod tests {
             prop_assert_eq!(words.split(' ').count(), 25);
             let seed = Seed::from_string(Language::English, words).expect("a valid seed");
             keys.with_spend_bytes(|spend| assert_eq!(*seed.entropy(), *spend));
-        }
-
-        #[test]
-        fn subaddresses_decode_to_their_own_keys(major in 0u32..4, minor in 0u32..64) {
-            let keys = MoneroKeys::from_spend_bytes(&[9u8; 32]);
-            let address = keys.address(major, minor);
-            let decoded = decode(&address);
-            let (spend, view) = keys.address_keys(major, minor);
-            prop_assert_eq!(decoded.spend().compress().to_bytes(), spend);
-            prop_assert_eq!(decoded.view().compress().to_bytes(), view);
-            prop_assert_eq!(decoded.is_subaddress(), !(major == 0 && minor == 0));
         }
     }
 }

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -6,8 +5,7 @@ use std::time::Duration;
 use alloy::primitives::Address;
 use async_trait::async_trait;
 use jelly_core::{
-    BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, Clock, Deadline,
-    KeyService, SecretText, SystemClock,
+    BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainSpec, Clock, Deadline, SystemClock,
     test_util::{FakeEventSink, MemoryPinStore, WatchedAddressBuilder, build_request, endpoint},
 };
 use jelly_net::{
@@ -15,7 +13,6 @@ use jelly_net::{
     test_util::{LoopbackHttp, ServedRequest},
 };
 use parking_lot::Mutex;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::address::EvmCodec;
@@ -27,30 +24,6 @@ use crate::params::EvmParams;
 
 /// The address the all-abandon test phrase derives at `m/44'/60'/0'/0/0`.
 pub const PAYEE: &str = "0x9858EfFD232B4033E47d90003D41EC34EcaEda94";
-
-#[derive(Debug, Deserialize)]
-pub struct Vectors {
-    pub phrase: String,
-    pub secret_path: String,
-    pub secret: String,
-    pub derived: Vec<Derived>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Derived {
-    pub path: String,
-    pub address: String,
-}
-
-pub fn build_request_with_key(chain: ChainId, etherscan_key: &str) -> BuildRequest {
-    BuildRequest {
-        api_keys: BTreeMap::from([(
-            KeyService::Etherscan,
-            SecretText::new(etherscan_key.to_owned()),
-        )]),
-        ..build_request(&[chain])
-    }
-}
 
 #[derive(Debug, Default)]
 pub struct FakeHistory {
@@ -78,19 +51,16 @@ impl FakeHistory {
         *self.internal.lock() = etherscan::read_page(body).expect("an internal page").rows;
     }
 
-    pub fn truncate(&self) -> &Self {
+    pub fn truncate(&self) {
         self.is_truncated.store(true, Ordering::SeqCst);
-        self
     }
 
-    pub fn fail(&self) -> &Self {
+    pub fn fail(&self) {
         self.is_failing.store(true, Ordering::SeqCst);
-        self
     }
 
-    pub fn refuse(&self, body: &str) -> &Self {
+    pub fn refuse(&self, body: &str) {
         *self.refusal.lock() = Some(body.to_owned());
-        self
     }
 
     pub fn reads(&self) -> Vec<(Address, u64)> {
@@ -238,7 +208,7 @@ pub async fn assert_one_pass_lists(
         Box::leak(Box::new([entry])),
     )
     .expect("a network with no proxy starts");
-    let request = build_request_with_key(spec.chain, "");
+    let request = build_request(&[spec.chain]);
     let adapter = build(&network, &request).await.expect("the adapter builds");
     let watched = WatchedAddressBuilder::new(1, spec.chain, payment.to).build();
     adapter.set_watch_set(&[watched]).await.expect("the payee is watched");

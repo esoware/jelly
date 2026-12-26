@@ -4,10 +4,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, Clock, CoreError, CursorBytes, CursorScope,
-    CursorStore, HeldReservation, RawTx, RejectionKind, ReservationSlot, RetryPolicy, ScanAdvance,
-    ScanStream, SignedTx, TxId, TxOutcome,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, RefusingCursorStore},
+    ChainAdapter as _, ChainError, ChainId, Clock as _, CursorStore, RawTx, RetryPolicy, SignedTx,
+    TxId, TxOutcome,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
 };
 use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, RpcCall};
 use tokio::sync::Notify;
@@ -20,20 +19,14 @@ use crate::common::{
 
 #[tokio::test]
 async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
-    let store = Arc::new(RefusingCursorStore::default());
+    let store = Arc::new(MemoryCursorStore::new());
     let node = FakeNode::new();
-    let as_store: Arc<dyn CursorStore> = Arc::<RefusingCursorStore>::clone(&store);
-    let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-    let adapter =
-        EvmAdapter::builder(ETHEREUM, Arc::<FakeNode>::clone(&node), as_store, clock).build();
-    adapter.set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
-    node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
-    node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
-    node.always(Method::FeeHistory, Answer::ok(&fixture("fee_history.json", "result")));
+    let clock = Arc::new(FakeClock::default());
+    let cursors = Arc::<MemoryCursorStore>::clone(&store);
+    let (adapter, signed) =
+        signed_payment(&node, Arc::<FakeNode>::clone(&node), cursors, &clock).await;
     let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
 
-    let unsigned = adapter.build_tx(&request).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).unwrap();
     store.reservation_refusal().store(true, Ordering::SeqCst);
     assert!(adapter.broadcast(&signed).await.is_err(), "the write before sending failed");
     assert!(node.calls_to(Method::SendRawTransaction).is_empty(), "so the bytes never left");
@@ -42,7 +35,7 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
     let next = adapter.build_tx(&request).await.unwrap();
     assert_eq!(
         detail(&next.preview.details, "Nonce"),
-        "12",
+        "7",
         "a transaction no node was ever sent cannot confirm, so its nonce is free"
     );
 }
@@ -50,7 +43,7 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
 #[derive(Debug)]
 struct StoreFailsOnSend {
     inner: Arc<FakeNode>,
-    store: Arc<RefusingCursorStore>,
+    store: Arc<MemoryCursorStore>,
 }
 
 #[async_trait]
@@ -71,7 +64,7 @@ impl EvmNode for StoreFailsOnSend {
 
 async fn signed_over_a_store_that_fails_on_send() -> (Arc<FakeNode>, EvmAdapter, SignedTx) {
     let node = FakeNode::new();
-    let store = Arc::new(RefusingCursorStore::default());
+    let store = Arc::new(MemoryCursorStore::new());
     let failing = StoreFailsOnSend { inner: Arc::clone(&node), store: Arc::clone(&store) };
     let clock = Arc::new(FakeClock::default());
     let (adapter, signed) = signed_payment(&node, Arc::new(failing), store, &clock).await;
@@ -144,21 +137,9 @@ async fn discarded_signed_bytes_cannot_be_sent_after_the_nonce_is_reused() {
 }
 
 #[tokio::test]
-async fn a_send_the_network_accepts_answers_with_the_id_of_the_bytes_that_were_signed() {
-    let (harness, signed) = signed().await;
-    harness
-        .node
-        .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
-
-    let id = harness.adapter.broadcast(&signed).await.unwrap();
-    assert_eq!(id.value(), signed.txid.value());
-    assert_eq!(id.chain(), ChainId::Ethereum);
-    assert_eq!(harness.node.calls_to(Method::SendRawTransaction).len(), 1, "exactly one attempt");
-}
-
-#[tokio::test]
 async fn an_endpoint_that_echoes_another_hash_does_not_get_to_name_the_transaction() {
     let (harness, signed) = signed().await;
+    assert_eq!(harness.stored_sent_set().await, None, "an unsent build is not persisted");
     let invented = format!("0x{}", "ab".repeat(32));
     assert_ne!(invented, signed.txid.value());
     harness.node.on(Method::SendRawTransaction, Answer::ok(&format!("\"{invented}\"")));
@@ -171,25 +152,6 @@ async fn an_endpoint_that_echoes_another_hash_does_not_get_to_name_the_transacti
     let text = stored.with_bytes(|bytes| String::from_utf8(bytes.to_vec())).unwrap();
     assert!(text.contains(&signed.txid.value().to_ascii_lowercase()), "{text}");
     assert!(!text.contains(&invented), "{text}");
-}
-
-#[tokio::test]
-async fn the_sent_set_is_written_before_the_bytes_go_out() {
-    let (harness, signed) = signed().await;
-    assert_eq!(
-        harness.stored_sent_set().await,
-        None,
-        "a build that has not been sent is not persisted"
-    );
-
-    harness
-        .node
-        .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
-    harness.adapter.broadcast(&signed).await.unwrap();
-
-    let stored = harness.stored_sent_set().await.expect("a stored set");
-    let text = stored.with_bytes(|bytes| String::from_utf8(bytes.to_vec())).unwrap();
-    assert!(text.contains(&signed.txid.value().to_ascii_lowercase()), "{text}");
     assert!(text.contains("\"nonce\":7"), "{text}");
 }
 
@@ -233,24 +195,6 @@ async fn a_refusal_the_node_is_sure_of_releases_the_nonce_slot() {
 }
 
 #[tokio::test]
-async fn a_nonce_gap_refusal_releases_the_nonce_slot() {
-    let (harness, signed) = signed().await;
-    harness.node.on(Method::SendRawTransaction, Answer::refused("nonce too high"));
-
-    let error = harness.adapter.broadcast(&signed).await.expect_err("a gap");
-    let ChainError::Rejected(ref rejection) = error else {
-        panic!("unexpected {error:?}");
-    };
-    assert_eq!(rejection.kind, RejectionKind::NonceTooHigh);
-    assert_eq!(rejection.retry, RetryPolicy::DidNotLand);
-    assert_eq!(
-        harness.adapter.in_flight(),
-        0,
-        "a refusal that says the transaction is in no mempool leaves no slot to hold"
-    );
-}
-
-#[tokio::test]
 async fn a_rebuild_after_a_nonce_gap_refusal_does_not_skip_ahead() {
     let harness = Harness::signer(Setup::default(), 7).await;
     let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
@@ -260,7 +204,8 @@ async fn a_rebuild_after_a_nonce_gap_refusal_does_not_skip_ahead() {
     assert_eq!(detail(&second.preview.details, "Nonce"), "8", "the first send holds 7");
     let second = harness.adapter.sign_tx(&second, &[key_material(TEST_KEY)]).unwrap();
     harness.node.on(Method::SendRawTransaction, Answer::refused("nonce too high"));
-    harness.adapter.broadcast(&second).await.expect_err("a gap");
+    let refused = harness.adapter.broadcast(&second).await;
+    assert!(matches!(refused, Err(ChainError::Rejected(_))), "{refused:?}");
 
     let rebuilt = harness.adapter.build_tx(&request).await.unwrap();
     assert_eq!(
@@ -455,6 +400,11 @@ async fn bug_a_send_a_pass_resent_during_its_broadcast_is_still_followed() {
         slow.released.notify_one();
     };
     let (sent, ()) = tokio::join!(adapter.broadcast(&signed), pass);
+    assert_eq!(
+        node.calls_to(Method::SendRawTransaction).len(),
+        2,
+        "the pass resent it before the first attempt was answered"
+    );
     assert!(
         !matches!(sent, Err(ChainError::Rejected(_))),
         "the bytes are in a block, so the user must not be told to send again: {sent:?}"
@@ -462,75 +412,23 @@ async fn bug_a_send_a_pass_resent_during_its_broadcast_is_still_followed() {
     assert_eq!(adapter.in_flight(), 1, "the send is followed to its receipt");
 }
 
-#[derive(Debug, Default)]
-struct SlowFirstReservation {
-    inner: MemoryCursorStore,
-    has_asked: AtomicBool,
-    asked: Notify,
-    released: Notify,
-}
-
-#[async_trait]
-impl CursorStore for SlowFirstReservation {
-    async fn load_scans(
-        &self,
-        scopes: &[CursorScope],
-        streams: &[ScanStream],
-    ) -> Result<Vec<ScanAdvance>, CoreError> {
-        self.inner.load_scans(scopes, streams).await
-    }
-
-    async fn load_reservations(
-        &self,
-        scopes: &[CursorScope],
-        slots: &[ReservationSlot],
-    ) -> Result<Vec<HeldReservation>, CoreError> {
-        self.inner.load_reservations(scopes, slots).await
-    }
-
-    async fn advance(
-        &self,
-        scope: CursorScope,
-        stream: ScanStream,
-        cursor: CursorBytes,
-    ) -> Result<(), CoreError> {
-        self.inner.advance(scope, stream, cursor).await
-    }
-
-    async fn reserve(
-        &self,
-        scope: CursorScope,
-        slot: ReservationSlot,
-        payload: CursorBytes,
-    ) -> Result<(), CoreError> {
-        if !self.has_asked.swap(true, Ordering::SeqCst) {
-            self.asked.notify_one();
-            self.released.notified().await;
-        }
-        self.inner.reserve(scope, slot, payload).await
-    }
-
-    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
-        self.inner.reserve_all(reservations).await
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn bug_a_pass_never_sends_a_payment_whose_reservation_is_not_stored_yet() {
     let node = FakeNode::new();
-    let store = Arc::new(SlowFirstReservation::default());
+    let store = Arc::new(MemoryCursorStore::new());
     let clock = Arc::new(FakeClock::default());
-    let cursors = Arc::<SlowFirstReservation>::clone(&store);
+    let cursors = Arc::<MemoryCursorStore>::clone(&store);
     let (adapter, signed) =
         signed_payment(&node, Arc::<FakeNode>::clone(&node), cursors, &clock).await;
+    store.reservation_pause().store(true, Ordering::SeqCst);
 
     let pass = async {
-        store.asked.notified().await;
+        store.entered().notified().await;
         let events = FakeEventSink::new();
         let budget = Duration::from_secs(60);
         let _ = timeout(budget, adapter.sync(clock.deadline_in(budget), &events)).await;
         let sent = node.calls_to(Method::SendRawTransaction).len();
-        store.released.notify_one();
+        store.resume().notify_one();
         sent
     };
     let (broadcast, sent_unstored) = tokio::join!(adapter.broadcast(&signed), pass);

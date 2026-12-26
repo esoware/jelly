@@ -85,8 +85,6 @@ wire_enum! {
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::DecimalError;
-
     use super::*;
 
     fn formatted(price: Price) -> String {
@@ -106,7 +104,7 @@ mod tests {
         ("1000000000", "1000000000000000000000"),
     ];
 
-    const REFUSALS: [(&str, QuoteRejection); 12] = [
+    const REFUSALS: [(&str, QuoteRejection); 16] = [
         ("0", QuoteRejection::Zero),
         ("0.00", QuoteRejection::Zero),
         ("0.0000000000001", QuoteRejection::Zero),
@@ -118,7 +116,11 @@ mod tests {
         ("1.", QuoteRejection::NotADecimal),
         (".5", QuoteRejection::NotADecimal),
         ("1 000", QuoteRejection::NotADecimal),
-        ("1000000000.01", QuoteRejection::OutOfRange),
+        ("1.23456789012345e-05", QuoteRejection::NotADecimal),
+        ("1.1234567890123e9", QuoteRejection::NotADecimal),
+        ("1.0000000000001.5", QuoteRejection::NotADecimal),
+        ("1.1234567890123 junk", QuoteRejection::NotADecimal),
+        ("1000000000.000000000001", QuoteRejection::OutOfRange),
     ];
 
     #[test]
@@ -138,30 +140,10 @@ mod tests {
     }
 
     #[test]
-    fn the_ceiling_is_the_last_price_accepted() {
-        assert_eq!(Price::quote("1000000000"), Ok(Price::CEILING));
-        assert_eq!(Price::quote("1000000000.000000000001"), Err(QuoteRejection::OutOfRange));
-        assert_eq!(formatted(Price::CEILING), "1000000000");
-    }
-
-    #[test]
-    fn an_exact_parse_refuses_what_a_quote_truncates() {
-        assert_eq!(
-            Amount::parse("0.1234567890123", Price::DECIMALS),
-            Err(DecimalError::TooPrecise { max: 12, got: 13 })
-        );
-        assert_eq!(
-            Price::quote("0.1234567890123").map(|price| price.to_string()),
-            Ok("123456789012".into())
-        );
-    }
-
-    #[test]
     fn the_wire_form_is_base_units_as_a_string() {
         let price = Price(118_432_550_000_000_000);
         let json = serde_json::to_string(&price).expect("a price serializes");
         assert_eq!(json, "\"118432550000000000\"");
-        assert_eq!(json, format!("\"{price}\""));
     }
 
     #[test]
@@ -185,17 +167,5 @@ mod tests {
         assert_eq!(Price(SCALE).inverse(), Some(Price(SCALE)));
         assert_eq!(Price::CEILING.inverse(), Some(Price(1_000)));
         assert_eq!(Price(u128::MAX).inverse(), None);
-    }
-
-    #[test]
-    fn a_quote_refuses_anything_but_digits_past_the_last_fraction_digit_it_keeps() {
-        for raw in [
-            "1.23456789012345e-05",
-            "1.1234567890123e9",
-            "1.0000000000001.5",
-            "1.1234567890123 junk",
-        ] {
-            assert_eq!(Price::quote(raw), Err(QuoteRejection::NotADecimal), "{raw}");
-        }
     }
 }

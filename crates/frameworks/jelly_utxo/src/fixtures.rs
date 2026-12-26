@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use bitcoin::consensus::deserialize;
 use bitcoin::hashes::Hash as _;
 use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
@@ -6,15 +8,22 @@ use jelly_core::{Amount, FeeRate, ScriptKind, SendAmount};
 use crate::build::{BuildRequest, BuiltTx, Source, build_tx};
 use crate::error::UtxoError;
 use crate::original::Original;
-use crate::params::UtxoParams;
+use crate::params::{
+    AddressNote, AddressRefusal, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
+};
 use crate::preview::PreviewQuote;
 use crate::select::{LeftOut, Selection, SelectionRequest, select_coins};
 use crate::sign::sign_tx;
-use crate::test_util::{
-    BITCOIN, BITCOIN_CASH, LITECOIN, TIP, TestKey, fixture_txid, test_key, tx_paying, tx_spending,
-    units,
-};
+use crate::test_util::{TIP, TestKey, fixture_txid, test_key, tx_paying, tx_spending, units};
 use crate::utxo::{Origin, Utxo};
+
+pub(crate) static BITCOIN: LazyLock<UtxoParams> = LazyLock::new(|| shipped(&jelly_bitcoin::PARAMS));
+pub(crate) static LITECOIN: LazyLock<UtxoParams> =
+    LazyLock::new(|| shipped(&jelly_litecoin::PARAMS));
+pub(crate) static BITCOIN_CASH: LazyLock<UtxoParams> =
+    LazyLock::new(|| shipped(&jelly_bitcoin_cash::PARAMS));
+pub(crate) static DOGECOIN: LazyLock<UtxoParams> =
+    LazyLock::new(|| shipped(&jelly_dogecoin::PARAMS));
 
 pub(crate) const FUNDED_SAT: u64 = 200_000;
 pub(crate) const RECEIVED_SAT: u64 = 190_000;
@@ -23,12 +32,99 @@ pub(crate) const ONE_PER_VB: FeeRate = FeeRate::from_sat_per_kwu(250);
 pub(crate) const TEN_PER_VB: FeeRate = FeeRate::from_sat_per_kwu(2_500);
 
 pub(crate) const FLOOR_QUOTE: PreviewQuote = PreviewQuote {
-    relay_floor: ONE_PER_VB,
     fast: ONE_PER_VB,
     slow_market: ONE_PER_VB,
     evicted: 0,
     left_out: LeftOut { unconfirmed: Amount::ZERO, overflow_count: 0, overflow: Amount::ZERO },
 };
+
+/// The chain crates link this crate's library build, whose `UtxoParams` is a different
+/// type from the one these tests see.
+fn shipped(params: &jelly_utxo::UtxoParams) -> UtxoParams {
+    let jelly_utxo::UtxoParams {
+        chain,
+        codec,
+        script_kinds,
+        fee_rate_unit,
+        genesis,
+        checkpoint,
+        is_merge_mined,
+        scan_stream,
+        dust,
+        min_relay_fee,
+        incremental_relay_fee,
+        max_money,
+        min_tx_fee,
+        fee_market,
+        should_signal_replacement,
+        bump_method,
+        has_height_locktime,
+        has_fork_id,
+        has_cash_tokens,
+        has_slp_tokens,
+        block_interval_seconds,
+        coinbase_maturity,
+        pegout_maturity,
+        address_notes,
+        address_refusals,
+        fee_ceiling,
+        long_term_fee_rate,
+    } = *params;
+    UtxoParams {
+        chain,
+        codec,
+        script_kinds,
+        fee_rate_unit,
+        genesis,
+        checkpoint: checkpoint
+            .map(|jelly_utxo::KnownBlock { height, hash }| KnownBlock { height, hash }),
+        is_merge_mined,
+        scan_stream,
+        dust: match dust {
+            jelly_utxo::DustRule::RelayFee(rate) => DustRule::RelayFee(rate),
+            jelly_utxo::DustRule::Fixed(limit) => DustRule::Fixed(limit),
+        },
+        min_relay_fee,
+        incremental_relay_fee,
+        max_money,
+        min_tx_fee,
+        fee_market: match fee_market {
+            jelly_utxo::FeeMarket::Auction(jelly_utxo::Auction {
+                target_blocks,
+                api_route,
+                api_fallback_route,
+            }) => FeeMarket::Auction(Auction { target_blocks, api_route, api_fallback_route }),
+            jelly_utxo::FeeMarket::Flat => FeeMarket::Flat,
+        },
+        should_signal_replacement,
+        bump_method: bump_method.map(|method| match method {
+            jelly_utxo::BumpMethod::Replace => BumpMethod::Replace,
+            jelly_utxo::BumpMethod::ChildPaysForParent => BumpMethod::ChildPaysForParent,
+        }),
+        has_height_locktime,
+        has_fork_id,
+        has_cash_tokens,
+        has_slp_tokens,
+        block_interval_seconds,
+        coinbase_maturity,
+        pegout_maturity,
+        address_notes: address_notes
+            .iter()
+            .map(|&jelly_utxo::AddressNote { prefix, message }| AddressNote { prefix, message })
+            .collect::<Vec<_>>()
+            .leak(),
+        address_refusals: address_refusals
+            .iter()
+            .map(|&jelly_utxo::AddressRefusal { prefix, message }| AddressRefusal {
+                prefix,
+                message,
+            })
+            .collect::<Vec<_>>()
+            .leak(),
+        fee_ceiling,
+        long_term_fee_rate,
+    }
+}
 
 fn utxo(key: &TestKey, seed: u8, value: u64, height: Option<u32>, origin: Origin) -> Utxo {
     Utxo::new(
@@ -199,7 +295,7 @@ pub(crate) fn sent_original(
     amount: Option<u64>,
     rate: FeeRate,
     funded: u64,
-) -> (Original, Vec<Transaction>) {
+) -> Original {
     sent_original_from(scene, amount, rate, &[confirmed(&scene.ours, 1, funded)])
 }
 
@@ -208,24 +304,22 @@ pub(crate) fn sent_original_from(
     amount: Option<u64>,
     rate: FeeRate,
     coins: &[Utxo],
-) -> (Original, Vec<Transaction>) {
+) -> Original {
     let built = scene.build(amount, rate, coins).expect("the scene builds the send");
     let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()])
         .expect("the scene's own key signs");
     let spent: Vec<(ScriptBuf, u64)> = built
-        .selection
-        .inputs
-        .iter()
-        .map(Utxo::tx_out)
+        .payload
+        .prevouts()
+        .into_iter()
         .map(|txout| (txout.script_pubkey, txout.value.to_sat()))
         .collect();
-    let funding = vec![tx_paying(&spent)];
+    let funding = [tx_paying(&spent)];
     // The inputs have to name the funding fixture's outpoints for the original to
     // resolve.
-    let mut tx: Transaction = deserialize(signed.raw()).expect("a signed transaction decodes");
+    let mut tx: Transaction = deserialize(&signed.raw).expect("a signed transaction decodes");
     for (vout, txin) in (0..).zip(&mut tx.input) {
         txin.previous_output = OutPoint { txid: funding[0].compute_txid(), vout };
     }
-    let original = Original::new(tx, &funding).expect("the original resolves against its funding");
-    (original, funding)
+    Original::new(tx, &funding).expect("the original resolves against its funding")
 }

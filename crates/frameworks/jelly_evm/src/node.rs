@@ -7,13 +7,13 @@ use async_trait::async_trait;
 use jelly_core::EndpointLabel;
 use jelly_net::{HttpEndpoint, JsonRpcBatch, JsonRpcRequest, NetError, Outcome, Pool};
 use serde::Serialize;
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::DeserializeOwned;
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::error::{self, EvmError};
 use crate::method::Method;
 use crate::params::EvmParams;
-use crate::rpc::{FeeHistory, LogEntry, Receipt};
+use crate::rpc::{FeeHistory, KnownTx, LogEntry, Receipt};
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -32,14 +32,10 @@ impl RpcCall {
         Self { method, params, least_height: 0, can_be_unknown: false }
     }
 
-    pub(crate) fn bare(method: Method) -> Self {
-        Self::new(method, &[(); 0])
-    }
-
     /// A node short of `least` is passed over. Asked first in a batch, this bounds what the calls
     /// after it can have seen.
     pub(crate) fn height(least: u64) -> Self {
-        Self { least_height: least, ..Self::bare(Method::BlockNumber) }
+        Self { least_height: least, ..Self::new(Method::BlockNumber, &[(); 0]) }
     }
 
     /// For a contract call that can fail on every node. In a batch, its failure comes back as null.
@@ -71,7 +67,7 @@ impl RpcCall {
             Method::FeeHistory => reads::<FeeHistory>(answer),
             Method::GetLogs => reads::<Vec<LogEntry>>(answer),
             Method::GetTransactionReceipt => reads::<Option<Receipt>>(answer),
-            Method::GetTransactionByHash => reads::<Option<IgnoredAny>>(answer),
+            Method::GetTransactionByHash => reads::<Option<KnownTx>>(answer),
             // The node has the bytes by now, whatever it answers.
             Method::SendRawTransaction => true,
         }
@@ -114,17 +110,6 @@ impl Answered {
         &self.endpoint
     }
 
-    pub(crate) fn check_count(&self, method: Method, asked: usize) -> Result<(), EvmError> {
-        if self.results.len() == asked {
-            return Ok(());
-        }
-        Err(EvmError::answer(
-            &self.endpoint,
-            method,
-            format!("a batch of {asked} answered with {}", self.results.len()),
-        ))
-    }
-
     pub(crate) fn decode<T: DeserializeOwned>(&self, method: Method) -> Result<T, EvmError> {
         self.decode_at(0, method)
     }
@@ -163,17 +148,9 @@ pub trait EvmNode: Send + Sync + fmt::Debug {
     async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError>;
 }
 
+#[derive(Debug)]
 pub struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
-}
-
-impl fmt::Debug for PooledNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PooledNode")
-            .field("chain", &self.pool.chain())
-            .field("endpoints", &self.pool.endpoints().len())
-            .finish_non_exhaustive()
-    }
 }
 
 impl PooledNode {
@@ -181,9 +158,6 @@ impl PooledNode {
         let chain = pool.chain();
         if chain != params.chain {
             return Err(EvmError::ForeignChain { chain });
-        }
-        if pool.endpoints().is_empty() {
-            return Err(EvmError::Net(NetError::NoEndpoints { chain }));
         }
         Ok(Self { pool })
     }
@@ -310,19 +284,20 @@ fn document(id: u64, call: &RpcCall) -> Result<JsonRpcRequest, EvmError> {
 
 #[cfg(test)]
 mod tests {
+    use alloy::eips::BlockNumberOrTag;
+    use alloy::primitives::B256;
     use jelly_core::test_util::endpoint;
 
     use super::*;
-    use crate::rpc::BlockTag;
 
     #[test]
     fn a_call_serializes_its_parameter_list_once_and_keeps_its_method() {
-        let call = RpcCall::new(Method::GetTransactionCount, &("0xabc", BlockTag::Pending));
+        let call = RpcCall::new(Method::GetTransactionCount, &("0xabc", BlockNumberOrTag::Pending));
         assert_eq!(call.method(), Method::GetTransactionCount);
         assert_eq!(call.params().get(), r#"["0xabc","pending"]"#);
 
-        let bare = RpcCall::bare(Method::BlockNumber);
-        assert_eq!(bare.params().get(), "[]");
+        let height = RpcCall::height(0);
+        assert_eq!(height.params().get(), "[]");
     }
 
     #[test]
@@ -335,6 +310,22 @@ mod tests {
         read(r#""0xa""#).expect("it has just reached the height");
         assert!(matches!(read(r#""0x9""#), Err(NetError::PassedOver { .. })));
         assert!(matches!(read("null"), Err(NetError::Protocol { .. })));
+    }
+
+    #[test]
+    fn bug_an_unreadable_transaction_is_no_answer_so_the_next_endpoint_is_asked() {
+        let call = RpcCall::new(Method::GetTransactionByHash, &(B256::ZERO,));
+        let read = |answer: &str| {
+            let answer = RawValue::from_string(answer.to_owned()).expect("valid json");
+            call.checked(&endpoint(), answer)
+        };
+        for readable in ["null", r#"{"blockNumber":null,"type":"0x2"}"#] {
+            read(readable).expect(readable);
+        }
+        for unreadable in [r#"{"hash":"0x12","blockNumber":null}"#, r#""pending""#] {
+            let answer = read(unreadable);
+            assert!(matches!(answer, Err(NetError::Protocol { .. })), "{unreadable}: {answer:?}");
+        }
     }
 
     fn answered(results: &[&str]) -> Answered {
@@ -350,9 +341,6 @@ mod tests {
     #[test]
     fn an_answer_decodes_by_position_and_names_the_endpoint_when_it_cannot() {
         let batch = answered(&["\"0x1\"", "null", "{\"nope\":1}"]);
-        batch.check_count(Method::GetBalance, 3).unwrap();
-        let short = batch.check_count(Method::GetBalance, 4).expect_err("one answer short");
-        assert!(short.to_string().contains("a batch of 4 answered with 3"), "{short}");
         assert_eq!(
             batch.decode_at::<U256>(0, Method::GetBalance).expect("a quantity"),
             U256::from(1)
@@ -369,12 +357,5 @@ mod tests {
 
         let missing = batch.decode_at::<u64>(9, Method::GetBalance).expect_err("out of range");
         assert!(missing.to_string().contains("position 9"), "{missing}");
-    }
-
-    #[test]
-    fn an_empty_answer_decodes_nothing() {
-        let empty = answered(&[]);
-        empty.check_count(Method::BlockNumber, 0).unwrap();
-        empty.decode::<u64>(Method::BlockNumber).unwrap_err();
     }
 }

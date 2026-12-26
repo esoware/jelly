@@ -3,7 +3,6 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::chain::ChainId;
-use crate::script::ScriptKind;
 
 /// Not serializable. IPC and storage carry the string beside an existing chain field.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -31,24 +30,11 @@ impl Address {
     }
 }
 
-impl fmt::Display for Address {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.value)
-    }
-}
-
 pub trait AddressCodec: Send + Sync + fmt::Debug {
-    fn chain(&self) -> ChainId;
-
     /// Returns the canonical form.
     fn validate(&self, value: &str) -> Result<Address, AddressError>;
 
-    fn script_pubkey(&self, _value: &str) -> Result<Vec<u8>, AddressError> {
-        Err(AddressError::NoScript { chain: self.chain() })
-    }
-
-    /// `value` must already be valid.
-    fn script_kind(&self, _value: &str) -> Option<ScriptKind> {
+    fn script_pubkey(&self, _value: &str) -> Option<Vec<u8>> {
         None
     }
 
@@ -77,8 +63,6 @@ pub enum AddressError {
     WrongLength { chain: ChainId },
     #[error("This address is not on the {} network.", chain.display_name())]
     WrongNetwork { chain: ChainId },
-    #[error("The {} network does not use output scripts.", chain.display_name())]
-    NoScript { chain: ChainId },
     #[error("Jelly cannot add tokens on {}.", chain.display_name())]
     NoTokens { chain: ChainId },
     /// A payment URI needs a field Jelly can't send, such as a Solana Pay reference or a
@@ -108,12 +92,6 @@ impl DerivationPath {
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-impl fmt::Display for DerivationPath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
     }
 }
 

@@ -10,15 +10,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, ChainSyncProgress, Clock, CoreError, CursorBytes,
-    CursorScope, CursorStore, FailureKind, FeeSelection, HeldReservation, KeyKind, KeyMaterial,
-    Rejection, ReservationSlot, ScanAdvance, ScanStream, SignedTx, TxDetail, TxRequest, UnsignedTx,
-    WalletEvent, WatchedAddress,
+    CursorScope, CursorStore, FailureKind, FeeSelection, KeyKind, KeyMaterial, Rejection,
+    ReservationSlot, ScanStream, SignedTx, TxDetail, TxRequest, UnsignedTx, WalletEvent,
+    WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
         balances,
     },
 };
 use jelly_keypair::{PathTemplate, test_util::test_seed};
+pub(crate) use jelly_monero::test_util::{Recorded, recorded, recorded_block};
 use jelly_monero::{
     BlockSource, BroadcastReply, Distribution, FeeLadder, MoneroAccount, MoneroAdapter,
     MoneroConfig, MoneroError, MoneroKeys, MoneroNode, SPEC,
@@ -34,7 +35,6 @@ use monero_wallet::transaction::{
 };
 use monero_wallet::{Scanner, ViewPair, WalletOutput};
 use parking_lot::Mutex;
-use serde::Deserialize;
 use zeroize::Zeroizing;
 
 pub(crate) const ENDPOINT: &str = "https://node.invalid:18081";
@@ -50,23 +50,6 @@ pub(crate) const RATES: [u64; 3] = [1, 4, 16];
 
 const RING_LEN: u8 = 16;
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Recorded {
-    pub(crate) spend_key: String,
-    pub(crate) view_key: String,
-    pub(crate) block: String,
-    pub(crate) pruned_transactions: Vec<String>,
-    pub(crate) output_index_for_first_ringct_output: Option<u64>,
-    pub(crate) tx_hash: String,
-    pub(crate) output_amount: u64,
-}
-
-pub(crate) fn recorded() -> Recorded {
-    serde_json::from_str(include_str!("../../fixtures/test_chain_block.json"))
-        .expect("the fixture parses")
-}
-
 pub(crate) fn hd_account(index: u32) -> KeyMaterial {
     let path = PathTemplate::parse(SPEC.default_path).path_at(index).expect("the default path");
     test_seed().key_material_at(SPEC.key_kind, &path).expect("an account key")
@@ -77,30 +60,11 @@ pub(crate) fn bytes32(value: &str) -> [u8; 32] {
 }
 
 pub(crate) fn account(recorded: &Recorded) -> MoneroAccount {
-    MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&bytes32(&recorded.spend_key)))
-        .expect("the fixture's keys are usable")
+    MoneroAccount::from(MoneroKeys::from_spend_bytes(&bytes32(&recorded.spend_key)))
 }
 
 pub(crate) fn stranger() -> MoneroAccount {
-    MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&[0x42; 32])).expect("usable keys")
-}
-
-pub(crate) fn recorded_block(recorded: &Recorded) -> ScannableBlock {
-    let block = Block::read(&mut hex::decode(&recorded.block).expect("hex").as_slice())
-        .expect("the block decodes");
-    let transactions = recorded
-        .pruned_transactions
-        .iter()
-        .map(|raw| {
-            Transaction::<Pruned>::read(&mut hex::decode(raw).expect("hex").as_slice())
-                .expect("the transaction decodes")
-        })
-        .collect();
-    ScannableBlock {
-        block,
-        transactions,
-        output_index_for_first_ringct_output: recorded.output_index_for_first_ringct_output,
-    }
+    MoneroAccount::from(MoneroKeys::from_spend_bytes(&[0x42; 32]))
 }
 
 pub(crate) fn recorded_height(recorded: &Recorded) -> u64 {
@@ -138,17 +102,13 @@ pub(crate) fn unowned_point(tag: u8, index: u64) -> Point {
     Point::biased_hash(seed)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct ChainBuilder {
     previous: [u8; 32],
     blocks: Vec<ScannableBlock>,
 }
 
 impl ChainBuilder {
-    pub(crate) const fn new(previous: [u8; 32]) -> Self {
-        Self { previous, blocks: Vec::new() }
-    }
-
     #[must_use]
     pub(crate) fn recorded(mut self, block: ScannableBlock) -> Self {
         self.previous = block.block.hash();
@@ -272,7 +232,6 @@ pub(crate) struct FakeNode {
     distribution_calls: AtomicUsize,
     block_calls: AtomicUsize,
     blocks_served: AtomicUsize,
-    known_calls: AtomicUsize,
     before_blocks: Mutex<Option<BlocksHook>>,
     should_time_out: Mutex<Option<BlocksPredicate>>,
     before_broadcast: Mutex<Option<BroadcastHook>>,
@@ -322,7 +281,6 @@ impl FakeNode {
             distribution_calls: AtomicUsize::new(0),
             block_calls: AtomicUsize::new(0),
             blocks_served: AtomicUsize::new(0),
-            known_calls: AtomicUsize::new(0),
             before_blocks: Mutex::new(None),
             should_time_out: Mutex::new(None),
             before_broadcast: Mutex::new(None),
@@ -451,10 +409,6 @@ impl FakeNode {
     pub(crate) fn block_calls(&self) -> usize {
         self.block_calls.load(Ordering::SeqCst)
     }
-
-    pub(crate) fn known_calls(&self) -> usize {
-        self.known_calls.load(Ordering::SeqCst)
-    }
 }
 
 #[async_trait]
@@ -545,7 +499,6 @@ impl MoneroNode for FakeNode {
     }
 
     async fn is_known(&self, endpoint: Option<&str>, txid: [u8; 32]) -> Result<bool, MoneroError> {
-        self.known_calls.fetch_add(1, Ordering::SeqCst);
         self.known_endpoints.lock().push(endpoint.map(str::to_owned));
         self.refuse_named(endpoint)?;
         Ok(self.known_txids.lock().contains(&txid))
@@ -582,11 +535,7 @@ pub(crate) fn config() -> MoneroConfig {
 }
 
 pub(crate) fn base_chain(height: u64) -> ChainBuilder {
-    ChainBuilder::new([0; 32]).recorded(recorded_block(&recorded())).run(
-        height + 1,
-        CHAIN_BLOCKS,
-        1,
-    )
+    ChainBuilder::default().recorded(recorded_block(&recorded())).run(height + 1, CHAIN_BLOCKS, 1)
 }
 
 pub(crate) fn payment(to: &str, amount: u64) -> TxRequest {
@@ -626,22 +575,14 @@ impl Harness {
 
         let clock = Arc::new(FakeClock::default());
         let cursors = Arc::new(MemoryCursorStore::new());
-        let adapter = MoneroAdapter::builder(
+        let adapter = fixture_adapter(
             Arc::<FakeNode>::clone(&node),
-            account.clone(),
             Arc::<MemoryCursorStore>::clone(&cursors),
             Arc::<FakeClock>::clone(&clock),
-            height,
+            config,
         )
-        .config(config)
-        .build()
-        .await
-        .expect("the adapter builds");
+        .await;
         let primary = account.address(0, 0);
-        adapter
-            .set_watch_set(&[watched(PRIMARY_ID, 0, 0, &primary)])
-            .await
-            .expect("the watch set is taken");
 
         Self {
             node,
@@ -698,15 +639,14 @@ pub(crate) async fn reopen(
     restore_height: u64,
     config: MoneroConfig,
 ) -> MoneroAdapter {
-    let adapter = MoneroAdapter::builder(
+    let adapter = MoneroAdapter::new(
         Arc::<FakeNode>::clone(&harness.node),
         account.clone(),
+        config,
         Arc::<MemoryCursorStore>::clone(&harness.cursors),
         Arc::<FakeClock>::clone(&harness.clock),
         restore_height,
     )
-    .config(config)
-    .build()
     .await
     .expect("the adapter builds");
     adapter
@@ -737,9 +677,7 @@ pub(crate) async fn fixture_adapter(
     let recorded = recorded();
     let account = account(&recorded);
     let height = recorded_height(&recorded);
-    let adapter = MoneroAdapter::builder(node, account.clone(), cursors, clock, height)
-        .config(config)
-        .build()
+    let adapter = MoneroAdapter::new(node, account.clone(), config, cursors, clock, height)
         .await
         .expect("the adapter builds");
     adapter
@@ -747,50 +685,6 @@ pub(crate) async fn fixture_adapter(
         .await
         .expect("the watch set is taken");
     adapter
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct NullCursorStore;
-
-#[async_trait]
-impl CursorStore for NullCursorStore {
-    async fn load_scans(
-        &self,
-        _scopes: &[CursorScope],
-        _streams: &[ScanStream],
-    ) -> Result<Vec<ScanAdvance>, CoreError> {
-        Ok(Vec::new())
-    }
-
-    async fn load_reservations(
-        &self,
-        _scopes: &[CursorScope],
-        _slots: &[ReservationSlot],
-    ) -> Result<Vec<HeldReservation>, CoreError> {
-        Ok(Vec::new())
-    }
-
-    async fn advance(
-        &self,
-        _scope: CursorScope,
-        _stream: ScanStream,
-        _cursor: CursorBytes,
-    ) -> Result<(), CoreError> {
-        Ok(())
-    }
-
-    async fn reserve(
-        &self,
-        _scope: CursorScope,
-        _slot: ReservationSlot,
-        _payload: CursorBytes,
-    ) -> Result<(), CoreError> {
-        Ok(())
-    }
-
-    async fn reserve_all(&self, _reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
-        Ok(())
-    }
 }
 
 pub(crate) async fn stored_scan(
@@ -817,10 +711,6 @@ pub(crate) async fn replace_sends(
     blob: CursorBytes,
 ) -> Result<(), CoreError> {
     cursors.reserve(CursorScope::Wallet, ReservationSlot::MoneroSends, blob).await
-}
-
-pub(crate) fn progress_event_count(events: &[WalletEvent]) -> usize {
-    events.iter().filter(|event| matches!(event, WalletEvent::SyncProgress(_))).count()
 }
 
 pub(crate) fn balance_event_count(events: &[WalletEvent]) -> usize {

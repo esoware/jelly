@@ -1,8 +1,8 @@
 use bitcoin::hashes::Hash as _;
-use bitcoin::{BlockHash, CompressedPublicKey, Script, ScriptBuf, Sequence, Txid, Weight};
+use bitcoin::{BlockHash, CompressedPublicKey, Script, ScriptBuf, Sequence, Txid};
 use jelly_core::{
-    AddressCodec, Amount, ChainId, FeeLevel, FeeRate, KeyError, ScanStream, ScriptKind, TxId,
-    TxWarningKind,
+    AddressCodec, AddressError, Amount, ChainId, FeeLevel, FeeRate, KeyError, ScanStream,
+    ScriptKind, TxId,
 };
 use jelly_electrum::{Checkpoint, ElectrumChain};
 
@@ -23,29 +23,29 @@ pub struct UtxoParams {
     pub checkpoint: Option<KnownBlock>,
     /// Headers carry the parent chain's proof of work after their 80 bytes.
     pub is_merge_mined: bool,
-    pub has_segwit: bool,
     pub scan_stream: ScanStream,
     pub dust: DustRule,
     pub min_relay_fee: FeeRate,
     pub incremental_relay_fee: FeeRate,
     /// Core's `MAX_MONEY`.
     pub max_money: Amount,
-    pub max_standard_weight: Weight,
     /// Core's `-mintxfee`. No fee level goes below it.
     pub min_tx_fee: FeeRate,
     pub fee_market: FeeMarket,
-    pub replacement: Replacement,
+    /// True for Litecoin too, so a node configured to relay replacements can unstick the payment.
+    /// False for Bitcoin Cash, where it buys nothing and a merchant accepting an unconfirmed
+    /// payment can read it as a risk.
+    pub should_signal_replacement: bool,
     pub bump_method: Option<BumpMethod>,
     /// Anti-fee-sniping. False for Bitcoin Cash, whose upgrade of 15 May 2027 counts a height
     /// locktime in ten-minute units, so no node would take the current height as final.
     pub has_height_locktime: bool,
     /// Bitcoin Cash replay protection. Every input signs with `SIGHASH_FORKID` over the
-    /// BIP-143 digest, with this id in the upper bits of the sighash type.
-    pub sighash_fork_id: Option<u32>,
+    /// BIP-143 digest.
+    pub has_fork_id: bool,
     pub has_cash_tokens: bool,
     /// An SLP message in output 0 assigns tokens to later outputs.
     pub has_slp_tokens: bool,
-    pub confirmation_watch_depth: u32,
     /// Core's `nPowTargetSpacing`. Too high a figure takes a server that is behind for a current
     /// one, so a chain about to shorten it uses the shorter.
     pub block_interval_seconds: u32,
@@ -66,31 +66,10 @@ pub struct KnownBlock {
     pub hash: [u8; 32],
 }
 
-/// No sequence is final, so the anti-fee-sniping locktime always applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Replacement {
-    ByDefault,
-    /// Inputs still signal, so a node configured to relay replacements can unstick the
-    /// payment.
-    WhenConfigured,
-    /// Inputs don't signal, since it buys nothing and a merchant accepting an
-    /// unconfirmed payment can read it as a risk.
-    Never,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BumpMethod {
     Replace,
     ChildPaysForParent,
-}
-
-impl Replacement {
-    pub const fn input_sequence(self) -> Sequence {
-        match self {
-            Self::ByDefault | Self::WhenConfigured => Sequence::ENABLE_RBF_NO_LOCKTIME,
-            Self::Never => Sequence::ENABLE_LOCKTIME_NO_RBF,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +90,6 @@ pub enum FeeMarket {
 pub struct Auction {
     /// In [`FeeLevel::ALL`] order.
     pub target_blocks: [u16; 3],
-    pub block_vsize: u64,
     pub api_route: &'static str,
     pub api_fallback_route: Option<&'static str>,
 }
@@ -119,7 +97,6 @@ pub struct Auction {
 #[derive(Debug, Clone, Copy)]
 pub struct AddressNote {
     pub prefix: &'static str,
-    pub kind: TxWarningKind,
     /// Copy the interface renders verbatim.
     pub message: &'static str,
 }
@@ -146,6 +123,15 @@ impl UtxoParams {
         }
     }
 
+    /// No sequence is final, so the anti-fee-sniping locktime always applies.
+    pub const fn input_sequence(&self) -> Sequence {
+        if self.should_signal_replacement {
+            Sequence::ENABLE_RBF_NO_LOCKTIME
+        } else {
+            Sequence::ENABLE_LOCKTIME_NO_RBF
+        }
+    }
+
     pub fn electrum_chain(&self) -> ElectrumChain {
         ElectrumChain {
             genesis: display_hash(self.genesis),
@@ -158,7 +144,11 @@ impl UtxoParams {
 
     pub fn script_pubkey(&self, address: &str) -> Result<ScriptBuf, UtxoError> {
         let checked = self.codec.validate(address)?;
-        Ok(ScriptBuf::from(self.codec.script_pubkey(checked.value())?))
+        let script = self
+            .codec
+            .script_pubkey(checked.value())
+            .ok_or(AddressError::Invalid { chain: self.chain })?;
+        Ok(ScriptBuf::from(script))
     }
 
     /// A P2SH output reads as wrapped segwit, which a chain without segwit never
@@ -173,13 +163,11 @@ impl UtxoParams {
 
     /// Every external address, watch rows and recipients alike, passes through here.
     pub fn canonical(&self, address: &str) -> Result<String, UtxoError> {
-        if !self.address_refusals.is_empty() {
-            let lowered = address.trim().to_ascii_lowercase();
-            if let Some(refusal) =
-                self.address_refusals.iter().find(|refusal| lowered.starts_with(refusal.prefix))
-            {
-                return Err(UtxoError::RefusedAddress { message: refusal.message });
-            }
+        let lowered = address.trim().to_ascii_lowercase();
+        if let Some(refusal) =
+            self.address_refusals.iter().find(|refusal| lowered.starts_with(refusal.prefix))
+        {
+            return Err(UtxoError::RefusedAddress { message: refusal.message });
         }
         Ok(self.codec.validate(address)?.into_value())
     }
@@ -255,7 +243,8 @@ fn display_hash(display: [u8; 32]) -> BlockHash {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_util::{BITCOIN, DOGECOIN, LITECOIN, kwu};
+    use crate::fixtures::{BITCOIN, DOGECOIN, LITECOIN};
+    use crate::test_util::kwu;
 
     #[test]
     fn the_relay_floor_never_drops_below_the_chains_own_minimum() {
@@ -271,7 +260,7 @@ mod tests {
 
     #[test]
     fn a_reported_incremental_fee_above_the_compiled_floor_raises_it() {
-        for table in [BITCOIN, LITECOIN] {
+        for table in [&BITCOIN, &LITECOIN] {
             assert_eq!(
                 table.incremental_relay_floor(None),
                 table.incremental_relay_fee,

@@ -78,6 +78,8 @@ mod tests {
             "127.0.0.1",
             "169.254.169.254",
             "172.16.0.1",
+            "192.0.0.1",
+            "192.0.0.2",
             "192.168.1.1",
             "224.0.0.1",
             "255.255.255.255",
@@ -93,16 +95,6 @@ mod tests {
             "ff02::1",
         ] {
             assert!(!is_public(private.parse().unwrap()), "{private}");
-        }
-    }
-
-    #[test]
-    fn bug_the_address_a_machine_gives_itself_on_an_ipv6_only_network_is_not_public() {
-        for private in ["192.0.0.1", "192.0.0.2"] {
-            assert!(
-                !is_public(private.parse().unwrap()),
-                "{private} is the user's own machine, so a public name should not reach it"
-            );
         }
     }
 

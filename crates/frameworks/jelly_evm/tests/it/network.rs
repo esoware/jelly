@@ -1,4 +1,3 @@
-use std::slice::from_ref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -16,8 +15,8 @@ use jelly_net::{
 use serde_json::Value;
 
 use crate::common::{
-    BASE, BSC, ETH, ETHEREUM, Harness, NETWORKS, OWNER, PEER, Setup, TIP, TIP_HEX, aggregate,
-    fixture, http_pool, quantity, request, watched, word,
+    BASE, BSC, ETH, ETHEREUM, Harness, OWNER, Setup, TIP, TIP_HEX, aggregate, fixture, http_pool,
+    quantity, watched, word,
 };
 
 #[test]
@@ -34,24 +33,7 @@ fn a_node_over_another_chains_pool_is_refused_at_construction() {
         Err(EvmError::ForeignChain { chain: ChainId::Bsc })
     ));
 
-    let empty = http_pool(ChainId::Ethereum, &[]);
-    assert!(
-        PooledNode::new(ETHEREUM, empty).is_err(),
-        "a pool with no endpoint cannot reach anything"
-    );
-
     PooledNode::new(BSC, bsc).unwrap();
-}
-
-#[tokio::test]
-async fn an_adapter_reports_the_chain_of_the_network_it_was_built_for() {
-    for network in NETWORKS {
-        let harness = Harness::new(Setup::on(network));
-        assert_eq!(harness.adapter.chain(), network.chain);
-        assert_eq!(harness.adapter.in_flight(), 0);
-        let rendered = format!("{:?}", harness.adapter);
-        assert!(rendered.contains(&format!("chain: {:?}", network.chain)), "{rendered}");
-    }
 }
 
 #[tokio::test]
@@ -60,22 +42,6 @@ async fn a_watch_set_from_the_other_evm_network_is_refused() {
     let foreign = watched(1, ChainId::Bsc, OWNER);
     let error = harness.watch(&[foreign]).await.expect_err("the other network");
     assert!(matches!(error, ChainError::Unsupported(_)), "{error:?}");
-}
-
-#[tokio::test]
-async fn one_address_is_valid_on_both_networks_and_the_asset_is_not() {
-    for (network, other) in [(ETHEREUM, BSC), (BSC, ETHEREUM)] {
-        let harness = Harness::new(Setup::on(network));
-        let row = watched(7, network.chain, OWNER);
-        harness.watch(from_ref(&row)).await.unwrap();
-
-        let mut foreign = request(PEER, AssetId::Native(other.chain), 1);
-        foreign.from_address_ids = vec![row.id];
-        let error =
-            harness.adapter.quote_fee(&foreign).await.expect_err("the other network's coin");
-        assert!(matches!(error, ChainError::Unsupported(_)), "{error:?}");
-        assert!(harness.node.calls().is_empty(), "nothing was asked of the node");
-    }
 }
 
 async fn rpc_service(

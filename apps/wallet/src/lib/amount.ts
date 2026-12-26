@@ -8,8 +8,6 @@ export const U128_MAX = (1n << 128n) - 1n
 
 const DECIMAL_SHAPE = /^(?<whole>[0-9_]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+)(?:\.(?<fraction>[0-9]*))?$/u
 
-const INTEGER_SHAPE = /^[+-]?[0-9]+$/u
-
 const TRAILING_ZEROS = /0+$/u
 
 const DIGIT_GROUP_SIZE = 3
@@ -67,17 +65,7 @@ export function toBaseUnits(input: string, decimals: number): Parsed<Amount> {
 }
 
 export function amountToBigInt(amount: Amount | bigint | null): bigint | null {
-    if (amount === null) {
-        return null
-    }
-    if (typeof amount === "bigint") {
-        return amount
-    }
-    const text = amount.trim()
-    if (!INTEGER_SHAPE.test(text)) {
-        return null
-    }
-    return BigInt(text)
+    return amount === null ? null : BigInt(amount)
 }
 
 export function signPrefix(value: bigint, isSigned: boolean): string {

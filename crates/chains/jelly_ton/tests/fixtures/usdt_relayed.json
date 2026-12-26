@@ -1,74 +1,9 @@
 {
-    "@type": "ext.transaction",
-    "address": {
-        "@type": "accountAddress",
-        "account_address": "EQDkYytZmekhs5Yr4pTvXWeyaJ_NVcJ4FZyUdh83m9X8Cm7a"
-    },
-    "account": "0:E4632B5999E921B3962BE294EF5D67B2689FCD55C278159C94761F379BD5FC0A",
     "utime": 1798127204,
     "data": "te6cckECFQEAA+sAA7V+RjK1mZ6SGzlivilO9dZ7Jon81VwngVnJR2Hzeb1fwKAABx8xqkzofeHRoEPkFkm3dZOUo0hN0ntynzLVzDihA+0S6nTRfDlQAAcfFqkdhKay0+ZAAFRg7P1IAQIDAgHgBAUAgnLYYcZhQswlzf1KPNxHKT2vTU+UQLm3Ti5ecM7oXpPp4L9L95TNldKk8qCTQUbqcOm70Eo4/MR7MzxF6+DAyhSiAhcEYQkBh/SQmGDFCdETFAGxaAHAy65r+Gk1obDOgGbzFzNe7fG5zONTiTqf0iycyJTUpQA5GMrWZnpIbOWK+KU711nsmifzVXCeBWclHYfN5vV/ApAYf0kIBgaKVAAA4+Y1SZ0M1lp8yMAGAgHdDA0BoXNpbnR///8Ray0/jgAAAAKxoCdGpe0FFU6PSCL9kP6qq8CnnkYeVJS++MDVAuvfzLJ2sZuVgKdvm8COrjeKcL6+Sek20zCCnr8+xmFdeipCYAcCCg7DyG0DCAkCCg7DyG0DCgsBaGIAWpafkQC4FUJpXMoUKo5XE9t7rs47PrYp73A+B3W9VhsgL68IAAAAAAAAAAAAAAAAAAERAAABZmIAWpafkQC4FUJpXMoUKo5XE9t7rs47PrYp73A+B3W9VhsY9CQAAAAAAAAAAAAAAAAAAQ8BASAOAQEgEAGvaAHIxlazM9JDZyxXxSneus9k0T+aq4TwKzko7D5vN6v4FQAtS0/IgFwKoTSuZQoVRyuJ7b3XZx2fWxT3uB8Dut6rDYx6EgAGAmoSAADj5jVJnRDWWnzIwA8Aqg+KfqUAAAAAay0+ZECrqVAIAPHyPJMKBAxtjokmq72JiZaSAoh5jUlwhyybSIsw87kXAB65QVsP9lAb5u758cInNTECAHZB1SGy+23zhLfEZ6s8QgIBsWgByMZWszPSQ2csV8Up3rrPZNE/mquE8Cs5KOw+bzer+BUALUtPyIBcCqE0rmUKFUcrie2912cdn1sU97gfA7reqw2QF9eEAAYCklgAAOPmNUmdEtZafMjAEQGmD4p+pQAAAABrLT5iIMUIAPXKCth/soDfN3fPjhE5qYgQA7IOqQ2X22+cJb4jPVnjAB65QVsP9lAb5u758cInNTECAHZB1SGy+23zhLfEZ6s8QgMSAAiHjabjAJ5C9Kw9CQAAAAAAAAAAAL0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAG/Jgd6mzAT8YAAAAAAABAAAAAAABVnNvwxKZQsIe1LliAkVuYW+HkL3GRJnPuU6ud8+5aZuQVBW1D/Ky5w=",
     "transaction_id": {
         "@type": "internal.transactionId",
         "lt": "125288938000007",
         "hash": "sEPKE2RaOFF3rpTlXLjOULFbfEqkxhDAXbCIrsh2Jr8="
-    },
-    "fee": "648735",
-    "storage_fee": "132",
-    "other_fee": "648603",
-    "in_msg": {
-        "@type": "ext.message",
-        "hash": "wkt8pxYfQ5RjOw2KjbjjN1YHnJMD96ebWYJOXuR5V0A=",
-        "source": "EQDgZdc1_DSa0NhnQDN5i5mvdvjc5nGpxJ1P6RZOZEpqUjCj",
-        "destination": "EQDkYytZmekhs5Yr4pTvXWeyaJ_NVcJ4FZyUdh83m9X8Cm7a",
-        "value": "102748738",
-        "extra_currencies": [],
-        "fwd_fee": "214314",
-        "ihr_fee": "0",
-        "created_lt": "125288938000006",
-        "body_hash": "/TptG5ofZLkRAXEZ4V/AIVwDTN1ZRwN0KnU2USOXDBU=",
-        "msg_data": {
-            "@type": "msg.dataRaw",
-            "body": "te6cckECCQEAAYgAAaFzaW50f///EWstP44AAAACsaAnRqXtBRVOj0gi/ZD+qqvAp55GHlSUvvjA1QLr38yydrGblYCnb5vAjq43inC+vknpNtMwgp6/PsZhXXoqQmABAgoOw8htAwIDAgoOw8htAwQFAWhiAFqWn5EAuBVCaVzKFCqOVxPbe67OOz62Ke9wPgd1vVYbIC+vCAAAAAAAAAAAAAAAAAABBwAAAWZiAFqWn5EAuBVCaVzKFCqOVxPbe67OOz62Ke9wPgd1vVYbGPQkAAAAAAAAAAAAAAAAAAEGAKoPin6lAAAAAGstPmRAq6lQCADx8jyTCgQMbY6JJqu9iYmWkgKIeY1JcIcsm0iLMPO5FwAeuUFbD/ZQG+bu+fHCJzUxAgB2QdUhsvtt84S3xGerPEICAaYPin6lAAAAAGstPmIgxQgA9coK2H+ygN83d8+OETmpiBADsg6pDZfbb5wlviM9WeMAHrlBWw/2UBvm7vnxwic1MQIAdkHVIbL7bfOEt8RnqzxCAwgACIeNpuP9cG7P",
-            "init_state": ""
-        },
-        "message": "c2ludH///xFrLT+OAAAAArGgJ0al7QUVTo9IIv2Q/qqrwKeeRh5UlL74wNUC69/Msnaxm5WAp2+bwI6uN4pwvr5J6TbTMIKevz7GYV16KkJA\n"
-    },
-    "out_msgs": [
-        {
-            "@type": "ext.message",
-            "hash": "wlY8HAtVP3p9x+iJ/12aiW3t+tfYAncLS17O739qZHI=",
-            "source": "EQDkYytZmekhs5Yr4pTvXWeyaJ_NVcJ4FZyUdh83m9X8Cm7a",
-            "destination": "EQC1LT8iAXAqhNK5lChVHK4ntvddnHZ9bFPe4HwO63qsNhX9",
-            "value": "2000000",
-            "extra_currencies": [],
-            "fwd_fee": "79113",
-            "ihr_fee": "0",
-            "created_lt": "125288938000008",
-            "body_hash": "Z3tgLvQi1mDsc1bXEIMfvEhdD9HJ4hhVIURSGlT0XGI=",
-            "msg_data": {
-                "@type": "msg.dataRaw",
-                "body": "te6cckEBAQEAVwAAqg+KfqUAAAAAay0+ZECrqVAIAPHyPJMKBAxtjokmq72JiZaSAoh5jUlwhyybSIsw87kXAB65QVsP9lAb5u758cInNTECAHZB1SGy+23zhLfEZ6s8QgIENskO",
-                "init_state": ""
-            },
-            "message": "D4p+pQAAAABrLT5kQKupUAgA8fI8kwoEDG2OiSarvYmJlpICiHmNSXCHLJtIizDzuRcAHrlBWw/2UBvm7vnxwic1MQIAdkHVIbL7bfOEt8RnqzxCAg==\n"
-        },
-        {
-            "@type": "ext.message",
-            "hash": "YkYgPXz8Y/lHJi8IThoqWOxeJc4Ti2FMv2H3Uwtrelo=",
-            "source": "EQDkYytZmekhs5Yr4pTvXWeyaJ_NVcJ4FZyUdh83m9X8Cm7a",
-            "destination": "EQC1LT8iAXAqhNK5lChVHK4ntvddnHZ9bFPe4HwO63qsNhX9",
-            "value": "100000000",
-            "extra_currencies": [],
-            "fwd_fee": "84268",
-            "ihr_fee": "0",
-            "created_lt": "125288938000009",
-            "body_hash": "fVcbkWSZ7KaegXZV6aUHecxVCm7TIO/MEbUGf3wHhzQ=",
-            "msg_data": {
-                "@type": "msg.dataRaw",
-                "body": "te6cckEBAgEAXAABpg+KfqUAAAAAay0+YiDFCAD1ygrYf7KA3zd3z44ROamIEAOyDqkNl9tvnCW+Iz1Z4wAeuUFbD/ZQG+bu+fHCJzUxAgB2QdUhsvtt84S3xGerPEIDAQAIh42m4wfv6yI=",
-                "init_state": ""
-            },
-            "message": "D4p+pQAAAABrLT5iIMUIAPXKCth/soDfN3fPjhE5qYgQA7IOqQ2X22+cJb4jPVnjAB65QVsP9lAb5u758cInNTECAHZB1SGy+23zhLfEZ6s8QgM=\n"
-        }
-    ]
+    }
 }

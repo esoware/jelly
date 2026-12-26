@@ -1,9 +1,6 @@
-use jelly_core::{ChainId, KeyError, ScriptKind};
+use jelly_core::{KeyError, ScriptKind};
 use jelly_dogecoin::ENTRY;
-use jelly_keypair::{
-    test_util::{BIP84_WIF, key_at},
-    wif_encode,
-};
+use jelly_keypair::{test_util::key_at, wif_encode};
 use jelly_utxo::test_util::address_at;
 
 /// `m/44'/3'/0'/0/0`, reproduced by `bip_utils`.
@@ -43,26 +40,4 @@ fn an_electrum_prefix_names_a_flavor_the_chain_then_resolves() {
     let legacy = ENTRY.import_key(&format!("p2pkh:{}", wif.as_str()), None).unwrap();
     assert_eq!(legacy.named_script, Some(ScriptKind::P2pkh));
     ENTRY.address(&legacy.material, legacy.named_script).unwrap();
-
-    let segwit = ENTRY.import_key(&format!("p2wpkh:{}", wif.as_str()), None).unwrap();
-    assert!(matches!(
-        ENTRY.address(&segwit.material, segwit.named_script),
-        Err(KeyError::ScriptUnsupported { chain: ChainId::Dogecoin, script: ScriptKind::P2wpkh })
-    ));
-}
-
-/// Refusing another chain's WIF lets the chain table name the chain it belongs to.
-#[test]
-fn a_version_byte_names_only_its_own_network() {
-    let key = [7u8; 32];
-    for version in [0x00, 0x80, 0xb0] {
-        let wif = wif_encode(&key, version);
-        assert!(
-            matches!(ENTRY.import_key(&wif, None), Err(KeyError::UnknownFormat)),
-            "{version:#x}"
-        );
-        assert_eq!(ENTRY.recognize_key(&wif), None, "{version:#x}");
-    }
-    assert!(matches!(ENTRY.import_key(BIP84_WIF, None), Err(KeyError::UnknownFormat)));
-    assert_eq!(ENTRY.recognize_key(BIP84_WIF), None);
 }

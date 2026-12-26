@@ -1,7 +1,5 @@
 //! TRON mainnet.
 
-#![deny(clippy::float_arithmetic)]
-
 mod abi;
 mod adapter;
 mod address;

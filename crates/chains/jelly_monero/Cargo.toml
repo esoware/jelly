@@ -10,7 +10,6 @@ publish      = false
 workspace = true
 
 [features]
-default = []
 # Enable only from [dev-dependencies].
 test-util = []
 

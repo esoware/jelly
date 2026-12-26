@@ -11,13 +11,6 @@ use crate::watched::Watched;
 
 const CHOOSE_SOURCE: &str = "Choose an XRP source address.";
 
-pub(crate) struct Inputs<'a> {
-    pub(crate) client: &'a XrpClient,
-    pub(crate) states: &'a States,
-    pub(crate) clock: &'a dyn Clock,
-    pub(crate) watched: &'a [Watched],
-}
-
 pub(crate) struct Resolved {
     pub(crate) source_id: i64,
     pub(crate) payment: Payment,
@@ -54,10 +47,12 @@ const fn payment_fee_drops(
 }
 
 pub(crate) async fn resolve(
-    inputs: &Inputs<'_>,
+    client: &XrpClient,
+    states: &States,
+    clock: &dyn Clock,
+    watched: &[Watched],
     request: &TxRequest,
 ) -> Result<Resolved, XrpError> {
-    let Inputs { client, states, clock, watched } = *inputs;
     states.ensure_readable()?;
     if request.asset != XRP {
         return Err(XrpError::Invalid("Choose XRP."));

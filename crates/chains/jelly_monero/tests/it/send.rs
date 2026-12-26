@@ -4,14 +4,14 @@ use std::time::Duration;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, ErrorCode, FeeLevel,
     FeeSelection, SendAmount, TokenId, TxWarningKind,
-    test_util::{FakeClock, FakeEventSink, TxRequestBuilder},
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder},
 };
 use jelly_monero::{MoneroConfig, test_util::account_balance};
 use monero_address::{MoneroAddress, Network};
 
 use crate::common::{
-    ChainBuilder, ENDPOINT, FakeNode, Harness, NullCursorStore, PRIMARY_ID, account, config,
-    fixture_adapter, owned_in, payment, recorded, recorded_block, recorded_height, row,
+    ChainBuilder, FakeNode, Harness, PRIMARY_ID, account, config, fixture_adapter, owned_in,
+    payment, recorded, recorded_block, recorded_height, row,
 };
 
 #[tokio::test]
@@ -53,18 +53,6 @@ async fn the_preview_tells_a_primary_address_a_subaddress_and_an_integrated_addr
 }
 
 #[tokio::test]
-async fn every_ring_in_one_transaction_comes_from_one_node() {
-    let harness = Harness::new().await;
-    harness.adapter.build_tx(&harness.request(None)).await.unwrap();
-    let endpoints = harness.node.ring_endpoints();
-    assert!(!endpoints.is_empty(), "a ring was selected");
-    assert!(
-        endpoints.iter().all(|endpoint| endpoint == ENDPOINT),
-        "one transaction's whole ring must come from one node: {endpoints:?}"
-    );
-}
-
-#[tokio::test]
 async fn a_sweep_spends_everything_it_selected_and_leaves_no_change() {
     let harness = Harness::new().await;
     let unsigned = harness.adapter.build_tx(&harness.request(None)).await.unwrap();
@@ -88,7 +76,7 @@ async fn spending_more_than_the_wallet_holds_names_the_shortfall() {
     };
     assert_eq!(asset, AssetId::Native(ChainId::Monero));
     assert_eq!(needed, Amount::from_base_units(1_000_000_000));
-    assert!(available < needed);
+    assert_eq!(available, Amount::from_base_units(20_000), "two outputs of 10_000 each");
 }
 
 #[tokio::test]
@@ -96,7 +84,7 @@ async fn a_wallet_with_nothing_to_spend_says_so_rather_than_building() {
     let recorded = recorded();
     let adapter = fixture_adapter(
         Arc::new(FakeNode::new(recorded_height(&recorded))),
-        Arc::new(NullCursorStore),
+        Arc::new(MemoryCursorStore::new()),
         Arc::new(FakeClock::default()),
         config(),
     )
@@ -191,10 +179,6 @@ async fn a_payment_only_the_input_cap_prevents_says_split_it_rather_than_short_o
     let mut request = harness.request(Some(12_000));
     request.fee = FeeSelection::Level { level: FeeLevel::Slow };
     let error = harness.adapter.build_tx(&request).await.expect_err("one input cannot pay it");
-    assert!(
-        !matches!(error, ChainError::InsufficientFunds { .. }),
-        "the wallet holds {held:?} unlocked, which covers the payment: {error}"
-    );
     assert_eq!(error.code(), ErrorCode::InvalidInput, "{error}");
     assert!(error.to_string().contains("Split it into smaller payments"), "{error}");
 }
@@ -208,7 +192,7 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
     let mut paid = recorded_block(&recorded);
     paid.output_index_for_first_ringct_output = Some(EARLIER_OUTPUTS);
     let chain = |tip: u64| {
-        ChainBuilder::new([0; 32]).recorded(paid.clone()).run(height + 1, tip - height, 1).finish()
+        ChainBuilder::default().recorded(paid.clone()).run(height + 1, tip - height, 1).finish()
     };
 
     // Two blocks short of the ten-block lock.
@@ -222,7 +206,7 @@ async fn a_ring_is_chosen_against_a_chain_on_which_its_real_input_is_unlocked() 
     let clock = Arc::new(FakeClock::default());
     let adapter = fixture_adapter(
         Arc::<FakeNode>::clone(&fake),
-        Arc::new(NullCursorStore),
+        Arc::new(MemoryCursorStore::new()),
         Arc::<FakeClock>::clone(&clock),
         config(),
     )

@@ -30,7 +30,6 @@ fn bonk_account(owner: &str) -> String {
     associated_address(owner, BONK, pubkey(TOKEN_PROGRAM))
 }
 
-/// Quiet but for the owner's BONK.
 fn carrying(cursors: &Arc<MemoryCursorStore>, amount: u64) -> Harness {
     let harness = Harness::carrying(&[bonk()], SolanaConfig::default(), Arc::clone(cursors));
     harness.node.priced();
@@ -41,7 +40,6 @@ fn carrying(cursors: &Arc<MemoryCursorStore>, amount: u64) -> Harness {
     harness
 }
 
-/// Watches an owner whose history is `count` transfers of BONK.
 async fn sending(
     tokens: &[CustomToken],
     cursors: &Arc<MemoryCursorStore>,
@@ -106,12 +104,7 @@ async fn adding_a_token_leaves_the_history_already_read_alone() {
     let after = carrying(&cursors, 1);
     after.watch_owner().await.unwrap();
     assert!(after.sync().await.unwrap().is_history_complete);
-    let walked: Vec<String> = after
-        .node
-        .calls_to(Method::GetSignaturesForAddress)
-        .iter()
-        .map(common::Call::first)
-        .collect();
+    let walked = after.node.first_params(Method::GetSignaturesForAddress);
     assert_eq!(walked, [OWNER.to_owned(), bonk_account(OWNER)], "only the new account is unread");
 }
 

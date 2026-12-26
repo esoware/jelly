@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::time::sleep;
 
-use crate::config::{CHAIN, is_mainnet};
+use crate::config::is_mainnet;
 use crate::error::TonError;
 use crate::method::Method;
 
@@ -53,15 +53,8 @@ pub(crate) struct PooledNode {
 }
 
 impl PooledNode {
-    pub(crate) fn new(
-        pool: Arc<Pool<HttpEndpoint>>,
-        http: HttpClient,
-        spacing: Duration,
-    ) -> Result<Self, TonError> {
-        if pool.chain() != CHAIN || pool.endpoints().is_empty() {
-            return Err(TonError::Invalid("Configure a TON mainnet endpoint."));
-        }
-        Ok(Self { pool, http, spacing, gate: Mutex::new(()) })
+    pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>, http: HttpClient, spacing: Duration) -> Self {
+        Self { pool, http, spacing, gate: Mutex::new(()) }
     }
 
     async fn request(
@@ -184,6 +177,7 @@ mod tests {
 
     use super::*;
     use crate::adapter::TonAdapter;
+    use crate::config::CHAIN;
     use crate::wallet::{Version, wallet_address};
 
     const TIP: u64 = 100;
@@ -192,7 +186,7 @@ mod tests {
         let http = HttpClient::new(None).expect("an http client");
         let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
         let pool = http_pool(CHAIN, Transport::HttpJsonrpc, Arc::new(SystemClock), &urls);
-        Arc::new(PooledNode::new(pool, http, Duration::ZERO).expect("a pool with an endpoint"))
+        Arc::new(PooledNode::new(pool, http, Duration::ZERO))
     }
 
     #[tokio::test]

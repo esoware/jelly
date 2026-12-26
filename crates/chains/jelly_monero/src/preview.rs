@@ -13,7 +13,7 @@ pub(crate) fn of(config: &MoneroConfig, plan: &Plan, built: &Built, ring_height:
         chain: CHAIN,
         asset: ASSET,
         from: vec![plan.from.clone()],
-        to: plan.recipient.canonical().to_owned(),
+        to: plan.recipient.to_string(),
         destination_tag: None,
         amount: Amount::from(built.sent_piconero),
         fee: Amount::from(built.fee_piconero),
@@ -24,7 +24,7 @@ pub(crate) fn of(config: &MoneroConfig, plan: &Plan, built: &Built, ring_height:
 }
 
 fn details(plan: &Plan, built: &Built, ring_height: u64) -> Vec<TxDetail> {
-    let address_type = match plan.recipient.address().kind() {
+    let address_type = match plan.recipient.kind() {
         AddressType::Legacy => "Standard address",
         AddressType::Subaddress => "Subaddress",
         AddressType::LegacyIntegrated(_) => "Integrated address",
@@ -100,12 +100,12 @@ fn warnings(config: &MoneroConfig, plan: &Plan, built: &Built) -> Vec<TxWarning>
             "This payment uses the selected coins exactly and leaves no change.",
         ));
     }
-    if built.input_count >= config.inputs() {
+    if built.input_count >= config.max_inputs {
         warnings.push(TxWarning::new(
             TxWarningKind::Other,
             format!(
                 "This uses the maximum of {} inputs. Split larger payments into separate sends.",
-                config.inputs()
+                config.max_inputs
             ),
         ));
     }

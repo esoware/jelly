@@ -43,9 +43,6 @@ export function UnlockView() {
         mutationFn: (variables) =>
             ipc.unlockWallet(variables.walletId, variables.password, variables.passphrase),
         errorTitle: UNLOCK_FAILURE_TITLE,
-        onDone: () => {
-            void navigate({ to: "/wallet", replace: true })
-        },
     })
 
     if (wallets.isPending) {

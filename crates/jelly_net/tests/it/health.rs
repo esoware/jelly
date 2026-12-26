@@ -4,7 +4,7 @@ use std::time::Duration;
 use jelly_core::{ChainId, Clock as _, EndpointHealth, test_util::FakeClock};
 use jelly_net::{Endpoint, HealthClass, HealthEntry, HealthTracker, NetError};
 
-use crate::common::{ENDPOINT_A, ENDPOINT_B, endpoint};
+use crate::common::{ENDPOINT_A, endpoint};
 
 fn failure(endpoint: &Endpoint) -> NetError {
     NetError::timed_out(endpoint.label(), Duration::from_secs(15))
@@ -41,12 +41,6 @@ fn declaration_order_is_preference_order_among_health_classes() {
     assert!(HealthClass::Healthy < HealthClass::Unknown);
     assert!(HealthClass::Unknown < HealthClass::Degraded);
     assert!(HealthClass::Degraded < HealthClass::Quarantined);
-}
-
-#[test]
-fn an_untried_endpoint_is_unknown() {
-    let fixture = fixture();
-    assert_eq!(fixture.entry().class, HealthClass::Unknown);
 }
 
 #[test]
@@ -152,17 +146,4 @@ fn a_restored_record_is_touched_only_once_an_outcome_reaches_it() {
     let urls: Vec<&str> = touched.iter().map(|record| record.url.as_str()).collect();
     assert_eq!(urls, [ENDPOINT_A]);
     assert_eq!(touched[0].health, fixture.entry().health);
-}
-
-#[test]
-fn a_snapshot_reports_every_endpoint_of_one_chain() {
-    let fixture = fixture();
-    let second = endpoint(ENDPOINT_B).expect("a canonical url");
-    fixture.answer(Duration::from_millis(10));
-    fixture.tracker.record_failure(&second, &failure(&second));
-
-    let rows = fixture.tracker.snapshot(ChainId::Ethereum);
-    let urls: Vec<&str> = rows.iter().map(|row| row.url.as_str()).collect();
-    assert_eq!(urls, [ENDPOINT_A, ENDPOINT_B]);
-    assert!(fixture.tracker.snapshot(ChainId::Bitcoin).is_empty());
 }

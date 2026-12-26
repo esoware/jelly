@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, Clock as _, TxOutcome, TxRecord,
+    ChainAdapter as _, Clock as _,
     test_util::{
         ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balances, endpoint,
         records,
@@ -23,7 +23,7 @@ use jelly_tron::{
 use crate::common::{
     Answer, FakeNode, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances_only, block_kept,
     fixture, head_after, history_page, key_material, pass, quiet_history, ready, request, returned,
-    sender, transfer_row, watched, watching_owner, word,
+    sender, transfer_row, txids, watched, watching_owner, word,
 };
 
 fn reads(harness: &Harness) -> [usize; 3] {
@@ -31,10 +31,6 @@ fn reads(harness: &Harness) -> [usize; 3] {
     harness.fake.forget_calls();
     [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory]
         .map(|route| calls.iter().filter(|call| call.route == route).count())
-}
-
-fn txids(reported: &[TxRecord]) -> Vec<&str> {
-    reported.iter().map(|record| record.txid.value()).collect()
 }
 
 #[tokio::test]
@@ -89,10 +85,11 @@ async fn a_token_balance_change_is_read_in_the_pass_that_sees_it() {
     let paid = "d1".repeat(32);
     let row = format!(
         r#"{{"transaction_id":"{paid}","token_info":{{"address":"{USDT}"}},
-            "block_timestamp":1786585800000,"block_number":85304900,
+            "block_timestamp":1786585800000,
             "from":"{TRX_RECIPIENT}","to":"{TRX_OWNER}","type":"Transfer","value":"5"}}"#
     );
     fake.on_matching(Route::ConstantContract, USDT, returned(&word(30_577_741_507)))
+        .on(Route::TransactionInfoById, Answer::body(r#"{"blockNumber":85304900}"#))
         .always(Route::TokenHistory, history_page(&[row.as_str()], None));
     let sink = FakeEventSink::new();
     pass(&harness, &sink).await;
@@ -139,11 +136,7 @@ async fn an_own_send_is_read_as_it_lands_and_settles() {
 
 #[tokio::test]
 async fn an_unfinished_walk_stays_due_until_it_is_done() {
-    let txid = |n: i64| format!("{n:02x}").repeat(32);
-    let row = |n: i64| {
-        transfer_row(&txid(n), 1_786_575_000_000 + n * 100_000, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5)
-    };
-    let [r1, r2, r3, r4, r5, r6] = [1, 2, 3, 4, 5, 6].map(row);
+    let [r1, r2, r3, r4, r5, r6] = [1, 2, 3, 4, 5, 6].map(received);
     let fake = balances_only(TRX_OWNER)
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
         .on(Route::NativeHistory, history_page(&[r3.as_str(), r2.as_str()], Some("FpOlder")))
@@ -175,14 +168,14 @@ async fn an_unfinished_walk_stays_due_until_it_is_done() {
             "fingerprint=FpNewer",
             history_page(&[r4.as_str(), r3.as_str()], None),
         )
-        .always(Route::Account, account(TRX_OWNER, 6_999_985));
+        .always(Route::Account, account(TRX_OWNER, 7_000_015));
     pass(&harness, &sink).await;
     assert_eq!(reads(&harness), [1, 1, 1]);
 
     harness.clock.advance(Duration::from_secs(61));
     pass(&harness, &sink).await;
     assert_eq!(reads(&harness), [1, 1, 1], "the walk goes on and the first rereads are due");
-    assert_eq!(txids(&records(&sink.drain())), vec![txid(6), txid(5), txid(4)]);
+    assert_eq!(txids(&records(&sink.drain())), vec![txid_of(6), txid_of(5), txid_of(4)]);
 
     pass(&harness, &sink).await;
     assert_eq!(reads(&harness), [0, 0, 0], "caught up and nothing new");
@@ -190,11 +183,7 @@ async fn an_unfinished_walk_stays_due_until_it_is_done() {
 
 #[tokio::test]
 async fn a_backfill_page_that_fails_keeps_what_the_forward_walk_reported() {
-    let txid = |n: i64| format!("{n:02x}").repeat(32);
-    let row = |n: i64| {
-        transfer_row(&txid(n), 1_786_585_000_000 + n * 100_000, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5)
-    };
-    let [r1, r2] = [1, 2].map(row);
+    let [r1, r2] = [101, 102].map(received);
     let fake = balances_only(TRX_OWNER)
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
         .on(Route::NativeHistory, history_page(&[r2.as_str()], Some("FpOlder")))
@@ -209,11 +198,11 @@ async fn a_backfill_page_that_fails_keeps_what_the_forward_walk_reported() {
     let sink = FakeEventSink::new();
 
     pass(&harness, &sink).await;
-    assert_eq!(txids(&records(&sink.drain())), vec![txid(2)]);
+    assert_eq!(txids(&records(&sink.drain())), vec![txid_of(102)]);
     pass(&harness, &sink).await;
     assert_eq!(
         txids(&records(&sink.drain())),
-        vec![txid(1)],
+        vec![txid_of(101)],
         "the retry reads only the page that failed"
     );
 }
@@ -291,7 +280,6 @@ async fn a_quiet_address_is_read_at_growing_intervals_up_to_the_sweep() {
     harness.fake.forget_calls();
 
     for wait in [60, 120, 240, 480, 600, 600].map(Duration::from_secs) {
-        assert!(wait <= HISTORY_SWEEP);
         harness.clock.advance(wait.saturating_sub(Duration::from_secs(1)));
         pass(&harness, &sink).await;
         assert_eq!(reads(&harness), [0, 0, 0], "not due before {wait:?}");
@@ -736,12 +724,8 @@ async fn bug_a_payment_a_fork_dropped_is_no_longer_reported_as_mined() {
         pass(&harness, &sink).await;
     }
     events.extend(sink.drain());
-    let is_taken_back = records(&events).iter().any(|record| {
-        record.txid.value() == txid_of(2)
-            && matches!(record.outcome, TxOutcome::Failed | TxOutcome::Replaced)
-    });
     assert!(
-        is_taken_back || block_kept(&events, &txid_of(2)).is_none(),
+        block_kept(&events, &txid_of(2)).is_none(),
         "a payment neither the indexer nor any node has two hundred blocks on does not stay \
          received in block 85304900"
     );

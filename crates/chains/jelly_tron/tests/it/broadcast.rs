@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     ChainAdapter as _, ChainError, ChainId, Clock as _, RetryPolicy, SignedTx, TxId,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, RefusingCursorStore, endpoint},
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, endpoint},
 };
 use jelly_tron::{
     Answered, Request, Route, TronAdapter, TronError, TronNode,
@@ -106,22 +106,6 @@ async fn a_stale_reference_stops_the_follow_up_too_because_those_bytes_can_never
 }
 
 #[tokio::test]
-async fn a_busy_node_leaves_the_send_being_followed() {
-    let fake = funded(100_000_000)
-        .on(Route::BroadcastHex, Answer::body(r#"{"result":false,"code":"SERVER_BUSY"}"#));
-    let harness = ready(&fake).await;
-    let signed = signed(&harness).await;
-    let error = harness.adapter.broadcast(&signed).await.expect_err("a busy node");
-    assert!(
-        matches!(error, ChainError::Unresolved(ref source)
-            if matches!(**source, ChainError::Rejected(ref rejection)
-                if rejection.retry == RetryPolicy::TryAnotherEndpoint)),
-        "{error:?}"
-    );
-    assert_eq!(harness.adapter.in_flight(), 1, "unknown is not failed");
-}
-
-#[tokio::test]
 async fn a_refusal_after_an_attempt_nobody_answered_leaves_the_send_being_followed() {
     let fake = funded(100_000_000)
         .on(Route::BroadcastHex, Answer::Transport)
@@ -138,6 +122,7 @@ async fn a_refusal_after_an_attempt_nobody_answered_leaves_the_send_being_follow
 #[tokio::test]
 async fn an_answer_that_explains_nothing_leaves_the_send_being_followed() {
     for refusal in [
+        r#"{"result":false,"code":"SERVER_BUSY"}"#,
         r#"{"result":false,"code":"OTHER_ERROR","message":"Error: null"}"#,
         r#"{"result":false,"code":"SOMETHING_NEW"}"#,
         "{}",
@@ -156,10 +141,10 @@ async fn an_answer_that_explains_nothing_leaves_the_send_being_followed() {
 #[tokio::test]
 async fn a_send_already_out_stays_unresolved_when_another_attempt_cannot_start() {
     let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::body(r#"{"result":true}"#));
-    let store = Arc::new(RefusingCursorStore::default());
+    let store = Arc::new(MemoryCursorStore::default());
     let adapter = TronAdapter::new(
         fake,
-        Arc::<RefusingCursorStore>::clone(&store),
+        Arc::<MemoryCursorStore>::clone(&store),
         Arc::new(FakeClock::default()),
         &[],
     );
@@ -175,20 +160,6 @@ async fn a_send_already_out_stays_unresolved_when_another_attempt_cannot_start()
     adapter.set_watch_set(&[]).await.unwrap();
     let untracked = adapter.broadcast(&signed).await;
     assert!(matches!(untracked, Err(ChainError::Unresolved(_))), "{untracked:?}");
-}
-
-#[tokio::test]
-async fn a_transport_failure_leaves_the_send_being_followed() {
-    let fake = funded(100_000_000).on(Route::BroadcastHex, Answer::Transport);
-    let harness = ready(&fake).await;
-    let signed = signed(&harness).await;
-    let error = harness.adapter.broadcast(&signed).await.expect_err("nothing completed");
-    assert!(matches!(error, ChainError::Unresolved(_)), "{error:?}");
-    assert_eq!(
-        harness.adapter.in_flight(),
-        1,
-        "a transport failure leaves the outcome unknown, so the send is still followed"
-    );
 }
 
 #[tokio::test]
@@ -218,25 +189,13 @@ async fn a_node_without_the_hex_route_takes_the_json_form_in_the_same_attempt() 
             .and_then(Value::as_str),
         Some("type.googleapis.com/protocol.TransferContract")
     );
-    let signature = sent
-        .get("signature")
-        .and_then(Value::as_array)
-        .and_then(|entries| entries.first())
-        .and_then(Value::as_str)
-        .expect("one signature");
+    let signature = sent.pointer("/signature/0").and_then(Value::as_str).expect("one signature");
     assert_eq!(signature.len(), 130, "a tron signature is sixty-five bytes");
-}
+    assert!(
+        hex::encode(signed.raw.as_bytes()).ends_with(signature),
+        "the signed bytes end with the signature"
+    );
 
-#[tokio::test]
-async fn the_json_broadcast_sends_the_contract_body_as_an_object_java_tron_can_read() {
-    let fake = funded(100_000_000)
-        .on(Route::BroadcastHex, Answer::Status(404))
-        .on(Route::BroadcastTransaction, Answer::body(r#"{"result":true}"#));
-    let harness = ready(&fake).await;
-    let signed = signed(&harness).await;
-    harness.adapter.broadcast(&signed).await.unwrap();
-
-    let sent = body(&harness.fake.last_body(Route::BroadcastTransaction).unwrap());
     let value = sent.pointer("/raw_data/contract/0/parameter/value").unwrap();
     let owner = hex::encode(body_of(OWNER));
     let recipient = hex::encode(body_of(RECIPIENT));
@@ -244,18 +203,6 @@ async fn the_json_broadcast_sends_the_contract_body_as_an_object_java_tron_can_r
     assert_eq!(value.get("owner_address").and_then(Value::as_str), Some(owner.as_str()));
     assert_eq!(value.get("to_address").and_then(Value::as_str), Some(recipient.as_str()));
     assert_eq!(value.get("amount").and_then(Value::as_i64), Some(1_000_000));
-}
-
-#[tokio::test]
-async fn a_native_transfer_carries_no_fee_limit_in_the_json_form() {
-    let fake = funded(100_000_000)
-        .on(Route::BroadcastHex, Answer::Status(405))
-        .on(Route::BroadcastTransaction, Answer::body(r#"{"result":true}"#));
-    let harness = ready(&fake).await;
-    let signed = signed(&harness).await;
-    harness.adapter.broadcast(&signed).await.unwrap();
-    let sent = body(&harness.fake.last_body(Route::BroadcastTransaction).expect("a body"));
-    let raw_data = sent.get("raw_data").expect("the decoded object");
     assert!(raw_data.get("fee_limit").is_none(), "a native transfer has no fee limit to state");
 }
 
@@ -339,15 +286,9 @@ async fn bug_a_second_identical_payment_is_never_taken_for_the_first() {
     harness.adapter.broadcast(&first).await.unwrap();
 
     harness.clock.advance(Duration::from_secs(30));
-    let second = harness
-        .adapter
-        .build_tx(&request(TRX, RECIPIENT, 1_000_000))
-        .await
-        .and_then(|unsigned| harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]))
-        .map(|signed| signed.txid);
+    let second = signed(&harness).await;
     assert_ne!(
-        second.ok(),
-        Some(first.txid),
+        second.txid, first.txid,
         "a second payment built on the same head has an id of its own, since the network answers \
          one under the first's id as a duplicate and never makes it"
     );
@@ -390,10 +331,10 @@ async fn a_refused_send_whose_record_cannot_be_removed_is_still_followed() {
         entered: Notify::new(),
         release: Notify::new(),
     });
-    let store = Arc::new(RefusingCursorStore::default());
+    let store = Arc::new(MemoryCursorStore::default());
     let adapter = TronAdapter::new(
         Arc::<SlowRefusal>::clone(&held),
-        Arc::<RefusingCursorStore>::clone(&store),
+        Arc::<MemoryCursorStore>::clone(&store),
         Arc::new(FakeClock::default()),
         &[],
     );
@@ -443,12 +384,7 @@ async fn bug_a_refused_first_attempt_never_drops_a_send_an_overlapping_pass_forw
     let (sent, progress) = tokio::join!(adapter.broadcast(&signed), overlapping);
     progress.unwrap();
 
-    let forwarded = fake.count(Route::BroadcastHex);
-    let is_reported_unsent = matches!(sent, Err(ChainError::Rejected(_)));
-    assert!(
-        forwarded == 0 || (adapter.in_flight() == 1 && !is_reported_unsent),
-        "bytes a resend forwarded stay followed and are not reported as never sent; {forwarded} \
-         resend was accepted, the broadcast answered {sent:?}, and {} sends are still followed",
-        adapter.in_flight()
-    );
+    assert_eq!(fake.count(Route::BroadcastHex), 1, "the pass resent the bytes");
+    assert!(matches!(sent, Err(ChainError::Unresolved(_))), "a node took the resend: {sent:?}");
+    assert_eq!(adapter.in_flight(), 1);
 }

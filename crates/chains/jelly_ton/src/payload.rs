@@ -16,8 +16,8 @@ const INVALID_PAYMENT: TonError =
 #[serde(deny_unknown_fields)]
 pub(crate) struct Payment {
     pub(crate) from: String,
-    /// As the user wrote it, so its form carries the bounce flag. A jetton transfer names the
-    /// owner.
+    /// A Gram recipient's form carries the bounce flag the payment uses. A jetton transfer names
+    /// the owner, in the form the user wrote.
     pub(crate) to: String,
     pub(crate) pubkey: [u8; 32],
     pub(crate) version: Version,

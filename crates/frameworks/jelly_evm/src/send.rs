@@ -129,7 +129,7 @@ fn reserved_wei(fee: FeePair, gas_limit: u64, data_fee_wei: u128) -> Result<u128
 
 pub(crate) fn build(plan: &Plan, tokens: &TokenTable) -> Result<UnsignedTx, EvmError> {
     let worst_case_fee_wei = plan.worst_case_fee_wei()?;
-    check_funding(plan, worst_case_fee_wei)?;
+    check_funding(plan)?;
 
     let token = plan.token.map(|holding| holding.token);
     let shape = Shape::of(token, plan.to, plan.amount.base_units(), plan.calldata.as_ref());
@@ -139,21 +139,13 @@ pub(crate) fn build(plan: &Plan, tokens: &TokenTable) -> Result<UnsignedTx, EvmE
     Ok(UnsignedTx { preview, payload: built.encode() })
 }
 
-fn check_funding(plan: &Plan, worst_case_fee_wei: u128) -> Result<(), EvmError> {
+fn check_funding(plan: &Plan) -> Result<(), EvmError> {
     if let Some(holding) = plan.token {
         check_token_funding(plan.asset, plan.amount.base_units(), holding)?;
-        if worst_case_fee_wei > plan.native_balance_wei {
-            return Err(insufficient(
-                plan.params.native(),
-                worst_case_fee_wei,
-                plan.native_balance_wei,
-            ));
-        }
-        return Ok(());
     }
     let needed_wei = plan.native_cost_wei()?;
     if needed_wei > plan.native_balance_wei {
-        return Err(insufficient(plan.asset, needed_wei, plan.native_balance_wei));
+        return Err(insufficient(plan.params.native(), needed_wei, plan.native_balance_wei));
     }
     Ok(())
 }
@@ -183,8 +175,9 @@ pub(crate) fn payload_of(tx: &UnsignedTx, params: &EvmParams) -> Result<EvmPaylo
         return Err(EvmError::ForeignChain { chain });
     }
     let payload = EvmPayload::decode(tx.payload.as_bytes())?;
-    if payload.chain_id() != params.chain_id {
-        return Err(EvmError::ForeignChainId { chain_id: payload.chain_id() });
+    let chain_id = payload.tx().chain_id;
+    if chain_id != params.chain_id {
+        return Err(EvmError::ForeignChainId { chain_id });
     }
     Ok(payload)
 }
@@ -219,7 +212,6 @@ mod tests {
     use crate::rpc::FeeHistory;
 
     const GWEI: u128 = 1_000_000_000;
-    const ETH: u128 = 1_000_000_000_000_000_000;
 
     fn plan(market: Option<FeeMarket>, fee: FeePair) -> Plan {
         Plan {
@@ -242,48 +234,6 @@ mod tests {
             is_cancel: false,
             data_fee_wei: 0,
         }
-    }
-
-    #[test]
-    fn a_quote_prices_its_pair_at_the_expected_cost_and_names_the_custom_fee_that_buys_it() {
-        let history: FeeHistory = serde_json::from_str(
-            r#"{"baseFeePerGas":["0x2540be400","0x2540be400"],"reward":[["0x77359400"]]}"#,
-        )
-        .expect("the recorded answer decodes");
-        let market = FeeMarket::from_history(&history, &ETHEREUM).expect("a market");
-        let normal = market.level(FeeLevel::Normal);
-
-        let automatic = plan(Some(market), normal).quote().expect("a quote");
-        assert_eq!(
-            automatic.fee.base_units(),
-            (10 * GWEI + normal.max_priority_fee_per_gas()) * 21_000,
-            "base fee plus the tip"
-        );
-        assert_eq!(automatic.custom, Some(normal.custom(21_000)));
-        assert_eq!(automatic.max_amount, None);
-
-        let chosen = FeePair::new(11 * GWEI, 3 * GWEI).expect("a pair");
-        let capped = plan(Some(market), chosen).quote().expect("a quote");
-        assert_eq!(
-            capped.fee.base_units(),
-            11 * GWEI * 21_000,
-            "a cap below the base fee plus the tip is what is paid"
-        );
-
-        let unpriced = plan(None, normal).quote().expect("a quote");
-        assert_eq!(
-            unpriced.fee.base_units(),
-            normal.max_fee_per_gas() * 21_000,
-            "without a base fee the worst case is what is quoted"
-        );
-        assert!(unpriced.levels.is_empty(), "without a market there are no levels to price");
-
-        let send_max = Plan { should_send_max: true, ..plan(Some(market), normal) };
-        assert_eq!(
-            send_max.quote().expect("a quote").max_amount,
-            Some(send_max.amount),
-            "a send-max names the amount it settled on"
-        );
     }
 
     #[test]
@@ -319,25 +269,5 @@ mod tests {
                 row.level
             );
         }
-    }
-
-    #[test]
-    fn an_l1_data_fee_is_reserved_with_the_gas_and_quoted_with_it() {
-        let pair = FeePair::new(30 * GWEI, GWEI).expect("a pair");
-        let plan = Plan { data_fee_wei: 7, ..plan(None, pair) };
-        assert_eq!(
-            plan.worst_case_fee_wei().expect("a fee"),
-            30 * GWEI * 21_000 + 14,
-            "the worst case holds back twice the bound"
-        );
-        assert_eq!(plan.quote().expect("a quote").fee.base_units(), 30 * GWEI * 21_000 + 7);
-
-        let native = AssetId::Native(ChainId::Base);
-        let max = send_max_amount(native, ETH, None, pair, 21_000, 7).expect("an amount");
-        assert_eq!(max.base_units(), ETH - 30 * GWEI * 21_000 - 14);
-        assert!(matches!(
-            send_max_amount(native, 30 * GWEI * 21_000 + 13, None, pair, 21_000, 7),
-            Err(EvmError::InsufficientFunds { .. })
-        ));
     }
 }

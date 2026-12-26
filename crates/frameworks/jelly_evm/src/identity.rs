@@ -107,7 +107,7 @@ mod tests {
         fake.always(Method::ChainId.as_str(), WsAnswer::Result(r#""0x38""#.to_owned()));
 
         for (params, expected) in
-            [(ETHEREUM, ProbeReport::WrongNetwork), (BSC, ProbeReport::Verified { latency_ms: 0 })]
+            [(ETHEREUM, ProbeReport::WrongNetwork), (BSC, ProbeReport::Reachable { latency_ms: 0 })]
         {
             let endpoint =
                 Endpoint::parse(params.chain, Transport::WsJsonrpc, "wss://ws.invalid").unwrap();

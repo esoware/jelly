@@ -2,7 +2,7 @@
 
 ## Setup
 
-You need [rustup](https://rustup.rs), which installs the Rust version `rust-toolchain.toml` pins, [just](https://github.com/casey/just), [Vite+](https://viteplus.dev) with the Node.js version `.node-version` pins, and the system packages [Tauri's prerequisites](https://v2.tauri.app/start/prerequisites/) list for your platform. On Linux, the tests also need a running Secret Service, such as GNOME Keyring. Then run `just init` once to install the frontend packages and the cargo tools the checks use.
+You need [rustup](https://rustup.rs), which installs the Rust version `rust-toolchain.toml` pins, [just](https://github.com/casey/just), [Vite+](https://viteplus.dev) with the Node.js version `.node-version` pins, and the system packages [Tauri's prerequisites](https://v2.tauri.app/start/prerequisites/) list for your platform. On Linux, the app and the ignored keychain test also need a running Secret Service, such as GNOME Keyring. Then run `just init` once to install the frontend packages and the cargo tools the checks use.
 
 ## Checking a change
 

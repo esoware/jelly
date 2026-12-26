@@ -1,4 +1,3 @@
-#![deny(clippy::float_arithmetic)]
 mod chain;
 mod client;
 mod connection;

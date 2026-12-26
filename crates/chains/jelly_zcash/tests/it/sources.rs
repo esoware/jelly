@@ -7,7 +7,7 @@ use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CoreError, CursorBytes, CursorScope, CursorStore,
     Deadline, HeldReservation, KeyMaterial, ReservationSlot, ScanAdvance, ScanStream, ScriptKind,
     SendAmount, TxOutcome, TxRecord, TxRequest,
-    test_util::{FakeEventSink, MemoryCursorStore, RefusingCursorStore, WatchedAddressBuilder},
+    test_util::{FakeEventSink, MemoryCursorStore, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
 use jelly_zcash::{ENTRY, ZcashAdapter};
@@ -37,9 +37,10 @@ async fn two_sources() -> (Arc<Node>, ZcashAdapter, String) {
     {
         let mut state = node.state.lock();
         state.transactions.insert(txid.clone(), document(&coin, Some(HEIGHT)));
-        state
-            .address_coins
-            .insert(second.clone(), json!([{"txid":txid,"vout":0,"value":"300000"}]));
+        state.address_coins.insert(
+            second.clone(),
+            json!([{"txid":txid,"vout":0,"value":"300000","confirmations":1}]),
+        );
     }
     let adapter = node.adapter().await;
     adapter
@@ -116,10 +117,10 @@ async fn a_send_max_spends_every_source() {
 }
 
 #[tokio::test]
-async fn a_failed_send_write_leaves_every_source_releasable() {
+async fn a_failed_send_write_releases_every_source() {
     let (node, _, second) = two_sources().await;
-    let cursors = Arc::new(RefusingCursorStore::default());
-    let adapter = node.adapter_over(Arc::<RefusingCursorStore>::clone(&cursors));
+    let cursors = Arc::new(MemoryCursorStore::default());
+    let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&cursors));
     adapter
         .set_watch_set(&[watched(), WatchedAddressBuilder::new(SECOND_ID, CHAIN, &second).build()])
         .await
@@ -130,7 +131,6 @@ async fn a_failed_send_write_leaves_every_source_releasable() {
     cursors.reservation_refusal().store(true, Ordering::SeqCst);
     adapter.broadcast(&signed).await.unwrap_err();
     assert!(node.state.lock().submissions.is_empty());
-    adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     cursors.reservation_refusal().store(false, Ordering::SeqCst);
     adapter.build_tx(&request).await.unwrap();
 }
@@ -347,16 +347,19 @@ async fn bug_a_pooled_send_that_expires_unmined_is_reported_as_failed_under_ever
     }
     let events = FakeEventSink::new();
     adapter.sync(Deadline::NEVER, &events).await.unwrap();
-    let ended: BTreeMap<i64, TxOutcome> = events
+    let ended: BTreeMap<i64, (TxOutcome, u128)> = events
         .records()
         .into_iter()
         .filter(|record| record.txid.value() == txid)
-        .map(|record| (record.address_id, record.outcome))
+        .map(|record| (record.address_id, (record.outcome, record.amount.base_units())))
         .collect();
     assert_eq!(
         ended,
-        BTreeMap::from([(1, TxOutcome::Failed), (SECOND_ID, TxOutcome::Failed)]),
-        "expected each address the expired send was recorded under to end as failed, because one \
-         left unknown keeps the whole send pending in Activity"
+        BTreeMap::from([
+            (1, (TxOutcome::Failed, 900_000)),
+            (SECOND_ID, (TxOutcome::Failed, 300_000)),
+        ]),
+        "expected each address the expired send was recorded under to end as failed with what it \
+         tried to pay, because one left unknown keeps the whole send pending in Activity"
     );
 }

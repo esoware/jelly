@@ -1,5 +1,4 @@
 import { useQuery } from "@tanstack/react-query"
-import { useNavigate } from "@tanstack/react-router"
 import { useState } from "react"
 
 import type { WalletRecord } from "@/ipc/bindings.gen.ts"
@@ -61,12 +60,7 @@ interface EditWalletDialogProps extends DialogStateProps {
     wallet: WalletRecord
 }
 
-function EditWalletDialog({
-    open,
-    onOpenChange,
-    onOpenChangeComplete,
-    wallet,
-}: EditWalletDialogProps) {
+function EditWalletDialog({ wallet, ...dialog }: EditWalletDialogProps) {
     const [name, setName] = useState(wallet.name)
     const [color, setColor] = useState(wallet.color)
 
@@ -80,15 +74,13 @@ function EditWalletDialog({
         successToast: "Wallet updated",
         errorTitle: "Could not update the wallet",
         onDone: () => {
-            onOpenChange(false)
+            dialog.onOpenChange(false)
         },
     })
 
     return (
         <FormDialog
-            open={open}
-            onOpenChange={onOpenChange}
-            onOpenChangeComplete={onOpenChangeComplete}
+            {...dialog}
             title="Edit wallet"
             size="sm"
             submitLabel="Save"
@@ -125,7 +117,6 @@ function EditWalletDialog({
 const SKELETON_ROWS = 2
 
 export function WalletsView() {
-    const navigate = useNavigate()
     const wallets = useQuery(walletQueries.all())
     const { walletId } = useActiveWallet()
     const editDialog = useDialogPayload<WalletRecord>()
@@ -141,54 +132,47 @@ export function WalletsView() {
                 description="Manage wallets saved on this device."
             />
 
-            <div className="space-y-3">
-                <div className="-mx-2">
-                    <ListStatus
-                        state={wallets}
-                        isEmpty={rows.length === 0}
-                        errorTitle="Could not load the wallets"
-                        emptyTitle="No wallets on this device"
-                        skeletonRowCount={SKELETON_ROWS}
-                        skeletonClassName="h-6"
-                        isCompact
-                    >
-                        {rows.map((wallet) => (
-                            <WalletRow
-                                key={wallet.id}
-                                wallet={wallet}
-                                isActive={wallet.id === walletId}
-                                onEdit={() => {
-                                    editDialog.show(wallet)
-                                }}
-                                onDelete={() => {
-                                    deleteDialog.show(wallet)
-                                }}
-                            />
-                        ))}
-                    </ListStatus>
-                </div>
-
-                {editDialog.payload === null ? null : (
-                    <EditWalletDialog
-                        key={editDialog.key}
-                        {...editDialog.props}
-                        wallet={editDialog.payload}
-                    />
-                )}
-
-                {deleteDialog.payload === null ? null : (
-                    <DeleteWalletDialog
-                        key={deleteDialog.key}
-                        {...deleteDialog.props}
-                        wallet={deleteDialog.payload}
-                        onDeleted={(deletedId) => {
-                            if (deletedId === walletId) {
-                                void navigate({ to: "/", replace: true })
-                            }
-                        }}
-                    />
-                )}
+            <div className="-mx-2">
+                <ListStatus
+                    state={wallets}
+                    isEmpty={rows.length === 0}
+                    errorTitle="Could not load the wallets"
+                    emptyTitle="No wallets on this device"
+                    skeletonRowCount={SKELETON_ROWS}
+                    skeletonClassName="h-6"
+                    isCompact
+                >
+                    {rows.map((wallet) => (
+                        <WalletRow
+                            key={wallet.id}
+                            wallet={wallet}
+                            isActive={wallet.id === walletId}
+                            onEdit={() => {
+                                editDialog.show(wallet)
+                            }}
+                            onDelete={() => {
+                                deleteDialog.show(wallet)
+                            }}
+                        />
+                    ))}
+                </ListStatus>
             </div>
+
+            {editDialog.payload === null ? null : (
+                <EditWalletDialog
+                    key={editDialog.key}
+                    {...editDialog.props}
+                    wallet={editDialog.payload}
+                />
+            )}
+
+            {deleteDialog.payload === null ? null : (
+                <DeleteWalletDialog
+                    key={deleteDialog.key}
+                    {...deleteDialog.props}
+                    wallet={deleteDialog.payload}
+                />
+            )}
         </>
     )
 }

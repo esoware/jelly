@@ -100,10 +100,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_cursor_round_trips_and_one_of_another_or_no_version_is_refused() {
-        let bytes = Cursor::default().encode().with_bytes(<[u8]>::to_vec);
-        let mut wire: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(serde_json::to_vec(&Cursor::decode(&bytes).unwrap()).unwrap(), bytes);
+    fn a_cursor_a_release_stored_round_trips_and_one_of_another_or_no_version_is_refused() {
+        let bytes = br#"{"version":1,"next_ledger":32570,"last_ledger":90000000,"marker":{"ledger":80000000,"seq":3}}"#;
+        let cursor = Cursor::decode(bytes).unwrap();
+        assert_eq!(cursor.range(90_000_009), (32_570, 90_000_000));
+        assert_eq!(cursor.marker(), Some(&json!({"ledger":80_000_000,"seq":3})));
+        assert!(cursor.encode().with_bytes(|encoded| encoded == bytes));
+        let mut wire: Value = serde_json::from_slice(bytes).unwrap();
         wire["version"] = json!(SCAN_VERSION + 1);
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
         wire.as_object_mut().unwrap().remove("version");

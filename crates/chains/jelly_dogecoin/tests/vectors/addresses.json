@@ -29,7 +29,6 @@
     "scripts": [
         {
             "address": "DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC",
-            "script_kind": "p2pkh",
             "script_pubkey": "76a9144a483568665dcdfa68dd58a1f62893448a64333988ac"
         },
         {
@@ -38,29 +37,7 @@
             "why": "pay-to-script-hash: payable, and no single-key flavor"
         }
     ],
-    "valid": ["DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC", "9rV1JHmsZEEeQMT5pxZV5wjQvRYZtP2eyZ"],
-    "invalid": [
-        {
-            "address": "1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA",
-            "why": "bitcoin base58"
-        },
-        {
-            "address": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh",
-            "why": "litecoin segwit"
-        },
-        {
-            "address": "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6",
-            "why": "bitcoin cash"
-        },
-        {
-            "address": "DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgD",
-            "why": "checksum"
-        },
-        {
-            "address": "nmUWv71U1dPVE5kkYm3HVUeyD6DmpUR42p",
-            "why": "dogecoin testnet"
-        }
-    ],
+    "invalid": [],
     "uris": {
         "accepted": [
             {

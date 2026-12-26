@@ -115,11 +115,6 @@ const unlockRoute = createRoute({
             throw redirect({ to: "/wallet", replace: true })
         }
     },
-    loader: async ({ context: { queryClient } }) => {
-        try {
-            await queryClient.query({ ...walletQueries.all(), staleTime: "static" })
-        } catch {}
-    },
     component: UnlockView,
 })
 
@@ -237,10 +232,7 @@ const chainRoute = createRoute({
         parse: ({ chain }) => (isChainId(chain) ? { chain } : false),
     },
     loader: async ({ context: { queryClient }, params: { chain } }) => {
-        const [chains] = await Promise.all([
-            queryClient.query(chainQueries.enabled()),
-            queryClient.query(settingQueries.all()),
-        ])
+        const chains = await queryClient.query(chainQueries.enabled())
         if (!chains.includes(chain)) {
             throw redirect({ to: "/wallet", replace: true })
         }

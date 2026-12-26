@@ -4,7 +4,6 @@ use std::future::pending;
 use async_trait::async_trait;
 
 use crate::address::{Address, WatchedAddress};
-use crate::chain::ChainId;
 use crate::clock::Deadline;
 use crate::error::ChainError;
 use crate::event::{ChainSyncProgress, EventSink};
@@ -16,8 +15,6 @@ use crate::txid::TxId;
 
 #[async_trait]
 pub trait ChainAdapter: Send + Sync + fmt::Debug {
-    fn chain(&self) -> ChainId;
-
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError>;
 
     /// Concurrent calls wait their turn. Emits in-flight progress only, and the engine

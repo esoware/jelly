@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use jelly_core::{Amount, SendAmount, TxRequest, UnsignedTx, random_bytes};
+use monero_address::MoneroAddress;
 use monero_interface::FeeRate;
 use monero_wallet::OutputWithDecoys;
 use monero_wallet::ringct::RctType;
@@ -8,7 +9,7 @@ use monero_wallet::send::{Change, SendError, SignableTransaction};
 use zeroize::Zeroizing;
 
 use crate::account::MoneroAccount;
-use crate::address::Recipient;
+use crate::address::parse_recipient;
 use crate::balance::MoneroBalance;
 use crate::config::MoneroConfig;
 use crate::decoys::{Candidate, Distribution, select_rings};
@@ -24,7 +25,7 @@ use crate::watched::Watched;
 /// A quote and a build share this parse, so a bad request fails at the quote.
 #[derive(Debug)]
 pub(crate) struct Request {
-    pub recipient: Recipient,
+    pub recipient: MoneroAddress,
     pub subaddress: Subaddress,
     pub fee: Chosen,
     /// `None` for a sweep.
@@ -39,7 +40,7 @@ impl Request {
         let address_id = request.sole_source().ok_or(MoneroError::NotOneSource)?;
         let subaddress =
             watched.subaddress_of(address_id).ok_or(MoneroError::NotWatched { address_id })?;
-        let recipient = Recipient::parse(&request.to)?;
+        let recipient = parse_recipient(&request.to)?;
         let fee = Chosen::try_from(&request.fee)?;
         let target_piconero = match request.amount {
             SendAmount::Max => None,
@@ -53,7 +54,7 @@ impl Request {
 
 /// No `Debug`, because the candidates carry their key offsets.
 pub(crate) struct Plan {
-    pub recipient: Recipient,
+    pub recipient: MoneroAddress,
     pub from: String,
     pub subaddress: Subaddress,
     /// `None` for a sweep.
@@ -102,7 +103,7 @@ pub(crate) async fn build(
         && available < u128::from(target)
     {
         if plan.is_truncated && plan.balance.spendable() >= Amount::from(target) {
-            return Err(MoneroError::TooManyInputs { maximum: config.inputs() });
+            return Err(MoneroError::TooManyInputs { maximum: config.max_inputs });
         }
         return Err(MoneroError::InsufficientFunds {
             asset: ASSET,
@@ -144,12 +145,10 @@ async fn assemble(
         plan.candidates.iter().map(|candidate| candidate.output.commitment().amount),
         plan.target_piconero,
         plan.rate,
-    )
-    .min(max_inputs)
-    .max(1);
+    );
     let mut rings: Vec<OutputWithDecoys> = Vec::with_capacity(wanted);
 
-    for _ in 0..=max_inputs {
+    loop {
         if rings.len() < wanted {
             let more = &plan.candidates[rings.len()..wanted];
             rings.extend(select_rings(node, distribution, more, chosen).await?);
@@ -174,7 +173,7 @@ async fn assemble(
             }
             Err(SendError::NotEnoughFunds { inputs, necessary_fee, .. }) => {
                 if plan.is_truncated {
-                    return Err(MoneroError::TooManyInputs { maximum: config.inputs() });
+                    return Err(MoneroError::TooManyInputs { maximum: config.max_inputs });
                 }
                 return Err(MoneroError::InsufficientFunds {
                     asset: ASSET,
@@ -188,11 +187,10 @@ async fn assemble(
             Err(other) => return Err(MoneroError::Build(other)),
         }
     }
-    Err(MoneroError::TooManyInputs { maximum: config.inputs() })
 }
 
 /// The weight doesn't depend on the amounts, which are encrypted and fixed size, so one
-/// correction settles a sweep. The loop is only a bound.
+/// correction settles a sweep.
 fn resolve_sweep(
     inputs: &[OutputWithDecoys],
     plan: &Plan,
@@ -205,7 +203,7 @@ fn resolve_sweep(
             RctType::ClsagBulletproofPlus,
             outgoing_view_key.clone(),
             inputs.to_vec(),
-            vec![(plan.recipient.address(), value)],
+            vec![(plan.recipient, value)],
             change.clone(),
             Vec::new(),
             plan.rate,
@@ -218,22 +216,8 @@ fn resolve_sweep(
 
     // One piconero is a valid placeholder exactly when the inputs can pay a fee, which
     // is when a sweep is possible.
-    let mut value = 1u64;
-    let mut signable = build_signable(value)?;
-    for _ in 0..4 {
-        let fee = signable.necessary_fee();
-        let swept = input_sum.checked_sub(fee).ok_or(SendError::NotEnoughFunds {
-            inputs: input_sum,
-            outputs: 0,
-            necessary_fee: Some(fee),
-        })?;
-        if swept == value {
-            return Ok(signable);
-        }
-        value = swept;
-        signable = build_signable(value)?;
-    }
-    Ok(signable)
+    let fee = build_signable(1)?.necessary_fee();
+    build_signable(input_sum - fee)
 }
 
 fn total_of(candidates: &[Candidate], count: usize) -> u128 {

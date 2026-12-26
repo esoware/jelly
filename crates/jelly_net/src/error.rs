@@ -52,8 +52,6 @@ pub enum NetError {
     },
     #[error("invalid endpoint url: {reason}")]
     InvalidUrl { reason: UrlRejection },
-    #[error("the endpoint defaults for {} are unreadable: {detail}", chain.display_name())]
-    Defaults { chain: ChainId, detail: &'static str },
     #[error("{context}")]
     Config {
         context: &'static str,
@@ -135,7 +133,6 @@ impl NetError {
             Self::NoEndpoints { .. }
             | Self::AllFailed { .. }
             | Self::InvalidUrl { .. }
-            | Self::Defaults { .. }
             | Self::Config { .. } => FailureKind::Client,
         }
     }
@@ -165,7 +162,6 @@ impl NetError {
             | Self::Status { .. }
             | Self::Rpc { .. }
             | Self::InvalidUrl { .. }
-            | Self::Defaults { .. }
             | Self::Config { .. } => false,
         }
     }
@@ -185,7 +181,6 @@ impl NetError {
             | Self::NoneReady { .. }
             | Self::AllFailed { .. }
             | Self::InvalidUrl { .. }
-            | Self::Defaults { .. }
             | Self::Config { .. } => None,
         }
     }
@@ -207,7 +202,6 @@ impl NetError {
             | Self::NoneReady { .. }
             | Self::AllFailed { .. }
             | Self::InvalidUrl { .. }
-            | Self::Defaults { .. }
             | Self::Config { .. } => None,
         }
     }
@@ -228,8 +222,7 @@ impl NetError {
             | Self::NoEndpoints { .. }
             | Self::NoneReady { .. }
             | Self::AllFailed { .. }
-            | Self::InvalidUrl { .. }
-            | Self::Defaults { .. } => None,
+            | Self::InvalidUrl { .. } => None,
         }
     }
 
@@ -254,8 +247,7 @@ impl NetError {
             | Self::NoEndpoints { .. }
             | Self::NoneReady { .. }
             | Self::AllFailed { .. }
-            | Self::InvalidUrl { .. }
-            | Self::Defaults { .. }) => Err(other),
+            | Self::InvalidUrl { .. }) => Err(other),
         }
     }
 }
@@ -295,11 +287,11 @@ impl From<NetError> for ChainError {
             | NetError::Rpc { .. }
             | NetError::PassedOver { .. }
             | NetError::WrongNetwork { .. }) => Self::rpc(other),
-            // A URL in use already passed `resolve` and the defaults are compiled in, so
-            // either failing is a bug. A bad proxy isn't a node's answer either.
-            other @ (NetError::InvalidUrl { .. }
-            | NetError::Defaults { .. }
-            | NetError::Config { .. }) => Self::internal("the network configuration", other),
+            // A URL in use already passed `resolve`, so its failing is a bug. A bad proxy isn't a
+            // node's answer either.
+            other @ (NetError::InvalidUrl { .. } | NetError::Config { .. }) => {
+                Self::internal("the network configuration", other)
+            }
         }
     }
 }

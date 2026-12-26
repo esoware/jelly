@@ -44,10 +44,8 @@ const KEEPALIVE: Duration = Duration::from_secs(30);
 const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 #[async_trait]
-pub(crate) trait WsSockets: Send + Sync + fmt::Debug {
+pub trait WsSockets: Send + Sync + fmt::Debug {
     fn label(&self) -> &EndpointLabel;
-
-    fn url(&self) -> &str;
 
     async fn open(&self) -> Result<Box<dyn Socket>, NetError>;
 }
@@ -68,6 +66,7 @@ impl WsSubscription {
 /// spurious wakes but never supply wallet data.
 pub struct WsClient {
     sockets: Box<dyn WsSockets>,
+    url: String,
     clock: Arc<dyn Clock>,
     connection: AsyncMutex<Option<Arc<WsConnection>>>,
     watching: AsyncMutex<Option<WatchState>>,
@@ -95,11 +94,13 @@ impl fmt::Debug for WsClient {
 impl WsClient {
     pub(crate) async fn open(
         sockets: Box<dyn WsSockets>,
+        url: String,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, NetError> {
-        let connection = WsConnection::open(sockets.as_ref()).await?;
+        let connection = WsConnection::open(sockets.as_ref(), &url).await?;
         Ok(Self {
             sockets,
+            url,
             clock,
             connection: AsyncMutex::new(Some(Arc::new(connection))),
             watching: AsyncMutex::new(None),
@@ -138,7 +139,7 @@ impl WsClient {
         };
         for subscription in subscriptions {
             if !state.registered.contains(subscription) {
-                connection.subscribe(subscription).await?;
+                connection.call(&subscription.method, &subscription.params).await?;
                 state.registered.push(subscription.clone());
                 state.is_fresh = true;
             }
@@ -197,7 +198,7 @@ impl WsClient {
             return Ok(Arc::clone(existing));
         }
         *guard = None;
-        let fresh = Arc::new(WsConnection::open(self.sockets.as_ref()).await?);
+        let fresh = Arc::new(WsConnection::open(self.sockets.as_ref(), &self.url).await?);
         self.sockets_opened.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(
             target: TARGET,
@@ -285,22 +286,13 @@ struct WsConnection {
     next_id: AtomicU64,
 }
 
-impl fmt::Debug for WsConnection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WsConnection")
-            .field("label", &self.inner.label)
-            .field("is_live", &self.is_live())
-            .finish_non_exhaustive()
-    }
-}
-
 type Ws = WebSocketStream<Box<dyn Socket>>;
 type Answer = Result<Box<RawValue>, NetError>;
 
 impl WsConnection {
-    async fn open(sockets: &dyn WsSockets) -> Result<Self, NetError> {
+    async fn open(sockets: &dyn WsSockets, url: &str) -> Result<Self, NetError> {
         let label = sockets.label().clone();
-        let request = handshake_request(&label, sockets.url())?;
+        let request = handshake_request(&label, url)?;
         let io = sockets.open().await?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_BYTES))
@@ -320,7 +312,7 @@ impl WsConnection {
             notices,
         });
         let mut tasks = JoinSet::new();
-        tasks.spawn(read_loop(reader, Arc::clone(&inner), outgoing.clone()));
+        tasks.spawn(read_loop(reader, Arc::clone(&inner)));
         tasks.spawn(write_loop(sink, queue, Arc::clone(&inner)));
         Ok(Self { _tasks: tasks, inner, outgoing, next_id: AtomicU64::new(1) })
     }
@@ -331,10 +323,6 @@ impl WsConnection {
 
     fn notices(&self) -> watch::Receiver<u64> {
         self.inner.notices.subscribe()
-    }
-
-    async fn subscribe(&self, subscription: &WsSubscription) -> Result<(), NetError> {
-        self.call(&subscription.method, &subscription.params).await.map(drop)
     }
 
     /// Registers the waiter before sending, so a fast reply has somewhere to go.
@@ -413,7 +401,7 @@ impl Inner {
     }
 }
 
-async fn read_loop(mut reader: SplitStream<Ws>, inner: Arc<Inner>, control: mpsc::Sender<Message>) {
+async fn read_loop(mut reader: SplitStream<Ws>, inner: Arc<Inner>) {
     while let Some(next) = reader.next().await {
         let Ok(message) = next else { break };
         match message {
@@ -427,12 +415,8 @@ async fn read_loop(mut reader: SplitStream<Ws>, inner: Arc<Inner>, control: mpsc
                     break;
                 }
             }
-            // A pong dropped on a full queue is fine, since the server pings again.
-            Message::Ping(payload) => {
-                let _ = control.try_send(Message::Pong(payload));
-            }
             Message::Close(_) => break,
-            Message::Pong(_) | Message::Frame(_) => {}
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
         }
     }
     inner.close();
@@ -469,19 +453,21 @@ async fn write_loop(
 }
 
 #[derive(Debug)]
-struct DialedSockets {
+pub struct DialedSockets {
     dialer: Dialer,
     endpoint: Endpoint,
+}
+
+impl DialedSockets {
+    pub const fn new(dialer: Dialer, endpoint: Endpoint) -> Self {
+        Self { dialer, endpoint }
+    }
 }
 
 #[async_trait]
 impl WsSockets for DialedSockets {
     fn label(&self) -> &EndpointLabel {
         self.endpoint.label()
-    }
-
-    fn url(&self) -> &str {
-        self.endpoint.url()
     }
 
     async fn open(&self) -> Result<Box<dyn Socket>, NetError> {
@@ -509,9 +495,9 @@ impl WsConnector {
 #[async_trait]
 impl Connect<WsClient> for WsConnector {
     async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<WsClient>, NetError> {
-        let sockets =
-            Box::new(DialedSockets { dialer: self.dialer.clone(), endpoint: endpoint.clone() });
-        let client = WsClient::open(sockets, Arc::clone(&self.clock)).await?;
+        let sockets = Box::new(DialedSockets::new(self.dialer.clone(), endpoint.clone()));
+        let url = endpoint.url().to_owned();
+        let client = WsClient::open(sockets, url, Arc::clone(&self.clock)).await?;
         Ok(Arc::new(client))
     }
 

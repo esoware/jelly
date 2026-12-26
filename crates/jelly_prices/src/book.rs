@@ -112,7 +112,6 @@ impl PriceBook {
             let per_dollar = Dated { value: rate.per_dollar, as_of_unix_secs: now_unix_secs };
             published.tally(apply(&mut self.rates, rate.currency, per_dollar));
         }
-        published.discarded = self.expire(now_unix_secs);
         published
     }
 
@@ -171,7 +170,8 @@ impl PriceSnapshot {
         self.prices.len()
     }
 
-    pub const fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) const fn is_empty(&self) -> bool {
         self.prices.is_empty()
     }
 }
@@ -180,7 +180,6 @@ impl PriceSnapshot {
 pub(crate) struct Published {
     pub(crate) moved: usize,
     pub(crate) refreshed: usize,
-    pub(crate) discarded: usize,
 }
 
 impl Published {
@@ -193,7 +192,7 @@ impl Published {
     }
 
     pub(crate) const fn has_changes(self) -> bool {
-        self.moved > 0 || self.refreshed > 0 || self.discarded > 0
+        self.moved > 0 || self.refreshed > 0
     }
 }
 

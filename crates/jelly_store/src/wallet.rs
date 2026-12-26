@@ -21,30 +21,28 @@ statements! {
     LIST = "SELECT id, name, color, created_at FROM wallets ORDER BY id ASC";
 
     UPDATE =
-        "UPDATE wallets SET name = ?2, color = ?3, updated_at = ?4 WHERE id = ?1 \
+        "UPDATE wallets SET name = ?2, color = ?3 WHERE id = ?1 \
          RETURNING id, name, color, created_at";
 
     DELETE = "DELETE FROM wallets WHERE id = ?1";
 
     INSERT_SETTINGS =
-        "INSERT INTO wallet_settings (wallet_id, passphrase_policy, account_index) \
-         VALUES (?1, ?2, ?3)";
+        "INSERT INTO wallet_settings (wallet_id, passphrase_policy) VALUES (?1, ?2)";
 
-    GET_SETTINGS =
-        "SELECT passphrase_policy, account_index FROM wallet_settings WHERE wallet_id = ?1";
+    GET_SETTINGS = "SELECT passphrase_policy FROM wallet_settings WHERE wallet_id = ?1";
 
-    /// From `?4` to `?9`, each even parameter says whether to write the value after it.
+    /// `?4` and `?6` say whether to write the value after them.
     UPSERT_CHAIN_STATE =
         "INSERT INTO wallet_chain_state \
            (wallet_id, chain, enabled, is_history_complete, poll_secs, restore_height, \
             synced_height) \
-         VALUES (?1, ?2, COALESCE(?3, 1), COALESCE(?10, 0), ?5, ?7, ?9) \
+         VALUES (?1, ?2, COALESCE(?3, 1), COALESCE(?9, 0), ?5, ?7, ?8) \
          ON CONFLICT (wallet_id, chain) DO UPDATE SET \
            enabled = COALESCE(?3, enabled), \
-           is_history_complete = COALESCE(?10, is_history_complete), \
+           is_history_complete = COALESCE(?9, is_history_complete), \
            poll_secs = CASE ?4 WHEN 1 THEN ?5 ELSE poll_secs END, \
            restore_height = CASE ?6 WHEN 1 THEN ?7 ELSE restore_height END, \
-           synced_height = CASE ?8 WHEN 1 THEN ?9 ELSE synced_height END";
+           synced_height = COALESCE(?8, synced_height)";
 
     LIST_CHAIN_STATE =
         "SELECT chain, enabled, poll_secs, restore_height, synced_height, is_history_complete \
@@ -64,15 +62,13 @@ pub struct NewWallet {
     pub name: String,
     pub color: WalletColor,
     pub passphrase_policy: PassphrasePolicy,
-    pub account_index: u32,
 }
 
-/// Written once. Both values decide which keys the wallet derives, so changing either would
-/// orphan every stored address.
+/// Written once. The policy decides which keys the wallet derives, so changing it would orphan
+/// every stored address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalletSettingsRow {
     pub passphrase_policy: PassphrasePolicy,
-    pub account_index: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,13 +86,12 @@ pub struct ChainStatePatch {
     pub enabled: Option<bool>,
     pub poll_secs: Patch<u32>,
     pub restore_height: Patch<u64>,
-    pub synced_height: Patch<u64>,
+    pub synced_height: Option<u64>,
     pub is_history_complete: Option<bool>,
 }
 
 const COLOR: Column = Column::new(WALLET, "color");
 const PASSPHRASE_POLICY: Column = Column::new(WALLET_SETTINGS, "passphrase_policy");
-const ACCOUNT_INDEX: Column = Column::new(WALLET_SETTINGS, "account_index");
 const STATE_CHAIN: Column = Column::new(CHAIN_STATE, "chain");
 const POLL_SECS: Column = Column::new(CHAIN_STATE, "poll_secs");
 const RESTORE_HEIGHT: Column = Column::new(CHAIN_STATE, "restore_height");
@@ -114,7 +109,6 @@ fn map(row: &Row<'_>) -> Result<WalletRow, StoreError> {
 fn map_settings(row: &Row<'_>) -> Result<WalletSettingsRow, StoreError> {
     Ok(WalletSettingsRow {
         passphrase_policy: codec::wire(row, PASSPHRASE_POLICY, PassphrasePolicy::parse)?,
-        account_index: codec::int(row, ACCOUNT_INDEX)?,
     })
 }
 
@@ -157,21 +151,15 @@ impl Reader<'_> {
 
 impl Writer<'_> {
     pub(crate) fn insert_wallet(&self, new: &NewWallet) -> Result<WalletRow, StoreError> {
-        let NewWallet { name, color, passphrase_policy, account_index } = new;
+        let NewWallet { name, color, passphrase_policy } = new;
         let wallet = sql::required(
             self.connection,
             INSERT,
             params![name, color.as_str(), self.now_unix_secs],
             map,
             "an insert returned no wallet",
-        )
-        .constrained(WALLET, "id")?;
-        sql::run(
-            self.connection,
-            INSERT_SETTINGS,
-            params![wallet.id, passphrase_policy.as_str(), i64::from(*account_index)],
-        )
-        .constrained(WALLET_SETTINGS, "wallet_id")?;
+        )?;
+        sql::run(self.connection, INSERT_SETTINGS, params![wallet.id, passphrase_policy.as_str()])?;
         Ok(wallet)
     }
 
@@ -181,13 +169,8 @@ impl Writer<'_> {
         name: &str,
         color: &WalletColor,
     ) -> Result<WalletRow, StoreError> {
-        sql::optional(
-            self.connection,
-            UPDATE,
-            params![wallet_id, name, color.as_str(), self.now_unix_secs],
-            map,
-        )?
-        .ok_or_else(|| StoreError::not_found(WALLET, wallet_id))
+        sql::optional(self.connection, UPDATE, params![wallet_id, name, color.as_str()], map)?
+            .ok_or_else(|| StoreError::not_found(WALLET, wallet_id))
     }
 
     pub(crate) fn delete_wallet(&self, wallet_id: i64) -> Result<(), StoreError> {
@@ -206,7 +189,7 @@ impl Writer<'_> {
     ) -> Result<(), StoreError> {
         let restore_height =
             codec::optional_u64_to_db(patch.restore_height.value(), RESTORE_HEIGHT)?;
-        let synced_height = codec::optional_u64_to_db(patch.synced_height.value(), SYNCED_HEIGHT)?;
+        let synced_height = codec::optional_u64_to_db(patch.synced_height, SYNCED_HEIGHT)?;
         sql::run(
             self.connection,
             UPSERT_CHAIN_STATE,
@@ -218,7 +201,6 @@ impl Writer<'_> {
                 patch.poll_secs.value().map(i64::from),
                 patch.restore_height.is_touched(),
                 restore_height,
-                patch.synced_height.is_touched(),
                 synced_height,
                 patch.is_history_complete,
             ],

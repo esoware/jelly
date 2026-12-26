@@ -102,7 +102,7 @@ impl HistoryRow for NativeRow {
     }
 }
 
-/// `tokenDecimal` is ignored, because decimals come from the compiled-in registry.
+/// `tokenDecimal` is ignored, because the contract controls what it reports.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenRow {

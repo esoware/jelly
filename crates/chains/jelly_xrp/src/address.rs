@@ -1,6 +1,6 @@
 use bitcoin::hashes::{Hash as _, hash160};
 use bs58::Alphabet;
-use jelly_core::{Address, AddressCodec, AddressError, ChainId};
+use jelly_core::{Address, AddressCodec, AddressError};
 
 use crate::config::CHAIN;
 
@@ -11,10 +11,6 @@ const INVALID: AddressError = AddressError::Invalid { chain: CHAIN };
 struct XrpCodec;
 
 impl AddressCodec for XrpCodec {
-    fn chain(&self) -> ChainId {
-        CHAIN
-    }
-
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
         let XrpDestination { account, tag } = XrpDestination::parse(value)?;
         let canonical = match tag {
@@ -90,10 +86,7 @@ fn payment_request<'a>(
         let (name, text) = parameter.split_once('=').ok_or(INVALID)?;
         match name {
             "dt" | "destination_tag" => {
-                if tag.is_some()
-                    || text.is_empty()
-                    || !text.bytes().all(|byte| byte.is_ascii_digit())
-                {
+                if tag.is_some() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
                     return Err(INVALID);
                 }
                 tag = Some(text.parse::<u32>().map_err(|_| INVALID)?);

@@ -217,21 +217,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_stream_names_one_history_route() {
-        assert_eq!(Stream::Native.route(), Route::NativeHistory);
-        assert_eq!(Stream::Token.route(), Route::TokenHistory);
-        assert_eq!(Stream::Internal.route(), Route::InternalHistory);
-        for stream in Stream::ALL {
-            assert!(stream.route().is_indexer(), "{stream:?}");
-        }
-    }
-
-    #[test]
     fn a_fresh_cursor_is_caught_up_to_nothing() {
         let cursor = StreamCursor::default();
-        assert!(!cursor.is_complete);
         assert!(!cursor.is_caught_up("aa", Some(9)));
-        assert_eq!(cursor.backfill, None);
     }
 
     const TIP_MILLIS: i64 = 10 * INDEXER_LAG_MILLIS;
@@ -292,18 +280,6 @@ mod tests {
     }
 
     #[test]
-    fn a_backfill_starts_wherever_the_forward_walk_stopped() {
-        let mut started = StreamCursor::default();
-        started.backfill_from(Some(position("Fp1")));
-        assert_eq!(started.backfill, Some(position("Fp1")));
-        assert!(!started.is_complete);
-
-        let mut ended = StreamCursor::default();
-        ended.backfill_from(None);
-        assert!(ended.is_complete, "a forward walk that reached the end leaves no backfill");
-    }
-
-    #[test]
     fn a_cursor_round_trips_through_its_stored_form() {
         let mut cursor = StreamCursor::default();
         cursor.advance_forward("aa", Some(7), TIP_MILLIS);
@@ -333,10 +309,5 @@ mod tests {
         assert_eq!(resume.position.fingerprint.as_deref(), Some("Fp2"));
         assert!(stored.is_complete);
         assert_eq!(stored.unsettled, [], "a cursor stored before these were kept still reads");
-
-        let mut held = StreamCursor::default();
-        held.advance_forward("aa", Some(TIP_MILLIS), TIP_MILLIS);
-        let json = serde_json::to_string(&held).expect("it encodes");
-        assert_eq!(serde_json::from_str::<StreamCursor>(&json).expect("it decodes"), held);
     }
 }

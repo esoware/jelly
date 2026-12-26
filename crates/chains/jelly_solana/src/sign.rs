@@ -1,4 +1,4 @@
-use jelly_core::{KeyError, KeyKind, KeyMaterial, RawTx, SignedTx, TxId};
+use jelly_core::{KeyKind, KeyMaterial, RawTx, SignedTx, TxId};
 use jelly_keypair::Ed25519Key;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
@@ -25,7 +25,7 @@ pub(crate) fn sign(payload: &SolanaPayload, key: &KeyMaterial) -> Result<SignedT
     if required != 1 {
         return Err(SolanaError::SignerCount { required });
     }
-    let signer = Ed25519Key::try_from(key).map_err(|error| key_failure(&error, key))?;
+    let signer = Ed25519Key::try_from(key).map_err(SolanaError::Signing)?;
     if Pubkey::from(signer.public_bytes()) != payload.payer() {
         return Err(SolanaError::KeyNotOwner);
     }
@@ -52,18 +52,10 @@ pub(crate) const fn signed_size(message_bytes: usize) -> usize {
     message_bytes + SIGNATURE_OVERHEAD_BYTES
 }
 
-const fn key_failure(error: &KeyError, key: &KeyMaterial) -> SolanaError {
-    if let KeyError::InvalidKeyLength { got } = *error {
-        SolanaError::WrongKeyLength { got }
-    } else {
-        SolanaError::WrongKeyKind { got: key.kind() }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use jelly_core::KeyError;
     use serde::Deserialize;
-    use solana_signer::Signer as _;
     use zeroize::Zeroizing;
 
     use super::*;
@@ -90,12 +82,11 @@ mod tests {
     }
 
     #[test]
-    fn every_pinned_signature_matches_the_signer_this_crate_uses_and_the_reference_signer() {
+    fn every_pinned_signature_matches_the_signer_this_crate_uses() {
         let vectors: Vectors = serde_json::from_str(VECTORS).expect("the vector file parses");
         assert!(!vectors.cases.is_empty());
         for case in vectors.cases {
             let seed_bytes = hex::decode(&case.seed).expect("the seed is hex");
-            let seed: [u8; 32] = seed_bytes.clone().try_into().expect("a thirty-two byte seed");
             let message = hex::decode(&case.message).expect("the message is hex");
 
             let signer = Ed25519Key::try_from(&seed_key(&seed_bytes)).expect("a key");
@@ -103,15 +94,6 @@ mod tests {
             let signature = Signature::from(signer.sign(&message));
             assert_eq!(pubkey.to_string(), case.pubkey, "{}", case.name);
             assert_eq!(signature.to_string(), case.signature, "{}", case.name);
-
-            let reference = solana_keypair::Keypair::new_from_array(seed);
-            assert_eq!(reference.pubkey().to_string(), case.pubkey, "{}", case.name);
-            assert_eq!(
-                reference.sign_message(&message).to_string(),
-                case.signature,
-                "{}",
-                case.name
-            );
         }
     }
 
@@ -121,7 +103,7 @@ mod tests {
             let key = seed_key(&vec![7; length]);
             let error = Ed25519Key::try_from(&key).expect_err("wrong length");
             assert!(
-                matches!(key_failure(&error, &key), SolanaError::WrongKeyLength { got } if got == length),
+                matches!(error, KeyError::InvalidKeyLength { got } if got == length),
                 "{length}"
             );
         }

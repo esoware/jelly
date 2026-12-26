@@ -121,7 +121,11 @@ where
 }
 
 /// Logs by position, because serde's message quotes the answer.
-fn unparsed(label: &EndpointLabel, source: &serde_json::Error, detail: &'static str) -> NetError {
+pub fn unparsed(
+    label: &EndpointLabel,
+    source: &serde_json::Error,
+    detail: &'static str,
+) -> NetError {
     tracing::debug!(
         target: TARGET,
         endpoint = %label,
@@ -129,7 +133,7 @@ fn unparsed(label: &EndpointLabel, source: &serde_json::Error, detail: &'static 
         category = ?source.classify(),
         line = source.line(),
         column = source.column(),
-        "a json-rpc answer does not parse"
+        "an answer does not parse"
     );
     NetError::protocol(label, detail)
 }
@@ -159,16 +163,6 @@ pub(crate) fn json_rpc_decode_batch<'a>(
 ) -> Result<Vec<Result<&'a RawValue, NetError>>, NetError> {
     let envelopes: Vec<JsonRpcResponse<&'a RawValue>> = serde_json::from_str(body)
         .map_err(|source| unparsed(label, &source, "the answer is not a json-rpc batch"))?;
-    if envelopes.len() != request_ids.len() {
-        tracing::debug!(
-            target: TARGET,
-            endpoint = %label,
-            asked = request_ids.len(),
-            answered = envelopes.len(),
-            "a json-rpc batch was answered with a different count"
-        );
-        return Err(NetError::protocol(label, "the batch answer has a different count"));
-    }
     let mut answers: Vec<Option<Result<&'a RawValue, NetError>>> =
         request_ids.iter().map(|_| None).collect();
     let mut slots: HashMap<u64, &mut Option<Result<&'a RawValue, NetError>>> =
@@ -220,11 +214,6 @@ mod tests {
         EndpointLabel::new("https", "example.com", None)
     }
 
-    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
-    struct Tip {
-        height: u64,
-    }
-
     #[test]
     fn a_batch_is_reordered_by_id() {
         let body = r#"[{"jsonrpc":"2.0","id":2,"result":22},{"jsonrpc":"2.0","id":1,"result":11}]"#;
@@ -265,7 +254,7 @@ mod tests {
     #[test]
     fn a_null_result_is_an_answer_and_not_a_missing_member() {
         let body = r#"{"jsonrpc":"2.0","id":1,"result":null}"#;
-        assert_eq!(json_rpc_decode::<Option<Tip>>(&label(), body).expect("a decoded null"), None);
+        assert_eq!(json_rpc_decode::<Option<u64>>(&label(), body).expect("a decoded null"), None);
 
         let batch = r#"[{"jsonrpc":"2.0","id":1,"result":null}]"#;
         let answers = json_rpc_decode_batch(&label(), batch, &[1]).expect("one answer");

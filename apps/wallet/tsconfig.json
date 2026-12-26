@@ -1,8 +1,6 @@
 {
     "extends": "../../tsconfig.base.json",
     "compilerOptions": {
-        "lib": ["ESNext", "DOM", "DOM.Iterable"],
-        "jsx": "react-jsx",
         "paths": { "@/*": ["./src/*"] },
         "types": ["vite-plus/client", "node"]
     },

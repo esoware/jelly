@@ -43,15 +43,6 @@ fn chosen_priority_fee(selection: &FeeSelection) -> Result<Chosen, SolanaError> 
     }
 }
 
-const fn level_pricing(market: [Pricing; 3], level: FeeLevel) -> Pricing {
-    let [slow, normal, fast] = market;
-    match level {
-        FeeLevel::Slow => slow,
-        FeeLevel::Normal => normal,
-        FeeLevel::Fast => fast,
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Inputs<'a> {
     pub(crate) client: &'a SolanaClient,
@@ -103,7 +94,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         inputs.rent.quote(token.account_bytes(), optional.token_account_rent_lamports)
     });
 
-    let probe = probe_amount(request, reads.available.spendable);
+    let probe = probe_amount(request, route.leg, reads.lamports, reads.available.spendable);
     let units = compute_units(inputs, &route, probe).await?;
     let market = FeeLevel::ALL.map(|level| {
         Pricing::sampled(
@@ -115,7 +106,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
     });
     let pricing = match chosen_fee {
         Chosen::Lamports(lamports) => Pricing::chosen(lamports, units.limit()),
-        Chosen::Level(level) => level_pricing(market, level),
+        Chosen::Level(level) => level.pick(market),
     };
     let amount = match request.amount {
         SendAmount::Max => send_max_amount(route.leg, &reads.available, pricing, units)?,
@@ -212,14 +203,19 @@ async fn compute_units(
     }
 }
 
-/// Clamped to the balance, because simulating an overdraft fails and loses the
-/// measurement.
-fn probe_amount(request: &TxRequest, spendable: u64) -> u64 {
-    let wanted = match request.amount {
-        SendAmount::Exact { value } => u64::try_from(value.base_units()).unwrap_or(u64::MAX),
-        SendAmount::Max => 1,
+/// A simulation that overdraws an account or leaves one below the rent minimum fails and loses
+/// the measurement.
+///
+/// Pending sends haven't landed in it, so a native send-max is simulated at the whole balance.
+fn probe_amount(request: &TxRequest, leg: Leg, lamports: u64, spendable: u64) -> u64 {
+    let wanted = match (request.amount, leg) {
+        (SendAmount::Exact { value }, _) => {
+            u64::try_from(value.base_units()).unwrap_or(u64::MAX).min(spendable)
+        }
+        (SendAmount::Max, Leg::Native) => lamports.saturating_sub(fee::LAMPORTS_PER_SIGNATURE),
+        (SendAmount::Max, Leg::Token { .. }) => 1,
     };
-    wanted.min(spendable).max(1)
+    wanted.max(1)
 }
 
 #[derive(Debug, Clone)]

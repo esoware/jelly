@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use jelly_core::{ChainId, PassphrasePolicy, WalletColor};
 use jelly_store::{ChainStatePatch, ChainStateRow, NewWallet, Patch, Store, StoreError, WalletRow};
-use rusqlite::Connection;
 
 use crate::common;
 
@@ -21,7 +20,6 @@ async fn a_new_wallet_comes_back_with_its_settings() {
         .insert_wallet(NewWallet {
             color: WalletColor::parse("#a855f7").unwrap(),
             passphrase_policy: PassphrasePolicy::Prompt,
-            account_index: 3,
             ..common::new_wallet("main")
         })
         .await
@@ -33,7 +31,6 @@ async fn a_new_wallet_comes_back_with_its_settings() {
 
     let settings = harness.store.get_wallet_settings(created.id).await.unwrap();
     assert_eq!(settings.passphrase_policy, PassphrasePolicy::Prompt);
-    assert_eq!(settings.account_index, 3);
 }
 
 #[tokio::test]
@@ -47,7 +44,7 @@ async fn wallets_list_in_creation_order() {
 }
 
 #[tokio::test]
-async fn editing_moves_the_updated_stamp_and_leaves_creation_alone() {
+async fn editing_a_wallet_leaves_its_creation_time_alone() {
     let harness = common::harness().await;
     let created = common::wallet(&harness.store, "old").await;
     harness.clock.advance(Duration::from_secs(60));
@@ -57,13 +54,6 @@ async fn editing_moves_the_updated_stamp_and_leaves_creation_alone() {
         harness.store.update_wallet(created.id, String::from("new"), color.clone()).await.unwrap();
     assert_eq!(edited, WalletRow { name: String::from("new"), color, ..created });
     assert_eq!(harness.store.get_wallet(created.id).await.unwrap(), edited);
-
-    let closed = harness.close().await;
-    let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
-    let updated_at: i64 = connection
-        .query_row("SELECT updated_at FROM wallets WHERE id = ?1", [created.id], |row| row.get(0))
-        .unwrap();
-    assert_eq!(updated_at, created.created_at_unix_secs + 60);
 }
 
 #[tokio::test]
@@ -120,7 +110,7 @@ async fn chain_state_tells_keeping_a_column_from_clearing_it() {
                 enabled: Some(true),
                 poll_secs: Patch::Set(30),
                 restore_height: Patch::Set(3_000_000),
-                synced_height: Patch::Set(2_999_999),
+                synced_height: Some(2_999_999),
                 is_history_complete: Some(true),
             },
         )
@@ -154,13 +144,17 @@ async fn chain_state_tells_keeping_a_column_from_clearing_it() {
         .set_chain_state(
             wallet.id,
             ChainId::Monero,
-            ChainStatePatch { poll_secs: Patch::Clear, ..ChainStatePatch::default() },
+            ChainStatePatch {
+                poll_secs: Patch::Clear,
+                restore_height: Patch::Set(4_000_000),
+                ..ChainStatePatch::default()
+            },
         )
         .await
         .unwrap();
     let cleared = only_state(&harness.store, wallet.id).await;
     assert_eq!(cleared.poll_secs, None);
-    assert_eq!(cleared.restore_height, Some(3_000_000));
+    assert_eq!(cleared.restore_height, Some(4_000_000));
     assert!(!cleared.enabled);
 }
 

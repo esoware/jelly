@@ -1,5 +1,3 @@
-#[cfg(any(test, feature = "test-util"))]
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
@@ -15,10 +13,17 @@ use tokio::sync::{broadcast, mpsc, oneshot};
     reason = "nearly every item is an event, so boxing one would allocate for each item"
 )]
 pub(crate) enum Inbound {
-    Event(WalletEvent),
+    Event(Emitted),
     Advance { losses_seen: u64, advance: ScanAdvance },
     SecretAdvance { wallet_id: i64, losses_seen: u64, advance: ScanAdvance },
     Settle(oneshot::Sender<()>),
+}
+
+/// The wallet whose pass emitted `event`, which may no longer be the open one when it's written.
+#[derive(Debug)]
+pub(crate) struct Emitted {
+    pub(crate) wallet_id: i64,
+    pub(crate) event: WalletEvent,
 }
 
 impl Inbound {
@@ -41,24 +46,13 @@ pub(crate) struct Events {
     sender: mpsc::Sender<Inbound>,
     outbound: broadcast::Sender<WalletEvent>,
     losses: AtomicU64,
-    #[cfg(any(test, feature = "test-util"))]
-    dropped: Arc<AtomicU64>,
 }
 
 impl Events {
     pub(crate) fn new(capacity: usize) -> (Self, mpsc::Receiver<Inbound>) {
         let (sender, receiver) = mpsc::channel(capacity);
         let (outbound, _) = broadcast::channel(capacity);
-        (
-            Self {
-                sender,
-                outbound,
-                losses: AtomicU64::new(0),
-                #[cfg(any(test, feature = "test-util"))]
-                dropped: Arc::new(AtomicU64::new(0)),
-            },
-            receiver,
-        )
+        (Self { sender, outbound, losses: AtomicU64::new(0) }, receiver)
     }
 
     /// Counts the times the pump dropped rows it couldn't persist. A scope read after a
@@ -71,12 +65,8 @@ impl Events {
         self.losses.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub(crate) fn sink(&self) -> EngineSink {
-        EngineSink {
-            sender: self.sender.clone(),
-            #[cfg(any(test, feature = "test-util"))]
-            dropped: Arc::clone(&self.dropped),
-        }
+    pub(crate) fn sink(&self, wallet_id: i64) -> EngineSink {
+        EngineSink { wallet_id, sender: self.sender.clone() }
     }
 
     /// Waits for room instead of dropping, because losing the cursor would cost a rescan.
@@ -100,34 +90,25 @@ impl Events {
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<WalletEvent> {
         self.outbound.subscribe()
     }
-
-    #[cfg(any(test, feature = "test-util"))]
-    pub(crate) fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::SeqCst)
-    }
 }
 
 #[derive(Debug)]
 pub(crate) struct EngineSink {
+    wallet_id: i64,
     sender: mpsc::Sender<Inbound>,
-    #[cfg(any(test, feature = "test-util"))]
-    dropped: Arc<AtomicU64>,
 }
 
 #[async_trait]
 impl EventSink for EngineSink {
     async fn emit(&self, event: WalletEvent) {
+        let emitted = Emitted { wallet_id: self.wallet_id, event };
         // An error means the pump has stopped for shutdown.
-        let _ = self.sender.send(Inbound::Event(event)).await;
+        let _ = self.sender.send(Inbound::Event(emitted)).await;
     }
 
     fn try_emit(&self, event: WalletEvent) {
-        let outcome = self.sender.try_send(Inbound::Event(event));
-        #[cfg(any(test, feature = "test-util"))]
-        if outcome.is_err() {
-            self.dropped.fetch_add(1, Ordering::SeqCst);
-        }
-        drop(outcome);
+        let emitted = Emitted { wallet_id: self.wallet_id, event };
+        let _ = self.sender.try_send(Inbound::Event(emitted));
     }
 }
 
@@ -135,5 +116,23 @@ pub(crate) const fn announcement(record: TxRecord, write: TxWrite) -> WalletEven
     match write {
         TxWrite::Inserted => WalletEvent::TxDetected(record),
         TxWrite::Updated => WalletEvent::TxUpdated(record),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jelly_core::{ChainId, ChainSyncProgress};
+
+    use super::*;
+
+    #[test]
+    fn a_full_sink_drops_what_does_not_fit() {
+        let (events, mut inbound) = Events::new(1);
+        let sink = events.sink(1);
+        let progress = ChainSyncProgress::at_tip(ChainId::Bitcoin, 1, false);
+        sink.try_emit(WalletEvent::SyncProgress(progress));
+        sink.try_emit(WalletEvent::SyncProgress(progress));
+        inbound.try_recv().unwrap();
+        inbound.try_recv().unwrap_err();
     }
 }

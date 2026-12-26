@@ -36,7 +36,7 @@ const CODE_MESSAGES: Record<IpcError["code"], string> = {
     signing: "The transaction could not be signed.",
     protocol_too_new: "Update Jelly to use this endpoint's protocol.",
     address_mismatch: "The key does not match the saved address.",
-    storage: "Jelly could not access the wallet database.",
+    storage: "Jelly could not access its files.",
     keychain: "Jelly could not access the system keychain.",
     prices_unavailable: "Prices are unavailable right now.",
     token_search_unavailable: "Token search did not answer. Try again, or paste the contract.",

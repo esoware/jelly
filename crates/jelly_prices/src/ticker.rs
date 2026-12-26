@@ -3,7 +3,7 @@ use jelly_core::{AssetId, Coin};
 /// Wrapped ether uses ether's ticker, because Kraken lists no market for it and it
 /// redeems one for one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Ticker(Coin);
+pub(crate) struct Ticker(Coin);
 
 impl Ticker {
     pub(crate) const fn of(coin: Coin) -> Self {

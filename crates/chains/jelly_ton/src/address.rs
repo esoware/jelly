@@ -1,4 +1,4 @@
-use jelly_core::{Address, AddressCodec, AddressError, ChainId};
+use jelly_core::{Address, AddressCodec, AddressError};
 use tonlib_core::types::TonAddress;
 use url::form_urlencoded;
 
@@ -10,10 +10,6 @@ pub(crate) const CODEC: &dyn AddressCodec = &TonCodec;
 struct TonCodec;
 
 impl AddressCodec for TonCodec {
-    fn chain(&self) -> ChainId {
-        CHAIN
-    }
-
     /// A raw address stays raw, since it has no bounce flag and the recipient's state picks
     /// one at send time.
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
@@ -69,6 +65,7 @@ impl TonDestination {
         if !matches!(address.workchain, 0 | -1) {
             return Err(AddressError::WrongNetwork { chain: CHAIN });
         }
+        let comment = comment.filter(|comment| !comment.is_empty());
         Ok(Self { address, is_bounceable, comment })
     }
 

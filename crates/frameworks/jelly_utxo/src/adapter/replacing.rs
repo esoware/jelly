@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use bitcoin::{Script, ScriptBuf, Txid};
+use bitcoin::{Script, Txid};
 use jelly_core::{Amount, FeeRate, TxDirection};
 
 use crate::adapter::market::FeeContext;
@@ -11,7 +11,7 @@ use crate::error::UtxoError;
 use crate::fee::check_relay_floor;
 use crate::original::Original;
 use crate::params::UtxoParams;
-use crate::replacement::{ReplacementRequest, build_replacement, min_replacement_rate};
+use crate::replacement::{Layout, ReplacementRequest, build_replacement, min_replacement_rate};
 use crate::unsettled::Eviction;
 use crate::utxo::Utxo;
 
@@ -21,7 +21,7 @@ use crate::utxo::Utxo;
 pub(super) struct Replacing {
     original: Original,
     sources: Vec<Watched>,
-    recipient: ScriptBuf,
+    layout: Layout,
     recipient_address: String,
     eviction: Eviction,
 }
@@ -49,17 +49,21 @@ impl Replacing {
             .position(|txout| !spenders.iter().any(|entry| pays(entry, &txout.script_pubkey)))
             .unwrap_or(0);
         let recipient =
-            outputs.get(recipient_index).ok_or(UtxoError::RecipientNotFound)?.script_pubkey.clone();
+            &outputs.get(recipient_index).ok_or(UtxoError::RecipientNotFound)?.script_pubkey;
         let change = outputs
             .iter()
             .enumerate()
             .rev()
             .filter(|&(index, _)| index != recipient_index)
-            .find_map(|(_, txout)| watched.iter().find(|entry| pays(entry, &txout.script_pubkey)));
-        let sources = sources_led_by(change, spenders);
+            .find_map(|(index, txout)| {
+                let owner = watched.iter().find(|entry| pays(entry, &txout.script_pubkey))?;
+                Some((index, owner))
+            });
+        let layout = Layout { recipient: recipient_index, change: change.map(|(index, _)| index) };
+        let sources = sources_led_by(change.map(|(_, owner)| owner), spenders);
         let recipient_address =
-            params.address_of(&recipient).ok_or(UtxoError::UnnameableRecipient { txid })?;
-        Ok(Self { original, sources, recipient, recipient_address, eviction })
+            params.address_of(recipient).ok_or(UtxoError::UnnameableRecipient { txid })?;
+        Ok(Self { original, sources, layout, recipient_address, eviction })
     }
 
     pub(super) fn min_rate(&self, fee_context: &FeeContext) -> Result<FeeRate, UtxoError> {
@@ -113,7 +117,7 @@ impl Replacing {
             fee_rate: rate,
             sources: sources_of(&self.sources),
             to: &self.recipient_address,
-            to_script: &self.recipient,
+            layout: self.layout,
             extras,
             tip_height,
             descendant_fee: self.eviction.descendant_fee,

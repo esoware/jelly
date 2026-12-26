@@ -14,13 +14,6 @@ jelly_core    = { workspace = true }
 jelly_net     = { workspace = true }
 jelly_utxo    = { workspace = true }
 
-bitcoin = { workspace = true }
-
 [dev-dependencies]
-jelly_core    = { workspace = true, features = ["test-util"] }
 jelly_keypair = { workspace = true, features = ["test-util"] }
-jelly_net     = { workspace = true, features = ["test-util"] }
 jelly_utxo    = { workspace = true, features = ["test-util"] }
-hex           = { workspace = true }
-serde_json    = { workspace = true }
-tokio         = { workspace = true }

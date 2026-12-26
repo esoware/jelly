@@ -1,4 +1,4 @@
-import { useRef, useSyncExternalStore } from "react"
+import { useSyncExternalStore } from "react"
 
 import type {
     Amount,
@@ -28,31 +28,8 @@ function useSignal<T>(signal: Signal<T>): T {
     return useSyncExternalStore(signal.subscribe, signal.get, signal.get)
 }
 
-interface Selection<T, S> {
-    source: T
-    select: (value: T) => S
-    value: S
-}
-
 function useSignalSelector<T, S>(signal: Signal<T>, select: (value: T) => S): S {
-    const cached = useRef<Selection<T, S> | null>(null)
-
-    function read(): S {
-        const source = signal.get()
-        const selection = cached.current
-        if (
-            selection !== null &&
-            Object.is(selection.source, source) &&
-            selection.select === select
-        ) {
-            return selection.value
-        }
-        const value = select(source)
-        cached.current = { source, select, value }
-        return value
-    }
-
-    return useSyncExternalStore(signal.subscribe, read, read)
+    return useSyncExternalStore(signal.subscribe, () => select(signal.get()))
 }
 
 const startupState = createSignal<StartupStatus | null>(null)

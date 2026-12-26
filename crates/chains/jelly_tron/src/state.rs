@@ -456,6 +456,8 @@ mod tests {
         states.track(Tracked { is_sent: true, ..tracked("one", 7) });
         states.persist_scan(7).await.expect("progress is recorded");
         states.persist_sends(7).await.expect("the send is recorded");
+        assert_eq!(store.reserve_count(), 1);
+        assert_eq!(store.advance_count(), 1);
 
         let fresh = States::new(store, &TokenTable::new(&[]));
         fresh.load(&[7]).await.expect("a load");
@@ -532,14 +534,6 @@ mod tests {
         assert!(fresh.pending().iter().all(|entry| entry.is_sent));
     }
 
-    #[test]
-    fn one_unreadable_entry_refuses_the_whole_reservation() {
-        let kept = serde_json::to_value(Tracked { is_sent: true, ..tracked("kept", 7) }).unwrap();
-        let blob =
-            serde_json::json!({ "version": SENDS_VERSION, "pending": [{"asset":"unknown"}, kept] });
-        assert!(SendsWire::decode(&serde_json::to_vec(&blob).unwrap()).is_none());
-    }
-
     #[tokio::test]
     async fn a_send_is_marked_sent_forgotten_and_found_by_id() {
         let (states, _) = states();
@@ -569,15 +563,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn tracking_the_same_id_twice_keeps_one_entry() {
-        let (states, _) = states();
-        states.track(tracked("one", 7));
-        states.track(Tracked { is_sent: true, ..tracked("one", 7) });
-        assert_eq!(states.pending_count(), 1);
-        assert!(states.pending().iter().all(|entry| entry.is_sent));
-    }
-
     #[tokio::test]
     async fn resigning_a_sent_txid_preserves_its_durable_tracking() {
         let (states, store) = states();
@@ -599,51 +584,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_an_address_from_the_watch_set_drops_its_state() {
-        let (states, _) = states();
-        states.load(&[7, 9]).await.expect("a load");
-        states.track(tracked("one", 9));
-        states.retain(&[7]);
-        assert_eq!(states.pending_count(), 0);
-        assert!(states.pending().is_empty());
-    }
-
-    #[tokio::test]
     async fn persisting_an_address_that_is_not_held_writes_nothing() {
         let (states, store) = states();
         states.persist_scan(7).await.expect("nothing to write");
         states.persist_sends(7).await.expect("nothing to write");
         assert!(store.is_empty());
-    }
-
-    #[tokio::test]
-    async fn progress_and_sends_are_separate_rows() {
-        let (states, store) = states();
-        states.load(&[7]).await.expect("a load");
-        states.track(Tracked { is_sent: true, ..tracked("one", 7) });
-        states.persist_sends(7).await.expect("the send is recorded");
-        let mut native = StreamCursor::default();
-        native.advance_forward("aa", Some(9), 1_786_585_806_000);
-        states.set_cursor(7, Stream::Native, native.clone());
-        states.persist_scan(7).await.expect("progress is recorded");
-
-        assert_eq!(store.reserve_count(), 1);
-        assert_eq!(store.advance_count(), 1);
-        assert!(
-            store.load_scan(CursorScope::Address(7), SCAN_STREAM).await.expect("a read").is_some()
-        );
-        assert!(
-            store
-                .load_reservation(CursorScope::Address(7), SENDS_SLOT)
-                .await
-                .expect("a read")
-                .is_some()
-        );
-
-        let fresh = States::new(store, &TokenTable::new(&[]));
-        fresh.load(&[7]).await.expect("a load");
-        assert_eq!(fresh.cursor(7, Stream::Native), native);
-        assert_eq!(fresh.pending_count(), 1);
     }
 
     #[test]

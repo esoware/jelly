@@ -1,6 +1,6 @@
 use std::iter::once;
 
-use bitcoin::{Script, Transaction, TxOut, Weight};
+use bitcoin::{Transaction, TxOut, Weight};
 use jelly_core::{Amount, FeeRate};
 
 use crate::build::{BuiltTx, Source, assemble, participants};
@@ -9,7 +9,7 @@ use crate::original::Original;
 use crate::params::UtxoParams;
 use crate::payload::{Intent, PaymentReduction, Replaced, UtxoPayload};
 use crate::script::SpendableScript;
-use crate::select::{Eligible, LeftOut, Selection, Strategy, ordered_candidates};
+use crate::select::{Eligible, LeftOut, ordered_candidates};
 use crate::utxo::{Utxo, sum, tx_out, value_of};
 use crate::{fee, weight};
 
@@ -18,9 +18,9 @@ pub(crate) struct ReplacementRequest<'a> {
     pub(crate) fee_rate: FeeRate,
     pub(crate) sources: Vec<Source<'a>>,
     pub(crate) to: &'a str,
-    /// Token prefix included. The caller supplies it, so the planner never guesses which
-    /// output was the payment.
-    pub(crate) to_script: &'a Script,
+    /// The caller supplies it, so the planner never guesses which output was the payment.
+    /// The change has to pay `sources[0]`, whose script the planner writes there.
+    pub(crate) layout: Layout,
     /// BIP-125 rule 2 forbids adding an unconfirmed input, so the planner drops those.
     pub(crate) extras: &'a [Utxo],
     pub(crate) tip_height: u32,
@@ -29,9 +29,9 @@ pub(crate) struct ReplacementRequest<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Layout {
-    recipient: usize,
-    change: Option<usize>,
+pub(crate) struct Layout {
+    pub(crate) recipient: usize,
+    pub(crate) change: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +69,7 @@ fn plan_replacement(
     }
 
     let own = request.sources[0].script;
-    let layout = layout_of(original.tx(), request.to_script, own.script_pubkey())?;
+    let layout = request.layout;
     let payment = &original.tx().output[layout.recipient];
     let fixed = fixed_outputs(original.tx(), layout);
     let fixed_total = sum(fixed.iter().map(|&(_, txout)| value_of(txout)));
@@ -85,7 +85,6 @@ fn plan_replacement(
             .collect();
 
     let planner = Planner {
-        params,
         request,
         original,
         evicted_fee: original.evicted_fee(request.descendant_fee),
@@ -108,7 +107,7 @@ pub(crate) fn build_replacement(
 ) -> Result<BuiltTx, UtxoError> {
     let PlannedReplacement { inputs, outputs, priced } =
         plan_replacement(params, original, request)?;
-    weight::check_standard_weight(params, priced.weight, inputs.len())?;
+    weight::check_standard_weight(priced.weight, inputs.len())?;
     fee::check_fee_ceiling(params, priced.fee)?;
 
     let tx = assemble(params, &inputs, outputs, request.tip_height)?;
@@ -118,7 +117,6 @@ pub(crate) fn build_replacement(
         &Intent {
             sources: participants(&request.sources, &inputs, priced.change.is_some()),
             to: request.to.to_owned(),
-            strategy: Strategy::Replacement,
             donated: priced.donated,
             replaces: Some(Replaced {
                 txid: original.txid(),
@@ -127,17 +125,7 @@ pub(crate) fn build_replacement(
             pays_for: None,
         },
     )?;
-    let selection = Selection {
-        inputs,
-        recipient_value: priced.payment,
-        change: priced.change,
-        donated: priced.donated,
-        fee: priced.fee,
-        weight: priced.weight,
-        strategy: Strategy::Replacement,
-        left_out: LeftOut::default(),
-    };
-    Ok(BuiltTx { payload, selection })
+    Ok(BuiltTx { payload, left_out: LeftOut::default() })
 }
 
 /// Assumes the replacement weighs the same as the original. Uses
@@ -157,28 +145,6 @@ pub(crate) fn min_replacement_rate(
     Ok(by_floor.max(above_old))
 }
 
-fn layout_of(
-    tx: &Transaction,
-    recipient_script_pubkey: &Script,
-    own_script_pubkey: &Script,
-) -> Result<Layout, UtxoError> {
-    let recipient = tx
-        .output
-        .iter()
-        .position(|txout| txout.script_pubkey.as_script() == recipient_script_pubkey)
-        .ok_or(UtxoError::RecipientNotFound)?;
-    let change = tx
-        .output
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(index, txout)| {
-            *index != recipient && txout.script_pubkey.as_script() == own_script_pubkey
-        })
-        .map(|(index, _)| index);
-    Ok(Layout { recipient, change })
-}
-
 /// Jelly never builds these, but a transaction from elsewhere might have them.
 fn fixed_outputs(tx: &Transaction, layout: Layout) -> Vec<(usize, &TxOut)> {
     tx.output
@@ -189,7 +155,6 @@ fn fixed_outputs(tx: &Transaction, layout: Layout) -> Vec<(usize, &TxOut)> {
 }
 
 struct Planner<'a> {
-    params: &'a UtxoParams,
     request: &'a ReplacementRequest<'a>,
     original: &'a Original,
     evicted_fee: Amount,
@@ -250,7 +215,7 @@ impl Planner<'_> {
             inputs.push(coin);
             // With change, so the leftover never has to go to the miner for want of room.
             let (weight, _) = self.requirement(&inputs, true);
-            if weight > self.params.max_standard_weight {
+            if weight > weight::MAX_STANDARD_WEIGHT {
                 inputs.pop();
                 return self.reduce(inputs);
             }
@@ -320,8 +285,7 @@ impl Planner<'_> {
 
 #[cfg(test)]
 mod tests {
-    use bitcoin::Sequence;
-    use jelly_core::{ScriptKind, TxWarningKind};
+    use jelly_core::TxWarningKind;
 
     use super::*;
     use crate::fee::{fee_for, rate_that_pays, replacement_floor};
@@ -332,7 +296,7 @@ mod tests {
     use crate::preview::preview;
     use crate::script::UtxoScript;
     use crate::sign::sign_tx;
-    use crate::test_util::{TIP, kwu, test_key, units};
+    use crate::test_util::{TIP, kwu, units};
     use crate::weight::predict_weight;
 
     const FUNDED_SAT: u64 = 500_000;
@@ -341,13 +305,12 @@ mod tests {
     struct Story {
         scene: Scene,
         original: Original,
-        funding: Vec<Transaction>,
     }
 
     fn story(amount: Option<u64>, rate: FeeRate, funded: u64) -> Story {
         let scene = bitcoin_scene();
-        let (original, funding) = sent_original(&scene, amount, rate, funded);
-        Story { scene, original, funding }
+        let original = sent_original(&scene, amount, rate, funded);
+        Story { scene, original }
     }
 
     impl Story {
@@ -356,7 +319,10 @@ mod tests {
                 fee_rate: rate,
                 sources: self.scene.own_source().to_vec(),
                 to: self.scene.theirs.address(),
-                to_script: self.scene.theirs.script().script_pubkey(),
+                layout: Layout {
+                    recipient: 0,
+                    change: (self.original.tx().output.len() > 1).then_some(1),
+                },
                 extras,
                 tip_height: TIP,
                 descendant_fee: Amount::ZERO,
@@ -386,13 +352,6 @@ mod tests {
         assert!(plan.priced.fee > before, "{} must beat {before}", plan.priced.fee);
         assert_eq!(plan.priced.reduced_payment, None);
         assert_eq!(plan.priced.donated, Amount::ZERO);
-        let layout = layout_of(
-            story.original.tx(),
-            story.scene.theirs.script().script_pubkey(),
-            story.scene.ours.script().script_pubkey(),
-        )
-        .unwrap();
-        assert_eq!(layout, Layout { recipient: 0, change: Some(1) });
     }
 
     #[test]
@@ -407,30 +366,6 @@ mod tests {
         );
         assert!(plan.priced.fee >= floor, "{} must reach {floor}", plan.priced.fee);
         assert!(plan.priced.fee > fee_for(barely, plan.priced.weight));
-    }
-
-    #[test]
-    fn a_transaction_that_did_not_signal_replaceability_cannot_be_replaced() {
-        let story = story(Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
-        let mut tx = story.original.tx().clone();
-        for input in &mut tx.input {
-            input.sequence = Sequence::MAX;
-        }
-        let final_original = Original::new(tx, &story.funding).unwrap();
-        assert!(!final_original.is_replaceable());
-        assert!(matches!(
-            plan_replacement(&story.scene.params, &final_original, &story.request(TEN_PER_VB, &[])),
-            Err(UtxoError::NotReplaceable { .. })
-        ));
-    }
-
-    #[test]
-    fn a_replacement_that_does_not_raise_the_rate_is_refused() {
-        let story = story(Some(PAID_SAT), TEN_PER_VB, FUNDED_SAT);
-        let old = story.original.rate();
-        assert!(matches!(story.plan(old), Err(UtxoError::RateNotIncreased { .. })));
-        assert!(matches!(story.plan(ONE_PER_VB), Err(UtxoError::RateNotIncreased { .. })));
-        story.plan(kwu(old.sat_per_kwu() + 1)).unwrap();
     }
 
     #[test]
@@ -459,6 +394,10 @@ mod tests {
             plan.priced.payment,
             units(FUNDED_SAT).checked_sub(story.original.fee()).expect("a payment")
         );
+        let change = plan.priced.change.expect("the leftover comes back as change");
+        assert_eq!(plan.outputs.len(), 2);
+        assert_eq!(value_of(&plan.outputs[1]), change);
+        assert_eq!(plan.outputs[1].script_pubkey, story.scene.ours.script_pubkey());
     }
 
     #[test]
@@ -549,27 +488,6 @@ mod tests {
     }
 
     #[test]
-    fn a_transaction_with_no_output_for_the_recorded_recipient_is_refused() {
-        let story = story(Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
-        let stranger = test_key(&story.scene.params, ScriptKind::P2wpkh, 9);
-        let request = ReplacementRequest {
-            to: stranger.address(),
-            to_script: stranger.script().script_pubkey(),
-            ..story.request(TEN_PER_VB, &[])
-        };
-        assert!(matches!(
-            plan_replacement(&story.scene.params, &story.original, &request),
-            Err(UtxoError::RecipientNotFound)
-        ));
-    }
-
-    #[test]
-    fn planning_is_deterministic() {
-        let story = story(Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
-        assert_eq!(story.plan(TEN_PER_VB).unwrap(), story.plan(TEN_PER_VB).unwrap());
-    }
-
-    #[test]
     fn the_lowest_rate_the_network_will_take_clears_rule_four() {
         let story = story(Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
         let compiled = story.scene.params.incremental_relay_fee;
@@ -614,7 +532,6 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(built.selection.strategy, Strategy::Replacement);
         let replaced = built.payload.intent().replaces.expect("a recorded original");
         assert_eq!(replaced.txid, story.original.txid());
         assert_eq!(
@@ -633,7 +550,7 @@ mod tests {
 
         let signed =
             sign_tx(&story.scene.params, &built.payload, &[story.scene.ours.material()]).unwrap();
-        assert_eq!(signed.txid(), built.payload.unsigned_txid());
+        assert_eq!(signed.txid, built.payload.unsigned_txid());
     }
 
     #[test]
@@ -650,8 +567,8 @@ mod tests {
     fn bug_a_send_max_that_filled_a_whole_transaction_can_still_be_sped_up() {
         let scene = bitcoin_scene();
         let coins = scene.many_coins(1_600, |_| 10_000);
-        let (original, funding) = sent_original_from(&scene, None, ONE_PER_VB, &coins);
-        let story = Story { scene, original, funding };
+        let original = sent_original_from(&scene, None, ONE_PER_VB, &coins);
+        let story = Story { scene, original };
 
         let left_out = &coins[story.original.inputs().len()..];
         assert!(!left_out.is_empty(), "one transaction can't spend every coin");

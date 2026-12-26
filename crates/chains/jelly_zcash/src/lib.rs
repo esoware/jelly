@@ -1,7 +1,5 @@
 //! Transparent addresses only.
 
-#![deny(clippy::float_arithmetic)]
-
 mod adapter;
 mod address;
 mod client;
@@ -15,7 +13,6 @@ mod fixtures;
 mod identity;
 mod node;
 mod payload;
-mod pending;
 mod preview;
 mod record;
 mod route;

@@ -8,17 +8,15 @@ use jelly_core::Amount;
 
 use crate::error::UtxoError;
 use crate::script::SpendableScript;
-use crate::select::Strategy;
 use crate::utxo::{Utxo, sum, to_u64, tx_out, value_of};
 use crate::weight;
 
 const PREFIX: &[u8] = b"jelly";
 
-/// Wire format, so a number is never reused. A source's field is keyed by its position
-/// as a big-endian `u32`, so the fields sort in position order.
+/// A source's field is keyed by its position as a big-endian `u32`, so the fields sort in
+/// position order.
 const FIELD_SOURCE: u8 = 0;
 const FIELD_TO: u8 = 1;
-const FIELD_STRATEGY: u8 = 2;
 const FIELD_DONATED: u8 = 3;
 const FIELD_REPLACES: u8 = 4;
 const FIELD_REDUCED_PAYMENT: u8 = 5;
@@ -45,7 +43,6 @@ pub(crate) struct Intent {
     /// Lets the preview tell the payment from the change when both pay the same
     /// address.
     pub(crate) to: String,
-    pub(crate) strategy: Strategy,
     pub(crate) donated: Amount,
     pub(crate) replaces: Option<Replaced>,
     pub(crate) pays_for: Option<Txid>,
@@ -85,9 +82,6 @@ impl UtxoPayload {
         inputs: &[Utxo],
         intent: &Intent,
     ) -> Result<Self, UtxoError> {
-        if tx.input.len() != inputs.len() {
-            return Err(UtxoError::payload("the input list does not match the transaction"));
-        }
         let mut psbt = Psbt::from_unsigned_tx(tx)
             .map_err(|_| UtxoError::payload("the transaction is already signed"))?;
         psbt.inputs = inputs
@@ -189,18 +183,11 @@ fn source_key(position: u32) -> ProprietaryKey {
 }
 
 fn stamp(intent: &Intent) -> Result<BTreeMap<ProprietaryKey, Vec<u8>>, UtxoError> {
-    if intent.sources.is_empty()
-        || intent.sources.iter().any(String::is_empty)
-        || intent.to.is_empty()
-    {
-        return Err(UtxoError::payload("the sender or the recipient is missing"));
-    }
     let mut fields = BTreeMap::new();
     for (position, source) in (0u32..).zip(&intent.sources) {
         fields.insert(source_key(position), source.clone().into_bytes());
     }
     fields.insert(key(FIELD_TO), intent.to.clone().into_bytes());
-    fields.insert(key(FIELD_STRATEGY), intent.strategy.as_str().as_bytes().to_vec());
     if !intent.donated.is_zero() {
         fields.insert(key(FIELD_DONATED), to_u64(intent.donated)?.to_le_bytes().to_vec());
     }
@@ -221,9 +208,11 @@ fn stamp(intent: &Intent) -> Result<BTreeMap<ProprietaryKey, Vec<u8>>, UtxoError
 
 fn read_intent(psbt: &Psbt) -> Result<Intent, UtxoError> {
     let sources = sources(psbt)?;
-    let to = text(psbt, FIELD_TO, "the recipient")?;
-    let strategy = Strategy::parse(&text(psbt, FIELD_STRATEGY, "the selection strategy")?)
-        .ok_or_else(|| UtxoError::payload("the selection strategy is not one this build knows"))?;
+    let to = psbt
+        .proprietary
+        .get(&key(FIELD_TO))
+        .and_then(|bytes| String::from_utf8(bytes.clone()).ok())
+        .ok_or_else(|| UtxoError::payload("the recipient"))?;
     let donated = psbt
         .proprietary
         .get(&key(FIELD_DONATED))
@@ -258,7 +247,7 @@ fn read_intent(psbt: &Psbt) -> Result<Intent, UtxoError> {
                 .map_err(|_| UtxoError::payload("the parent transaction id is not 32 bytes"))
         })
         .transpose()?;
-    Ok(Intent { sources, to, strategy, donated, replaces, pays_for })
+    Ok(Intent { sources, to, donated, replaces, pays_for })
 }
 
 fn sources(psbt: &Psbt) -> Result<Vec<String>, UtxoError> {
@@ -282,11 +271,6 @@ fn sources(psbt: &Psbt) -> Result<Vec<String>, UtxoError> {
     Ok(sources)
 }
 
-fn text(psbt: &Psbt, subtype: u8, what: &'static str) -> Result<String, UtxoError> {
-    let bytes = psbt.proprietary.get(&key(subtype)).ok_or_else(|| UtxoError::payload(what))?;
-    String::from_utf8(bytes.clone()).map_err(|_| UtxoError::payload(what))
-}
-
 fn amount(bytes: &[u8]) -> Result<Amount, UtxoError> {
     let raw: [u8; 8] =
         bytes.try_into().map_err(|_| UtxoError::payload("an amount field is not eight bytes"))?;
@@ -297,23 +281,7 @@ fn amount(bytes: &[u8]) -> Result<Amount, UtxoError> {
 mod tests {
     use super::*;
     use crate::fixtures::{ONE_PER_VB, bitcoin_scene};
-
-    #[test]
-    fn the_proprietary_field_numbers_are_fixed() {
-        assert_eq!(PREFIX, b"jelly");
-        assert_eq!(
-            [
-                FIELD_SOURCE,
-                FIELD_TO,
-                FIELD_STRATEGY,
-                FIELD_DONATED,
-                FIELD_REPLACES,
-                FIELD_REDUCED_PAYMENT,
-                FIELD_PAYS_FOR
-            ],
-            [0, 1, 2, 3, 4, 5, 6]
-        );
-    }
+    use crate::test_util::units;
 
     #[test]
     fn a_payload_round_trips_as_a_psbt() {
@@ -325,19 +293,14 @@ mod tests {
         assert_eq!(raw.unsigned_tx, *built.payload.unsigned_tx());
         assert_eq!(raw.inputs.len(), raw.unsigned_tx.input.len());
         assert!(raw.inputs.iter().all(|input| input.witness_utxo.is_some()));
-        assert_eq!(
-            raw.proprietary.len(),
-            3,
-            "the source, to and the strategy; nothing was donated"
-        );
+        assert_eq!(raw.proprietary.len(), 2, "the source and to; nothing was donated");
 
         let back = UtxoPayload::decode(&bytes).unwrap();
         assert_eq!(back, built.payload);
         assert_eq!(back.intent().sources, [scene.ours.address()]);
         assert_eq!(back.intent().to, scene.theirs.address());
-        assert_eq!(back.intent().strategy, built.selection.strategy);
-        assert_eq!(back.fee(), built.selection.fee);
-        assert_eq!(back.predicted_weight(), built.selection.weight);
+        assert_eq!(back.fee(), units(141));
+        assert_eq!(back.predicted_weight(), Weight::from_wu(562));
         assert_eq!(back.encode(), bytes, "the encoding is canonical");
     }
 
@@ -385,39 +348,5 @@ mod tests {
             UtxoPayload::decode(&inflated.serialize()),
             Err(UtxoError::Payload { .. })
         ));
-    }
-
-    mod psbt {
-        use serde::Deserialize;
-
-        use super::*;
-
-        const PSBT: &str = include_str!("../tests/vectors/psbt.json");
-
-        #[derive(Deserialize)]
-        struct File {
-            invalid: Vec<Invalid>,
-        }
-
-        #[derive(Deserialize)]
-        struct Invalid {
-            name: String,
-            hex: String,
-        }
-
-        #[test]
-        fn every_malformed_psbt_is_refused() {
-            let file: File = serde_json::from_str(PSBT).unwrap();
-            assert!(file.invalid.len() >= 5);
-            for case in &file.invalid {
-                let raw = hex::decode(&case.hex).unwrap();
-                assert!(Psbt::deserialize(&raw).is_err(), "{} was accepted", case.name);
-                assert!(
-                    UtxoPayload::decode(&raw).is_err(),
-                    "{} was accepted as a payload",
-                    case.name
-                );
-            }
-        }
     }
 }

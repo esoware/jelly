@@ -103,10 +103,8 @@ fn returned(text: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
-
     use super::*;
-    use crate::fixtures::{body, contracts};
+    use crate::fixtures::body;
     use crate::test_util::RECIPIENT;
 
     fn recipient() -> address::Body {
@@ -115,19 +113,14 @@ mod tests {
 
     #[test]
     fn the_signatures_and_selectors_are_the_published_ones() {
-        let vectors = contracts();
-        for (signature, selector) in [
-            (TRANSFER_SIGNATURE, ITRC20::transferCall::SELECTOR),
-            (BALANCE_OF_SIGNATURE, ITRC20::balanceOfCall::SELECTOR),
-            (DECIMALS_SIGNATURE, ITRC20::decimalsCall::SELECTOR),
-            (NAME_SIGNATURE, ITRC20::nameCall::SELECTOR),
-            (SYMBOL_SIGNATURE, ITRC20::symbolCall::SELECTOR),
+        for (signature, selector, pinned) in [
+            (TRANSFER_SIGNATURE, ITRC20::transferCall::SELECTOR, "a9059cbb"),
+            (BALANCE_OF_SIGNATURE, ITRC20::balanceOfCall::SELECTOR, "70a08231"),
+            (DECIMALS_SIGNATURE, ITRC20::decimalsCall::SELECTOR, "313ce567"),
+            (NAME_SIGNATURE, ITRC20::nameCall::SELECTOR, "06fdde03"),
+            (SYMBOL_SIGNATURE, ITRC20::symbolCall::SELECTOR, "95d89b41"),
         ] {
-            let pinned = vectors
-                .get("selectors")
-                .and_then(|table| table.get(signature))
-                .and_then(Value::as_str);
-            assert_eq!(pinned, Some(hex::encode(selector).as_str()), "{signature}");
+            assert_eq!(hex::encode(selector), pinned, "{signature}");
         }
     }
 

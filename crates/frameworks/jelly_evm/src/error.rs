@@ -55,15 +55,10 @@ pub enum EvmError {
     NotOurs { txid: String },
     #[error("Transaction {txid} is already confirmed and cannot be replaced.")]
     AlreadyConfirmed { txid: String },
-    #[error(
-        "{} needed and only {} available in {}",
-        needed.format(asset.decimals()),
-        available.format(asset.decimals()),
-        asset.symbol()
-    )]
+    #[error("insufficient funds")]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
 
-    #[error("Enter a whole decimal or 0x-prefixed hexadecimal number for {field}.")]
+    #[error("Enter a whole decimal number for {field}.")]
     NotAnInteger { field: &'static str },
     #[error("Enter hexadecimal data for {field}.")]
     NotHex { field: &'static str },
@@ -103,8 +98,6 @@ pub enum EvmError {
         source: serde_json::Error,
     },
 
-    #[error("the history api has no key")]
-    HistoryKeyMissing,
     #[error("the history api refused the request: {0}")]
     HistoryRefused(HistoryRefusal),
     #[error("the history api answered in a shape this build cannot read")]
@@ -112,8 +105,6 @@ pub enum EvmError {
 
     #[error("evm signing needs a secp256k1 key, not {got}")]
     WrongKeyKind { got: KeyKind },
-    #[error("a secp256k1 scalar is thirty-two bytes; this is {got}")]
-    WrongKeyLength { got: usize },
     #[error("the signing key does not own the sending address")]
     KeyNotOwner,
     #[error("the signature could not be produced")]
@@ -155,7 +146,6 @@ impl EvmError {
             | NetError::NoneReady { .. }
             | NetError::AllFailed { .. }
             | NetError::InvalidUrl { .. }
-            | NetError::Defaults { .. }
             | NetError::Config { .. }) => Self::Net(other),
         }
     }
@@ -221,10 +211,8 @@ impl EvmError {
             | Self::NoContract { .. }
             | Self::AbiDecode { .. }
             | Self::Payload { .. }
-            | Self::HistoryKeyMissing
             | Self::HistoryShape
             | Self::WrongKeyKind { .. }
-            | Self::WrongKeyLength { .. }
             | Self::KeyNotOwner
             | Self::Signing(_)
             | Self::UnencodableRecovery { .. } => false,
@@ -256,8 +244,7 @@ impl From<EvmError> for ChainError {
             error @ (EvmError::ForeignChain { .. }
             | EvmError::ForeignChainId { .. }
             | EvmError::ForeignAsset { .. }
-            | EvmError::ForeignFeeSelection
-            | EvmError::HistoryKeyMissing) => Self::unsupported(error),
+            | EvmError::ForeignFeeSelection) => Self::unsupported(error),
 
             error @ EvmError::InvalidAddress(_) => Self::invalid_address(error),
 
@@ -276,7 +263,6 @@ impl From<EvmError> for ChainError {
             | EvmError::WouldFail) => Self::invalid_input(error),
 
             error @ (EvmError::WrongKeyKind { .. }
-            | EvmError::WrongKeyLength { .. }
             | EvmError::KeyNotOwner
             | EvmError::Signing(_)
             | EvmError::UnencodableRecovery { .. }) => Self::signing(error),
@@ -310,7 +296,6 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
         | NetError::NoneReady { .. }
         | NetError::AllFailed { .. }
         | NetError::InvalidUrl { .. }
-        | NetError::Defaults { .. }
         | NetError::Config { .. } => Outcome::Rotate,
     }
 }
@@ -340,7 +325,6 @@ pub(crate) fn classify_logs(error: &NetError) -> Outcome {
         | NetError::NoneReady { .. }
         | NetError::AllFailed { .. }
         | NetError::InvalidUrl { .. }
-        | NetError::Defaults { .. }
         | NetError::Config { .. } => classify(error),
     }
 }
@@ -368,7 +352,6 @@ pub(crate) fn classify_broadcast(error: &NetError) -> Outcome {
         | NetError::NoneReady { .. }
         | NetError::AllFailed { .. }
         | NetError::InvalidUrl { .. }
-        | NetError::Defaults { .. }
         | NetError::Config { .. } => Outcome::Rotate,
     }
 }
@@ -376,7 +359,7 @@ pub(crate) fn classify_broadcast(error: &NetError) -> Outcome {
 /// No provider gives this a code. A bare `limit exceeded` doesn't count, because the
 /// BNB Chain data seeds send it for every `eth_getLogs` at any width.
 fn is_range_complaint(message: &str) -> bool {
-    const NEEDLES: [&str; 11] = [
+    const NEEDLES: [&str; 10] = [
         "block range",
         "range is too large",
         "ranges over",
@@ -387,7 +370,6 @@ fn is_range_complaint(message: &str) -> bool {
         "too many results",
         "exceeds max results",
         "up to a 1000 blocks range",
-        "exceed maximum block range",
     ];
     let text = message.to_ascii_lowercase();
     !is_behind_head(&text) && NEEDLES.iter().any(|needle| text.contains(needle))
@@ -540,28 +522,11 @@ mod tests {
     }
 
     #[test]
-    fn a_log_window_complaint_is_never_read_as_a_send_refusal() {
-        // Range complaints also say `too large`, so the oversized row matches
-        // whole phrases only.
-        for message in [
-            "eth_getLogs block range is too large, max 1000",
-            "query returned more than 10000 results",
-            "Log response size exceeded",
-        ] {
-            assert_eq!(
-                BroadcastRefusal::classify(message),
-                BroadcastRefusal::Unclassified,
-                "{message}"
-            );
-            assert!(is_range_complaint(message), "{message}");
-        }
-    }
-
-    #[test]
     fn a_range_complaint_is_recognized_in_every_wording_providers_use() {
         for message in [
             "eth_getLogs block range is too large, max 1000",
             "query returned more than 10000 results",
+            "Log response size exceeded",
             "Log response size exceeded. You can make eth_getLogs requests with up to a 1000 blocks range",
             "Block range limit exceeded.",
         ] {

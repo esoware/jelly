@@ -32,6 +32,7 @@ impl WalletColor {
     }
 }
 
+#[cfg(feature = "test-util")]
 impl Default for WalletColor {
     fn default() -> Self {
         Self(String::from("#71717a"))

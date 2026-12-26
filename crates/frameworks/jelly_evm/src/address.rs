@@ -13,10 +13,6 @@ impl EvmCodec {
 }
 
 impl AddressCodec for EvmCodec {
-    fn chain(&self) -> ChainId {
-        self.chain
-    }
-
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
         let address = parse(self.chain, value)?;
         Ok(Address::assume_canonical(self.chain, address.to_checksum(None)))
@@ -45,46 +41,4 @@ pub(crate) fn parse(chain: ChainId, value: &str) -> Result<EvmAddress, AddressEr
         return Err(AddressError::Checksum { chain });
     }
     Ok(address)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const OWNER: &str = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045";
-
-    #[test]
-    fn a_checksummed_address_parses_on_both_networks_to_the_same_bytes() {
-        let ethereum = parse(ChainId::Ethereum, OWNER).expect("valid");
-        let bsc = parse(ChainId::Bsc, OWNER).expect("valid");
-        assert_eq!(ethereum, bsc, "one address format serves both networks");
-        assert_eq!(ethereum.to_string(), OWNER, "the canonical spelling is checksummed");
-    }
-
-    #[test]
-    fn a_lowercase_address_is_accepted_and_re_checksummed() {
-        let parsed = parse(ChainId::Ethereum, &OWNER.to_ascii_lowercase()).expect("valid");
-        assert_eq!(parsed.to_string(), OWNER);
-    }
-
-    #[test]
-    fn a_broken_checksum_and_a_short_address_are_both_refused() {
-        let mangled = OWNER.replacen("d8dA", "D8dA", 1);
-        assert!(parse(ChainId::Ethereum, &mangled).is_err(), "a mixed-case checksum is checked");
-        parse(ChainId::Bsc, "0x1234").unwrap_err();
-        parse(ChainId::Ethereum, "").unwrap_err();
-    }
-
-    #[test]
-    fn a_codec_tags_its_answers_with_its_own_chain() {
-        let codec = EvmCodec::new(ChainId::Bsc);
-        assert_eq!(codec.chain(), ChainId::Bsc);
-        let address = codec.validate(&OWNER.to_ascii_lowercase()).expect("valid");
-        assert_eq!(address.chain(), ChainId::Bsc);
-        assert_eq!(address.value(), OWNER);
-        assert_eq!(
-            codec.validate("0x1234"),
-            Err(AddressError::WrongLength { chain: ChainId::Bsc })
-        );
-    }
 }

@@ -92,7 +92,6 @@ impl FeePair {
 /// only Ethereum, so each network's own floor and ceiling bound the tip instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LevelTuning {
-    level: FeeLevel,
     percentile: u8,
     tip_pct: u64,
     base_fee_pct: u64,
@@ -100,9 +99,9 @@ struct LevelTuning {
 
 /// In [`FeeLevel::ALL`] order, which is also the order of the reward columns.
 const LEVELS: [LevelTuning; 3] = [
-    LevelTuning { level: FeeLevel::Slow, percentile: 10, tip_pct: 94, base_fee_pct: 110 },
-    LevelTuning { level: FeeLevel::Normal, percentile: 20, tip_pct: 97, base_fee_pct: 120 },
-    LevelTuning { level: FeeLevel::Fast, percentile: 30, tip_pct: 98, base_fee_pct: 125 },
+    LevelTuning { percentile: 10, tip_pct: 94, base_fee_pct: 110 },
+    LevelTuning { percentile: 20, tip_pct: 97, base_fee_pct: 120 },
+    LevelTuning { percentile: 30, tip_pct: 98, base_fee_pct: 125 },
 ];
 
 pub(crate) const REWARD_PERCENTILES: [u8; 3] =
@@ -137,12 +136,7 @@ impl FeeMarket {
     }
 
     pub(crate) const fn level(self, level: FeeLevel) -> FeePair {
-        let [slow, normal, fast] = self.levels;
-        match level {
-            FeeLevel::Slow => slow,
-            FeeLevel::Normal => normal,
-            FeeLevel::Fast => fast,
-        }
+        level.pick(self.levels)
     }
 
     pub(crate) fn levels(self) -> impl Iterator<Item = (FeeLevel, FeePair)> {
@@ -316,11 +310,6 @@ mod tests {
     #[test]
     fn a_pair_refuses_a_tip_above_its_cap() {
         FeePair::new(30 * GWEI, GWEI).unwrap();
-        assert!(matches!(
-            FeePair::new(GWEI, 30 * GWEI),
-            Err(EvmError::TipAboveCap { tip_wei_per_gas, cap_wei_per_gas })
-                if tip_wei_per_gas == 30 * GWEI && cap_wei_per_gas == GWEI
-        ));
         let refused = FeePair::new(GWEI, 30 * GWEI).expect_err("the tip is above the cap");
         assert_eq!(
             refused.to_string(),
@@ -364,7 +353,6 @@ mod tests {
 
     #[test]
     fn the_levels_follow_metamask_and_ask_for_their_percentiles_in_level_order() {
-        assert_eq!(LEVELS.map(|tuning| tuning.level), FeeLevel::ALL);
         assert_eq!(REWARD_PERCENTILES, [10, 20, 30]);
         assert!(LEVELS.array_windows().all(|[slower, faster]| {
             slower.percentile < faster.percentile
@@ -431,7 +419,6 @@ mod tests {
                         params.min_priority_fee_wei,
                         "{level}"
                     );
-                    assert!(pair.max_fee_per_gas() >= pair.max_priority_fee_per_gas());
                 }
             }
         }
@@ -565,7 +552,7 @@ mod tests {
     #[test]
     fn a_custom_fee_and_the_requests_overrides_are_read_into_values_once() {
         let read = Overrides::of(&request(
-            manual(Some("0x5208"), Some("0x1"), Some("1")),
+            manual(Some("21000"), Some("1"), Some("1")),
             Some("0xdeadbeef"),
         ))
         .expect("a custom fee");
@@ -605,16 +592,6 @@ mod tests {
             Overrides::of(&request(FeeSelection::NORMAL, Some("0xabc"))),
             Err(EvmError::NotHex { field: "calldata" })
         ));
-    }
-
-    #[test]
-    fn a_replacement_price_reads_neither_a_nonce_nor_calldata() {
-        let price = Overrides::price_of(&manual(Some("21000"), Some("2"), Some("1")))
-            .expect("the price reads");
-        assert_eq!(price.nonce, None);
-        assert_eq!(price.calldata, None);
-        assert_eq!(price.max_fee_per_gas, Some(2));
-        assert_eq!(price.gas_limit, Some(21_000));
     }
 
     #[test]

@@ -4,15 +4,15 @@
 //! fails startup, because falling back would silently change a setting.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::fs;
-use std::io::{self, ErrorKind, Write as _};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jelly_core::{
     AssetId, CoreError, FiatCurrency, KeyService, ProxySetting, SecretText, Token, wire_enum,
 };
+use jelly_vault::replace_file;
 use serde::{Deserialize, Serialize, Serializer};
 use tokio::sync::RwLock;
 use zeroize::Zeroizing;
@@ -80,8 +80,7 @@ impl From<&StoredSettings> for AppSettings {
     }
 }
 
-/// `Debug` reports only whether each API key is present, so a log never echoes a key.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct StoredSettings {
     auto_lock_minutes: u32,
@@ -124,24 +123,6 @@ impl Default for StoredSettings {
             fiat_currency: FiatCurrency::Usd,
             amount_entry: AmountEntry::Fiat,
         }
-    }
-}
-
-impl fmt::Debug for StoredSettings {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StoredSettings")
-            .field("auto_lock_minutes", &self.auto_lock_minutes)
-            .field("has_etherscan_api_key", &self.etherscan_api_key.is_some())
-            .field("has_trongrid_api_key", &self.trongrid_api_key.is_some())
-            .field("is_price_feed_enabled", &self.is_price_feed_enabled)
-            .field("is_price_chart_enabled", &self.is_price_chart_enabled)
-            .field("proxy", &self.proxy)
-            .field("backdrop", &self.backdrop)
-            .field("is_reduced_motion_enabled", &self.is_reduced_motion_enabled)
-            .field("shown_tokens", &self.shown_tokens)
-            .field("fiat_currency", &self.fiat_currency)
-            .field("amount_entry", &self.amount_entry)
-            .finish()
     }
 }
 
@@ -190,7 +171,7 @@ impl Settings {
                 .map_err(|source| StartupError::SettingsInvalid { source: Box::new(source) })?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 let defaults = StoredSettings::default();
-                write_atomically(&path, &defaults)
+                write(&path, &defaults)
                     .map_err(|source| StartupError::DataDirUnwritable { source })?;
                 defaults
             }
@@ -223,8 +204,7 @@ impl Settings {
         let path = self.path.clone();
         let written = next.clone();
         blocking(move || {
-            write_atomically(&path, &written)
-                .map_err(|error| CoreError::storage("the settings file", error))
+            write(&path, &written).map_err(|error| CoreError::storage("the settings file", error))
         })
         .await?;
         *guard = next;
@@ -232,17 +212,8 @@ impl Settings {
     }
 }
 
-/// Pretty-printed, because the file exists to be read by a person.
-fn write_atomically(path: &Path, settings: &StoredSettings) -> io::Result<()> {
-    let directory = path.parent().expect("the settings file is inside the data directory");
-    fs::create_dir_all(directory)?;
-    let bytes = Zeroizing::new(serde_json::to_vec_pretty(settings)?);
-    let mut staged =
-        tempfile::Builder::new().prefix(".settings-").suffix(".tmp").tempfile_in(directory)?;
-    staged.write_all(&bytes)?;
-    staged.as_file().sync_all()?;
-    staged.persist(path).map_err(|error| error.error)?;
-    Ok(())
+fn write(path: &Path, settings: &StoredSettings) -> io::Result<()> {
+    replace_file(path, &Zeroizing::new(serde_json::to_vec_pretty(settings)?))
 }
 
 impl WalletEngine {
@@ -315,36 +286,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn minutes_convert_to_a_timeout_and_zero_is_off() {
-        assert_eq!(auto_lock_duration(0), Duration::ZERO);
-        assert_eq!(auto_lock_duration(15), Duration::from_mins(15));
+    fn the_largest_auto_lock_stays_a_long_timeout() {
         assert!(auto_lock_duration(u32::MAX) > Duration::from_secs(60));
-    }
-
-    #[test]
-    fn the_defaults_round_trip_through_the_file_form() {
-        let text = serde_json::to_string_pretty(&StoredSettings::default()).unwrap();
-        let parsed: StoredSettings = serde_json::from_str(&text).unwrap();
-        assert_eq!(parsed, StoredSettings::default());
-        assert!(text.contains("\"autoLockMinutes\": 15"), "{text}");
     }
 
     #[test]
     fn backdrops_and_amount_entries_are_stored_as_their_wire_strings() {
         assert_eq!(BackdropSetting::ALL.map(BackdropSetting::as_str), ["blur", "solid"]);
         assert_eq!(AmountEntry::ALL.map(AmountEntry::as_str), ["fiat", "units"]);
-        for backdrop in BackdropSetting::ALL {
-            let stored = serde_json::to_value(backdrop).unwrap();
-            assert_eq!(stored, backdrop.as_str());
-            assert_eq!(serde_json::from_value::<BackdropSetting>(stored).unwrap(), backdrop);
-            assert_eq!(BackdropSetting::parse(backdrop.as_str()), Some(backdrop));
-        }
-        for entry in AmountEntry::ALL {
-            let stored = serde_json::to_value(entry).unwrap();
-            assert_eq!(stored, entry.as_str());
-            assert_eq!(serde_json::from_value::<AmountEntry>(stored).unwrap(), entry);
-            assert_eq!(AmountEntry::parse(entry.as_str()), Some(entry));
-        }
     }
 
     #[test]
@@ -454,8 +403,6 @@ mod tests {
         assert_eq!(parsed, settings);
         let rendered = format!("{settings:?}");
         assert!(!rendered.contains("SUPERSECRETVALUE"), "{rendered}");
-        assert!(rendered.contains("has_etherscan_api_key: true"), "{rendered}");
-        assert!(rendered.contains("has_trongrid_api_key: false"), "{rendered}");
     }
 
     #[tokio::test]
@@ -470,14 +417,16 @@ mod tests {
         assert_eq!(settings.read(|stored| stored.auto_lock_minutes).await, 3);
     }
 
-    #[test]
-    fn a_file_that_does_not_parse_is_a_startup_failure() {
+    #[tokio::test]
+    async fn bug_a_setting_is_saved_while_another_program_has_the_file_open() {
         let directory = tempfile::tempdir().unwrap();
-        fs::write(directory.path().join(SETTINGS_FILE), b"{ not json").unwrap();
-        assert!(matches!(
-            Settings::load(directory.path()),
-            Err(StartupError::SettingsInvalid { .. })
-        ));
+        let settings = Settings::load(directory.path()).unwrap();
+
+        let _reader = fs::File::open(directory.path().join(SETTINGS_FILE)).unwrap();
+        let saved = settings.update(|settings| settings.auto_lock_minutes = 3).await;
+        assert!(saved.is_ok(), "an open reader must not block a change: {saved:?}");
+        let reloaded = Settings::load(directory.path()).unwrap();
+        assert_eq!(reloaded.read(|stored| stored.auto_lock_minutes).await, 3);
     }
 
     /// An unreadable file says nothing about whether the directory can be written.

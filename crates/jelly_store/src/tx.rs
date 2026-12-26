@@ -3,12 +3,11 @@ use rusqlite::params;
 
 use crate::address::AddressOwner;
 use crate::codec::{self, Column};
-use crate::error::{Classify as _, StoreError};
+use crate::error::StoreError;
 use crate::sql::{self, statements};
 use crate::store::Writer;
 
 pub(crate) const TX: &str = "transaction";
-const UNIQUE_COLUMNS: &str = "address_id, asset, txid";
 
 statements! {
     /// `?17` marks a record read from the whole transaction, so one without a fee takes a stored
@@ -76,7 +75,7 @@ statements! {
         "UPDATE txs SET height = NULL, timestamp = NULL, \
            outcome = CASE WHEN outcome = 'failed' AND height IS NOT NULL THEN 'unknown' \
              ELSE outcome END \
-         WHERE chain = ?1 AND txid = ?2";
+         WHERE chain = ?1 AND txid = ?2 AND wallet_id = ?3";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,8 +148,7 @@ impl Writer<'_> {
                 record.has_stand_in_height,
                 is_only_broadcast,
             ],
-        )
-        .constrained(TX, UNIQUE_COLUMNS)?;
+        )?;
         if let Some(placeholder) = &record.replaces {
             sql::run(
                 self.connection,
@@ -186,7 +184,6 @@ impl Writer<'_> {
         Ok(if is_known || is_redundant { TxWrite::Updated } else { TxWrite::Inserted })
     }
 
-    /// Whether there was a row to delete.
     pub fn retract_native_tx(&self, retraction: &TxRetraction) -> Result<bool, StoreError> {
         let TxRetraction { address_id, txid } = retraction;
         let native = AssetId::Native(txid.chain()).key();
@@ -195,9 +192,13 @@ impl Writer<'_> {
         Ok(deleted > 0)
     }
 
-    /// A reorg is chain-wide, so this clears every wallet's rows of `txid`.
-    pub fn clear_tx_inclusion(&self, txid: &TxId) -> Result<(), StoreError> {
-        sql::run(self.connection, CLEAR_INCLUSION, params![txid.chain().as_str(), txid.value()])?;
+    /// Another wallet's own cursors find the blocks a reorg took from it.
+    pub fn clear_tx_inclusion(&self, wallet_id: i64, txid: &TxId) -> Result<(), StoreError> {
+        sql::run(
+            self.connection,
+            CLEAR_INCLUSION,
+            params![txid.chain().as_str(), txid.value(), wallet_id],
+        )?;
         Ok(())
     }
 }

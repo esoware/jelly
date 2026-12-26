@@ -79,9 +79,11 @@ async fn a_send_max_from_an_undeployed_wallet_deploys_it_and_sends_the_whole_bal
     let quote = adapter.quote_fee(&request).await.unwrap();
     assert_eq!(quote.max_amount.unwrap().base_units(), 5_000_000_000 - quote.fee.base_units());
     let tx = adapter.build_tx(&request).await.unwrap();
-    assert!(
-        tx.preview.warnings.iter().any(|warning| warning.kind == TxWarningKind::AccountActivation)
-    );
+    let warnings = &tx.preview.warnings;
+    let deploys =
+        warnings.iter().find(|warning| warning.message.contains("deploys your wallet")).unwrap();
+    // `AccountActivation` is headed "New recipient account".
+    assert_eq!(deploys.kind, TxWarningKind::Other);
     let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     let message = Message::from_boc(signed.raw.as_bytes()).unwrap();
     assert!(message.init.is_some());
@@ -132,6 +134,20 @@ async fn a_comment_from_the_request_or_the_field_is_signed_and_shown_but_not_bot
             &error,
             "The payment request already includes a comment. Clear this field to use it.",
         );
+    }
+}
+
+#[tokio::test]
+async fn a_request_with_an_empty_text_has_no_comment_of_its_own() {
+    let adapter = Node::new().adapter().await;
+    let mut request = request();
+    request.to = format!("ton://transfer/{RECIPIENT}?text=");
+    for comment in [None, Some("order 123")] {
+        request.comment = comment.map(str::to_owned);
+        let tx = adapter.build_tx(&request).await.unwrap();
+        let shown = tx.preview.details.iter().find(|detail| detail.label == "Comment");
+        assert_eq!(shown.map(|detail| detail.value.as_str()), comment);
+        adapter.pending_tracker().unwrap().discard(&tx).await.unwrap();
     }
 }
 
@@ -485,7 +501,7 @@ async fn bug_a_send_to_the_zero_address_never_signs_a_message_without_a_recipien
     let mut request = request();
     // The account TON users burn to, which MyTonWallet names `BURN_ADDRESS`.
     request.to = String::from("UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJKZ");
-    let Ok(tx) = adapter.build_tx(&request).await else { return };
+    let tx = adapter.build_tx(&request).await.unwrap();
     let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
     let (outgoing, _) = v5_message(signed.raw.as_bytes());
     let CommonMsgInfo::Int(info) = outgoing.info else { panic!("expected an internal message") };
@@ -505,6 +521,8 @@ async fn bug_a_jetton_transfer_to_the_masterchain_is_refused_before_it_costs_gas
     let mut request = jetton_request(TokenId::UsdtJetton, 10);
     request.to = TonAddress::new(-1, [5; 32].into()).to_base64_url_flags(true, false);
     // USDT's `check_same_workchain` and TEP-74's `force_chain` throw, and the transfer bounces.
-    let tx = adapter.build_tx(&request).await;
-    assert!(tx.is_err(), "a payment that can only bounce was built: {tx:?}");
+    assert_refused(
+        &adapter.build_tx(&request).await.unwrap_err(),
+        "A masterchain address cannot receive tokens. Choose another recipient.",
+    );
 }

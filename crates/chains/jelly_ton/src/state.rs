@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
-    AssetId, Clock, CursorBytes, CursorScope, CursorStore, CustomToken, HeldReservation,
-    ReservationSlot, ScanAdvance, ScanStream, SignedTx, Token,
+    AssetId, Clock, CursorBytes, CursorScope, CursorStore, CustomToken, HeldReservation, HeldSend,
+    RawTx, ReservationSlot, ScanStream, SendStage, SignedTx, Token, TxId,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -14,9 +15,9 @@ use crate::cursor::Cursor;
 use crate::error::TonError;
 use crate::jetton::LISTED;
 use crate::payload::Payment;
-use crate::pending::{Pending, SignedBoc, Stage};
 use crate::sign;
 
+const TARGET: &str = "jelly::ton::state";
 const SENDS_VERSION: u8 = 1;
 
 /// Stored in the `ton.sends` reservation, so the field names are a disk format.
@@ -43,9 +44,9 @@ impl Sends {
         CursorBytes::new(bytes)
     }
 
-    fn decode(bytes: &[u8]) -> Result<Option<Pending>, TonError> {
-        let wire: Self = serde_json::from_slice(bytes)
-            .map_err(|_| TonError::Internal("a stored TON send is not readable"))?;
+    fn decode(bytes: &[u8]) -> Result<Option<HeldSend<Payment>>, TonError> {
+        const UNREADABLE: TonError = TonError::Internal("a stored TON send is not readable");
+        let wire: Self = serde_json::from_slice(bytes).map_err(|_| UNREADABLE)?;
         if wire.version != SENDS_VERSION {
             return Err(TonError::Internal("stored ton sends have an unsupported format"));
         }
@@ -53,9 +54,10 @@ impl Sends {
             return Ok(None);
         };
         payment.validate()?;
-        let signed = SignedBoc { hash, boc };
-        sign::verify(&payment, &signed)?;
-        Ok(Some(Pending { payment, stage: Stage::Sent(signed) }))
+        let raw = RawTx::from_bytes(STANDARD.decode(boc).map_err(|_| UNREADABLE)?);
+        let signed = SignedTx { raw, txid: TxId::new(CHAIN, hash) };
+        sign::verify_stored(&payment, &signed)?;
+        Ok(Some(HeldSend { payment, stage: SendStage::Sent(signed) }))
     }
 }
 
@@ -64,7 +66,7 @@ pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     custom: Vec<CustomToken>,
     is_blocked: AtomicBool,
-    pending: RwLock<BTreeMap<i64, Pending>>,
+    pending: RwLock<BTreeMap<i64, HeldSend<Payment>>>,
     passes: AtomicUsize,
     /// Whether the last pass to reach each address read all of it.
     read: Mutex<BTreeMap<i64, bool>>,
@@ -125,10 +127,6 @@ impl States {
         }
     }
 
-    fn block_spending(&self) {
-        self.is_blocked.store(true, Ordering::Release);
-    }
-
     pub(crate) fn ensure_readable(&self) -> Result<(), TonError> {
         if self.is_blocked.load(Ordering::Acquire) {
             return Err(TonError::Internal("stored ton state is unreadable"));
@@ -138,16 +136,11 @@ impl States {
 
     pub(crate) async fn load(&self, address_ids: &[i64], admitted: &[i64]) -> Result<(), TonError> {
         self.ensure_readable()?;
-        let scans = if admitted.is_empty() {
-            Vec::new()
-        } else {
-            self.cursors.load_scans(&scopes(admitted), &[ScanStream::TonTransactions]).await?
-        };
-        let rows = self
-            .cursors
-            .load_reservations(&scopes(address_ids), &[ReservationSlot::TonSends])
-            .await?;
-        let restored = restore(&scans, &rows).inspect_err(|_| self.block_spending())?;
+        let scopes: Vec<CursorScope> =
+            address_ids.iter().copied().map(CursorScope::Address).collect();
+        let rows = self.cursors.load_reservations(&scopes, &[ReservationSlot::TonSends]).await?;
+        let restored =
+            restore(&rows).inspect_err(|_| self.is_blocked.store(true, Ordering::Release))?;
         let mut pending = self.pending.write();
         for (address_id, stored) in restored {
             if admitted.contains(&address_id) {
@@ -162,10 +155,14 @@ impl States {
             .cursors
             .load_scan(CursorScope::Address(address_id), ScanStream::TonTransactions)
             .await?;
-        let cursor = stored
-            .map(|stored| stored.with_bytes(Cursor::decode).inspect_err(|_| self.block_spending()))
-            .transpose()?;
-        let mut cursor = cursor.unwrap_or_default();
+        let mut cursor = match stored.map(|stored| stored.with_bytes(Cursor::decode)) {
+            Some(Ok(cursor)) => cursor,
+            Some(Err(error)) => {
+                tracing::warn!(target: TARGET, address_id, %error, "this address is walked again");
+                Cursor::default()
+            }
+            None => Cursor::default(),
+        };
         cursor.keep(&self.custom);
         Ok(cursor)
     }
@@ -176,7 +173,7 @@ impl States {
         Ok(())
     }
 
-    pub(crate) fn held(&self, address_id: i64) -> Option<Pending> {
+    pub(crate) fn held(&self, address_id: i64) -> Option<HeldSend<Payment>> {
         self.pending.read().get(&address_id).cloned()
     }
 
@@ -197,12 +194,14 @@ impl States {
         self.pending
             .read()
             .get(&address_id)
-            .filter(|pending| matches!(&pending.stage, Stage::Sent(sent) if sent.hash == txid))
+            .filter(|pending| {
+                matches!(&pending.stage, SendStage::Sent(sent) if sent.txid.value() == txid)
+            })
             .map(|pending| pending.payment.clone())
     }
 
     pub(crate) fn hold(&self, address_id: i64, payment: Payment) {
-        self.pending.write().insert(address_id, Pending { payment, stage: Stage::Built });
+        self.pending.write().insert(address_id, HeldSend { payment, stage: SendStage::Built });
     }
 
     pub(crate) fn attach_signed(
@@ -218,33 +217,28 @@ impl States {
         if entry.is_sent() {
             return Err(TonError::Busy);
         }
-        entry.stage = Stage::Signed(SignedBoc::from(signed));
+        entry.stage = SendStage::Signed(signed.clone());
         Ok(())
     }
 
-    /// Persists before returning the BOC, so a failed write keeps the payment from leaving.
-    pub(crate) async fn mark_sent(
-        &self,
-        tx: &SignedTx,
-        clock: &dyn Clock,
-    ) -> Result<String, TonError> {
+    /// Persists before returning, so a failed write keeps the payment from leaving.
+    pub(crate) async fn mark_sent(&self, tx: &SignedTx, clock: &dyn Clock) -> Result<(), TonError> {
         const INVALID: TonError = TonError::Invalid("The signed TON payment is not valid.");
         self.ensure_readable()?;
         if tx.chain() != CHAIN {
             return Err(INVALID);
         }
-        let presented = SignedBoc::from(tx);
         let (address_id, payment, signed) = self
             .pending
             .read()
             .iter()
             .find_map(|(address_id, entry)| {
-                let signed = entry.signed().filter(|signed| signed.hash == presented.hash)?;
+                let signed = entry.signed().filter(|signed| signed.txid == tx.txid)?;
                 Some((*address_id, entry.payment.clone(), signed.clone()))
             })
             .ok_or(TonError::Invalid("Build the TON payment again before sending."))?;
         let reserved = async {
-            if signed.boc != presented.boc {
+            if signed.raw != tx.raw {
                 return Err(INVALID);
             }
             payment.ensure_unexpired(clock)?;
@@ -260,34 +254,33 @@ impl States {
             }
             return Err(error);
         }
-        self.pending.write().insert(address_id, Pending { payment, stage: Stage::Sent(signed) });
-        Ok(presented.boc)
+        let sent = HeldSend { payment, stage: SendStage::Sent(signed) };
+        self.pending.write().insert(address_id, sent);
+        Ok(())
     }
 
     pub(crate) fn has_left(&self, tx: &SignedTx) -> bool {
         let hash = tx.txid.value();
         self.landed.lock().contains(hash)
-            || self
-                .pending
-                .read()
-                .values()
-                .any(|entry| matches!(&entry.stage, Stage::Sent(sent) if sent.hash == hash))
+            || self.pending.read().values().any(
+                |entry| matches!(&entry.stage, SendStage::Sent(sent) if sent.txid.value() == hash),
+            )
     }
 
     pub(crate) fn release_unsent(&self, payment: &Payment) {
         self.pending.write().retain(|_, entry| entry.is_sent() || entry.payment != *payment);
     }
 
-    pub(crate) async fn persist_sent(
+    async fn persist_sent(
         &self,
         address_id: i64,
         payment: &Payment,
-        signed: &SignedBoc,
+        signed: &SignedTx,
     ) -> Result<(), TonError> {
         let sent = StoredSend {
             payment: payment.clone(),
-            hash: signed.hash.clone(),
-            boc: signed.boc.clone(),
+            hash: signed.txid.value().to_owned(),
+            boc: STANDARD.encode(signed.raw.as_bytes()),
         };
         self.persist(address_id, Some(sent)).await
     }
@@ -311,17 +304,7 @@ impl States {
     }
 }
 
-fn scopes(address_ids: &[i64]) -> Vec<CursorScope> {
-    address_ids.iter().copied().map(CursorScope::Address).collect()
-}
-
-fn restore(
-    scans: &[ScanAdvance],
-    rows: &[HeldReservation],
-) -> Result<BTreeMap<i64, Pending>, TonError> {
-    for row in scans {
-        row.cursor.with_bytes(Cursor::decode)?;
-    }
+fn restore(rows: &[HeldReservation]) -> Result<BTreeMap<i64, HeldSend<Payment>>, TonError> {
     let mut restored = BTreeMap::new();
     for row in rows {
         let address_id = row

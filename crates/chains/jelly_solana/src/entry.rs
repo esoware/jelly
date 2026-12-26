@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::address::CODEC;
 use crate::config::CHAIN;
-use crate::keypair::{self, KeyFormat};
+use crate::keypair;
 
 pub const SPEC: ChainSpec = ChainSpec {
     chain: CHAIN,
@@ -33,7 +33,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_tx_url: Some("https://solscan.io/tx/{txid}"),
     explorer_address_url: Some("https://solscan.io/account/{address}"),
     transports: &[Transport::HttpJsonrpc, Transport::WsJsonrpc],
-    primary_transport: Transport::HttpJsonrpc,
     can_bump_fee: false,
     can_cancel: false,
     can_track_sends: true,
@@ -92,10 +91,7 @@ impl ChainEntry for SolanaEntry {
         Ok(mint)
     }
 
-    fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
-        if script.is_some() {
-            return Err(KeyError::ScriptNotApplicable { chain: CHAIN });
-        }
+    fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
         if key.kind() != KeyKind::Ed25519Seed {
             return Err(KeyError::WrongKeyKind { chain: CHAIN });
         }
@@ -103,7 +99,7 @@ impl ChainEntry for SolanaEntry {
     }
 
     fn recognize_key(&self, input: &str) -> Option<&'static str> {
-        keypair::recognize(input).map(KeyFormat::name)
+        keypair::recognize(input)
     }
 
     fn import_key(

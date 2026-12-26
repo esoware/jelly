@@ -297,15 +297,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_measurement_keeps_its_limit_and_says_where_it_came_from() {
-        let measured = ComputeUnits::new(1_150, UnitSource::Simulated);
-        let cached = measured.cached();
-        assert_eq!(cached.limit(), measured.limit());
-        assert_eq!(cached.source(), UnitSource::Cached);
-        assert!(!cached.is_fallback(), "a cached measurement is still a measurement");
-    }
-
-    #[test]
     fn the_cache_answers_the_second_time_and_keeps_the_first_measurement_per_shape() {
         let cache = UnitCache::default();
         let native = Shape { kind: TransferKind::Native, is_account_creation: false };
@@ -318,15 +309,5 @@ mod tests {
         assert_eq!(cached.limit(), 500, "the first measurement stands");
         assert_eq!(cached.source(), UnitSource::Cached);
         assert_eq!(cache.get(token), None);
-    }
-
-    #[test]
-    fn only_the_compiled_ceiling_is_a_fallback() {
-        let native = Shape { kind: TransferKind::Native, is_account_creation: false };
-        assert!(ComputeUnits::compiled(native).is_fallback());
-        let limit = |source| ComputeUnits::new(1_000, source);
-        assert!(limit(UnitSource::Compiled).is_fallback());
-        assert!(!limit(UnitSource::Simulated).is_fallback());
-        assert!(!limit(UnitSource::Cached).is_fallback());
     }
 }

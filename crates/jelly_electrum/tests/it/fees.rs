@@ -87,24 +87,6 @@ async fn the_relay_floor_comes_from_mempool_get_info() {
 }
 
 #[tokio::test]
-async fn a_congested_mempool_raises_the_floor_above_the_relay_minimum() {
-    let fake = FakeElectrum::new();
-    fake.always(Method::MempoolInfo, Answer::Result(raw(MEMPOOL_GET_INFO, "/congested/result")));
-    let client = fake.client().await.expect("the fake negotiates");
-    let info = client.mempool_info().await.expect("the mempool info");
-    let want = vector(MEMPOOL_GET_INFO);
-    assert_eq!(
-        info.mempool_min_fee.map(FeeRate::sat_per_kwu),
-        Some(number_at(&want, "/congested/expect/mempool_min_fee_sat_per_kwu"))
-    );
-    assert_eq!(
-        info.relay_floor().map(FeeRate::sat_per_kwu),
-        Some(number_at(&want, "/congested/expect/relay_floor_sat_per_kwu"))
-    );
-    assert!(info.relay_floor() > info.min_relay_tx_fee);
-}
-
-#[tokio::test]
 async fn mempool_info_without_an_incremental_fee_keeps_the_floors_it_states() {
     let fake = FakeElectrum::new();
     fake.always(

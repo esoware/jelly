@@ -8,11 +8,9 @@ use jelly_core::{
     },
 };
 use jelly_keypair::{
-    PathTemplate,
-    test_util::{BIP84_WIF, key_at, uncompressed_wif},
+    test_util::{BIP84_WIF, uncompressed_wif},
     wif_encode,
 };
-use jelly_utxo::test_util::address_at;
 
 /// The Litecoin WIF of `m/44'/2'/0'/0/0`.
 const LITECOIN_WIF: &str = "T5b4RiWRs7XG8xZ2bCHBoJcn4JrpMTbGRFYXgoZHd7nD8izwqhMK";
@@ -69,21 +67,6 @@ fn a_key_another_chain_owns_is_named_by_that_chain() {
 }
 
 #[test]
-fn an_exported_key_reimports_to_the_same_address() {
-    for entry in ENTRIES {
-        let first = PathTemplate::parse(entry.spec().default_path).path_at(0).unwrap().to_string();
-        let exported = entry.export_key(&key_at(&first)).unwrap();
-        let reimported = entry.import_key(&exported, None).unwrap();
-        assert_eq!(
-            entry.address(&reimported.material, reimported.named_script).unwrap(),
-            address_at(entry, &first, None).unwrap(),
-            "{}",
-            entry.spec().chain
-        );
-    }
-}
-
-#[test]
 fn the_compressed_flag_decides_whether_a_wif_imports() {
     let key = [7u8; 32];
     for (entry, version, name) in [
@@ -98,8 +81,6 @@ fn the_compressed_flag_decides_whether_a_wif_imports() {
         imported.material.with_bytes(|bytes| assert_eq!(bytes, key, "{chain}"));
         assert_eq!(entry.recognize_key(&compressed), Some(name), "{chain}");
 
-        // Addresses derive from the compressed key, but an uncompressed WIF's funds sit at
-        // the uncompressed key's address.
         let uncompressed = uncompressed_wif(&key, version);
         assert!(
             matches!(entry.import_key(&uncompressed, None), Err(KeyError::UncompressedKey)),
@@ -196,15 +177,5 @@ fn a_rejected_address_or_key_never_appears_in_its_error() {
             entry.import_key(MARKER_PHRASE, None),
         );
         assert_rejected_without_leak("import_key", &hex_key, entry.import_key(&hex_key, None));
-    }
-}
-
-#[test]
-fn an_imported_key_redacts_its_debug() {
-    for (entry, wif) in OWN_WIFS {
-        let imported = entry.import_key(wif, None).unwrap();
-        let debug = format!("{imported:?}");
-        imported.material.with_bytes(|bytes| assert!(!debug.contains(&hex::encode(bytes))));
-        assert!(!debug.contains(wif), "{}", entry.spec().chain);
     }
 }

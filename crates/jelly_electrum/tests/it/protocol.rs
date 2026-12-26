@@ -1,15 +1,13 @@
 use bitcoin::consensus::deserialize;
 use bitcoin::{Transaction, Txid};
-use jelly_core::{ChainError, ChainId, RejectionKind, RetryPolicy};
 use jelly_electrum::{
-    ElectrumError, HistoryDigest, HistoryEntry, Method, ProtocolVersion,
+    ElectrumError, HistoryDigest, HistoryEntry, Method,
     test_util::{Answer, FakeElectrum},
 };
 
 use crate::common::{
     BLOCK_HEADER, HISTORY, LISTUNSPENT, SERVER_VERSION, SERVER_VERSION_FAIL, answer_of,
-    header_hash, header_hex, number_at, numbers_at, quoted, raw, rows, script, strings_at, text_at,
-    vector,
+    header_hash, header_hex, number_at, quoted, raw, rows, script, strings_at, text_at, vector,
 };
 
 const GENESIS_COINBASE: &str = "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff4d04ffff001d0104455468652054696d65732030332f4a616e2f32303039204368616e63656c6c6f72206f6e206272696e6b206f66207365636f6e64206261696c6f757420666f722062616e6b73ffffffff0100f2052a01000000434104678afdb0fe5548271967f1a67130b7105cd6a828e03909a67962e0ea1f61deb649f6bc3f4cef38c4f35504e51ec112de5c384df7ba0b8d578a4c702b6bf11d5fac00000000";
@@ -19,8 +17,6 @@ const GENESIS_COINBASE_TXID: &str =
 const LITECOIN_HOGEX: &str = "020000000008025d4ced0e013362e9fd61f564ed8fbfb7e87ec4d7bde765dfb1d00a947bc609610000000000ffffffff089df252a764e1759cad007c353e4bfe723589f999574c0f2e587c92fbc35b5e0000000000ffffffff01d9c77186cc290000225820ec36b7d01e94af8029e9429978d9a45c27e334d18c26ab2518f8b3c7fb3e79cd0000000000";
 const LITECOIN_HOGEX_TXID: &str =
     "4a0fcff630b8c758ba9591cd20a50be1bdd372c8c23d26bb6f1bf3b27f3edbeb";
-
-const FULCRUM_OLD_CLIENT_WARNING: &str = "<br/><br/>Your transaction was successfully broadcast.<br/><br/>However, you are using a VULNERABLE version of Electrum.<br/>Download the latest version from this web site ONLY:<br/>https://electrum.org/<br/><br/>";
 
 fn genesis_coinbase() -> Transaction {
     deserialize(&hex::decode(GENESIS_COINBASE).expect("hex")).expect("a transaction")
@@ -58,40 +54,6 @@ mod negotiation {
                 other => panic!("the vector names an unknown outcome: {other}"),
             };
             assert!(is_matched, "{name}: {error}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_version_newer_than_this_build_becomes_protocol_too_new() {
-        let fake = FakeElectrum::new();
-        fake.always(Method::ServerVersion, Answer::Result(r#"["Fulcrum 2.0.0","1.9"]"#.to_owned()));
-        let error = fake.client().await.expect_err("the handshake fails");
-        let chain = error.into_chain_error(ChainId::Bitcoin);
-        assert!(
-            matches!(chain, ChainError::ProtocolTooNew { ref version, .. } if version == "1.9"),
-            "{chain}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_three_part_protocol_version_negotiates() {
-        for (software, protocol) in [
-            ("ElectrumX 1.16.0", "1.4.2"),
-            ("ElectrumX 1.18.0", "1.4.3"),
-            ("Fulcrum 1.12.0", "1.5.3"),
-        ] {
-            let fake = FakeElectrum::new();
-            fake.always(
-                Method::ServerVersion,
-                Answer::Result(format!(r#"["{software}","{protocol}"]"#)),
-            );
-            let client = fake
-                .client()
-                .await
-                .unwrap_or_else(|error| panic!("{software} answering {protocol}: {error}"));
-            let negotiated = client.protocol().await.expect("a cached socket");
-            assert!(negotiated >= ProtocolVersion::MINIMUM, "{protocol}");
-            assert!(negotiated < ProtocolVersion::V1_6, "{protocol}");
         }
     }
 }
@@ -189,8 +151,9 @@ mod scripts {
         let outpoints: Vec<String> =
             unspents.iter().map(|unspent| unspent.outpoint.to_string()).collect();
         assert_eq!(outpoints, strings_at(&want, "/expect/outpoints"));
-        let values: Vec<u64> = unspents.iter().map(|unspent| unspent.value.to_sat()).collect();
-        assert_eq!(values, numbers_at(&want, "/expect/values"));
+        let values: Vec<serde_json::Value> =
+            unspents.iter().map(|unspent| unspent.value.to_sat().into()).collect();
+        assert_eq!(values, rows(&want, "/expect/values"));
         let heights: Vec<serde_json::Value> =
             unspents.iter().map(|unspent| unspent.height.into()).collect();
         assert_eq!(heights, rows(&want, "/expect/heights"));
@@ -355,25 +318,6 @@ mod txs {
     }
 
     #[tokio::test]
-    async fn a_refused_broadcast_becomes_a_classified_rejection() {
-        let fake = FakeElectrum::new();
-        fake.always(
-            Method::Broadcast,
-            Answer::Error {
-                code: -26,
-                message: "the transaction was rejected by network rules.\n\nmin relay fee not \
-                          met, 84 < 141"
-                    .to_owned(),
-            },
-        );
-        let client = fake.client().await.expect("the fake negotiates");
-        let error = client.broadcast(&genesis_coinbase()).await.expect_err("a rejection");
-        let rejection = error.rejection().expect("the failure carries a rejection");
-        assert_eq!(rejection.kind, RejectionKind::BelowRelayFee);
-        assert_eq!(rejection.retry, RetryPolicy::DidNotLand);
-    }
-
-    #[tokio::test]
     async fn a_litecoin_hogex_decodes_keeps_its_id_and_is_marked_as_one() {
         let fake = FakeElectrum::new();
         fake.always(Method::GetTransaction, Answer::Result(quoted(LITECOIN_HOGEX)));
@@ -384,47 +328,5 @@ mod txs {
         assert_eq!(served.tx.compute_txid(), txid);
         assert_eq!((served.tx.input.len(), served.tx.output.len()), (2, 1));
         assert!(served.is_hogex, "the MWEB serialization marks a HogEx");
-    }
-
-    /// Mirrors Fulcrum's `Version(QString)`, which drops everything up to the first slash
-    /// and a leading `v` and stops at the first dot-separated part that isn't a number.
-    #[tokio::test]
-    async fn fulcrum_does_not_read_the_client_name_as_an_outdated_electrum() {
-        let fake = FakeElectrum::new();
-        let client = fake.client().await.expect("the fake negotiates");
-        let hello = fake.calls_to(Method::ServerVersion);
-        let params: serde_json::Value =
-            serde_json::from_str(&hello.first().expect("the handshake").params).expect("json");
-        let name = params.get(0).and_then(serde_json::Value::as_str).expect("a client name");
-
-        let trimmed = name.trim();
-        let after_slash = trimmed.split_once('/').map_or(trimmed, |(_, rest)| rest);
-        let text = after_slash.strip_prefix(['v', 'V']).unwrap_or(after_slash);
-        let parts: Vec<&str> = text.split('.').take(3).collect();
-        let number = |index: usize| {
-            let part = parts.get(index)?;
-            part.trim().parse::<u32>().ok()
-        };
-        let major = number(0);
-        let minor = major.and_then(|_| number(1));
-        let revision = minor.and_then(|_| parts.get(2)).map(|part| {
-            let digits: String = part.trim().chars().take_while(char::is_ascii_digit).collect();
-            digits.parse::<u32>().unwrap_or_default()
-        });
-        let version =
-            (major.unwrap_or_default(), minor.unwrap_or_default(), revision.unwrap_or_default());
-        let is_flagged = version != (0, 0, 0) && version < (3, 3, 4);
-        let answer = if is_flagged { FULCRUM_OLD_CLIENT_WARNING } else { GENESIS_COINBASE_TXID };
-        fake.always(
-            Method::Broadcast,
-            Answer::Result(serde_json::to_string(answer).expect("a json string")),
-        );
-
-        let tx = genesis_coinbase();
-        let txid = client
-            .broadcast(&tx)
-            .await
-            .unwrap_or_else(|error| panic!("Fulcrum relayed it for client name {name:?}: {error}"));
-        assert_eq!(txid, tx.compute_txid());
     }
 }

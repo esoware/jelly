@@ -11,8 +11,8 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, Harness, balances_only, detail, funded, history_page, key_material, pass,
-    quiet_history, request, returned, watched, word,
+    Answer, FakeNode, Harness, TRX, balances_only, detail, funded, history_page, key_material,
+    pass, quiet_history, request, returned, watched, word,
 };
 
 const USDD: &str = "TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz";
@@ -80,7 +80,7 @@ async fn an_endpoint_that_fails_is_not_mistaken_for_a_missing_token() {
 fn incoming_row() -> String {
     format!(
         r#"{{"transaction_id":"ab","token_info":{{"address":"{USDD}"}},"from":"{STRANGER}",
-            "to":"{OWNER}","type":"Transfer","value":"7000","block_number":85000000,
+            "to":"{OWNER}","type":"Transfer","value":"7000",
             "block_timestamp":1786000000000}}"#
     )
 }
@@ -88,6 +88,7 @@ fn incoming_row() -> String {
 async fn owned(tokens: &[CustomToken], cursors: &Arc<MemoryCursorStore>) -> Harness {
     let fake = quiet_history(&balances_only(OWNER));
     fake.always(Route::TokenHistory, history_page(&[&incoming_row()], None));
+    fake.on(Route::TransactionInfoById, Answer::body(r#"{"blockNumber":85000000}"#));
     fake.on_matching(Route::ConstantContract, &view("balanceOf(address)"), returned(&word(7_000)));
     let harness = Harness::carrying(tokens, &fake, TronConfig::default(), Arc::clone(cursors));
     harness.adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the owner is watched");
@@ -144,11 +145,10 @@ fn paid_transfer_row() -> String {
 
 #[tokio::test]
 async fn removing_a_token_puts_the_fee_of_its_transfer_back_on_the_trx_it_moved() {
-    let trx = AssetId::Native(ChainId::Tron);
     let cursors = Arc::new(MemoryCursorStore::new());
     for (tokens, fees) in [
-        (&[usdd()][..], vec![(trx, None), (usdd_asset(), Some(900))]),
-        (&[], vec![(trx, Some(900))]),
+        (&[usdd()][..], vec![(TRX, None), (usdd_asset(), Some(900))]),
+        (&[], vec![(TRX, Some(900))]),
     ] {
         let fake = quiet_history(&balances_only(OWNER));
         fake.always(Route::NativeHistory, history_page(&[&paid_transfer_row()], None));
@@ -158,7 +158,7 @@ async fn removing_a_token_puts_the_fee_of_its_transfer_back_on_the_trx_it_moved(
         pass(&harness, &sink).await;
         let reported = records(&sink.drain());
         let is_trx_whole =
-            reported.iter().filter(|record| record.asset == trx).all(|record| record.is_whole);
+            reported.iter().filter(|record| record.asset == TRX).all(|record| record.is_whole);
         assert!(is_trx_whole, "a stored fee would stay on the TRX row");
         let mut recorded: Vec<(AssetId, Option<u128>)> = reported
             .iter()
@@ -172,7 +172,6 @@ async fn removing_a_token_puts_the_fee_of_its_transfer_back_on_the_trx_it_moved(
 /// The node answers the first page of the native history and then only refuses.
 #[tokio::test]
 async fn a_token_added_and_removed_around_a_failed_walk_leaves_the_fee_on_its_trx_row() {
-    let trx = AssetId::Native(ChainId::Tron);
     let cursors = Arc::new(MemoryCursorStore::new());
     let mut fees = Vec::new();
     for (tokens, has_failed) in [(&[][..], false), (&[usdd()], true), (&[], false)] {
@@ -189,7 +188,7 @@ async fn a_token_added_and_removed_around_a_failed_walk_leaves_the_fee_on_its_tr
         let sink = FakeEventSink::new();
         assert_eq!(pass(&harness, &sink).await.is_history_complete, !has_failed);
         let reported = records(&sink.drain());
-        let row = reported.iter().find(|record| record.asset == trx).expect("the TRX it moved");
+        let row = reported.iter().find(|record| record.asset == TRX).expect("the TRX it moved");
         fees.push(row.fee.map(Amount::base_units));
     }
     assert_eq!(fees, [Some(900), None, Some(900)]);

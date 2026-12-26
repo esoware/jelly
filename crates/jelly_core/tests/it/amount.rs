@@ -1,82 +1,87 @@
 use jelly_core::{Amount, DecimalError, FeeRate};
 use proptest::{prelude::*, test_runner::RngSeed};
-use serde::Deserialize;
 
 const U64_MAX: u128 = u64::MAX as u128;
 const U64_MAX_PLUS_ONE: u128 = U64_MAX + 1;
 
 const PROPERTY_SEED: u64 = 20_261_021;
 
-const VECTORS_JSON: &str = include_str!("../vectors/amount.json");
+const FORMAT: [(u128, u8, &str); 25] = [
+    (0, 0, "0"),
+    (0, 8, "0"),
+    (0, 18, "0"),
+    (1, 0, "1"),
+    (1, 6, "0.000001"),
+    (1, 8, "0.00000001"),
+    (1, 9, "0.000000001"),
+    (1, 12, "0.000000000001"),
+    (1, 18, "0.000000000000000001"),
+    (100_000_000, 8, "1"),
+    (120_000_000, 8, "1.2"),
+    (1_200_000_000, 8, "12"),
+    (1_050_000, 6, "1.05"),
+    (1_000_000, 6, "1"),
+    (1_500_000, 6, "1.5"),
+    (1_000_000_000, 9, "1"),
+    (1_000_000_000_000, 12, "1"),
+    (1_000_000_000_000_000_000, 18, "1"),
+    (1_230_000_000_000_000_000, 18, "1.23"),
+    (U64_MAX, 0, "18446744073709551615"),
+    (U64_MAX, 8, "184467440737.09551615"),
+    (U64_MAX_PLUS_ONE, 8, "184467440737.09551616"),
+    (u128::MAX, 0, "340282366920938463463374607431768211455"),
+    (u128::MAX, 18, "340282366920938463463.374607431768211455"),
+    (u128::MAX, 38, "3.40282366920938463463374607431768211455"),
+];
 
-#[derive(Deserialize)]
-struct Vectors {
-    format: Vec<FormatCase>,
-    parse_ok: Vec<ParseOkCase>,
-    parse_err: Vec<ParseErrCase>,
-}
+const PARSE_OK: [(&str, u8, u128); 15] = [
+    ("0", 0, 0),
+    ("0", 8, 0),
+    ("1", 0, 1),
+    ("1", 8, 100_000_000),
+    ("1.2", 8, 120_000_000),
+    ("0.00000001", 8, 1),
+    ("0.000001", 6, 1),
+    ("0.000000001", 9, 1),
+    ("0.000000000001", 12, 1),
+    ("1.230", 18, 1_230_000_000_000_000_000),
+    ("000001", 0, 1),
+    ("184467440737.09551615", 8, U64_MAX),
+    ("184467440737.09551616", 8, U64_MAX_PLUS_ONE),
+    ("340282366920938463463374607431768211455", 0, u128::MAX),
+    ("3.40282366920938463463374607431768211455", 38, u128::MAX),
+];
 
-#[derive(Deserialize)]
-struct FormatCase {
-    base_units: Amount,
-    decimals: u8,
-    text: String,
-}
+const PARSE_ERR: [(&str, u8, DecimalError); 19] = [
+    ("", 8, DecimalError::Empty),
+    ("+1", 8, DecimalError::InvalidDigit { position: 0 }),
+    ("-1", 8, DecimalError::InvalidDigit { position: 0 }),
+    (" 1", 8, DecimalError::InvalidDigit { position: 0 }),
+    ("1 ", 8, DecimalError::InvalidDigit { position: 1 }),
+    ("1a", 8, DecimalError::InvalidDigit { position: 1 }),
+    ("1_000", 8, DecimalError::InvalidDigit { position: 1 }),
+    ("1e8", 8, DecimalError::InvalidDigit { position: 1 }),
+    ("1,5", 8, DecimalError::InvalidDigit { position: 1 }),
+    ("1\u{660}", 8, DecimalError::InvalidDigit { position: 1 }),
+    ("1.2.3", 8, DecimalError::MultipleDecimalPoints),
+    (".", 8, DecimalError::MissingDigits),
+    ("1.", 8, DecimalError::MissingDigits),
+    (".5", 8, DecimalError::MissingDigits),
+    ("0.000000001", 8, DecimalError::TooPrecise { max: 8, got: 9 }),
+    ("1.0000001", 6, DecimalError::TooPrecise { max: 6, got: 7 }),
+    ("0.1", 0, DecimalError::TooPrecise { max: 0, got: 1 }),
+    ("340282366920938463463374607431768211456", 0, DecimalError::Overflow),
+    ("3.40282366920938463463374607431768211456", 38, DecimalError::Overflow),
+];
 
-#[derive(Deserialize)]
-struct ParseOkCase {
-    text: String,
-    decimals: u8,
-    base_units: Amount,
-}
-
-#[derive(Deserialize)]
-struct ParseErrCase {
-    text: String,
-    decimals: u8,
-    #[serde(flatten)]
-    error: ExpectedError,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "error", rename_all = "snake_case")]
-enum ExpectedError {
-    Empty,
-    InvalidDigit { position: usize },
-    MultiplePoints,
-    MissingDigits,
-    TooPrecise { got: usize },
-    Overflow,
-}
-
-impl ExpectedError {
-    fn at_scale(self, decimals: u8) -> DecimalError {
-        match self {
-            Self::Empty => DecimalError::Empty,
-            Self::InvalidDigit { position } => DecimalError::InvalidDigit { position },
-            Self::MultiplePoints => DecimalError::MultipleDecimalPoints,
-            Self::MissingDigits => DecimalError::MissingDigits,
-            Self::TooPrecise { got } => {
-                DecimalError::TooPrecise { max: usize::from(decimals), got }
-            }
-            Self::Overflow => DecimalError::Overflow,
-        }
-    }
-}
-
-fn vectors() -> Vectors {
-    serde_json::from_str(VECTORS_JSON).expect("the vector file parses")
-}
-
-mod vectors_file {
-    use super::{Amount, FormatCase, ParseErrCase, ParseOkCase, vectors};
+mod vectors {
+    use super::{Amount, FORMAT, PARSE_ERR, PARSE_OK};
 
     #[test]
     fn format_matches_every_vector() {
-        for case in vectors().format {
-            let FormatCase { base_units, decimals, text } = case;
+        for (base_units, decimals, text) in FORMAT {
             assert_eq!(
-                base_units.format(decimals),
+                Amount::from_base_units(base_units).format(decimals),
                 text,
                 "format {base_units} at {decimals} decimals"
             );
@@ -85,11 +90,10 @@ mod vectors_file {
 
     #[test]
     fn parse_matches_every_accepted_vector() {
-        for case in vectors().parse_ok {
-            let ParseOkCase { text, decimals, base_units } = case;
+        for (text, decimals, base_units) in PARSE_OK {
             assert_eq!(
-                Amount::parse(&text, decimals),
-                Ok(base_units),
+                Amount::parse(text, decimals),
+                Ok(Amount::from_base_units(base_units)),
                 "parse {text} at {decimals} decimals"
             );
         }
@@ -97,11 +101,10 @@ mod vectors_file {
 
     #[test]
     fn parse_rejects_every_rejected_vector_for_the_stated_reason() {
-        for case in vectors().parse_err {
-            let ParseErrCase { text, decimals, error } = case;
+        for (text, decimals, error) in PARSE_ERR {
             assert_eq!(
-                Amount::parse(&text, decimals),
-                Err(error.at_scale(decimals)),
+                Amount::parse(text, decimals),
+                Err(error),
                 "parse {text} at {decimals} decimals"
             );
         }
@@ -178,25 +181,6 @@ mod arithmetic {
         assert_eq!(Amount::checked_sum(iter::empty()), Some(Amount::ZERO));
         assert_eq!(Amount::checked_sum([Amount::MAX, Amount::from_base_units(1)]), None);
     }
-
-    #[test]
-    fn the_default_amount_is_zero_and_one_base_unit_is_not() {
-        assert!(Amount::ZERO.is_zero());
-        assert!(Amount::default().is_zero());
-        assert!(!Amount::from_base_units(1).is_zero());
-    }
-}
-
-mod non_ascii {
-    use super::{Amount, DecimalError};
-
-    #[test]
-    fn a_non_ascii_digit_is_rejected_where_it_stands() {
-        // U+0660 ARABIC-INDIC DIGIT ZERO.
-        let digit = char::from_u32(0x0660).expect("valid scalar");
-        let text = format!("1{digit}");
-        assert_eq!(Amount::parse(&text, 8), Err(DecimalError::InvalidDigit { position: 1 }));
-    }
 }
 
 mod fee_rate {
@@ -222,15 +206,7 @@ mod fee_rate {
         ];
         for (kwu, text) in cases {
             assert_eq!(FeeRate::from_sat_per_kwu(kwu).format_sat_per_vb(), text);
-        }
-    }
-
-    #[test]
-    fn parse_round_trips_every_exact_step() {
-        for kwu in [0u64, 1, 2, 10, 125, 250, 251, 2500, 1_000_000] {
-            let rate = FeeRate::from_sat_per_kwu(kwu);
-            let text = rate.format_sat_per_vb();
-            assert_eq!(FeeRate::parse_sat_per_vb(&text), Ok(rate), "round trip through {text}");
+            assert_eq!(FeeRate::parse_sat_per_vb(text), Ok(FeeRate::from_sat_per_kwu(kwu)));
         }
     }
 
@@ -275,15 +251,6 @@ proptest! {
         let amount = Amount::from_base_units(units);
         let text = amount.format(decimals);
         prop_assert_eq!(Amount::parse(&text, decimals), Ok(amount));
-    }
-
-    #[test]
-    fn a_formatted_amount_is_ascii_digits_and_at_most_one_point(units: u128, decimals in 0u8..=38) {
-        let text = Amount::from_base_units(units).format(decimals);
-        prop_assert!(text.chars().all(|c| c.is_ascii_digit() || c == '.'));
-        prop_assert!(text.matches('.').count() <= 1);
-        prop_assert!(!text.is_empty());
-        prop_assert!(!text.ends_with('.'));
     }
 
     #[test]

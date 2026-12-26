@@ -64,7 +64,6 @@ export function WordGrid({ words, isBlurred }: WordGridProps) {
 
 const AUTO_CLEAR_SECONDS = 60
 const TICK_MS = 250
-const PHRASE_MIN_WORDS = 12
 
 interface SecretRevealDialogProps extends DialogStateProps {
     title: string
@@ -124,7 +123,6 @@ export function SecretRevealDialog({
     }
 
     const words = secret === null || isWordGrid !== true ? [] : phraseWords(secret)
-    const isGrid = words.length >= PHRASE_MIN_WORDS
 
     return (
         <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={onOpenChangeComplete}>
@@ -184,7 +182,7 @@ export function SecretRevealDialog({
                         <>
                             <DialogBody>
                                 <Card className="p-3">
-                                    {isGrid ? (
+                                    {isWordGrid === true ? (
                                         <WordGrid words={words} isBlurred={!isVisible} />
                                     ) : (
                                         <p

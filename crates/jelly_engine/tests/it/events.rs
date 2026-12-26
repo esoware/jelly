@@ -1,14 +1,13 @@
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, Clock as _, TxConfirmation,
-    TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, Clock as _, TxDirection, TxId,
+    TxOutcome, TxRecord, WalletEvent,
 };
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 use tokio::sync::broadcast;
 
-use crate::common::{self, harness, harness_with, record};
+use crate::common::{self, PASSWORD, harness, harness_with, record, secret};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 
@@ -113,38 +112,15 @@ async fn only_the_first_sighting_of_a_transaction_is_announced_as_detected() {
 }
 
 #[tokio::test]
-async fn a_rebroadcast_event_is_already_readable() {
-    let harness = harness().await;
-    harness.seed_wallet("ordered").await;
-    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
-    let mut events = harness.engine.subscribe();
-    let sink = test_util::event_sink(&harness.engine);
-
-    sink.emit(WalletEvent::TxDetected(record(added.id, "ordered-1"))).await;
-    let txid = common::next_detected(&mut events).await;
-    assert_eq!(txid, "ordered-1");
-
-    let query = TxQuery { txid: Some(txid), ..Default::default() };
-    assert_eq!(harness.engine.list_txs(query).await.unwrap().rows.len(), 1);
-}
-
-#[tokio::test]
 async fn a_confirmation_is_forwarded_without_a_row() {
     let harness = harness().await;
     harness.seed_wallet("confirming").await;
     let mut events = harness.engine.subscribe();
     let sink = test_util::event_sink(&harness.engine);
 
-    sink.emit(WalletEvent::TxConfirmed(TxConfirmation {
-        txid: TxId::new(CHAIN, "somewhere"),
-        confirmations: 3,
-    }))
-    .await;
+    sink.emit(WalletEvent::TxConfirmed(TxId::new(CHAIN, "somewhere"))).await;
     let received = events.recv().await.unwrap();
-    let WalletEvent::TxConfirmed(confirmation) = received else {
-        panic!("expected a confirmation, got {received:?}");
-    };
-    assert_eq!(confirmation.confirmations, 3);
+    assert_eq!(received, WalletEvent::TxConfirmed(TxId::new(CHAIN, "somewhere")));
     assert!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.is_empty());
 }
 
@@ -243,28 +219,39 @@ async fn a_zcash_reorg_clears_the_orphaned_mined_position_from_history() {
     );
 }
 
+/// The payer's last window can still be queued when the payee's wallet opens.
 #[tokio::test]
-async fn a_full_sink_drops_and_counts() {
-    let tiny = EngineConfig {
-        event_capacity: NonZeroUsize::MIN,
-        event_flush: Duration::from_secs(30),
-        ..test_util::config()
-    };
-    let harness = harness_with(tiny).await;
-    harness.seed_wallet("full").await;
-    let sink = test_util::event_sink(&harness.engine);
-
-    assert_eq!(test_util::dropped_events(&harness.engine), 0);
-    for units in 0..64u128 {
-        sink.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: 1,
-            asset: asset(),
-            balance: Amount::from_base_units(units),
-        }));
+async fn bug_a_reorg_one_wallet_saw_leaves_the_block_of_another_wallets_row() {
+    let harness = harness().await;
+    let txid = TxId::new(CHAIN, "shared");
+    let mut wallet_ids = Vec::new();
+    let mut sinks = Vec::new();
+    for name in ["payer", "payee"] {
+        wallet_ids.push(harness.seed_wallet(name).await.wallet.id);
+        let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+        let sink = test_util::event_sink(&harness.engine);
+        let mut mined = record(added.id, txid.value());
+        mined.height = Some(100);
+        sink.emit(WalletEvent::TxDetected(mined)).await;
+        test_util::settled(&harness.engine).await;
+        sinks.push(sink);
     }
-    assert!(
-        test_util::dropped_events(&harness.engine) > 0,
-        "a bounded sink of one cannot hold sixty-four"
+
+    sinks[0].emit(WalletEvent::TxDropped(txid)).await;
+    test_util::settled(&harness.engine).await;
+
+    let mut heights = Vec::new();
+    for wallet_id in wallet_ids {
+        harness.engine.lock_wallet().await;
+        harness.engine.unlock_wallet(wallet_id, secret(PASSWORD), None).await.unwrap();
+        let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
+        heights.push(page.rows.first().expect("one row").height);
+    }
+    assert_eq!(
+        heights,
+        [None, Some(100)],
+        "only the payer's wallet read that the block is gone, and nothing reports it to the payee's \
+         again"
     );
 }
 

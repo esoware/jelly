@@ -151,7 +151,8 @@ mod tests {
     use jelly_core::ScriptKind;
 
     use super::*;
-    use crate::test_util::{BITCOIN, LITECOIN, MINED_AT, fixture_txid, test_key, units};
+    use crate::fixtures::{BITCOIN, LITECOIN};
+    use crate::test_util::{MINED_AT, fixture_txid, test_key, units};
 
     #[test]
     fn a_maturing_coin_waits_for_its_chains_depth() {

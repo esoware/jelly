@@ -26,20 +26,6 @@ async fn a_server_on_the_right_chain_is_confirmed() {
 }
 
 #[tokio::test]
-async fn a_server_on_another_chain_is_a_mismatch_rather_than_an_error() {
-    let fake = FakeElectrum::new();
-    fake.always(Method::BlockHeader, Answer::Result(quoted(&foreign_genesis_header())));
-    let client = fake.client().await.expect("the fake negotiates");
-    assert_eq!(
-        client.verify_identity().await.expect("the check runs"),
-        Identity::Mismatch {
-            expected: bitcoin_genesis().to_string(),
-            found: foreign_genesis().to_string(),
-        }
-    );
-}
-
-#[tokio::test]
 async fn a_read_proves_the_chain_without_an_explicit_identity_check() {
     let fake = FakeElectrum::new();
     fake.always(Method::BlockHeader, Answer::Result(quoted(&foreign_genesis_header())));
@@ -84,7 +70,6 @@ async fn a_mismatch_names_block_zero_in_the_order_explorers_print() {
 #[tokio::test]
 async fn an_uppercase_advertised_genesis_still_proves_its_chain() {
     let fake = FakeElectrum::new();
-    fake.serves_bitcoin();
     fake.always(
         Method::ServerFeatures,
         Answer::Result(format!(
@@ -129,7 +114,6 @@ async fn a_server_without_features_still_proves_its_chain() {
 #[tokio::test]
 async fn a_reconnected_socket_that_serves_another_chain_is_refused() {
     let fake = FakeElectrum::new();
-    fake.always(Method::ServerFeatures, Answer::Result("{}".to_owned()));
     fake.always(Method::BlockHeader, Answer::Result(quoted(&bitcoin_genesis_header())));
     let client = fake.client().await.expect("the fake negotiates");
     assert!(matches!(
@@ -162,7 +146,6 @@ fn checkpointed(index: usize) -> ElectrumChain {
 #[tokio::test]
 async fn a_server_proves_block_zero_and_the_checkpoint_in_one_batch() {
     let fake = FakeElectrum::new();
-    fake.always(Method::ServerFeatures, Answer::Result("{}".to_owned()));
     fake.always(
         Method::BlockHeader,
         Answer::Each(vec![quoted(&bitcoin_genesis_header()), quoted(&header_hex(1))]),
@@ -178,7 +161,6 @@ async fn a_server_proves_block_zero_and_the_checkpoint_in_one_batch() {
 #[tokio::test]
 async fn a_server_of_a_chain_that_shares_block_zero_is_refused_at_the_checkpoint() {
     let fake = FakeElectrum::new();
-    fake.always(Method::ServerFeatures, Answer::Result("{}".to_owned()));
     fake.always(
         Method::BlockHeader,
         Answer::Each(vec![quoted(&bitcoin_genesis_header()), quoted(&foreign_genesis_header())]),

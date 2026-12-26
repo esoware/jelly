@@ -1,6 +1,5 @@
 //! Knows no chain. Errors carry positions and counts, never input fragments.
 
-#![deny(clippy::float_arithmetic)]
 mod bip32;
 mod ed25519;
 #[cfg(test)]

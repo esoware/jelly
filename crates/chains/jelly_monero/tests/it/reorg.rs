@@ -1,4 +1,9 @@
-use jelly_core::{Amount, ChainAdapter as _, WalletEvent, test_util::records};
+use std::time::Duration;
+
+use jelly_core::{
+    Amount, ChainAdapter as _, ChainId, Clock as _, TxId, WalletEvent,
+    test_util::{FakeEventSink, records},
+};
 use jelly_monero::{
     MoneroConfig,
     test_util::{account_balance, key_images},
@@ -7,7 +12,7 @@ use monero_interface::ScannableBlock;
 
 use crate::common::{
     CHAIN_BLOCKS, ChainBuilder, Harness, PRIMARY_ID, balances_announced, base_chain, config,
-    recorded, recorded_block,
+    recorded, recorded_block, reopen,
 };
 
 /// Shares the recorded block and `shared` blocks above it, then runs `extra` blocks past
@@ -15,7 +20,7 @@ use crate::common::{
 fn diverging(height: u64, shared: u64, extra: u64, salt: u8) -> (Vec<ScannableBlock>, u64) {
     let forked_at = height + 1 + shared;
     let after = CHAIN_BLOCKS - shared + extra;
-    let blocks = ChainBuilder::new([0; 32])
+    let blocks = ChainBuilder::default()
         .recorded(recorded_block(&recorded()))
         .run(height + 1, shared, 1)
         .run(forked_at, after, salt)
@@ -25,7 +30,7 @@ fn diverging(height: u64, shared: u64, extra: u64, salt: u8) -> (Vec<ScannableBl
 
 fn replaced(height: u64, extra: u64, salt: u8) -> (Vec<ScannableBlock>, u64) {
     let count = CHAIN_BLOCKS + 1 + extra;
-    let blocks = ChainBuilder::new([0; 32]).run(height, count, salt).finish();
+    let blocks = ChainBuilder::default().run(height, count, salt).finish();
     (blocks, height + count - 1)
 }
 
@@ -83,7 +88,7 @@ async fn a_payment_a_reorganization_removed_stops_counting() {
     harness.node.serve(blocks);
     harness.node.set_tip(tip);
 
-    let (gave_up, _) = harness.sync().await;
+    let (gave_up, mut events) = harness.sync().await;
     assert_eq!(
         gave_up.synced_height,
         Some(harness.height),
@@ -95,10 +100,16 @@ async fn a_payment_a_reorganization_removed_stops_counting() {
         "a payment on a chain that no longer exists is not a balance"
     );
 
-    let (rescanned, events) = harness.sync().await;
+    let (rescanned, rescan_events) = harness.sync().await;
     assert_eq!(rescanned.synced_height, Some(tip));
-    assert!(records(&events).is_empty(), "there is no payment on this chain");
+    assert!(records(&rescan_events).is_empty(), "there is no payment on this chain");
     assert_eq!(account_balance(&harness.adapter, 0).total(), Amount::ZERO);
+    events.extend(rescan_events);
+    assert_eq!(
+        balances_announced(&events, PRIMARY_ID).last(),
+        Some(&Amount::ZERO),
+        "the interface was last told the address held the vanished payment"
+    );
 }
 
 #[tokio::test]
@@ -107,7 +118,7 @@ async fn a_chain_that_shrank_resumes_from_its_new_tip() {
     let shorter = harness.height + 50;
     harness.node.set_tip(shorter);
     harness.node.serve(
-        ChainBuilder::new([0; 32])
+        ChainBuilder::default()
             .recorded(recorded_block(&recorded()))
             .run(harness.height + 1, 50, 1)
             .finish(),
@@ -129,7 +140,7 @@ async fn a_pass_over_the_same_chain_downloads_only_the_new_blocks() {
     for round in 0..3 {
         let grown = CHAIN_BLOCKS + round * 2 + 2;
         harness.node.serve(
-            ChainBuilder::new([0; 32])
+            ChainBuilder::default()
                 .recorded(recorded_block(&recorded()))
                 .run(harness.height + 1, grown, 1)
                 .finish(),
@@ -145,26 +156,6 @@ async fn a_pass_over_the_same_chain_downloads_only_the_new_blocks() {
         assert!(records(&events).is_empty(), "round {round} reported something twice");
         assert_eq!(account_balance(&harness.adapter, 0).total(), held);
     }
-}
-
-#[tokio::test]
-async fn a_payment_a_reorganization_removed_announces_the_empty_balance_it_left() {
-    let harness = Harness::new().await;
-    assert!(account_balance(&harness.adapter, 0).spendable() > Amount::ZERO);
-
-    let (blocks, tip) = replaced(harness.height, 4, 9);
-    harness.node.serve(blocks);
-    harness.node.set_tip(tip);
-    let (_, mut events) = harness.sync().await;
-    let (_, rescanned) = harness.sync().await;
-    events.extend(rescanned);
-
-    assert_eq!(account_balance(&harness.adapter, 0).total(), Amount::ZERO);
-    assert_eq!(
-        balances_announced(&events, PRIMARY_ID).last(),
-        Some(&Amount::ZERO),
-        "the interface was last told the address held the vanished payment"
-    );
 }
 
 #[tokio::test]
@@ -213,6 +204,55 @@ async fn a_reorganization_deeper_than_the_window_drops_a_payment_the_new_chain_l
         "expected a rescan from the birthday to drop the payment the new chain does not \
          contain, but the wallet still counts {:?}",
         after.total()
+    );
+}
+
+#[tokio::test]
+async fn bug_a_reorganization_past_the_window_unconfirms_a_payment_until_it_is_found_again() {
+    for is_on_new_chain in [false, true] {
+        let harness = Harness::new().await;
+        let paid = TxId::new(ChainId::Monero, &harness.recorded.tx_hash);
+        let (blocks, tip) = if is_on_new_chain {
+            diverging(harness.height, 100, 4, 9)
+        } else {
+            replaced(harness.height, 4, 9)
+        };
+        harness.node.serve(blocks);
+        harness.node.set_tip(tip);
+
+        let (_, events) = harness.sync().await;
+        assert!(
+            events.contains(&WalletEvent::TxDropped(paid.clone())),
+            "expected the payment to lose its block, since no remembered block shows that the \
+             chain still holds it, but nothing corrected its history: {events:?}"
+        );
+
+        let (_, events) = harness.sync().await;
+        assert_eq!(
+            records(&events).iter().any(|row| row.txid == paid),
+            is_on_new_chain,
+            "the rescan reports the payment only if the new chain holds it: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_payment_below_a_raised_birthday_keeps_its_block_because_no_rescan_reads_it_again() {
+    let harness = Harness::new().await;
+    let (blocks, tip) = replaced(harness.height, 4, 9);
+    harness.node.serve(blocks);
+    harness.node.set_tip(tip);
+
+    let birthday = harness.height + 1;
+    let adapter = reopen(&harness, harness.account.clone(), birthday, config()).await;
+    let events = FakeEventSink::new();
+    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+    let progress = adapter.sync(deadline, &events).await.unwrap();
+    assert_eq!(progress.synced_height, Some(birthday), "the reorganization forced a rescan");
+    let events = events.drain();
+    assert!(
+        !events.iter().any(|event| matches!(event, WalletEvent::TxDropped(_))),
+        "nothing would ever report the payment again: {events:?}"
     );
 }
 

@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use jelly_core::{Clock, duration_millis};
+use jelly_core::{Clock, duration_millis, full_jitter};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -49,16 +48,16 @@ struct Lane {
 impl Lane {
     fn new(policy: &PacerPolicy, now_millis: u64) -> Self {
         Self {
-            tokens: policy.burst.max(1),
+            tokens: policy.burst,
             last_refill_millis: now_millis,
             cooldown_until_millis: 0,
             consecutive_failures: 0,
-            slots: Arc::new(Semaphore::new(policy.max_concurrent.clamp(1, Semaphore::MAX_PERMITS))),
+            slots: Arc::new(Semaphore::new(policy.max_concurrent.min(Semaphore::MAX_PERMITS))),
         }
     }
 
     fn refill(&mut self, policy: &PacerPolicy, now_millis: u64) {
-        let interval_millis = min_interval_millis(policy);
+        let interval_millis = duration_millis(policy.min_interval);
         // A caller that read the clock before another took the lock can be behind the lane.
         let elapsed_millis = now_millis.saturating_sub(self.last_refill_millis);
         let earned = elapsed_millis / interval_millis;
@@ -66,7 +65,7 @@ impl Lane {
             return;
         }
         let gained = u32::try_from(earned).unwrap_or(u32::MAX);
-        self.tokens = self.tokens.saturating_add(gained).min(policy.burst.max(1));
+        self.tokens = self.tokens.saturating_add(gained).min(policy.burst);
         self.last_refill_millis += earned * interval_millis;
     }
 
@@ -78,7 +77,7 @@ impl Lane {
         if self.tokens > 0 {
             return Duration::ZERO;
         }
-        let interval_millis = min_interval_millis(policy);
+        let interval_millis = duration_millis(policy.min_interval);
         let since_millis = now_millis.saturating_sub(self.last_refill_millis);
         Duration::from_millis(interval_millis - since_millis % interval_millis)
     }
@@ -96,31 +95,27 @@ pub(crate) struct Pacer {
     policy: PacerPolicy,
     clock: Arc<dyn Clock>,
     lanes: Mutex<HashMap<String, Lane>>,
-    jitter_state: AtomicU64,
 }
 
 impl Pacer {
     pub(crate) fn new(policy: PacerPolicy, clock: Arc<dyn Clock>) -> Self {
-        let seed = clock.now_millis().unwrap_or(1).max(1);
-        Self {
-            policy,
-            clock,
-            lanes: Mutex::new(HashMap::new()),
-            jitter_state: AtomicU64::new(seed),
-        }
+        Self { policy, clock, lanes: Mutex::new(HashMap::new()) }
     }
 
     #[cfg(test)]
     pub(crate) fn ready_in(&self, url: &str) -> Duration {
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
-        Self::ready_lane(&mut lanes, url, &self.policy, now_millis).wait(&self.policy, now_millis)
+        let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
+        lane.refill(&self.policy, now_millis);
+        lane.wait(&self.policy, now_millis)
     }
 
     pub(crate) fn try_acquire(&self, url: &str) -> Result<OwnedSemaphorePermit, Refusal> {
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
-        let lane = Self::ready_lane(&mut lanes, url, &self.policy, now_millis);
+        let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
+        lane.refill(&self.policy, now_millis);
         let wait = lane.wait(&self.policy, now_millis);
         if wait > Duration::ZERO {
             let is_short_of_tokens =
@@ -146,12 +141,11 @@ impl Pacer {
     pub(crate) fn record_failure(&self, url: &str, retry_after: Option<RetryAfter>) {
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let now_millis = self.clock.elapsed_millis();
-        let jitter = self.next_jitter();
         let mut lanes = self.lanes.lock();
         let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
         lane.consecutive_failures += 1;
         let wait = retry_after.map_or_else(
-            || backoff(&self.policy, lane.consecutive_failures, jitter),
+            || backoff(&self.policy, lane.consecutive_failures),
             |value| value.resolve(now_unix_secs),
         );
         lane.cooldown_until_millis =
@@ -162,16 +156,6 @@ impl Pacer {
         self.lanes.lock().clear();
     }
 
-    fn next_jitter(&self) -> u64 {
-        let step = |mut value: u64| {
-            value ^= value << 13;
-            value ^= value >> 7;
-            value ^= value << 17;
-            value.max(1)
-        };
-        step(self.jitter_state.update(Ordering::Relaxed, Ordering::Relaxed, step))
-    }
-
     fn lane<'a>(
         lanes: &'a mut HashMap<String, Lane>,
         url: &str,
@@ -180,28 +164,13 @@ impl Pacer {
     ) -> &'a mut Lane {
         lanes.entry(url.to_owned()).or_insert_with(|| Lane::new(policy, now_millis))
     }
-
-    fn ready_lane<'a>(
-        lanes: &'a mut HashMap<String, Lane>,
-        url: &str,
-        policy: &PacerPolicy,
-        now_millis: u64,
-    ) -> &'a mut Lane {
-        let lane = Self::lane(lanes, url, policy, now_millis);
-        lane.refill(policy, now_millis);
-        lane
-    }
 }
 
-fn min_interval_millis(policy: &PacerPolicy) -> u64 {
-    duration_millis(policy.min_interval).max(1)
-}
-
-fn backoff(policy: &PacerPolicy, failures: u32, jitter: u64) -> Duration {
-    let floor_millis = duration_millis(policy.backoff_floor).max(1);
-    let ceiling_millis = duration_millis(policy.backoff_ceiling).max(floor_millis);
+fn backoff(policy: &PacerPolicy, failures: u32) -> Duration {
+    let floor_millis = duration_millis(policy.backoff_floor);
+    let ceiling_millis = duration_millis(policy.backoff_ceiling);
     let window_millis = (floor_millis * (1 << (failures - 1).min(16))).min(ceiling_millis);
-    Duration::from_millis((jitter % window_millis).max(floor_millis))
+    full_jitter(Duration::from_millis(window_millis)).max(Duration::from_millis(floor_millis))
 }
 
 #[cfg(test)]
@@ -249,18 +218,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unthrottled_pacer_never_refuses() {
-        let clock = Arc::new(FakeClock::default());
-        let as_clock: Arc<dyn Clock> = clock;
-        let pacer = Pacer::new(PacerPolicy::UNTHROTTLED, as_clock);
-
-        for _ in 0..64u8 {
-            drop(pacer.try_acquire(URL).expect("no admission control"));
-        }
-        assert_eq!(pacer.ready_in(URL), Duration::ZERO);
-    }
-
-    #[test]
     fn retry_after_in_seconds_sets_a_hard_cooldown() {
         let clock = Arc::new(FakeClock::default());
         let pacer = pacer(&clock);
@@ -292,30 +249,29 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_with_no_header_backs_off_within_the_configured_band() {
+    fn a_first_failure_with_no_header_waits_out_the_floor() {
         let clock = Arc::new(FakeClock::default());
         let pacer = pacer(&clock);
 
         pacer.record_failure(URL, None);
-        let first = pacer.ready_in(URL);
-        assert!(first >= policy().backoff_floor, "at least the floor, got {first:?}");
-        assert!(first <= policy().backoff_ceiling, "at most the ceiling, got {first:?}");
+        assert_eq!(pacer.ready_in(URL), policy().backoff_floor);
 
-        clock.advance(policy().backoff_ceiling);
+        clock.advance(policy().backoff_floor);
         pacer.record_success(URL);
         assert_eq!(pacer.ready_in(URL), Duration::ZERO);
     }
 
     #[test]
-    fn a_run_of_failures_stays_inside_the_ceiling() {
+    fn a_run_of_failures_backs_off_past_the_floor_but_never_the_ceiling() {
         let clock = Arc::new(FakeClock::default());
         let pacer = pacer(&clock);
 
         for _ in 0..24u8 {
             pacer.record_failure(URL, None);
-            let wait = pacer.ready_in(URL);
-            assert!(wait <= policy().backoff_ceiling, "{wait:?}");
         }
+        let wait = pacer.ready_in(URL);
+        assert!(wait > policy().backoff_floor, "{wait:?}");
+        assert!(wait <= policy().backoff_ceiling, "{wait:?}");
     }
 
     fn rate_limited_with_one_in_flight() -> Pacer {

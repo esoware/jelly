@@ -14,7 +14,7 @@ use crate::wire_enum;
 
 pub type BoxedSource = Box<dyn StdError + Send + Sync>;
 
-/// Logged with `Debug`, so it never holds a secret, a raw URL, or an unredacted response body.
+/// Logged, so it never holds a secret, a raw URL, or an unredacted response body.
 #[derive(Debug, thiserror::Error)]
 pub enum ChainError {
     #[error("no {} endpoint answered for {operation}", chain.display_name())]
@@ -193,7 +193,7 @@ pub enum CoreError {
     AlreadyExists { entity: &'static str },
     /// The shell shows `detail` verbatim, so it's copy.
     #[error("{detail}")]
-    InvalidInput { field: &'static str, detail: String },
+    InvalidInput { detail: String },
     /// `reason` is `None` when the chain is off or the adapters aren't built yet.
     #[error("no adapter for {}", chain.display_name())]
     NoAdapter { chain: ChainId, reason: Option<SkipReason> },
@@ -234,8 +234,8 @@ impl CoreError {
         Self::NotFound { entity, id: id.into() }
     }
 
-    pub fn invalid_input(field: &'static str, detail: impl Into<String>) -> Self {
-        Self::InvalidInput { field, detail: detail.into() }
+    pub fn invalid_input(detail: impl Into<String>) -> Self {
+        Self::InvalidInput { detail: detail.into() }
     }
 
     pub fn storage<E: StdError + Send + Sync + 'static>(context: &'static str, source: E) -> Self {
@@ -293,8 +293,6 @@ pub enum KeyError {
     PhraseChecksum,
     #[error("Entropy must be 16, 20, 24, 28 or 32 bytes. This has {got}.")]
     InvalidEntropyLength { got: usize },
-    #[error("A seed of {got} bytes is not supported.")]
-    InvalidSeedLength { got: usize },
 
     /// `component` counts from zero and leaves out the leading `m`.
     #[error("Derivation path component {} is invalid.", component + 1)]
@@ -331,6 +329,8 @@ pub enum KeyError {
 
     #[error("Jelly does not recognize this key format.")]
     UnknownFormat,
+    #[error("This looks like an address, not a private key.")]
+    LooksLikeAddress,
     #[error("This is a seed phrase, not a private key. Restore it as a wallet instead.")]
     SeedPhrase,
     #[error("Jelly does not support uncompressed private keys.")]
@@ -376,19 +376,16 @@ impl From<KeyError> for CoreError {
             error @ (KeyError::Entropy(_) | KeyError::Internal { .. }) => {
                 Self::internal("key handling", error)
             }
-            error @ KeyError::Address(_) => Self::invalid_input("address", error.to_string()),
-            error @ (KeyError::InvalidPath { .. }
+            error @ (KeyError::Address(_)
+            | KeyError::InvalidPath { .. }
             | KeyError::PathTooDeep { .. }
             | KeyError::PathNotHardened { .. }
-            | KeyError::ChildIndexOutOfRange { .. }) => {
-                Self::invalid_input("path", error.to_string())
-            }
-            error @ (KeyError::InvalidWordCount { .. }
+            | KeyError::ChildIndexOutOfRange { .. }
+            | KeyError::InvalidWordCount { .. }
             | KeyError::TonSeedWordCount { .. }
             | KeyError::UnknownWord { .. }
-            | KeyError::PhraseChecksum) => Self::invalid_input("phrase", error.to_string()),
-            error @ (KeyError::InvalidEntropyLength { .. }
-            | KeyError::InvalidSeedLength { .. }
+            | KeyError::PhraseChecksum
+            | KeyError::InvalidEntropyLength { .. }
             | KeyError::Derivation
             | KeyError::InvalidKeyLength { .. }
             | KeyError::InvalidSecretKey
@@ -399,6 +396,7 @@ impl From<KeyError> for CoreError {
             | KeyError::NoSubaddresses { .. }
             | KeyError::NoSeedWords { .. }
             | KeyError::UnknownFormat
+            | KeyError::LooksLikeAddress
             | KeyError::SeedPhrase
             | KeyError::UncompressedKey
             | KeyError::PasswordRequired
@@ -407,7 +405,7 @@ impl From<KeyError> for CoreError {
             | KeyError::KeystoreVersion { .. }
             | KeyError::KeystoreUnsupported
             | KeyError::KeystoreParams
-            | KeyError::KeystoreAddressMismatch) => Self::invalid_input("key", error.to_string()),
+            | KeyError::KeystoreAddressMismatch) => Self::invalid_input(error.to_string()),
         }
     }
 }

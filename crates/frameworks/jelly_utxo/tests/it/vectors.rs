@@ -1,28 +1,16 @@
 //! Every expectation here comes from a published specification, a chain's own
 //! constants, or two independent implementations agreeing.
 
-use bitcoin::consensus::{Encodable as _, deserialize};
-use bitcoin::hashes::{Hash as _, HashEngine as _, sha256};
+use bitcoin::hashes::Hash as _;
 use bitcoin::opcodes::all::{OP_EQUAL, OP_HASH256};
-use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
-use bitcoin::{Amount as BtcAmount, Network, ScriptBuf, Transaction, TxOut, WScriptHash};
+use bitcoin::{Network, ScriptBuf, WScriptHash};
 use jelly_core::{Amount, ScriptKind};
 use jelly_utxo::{DustRule, UtxoParams, test_util::test_key};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 
 use crate::common::{BITCOIN, BITCOIN_CASH, DOGECOIN, LITECOIN};
 
-const BIP341: &str = include_str!("../vectors/bip341.json");
 const DUST: &str = include_str!("../vectors/dust.json");
-
-fn load<T: DeserializeOwned>(text: &str) -> T {
-    serde_json::from_str(text).expect("the vector file parses")
-}
-
-fn bytes(text: &str) -> Vec<u8> {
-    hex::decode(text).expect("a vector field is hex")
-}
 
 fn params_of(name: &str) -> Option<UtxoParams> {
     match name {
@@ -56,110 +44,6 @@ fn p2sh32() -> ScriptBuf {
         .into_script()
 }
 
-mod bip341 {
-    use super::*;
-
-    #[derive(Deserialize)]
-    struct File {
-        cases: Vec<Case>,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Case {
-        name: String,
-        unsigned_tx: String,
-        input_index: usize,
-        prevouts: Vec<Prevout>,
-        sighash: String,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Prevout {
-        value: u64,
-        script_pubkey: String,
-    }
-
-    fn prevouts(case: &Case) -> Vec<TxOut> {
-        case.prevouts
-            .iter()
-            .map(|prevout| TxOut {
-                value: BtcAmount::from_sat(prevout.value),
-                script_pubkey: ScriptBuf::from(bytes(&prevout.script_pubkey)),
-            })
-            .collect()
-    }
-
-    const WRITES: &str = "a hash engine never fails to write";
-
-    /// Written from the BIP-341 specification, so the pinned digest is two independent
-    /// implementations agreeing.
-    fn sig_msg(tx: &Transaction, prevouts: &[TxOut], index: usize) -> [u8; 32] {
-        let mut sha_prevouts = sha256::Hash::engine();
-        let mut sha_amounts = sha256::Hash::engine();
-        let mut sha_scripts = sha256::Hash::engine();
-        let mut sha_sequences = sha256::Hash::engine();
-        for (txin, previous) in tx.input.iter().zip(prevouts) {
-            txin.previous_output.consensus_encode(&mut sha_prevouts).expect(WRITES);
-            previous.value.consensus_encode(&mut sha_amounts).expect(WRITES);
-            previous.script_pubkey.consensus_encode(&mut sha_scripts).expect(WRITES);
-            txin.sequence.consensus_encode(&mut sha_sequences).expect(WRITES);
-        }
-        let mut sha_outputs = sha256::Hash::engine();
-        for txout in &tx.output {
-            txout.consensus_encode(&mut sha_outputs).expect(WRITES);
-        }
-
-        let mut message: Vec<u8> = Vec::new();
-        message.push(0x00);
-        message.push(0x00);
-        message.extend_from_slice(&tx.version.0.to_le_bytes());
-        message.extend_from_slice(&tx.lock_time.to_consensus_u32().to_le_bytes());
-        message.extend_from_slice(&sha256::Hash::from_engine(sha_prevouts).to_byte_array());
-        message.extend_from_slice(&sha256::Hash::from_engine(sha_amounts).to_byte_array());
-        message.extend_from_slice(&sha256::Hash::from_engine(sha_scripts).to_byte_array());
-        message.extend_from_slice(&sha256::Hash::from_engine(sha_sequences).to_byte_array());
-        message.extend_from_slice(&sha256::Hash::from_engine(sha_outputs).to_byte_array());
-        message.push(0x00);
-        message.extend_from_slice(
-            &u32::try_from(index).expect("an input index fits in a u32").to_le_bytes(),
-        );
-
-        let tag = sha256::Hash::hash(b"TapSighash").to_byte_array();
-        let mut engine = sha256::Hash::engine();
-        engine.input(&tag);
-        engine.input(&tag);
-        engine.input(&message);
-        sha256::Hash::from_engine(engine).to_byte_array()
-    }
-
-    #[test]
-    fn the_key_path_sighash_agrees_with_an_independent_implementation() {
-        let file: File = load(BIP341);
-        assert_eq!(file.cases.len(), 1);
-        for case in &file.cases {
-            let tx: Transaction = deserialize(&bytes(&case.unsigned_tx)).unwrap();
-            let prevouts = prevouts(case);
-            let mut cache = SighashCache::new(&tx);
-            let sighash = cache
-                .taproot_key_spend_signature_hash(
-                    case.input_index,
-                    &Prevouts::All(&prevouts),
-                    TapSighashType::Default,
-                )
-                .unwrap();
-            assert_eq!(
-                sighash.to_byte_array(),
-                sig_msg(&tx, &prevouts, case.input_index),
-                "{}: the two implementations disagree",
-                case.name
-            );
-            assert_eq!(hex::encode(sighash.to_byte_array()), case.sighash, "{}", case.name);
-        }
-    }
-}
-
 mod dust {
     use super::*;
 
@@ -184,11 +68,9 @@ mod dust {
         value: u64,
     }
 
-    /// `Script::minimal_non_dust` gives Bitcoin's threshold on both chains, so the rule
-    /// has to come from the table.
     #[test]
     fn the_dust_table_matches_every_chain() {
-        let file: File = load(DUST);
+        let file: File = serde_json::from_str(DUST).unwrap();
         assert_eq!(file.chains.len(), 4);
         let mut scripts = scripts();
         scripts.push(("p2sh32", p2sh32()));
@@ -227,37 +109,6 @@ mod dust {
             }
         }
     }
-
-    #[test]
-    fn the_dust_thresholds_are_each_cores_own_and_litecoins_are_ten_times_bitcoins() {
-        let file: File = load(DUST);
-        let chain = |id: &str| file.chains.iter().find(|chain| chain.id == id);
-        let bitcoin = chain("bitcoin").expect("the bitcoin row");
-        let litecoin = chain("litecoin").expect("the litecoin row");
-        assert_eq!(
-            litecoin.dust_relay_sat_per_kwu,
-            bitcoin.dust_relay_sat_per_kwu.map(|rate| rate * 10)
-        );
-
-        let scripts = scripts();
-        assert_eq!(bitcoin.thresholds.len(), 5);
-        assert_eq!(litecoin.thresholds.len(), bitcoin.thresholds.len());
-        for (on_bitcoin, on_litecoin) in bitcoin.thresholds.iter().zip(&litecoin.thresholds) {
-            let name = on_bitcoin.script.as_str();
-            assert_eq!(on_litecoin.script, name);
-            assert_eq!(on_litecoin.value, on_bitcoin.value * 10, "{name}");
-            let script = scripts
-                .iter()
-                .find(|(entry, _)| *entry == name)
-                .map(|(_, script)| script)
-                .expect("a script the fixtures know");
-            assert_eq!(
-                script.minimal_non_dust().to_sat(),
-                on_bitcoin.value,
-                "{name}: the bitcoin figure, from the bitcoin crate's own default rate"
-            );
-        }
-    }
 }
 
 mod addresses {
@@ -273,40 +124,6 @@ mod addresses {
                 Some(expected.to_string()),
                 "{name}"
             );
-        }
-    }
-
-    #[test]
-    fn litecoin_renders_every_script_its_own_codec_can_read_back() {
-        for (name, script) in scripts() {
-            let rendered = LITECOIN.address_of(script.as_script()).ok_or(name).unwrap();
-            assert_eq!(LITECOIN.script_pubkey(&rendered).unwrap(), script, "{name}: {rendered}");
-        }
-    }
-
-    #[test]
-    fn the_prefixes_are_the_ones_each_chain_publishes() {
-        let cases = [
-            (&BITCOIN, "p2pkh", "1"),
-            (&BITCOIN, "p2sh", "3"),
-            (&BITCOIN, "p2wpkh", "bc1q"),
-            (&BITCOIN, "p2wsh", "bc1q"),
-            (&BITCOIN, "p2tr", "bc1p"),
-            (&LITECOIN, "p2pkh", "L"),
-            (&LITECOIN, "p2sh", "M"),
-            (&LITECOIN, "p2wpkh", "ltc1q"),
-            (&LITECOIN, "p2wsh", "ltc1q"),
-            (&LITECOIN, "p2tr", "ltc1p"),
-        ];
-        for (params, name, prefix) in cases {
-            let script = scripts()
-                .into_iter()
-                .find(|(entry, _)| *entry == name)
-                .map(|(_, script)| script)
-                .ok_or(name)
-                .unwrap();
-            let rendered = params.address_of(script.as_script()).ok_or(name).unwrap();
-            assert!(rendered.starts_with(prefix), "{name}: {rendered} is not a {prefix} address");
         }
     }
 

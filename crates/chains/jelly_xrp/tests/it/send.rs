@@ -204,11 +204,9 @@ async fn bug_a_payment_to_the_zero_account_is_refused_before_it_is_signed() {
     let mut request = request();
     // 20 zero bytes, which rippled answers with temDST_NEEDED.
     request.to = String::from("rrrrrrrrrrrrrrrrrrrrrhoLvTp");
-    let built = adapter.build_tx(&request).await;
-    assert!(
-        built.is_err(),
-        "expected a payment that every server refuses as malformed not to be offered for \
-         signing, got {built:?}"
+    assert_refused(
+        &adapter.build_tx(&request).await.unwrap_err(),
+        "The XRP Ledger accepts no payments to this address.",
     );
 }
 

@@ -14,25 +14,13 @@ use crate::slip10::Slip10Node;
 ///
 /// The session holds this, not the entropy and passphrase. Re-deriving per call would keep
 /// both alive anyway and add a PBKDF2 pass to every address.
-pub struct Seed(SecretBox<[u8; SEED_BYTES]>);
-
-const SEED_BYTES: usize = 64;
+pub struct Seed(SecretBox<[u8; Self::LEN]>);
 
 impl Seed {
-    pub const LEN: usize = SEED_BYTES;
+    pub const LEN: usize = 64;
 
     pub fn from_boxed(bytes: Box<[u8; Self::LEN]>) -> Self {
         Self(SecretBox::new(bytes))
-    }
-
-    #[cfg(feature = "test-util")]
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, KeyError> {
-        if bytes.len() != Self::LEN {
-            return Err(KeyError::InvalidSeedLength { got: bytes.len() });
-        }
-        let mut boxed: Box<[u8; Self::LEN]> = Box::new([0u8; Self::LEN]);
-        boxed.copy_from_slice(bytes);
-        Ok(Self::from_boxed(boxed))
     }
 
     pub fn with_bytes<R>(&self, read: impl FnOnce(&[u8; Self::LEN]) -> R) -> R {

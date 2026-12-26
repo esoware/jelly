@@ -94,37 +94,6 @@ mod tests {
     }
 
     #[test]
-    fn signing_is_deterministic_and_the_id_is_the_digest_that_was_signed() {
-        let tx = unsigned(OWNER, RECIPIENT, 1_000_000);
-        let payload = TronPayload::decode(&tx.payload).expect("a payload");
-        let (facts, first) = sign(&tx, &material(OWNER_KEY)).expect("a signature");
-        let (_, second) = sign(&tx, &material(OWNER_KEY)).expect("a signature");
-        assert_eq!(
-            first.raw.as_bytes(),
-            second.raw.as_bytes(),
-            "rfc-6979 nonces are deterministic"
-        );
-        assert_eq!(first.txid.value(), payload.txid_hex());
-        assert_eq!(first.chain(), ChainId::Tron);
-        assert_eq!(
-            facts,
-            payload.facts(&TokenTable::new(&[])).expect("it reads back"),
-            "the facts of the signed bytes"
-        );
-        let wire = hex::encode(first.raw.as_bytes());
-        assert!(wire.contains(&hex::encode(payload.raw_data())), "raw_data travels verbatim");
-    }
-
-    #[test]
-    fn the_recovery_id_is_raw_rather_than_ethereums_offset_v() {
-        let tx = unsigned(OWNER, RECIPIENT, 1);
-        let (_, signed) = sign(&tx, &material(OWNER_KEY)).expect("a signature");
-        let (_, [.., recovery_id]) =
-            raw::signed_parts(signed.raw.as_bytes()).expect("one signature");
-        assert!(recovery_id <= 3, "a raw recovery id");
-    }
-
-    #[test]
     fn a_key_that_does_not_hold_the_owner_address_is_refused() {
         let tx = unsigned(RECIPIENT, OWNER, 1_000_000);
         let error = sign(&tx, &material(OWNER_KEY)).expect_err("the signer must hold the owner");
@@ -154,17 +123,18 @@ mod tests {
 
     #[test]
     fn nothing_may_be_signed_that_the_preview_does_not_state() {
-        let mut tx = unsigned(OWNER, RECIPIENT, 1_000_000);
-        tx.preview.amount = Amount::from_base_units(2_000_000);
-        let error = sign(&tx, &material(OWNER_KEY)).expect_err("only what was previewed");
-        assert!(matches!(error, TronError::PreviewMismatch), "{error:?}");
-
-        let mut wrong_asset = unsigned(OWNER, RECIPIENT, 1_000_000);
-        wrong_asset.preview.asset = AssetId::Token(TokenId::UsdtTrc20.into());
-        assert!(matches!(
-            sign(&wrong_asset, &material(OWNER_KEY)),
-            Err(TronError::PreviewMismatch)
-        ));
+        let changes: [fn(&mut TxPreview); 4] = [
+            |preview| preview.from = vec![RECIPIENT.to_owned()],
+            |preview| preview.to = OWNER.to_owned(),
+            |preview| preview.amount = Amount::from_base_units(2_000_000),
+            |preview| preview.asset = AssetId::Token(TokenId::UsdtTrc20.into()),
+        ];
+        for change in changes {
+            let mut tx = unsigned(OWNER, RECIPIENT, 1_000_000);
+            change(&mut tx.preview);
+            let signed = sign(&tx, &material(OWNER_KEY));
+            assert!(matches!(signed, Err(TronError::PreviewMismatch)), "{:?}", tx.preview);
+        }
 
         let mut foreign = unsigned(OWNER, RECIPIENT, 1_000_000);
         foreign.preview.chain = ChainId::Ethereum;

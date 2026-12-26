@@ -3,7 +3,6 @@
 //!
 //! Malware running as the user while the vault is unlocked is out of scope.
 
-#![deny(clippy::float_arithmetic)]
 mod disk;
 mod entry;
 mod error;
@@ -16,6 +15,7 @@ pub mod test_util;
 mod vault;
 mod vault_file;
 
+pub use crate::disk::replace_file;
 pub use crate::entry::{BlobContent, BlobKind, EntryId, SecretBlob};
 pub use crate::error::VaultError;
 pub use crate::kdf::{Argon2Params, VaultPassword};

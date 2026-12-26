@@ -41,7 +41,6 @@ pub(crate) struct Walk {
     stop_lt: u64,
     next: Option<Position>,
     /// The time of the row above `next`.
-    #[serde(default)]
     next_utime: Option<u32>,
     /// When a node last named `head_lt` as the newest.
     #[serde(default)]

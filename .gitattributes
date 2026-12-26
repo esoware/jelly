@@ -7,8 +7,5 @@
 *.icns binary
 *.woff2 binary
 *.vault binary
-*.sqlite binary
-Cargo.lock linguist-generated
-pnpm-lock.yaml linguist-generated
 *.gen.ts linguist-generated
 *.gen.tsx linguist-generated

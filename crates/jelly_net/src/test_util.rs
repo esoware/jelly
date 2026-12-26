@@ -142,7 +142,7 @@ impl FakeWs {
     }
 
     pub async fn client(&self, clock: Arc<dyn Clock>) -> Result<WsClient, NetError> {
-        WsClient::open(self.source(), clock).await
+        WsClient::open(Box::new(FakeWsSockets { fake: self.clone() }), URL.to_owned(), clock).await
     }
 
     pub fn connector(
@@ -163,17 +163,6 @@ impl FakeWs {
         let endpoint = Endpoint::parse(chain, Transport::WsJsonrpc, URL).expect("the fake's url");
         let connector = Arc::new(self.connector(clock, check));
         Arc::new(runtime.pool(chain, Transport::WsJsonrpc, connector, vec![endpoint]))
-    }
-
-    fn source(&self) -> Box<dyn WsSockets> {
-        Box::new(FakeWsSockets { fake: self.clone() })
-    }
-
-    fn record(&self, method: &str, params: &str) {
-        self.state
-            .calls
-            .lock()
-            .push(WsCall { method: method.to_owned(), params: params.to_owned() });
     }
 
     fn next_answer(&self, method: &str) -> WsAnswer {
@@ -202,7 +191,7 @@ impl FakeWs {
         let id = value.get("id").and_then(Value::as_u64).expect("every request has an id");
         let method = value.get("method").and_then(Value::as_str).expect("a method name");
         let params = value.get("params").expect("every request has params").to_string();
-        self.record(method, &params);
+        self.state.calls.lock().push(WsCall { method: method.to_owned(), params });
 
         match self.next_answer(method) {
             WsAnswer::HangUp => WsReply::HangUp,
@@ -281,10 +270,6 @@ struct FakeWsSockets {
 impl WsSockets for FakeWsSockets {
     fn label(&self) -> &EndpointLabel {
         &self.fake.state.label
-    }
-
-    fn url(&self) -> &str {
-        URL
     }
 
     async fn open(&self) -> Result<Box<dyn Socket>, NetError> {

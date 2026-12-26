@@ -33,17 +33,14 @@
     "scripts": [
         {
             "address": "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6",
-            "script_kind": "p2pkh",
             "script_pubkey": "76a914086a977c7dad32a56996af2ce90a727238d4899888ac"
         },
         {
             "address": "bitcoincash:qr7fzmep8g7h7ymfxy74lgc0v950j3r2959lhtxxsl",
-            "script_kind": "p2pkh",
             "script_pubkey": "76a914fc916f213a3d7f1369313d5fa30f6168f9446a2d88ac"
         },
         {
             "address": "bitcoincash:zr7fzmep8g7h7ymfxy74lgc0v950j3r295z4y4gq0v",
-            "script_kind": "p2pkh",
             "script_pubkey": "76a914fc916f213a3d7f1369313d5fa30f6168f9446a2d88ac",
             "why": "token-aware: the same script as its plain twin"
         },
@@ -64,7 +61,6 @@
         },
         {
             "address": "1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu",
-            "script_kind": "p2pkh",
             "script_pubkey": "76a91476a04053bda0a88bda5177b86a15c3b29f55987388ac",
             "why": "legacy: read as written"
         },
@@ -73,11 +69,6 @@
             "script_pubkey": "a91476a04053bda0a88bda5177b86a15c3b29f55987387",
             "why": "legacy: read as written"
         }
-    ],
-    "valid": [
-        "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6",
-        "bitcoincash:zr7fzmep8g7h7ymfxy74lgc0v950j3r295z4y4gq0v",
-        "1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu"
     ],
     "invalid": [
         {

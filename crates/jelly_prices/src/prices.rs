@@ -8,10 +8,9 @@ use tokio::sync::watch;
 use crate::book::{PriceBook, PriceSnapshot};
 use crate::candle::CandleInterval;
 use crate::chart::{PriceChart, PriceCharts};
-use crate::config::PriceFeedConfig;
 use crate::feed::PriceFeed;
 use crate::fetch::{Fetch, RestingFetch};
-use crate::history::{PriceHistory, PriceHistoryFeed};
+use crate::history::{PriceHistory, PriceHistoryLoader};
 use crate::switch::wait_until_disabled;
 use crate::token_feed::TokenPoller;
 
@@ -23,7 +22,7 @@ type PriceLoop = Pin<Box<dyn Future<Output = ()> + Send>>;
 #[derive(Debug)]
 pub struct Prices {
     quotes: PriceFeed,
-    history: PriceHistoryFeed,
+    history: watch::Receiver<PriceHistory>,
     charts: PriceCharts,
     switch: watch::Sender<bool>,
 }
@@ -32,7 +31,6 @@ impl Prices {
     /// `tokens` are the custom ones to price. Their provider learns which, so the channel must
     /// hold only those an unlocked wallet shows.
     pub fn new(
-        config: &PriceFeedConfig,
         currency: FiatCurrency,
         is_enabled: bool,
         tokens: watch::Receiver<BTreeSet<CustomToken>>,
@@ -41,10 +39,9 @@ impl Prices {
     ) -> (Self, [PriceLoop; 3]) {
         let fetch: Arc<dyn Fetch> = Arc::new(RestingFetch::new(fetch, Arc::clone(&clock)));
         let (history, history_loader) =
-            PriceHistoryFeed::new(config, Arc::clone(&fetch), Arc::clone(&clock));
-        let charts = PriceCharts::new(config, Arc::clone(&fetch), Arc::clone(&clock));
-        let (quotes, poller) =
-            PriceFeed::new(config, currency, Arc::clone(&fetch), Arc::clone(&clock));
+            PriceHistoryLoader::new(Arc::clone(&fetch), Arc::clone(&clock));
+        let charts = PriceCharts::new(Arc::clone(&fetch), Arc::clone(&clock));
+        let (quotes, poller) = PriceFeed::new(currency, Arc::clone(&fetch), Arc::clone(&clock));
         let token_poller = TokenPoller::new(quotes.clone(), tokens, fetch, clock);
         let (switch, enabled) = watch::channel(is_enabled);
         let loops: [PriceLoop; 3] = [
@@ -64,11 +61,11 @@ impl Prices {
     }
 
     pub fn history(&self) -> PriceHistory {
-        self.history.snapshot()
+        self.history.borrow().clone()
     }
 
     pub fn subscribe_history(&self) -> watch::Receiver<PriceHistory> {
-        self.history.subscribe()
+        self.history.clone()
     }
 
     pub async fn chart(&self, asset: AssetId, interval: CandleInterval) -> Option<PriceChart> {
@@ -147,7 +144,6 @@ mod tests {
     async fn a_chart_is_fetched_only_while_the_feed_is_on() {
         let fetch = Arc::new(RefusingFetch::default());
         let (prices, _loops) = Prices::new(
-            &PriceFeedConfig::default(),
             FiatCurrency::Usd,
             false,
             watch::channel(BTreeSet::new()).1,
@@ -169,7 +165,6 @@ mod tests {
             ..RefusingFetch::default()
         });
         let (prices, _loops) = Prices::new(
-            &PriceFeedConfig::default(),
             FiatCurrency::Usd,
             true,
             watch::channel(BTreeSet::new()).1,

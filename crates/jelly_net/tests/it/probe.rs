@@ -10,21 +10,27 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use crate::common::{ENDPOINT_A, endpoint, harness};
+use crate::common::{ENDPOINT_A, Harness, endpoint, harness};
+
+async fn probe_a(harness: &Harness) -> ProbeReport {
+    let connector = harness.connector.as_ref();
+    probe(connector, connector.clock.as_ref(), &endpoint(ENDPOINT_A).expect("an endpoint")).await
+}
+
+async fn probe_rest(url: &str) -> ProbeReport {
+    let endpoint = Endpoint::parse(ChainId::Bitcoin, Transport::FeeApi, url).expect("loopback");
+    let http = HttpClient::new(None).expect("the client builds");
+    probe_reachable(&http, &FakeClock::default(), &endpoint).await
+}
 
 #[tokio::test(start_paused = true)]
 async fn a_confirmed_endpoint_is_verified_with_the_time_the_dial_and_the_check_took() {
     let harness = harness(&[]);
     *harness.connector.advance_on_connect.lock() = Duration::from_millis(40);
 
-    let report = probe(
-        harness.connector.as_ref(),
-        harness.connector.clock.as_ref(),
-        &endpoint(ENDPOINT_A).expect("an endpoint"),
-    )
-    .await;
+    let report = probe_a(&harness).await;
 
-    assert_eq!(report, ProbeReport::Verified { latency_ms: 40 });
+    assert_eq!(report, ProbeReport::Reachable { latency_ms: 40 });
     assert_eq!(*harness.connector.identity_checks.lock(), vec![ENDPOINT_A.to_owned()]);
 }
 
@@ -33,12 +39,7 @@ async fn a_host_on_another_network_is_reported_as_the_wrong_network() {
     let harness = harness(&[]);
     harness.connector.wrong_network_urls.lock().push(ENDPOINT_A.to_owned());
 
-    let report = probe(
-        harness.connector.as_ref(),
-        harness.connector.clock.as_ref(),
-        &endpoint(ENDPOINT_A).expect("an endpoint"),
-    )
-    .await;
+    let report = probe_a(&harness).await;
 
     assert_eq!(report, ProbeReport::WrongNetwork);
 }
@@ -48,12 +49,7 @@ async fn a_failed_dial_is_unreachable_and_asks_nothing() {
     let harness = harness(&[]);
     harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
 
-    let report = probe(
-        harness.connector.as_ref(),
-        harness.connector.clock.as_ref(),
-        &endpoint(ENDPOINT_A).expect("an endpoint"),
-    )
-    .await;
+    let report = probe_a(&harness).await;
 
     assert_eq!(report, ProbeReport::Unreachable { failure: ProbeFailure::NoConnection });
     assert_eq!(*harness.connector.identity_checks.lock(), Vec::<String>::new());
@@ -64,12 +60,7 @@ async fn a_check_that_never_answers_runs_out_of_the_probe_budget() {
     let harness = harness(&[]);
     harness.connector.silent_identity_urls.lock().push(ENDPOINT_A.to_owned());
 
-    let report = probe(
-        harness.connector.as_ref(),
-        harness.connector.clock.as_ref(),
-        &endpoint(ENDPOINT_A).expect("an endpoint"),
-    )
-    .await;
+    let report = probe_a(&harness).await;
 
     assert_eq!(report, ProbeReport::Unreachable { failure: ProbeFailure::TimedOut });
 }
@@ -78,11 +69,8 @@ async fn a_check_that_never_answers_runs_out_of_the_probe_budget() {
 async fn a_rest_service_that_answers_at_all_is_reachable() {
     let server =
         LoopbackHttp::start(|_| ("404 Not Found", String::new())).await.expect("a loopback server");
-    let endpoint =
-        Endpoint::parse(ChainId::Bitcoin, Transport::FeeApi, server.url()).expect("loopback");
-    let http = HttpClient::new(None).expect("the client builds");
 
-    let report = probe_reachable(&http, &FakeClock::default(), &endpoint).await;
+    let report = probe_rest(server.url()).await;
 
     assert_eq!(report, ProbeReport::Reachable { latency_ms: 0 });
     let requests = server.requests();
@@ -94,11 +82,8 @@ async fn a_rest_service_that_answers_at_all_is_reachable() {
 async fn a_rest_service_with_an_oversized_body_is_a_bad_answer() {
     let server =
         LoopbackHttp::start(|_| ("200 OK", "a".repeat(65_537))).await.expect("a loopback server");
-    let endpoint =
-        Endpoint::parse(ChainId::Bitcoin, Transport::FeeApi, server.url()).expect("loopback");
-    let http = HttpClient::new(None).expect("the client builds");
 
-    let report = probe_reachable(&http, &FakeClock::default(), &endpoint).await;
+    let report = probe_rest(server.url()).await;
 
     assert_eq!(report, ProbeReport::Unreachable { failure: ProbeFailure::BadAnswer });
     assert_eq!(server.requests().len(), 1);
@@ -109,11 +94,8 @@ async fn a_rest_service_failing_on_its_own_side_is_unreachable() {
     let server = LoopbackHttp::start(|_| ("503 Service Unavailable", String::new()))
         .await
         .expect("a loopback server");
-    let endpoint =
-        Endpoint::parse(ChainId::Bitcoin, Transport::FeeApi, server.url()).expect("loopback");
-    let http = HttpClient::new(None).expect("the client builds");
 
-    let report = probe_reachable(&http, &FakeClock::default(), &endpoint).await;
+    let report = probe_rest(server.url()).await;
 
     assert_eq!(report, ProbeReport::Unreachable { failure: ProbeFailure::HttpStatus });
     assert_eq!(server.requests().len(), 1);
@@ -138,10 +120,8 @@ async fn refusing_tls() -> io::Result<(String, JoinHandle<io::Result<()>>)> {
 #[tokio::test]
 async fn a_failed_tls_handshake_on_the_http_path_is_reported_as_a_tls_failure() {
     let (url, server) = refusing_tls().await.expect("a loopback server");
-    let endpoint = Endpoint::parse(ChainId::Bitcoin, Transport::FeeApi, &url).expect("loopback");
-    let http = HttpClient::new(None).expect("the client builds");
 
-    let report = probe_reachable(&http, &FakeClock::default(), &endpoint).await;
+    let report = probe_rest(&url).await;
     server.await.expect("the server ran").expect("the client hello was read");
 
     assert_eq!(

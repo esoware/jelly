@@ -11,7 +11,7 @@ use crate::quote::QuoteRequest;
 use crate::ticker::Ticker;
 
 pub(crate) fn planned(tickers: &[Ticker]) -> QuoteRequest {
-    QuoteRequest::for_tickers(&tickers.iter().copied().collect()).expect("a planned request")
+    QuoteRequest::for_tickers(&tickers.iter().copied().collect())
 }
 
 pub(crate) fn rate_limited(wait: Duration) -> PriceError {

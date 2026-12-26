@@ -1,5 +1,8 @@
 use jelly_core::{Amount, Rejection, SignedTx};
-use monero_interface::FeeRate;
+use monero_interface::{FeeRate, ScannableBlock};
+use monero_wallet::block::Block;
+use monero_wallet::transaction::{Pruned, Transaction};
+use serde::Deserialize;
 
 use crate::adapter::MoneroAdapter;
 use crate::balance::MoneroBalance;
@@ -7,6 +10,41 @@ use crate::broadcast::BroadcastRefusal;
 use crate::fee;
 use crate::sign::{key_images_of, parse_signed};
 use crate::state::timelock_now_secs;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recorded {
+    pub spend_key: String,
+    pub view_key: String,
+    pub block: String,
+    pub pruned_transactions: Vec<String>,
+    pub output_index_for_first_ringct_output: Option<u64>,
+    pub tx_hash: String,
+    pub output_amount: u64,
+}
+
+pub fn recorded() -> Recorded {
+    serde_json::from_str(include_str!("../tests/fixtures/test_chain_block.json"))
+        .expect("the fixture parses")
+}
+
+pub fn recorded_block(recorded: &Recorded) -> ScannableBlock {
+    let block = Block::read(&mut hex::decode(&recorded.block).expect("hex").as_slice())
+        .expect("the block decodes");
+    let transactions = recorded
+        .pruned_transactions
+        .iter()
+        .map(|raw| {
+            Transaction::<Pruned>::read(&mut hex::decode(raw).expect("hex").as_slice())
+                .expect("the transaction decodes")
+        })
+        .collect();
+    ScannableBlock {
+        block,
+        transactions,
+        output_index_for_first_ringct_output: recorded.output_index_for_first_ringct_output,
+    }
+}
 
 pub fn account_balance(adapter: &MoneroAdapter, major: u32) -> MoneroBalance {
     let guard = adapter.state().lock();

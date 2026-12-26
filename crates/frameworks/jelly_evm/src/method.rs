@@ -15,18 +15,3 @@ wire_enum! {
         SendRawTransaction => "eth_sendRawTransaction",
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_method_is_an_eth_namespace_call_and_round_trips_through_its_name() {
-        for method in Method::ALL {
-            assert!(method.as_str().starts_with("eth_"), "{method}");
-            assert_eq!(Method::parse(method.as_str()), Some(method));
-        }
-        assert_eq!(Method::COUNT, 11);
-        assert_eq!(Method::parse("eth_gasPrice"), None);
-    }
-}

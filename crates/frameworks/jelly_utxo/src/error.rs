@@ -179,11 +179,11 @@ impl UtxoError {
         Self::Server { endpoint: endpoint.clone(), source: Box::new(error) }
     }
 
-    const fn label(&self) -> Option<&EndpointLabel> {
+    fn label(&self) -> Option<(&EndpointLabel, FailureKind)> {
         match *self {
-            Self::Electrum(ref inner) => inner.label(),
-            Self::Net(ref inner) => inner.label(),
-            Self::Server { ref endpoint, .. } => Some(endpoint),
+            Self::Electrum(ref inner) => Some((inner.label()?, inner.kind())),
+            Self::Net(ref inner) => Some((inner.label()?, inner.kind())),
+            Self::Server { ref endpoint, .. } => Some((endpoint, FailureKind::Protocol)),
             Self::InsufficientFunds { .. }
             | Self::Overflow { .. }
             | Self::AboveMaxMoney { .. }
@@ -225,54 +225,6 @@ impl UtxoError {
             | Self::AlreadyConfirmed { .. }
             | Self::UnnameableRecipient { .. }
             | Self::UnpricedDescendant { .. } => None,
-        }
-    }
-
-    const fn kind(&self) -> FailureKind {
-        match *self {
-            Self::Electrum(ref inner) => inner.kind(),
-            Self::Net(ref inner) => inner.kind(),
-            Self::Server { .. } | Self::OriginalOverspends { .. } => FailureKind::Protocol,
-            Self::InsufficientFunds { .. }
-            | Self::Overflow { .. }
-            | Self::AboveMaxMoney { .. }
-            | Self::Dust { .. }
-            | Self::BelowRelayFloor { .. }
-            | Self::FeeCeiling { .. }
-            | Self::TooManyInputs { .. }
-            | Self::Unconfirmed { .. }
-            | Self::NoBumpMethod { .. }
-            | Self::NotReplaceable { .. }
-            | Self::RateNotIncreased { .. }
-            | Self::RecipientNotFound
-            | Self::NoChange { .. }
-            | Self::ChangeSpent { .. }
-            | Self::AncestorLimit { .. }
-            | Self::OutpointClaimed { .. }
-            | Self::UnspendableScript
-            | Self::WrongKey
-            | Self::MissingPrevout { .. }
-            | Self::Payload { .. }
-            | Self::Signing { .. }
-            | Self::InvalidTip { .. }
-            | Self::Address(_)
-            | Self::Key(_)
-            | Self::Cursor(_)
-            | Self::UnreadableState
-            | Self::RefusedAddress { .. }
-            | Self::ForeignAsset { .. }
-            | Self::ForeignChain { .. }
-            | Self::NotWatched { .. }
-            | Self::NoSource
-            | Self::ForeignFeeSelection { .. }
-            | Self::FeeRate { .. }
-            | Self::NotATxid
-            | Self::NotATransaction
-            | Self::NotOurs { .. }
-            | Self::SharedFunding { .. }
-            | Self::AlreadyConfirmed { .. }
-            | Self::UnnameableRecipient { .. }
-            | Self::UnpricedDescendant { .. } => FailureKind::Client,
         }
     }
 
@@ -332,7 +284,7 @@ impl UtxoError {
             Self::InsufficientFunds { needed, available } => {
                 ChainError::InsufficientFunds { asset: AssetId::Native(chain), needed, available }
             }
-            Self::Electrum(inner) => inner.into_chain_error(chain),
+            Self::Electrum(inner) => inner.into_chain_error(),
             Self::Net(inner) => inner.into(),
             Self::Cursor(source) => ChainError::internal("utxo cursor storage", source),
             error @ Self::UnreadableState => ChainError::internal("utxo stored state", error),
@@ -384,10 +336,10 @@ impl From<UtxoError> for NetError {
         if let UtxoError::Net(net) = error {
             return net;
         }
-        let Some(endpoint) = error.label().cloned() else {
+        let Some((endpoint, kind)) = error.label() else {
             return Self::config("a utxo failure with no endpoint", error);
         };
-        let kind = error.kind();
+        let endpoint = endpoint.clone();
         Self::endpoint(&endpoint, kind, error)
     }
 }

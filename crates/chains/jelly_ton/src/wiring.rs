@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use jelly_core::{BuildError, BuildRequest, ChainAdapter, ChainError, Transport};
+use jelly_core::{BuildError, BuildRequest, ChainAdapter};
 use jelly_net::{Endpoint, HttpConnector, Network, ProbeReport};
 
 use crate::adapter::TonAdapter;
@@ -13,7 +13,7 @@ pub async fn build(
     request: &BuildRequest,
 ) -> Result<Arc<dyn ChainAdapter>, BuildError> {
     let pool = network.primary_pool(&SPEC, rpc(network))?;
-    let node = PooledNode::new(pool, network.http(), REQUEST_SPACING).map_err(ChainError::from)?;
+    let node = PooledNode::new(pool, network.http(), REQUEST_SPACING);
     let adapter = TonAdapter::new(
         Arc::new(node),
         Arc::clone(&request.cursors),
@@ -24,11 +24,7 @@ pub async fn build(
 }
 
 pub async fn probe(network: &Network, endpoint: &Endpoint) -> ProbeReport {
-    if endpoint.transport() == Transport::HttpJsonrpc {
-        jelly_net::probe(&rpc(network), network.clock().as_ref(), endpoint).await
-    } else {
-        ProbeReport::unused_transport(endpoint.label())
-    }
+    jelly_net::probe(&rpc(network), network.clock().as_ref(), endpoint).await
 }
 
 fn rpc(network: &Network) -> HttpConnector {

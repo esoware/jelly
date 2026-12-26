@@ -1,14 +1,13 @@
 use std::sync::Arc;
 
-use bitcoin::Weight;
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
     FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, Transport,
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
-    Auction, Base58Versions, BumpMethod, DustRule, FeeMarket, KnownBlock, Replacement, UtxoCodec,
-    UtxoEntry, UtxoParams, WifFormat,
+    Auction, Base58Versions, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoCodec, UtxoEntry,
+    UtxoParams, WifFormat,
 };
 
 const FEE_RATE_UNIT: &str = "sat/vB";
@@ -38,7 +37,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_tx_url: Some("https://mempool.space/tx/{txid}"),
     explorer_address_url: Some("https://mempool.space/address/{address}"),
     transports: &[Transport::ElectrumSsl, Transport::FeeApi],
-    primary_transport: Transport::ElectrumSsl,
     can_bump_fee: true,
     can_cancel: false,
     can_track_sends: false,
@@ -82,33 +80,29 @@ pub const PARAMS: UtxoParams = UtxoParams {
         ],
     }),
     is_merge_mined: false,
-    has_segwit: true,
     scan_stream: ScanStream::BitcoinElectrumStatus,
     dust: DustRule::RelayFee(FeeRate::from_sat_per_kwu(750)),
     min_relay_fee: FeeRate::from_sat_per_kwu(25),
     incremental_relay_fee: FeeRate::from_sat_per_kwu(25),
     max_money: Amount::from_base_units(21_000_000 * 100_000_000),
-    max_standard_weight: Weight::from_wu(400_000),
     // Core's `DEFAULT_TRANSACTION_MINFEE` of 1000 sat/kvB.
     min_tx_fee: FeeRate::from_sat_per_kwu(250),
     fee_market: FeeMarket::Auction(Auction {
         // Match `hourFee`, `halfHourFee`, and `fastestFee`. Core answers a one-block
         // target with its two-block estimate.
         target_blocks: [6, 3, 1],
-        block_vsize: 1_000_000,
         // Thousandths of a sat/vB. Older deployments serve only the whole-number fallback.
         api_route: "/v1/fees/precise",
         api_fallback_route: Some("/v1/fees/recommended"),
     }),
     // Core 28 replaces a payment whether or not it signals. Signaling lets older nodes
     // take the user's own bump.
-    replacement: Replacement::ByDefault,
+    should_signal_replacement: true,
     bump_method: Some(BumpMethod::Replace),
     has_height_locktime: true,
-    sighash_fork_id: None,
+    has_fork_id: false,
     has_cash_tokens: false,
     has_slp_tokens: false,
-    confirmation_watch_depth: 6,
     block_interval_seconds: 600,
     coinbase_maturity: 100,
     pegout_maturity: 0,

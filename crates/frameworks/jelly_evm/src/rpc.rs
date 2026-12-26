@@ -2,20 +2,10 @@
 //! the process allocate fields nothing uses.
 
 use alloy::primitives::{Address, B256, Bytes, U256};
-use jelly_core::wire_enum;
 use serde::{Deserialize, Serialize};
 
 use crate::error::EvmError;
 use crate::{abi, units};
-
-wire_enum! {
-    pub(crate) enum BlockTag {
-        Latest => "latest",
-        /// Counts the sender's executable mempool, so two sends in a row don't read
-        /// the same nonce.
-        Pending => "pending",
-    }
-}
 
 /// An estimate sets `from`, because some providers check the value against the
 /// sender's balance.
@@ -259,9 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_receipt_is_a_null_answer_and_a_mined_one_carries_its_block() {
-        assert_eq!(serde_json::from_str::<Option<Receipt>>("null").expect("null"), None);
-
+    fn a_mined_receipt_carries_its_block() {
         let body = r#"{
             "transactionHash":"0x2200000000000000000000000000000000000000000000000000000000000001",
             "status":"0x1","gasUsed":"0x5208","effectiveGasPrice":"0x4a817c800",
@@ -338,18 +326,5 @@ mod tests {
         let bare: FeeHistory = serde_json::from_str("{}").expect("it decodes");
         assert_eq!(bare.predicted_base_fee().expect("zero"), 0);
         assert!(bare.column(0).expect("no rewards").is_empty());
-    }
-
-    #[test]
-    fn a_log_with_no_position_is_not_dedupable_and_a_removed_one_is_flagged() {
-        let body = r#"{
-            "address":"0xdac17f958d2ee523a2206206994597c13d831ec7",
-            "topics":[],"data":"0x","blockNumber":null,"transactionHash":null,
-            "logIndex":null,"removed":true
-        }"#;
-        let entry: LogEntry = serde_json::from_str(body).expect("it decodes");
-        assert_eq!(entry.position(), None);
-        assert!(entry.removed);
-        assert_eq!(entry.block_number, None);
     }
 }

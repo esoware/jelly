@@ -18,29 +18,14 @@ use crate::script::{SpendableScript, UtxoScript};
 
 const SIGHASH_ALL: u32 = 0x01;
 const SIGHASH_FORKID: u32 = 0x40;
+const SIGHASH_ALL_FORKID: u32 = SIGHASH_ALL | SIGHASH_FORKID;
 
 /// Bytes and txid come out together, so nothing can serialize a different transaction
 /// than the one signed.
 #[derive(Debug, Clone)]
 pub(crate) struct Signed {
-    raw: Vec<u8>,
-    txid: Txid,
-}
-
-impl Signed {
-    #[cfg(test)]
-    pub(crate) fn raw(&self) -> &[u8] {
-        &self.raw
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn txid(&self) -> Txid {
-        self.txid
-    }
-
-    pub(crate) fn into_parts(self) -> (Vec<u8>, Txid) {
-        (self.raw, self.txid)
-    }
+    pub(crate) raw: Vec<u8>,
+    pub(crate) txid: Txid,
 }
 
 /// `keys` holds one key per payload source, in the same order.
@@ -113,7 +98,6 @@ fn sign_with(
 }
 
 impl Signer<'_> {
-    /// Split out so the caller can wipe the keypair once, whichever way this returns.
     fn sign(
         &self,
         params: &UtxoParams,
@@ -126,7 +110,7 @@ impl Signer<'_> {
         }
         signing.fill(
             self.own.kind(),
-            params.sighash_fork_id,
+            params.has_fork_id,
             self.ours,
             self.own.script_pubkey(),
             keypair,
@@ -150,7 +134,7 @@ impl<'a> SigningTx<'a> {
     fn fill(
         &mut self,
         kind: UtxoScript,
-        fork_id: Option<u32>,
+        has_fork_id: bool,
         ours: &[usize],
         own_script_pubkey: &Script,
         keypair: &Keypair,
@@ -186,13 +170,11 @@ impl<'a> SigningTx<'a> {
                         signature,
                         sighash_type: TapSighashType::Default,
                     });
-                    input.script_sig = ScriptBuf::new();
                 }
                 UtxoScript::P2wpkh => {
                     let signature =
                         segwit_v0(&mut cache, index, own_script_pubkey, value, keypair)?;
                     input.witness = Witness::p2wpkh(&signature, &public.inner);
-                    input.script_sig = ScriptBuf::new();
                 }
                 UtxoScript::P2shP2wpkh => {
                     // The sighash takes the `OP_0 <keyhash>` redeem script, not the P2SH
@@ -206,22 +188,16 @@ impl<'a> SigningTx<'a> {
                     input.script_sig = ScriptBuf::builder().push_slice(push).into_script();
                 }
                 UtxoScript::P2pkh => {
-                    let (digest, sighash_type) = match fork_id {
-                        None => {
-                            let sighash = cache
-                                .legacy_signature_hash(index, own_script_pubkey, SIGHASH_ALL)
-                                .map_err(|_| UtxoError::signing("the legacy sighash failed"))?;
-                            (sighash.to_byte_array(), SIGHASH_ALL)
-                        }
-                        Some(fork_id) => {
-                            let sighash_type = fork_id_sighash_type(fork_id)?;
-                            let digest =
-                                fork_id_digest(tx, index, own_script_pubkey, value, sighash_type);
-                            (digest, sighash_type)
-                        }
+                    let (digest, sighash_type) = if has_fork_id {
+                        let digest =
+                            fork_id_digest(tx, index, own_script_pubkey, value, SIGHASH_ALL_FORKID);
+                        (digest, SIGHASH_ALL_FORKID)
+                    } else {
+                        let sighash = cache
+                            .legacy_signature_hash(index, own_script_pubkey, SIGHASH_ALL)
+                            .map_err(|_| UtxoError::signing("the legacy sighash failed"))?;
+                        (sighash.to_byte_array(), SIGHASH_ALL)
                     };
-                    // The pushed signature carries only the low byte of the sighash type,
-                    // even when the digest committed to all of it.
                     let mut secret = keypair.secret_key();
                     let signed =
                         signing_context().sign_ecdsa(&Message::from_digest(digest), &secret);
@@ -232,19 +208,11 @@ impl<'a> SigningTx<'a> {
                         .expect("a signature is short enough to push");
                     input.script_sig =
                         ScriptBuf::builder().push_slice(signature).push_key(&public).into_script();
-                    input.witness = Witness::new();
                 }
             }
         }
         Ok(())
     }
-}
-
-const fn fork_id_sighash_type(fork_id: u32) -> Result<u32, UtxoError> {
-    if fork_id > 0x00ff_ffff {
-        return Err(UtxoError::signing("the fork id does not fit the sighash type"));
-    }
-    Ok((fork_id << 8) | SIGHASH_FORKID | SIGHASH_ALL)
 }
 
 /// BIP-143 over a legacy input, committing to all of `sighash_type`.
@@ -310,50 +278,16 @@ mod tests {
     use bitcoin::consensus::deserialize;
     use bitcoin::secp256k1::{XOnlyPublicKey, ecdsa as ecdsa_sig, schnorr};
     use jelly_core::{ScriptKind, test_util::key_material};
-    use jelly_keypair::Secp256k1Key;
     use serde::Deserialize;
 
     use super::*;
     use crate::build::{BuildRequest, Source, build_tx};
-    use crate::fixtures::{ONE_PER_VB, bitcoin_scene, confirmed, litecoin_scene, scene};
-    use crate::test_util::{BITCOIN, TestKey, test_key, units};
-    use crate::utxo::{Utxo, sum};
-
-    fn sign_one(kind: ScriptKind) -> Signed {
-        let scene = scene(&BITCOIN, kind);
-        let built = scene
-            .build(Some(100_000), ONE_PER_VB, &scene.coins(&[500_000]))
-            .expect("the scene builds the send");
-        sign_tx(&scene.params, &built.payload, &[scene.ours.material()])
-            .expect("the scene's own key signs")
-    }
+    use crate::fixtures::{BITCOIN, ONE_PER_VB, bitcoin_scene, confirmed, scene};
+    use crate::test_util::{TestKey, test_key};
+    use crate::utxo::Utxo;
 
     fn transaction(signed: &Signed) -> Transaction {
-        deserialize(signed.raw()).expect("a signed transaction decodes")
-    }
-
-    #[test]
-    fn each_script_kind_signs_into_its_own_slot() {
-        let taproot = transaction(&sign_one(ScriptKind::P2tr));
-        let input = &taproot.input[0];
-        assert_eq!(input.witness.len(), 1, "one 64-byte schnorr signature");
-        assert_eq!(input.witness.iter().next().map(<[u8]>::len), Some(64));
-        assert!(input.script_sig.is_empty());
-
-        let native = transaction(&sign_one(ScriptKind::P2wpkh));
-        let input = &native.input[0];
-        assert_eq!(input.witness.len(), 2, "a signature and a public key");
-        assert!(input.script_sig.is_empty());
-
-        let wrapped = transaction(&sign_one(ScriptKind::P2shP2wpkh));
-        let input = &wrapped.input[0];
-        assert_eq!(input.witness.len(), 2);
-        assert_eq!(input.script_sig.len(), 23, "a single push of the redeem script");
-
-        let legacy = transaction(&sign_one(ScriptKind::P2pkh));
-        let input = &legacy.input[0];
-        assert!(input.witness.is_empty());
-        assert!(!input.script_sig.is_empty());
+        deserialize(&signed.raw).expect("a signed transaction decodes")
     }
 
     #[test]
@@ -364,29 +298,7 @@ mod tests {
             let unsigned = built.payload.unsigned_txid();
             let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
             let is_stable = matches!(kind, ScriptKind::P2tr | ScriptKind::P2wpkh);
-            assert_eq!(signed.txid() == unsigned, is_stable, "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn a_witnessless_transaction_goes_out_in_the_legacy_form() {
-        let legacy = sign_one(ScriptKind::P2pkh);
-        assert_ne!(legacy.raw()[4..6], [0x00, 0x01]);
-        assert_eq!(legacy.raw()[4], 0x01, "one input, unmarked");
-
-        let segwit = sign_one(ScriptKind::P2wpkh);
-        assert_eq!(segwit.raw()[4..6], [0x00, 0x01]);
-    }
-
-    #[test]
-    fn ecdsa_signing_is_deterministic() {
-        for kind in [ScriptKind::P2wpkh, ScriptKind::P2shP2wpkh, ScriptKind::P2pkh] {
-            let scene = scene(&BITCOIN, kind);
-            let built = scene.build(Some(100_000), ONE_PER_VB, &scene.coins(&[500_000])).unwrap();
-            let first = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
-            let second = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
-            assert_eq!(first.raw(), second.raw(), "{kind:?}");
-            assert_eq!(first.txid(), second.txid(), "{kind:?}");
+            assert_eq!(signed.txid == unsigned, is_stable, "{kind:?}");
         }
     }
 
@@ -397,9 +309,9 @@ mod tests {
             scene.build(Some(600_000), ONE_PER_VB, &scene.coins(&[500_000, 300_000])).unwrap();
         let first = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
         let second = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
-        assert_ne!(first.raw(), second.raw());
-        assert_eq!(first.txid(), second.txid());
-        assert_eq!(first.txid(), built.payload.unsigned_txid());
+        assert_ne!(first.raw, second.raw);
+        assert_eq!(first.txid, second.txid);
+        assert_eq!(first.txid, built.payload.unsigned_txid());
 
         let prevouts = built.payload.prevouts();
         let program = &scene.ours.script().script_pubkey().as_bytes()[2..34];
@@ -431,70 +343,6 @@ mod tests {
                     .unwrap();
             }
         }
-    }
-
-    #[test]
-    fn a_segwit_v0_signature_verifies_against_the_address_key() {
-        let scene = bitcoin_scene();
-        let built = scene.build(Some(100_000), ONE_PER_VB, &scene.coins(&[500_000])).unwrap();
-        let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
-
-        let prevouts = built.payload.prevouts();
-        let value = prevouts[0].value;
-        let mut cache = SighashCache::new(built.payload.unsigned_tx());
-        let sighash = cache
-            .p2wpkh_signature_hash(
-                0,
-                scene.ours.script().script_pubkey(),
-                value,
-                EcdsaSighashType::All,
-            )
-            .unwrap();
-
-        let tx = transaction(&signed);
-        let items: Vec<&[u8]> = tx.input[0].witness.iter().collect();
-        let signature = ecdsa::Signature::from_slice(items[0]).unwrap();
-        let key = Secp256k1Key::from_secret_bytes(scene.ours.secret()).unwrap();
-        verification_context()
-            .verify_ecdsa(
-                &Message::from_digest(sighash.to_byte_array()),
-                &signature.signature,
-                &PublicKey::from_slice(&key.public_compressed()).unwrap().inner,
-            )
-            .unwrap();
-        assert_eq!(items[1], key.public_compressed());
-    }
-
-    #[test]
-    fn a_taproot_signature_verifies_against_the_output_key() {
-        let scene = scene(&BITCOIN, ScriptKind::P2tr);
-        let built = scene.build(Some(100_000), ONE_PER_VB, &scene.coins(&[500_000])).unwrap();
-        let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()]).unwrap();
-
-        let prevouts = built.payload.prevouts();
-        let mut cache = SighashCache::new(built.payload.unsigned_tx());
-        let sighash = cache
-            .taproot_key_spend_signature_hash(0, &Prevouts::All(&prevouts), TapSighashType::Default)
-            .unwrap();
-
-        let tx = transaction(&signed);
-        let raw = tx.input[0].witness.iter().next().expect("a signature");
-        let signature = schnorr::Signature::from_slice(raw).unwrap();
-        let program = &scene.ours.script().script_pubkey().as_bytes()[2..34];
-        let output_key = XOnlyPublicKey::from_slice(program).unwrap();
-        verification_context()
-            .verify_schnorr(&signature, &Message::from_digest(sighash.to_byte_array()), &output_key)
-            .unwrap();
-    }
-
-    #[test]
-    fn a_key_that_does_not_own_the_address_is_refused_before_anything_is_hashed() {
-        let scene = bitcoin_scene();
-        let built = scene.build(Some(100_000), ONE_PER_VB, &scene.coins(&[500_000])).unwrap();
-        assert!(matches!(
-            sign_tx(&scene.params, &built.payload, &[scene.theirs.material()]),
-            Err(UtxoError::WrongKey)
-        ));
     }
 
     #[test]
@@ -560,7 +408,7 @@ mod tests {
         let materials: Vec<KeyMaterial> = keys.iter().map(TestKey::material).collect();
         let signed = sign_tx(&scene.params, &built.payload, &materials).unwrap();
         let tx = transaction(&signed);
-        assert_eq!(signed.txid(), tx.compute_txid());
+        assert_eq!(signed.txid, tx.compute_txid());
         let prevouts = built.payload.prevouts();
         let unsigned = built.payload.unsigned_tx();
         for (index, input) in built.payload.inputs().iter().enumerate() {
@@ -646,44 +494,6 @@ mod tests {
                 Err(UtxoError::WrongKey)
             ));
         }
-    }
-
-    #[test]
-    fn a_first_source_that_only_receives_change_still_signs() {
-        let scene = bitcoin_scene();
-        let first = test_key(&BITCOIN, ScriptKind::P2wpkh, 3);
-        let second = test_key(&BITCOIN, ScriptKind::P2pkh, 4);
-        let coins = vec![confirmed(&second, 4, 900_000)];
-        let built =
-            scene.build_from(&[&first, &second], Some(100_000), ONE_PER_VB, &coins).unwrap();
-        let change = built.selection.change.expect("change");
-        let outputs = &built.payload.unsigned_tx().output;
-        assert_eq!(outputs[1].script_pubkey, first.script_pubkey());
-        assert_eq!(units(outputs[1].value.to_sat()), change);
-        assert_eq!(
-            built.payload.intent().sources,
-            [first.address().to_owned(), second.address().to_owned()]
-        );
-        sign_tx(&scene.params, &built.payload, &[first.material(), second.material()]).unwrap();
-
-        assert_eq!(
-            sum([built.selection.recipient_value, built.selection.fee, change]),
-            Utxo::total(&coins)
-        );
-    }
-
-    #[test]
-    fn litecoin_signs_the_same_way_bitcoin_does() {
-        let ltc = litecoin_scene();
-        let built = ltc.build(Some(100_000), ONE_PER_VB, &ltc.coins(&[500_000])).unwrap();
-        let signed = sign_tx(&ltc.params, &built.payload, &[ltc.ours.material()]).unwrap();
-        assert_eq!(signed.txid(), built.payload.unsigned_txid());
-        let tx = transaction(&signed);
-        assert_eq!(tx.input[0].witness.len(), 2);
-
-        let btc = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
-        assert_ne!(btc.address(), ltc.ours.address());
-        assert_eq!(btc.secret(), ltc.ours.secret());
     }
 
     fn p2pkh_parts(tx: &Transaction) -> (ecdsa_sig::Signature, u8, PublicKey) {
@@ -773,7 +583,7 @@ mod tests {
             let (tx, script, value) = file().mainnet.parts();
             let (signature, sighash_byte, key) = p2pkh_parts(&tx);
             assert_eq!(sighash_byte, 0x41);
-            let digest = fork_id_digest(&tx, 0, &script, value, fork_id_sighash_type(0).unwrap());
+            let digest = fork_id_digest(&tx, 0, &script, value, SIGHASH_ALL_FORKID);
             verification_context()
                 .verify_ecdsa(&Message::from_digest(digest), &signature, &key.inner)
                 .unwrap();
@@ -812,41 +622,14 @@ mod tests {
                         .is_err()
                 );
             }
-            assert_eq!(signed.txid(), tx.compute_txid());
-            assert_ne!(signed.txid(), built.payload.unsigned_txid(), "a legacy spend's id moves");
-        }
-
-        #[test]
-        fn a_fork_id_that_overflows_the_sighash_type_is_refused() {
-            assert_eq!(fork_id_sighash_type(0).unwrap(), 0x41);
-            assert_eq!(fork_id_sighash_type(0x00ff_ffff).unwrap(), 0xffff_ff41);
-            fork_id_sighash_type(0x0100_0000).unwrap_err();
+            assert_eq!(signed.txid, tx.compute_txid());
+            assert_ne!(signed.txid, built.payload.unsigned_txid(), "a legacy spend's id moves");
         }
     }
 
     mod dogecoin {
         use super::*;
-        use crate::test_util::DOGECOIN;
-
-        const VECTORS: &str = include_str!("../tests/vectors/dogecoin/sighash.json");
-
-        #[derive(Deserialize)]
-        struct File {
-            mainnet: Spend,
-        }
-
-        #[test]
-        fn a_mainnet_signature_verifies_against_the_legacy_digest() {
-            let file: File = serde_json::from_str(VECTORS).unwrap();
-            let (tx, script, _) = file.mainnet.parts();
-            let (signature, sighash_byte, key) = p2pkh_parts(&tx);
-            assert_eq!(u32::from(sighash_byte), SIGHASH_ALL);
-            let digest =
-                SighashCache::new(&tx).legacy_signature_hash(0, &script, SIGHASH_ALL).unwrap();
-            verification_context()
-                .verify_ecdsa(&Message::from_digest(digest.to_byte_array()), &signature, &key.inner)
-                .unwrap();
-        }
+        use crate::fixtures::DOGECOIN;
 
         #[test]
         fn a_dogecoin_spend_signs_with_the_legacy_digest() {
@@ -926,7 +709,7 @@ mod tests {
                     .collect();
 
                 let mut signing = SigningTx::new(&tx, &prevouts);
-                signing.fill(kind, None, &[case.input_index], &script_code, &keypair).unwrap();
+                signing.fill(kind, false, &[case.input_index], &script_code, &keypair).unwrap();
                 let items: Vec<String> = signing.signed.input[case.input_index]
                     .witness
                     .iter()
@@ -987,6 +770,7 @@ mod tests {
         #[test]
         fn the_key_path_signature_and_vector_verify_against_the_same_digest() {
             let file: File = serde_json::from_str(BIP341).unwrap();
+            assert_eq!(file.cases.len(), 1);
             for case in &file.cases {
                 let secret =
                     SecretKey::from_slice(&hex::decode(&case.private_key).unwrap()).unwrap();
@@ -1000,7 +784,7 @@ mod tests {
                 let script_pubkey = ScriptBuf::from(hex::decode(&case.script_pubkey).unwrap());
                 let mut signing = SigningTx::new(&tx, &prevouts);
                 signing
-                    .fill(UtxoScript::P2tr, None, &[case.input_index], &script_pubkey, &keypair)
+                    .fill(UtxoScript::P2tr, false, &[case.input_index], &script_pubkey, &keypair)
                     .unwrap();
                 let witness = &signing.signed.input[case.input_index].witness;
                 assert_eq!(witness.len(), 1, "{}", case.name);

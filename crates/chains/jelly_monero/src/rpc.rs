@@ -5,17 +5,11 @@ use crate::broadcast::{BroadcastRefusal, BroadcastReply};
 use crate::error::MoneroError;
 use crate::fee::{FeeLadder, MAX_PICONERO_PER_WEIGHT};
 
-/// From wallet2's `get_fee_multiplier`.
-const LEGACY_MULTIPLIERS: [u64; 3] = [1, 5, 25];
-
-/// Older daemons send only the base rate `fee`, with no `fees` table. A daemon that
-/// omits `quantization_mask` quantizes by one.
+/// A daemon that omits `quantization_mask` quantizes by one.
 #[derive(Debug, Deserialize)]
 pub(crate) struct FeeEstimateAnswer {
     status: String,
     fees: Option<Vec<u64>>,
-    #[serde(default)]
-    fee: u64,
     #[serde(default = "one")]
     quantization_mask: u64,
 }
@@ -30,24 +24,13 @@ impl FeeEstimateAnswer {
             return Err(MoneroError::answer(endpoint, "the node reported no fee estimate"));
         }
         // The fourth tier is wallet2's priority tier, which no level pays.
-        let per_weight = match self.fees.as_deref() {
-            Some([unimportant, normal, elevated, ..]) => [*unimportant, *normal, *elevated],
-            Some(_) => {
-                return Err(MoneroError::answer(
-                    endpoint,
-                    "the node quoted fewer than three fee tiers",
-                ));
-            }
-            None => {
-                let [unimportant, normal, elevated] = LEGACY_MULTIPLIERS;
-                let scale = |multiplier: u64| {
-                    self.fee.checked_mul(multiplier).ok_or_else(|| {
-                        MoneroError::answer(endpoint, "the quoted base fee overflows")
-                    })
-                };
-                [scale(unimportant)?, scale(normal)?, scale(elevated)?]
-            }
+        let Some([unimportant, normal, elevated, ..]) = self.fees.as_deref() else {
+            return Err(MoneroError::answer(
+                endpoint,
+                "the node quoted fewer than three fee tiers",
+            ));
         };
+        let per_weight = [*unimportant, *normal, *elevated];
         // Rounding up to a mask at the ceiling adds at most one weight unit's fee.
         if self.quantization_mask > MAX_PICONERO_PER_WEIGHT {
             return Err(MoneroError::answer(endpoint, "the node rounds fees up too far"));
@@ -197,6 +180,7 @@ impl SendRawAnswer {
 mod tests {
     use jelly_core::{RejectionKind, test_util::endpoint};
     use monero_interface::FeeRate;
+    use serde_json::json;
 
     use super::*;
     use crate::fee::{MoneroPriority, estimate_fee, estimate_weight};
@@ -220,14 +204,6 @@ mod tests {
             FeeRate::new(20_000, 10_000).expect("a rate"),
             "every rate carries the daemon's quantization mask"
         );
-    }
-
-    #[test]
-    fn a_daemon_without_a_per_priority_table_is_scaled_the_way_wallet2_scales_it() {
-        let answer = estimate(r#"{"status":"OK","fee":300,"quantization_mask":1}"#);
-        let ladder = answer.ladder(&endpoint()).expect("a ladder");
-        let seen: Vec<u64> = ladder.rates().iter().map(FeeRate::per_weight).collect();
-        assert_eq!(seen, vec![300, 1_500, 7_500]);
     }
 
     #[test]
@@ -288,16 +264,18 @@ mod tests {
         let ok: SendRawAnswer = serde_json::from_str(r#"{"status":"OK"}"#).expect("parses");
         assert_eq!(ok.read(), BroadcastReply::Accepted);
 
-        let double: SendRawAnswer =
-            serde_json::from_str(r#"{"status":"Failed","double_spend":true,"reason":"unhelpful"}"#)
-                .expect("parses");
-        let refused = double.read();
-        assert!(
-            matches!(&refused, BroadcastReply::Refused(rejection)
-                if rejection.kind == RejectionKind::DoubleSpend
-                    && rejection.detail == "unhelpful"),
-            "{refused:?}"
-        );
+        // The words alone would give `DidNotLand`, which frees the inputs of a first attempt.
+        let reason = "transaction fee is too low";
+        for (boolean, refusal) in [
+            ("not_relayed", BroadcastRefusal::NotRelayed),
+            ("double_spend", BroadcastRefusal::DoubleSpend),
+        ] {
+            let answer: SendRawAnswer = serde_json::from_value(
+                json!({"status": "Failed", boolean: true, "reason": reason}),
+            )
+            .expect("parses");
+            assert_eq!(answer.read(), BroadcastReply::Refused(refusal.into_rejection(reason)));
+        }
 
         let textual: SendRawAnswer =
             serde_json::from_str(r#"{"status":"Failed","reason":"transaction fee is too low"}"#)

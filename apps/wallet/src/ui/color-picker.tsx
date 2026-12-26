@@ -22,15 +22,6 @@ interface ColorPickerProps {
 
 export function ColorPicker({ value, onValueChange, attachment }: ColorPickerProps) {
     const [color, setColor] = useState(() => parseColor(value).toFormat("hsb"))
-    const [lastValue, setLastValue] = useState(value)
-
-    if (value !== lastValue) {
-        setLastValue(value)
-        const next = parseColor(value)
-        if (next.toString("hex") !== color.toString("hex")) {
-            setColor(next.toFormat("hsb"))
-        }
-    }
 
     return (
         <AriaColorPicker

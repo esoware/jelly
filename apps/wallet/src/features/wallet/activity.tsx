@@ -1,6 +1,6 @@
 import { keepPreviousData, useInfiniteQuery, useQuery } from "@tanstack/react-query"
 import { useVirtualizer } from "@tanstack/react-virtual"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 
 import {
     ConfirmationMark,
@@ -18,7 +18,7 @@ import type {
 } from "@/ipc/bindings.gen.ts"
 import { assetChain, assetFromKey, assetKey, assetSymbol } from "@/lib/chain.ts"
 import { HISTORICAL_PRICE_NOTICE } from "@/lib/fiat.ts"
-import { formatClock, truncateMiddle } from "@/lib/format.ts"
+import { formatClock, startOfDayMs, truncateMiddle } from "@/lib/format.ts"
 import {
     DIRECTION_PARTIES,
     DIRECTION_TITLES,
@@ -349,6 +349,15 @@ const HEADING_HEIGHT_PX = 28
 const ROW_HEIGHT_PX = 48
 const OVERSCAN = 8
 
+const DAY_CHECK_MS = 60_000
+
+function subscribeToClock(onTick: () => void): () => void {
+    const handle = setInterval(onTick, DAY_CHECK_MS)
+    return () => {
+        clearInterval(handle)
+    }
+}
+
 interface TxDayListProps {
     rows: readonly TxEntry[]
     scrollElement: HTMLElement | null
@@ -362,7 +371,8 @@ export function TxDayList({
     shouldShowChain = false,
     onOpen,
 }: TxDayListProps) {
-    const entries = useMemo(() => txListEntries(rows), [rows])
+    const todayMs = useSyncExternalStore(subscribeToClock, () => startOfDayMs(new Date()))
+    const entries = useMemo(() => txListEntries(rows, new Date(todayMs)), [rows, todayMs])
     // oxlint-disable-next-line react/incompatible-library -- The compiler skips this component, so entries is memoized by hand.
     const virtualizer = useVirtualizer({
         count: entries.length,

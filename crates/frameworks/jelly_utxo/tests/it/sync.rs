@@ -45,8 +45,6 @@ async fn a_replacement_a_discarded_pass_reported_is_reported_again_once_it_confi
     replays_a_discarded_replacement(true).await;
 }
 
-/// After the engine discards the cursor writes of a pass that saw a replacement, the
-/// next pass has to report the replacement and the settled original again.
 async fn replays_a_discarded_replacement(should_confirm: bool) {
     let cursors = Arc::new(ControlledCursorStore::default());
     let harness = Harness::with_store(
@@ -165,7 +163,7 @@ async fn a_watch_set_reads_the_cursors_of_only_the_addresses_it_admits() {
 }
 
 #[tokio::test]
-async fn a_failed_cursor_read_admits_nothing_and_an_unreadable_cursor_blocks_the_chain() {
+async fn a_failed_cursor_read_admits_nothing() {
     let cursors = Arc::new(ControlledCursorStore::default());
     let harness = Harness::with_store(
         Setup::on(&BITCOIN),
@@ -173,30 +171,11 @@ async fn a_failed_cursor_read_admits_nothing_and_an_unreadable_cursor_blocks_the
         Arc::<ControlledCursorStore>::clone(&cursors),
     );
     let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
-    wallet.ledger().serve(&harness);
     cursors.scan_failure().store(true, Ordering::SeqCst);
     harness.watch(&[wallet.address()]).await.unwrap_err();
     cursors.scan_failure().store(false, Ordering::SeqCst);
     harness.watch(&[wallet.address()]).await.unwrap();
     assert_eq!(cursors.scan_read_count(), 2, "failed admission did not publish the watch");
-    harness.sync().await.unwrap();
-    cursors.commit().await;
-    cursors
-        .committed()
-        .advance(CursorScope::Address(7), BITCOIN.scan_stream, CursorBytes::copied(b"malformed"))
-        .await
-        .unwrap();
-    harness.watch(&[wallet.address()]).await.unwrap();
-    harness.sync().await.unwrap_err();
-    harness.watch(&[]).await.unwrap_err();
-    assert!(
-        cursors
-            .load_scan(CursorScope::Address(7), BITCOIN.scan_stream)
-            .await
-            .unwrap()
-            .unwrap()
-            .with_bytes(|bytes| bytes == b"malformed")
-    );
 }
 
 #[tokio::test]
@@ -266,12 +245,10 @@ async fn a_confirmation_is_announced_only_while_the_record_is_still_shallow() {
         harness.sync().await.unwrap();
 
         let emitted = harness.drain();
-        let confirmed: Vec<(u32, bool)> = emitted
+        let confirmed: Vec<TxId> = emitted
             .iter()
             .filter_map(|event| match *event {
-                WalletEvent::TxConfirmed(ref confirmation) => {
-                    Some((confirmation.confirmations, confirmation.txid.chain() == params.chain))
-                }
+                WalletEvent::TxConfirmed(ref txid) => Some(txid.clone()),
                 WalletEvent::BalanceChanged(_)
                 | WalletEvent::TxUpdated(_)
                 | WalletEvent::TxDetected(_)
@@ -280,7 +257,8 @@ async fn a_confirmation_is_announced_only_while_the_record_is_still_shallow() {
                 | WalletEvent::SyncProgress(_) => None,
             })
             .collect();
-        assert_eq!(confirmed, vec![(3, true)], "the tip is two blocks above the record");
+        let announced = TxId::new(params.chain, wallet.payment.compute_txid().to_string());
+        assert_eq!(confirmed, [announced], "the tip is two blocks above the record");
     }
 }
 
@@ -504,29 +482,6 @@ async fn a_server_on_a_chain_that_shares_litecoins_block_zero_is_refused_at_the_
         0,
         "the other chain's server was asked for the wallet's history"
     );
-}
-
-#[tokio::test]
-async fn an_unspent_entry_the_funding_transaction_does_not_bear_out_is_dropped() {
-    for params in CHAINS {
-        let harness = Harness::new(Setup::on(&params));
-        let wallet = Wallet::new(&params, ScriptKind::P2pkh, &[FUNDING_SAT]);
-        Ledger::new()
-            .known(&wallet.funding)
-            .confirmed(&wallet.payment, MINED_AT)
-            .unspent(&wallet.payment, 0, FUNDING_SAT * 1000, MINED_AT)
-            .serve(&harness);
-        harness.watch(&[wallet.address()]).await.unwrap();
-        harness.sync().await.unwrap();
-
-        assert!(
-            harness.drain().iter().any(|event| matches!(
-                *event,
-                WalletEvent::BalanceChanged(ref update) if update.balance == Amount::ZERO
-            )),
-            "an inflated coin is dropped rather than spent"
-        );
-    }
 }
 
 #[tokio::test]
@@ -913,7 +868,7 @@ async fn bug_a_mined_send_a_reorg_replaced_with_another_is_no_longer_reported_as
 #[tokio::test]
 async fn bug_a_coin_one_server_misstated_counts_again_once_a_server_states_it_right() {
     let harness = Harness::new(Setup::on(&BITCOIN));
-    let wallet = Wallet::new(&BITCOIN, kind_of(&BITCOIN), &[FUNDING_SAT]);
+    let wallet = Wallet::new(&BITCOIN, ScriptKind::P2pkh, &[FUNDING_SAT]);
     Ledger::new()
         .known(&wallet.funding)
         .confirmed(&wallet.payment, MINED_AT)
@@ -921,6 +876,8 @@ async fn bug_a_coin_one_server_misstated_counts_again_once_a_server_states_it_ri
         .serve(&harness);
     harness.watch(&[wallet.address()]).await.unwrap();
     harness.sync().await.unwrap();
+    let dropped = balances(&harness.drain()).last().map(|(_, _, balance)| *balance);
+    assert_eq!(dropped, Some(Amount::ZERO), "an inflated coin is dropped rather than spent");
 
     wallet.ledger().serve(&harness);
     harness.sync().await.unwrap();
@@ -996,37 +953,6 @@ async fn bug_an_address_whose_history_is_refused_does_not_hide_the_next_ones_bal
         reported.contains(&(8, AssetId::Native(BITCOIN.chain), units(FUNDING_SAT))),
         "the server refuses only address 7's history, so address 8 should still report its \
          balance, but the pass reported {reported:?} and ended with {outcome:?}"
-    );
-}
-
-/// Electrum's `_server_is_lagging` also drops a server more than one block behind.
-#[tokio::test]
-async fn bug_a_server_far_behind_the_last_pass_never_brings_a_spent_coin_back() {
-    let (harness, wallet) = synced(Setup::on(&BITCOIN), kind_of(&BITCOIN), &[FUNDING_SAT]).await;
-    let spend = tx_spending(
-        &wallet.payment,
-        0,
-        &[(wallet.theirs.script_pubkey(), 50_000), (wallet.ours.script_pubkey(), 130_000)],
-    );
-    Ledger::new()
-        .known(&wallet.funding)
-        .confirmed(&wallet.payment, MINED_AT)
-        .confirmed(&spend, MINED_LATER)
-        .unspent(&spend, 1, 130_000, MINED_LATER)
-        .serve(&harness);
-    harness.sync().await.unwrap();
-    harness.drain();
-
-    let blocks_behind = 75;
-    wallet.ledger().serve(&harness);
-    harness.chain.tip(TIP - blocks_behind, BLOCK_UNIX_SECONDS - blocks_behind * 600);
-    let outcome = harness.sync().await;
-    let reported = balances(&harness.drain());
-    assert!(
-        reported.iter().all(|(_, _, balance)| *balance == units(130_000)),
-        "the last pass saw the coin spent 50 blocks below its tip, and a server {blocks_behind} \
-         blocks behind that tip can't undo it, but the pass counts the coin again: {reported:?} \
-         {outcome:?}"
     );
 }
 

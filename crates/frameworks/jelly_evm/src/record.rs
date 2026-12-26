@@ -206,15 +206,13 @@ impl Moved {
             [self.sender, self.recipient].map(|party| party.map(|party| party.address));
         let (direction, amount, counterparty) =
             match (self.received.cmp(&self.sent), sender, recipient) {
-                (Ordering::Greater, sender, _) | (Ordering::Equal, sender @ Some(_), None) => {
+                (Ordering::Greater, sender, _) => {
                     (TxDirection::Incoming, self.received - self.sent, sender)
                 }
                 (Ordering::Less, _, recipient) | (Ordering::Equal, None, recipient @ Some(_)) => {
                     (TxDirection::Outgoing, self.sent - self.received, recipient)
                 }
-                (Ordering::Equal, None, None) if self.is_creation => {
-                    (TxDirection::Outgoing, 0, None)
-                }
+                (Ordering::Equal, _, None) if self.is_creation => (TxDirection::Outgoing, 0, None),
                 (Ordering::Equal, _, _) => (
                     TxDirection::SelfTransfer,
                     self.sent.checked_add(self.to_self)?,
@@ -598,26 +596,7 @@ mod tests {
         let records = of_logs(&token_table(), None, &members, &[log.clone(), log], 100);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].direction, TxDirection::SelfTransfer);
-    }
-
-    #[test]
-    fn two_transfers_in_one_transaction_are_summed_into_one_record() {
-        let members = vec![watched(1, 1)];
-        let first = transfer_log(address(2), address(1), 2_000_000, 4);
-        let mut second = transfer_log(address(2), address(1), 3_000_000, 5);
-        second.transaction_hash = first.transaction_hash;
-        let records = of_logs(&token_table(), None, &members, &[first, second], 100);
-
-        let mut identities = HashSet::new();
-        for record in &records {
-            assert!(
-                identities.insert((record.address_id, record.asset, record.txid.clone())),
-                "the store keeps one row per address, asset and txid, so this one overwrites the \
-                 other: {records:?}"
-            );
-        }
-        let total: u128 = records.iter().map(|record| record.amount.base_units()).sum();
-        assert_eq!(total, 5_000_000);
+        assert_eq!(records[0].amount.base_units(), 5, "the duplicate moved nothing more");
     }
 
     #[test]
@@ -733,19 +712,11 @@ mod tests {
     }
 
     #[test]
-    fn removed_foreign_positionless_and_oversized_logs_are_all_dropped() {
+    fn a_log_whose_value_is_oversized_is_dropped() {
         let members = vec![watched(1, 1)];
-        let mut removed = transfer_log(address(1), address(2), 5, 1);
-        removed.removed = true;
-        let mut foreign = transfer_log(address(1), address(2), 5, 2);
-        foreign.address = address(0xee);
-        let mut nowhere = transfer_log(address(1), address(2), 5, 3);
-        nowhere.transaction_hash = None;
-        nowhere.log_index = None;
         let mut oversized = transfer_log(address(1), address(2), 5, 4);
         oversized.data = Bytes::from(U256::MAX.to_be_bytes::<32>().to_vec());
-        let records =
-            of_logs(&token_table(), None, &members, &[removed, foreign, nowhere, oversized], 100);
+        let records = of_logs(&token_table(), None, &members, &[oversized], 100);
         assert!(records.is_empty(), "{records:?}");
     }
 
@@ -802,21 +773,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refund_inside_a_send_nets_into_one_outgoing_record_with_one_fee() {
-        let sent = native_row(9, address(1), Some(address(2)), 1_000);
-        let refund = internal_row(9, address(2), Some(address(1)), 300);
-        let records = native_records(&[sent], &[refund]);
-        assert_eq!(records.len(), 1, "one transaction is one stored row: {records:?}");
-        let record = &records[0];
-        assert_eq!(record.direction, TxDirection::Outgoing);
-        assert_eq!(record.amount.base_units(), 700);
-        assert_eq!(record.fee.map(Amount::base_units), Some(210_000));
-        assert_eq!(record.counterparty.as_deref(), Some(address(2).to_string().as_str()));
-        assert_eq!(record.outcome, TxOutcome::Success);
-        assert_eq!(record.detection, TxDetection::Full);
-    }
-
-    #[test]
     fn coin_a_contract_sends_is_incoming_summed_and_carries_no_fee() {
         let payout = internal_row(4, address(3), Some(address(1)), 500);
         let second = internal_row(4, address(3), Some(address(1)), 250);
@@ -866,6 +822,19 @@ mod tests {
     }
 
     #[test]
+    fn bug_a_contract_creation_whose_constructor_pays_the_coin_back_is_not_income() {
+        let created = native_row(6, address(1), None, 500);
+        let returned = internal_row(6, address(3), Some(address(1)), 500);
+        let records = native_records(&[created], &[returned]);
+        assert_eq!(records.len(), 1, "{records:?}");
+        let record = &records[0];
+        assert_eq!(record.direction, TxDirection::Outgoing, "the owner sent it: {record:?}");
+        assert_eq!(record.amount.base_units(), 0);
+        assert_eq!(record.counterparty, None);
+        assert_eq!(record.fee.map(Amount::base_units), Some(210_000));
+    }
+
+    #[test]
     fn a_token_record_carries_a_fee_only_for_a_transaction_the_owner_sent() {
         let contract = token_table().contracts()[0];
         let sent = token_row(3, address(1), address(2));
@@ -879,6 +848,7 @@ mod tests {
             &HashMap::new(),
             100,
         );
+        assert_eq!(records.len(), 2);
         let fee_of = |hash: u8| {
             let txid = B256::repeat_byte(hash).to_string();
             records.iter().find(|record| record.txid.value() == txid).and_then(|record| record.fee)

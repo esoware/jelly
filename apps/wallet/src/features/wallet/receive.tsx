@@ -49,7 +49,6 @@ function ReceiveBody({ chain }: ReceiveBodyProps) {
                         <QRCodeSVG
                             value={selected.address}
                             level="M"
-                            marginSize={0}
                             fgColor="var(--color-qr-ink)"
                             bgColor="var(--color-qr-ground)"
                             className="size-37"

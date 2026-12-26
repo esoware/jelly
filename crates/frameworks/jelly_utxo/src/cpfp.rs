@@ -13,7 +13,7 @@ use crate::error::UtxoError;
 use crate::original::Original;
 use crate::params::UtxoParams;
 use crate::payload::{Intent, UtxoPayload};
-use crate::select::{Eligible, LeftOut, Selection, Strategy, ordered_candidates};
+use crate::select::{Eligible, LeftOut, ordered_candidates};
 use crate::utxo::{Utxo, sum, tx_out};
 use crate::{fee, weight};
 
@@ -85,7 +85,7 @@ impl Lifted {
         let mut lifted = Self { fee: Amount::ZERO, vsize: 0 };
         for member in members {
             lifted.fee = sum([lifted.fee, member.fee]);
-            lifted.vsize += weight::vsize(member.weight);
+            lifted.vsize += member.weight.to_vbytes_ceil();
         }
         lifted
     }
@@ -102,7 +102,7 @@ fn child_fee(
     child_weight: Weight,
 ) -> Amount {
     let lifted = package.lifted(rate);
-    let total_vsize = lifted.vsize + weight::vsize(child_weight);
+    let total_vsize = lifted.vsize + child_weight.to_vbytes_ceil();
     let total = fee::fee_for(rate, Weight::from_vb_unwrap(total_vsize));
     let lift = total.saturating_sub(lifted.fee);
     lift.max(fee::fee_for(relay_floor, child_weight))
@@ -157,7 +157,7 @@ pub(crate) fn build_child(
         };
         inputs.push(coin);
     };
-    weight::check_standard_weight(params, weight, inputs.len())?;
+    weight::check_standard_weight(weight, inputs.len())?;
     fee::check_fee_ceiling(params, child)?;
     let tx = assemble(
         params,
@@ -171,23 +171,12 @@ pub(crate) fn build_child(
         &Intent {
             sources: participants(&request.sources, &inputs, true),
             to: to.address.to_owned(),
-            strategy: Strategy::ChildPaysForParent,
             donated: Amount::ZERO,
             replaces: None,
             pays_for: Some(package.parent()),
         },
     )?;
-    let selection = Selection {
-        inputs,
-        recipient_value: value,
-        change: None,
-        donated: Amount::ZERO,
-        fee: child,
-        weight,
-        strategy: Strategy::ChildPaysForParent,
-        left_out: LeftOut::default(),
-    };
-    Ok(BuiltTx { payload, selection })
+    Ok(BuiltTx { payload, left_out: LeftOut::default() })
 }
 
 #[cfg(test)]
@@ -195,16 +184,13 @@ mod tests {
     use std::slice::from_ref;
 
     use bitcoin::{OutPoint, Transaction};
-    use jelly_core::TxWarningKind;
 
     use super::*;
     use crate::fixtures::{
-        FLOOR_QUOTE, ONE_PER_VB, Scene, TEN_PER_VB, confirmed, litecoin_scene, sent_original,
+        ONE_PER_VB, Scene, TEN_PER_VB, confirmed, litecoin_scene, sent_original, unconfirmed,
     };
-    use crate::preview::preview;
-    use crate::sign::sign_tx;
     use crate::test_util::{TIP, fixture_txid, kwu, units};
-    use crate::utxo::Origin;
+    use crate::utxo::{Origin, value_of};
 
     fn pending(seed: usize, fee: u64, vsize: u64) -> Unconfirmed {
         Unconfirmed {
@@ -261,7 +247,7 @@ mod tests {
 
     fn parent(funded: u64, paid: u64) -> Parent {
         let scene = litecoin_scene();
-        let (original, _) = sent_original(&scene, Some(paid), ONE_PER_VB, funded);
+        let original = sent_original(&scene, Some(paid), ONE_PER_VB, funded);
         let tx = original.tx().clone();
         let change_value = tx.output[1].value.to_sat();
         let change = Utxo::new(
@@ -293,50 +279,6 @@ mod tests {
     }
 
     #[test]
-    fn a_child_spends_the_change_and_pays_it_back_less_the_package_fee() {
-        let parent = parent(500_000, 100_000);
-        let built =
-            build_child(&parent.scene.params, &parent.package, &parent.request(TEN_PER_VB, &[]))
-                .unwrap();
-        let tx = built.payload.unsigned_tx();
-        assert_eq!(built.payload.outpoints(), [parent.change.outpoint()]);
-        assert_eq!(tx.output.len(), 1);
-        let output = &tx.output[0];
-        assert_eq!(output.script_pubkey, *parent.scene.ours.script_pubkey());
-        let expected = child_fee(&parent.package, TEN_PER_VB, ONE_PER_VB, built.selection.weight);
-        assert_eq!(built.selection.fee, expected);
-        assert_eq!(sum([units(output.value.to_sat()), expected]), parent.change.value());
-        assert_eq!(built.payload.intent().pays_for, Some(parent.tx.compute_txid()));
-
-        let shown = preview(&parent.scene.params, &built.payload, FLOOR_QUOTE).unwrap();
-        assert!(shown.amount.is_zero(), "nothing leaves the wallet but the fee");
-        assert_eq!(shown.fee, expected);
-        assert!(
-            shown.warnings.iter().any(|warning| warning.kind == TxWarningKind::ChildPays
-                && warning.message.contains("second transaction")),
-            "{:?}",
-            shown.warnings
-        );
-        let signed =
-            sign_tx(&parent.scene.params, &built.payload, &[parent.scene.ours.material()]).unwrap();
-        assert_eq!(signed.txid(), built.payload.unsigned_txid());
-    }
-
-    #[test]
-    fn a_change_too_small_to_pay_is_topped_up_from_a_confirmed_coin() {
-        let parent = parent(105_000, 100_000);
-        let extras = [confirmed(&parent.scene.ours, 9, 50_000)];
-        let built = build_child(
-            &parent.scene.params,
-            &parent.package,
-            &parent.request(kwu(25_000), &extras),
-        )
-        .unwrap();
-        assert_eq!(built.payload.outpoints().len(), 2);
-        assert_eq!(built.payload.outpoints()[0], parent.change.outpoint());
-    }
-
-    #[test]
     fn a_child_adds_only_the_inputs_needed_to_leave_a_non_dust_output() {
         let parent = parent(105_000, 100_000);
         let extras = [
@@ -354,12 +296,13 @@ mod tests {
             built.payload.outpoints(),
             [parent.change.outpoint(), extras[1].outpoint(), extras[2].outpoint()]
         );
+        let floor = parent.scene.params.min_relay_fee;
         assert_eq!(
-            sum([built.selection.recipient_value, built.selection.fee]),
-            Utxo::total(&built.selection.inputs)
+            built.payload.fee(),
+            child_fee(&parent.package, kwu(25_000), floor, built.payload.predicted_weight())
         );
         assert!(
-            built.selection.recipient_value
+            value_of(&built.payload.unsigned_tx().output[0])
                 >= parent.scene.params.dust_threshold(parent.scene.ours.script().script_pubkey())
         );
     }
@@ -367,13 +310,7 @@ mod tests {
     #[test]
     fn an_unconfirmed_coin_is_never_added_to_a_child() {
         let parent = parent(105_000, 100_000);
-        let extra = Utxo::new(
-            OutPoint { txid: fixture_txid(9), vout: 0 },
-            units(50_000),
-            parent.scene.ours.script().clone(),
-            None,
-            Origin::Own,
-        );
+        let extra = unconfirmed(&parent.scene.ours, 9, 50_000);
         let error = build_child(
             &parent.scene.params,
             &parent.package,
@@ -404,8 +341,9 @@ mod tests {
         let package = Package::new(stuck, vec![pending(9, 20_000, 200)]);
         let built = build_child(&parent.scene.params, &package, &parent.request(TEN_PER_VB, &[]))
             .expect("the parent pays one per virtual byte, so ten is an increase");
-        let vsize = weight::vsize(stuck.weight) + weight::vsize(built.selection.weight);
-        let paid = sum([stuck.fee, built.selection.fee]);
+        let child_weight = built.payload.predicted_weight();
+        let vsize = stuck.weight.to_vbytes_ceil() + child_weight.to_vbytes_ceil();
+        let paid = sum([stuck.fee, built.payload.fee()]);
         assert!(
             paid >= units(vsize * 10),
             "the parent and the child should pay ten per virtual byte, but pay {paid} over {vsize}"

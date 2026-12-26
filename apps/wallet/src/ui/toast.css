@@ -53,9 +53,6 @@
             var(--toast-index) * var(--stack-peek) * -1 - (1 - var(--stack-shrink)) *
                 var(--stack-height, 0px)
         );
-        --stack-shift-x: 0px;
-        --stack-shift-y: 0px;
-        --stack-opacity: 1;
 
         opacity: var(--stack-opacity);
         transform: translateX(calc(var(--toast-swipe-movement-x) + var(--stack-shift-x)))

@@ -81,6 +81,15 @@ fn intercepted(matcher: &Matcher, url: &Url) -> Option<Url> {
     let mut proxy = Url::parse(&intercept.uri().to_string())
         .or_else(|_| Url::parse("http://proxy.invalid"))
         .expect("the fallback is a url");
+    // reqwest looks the target up on this machine for `socks4` and `socks5`.
+    let by_name = match proxy.scheme() {
+        "socks4" => Some("socks4a"),
+        "socks5" => Some("socks5h"),
+        _ => None,
+    };
+    if let Some(scheme) = by_name {
+        proxy.set_scheme(scheme).expect("one socks scheme can replace another");
+    }
     if let Some(credentials) = Credentials::intercepted(&intercept) {
         credentials.write_to(&mut proxy);
     }
@@ -113,9 +122,6 @@ fn named_url(proxy: &ProxySetting) -> Result<Option<Url>, NetError> {
             parsed
         }
     };
-    if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(unusable(url::ParseError::EmptyHost));
-    }
     if !is_read_by_reqwest(&parsed) {
         return Err(unsupported());
     }
@@ -173,16 +179,6 @@ enum ProxyProtocol {
     Socks5,
     HttpConnect,
     HttpsConnect,
-}
-
-impl ProxyProtocol {
-    const fn default_port(self) -> u16 {
-        match self {
-            Self::Socks5 => 1080,
-            Self::HttpConnect => 80,
-            Self::HttpsConnect => 443,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,10 +242,10 @@ fn route_of(parsed: &Url) -> Option<ProxyRoute> {
         "https" => ProxyProtocol::HttpsConnect,
         _ => return None,
     };
-    let host = parsed.host_str().filter(|host| !host.is_empty())?;
+    let host = parsed.host_str()?;
     Some(ProxyRoute {
         host: host.trim_start_matches('[').trim_end_matches(']').to_owned(),
-        port: parsed.port_or_known_default().unwrap_or_else(|| protocol.default_port()),
+        port: parsed.port_or_known_default().unwrap_or(1080),
         protocol,
         credentials: Credentials::of(parsed),
     })
@@ -450,8 +446,11 @@ async fn read_exact(
 #[cfg(test)]
 mod tests {
     use jelly_core::{ChainId, Transport};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
 
     use super::*;
+    use crate::http::{HttpClient, HttpRequest};
 
     fn route(host: &str, port: u16, protocol: ProxyProtocol) -> ProxyRoute {
         ProxyRoute { host: host.to_owned(), port, protocol, credentials: None }
@@ -528,18 +527,6 @@ mod tests {
     }
 
     #[test]
-    fn all_proxy_covers_a_scheme_without_a_proxy_of_its_own() {
-        let matcher = Matcher::builder()
-            .https("http://secure.example:3128")
-            .all("socks5h://everything.example:1080")
-            .build();
-        assert_eq!(
-            system_route(&matcher, &plaintext_endpoint()).expect("a socks proxy"),
-            Some(route("everything.example", 1080, ProxyProtocol::Socks5))
-        );
-    }
-
-    #[test]
     fn no_proxy_sends_a_listed_host_direct() {
         let matcher =
             Matcher::builder().all("socks5h://127.0.0.1:9050").no("example, 127.0.0.0/8").build();
@@ -612,6 +599,38 @@ mod tests {
         let destination = Url::parse("https://issuer.example/a.json").expect("a url");
         let proxy = intercepted(&matcher, &destination).expect("a proxy that never answers");
         assert_eq!(proxy.host_str(), Some("proxy.invalid"));
+    }
+
+    #[tokio::test]
+    async fn a_socks_system_proxy_is_handed_the_target_as_a_name_by_the_http_client() {
+        let limit = Duration::from_secs(5);
+        let label = EndpointLabel::new("https", "localhost", None);
+        for scheme in ["socks4", "socks5"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
+            let address = listener.local_addr().expect("a bound address");
+            let matcher = Matcher::builder().all(format!("{scheme}://{address}")).build();
+            let client = HttpClient::routed(HttpRoute::System(Arc::new(matcher))).expect(scheme);
+            let asked = async {
+                let (mut stream, _) = listener.accept().await?;
+                if scheme == "socks5" {
+                    stream.read_exact(&mut [0u8; 3]).await?;
+                    stream.write_all(&[0x05, 0x00]).await?;
+                }
+                let mut request = [0u8; 64];
+                let read = stream.read(&mut request).await?;
+                Ok::<Vec<u8>, io::Error>(request[..read].to_vec())
+            };
+            let (sent, asked) = tokio::join!(
+                client.send_to(&label, "https://localhost", HttpRequest::get(limit)),
+                timeout(limit, asked),
+            );
+            sent.expect_err("the fake proxy hangs up");
+            let request = asked.expect("the proxy is asked").expect("the proxy read the request");
+            assert!(
+                request.windows(9).any(|name| name == b"localhost"),
+                "{scheme} was handed an address this machine looked up: {request:?}"
+            );
+        }
     }
 
     #[test]

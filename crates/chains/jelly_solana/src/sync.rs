@@ -47,9 +47,6 @@ pub(crate) async fn run(
     inputs.states.persist_dirty().await?;
     let tip = inputs.client.tip().await?;
     inputs.states.set_block_height(tip.block_height);
-    if watched.is_empty() {
-        return Ok(progress(inputs, watched, tip));
-    }
 
     let holdings = emit_balances(inputs, watched, events).await?;
     events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
@@ -117,30 +114,28 @@ async fn follow_up(
     }
 
     let mut touched: Vec<i64> = Vec::new();
-    if !sent.is_empty() {
-        let signatures: Vec<&str> = sent.iter().map(|entry| entry.signature.as_str()).collect();
-        let readings = inputs.client.statuses(&signatures).await?;
-        for (entry, reading) in sent.iter().zip(readings) {
-            let status = reading.status.as_ref();
-            let verdict = pending::verdict(status, reading.block_height, entry.expiry_height);
-            let verdict = if verdict == Verdict::Expired {
-                judge_expired(inputs, entry).await
-            } else {
-                Some(verdict)
-            };
-            if let Some(verdict) = verdict
-                && let Some(address_id) = settle(inputs, entry, verdict, tip, events).await
-            {
-                touched.push(address_id);
-            }
-            if let Some(status) = status.filter(|status| status.err.is_some()) {
-                tracing::info!(
-                    target: TARGET,
-                    signature = %entry.signature,
-                    reason = broadcast::refusal_of(status.err.as_ref()).as_str(),
-                    "a transaction this wallet sent landed and failed"
-                );
-            }
+    let signatures: Vec<&str> = sent.iter().map(|entry| entry.signature.as_str()).collect();
+    let readings = inputs.client.statuses(&signatures).await?;
+    for (entry, reading) in sent.iter().zip(readings) {
+        let status = reading.status.as_ref();
+        let verdict = pending::verdict(status, reading.block_height, entry.expiry_height);
+        let verdict = if verdict == Verdict::Expired {
+            judge_expired(inputs, entry).await
+        } else {
+            Some(verdict)
+        };
+        if let Some(verdict) = verdict
+            && let Some(address_id) = settle(inputs, entry, verdict, tip, events).await
+        {
+            touched.push(address_id);
+        }
+        if let Some(status) = status.filter(|status| status.err.is_some()) {
+            tracing::info!(
+                target: TARGET,
+                signature = %entry.signature,
+                reason = broadcast::refusal_of(status.err.as_ref()).as_str(),
+                "a transaction this wallet sent landed and failed"
+            );
         }
     }
 
@@ -202,19 +197,7 @@ async fn settle(
             None
         }
         Verdict::Expired => {
-            let seen_at = match inputs.clock.now_secs() {
-                Ok(secs) => Some(secs),
-                Err(error) => {
-                    tracing::warn!(
-                        target: TARGET,
-                        %error,
-                        signature = %entry.signature,
-                        "the system clock is unreadable, so this record is left for the store to \
-                         time"
-                    );
-                    None
-                }
-            };
+            let seen_at = inputs.clock.now_secs().ok();
             events.emit(WalletEvent::TxDetected(entry.expired_record(seen_at))).await;
             tracing::info!(
                 target: TARGET,
@@ -311,7 +294,7 @@ async fn walk(
             Walk::new(cursor, inputs.config, tip.slot)
         })
         .collect();
-    let listed = list(inputs, watched, &targets, &mut walks, tip, deadline, events).await;
+    let listed = list(inputs, &targets, &mut walks, deadline).await;
 
     let found = interleave(&walks);
     let is_archived = |signature: &str| walks.iter().any(|walk| walk.is_archived(signature));
@@ -381,12 +364,9 @@ async fn walk(
 /// Takes at most half of what the pass has left, so the rows it finds still get recorded.
 async fn list(
     inputs: &PassInputs<'_>,
-    watched: &[Watched],
     targets: &[Target<'_>],
     walks: &mut [Walk],
-    tip: Tip,
     deadline: Deadline,
-    events: &dyn EventSink,
 ) -> Result<(), SolanaError> {
     let deadline = inputs.clock.deadline_in(deadline.remaining(inputs.clock) / 2);
     let mut can_ask_archive = inputs.states.can_ask_archive(inputs.clock);
@@ -436,7 +416,6 @@ async fn list(
             inputs.states.set_first_listed(None);
             return Ok(());
         }
-        events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
     }
 }
 

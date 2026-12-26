@@ -32,10 +32,6 @@ wire_enum! {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProbeReport {
     #[serde(rename_all = "camelCase")]
-    Verified {
-        latency_ms: u64,
-    },
-    #[serde(rename_all = "camelCase")]
     Reachable {
         latency_ms: u64,
     },
@@ -76,7 +72,6 @@ impl ProbeReport {
             | NetError::NoneReady { .. }
             | NetError::AllFailed { .. }
             | NetError::InvalidUrl { .. }
-            | NetError::Defaults { .. }
             | NetError::Config { .. } => ProbeFailure::NotProbed,
         };
         Self::Unreachable { failure }
@@ -121,8 +116,9 @@ fn report(
     latency_ms: u64,
 ) -> ProbeReport {
     match outcome {
-        Ok(Identity::Confirmed { .. }) => ProbeReport::Verified { latency_ms },
-        Ok(Identity::Unchecked) => ProbeReport::Reachable { latency_ms },
+        Ok(Identity::Confirmed { .. } | Identity::Unchecked) => {
+            ProbeReport::Reachable { latency_ms }
+        }
         Ok(Identity::Mismatch { expected, found }) => {
             tracing::info!(
                 target: TARGET,

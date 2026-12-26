@@ -2,7 +2,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, SendAmount, TokenId, TxWarningKind,
-    test_util::WatchedAddressBuilder,
 };
 use jelly_solana::{Method, SolanaConfig, test_util::TokenState};
 use serde_json::json;
@@ -104,6 +103,31 @@ mod native_transfers {
     }
 
     #[tokio::test]
+    async fn bug_a_send_max_to_a_new_account_is_simulated_at_an_amount_the_network_takes() {
+        for has_pending_send in [false, true] {
+            let harness = Harness::priced().await;
+            if has_pending_send {
+                stock_usdc(&harness.node, 50_000_000, false);
+                sent(&harness, &request(PEER, usdc(), 1_000_000)).await;
+                harness.node.forget_calls();
+            }
+            harness.node.at(Method::GetAccountInfo, PEER, Answer::ok(&missing_account()));
+            harness.adapter.build_tx(&send_max(PEER, native())).await.unwrap();
+
+            let simulated = harness.node.first_params(Method::SimulateTransaction).remove(0);
+            let simulated = BASE64.decode(simulated).unwrap();
+            let simulated = wincode::deserialize_exact(&simulated).unwrap();
+            let (_, transfer) = common::instructions(&simulated).pop().unwrap();
+            let everything = common::BALANCE_LAMPORTS - common::BASE_FEE_LAMPORTS;
+            assert_eq!(
+                transfer,
+                format!("02000000{}", hex::encode(everything.to_le_bytes())),
+                "either account left between zero and the rent minimum fails the simulation"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn bug_a_send_max_leaves_what_a_pending_send_will_spend() {
         const PAID: u64 = 3_000_000_000;
         let harness = Harness::priced().await;
@@ -112,11 +136,7 @@ mod native_transfers {
         let quote = harness.adapter.quote_fee(&send_max(PEER, native())).await.unwrap();
         let max = quote.max_amount.expect("a send-max names its amount").base_units();
         let left = u128::from(common::BALANCE_LAMPORTS - PAID) - 2 * quote.fee.base_units();
-        assert!(
-            max <= left,
-            "a payment still in flight leaves {left} lamports after both fees, but the send-max \
-             offers {max}"
-        );
+        assert_eq!(max, left, "what the payment still in flight leaves after both fees");
     }
 
     #[tokio::test]
@@ -209,8 +229,7 @@ mod native_transfers {
         let error = harness.adapter.build_tx(&oversized).await.expect_err("too large");
         assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
 
-        let mut zero = request(PEER, native(), 0);
-        zero.amount = SendAmount::Exact { value: Amount::ZERO };
+        let zero = request(PEER, native(), 0);
         let error = harness.adapter.build_tx(&zero).await.expect_err("zero");
         assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
     }
@@ -242,13 +261,11 @@ mod native_transfers {
     #[tokio::test]
     async fn an_asset_from_another_chain_is_refused() {
         let harness = Harness::priced().await;
-        let mut foreign = request(PEER, native(), 1_000);
-        foreign.asset = AssetId::Native(ChainId::Bitcoin);
+        let foreign = request(PEER, AssetId::Native(ChainId::Bitcoin), 1_000);
         let error = harness.adapter.build_tx(&foreign).await.expect_err("a foreign asset");
         assert!(matches!(error, ChainError::Unsupported(_)), "{error}");
 
-        let mut token = request(PEER, native(), 1_000);
-        token.asset = AssetId::Token(TokenId::UsdcErc20.into());
+        let token = request(PEER, AssetId::Token(TokenId::UsdcErc20.into()), 1_000);
         let error = harness.adapter.build_tx(&token).await.expect_err("a foreign token");
         assert!(matches!(error, ChainError::Unsupported(_)), "{error}");
     }
@@ -303,7 +320,6 @@ mod rent_and_warnings {
     #[tokio::test]
     async fn a_leftover_below_the_minimum_is_warned_about() {
         let harness = Harness::priced().await;
-        // Leave under 200 lamports behind, below the rent-exempt minimum.
         let unsigned = harness
             .adapter
             .build_tx(&request(
@@ -334,61 +350,27 @@ mod rent_and_warnings {
     }
 
     #[tokio::test]
-    async fn a_compute_limit_that_could_not_be_measured_is_declared_an_estimate() {
-        let harness = Harness::priced().await;
-        harness.node.always(
-            Method::SimulateTransaction,
-            Answer::ok(&common::contextual(&serde_json::json!({
-                "err": "AccountNotFound",
-                "unitsConsumed": serde_json::Value::Null,
-            }))),
-        );
-        let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        assert_eq!(
-            detail(&unsigned.preview.details, "Compute unit limit").as_deref(),
-            Some("1000")
-        );
-        assert_eq!(
-            detail(&unsigned.preview.details, "Compute unit limit source").as_deref(),
-            Some("Fallback estimate")
-        );
-        assert!(warns(&unsigned.preview.warnings, TxWarningKind::Estimated));
-    }
-
-    #[tokio::test]
-    async fn an_overflowing_simulation_measurement_uses_the_compiled_limit_without_caching() {
-        let harness = Harness::priced().await;
-        harness.node.always(Method::SimulateTransaction, Answer::ok(&common::simulation(u64::MAX)));
-        let request = request(PEER, native(), 1_000);
-        let quote = harness.adapter.quote_fee(&request).await.unwrap();
-        let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-        assert_eq!(quote.fee, unsigned.preview.fee);
-        assert_eq!(
-            detail(&unsigned.preview.details, "Compute unit limit").as_deref(),
-            Some("1000")
-        );
-        assert_eq!(
-            detail(&unsigned.preview.details, "Compute unit limit source").as_deref(),
-            Some("Fallback estimate")
-        );
-        assert!(warns(&unsigned.preview.warnings, TxWarningKind::Estimated));
-        assert_eq!(harness.node.count(Method::SimulateTransaction), 2);
-    }
-
-    #[tokio::test]
-    async fn a_simulation_that_reports_no_units_is_not_a_measurement() {
-        let harness = Harness::priced().await;
-        harness.node.always(Method::SimulateTransaction, Answer::ok(&common::simulation(0)));
-        let unsigned = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-        assert_eq!(
-            detail(&unsigned.preview.details, "Compute unit limit").as_deref(),
-            Some("1000")
-        );
-        assert_eq!(
-            detail(&unsigned.preview.details, "Compute unit limit source").as_deref(),
-            Some("Fallback estimate")
-        );
-        assert!(warns(&unsigned.preview.warnings, TxWarningKind::Estimated));
+    async fn a_compute_limit_that_could_not_be_measured_is_declared_an_estimate_and_not_cached() {
+        let failed =
+            common::contextual(&json!({ "err": "AccountNotFound", "unitsConsumed": null }));
+        for simulation in [failed, common::simulation(0), common::simulation(u64::MAX)] {
+            let harness = Harness::priced().await;
+            harness.node.always(Method::SimulateTransaction, Answer::ok(&simulation));
+            let request = request(PEER, native(), 1_000);
+            let quote = harness.adapter.quote_fee(&request).await.unwrap();
+            let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+            assert_eq!(quote.fee, unsigned.preview.fee);
+            assert_eq!(
+                detail(&unsigned.preview.details, "Compute unit limit").as_deref(),
+                Some("1000")
+            );
+            assert_eq!(
+                detail(&unsigned.preview.details, "Compute unit limit source").as_deref(),
+                Some("Fallback estimate")
+            );
+            assert!(warns(&unsigned.preview.warnings, TxWarningKind::Estimated));
+            assert_eq!(harness.node.count(Method::SimulateTransaction), 2);
+        }
     }
 
     #[tokio::test]
@@ -784,7 +766,7 @@ mod token_transfers {
 
     /// `spl-token transfer` refuses it too, without `--allow-non-system-account-recipient`.
     #[tokio::test]
-    async fn bug_a_token_recipient_owned_by_a_program_is_refused_or_warned_about() {
+    async fn bug_a_token_recipient_owned_by_a_program_is_refused() {
         let harness = Harness::priced().await;
         stock_usdc(&harness.node, 50_000_000, true);
         let program = common::contextual(&serde_json::json!({
@@ -793,15 +775,11 @@ mod token_transfers {
         }));
         harness.node.at(Method::GetAccountInfo, common::TOKEN_PROGRAM, Answer::ok(&program));
 
-        let request = request(common::TOKEN_PROGRAM, usdc(), 1_000_000);
-        match harness.adapter.build_tx(&request).await {
-            Err(error) => assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}"),
-            Ok(unsigned) => assert!(
-                warns(&unsigned.preview.warnings, TxWarningKind::AmbiguousAddress),
-                "no wallet holds the token program's address, and the review says only {:?}",
-                unsigned.preview.warnings
-            ),
-        }
+        assert_eq!(
+            refusal(&harness, common::TOKEN_PROGRAM, usdc()).await,
+            "This address belongs to a program, and tokens sent to it would be lost. Paste the \
+             recipient's wallet or USDC token account address instead."
+        );
     }
 
     #[tokio::test]
@@ -828,16 +806,6 @@ mod token_transfers {
             debited.contains(&(2_039_280 + unsigned.preview.fee.base_units()).to_string()),
             "the deposit leaves the wallet on top of the fee: {debited}"
         );
-    }
-
-    #[tokio::test]
-    async fn send_max_moves_the_whole_spendable_balance() {
-        let harness = Harness::priced().await;
-        stock_usdc(&harness.node, 50_000_000, false);
-        let unsigned = harness.adapter.build_tx(&send_max(PEER, usdc())).await.unwrap();
-        assert_eq!(unsigned.preview.amount, Amount::from_base_units(50_000_000));
-        let priority = unsigned.preview.fee.base_units() - u128::from(common::BASE_FEE_LAMPORTS);
-        assert!(priority > 0, "a fee level always carries the floor price");
     }
 
     #[tokio::test]
@@ -876,68 +844,10 @@ mod token_transfers {
         assert_eq!(asset, usdc());
         assert_eq!(available, Amount::from_base_units(50_000_000));
     }
-
-    #[tokio::test]
-    async fn a_token_transfer_with_no_lamports_for_the_deposit_is_refused() {
-        let harness = Harness::priced().await;
-        stock_usdc(&harness.node, 50_000_000, true);
-        harness.node.at(
-            Method::GetBalance,
-            OWNER,
-            Answer::ok(&common::contextual(&serde_json::json!(1))),
-        );
-        let error =
-            harness.adapter.build_tx(&request(PEER, usdc(), 1_000)).await.expect_err("no lamports");
-        let ChainError::InsufficientFunds { asset, .. } = error else {
-            panic!("{error}");
-        };
-        assert_eq!(asset, native());
-    }
-}
-
-mod watch_set {
-    use super::*;
-
-    #[tokio::test]
-    async fn an_address_from_another_chain_is_refused() {
-        let harness = Harness::new();
-        let foreign = WatchedAddressBuilder::new(
-            1,
-            ChainId::Ethereum,
-            "0xdAC17F958D2ee523a2206206994597C13D831ec7",
-        )
-        .build();
-        let error = harness.watch(&[foreign]).await.expect_err("another chain");
-        assert!(matches!(error, ChainError::Unsupported(_)), "{error}");
-    }
-
-    #[tokio::test]
-    async fn one_unreadable_row_refuses_the_whole_set() {
-        let harness = Harness::new();
-        let error = harness
-            .watch(&[watched(1, OWNER), watched(2, "not-an-address")])
-            .await
-            .expect_err("a malformed address");
-        assert!(matches!(error, ChainError::InvalidAddress(_)), "{error}");
-    }
 }
 
 mod construction {
     use super::*;
-
-    #[tokio::test]
-    async fn a_zeroed_configuration_still_builds_an_adapter_that_works() {
-        let config = SolanaConfig {
-            signature_page_size: 0,
-            page_budget: 0,
-            max_batch: 0,
-            ..SolanaConfig::default()
-        };
-        let harness = Harness::with(config);
-        harness.node.priced();
-        harness.watch_owner().await.unwrap();
-        harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.unwrap();
-    }
 
     #[tokio::test]
     async fn a_narrow_batch_width_reads_the_watch_set_one_address_at_a_time() {

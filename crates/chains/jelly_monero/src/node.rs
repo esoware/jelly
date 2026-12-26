@@ -13,7 +13,6 @@ use crate::daemon::DaemonEndpoint;
 use crate::decoys::Distribution;
 use crate::error::MoneroError;
 use crate::fee::FeeLadder;
-use crate::params::{CHAIN, check_chain};
 
 const TARGET: &str = "jelly::monero::node";
 
@@ -77,12 +76,8 @@ impl fmt::Debug for PooledNode {
 }
 
 impl PooledNode {
-    pub(crate) fn new(pool: Arc<Pool<DaemonEndpoint>>) -> Result<Self, MoneroError> {
-        check_chain(pool.chain())?;
-        if pool.endpoints().is_empty() {
-            return Err(MoneroError::Net(NetError::NoEndpoints { chain: CHAIN }));
-        }
-        Ok(Self { pool })
+    pub(crate) const fn new(pool: Arc<Pool<DaemonEndpoint>>) -> Self {
+        Self { pool }
     }
 }
 
@@ -176,10 +171,10 @@ impl MoneroNode for PooledNode {
         endpoint: Option<&str>,
         transaction: &Transaction,
     ) -> Result<BroadcastReply, MoneroError> {
-        let send = async |node: Arc<DaemonEndpoint>| broadcast_through(&node, transaction).await;
-        answered(match endpoint {
-            Some(url) => self.pool.call_at(url, "monero.broadcast", classify_broadcast, send).await,
-            None => self.pool.broadcast_once("monero.broadcast", classify_broadcast, send).await,
+        let send = async |node: Arc<DaemonEndpoint>| node.send_raw_transaction(transaction).await;
+        Ok(match endpoint {
+            Some(url) => self.pool.call_at(url, "monero.broadcast", classify, send).await?,
+            None => self.pool.broadcast_once("monero.broadcast", classify, send).await?,
         })
     }
 
@@ -218,109 +213,24 @@ pub(crate) async fn broadcast_through_ring(
     }
 }
 
-/// Returns a refusal as an error so the pool's classifier stops the walk. [`answered`]
-/// unwraps it.
-async fn broadcast_through(
-    node: &DaemonEndpoint,
-    transaction: &Transaction,
-) -> Result<BroadcastReply, NetError> {
-    match node.send_raw_transaction(transaction).await? {
-        BroadcastReply::Accepted => Ok(BroadcastReply::Accepted),
-        BroadcastReply::Refused(rejection) => Err(MoneroError::Rejected(rejection).into()),
-    }
-}
-
-fn answered(result: Result<BroadcastReply, NetError>) -> Result<BroadcastReply, MoneroError> {
-    result.or_else(|error| {
-        let error = MoneroError::from(error);
-        if let MoneroError::Rejected(rejection) = error {
-            Ok(BroadcastReply::Refused(rejection))
-        } else {
-            Err(error)
-        }
-    })
-}
-
 pub(crate) fn height_index(height: u64) -> Result<usize, MoneroError> {
     usize::try_from(height).map_err(|_| MoneroError::HeightOutOfRange { height })
 }
 
-const fn classify(error: &NetError) -> Outcome {
-    if let NetError::Rpc { code, .. } = *error {
-        jelly_net::json_rpc_outcome(code)
-    } else {
-        Outcome::Rotate
-    }
-}
-
-/// Accepting a refusal keeps the typed [`jelly_core::Rejection`] out of `AllFailed`.
-fn classify_broadcast(error: &NetError) -> Outcome {
-    if matches!(error.source_of::<MoneroError>(), Some(MoneroError::Rejected(_))) {
-        Outcome::Accept
-    } else {
-        Outcome::Rotate
-    }
+const fn classify(_error: &NetError) -> Outcome {
+    Outcome::Rotate
 }
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{
-        ChainId, Clock, Transport,
-        test_util::{FakeClock, endpoint},
-    };
-    use jelly_net::{Connect, Identity, NetRuntime};
+    use jelly_core::test_util::endpoint;
 
     use super::*;
-    use crate::broadcast::BroadcastRefusal;
-
-    #[derive(Debug)]
-    struct NeverDials;
-
-    #[async_trait]
-    impl Connect<DaemonEndpoint> for NeverDials {
-        async fn connect(&self, _endpoint: &Endpoint) -> Result<Arc<DaemonEndpoint>, NetError> {
-            Err(NetError::NoEndpoints { chain: CHAIN })
-        }
-
-        async fn identify(
-            &self,
-            _endpoint: &Endpoint,
-            _connection: &DaemonEndpoint,
-        ) -> Result<Identity, NetError> {
-            Ok(Identity::Unchecked)
-        }
-    }
-
-    fn pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<DaemonEndpoint>> {
-        let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-        let runtime = NetRuntime::new(clock);
-        let endpoints = urls
-            .iter()
-            .filter_map(|url| Endpoint::parse(chain, Transport::MoneroRpc, url).ok())
-            .collect();
-        Arc::new(runtime.pool(chain, Transport::MoneroRpc, Arc::new(NeverDials), endpoints))
-    }
 
     #[test]
-    fn a_pool_for_another_chain_or_with_no_endpoints_is_refused_at_construction() {
-        let wrong = PooledNode::new(pool(ChainId::Ethereum, &["https://node.invalid"]));
-        assert!(matches!(wrong, Err(MoneroError::ForeignChain { chain: ChainId::Ethereum })));
-        let empty = PooledNode::new(pool(CHAIN, &[]));
-        assert!(matches!(empty, Err(MoneroError::Net(NetError::NoEndpoints { .. }))));
-        PooledNode::new(pool(CHAIN, &["https://node.invalid:18081"])).expect("it builds");
-    }
-
-    #[test]
-    fn a_refusal_is_accepted_by_the_broadcast_classifier_and_rotated_by_the_read_one() {
-        let rejected =
-            MoneroError::Rejected(BroadcastRefusal::FeeTooLow.into_rejection("fee too low"));
-        let carried = NetError::from(rejected);
-        assert_eq!(classify_broadcast(&carried), Outcome::Accept);
-        assert_eq!(classify(&carried), Outcome::Rotate);
-
+    fn an_unusable_answer_comes_back_from_the_pool_unwrapped() {
         let answered = MoneroError::answer(&endpoint(), "the node quoted no fee");
         let carried = NetError::from(answered);
-        assert_eq!(classify_broadcast(&carried), Outcome::Rotate);
         assert!(matches!(MoneroError::from(carried), MoneroError::Answer { .. }));
     }
 }

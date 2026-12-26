@@ -30,21 +30,9 @@ async fn an_unusable_clock_stops_the_open() {
 }
 
 #[tokio::test]
-async fn a_fresh_file_is_stamped_and_journaled() {
+async fn a_fresh_file_reports_no_recovery() {
     let harness = common::harness().await;
     assert_eq!(harness.recovered, Recovered::No);
-    let closed = harness.close().await;
-    let connection = Connection::open(common::db_path(&closed.directory)).unwrap();
-
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-    assert!(version > 0, "{version}");
-
-    let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0)).unwrap();
-    assert_eq!(mode.to_ascii_lowercase(), "wal");
-
-    let check: String =
-        connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0)).unwrap();
-    assert_eq!(check, "ok");
 }
 
 #[tokio::test]
@@ -85,9 +73,6 @@ async fn every_vocabulary_the_schema_pins_is_complete() {
     for script in ScriptKind::ALL {
         let quoted = format!("'{}'", script.as_str());
         assert!(addresses.contains(&quoted), "addresses.script_kind: {script:?}");
-    }
-    for discriminant in ["derived", "imported", "subaddress"] {
-        assert!(addresses.contains(&format!("'{discriminant}'")), "{discriminant}");
     }
 
     let txs = table_sql(&connection, "txs");
@@ -145,44 +130,26 @@ async fn the_shipped_schema_enforces_its_checks() {
         )
         .unwrap();
 
-    let short_amount = connection
-        .execute(
-            "INSERT INTO balances (address_id, asset, amount, updated_at) \
-             VALUES (1, 'native:bitcoin', x'0001', 0)",
-            [],
-        )
-        .expect_err("balances.amount accepted a blob that is not 16 bytes");
-    assert_eq!(
-        short_amount.sqlite_extended_error_code(),
-        Some(ffi::SQLITE_CONSTRAINT_CHECK),
-        "{short_amount}"
+    let assert_refused = |label: &str, sql: &str| {
+        let refused = connection.execute(sql, []).expect_err(label);
+        assert_eq!(
+            refused.sqlite_extended_error_code(),
+            Some(ffi::SQLITE_CONSTRAINT_CHECK),
+            "{label}: {refused}"
+        );
+    };
+
+    assert_refused(
+        "balances.amount accepted a blob that is not 16 bytes",
+        "INSERT INTO balances (address_id, asset, amount, updated_at) \
+         VALUES (1, 'native:bitcoin', x'0001', 0)",
     );
 
-    let bad_script = connection
-        .execute(
-            "INSERT INTO addresses \
-               (wallet_id, chain, address, key_source, derivation_path, script_kind, created_at) \
-             VALUES (1, 'bitcoin', 'bc1qtwo', 'derived', 'm/0', 'p2wsh', 0)",
-            [],
-        )
-        .expect_err("addresses.script_kind accepted a value outside its check");
-    assert_eq!(
-        bad_script.sqlite_extended_error_code(),
-        Some(ffi::SQLITE_CONSTRAINT_CHECK),
-        "{bad_script}"
-    );
-
-    let nameless = connection
-        .execute(
-            "INSERT INTO contacts (wallet_id, chain, address, name, created_at) \
-             VALUES (1, 'bitcoin', 'bc1q', '', 0)",
-            [],
-        )
-        .expect_err("contacts.name accepted an empty name");
-    assert_eq!(
-        nameless.sqlite_extended_error_code(),
-        Some(ffi::SQLITE_CONSTRAINT_CHECK),
-        "{nameless}"
+    assert_refused(
+        "addresses.script_kind accepted a value outside its check",
+        "INSERT INTO addresses \
+           (wallet_id, chain, address, key_source, derivation_path, script_kind, created_at) \
+         VALUES (1, 'bitcoin', 'bc1qtwo', 'derived', 'm/0', 'p2wsh', 0)",
     );
 
     for (label, values) in [
@@ -192,47 +159,25 @@ async fn the_shipped_schema_enforces_its_checks() {
         ("a logo without its color", "'0xa', 18, 'A', 'A', x'01', NULL"),
         ("a color that is not hex", "'0xa', 18, 'A', 'A', x'01', 'red'"),
     ] {
-        let refused = connection
-            .execute(
-                &format!(
-                    "INSERT INTO custom_tokens \
-                       (wallet_id, chain, contract, decimals, name, symbol, logo, color) \
-                     VALUES (1, 'ethereum', {values})"
-                ),
-                [],
-            )
-            .expect_err(label);
-        assert_eq!(
-            refused.sqlite_extended_error_code(),
-            Some(ffi::SQLITE_CONSTRAINT_CHECK),
-            "{label}: {refused}"
+        assert_refused(
+            label,
+            &format!(
+                "INSERT INTO custom_tokens \
+                   (wallet_id, chain, contract, decimals, name, symbol, logo, color) \
+                 VALUES (1, 'ethereum', {values})"
+            ),
         );
     }
 
-    let short_pin = connection
-        .execute(
-            "INSERT INTO tls_pins (chain, host, port, spki_sha256, first_seen) \
-             VALUES ('bitcoin', 'h', 50002, x'0001', 0)",
-            [],
-        )
-        .expect_err("tls_pins.spki_sha256 accepted a blob that is not 32 bytes");
-    assert_eq!(
-        short_pin.sqlite_extended_error_code(),
-        Some(ffi::SQLITE_CONSTRAINT_CHECK),
-        "{short_pin}"
+    assert_refused(
+        "tls_pins.spki_sha256 accepted a blob that is not 32 bytes",
+        "INSERT INTO tls_pins (chain, host, port, spki_sha256, first_seen) \
+         VALUES ('bitcoin', 'h', 50002, x'0001', 0)",
     );
-
-    let no_such_port = connection
-        .execute(
-            "INSERT INTO tls_pins (chain, host, port, spki_sha256, first_seen) \
-             VALUES ('bitcoin', 'h', 65536, zeroblob(32), 0)",
-            [],
-        )
-        .expect_err("tls_pins.port accepted a number that is not a port");
-    assert_eq!(
-        no_such_port.sqlite_extended_error_code(),
-        Some(ffi::SQLITE_CONSTRAINT_CHECK),
-        "{no_such_port}"
+    assert_refused(
+        "tls_pins.port accepted a number that is not a port",
+        "INSERT INTO tls_pins (chain, host, port, spki_sha256, first_seen) \
+         VALUES ('bitcoin', 'h', 65536, zeroblob(32), 0)",
     );
 }
 

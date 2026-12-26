@@ -12,13 +12,8 @@ impl WalletEngine {
         Ok(self.inner.store.list_endpoints().await?)
     }
 
-    pub async fn add_endpoint(
-        &self,
-        chain: ChainId,
-        url: String,
-        display: String,
-    ) -> Result<(), CoreError> {
-        Ok(self.inner.store.add_endpoint(chain, url, display).await?)
+    pub async fn add_endpoint(&self, chain: ChainId, url: String) -> Result<(), CoreError> {
+        Ok(self.inner.store.add_endpoint(chain, url).await?)
     }
 
     pub async fn set_endpoint_enabled(

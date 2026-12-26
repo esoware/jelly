@@ -5,9 +5,11 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _,
-    CursorScope, CursorStore, CustomToken, Deadline, FeeSelection, KeyMaterial, ReservationSlot,
-    ScriptKind, SendAmount, Token, TokenId, TxRequest, WatchedAddress,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder},
+    CursorBytes, CursorScope, CursorStore, CustomToken, Deadline, KeyMaterial, ReservationSlot,
+    ScriptKind, Token, TokenId, TxRequest, WatchedAddress,
+    test_util::{
+        FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
+    },
 };
 use jelly_keypair::Ed25519Key;
 use jelly_net::PublicLink;
@@ -83,7 +85,6 @@ pub(crate) struct State {
     pub(crate) used: Vec<TonAddress>,
     pub(crate) calls: Vec<(Method, Value)>,
     pub(crate) submissions: Vec<String>,
-    /// A jetton master's content cell, answered to `get_jetton_data`.
     pub(crate) content: Option<String>,
     pub(crate) document: Option<String>,
     pub(crate) links: Vec<PublicLink>,
@@ -197,7 +198,6 @@ pub(crate) fn encoded(builder: &mut CellBuilder) -> String {
     STANDARD.encode(boc)
 }
 
-/// A message `from` sends out of its transaction at `lt`.
 pub(crate) fn outbound(
     from: &TonAddress,
     to: &TonAddress,
@@ -220,7 +220,6 @@ pub(crate) fn outbound(
     Message::new(info, body).to_cell().map(Cell::to_arc)
 }
 
-/// The body that makes `owner`'s jetton wallet send `units` to the recipient.
 pub(crate) fn transfer(owner: &TonAddress, units: u32) -> Result<ArcCell, TonCellError> {
     let recipient = TonAddress::from_base64_url(RECIPIENT).expect("the recipient parses");
     let transfer = JettonTransferMessage {
@@ -238,7 +237,6 @@ pub(crate) fn transfer(owner: &TonAddress, units: u32) -> Result<ArcCell, TonCel
     transfer.to_cell().map(Cell::to_arc)
 }
 
-/// The row of a transaction that follows `previous` in `owner`'s history.
 pub(crate) fn row(
     owner: &TonAddress,
     inbound: &ArcCell,
@@ -393,6 +391,13 @@ impl Node {
     pub(crate) fn count(&self, method: Method) -> usize {
         self.state.lock().calls.iter().filter(|(called, _)| *called == method).count()
     }
+
+    pub(crate) async fn saved_sends(&self) -> Option<CursorBytes> {
+        self.cursors
+            .load_reservation(CursorScope::Address(1), ReservationSlot::TonSends)
+            .await
+            .expect("the store reads")
+    }
 }
 
 #[async_trait]
@@ -519,12 +524,7 @@ impl TonNode for Node {
     }
 
     async fn broadcast(&self, boc: &str) -> Result<(), TonError> {
-        let saved = self
-            .cursors
-            .load_reservation(CursorScope::Address(1), ReservationSlot::TonSends)
-            .await
-            .expect("the store reads")
-            .expect("a send is reserved before it is broadcast");
+        let saved = self.saved_sends().await.expect("a send is reserved before it is broadcast");
         assert!(
             saved.with_bytes(|bytes| String::from_utf8_lossy(bytes).contains(boc)),
             "a send is reserved before it is broadcast"
@@ -582,24 +582,11 @@ pub(crate) fn history_watched() -> WatchedAddress {
 }
 
 pub(crate) fn request() -> TxRequest {
-    TxRequest {
-        from_address_ids: vec![1],
-        to: RECIPIENT.to_owned(),
-        destination_tag: None,
-        comment: None,
-        should_delete_account: false,
-        asset: AssetId::Native(ChainId::Ton),
-        amount: SendAmount::Exact { value: Amount::from_base_units(10) },
-        fee: FeeSelection::NORMAL,
-        nonce: None,
-        data: None,
-    }
+    let amount = Amount::from_base_units(10);
+    TxRequestBuilder::new(1, RECIPIENT, AssetId::Native(ChainId::Ton), amount).build()
 }
 
 pub(crate) fn jetton_request(token: impl Into<Token>, units: u128) -> TxRequest {
-    TxRequest {
-        asset: AssetId::Token(token.into()),
-        amount: SendAmount::Exact { value: Amount::from_base_units(units) },
-        ..request()
-    }
+    let amount = Amount::from_base_units(units);
+    TxRequestBuilder::new(1, RECIPIENT, AssetId::Token(token.into()), amount).build()
 }

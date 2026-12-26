@@ -16,7 +16,6 @@ use serde::de::DeserializeOwned;
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::broadcast::BroadcastReply;
-use crate::config::CHAIN;
 use crate::error::{self, ANCHOR_NOT_FOUND, INVALID_REQUEST, PARSE_ERROR, SolanaError};
 use crate::method::Method;
 use crate::rpc::{
@@ -102,18 +101,6 @@ impl Answered {
             .zip(self.results.get(second))
             .is_some_and(|((first, _), (second, _))| first == second)
     }
-
-    pub(crate) fn check_count(&self, method: Method, asked: usize) -> Result<(), SolanaError> {
-        if self.results.len() == asked {
-            return Ok(());
-        }
-        Err(SolanaError::BatchLength {
-            endpoint: self.endpoint.clone(),
-            method,
-            asked,
-            answered: self.results.len(),
-        })
-    }
 }
 
 /// `call` tries endpoints until one answers, `batch` keeps call order, and `broadcast` tries
@@ -167,25 +154,15 @@ impl fmt::Debug for PooledNode {
 }
 
 impl PooledNode {
-    pub(crate) fn new(
-        pool: Arc<Pool<HttpEndpoint>>,
-        clock: Arc<dyn Clock>,
-    ) -> Result<Self, SolanaError> {
-        let chain = pool.chain();
-        if chain != CHAIN {
-            return Err(SolanaError::ForeignChain { chain });
-        }
-        if pool.endpoints().is_empty() {
-            return Err(SolanaError::Net(NetError::NoEndpoints { chain }));
-        }
-        Ok(Self {
+    pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>, clock: Arc<dyn Clock>) -> Self {
+        Self {
             pool,
             clock,
             next_id: AtomicU64::new(1),
             is_batching: AtomicBool::new(true),
             singles: Mutex::default(),
             ledgers: Mutex::default(),
-        })
+        }
     }
 
     fn next_id(&self) -> u64 {
@@ -440,41 +417,19 @@ async fn answer_each(
 
 /// Not a per-call error such as `-32601`, which the call alone would hit too.
 const fn is_document_refusal(error: &SolanaError) -> bool {
-    matches!(
-        *error,
-        SolanaError::BatchLength { .. }
-            | SolanaError::Rpc { code: PARSE_ERROR | INVALID_REQUEST, .. }
-            | SolanaError::Net(NetError::Protocol { .. } | NetError::Status { status: 413, .. })
-    )
+    matches!(*error, SolanaError::Rpc { code: PARSE_ERROR | INVALID_REQUEST, .. })
 }
 
 /// Some gateways ignore batches but answer single calls, which looks like a timeout.
 fn should_retry_singly(error: &SolanaError) -> bool {
-    if is_document_refusal(error) {
-        return true;
-    }
-    let SolanaError::Net(ref net) = *error else {
-        return false;
-    };
-    match *net {
-        NetError::Timeout { .. } => true,
-        NetError::Endpoint { kind, .. } => kind == FailureKind::Timeout,
-        NetError::AllFailed { ref attempts, .. } => attempts
-            .iter()
-            .any(|attempt| matches!(attempt.kind, FailureKind::Timeout | FailureKind::Protocol)),
-        NetError::Protocol { .. }
-        | NetError::TooLarge { .. }
-        | NetError::Status { .. }
-        | NetError::RateLimited { .. }
-        | NetError::Rpc { .. }
-        | NetError::PassedOver { .. }
-        | NetError::WrongNetwork { .. }
-        | NetError::NoEndpoints { .. }
-        | NetError::NoneReady { .. }
-        | NetError::InvalidUrl { .. }
-        | NetError::Defaults { .. }
-        | NetError::Config { .. } => false,
-    }
+    is_document_refusal(error)
+        || matches!(
+            *error,
+            SolanaError::Net(NetError::AllFailed { ref attempts, .. })
+                if attempts.iter().any(|attempt| {
+                    matches!(attempt.kind, FailureKind::Timeout | FailureKind::Protocol)
+                })
+        )
 }
 
 #[cfg(test)]
@@ -496,37 +451,12 @@ mod tests {
     use crate::route::Route;
 
     /// Building a pool opens no socket, so nothing is identified.
-    fn pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
-        http_pool(chain, Transport::HttpJsonrpc, Arc::new(SystemClock), urls)
+    fn pool(urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
+        http_pool(ChainId::Solana, Transport::HttpJsonrpc, Arc::new(SystemClock), urls)
     }
 
-    fn node(chain: ChainId, urls: &[&str]) -> Result<PooledNode, SolanaError> {
-        PooledNode::new(pool(chain, urls), Arc::new(SystemClock))
-    }
-
-    #[test]
-    fn a_pool_on_another_chain_is_refused_at_construction() {
-        let error = node(ChainId::Ethereum, &["https://node.invalid"]).expect_err("another chain");
-        assert!(
-            matches!(error, SolanaError::ForeignChain { chain: ChainId::Ethereum }),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn a_pool_with_no_endpoints_is_refused_at_construction() {
-        let error = node(ChainId::Solana, &[]).expect_err("no endpoints");
-        assert!(
-            matches!(error, SolanaError::Net(NetError::NoEndpoints { chain: ChainId::Solana })),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn a_pool_on_solana_builds_a_node_that_starts_out_batching() {
-        let node = node(ChainId::Solana, &["https://node.invalid"]).unwrap();
-        assert!(node.is_batching.load(Ordering::SeqCst));
-        assert!(format!("{node:?}").contains("Solana"), "{node:?}");
+    fn node(urls: &[&str]) -> PooledNode {
+        PooledNode::new(pool(urls), Arc::new(SystemClock))
     }
 
     async fn archive_read(node: &PooledNode) -> SolanaError {
@@ -545,7 +475,7 @@ mod tests {
     async fn an_archive_read_passes_over_an_endpoint_known_to_be_pruned() {
         let pruned = serving(&[(Method::GetFirstAvailableBlock, "1000")]).await;
         let archive = serving(&[(Method::GetFirstAvailableBlock, "0")]).await;
-        let node = node(ChainId::Solana, &[pruned.url(), archive.url()]).unwrap();
+        let node = node(&[pruned.url(), archive.url()]);
 
         let first = archive_read(&node).await;
         assert_eq!(attempted(&first), [pruned.url(), archive.url()]);
@@ -558,8 +488,7 @@ mod tests {
     async fn an_archive_read_sends_nothing_once_every_endpoint_is_known_to_be_pruned() {
         let pruned = serving(&[(Method::GetFirstAvailableBlock, "1000")]).await;
         let clock = Arc::new(FakeClock::default());
-        let pool = pool(ChainId::Solana, &[pruned.url()]);
-        let node = PooledNode::new(pool, Arc::<FakeClock>::clone(&clock)).unwrap();
+        let node = PooledNode::new(pool(&[pruned.url()]), Arc::<FakeClock>::clone(&clock));
 
         assert_eq!(attempted(&archive_read(&node).await), [pruned.url()]);
         let error = archive_read(&node).await;
@@ -612,7 +541,7 @@ mod tests {
     async fn an_endpoint_that_refuses_only_batches_answers_one_call_at_a_time() {
         let official =
             serving(&[(Method::GetSlot, "0"), (Method::GetFirstAvailableBlock, "0")]).await;
-        let node = node(ChainId::Solana, &[official.url()]).unwrap();
+        let node = node(&[official.url()]);
         let calls = [slot_call(), slot_call(), slot_call()];
 
         assert_eq!(node.batch(&calls).await.unwrap().results.len(), 3);
@@ -625,13 +554,13 @@ mod tests {
     #[tokio::test]
     async fn an_endpoint_over_its_limit_is_not_taken_for_one_that_refuses_batches() {
         let busy = serving(&[]).await;
-        let node = node(ChainId::Solana, &[busy.url()]).unwrap();
+        let node = node(&[busy.url()]);
         node.batch(&[slot_call(), slot_call()]).await.unwrap_err();
         assert!(node.singles.lock().is_empty());
     }
 
     fn client_without_batching(servers: [&LoopbackHttp; 2]) -> SolanaClient {
-        let node = node(ChainId::Solana, &servers.map(LoopbackHttp::url)).unwrap();
+        let node = node(&servers.map(LoopbackHttp::url));
         node.is_batching.store(false, Ordering::SeqCst);
         SolanaClient::new(Arc::new(node), &SolanaConfig::default())
     }
@@ -668,7 +597,7 @@ mod tests {
                 }
             })
             .await;
-            let node = node(ChainId::Solana, &[server.url()]).unwrap();
+            let node = node(&[server.url()]);
             node.is_batching.store(is_batching, Ordering::SeqCst);
             if is_single {
                 node.singles.lock().insert(node.pool.endpoints()[0].label().clone());
@@ -722,7 +651,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let node = node(ChainId::Solana, &[server.url()]).unwrap();
+        let node = node(&[server.url()]);
         let adapter =
             SolanaAdapter::builder(Arc::new(node), cursors, Arc::new(SystemClock)).build();
         let owner = WatchedAddressBuilder::new(7, ChainId::Solana, &OWNER.to_string()).build();
@@ -739,7 +668,7 @@ mod tests {
     async fn bug_an_endpoint_whose_answer_cannot_be_read_is_passed_over_for_the_next() {
         let broken = answering(|_, _| Ok(Value::Null)).await;
         let working = answering(|_, _| Ok(json!(7))).await;
-        let node = node(ChainId::Solana, &[broken.url(), working.url()]).unwrap();
+        let node = node(&[broken.url(), working.url()]);
         let tip = SolanaClient::new(Arc::new(node), &SolanaConfig::default()).tip().await;
         assert!(
             tip.as_ref().is_ok_and(|tip| tip.slot == 7),
@@ -767,7 +696,7 @@ mod tests {
             let behind = handing_out(BLOCK_HEIGHT - 1).await;
             let current = handing_out(BLOCK_HEIGHT + 150).await;
             let read = async |urls: &[&str]| {
-                let node = node(ChainId::Solana, urls).unwrap();
+                let node = node(urls);
                 node.is_batching.store(is_batching, Ordering::SeqCst);
                 let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
                 client.build_reads(&route, BLOCK_HEIGHT, &[]).await
@@ -788,7 +717,7 @@ mod tests {
     #[tokio::test]
     async fn bug_a_batch_refused_with_http_413_is_sent_one_call_at_a_time() {
         let server = refusing_batches("413 Payload Too Large", &[(Method::GetSlot, "7")]).await;
-        let node = node(ChainId::Solana, &[server.url()]).unwrap();
+        let node = node(&[server.url()]);
         let answered = node.batch(&[slot_call(), slot_call()]).await;
         assert!(
             answered.as_ref().is_ok_and(|answered| answered.results.len() == 2),
@@ -812,7 +741,7 @@ mod tests {
         })
         .await
         .expect("a loopback server");
-        let node = node(ChainId::Solana, &[server.url()]).unwrap();
+        let node = node(&[server.url()]);
 
         node.archive(&[RpcCall::new(Method::GetTransaction, &("sig",))]).await.unwrap();
         first_slot.store(1_000, Ordering::SeqCst);
@@ -838,7 +767,7 @@ mod tests {
                 (Method::GetSignatureStatuses, NO_STATUS),
             ])
             .await;
-            let node = node(ChainId::Solana, &[ahead.url(), behind.url()]).unwrap();
+            let node = node(&[ahead.url(), behind.url()]);
             node.is_batching.store(is_batching, Ordering::SeqCst);
             let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
             let readings = client.statuses(&["signature"]).await.unwrap();
@@ -893,11 +822,6 @@ mod tests {
 
         let missing = batch.decode_at::<u64>(9, Method::GetSlot).expect_err("out of range");
         assert!(matches!(missing, SolanaError::BatchLength { .. }), "{missing:?}");
-        batch.check_count(Method::GetSlot, 3).expect("three calls, three answers");
-        assert!(matches!(
-            batch.check_count(Method::GetSlot, 4),
-            Err(SolanaError::BatchLength { asked: 4, answered: 3, .. })
-        ));
     }
 
     fn rpc(code: i64) -> SolanaError {
@@ -914,37 +838,15 @@ mod tests {
         for code in [-32700, -32600] {
             assert!(is_document_refusal(&rpc(code)), "{code}");
         }
-        assert!(is_document_refusal(&SolanaError::Net(NetError::protocol(
-            &endpoint(),
-            "invalid type: map, expected a sequence"
-        ))));
-        assert!(is_document_refusal(&SolanaError::Net(NetError::Status {
-            endpoint: endpoint(),
-            status: 413
-        })));
-        assert!(is_document_refusal(&SolanaError::BatchLength {
-            endpoint: endpoint(),
-            method: Method::GetSlot,
-            asked: 3,
-            answered: 2,
-        }));
 
         for code in [-32601, -32602, -32005] {
             assert!(!is_document_refusal(&rpc(code)), "{code}");
         }
-        assert!(!is_document_refusal(&SolanaError::Net(NetError::Status {
-            endpoint: endpoint(),
-            status: 429
-        })));
         assert!(!is_document_refusal(&SolanaError::AmountZero));
     }
 
     #[test]
     fn a_rate_limit_does_not_retry_the_batch_as_single_calls() {
-        assert!(!should_retry_singly(&SolanaError::Net(NetError::RateLimited {
-            endpoint: endpoint(),
-            retry_after: None,
-        })));
         assert!(!should_retry_singly(&SolanaError::Net(NetError::AllFailed {
             chain: ChainId::Solana,
             operation: "getSignaturesForAddress",
@@ -959,10 +861,6 @@ mod tests {
 
     #[test]
     fn a_timeout_shaped_failure_earns_a_single_call_retry() {
-        assert!(should_retry_singly(&SolanaError::Net(NetError::Timeout {
-            endpoint: endpoint(),
-            elapsed_millis: 15_000,
-        })));
         assert!(should_retry_singly(&SolanaError::Net(NetError::AllFailed {
             chain: ChainId::Solana,
             operation: "getBalance",

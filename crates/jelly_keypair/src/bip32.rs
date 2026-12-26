@@ -8,10 +8,6 @@ use zeroize::Zeroizing;
 use crate::path::Bip32Path;
 use crate::secp256k1::{Secp256k1Key, signing_context};
 
-// BIP-32 fixes the master seed at 128 to 512 bits, and the library doesn't check.
-const MIN_SEED_BYTES: usize = 16;
-const MAX_SEED_BYTES: usize = 64;
-
 /// [`Bip32Node::derive`] walks one step at a time so each intermediate node is erased
 /// once its child exists.
 pub(crate) struct Bip32Node {
@@ -20,9 +16,6 @@ pub(crate) struct Bip32Node {
 
 impl Bip32Node {
     pub(crate) fn from_seed_bytes(bytes: &[u8]) -> Result<Self, KeyError> {
-        if !(MIN_SEED_BYTES..=MAX_SEED_BYTES).contains(&bytes.len()) {
-            return Err(KeyError::InvalidSeedLength { got: bytes.len() });
-        }
         let inner =
             Xpriv::new_master(NetworkKind::Main, bytes).map_err(|_| KeyError::Derivation)?;
         Ok(Self { inner })
@@ -114,33 +107,6 @@ mod tests {
                 assert_eq!(node.to_xpub_string(), step.xpub, "xpub at {}", step.path);
             }
         }
-    }
-
-    #[test]
-    fn stepwise_derivation_equals_the_whole_path() {
-        let full = master(VECTOR_1_SEED).derive(&path("m/0'/1/2'")).expect("derive");
-        let step = master(VECTOR_1_SEED)
-            .derive(&path("m/0'"))
-            .expect("derive")
-            .derive(&path("m/1"))
-            .expect("derive")
-            .derive(&path("m/2'"))
-            .expect("derive");
-        assert_eq!(full.to_xpub_string(), step.to_xpub_string());
-    }
-
-    #[test]
-    fn a_seed_outside_the_bip32_range_is_refused() {
-        assert!(matches!(
-            Bip32Node::from_seed_bytes(&[0u8; 15]),
-            Err(KeyError::InvalidSeedLength { got: 15 })
-        ));
-        assert!(matches!(
-            Bip32Node::from_seed_bytes(&[0u8; 65]),
-            Err(KeyError::InvalidSeedLength { got: 65 })
-        ));
-        Bip32Node::from_seed_bytes(&[0u8; 16]).unwrap();
-        Bip32Node::from_seed_bytes(&[0u8; 64]).unwrap();
     }
 
     #[test]

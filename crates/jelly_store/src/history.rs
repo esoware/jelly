@@ -116,7 +116,6 @@ statements! {
 
 pub const TX_PAGE_SIZE: u32 = 50;
 
-/// Confirmations come from the tip at read time, so the row has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxRow {
     pub address_id: i64,

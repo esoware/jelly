@@ -11,7 +11,7 @@ import { allocate } from "@/lib/portfolio.ts"
 import type { Holdings } from "@/lib/portfolio.ts"
 import { useHoldings } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
-import { patchSettings, settingKeys } from "@/query/setting.ts"
+import { useSettingMutation } from "@/query/setting.ts"
 import { usePrices } from "@/store.ts"
 import { accentStyle } from "@/ui/accent-style.ts"
 import { Carousel } from "@/ui/carousel.tsx"
@@ -34,14 +34,9 @@ function walletViews(holdings: readonly Holdings[]): WalletView[] {
 }
 
 export function useSetShownAsset() {
-    return useIpcMutation<null, AssetId>({
+    return useSettingMutation<AssetId>({
         mutationFn: ipc.setShownAsset,
-        invalidates: [settingKeys.root],
-        optimistic: (client, next) => {
-            patchSettings(client, (settings) => ({
-                shownTokens: withShownAsset(settings.shownTokens, next),
-            }))
-        },
+        patch: (next, settings) => ({ shownTokens: withShownAsset(settings.shownTokens, next) }),
         errorTitle: "Could not switch the asset",
     })
 }
@@ -146,7 +141,6 @@ function WalletNav({ holdings, view }: WalletNavProps) {
     return (
         <SegmentedTabs
             value={view}
-            values={walletViews(holdings)}
             onValueChange={(next) => {
                 if (next === PORTFOLIO) {
                     void navigate({ to: "/wallet/portfolio" })
@@ -174,11 +168,7 @@ function WalletNav({ holdings, view }: WalletNavProps) {
                         }}
                     />
                 </SegmentedGroup>
-                <Carousel
-                    activeKey={view}
-                    className="flex-1 px-2"
-                    frame={<SegmentedGroup variant="accent" />}
-                >
+                <Carousel activeKey={view} className="flex-1 px-2">
                     {holdings.map(({ chain }) => (
                         <SegmentedTab
                             key={chain}

@@ -37,9 +37,7 @@ pub async fn build(
             && let Some(history_pool) = network.rest_pool(chain, Transport::HistoryApi)?
         {
             let history = match key {
-                Some(key) => {
-                    EtherscanHistory::new(history_pool, key, params).map_err(ChainError::from)?
-                }
+                Some(key) => EtherscanHistory::new(history_pool, key, params),
                 None => EtherscanHistory::keyless(history_pool, params),
             };
             builder = builder.history(Arc::new(history));

@@ -1,7 +1,7 @@
 import type { CandleInterval, FiatCurrency, PriceChart } from "@/ipc/bindings.gen.ts"
 import { formatAmount, pow10 } from "@/lib/amount.ts"
 import { CURRENCIES, PRICE_DECIMALS, formatFiat } from "@/lib/fiat.ts"
-import { MS_PER_SECOND, SECONDS_PER_DAY } from "@/lib/format.ts"
+import { MONTH_DAY_FORMAT, MS_PER_SECOND, SECONDS_PER_DAY, clockText } from "@/lib/format.ts"
 
 export type ChartRange = "1d" | "1w" | "1m" | "3m" | "6m" | "1y" | "max"
 
@@ -199,10 +199,6 @@ export function seriesChange(points: readonly ChartPoint[]): Change | null {
     return { from: first.price, to: last.price }
 }
 
-export function isRisingChange(change: Change): boolean {
-    return change.to >= change.from
-}
-
 export function formatChange(change: Change): string {
     const delta = change.to - change.from
     const magnitude = delta < 0n ? -delta : delta
@@ -297,14 +293,6 @@ const UNIT_SECONDS = {
 const DAYS_PER_WEEK = 7
 
 const MONDAY = 1
-
-const CLOCK_FORMAT = new Intl.DateTimeFormat("en-US", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-})
-
-const TICK_DAY_FORMAT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" })
 
 const TICK_MONTH_FORMAT = new Intl.DateTimeFormat("en-US", { month: "short" })
 
@@ -422,10 +410,10 @@ function isOnStep(at: Date, step: TimeStep): boolean {
 function tickLabel(at: Date, unit: TimeUnit): string {
     switch (unit) {
         case "hour": {
-            return CLOCK_FORMAT.format(at)
+            return clockText(at)
         }
         case "day": {
-            return TICK_DAY_FORMAT.format(at)
+            return MONTH_DAY_FORMAT.format(at)
         }
         case "month": {
             return TICK_MONTH_FORMAT.format(at)

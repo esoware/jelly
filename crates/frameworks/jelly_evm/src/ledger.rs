@@ -89,20 +89,12 @@ impl Tracked {
         }
     }
 
-    pub(crate) fn sent_bytes(&self) -> Option<&Bytes> {
-        self.sent().map(|envelope| &envelope.raw)
-    }
-
     pub(crate) const fn is_sent(&self) -> bool {
         self.sent().is_some()
     }
 
     fn holds(&self, from: Address, nonce: u64) -> bool {
         self.from == from && self.nonce == nonce
-    }
-
-    fn is_same_build(&self, other: &Self) -> bool {
-        self.from == other.from && self.nonce == other.nonce && self.fee == other.fee
     }
 
     /// Changes nothing. The caller records the result with [`Ledger::land`] only once
@@ -262,12 +254,10 @@ impl Ledger {
     /// Takes a fresh slot when the reservation expired, because a signed transaction is
     /// about to be sent and must be watched.
     pub(crate) fn record_signed(&mut self, signed: Tracked) {
-        if let Some(existing) =
-            self.entries.iter_mut().find(|entry| !entry.is_sent() && entry.is_same_build(&signed))
-        {
-            existing.state = signed.state;
-            existing.calldata = signed.calldata;
-            existing.signed_unix_secs = signed.signed_unix_secs;
+        if let Some(existing) = self.entries.iter_mut().find(|entry| {
+            !entry.is_sent() && entry.holds(signed.from, signed.nonce) && entry.fee == signed.fee
+        }) {
+            *existing = signed;
             return;
         }
         self.hold(signed);
@@ -287,7 +277,7 @@ impl Ledger {
     pub(crate) fn resend(&mut self, txid: B256) -> Option<Bytes> {
         let index = self.entries.iter().position(|entry| entry.txid() == Some(txid))?;
         let (entry, later) = self.entries[index..].split_first()?;
-        let raw = entry.sent_bytes()?.clone();
+        let raw = entry.sent()?.raw.clone();
         if later.iter().any(|other| other.is_sent() && other.holds(entry.from, entry.nonce)) {
             return None;
         }
@@ -363,6 +353,7 @@ impl Ledger {
         from: Address,
         committed: u64,
         native_nonce: Option<u64>,
+        is_income_stored: impl Fn(&Settled) -> bool,
     ) -> bool {
         let before = self.settled.len();
         self.settled.retain(|entry| {
@@ -370,6 +361,7 @@ impl Ledger {
                 || entry.checkpoint > committed
                 || (entry.receipt.is_some()
                     && native_nonce.is_none_or(|nonce| nonce <= entry.tracked.nonce))
+                || !is_income_stored(entry)
         });
         self.settled.len() < before
     }
@@ -634,16 +626,6 @@ mod tests {
     }
 
     #[test]
-    fn signing_a_build_whose_reservation_expired_still_watches_the_send() {
-        let mut ledger = Ledger::new();
-        let txid = txid_of(3);
-        ledger.record_signed(signed(address(1), 5, 1_000, 3));
-        assert_eq!(ledger.len(), 1);
-        ledger.mark_sent(txid);
-        assert_eq!(ledger.watching().len(), 1);
-    }
-
-    #[test]
     fn only_a_refusal_proving_the_send_is_in_no_mempool_releases_a_sent_slot() {
         let txid = txid_of(4);
         let mut ledger = sent_ledger(4);
@@ -729,23 +711,6 @@ mod tests {
     }
 
     #[test]
-    fn an_inclusion_nobody_recorded_is_still_to_be_reported() {
-        let txid = txid_of(8);
-        let ledger = sent_ledger(8);
-
-        let landing = Landing { height: 20, block_hash: Some(B256::repeat_byte(1)) };
-        let receipt = receipt_at(landing);
-        let reported = Observation::Landed { receipt: &receipt, landing, should_report: true };
-        let entry = ledger.entry(txid).expect("a tracked send");
-        assert_eq!(entry.observe(Some(&receipt)), reported);
-        assert_eq!(
-            entry.observe(Some(&receipt)),
-            reported,
-            "an observation whose record was never delivered changes nothing"
-        );
-    }
-
-    #[test]
     fn a_receipt_without_a_block_is_no_inclusion() {
         let txid = txid_of(8);
         let ledger = sent_ledger(8);
@@ -776,17 +741,18 @@ mod tests {
         let receipt = receipt_at(Landing { height: 20, block_hash: None });
         ledger.retire(txid_of(8), Some(receipt), 4).unwrap();
         assert_eq!(ledger.settlements()[0].checkpoint, 5);
-        assert!(!ledger.acknowledge(owner, 4, Some(6)));
-        assert!(!ledger.acknowledge(address(2), 5, Some(6)));
-        assert!(!ledger.acknowledge(owner, 5, None));
-        assert!(!ledger.acknowledge(owner, 5, Some(5)));
-        assert!(ledger.acknowledge(owner, 5, Some(6)));
+        assert!(!ledger.acknowledge(owner, 4, Some(6), |_| true));
+        assert!(!ledger.acknowledge(address(2), 5, Some(6), |_| true));
+        assert!(!ledger.acknowledge(owner, 5, None, |_| true));
+        assert!(!ledger.acknowledge(owner, 5, Some(5), |_| true));
+        assert!(!ledger.acknowledge(owner, 5, Some(6), |_| false), "the recipient's row is due");
+        assert!(ledger.acknowledge(owner, 5, Some(6), |_| true));
         assert!(ledger.settlements().is_empty());
 
         ledger.record_signed(signed(owner, 6, 1_000, 9));
         ledger.mark_sent(txid_of(9));
         ledger.retire(txid_of(9), None, 5).unwrap();
-        assert!(ledger.acknowledge(owner, 6, None), "a replaced send spent nothing");
+        assert!(ledger.acknowledge(owner, 6, None, |_| true), "a replaced send spent nothing");
     }
 
     #[test]

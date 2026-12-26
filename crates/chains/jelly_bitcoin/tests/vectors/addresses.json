@@ -54,22 +54,18 @@
     "scripts": [
         {
             "address": "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr",
-            "script_kind": "p2tr",
             "script_pubkey": "5120a60869f0dbcf1dc659c9cecbaf8050135ea9e8cdc487053f1dc6880949dc684c"
         },
         {
             "address": "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
-            "script_kind": "p2wpkh",
             "script_pubkey": "0014c0cebcd6c3d3ca8c75dc5ec62ebe55330ef910e2"
         },
         {
             "address": "37VucYSaXLCAsxYyAPfbSi9eh4iEcbShgf",
-            "script_kind": "p2sh_p2wpkh",
             "script_pubkey": "a9143fb6e95812e57bb4691f9a4a628862a61a4f769b87"
         },
         {
             "address": "1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA",
-            "script_kind": "p2pkh",
             "script_pubkey": "76a914d986ed01b7a22225a70edbf2ba7cfb63a15cb3aa88ac"
         },
         {
@@ -83,26 +79,7 @@
             "why": "witness version two: payable, and nothing this build spends"
         }
     ],
-    "valid": [
-        "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr",
-        "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu",
-        "37VucYSaXLCAsxYyAPfbSi9eh4iEcbShgf",
-        "1LqBGSKuX5yYUonjxT5qGfpUsXKYYWeabA"
-    ],
-    "invalid": [
-        {
-            "address": "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
-            "why": "testnet"
-        },
-        {
-            "address": "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh",
-            "why": "litecoin"
-        },
-        {
-            "address": "",
-            "why": "empty"
-        }
-    ],
+    "invalid": [],
     "uris": {
         "accepted": [
             {

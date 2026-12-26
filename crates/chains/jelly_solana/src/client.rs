@@ -104,8 +104,8 @@ pub(crate) struct SolanaClient {
 }
 
 impl SolanaClient {
-    pub(crate) fn new(node: Arc<dyn SolanaNode>, config: &SolanaConfig) -> Self {
-        Self { node, batch_size: config.batch_size() }
+    pub(crate) const fn new(node: Arc<dyn SolanaNode>, config: &SolanaConfig) -> Self {
+        Self { node, batch_size: config.max_batch as usize }
     }
 
     pub(crate) const fn batch_size(&self) -> usize {
@@ -116,17 +116,11 @@ impl SolanaClient {
         (self.batch_size / (tokens.len() + 1)).max(1)
     }
 
-    async fn batch(&self, method: Method, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
-        let answered = self.node.batch(calls).await?;
-        answered.check_count(method, calls.len())?;
-        Ok(answered)
-    }
-
     pub(crate) async fn tip(&self) -> Result<Tip, SolanaError> {
         let query = (CommitmentQuery { commitment: READ_COMMITMENT },);
         let calls =
             [RpcCall::new(Method::GetSlot, &query), RpcCall::new(Method::GetBlockHeight, &query)];
-        let answered = self.batch(Method::GetSlot, &calls).await?;
+        let answered = self.node.batch(&calls).await?;
         Ok(Tip {
             slot: answered.decode_at(0, Method::GetSlot)?,
             block_height: answered.decode_at(1, Method::GetBlockHeight)?,
@@ -158,7 +152,7 @@ impl SolanaClient {
                     Some(token) => account_call(&token.account_of(owner)),
                 })
                 .collect();
-            let answered = self.batch(calls[0].method(), &calls).await?;
+            let answered = self.node.batch(&calls).await?;
             for (at, &(owner, token)) in reads.iter().enumerate() {
                 let Some(token) = token else {
                     let lamports: Contextual<u64> = answered.decode_at(at, Method::GetBalance)?;
@@ -182,7 +176,7 @@ impl SolanaClient {
         let mut accounts = Vec::with_capacity(addresses.len());
         for addresses in addresses.chunks(self.batch_size) {
             let calls: Vec<RpcCall> = addresses.iter().map(account_call).collect();
-            let answered = self.batch(Method::GetAccountInfo, &calls).await?;
+            let answered = self.node.batch(&calls).await?;
             for index in 0..calls.len() {
                 accounts.push(account_at(&answered, index)?);
             }
@@ -214,7 +208,7 @@ impl SolanaClient {
             let signatures: Vec<&str> = sends.iter().map(|send| send.signature.as_str()).collect();
             calls.push(statuses_call(&signatures));
         }
-        let answered = self.batch(Method::GetLatestBlockhash, &calls).await?;
+        let answered = self.node.batch(&calls).await?;
 
         let blockhash: Contextual<BlockhashInfo> =
             answered.decode_at(0, Method::GetLatestBlockhash)?;
@@ -356,16 +350,12 @@ impl SolanaClient {
         let (answered, first_slot) = match source {
             Source::Any => {
                 calls.push(first_block_call());
-                let answered = self.batch(Method::GetSignaturesForAddress, &calls).await?;
+                let answered = self.node.batch(&calls).await?;
                 let first_slot: Option<u64> =
                     answered.decode_at(requests.len(), Method::GetFirstAvailableBlock)?;
                 (answered, first_slot)
             }
-            Source::Archive => {
-                let answered = self.node.archive(&calls).await?;
-                answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
-                (answered, Some(0))
-            }
+            Source::Archive => (self.node.archive(&calls).await?, Some(0)),
         };
         let mut pages = Vec::with_capacity(requests.len());
         for (index, (_, page)) in requests.iter().enumerate() {
@@ -409,7 +399,6 @@ impl SolanaClient {
             }
             Source::Archive => self.node.archive(&calls).await?,
         };
-        answered.check_count(Method::GetSignaturesForAddress, calls.len())?;
         Ok(Listing {
             tip: Tip {
                 slot: answered.decode_at(0, Method::GetSlot)?,
@@ -439,7 +428,6 @@ impl SolanaClient {
                 statuses_call(group),
             ];
             let answered = self.node.batch_from_one(&calls).await?;
-            answered.check_count(Method::GetSignatureStatuses, calls.len())?;
             let block_height: u64 = answered.decode_at(0, Method::GetBlockHeight)?;
             let statuses = statuses_at(&answered, 1, group.len())?;
             found.extend(statuses.into_iter().map(|status| StatusReading { status, block_height }));

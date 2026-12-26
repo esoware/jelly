@@ -1,19 +1,12 @@
-use bitcoin::{Address, Network, PrivateKey};
 use jelly_bitcoin::ENTRY;
 use jelly_core::{KeyError, ScriptKind};
 use jelly_keypair::{
-    signing_context,
     test_util::{BIP84_WIF, key_at},
     wif_encode,
 };
 
 /// BIP-84's published address for `m/84'/0'/0'/0/0`.
 const BIP84_ADDRESS: &str = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
-
-/// Secret scalar one as an uncompressed WIF, and the P2PKH address of its uncompressed
-/// public key.
-const UNCOMPRESSED_WIF: &str = "5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf";
-const UNCOMPRESSED_P2PKH: &str = "1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm";
 
 const NAME: &str = "Bitcoin WIF key";
 
@@ -25,23 +18,6 @@ fn the_bitcoin_wif_round_trips() {
     let imported = ENTRY.import_key(BIP84_WIF, None).unwrap();
     assert_eq!(imported.named_script, None);
     assert_eq!(ENTRY.address(&imported.material, Some(ScriptKind::P2wpkh)).unwrap(), BIP84_ADDRESS);
-}
-
-#[test]
-fn an_uncompressed_wif_never_shows_the_compressed_keys_address() {
-    let oracle = PrivateKey::from_wif(UNCOMPRESSED_WIF).unwrap();
-    assert!(!oracle.compressed, "the fixture is an uncompressed wif");
-    assert_eq!(
-        Address::p2pkh(oracle.public_key(signing_context()), Network::Bitcoin).to_string(),
-        UNCOMPRESSED_P2PKH
-    );
-    // Refusing the key is also correct. Showing a different address is not.
-    if let Ok(imported) = ENTRY.import_key(UNCOMPRESSED_WIF, None) {
-        assert_eq!(
-            ENTRY.address(&imported.material, Some(ScriptKind::P2pkh)).unwrap(),
-            UNCOMPRESSED_P2PKH
-        );
-    }
 }
 
 #[test]

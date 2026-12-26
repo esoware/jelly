@@ -1,4 +1,3 @@
-#![deny(clippy::float_arithmetic)]
 mod command;
 mod error;
 mod event;

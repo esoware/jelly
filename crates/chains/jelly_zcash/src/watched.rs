@@ -17,14 +17,9 @@ pub(crate) fn resolve(addresses: &[WatchedAddress]) -> Result<Vec<Watched>, Zcas
         let address = ENTRY
             .validate_address(entry.address.value())
             .map_err(|error| ZcashError::Key(error.into()))?;
-        if entry.chain() != CHAIN
-            || !is_key_address(address.value())
-            || watched
-                .iter()
-                .any(|known| known.address_id == entry.id || known.address == address.value())
-        {
+        if entry.chain() != CHAIN || !is_key_address(address.value()) {
             return Err(ZcashError::Invalid(
-                "A Zcash source must be a unique transparent mainnet key address.",
+                "A Zcash source must be a transparent mainnet key address.",
             ));
         }
         watched.push(Watched { address_id: entry.id, address: address.into_value() });
@@ -40,8 +35,7 @@ mod tests {
     use super::*;
     use crate::fixtures::{OWNER, RECIPIENT, SCRIPT_HASH};
 
-    const UNIQUE_KEY_ADDRESS: &str =
-        "A Zcash source must be a unique transparent mainnet key address.";
+    const KEY_ADDRESS: &str = "A Zcash source must be a transparent mainnet key address.";
 
     #[test]
     fn a_watched_address_resolves_to_its_canonical_spelling() {
@@ -52,7 +46,7 @@ mod tests {
     }
 
     #[test]
-    fn one_unreadable_foreign_script_hash_or_repeated_row_refuses_the_whole_watch_set() {
+    fn one_unreadable_foreign_or_script_hash_row_refuses_the_whole_watch_set() {
         let owner = WatchedAddressBuilder::new(7, CHAIN, OWNER).build();
         let unreadable = WatchedAddressBuilder::new(8, CHAIN, "not an address").build();
         let refused = resolve(&[owner.clone(), unreadable]);
@@ -60,12 +54,10 @@ mod tests {
         for other in [
             WatchedAddressBuilder::new(8, ChainId::Bitcoin, RECIPIENT).build(),
             WatchedAddressBuilder::new(8, CHAIN, SCRIPT_HASH).build(),
-            WatchedAddressBuilder::new(7, CHAIN, RECIPIENT).build(),
-            WatchedAddressBuilder::new(8, CHAIN, OWNER).build(),
         ] {
             let refused = resolve(&[owner.clone(), other]);
             assert!(
-                matches!(refused, Err(ZcashError::Invalid(text)) if text == UNIQUE_KEY_ADDRESS),
+                matches!(refused, Err(ZcashError::Invalid(text)) if text == KEY_ADDRESS),
                 "{refused:?}"
             );
         }

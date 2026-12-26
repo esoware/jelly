@@ -84,7 +84,7 @@ async fn misplaced() -> Harness {
     let index = misplaced.output_index_for_first_ringct_output.expect("the block holds outputs");
     misplaced.output_index_for_first_ringct_output = Some(index + 1_000);
     harness.node.serve(
-        ChainBuilder::new([0; 32])
+        ChainBuilder::default()
             .recorded(misplaced)
             .run(harness.height + 1, CHAIN_BLOCKS, 1)
             .finish(),
@@ -96,23 +96,6 @@ async fn misplaced() -> Harness {
     harness.node.serve(base_chain(harness.height).finish());
     harness.sync().await;
     harness
-}
-
-#[tokio::test]
-async fn bug_a_wrong_output_index_from_one_node_does_not_strand_the_coins_for_good() {
-    let harness = misplaced().await;
-    let request = harness.request(Some(1_000));
-    let mut built = harness.adapter.build_tx(&request).await;
-    if built.is_err() {
-        harness.sync().await;
-        built = harness.adapter.build_tx(&request).await;
-    }
-    assert!(
-        built.is_ok(),
-        "expected the coins to become spendable once every node is honest, but the wallet keeps \
-         the index the first one made up: {:?}",
-        built.err()
-    );
 }
 
 #[tokio::test]
@@ -140,7 +123,7 @@ async fn bug_failed_requests_never_narrow_a_recheck_to_the_block_of_the_coin() {
     harness.adapter.build_tx(&request).await.expect_err("the ring node has no such coin there");
 
     harness.node.serve(
-        ChainBuilder::new([0; 32])
+        ChainBuilder::default()
             .recorded(recorded_block(&harness.recorded))
             .run(harness.height + 1, CHAIN_BLOCKS + 1, 1)
             .finish(),

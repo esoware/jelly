@@ -8,7 +8,7 @@ Don't add anything to this file unless asked to. When a change makes something h
 
 Use `just`, and run `just ready` before you call a change done.
 
-- CI runs `just ready` on Windows, macOS, and Linux and fails if it leaves a file changed, so commit what it formats.
+- CI runs `just check` on Linux and `just lint`, `just doc`, and `just test` on Windows, macOS, and Linux, and fails if `just check` leaves a file changed, so commit what it formats.
 - There are no frontend tests.
 - `just dev` runs the app. Only when the user asks.
 

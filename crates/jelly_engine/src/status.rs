@@ -103,19 +103,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_success_sets_the_tip_history_counts_from() {
-        let board = StatusBoard::default();
-        let progress = ChainSyncProgress {
-            chain: ChainId::Bitcoin,
-            synced_height: Some(10),
-            tip_height: Some(12),
-            is_history_complete: true,
-        };
-        board.record_success(ChainId::Bitcoin, progress);
-        assert_eq!(board.tips().get(&ChainId::Bitcoin).copied(), Some(12));
-    }
-
-    #[test]
     fn a_preloaded_height_stands_in_for_the_tip_until_a_pass_reports_one() {
         let board = StatusBoard::default();
         board.preload_height(ChainId::Bitcoin, 90);

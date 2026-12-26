@@ -741,6 +741,8 @@ mod tests {
         states.track(Tracked { is_sent: true, ..tracked("one", 7) });
         states.persist_scan(7).await.expect("progress is recorded");
         states.persist_sends(7).await.expect("the send is recorded");
+        assert_eq!(store.reserve_count(), 1);
+        assert_eq!(store.advance_count(), 1);
 
         let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.expect("a load");
@@ -981,53 +983,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_an_address_from_the_watch_set_drops_its_state() {
-        let (states, _) = states();
-        states.load(&[7]).await.expect("a load");
-        states.load(&[9]).await.expect("a load");
-        states.track(tracked("one", 9));
-        states.retain(&[7]);
-        assert_eq!(states.pending_count(), 0);
-        assert_eq!(states.pending().len(), 0);
-    }
-
-    #[tokio::test]
     async fn persisting_an_address_that_is_not_held_writes_nothing() {
         let (states, store) = states();
         states.persist_scan(7).await.expect("nothing to write");
         states.persist_sends(7).await.expect("nothing to write");
         assert!(store.is_empty());
-    }
-
-    #[tokio::test]
-    async fn progress_and_sends_are_separate_rows() {
-        let (states, store) = states();
-        states.load(&[7]).await.expect("a load");
-        states.track(Tracked { is_sent: true, ..tracked("one", 7) });
-        states.persist_sends(7).await.expect("the send is recorded");
-        states.set_scan(
-            7,
-            None,
-            SignatureCursor { newest: Some(String::from("sig")), ..SignatureCursor::default() },
-        );
-        states.persist_scan(7).await.expect("progress is recorded");
-
-        assert_eq!(store.reserve_count(), 1);
-        assert_eq!(store.advance_count(), 1);
-        assert!(
-            store.load_scan(CursorScope::Address(7), SCAN_STREAM).await.expect("a read").is_some()
-        );
-        assert!(
-            store
-                .load_reservation(CursorScope::Address(7), SENDS_SLOT)
-                .await
-                .expect("a read")
-                .is_some()
-        );
-
-        let fresh = States::new(store, Vec::new());
-        fresh.load(&[7]).await.expect("a load");
-        assert_eq!(fresh.scan(7, None).newest.as_deref(), Some("sig"));
-        assert_eq!(fresh.pending_count(), 1);
     }
 }

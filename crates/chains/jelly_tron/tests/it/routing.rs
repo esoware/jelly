@@ -151,6 +151,11 @@ impl Hosts {
         Self { clock, runtime, registry, local, servers }
     }
 
+    /// On a fake clock, the pacer's cooldown after a refusal would never end.
+    fn pace_by_the_system_clock(&mut self) {
+        self.runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
+    }
+
     fn configured(&self, rows: Vec<EndpointOverride>) -> Vec<Endpoint> {
         self.registry.load_overrides(rows.into_iter().map(|row| (ChainId::Tron, row)));
         self.registry.enabled(ChainId::Tron, Transport::TronHttp).expect("the enabled endpoints")
@@ -176,8 +181,7 @@ impl Hosts {
         let connector = Redirect { client, local: self.local.clone() };
         let pool =
             self.runtime.pool(ChainId::Tron, Transport::TronHttp, Arc::new(connector), endpoints);
-        let node = PooledNode::new(Arc::new(pool), key.map(|key| SecretText::new(key.to_owned())))
-            .expect("a tron pool with endpoints");
+        let node = PooledNode::new(Arc::new(pool), key.map(|key| SecretText::new(key.to_owned())));
         let adapter =
             TronAdapter::new(Arc::new(node), cursors, Arc::<FakeClock>::clone(&self.clock), &[]);
         adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");
@@ -357,7 +361,8 @@ fn pruned(url: &str, path: &str) -> Option<String> {
 }
 
 async fn heights_reported(served: Served) -> Vec<Option<u64>> {
-    let hosts = Hosts::serving(&[], served).await;
+    let mut hosts = Hosts::serving(&[], served).await;
+    hosts.pace_by_the_system_clock();
     let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
     let mut heights = Vec::new();
     for _ in 0..3u8 {
@@ -368,6 +373,14 @@ async fn heights_reported(served: Served) -> Vec<Option<u64>> {
     heights
 }
 
+fn token_page() -> String {
+    format!(
+        r#"{{"data":[{{"transaction_id":"ab","token_info":{{"address":"{USDT}"}},
+            "block_timestamp":1770671000000,"from":"{RECIPIENT}","to":"{OWNER}",
+            "type":"Transfer","value":"5000000"}}]}}"#
+    )
+}
+
 #[tokio::test]
 async fn bug_a_token_transfer_older_than_the_full_nodes_keep_is_recorded_in_its_block() {
     let heights = heights_reported(|url, path| {
@@ -375,11 +388,7 @@ async fn bug_a_token_transfer_older_than_the_full_nodes_keep_is_recorded_in_its_
             "/wallet/gettransactioninfobyid" => {
                 Some(String::from(r#"{"id":"ab","blockNumber":80000000,"receipt":{}}"#))
             }
-            history if history.ends_with("/transactions/trc20") => Some(format!(
-                r#"{{"data":[{{"transaction_id":"ab","token_info":{{"address":"{USDT}"}},
-                    "block_timestamp":1770671000000,"from":"{RECIPIENT}","to":"{OWNER}",
-                    "type":"Transfer","value":"5000000"}}]}}"#
-            )),
+            history if history.ends_with("/transactions/trc20") => Some(token_page()),
             _ => None,
         })
     })
@@ -388,6 +397,55 @@ async fn bug_a_token_transfer_older_than_the_full_nodes_keep_is_recorded_in_its_
         heights.contains(&Some(80_000_000)),
         "a payment settled months ago is not left without a block, which reads as pending: \
          {heights:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_token_transfer_in_a_batch_of_a_thousand_is_recorded_in_its_block() {
+    let heights = heights_reported(|_, path| match path {
+        "/wallet/gettransactioninfobyid" => {
+            let topic = "0".repeat(64);
+            let log = format!(
+                r#"{{"address":"a614f803b6fd780986a42c78ec9c7f77e6ded13c",
+                    "topics":["{topic}","{topic}","{topic}"],"data":"{topic}"}}"#
+            );
+            let logs = vec![log; 1_000].join(",");
+            Some(format!(r#"{{"id":"ab","blockNumber":80000000,"log":[{logs}]}}"#))
+        }
+        history if history.ends_with("/transactions/trc20") => Some(token_page()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(heights, [Some(80_000_000)], "a payout to many addresses at once is received");
+}
+
+#[tokio::test]
+async fn bug_a_token_transfer_whose_receipt_is_too_large_to_read_is_recorded_in_its_block() {
+    let heights = heights_reported(|_, path| {
+        let sent = format!(
+            r#"{{"txID":"ab","blockNumber":80000000,"block_timestamp":1770671000000,
+                "ret":[{{"contractRet":"SUCCESS"}}],
+                "raw_data":{{"contract":[{{"type":"TriggerSmartContract","parameter":{{"value":{{
+                  "owner_address":"{RECIPIENT}","contract_address":"{USDT}"}}}}}}]}}}}"#
+        );
+        match path {
+            "/wallet/gettransactioninfobyid" => Some(format!(
+                r#"{{"id":"ab","blockNumber":80000000,"log":[{{"data":"{}"}}]}}"#,
+                "00".repeat(5_000_000)
+            )),
+            "/wallet/gettransactionbyid" => Some(sent),
+            history if history.ends_with("/transactions/trc20") => Some(token_page()),
+            history if history == format!("/v1/accounts/{RECIPIENT}/transactions") => {
+                Some(format!(r#"{{"data":[{sent}]}}"#))
+            }
+            _ => None,
+        }
+    })
+    .await;
+    assert_eq!(
+        heights,
+        [Some(80_000_000)],
+        "logs past any limit neither hide a payment nor stop the walk at it"
     );
 }
 
@@ -523,10 +581,12 @@ async fn bug_a_send_older_than_a_full_node_keeps_is_not_reported_dead_on_its_sil
     let endpoints = a_month_later.configured(vec![off]);
     let adapter = a_month_later.adapter_over(signer.cursors, endpoints, None).await;
     let reported = records(&a_month_later.pass_events(&adapter).await);
-    assert!(
-        reported.iter().all(|record| record.outcome != TxOutcome::Failed),
+    let outcomes: Vec<TxOutcome> = reported.iter().map(|record| record.outcome).collect();
+    assert_eq!(
+        outcomes,
+        [TxOutcome::Success],
         "the send landed, and a user told it failed because one node has dropped its block pays \
-         again: {reported:?}"
+         again"
     );
 }
 
@@ -586,8 +646,7 @@ async fn bug_a_page_of_the_largest_transactions_the_network_allows_is_read() {
     let stand_in = Endpoint::parse(ChainId::Tron, Transport::TronHttp, trongrid.url())
         .expect("a loopback url");
     hosts.local.insert(TRONGRID.to_owned(), stand_in);
-    // On a fake clock, the pacer's cooldown after a refusal would never end.
-    hosts.runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
+    hosts.pace_by_the_system_clock();
     let adapter = hosts.adapter(hosts.configured(Vec::new()), None).await;
 
     let mut read = BTreeSet::new();

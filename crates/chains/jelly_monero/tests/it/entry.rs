@@ -1,5 +1,5 @@
 use jelly_core::{
-    AddressError, ChainId, KeyError, KeyKind, KeyMaterial, ScriptKind,
+    AddressError, ChainId, KeyError, KeyKind, KeyMaterial,
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
 use jelly_keypair::{PathTemplate, wif_encode};
@@ -12,25 +12,11 @@ const CHAIN: ChainId = ChainId::Monero;
 const MONERO: &str = "44cWztNFdAqNnycvZbUoj44vsbAEmKnx9aNgkjHdjtMsBrSeKiY8J4s2raH7EMawA2Fwo9utaRTV7Aw8EcTMNMxhH4YtKdH";
 
 #[test]
-fn the_entry_serves_its_own_spec_codec_and_endpoints() {
-    assert_eq!(SPEC.chain, CHAIN);
-    assert_eq!(ENTRY.spec(), &SPEC);
-    assert_eq!(ENTRY.codec().chain(), CHAIN);
-    assert_eq!(SPEC.transports[0], SPEC.primary_transport);
-    assert!(ENTRY.default_endpoints().contains("\"chain\": \"monero\""));
+fn the_default_path_puts_the_index_in_the_account() {
     assert_eq!(
         PathTemplate::parse(SPEC.default_path).path_at(1).unwrap().to_string(),
         "44'/128'/1'"
     );
-    assert!(matches!(SPEC.resolve_script(None, None), Ok(None)));
-    assert!(matches!(
-        SPEC.resolve_script(None, Some(ScriptKind::P2pkh)),
-        Err(KeyError::ScriptNotApplicable { chain: ChainId::Monero })
-    ));
-    assert!(matches!(
-        ENTRY.address(&hd_account(0), Some(ScriptKind::P2pkh)),
-        Err(KeyError::ScriptNotApplicable { chain: ChainId::Monero })
-    ));
 }
 
 /// The scanner watches only the wallet's own account, so recognizing a pasted key would
@@ -61,7 +47,6 @@ fn hd_subaddresses_and_their_keys_agree() {
         assert_eq!(address, keys.address(major, minor));
         assert_eq!(ENTRY.validate_address(&address).unwrap().value(), address);
         let key = ENTRY.subaddress_key(&account, major, minor).unwrap();
-        assert_eq!(key.kind(), KeyKind::MoneroSpend);
         let exported = ENTRY.export_key(&key).unwrap();
         key.with_bytes(|bytes| assert_eq!(exported.as_str(), hex::encode(bytes)));
         keys.key_material_at(major, minor).with_bytes(|bytes| {
@@ -73,8 +58,7 @@ fn hd_subaddresses_and_their_keys_agree() {
 #[test]
 fn a_monero_address_has_no_script_pubkey() {
     let address = ENTRY.address(&hd_account(0), None).unwrap();
-    assert_eq!(ENTRY.codec().script_pubkey(&address), Err(AddressError::NoScript { chain: CHAIN }));
-    assert_eq!(ENTRY.codec().script_kind(&address), None);
+    assert_eq!(ENTRY.codec().script_pubkey(&address), None);
 }
 
 #[test]

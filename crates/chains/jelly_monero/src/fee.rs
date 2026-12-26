@@ -12,8 +12,7 @@ pub(crate) enum MoneroPriority {
     Elevated,
 }
 
-/// Must stay at or above the elevated tier, up to 25 times the base rate, or an honest
-/// node's quote is refused.
+/// Must stay at or above the elevated tier, or an honest node's quote is refused.
 pub(crate) const MAX_PICONERO_PER_WEIGHT: u64 = 100_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,8 +99,6 @@ pub(crate) const RECENT_BLOCKS: u8 = 10;
 const FULL_PERCENT: u128 = 80;
 
 pub(crate) const PAYMENT_AND_CHANGE: u64 = 2;
-const _: () =
-    assert!(PAYMENT_AND_CHANGE == 2, "The weight estimate is wallet2's for exactly two outputs.");
 
 /// A transaction public key, 1 + 32 for its tag and the key, and an encrypted payment
 /// id, 1 + 1 + 1 + 8 for the nonce tag, its length, the payment id tag, and the id.
@@ -236,7 +233,7 @@ pub(crate) fn quote(
 ) -> FeeQuote {
     let input_count = |rate: FeeRate| {
         inputs_for(amounts_piconero.iter().copied(), target_piconero, rate)
-            .clamp(1, config.inputs())
+            .clamp(1, config.max_inputs)
     };
     let fee_at = |rate: FeeRate| estimate_fee(rate, input_count(rate));
     let fee = fee_at(rate);
@@ -257,27 +254,7 @@ pub(crate) fn quote(
 
 #[cfg(test)]
 mod tests {
-    use serde::Deserialize;
-
     use super::*;
-
-    #[derive(Deserialize)]
-    struct Weights {
-        cases: Vec<WeightCase>,
-    }
-
-    #[derive(Deserialize)]
-    struct WeightCase {
-        inputs: usize,
-        weight: u64,
-    }
-
-    #[test]
-    fn every_input_adds_weight() {
-        let one = estimate_weight(1);
-        assert!(estimate_weight(2) > one);
-        assert!(estimate_weight(4) > estimate_weight(2));
-    }
 
     #[test]
     fn a_fee_is_quantized_up_to_the_mask() {
@@ -409,11 +386,9 @@ mod tests {
 
     #[test]
     fn the_estimator_matches_the_pinned_weights() {
-        let vectors: Weights = serde_json::from_str(include_str!("../tests/vectors/weight.json"))
-            .expect("the vector file parses");
-        assert!(!vectors.cases.is_empty());
-        for case in &vectors.cases {
-            assert_eq!(estimate_weight(case.inputs), case.weight, "{} in", case.inputs);
-        }
+        // wallet2: 7 + 78 + 44 + 1 + 643 + 16 + 64 + 4 = 857, and 71 + 576 + 32 = 679 per input.
+        assert_eq!(estimate_weight(1), 1_536);
+        assert_eq!(estimate_weight(2), 2_215);
+        assert_eq!(estimate_weight(16), 11_721);
     }
 }

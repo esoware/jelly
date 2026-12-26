@@ -60,6 +60,7 @@ const KEPT_ON_LOCK_HASHES = new Set([
     hashKey(walletQueries.all().queryKey),
     hashKey(appQueries.version().queryKey),
     hashKey(appQueries.dataDir().queryKey),
+    hashKey(settingQueries.all().queryKey),
 ])
 
 const NEWS_CONFIRMATIONS = 1000

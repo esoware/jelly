@@ -13,7 +13,6 @@ use crate::tx::TxWrite;
 /// Reservations skip the batch because `Store::reserve` must persist them before broadcast.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncBatch {
-    /// Confirmation counts aren't stored, because they come from the tip at read time.
     pub txs: Vec<TxRecord>,
     pub balances: Vec<BalanceUpdate>,
     pub scans: Vec<ScanAdvance>,

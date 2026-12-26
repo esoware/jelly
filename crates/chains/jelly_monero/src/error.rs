@@ -66,19 +66,12 @@ pub enum MoneroError {
 
     #[error("The amount exceeds Monero's limit.")]
     AmountTooLarge,
-    #[error(
-        "{} needed and only {} unlocked in {}",
-        needed.format(asset.decimals()),
-        available.format(asset.decimals()),
-        asset.symbol()
-    )]
+    #[error("insufficient funds")]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
     #[error("This needs more than {maximum} inputs. Split it into smaller payments.")]
     TooManyInputs { maximum: usize },
     #[error("monero block height {height} is out of range")]
     HeightOutOfRange { height: u64 },
-    #[error("a node answered a request for monero block {expected} with block {found}")]
-    BlockRange { expected: u64, found: u64 },
     #[error("ring selection failed")]
     Decoys,
 
@@ -148,7 +141,6 @@ impl MoneroError {
             | Self::InsufficientFunds { .. }
             | Self::TooManyInputs { .. }
             | Self::HeightOutOfRange { .. }
-            | Self::BlockRange { .. }
             | Self::Decoys
             | Self::Payload { .. }
             | Self::PayloadStale { .. }
@@ -192,7 +184,6 @@ impl MoneroError {
             | Self::InsufficientFunds { .. }
             | Self::TooManyInputs { .. }
             | Self::HeightOutOfRange { .. }
-            | Self::BlockRange { .. }
             | Self::Payload { .. }
             | Self::PayloadStale { .. }
             | Self::PayloadForeignAccount
@@ -212,49 +203,6 @@ impl MoneroError {
     pub(crate) const fn is_unsent(&self) -> bool {
         matches!(self, Self::Net(inner) if inner.is_unsent())
     }
-
-    const fn kind(&self) -> FailureKind {
-        match *self {
-            Self::Net(ref inner) => inner.kind(),
-            Self::Answer { .. }
-            | Self::FeeCeiling { .. }
-            | Self::BlockRange { .. }
-            | Self::ProtocolTooNew { .. }
-            | Self::Rejected(_) => FailureKind::Protocol,
-            Self::Cursor(_)
-            | Self::Blob { .. }
-            | Self::TooLargeToPersist { .. }
-            | Self::ScanTask
-            | Self::UnscannableBlock { .. }
-            | Self::ForeignChain { .. }
-            | Self::ForeignAsset { .. }
-            | Self::ForeignFeeSelection
-            | Self::FeeRateUnreadable
-            | Self::FeeRateBelowMinimum { .. }
-            | Self::FeeRateAboveMaximum { .. }
-            | Self::NotWatched { .. }
-            | Self::NotOneSource
-            | Self::Address(_)
-            | Self::AmountTooLarge
-            | Self::InsufficientFunds { .. }
-            | Self::TooManyInputs { .. }
-            | Self::HeightOutOfRange { .. }
-            | Self::Decoys
-            | Self::Payload { .. }
-            | Self::PayloadStale { .. }
-            | Self::PayloadForeignAccount
-            | Self::SignedTx { .. }
-            | Self::NotSignedHere
-            | Self::Key { .. }
-            | Self::Entropy { .. }
-            | Self::WrongKeyKind { .. }
-            | Self::WrongKeyLength { .. }
-            | Self::KeyNotOwner
-            | Self::Build(_)
-            | Self::Sign(_)
-            | Self::Internal { .. } => FailureKind::Client,
-        }
-    }
 }
 
 /// A `NetError` from a closure inside the pool can carry one of ours, which is unwrapped
@@ -273,8 +221,7 @@ impl From<MoneroError> for NetError {
         let Some(endpoint) = error.label().cloned() else {
             return Self::config("monero", error);
         };
-        let kind = error.kind();
-        Self::endpoint(&endpoint, kind, error)
+        Self::endpoint(&endpoint, FailureKind::Protocol, error)
     }
 }
 
@@ -301,7 +248,6 @@ impl From<MoneroError> for ChainError {
 
             error @ (MoneroError::Answer { .. }
             | MoneroError::FeeCeiling { .. }
-            | MoneroError::BlockRange { .. }
             | MoneroError::HeightOutOfRange { .. }
             | MoneroError::UnscannableBlock { .. }
             | MoneroError::Decoys) => Self::rpc(error),

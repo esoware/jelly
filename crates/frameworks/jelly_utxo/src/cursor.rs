@@ -15,13 +15,10 @@ const CURSOR_VERSION: u32 = 7;
 const UNSHARED_VERSION: u32 = 6;
 
 const COIN_BYTES: usize = 1 + 32 + 4 + 8 + 4;
-const SEEN_BYTES: usize = 32 + 4;
 const PENDING_BYTES: usize = 32 + 1 + 4;
 const FEE_BYTES: usize = 8;
 const HEIGHT_BYTES: usize = 4;
 const OUTPOINT_BYTES: usize = 32 + 4;
-const SHARED_BYTES: usize = 32 + 8;
-const HEADER_BYTES: usize = 4 + 1 + 4 + 4 + 4 + 4;
 
 const PARTIAL: u8 = 2;
 
@@ -230,24 +227,7 @@ impl SyncCursor {
         let count = |entries: usize| {
             u32::try_from(entries).expect("a cursor list holds under 2^32 entries")
         };
-        let digest_bytes = if self.digest.is_some() { HistoryDigest::LEN } else { 0 };
-        let pending_bytes: usize = self
-            .pending
-            .iter()
-            .map(|tx| {
-                let fee_bytes = if tx.fee.is_some() { FEE_BYTES } else { 0 };
-                let height_bytes = if tx.height.is_some() { HEIGHT_BYTES } else { 0 };
-                PENDING_BYTES + fee_bytes + height_bytes + tx.spends.len() * OUTPOINT_BYTES
-            })
-            .sum();
-        let mut encoded = Vec::with_capacity(
-            HEADER_BYTES
-                + digest_bytes
-                + self.coins.len() * COIN_BYTES
-                + self.seen.len() * SEEN_BYTES
-                + pending_bytes
-                + self.shared.len() * SHARED_BYTES,
-        );
+        let mut encoded = Vec::new();
         encoded.extend_from_slice(&CURSOR_VERSION.to_le_bytes());
         encoded.push(if self.is_partial { PARTIAL } else { u8::from(self.digest.is_some()) });
         if let Some(digest) = self.digest {
@@ -348,9 +328,6 @@ impl SyncCursor {
             });
         }
         let seen_count = u32::from_le_bytes(reader.take::<4>()?) as usize;
-        if reader.remaining() < seen_count.checked_mul(SEEN_BYTES)? {
-            return None;
-        }
         let mut seen = BTreeMap::new();
         for _ in 0..seen_count {
             let txid = Txid::from_byte_array(reader.take::<32>()?);
@@ -432,8 +409,8 @@ mod tests {
     use jelly_core::ScriptKind;
 
     use super::*;
-    use crate::fixtures::{confirmed, incoming, unconfirmed};
-    use crate::test_util::{BITCOIN, LITECOIN, TIP, fixture_txid, test_key, units};
+    use crate::fixtures::{BITCOIN, LITECOIN, confirmed, incoming, unconfirmed};
+    use crate::test_util::{TIP, fixture_txid, test_key, units};
 
     fn entry(seed: usize, confirmation: Confirmation) -> HistoryEntry {
         HistoryEntry { txid: fixture_txid(seed), confirmation }
@@ -515,15 +492,40 @@ mod tests {
         assert_eq!(SyncCursor::decode(&cursor.encode()), Some(cursor));
     }
 
+    /// Written by v0.4.0's encoder.
+    const UNSHARED_CURSOR: &str = "06000000010909090909090909090909090909090909090909090909090909090909090909010000\
+         000903ab0000000000000000000000000000000000000000000000000000000000000100000040e2\
+         010000000000fb340c000200000003ab000000000000000000000000000000000000000000000000\
+         000000000000fb340c0004ab00000000000000000000000000000000000000000000000000000000\
+         0000000000000100000004ab00000000000000000000000000000000000000000000000000000000\
+         0000010100000006ab00000000000000000000000000000000000000000000000000000000000002\
+         000000";
+
     #[test]
     fn a_cursor_from_before_the_shared_transactions_reads_each_of_them_again() {
-        let history = [3, 4].map(|seed| entry(seed, Confirmation::Confirmed { height: TIP }));
-        let cursor = SyncCursor::new(None, &[], &history, Vec::new());
-        let mut bytes = cursor.encode();
-        bytes.truncate(bytes.len() - 4);
-        bytes[..4].copy_from_slice(&UNSHARED_VERSION.to_le_bytes());
+        let ours = test_key(&BITCOIN, ScriptKind::P2wpkh, 1);
+        let coin = Utxo::new(
+            OutPoint { txid: fixture_txid(3), vout: 1 },
+            units(123_456),
+            ours.script().clone(),
+            Some(TIP - 5),
+            Origin::Own,
+        );
+        let history = [
+            entry(3, Confirmation::Confirmed { height: TIP - 5 }),
+            entry(4, Confirmation::Mempool { has_unconfirmed_parents: false }),
+        ];
+        let pending = CursorPending {
+            txid: fixture_txid(4),
+            direction: TxDirection::Outgoing,
+            spends: vec![OutPoint { txid: fixture_txid(6), vout: 2 }],
+            fee: None,
+            height: None,
+        };
+        let digest = HistoryDigest::from_bytes([9u8; 32]);
+        let bytes = hex::decode(UNSHARED_CURSOR).unwrap();
         let back = SyncCursor::decode(&bytes).expect("the version before still reads");
-        assert_eq!(back, cursor);
+        assert_eq!(back, SyncCursor::new(Some(digest), &[coin], &history, vec![pending]));
         let shared = BTreeSet::from([(fixture_txid(4), 8)]);
         assert_eq!(back.reshared(&history, &shared), BTreeSet::from([fixture_txid(4)]));
     }

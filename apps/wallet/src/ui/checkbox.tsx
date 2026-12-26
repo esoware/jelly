@@ -11,9 +11,7 @@ export function Checkbox({ checked, onCheckedChange }: CheckboxProps) {
     return (
         <BaseCheckbox.Root
             checked={checked}
-            onCheckedChange={(next) => {
-                onCheckedChange(next)
-            }}
+            onCheckedChange={onCheckedChange}
             className="flex size-4 shrink-0 items-center justify-center rounded-sm border border-edge bg-surface -outline-offset-1 transition-colors hover:bg-hover data-checked:bg-active"
         >
             <BaseCheckbox.Indicator

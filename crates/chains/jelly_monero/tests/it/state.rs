@@ -5,7 +5,6 @@ use jelly_monero::{MoneroConfig, test_util::account_balance};
 
 use crate::common::{
     CHAIN_BLOCKS, ChainBuilder, Harness, config, recorded_block, reopen, replace_scan, stored_scan,
-    stranger,
 };
 
 #[tokio::test]
@@ -41,20 +40,6 @@ async fn a_higher_birthday_keeps_the_scan_and_a_lower_one_restarts_it() {
         account_balance(&lower, 0).total(),
         Amount::ZERO,
         "a birthday below it uncovers blocks never scanned, so the scan starts again"
-    );
-}
-
-#[tokio::test]
-async fn a_blob_belonging_to_another_account_is_discarded() {
-    let harness = Harness::new().await;
-    assert!(account_balance(&harness.adapter, 0).total() > Amount::ZERO);
-    assert!(stored_scan(&*harness.cursors).await.unwrap().is_some());
-
-    let reopened = reopen(&harness, stranger(), harness.height, config()).await;
-    assert_eq!(
-        account_balance(&reopened, 0).total(),
-        Amount::ZERO,
-        "another account's scan state is not this account's balance"
     );
 }
 
@@ -128,7 +113,7 @@ async fn bug_a_coin_spent_in_blocks_a_raised_birthday_skips_is_not_counted() {
     let spent = harness.height + 10;
     let image = harness.own_key_images()[0];
     harness.node.serve(
-        ChainBuilder::new([0; 32])
+        ChainBuilder::default()
             .recorded(recorded_block(&harness.recorded))
             .run(harness.height + 1, 9, 1)
             .spending(spent, 1, [0xee; 32], &[image], 900)

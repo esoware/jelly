@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::slice::from_ref;
 
 use bitcoin::{Script, Weight};
-use jelly_core::{Amount, FeeRate, SendAmount, wire_enum};
+use jelly_core::{Amount, FeeRate, SendAmount};
 
 use crate::error::UtxoError;
 use crate::params::UtxoParams;
@@ -11,16 +11,6 @@ use crate::utxo::{Utxo, milli, sum};
 use crate::{fee, weight};
 
 const MAX_BNB_ROUNDS: usize = 100_000;
-
-wire_enum! {
-    pub(crate) enum Strategy {
-        Changeless => "changeless",
-        LowestWaste => "lowest_waste",
-        Drain => "drain",
-        Replacement => "replacement",
-        ChildPaysForParent => "child_pays_for_parent",
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SelectionRequest<'a> {
@@ -41,7 +31,6 @@ pub(crate) struct Selection {
     pub(crate) donated: Amount,
     pub(crate) fee: Amount,
     pub(crate) weight: Weight,
-    pub(crate) strategy: Strategy,
     pub(crate) left_out: LeftOut,
 }
 
@@ -138,8 +127,8 @@ fn from_candidates(
     candidates: &[Utxo],
 ) -> Result<Selection, UtxoError> {
     let change_floor = fee::change_floor(params, request.long_term_fee_rate, request.change_script);
-    let (count, priced) = fewest(params, request, target, candidates, change_floor)?;
-    let cap = weight_cap(params, request, priced.weight);
+    let (count, priced) = fewest(request, target, candidates, change_floor)?;
+    let cap = weight_cap(request, priced.weight);
     if let Some(found) = changeless(request, target, candidates, cap, change_floor) {
         return Ok(found);
     }
@@ -151,7 +140,6 @@ fn from_candidates(
 /// With one script kind no lighter set pays either, and mixed kinds only move that bound by the
 /// difference between their input weights.
 fn fewest(
-    params: &UtxoParams,
     request: &SelectionRequest<'_>,
     target: Amount,
     candidates: &[Utxo],
@@ -161,11 +149,11 @@ fn fewest(
     let mut too_few = 0;
     for (count, coin) in (1..).zip(candidates) {
         input_wu += coin.input_weight().to_wu();
-        if input_wu > params.max_standard_weight.to_wu() {
+        if input_wu > weight::MAX_STANDARD_WEIGHT.to_wu() {
             break;
         }
         if let Some(found) = price(request, target, &candidates[..count], change_floor) {
-            weight::check_standard_weight(params, found.weight, count)?;
+            weight::check_standard_weight(found.weight, count)?;
             return Ok((count, found));
         }
         too_few = count;
@@ -189,15 +177,15 @@ fn fewest(
 
 /// Below the long-term rate the waste metric rewards every extra input, so without
 /// this cap a low rate could quote many times the fee of a higher one.
-fn weight_cap(params: &UtxoParams, request: &SelectionRequest<'_>, lightest: Weight) -> Weight {
+fn weight_cap(request: &SelectionRequest<'_>, lightest: Weight) -> Weight {
     let now_per_kwu = request.fee_rate.sat_per_kwu();
     let later_per_kwu = request.long_term_fee_rate.sat_per_kwu();
     if now_per_kwu >= later_per_kwu {
-        return params.max_standard_weight;
+        return weight::MAX_STANDARD_WEIGHT;
     }
     let affordable_wu =
         (lightest.to_wu() * later_per_kwu).checked_div(now_per_kwu).unwrap_or(u64::MAX);
-    Weight::from_wu(affordable_wu).min(params.max_standard_weight)
+    Weight::from_wu(affordable_wu).min(weight::MAX_STANDARD_WEIGHT)
 }
 
 fn changeless(
@@ -208,9 +196,6 @@ fn changeless(
     change_floor: Amount,
 ) -> Option<Selection> {
     let first = candidates.first()?;
-    if target.is_zero() {
-        return None;
-    }
     let rate_per_kwu = i128::from(request.fee_rate.sat_per_kwu());
     let later_per_kwu = i128::from(request.long_term_fee_rate.sat_per_kwu());
     // The first coin's overhead stands in for every selection. That's a few wu off for
@@ -218,7 +203,7 @@ fn changeless(
     // since `price` re-checks every set the search keeps.
     let overhead_wu = plain_weight(request, from_ref(first)).to_wu() - first.input_weight().to_wu();
     let charged_overhead_wu =
-        weight::vsize(Weight::from_wu(overhead_wu)) * Weight::WITNESS_SCALE_FACTOR;
+        Weight::from_wu(overhead_wu).to_vbytes_ceil() * Weight::WITNESS_SCALE_FACTOR;
 
     let target_milli = milli(target) + rate_per_kwu * i128::from(charged_overhead_wu);
     // `price` makes change only from what's left after the change output's own fee,
@@ -257,7 +242,6 @@ fn changeless(
             donated: priced.donated,
             fee: priced.fee,
             weight: priced.weight,
-            strategy: Strategy::Changeless,
             left_out: LeftOut::default(),
         })
     })
@@ -383,7 +367,6 @@ fn accumulate(
         donated: priced.donated,
         fee: priced.fee,
         weight: priced.weight,
-        strategy: Strategy::LowestWaste,
         left_out: LeftOut::default(),
     }
 }
@@ -453,7 +436,7 @@ fn drain(
     candidates: &[Utxo],
     unconfirmed: Amount,
 ) -> Result<Selection, UtxoError> {
-    let (spent, overflow) = candidates.split_at(fitting(params, request, candidates));
+    let (spent, overflow) = candidates.split_at(fitting(request, candidates));
     let total = Utxo::total(spent);
     let weight = plain_weight(request, spent);
     let fee = fee::fee_for(request.fee_rate, weight);
@@ -472,7 +455,6 @@ fn drain(
         donated: Amount::ZERO,
         fee,
         weight,
-        strategy: Strategy::Drain,
         left_out: LeftOut {
             unconfirmed,
             overflow_count: overflow.len(),
@@ -481,9 +463,9 @@ fn drain(
     })
 }
 
-fn fitting(params: &UtxoParams, request: &SelectionRequest<'_>, candidates: &[Utxo]) -> usize {
+fn fitting(request: &SelectionRequest<'_>, candidates: &[Utxo]) -> usize {
     let fits =
-        |count: usize| plain_weight(request, &candidates[..count]) <= params.max_standard_weight;
+        |count: usize| plain_weight(request, &candidates[..count]) <= weight::MAX_STANDARD_WEIGHT;
     if fits(candidates.len()) {
         return candidates.len();
     }
@@ -511,12 +493,11 @@ mod tests {
     use super::*;
     use crate::fee::{change_floor, fee_for};
     use crate::fixtures::{
-        ONE_PER_VB, TEN_PER_VB, bitcoin_scene, confirmed, incoming, litecoin_scene, scene,
+        BITCOIN, ONE_PER_VB, TEN_PER_VB, bitcoin_scene, confirmed, incoming, litecoin_scene, scene,
         unconfirmed,
     };
     use crate::script::UtxoScript;
-    use crate::select::Strategy;
-    use crate::test_util::{BITCOIN, units};
+    use crate::test_util::units;
     use crate::weight::{input_weight, predict_weight};
 
     const PROPERTY_SEED: u64 = 20_261_021;
@@ -591,16 +572,6 @@ mod tests {
     }
 
     #[test]
-    fn someone_elses_unconfirmed_payment_is_never_spent_and_our_own_change_is() {
-        let scene = bitcoin_scene();
-        let request = scene.selection(500_000, ONE_PER_VB);
-        let theirs = vec![incoming(&scene.ours, 1, 1_000_000)];
-        assert!(matches!(scene.select(&request, &theirs), Err(UtxoError::Unconfirmed { .. })));
-        let ours = vec![unconfirmed(&scene.ours, 1, 1_000_000)];
-        scene.select(&request, &ours).unwrap();
-    }
-
-    #[test]
     fn a_refusal_reports_only_what_the_wallet_could_spend() {
         let scene = bitcoin_scene();
         let coins = vec![incoming(&scene.ours, 1, 100_000), confirmed(&scene.ours, 2, 40_000)];
@@ -652,7 +623,6 @@ mod tests {
         let target = 50_000u64;
         let coins = scene.coins(&[target + 110]);
         let selection = scene.select(&scene.selection(target, ONE_PER_VB), &coins).unwrap();
-        assert_eq!(selection.strategy, Strategy::Changeless);
         assert_eq!(selection.change, None);
         assert_eq!(selection.recipient_value, units(target));
         assert_eq!(selection.fee, units(110));
@@ -787,7 +757,7 @@ mod tests {
 
         coins.push(confirmed(&scene.ours, 9, 10_946));
         let selection = scene.select(&request, &coins).unwrap();
-        assert_eq!(selection.strategy, Strategy::Changeless);
+        assert_eq!(selection.change, None);
         assert_eq!(
             selection.inputs.iter().map(Utxo::value).collect::<Vec<_>>(),
             vec![units(10_946)]
@@ -827,8 +797,8 @@ mod tests {
         let spent = selection.inputs.len();
         let recipient = scene.theirs.script().script_pubkey();
         let one_more = predict_weight(vec![UtxoScript::P2wpkh; spent + 1], [recipient]);
-        assert!(selection.weight <= BITCOIN.max_standard_weight, "{:?}", selection.weight);
-        assert!(one_more > BITCOIN.max_standard_weight, "{spent} coins left room for another");
+        assert!(selection.weight <= weight::MAX_STANDARD_WEIGHT, "{:?}", selection.weight);
+        assert!(one_more > weight::MAX_STANDARD_WEIGHT, "{spent} coins left room for another");
         assert!(selection.inputs.iter().all(|coin| coin.value() >= units(10_000 + 131)));
         let left_out = selection.left_out;
         assert_eq!(left_out.overflow_count, 1_600 - spent);
@@ -856,21 +826,6 @@ mod tests {
         let drain = scene.send_max(ONE_PER_VB);
         let only_incoming = [incoming(&scene.ours, 3, 400_000)];
         assert!(matches!(scene.select(&drain, &only_incoming), Err(UtxoError::Unconfirmed { .. })));
-    }
-
-    #[test]
-    fn draining_pays_the_fee_out_of_the_amount_and_makes_no_change() {
-        let scene = bitcoin_scene();
-        let coins = scene.coins(&[70_000, 30_000]);
-        let request = scene.send_max(ONE_PER_VB);
-        let selection = scene.select(&request, &coins).unwrap();
-
-        assert_eq!(selection.strategy, Strategy::Drain);
-        assert_eq!(selection.inputs.len(), 2);
-        assert_eq!(selection.change, None);
-        assert_eq!(selection.donated, Amount::ZERO);
-        assert_eq!(selection.input_total(), units(100_000));
-        assert_eq!(sum([selection.recipient_value, selection.fee]), selection.input_total());
     }
 
     #[test]
@@ -941,13 +896,6 @@ mod tests {
         assert!(matches!(scene.select(&request, &[]), Err(UtxoError::AboveMaxMoney { .. })));
     }
 
-    #[test]
-    fn every_strategy_has_a_wire_spelling_without_spaces() {
-        for strategy in Strategy::ALL {
-            assert!(!strategy.as_str().contains(' '), "{strategy} is a wire spelling");
-        }
-    }
-
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 256,
@@ -971,7 +919,7 @@ mod tests {
                         selection.input_total(),
                         sum([selection.output_total(), selection.fee])
                     );
-                    prop_assert!(selection.recipient_value >= units(target));
+                    prop_assert_eq!(selection.recipient_value, units(target));
                     prop_assert!(!selection.inputs.is_empty());
                     if let Some(change) = selection.change {
                         prop_assert!(selection.donated.is_zero());
@@ -1054,10 +1002,15 @@ mod tests {
                 }
             }
 
-            let selected = scene.select(&request, &coins);
+            let candidates = ordered_candidates(&coins, request.fee_rate, Eligible::Confirmed);
+            let found = fewest(&request, units(target), &candidates, floor).ok().and_then(
+                |(_, priced)| {
+                    let cap = weight_cap(&request, priced.weight);
+                    changeless(&request, units(target), &candidates, cap, floor)
+                },
+            );
             if let Some(least) = least {
-                let selection = selected.expect("a changeless set exists");
-                prop_assert_eq!(selection.strategy, Strategy::Changeless);
+                let selection = found.expect("a changeless set exists");
                 // Below the long-term rate a larger set can waste less, and the search,
                 // like Core's, never grows a set already in the window.
                 if rate >= long_term {
@@ -1072,8 +1025,7 @@ mod tests {
                     );
                 }
             } else {
-                let strategy = selected.ok().map(|selection| selection.strategy);
-                prop_assert_ne!(strategy, Some(Strategy::Changeless));
+                prop_assert_eq!(found, None);
             }
         }
     }

@@ -1,14 +1,13 @@
 use std::sync::Arc;
 
-use bitcoin::Weight;
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
-    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, Transport, TxWarningKind,
+    FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, Transport,
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
     AddressNote, AddressRefusal, Auction, Base58Versions, BumpMethod, DustRule, FeeMarket,
-    KnownBlock, Replacement, UtxoCodec, UtxoEntry, UtxoParams, WifFormat,
+    KnownBlock, UtxoCodec, UtxoEntry, UtxoParams, WifFormat,
 };
 
 /// Abbreviates the litoshi as litecoinspace.org does.
@@ -35,7 +34,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_tx_url: Some("https://litecoinblockexplorer.net/tx/{txid}"),
     explorer_address_url: Some("https://litecoinblockexplorer.net/address/{address}"),
     transports: &[Transport::ElectrumSsl, Transport::FeeApi],
-    primary_transport: Transport::ElectrumSsl,
     can_bump_fee: true,
     can_cancel: false,
     can_track_sends: false,
@@ -78,38 +76,33 @@ pub const PARAMS: UtxoParams = UtxoParams {
         ],
     }),
     is_merge_mined: false,
-    has_segwit: true,
     scan_stream: ScanStream::LitecoinElectrumStatus,
     dust: DustRule::RelayFee(FeeRate::from_sat_per_kwu(7_500)),
     min_relay_fee: FeeRate::from_sat_per_kwu(250),
     incremental_relay_fee: FeeRate::from_sat_per_kwu(250),
     max_money: Amount::from_base_units(84_000_000 * 100_000_000),
-    max_standard_weight: Weight::from_wu(400_000),
     // Litecoin Core's `DEFAULT_TRANSACTION_MINFEE` of 10000 lit/kvB.
     min_tx_fee: FeeRate::from_sat_per_kwu(2_500),
     fee_market: FeeMarket::Auction(Auction {
         // An hour, Litecoin Core's `DEFAULT_TX_CONFIRM_TARGET`, and two blocks, at 2.5
         // minutes a block.
         target_blocks: [24, 6, 2],
-        block_vsize: 1_000_000,
         // Only the whole-number route, which every mempool.space deployment serves.
         api_route: "/v1/fees/recommended",
         api_fallback_route: None,
     }),
     // Litecoin Core relays replacements only with `-mempoolreplacement`, off by default.
-    replacement: Replacement::WhenConfigured,
+    should_signal_replacement: true,
     bump_method: Some(BumpMethod::ChildPaysForParent),
     has_height_locktime: true,
-    sighash_fork_id: None,
+    has_fork_id: false,
     has_cash_tokens: false,
     has_slp_tokens: false,
-    confirmation_watch_depth: 6,
     block_interval_seconds: 150,
     coinbase_maturity: 100,
     pegout_maturity: 6,
     address_notes: &[AddressNote {
         prefix: "3",
-        kind: TxWarningKind::AmbiguousAddress,
         message: "This legacy 3... address is valid on both Litecoin and Bitcoin. Confirm the recipient expects Litecoin before sending.",
     }],
     // An MWEB address isn't an output script, and Electrum's scripthash index can't see

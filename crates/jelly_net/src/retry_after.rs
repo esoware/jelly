@@ -11,9 +11,6 @@ pub enum RetryAfter {
 impl RetryAfter {
     pub fn parse(header: &str) -> Option<Self> {
         let value = header.trim();
-        if value.is_empty() {
-            return None;
-        }
         if value.bytes().all(|byte| byte.is_ascii_digit()) {
             return value.parse::<u64>().ok().map(|secs| Self::After(Duration::from_secs(secs)));
         }

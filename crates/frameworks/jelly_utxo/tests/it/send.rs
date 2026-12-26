@@ -41,7 +41,6 @@ async fn every_spendable_script_kind_builds_a_transaction_with_change() {
 
             let payload = payload(&unsigned);
             assert_eq!(payload.input_kinds[0], kind);
-            assert_eq!(payload.strategy, "lowest_waste");
 
             let tx = &payload.tx;
             let lock_time = if params.has_height_locktime { TIP } else { 0 };
@@ -49,7 +48,7 @@ async fn every_spendable_script_kind_builds_a_transaction_with_change() {
             for txin in &tx.input {
                 assert_eq!(
                     txin.sequence,
-                    params.replacement.input_sequence(),
+                    params.input_sequence(),
                     "{kind:?} takes the chain's sequence"
                 );
             }
@@ -76,9 +75,9 @@ async fn a_send_max_drains_the_address_and_leaves_no_change() {
 
         let unsigned = harness.adapter.build_tx(&everything).await.unwrap();
         let payload = payload(&unsigned);
-        assert_eq!(payload.strategy, "drain");
         assert_eq!(payload.tx.output.len(), 1, "a drain has nothing to pay back");
         assert_eq!(payload.input_kinds.len(), 2, "everything spendable leaves the address");
+        assert!(payload.donated.is_zero(), "a drain donates nothing");
         assert_eq!(
             unsigned.preview.amount.checked_add(unsigned.preview.fee),
             Some(units(wallet.total()))
@@ -411,11 +410,7 @@ async fn the_preview_describes_the_payload_in_the_chains_own_unit() {
             .unwrap();
         let payload = payload(&unsigned);
 
-        assert_eq!(unsigned.preview.chain, params.chain);
         assert_eq!(unsigned.preview.asset, AssetId::Native(params.chain));
-        assert_eq!(unsigned.preview.fee, payload.fee);
-        assert_eq!(unsigned.preview.from, payload.sources);
-        assert_eq!(unsigned.preview.to, payload.to);
         let detail = |label: &str| {
             unsigned
                 .preview

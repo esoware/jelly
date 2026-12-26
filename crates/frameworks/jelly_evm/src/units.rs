@@ -13,21 +13,10 @@ pub(crate) fn to_u64(what: &'static str, value: U256) -> Result<u64, EvmError> {
 
 pub(crate) fn parse_integer(field: &'static str, text: &str) -> Result<u128, EvmError> {
     let body = text.trim();
-    if body.is_empty() {
+    if body.is_empty() || !body.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(EvmError::NotAnInteger { field });
     }
-    match body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-        Some(digits)
-            if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-        {
-            u128::from_str_radix(digits, 16)
-                .map_err(|_| EvmError::IntegerTooWide { field, bits: 128 })
-        }
-        None if body.bytes().all(|byte| byte.is_ascii_digit()) => {
-            body.parse::<u128>().map_err(|_| EvmError::IntegerTooWide { field, bits: 128 })
-        }
-        Some(_) | None => Err(EvmError::NotAnInteger { field }),
-    }
+    body.parse::<u128>().map_err(|_| EvmError::IntegerTooWide { field, bits: 128 })
 }
 
 pub(crate) fn parse_gas(field: &'static str, text: &str) -> Result<u64, EvmError> {
@@ -67,12 +56,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_integer_is_read_in_decimal_or_hex_and_nothing_else() {
+    fn an_integer_is_read_in_decimal_and_nothing_else() {
         assert_eq!(parse_integer("f", "0").expect("zero"), 0);
         assert_eq!(parse_integer("f", " 21000 ").expect("padded"), 21_000);
-        assert_eq!(parse_integer("f", "0x5208").expect("hex"), 21_000);
-        assert_eq!(parse_integer("f", "0X5208").expect("upper prefix"), 21_000);
-        for refused in ["", "  ", "-1", "1_000", "0x", "0xzz", "1.5", "1e9", "+7"] {
+        for refused in ["", "  ", "-1", "1_000", "0x", "0x5208", "0xzz", "1.5", "1e9", "+7"] {
             assert!(parse_integer("f", refused).is_err(), "{refused}");
         }
         assert!(matches!(

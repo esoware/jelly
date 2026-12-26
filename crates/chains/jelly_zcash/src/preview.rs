@@ -45,5 +45,5 @@ fn conventional_zat(payment: &Payment) -> u64 {
     let outputs = payment.outputs();
     let scripts: Vec<&Script> = outputs.iter().map(TxOut::script_pubkey).collect();
     conventional_fee(payment.target_height, &payment.inputs, &scripts)
-        .expect("a valid payment's coins are all key hashes")
+        .expect("a valid payment has a ZIP 317 fee")
 }

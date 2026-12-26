@@ -1,13 +1,6 @@
-use jelly_core::{ChainId, Transport, test_util::build_request};
+use jelly_core::{ChainId, Transport};
 use jelly_net::{Endpoint, ProbeFailure, ProbeReport, test_util::direct_network};
-use jelly_solana::{ENTRY, build, probe};
-
-#[tokio::test]
-async fn a_build_over_the_shipped_endpoints_opens_no_socket_and_yields_a_solana_adapter() {
-    let network = direct_network(&[ENTRY]);
-    let adapter = build(&network, &build_request(&[ChainId::Solana])).await.unwrap();
-    assert_eq!(adapter.chain(), ChainId::Solana);
-}
+use jelly_solana::{ENTRY, probe};
 
 #[tokio::test]
 async fn a_probe_on_a_transport_solana_does_not_use_asks_nothing() {

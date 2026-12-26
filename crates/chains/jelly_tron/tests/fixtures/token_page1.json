@@ -1,5 +1,5 @@
 {
-    "_recorded": "Page one of the TRC-20 history of TBdQCi6AvGhCNk17Pmhqx9eoXMRFqEBiqo, recorded from https://api.trongrid.io on 2026-08-13. TronGrid's TRC-20 rows carry no block number, so each row was given a block_number by hand to cover the path that reads a height straight from the row. Row one shares the timestamp of block 85304913 in tests/fixtures/now_block.json, and the other two are counted back from it at one block per three seconds.",
+    "_recorded": "Page one of the TRC-20 history of TBdQCi6AvGhCNk17Pmhqx9eoXMRFqEBiqo, recorded from https://api.trongrid.io on 2026-08-13. TronGrid's TRC-20 rows carry no block number. Row one shares the timestamp of block 85304913 in tests/fixtures/now_block.json.",
     "data": [
         {
             "transaction_id": "0dce78f724bd4030f33c19ef006683fc7943f5f481faace26c45e4d95f736019",
@@ -13,8 +13,7 @@
             "from": "TBdQCi6AvGhCNk17Pmhqx9eoXMRFqEBiqo",
             "to": "TEpPGH6bFVgD7J4tnGfFqAstxTS3e6bPiF",
             "type": "Transfer",
-            "value": "125000000",
-            "block_number": 85304913
+            "value": "125000000"
         },
         {
             "transaction_id": "3ab144c09961bb529e8251b5a4f813084d84996337ab36af81e8f90985bae683",
@@ -28,8 +27,7 @@
             "from": "TBdQCi6AvGhCNk17Pmhqx9eoXMRFqEBiqo",
             "to": "TEpPGH6bFVgD7J4tnGfFqAstxTS3e6bPiF",
             "type": "Transfer",
-            "value": "495000000",
-            "block_number": 85304661
+            "value": "495000000"
         },
         {
             "transaction_id": "ab5cfdaca53fb8779804e7ea7b5798de571894d99b4c31d17c2a730a16ad20f7",
@@ -43,8 +41,7 @@
             "from": "TBdQCi6AvGhCNk17Pmhqx9eoXMRFqEBiqo",
             "to": "TEpPGH6bFVgD7J4tnGfFqAstxTS3e6bPiF",
             "type": "Transfer",
-            "value": "172000000",
-            "block_number": 85304637
+            "value": "172000000"
         }
     ],
     "success": true,

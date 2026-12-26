@@ -33,22 +33,12 @@ struct TokenAttributes {
     name: Option<String>,
     symbol: Option<String>,
     image_url: Option<String>,
+    coingecko_coin_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Answer {
-    data: Data,
-}
-
-#[derive(Debug, Deserialize)]
-struct Data {
-    attributes: Attributes,
-}
-
-#[derive(Debug, Deserialize)]
-struct Attributes {
-    coingecko_coin_id: Option<String>,
-    image_url: Option<String>,
+    data: Token,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,7 +68,7 @@ pub(crate) fn read_search(term: &str, answer: &str) -> Result<Vec<Candidate>, Se
     };
     let candidates =
         included.into_iter().map(|token| token.attributes).filter(is_match).map(|token| {
-            let TokenAttributes { address, name, symbol, image_url } = token;
+            let TokenAttributes { address, name, symbol, image_url, .. } = token;
             Candidate { contract: address, name, symbol, logo: image_url }
         });
     Ok(candidates.collect())
@@ -91,7 +81,7 @@ pub(crate) fn listing_question(chain: ChainId, contract: &str) -> Option<Questio
 }
 
 pub(crate) fn read_listing(answer: &str) -> Result<Entry, SearchError> {
-    let Attributes { coingecko_coin_id, image_url } =
+    let TokenAttributes { coingecko_coin_id, image_url, .. } =
         serde_json::from_str::<Answer>(answer)?.data.attributes;
     Ok(Entry { is_listed: coingecko_coin_id.is_some_and(|id| !id.is_empty()), logo: image_url })
 }

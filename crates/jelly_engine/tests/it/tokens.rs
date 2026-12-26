@@ -30,7 +30,6 @@ async fn unlocked() -> Harness {
     let harness = harness().await;
     harness.builder.install(&[CHAIN]);
     harness.seed_wallet("tokens").await;
-    test_util::rebuild_adapters(&harness.engine).await.expect("the adapters build");
     answer(&harness, 18, "ApeCoin", "APE");
     harness
 }

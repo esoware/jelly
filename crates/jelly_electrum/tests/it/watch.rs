@@ -9,13 +9,10 @@ use tokio::time::timeout;
 
 use crate::common::script;
 
-fn tip_answer() -> Answer {
-    Answer::Result(format!(r#"{{"height":100,"hex":"{}"}}"#, bitcoin_genesis_header()))
-}
-
 fn watching_fake() -> FakeElectrum {
     let fake = FakeElectrum::new();
-    fake.always(Method::HeadersSubscribe, tip_answer());
+    let tip = format!(r#"{{"height":100,"hex":"{}"}}"#, bitcoin_genesis_header());
+    fake.always(Method::HeadersSubscribe, Answer::Result(tip));
     fake.always(Method::ScripthashSubscribe, Answer::Result("null".to_owned()));
     fake
 }
@@ -34,6 +31,7 @@ async fn a_server_push_wakes_a_waiting_watch() {
     let fake = watching_fake();
     let client = Arc::new(fake.client().await.expect("the fake negotiates"));
     client.watch(&[]).await.expect("the registration pass");
+    timeout(Duration::from_secs(5), client.watch(&[])).await.expect_err("nothing happened since");
 
     let waiter = tokio::spawn({
         let client = Arc::clone(&client);

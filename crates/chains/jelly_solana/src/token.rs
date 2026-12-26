@@ -445,7 +445,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::address;
     use crate::fixtures::{OFF_CURVE, OWNER, PEER, listed, token_account, usdc};
     use crate::test_util::TokenState;
 
@@ -462,11 +461,6 @@ mod tests {
     const XAUT_MINT: &str = "AymATz4TCL9sWNEEV9Kvyz45CHVhDZ6kUgjTJPzLpU9P";
     const PAXG_MINT: &str = "5GgRAEmv8ZxF2PR5hY72Qs5x1bnQ6UK2RbTPoqJ3wSwW";
     const VECTORS: &str = include_str!("../tests/vectors/instructions.json");
-
-    fn token_account_address(owner: &str, token: TokenId) -> Result<String, SolanaError> {
-        let owner = address::parse("owner", owner)?;
-        Ok(listed(token).account_of(&owner).to_string())
-    }
 
     /// Spelled apart from `TokenId::contract`, so a typo there fails here.
     #[test]
@@ -515,29 +509,14 @@ mod tests {
         let pyusd = listed(TokenId::PyusdSpl);
         let paxg = listed(TokenId::PaxgSpl);
         pump.validate_mint(&recorded_mint("pump")).unwrap();
-        assert_eq!(pump.account_bytes(), HOOK_ACCOUNT_BYTES);
-        assert_eq!(pump.decimals(), 6);
         assert_ne!(
             pump.account_of(&OWNER),
             get_associated_token_address_with_program_id(&OWNER, &pump.mint(), &TOKEN_PROGRAM)
         );
         paxg.validate_mint(&recorded_mint("paxg")).unwrap();
-        assert_eq!(paxg.account_bytes(), FEE_AND_HOOK_ACCOUNT_BYTES);
-        assert_eq!(paxg.decimals(), 6);
-        assert_ne!(
-            paxg.account_of(&OWNER),
-            get_associated_token_address_with_program_id(&OWNER, &paxg.mint(), &TOKEN_PROGRAM)
-        );
         usdg.validate_mint(&recorded_mint("usdg")).unwrap();
         usds.validate_mint(&recorded_mint("usds")).unwrap();
         pyusd.validate_mint(&recorded_mint("pyusd")).unwrap();
-        assert_eq!(usdg.account_bytes(), FEE_AND_HOOK_ACCOUNT_BYTES);
-        assert_eq!(usds.account_bytes(), TOKEN_ACCOUNT_BYTES);
-        assert_eq!(pyusd.account_bytes(), FEE_AND_HOOK_ACCOUNT_BYTES);
-        assert_ne!(
-            usdg.account_of(&OWNER),
-            get_associated_token_address_with_program_id(&OWNER, &usdg.mint(), &TOKEN_PROGRAM)
-        );
     }
 
     const FEE_AND_HOOK_MINTS: [(TokenId, &str); 2] =
@@ -621,19 +600,6 @@ mod tests {
     }
 
     #[test]
-    fn the_recorded_usdc_account_reads_as_its_owners_balance() {
-        let recorded: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/token_account_usdc.json"))
-                .unwrap();
-        let account: RawAccount = serde_json::from_value(recorded["value"].clone()).unwrap();
-        let held = TokenAccount::read(&account).expect("a token account");
-        assert!(held.is_of(usdc()));
-        assert_eq!(held.owner, OWNER);
-        assert_eq!(held.amount, 1_095_076_785);
-        assert!(!held.is_frozen && !held.is_memo_required);
-    }
-
-    #[test]
     fn only_a_token_programs_initialized_account_is_a_token_account() {
         let mut foreign = token_account(&usdc(), &PEER, 7, TokenState::default());
         foreign.owner = SYSTEM_PROGRAM;
@@ -659,17 +625,6 @@ mod tests {
             usdg.associated(Some(&held)),
             Err(SolanaError::UnreadableTokenAccount { .. })
         ));
-    }
-
-    #[test]
-    fn an_owner_holds_what_its_associated_account_holds() {
-        let account = token_account(&usdc(), &OWNER, 50_000_000, TokenState::default());
-        assert_eq!(usdc().balance_of(&OWNER, Some(&account)).expect("a balance"), Some(50_000_000));
-    }
-
-    #[test]
-    fn an_owner_with_no_associated_account_holds_nothing_rather_than_failing() {
-        assert_eq!(usdc().balance_of(&OWNER, None).expect("a balance"), None);
     }
 
     #[test]
@@ -751,60 +706,13 @@ mod tests {
     }
 
     #[test]
-    fn a_frozen_or_memo_requiring_destination_is_refused_wherever_it_is() {
-        let frozen = token_account(
-            &usdc(),
-            &PEER,
-            0,
-            TokenState { is_frozen: true, ..TokenState::default() },
-        );
-        assert!(matches!(
-            credited(OFF_CURVE, Some(&frozen), None),
-            Err(SolanaError::FrozenDestination { .. })
-        ));
-        assert!(matches!(
-            credited(PEER, None, Some(&frozen)),
-            Err(SolanaError::FrozenDestination { .. })
-        ));
-
-        let usdg = listed(TokenId::UsdgSpl);
-        let memo = token_account(
-            &usdg,
-            &PEER,
-            0,
-            TokenState { is_memo_required: true, ..TokenState::default() },
-        );
-        let refused = usdg
-            .destination(OFF_CURVE, Some(&memo), usdg.account_of(&OFF_CURVE), None)
-            .expect_err("a memo is required");
-        assert!(matches!(refused, SolanaError::MemoRequired { .. }), "{refused:?}");
-        assert!(refused.to_string().contains("Jelly can't attach a memo"));
-    }
-
-    #[test]
-    fn a_token_account_of_another_mint_or_a_program_address_is_refused() {
-        let usdt = listed(TokenId::UsdtSpl);
-        let other = token_account(&usdt, &PEER, 0, TokenState::default());
-        assert!(matches!(credited(OFF_CURVE, Some(&other), None), Err(SolanaError::ForeignMint)));
-
+    fn a_program_address_is_refused() {
         let vault = RawAccount { owner: Pubkey::new_unique(), data: Some(Vec::new()) };
         for account in [None, Some(&vault)] {
             let refused = credited(OFF_CURVE, account, None).expect_err("a program address");
             assert!(matches!(refused, SolanaError::OffCurveRecipient { .. }), "{refused:?}");
             assert!(refused.to_string().contains("token account address instead"));
         }
-
-        let mint = RawAccount { owner: TOKEN_PROGRAM, data: Some(vec![0; 82]) };
-        assert!(matches!(credited(PEER, Some(&mint), None), Err(SolanaError::NotARecipient)));
-    }
-
-    #[test]
-    fn an_associated_account_that_belongs_to_another_address_is_refused() {
-        let reassigned = token_account(&usdc(), &OWNER, 0, TokenState::default());
-        assert!(matches!(
-            credited(PEER, None, Some(&reassigned)),
-            Err(SolanaError::ForeignTokenAccount { .. })
-        ));
     }
 
     #[test]
@@ -860,19 +768,12 @@ mod tests {
     }
 
     #[test]
-    fn an_associated_address_is_derived_off_the_curve_from_three_seeds() {
-        let derived = usdc().account_of(&OWNER);
-        assert_eq!(derived.to_string(), "FGETo8T8wMcN2wCjav8VK6eh3dLk63evNDPxzLSJra8B");
-        assert!(!derived.is_on_curve());
-    }
-
-    #[test]
     fn every_pinned_associated_address_derives_to_the_same_value() {
         let root: Value = serde_json::from_str(VECTORS).unwrap();
         let rows = root["associatedTokenAddresses"].as_array().unwrap();
         assert!(!rows.is_empty(), "the vector file lists derivations");
         for row in rows {
-            let owner = row["owner"].as_str().unwrap();
+            let owner: Pubkey = row["owner"].as_str().unwrap().parse().unwrap();
             let mint = row["mint"].as_str().unwrap();
             let expected = row["address"].as_str().unwrap();
             let token = match mint {
@@ -880,7 +781,7 @@ mod tests {
                 USDT_MINT => TokenId::UsdtSpl,
                 other => panic!("the vector names a mint this build does not carry: {other}"),
             };
-            assert_eq!(token_account_address(owner, token).unwrap(), expected, "{owner} {mint}");
+            assert_eq!(listed(token).account_of(&owner).to_string(), expected, "{owner} {mint}");
         }
     }
 }

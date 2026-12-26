@@ -69,10 +69,7 @@ impl WalletEngine {
             .as_deref()
             .map(|token| {
                 PageCursor::parse(token).ok_or_else(|| {
-                    CoreError::invalid_input(
-                        "cursor",
-                        "Could not read this history page. Reload the list.",
-                    )
+                    CoreError::invalid_input("Could not read this history page. Reload the list.")
                 })
             })
             .transpose()?;
@@ -336,56 +333,5 @@ mod tests {
         let mint = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
         let added = CustomToken::new(ChainId::Solana, mint, 5).unwrap();
         assert_eq!(entry_of(AssetId::Token(added.into())).unwrap().amount, Amount::MAX);
-    }
-
-    fn entry() -> TxEntry {
-        TxEntry {
-            txid: String::from("abcd"),
-            asset: AssetId::Native(ChainId::Bitcoin),
-            sender_ids: vec![7, 8],
-            receiver_ids: Vec::new(),
-            direction: TxDirection::Outgoing,
-            outcome: TxOutcome::Success,
-            amount: Amount::MAX,
-            fee: Some(Amount::from_base_units(21_000)),
-            rent: None,
-            counterparty: Some(String::from("bc1qother")),
-            pays_for: None,
-            height: Some(100),
-            timestamp_unix_secs: Some(1_700_000_000),
-            confirmations: 1,
-            detection: TxDetection::Full,
-        }
-    }
-
-    #[test]
-    fn an_entry_is_camel_case_and_carries_amounts_as_decimal_strings() {
-        let value = serde_json::to_value(entry()).unwrap();
-        let mut members: Vec<&str> =
-            value.as_object().unwrap().keys().map(String::as_str).collect();
-        members.sort_unstable();
-        assert_eq!(
-            members,
-            [
-                "amount",
-                "asset",
-                "confirmations",
-                "counterparty",
-                "detection",
-                "direction",
-                "fee",
-                "height",
-                "outcome",
-                "paysFor",
-                "receiverIds",
-                "rent",
-                "senderIds",
-                "timestampUnixSecs",
-                "txid",
-            ]
-        );
-        assert_eq!(value["amount"], "340282366920938463463374607431768211455");
-        assert_eq!(value["fee"], "21000");
-        assert_eq!(value["senderIds"], serde_json::json!([7, 8]));
     }
 }

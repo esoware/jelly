@@ -9,8 +9,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, ChainSyncProgress, Clock as _, CustomToken,
-    Deadline, FailureKind, KeyKind, KeyMaterial, Token, TokenId, TxDetail, TxPreview, TxRequest,
-    TxWarningKind, UnsignedTx, WalletEvent, WatchedAddress,
+    Deadline, FailureKind, KeyKind, KeyMaterial, Token, TokenId, TxDetail, TxPreview, TxRecord,
+    TxRequest, TxWarningKind, UnsignedTx, WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
         endpoint, key_material_of,
@@ -35,9 +35,8 @@ const BODY_BYTES: usize = 21;
 
 /// Encoded by `bs58`, not by the code under test.
 pub(crate) fn canonical(value: &str) -> String {
-    let hex = value.strip_prefix("0x").unwrap_or(value);
     let body: [u8; BODY_BYTES] =
-        hex::decode(hex).expect("a hex body").try_into().expect("a 21-byte body");
+        hex::decode(value).expect("a hex body").try_into().expect("a 21-byte body");
     bs58::encode(body).with_check().into_string()
 }
 
@@ -87,7 +86,6 @@ pub(crate) struct Recorded {
 pub(crate) struct RecordedRaw {
     pub(crate) expiration: i64,
     pub(crate) timestamp: i64,
-    #[serde(default)]
     pub(crate) fee_limit: i64,
     pub(crate) contract: [RecordedContract; 1],
 }
@@ -105,11 +103,6 @@ pub(crate) struct RecordedParameter {
 #[derive(Debug, Deserialize)]
 pub(crate) struct RecordedValue {
     pub(crate) owner_address: String,
-    #[serde(default)]
-    pub(crate) to_address: Option<String>,
-    #[serde(default)]
-    pub(crate) amount: Option<u64>,
-    #[serde(default)]
     pub(crate) data: Option<String>,
 }
 
@@ -204,7 +197,12 @@ impl FakeNode {
     }
 
     pub(crate) fn on(self: &Arc<Self>, route: Route, answer: Answer) -> Arc<Self> {
-        self.queue(route, "", answer)
+        self.on_matching(route, "", answer)
+    }
+
+    pub(crate) fn always(self: &Arc<Self>, route: Route, answer: Answer) -> Arc<Self> {
+        self.state.lock().scripts.retain(|script| script.route != route);
+        self.on(route, answer)
     }
 
     pub(crate) fn on_matching(
@@ -213,22 +211,6 @@ impl FakeNode {
         needle: &str,
         answer: Answer,
     ) -> Arc<Self> {
-        self.queue(route, needle, answer)
-    }
-
-    pub(crate) fn always(self: &Arc<Self>, route: Route, answer: Answer) -> Arc<Self> {
-        let mut state = self.state.lock();
-        state.scripts.retain(|script| script.route != route);
-        state.scripts.push(Script {
-            route,
-            needle: String::new(),
-            queue: VecDeque::from([answer]),
-        });
-        drop(state);
-        Arc::clone(self)
-    }
-
-    fn queue(self: &Arc<Self>, route: Route, needle: &str, answer: Answer) -> Arc<Self> {
         let mut state = self.state.lock();
         match state
             .scripts
@@ -466,6 +448,10 @@ pub(crate) fn history_page(rows: &[&str], fingerprint: Option<&str>) -> Answer {
     Answer::body(&format!(r#"{{"data":[{}],"meta":{{{next}}}}}"#, rows.join(",")))
 }
 
+pub(crate) fn txids(reported: &[TxRecord]) -> Vec<&str> {
+    reported.iter().map(|record| record.txid.value()).collect()
+}
+
 /// The block the engine keeps for a transaction.
 pub(crate) fn block_kept(events: &[WalletEvent], txid: &str) -> Option<u64> {
     let mut kept = None;
@@ -504,10 +490,6 @@ pub(crate) fn detail<'a>(rows: &'a [TxDetail], label: &str) -> Option<&'a str> {
 
 pub(crate) fn raw_data_hex(unsigned: &UnsignedTx) -> String {
     hex::encode(unsigned.payload.as_bytes().strip_prefix(b"tronraw").expect("the tronraw tag"))
-}
-
-pub(crate) fn has_detail(rows: &[TxDetail], label: &str) -> bool {
-    rows.iter().any(|row| row.label == label)
 }
 
 pub(crate) fn warned(preview: &TxPreview, kind: TxWarningKind) -> bool {

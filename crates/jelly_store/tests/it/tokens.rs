@@ -8,7 +8,7 @@ use jelly_store::{
     StoreError, SyncBatch, TokenLabel, TokenRow, TxFilter, TxGroupFilter, TxPage, TxWrite,
 };
 
-use crate::common::{self, Harness};
+use crate::common::{self, Harness, group_filter};
 
 const APE: &str = "0x4d224452801ACEd8B2F0aebE155379bb5D594381";
 const NATIVE: AssetId = AssetId::Native(ChainId::Ethereum);
@@ -81,7 +81,7 @@ async fn a_contract_is_added_once_whatever_scale_it_claims() {
     let rescaled = CustomToken::new(ChainId::Ethereum, APE, 6).unwrap();
     let again = TokenRow { token: rescaled, label: label("APE") };
     let refused = harness.store.insert_token(wallet.id, again).await.unwrap_err();
-    assert!(matches!(refused, StoreError::AlreadyExists { entity: "token", .. }), "{refused:?}");
+    assert!(matches!(refused, StoreError::AlreadyExists { entity: "token" }), "{refused:?}");
 }
 
 #[tokio::test]
@@ -130,12 +130,9 @@ async fn a_hidden_token_leaves_totals_and_activity_but_not_what_asks_for_it() {
 
     let all = TxFilter::new(wallet.id);
     let groups = |asset, txid: Option<&str>| TxGroupFilter {
-        wallet_id: wallet.id,
-        chain: None,
         asset,
         txid: txid.map(str::to_owned),
-        direction: None,
-        cursor: None,
+        ..group_filter(wallet.id)
     };
     assert_eq!(txids(&harness.store.list_txs(all.clone()).await.unwrap()), ["0x01"]);
     let listed = harness.store.list_tx_groups(groups(None, None)).await.unwrap().groups;
@@ -169,15 +166,7 @@ async fn a_pending_send_of_a_hidden_or_removed_token_stays_in_activity_until_it_
     };
     let shown = async || {
         let rows = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
-        let groups = TxGroupFilter {
-            wallet_id: wallet.id,
-            chain: None,
-            asset: None,
-            txid: None,
-            direction: None,
-            cursor: None,
-        };
-        let groups = harness.store.list_tx_groups(groups).await.unwrap().groups;
+        let groups = harness.store.list_tx_groups(group_filter(wallet.id)).await.unwrap().groups;
         let leads: Vec<&str> =
             groups.iter().map(|group| group.members[0].row.txid.as_str()).collect();
         assert_eq!(txids(&rows), leads);
@@ -210,16 +199,16 @@ async fn a_native_call_to_an_added_token_is_redundant_beside_its_transfer() {
     let wallet = common::wallet(&harness.store, "calls").await;
     let address = common::address(&harness.store, wallet.id, ChainId::Ethereum, "0xme").await;
     harness.store.insert_token(wallet.id, row("APE")).await.unwrap();
-    let mut call = record(NATIVE, address.id, "0x01", 0);
-    call.counterparty = Some(APE.to_owned());
-    for order in [
-        vec![record(ape_asset(), address.id, "0x01", 5), call.clone()],
-        vec![call, record(ape_asset(), address.id, "0x01", 5)],
-    ] {
+    for (txid, is_call_last) in [("0x01", true), ("0x02", false)] {
+        let transfer = record(ape_asset(), address.id, txid, 5);
+        let mut call = record(NATIVE, address.id, txid, 0);
+        call.counterparty = Some(APE.to_owned());
+        let order = if is_call_last { vec![transfer, call] } else { vec![call, transfer] };
         write(&harness, order).await;
-        let page = harness.store.list_txs(TxFilter::new(wallet.id)).await.unwrap();
-        assert_eq!(page.rows.len(), 1, "{page:?}");
-        assert_eq!(page.rows[0].asset, ape_asset());
+        let filter = TxFilter { txid: Some(txid.to_owned()), ..TxFilter::new(wallet.id) };
+        let page = harness.store.list_txs(filter).await.unwrap();
+        let assets: Vec<AssetId> = page.rows.iter().map(|row| row.asset).collect();
+        assert_eq!(assets, [ape_asset()], "{txid}");
     }
 }
 

@@ -72,7 +72,10 @@ impl RpcSocket {
         method: Method,
         params: &P,
     ) -> Result<T, ElectrumError> {
-        let raw = self.request(method, params).await?;
+        let id = self.next_id();
+        let request = JsonRpcRequest::new(id, method.as_str(), params)?;
+        let raws = self.dispatch(method, id, vec![id], encode_line(request.as_str())).await?;
+        let raw = raws.into_iter().next().expect("a group of one id answers with one result")?;
         decode(self.label(), method, &raw)
     }
 
@@ -131,17 +134,6 @@ impl RpcSocket {
         Ok(answers.into_values().collect())
     }
 
-    async fn request<P: Serialize + Sync>(
-        &self,
-        method: Method,
-        params: &P,
-    ) -> Result<Box<RawValue>, ElectrumError> {
-        let id = self.next_id();
-        let request = JsonRpcRequest::new(id, method.as_str(), params)?;
-        let raws = self.dispatch(method, id, vec![id], encode_line(request.as_str())).await?;
-        raws.into_iter().next().expect("a group of one id answers with one result")
-    }
-
     async fn batch<P: Serialize + Sync>(&self, method: Method, params: &[P]) -> Answers {
         let mut ids = Vec::with_capacity(params.len());
         let mut requests = Vec::with_capacity(params.len());
@@ -170,14 +162,12 @@ impl RpcSocket {
     ) -> Answers {
         let wait = self.inner.register(method, group_id, ids)?;
         if self.outgoing.send(line).await.is_err() {
-            self.inner.abandon(group_id);
             return Err(ElectrumError::closed(self.label()));
         }
         match timeout(REQUEST_TIMEOUT, wait).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => Err(ElectrumError::closed(self.label())),
             Err(_) => {
-                self.inner.abandon(group_id);
                 self.inner.retire(RetireReason::Gone);
                 Err(ElectrumError::timed_out(self.label(), method, REQUEST_TIMEOUT))
             }
@@ -246,10 +236,6 @@ impl Inner {
         let slots = ids.iter().map(|_| None).collect();
         pending.groups.insert(group_id, Group { method, ids, slots, remaining, reply });
         Ok(wait)
-    }
-
-    fn abandon(&self, group_id: u64) {
-        let _ = self.pending.lock().take(group_id);
     }
 
     fn retire(&self, reason: RetireReason) {

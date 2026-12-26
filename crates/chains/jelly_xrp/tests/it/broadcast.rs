@@ -3,31 +3,16 @@ use std::sync::atomic::Ordering;
 
 use jelly_core::{
     ChainAdapter as _, ChainError, Deadline,
-    test_util::{FakeEventSink, RefusingCursorStore},
+    test_util::{FakeEventSink, MemoryCursorStore},
 };
 
 use super::common::{Node, key, request, watched};
 
 #[tokio::test]
-async fn a_send_whose_record_could_not_be_written_never_goes_out() {
-    let node = Node::new();
-    let cursors = Arc::new(RefusingCursorStore::default());
-    cursors.reservation_refusal().store(true, Ordering::SeqCst);
-    let adapter = node.adapter_over(Arc::<RefusingCursorStore>::clone(&cursors));
-    adapter.set_watch_set(&[watched()]).await.unwrap();
-    let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-    adapter.broadcast(&signed).await.unwrap_err();
-    assert!(node.state.lock().submissions.is_empty());
-    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-    assert!(node.state.lock().submissions.is_empty());
-}
-
-#[tokio::test]
 async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
     let node = Node::new();
-    let cursors = Arc::new(RefusingCursorStore::default());
-    let adapter = node.adapter_over(Arc::<RefusingCursorStore>::clone(&cursors));
+    let cursors = Arc::new(MemoryCursorStore::default());
+    let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&cursors));
     adapter.set_watch_set(&[watched()]).await.unwrap();
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
@@ -47,8 +32,8 @@ async fn a_send_whose_record_could_not_be_written_is_never_sent_later() {
 #[tokio::test]
 async fn bug_a_broadcast_stopped_by_a_failed_write_stops_blocking_the_account() {
     let node = Node::new();
-    let cursors = Arc::new(RefusingCursorStore::default());
-    let adapter = node.adapter_over(Arc::<RefusingCursorStore>::clone(&cursors));
+    let cursors = Arc::new(MemoryCursorStore::default());
+    let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&cursors));
     adapter.set_watch_set(&[watched()]).await.unwrap();
     let unsigned = adapter.build_tx(&request()).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();

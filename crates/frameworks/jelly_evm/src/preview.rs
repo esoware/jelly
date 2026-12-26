@@ -29,8 +29,8 @@ pub(crate) fn of(
         None => params.symbol().to_owned(),
     };
     let amount_symbol = plan.asset.symbol();
-    let calldata = built.input();
-    let target = built.call_target().unwrap_or(plan.to);
+    let calldata = &built.tx().input;
+    let target = built.tx().to.into_to().unwrap_or(plan.to);
     let gas_source = match plan.gas.source() {
         GasSource::Estimated => "Estimated by the node",
         GasSource::UserOverride => "Set by hand",
@@ -42,7 +42,7 @@ pub(crate) fn of(
         TxDetail::new("Amount", format!("{} {amount_symbol}", plan.amount.format(decimals))),
         TxDetail::new("Recipient", plan.to.to_string()),
         TxDetail::new("Transaction to", target.to_string()),
-        TxDetail::new("Value in wei", built.value().to_string()),
+        TxDetail::new("Value in wei", built.tx().value.to_string()),
         TxDetail::new("Nonce", plan.nonce.to_string()),
         TxDetail::new("Gas limit", plan.gas.limit().to_string()),
         TxDetail::new("Gas limit source", gas_source),

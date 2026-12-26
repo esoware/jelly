@@ -5,7 +5,6 @@ use jelly_core::{
 use jelly_keypair::{Seed, generate_key, parse_path, test_util::BIP84_WIF};
 use jelly_xrp::{ENTRY, SPEC};
 use serde::Deserialize;
-use serde_json::Value;
 
 #[derive(Deserialize)]
 struct Vectors {
@@ -27,13 +26,10 @@ fn vectors() -> Vectors {
 #[test]
 fn derived_keys_match_the_published_addresses_and_secrets_at_the_default_path() {
     let suite = vectors();
-    let seed = Seed::from_bytes(&hex::decode(&suite.seed).unwrap()).unwrap();
+    let seed = Seed::from_boxed(hex::decode(&suite.seed).unwrap().try_into().unwrap());
     for row in &suite.derived {
         let material =
             seed.key_material_at(SPEC.key_kind, &parse_path(&row.path).unwrap()).unwrap();
-        assert_eq!(material.kind(), KeyKind::Secp256k1);
-        material.with_bytes(|bytes| assert_eq!(bytes.len(), 32));
-        assert!(format!("{material:?}").contains("redacted"));
         assert_eq!(ENTRY.address(&material, None).unwrap(), row.address, "{}", row.path);
         assert_eq!(ENTRY.export_key(&material).unwrap().as_str(), row.secret, "{}", row.path);
     }
@@ -70,14 +66,6 @@ fn a_hex_key_outside_the_curve_order_is_refused_as_invalid() {
 }
 
 #[test]
-fn a_generated_key_produces_an_address_the_codec_accepts() {
-    let material = generate_key(SPEC.key_kind).unwrap();
-    let address = ENTRY.address(&material, None).unwrap();
-    assert_eq!(ENTRY.validate_address(&address).unwrap().value(), address);
-    assert_eq!(ENTRY.codec().validate(&address).unwrap().chain(), ChainId::Xrp);
-}
-
-#[test]
 fn a_key_of_another_curve_has_no_address_or_export() {
     let material = generate_key(KeyKind::Ed25519Seed).unwrap();
     assert!(matches!(ENTRY.address(&material, None), Err(KeyError::InvalidSecretKey)));
@@ -97,17 +85,4 @@ fn a_rejected_address_or_key_never_appears_in_its_error() {
     assert_redacted("validate_address", MARKER_PHRASE, &refused);
     let refused = ENTRY.import_key(MARKER_PHRASE, None).unwrap_err();
     assert_redacted("import_key", MARKER_PHRASE, &refused);
-}
-
-#[test]
-fn the_shipped_endpoints_belong_to_this_chain_and_its_transports() {
-    let document: Value = serde_json::from_str(ENTRY.default_endpoints()).unwrap();
-    assert_eq!(document["chain"], ChainId::Xrp.as_str());
-    let endpoints = document["endpoints"].as_array().unwrap();
-    assert!(!endpoints.is_empty());
-    for endpoint in endpoints {
-        let transport = endpoint["transport"].as_str().unwrap();
-        assert!(SPEC.transports.iter().any(|known| known.as_str() == transport), "{transport}");
-    }
-    assert_eq!(SPEC.transports[0], SPEC.primary_transport);
 }

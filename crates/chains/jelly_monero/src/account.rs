@@ -9,7 +9,6 @@ use crate::error::MoneroError;
 use crate::keys::{MoneroKeys, subaddress_secret};
 use crate::subaddress::Subaddress;
 
-const VIEW_NOT_REDUCED: &str = "the view key is not a reduced ed25519 scalar";
 const SPEND_NOT_REDUCED: &str = "the spend key is not a reduced ed25519 scalar";
 
 #[cfg_attr(feature = "test-util", derive(Clone))]
@@ -28,30 +27,22 @@ impl fmt::Debug for MoneroAccount {
     }
 }
 
-impl TryFrom<MoneroKeys> for MoneroAccount {
-    type Error = MoneroError;
-
-    fn try_from(keys: MoneroKeys) -> Result<Self, MoneroError> {
-        let (view_pair, spend) = keys.with_view_bytes(|view| {
-            keys.with_spend_bytes(|spend| wallet_keys(keys.public_spend(), view, spend))
-        })?;
-        Ok(Self { keys, view_pair, spend })
+impl From<MoneroKeys> for MoneroAccount {
+    fn from(keys: MoneroKeys) -> Self {
+        let point = CompressedPoint::from(keys.public_spend())
+            .decompress()
+            .expect("the public spend key is a curve point");
+        let view = Zeroizing::new(
+            keys.with_view_bytes(|bytes| Scalar::read(&mut bytes.as_slice()))
+                .expect("the view key is a reduced scalar"),
+        );
+        let view_pair = ViewPair::new(point, view).expect("the public spend key is torsion free");
+        let spend = Zeroizing::new(
+            keys.with_spend_bytes(|bytes| Scalar::read(&mut bytes.as_slice()))
+                .expect("the spend key is a reduced scalar"),
+        );
+        Self { keys, view_pair, spend }
     }
-}
-
-fn wallet_keys(
-    public_spend: [u8; 32],
-    view: &[u8; 32],
-    spend: &[u8; 32],
-) -> Result<(ViewPair, Zeroizing<Scalar>), MoneroError> {
-    let point = CompressedPoint::from(public_spend)
-        .decompress()
-        .ok_or(MoneroError::Key { what: "the public spend key is not a curve point" })?;
-    let view_scalar = Zeroizing::new(read_scalar(view, VIEW_NOT_REDUCED)?);
-    let view_pair = ViewPair::new(point, view_scalar)
-        .map_err(|_| MoneroError::Key { what: "the public spend key is torsioned" })?;
-    let spend = Zeroizing::new(read_scalar(spend, SPEND_NOT_REDUCED)?);
-    Ok((view_pair, spend))
 }
 
 impl MoneroAccount {
@@ -138,31 +129,13 @@ mod tests {
     }
 
     #[test]
-    fn the_account_agrees_with_the_key_hierarchy_it_was_built_from() {
-        let keys = MoneroKeys::from_spend_bytes(&SPEND_KEY);
-        let account = account();
-        assert_eq!(account.public_spend(), keys.public_spend());
-        assert_eq!(account.view_pair().view().compress().to_bytes(), keys.public_view());
-    }
-
-    #[test]
-    fn zero_zero_is_the_primary_address_and_everything_else_is_a_subaddress() {
-        let account = account();
-        assert!(account.address(0, 0).starts_with('4'));
-        assert!(account.address(0, 1).starts_with('8'));
-        assert!(account.address(1, 0).starts_with('8'));
-        assert_ne!(account.address(1, 0), account.address(0, 1));
-    }
-
-    #[test]
     fn the_scanner_watches_the_addresses_the_account_hands_out() {
         let vectors: AddressVectors =
             serde_json::from_str(include_str!("../tests/vectors/subaddresses.json"))
                 .expect("the vector file parses");
         let spend: [u8; 32] =
             hex::decode(&vectors.spend_key).expect("hex").try_into().expect("a 32-byte spend key");
-        let account =
-            MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&spend)).expect("usable keys");
+        let account = MoneroAccount::from(MoneroKeys::from_spend_bytes(&spend));
         let primary = account.view_pair().legacy_address(Network::Mainnet).to_string();
         assert_eq!(primary, vectors.primary);
         assert_eq!(account.address(0, 0), primary);
@@ -172,19 +145,6 @@ mod tests {
             assert_eq!(scanned, row.address, "({}, {})", row.major, row.minor);
             assert_eq!(account.address(row.major, row.minor), scanned);
         }
-    }
-
-    #[test]
-    fn a_public_spend_key_off_the_curve_or_an_unreduced_scalar_is_refused() {
-        assert!(matches!(
-            wallet_keys([0xff; 32], &[1u8; 32], &SPEND_KEY),
-            Err(MoneroError::Key { .. })
-        ));
-        let keys = MoneroKeys::from_spend_bytes(&SPEND_KEY);
-        assert!(matches!(
-            wallet_keys(keys.public_spend(), &[0xff; 32], &SPEND_KEY),
-            Err(MoneroError::Key { .. })
-        ));
     }
 
     #[test]

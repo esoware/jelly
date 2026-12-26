@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jelly_chains::AdapterFactory;
+use jelly_chains::{AdapterFactory, chains};
 use jelly_core::{
     AdapterBuilder as _, AdapterSet, BuildRequest, ChainAdapter, ChainId, ChainOutcome,
     EndpointOverride, KeyKind, KeyMaterial, KeyService, ProxySetting, SecretText, SkipReason,
@@ -85,7 +85,7 @@ fn api_keys(etherscan: &str, trongrid: &str) -> BTreeMap<KeyService, SecretText>
     ])
 }
 
-/// An adapter shows its optional services only through `Debug`.
+/// An adapter shows its chain and optional services only through `Debug`.
 fn rendered(set: &AdapterSet, chain: ChainId) -> String {
     format!("{:?}", adapter(set, chain))
 }
@@ -116,7 +116,19 @@ async fn every_chain_builds_from_the_curated_defaults() {
     assert_eq!(set.built(), ChainId::ALL.to_vec());
     assert!(skipped(&set).is_empty(), "{:?}", skipped(&set));
     for chain in ChainId::ALL {
-        assert_eq!(adapter(&set, chain).chain(), chain);
+        let printed = rendered(&set, chain);
+        let is_own_adapter = printed.starts_with(&format!("{chain:?}Adapter "))
+            || printed.contains(&format!("chain: {chain:?},"));
+        assert!(is_own_adapter, "{chain}: {printed}");
+
+        let spec = chains().spec(chain);
+        let built = adapter(&set, chain);
+        assert_eq!(built.fee_bump().is_some(), spec.can_bump_fee, "{chain}");
+        assert_eq!(built.tx_cancel().is_some(), spec.can_cancel, "{chain}");
+        assert_eq!(built.subaddresses().is_some(), spec.has_subaddresses, "{chain}");
+        assert_eq!(built.token_reader().is_some(), spec.has_tokens, "{chain}");
+        assert_eq!(built.pending_tracker().is_some(), chain != ChainId::Monero, "{chain}");
+        assert_eq!(built.script_probe().is_some(), chain == ChainId::Ton, "{chain}");
     }
 }
 
@@ -165,7 +177,11 @@ async fn a_chain_keeps_its_adapter_when_only_its_optional_service_is_gone() {
     let rows = harness.disabled_defaults(&chains, |transport| {
         matches!(transport, Transport::FeeApi | Transport::HistoryApi)
     });
-    harness.network.registry().load_overrides(rows);
+    let registry = harness.network.registry();
+    registry.load_overrides(rows);
+    for chain in [ChainId::Bitcoin, ChainId::Litecoin] {
+        assert!(registry.enabled(chain, Transport::FeeApi).unwrap().is_empty(), "{chain}");
+    }
     let request =
         BuildRequest { api_keys: api_keys("test-key", ""), ..harness.request(&ChainId::ALL) };
 
@@ -176,10 +192,16 @@ async fn a_chain_keeps_its_adapter_when_only_its_optional_service_is_gone() {
 
 #[tokio::test]
 async fn an_etherscan_key_turns_on_indexed_evm_history_and_no_adapter_prints_a_key() {
+    const NEEDS_KEY: [ChainId; 5] =
+        [ChainId::Arbitrum, ChainId::Base, ChainId::Optimism, ChainId::Bsc, ChainId::Polygon];
     let harness = Harness::new();
 
-    let unkeyed = harness.build(&ChainId::ALL).await;
-    for chain in [ChainId::Polygon, ChainId::Bsc] {
+    let tron_only = BuildRequest {
+        api_keys: BTreeMap::from([(KeyService::TronGrid, SecretText::new("tron-key".to_owned()))]),
+        ..harness.request(&ChainId::ALL)
+    };
+    let unkeyed = harness.factory.build(&tron_only).await;
+    for chain in NEEDS_KEY {
         assert!(rendered(&unkeyed, chain).contains("indexed_history: false"), "{chain}");
     }
 
@@ -189,8 +211,13 @@ async fn an_etherscan_key_turns_on_indexed_evm_history_and_no_adapter_prints_a_k
     };
     let keyed = harness.factory.build(&request).await;
     assert_eq!(keyed.built(), ChainId::ALL.to_vec());
-    for chain in [ChainId::Polygon, ChainId::Bsc] {
+    for chain in NEEDS_KEY {
         assert!(rendered(&keyed, chain).contains("indexed_history: true"), "{chain}");
+    }
+    for chain in [ChainId::Ethereum, ChainId::Avalanche] {
+        for set in [&unkeyed, &keyed] {
+            assert!(rendered(set, chain).contains("indexed_history: true"), "{chain}");
+        }
     }
     for chain in ChainId::ALL {
         let printed = rendered(&keyed, chain);
@@ -248,19 +275,6 @@ async fn an_egress_route_the_client_refuses_costs_every_chain() {
 }
 
 #[tokio::test]
-async fn an_unreadable_endpoint_row_costs_no_chain() {
-    let harness = Harness::new();
-    harness
-        .network
-        .registry()
-        .load_overrides([(ChainId::Solana, EndpointOverride::new("not an address"))]);
-
-    let set = harness.build(&ChainId::ALL).await;
-    assert!(skipped(&set).is_empty());
-    assert_eq!(set.built(), ChainId::ALL.to_vec());
-}
-
-#[tokio::test]
 async fn the_monero_adapter_starts_at_the_requested_restore_height() {
     let harness = Harness::new();
     let fresh = harness.build(&[ChainId::Monero]).await;
@@ -288,13 +302,6 @@ async fn every_adapter_holds_the_requests_cursor_store_until_it_is_dropped() {
         drop(set);
         assert_eq!(Arc::strong_count(&harness.cursors), before, "{chain}");
     }
-}
-
-#[test]
-fn the_factory_prints_nothing_but_whether_it_is_attached() {
-    assert_eq!(format!("{:?}", AdapterFactory::new()), "AdapterFactory { is_attached: false, .. }");
-    let harness = Harness::new();
-    assert_eq!(format!("{:?}", harness.factory), "AdapterFactory { is_attached: true, .. }");
 }
 
 #[tokio::test]

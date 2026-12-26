@@ -7,7 +7,6 @@ use monero_wallet::WalletOutput;
 use monero_wallet::transaction::Timelock;
 
 use crate::balance::MoneroBalance;
-use crate::error::MoneroError;
 use crate::params::{LOCK_WINDOW, REORG_WINDOW, RETURNED_TX_BLOCKS};
 use crate::pending::{InFlight, TerminalSend};
 use crate::subaddress::Subaddress;
@@ -42,7 +41,6 @@ pub(crate) struct BlockLink {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Recorded {
     Fresh,
-    Again,
     /// A second output under a key already seen, the burning bug. Only one of them is
     /// spendable.
     Raised {
@@ -541,7 +539,7 @@ impl ScanState {
 
     pub(crate) fn record_output(&mut self, output: OwnedOutput) -> Recorded {
         if self.by_id.contains_key(&output.id()) {
-            return Recorded::Again;
+            return Recorded::Burnt;
         }
         let recorded = match self.by_key_image.get(&output.key_image) {
             None => Recorded::Fresh,
@@ -662,23 +660,22 @@ impl ScanState {
         has_moved
     }
 
-    pub(crate) fn retire_landed(&mut self, txid: &[u8; 32]) -> Result<(), MoneroError> {
-        self.retire(txid, false)
+    pub(crate) fn retire_landed(&mut self, txid: &[u8; 32]) {
+        self.retire(txid, false);
     }
 
-    pub(crate) fn retire_failed(&mut self, txid: &[u8; 32]) -> Result<(), MoneroError> {
-        self.retire(txid, true)
+    pub(crate) fn retire_failed(&mut self, txid: &[u8; 32]) {
+        self.retire(txid, true);
     }
 
-    fn retire(&mut self, txid: &[u8; 32], is_failed: bool) -> Result<(), MoneroError> {
+    fn retire(&mut self, txid: &[u8; 32], is_failed: bool) {
         let checkpoint = self
             .sends
             .terminal
             .iter()
             .map(|send| send.checkpoint)
             .fold(self.settled_through, u64::max)
-            .checked_add(1)
-            .ok_or(MoneroError::Internal { context: "monero settlement checkpoint exhausted" })?;
+            + 1;
         self.sends.resent_at.remove(txid);
         if let Some(send) = self.sends.in_flight.remove(txid) {
             self.sends.terminal.push(TerminalSend {
@@ -690,7 +687,6 @@ impl ScanState {
                 is_failed,
             });
         }
-        Ok(())
     }
 
     /// A send abandoned for its budget can still land.
@@ -855,7 +851,7 @@ fn has_spend(outputs: &[OwnedOutput], txid: [u8; 32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{PUBLIC_SPEND, recorded_outputs};
+    use crate::fixtures::{PUBLIC_SPEND, in_flight, recorded_outputs};
 
     fn state() -> ScanState {
         ScanState::new(PUBLIC_SPEND, 100, (4, 4))
@@ -865,21 +861,14 @@ mod tests {
     fn terminal_checkpoints_are_distinct_and_acknowledged_only_by_a_committed_scan() {
         let mut state = state();
         for marker in [1, 2, 3] {
-            state.sends_mut().track(InFlight {
-                txid: [marker; 32],
-                key_images: Vec::new(),
-                raw: vec![marker; 10],
-                sent_at_height: 100,
-                amount_piconero: 500,
-                recipient: "4AAA".to_owned(),
-                subaddress: Subaddress::new(0, u32::from(marker)),
-                endpoint: "https://node.invalid:18081".to_owned(),
-            });
+            let mut send = in_flight([marker; 32], Vec::new());
+            send.subaddress = Subaddress::new(0, u32::from(marker));
+            state.sends_mut().track(send);
         }
-        state.retire_failed(&[1; 32]).unwrap();
+        state.retire_failed(&[1; 32]);
         let mut earlier = ScanState::new(PUBLIC_SPEND, 100, (4, 4));
         earlier.settle_through(1);
-        state.retire_failed(&[2; 32]).unwrap();
+        state.retire_failed(&[2; 32]);
         assert_eq!(
             state.sends().terminal().iter().map(|send| send.checkpoint).collect::<Vec<_>>(),
             vec![1, 2]
@@ -891,7 +880,7 @@ mod tests {
         state.reset_scan();
         assert_eq!(state.sends().terminal().len(), 1);
         assert_eq!(state.sends().in_flight_count(), 1);
-        state.retire_landed(&[3; 32]).unwrap();
+        state.retire_landed(&[3; 32]);
         let mut reset = ScanState::new(PUBLIC_SPEND, 100, (4, 4));
         reset.settle_through(3);
         assert!(state.replace_scan(reset));
@@ -912,17 +901,8 @@ mod tests {
             state.record_output(owned);
         }
         for marker in [1, 2] {
-            state.sends_mut().track(InFlight {
-                txid: [marker; 32],
-                key_images: vec![image],
-                raw: Vec::new(),
-                sent_at_height: 100,
-                amount_piconero: 500,
-                recipient: "4AAA".to_owned(),
-                subaddress: Subaddress::PRIMARY,
-                endpoint: "https://node.invalid:18081".to_owned(),
-            });
-            state.retire_failed(&[marker; 32]).unwrap();
+            state.sends_mut().track(in_flight([marker; 32], vec![image]));
+            state.retire_failed(&[marker; 32]);
         }
         state.mark_landed_terminal_sends();
         assert!(state.sends().terminal().iter().all(|send| send.is_failed), "nothing spent yet");
@@ -1140,16 +1120,9 @@ mod tests {
         for owned in outputs {
             assert_eq!(state.record_output(owned), Recorded::Fresh);
         }
-        state.sends_mut().track(InFlight {
-            txid: [0xcd; 32],
-            key_images,
-            raw,
-            sent_at_height: 100,
-            amount_piconero: 1_000,
-            recipient: "4AAA".to_owned(),
-            subaddress: Subaddress::PRIMARY,
-            endpoint: "https://node.invalid:18081".to_owned(),
-        });
+        let mut send = in_flight([0xcd; 32], key_images);
+        send.raw = raw;
+        state.sends_mut().track(send);
 
         let rendered = format!("{state:?} {:?}", state.outputs());
         for secret in &secrets {

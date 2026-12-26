@@ -53,25 +53,9 @@ impl TronPayload {
     }
 
     pub(crate) fn facts(&self, tokens: &TokenTable) -> Result<Facts, TronError> {
-        Facts::read(&self.raw_data, tokens)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Facts {
-    pub(crate) asset: AssetId,
-    pub(crate) owner: address::Body,
-    pub(crate) recipient: address::Body,
-    pub(crate) amount: Amount,
-    pub(crate) calldata: Vec<u8>,
-    pub(crate) header: Header,
-}
-
-impl Facts {
-    fn read(raw_data: &[u8], tokens: &TokenTable) -> Result<Self, TronError> {
-        let decoded = raw::decode(raw_data)?;
+        let decoded = raw::decode(&self.raw_data)?;
         match decoded.body {
-            DecodedBody::Transfer { to, amount_sun } => Ok(Self {
+            DecodedBody::Transfer { to, amount_sun } => Ok(Facts {
                 asset: TRX,
                 owner: decoded.owner,
                 recipient: to,
@@ -84,7 +68,7 @@ impl Facts {
                     detail: "a call to a contract this build does not carry",
                 })?;
                 let (recipient, amount) = abi::decode_transfer(&calldata)?;
-                Ok(Self {
+                Ok(Facts {
                     asset: AssetId::Token(token),
                     owner: decoded.owner,
                     recipient,
@@ -95,6 +79,16 @@ impl Facts {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Facts {
+    pub(crate) asset: AssetId,
+    pub(crate) owner: address::Body,
+    pub(crate) recipient: address::Body,
+    pub(crate) amount: Amount,
+    pub(crate) calldata: Vec<u8>,
+    pub(crate) header: Header,
 }
 
 #[cfg(test)]
@@ -154,7 +148,7 @@ mod tests {
     fn a_token_transfer_names_the_token_by_its_contract_address() {
         let usdt = TokenId::UsdtTrc20;
         let calldata = abi::encode_transfer(&body(RECIPIENT), 5_000_000);
-        let stamped = header().with_fee_limit(15_000_000, u64::MAX).expect("in range");
+        let stamped = Header { fee_limit_sun: 15_000_000, ..header() };
         let payload = TronPayload::new(raw::trigger(
             &stamped,
             &body(OWNER),

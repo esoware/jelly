@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::time::Duration;
 
-use alloy::primitives::U256;
+use alloy::primitives::{B256, U256};
 use jelly_core::{Amount, BalanceUpdate, Clock, Deadline, WalletEvent};
 
 use super::indexed::Indexed;
@@ -44,24 +44,27 @@ const CREDIT_WINDOW: Duration = Duration::from_secs(120);
 /// A node that lags catches up in this time. If none does, the judged height or nonce was wrong.
 const OUTDATED_WINDOW: Duration = Duration::from_secs(600);
 
-/// Coin on its way from another of the wallet's addresses, which no balance has shown yet.
+/// Coin on its way from another of the wallet's addresses, which no judged balance counts yet.
 #[derive(Debug)]
 pub(super) struct Expected {
+    address_id: i64,
     wei: u128,
     until: Deadline,
 }
 
+/// An expired credit stays while passes still report it, because adding it again would restart its
+/// wait.
 pub(super) fn expect_credits(
-    expected: &mut HashMap<i64, Expected>,
-    credits: &[Credit],
+    expected: &mut HashMap<B256, Expected>,
+    credits: Vec<Credit>,
     clock: &dyn Clock,
 ) {
-    expected.retain(|_, credit| !credit.until.is_expired(clock));
-    for credit in credits {
-        let until = clock.deadline_in(CREDIT_WINDOW);
-        let slot = expected.entry(credit.address_id).or_insert(Expected { wei: 0, until });
-        slot.wei = slot.wei.saturating_add(credit.wei);
-        slot.until = until;
+    expected.retain(|txid, credit| {
+        !credit.until.is_expired(clock) || credits.iter().any(|known| known.txid == *txid)
+    });
+    let until = clock.deadline_in(CREDIT_WINDOW);
+    for Credit { address_id, wei, txid } in credits {
+        expected.entry(txid).or_insert(Expected { address_id, wei, until });
     }
 }
 
@@ -107,11 +110,14 @@ pub(super) struct Sheets {
     pub(super) rows: Vec<Sheet>,
     /// The height no sheet is newer than.
     pub(super) height: u64,
+    /// The height no sheet is older than.
+    pub(super) since: u64,
 }
 
 pub(super) async fn read_sheets(
     inputs: &PassInputs<'_>,
     watched: &[Watched],
+    tip: u64,
 ) -> Result<Sheets, EvmError> {
     let table = inputs.tokens.all();
     let mut reads = Vec::with_capacity(watched.len() * (table.len() + 2));
@@ -136,7 +142,7 @@ pub(super) async fn read_sheets(
             nonce: narrowed(next(), |word| units::to_u64("account nonce", word)),
         })
         .collect();
-    Ok(Sheets { rows, height })
+    Ok(Sheets { rows, height, since: tip.min(height) })
 }
 
 /// A contract can answer any word, so one too wide leaves the entry unknown instead of
@@ -215,8 +221,15 @@ pub(super) fn judge_balances(
                 && let Explained::Spent(spent) = explanation
                 && let Some(unspent) = balance.checked_add(spent)
             {
-                let credit = expected.get(&entry.address_id);
-                let due = previous.saturating_add(credit.map_or(0, |credit| credit.wei));
+                let credit = expected
+                    .values()
+                    .filter(|credit| {
+                        credit.address_id == entry.address_id
+                            && !credit.until.is_expired(inputs.clock)
+                    })
+                    .map(|credit| credit.wei)
+                    .reduce(u128::saturating_add);
+                let due = previous.saturating_add(credit.unwrap_or(0));
                 if credit.is_some() && unspent < due {
                     explanation = Explained::Deferred;
                 } else if unspent != due {
@@ -229,12 +242,13 @@ pub(super) fn judge_balances(
                 }
             }
             if explanation != Explained::Deferred {
-                expected.remove(&entry.address_id);
+                let counted =
+                    expected.extract_if(|_, credit| credit.address_id == entry.address_id);
+                cursor.own_income.extend(counted.map(|(txid, _)| txid));
                 if cursor.native_balance != Some(balance)
-                    || cursor.native_since.is_some_and(|since| sheets.height < since)
+                    || cursor.native_since.is_none_or(|since| sheets.height < since)
                 {
-                    // The pass stamps it again.
-                    cursor.native_since = None;
+                    cursor.native_since = Some(sheets.since);
                 }
                 cursor.native_balance = Some(balance);
                 cursor.native_nonce = nonce;

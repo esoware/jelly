@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::MutexGuard;
 use zeroize::Zeroizing;
 
-use crate::chains::{enabled_chains, restore_heights};
+use crate::chains::{enabled_chains, poll_overrides, restore_heights};
 use crate::error::{blocking, derivation_slot};
 use crate::seed::{self, NewSeed, SeedSource};
 use crate::session::{LockReason, LockState, Session};
@@ -27,7 +27,7 @@ const VAULT_DIR: &str = "vaults";
 /// only a machine with hundreds of orphans reaches this.
 const MAX_SKIPPED_IDS: usize = 256;
 
-const ACCOUNT_INDEX: u32 = 0;
+pub(crate) const ACCOUNT_INDEX: u32 = 0;
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -39,6 +39,7 @@ pub struct WalletRecord {
     pub created_at_unix_secs: i64,
     pub passphrase_policy: PassphrasePolicy,
     pub restore_heights: BTreeMap<ChainId, u64>,
+    pub poll_secs: BTreeMap<ChainId, u32>,
     pub enabled_chains: Vec<ChainId>,
 }
 
@@ -58,14 +59,8 @@ impl fmt::Debug for CreatedWallet {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PassphraseInput {
     None,
-    #[serde(rename_all = "camelCase")]
-    Stored {
-        value: SecretText,
-    },
-    #[serde(rename_all = "camelCase")]
-    Prompt {
-        value: SecretText,
-    },
+    Stored { value: SecretText },
+    Prompt { value: SecretText },
 }
 
 impl PassphraseInput {
@@ -128,7 +123,7 @@ impl WalletEngine {
         wallet_id: i64,
         password: SecretString,
         passphrase: Option<SecretText>,
-    ) -> Result<WalletRecord, CoreError> {
+    ) -> Result<(), CoreError> {
         let _transition = self.begin_transition().await?;
         let row = self.inner.store.get_wallet(wallet_id).await?;
         let settings = self.inner.store.get_wallet_settings(wallet_id).await?;
@@ -154,10 +149,9 @@ impl WalletEngine {
         // anything.
         self.verify_passphrase(&session).await?;
 
-        let record = self.wallet_record(row).await?;
-        self.install_session(session, &record);
+        self.install_session(session, row.name);
         self.publish_adapters().await;
-        Ok(record)
+        Ok(())
     }
 
     pub async fn change_password(
@@ -282,14 +276,9 @@ impl WalletEngine {
         passphrase: PassphraseInput,
     ) -> Result<CreatedWallet, CoreError> {
         require_new_password(&password)?;
-        let new = NewWallet {
-            name: wallet_name(name)?,
-            color,
-            passphrase_policy: passphrase.policy(),
-            account_index: ACCOUNT_INDEX,
-        };
-        let (phrase, seed) =
-            seed::derive_seed(source, passphrase, ACCOUNT_INDEX, self.inner.table).await?;
+        let new =
+            NewWallet { name: wallet_name(name)?, color, passphrase_policy: passphrase.policy() };
+        let (phrase, seed) = seed::derive_seed(source, passphrase, self.inner.table).await?;
         let wallet = self.create_wallet(&new, VaultPassword::new(password), seed).await?;
         Ok(CreatedWallet { wallet, phrase })
     }
@@ -324,7 +313,7 @@ impl WalletEngine {
         };
         let session =
             Session::new(wallet_id, vault, keys, self.inner.clock.as_ref(), self.inner.table);
-        self.install_session(Arc::new(session), &record);
+        self.install_session(Arc::new(session), record.name.clone());
         self.publish_adapters().await;
         Ok(record)
     }
@@ -345,20 +334,33 @@ impl WalletEngine {
     /// first derived address, or against the verifier stored at creation if there's none.
     async fn verify_passphrase(&self, session: &Arc<Session>) -> Result<(), CoreError> {
         let rows = self.inner.store.list_addresses(session.wallet_id(), None).await?;
-        let derived = rows.into_iter().find(|row| matches!(row.source, KeySource::Derived { .. }));
-        let is_match = if let Some(row) = derived {
+        let derived = rows.iter().find(|row| matches!(row.source, KeySource::Derived { .. }));
+        let is_match = if let Some(row) = derived.cloned() {
             session
                 .derive(move |session| {
                     Ok::<_, CoreError>(derive::expected_address(session, &row)? == row.address)
                 })
                 .await?
-        } else {
-            let stored =
-                session.vault_read(|vault| Ok(vault.read_first(BlobKind::PassphraseVerifier)))?;
-            let Some(stored) = stored else {
-                return Ok(());
-            };
+        } else if let Some(stored) =
+            session.vault_read(|vault| Ok(vault.read_first(BlobKind::PassphraseVerifier)))?
+        {
             stored.with_bytes(|tag| seed::is_verifier_match(session.seed(), tag))
+        } else {
+            // Releases through 0.4.0 could die between saving the seed and its verifier, then
+            // opened that wallet with any passphrase. Its subaddresses can come from several,
+            // and a refusal could lock away the standalone keys it holds.
+            session
+                .derive(move |session| {
+                    for row in &rows {
+                        if matches!(row.source, KeySource::Imported { .. })
+                            || derive::expected_address(session, row)? == row.address
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok::<_, CoreError>(rows.is_empty())
+                })
+                .await?
         };
         if is_match { Ok(()) } else { Err(CoreError::WrongPassphrase) }
     }
@@ -396,6 +398,7 @@ impl WalletEngine {
             created_at_unix_secs: row.created_at_unix_secs,
             passphrase_policy: settings.passphrase_policy,
             restore_heights: restore_heights(&states),
+            poll_secs: poll_overrides(&states),
             enabled_chains: enabled_chains(&states),
         })
     }
@@ -403,7 +406,7 @@ impl WalletEngine {
 
 fn require_new_password(password: &SecretString) -> Result<(), CoreError> {
     if password.expose_secret().is_empty() {
-        return Err(CoreError::invalid_input("password", "Enter a password."));
+        return Err(CoreError::invalid_input("Enter a password."));
     }
     Ok(())
 }
@@ -411,7 +414,7 @@ fn require_new_password(password: &SecretString) -> Result<(), CoreError> {
 fn wallet_name(name: &str) -> Result<String, CoreError> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err(CoreError::invalid_input("name", "Name the wallet."));
+        return Err(CoreError::invalid_input("Name the wallet."));
     }
     Ok(trimmed.to_owned())
 }
@@ -421,6 +424,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use jelly_store::NewAddress;
     use jelly_vault::{MasterKey, MasterKeyStore, VaultError, test_util::MemoryKeyStore};
     use parking_lot::Mutex;
     use tokio::sync::Notify;
@@ -430,6 +434,9 @@ mod tests {
     use crate::EngineDeps;
     use crate::fixtures::{deps, harness, password, seed_wallet};
     use crate::test_util::config;
+
+    const PASSPHRASE: &str = "eleven marmots";
+    const OTHER_PASSPHRASE: &str = "twelve marmots";
 
     #[tokio::test]
     async fn editing_waits_for_a_lock_transition_and_keeps_the_wallet_locked() {
@@ -513,6 +520,112 @@ mod tests {
         assert!(keystore.store.is_empty());
         assert!(engine.list_wallets().await.unwrap().is_empty());
         assert!(!engine.lock_state_now().is_unlocked());
+    }
+
+    async fn wallet_without_a_verifier(engine: &WalletEngine) -> WalletRecord {
+        let passphrase = PassphraseInput::Prompt { value: SecretText::new(PASSPHRASE.to_owned()) };
+        let created = engine
+            .create_seed_wallet(
+                "interrupted",
+                WalletColor::default(),
+                password(),
+                PhraseLength::Twelve,
+                passphrase,
+            )
+            .await
+            .unwrap();
+        let session = engine.inner.session.current().unwrap();
+        session
+            .vault_write(|vault| {
+                let (id, _) = vault.entries_of_kind(BlobKind::PassphraseVerifier).next().unwrap();
+                vault.remove(id)
+            })
+            .await
+            .unwrap();
+        created.wallet
+    }
+
+    async fn unlock(
+        engine: &WalletEngine,
+        wallet: &WalletRecord,
+        passphrase: &str,
+    ) -> Result<(), CoreError> {
+        let passphrase = SecretText::new(passphrase.to_owned());
+        engine.unlock_wallet(wallet.id, password(), Some(passphrase)).await
+    }
+
+    #[tokio::test]
+    async fn bug_a_wrong_passphrase_is_refused_by_a_stored_subaddress_without_a_verifier() {
+        let harness = harness().await;
+        let engine = &harness.engine;
+        let wallet = wallet_without_a_verifier(engine).await;
+        engine.add_address(ChainId::Monero, None, None).await.unwrap();
+
+        let wrong = unlock(engine, &wallet, OTHER_PASSPHRASE).await;
+        assert!(matches!(wrong, Err(CoreError::WrongPassphrase)), "{wrong:?}");
+        unlock(engine, &wallet, PASSPHRASE).await.unwrap();
+    }
+
+    async fn wallet_with_a_subaddress_of_another_passphrase(engine: &WalletEngine) -> WalletRecord {
+        let wallet = wallet_without_a_verifier(engine).await;
+        unlock(engine, &wallet, OTHER_PASSPHRASE).await.unwrap();
+        let other = engine.add_address(ChainId::Monero, None, None).await.unwrap();
+        engine.delete_address(other.id).await.unwrap();
+        unlock(engine, &wallet, PASSPHRASE).await.unwrap();
+        let other = NewAddress {
+            wallet_id: wallet.id,
+            chain: other.chain,
+            address: other.address,
+            source: other.source,
+            script_kind: other.script_kind,
+            derivation_index: other.derivation_index,
+            label: other.label,
+        };
+        engine.inner.store.insert_address(other).await.unwrap();
+        wallet
+    }
+
+    #[tokio::test]
+    async fn bug_a_derived_address_outranks_a_subaddress_of_another_passphrase() {
+        let harness = harness().await;
+        let engine = &harness.engine;
+        let wallet = wallet_with_a_subaddress_of_another_passphrase(engine).await;
+        engine.add_address(ChainId::Solana, None, None).await.unwrap();
+
+        unlock(engine, &wallet, PASSPHRASE).await.unwrap();
+        let other = unlock(engine, &wallet, OTHER_PASSPHRASE).await;
+        assert!(matches!(other, Err(CoreError::WrongPassphrase)), "{other:?}");
+    }
+
+    #[tokio::test]
+    async fn bug_any_stored_subaddress_proves_its_passphrase_without_a_verifier() {
+        let harness = harness().await;
+        let engine = &harness.engine;
+        let wallet = wallet_with_a_subaddress_of_another_passphrase(engine).await;
+        engine.add_address(ChainId::Monero, None, None).await.unwrap();
+
+        unlock(engine, &wallet, PASSPHRASE).await.unwrap();
+        unlock(engine, &wallet, OTHER_PASSPHRASE).await.unwrap();
+        let wrong = unlock(engine, &wallet, "thirteen marmots").await;
+        assert!(matches!(wrong, Err(CoreError::WrongPassphrase)), "{wrong:?}");
+    }
+
+    #[tokio::test]
+    async fn bug_a_standalone_key_stays_within_reach_without_a_verifier() {
+        let harness = harness().await;
+        let engine = &harness.engine;
+        let wallet = wallet_with_a_subaddress_of_another_passphrase(engine).await;
+        engine.create_imported_address(ChainId::Solana, None, None).await.unwrap();
+
+        unlock(engine, &wallet, PASSPHRASE).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_seed_with_nothing_to_check_the_passphrase_against_still_opens() {
+        let harness = harness().await;
+        let wallet = wallet_without_a_verifier(&harness.engine).await;
+        unlock(&harness.engine, &wallet, PASSPHRASE).await.unwrap();
+        assert!(harness.engine.lock_state_now().is_unlocked());
     }
 
     #[test]
