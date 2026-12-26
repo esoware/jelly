@@ -4,17 +4,17 @@ packages:
 
 catalog:
     "@tailwindcss/vite": 4.3.5
-    "@tanstack/react-router": 1.170.46
-    "@types/node": 26.6.11
-    "@types/react": 19.3.3
+    "@tanstack/react-router": 1.172.1
+    "@types/node": 26.6.12
+    "@types/react": 19.3.4
     "@types/react-dom": 19.3.0
-    "@vitejs/plugin-react": 6.3.0
-    oxc-transform-react: 0.156.0
+    "@vitejs/plugin-react": 6.4.0
+    oxc-transform-react: 0.164.0
     react: 19.3.1
     react-dom: 19.3.1
     tailwindcss: 4.3.5
-    vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
-    vite-plus: 1.8.0
+    vite: npm:@voidzero-dev/vite-plus-core@8.4.5000
+    vite-plus: 1.12.0
 
 overrides:
     vite@*: "catalog:"
@@ -26,7 +26,3 @@ minimumReleaseAge: 1440
 # Allows a younger version when nothing older satisfies the range, as in a Renovate security PR.
 minimumReleaseAgeStrict: false
 trustPolicy: no-downgrade
-# Every tsrs release reads as a downgrade from its bootstrap placeholder, per oxc-project/tsrs#945.
-# vp migrate moves this pin.
-trustPolicyExclude:
-    - tsrs@7.1.0-beta.tsrs4

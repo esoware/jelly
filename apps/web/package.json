@@ -16,7 +16,7 @@
         "@types/react": "catalog:",
         "@types/react-dom": "catalog:",
         "@vitejs/plugin-react": "catalog:",
-        "cf": "1.1.0",
+        "cf": "1.4.0",
         "oxc-transform-react": "catalog:",
         "vite": "catalog:",
         "vite-plus": "catalog:"
