@@ -31,6 +31,12 @@ pub enum ZcashError {
         zec(*maximum_zat)
     )]
     FeeAboveMaximum { maximum_zat: u64 },
+    #[error(
+        "{} of the balance comes from payments that are not confirmed yet. Send it once they \
+         confirm.",
+        zec(*amount_zat)
+    )]
+    Unconfirmed { amount_zat: u64 },
     #[error("Zcash key operation failed")]
     Key(#[from] KeyError),
     #[error("Zcash state storage failed")]
@@ -41,6 +47,12 @@ pub enum ZcashError {
     Internal(&'static str),
 }
 
+impl ZcashError {
+    pub(crate) const fn is_unsent(&self) -> bool {
+        matches!(self, Self::Net(inner) if inner.is_unsent())
+    }
+}
+
 impl From<ZcashError> for ChainError {
     fn from(error: ZcashError) -> Self {
         match error {
@@ -48,7 +60,8 @@ impl From<ZcashError> for ChainError {
             error @ (ZcashError::Invalid(_)
             | ZcashError::Dust { .. }
             | ZcashError::FeeBelowMinimum { .. }
-            | ZcashError::FeeAboveMaximum { .. }) => Self::invalid_input(error),
+            | ZcashError::FeeAboveMaximum { .. }
+            | ZcashError::Unconfirmed { .. }) => Self::invalid_input(error),
             error @ ZcashError::Protocol => Self::rpc(error),
             ZcashError::Funds { needed_zat, available_zat } => Self::InsufficientFunds {
                 asset: AssetId::Native(CHAIN),

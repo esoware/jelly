@@ -25,6 +25,11 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
     /// The contents of the chain's `endpoints.json`.
     fn default_endpoints(&self) -> &'static str;
 
+    /// Override where wallets write more than one scheme.
+    fn reads_scheme(&self, scheme: &str) -> bool {
+        scheme.eq_ignore_ascii_case(self.spec().uri_scheme)
+    }
+
     /// Accepts a bare address or a payment URI, ignoring its parameters. Override to refuse a
     /// request that needs something Jelly can't send.
     fn validate_address(&self, value: &str) -> Result<Address, AddressError> {
@@ -37,6 +42,11 @@ pub trait ChainEntry: Send + Sync + fmt::Debug {
     /// comment the recipient credits the payment by.
     fn payment_target(&self, value: &str) -> Result<String, AddressError> {
         self.validate_address(value).map(Address::into_value)
+    }
+
+    /// Override to refuse a request whose payment needs more than an address.
+    fn contact_address(&self, value: &str) -> Result<Address, AddressError> {
+        self.validate_address(value)
     }
 
     /// The one spelling of a token's contract. Called only where the spec has tokens. Override

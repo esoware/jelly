@@ -151,6 +151,16 @@ fn warnings(
             ),
         ));
     }
+    if let Some(original) = plan.reduced_from {
+        warnings.push(TxWarning::new(
+            TxWarningKind::Replacement,
+            format!(
+                "The higher fee reduces the payment to {} instead of {}.",
+                params.chain.format_amount(plan.amount),
+                params.chain.format_amount(original)
+            ),
+        ));
+    }
     if let Some(base_fee_per_gas) = plan.market.map(FeeMarket::base_fee_per_gas)
         && plan.fee.max_fee_per_gas() < base_fee_per_gas
     {

@@ -46,5 +46,5 @@ pub use crate::entry::{ENTRY, SPEC};
 pub use crate::error::MoneroError;
 pub use crate::fee::FeeLadder;
 pub use crate::keys::MoneroKeys;
-pub use crate::node::MoneroNode;
+pub use crate::node::{BlockSource, MoneroNode};
 pub use crate::wiring::{build, probe};

@@ -195,6 +195,7 @@ fn confirmations_in(events: Vec<WalletEvent>) -> Vec<u32> {
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxDetected(_)
+            | WalletEvent::TxDropped(_)
             | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => None,
         })
@@ -367,4 +368,60 @@ async fn a_chain_is_loading_before_its_first_pass_finishes() {
     run_pass(&harness, CHAIN).await;
 
     assert!(harness.engine.loading_chains().borrow().contains(&CHAIN));
+}
+
+#[tokio::test]
+async fn bug_a_chain_whose_last_address_was_deleted_waits_out_its_poll_interval() {
+    let harness = harness().await;
+    let (_, address_id) = watching(&harness).await;
+    harness.engine.delete_address(address_id).await.unwrap();
+    harness.builder.state(CHAIN).has_unread_history.store(true, Ordering::SeqCst);
+    run_pass(&harness, CHAIN).await;
+
+    let passes = test_util::sync_passes(&harness.engine, CHAIN);
+    sleep(Duration::from_millis(500)).await;
+    let ran = test_util::sync_passes(&harness.engine, CHAIN) - passes;
+    assert!(ran <= 1, "a chain with nothing to sync must wait, but ran {ran} passes in 500 ms");
+}
+
+#[tokio::test]
+async fn bug_a_chain_still_reading_its_history_is_loading_again_once_the_wallet_reopens() {
+    let harness = harness().await;
+    let (wallet_id, _) = watching(&harness).await;
+    let state = harness.builder.state(CHAIN);
+    state.is_behind.store(true, Ordering::SeqCst);
+    run_pass(&harness, CHAIN).await;
+    let loading = harness.engine.loading_chains();
+    assert!(loading.borrow().contains(&CHAIN), "the pass left history unread");
+
+    harness.engine.lock_wallet().await;
+    state.should_hang_sync.store(true, Ordering::SeqCst);
+    let handed = state.watch_set_count();
+    harness.engine.unlock_wallet(wallet_id, common::secret(common::PASSWORD), None).await.unwrap();
+    state.watch_sets_reach(handed + 1).await;
+    assert!(
+        loading.borrow().contains(&CHAIN),
+        "no pass has read all of the history yet, so the chain must count as loading"
+    );
+}
+
+#[tokio::test]
+async fn bug_progress_left_over_from_a_locked_wallet_hides_no_first_sync_of_the_next_one() {
+    let config = EngineConfig { event_flush: Duration::from_secs(30), ..test_util::config() };
+    let harness = harness_with(config).await;
+    harness.builder.install(&[CHAIN]);
+    harness.seed_wallet("first").await;
+    let partway = ChainSyncProgress::at_tip(CHAIN, TIP, false);
+    test_util::event_sink(&harness.engine).emit(WalletEvent::SyncProgress(partway)).await;
+    harness.engine.lock_wallet().await;
+    test_util::settled(&harness.engine).await;
+
+    harness.builder.state(CHAIN).should_fail_sync.store(true, Ordering::SeqCst);
+    harness.seed_wallet("second").await;
+    harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    run_pass(&harness, CHAIN).await;
+    assert!(
+        harness.engine.loading_chains().borrow().contains(&CHAIN),
+        "the second wallet never finished a pass, so the chain must count as loading"
+    );
 }

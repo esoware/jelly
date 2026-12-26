@@ -2,16 +2,18 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alloy::primitives::{Bytes, U256};
 use async_trait::async_trait;
 use jelly_core::EndpointLabel;
 use jelly_net::{HttpEndpoint, JsonRpcBatch, JsonRpcRequest, NetError, Outcome, Pool};
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::value::{RawValue, to_raw_value};
 
 use crate::error::{self, EvmError};
 use crate::method::Method;
 use crate::params::EvmParams;
+use crate::rpc::{FeeHistory, LogEntry, Receipt};
 
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -19,17 +21,31 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct RpcCall {
     method: Method,
     params: Box<RawValue>,
+    least_height: u64,
+    can_be_unknown: bool,
 }
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
     pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
         let params = to_raw_value(params).expect("every parameter list this crate sends is json");
-        Self { method, params }
+        Self { method, params, least_height: 0, can_be_unknown: false }
     }
 
     pub(crate) fn bare(method: Method) -> Self {
         Self::new(method, &[(); 0])
+    }
+
+    /// A node short of `least` is passed over. Asked first in a batch, this bounds what the calls
+    /// after it can have seen.
+    pub(crate) fn height(least: u64) -> Self {
+        Self { least_height: least, ..Self::bare(Method::BlockNumber) }
+    }
+
+    /// For a contract call that can fail on every node. In a batch, its failure comes back as null.
+    #[must_use]
+    pub(crate) fn or_unknown(self) -> Self {
+        Self { can_be_unknown: true, ..self }
     }
 
     pub const fn method(&self) -> Method {
@@ -39,6 +55,48 @@ impl RpcCall {
     pub fn params(&self) -> &RawValue {
         &self.params
     }
+
+    /// Checked inside the pool, so it moves on from an endpoint whose answer nobody can use.
+    fn accepts(&self, answer: &RawValue) -> bool {
+        fn reads<T: DeserializeOwned>(answer: &RawValue) -> bool {
+            serde_json::from_str::<T>(answer.get()).is_ok()
+        }
+        match self.method {
+            Method::ChainId
+            | Method::GetBalance
+            | Method::GetTransactionCount
+            | Method::EstimateGas => reads::<U256>(answer),
+            Method::BlockNumber => height_of(answer).is_some(),
+            Method::Call => reads::<Bytes>(answer),
+            Method::FeeHistory => reads::<FeeHistory>(answer),
+            Method::GetLogs => reads::<Vec<LogEntry>>(answer),
+            Method::GetTransactionReceipt => reads::<Option<Receipt>>(answer),
+            Method::GetTransactionByHash => reads::<Option<IgnoredAny>>(answer),
+            // The node has the bytes by now, whatever it answers.
+            Method::SendRawTransaction => true,
+        }
+    }
+
+    fn checked(
+        &self,
+        endpoint: &EndpointLabel,
+        answer: Box<RawValue>,
+    ) -> Result<Box<RawValue>, NetError> {
+        if !self.accepts(&answer) {
+            return Err(NetError::protocol(endpoint, "the answer cannot be used"));
+        }
+        let is_behind = self.method == Method::BlockNumber
+            && height_of(&answer).is_some_and(|height| height < self.least_height);
+        if is_behind {
+            let detail = "it has not reached the block this request needs";
+            return Err(NetError::passed_over(endpoint, detail));
+        }
+        Ok(answer)
+    }
+}
+
+fn height_of(answer: &RawValue) -> Option<u64> {
+    serde_json::from_str::<U256>(answer.get()).ok()?.try_into().ok()
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +212,7 @@ impl PooledNode {
             let request = request.clone();
             async move {
                 let result = endpoint.rpc::<Box<RawValue>>(&request, REQUEST_TIMEOUT).await?;
+                let result = call.checked(endpoint.label(), result)?;
                 Ok(Answered::new(endpoint.label().clone(), vec![result]))
             }
         };
@@ -185,13 +244,18 @@ impl EvmNode for PooledNode {
         }
         let batch = JsonRpcBatch::new(&items);
         // A batch never holds a broadcast, so it fails over like an ordinary read.
-        let method = calls[0].method();
+        let is_log_read = calls.iter().any(|call| call.method() == Method::GetLogs);
+        let (method, classify): (Method, fn(&NetError) -> Outcome) = if is_log_read {
+            (Method::GetLogs, error::classify_logs)
+        } else {
+            (calls[0].method(), classify_batch)
+        };
         self.pool
-            .call(method.as_str(), error::classify, move |endpoint: Arc<HttpEndpoint>| {
+            .call(method.as_str(), classify, move |endpoint: Arc<HttpEndpoint>| {
                 let batch = batch.clone();
                 async move {
                     let answers = endpoint.rpc_batch(&batch, REQUEST_TIMEOUT).await?;
-                    let results = answers.into_iter().collect::<Result<_, _>>()?;
+                    let results = results_of(calls, endpoint.label(), answers)?;
                     Ok(Answered::new(endpoint.label().clone(), results))
                 }
             })
@@ -204,13 +268,48 @@ impl EvmNode for PooledNode {
     }
 }
 
+/// A node that ran one contract call can run them all, so a call that failed beside it is at fault.
+fn results_of(
+    calls: &[RpcCall],
+    endpoint: &EndpointLabel,
+    answers: Vec<Result<Box<RawValue>, NetError>>,
+) -> Result<Vec<Box<RawValue>>, NetError> {
+    let answers: Vec<_> = calls
+        .iter()
+        .zip(answers)
+        .map(|(call, answer)| answer.and_then(|answer| call.checked(endpoint, answer)))
+        .collect();
+    let can_run_calls = calls
+        .iter()
+        .zip(&answers)
+        .any(|(call, answer)| call.method() == Method::Call && answer.is_ok());
+    calls
+        .iter()
+        .zip(answers)
+        .map(|(call, answer)| match answer {
+            Err(_) if call.can_be_unknown && can_run_calls => Ok(RawValue::NULL.to_owned()),
+            answer => answer,
+        })
+        .collect()
+}
+
+/// Nodes cap the gas of a call differently, so an aggregate one can't finish another may, and
+/// neither is at fault.
+fn classify_batch(error: &NetError) -> Outcome {
+    if let NetError::Rpc { message, .. } = error
+        && message.to_ascii_lowercase().contains("out of gas")
+    {
+        return Outcome::Skip;
+    }
+    error::classify(error)
+}
+
 fn document(id: u64, call: &RpcCall) -> Result<JsonRpcRequest, EvmError> {
     JsonRpcRequest::new(id, call.method().as_str(), &call.params()).map_err(EvmError::Net)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy::primitives::U256;
     use jelly_core::test_util::endpoint;
 
     use super::*;
@@ -224,6 +323,18 @@ mod tests {
 
         let bare = RpcCall::bare(Method::BlockNumber);
         assert_eq!(bare.params().get(), "[]");
+    }
+
+    #[test]
+    fn a_node_short_of_the_height_asked_for_is_passed_over_and_not_failed() {
+        let call = RpcCall::height(10);
+        let read = |answer: &str| {
+            let answer = RawValue::from_string(answer.to_owned()).expect("valid json");
+            call.checked(&endpoint(), answer)
+        };
+        read(r#""0xa""#).expect("it has just reached the height");
+        assert!(matches!(read(r#""0x9""#), Err(NetError::PassedOver { .. })));
+        assert!(matches!(read("null"), Err(NetError::Protocol { .. })));
     }
 
     fn answered(results: &[&str]) -> Answered {

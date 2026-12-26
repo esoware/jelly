@@ -1,27 +1,24 @@
 use std::collections::HashMap;
-use std::slice::from_ref;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
-    CursorStore as _, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome, WalletEvent,
-    confirmations,
+    CursorStore as _, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome, TxRecord,
+    WalletEvent, confirmations,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, RefusingCursorStore, TxRequestBuilder,
         balances, records,
     },
 };
-use jelly_evm::{Answered, EvmAdapter, EvmConfig, EvmError, EvmNode, EvmParams, Method, RpcCall};
+use jelly_evm::{EvmAdapter, EvmConfig, EvmParams, Method};
 use serde_json::Value;
-use tokio::time::sleep;
 
 use crate::common::{
     Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness, L1_FEE_WEI, OPTIMISM, OWNER, PEER,
-    SECOND, SHEET_ENTRIES, SIGNER, Setup, TIP, TIP_HEX, aggregate, evm_fee, fixture, quantity,
-    receipt, receipt_for, sheet, sheet_index, sheets_on, watched, word,
+    POLYGON, SECOND, SHEET_ENTRIES, SIGNER, Setup, SlowCalls, TIP, TIP_HEX, aggregate, evm_fee,
+    fixture, quantity, receipt, receipt_for, sheet, sheet_index, sheets_on, watched, word,
 };
 
 fn logs(key: &str) -> String {
@@ -287,7 +284,7 @@ async fn a_send_reported_in_an_earlier_pass_does_not_hide_a_later_native_change(
     let harness = Harness::sent().await;
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
-    let inside_the_window = receipt_for(&format!("0x{}", "22".repeat(32)), TIP - 1);
+    let inside_the_window = receipt_for(&harness.stored_txids().await[0], TIP - 1);
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&inside_the_window));
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
     harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(4 * ETH))));
@@ -343,7 +340,7 @@ async fn a_receipt_read_ahead_of_the_balance_is_counted_once_the_balance_shows_t
     harness.sync().await.unwrap();
     harness.drain();
 
-    let inside_the_window = receipt_for(&format!("0x{}", "22".repeat(32)), TIP - 1);
+    let inside_the_window = receipt_for(&harness.stored_txids().await[0], TIP - 1);
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&inside_the_window));
     harness.sync().await.unwrap();
 
@@ -400,11 +397,22 @@ fn own_sheets(signer: u128, peer: u128) -> Answer {
     Answer::ok(&aggregate(&[sheet(signer), sheet(peer)].concat()))
 }
 
+fn heights(harness: &Harness, tip: u64, at_balances: u64) {
+    for height in [tip, at_balances] {
+        harness.node.on(Method::BlockNumber, Answer::ok(&quantity(u128::from(height))));
+    }
+}
+
 async fn paid_to_own_address() -> (Harness, String) {
+    paid_to_own_address_after_balances_at(TIP).await
+}
+
+async fn paid_to_own_address_after_balances_at(height: u64) -> (Harness, String) {
     let harness = Harness::sent().await;
     let txid = harness.stored_txids().await.remove(0);
     let own = [watched(7, ChainId::Ethereum, SIGNER), watched(8, ChainId::Ethereum, PEER)];
     harness.watch(&own).await.expect("the pass succeeds");
+    heights(&harness, TIP, height);
     harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
     harness.node.always(Method::GetLogs, Answer::ok("[]"));
     harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
@@ -756,38 +764,6 @@ async fn a_pass_that_cannot_finish_inside_its_budget_is_reported_rather_than_wai
     assert_eq!(operation, "a sync pass inside its deadline");
 }
 
-#[derive(Debug)]
-struct SlowLogs {
-    inner: Arc<FakeNode>,
-    clock: Arc<FakeClock>,
-}
-
-impl SlowLogs {
-    async fn wait_if_logs(&self, calls: &[RpcCall]) {
-        if calls.iter().any(|call| call.method() == Method::GetLogs) {
-            sleep(Duration::from_secs(1)).await;
-            self.clock.advance(Duration::from_secs(1));
-        }
-    }
-}
-
-#[async_trait]
-impl EvmNode for SlowLogs {
-    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
-        self.wait_if_logs(from_ref(call)).await;
-        self.inner.call(call).await
-    }
-
-    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
-        self.wait_if_logs(calls).await;
-        self.inner.batch(calls).await
-    }
-
-    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
-        self.inner.broadcast(call).await
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_pass_whose_deadline_falls_during_a_log_query_returns_the_walk_it_made() {
     static LONG_HISTORY: EvmParams = EvmParams { backfill_floor: TIP - 1_000_000, ..*ETHEREUM };
@@ -796,7 +772,7 @@ async fn a_pass_whose_deadline_falls_during_a_log_query_returns_the_walk_it_made
     node.quiet(&sheet(ETH));
     let clock = Arc::new(FakeClock::default());
     let cursors = Arc::new(MemoryCursorStore::new());
-    let slow = Arc::new(SlowLogs { inner: node, clock: Arc::clone(&clock) });
+    let slow = SlowCalls::new(node, &clock, Method::GetLogs, Duration::from_secs(1));
     let adapter = EvmAdapter::builder(
         &LONG_HISTORY,
         slow,
@@ -1020,4 +996,245 @@ async fn a_backfill_walks_down_over_successive_passes() {
     assert_eq!(reached, SHORT_HISTORY.backfill_floor, "the walk reached the floor");
     harness.sync().await.unwrap();
     assert_eq!(lowest_from_block(), None, "nothing is left to walk");
+}
+
+#[tokio::test]
+async fn bug_a_pass_far_behind_the_tip_never_asks_for_more_blocks_than_the_network_serves() {
+    let harness = Harness::new(Setup::on(OPTIMISM));
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheets_on(OPTIMISM, 1, 0));
+    harness.sync().await.unwrap();
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 50_000))));
+    harness.sync().await.unwrap();
+
+    for call in harness.node.calls_to(Method::GetLogs) {
+        let params: Value = serde_json::from_str(&call.params).unwrap();
+        let bound = |name: &str| {
+            let text = params[0][name].as_str().expect("a bound").trim_start_matches("0x");
+            u64::from_str_radix(text, 16).expect("a block height")
+        };
+        let (from, to) = (bound("fromBlock"), bound("toBlock"));
+        assert!(
+            to - from < OPTIMISM.log_window_blocks,
+            "blocks {from} to {to} are {} blocks",
+            to - from + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn bug_a_balance_from_a_node_behind_the_last_one_is_no_payment() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.always(Method::GetLogs, Answer::ok("[]"));
+    for (tip, at_balances, native) in [
+        (TIP, TIP, 5 * ETH),
+        (TIP + 10, TIP + 10, 7 * ETH),
+        (TIP + 11, TIP + 4, 5 * ETH),
+        (TIP + 12, TIP + 12, 7 * ETH),
+    ] {
+        heights(&harness, tip, at_balances);
+        harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(native))));
+        harness.sync().await.unwrap();
+    }
+    let records = harness.records();
+    assert_eq!(records.len(), 1, "two coins came in once and none went out: {records:?}");
+}
+
+#[tokio::test]
+async fn bug_two_changes_judged_at_one_height_are_both_recorded() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 1))));
+    for native in [6 * ETH, 8 * ETH] {
+        harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(native))));
+        harness.sync().await.unwrap();
+    }
+    let rows: HashMap<String, u128> = harness
+        .records()
+        .into_iter()
+        .map(|record| (record.txid.value().to_owned(), record.amount.base_units()))
+        .collect();
+    assert_eq!(
+        rows.values().sum::<u128>(),
+        3 * ETH,
+        "the store keeps one row per txid, so the second payment overwrites the first: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_payment_names_its_placeholder_when_the_balance_before_it_came_from_a_lagging_node() {
+    const FEE_WEI: u128 = 21_000 * 20 * GWEI;
+    const MINED_AT: u64 = TIP - 1;
+    let (harness, txid) = paid_to_own_address_after_balances_at(TIP - 3).await;
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 2))));
+    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
+    harness.node.always(Method::Call, own_sheets(4 * ETH - FEE_WEI, 2 * ETH));
+    harness.sync().await.unwrap();
+    let deltas = harness.records();
+    assert_eq!(deltas.len(), 1, "{deltas:?}");
+
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, MINED_AT)));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    let income = records.iter().find(|record| record.address_id == 8).expect("the recipient's row");
+    assert_eq!(
+        income.replaces.as_ref(),
+        Some(&deltas[0].txid),
+        "without it the payment shows twice, once as an unknown one: {income:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_income_mined_while_the_wallet_was_closed_is_not_dated_when_it_opens() {
+    const DAY_SECS: i64 = 86_400;
+    let (harness, txid) = paid_to_own_address().await;
+    let week_ago = TIP - 7 * 7_200;
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, week_ago)));
+    harness.sync().await.unwrap();
+
+    let records = harness.records();
+    let income = records.iter().find(|record| record.address_id == 8).expect("the recipient's row");
+    let now_secs = harness.clock.now_secs().unwrap();
+    assert!(
+        income.timestamp.is_none_or(|mined_at| mined_at < now_secs - DAY_SECS),
+        "the block is a week below the tip, but the payment is dated now: {income:?}"
+    );
+}
+
+/// A window on Polygon is four queries, and over Tor each can take seven seconds.
+#[tokio::test(start_paused = true)]
+async fn bug_a_pass_whose_deadline_falls_in_a_slow_log_window_still_reports_its_balances() {
+    let sheet = sheets_on(POLYGON, 1, ETH);
+    let node = FakeNode::new();
+    node.quiet(&sheet);
+    let clock = Arc::new(FakeClock::default());
+    let slow = SlowCalls::new(node, &clock, Method::GetLogs, Duration::from_secs(7));
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let adapter =
+        EvmAdapter::builder(POLYGON, slow, cursors, Arc::<FakeClock>::clone(&clock)).build();
+    adapter.set_watch_set(&[watched(7, ChainId::Polygon, OWNER)]).await.unwrap();
+    let events = FakeEventSink::new();
+
+    let progress = adapter.sync(clock.deadline_in(Duration::from_secs(120)), &events).await;
+    let reported = balances(&events.drain()).len();
+    assert!(
+        progress.is_ok() && reported == sheet.len(),
+        "log windows stop at the deadline and a pass always reads balances, but {reported} were \
+         reported and the pass answered {progress:?}"
+    );
+}
+
+async fn paid_in_the_newest_block() -> (Harness, TxRecord) {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.expect("the owner is watched");
+    let recorded: Vec<Value> = serde_json::from_str(&logs("result")).expect("recorded logs");
+    let mut incoming = recorded[0].clone();
+    incoming["blockNumber"] = serde_json::json!(format!("{TIP:#x}"));
+    harness.node.on(Method::GetLogs, Answer::ok(&serde_json::json!([incoming]).to_string()));
+    harness.node.quiet(&sheet(0));
+    harness.sync().await.expect("the pass reads the payment");
+    let [paid] = harness.records().try_into().expect("one payment in the newest block");
+    (harness, paid)
+}
+
+#[tokio::test]
+async fn bug_a_token_payment_a_reorg_removed_is_no_longer_reported_as_mined() {
+    let (harness, paid) = paid_in_the_newest_block().await;
+    assert_eq!((paid.direction, paid.height), (TxDirection::Incoming, Some(TIP)));
+
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    for tip in [TIP + 2, TIP + 4] {
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(tip))));
+        harness.sync().await.unwrap();
+    }
+    let events = harness.drain();
+    let is_taken_back = events.iter().any(|event| {
+        matches!(event, WalletEvent::TxDropped(txid) if *txid == paid.txid)
+            || matches!(event, WalletEvent::TxDetected(record)
+                if record.txid == paid.txid
+                    && matches!(record.outcome, TxOutcome::Replaced | TxOutcome::Failed))
+    });
+    assert!(
+        is_taken_back,
+        "two passes read block {TIP} again and the payment is in no block, but its row keeps \
+         that height and gains confirmations: {events:?}"
+    );
+}
+
+/// Nodes at one height can still serve different logs for a while.
+#[tokio::test]
+async fn a_token_payment_a_log_query_leaves_out_keeps_the_block_its_receipt_names() {
+    let (harness, paid) = paid_in_the_newest_block().await;
+
+    harness
+        .node
+        .always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(paid.txid.value(), TIP)));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + 2))));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.node.calls_to(Method::GetTransactionReceipt).len(), 1, "it was looked up");
+    let events = harness.drain();
+    assert!(
+        !events.iter().any(|event| {
+            matches!(event, WalletEvent::TxConfirmed(_) | WalletEvent::TxDropped(_))
+        }),
+        "the payment is still mined: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_balance_height_no_later_read_reaches_is_given_up_after_ten_minutes() {
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::BlockNumber, Answer::ok(&quantity(536_000_000)));
+    harness.sync().await.unwrap();
+    harness.drain();
+
+    harness.node.quiet(&sheet(7 * ETH));
+    harness.sync().await.unwrap();
+    assert!(harness.drain().is_empty(), "the read looks older than the judged balance");
+    harness.clock.advance(Duration::from_secs(600));
+    harness.sync().await.unwrap();
+    harness.sync().await.unwrap();
+    let events = harness.drain();
+    assert!(!balances(&events).is_empty(), "the balance is reported again");
+    let received: Vec<u128> =
+        records(&events).iter().map(|record| record.amount.base_units()).collect();
+    assert_eq!(received, [2 * ETH]);
+}
+
+/// Once a private send fails, Flashbots Protect answers a few nonce reads with this one so that
+/// `MetaMask` drops it.
+#[tokio::test]
+async fn bug_one_wrong_nonce_does_not_hide_every_later_payment() {
+    const WRONG_NONCE: u128 = 1_000_000_001;
+    let harness = Harness::new(Setup::default().one_window());
+    harness.watch_owner().await.unwrap();
+    harness.node.quiet(&sheet(5 * ETH));
+    for nonce in [3, WRONG_NONCE, 3] {
+        harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(nonce)));
+        harness.sync().await.unwrap();
+    }
+    harness.drain();
+
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(7 * ETH))));
+    for pass in 1..=10 {
+        harness.node.always(Method::BlockNumber, Answer::ok(&quantity(u128::from(TIP + pass))));
+        harness.clock.advance(Duration::from_secs(600));
+        harness.sync().await.unwrap();
+    }
+    let received: u128 = harness.records().iter().map(|record| record.amount.base_units()).sum();
+    assert_eq!(
+        received,
+        2 * ETH,
+        "ten passes agree on nonce 3 and two more coins, but the wallet waits for a node that \
+         counts to the wrong one"
+    );
 }

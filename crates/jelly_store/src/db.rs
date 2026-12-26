@@ -15,6 +15,9 @@ use crate::schema;
 
 pub(crate) const DB_FILE: &str = "jelly.sqlite";
 
+const DAMAGED_PREFIX: &str = "jelly.damaged.";
+const DAMAGED_SUFFIX: &str = ".sqlite";
+
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 67_108_864;
 const IDLE_READERS: usize = 2;
@@ -95,17 +98,31 @@ pub(crate) fn open(
     // Read now so a broken clock fails the open, not the first write.
     let now_unix_secs = clock.now_secs()?;
 
-    let (mut writer, recovered) = match open_checked(&path) {
-        Ok(connection) => (connection, Recovered::No),
-        Err(StoreError::Corrupt) => rebuild(&path, now_unix_secs)?,
+    let (mut writer, mut moved_to) = match open_checked(&path) {
+        Ok(connection) => (connection, None),
+        Err(StoreError::Corrupt) => {
+            let moved_to = move_damaged_aside(&path, now_unix_secs)?;
+            tracing::warn!(
+                target: "jelly::store",
+                "the wallet database was unusable and was replaced"
+            );
+            // If a fresh file fails too, the directory is at fault.
+            (open_checked(&path)?, Some(moved_to))
+        }
         Err(other) => return Err(other),
     };
-    // Outside the match, so a failed migration isn't taken for a damaged file.
-    schema::migrate(&mut writer, schema::MIGRATIONS)?;
+    let (version, _) = schema::versions(&writer, schema::MIGRATIONS)?;
+    if version == 0 && moved_to.is_none() {
+        moved_to = last_damaged(directory)?;
+    }
     let mut idle = Vec::with_capacity(IDLE_READERS);
     for _ in 0..IDLE_READERS {
         idle.push(open_reader(&path)?);
     }
+    // Outside the match, so a failed migration isn't taken for a damaged file. Last, because it
+    // stamps the file, and a failure past the stamp would leave a rebuild unreported.
+    schema::migrate(&mut writer, schema::MIGRATIONS)?;
+    let recovered = moved_to.map_or(Recovered::No, |moved_to| Recovered::Rebuilt { moved_to });
     Ok((writer, ReadPool { idle: Mutex::new(idle), path }, recovered))
 }
 
@@ -119,16 +136,32 @@ fn open_checked(path: &Path) -> Result<Connection, StoreError> {
     Ok(connection)
 }
 
-fn rebuild(path: &Path, now_unix_secs: i64) -> Result<(Connection, Recovered), StoreError> {
-    let moved_to = path.with_file_name(format!("jelly.damaged.{now_unix_secs}.sqlite"));
+fn move_damaged_aside(path: &Path, now_unix_secs: i64) -> Result<PathBuf, StoreError> {
+    let moved_to = path.with_file_name(format!("{DAMAGED_PREFIX}{now_unix_secs}{DAMAGED_SUFFIX}"));
     move_aside(path, &moved_to)?;
     for suffix in ["-wal", "-shm"] {
         move_aside(&sidecar(path, suffix), &sidecar(&moved_to, suffix))?;
     }
-    tracing::warn!(target: "jelly::store", "the wallet database was unusable and was replaced");
-    // If a fresh file fails too, the directory is at fault and another rebuild won't help.
-    let connection = open_checked(path)?;
-    Ok((connection, Recovered::Rebuilt { moved_to }))
+    Ok(moved_to)
+}
+
+/// The file moved aside by a rebuild that didn't finish.
+fn last_damaged(directory: &Path) -> Result<Option<PathBuf>, StoreError> {
+    let unreadable =
+        |source| StoreError::Io { context: "looking for a database moved aside", source };
+    let mut last = None;
+    for entry in fs::read_dir(directory).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let moved_at_unix_secs = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(DAMAGED_PREFIX)?.strip_suffix(DAMAGED_SUFFIX))
+            .and_then(|unix_secs| unix_secs.parse::<i64>().ok());
+        if let Some(moved_at_unix_secs) = moved_at_unix_secs {
+            last = last.max(Some((moved_at_unix_secs, entry.path())));
+        }
+    }
+    Ok(last.map(|(_, path)| path))
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -146,7 +179,8 @@ fn move_aside(from: &Path, to: &Path) -> Result<(), StoreError> {
 }
 
 /// `synchronous = FULL` instead of WAL's usual NORMAL, because a lost commit can forget a
-/// broadcast or rewind a cursor.
+/// broadcast or rewind a cursor. `fullfsync` gets it past the drive's cache on macOS, where a
+/// plain fsync stops.
 fn open_writer(path: &Path) -> Result<Connection, StoreError> {
     let connection = Connection::open(path)
         .map_err(|error| StoreError::sqlite("opening the database", error))?;
@@ -157,6 +191,7 @@ fn open_writer(path: &Path) -> Result<Connection, StoreError> {
     schema::versions(&connection, schema::MIGRATIONS)?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "FULL")?;
+    connection.pragma_update(None, "fullfsync", true)?;
     connection.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
     Ok(connection)
 }
@@ -174,7 +209,7 @@ fn open_reader(path: &Path) -> Result<Connection, StoreError> {
 
 #[cfg(test)]
 mod tests {
-    use super::STATEMENT_CACHE_CAPACITY;
+    use super::{DB_FILE, STATEMENT_CACHE_CAPACITY, open_writer};
     use crate::sql::shipped_statements;
 
     #[test]
@@ -183,6 +218,18 @@ mod tests {
         assert!(
             shipped <= STATEMENT_CACHE_CAPACITY,
             "{shipped} statements ship, the cache holds {STATEMENT_CACHE_CAPACITY}"
+        );
+    }
+
+    #[test]
+    fn bug_a_commit_is_flushed_past_the_drive_cache_on_macos() {
+        let scratch = tempfile::tempdir().unwrap();
+        let writer = open_writer(&scratch.path().join(DB_FILE)).unwrap();
+        let is_full_fsync: bool =
+            writer.query_row("PRAGMA fullfsync", [], |row| row.get(0)).unwrap();
+        assert!(
+            is_full_fsync,
+            "a commit has to survive a power loss, so SQLite must use F_FULLFSYNC where it can"
         );
     }
 }

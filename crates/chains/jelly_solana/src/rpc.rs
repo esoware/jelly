@@ -90,10 +90,16 @@ pub(crate) struct SendQuery {
     pub(crate) preflight_commitment: Commitment,
 }
 
-/// `context.slot` goes unread, since the requested commitment decides a value's age.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Contextual<T> {
+    #[serde(default)]
+    pub(crate) context: ReadContext,
     pub(crate) value: T,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub(crate) struct ReadContext {
+    pub(crate) slot: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -132,6 +138,14 @@ pub(crate) struct PrioritizationFee {
 pub(crate) struct SignatureRow {
     pub(crate) signature: String,
     pub(crate) slot: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ListedSend {
+    pub(crate) signature: String,
+    pub(crate) slot: u64,
+    #[serde(default)]
+    pub(crate) err: Option<TransactionFailure>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -253,6 +267,20 @@ pub(crate) struct ParsedInfo {
     pub(crate) lamports: Option<u64>,
     #[serde(default)]
     pub(crate) new_account: Option<String>,
+    /// Base units, from a token `transfer`. The checked transfers carry `tokenAmount` instead.
+    #[serde(default, deserialize_with = "readable_or_absent")]
+    pub(crate) amount: Option<String>,
+    #[serde(default, deserialize_with = "readable_or_absent")]
+    pub(crate) token_amount: Option<UiTokenAmount>,
+}
+
+impl ParsedInfo {
+    pub(crate) fn token_units(&self) -> Option<u64> {
+        match self.token_amount {
+            Some(checked) => Some(checked.amount),
+            None => self.amount.as_deref()?.parse().ok(),
+        }
+    }
 }
 
 /// Older transactions arrive with `null` lists.

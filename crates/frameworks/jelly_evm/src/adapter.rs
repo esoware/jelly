@@ -23,7 +23,7 @@ use crate::client::EvmClient;
 use crate::config::EvmConfig;
 use crate::error::EvmError;
 use crate::history::HistoryApi;
-use crate::ledger::{Ledger, Tracked};
+use crate::ledger::{Ledger, Restored, Tracked};
 use crate::node::EvmNode;
 use crate::params::EvmParams;
 use crate::sync::{self, Carried, PassInputs};
@@ -128,6 +128,12 @@ impl EvmAdapter {
             .inspect_err(|error| self.block_if_unreadable(error))?;
         self.ledger.lock().restore(restored);
         Ok(())
+    }
+
+    async fn reserve(&self, txid: B256) -> Result<(), EvmError> {
+        self.ensure_readable()?;
+        let watched = self.watch_set();
+        sent_set::reserve(self.cursors.as_ref(), &self.ledger, &self.writing, &watched, txid).await
     }
 
     async fn store_sent_set(&self, owner: Address) -> Result<(), EvmError> {
@@ -287,53 +293,53 @@ impl ChainAdapter for EvmAdapter {
             raw: RawTx::from_bytes(envelope.raw.to_vec()),
             txid: TxId::new(self.params.chain, envelope.txid.to_string()),
         };
-        let tracked = Tracked::signed(
-            payload.intent(),
+        let (intent, fee, calldata) = (payload.intent(), payload.fee()?, payload.calldata());
+        let signed_unix_secs = self.clock.now_secs().ok();
+        self.ledger.lock().record_signed(Tracked::signed(
+            intent,
             payload.nonce(),
-            payload.fee()?,
-            payload.calldata(),
+            fee,
+            calldata,
+            signed_unix_secs,
             envelope,
-        );
-        self.ledger.lock().record_signed(tracked);
+        ));
         Ok(signed)
     }
 
     /// One attempt against one endpoint. It saves the sent set before the bytes go out,
     /// so after a crash a pass can still ask about the transaction and resend it.
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
-        self.ensure_readable()?;
         if tx.chain() != self.params.chain {
             return Err(EvmError::ForeignChain { chain: tx.chain() }.into());
         }
         let txid = txid_of(&tx.txid)?;
-        let not_ours = || EvmError::NotOurs { txid: tx.txid.value().to_owned() };
-        let (sender, was_sent) = {
-            let mut ledger = self.ledger.lock();
-            let entry = ledger.entry(txid).ok_or_else(not_ours)?;
-            let (sender, was_sent) = (entry.from, entry.is_sent());
-            ledger.mark_sent(txid);
-            (sender, was_sent)
-        };
-        if let Err(error) = self.store_sent_set(sender).await {
-            // An earlier attempt may already be in a mempool.
-            if !was_sent {
-                self.ledger.lock().release(txid);
-            }
-            return Err(error.into());
+        if let Err(stopped) = self.reserve(txid).await {
+            // An earlier attempt may have reached a node.
+            return Err(if self.ledger.lock().was_sent(txid) {
+                ChainError::unresolved(stopped)
+            } else {
+                stopped.into()
+            });
         }
 
         match send::deliver(&self.client, tx).await {
             Ok(id) => Ok(id),
-            // Geth refuses a resend of a mined transaction as "nonce too low", so
-            // refusing a resend proves nothing about the first attempt.
             Err(EvmError::Rejected(rejection)) => {
-                let released =
-                    !was_sent && self.ledger.lock().release_refused(txid, rejection.retry);
+                let released = {
+                    let mut ledger = self.ledger.lock();
+                    let entry = ledger.entry(txid).cloned();
+                    entry.filter(|_| ledger.release_refused(txid, rejection.retry))
+                };
                 let refused = EvmError::Rejected(rejection);
-                if !released {
+                let Some(released) = released else {
                     return Err(ChainError::unresolved(refused));
+                };
+                if let Err(error) = self.store_sent_set(released.from).await {
+                    // The stored set still holds it, so a pass after a restart would send it.
+                    let entries = vec![released];
+                    self.ledger.lock().restore(Restored { entries, ..Restored::default() });
+                    return Err(ChainError::unresolved(error));
                 }
-                self.store_sent_set(sender).await?;
                 Err(refused.into())
             }
             Err(other) => Err(ChainError::unresolved(other)),

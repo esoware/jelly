@@ -5,32 +5,46 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CoreError, CursorBytes, CursorScope,
-    CursorStore, FeeSelection, HeldReservation, ReservationSlot, ScanAdvance, ScanStream, SignedTx,
-    TxDirection, TxOutcome, TxRecord, WalletEvent,
+    CursorStore, Deadline, FailureKind, FeeSelection, HeldReservation, ReservationSlot,
+    ScanAdvance, ScanStream, SignedTx, TxDirection, TxOutcome, TxRecord, WalletEvent,
     test_util::{
         ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder,
         records,
     },
 };
 use jelly_monero::{
-    MoneroAdapter, MoneroConfig,
-    test_util::{account_balance, in_flight, key_images},
+    MoneroAdapter, MoneroConfig, MoneroKeys,
+    test_util::{account_balance, in_flight, key_images, refusal},
 };
 use monero_address::SubaddressIndex;
 use tokio::sync::Notify;
+use tokio::time::timeout;
 
 use crate::common::{
     ENDPOINT, FakeNode, Harness, PRIMARY_ID, base_chain, bytes32, config, fixture_adapter,
-    owned_in, payment, reopen, replace_scan, replace_sends, stored_scan, stored_sends, stranger,
-    watched,
+    owned_in, payment, reopen, replace_scan, replace_sends, row, stored_scan, stored_sends,
+    stranger, watched,
 };
 
 #[derive(Debug)]
 struct PausedScans {
     inner: Arc<MemoryCursorStore>,
     is_paused: AtomicBool,
+    is_reserve_paused: AtomicBool,
     entered: Notify,
     resume: Notify,
+}
+
+impl PausedScans {
+    fn over(inner: &Arc<MemoryCursorStore>) -> Self {
+        Self {
+            inner: Arc::clone(inner),
+            is_paused: AtomicBool::new(false),
+            is_reserve_paused: AtomicBool::new(false),
+            entered: Notify::new(),
+            resume: Notify::new(),
+        }
+    }
 }
 
 #[async_trait]
@@ -71,6 +85,10 @@ impl CursorStore for PausedScans {
         slot: ReservationSlot,
         payload: CursorBytes,
     ) -> Result<(), CoreError> {
+        if self.is_reserve_paused.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
         self.inner.reserve(scope, slot, payload).await
     }
 
@@ -82,12 +100,7 @@ impl CursorStore for PausedScans {
 #[tokio::test]
 async fn a_pass_reloading_the_committed_scan_keeps_a_reservation_broadcast_meanwhile() {
     let mut harness = Harness::new().await;
-    let cursors = Arc::new(PausedScans {
-        inner: Arc::clone(&harness.cursors),
-        is_paused: AtomicBool::new(false),
-        entered: Notify::new(),
-        resume: Notify::new(),
-    });
+    let cursors = Arc::new(PausedScans::over(&harness.cursors));
     harness.adapter = fixture_adapter(
         Arc::<FakeNode>::clone(&harness.node),
         Arc::<PausedScans>::clone(&cursors),
@@ -112,6 +125,36 @@ async fn a_pass_reloading_the_committed_scan_keeps_a_reservation_broadcast_meanw
     assert_eq!(in_flight(&harness.adapter), 1);
     assert!(!account_balance(&harness.adapter, 0).reserved().is_zero());
     assert_eq!(stored_sends(cursors.as_ref()).await.unwrap(), Some(durable));
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_pass_does_not_send_a_transaction_whose_reservation_is_not_stored_yet() {
+    let mut harness = Harness::new().await;
+    let cursors = Arc::new(PausedScans::over(&harness.cursors));
+    harness.adapter = fixture_adapter(
+        Arc::<FakeNode>::clone(&harness.node),
+        Arc::<PausedScans>::clone(&cursors),
+        Arc::<FakeClock>::clone(&harness.clock),
+        config(),
+    )
+    .await;
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    cursors.is_reserve_paused.store(true, Ordering::SeqCst);
+    let pass = async {
+        cursors.entered.notified().await;
+        let _ = timeout(Duration::from_secs(1), harness.sync()).await;
+        let sent = harness.node.published().len();
+        cursors.resume.notify_one();
+        sent
+    };
+    let (broadcast, sent) = tokio::join!(harness.adapter.broadcast(&signed), pass);
+    broadcast.unwrap();
+    assert_eq!(
+        sent, 0,
+        "expected nothing to leave before the reservation is durable, since a crash here frees \
+         the inputs for a second send, but the pass sent the transaction"
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -428,6 +471,19 @@ async fn a_send_no_node_holds_is_resent_until_its_budget_runs_out() {
 }
 
 #[tokio::test]
+async fn a_send_no_node_admits_to_holding_is_resent_once_a_block() {
+    let harness = Harness::new().await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    for (tip, expected) in [(harness.tip, 2), (harness.tip, 2), (harness.tip + 1, 3)] {
+        harness.node.serve(base_chain(harness.height).run(harness.tip + 1, 1, 1).finish());
+        harness.node.set_tip(tip);
+        harness.node.forget(&bytes32(signed.txid.value()));
+        harness.sync().await;
+        assert_eq!(harness.node.published().len(), expected, "at block {tip}");
+    }
+}
+
+#[tokio::test]
 async fn a_send_its_ring_node_still_holds_is_never_resent() {
     let harness = Harness::with(MoneroConfig { abandon_after_blocks: 5, ..config() }).await;
     harness.send(Some(1_000)).await;
@@ -509,15 +565,14 @@ async fn a_payment_to_another_of_its_own_accounts_leaves_the_account_it_spent_fr
     );
 }
 
-#[tokio::test]
-async fn a_landed_send_is_filed_under_the_address_it_was_sent_from_not_the_one_that_funded_it() {
+async fn landed_cross_funded_payment() -> (Harness, SignedTx) {
     let (harness, swept) = cross_funded().await;
     let moved = harness.tip + 1;
     let unlocked = moved + 10;
     let request = payment(&stranger().address(0, 0), 1_000);
-    let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-    let paid = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-    harness.adapter.broadcast(&paid).await.unwrap();
+    let unsigned = harness.adapter.build_tx(&request).await.expect("it builds");
+    let paid = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).expect("it signs");
+    harness.adapter.broadcast(&paid).await.expect("it broadcasts");
     let landed = unlocked + 1;
     harness.node.serve(
         base_chain(harness.height)
@@ -527,13 +582,23 @@ async fn a_landed_send_is_filed_under_the_address_it_was_sent_from_not_the_one_t
             .finish(),
     );
     harness.node.set_tip(landed);
+    (harness, paid)
+}
+
+fn filed_under(events: &[WalletEvent], signed: &SignedTx) -> Vec<i64> {
+    records(events)
+        .into_iter()
+        .filter(|record| record.txid == signed.txid)
+        .map(|record| record.address_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_landed_send_is_filed_under_the_address_it_was_sent_from_not_the_one_that_funded_it() {
+    let (harness, paid) = landed_cross_funded_payment().await;
     let (_, events) = harness.sync().await;
 
-    let filed: Vec<i64> = records(&events)
-        .into_iter()
-        .filter(|record| record.txid == paid.txid)
-        .map(|record| record.address_id)
-        .collect();
+    let filed = filed_under(&events, &paid);
     assert_eq!(
         filed,
         vec![PRIMARY_ID],
@@ -621,4 +686,154 @@ async fn an_unreadable_scan_blob_is_rescanned_with_every_send_in_flight_still_re
         .unwrap();
     assert_eq!(account_balance(&reopened, 0).reserved(), reserved);
     assert_eq!(stored_sends(&*harness.cursors).await.unwrap(), Some(saved));
+}
+
+#[tokio::test]
+async fn bug_a_rescan_keeps_a_settled_send_under_the_address_it_was_sent_from() {
+    let (harness, paid) = landed_cross_funded_payment().await;
+    harness.sync().await;
+    harness.sync().await;
+
+    let subaddresses = harness.adapter.subaddresses().expect("monero mints subaddresses");
+    subaddresses.register_window(9, 9).await.unwrap();
+    let (_, rescanned) = harness.sync().await;
+    let filed = filed_under(&rescanned, &paid);
+    assert!(
+        filed.iter().all(|address_id| *address_id == PRIMARY_ID),
+        "expected a rescan to file the send only under address {PRIMARY_ID}, which it was sent \
+         from, not under the subaddress that funded it, but it was filed under {filed:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_ring_node_that_answers_only_with_errors_hands_the_follow_up_to_another_node() {
+    let harness = Harness::with(MoneroConfig { abandon_after_blocks: 5, ..config() }).await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    harness.node.forget(&bytes32(signed.txid.value()));
+    harness.node.fail_named_with(FailureKind::Server);
+
+    harness.node.serve(base_chain(harness.height).run(harness.tip + 1, 30, 1).finish());
+    harness.node.set_tip(harness.tip + 30);
+    for _ in 0..3 {
+        harness.sync().await;
+    }
+    let asked = harness.node.known_endpoints();
+    assert!(
+        asked.contains(&None),
+        "expected another node to be asked about a send whose ring node only fails, long past \
+         its budget, but its inputs stay reserved while the wallet asks only {asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_sweep_does_not_pay_to_spend_the_empty_change_of_the_last_one() {
+    let (harness, _) = cross_funded().await;
+    let unsigned = harness.adapter.build_tx(&harness.request(None)).await.unwrap();
+    // wallet2's `create_transactions_all` skips an output worth less than its input costs.
+    assert_eq!(
+        row(&unsigned.preview.details, "Inputs"),
+        Some("1"),
+        "expected a sweep to spend only the coin that holds the balance, but a second input \
+         worth nothing raised its fee to {:?}",
+        unsigned.preview.fee
+    );
+}
+
+#[tokio::test]
+async fn bug_a_transfer_from_a_subaddress_to_itself_is_not_reported_as_a_payment_in() {
+    const SUBADDRESS_ID: i64 = 8;
+    let harness = Harness::new().await;
+    let subaddress = harness.account.address(0, 1);
+    harness
+        .adapter
+        .set_watch_set(&[
+            watched(PRIMARY_ID, 0, 0, &harness.primary),
+            watched(SUBADDRESS_ID, 0, 1, &subaddress),
+        ])
+        .await
+        .unwrap();
+    let mut request = payment(&subaddress, 1_000);
+    request.from_address_ids = vec![SUBADDRESS_ID];
+    let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+    let keys = MoneroKeys::from_spend_bytes(&bytes32(&harness.recorded.spend_key));
+    let signed = harness.adapter.sign_tx(&unsigned, &[keys.key_material_at(0, 1)]).unwrap();
+    harness.adapter.broadcast(&signed).await.unwrap();
+
+    let landed = harness.tip + 1;
+    harness.node.serve(base_chain(harness.height).landed(landed, 1, &signed).finish());
+    harness.node.set_tip(landed);
+    let (_, events) = harness.sync().await;
+    let reported: Vec<TxDirection> = records(&events)
+        .into_iter()
+        .filter(|record| record.txid == signed.txid && record.address_id == SUBADDRESS_ID)
+        .map(|record| record.direction)
+        .collect();
+    // The last record sets the direction of the store's one row per address and transaction.
+    assert_eq!(
+        reported.last(),
+        Some(&TxDirection::SelfTransfer),
+        "expected coins sent from a subaddress to itself to read as a self transfer, but the \
+         wallet reported {reported:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_refused_resend_keeps_the_inputs_of_a_send_a_node_already_accepted() {
+    let harness = Harness::new().await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    harness.node.forget(&bytes32(signed.txid.value()));
+    harness.node.refuse_with(Some(refusal("double spend")));
+
+    let (_, events) = harness.sync().await;
+    assert_eq!(
+        (in_flight(&harness.adapter), failed(&records(&events))),
+        (1, None),
+        "expected the accepted send to hold its inputs until one of its key images lands on \
+         chain, but one node's word released them and reported the payment failed"
+    );
+}
+
+#[tokio::test]
+async fn bug_coins_an_address_sends_itself_keep_an_amount_in_history() {
+    let harness = Harness::new().await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    let landed = harness.tip + 1;
+    harness.node.serve(base_chain(harness.height).landed(landed, 1, &signed).finish());
+    harness.node.set_tip(landed);
+    let (_, events) = harness.sync().await;
+
+    let record = terminal_record(&events, &signed);
+    assert_eq!(record.direction, TxDirection::SelfTransfer);
+    assert!(
+        record.amount >= Amount::from_base_units(1_000),
+        "expected the 1000 piconero the address sent itself to stay in its history, but once the \
+         send landed its amount became {:?}",
+        record.amount
+    );
+}
+
+#[tokio::test]
+async fn bug_a_send_is_not_given_up_before_the_blocks_it_could_be_in_are_scanned() {
+    let harness = Harness::with(MoneroConfig { abandon_after_blocks: 5, ..config() }).await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    let landed = harness.tip + 1;
+    harness.node.serve(
+        base_chain(harness.height).landed(landed, 1, &signed).run(landed + 1, 10, 1).finish(),
+    );
+    harness.node.set_tip(landed + 10);
+    // A ring node that is catching up does not know a transaction mined past its own last block.
+    harness.node.forget(&bytes32(signed.txid.value()));
+
+    let events = FakeEventSink::new();
+    let progress = harness.adapter.sync(Deadline::EXPIRED, &events).await.unwrap();
+    assert!(progress.synced_height < Some(landed), "the pass ran out of time below the send");
+    let reported = records(&events.drain());
+    assert!(
+        failed(&reported).is_none() && in_flight(&harness.adapter) == 1,
+        "expected a send mined in block {landed} to stay in flight until the scan gets there, but \
+         a pass that read only to {:?} reported {:?} and left {} sends in flight",
+        progress.synced_height,
+        failed(&reported).map(|record| record.outcome),
+        in_flight(&harness.adapter)
+    );
 }

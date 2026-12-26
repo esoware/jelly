@@ -46,13 +46,19 @@ pub(crate) struct TokenHolding {
 pub(crate) struct TokenTable {
     chain: ChainId,
     tokens: Vec<TokenMeta>,
+    weth9: Option<Address>,
 }
 
 impl TokenTable {
     pub(crate) fn new(params: &EvmParams, custom: &[CustomToken]) -> Self {
         let listed = params.tokens.iter().copied().map(TokenMeta::listed);
         let custom = custom.iter().copied().filter_map(TokenMeta::custom);
-        Self { chain: params.chain, tokens: listed.chain(custom).collect() }
+        let tokens: Vec<TokenMeta> = listed.chain(custom).collect();
+        let weth9 = params
+            .weth9
+            .map(|contract| contract.parse().expect("a unit test pins every WETH9 address"))
+            .filter(|contract| tokens.iter().any(|token| token.address == *contract));
+        Self { chain: params.chain, tokens, weth9 }
     }
 
     pub(crate) fn all(&self) -> &[TokenMeta] {
@@ -61,6 +67,10 @@ impl TokenTable {
 
     pub(crate) fn contracts(&self) -> Vec<Address> {
         self.tokens.iter().map(|token| token.address).collect()
+    }
+
+    pub(crate) const fn weth9(&self) -> Option<Address> {
+        self.weth9
     }
 
     pub(crate) fn custom_keys(&self) -> Vec<String> {

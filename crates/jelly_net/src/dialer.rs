@@ -68,16 +68,21 @@ impl Dialer {
         if endpoint.is_plaintext() {
             return Ok(tunnel);
         }
-        let connector = match &self.trust {
-            Trust::CaValidated(connector) => connector.clone(),
-            Trust::Pinned(pinned) => TlsConnector::from(pinned.client_config(port)),
-        };
-        Ok(Box::new(tls::handshake(&connector, label, host, tunnel).await?))
+        Ok(Box::new(match &self.trust {
+            Trust::CaValidated(connector) => tls::handshake(connector, label, host, tunnel).await?,
+            Trust::Pinned(pinned) => pinned.handshake(label, host, port, tunnel).await?,
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use jelly_core::Transport;
+    use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
+    use tokio::time::timeout;
+
     use super::*;
 
     #[test]
@@ -97,5 +102,51 @@ mod tests {
             assert!(!rendered.contains("private-password"), "{rendered}");
             assert!(!rendered.contains("proxy.example"), "{rendered}");
         }
+    }
+
+    #[tokio::test]
+    async fn bug_an_address_that_never_answers_leaves_time_for_the_hosts_next_one() {
+        let resolved: Vec<SocketAddr> =
+            lookup_host(("localhost", 0)).await.expect("localhost resolves").collect();
+        // Needs a second address of `localhost`, the only host a test reaches offline.
+        let [first, next, others @ ..] = &resolved[..] else { return };
+        let Ok(listener) = TcpListener::bind(next).await else { return };
+        let port = listener.local_addr().expect("an address").port();
+        let mut answering = vec![listener];
+        for other in others {
+            let mut address = *other;
+            address.set_port(port);
+            let Ok(listener) = TcpListener::bind(address).await else { return };
+            answering.push(listener);
+        }
+        let mut silent = *first;
+        silent.set_port(port);
+        let socket = if silent.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() };
+        let Ok(socket) = socket else { return };
+        if socket.bind(silent).is_err() {
+            return;
+        }
+        let Ok(_full) = socket.listen(1) else { return };
+        let mut waiting = Vec::new();
+        while let Ok(Ok(stream)) =
+            timeout(Duration::from_millis(100), TcpStream::connect(silent)).await
+        {
+            waiting.push(stream);
+        }
+
+        let dialer = Dialer::ca_validated(None, Duration::from_secs(1)).expect("a dialer");
+        let url = format!("ws://localhost:{port}");
+        let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, &url)
+            .expect("a loopback websocket endpoint");
+        let connected = dialer.connect(&endpoint).await.map(drop);
+        drop(waiting);
+        drop(answering);
+
+        assert!(
+            connected.is_ok(),
+            "{} never answers, so {} should be tried in time: {connected:?}",
+            silent.ip(),
+            next.ip()
+        );
     }
 }

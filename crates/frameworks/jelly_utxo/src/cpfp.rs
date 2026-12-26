@@ -1,6 +1,7 @@
 //! The child fee follows Electrum's `get_child_fee_from_total_feerate`, except that the
-//! package includes every unconfirmed ancestor, since a miner scores the child with all
-//! of them.
+//! package includes every unconfirmed ancestor that pays less than the rate asked for.
+//!
+//! A miner takes the others without the child.
 
 use std::iter::once;
 
@@ -21,6 +22,12 @@ pub(crate) struct Unconfirmed {
     pub(crate) txid: Txid,
     pub(crate) fee: Amount,
     pub(crate) weight: Weight,
+}
+
+impl Unconfirmed {
+    fn rate(&self) -> FeeRate {
+        fee::rate_for(self.fee, self.weight)
+    }
 }
 
 impl From<&Original> for Unconfirmed {
@@ -44,21 +51,47 @@ impl Package {
         self.parent.txid
     }
 
-    fn members(&self) -> impl Iterator<Item = &Unconfirmed> {
-        once(&self.parent).chain(&self.ancestors)
+    fn lifted(&self, rate: FeeRate) -> Lifted {
+        let ancestors = self.ancestors.iter().filter(|ancestor| ancestor.rate() < rate);
+        Lifted::of(once(&self.parent).chain(ancestors))
     }
 
-    fn fee(&self) -> Amount {
-        sum(self.members().map(|member| member.fee))
-    }
-
-    /// Sums per-transaction vsizes, as a node counts an ancestor package.
-    fn vsize(&self) -> u64 {
-        self.members().map(|member| weight::vsize(member.weight)).sum()
-    }
-
+    /// What the parent gets mined at without a child.
     pub(crate) fn rate(&self) -> FeeRate {
-        fee::rate_for(self.fee(), Weight::from_vb_unwrap(self.vsize()))
+        let mut slowest_first = self.ancestors.clone();
+        slowest_first.sort_by_key(Unconfirmed::rate);
+        let mut members = vec![self.parent];
+        let mut rate = Lifted::of(&members).rate();
+        for ancestor in slowest_first {
+            if ancestor.rate() >= rate {
+                break;
+            }
+            members.push(ancestor);
+            rate = Lifted::of(&members).rate();
+        }
+        rate
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Lifted {
+    fee: Amount,
+    /// Sums per-transaction vsizes, as a node counts an ancestor package.
+    vsize: u64,
+}
+
+impl Lifted {
+    fn of<'a>(members: impl IntoIterator<Item = &'a Unconfirmed>) -> Self {
+        let mut lifted = Self { fee: Amount::ZERO, vsize: 0 };
+        for member in members {
+            lifted.fee = sum([lifted.fee, member.fee]);
+            lifted.vsize += weight::vsize(member.weight);
+        }
+        lifted
+    }
+
+    fn rate(self) -> FeeRate {
+        fee::rate_for(self.fee, Weight::from_vb_unwrap(self.vsize))
     }
 }
 
@@ -68,9 +101,10 @@ fn child_fee(
     relay_floor: FeeRate,
     child_weight: Weight,
 ) -> Amount {
-    let total_vsize = package.vsize() + weight::vsize(child_weight);
+    let lifted = package.lifted(rate);
+    let total_vsize = lifted.vsize + weight::vsize(child_weight);
     let total = fee::fee_for(rate, Weight::from_vb_unwrap(total_vsize));
-    let lift = total.saturating_sub(package.fee());
+    let lift = total.saturating_sub(lifted.fee);
     lift.max(fee::fee_for(relay_floor, child_weight))
 }
 
@@ -359,6 +393,22 @@ mod tests {
         assert!(
             matches!(error, UtxoError::RateNotIncreased { txid, .. } if txid == parent.tx.compute_txid()),
             "{error:?}"
+        );
+    }
+
+    /// Bitcoin Core's `MiniMiner` mines an ancestor that already pays the rate on its own.
+    #[test]
+    fn bug_a_parent_stuck_behind_an_ancestor_that_pays_well_can_still_be_sped_up() {
+        let parent = parent(500_000, 100_000);
+        let stuck = parent.package.parent;
+        let package = Package::new(stuck, vec![pending(9, 20_000, 200)]);
+        let built = build_child(&parent.scene.params, &package, &parent.request(TEN_PER_VB, &[]))
+            .expect("the parent pays one per virtual byte, so ten is an increase");
+        let vsize = weight::vsize(stuck.weight) + weight::vsize(built.selection.weight);
+        let paid = sum([stuck.fee, built.selection.fee]);
+        assert!(
+            paid >= units(vsize * 10),
+            "the parent and the child should pay ten per virtual byte, but pay {paid} over {vsize}"
         );
     }
 }

@@ -13,8 +13,8 @@ use crate::{event, log, surface, window};
 
 const TARGET: &str = "jelly::app";
 
-/// Bounds concurrent password derivations, each of which can allocate 256 MiB.
-const BLOCKING_THREADS: usize = 16;
+/// Host lookups hold dozens of these while DNS is down, and every database read needs one.
+const BLOCKING_THREADS: usize = 512;
 
 /// Under the local, non-roaming app data directory, since the database and its WAL must
 /// stay off a roaming profile.
@@ -100,7 +100,7 @@ fn start_services(app: &App) -> Result<(), AppError> {
     let handle = app.handle().clone();
     let pump = event::startup_pump(handle.clone(), state.phases());
 
-    // The pump ends at the phase `finish` publishes, so joining the two ends the task.
+    // The pump ends once `finish` publishes a success. After a failure `stop_startup` cancels it.
     state.spawn_startup(async move {
         let start = async {
             let outcome = Services::start(ShellConfig::default(), deps).await;
@@ -131,4 +131,48 @@ fn shutdown(handle: &AppHandle) {
         }
     });
     tracing::info!(target: TARGET, "jelly stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::iter;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use jelly_core::ChainId;
+    use tokio::task::spawn_blocking;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::fixtures::started;
+
+    #[test]
+    fn bug_the_wallets_are_listed_while_every_chain_waits_on_a_host_lookup() {
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .enable_all()
+            .max_blocking_threads(BLOCKING_THREADS)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let services = started(directory.path()).await;
+            let engine = services.engine().unwrap();
+
+            let (answers, lookups): (Vec<_>, Vec<_>) =
+                iter::repeat_with(mpsc::channel::<()>).take(ChainId::COUNT).unzip();
+            for lookup in lookups {
+                spawn_blocking(move || lookup.recv());
+            }
+            let listed = timeout(Duration::from_secs(5), engine.list_wallets()).await;
+            drop(answers);
+            drop(engine);
+            services.shutdown().await;
+
+            assert!(
+                listed.is_ok(),
+                "one unanswered host lookup per chain holds all {BLOCKING_THREADS} blocking \
+                 threads, so no command can read the wallet database"
+            );
+        });
+    }
 }

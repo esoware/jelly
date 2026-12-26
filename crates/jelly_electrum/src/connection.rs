@@ -1,6 +1,7 @@
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::{BlockHash, ScriptBuf, Transaction, Txid, block};
 use jelly_core::{EndpointLabel, FeeRate};
+use jelly_net::NetError;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::Mutex as AsyncMutex;
@@ -102,12 +103,13 @@ impl Connection {
             self.socket.call_many(Method::ScripthashSubscribe, &script_hashes(scripts)).await;
         match statuses {
             Ok(_) => Ok(()),
-            Err(ElectrumError::Rpc { endpoint, code, message, .. }) => {
+            Err(
+                error @ (ElectrumError::Rpc { .. }
+                | ElectrumError::Net(NetError::RateLimited { .. })),
+            ) => {
                 tracing::debug!(
                     target: TARGET,
-                    endpoint = %endpoint,
-                    code,
-                    message,
+                    %error,
                     "a script registration was refused; watching headers only"
                 );
                 Ok(())
@@ -184,15 +186,15 @@ impl Connection {
     pub(crate) async fn histories(
         &self,
         scripts: &[ScriptBuf],
-    ) -> Result<Vec<Vec<HistoryEntry>>, ElectrumError> {
-        self.socket.call_many(Method::GetHistory, &script_hashes(scripts)).await
+    ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
+        self.socket.call_each(Method::GetHistory, &script_hashes(scripts)).await
     }
 
     pub(crate) async fn unspents(
         &self,
         scripts: &[ScriptBuf],
-    ) -> Result<Vec<Vec<Unspent>>, ElectrumError> {
-        self.socket.call_many(Method::ListUnspent, &script_hashes(scripts)).await
+    ) -> Result<Vec<Result<Vec<Unspent>, ElectrumError>>, ElectrumError> {
+        self.socket.call_each(Method::ListUnspent, &script_hashes(scripts)).await
     }
 
     pub(crate) async fn txs(&self, txids: &[Txid]) -> Result<Vec<ServedTx>, ElectrumError> {

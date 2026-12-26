@@ -35,12 +35,14 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::UsdsOptimism,
     ],
     token_standard: "ERC-20",
+    weth9: Some("0x4200000000000000000000000000000000000006"),
     block_millis: 2_000,
     watch_floor: Duration::from_secs(6),
     fee_history_blocks: 30,
     // The tip op-geth suggests when blocks have room.
     min_priority_fee_wei: 1_000_000,
     max_priority_fee_wei: None,
+    max_tx_gas: Some(16_777_216),
     // Covers a public node lagging the one that reported the tip.
     confirmations_target: 10,
     // The OP Labs endpoint caps `eth_getLogs` at this width.

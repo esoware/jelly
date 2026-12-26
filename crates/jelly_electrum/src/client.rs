@@ -1,11 +1,13 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use bitcoin::{ScriptBuf, Transaction, Txid, block};
-use jelly_core::{EndpointLabel, FeeRate};
-use jelly_net::Identity;
+use jelly_core::{EndpointLabel, FailureKind, FeeRate, Transport};
+use jelly_net::{Identity, NetError, TimeoutPolicy};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::timeout;
 
 use crate::chain::ElectrumChain;
 use crate::connection::Connection;
@@ -19,6 +21,14 @@ use crate::unspent::Unspent;
 use crate::version::ProtocolVersion;
 
 const TARGET: &str = "jelly::electrum::client";
+
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+const _: () = assert!(
+    RECONNECT_TIMEOUT.as_millis()
+        < TimeoutPolicy::for_transport(Transport::ElectrumSsl).per_attempt.as_millis(),
+    "the pool counts an attempt that runs out of time as a send"
+);
 
 pub struct ElectrumClient {
     sockets: Box<dyn SocketSource>,
@@ -96,17 +106,18 @@ impl ElectrumClient {
         self.read(async |connection| connection.block_headers(heights).await).await
     }
 
+    /// `ElectrumX` and Blockstream's electrs refuse an address with a long history.
     pub async fn histories(
         &self,
         scripts: &[ScriptBuf],
-    ) -> Result<Vec<Vec<HistoryEntry>>, ElectrumError> {
+    ) -> Result<Vec<Result<Vec<HistoryEntry>, ElectrumError>>, ElectrumError> {
         self.read(async |connection| connection.histories(scripts).await).await
     }
 
     pub async fn unspents(
         &self,
         scripts: &[ScriptBuf],
-    ) -> Result<Vec<Vec<Unspent>>, ElectrumError> {
+    ) -> Result<Vec<Result<Vec<Unspent>, ElectrumError>>, ElectrumError> {
         self.read(async |connection| connection.unspents(scripts).await).await
     }
 
@@ -139,8 +150,16 @@ impl ElectrumClient {
 
     /// Never retries, since a transport failure leaves the outcome unknown. Look the txid
     /// up before resending.
+    ///
+    /// Any failed reconnect counts as `Connect`, so the pool knows the transaction never went out.
     pub async fn broadcast(&self, tx: &Transaction) -> Result<Txid, ElectrumError> {
-        self.connection().await?.broadcast(tx).await
+        let connection = timeout(RECONNECT_TIMEOUT, self.connection())
+            .await
+            .unwrap_or_else(|_| Err(NetError::timed_out(self.label(), RECONNECT_TIMEOUT).into()))
+            .map_err(|error| {
+                ElectrumError::Net(NetError::endpoint(self.label(), FailureKind::Connect, error))
+            })?;
+        connection.broadcast(tx).await
     }
 
     /// Holds the lock across the dial so concurrent callers share one reconnect.

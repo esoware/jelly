@@ -20,6 +20,7 @@ pub(crate) struct Plan {
     pub(crate) token: Option<TokenHolding>,
     pub(crate) amount: Amount,
     pub(crate) should_send_max: bool,
+    pub(crate) reduced_from: Option<Amount>,
     pub(crate) nonce: u64,
     pub(crate) is_nonce_pinned: bool,
     pub(crate) market: Option<FeeMarket>,
@@ -35,7 +36,13 @@ pub(crate) struct Plan {
 
 impl Plan {
     pub(crate) const fn intent(&self) -> Intent {
-        Intent { from: self.from, asset: self.asset, to: self.to, amount: self.amount }
+        Intent {
+            from: self.from,
+            asset: self.asset,
+            to: self.to,
+            amount: self.amount,
+            is_send_max: self.should_send_max && self.token.is_none(),
+        }
     }
 
     pub(crate) fn worst_case_fee_wei(&self) -> Result<u128, EvmError> {
@@ -134,10 +141,7 @@ pub(crate) fn build(plan: &Plan, tokens: &TokenTable) -> Result<UnsignedTx, EvmE
 
 fn check_funding(plan: &Plan, worst_case_fee_wei: u128) -> Result<(), EvmError> {
     if let Some(holding) = plan.token {
-        let wanted = plan.amount.base_units();
-        if wanted > holding.balance {
-            return Err(insufficient(plan.asset, wanted, holding.balance));
-        }
+        check_token_funding(plan.asset, plan.amount.base_units(), holding)?;
         if worst_case_fee_wei > plan.native_balance_wei {
             return Err(insufficient(
                 plan.params.native(),
@@ -150,6 +154,17 @@ fn check_funding(plan: &Plan, worst_case_fee_wei: u128) -> Result<(), EvmError> 
     let needed_wei = plan.native_cost_wei()?;
     if needed_wei > plan.native_balance_wei {
         return Err(insufficient(plan.asset, needed_wei, plan.native_balance_wei));
+    }
+    Ok(())
+}
+
+pub(crate) const fn check_token_funding(
+    asset: AssetId,
+    wanted: u128,
+    holding: TokenHolding,
+) -> Result<(), EvmError> {
+    if wanted > holding.balance {
+        return Err(insufficient(asset, wanted, holding.balance));
     }
     Ok(())
 }
@@ -215,11 +230,12 @@ mod tests {
             token: None,
             amount: Amount::from_base_units(GWEI),
             should_send_max: false,
+            reduced_from: None,
             nonce: 7,
             is_nonce_pinned: false,
             market,
             fee,
-            gas: GasLimit::new(21_000, GasSource::UserOverride).expect("a limit"),
+            gas: GasLimit::new(21_000, GasSource::UserOverride, &ETHEREUM).expect("a limit"),
             calldata: None,
             native_balance_wei: 5 * GWEI,
             replaces: None,

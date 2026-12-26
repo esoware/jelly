@@ -8,8 +8,9 @@ use bitcoin::transaction::Version;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
 use jelly_electrum::{
     ElectrumError, Method, ProtocolVersion,
-    test_util::{Answer, FakeElectrum, endpoint_label},
+    test_util::{Answer, FakeElectrum, endpoint_label, script_hash},
 };
+use jelly_net::NetError;
 
 use crate::common::{
     FEE_HISTOGRAM, LISTUNSPENT, header_hex, histogram_buckets, quoted, raw, script, strings_at, tx,
@@ -47,8 +48,8 @@ mod framing {
         let (listed, buckets) = tokio::join!(client.unspents(&scripts), client.fee_histogram());
 
         let listed = listed.expect("the deferred answer still lands");
-        let outpoints: Vec<String> = listed
-            .first()
+        let outpoints: Vec<String> = listed[0]
+            .as_ref()
             .expect("one script, one list")
             .iter()
             .map(|unspent| unspent.outpoint.to_string())
@@ -196,10 +197,44 @@ mod batching {
     #[tokio::test]
     async fn a_batch_answered_with_errors_fails_with_the_server_error() {
         let fake = FakeElectrum::new();
-        fake.always(Method::ListUnspent, Answer::Error { code: -32600, message: "no".to_owned() });
+        fake.always(
+            Method::GetTransaction,
+            Answer::Error { code: -32600, message: "no".to_owned() },
+        );
         let client = fake.client().await.expect("the fake negotiates");
-        let error = client.unspents(&[script(), script()]).await.expect_err("the batch fails");
+        let error = client.txs(&[tx().compute_txid(); 2]).await.expect_err("the batch fails");
         assert!(matches!(error, ElectrumError::Rpc { code: -32600, .. }), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_address_a_server_refuses_costs_the_others_no_second_request() {
+        let scripts: Vec<ScriptBuf> =
+            (0..20).map(|seed| ScriptBuf::from_bytes(vec![seed; 22])).collect();
+        // The fake writes this in place of a result, so it ends that field and adds the error.
+        let refused = r#"null,"error":{"code":1,"message":"history too large"}"#;
+        let served = scripts.iter().enumerate().map(|(index, script)| {
+            (script_hash(script), if index == 7 { refused } else { "[]" }.to_owned())
+        });
+        let fake = FakeElectrum::new();
+        fake.always(Method::GetHistory, Answer::Keyed(served.collect()));
+        let client = fake.client().await.expect("the fake negotiates");
+
+        let histories = client.histories(&scripts).await.expect("the other addresses are served");
+        for (index, history) in histories.iter().enumerate() {
+            assert_eq!(history.is_err(), index == 7, "address {index}: {history:?}");
+        }
+        assert_eq!(fake.calls_to(Method::GetHistory).len(), scripts.len());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_wants_fewer_requests_is_not_taken_to_refuse_the_addresses() {
+        let fake = FakeElectrum::new();
+        let message = "excessive resource usage".to_owned();
+        fake.always(Method::GetHistory, Answer::Error { code: -101, message });
+        let client = fake.client().await.expect("the fake negotiates");
+        let error = client.histories(&[script(), script()]).await.expect_err("nothing was read");
+        assert!(matches!(error, ElectrumError::Net(NetError::RateLimited { .. })), "{error}");
+        assert_eq!(fake.calls_to(Method::GetHistory).len(), 2);
     }
 
     #[tokio::test]
@@ -269,6 +304,28 @@ mod batching {
              fetch ended with {:?}",
             txids.len(),
             fetched.map(|served| served.len()),
+        );
+    }
+
+    /// Blockstream's electrs caps a response line at 8 MiB.
+    #[tokio::test]
+    async fn bug_a_batch_too_large_for_electrs_as_a_whole_is_asked_again_in_halves() {
+        let fake = FakeElectrum::new();
+        fake.on(
+            Method::GetTransaction,
+            Answer::Error {
+                code: 1,
+                message: "response line exceeds max_response_bytes".to_owned(),
+            },
+        );
+        fake.always(Method::GetTransaction, Answer::Result(quoted(&serialize_hex(&tx()))));
+        let client = fake.client().await.expect("the fake negotiates");
+
+        let fetched = client.txs(&[tx().compute_txid(); 2]).await;
+        assert!(
+            fetched.as_ref().is_ok_and(|served| served.len() == 2),
+            "expected both transactions from an electrs server that refused only to answer them on \
+             one line, but the fetch ended with {fetched:?}"
         );
     }
 }

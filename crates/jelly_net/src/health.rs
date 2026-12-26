@@ -46,17 +46,16 @@ const fn last_seen_unix_secs(health: &EndpointHealth) -> Option<i64> {
     }
 }
 
-fn decayed(mut health: EndpointHealth, age_secs: i64) -> EndpointHealth {
-    if age_secs <= 0 {
-        return health;
-    }
+/// The record keeps the score as of its last outcome, so the age is counted once.
+fn decayed_score(health: &EndpointHealth, now_unix_secs: i64) -> u16 {
+    let age_secs =
+        last_seen_unix_secs(health).map_or(0, |seen| now_unix_secs.saturating_sub(seen).max(0));
     let halvings = (age_secs / DECAY_HALF_LIFE_SECS).min(MAX_HALVINGS);
     let baseline = i64::from(EndpointHealth::BASELINE_PERMILLE);
     let distance = (i64::from(health.score_permille) - baseline) / (1 << halvings);
     let score =
         u64::try_from(baseline + distance).expect("lies between the score and the baseline");
-    health.score_permille = clamp_permille(score);
-    health
+    clamp_permille(score)
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -89,7 +88,7 @@ impl HealthTracker {
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let observed_millis = duration_millis(latency);
         self.update(endpoint, |record| {
-            let score = u64::from(record.health.score_permille);
+            let score = u64::from(decayed_score(&record.health, now_unix_secs));
             record.health.score_permille = clamp_permille(ewma(score, u64::from(FULL_PERMILLE)));
             record.health.successes += 1;
             record.health.consecutive_failures = 0;
@@ -117,7 +116,7 @@ impl HealthTracker {
             "endpoint failure"
         );
         self.update(endpoint, |record| {
-            let score = u64::from(record.health.score_permille);
+            let score = u64::from(decayed_score(&record.health, now_unix_secs));
             record.health.score_permille = clamp_permille(ewma(score, 0));
             record.health.failures += 1;
             // A restored count can already be at the maximum.
@@ -156,18 +155,12 @@ impl HealthTracker {
     }
 
     pub fn restore(&self, chain: ChainId, url: impl Into<String>, health: EndpointHealth) {
-        let now_unix_secs = self.clock.now_secs().unwrap_or_default();
-        let age_secs =
-            last_seen_unix_secs(&health).map_or(0, |seen| now_unix_secs.saturating_sub(seen));
-        let aged = decayed(health, age_secs);
         self.records.lock().entry(chain).or_default().insert(
             url.into(),
-            Record { health: aged, quarantine_until_millis: None, is_touched: false },
+            Record { health, quarantine_until_millis: None, is_touched: false },
         );
     }
 
-    /// Leaves out a record that was only restored. It is aged but keeps its timestamps, so
-    /// writing it back would age it again on the next restore.
     pub fn touched(&self) -> Vec<EndpointHealthRecord> {
         let records = self.records.lock();
         ChainId::ALL
@@ -205,7 +198,8 @@ impl HealthTracker {
         if record.health.successes == 0 && record.health.failures == 0 {
             return HealthClass::Unknown;
         }
-        if record.health.score_permille >= HEALTHY_MIN_PERMILLE {
+        let now_unix_secs = self.clock.now_secs().unwrap_or_default();
+        if decayed_score(&record.health, now_unix_secs) >= HEALTHY_MIN_PERMILLE {
             HealthClass::Healthy
         } else {
             HealthClass::Degraded
@@ -234,10 +228,14 @@ impl HealthTracker {
 
     #[cfg(any(test, feature = "test-util"))]
     fn entry_of(&self, url: &str, record: Option<&Record>) -> HealthEntry {
+        let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         HealthEntry {
             url: url.to_owned(),
             class: record.map_or(HealthClass::Unknown, |record| self.class_of(record)),
-            health: record.map_or_default(|record| record.health.clone()),
+            health: record.map_or_default(|record| EndpointHealth {
+                score_permille: decayed_score(&record.health, now_unix_secs),
+                ..record.health.clone()
+            }),
         }
     }
 }

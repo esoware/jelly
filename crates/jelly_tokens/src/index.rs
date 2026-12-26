@@ -136,8 +136,8 @@ impl TokenIndex {
         Ok(self.rank(&term, chain, candidates))
     }
 
-    /// Closest labels first, then those with a logo, which few copies have, then the index's own
-    /// order.
+    /// Closest labels first, then those the index has a logo for, which few copies have, then the
+    /// index's own order.
     fn rank(&self, term: &str, chain: ChainId, candidates: Vec<Candidate>) -> Vec<FoundToken> {
         let mut seen = BTreeSet::new();
         let mut ranked = Vec::new();
@@ -146,6 +146,8 @@ impl TokenIndex {
             links.clear();
         }
         for candidate in candidates {
+            // GeckoTerminal answers `missing.png` where it has none.
+            let is_pictured = candidate.logo.as_ref().is_some_and(|logo| logo.contains("://"));
             let Some((found, link)) = self.admit(chain, candidate) else { continue };
             if !seen.insert(found.contract.clone()) {
                 continue;
@@ -153,12 +155,14 @@ impl TokenIndex {
             if let Some(link) = link {
                 links.insert((chain, found.contract.clone()), link);
             }
-            ranked.push(found);
+            ranked.push((found, is_pictured));
         }
         drop(links);
-        ranked.sort_by_cached_key(|found| (Reverse(closeness(term, found)), !found.has_logo));
+        ranked.sort_by_cached_key(|(found, is_pictured)| {
+            (Reverse(closeness(term, found)), !is_pictured)
+        });
         ranked.truncate(MAX_RESULTS);
-        ranked
+        ranked.into_iter().map(|(found, _)| found).collect()
     }
 
     fn admit(
@@ -394,6 +398,25 @@ mod tests {
         let last_digits: Vec<&str> =
             contracts(&found).into_iter().map(|contract| &contract[41..]).collect();
         assert_eq!(last_digits, ["3", "2", "1"]);
+    }
+
+    #[tokio::test]
+    async fn bug_a_copy_does_not_outrank_a_token_whose_logo_jelly_leaves_unfetched() {
+        // How Relay answers "dai" on BNB Smart Chain, with Binance-Peg Dai first.
+        let relay = r#"[
+            {"chainId":56,"address":"0x1af3f329e8be154074d8769d1ffa4ee058b1dbc3","symbol":"DAI",
+             "name":"Dai Stablecoin","metadata":{"logoURI":"https://raw.githubusercontent.com/a.png"}},
+            {"chainId":56,"address":"0xfb7191b1b3ad0ee94e4af96d44bde13790a064cc","symbol":"DAI",
+             "name":"Dai Token","metadata":{"logoURI":"https://assets.geckoterminal.com/b"}}]"#;
+        let (index, _) = index(&[("api.relay.link", relay)], 500);
+        let found = index.search("dai", ChainId::Bsc).await.unwrap();
+        let ranked: Vec<(&str, bool)> =
+            found.iter().map(|token| (token.name.as_str(), token.has_logo)).collect();
+        assert_eq!(
+            ranked,
+            [("Dai Stablecoin", false), ("Dai Token", true)],
+            "the index has a logo for both, so its own order decides"
+        );
     }
 
     #[tokio::test]

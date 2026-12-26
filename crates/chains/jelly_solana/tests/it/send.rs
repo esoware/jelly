@@ -5,10 +5,11 @@ use jelly_core::{
     test_util::WatchedAddressBuilder,
 };
 use jelly_solana::{Method, SolanaConfig, test_util::TokenState};
+use serde_json::json;
 
 use crate::common::{
     self, ACCOUNTS_PER_OWNER, Answer, Harness, OWNER, PEER, detail, missing_account, native,
-    request, send_max, signed, stock_usdc, system_account, token_account_address,
+    request, send_max, sent, signed, statuses, stock_usdc, system_account, token_account_address,
     token_program_account, usdc, warns, watched,
 };
 
@@ -100,6 +101,88 @@ mod native_transfers {
             detail(&unsigned.preview.details, "SOL balance"),
             "a send-max spends the whole balance"
         );
+    }
+
+    #[tokio::test]
+    async fn bug_a_send_max_leaves_what_a_pending_send_will_spend() {
+        const PAID: u64 = 3_000_000_000;
+        let harness = Harness::priced().await;
+        sent(&harness, &request(PEER, native(), PAID)).await;
+
+        let quote = harness.adapter.quote_fee(&send_max(PEER, native())).await.unwrap();
+        let max = quote.max_amount.expect("a send-max names its amount").base_units();
+        let left = u128::from(common::BALANCE_LAMPORTS - PAID) - 2 * quote.fee.base_units();
+        assert!(
+            max <= left,
+            "a payment still in flight leaves {left} lamports after both fees, but the send-max \
+             offers {max}"
+        );
+    }
+
+    #[tokio::test]
+    async fn what_a_pending_send_takes_is_not_there_to_send_until_its_window_closes() {
+        const PAID: u64 = 3_000_000_000;
+        const DAYS_LATER: u64 = common::EXPIRY_HEIGHT + 1_000_000;
+        let harness = Harness::priced().await;
+        let payment = request(PEER, native(), PAID);
+        sent(&harness, &payment).await;
+        let error = harness.adapter.build_tx(&payment).await.expect_err("two do not fit");
+        let ChainError::InsufficientFunds { available, .. } = error else { panic!("{error}") };
+        assert!(available < Amount::from(common::BALANCE_LAMPORTS - PAID), "{available}");
+
+        harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
+        harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(DAYS_LATER)));
+        harness.node.archive_answers(Answer::Unreachable);
+        harness.node.always(
+            Method::GetLatestBlockhash,
+            Answer::ok(&common::contextual(&json!({
+                "blockhash": common::BLOCKHASH,
+                "lastValidBlockHeight": DAYS_LATER + 150,
+            }))),
+        );
+        harness.sync().await.unwrap();
+        assert_eq!(harness.adapter.in_flight(), 1, "no node can say whether it landed");
+        harness.adapter.build_tx(&payment).await.expect("the first can no longer land");
+    }
+
+    /// A phishing site takes such an account by having its owner sign `SystemInstruction::Assign`.
+    #[tokio::test]
+    async fn bug_a_send_from_an_account_another_program_owns_is_refused_before_it_is_signed() {
+        let harness = Harness::priced().await;
+        let mut taken = system_account();
+        taken["value"]["owner"] = json!(common::DERIVED);
+        harness.node.at(Method::GetAccountInfo, OWNER, Answer::ok(&taken));
+        let refused = json!({ "err": "InvalidAccountForFee", "unitsConsumed": 0, "logs": [] });
+        harness.node.always(Method::SimulateTransaction, Answer::ok(&common::contextual(&refused)));
+
+        let built = harness.adapter.build_tx(&request(PEER, native(), 1_000)).await;
+        assert!(
+            built.is_err(),
+            "the network takes no transaction this account pays for, so none is built: {built:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_a_send_the_balance_already_shows_is_not_taken_from_it_again() {
+        const PAID: u64 = 3_000_000_000;
+        const LEFT: u64 = common::BALANCE_LAMPORTS - PAID - 10_000;
+        let harness = Harness::priced().await;
+        sent(&harness, &request(PEER, native(), PAID)).await;
+        harness.node.always(Method::GetBalance, Answer::ok(&common::contextual(&json!(LEFT))));
+        let next = request(PEER, native(), LEFT / 2);
+        let landed_at = |slot, level| Answer::ok(&statuses(&[Some((slot, level, false))]));
+
+        for (slot, level) in [(common::SLOT + 1, "confirmed"), (common::SLOT, "processed")] {
+            harness.node.always(Method::GetSignatureStatuses, landed_at(slot, level));
+            let built = harness.adapter.build_tx(&next).await;
+            assert!(
+                matches!(built, Err(ChainError::InsufficientFunds { .. })),
+                "{level} in slot {slot}, which the balance may not show: {built:?}"
+            );
+        }
+
+        harness.node.always(Method::GetSignatureStatuses, landed_at(common::SLOT, "confirmed"));
+        harness.adapter.build_tx(&next).await.expect("half of what is left");
     }
 
     #[tokio::test]
@@ -478,6 +561,21 @@ mod token_transfers {
     }
 
     #[tokio::test]
+    async fn bug_a_token_send_the_balance_already_shows_is_not_taken_from_it_again() {
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, false);
+        sent(&harness, &request(PEER, usdc(), 30_000_000)).await;
+        let next = request(PEER, usdc(), 15_000_000);
+        stock_usdc(&harness.node, 20_000_000, false);
+        let built = harness.adapter.build_tx(&next).await;
+        assert!(matches!(built, Err(ChainError::InsufficientFunds { .. })), "{built:?}");
+
+        let landed = statuses(&[Some((common::SLOT, "confirmed", false))]);
+        harness.node.always(Method::GetSignatureStatuses, Answer::ok(&landed));
+        harness.adapter.build_tx(&next).await.expect("20 USDC are left");
+    }
+
+    #[tokio::test]
     async fn a_transfer_to_an_existing_account_does_not_create_one() {
         let harness = Harness::priced().await;
         stock_usdc(&harness.node, 50_000_000, false);
@@ -681,6 +779,28 @@ mod token_transfers {
                 "This address belongs to a program, not a wallet. Paste the recipient's USDC \
                  token account address instead."
             );
+        }
+    }
+
+    /// `spl-token transfer` refuses it too, without `--allow-non-system-account-recipient`.
+    #[tokio::test]
+    async fn bug_a_token_recipient_owned_by_a_program_is_refused_or_warned_about() {
+        let harness = Harness::priced().await;
+        stock_usdc(&harness.node, 50_000_000, true);
+        let program = common::contextual(&serde_json::json!({
+            "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
+            "data": ["AgAAACfxkLHTr5i4znFMROjK3/n4/EXLjl+sQgLv+BENl903", "base64"],
+        }));
+        harness.node.at(Method::GetAccountInfo, common::TOKEN_PROGRAM, Answer::ok(&program));
+
+        let request = request(common::TOKEN_PROGRAM, usdc(), 1_000_000);
+        match harness.adapter.build_tx(&request).await {
+            Err(error) => assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}"),
+            Ok(unsigned) => assert!(
+                warns(&unsigned.preview.warnings, TxWarningKind::AmbiguousAddress),
+                "no wallet holds the token program's address, and the review says only {:?}",
+                unsigned.preview.warnings
+            ),
         }
     }
 

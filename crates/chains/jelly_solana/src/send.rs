@@ -66,7 +66,8 @@ pub(crate) struct Inputs<'a> {
 pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<Plan, SolanaError> {
     let token = inputs.tokens.of_asset(inputs.client, request.asset).await?;
     let chosen_fee = chosen_priority_fee(&request.fee)?;
-    let payer = sender(inputs, request.sole_source().ok_or(SolanaError::NotOneSource)?)?;
+    let address_id = request.sole_source().ok_or(SolanaError::NotOneSource)?;
+    let payer = sender(inputs, address_id)?;
     let recipient = address::parse("recipient", &request.to)?;
 
     let mut route = match token {
@@ -74,8 +75,12 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         Some(token) => Route::token(payer, recipient, token),
     };
     let sampled_accounts = route.writable_accounts();
-    let (reads, optional) =
-        tokio::join!(inputs.client.build_reads(&route), inputs.client.optional_reads(&route));
+    // Before the balance, so one that a pass settles in between isn't missed.
+    let sends = inputs.states.in_flight(address_id);
+    let (reads, optional) = tokio::join!(
+        inputs.client.build_reads(&route, inputs.states.block_height(), &sends),
+        inputs.client.optional_reads(&route)
+    );
     let reads = reads?;
     match (&mut route.leg, reads.destination) {
         (Leg::Token { destination, .. }, Some(found)) => {
@@ -93,13 +98,12 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         inputs.client.optional_reads(&route).await
     };
 
-    let balances = reads.balances;
     let account_rent = inputs.rent.quote(0, optional.account_rent_lamports);
     let token_account_rent = token.filter(|_| route.is_account_creation()).map(|token| {
         inputs.rent.quote(token.account_bytes(), optional.token_account_rent_lamports)
     });
 
-    let probe = probe_amount(request, balances.spendable);
+    let probe = probe_amount(request, reads.available.spendable);
     let units = compute_units(inputs, &route, probe).await?;
     let market = FeeLevel::ALL.map(|level| {
         Pricing::sampled(
@@ -114,7 +118,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         Chosen::Level(level) => level_pricing(market, level),
     };
     let amount = match request.amount {
-        SendAmount::Max => send_max_amount(route.leg, &balances, pricing, units)?,
+        SendAmount::Max => send_max_amount(route.leg, &reads.available, pricing, units)?,
         SendAmount::Exact { value } => {
             u64::try_from(value.base_units()).map_err(|_| SolanaError::AmountTooLarge)?
         }
@@ -129,7 +133,8 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
         market,
         blockhash: reads.blockhash.blockhash,
         expiry_height: reads.blockhash.last_valid_block_height,
-        balances,
+        lamports: reads.lamports,
+        available: reads.available,
         account_rent,
         token_account_rent,
         recipient_program: reads.recipient_program,
@@ -194,6 +199,7 @@ async fn compute_units(
             );
             Ok(compiled)
         }
+        Err(refused @ SolanaError::PayerNotAWallet) => Err(refused),
         Err(error) => {
             tracing::warn!(
                 target: TARGET,
@@ -227,7 +233,8 @@ pub(crate) struct Plan {
     pub(crate) market: [Pricing; 3],
     pub(crate) blockhash: Hash,
     pub(crate) expiry_height: u64,
-    pub(crate) balances: Balances,
+    pub(crate) lamports: u64,
+    pub(crate) available: Balances,
     pub(crate) account_rent: RentQuote,
     pub(crate) token_account_rent: Option<RentQuote>,
     pub(crate) recipient_program: Option<Pubkey>,
@@ -282,6 +289,14 @@ impl Plan {
         Ok(total)
     }
 
+    /// The same payment at the same fee, in other bytes.
+    fn vary(&mut self) -> Result<(), SolanaError> {
+        let priority_fee = self.priority_fee()?;
+        self.units = self.units.one_more();
+        self.pricing = self.pricing.spread(priority_fee, self.units.limit());
+        Ok(())
+    }
+
     fn payload(&self) -> SolanaPayload {
         let message = self.route.compile(
             self.amount,
@@ -305,7 +320,7 @@ fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
         return Err(SolanaError::AmountZero);
     }
     if let Leg::Token { token, .. } = plan.route.leg {
-        let held = plan.balances.spendable;
+        let held = plan.available.spendable;
         if plan.amount > held {
             return Err(SolanaError::InsufficientFunds {
                 asset: token.asset(),
@@ -315,18 +330,22 @@ fn check_affordable(plan: &Plan) -> Result<u64, SolanaError> {
         }
     }
     let needed = plan.lamports_out()?;
-    plan.balances.lamports.checked_sub(needed).ok_or_else(|| SolanaError::InsufficientFunds {
+    plan.available.lamports.checked_sub(needed).ok_or_else(|| SolanaError::InsufficientFunds {
         asset: NATIVE,
         needed: Amount::from(needed),
-        available: Amount::from(plan.balances.lamports),
+        available: Amount::from(plan.available.lamports),
     })
 }
 
-pub(crate) fn build(plan: &Plan) -> Result<UnsignedTx, SolanaError> {
-    let remainder = check_affordable(plan)?;
-    let payload = plan.payload();
+pub(crate) fn build(mut plan: Plan, states: &States) -> Result<UnsignedTx, SolanaError> {
+    let remainder = check_affordable(&plan)?;
+    let mut payload = plan.payload();
+    while !states.claim_message(payload.message_bytes(), plan.expiry_height) {
+        plan.vary()?;
+        payload = plan.payload();
+    }
     sign::check_size(sign::signed_size(payload.message_bytes().len()))?;
-    Ok(UnsignedTx { preview: preview::of(plan, &payload, remainder)?, payload: payload.encode() })
+    Ok(UnsignedTx { preview: preview::of(&plan, &payload, remainder)?, payload: payload.encode() })
 }
 
 #[cfg(test)]

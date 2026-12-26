@@ -76,6 +76,19 @@ fn a_payment_uri_of_another_chain_is_the_wrong_network() {
 }
 
 #[test]
+fn bug_a_ripple_payment_uri_is_the_wrong_network_on_every_other_chain() {
+    let uri = format!("ripple:{}", default_address(ChainId::Xrp).unwrap());
+    chains().validate_address(ChainId::Xrp, &uri).expect("XRP reads its own request");
+    for chain in ChainId::ALL.into_iter().filter(|chain| *chain != ChainId::Xrp) {
+        let refused = chains().validate_address(chain, &uri);
+        assert!(
+            matches!(refused, Err(KeyError::Address(AddressError::WrongNetwork { .. }))),
+            "expected the wrong network on {chain:?}, got {refused:?}"
+        );
+    }
+}
+
+#[test]
 fn a_key_of_another_chain_names_the_format_it_is_in() {
     let solana_keypair =
         chains().entry(ChainId::Solana).export_key(&key_material(KeyKind::Ed25519Seed, 7)).unwrap();

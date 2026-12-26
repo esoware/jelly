@@ -237,7 +237,12 @@ impl Services {
         url: &str,
     ) -> Result<(), IpcError> {
         let canonical_url = self.find_listed(chain, url)?.url().to_owned();
-        self.engine()?.delete_endpoint(chain, canonical_url).await?;
+        let engine = self.engine()?;
+        let shipped = self.network.registry().defaults(chain).map_err(unreadable_registry)?;
+        if shipped.endpoints.iter().all(|endpoint| endpoint.url != canonical_url) {
+            engine.delete_endpoint_health(chain, canonical_url.clone()).await?;
+        }
+        engine.delete_endpoint(chain, canonical_url).await?;
         self.endpoints_changed().await
     }
 
@@ -296,7 +301,10 @@ impl Services {
         let Some(engine) = self.engine.lock().take() else {
             return;
         };
-        if let Err(error) = engine.put_endpoint_health(self.network.health().touched()).await {
+        let mut health_records = self.network.health().touched();
+        // A request can outlive its deleted endpoint, whose URL can carry a credential.
+        health_records.retain(|record| self.find_listed(record.chain, &record.url).is_ok());
+        if let Err(error) = engine.put_endpoint_health(health_records).await {
             tracing::warn!(target: TARGET, %error, "endpoint health wasn't written");
         }
         if let Err(error) = engine.shutdown().await {
@@ -318,7 +326,11 @@ async fn load_endpoint_overrides(
             continue;
         };
         let transport = jelly_chains::chains().spec(chain).transport_for(&endpoint.url);
-        match engine.delete_endpoint(chain, endpoint.url).await {
+        let deleted = async {
+            engine.delete_endpoint_health(chain, endpoint.url.clone()).await?;
+            engine.delete_endpoint(chain, endpoint.url).await
+        };
+        match deleted.await {
             Ok(()) => tracing::warn!(
                 target: TARGET,
                 chain = chain.as_str(),
@@ -364,9 +376,12 @@ pub(crate) fn proxy_refused(error: &NetError) -> IpcError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use jelly_net::UrlRejection;
 
     use super::*;
+    use crate::fixtures::started;
 
     #[test]
     fn a_rejected_url_is_invalid_input_and_a_broken_list_is_internal() {
@@ -382,5 +397,29 @@ mod tests {
         });
         assert_eq!(broken.code, ErrorCode::Internal.into());
         assert!(!broken.message.contains("line 3"), "the parser's words reached the user");
+    }
+
+    #[tokio::test]
+    async fn bug_a_deleted_endpoint_leaves_no_health_record_in_the_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let services = started(directory.path()).await;
+        let url = "https://rpc.example.test/v2?api_key=PRIVATEKEY";
+        services.add_endpoint(ChainId::Ethereum, url, PlaintextPolicy::LoopbackOnly).await.unwrap();
+        let endpoint = services.find_listed(ChainId::Ethereum, url).unwrap();
+        services.network.health().record_success(&endpoint, Duration::from_millis(120));
+        let saved_by_an_earlier_run = services.network.health().touched();
+        services.engine().unwrap().put_endpoint_health(saved_by_an_earlier_run).await.unwrap();
+
+        services.delete_endpoint_override(ChainId::Ethereum, url).await.unwrap();
+        services.shutdown().await;
+
+        let reopened = started(directory.path()).await;
+        let stored = reopened.engine().unwrap().list_endpoint_health().await.unwrap();
+        reopened.shutdown().await;
+        assert!(
+            stored.is_empty(),
+            "the user deleted this endpoint, so its URL and the key in it should be gone, yet the \
+             wallet database still holds {stored:?}"
+        );
     }
 }

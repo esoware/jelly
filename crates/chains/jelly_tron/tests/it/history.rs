@@ -1,14 +1,19 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, Clock as _, TxRecord,
+    ChainAdapter as _, Clock as _, TxOutcome, TxRecord,
     test_util::{
-        ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balances, records,
+        ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, balances, endpoint,
+        records,
     },
 };
+use jelly_net::NetError;
 use jelly_tron::{
-    Route, TronAdapter, TronConfig,
+    Answered, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
     test_util::{
         OWNER, OWNER_KEY, RECIPIENT, TRX_OWNER, TRX_OWNER_HEX, TRX_RECIPIENT, TRX_RECIPIENT_HEX,
         USDT,
@@ -16,9 +21,9 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances_only, fixture,
-    head_after, history_page, key_material, pass, quiet_history, ready, request, returned, sender,
-    transfer_row, watched, watching_owner, word,
+    Answer, FakeNode, HISTORY_SWEEP, Harness, TRX, USDT_ASSET, account, balances_only, block_kept,
+    fixture, head_after, history_page, key_material, pass, quiet_history, ready, request, returned,
+    sender, transfer_row, watched, watching_owner, word,
 };
 
 fn reads(harness: &Harness) -> [usize; 3] {
@@ -429,5 +434,315 @@ async fn rows_the_engine_dropped_with_their_cursor_are_reported_again() {
         txids(&records(&sink.drain())),
         vec![paid.as_str()],
         "the stored cursor no longer vouches for the row"
+    );
+}
+
+fn txid_of(n: i64) -> String {
+    format!("{n:02x}").repeat(32)
+}
+
+fn received(n: i64) -> String {
+    transfer_row(&txid_of(n), 1_786_575_000_000 + n * 100_000, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5)
+}
+
+async fn reported_by_four_sweeps(harness: &Harness) -> Vec<String> {
+    let sink = FakeEventSink::new();
+    for _ in 0..4u8 {
+        harness.clock.advance(HISTORY_SWEEP);
+        pass(harness, &sink).await;
+    }
+    txids(&records(&sink.drain())).into_iter().map(ToOwned::to_owned).collect()
+}
+
+#[tokio::test]
+async fn bug_a_history_that_was_empty_at_first_is_read_past_the_forward_budget_later() {
+    let [older, newer, newest] = [1, 2, 3].map(received);
+    let fake = quiet_history(&balances_only(TRX_OWNER));
+    let config = TronConfig { forward_pages: 1, ..TronConfig::default() };
+    let harness = watching_owner(&fake, config).await;
+    pass(&harness, &FakeEventSink::new()).await;
+
+    fake.always(
+        Route::NativeHistory,
+        history_page(&[newest.as_str(), newer.as_str()], Some("FpOlder")),
+    )
+    .on_matching(
+        Route::NativeHistory,
+        "fingerprint=FpOlder",
+        history_page(&[older.as_str()], None),
+    );
+    let reported = reported_by_four_sweeps(&harness).await;
+    assert!(
+        reported.contains(&txid_of(1)),
+        "the payment below the newest page is reported by a later pass: {reported:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_walk_finished_hours_later_still_rereads_the_lag_it_began_under() {
+    let [oldest, older, newer, late, newest] = [1, 2, 102, 103, 105].map(received);
+    let fake = quiet_history(&balances_only(TRX_OWNER))
+        .always(Route::NativeHistory, history_page(&[oldest.as_str()], None));
+    let config = TronConfig { forward_pages: 1, ..TronConfig::default() };
+    let harness = watching_owner(&fake, config).await;
+    pass(&harness, &FakeEventSink::new()).await;
+
+    fake.always(
+        Route::NativeHistory,
+        history_page(&[newest.as_str(), newer.as_str()], Some("FpOlder")),
+    );
+    harness.clock.advance(HISTORY_SWEEP);
+    pass(&harness, &FakeEventSink::new()).await;
+
+    fake.always(
+        Route::NativeHistory,
+        history_page(&[&newest, &late, &newer, &older, &oldest].map(String::as_str), None),
+    )
+    .on_matching(
+        Route::NativeHistory,
+        "fingerprint=FpOlder",
+        history_page(&[older.as_str(), oldest.as_str()], None),
+    )
+    .always(Route::NowBlock, head_after(7_200));
+    let reported = reported_by_four_sweeps(&harness).await;
+    assert!(
+        reported.contains(&txid_of(103)),
+        "a payment listed only after the walk read past it is reported, though the walk ends two \
+         hours later: {reported:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_an_empty_page_above_a_known_frontier_does_not_end_an_unfinished_backfill() {
+    let [oldest, older, newest] = [1, 2, 3].map(received);
+    let newest_page = history_page(&[newest.as_str()], Some("FpOlder"));
+    let fake = quiet_history(&balances_only(TRX_OWNER));
+    fake.always(Route::NativeHistory, newest_page.clone())
+        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
+        .on(Route::NativeHistory, newest_page)
+        .on_matching(
+            Route::NativeHistory,
+            "fingerprint=FpOlder",
+            history_page(&[older.as_str()], Some("FpOldest")),
+        )
+        .on_matching(
+            Route::NativeHistory,
+            "fingerprint=FpOldest",
+            history_page(&[oldest.as_str()], None),
+        );
+    let config = TronConfig { forward_pages: 1, backfill_pages: 1, ..TronConfig::default() };
+    let harness = watching_owner(&fake, config).await;
+    let reported = reported_by_four_sweeps(&harness).await;
+    assert!(
+        reported.contains(&txid_of(1)),
+        "one empty answer for an address with recorded history does not write off its older rows: \
+         {reported:?}"
+    );
+}
+
+/// On 2026-12-24, keyless `TronGrid` answered most history pages asked for right after another
+/// with 429.
+#[derive(Debug)]
+struct RefusesBackToBack {
+    inner: Arc<FakeNode>,
+    has_just_answered: AtomicBool,
+}
+
+#[async_trait]
+impl TronNode for RefusesBackToBack {
+    async fn call(&self, request: &Request) -> Result<Answered, TronError> {
+        if request.route() == Route::NativeHistory
+            && self.has_just_answered.fetch_not(Ordering::SeqCst)
+        {
+            let refusal = NetError::RateLimited { endpoint: endpoint(), retry_after: None };
+            return Err(TronError::Net(refusal));
+        }
+        self.inner.call(request).await
+    }
+
+    async fn broadcast(
+        &self,
+        preferred: &Request,
+        fallback: &Request,
+    ) -> Result<Answered, TronError> {
+        self.inner.broadcast(preferred, fallback).await
+    }
+}
+
+#[tokio::test]
+async fn bug_a_page_refused_partway_through_a_walk_keeps_the_pages_already_read() {
+    let [oldest, older, newer] = [1, 2, 3].map(received);
+    let fake = quiet_history(&balances_only(TRX_OWNER))
+        .always(Route::NativeHistory, history_page(&[oldest.as_str()], None));
+    let node =
+        RefusesBackToBack { inner: Arc::clone(&fake), has_just_answered: AtomicBool::new(false) };
+    let clock = Arc::new(FakeClock::default());
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let adapter = TronAdapter::new(
+        Arc::new(node),
+        Arc::<MemoryCursorStore>::clone(&cursors),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await.unwrap();
+    let harness = Harness { fake, cursors, clock, adapter };
+    pass(&harness, &FakeEventSink::new()).await;
+
+    harness
+        .fake
+        .always(Route::NativeHistory, history_page(&[newer.as_str()], Some("FpOlder")))
+        .on_matching(
+            Route::NativeHistory,
+            "fingerprint=FpOlder",
+            history_page(&[older.as_str(), oldest.as_str()], None),
+        );
+    let reported = reported_by_four_sweeps(&harness).await;
+    assert!(
+        reported.contains(&txid_of(2)),
+        "a walk refused its second page goes on from there, not from the newest page every time: \
+         {reported:?}"
+    );
+}
+
+/// Answers as `TronGrid` did on 2026-12-24, when a fingerprint sent with another limit or time bound
+/// than it came from got HTTP 400 and `max_timestamp` was inclusive.
+#[derive(Debug)]
+struct Indexer {
+    inner: Arc<FakeNode>,
+    /// Newest first.
+    rows: Vec<(i64, usize)>,
+}
+
+impl Indexer {
+    const MAX_BYTES: usize = 1_000;
+
+    fn page(&self, query: &str) -> Result<String, NetError> {
+        let asked = |name: &str| {
+            query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+        };
+        let number = |text: &str| text.parse::<usize>().expect("a number");
+        let bounds = hex::encode(query.split("&fingerprint").next().unwrap_or_default());
+        let start = if let Some(fingerprint) = asked("fingerprint") {
+            let (given_for, start) = fingerprint.split_once('_').expect("a fingerprint");
+            if given_for != bounds {
+                return Err(NetError::Status { endpoint: endpoint(), status: 400 });
+            }
+            number(start)
+        } else {
+            let until: i64 =
+                asked("max_timestamp").map_or(i64::MAX, |text| text.parse().expect("a time"));
+            self.rows.iter().take_while(|(time, _)| *time > until).count()
+        };
+        let end = self.rows.len().min(start + number(asked("limit").expect("a limit")));
+        let listed = &self.rows[start..end];
+        if listed.iter().map(|(_, bytes)| bytes).sum::<usize>() > Self::MAX_BYTES {
+            let max_bytes = Self::MAX_BYTES;
+            return Err(NetError::TooLarge { endpoint: endpoint(), max_bytes });
+        }
+        let rows: Vec<String> = (start..end)
+            .zip(listed)
+            .map(|(index, (time, _))| {
+                transfer_row(&format!("{index:064x}"), *time, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5)
+            })
+            .collect();
+        let next = if end < self.rows.len() {
+            format!(r#""fingerprint":"{bounds}_{end}""#)
+        } else {
+            String::new()
+        };
+        Ok(format!(r#"{{"data":[{}],"meta":{{{next}}}}}"#, rows.join(",")))
+    }
+}
+
+#[async_trait]
+impl TronNode for Indexer {
+    async fn call(&self, request: &Request) -> Result<Answered, TronError> {
+        if request.route() != Route::NativeHistory {
+            return self.inner.call(request).await;
+        }
+        let page = self.page(request.query()).map_err(TronError::Net)?;
+        Ok(Answered::new(endpoint(), request.route(), page))
+    }
+
+    async fn broadcast(
+        &self,
+        preferred: &Request,
+        fallback: &Request,
+    ) -> Result<Answered, TronError> {
+        self.inner.broadcast(preferred, fallback).await
+    }
+}
+
+#[tokio::test]
+async fn large_rows_deep_in_a_history_are_read_and_so_is_everything_around_them() {
+    let rows: Vec<(i64, usize)> = (0..230i64)
+        .map(|index| {
+            // Three of the large rows and a whole page of small ones each share a block.
+            let block = match index {
+                110..=112 => 110,
+                150..=205 => 150,
+                other => other,
+            };
+            let bytes = if (105..=116).contains(&index) { 600 } else { 1 };
+            (1_786_585_000_000 - block * 3_000, bytes)
+        })
+        .collect();
+    let row_count = rows.len();
+    let fake = quiet_history(&balances_only(TRX_OWNER));
+    let clock = Arc::new(FakeClock::default());
+    let adapter = TronAdapter::new(
+        Arc::new(Indexer { inner: fake, rows }),
+        Arc::new(MemoryCursorStore::new()),
+        Arc::<FakeClock>::clone(&clock),
+        &[],
+    );
+    adapter.set_watch_set(&[watched(4, TRX_OWNER)]).await.unwrap();
+
+    let sink = FakeEventSink::new();
+    let mut reported = BTreeSet::new();
+    for _ in 0..30u8 {
+        let deadline = clock.deadline_in(Duration::from_secs(30));
+        let progress = adapter.sync(deadline, &sink).await.unwrap();
+        reported.extend(records(&sink.drain()).into_iter().map(|record| record.txid));
+        if progress.is_history_complete {
+            break;
+        }
+        clock.advance(Duration::from_secs(12));
+    }
+    assert_eq!(reported.len(), row_count, "every row is reported once the walk is done");
+}
+
+/// `TronGrid` lists the transactions of blocks that aren't solidified yet unless asked not to, and
+/// java-tron's `Manager.switchFork` drops a block that lost a fork.
+#[tokio::test]
+async fn bug_a_payment_a_fork_dropped_is_no_longer_reported_as_mined() {
+    let earlier = received(1);
+    let dropped = transfer_row(&txid_of(2), 1_786_585_767_000, TRX_RECIPIENT_HEX, TRX_OWNER_HEX, 5);
+    let fake = quiet_history(&balances_only(TRX_OWNER))
+        .always(Route::NativeHistory, history_page(&[&dropped, &earlier].map(String::as_str), None))
+        .always(Route::NowBlock, head_after(-36))
+        .on(Route::TransactionInfoById, Answer::body("{}"))
+        .on(Route::TransactionById, Answer::body("{}"));
+    let harness = watching_owner(&fake, TronConfig::default()).await;
+    let sink = FakeEventSink::new();
+    pass(&harness, &sink).await;
+    let mut events = sink.drain();
+    assert_eq!(block_kept(&events, &txid_of(2)), Some(85_304_900), "two blocks deep");
+
+    fake.always(Route::NativeHistory, history_page(&[earlier.as_str()], None))
+        .always(Route::NowBlock, head_after(600));
+    for _ in 0..4u8 {
+        harness.clock.advance(HISTORY_SWEEP);
+        pass(&harness, &sink).await;
+    }
+    events.extend(sink.drain());
+    let is_taken_back = records(&events).iter().any(|record| {
+        record.txid.value() == txid_of(2)
+            && matches!(record.outcome, TxOutcome::Failed | TxOutcome::Replaced)
+    });
+    assert!(
+        is_taken_back || block_kept(&events, &txid_of(2)).is_none(),
+        "a payment neither the indexer nor any node has two hundred blocks on does not stay \
+         received in block 85304900"
     );
 }

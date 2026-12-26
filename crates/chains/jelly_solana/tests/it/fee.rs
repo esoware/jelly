@@ -212,6 +212,26 @@ async fn a_token_account_named_as_the_recipient_is_the_one_the_fee_is_sampled_ov
     assert_eq!(last, json!([[common::OWNER, source, PEER]]));
 }
 
+/// Mainnet simulates an opening USDC send at 15,423 units for bump 254, which [`PEER`] has, and at
+/// 19,923 for bump 251.
+#[tokio::test]
+async fn bug_a_compute_limit_covers_the_recipient_it_is_set_for() {
+    const LOW_BUMP: &str = "4GC4M3fwmoQyxy4P3hetXLxJecD8SrfLEMXrV3mEjCLy";
+    let harness = Harness::priced().await;
+    stock_usdc(&harness.node, 50_000_000, true);
+    for (recipient, consumed) in [(PEER, 15_423), (LOW_BUMP, 19_923)] {
+        harness.node.always(Method::SimulateTransaction, Answer::ok(&common::simulation(consumed)));
+        let request = request(recipient, usdc(), 1_000_000);
+        let unsigned = harness.adapter.build_tx(&request).await.unwrap();
+        let limit: u64 =
+            detail(&unsigned.preview.details, "Compute unit limit").unwrap().parse().unwrap();
+        assert!(
+            limit >= consumed,
+            "a send to {recipient} consumes {consumed} units and is stopped at {limit}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_quote_and_a_build_agree_on_the_fee() {
     let harness = Harness::priced().await;

@@ -39,7 +39,7 @@ pub use crate::jsonrpc::{
 pub use crate::link::PublicLink;
 pub use crate::network::{Network, PreparedProxy};
 pub use crate::pacer::PacerPolicy;
-pub use crate::pool::{Outcome, Pool, Standing, TimeoutPolicy};
+pub use crate::pool::{BestAnswer, Outcome, Pool, Standing, TimeoutPolicy};
 pub use crate::probe::{ProbeFailure, ProbeReport, probe, probe_reachable};
 pub use crate::registry::{EndpointRegistry, EndpointStatus};
 pub use crate::retry_after::RetryAfter;

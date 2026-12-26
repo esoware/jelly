@@ -2,7 +2,7 @@ use std::fmt;
 use std::iter;
 
 use bip39::Language;
-use jelly_core::{KeyError, PhraseLength, phrase_words, random_fill};
+use jelly_core::{KeyError, PhraseLength, collect_secret, phrase_words, random_fill};
 use jelly_keypair::Seed;
 use sha2::Sha512;
 use unicode_normalization::UnicodeNormalization as _;
@@ -55,7 +55,7 @@ impl Mnemonic {
     /// of failing.
     pub fn to_seed(&self, passphrase: &str) -> Seed {
         let phrase = self.phrase();
-        let salt = collect_exact(SEED_SALT_PREFIX.chars().chain(passphrase.nfkd()));
+        let salt = collect_secret(SEED_SALT_PREFIX.chars().chain(passphrase.nfkd()));
         let mut seed = Box::new([0u8; Seed::LEN]);
         pbkdf2::pbkdf2_hmac::<Sha512>(
             phrase.as_bytes(),
@@ -94,15 +94,7 @@ fn normalize_phrase(phrase: &str) -> Zeroizing<String> {
 fn join_words(
     words: impl Iterator<Item: Iterator<Item = char> + Clone> + Clone,
 ) -> Zeroizing<String> {
-    collect_exact(words.flat_map(|word| iter::once(' ').chain(word)).skip(1))
-}
-
-/// Sizing the buffer up front means it never reallocates and leaves an unwiped copy.
-fn collect_exact(chars: impl Iterator<Item = char> + Clone) -> Zeroizing<String> {
-    let mut collected =
-        Zeroizing::new(String::with_capacity(chars.clone().map(char::len_utf8).sum()));
-    collected.extend(chars);
-    collected
+    collect_secret(words.flat_map(|word| iter::once(' ').chain(word)).skip(1))
 }
 
 #[cfg(test)]

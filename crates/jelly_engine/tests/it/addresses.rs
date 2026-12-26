@@ -411,3 +411,23 @@ async fn labels_are_set_and_cleared() {
     let cleared = harness.engine.set_address_label(id, None).await.unwrap();
     assert_eq!(cleared.label, None);
 }
+
+#[tokio::test]
+async fn bug_an_index_whose_address_is_already_imported_is_stepped_over() {
+    const CHAIN: ChainId = ChainId::Ethereum;
+    let harness = harness().await;
+    harness.seed_wallet("keys").await;
+    harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let second = harness.engine.add_address(CHAIN, None, None).await.unwrap();
+    let exported = harness.engine.export_private_key(second.id, secret(PASSWORD)).await.unwrap();
+    harness.engine.delete_address(second.id).await.unwrap();
+    let key = SecretText::new(exported.as_str().to_owned());
+    let imported = harness.engine.import_private_key(CHAIN, key, None, None, None).await.unwrap();
+    assert_eq!(imported.address, second.address);
+
+    let added = harness.engine.add_address(CHAIN, None, None).await;
+    assert!(
+        added.is_ok(),
+        "the third account is free, so the imported second one must not block it: {added:?}"
+    );
+}

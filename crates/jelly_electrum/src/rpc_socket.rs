@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::EndpointLabel;
-use jelly_net::{JsonRpcBatch, JsonRpcRequest, Socket};
+use jelly_net::{JsonRpcBatch, JsonRpcError, JsonRpcRequest, NetError, Socket};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -25,10 +25,16 @@ const READ_CHUNK_BYTES: usize = 65_536;
 const QUEUE_DEPTH: usize = 32;
 const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Blockstream's electrs closes the socket on a larger batch.
-const MAX_BATCH: usize = 20;
-/// `ElectrumX`'s error past its `MAX_SEND`. aiorpcx counts a whole batch against that
-/// limit, so every element past the running total gets it.
-const OVERSIZED_ANSWER: &str = "response too large";
+pub const MAX_BATCH: usize = 20;
+/// What `ElectrumX`, Blockstream's electrs, and Fulcrum answer to a batch that is too large.
+///
+/// aiorpcx counts a whole batch against `ElectrumX`'s `MAX_SEND`, so every element past the
+/// running total gets the error.
+const OVERSIZED_ANSWERS: [&str; 3] =
+    ["response too large", "response line exceeds max_response_bytes", "Batch limit exceeded"];
+/// aiorpcX, under `ElectrumX`, answers with this before a request reaches its handler. Its
+/// `SERVER_BUSY`, -102, can come after the handler started.
+const EXCESSIVE_RESOURCE_USAGE: i64 = -101;
 
 pub(crate) struct RpcSocket {
     inner: Arc<Inner>,
@@ -76,25 +82,53 @@ impl RpcSocket {
         params: &[P],
     ) -> Result<Vec<T>, ElectrumError> {
         let mut results = Vec::with_capacity(params.len());
-        let mut batches: Vec<&[P]> = params.chunks(MAX_BATCH).rev().collect();
-        while let Some(batch) = batches.pop() {
-            match self.batch(method, batch).await {
-                Ok(raws) => {
-                    for raw in raws {
-                        results.push(decode(self.label(), method, &raw)?);
-                    }
-                }
-                Err(ElectrumError::Rpc { ref message, .. })
-                    if batch.len() > 1 && message.starts_with(OVERSIZED_ANSWER) =>
-                {
-                    let (head, tail) = batch.split_at(batch.len().div_ceil(2));
-                    batches.push(tail);
-                    batches.push(head);
-                }
-                Err(error) => return Err(error),
+        for chunk in params.chunks(MAX_BATCH) {
+            for answer in self.answers(method, chunk).await? {
+                results.push(answer?);
             }
         }
         Ok(results)
+    }
+
+    pub(crate) async fn call_each<P: Serialize + Sync, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        params: &[P],
+    ) -> Result<Vec<Result<T, ElectrumError>>, ElectrumError> {
+        let mut results = Vec::with_capacity(params.len());
+        for chunk in params.chunks(MAX_BATCH) {
+            for answer in self.answers(method, chunk).await? {
+                match answer {
+                    Err(error) if !matches!(error, ElectrumError::Rpc { .. }) => return Err(error),
+                    answer => results.push(answer),
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    async fn answers<P: Serialize + Sync, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        params: &[P],
+    ) -> Result<Vec<Result<T, ElectrumError>>, ElectrumError> {
+        let mut answers: BTreeMap<usize, Result<T, ElectrumError>> = BTreeMap::new();
+        let mut batches: Vec<Vec<usize>> = vec![(0..params.len()).collect()];
+        while let Some(batch) = batches.pop() {
+            let asked: Vec<&P> = batch.iter().map(|&index| &params[index]).collect();
+            let mut oversized = Vec::new();
+            for (&index, answer) in batch.iter().zip(self.batch(method, &asked).await?) {
+                if batch.len() > 1 && answer.as_ref().is_err_and(is_oversized) {
+                    oversized.push(index);
+                } else {
+                    let decoded = answer.and_then(|raw| decode(self.label(), method, &raw));
+                    answers.insert(index, decoded);
+                }
+            }
+            let half = oversized.len().div_ceil(2).max(1);
+            batches.extend(oversized.chunks(half).map(<[usize]>::to_vec));
+        }
+        Ok(answers.into_values().collect())
     }
 
     async fn request<P: Serialize + Sync>(
@@ -105,14 +139,10 @@ impl RpcSocket {
         let id = self.next_id();
         let request = JsonRpcRequest::new(id, method.as_str(), params)?;
         let raws = self.dispatch(method, id, vec![id], encode_line(request.as_str())).await?;
-        Ok(raws.into_iter().next().expect("a group of one id answers with one result"))
+        raws.into_iter().next().expect("a group of one id answers with one result")
     }
 
-    async fn batch<P: Serialize + Sync>(
-        &self,
-        method: Method,
-        params: &[P],
-    ) -> Result<Vec<Box<RawValue>>, ElectrumError> {
+    async fn batch<P: Serialize + Sync>(&self, method: Method, params: &[P]) -> Answers {
         let mut ids = Vec::with_capacity(params.len());
         let mut requests = Vec::with_capacity(params.len());
         for entry in params {
@@ -137,7 +167,7 @@ impl RpcSocket {
         group_id: u64,
         ids: Vec<u64>,
         line: Vec<u8>,
-    ) -> Result<Vec<Box<RawValue>>, ElectrumError> {
+    ) -> Answers {
         let wait = self.inner.register(method, group_id, ids)?;
         if self.outgoing.send(line).await.is_err() {
             self.inner.abandon(group_id);
@@ -180,7 +210,8 @@ impl RetireReason {
     }
 }
 
-type Answer = Result<Vec<Box<RawValue>>, ElectrumError>;
+type Answer = Result<Box<RawValue>, ElectrumError>;
+type Answers = Result<Vec<Answer>, ElectrumError>;
 
 struct Inner {
     endpoint: EndpointLabel,
@@ -200,7 +231,7 @@ impl Inner {
         method: Method,
         group_id: u64,
         ids: Vec<u64>,
-    ) -> Result<oneshot::Receiver<Answer>, ElectrumError> {
+    ) -> Result<oneshot::Receiver<Answers>, ElectrumError> {
         let mut pending = self.pending.lock();
         // `retire` clears the flag before taking the lock, so a group is either refused
         // here or drained there.
@@ -212,7 +243,7 @@ impl Inner {
             pending.routes.insert(*id, Route { group_id, slot });
         }
         let remaining = ids.len();
-        let slots = vec![None; remaining];
+        let slots = ids.iter().map(|_| None).collect();
         pending.groups.insert(group_id, Group { method, ids, slots, remaining, reply });
         Ok(wait)
     }
@@ -243,8 +274,11 @@ impl Inner {
     }
 
     fn deliver_single(&self, message: Message) -> Result<(), RetireReason> {
-        // A push's content is ignored, since the sync it wakes re-fetches everything.
         let Some(id) = message.id else {
+            if let Some(error) = message.error {
+                return self.pending.lock().refuse_unnamed(&self.endpoint, &error);
+            }
+            // A push's content is ignored, since the sync it wakes re-fetches everything.
             self.notices.send_modify(|count| *count += 1);
             return Ok(());
         };
@@ -305,28 +339,45 @@ impl Pending {
         route: Route,
         message: Message,
     ) -> Result<(), RetireReason> {
-        if let Some(error) = message.error {
-            let failure = ElectrumError::Rpc {
-                endpoint: endpoint.clone(),
-                method: self.groups[&route.group_id].method,
-                code: error.code(),
-                message: error.message().to_owned(),
-            };
-            self.finish(route.group_id, Err(failure));
-            return Ok(());
-        }
-        let Some(result) = message.result else { return Err(RetireReason::Malformed) };
         let group = self.groups.get_mut(&route.group_id).expect("a routed id has its group");
-        if group.fill(route.slot, result)
+        let answer = match (message.error, message.result) {
+            (Some(error), _) => Err(refusal(endpoint, group.method, &error)),
+            (None, Some(result)) => Ok(result),
+            (None, None) => return Err(RetireReason::Malformed),
+        };
+        if group.fill(route.slot, answer)
             && let Some(group) = self.take(route.group_id)
         {
-            let values: Vec<Box<RawValue>> = group.slots.into_iter().flatten().collect();
-            let _ = group.reply.send(Ok(values));
+            let _ = group.reply.send(Ok(group.slots.into_iter().flatten().collect()));
         }
         Ok(())
     }
 
-    fn finish(&mut self, group_id: u64, outcome: Answer) {
+    /// Fulcrum refuses a whole batch with a null id, but a single request with its own id.
+    fn refuse_unnamed(
+        &mut self,
+        endpoint: &EndpointLabel,
+        error: &JsonRpcError,
+    ) -> Result<(), RetireReason> {
+        let has_batch = self.groups.values().any(|group| group.ids.len() > 1);
+        let mut candidates = self
+            .groups
+            .iter()
+            .filter(|(_, group)| !has_batch || group.ids.len() > 1)
+            .map(|(group_id, _)| *group_id);
+        match (candidates.next(), candidates.next()) {
+            (None, _) => Ok(()),
+            (Some(group_id), None) => {
+                let Group { method, ref ids, .. } = self.groups[&group_id];
+                let answers = ids.iter().map(|_| Err(refusal(endpoint, method, error))).collect();
+                self.finish(group_id, Ok(answers));
+                Ok(())
+            }
+            (Some(_), Some(_)) => Err(RetireReason::Gone),
+        }
+    }
+
+    fn finish(&mut self, group_id: u64, outcome: Answers) {
         if let Some(group) = self.take(group_id) {
             let _ = group.reply.send(outcome);
         }
@@ -344,16 +395,16 @@ impl Pending {
 struct Group {
     method: Method,
     ids: Vec<u64>,
-    slots: Vec<Option<Box<RawValue>>>,
+    slots: Vec<Option<Answer>>,
     remaining: usize,
-    reply: oneshot::Sender<Answer>,
+    reply: oneshot::Sender<Answers>,
 }
 
 impl Group {
-    fn fill(&mut self, slot: usize, value: Box<RawValue>) -> bool {
+    fn fill(&mut self, slot: usize, answer: Answer) -> bool {
         let entry = &mut self.slots[slot];
         if entry.is_none() {
-            *entry = Some(value);
+            *entry = Some(answer);
             self.remaining -= 1;
         }
         self.remaining == 0
@@ -364,6 +415,23 @@ impl Group {
 struct Route {
     group_id: u64,
     slot: usize,
+}
+
+fn refusal(endpoint: &EndpointLabel, method: Method, error: &JsonRpcError) -> ElectrumError {
+    if error.code() == EXCESSIVE_RESOURCE_USAGE {
+        return NetError::rate_limited(endpoint).into();
+    }
+    ElectrumError::Rpc {
+        endpoint: endpoint.clone(),
+        method,
+        code: error.code(),
+        message: error.message().to_owned(),
+    }
+}
+
+fn is_oversized(error: &ElectrumError) -> bool {
+    matches!(error, ElectrumError::Rpc { message, .. }
+        if OVERSIZED_ANSWERS.iter().any(|start| message.starts_with(start)))
 }
 
 fn decode<T: DeserializeOwned>(
@@ -447,5 +515,26 @@ mod tests {
                 Ok(Err(ElectrumError::Protocol { method: Method::ListUnspent, .. }))
             ));
         }
+    }
+
+    /// Fulcrum's whole answer to a batch past its per-IP limits.
+    #[test]
+    fn an_error_with_a_null_id_is_never_blamed_on_a_request_it_may_not_mean() {
+        let line =
+            r#"{"error":{"code":4,"message":"Batch limit exceeded"},"id":null,"jsonrpc":"2.0"}"#;
+        let inner = Inner::new(EndpointLabel::new("ssl", "electrum.invalid", Some(50002)));
+        let mut broadcast = inner.register(Method::Broadcast, 1, vec![1]).unwrap();
+        let mut batch = inner.register(Method::GetTransaction, 2, vec![2, 3]).unwrap();
+        inner.deliver(line.as_bytes()).expect("only the batch can be meant");
+        let answers = batch.try_recv().expect("the batch is refused at once").expect("answers");
+        assert!(matches!(
+            answers.as_slice(),
+            [Err(ElectrumError::Rpc { code: 4, .. }), Err(ElectrumError::Rpc { code: 4, .. })]
+        ));
+        broadcast.try_recv().expect_err("the broadcast is still waiting");
+
+        let _first = inner.register(Method::GetHistory, 4, vec![4, 5]).unwrap();
+        let _second = inner.register(Method::ListUnspent, 6, vec![6, 7]).unwrap();
+        inner.deliver(line.as_bytes()).expect_err("either batch can be meant");
     }
 }

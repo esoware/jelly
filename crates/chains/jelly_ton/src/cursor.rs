@@ -1,12 +1,37 @@
-use jelly_core::{Amount, CursorBytes, CustomToken, Token};
+use jelly_core::{Amount, Clock, CursorBytes, CustomToken, Token};
 use serde::{Deserialize, Serialize};
 use tonlib_core::types::TonAddress;
 
-use crate::client::Position;
+use crate::client::{Account, Position};
 use crate::error::TonError;
 use crate::history::{JettonWallet, Returns};
 
 const SCAN_VERSION: u8 = 2;
+
+/// The next endpoint can answer from an earlier block.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Seen {
+    tip: u64,
+    lt: u64,
+    utime: u32,
+}
+
+impl Seen {
+    /// An earlier block with the same last transaction is as good, and a deleted account has no
+    /// last transaction in a later one. A lower block with a later time proves this one false.
+    pub(crate) const fn is_newer_than(self, tip: u64, lt: u64, utime: u32) -> bool {
+        tip < self.tip && lt < self.lt && utime <= self.utime
+    }
+
+    fn advanced_to(self, tip: u64, lt: u64, utime: u32) -> Self {
+        if utime > self.utime {
+            Self { tip, lt, utime }
+        } else {
+            Self { tip: tip.max(self.tip), lt, utime: self.utime }
+        }
+    }
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +40,24 @@ pub(crate) struct Walk {
     head_lt: u64,
     stop_lt: u64,
     next: Option<Position>,
+    /// The time of the row above `next`.
+    #[serde(default)]
+    next_utime: Option<u32>,
+    /// When a node last named `head_lt` as the newest.
+    #[serde(default)]
+    head_utime: u32,
+    /// Oldest first.
+    #[serde(default)]
+    gaps: Vec<Gap>,
+}
+
+/// Starts at a page no endpoint could serve. Newer history doesn't wait for it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Gap {
+    next: Position,
+    next_utime: Option<u32>,
+    stop_lt: u64,
 }
 
 impl Walk {
@@ -26,24 +69,77 @@ impl Walk {
         self.head_lt = head.lt;
         if self.head_lt > self.stop_lt {
             self.next = Some(head.clone());
+            self.next_utime = None;
+            self.gaps.retain(|gap| gap.stop_lt < self.stop_lt);
         }
     }
 
-    pub(crate) fn position(&self) -> Option<Position> {
-        self.next.clone()
+    pub(crate) fn unread(&self) -> Option<(Position, u64)> {
+        let gap = self.gaps.last().map(|gap| (&gap.next, gap.stop_lt));
+        self.next
+            .as_ref()
+            .map(|next| (next, self.stop_lt))
+            .or(gap)
+            .map(|(next, stop_lt)| (next.clone(), stop_lt))
     }
 
-    pub(crate) const fn stop_lt(&self) -> u64 {
-        self.stop_lt
+    pub(crate) fn mark_read(&mut self, previous: Position, utime: u32) {
+        if self.next.is_some() {
+            if previous.lt <= self.stop_lt {
+                self.latest_lt = self.head_lt;
+                self.next = None;
+            } else {
+                self.next = Some(previous);
+                self.next_utime = Some(utime);
+            }
+        } else if let Some(gap) = self.gaps.last_mut() {
+            if previous.lt <= gap.stop_lt {
+                self.gaps.pop();
+            } else {
+                gap.next = previous;
+                gap.next_utime = Some(utime);
+            }
+        }
     }
 
-    pub(crate) const fn mark_read(&mut self, previous: Position) {
-        if previous.lt <= self.stop_lt {
+    pub(crate) fn pass_over(&mut self, head: &Position, floor: Option<u64>) -> bool {
+        if head.lt == self.head_lt {
+            return false;
+        }
+        // A head no row was read under can be one the account never had.
+        let Some(next) =
+            self.next.take_if(|next| head.lt > self.head_lt || next.lt == self.head_lt)
+        else {
+            return false;
+        };
+        if next.lt < self.head_lt {
+            let next_utime = self.next_utime;
+            self.gaps.push(Gap { next, next_utime, stop_lt: self.stop_lt });
             self.latest_lt = self.head_lt;
-            self.next = None;
-        } else {
-            self.next = Some(previous);
         }
+        self.begin(head, floor);
+        true
+    }
+
+    pub(crate) const fn mark_head(&mut self, head_lt: u64, utime: u32) {
+        if self.head_lt == head_lt {
+            self.head_utime = utime;
+        }
+    }
+
+    fn has_read_past(&self, lt: u64, utime: u32) -> bool {
+        self.head_utime > utime
+            && self.next.as_ref().is_none_or(|next| next.lt <= lt)
+            && self.gaps.iter().all(|gap| gap.next.lt <= lt)
+    }
+
+    pub(crate) fn unread_below(&self, head_lt: u64) -> Option<u64> {
+        let is_read = self.next.is_none() && self.latest_lt >= head_lt;
+        is_read.then(|| self.gaps.last().map_or(0, |gap| gap.next.lt))
+    }
+
+    pub(crate) fn gap_utime(&self) -> Option<u32> {
+        self.gaps.last()?.next_utime
     }
 
     const fn has_begun(&self) -> bool {
@@ -51,7 +147,7 @@ impl Walk {
     }
 
     pub(crate) const fn is_at(&self, head_lt: u64) -> bool {
-        self.next.is_none() && self.latest_lt >= head_lt
+        self.next.is_none() && self.latest_lt >= head_lt && self.gaps.is_empty()
     }
 }
 
@@ -63,6 +159,10 @@ pub(crate) struct JettonCursor {
     is_confirmed: bool,
     balance: Amount,
     balance_lt: u64,
+    #[serde(default)]
+    balance_tip: u64,
+    #[serde(default)]
+    balance_utime: u32,
     walk: Walk,
 }
 
@@ -74,6 +174,8 @@ impl JettonCursor {
             is_confirmed: answered.is_some(),
             balance: answered.unwrap_or(Amount::ZERO),
             balance_lt: 0,
+            balance_tip: 0,
+            balance_utime: 0,
             walk: Walk::default(),
         }
     }
@@ -104,6 +206,20 @@ impl JettonCursor {
         self.is_confirmed && self.balance_lt == head_lt
     }
 
+    pub(crate) const fn is_confirmed(&self) -> bool {
+        self.is_confirmed
+    }
+
+    pub(crate) const fn seen(&self) -> Seen {
+        Seen { tip: self.balance_tip, lt: self.balance_lt, utime: self.balance_utime }
+    }
+
+    pub(crate) fn mark_seen(&mut self, tip: u64, utime: u32) {
+        let Seen { tip, utime, .. } = self.seen().advanced_to(tip, self.balance_lt, utime);
+        self.balance_tip = tip;
+        self.balance_utime = utime;
+    }
+
     const fn confirm(&mut self, balance: Amount, head_lt: u64) {
         self.is_confirmed = true;
         self.balance = balance;
@@ -127,6 +243,8 @@ pub(crate) enum Stream {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Cursor {
     version: u8,
+    #[serde(default)]
+    seen: Seen,
     wallet: Walk,
     pub(crate) jettons: Vec<JettonCursor>,
     pub(crate) returns: Returns,
@@ -136,6 +254,7 @@ impl Default for Cursor {
     fn default() -> Self {
         Self {
             version: SCAN_VERSION,
+            seen: Seen::default(),
             wallet: Walk::default(),
             jettons: Vec::new(),
             returns: Returns::default(),
@@ -174,9 +293,27 @@ impl Cursor {
         }
     }
 
+    pub(crate) const fn is_ahead_of(&self, tip: u64, account: &Account) -> bool {
+        self.seen.is_newer_than(tip, account.last_transaction_id.lt, account.sync_utime)
+    }
+
+    pub(crate) fn can_follow(&self, tip: u64, account: &Account, clock: &dyn Clock) -> bool {
+        account.is_timely(clock) && !self.is_ahead_of(tip, account)
+    }
+
+    pub(crate) fn mark_seen(&mut self, tip: u64, lt: u64, utime: u32) {
+        self.seen = self.seen.advanced_to(tip, lt, utime);
+    }
+
+    pub(crate) fn has_wallet(&self, token: Token, wallet: &TonAddress) -> bool {
+        let wallet = wallet.to_hex();
+        self.jettons.iter().any(|jetton| jetton.token == token && jetton.wallet == wallet)
+    }
+
     /// Reads the whole history again when it was begun without this jetton. `answered` is the
     /// balance of a wallet that named the jetton back.
     pub(crate) fn learn(&mut self, token: Token, wallet: &TonAddress, answered: Option<Amount>) {
+        self.jettons.retain(|jetton| jetton.token != token);
         let jetton = JettonCursor::at(token, wallet.to_hex(), answered);
         if jetton.is_recognized() && self.wallet.has_begun() {
             self.start_over();
@@ -201,6 +338,16 @@ impl Cursor {
         for jetton in &mut self.jettons {
             jetton.walk = Walk::default();
         }
+    }
+
+    pub(crate) fn drop_final_sends(&mut self) {
+        let Self { returns, jettons, .. } = self;
+        returns.drop_jetton_sends(|token, lt, last_return_utime| {
+            jettons
+                .iter()
+                .find(|jetton| jetton.token == token)
+                .is_none_or(|jetton| jetton.walk.has_read_past(lt, last_return_utime))
+        });
     }
 
     pub(crate) fn jetton_wallets(&self) -> Result<Vec<JettonWallet>, TonError> {
@@ -235,6 +382,32 @@ mod tests {
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
         wire.as_object_mut().unwrap().remove("version");
         Cursor::decode(&serde_json::to_vec(&wire).unwrap()).unwrap_err();
+    }
+
+    #[test]
+    fn a_block_the_chain_never_had_refuses_the_real_ones_only_until_their_time_passes_it() {
+        let seen = Seen::default().advanced_to(100, 1_000, 500);
+        assert!(seen.is_newer_than(99, 900, 495), "a lagging node");
+        assert!(!seen.is_newer_than(99, 1_000, 495), "nothing happened in between");
+
+        let false_mark = seen.advanced_to(u64::MAX, u64::MAX, 505);
+        assert!(false_mark.is_newer_than(101, 1_100, 505));
+        assert!(!false_mark.is_newer_than(102, 1_100, 510));
+        let recovered = false_mark.advanced_to(102, 1_100, 510);
+        assert!(recovered.is_newer_than(101, 1_000, 505));
+    }
+
+    #[test]
+    fn a_walk_gives_up_a_head_no_row_was_read_under_for_a_lower_one() {
+        let at = |lt: u64| Position { lt, hash: [1; 32] };
+        let mut walk = Walk::default();
+        walk.begin(&at(9_000), None);
+        assert!(walk.pass_over(&at(500), None));
+        assert_eq!(walk.unread(), Some((at(500), 0)));
+
+        walk.mark_read(at(400), 1);
+        assert!(!walk.pass_over(&at(450), None), "the rows read so far belong to the head");
+        assert_eq!(walk.unread(), Some((at(400), 0)));
     }
 
     #[test]

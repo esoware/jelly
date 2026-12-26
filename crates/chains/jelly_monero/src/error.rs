@@ -209,8 +209,8 @@ impl MoneroError {
         }
     }
 
-    pub(crate) fn is_unreachable(&self) -> bool {
-        matches!(self, Self::Net(inner) if inner.is_unreachable())
+    pub(crate) const fn is_unsent(&self) -> bool {
+        matches!(self, Self::Net(inner) if inner.is_unsent())
     }
 
     const fn kind(&self) -> FailureKind {

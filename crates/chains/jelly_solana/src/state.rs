@@ -1,10 +1,10 @@
 //! Scans and sends persist as separate blobs, so a scan write can't overwrite a concurrent
 //! send. Only send writes take the async mutex, since scan writes are already single-flight.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
@@ -27,10 +27,21 @@ const SCAN_VERSION: u8 = 2;
 const SENDS_VERSION: u8 = 1;
 const ARCHIVE_PAUSE: Duration = Duration::from_secs(60);
 
+/// Stored in the scan blob, so the names are a disk format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TokenAccountSeen {
+    Open,
+    /// The slot it was first found closed at. What came in before may not be rooted yet.
+    ClosedAt(u64),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AddressState {
     scan: SignatureCursor,
     token_scans: BTreeMap<String, SignatureCursor>,
+    /// Tokens whose account may have received something no walk has read.
+    token_accounts: BTreeMap<String, TokenAccountSeen>,
     pending: Vec<Tracked>,
     first_attempts: BTreeMap<String, FirstAttempts>,
     is_scan_dirty: bool,
@@ -50,6 +61,7 @@ impl AddressState {
             Some(AssetId::Native(_) | AssetId::Token(Token::Listed(_))) | None => true,
         });
         if self.token_scans.len() < walked {
+            self.token_accounts.retain(|key, _| self.token_scans.contains_key(key));
             self.scan = SignatureCursor::default();
             self.is_scan_dirty = true;
         }
@@ -79,6 +91,8 @@ struct ScanWire {
     scan: SignatureCursor,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     tokens: BTreeMap<String, SignatureCursor>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    token_accounts: BTreeMap<String, TokenAccountSeen>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -123,6 +137,14 @@ pub(crate) struct States {
     write: AsyncMutex<()>,
     is_blocked: AtomicBool,
     archive_paused_until: Mutex<Option<Deadline>>,
+    /// Where the next pass starts to list.
+    first_listed: Mutex<Option<String>>,
+    read_through: Mutex<BTreeSet<String>>,
+    /// Signatures an endpoint may have, kept once their sends are settled.
+    handed_out: Mutex<BTreeSet<String>>,
+    /// The last read, not the highest ever, so one wrong answer blocks sends only until the next.
+    block_height: AtomicU64,
+    built: Mutex<BTreeMap<Vec<u8>, u64>>,
 }
 
 impl States {
@@ -134,7 +156,55 @@ impl States {
             write: AsyncMutex::new(()),
             is_blocked: AtomicBool::new(false),
             archive_paused_until: Mutex::new(None),
+            first_listed: Mutex::new(None),
+            read_through: Mutex::default(),
+            handed_out: Mutex::default(),
+            block_height: AtomicU64::new(0),
+            built: Mutex::default(),
         }
+    }
+
+    pub(crate) fn block_height(&self) -> u64 {
+        self.block_height.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_block_height(&self, block_height: u64) {
+        self.block_height.store(block_height, Ordering::Relaxed);
+    }
+
+    /// The network runs one signature once, so a second payment in the same bytes is never made.
+    pub(crate) fn claim_message(&self, message: &[u8], expiry_height: u64) -> bool {
+        let is_tracked = self
+            .addresses
+            .lock()
+            .values()
+            .any(|state| state.pending.iter().any(|held| held.is_signed_message(message)));
+        if is_tracked {
+            return false;
+        }
+        let block_height = self.block_height();
+        let mut built = self.built.lock();
+        built.retain(|_, expiry_height| *expiry_height >= block_height);
+        match built.entry(message.to_vec()) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(free) => {
+                free.insert(expiry_height);
+                true
+            }
+        }
+    }
+
+    /// A send past its last valid height is in the balance already or never will be.
+    pub(crate) fn in_flight(&self, address_id: i64) -> Vec<Tracked> {
+        let block_height = self.block_height();
+        self.addresses
+            .lock()
+            .get(&address_id)
+            .into_iter()
+            .flat_map(|state| &state.pending)
+            .filter(|held| held.is_sent && held.expiry_height >= block_height)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn can_ask_archive(&self, clock: &dyn Clock) -> bool {
@@ -143,6 +213,22 @@ impl States {
 
     pub(crate) fn pause_archive(&self, clock: &dyn Clock) {
         *self.archive_paused_until.lock() = Some(clock.deadline_in(ARCHIVE_PAUSE));
+    }
+
+    pub(crate) fn first_listed(&self) -> Option<String> {
+        self.first_listed.lock().clone()
+    }
+
+    pub(crate) fn set_first_listed(&self, account: Option<&str>) {
+        *self.first_listed.lock() = account.map(str::to_owned);
+    }
+
+    pub(crate) fn read_through(&self) -> BTreeSet<String> {
+        self.read_through.lock().clone()
+    }
+
+    pub(crate) fn set_read_through(&self, accounts: BTreeSet<String>) {
+        *self.read_through.lock() = accounts;
     }
 
     pub(crate) fn ensure_readable(&self) -> Result<(), SolanaError> {
@@ -183,6 +269,7 @@ impl States {
                 if let Some(wire) = row.cursor.with_bytes(ScanWire::decode) {
                     state.scan = wire.scan;
                     state.token_scans = wire.tokens;
+                    state.token_accounts = wire.token_accounts;
                 } else {
                     tracing::warn!(
                         target: TARGET,
@@ -197,6 +284,8 @@ impl States {
                 if let Some(pending) = row.payload.with_bytes(SendsWire::decode).filter(|entries| {
                     entries.iter().all(|entry| entry.address_id == address_id && entry.is_sent)
                 }) {
+                    let signatures = pending.iter().map(|entry| entry.signature.clone());
+                    self.handed_out.lock().extend(signatures);
                     state.pending = pending;
                 } else {
                     self.is_blocked.store(true, Ordering::Release);
@@ -212,6 +301,7 @@ impl States {
                     let current = held.get_mut();
                     current.scan = state.scan;
                     current.token_scans = state.token_scans;
+                    current.token_accounts = state.token_accounts;
                     current.is_scan_dirty = state.is_scan_dirty;
                 }
                 Entry::Vacant(free) => {
@@ -246,6 +336,29 @@ impl States {
                 state.token_scans.insert(token.asset().key(), scan);
             }
         }
+    }
+
+    pub(crate) fn token_account(
+        &self,
+        address_id: i64,
+        token: AssetId,
+    ) -> Option<TokenAccountSeen> {
+        self.addresses.lock().get(&address_id)?.token_accounts.get(&token.key()).copied()
+    }
+
+    pub(crate) fn set_token_account(
+        &self,
+        address_id: i64,
+        token: AssetId,
+        seen: Option<TokenAccountSeen>,
+    ) {
+        let mut addresses = self.addresses.lock();
+        let state = addresses.entry(address_id).or_default();
+        state.is_scan_dirty = true;
+        match seen {
+            Some(seen) => state.token_accounts.insert(token.key(), seen),
+            None => state.token_accounts.remove(&token.key()),
+        };
     }
 
     pub(crate) fn is_complete(&self, address_id: i64, tokens: &[SolanaToken]) -> bool {
@@ -286,7 +399,7 @@ impl States {
 
     /// Marks memory only after the write succeeds, so a send whose record failed is never
     /// resent. The mark lands before the write lock drops, so no later blob leaves it out.
-    pub(crate) async fn mark_sent(&self, signature: &str) -> Result<Option<i64>, SolanaError> {
+    pub(crate) async fn mark_sent(&self, signature: &str) -> Result<(), SolanaError> {
         let _writing = self.write.lock().await;
         self.ensure_readable()?;
         let composed = self
@@ -295,11 +408,12 @@ impl States {
             .iter()
             .find(|(_, state)| state.pending.iter().any(|held| held.signature == signature))
             .map(|(id, state)| (*id, SendsWire::encode(&state.pending, Some(signature))));
-        let Some((address_id, bytes)) = composed else { return Ok(None) };
+        let (address_id, bytes) = composed.ok_or(SolanaError::Untracked)?;
         self.cursors
             .reserve(CursorScope::Address(address_id), SENDS_SLOT, CursorBytes::new(bytes))
             .await
             .map_err(SolanaError::Cursor)?;
+        self.handed_out.lock().insert(signature.to_owned());
         if let Some(state) = self.addresses.lock().get_mut(&address_id) {
             for held in &mut state.pending {
                 if held.signature == signature {
@@ -307,7 +421,7 @@ impl States {
                 }
             }
         }
-        Ok(Some(address_id))
+        Ok(())
     }
 
     pub(crate) fn first_attempt(&self, signature: &str) -> FirstAttempt<'_> {
@@ -332,20 +446,41 @@ impl States {
 
     /// A refusal speaks only for its own attempt, so a send that may have left another way
     /// stays followed.
-    pub(crate) fn forget_refused(&self, attempt: &FirstAttempt<'_>) -> Option<i64> {
+    fn forget_refused(&self, attempt: &FirstAttempt<'_>) -> Option<Tracked> {
         let address_id = attempt.address_id.filter(|_| attempt.is_alone)?;
         let mut addresses = self.addresses.lock();
         let state = addresses.get_mut(&address_id)?;
         if state.first_attempts.get(&attempt.signature).is_some_and(|held| held.is_overlapped) {
             return None;
         }
-        let before = state.pending.len();
-        state.pending.retain(|held| held.signature != attempt.signature);
-        if state.pending.len() == before {
-            return None;
-        }
+        let index = state.pending.iter().position(|held| held.signature == attempt.signature)?;
         state.is_sends_dirty = true;
-        Some(address_id)
+        Some(state.pending.remove(index))
+    }
+
+    /// A send whose removal can't be written stays followed, because the stored one would be
+    /// resent after a restart.
+    pub(crate) async fn drop_refused(
+        &self,
+        attempt: &FirstAttempt<'_>,
+    ) -> Result<bool, SolanaError> {
+        let Some(refused) = self.forget_refused(attempt) else { return Ok(false) };
+        if let Err(error) = self.persist_sends(refused.address_id).await {
+            self.track(refused);
+            return Err(error);
+        }
+        self.handed_out.lock().remove(&attempt.signature);
+        Ok(true)
+    }
+
+    pub(crate) fn can_have_left(&self, attempt: &FirstAttempt<'_>) -> bool {
+        if attempt.address_id.is_none() && self.is_blocked.load(Ordering::Acquire) {
+            return true;
+        }
+        let is_overlapped = self.addresses.lock().values().any(|state| {
+            state.first_attempts.get(&attempt.signature).is_some_and(|held| held.is_overlapped)
+        });
+        is_overlapped || self.handed_out.lock().contains(&attempt.signature)
     }
 
     pub(crate) fn forget(&self, signature: &str) -> Option<i64> {
@@ -397,6 +532,7 @@ impl States {
             version: SCAN_VERSION,
             scan: state.scan.clone(),
             tokens: state.token_scans.clone(),
+            token_accounts: state.token_accounts.clone(),
         }) else {
             return Ok(());
         };
@@ -406,8 +542,8 @@ impl States {
             .await
             .map_err(SolanaError::Cursor)?;
         if let Some(state) = self.addresses.lock().get_mut(&address_id)
-            && state.scan == snapshot.scan
-            && state.token_scans == snapshot.tokens
+            && (&state.scan, &state.token_scans, &state.token_accounts)
+                == (&snapshot.scan, &snapshot.tokens, &snapshot.token_accounts)
         {
             state.is_scan_dirty = false;
         }
@@ -773,9 +909,9 @@ mod tests {
         states.track(tracked("one", 7));
         states.track(tracked("two", 9));
         assert_eq!(states.pending_count(), 2);
-        assert_eq!(states.mark_sent("one").await.expect("the send is recorded"), Some(7));
+        states.mark_sent("one").await.expect("the send is recorded");
         assert!(states.pending().iter().any(|entry| entry.signature == "one" && entry.is_sent));
-        assert_eq!(states.mark_sent("missing").await.expect("nothing to record"), None);
+        assert!(matches!(states.mark_sent("missing").await, Err(SolanaError::Untracked)));
         let fresh = States::new(store, Vec::new());
         fresh.load(&[7]).await.expect("a load");
         assert!(fresh.pending().iter().all(|entry| entry.signature == "one" && entry.is_sent));
@@ -789,16 +925,19 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_forgets_only_a_send_no_other_attempt_could_have_forwarded() {
         let (states, _) = states();
+        let released = |attempt: &FirstAttempt<'_>| {
+            states.forget_refused(attempt).map(|refused| refused.address_id)
+        };
         states.track(tracked("first", 7));
         let first = states.first_attempt("first");
         states.mark_sent("first").await.unwrap();
         assert!(states.pending().is_empty(), "a pass leaves a send alone while it is out");
-        assert_eq!(states.forget_refused(&first), Some(7));
+        assert_eq!(released(&first), Some(7));
         drop(first);
 
         states.track(Tracked { is_sent: true, ..tracked("retry", 7) });
         let retry = states.first_attempt("retry");
-        assert_eq!(states.forget_refused(&retry), None, "the earlier attempt may have landed");
+        assert_eq!(released(&retry), None, "the earlier attempt may have landed");
         drop(retry);
 
         states.track(tracked("overlapped", 7));
@@ -806,7 +945,7 @@ mod tests {
         let other = states.first_attempt("overlapped");
         drop(other);
         assert!(states.pending().iter().all(|held| held.signature != "overlapped"));
-        assert_eq!(states.forget_refused(&one), None, "the other attempt may have forwarded it");
+        assert_eq!(released(&one), None, "the other attempt may have forwarded it");
         drop(one);
         assert_eq!(states.pending().len(), 2, "both kept sends are a pass's to follow again");
     }
@@ -824,7 +963,7 @@ mod tests {
     async fn resigning_a_sent_signature_preserves_its_durable_tracking() {
         let (states, store) = states();
         states.track(tracked("one", 7));
-        assert_eq!(states.mark_sent("one").await.unwrap(), Some(7));
+        states.mark_sent("one").await.unwrap();
         let before = States::new(Arc::<MemoryCursorStore>::clone(&store), Vec::new());
         before.load(&[7]).await.unwrap();
         assert_eq!(before.pending(), vec![Tracked { is_sent: true, ..tracked("one", 7) }]);

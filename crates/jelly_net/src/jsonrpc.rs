@@ -94,7 +94,7 @@ impl JsonRpcError {
     fn into_error(self, label: &EndpointLabel) -> NetError {
         let code = self.code();
         if code == 429 {
-            return NetError::RateLimited { endpoint: label.clone(), retry_after: None };
+            return NetError::rate_limited(label);
         }
         let (Self::Object { message, .. } | Self::Message(message)) = self;
         NetError::Rpc { endpoint: label.clone(), code, message }

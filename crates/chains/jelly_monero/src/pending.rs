@@ -1,8 +1,6 @@
 use std::fmt;
 
-use jelly_core::{
-    Amount, RetryPolicy, TxDetection, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
-};
+use jelly_core::{Amount, TxDetection, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::broadcast::BroadcastReply;
@@ -65,10 +63,19 @@ impl InFlight {
         landed.map(|height| Settled::Landed { height })
     }
 
+    const fn age_at(&self, tip_height: u64) -> u64 {
+        tip_height.saturating_sub(self.sent_at_height)
+    }
+
     /// Monero transactions never expire, so only a budget can turn a run of "not held"
     /// answers into giving up.
-    const fn is_out_of_budget(&self, tip_height: u64, budget_blocks: u64) -> bool {
-        tip_height.saturating_sub(self.sent_at_height) >= budget_blocks
+    ///
+    /// A node that is behind denies a send mined past its tip, so the scan must have passed
+    /// every block it could be in.
+    fn is_dead(&self, state: &ScanState, budget_blocks: u64) -> bool {
+        let tip = state.tip_height();
+        self.age_at(tip) >= budget_blocks
+            && state.has_scanned(self.sent_at_height.saturating_add(1), tip)
     }
 }
 
@@ -114,12 +121,8 @@ impl TerminalSend {
 }
 
 /// The terminal sends must be durable before `settled_through` moves past them.
-pub(crate) async fn follow_up(
-    pass: &Pass<'_>,
-    tip: u64,
-    has_acknowledged: bool,
-) -> Result<(), MoneroError> {
-    let waiting_sends: Vec<InFlight> = pass.state.lock().sends().in_flight().cloned().collect();
+pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result<(), MoneroError> {
+    let waiting_sends: Vec<InFlight> = pass.state.lock().sends().to_follow_up().cloned().collect();
     for send in waiting_sends {
         // A guard in the match scrutinee would live through the arms, which lock the
         // state again.
@@ -139,10 +142,15 @@ pub(crate) async fn follow_up(
 
         let ring = Some(send.endpoint.as_str());
         let asked = match pass.node.is_known(ring, send.txid).await {
-            Err(error) if error.is_unreachable() => {
+            Ok(is_known) => Ok((is_known, ring)),
+            Err(error) => {
+                tracing::debug!(
+                    target: TARGET,
+                    %error,
+                    "the ring node did not answer for a monero send, so another node is asked"
+                );
                 pass.node.is_known(None, send.txid).await.map(|is_known| (is_known, None))
             }
-            answered => answered.map(|is_known| (is_known, ring)),
         };
         let (is_known, via) = match asked {
             Ok(asked) => asked,
@@ -158,10 +166,18 @@ pub(crate) async fn follow_up(
         if is_known {
             continue;
         }
-        if send.is_out_of_budget(tip, pass.config.abandon_after_blocks) {
-            pass.state.lock().retire_failed(&send.txid)?;
-        } else {
-            resend(pass, &send, via).await?;
+        let should_resend = {
+            let mut state = pass.state.lock();
+            if send.is_dead(&state, pass.config.abandon_after_blocks) {
+                state.retire_failed(&send.txid)?;
+                continue;
+            }
+            let tip = state.tip_height();
+            send.age_at(tip) <= pass.config.resend_blocks()
+                && state.sends_mut().claim_resend(send.txid, tip)
+        };
+        if should_resend {
+            resend(pass, &send, via).await;
         }
     }
     let terminal = {
@@ -186,39 +202,34 @@ pub(crate) async fn follow_up(
 }
 
 /// Resending the identical bytes is safe because the network deduplicates by txid.
-async fn resend(pass: &Pass<'_>, send: &InFlight, via: Option<&str>) -> Result<(), MoneroError> {
+///
+/// A refusal settles nothing, because a node may hold the bytes from an earlier attempt.
+async fn resend(pass: &Pass<'_>, send: &InFlight, via: Option<&str>) {
     let Ok(transaction) = parse_signed(&send.raw) else {
         tracing::warn!(
             target: TARGET,
             "a stored monero transaction does not decode, so it cannot be resent"
         );
-        return Ok(());
+        return;
     };
     let reply = match via {
-        Some(endpoint) => broadcast_through_ring(pass.node.as_ref(), endpoint, &transaction).await,
+        Some(endpoint) => broadcast_through_ring(pass.node.as_ref(), endpoint, &transaction)
+            .await
+            .map(|delivery| delivery.reply),
         None => pass.node.broadcast(None, &transaction).await,
     };
     match reply {
-        Ok(BroadcastReply::Accepted) => Ok(()),
-        Ok(BroadcastReply::Refused(rejection)) => {
-            if rejection.retry == RetryPolicy::FinalEverywhere {
-                return pass.state.lock().retire_failed(&send.txid);
-            }
-            tracing::debug!(
-                target: TARGET,
-                detail = %rejection.detail,
-                "a monero resend was refused"
-            );
-            Ok(())
-        }
-        Err(error) => {
-            tracing::debug!(
-                target: TARGET,
-                %error,
-                "a monero resend did not reach a node"
-            );
-            Ok(())
-        }
+        Ok(BroadcastReply::Accepted) => {}
+        Ok(BroadcastReply::Refused(rejection)) => tracing::debug!(
+            target: TARGET,
+            detail = %rejection.detail,
+            "a monero resend was refused"
+        ),
+        Err(error) => tracing::debug!(
+            target: TARGET,
+            %error,
+            "a monero resend did not reach a node"
+        ),
     }
 }
 
@@ -292,11 +303,11 @@ mod tests {
     }
 
     #[test]
-    fn a_budget_is_measured_from_the_height_it_was_sent_at() {
+    fn an_age_is_measured_from_the_height_it_was_sent_at() {
         let send = send(vec![[1; 32]]);
-        assert!(!send.is_out_of_budget(1_000, 720));
-        assert!(!send.is_out_of_budget(1_719, 720));
-        assert!(send.is_out_of_budget(1_720, 720));
+        assert_eq!(send.age_at(999), 0);
+        assert_eq!(send.age_at(1_000), 0);
+        assert_eq!(send.age_at(1_720), 720);
     }
 
     #[test]

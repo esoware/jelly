@@ -1,13 +1,12 @@
 use serde::Deserialize;
-use tonlib_core::cell::dict::predefined_readers::{key_reader_u16, val_reader_ref_cell};
-use tonlib_core::cell::{ArcCell, Cell, CellParser};
-use tonlib_core::tlb_types::block::coins::Grams;
-use tonlib_core::tlb_types::block::message::{CommonMsgInfo, Message};
-use tonlib_core::tlb_types::block::msg_address::MsgAddress;
-use tonlib_core::tlb_types::tlb::TLB as _;
+use tonlib_core::cell::{ArcCell, CellParser};
+use tonlib_core::tlb_types::block::state_init::StateInit;
+use tonlib_core::tlb_types::primitives::either::EitherRef;
 use tonlib_core::types::TonAddress;
 
+use crate::boc;
 use crate::client::{Position, base64_bytes};
+use crate::dict;
 use crate::error::TonError;
 use crate::sign::normalized_hash;
 
@@ -42,7 +41,7 @@ pub(crate) enum Inbound {
 pub(crate) struct Outbound {
     pub(crate) to: TonAddress,
     pub(crate) value_nanogram: u64,
-    /// `fwd_fee` and `ihr_fee`, which the sender pays beyond `total_fees`.
+    /// The forwarding fee, which the sender pays beyond `total_fees`.
     pub(crate) fee_nanogram: u64,
     pub(crate) is_bounceable: bool,
     pub(crate) body: ArcCell,
@@ -61,7 +60,7 @@ impl AccountTx {
     /// total_fees state_update:^ description:^`, from
     /// <https://github.com/ton-blockchain/ton/blob/master/crypto/block/block.tlb>.
     pub(crate) fn read(&self, account: &TonAddress) -> Result<Tx, TonError> {
-        let cell = Cell::from_boc(&base64_bytes(&self.data)?)?;
+        let cell = boc::root(&base64_bytes(&self.data)?)?;
         let mut parser = cell.parser();
         if parser.load_u8(4)? != 7
             || parser.load_tonhash()? != account.hash_part
@@ -78,7 +77,7 @@ impl AccountTx {
         let outgoing_count = parser.load_u16(15)?;
         parser.load_u8(4)?;
         let messages = parser.next_reference()?;
-        let fee_nanogram = u64::try_from(parser.load_coins()?).map_err(|_| TonError::Protocol)?;
+        let fee_nanogram = nanogram(&mut parser)?;
         if parser.load_bit()? {
             parser.next_reference()?;
         }
@@ -87,55 +86,46 @@ impl AccountTx {
         parser.ensure_empty()?;
         let mut messages = messages.parser();
         let incoming =
-            messages.load_maybe_cell_ref()?.map(|cell| Message::from_cell(&cell)).transpose()?;
-        let outgoing = messages.load_dict(15, key_reader_u16, val_reader_ref_cell)?;
-        if outgoing.len() != usize::from(outgoing_count) {
+            messages.load_maybe_cell_ref()?.map(|cell| Message::read(&cell)).transpose()?;
+        let outgoing = messages.load_maybe_cell_ref()?;
+        messages.ensure_empty()?;
+        if outgoing.is_some() != (outgoing_count > 0) {
             return Err(TonError::Protocol);
         }
-        messages.ensure_empty()?;
-        let mut indexed: Vec<(u16, ArcCell)> = outgoing.into_iter().collect();
-        indexed.sort_by_key(|(index, _)| *index);
         let mut txid = hex::encode(self.transaction_id.hash);
         let inbound = match incoming {
             None => Inbound::None,
-            Some(message) => match message.info {
-                CommonMsgInfo::ExtIn(info) => {
-                    if message_address(&info.dest)? != *account {
-                        return Err(TonError::Protocol);
-                    }
-                    txid = normalized_hash(account, &message.body.value)?;
-                    Inbound::External
+            Some(Message { info: Info::ExternalIn { to }, body }) if to == *account => {
+                txid = normalized_hash(account, &body)?;
+                Inbound::External
+            }
+            Some(Message { info: Info::Internal(info), body }) if info.to == *account => {
+                Inbound::Internal {
+                    from: info.from,
+                    value_nanogram: info.value_nanogram,
+                    is_bounced: info.is_bounced,
+                    body,
                 }
-                CommonMsgInfo::Int(info) => {
-                    if message_address(&info.dest)? != *account {
-                        return Err(TonError::Protocol);
-                    }
-                    Inbound::Internal {
-                        from: message_address(&info.src)?,
-                        value_nanogram: grams_nanogram(&info.value.grams)?,
-                        is_bounced: info.bounced,
-                        body: message.body.value,
-                    }
-                }
-                CommonMsgInfo::ExtOut(_) => return Err(TonError::Protocol),
-            },
+            }
+            Some(_) => return Err(TonError::Protocol),
         };
-        let mut outbound = Vec::with_capacity(indexed.len());
-        for (_, cell) in indexed {
-            let message = Message::from_cell(&cell)?;
-            if let CommonMsgInfo::Int(info) = message.info {
-                if message_address(&info.src)? != *account {
-                    return Err(TonError::Protocol);
-                }
-                outbound.push(Outbound {
-                    to: message_address(&info.dest)?,
-                    value_nanogram: grams_nanogram(&info.value.grams)?,
-                    fee_nanogram: grams_nanogram(&info.fwd_fee)?
-                        .checked_add(grams_nanogram(&info.ihr_fee)?)
-                        .ok_or(TonError::Protocol)?,
-                    is_bounceable: info.bounce,
-                    body: message.body.value,
-                });
+        let mut outbound = Vec::new();
+        for index in 0..outgoing_count {
+            let messages = outgoing.as_ref().ok_or(TonError::Protocol)?;
+            // The dictionary is keyed by fifteen bits.
+            let key = dict::bits(&index.to_be_bytes());
+            let entry = dict::find(messages, &key[1..])?.ok_or(TonError::Protocol)?;
+            let Message { info, body } = Message::read(&entry.parser().next_reference()?)?;
+            match info {
+                Info::Internal(info) if info.from == *account => outbound.push(Outbound {
+                    to: info.to,
+                    value_nanogram: info.value_nanogram,
+                    fee_nanogram: info.fee_nanogram,
+                    is_bounceable: info.is_bounceable,
+                    body,
+                }),
+                Info::ExternalOut => {}
+                Info::Internal(_) | Info::ExternalIn { .. } => return Err(TonError::Protocol),
             }
         }
         Ok(Tx {
@@ -151,12 +141,76 @@ impl AccountTx {
     }
 }
 
-fn message_address<T: Clone + Into<MsgAddress>>(address: &T) -> Result<TonAddress, TonError> {
-    TonAddress::from_msg_address(address.clone()).map_err(|_| TonError::Protocol)
+/// block.tlb's `message$_ info:CommonMsgInfo init:(Maybe (Either StateInit ^StateInit))
+/// body:(Either X ^X)`.
+struct Message {
+    info: Info,
+    body: ArcCell,
 }
 
-fn grams_nanogram(grams: &Grams) -> Result<u64, TonError> {
-    u64::try_from(&grams.amount).map_err(|_| TonError::Protocol)
+enum Info {
+    Internal(Internal),
+    ExternalIn { to: TonAddress },
+    ExternalOut,
+}
+
+struct Internal {
+    is_bounceable: bool,
+    is_bounced: bool,
+    from: TonAddress,
+    to: TonAddress,
+    value_nanogram: u64,
+    fee_nanogram: u64,
+}
+
+impl Message {
+    fn read(cell: &ArcCell) -> Result<Self, TonError> {
+        let mut parser = cell.parser();
+        let is_external = parser.load_bit()?;
+        let is_outgoing = is_external && parser.load_bit()?;
+        if is_outgoing {
+            return Ok(Self { info: Info::ExternalOut, body: ArcCell::default() });
+        }
+        let info = if is_external {
+            parser.load_msg_address()?;
+            let to = parser.load_address()?;
+            parser.load_coins()?;
+            Info::ExternalIn { to }
+        } else {
+            Info::Internal(Internal::read(&mut parser)?)
+        };
+        parser.load_tlb::<Option<EitherRef<StateInit>>>()?;
+        Ok(Self { info, body: parser.load_tlb::<EitherRef<ArcCell>>()?.value })
+    }
+}
+
+impl Internal {
+    /// Reads the rest of `int_msg_info$0 ihr_disabled:Bool bounce:Bool bounced:Bool src dest
+    /// value:CurrencyCollection extra_flags:(VarUInteger 16) fwd_fee:Grams created_lt:uint64
+    /// created_at:uint32`. tonlib-core's own reader takes everything after the Gram for the extra
+    /// currencies.
+    fn read(parser: &mut CellParser<'_>) -> Result<Self, TonError> {
+        let is_ihr_disabled = parser.load_bit()?;
+        let is_bounceable = parser.load_bit()?;
+        let is_bounced = parser.load_bit()?;
+        let from = parser.load_address()?;
+        let to = parser.load_address()?;
+        let value_nanogram = nanogram(parser)?;
+        parser.load_maybe_cell_ref()?;
+        // `extra_flags` was `ihr_fee`, which only a message with IHR paid.
+        let ihr_fee_nanogram = nanogram(parser)?;
+        let mut fee_nanogram = nanogram(parser)?;
+        if !is_ihr_disabled {
+            fee_nanogram = fee_nanogram.checked_add(ihr_fee_nanogram).ok_or(TonError::Protocol)?;
+        }
+        parser.load_u64(64)?;
+        parser.load_u32(32)?;
+        Ok(Self { is_bounceable, is_bounced, from, to, value_nanogram, fee_nanogram })
+    }
+}
+
+fn nanogram(parser: &mut CellParser<'_>) -> Result<u64, TonError> {
+    u64::try_from(parser.load_coins()?).map_err(|_| TonError::Protocol)
 }
 
 /// Reads block.tlb's `trans_ord$0000` description through its bounce phase.
@@ -266,5 +320,20 @@ mod tests {
         assert_eq!(send.outbound.len(), 1);
         assert!(send.outbound[0].is_bounceable);
         assert_eq!(send.outbound[0].value_nanogram, 50_000_000);
+    }
+
+    #[test]
+    fn bug_a_payment_that_brings_an_extra_currency_is_read() {
+        // A mainnet payment of 1.2 Gram that also brings currencies 239 and -17.
+        let row: AccountTx =
+            serde_json::from_str(include_str!("../tests/fixtures/extra_currency.json")).unwrap();
+        let tx = row.read(&address("EQCYv992KVNNCKZHSLLJgM2GGzsgL0UgWP24BCQBaAdqSE2I"));
+        assert!(
+            matches!(
+                tx,
+                Ok(Tx { inbound: Inbound::Internal { value_nanogram: 1_200_000_000, .. }, .. })
+            ),
+            "a payment of 1.2 Gram stops every pass at its row: {tx:?}"
+        );
     }
 }

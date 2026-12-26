@@ -34,6 +34,7 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::XautBep20,
     ],
     token_standard: "BEP-20",
+    weth9: Some("0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c"),
     // Since the Fermi hard fork of 14 January 2026.
     block_millis: 450,
     watch_floor: Duration::from_secs(6),
@@ -41,6 +42,7 @@ pub const PARAMS: EvmParams = EvmParams {
     // The base fee is near zero, so the tip decides inclusion.
     min_priority_fee_wei: 50_000_000,
     max_priority_fee_wei: None,
+    max_tx_gas: Some(16_777_216),
     // Past finality, plus room for a public node lagging the one that reported the tip.
     confirmations_target: 15,
     log_window_blocks: 1_000,

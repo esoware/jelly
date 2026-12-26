@@ -61,7 +61,10 @@ async fn signing_server(
 }
 
 async fn first_use(port: u16) -> Result<(), NetError> {
-    let pins: Arc<dyn PinStore> = Arc::new(MemoryPinStore::new());
+    connect_recording(Arc::new(MemoryPinStore::new()), port).await
+}
+
+async fn connect_recording(pins: Arc<dyn PinStore>, port: u16) -> Result<(), NetError> {
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
     let dialer = Dialer::pinned(pins, clock, ChainId::Bitcoin, None, Duration::from_secs(5))
         .expect("a pinned dialer");
@@ -155,4 +158,22 @@ async fn a_handshake_signed_by_a_key_the_certificate_does_not_hold_is_refused() 
             version.version
         );
     }
+}
+
+#[tokio::test]
+async fn bug_a_key_the_server_never_proved_it_holds_is_not_pinned() {
+    let (port, server) =
+        signing_server(OTHER_KEY, DEFAULT_VERSIONS).await.expect("a loopback tls server");
+    let pins = Arc::new(MemoryPinStore::new());
+
+    connect_recording(Arc::<MemoryPinStore>::clone(&pins), port)
+        .await
+        .expect_err("the handshake is signed by a key the certificate does not hold");
+    server.abort();
+
+    assert_eq!(
+        pins.get(ChainId::Bitcoin, "127.0.0.1", port).unwrap(),
+        None,
+        "a handshake that failed should leave no pin, because the pin locks out the real server"
+    );
 }

@@ -6,7 +6,7 @@ use jelly_core::wire_enum;
 use serde::{Deserialize, Serialize};
 
 use crate::error::EvmError;
-use crate::units;
+use crate::{abi, units};
 
 wire_enum! {
     pub(crate) enum BlockTag {
@@ -102,9 +102,41 @@ pub(crate) struct Receipt {
     #[serde(default, with = "alloy::serde::quantity::opt")]
     pub(crate) block_number: Option<u64>,
     pub(crate) block_hash: Option<B256>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) logs: Option<Vec<ReceiptLog>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ReceiptLog {
+    #[serde(default)]
+    topics: Vec<B256>,
 }
 
 impl Receipt {
+    /// For a mined transaction whose receipt is gone.
+    pub(crate) const fn unstated(transaction_hash: B256, landing: Landing) -> Self {
+        Self {
+            transaction_hash,
+            status: None,
+            gas_used: None,
+            effective_gas_price: None,
+            l1_fee: None,
+            block_number: Some(landing.height),
+            block_hash: landing.block_hash,
+            logs: None,
+        }
+    }
+
+    /// Tokens from before ERC-20 settled log the payer as data, not as a topic.
+    pub(crate) fn can_have_paid_tokens(&self, payer: Address) -> bool {
+        self.logs.as_ref().is_none_or(|logs| {
+            logs.iter().any(|log| {
+                log.topics.first() == Some(&abi::TRANSFER_TOPIC)
+                    && log.topics.get(1).is_none_or(|from| *from == payer.into_word())
+            })
+        })
+    }
+
     pub(crate) const fn landing(&self) -> Option<Landing> {
         match self.block_number {
             Some(height) => Some(Landing { height, block_hash: self.block_hash }),
@@ -131,6 +163,16 @@ impl Receipt {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Landing {
     pub(crate) height: u64,
+    pub(crate) block_hash: Option<B256>,
+}
+
+/// `block_number` is null in the mempool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KnownTx {
+    pub(crate) hash: Option<B256>,
+    #[serde(default, with = "alloy::serde::quantity::opt")]
+    pub(crate) block_number: Option<u64>,
     pub(crate) block_hash: Option<B256>,
 }
 

@@ -29,6 +29,7 @@ mod slp;
 #[cfg(feature = "test-util")]
 pub mod test_util;
 mod token;
+mod unsettled;
 mod unspent;
 mod utxo;
 mod weight;

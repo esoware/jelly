@@ -3,18 +3,22 @@ use std::sync::Arc;
 use alloy::eips::BlockNumberOrTag;
 use alloy::primitives::{Address, B256, Bytes, U256};
 use jelly_core::{ChainId, TokenFacts};
-use serde::de::IgnoredAny;
 
 use crate::abi::{self, MULTICALL3};
 use crate::error::EvmError;
 use crate::fee;
 use crate::method::Method;
 use crate::node::{Answered, EvmNode, RpcCall};
-use crate::rpc::{BlockTag, CallObject, FeeHistory, LogEntry, LogFilter, Receipt};
+use crate::rpc::{
+    BlockTag, CallObject, FeeHistory, KnownTx, Landing, LogEntry, LogFilter, Receipt,
+};
 use crate::token::{TokenHolding, TokenMeta};
 use crate::units;
 
 const TARGET: &str = "jelly::evm::client";
+
+/// Geth reports block zero until its first sync is done.
+const FIRST_SYNCED_BLOCK: u64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BalanceRead {
@@ -55,8 +59,10 @@ impl BalanceRead {
 /// One node answers the whole batch, so its nonces and receipts describe the same chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Recheck {
+    pub(crate) at_block: u64,
     pub(crate) nonces: Vec<(Address, u64)>,
-    pub(crate) sightings: Vec<Sighting>,
+    /// Leaves out a transaction whose receipt names its block.
+    pub(crate) places: Vec<(B256, Place)>,
 }
 
 impl Recheck {
@@ -64,22 +70,22 @@ impl Recheck {
         self.nonces.iter().find(|(known, _)| *known == owner).map(|(_, nonce)| *nonce)
     }
 
-    pub(crate) fn sighting(&self, txid: B256) -> Option<Sighting> {
-        self.sightings.iter().find(|sighting| sighting.txid == txid).copied()
+    pub(crate) fn place_of(&self, txid: B256) -> Option<Place> {
+        self.places.iter().find(|(known, _)| *known == txid).map(|(_, place)| *place)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Sighting {
-    pub(crate) txid: B256,
-    pub(crate) has_receipt: bool,
-    /// `eth_getTransactionByHash` found it, in a block or the mempool.
-    pub(crate) is_known: bool,
+pub(crate) enum Place {
+    Nowhere,
+    Mempool,
+    Block(Landing),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Preflight {
     pub(crate) nonce: u64,
+    pub(crate) mined_nonce: Option<u64>,
     pub(crate) native_balance_wei: u128,
     pub(crate) token: Option<TokenHolding>,
     pub(crate) fees: Option<FeeHistory>,
@@ -97,7 +103,7 @@ impl EvmClient {
     }
 
     pub(crate) async fn block_number(&self) -> Result<u64, EvmError> {
-        let call = RpcCall::bare(Method::BlockNumber);
+        let call = RpcCall::height(FIRST_SYNCED_BLOCK);
         height_at(&self.node.call(&call).await?, 0)
     }
 
@@ -106,9 +112,35 @@ impl EvmClient {
         units::to_u64("gas estimate", self.node.call(&call).await?.decode(Method::EstimateGas)?)
     }
 
-    pub(crate) async fn logs(&self, filter: &LogFilter) -> Result<Vec<LogEntry>, EvmError> {
-        let call = RpcCall::new(Method::GetLogs, &(filter,));
-        self.node.call(&call).await?.decode(Method::GetLogs)
+    /// Also the answering node's height, because some nodes answer a window that ends past it with
+    /// the logs they have.
+    pub(crate) async fn logs(
+        &self,
+        filter: &LogFilter,
+        least: u64,
+    ) -> Result<(Vec<LogEntry>, u64), EvmError> {
+        let calls = [RpcCall::height(least), RpcCall::new(Method::GetLogs, &(filter,))];
+        let answered = self.node.batch(&calls).await?;
+        answered.check_count(Method::GetLogs, calls.len())?;
+        let height = height_at(&answered, 0)?;
+        Ok((answered.decode_at(1, Method::GetLogs)?, height))
+    }
+
+    pub(crate) async fn unmined(&self, txids: &[B256], least: u64) -> Result<Vec<B256>, EvmError> {
+        let mut calls = vec![RpcCall::height(least)];
+        calls
+            .extend(txids.iter().map(|txid| RpcCall::new(Method::GetTransactionReceipt, &(txid,))));
+        let answered = self.node.batch(&calls).await?;
+        answered.check_count(Method::GetTransactionReceipt, calls.len())?;
+        let mut unmined = Vec::new();
+        for (index, txid) in (1..).zip(txids) {
+            let receipt: Option<Receipt> =
+                answered.decode_at(index, Method::GetTransactionReceipt)?;
+            if receipt.is_none_or(|receipt| receipt.landing().is_none()) {
+                unmined.push(*txid);
+            }
+        }
+        Ok(unmined)
     }
 
     /// `None` for both a pending and an evicted transaction.
@@ -122,8 +154,24 @@ impl EvmClient {
             .collect();
         let answered = self.node.batch(&calls).await?;
         answered.check_count(Method::GetTransactionReceipt, txids.len())?;
-        (0..txids.len())
-            .map(|index| answered.decode_at(index, Method::GetTransactionReceipt))
+        txids
+            .iter()
+            .enumerate()
+            .map(|(index, txid)| {
+                let receipt: Option<Receipt> =
+                    answered.decode_at(index, Method::GetTransactionReceipt)?;
+                Ok(receipt.filter(|receipt| {
+                    let is_asked_for = receipt.transaction_hash == *txid;
+                    if !is_asked_for {
+                        tracing::warn!(
+                            target: TARGET,
+                            endpoint = %answered.endpoint(),
+                            "a receipt for a transaction nobody asked about was dropped"
+                        );
+                    }
+                    is_asked_for
+                }))
+            })
             .collect()
     }
 
@@ -151,19 +199,34 @@ impl EvmClient {
             let nonce: U256 = answered.decode_at(position, Method::GetTransactionCount)?;
             nonces.push((*owner, units::to_u64("account nonce", nonce)?));
         }
-        let mut sightings = Vec::with_capacity(txids.len());
+        let mut places = Vec::with_capacity(txids.len());
         for (index, txid) in txids.iter().enumerate() {
             let at = owners.len() + index * 2;
             let receipt: Option<Receipt> = answered.decode_at(at, Method::GetTransactionReceipt)?;
-            let known: Option<IgnoredAny> =
+            let known: Option<KnownTx> =
                 answered.decode_at(at + 1, Method::GetTransactionByHash)?;
-            sightings.push(Sighting {
-                txid: *txid,
-                has_receipt: receipt.is_some_and(|receipt| receipt.landing().is_some()),
-                is_known: known.is_some(),
-            });
+            let is_foreign = receipt.as_ref().is_some_and(|found| found.transaction_hash != *txid)
+                || known.and_then(|found| found.hash).is_some_and(|hash| hash != *txid);
+            if is_foreign {
+                return Err(EvmError::answer(
+                    answered.endpoint(),
+                    Method::GetTransactionByHash,
+                    "it names another transaction",
+                ));
+            }
+            if receipt.is_some_and(|receipt| receipt.landing().is_some()) {
+                continue;
+            }
+            let place = match known {
+                None => Place::Nowhere,
+                Some(KnownTx { block_number: None, .. }) => Place::Mempool,
+                Some(KnownTx { block_number: Some(height), block_hash, .. }) => {
+                    Place::Block(Landing { height, block_hash })
+                }
+            };
+            places.push((*txid, place));
         }
-        Ok(Recheck { nonces, sightings })
+        Ok(Recheck { at_block, nonces, places })
     }
 
     /// Also the height the answering node reports after the reads, which no balance is newer
@@ -264,7 +327,7 @@ impl EvmClient {
             &(CallObject::read(MULTICALL3, abi::aggregate3_calldata(calls)), BlockTag::Latest),
         ));
         batch.extend(nonces);
-        batch.push(RpcCall::bare(Method::BlockNumber));
+        batch.push(RpcCall::height(FIRST_SYNCED_BLOCK));
         let answered = self.node.batch(&batch).await?;
         answered.check_count(Method::Call, batch.len())?;
         let height = height_at(&answered, batch.len() - 1)?;
@@ -291,8 +354,14 @@ impl EvmClient {
         &self,
         reads: &[BalanceRead],
     ) -> Result<(Vec<Option<U256>>, u64), EvmError> {
-        let mut calls: Vec<RpcCall> = reads.iter().copied().map(BalanceRead::call).collect();
-        calls.push(RpcCall::bare(Method::BlockNumber));
+        let mut calls: Vec<RpcCall> = reads
+            .iter()
+            .map(|read| match *read {
+                BalanceRead::Token { .. } => read.call().or_unknown(),
+                BalanceRead::Native { .. } | BalanceRead::Nonce { .. } => read.call(),
+            })
+            .collect();
+        calls.push(RpcCall::height(FIRST_SYNCED_BLOCK));
         let answered = self.node.batch(&calls).await?;
         answered.check_count(Method::GetBalance, calls.len())?;
         let rows = reads
@@ -314,6 +383,7 @@ impl EvmClient {
         owner: Address,
         token: Option<TokenMeta>,
         fee_history_blocks: Option<u64>,
+        should_count_mined: bool,
     ) -> Result<Preflight, EvmError> {
         let native_read = BalanceRead::Native { owner };
         let token_read = token.map(|token| (token, BalanceRead::Token { owner, token }));
@@ -326,6 +396,10 @@ impl EvmClient {
         }
         if let Some(blocks) = fee_history_blocks {
             calls.push(fee_history_call(blocks));
+        }
+        let mined_read = BalanceRead::Nonce { owner };
+        if should_count_mined {
+            calls.push(mined_read.call());
         }
 
         let answered = self.node.batch(&calls).await?;
@@ -343,8 +417,12 @@ impl EvmClient {
         };
         let history =
             fee_history_blocks.map(|_| answered.decode_at(next, Method::FeeHistory)).transpose()?;
+        let mined_nonce = should_count_mined
+            .then(|| units::to_u64("nonce", mined_read.decode(&answered, calls.len() - 1)?))
+            .transpose()?;
         Ok(Preflight {
             nonce: units::to_u64("nonce", nonce)?,
+            mined_nonce,
             native_balance_wei: units::to_u128("native balance", native)?,
             token: holding,
             fees: history,

@@ -8,7 +8,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use jelly_core::test_util::{FakeClock, MemoryPinStore};
 use jelly_core::{ChainId, Clock, EndpointLabel, Transport};
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
@@ -16,10 +16,11 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::connect::{Connect, Identity, IdentityCheck};
+use crate::connect::{Connect, Identity, IdentityCheck, NoIdentity};
 use crate::dialer::Socket;
 use crate::endpoint::Endpoint;
 use crate::error::NetError;
+use crate::http::{HttpClient, HttpConnector, HttpEndpoint};
 use crate::network::Network;
 use crate::pacer::PacerPolicy;
 use crate::pool::Pool;
@@ -34,6 +35,22 @@ const URL: &str = "wss://ws.invalid";
 pub fn direct_network(chains: ChainEntries) -> Arc<Network> {
     Network::start(Arc::new(FakeClock::default()), Arc::new(MemoryPinStore::new()), None, chains)
         .expect("a network with no proxy starts")
+}
+
+pub fn http_pool(
+    chain: ChainId,
+    transport: Transport,
+    clock: Arc<dyn Clock>,
+    urls: &[&str],
+) -> Arc<Pool<HttpEndpoint>> {
+    let http = HttpClient::new(None).expect("a client without a proxy builds");
+    let connector = HttpConnector::new(http, Arc::new(NoIdentity));
+    let endpoints = urls
+        .iter()
+        .map(|url| Endpoint::parse(chain, transport, url).expect("an endpoint url"))
+        .collect();
+    let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
+    Arc::new(runtime.pool(chain, transport, Arc::new(connector), endpoints))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,9 +332,22 @@ pub struct ServedRequest {
 }
 
 impl ServedRequest {
+    fn target(&self) -> &str {
+        self.head.split(' ').nth(1).expect("the request line names a target")
+    }
+
     pub fn path(&self) -> &str {
-        let target = self.head.split(' ').nth(1).expect("the request line names a target");
+        let target = self.target();
         target.split_once('?').map_or(target, |(path, _)| path)
+    }
+
+    pub fn param(&self, name: &str) -> Option<&str> {
+        let (_, query) = self.target().split_once('?')?;
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(field, _)| *field == name)
+            .map(|(_, value)| value)
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -373,6 +403,30 @@ impl LoopbackHttp {
             }
         });
         Ok(Self { url, requests, _server: server })
+    }
+
+    pub async fn json_rpc(
+        answer: impl Fn(&str, &Value) -> Result<Value, (i64, &'static str)> + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start(move |request| {
+            let respond = |call: &Value| {
+                let method = call["method"].as_str().expect("a call names its method");
+                let mut answered = json!({ "jsonrpc": "2.0", "id": call["id"] });
+                match answer(method, &call["params"]) {
+                    Ok(result) => answered["result"] = result,
+                    Err((code, message)) => {
+                        answered["error"] = json!({ "code": code, "message": message });
+                    }
+                }
+                answered
+            };
+            let asked: Value = serde_json::from_str(&request.body).expect("a json-rpc request");
+            let body: Value = asked
+                .as_array()
+                .map_or_else(|| respond(&asked), |calls| calls.iter().map(respond).collect());
+            ("200 OK", body.to_string())
+        })
+        .await
     }
 
     pub fn url(&self) -> &str {

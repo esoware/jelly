@@ -1,0 +1,24 @@
+{
+  "magic": "jelly-vault",
+  "format_version": 3,
+  "wallet_id": "jelly-golden-wallet",
+  "kdf": {
+    "algorithm": "argon2id",
+    "version": 19,
+    "m_cost_kib": 19456,
+    "t_cost": 2,
+    "p_cost": 1,
+    "salt": "cae078e00b9c62f03fd4a4f1a696b0de"
+  },
+  "hkdf": {
+    "hash": "sha256",
+    "salt": "51ed7552f207866a2887a5f7fdb29422311acac256e3c6cbb94331f1f02a0df7"
+  },
+  "aead": {
+    "algorithm": "xchacha20poly1305",
+    "nonce": "f92a3a45a050ae2eef2a935056eb87bf2551c8ba8bdb605a"
+  },
+  "commitment": "74b8b3a4e9b8db1b94d64e5e53b3a18cc278b57a1b25b88140c8800d5b89d966",
+  "ciphertext": "3b48962d23eb9ccf9f8c4f072fdd7c523c742d000f87e9f0b4823e71bc617ec074dda17da93a2a217568e0a64699c87189cb341c7db8a9fd5655abe7d7a5cae201ad559013fad5ed431a7eb4255d21ea719e00d82f265e",
+  "header_tag": "18c6c5fbb99668e674569f6edbba5b6a9e427a112a04f6a9cde0acfbf4540f15"
+}

@@ -1,5 +1,5 @@
 use jelly_core::{
-    Amount, AssetId, FeeQuote, FeeSelection, SendAmount, Token, TxRequest, UnsignedTx,
+    Amount, AssetId, Clock, FeeQuote, FeeSelection, SendAmount, Token, TxRequest, UnsignedTx,
 };
 
 use crate::abi;
@@ -17,6 +17,9 @@ use crate::token::TokenTable;
 use crate::watched::Watched;
 
 const TARGET: &str = "jelly::tron::send";
+
+/// A head this far behind the local clock leaves half the default window.
+const MAX_HEAD_AGE_MILLIS: i64 = 300_000;
 
 /// Holds only what the bytes can't state. The rest is read back through
 /// [`crate::payload::Facts`].
@@ -57,6 +60,7 @@ pub(crate) struct Inputs<'a> {
     pub(crate) config: &'a TronConfig,
     pub(crate) params: ChainParams,
     pub(crate) tokens: &'a TokenTable,
+    pub(crate) clock: &'a dyn Clock,
 }
 
 /// The reads are sequential because the endpoint pacer admits only a small burst.
@@ -64,6 +68,7 @@ pub(crate) async fn resolve(
     inputs: &Inputs<'_>,
     request: &TxRequest,
     sender: &Watched,
+    stamp: impl FnOnce(i64) -> i64 + Send,
 ) -> Result<Plan, TronError> {
     let token = inputs.tokens.of_asset(request.asset)?;
     if !matches!(request.fee, FeeSelection::Level { .. }) {
@@ -78,10 +83,16 @@ pub(crate) async fn resolve(
     }
 
     let client = inputs.client;
-    let tip = client.now_block().await?;
+    let now_millis = inputs.clock.now_millis().ok().and_then(|now| i64::try_from(now).ok());
+    let oldest_millis = now_millis.map_or(i64::MIN, |now| now - MAX_HEAD_AGE_MILLIS);
+    let tip = client.head_since(oldest_millis).await?;
     let resources = client.resources(&sender.address).await?;
     let account = client.account(&sender.address).await?;
-    let header = Header::from_block(&tip, inputs.config.expiration)?;
+    if !account.can_sign_alone(&sender.body) {
+        return Err(TronError::KeyCannotSignAlone);
+    }
+    let mut header = Header::from_block(&tip, inputs.config.expiration)?;
+    header.timestamp_millis = stamp(header.timestamp_millis);
 
     let common = Common {
         asset: request.asset,

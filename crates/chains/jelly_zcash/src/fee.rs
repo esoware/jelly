@@ -13,11 +13,17 @@ use crate::address::is_key_address;
 use crate::error::ZcashError;
 use crate::payload::{INVALID_PAYMENT, Utxo};
 
-/// ZIP 317's block template credits a fee only up to four times the conventional fee, so
-/// more confirms no sooner.
-pub(crate) const MAX_FEE_MULTIPLE: u64 = 4;
+/// Where ZIP 317 Revision 2 applies from, as ZIP 2009 sets it for mainnet.
+const FEE_REDUCTION_HEIGHT: u32 = 3_590_000;
+
+/// ZIP 317's `weight_ratio_cap`. A block template credits a fee only up to this multiple of the
+/// conventional fee, so more confirms no sooner.
+pub(crate) const fn max_fee_multiple(target_height: u32) -> u64 {
+    if target_height < FEE_REDUCTION_HEIGHT { 4 } else { 10 }
+}
 
 pub(crate) const fn paid_fee(
+    target_height: u32,
     conventional_zat: u64,
     chosen_zat: Option<u64>,
 ) -> Result<u64, ZcashError> {
@@ -30,7 +36,7 @@ pub(crate) const fn paid_fee(
             minimum_zat: conventional_zat,
         });
     }
-    let maximum_zat = conventional_zat * MAX_FEE_MULTIPLE;
+    let maximum_zat = conventional_zat * max_fee_multiple(target_height);
     if chosen_zat > maximum_zat {
         return Err(ZcashError::FeeAboveMaximum { maximum_zat });
     }
@@ -107,19 +113,19 @@ mod tests {
 
     #[test]
     fn a_custom_fee_has_to_clear_the_zip_317_fee_and_stay_within_four_times_it() {
-        assert_eq!(paid_fee(10_000, None).unwrap(), 10_000);
-        assert_eq!(paid_fee(10_000, Some(10_000)).unwrap(), 10_000);
-        assert_eq!(paid_fee(10_000, Some(40_000)).unwrap(), 40_000);
+        assert_eq!(paid_fee(HEIGHT, 10_000, None).unwrap(), 10_000);
+        assert_eq!(paid_fee(HEIGHT, 10_000, Some(10_000)).unwrap(), 10_000);
+        assert_eq!(paid_fee(HEIGHT, 10_000, Some(40_000)).unwrap(), 40_000);
         assert!(matches!(
-            paid_fee(10_000, Some(9_999)),
+            paid_fee(HEIGHT, 10_000, Some(9_999)),
             Err(ZcashError::FeeBelowMinimum { fee_zat: 9_999, minimum_zat: 10_000 })
         ));
         assert!(matches!(
-            paid_fee(10_000, Some(40_001)),
+            paid_fee(HEIGHT, 10_000, Some(40_001)),
             Err(ZcashError::FeeAboveMaximum { maximum_zat: 40_000 })
         ));
         assert_eq!(
-            paid_fee(10_000, Some(9_999)).unwrap_err().to_string(),
+            paid_fee(HEIGHT, 10_000, Some(9_999)).unwrap_err().to_string(),
             "The fee of 0.00009999 ZEC is below the ZIP 317 fee of 0.0001 ZEC for this payment."
         );
     }

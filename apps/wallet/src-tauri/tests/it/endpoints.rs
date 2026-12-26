@@ -242,6 +242,15 @@ async fn a_stored_endpoint_on_a_transport_its_chain_never_uses_is_deleted_at_sta
     }
 }
 
+async fn add_my_node(services: &Services) {
+    let engine = services.engine().expect("the engine runs");
+    engine
+        .add_endpoint(CHAIN, MY_NODE_URL.to_owned(), "my node".to_owned())
+        .await
+        .expect("the endpoint is stored");
+    services.endpoints_changed().await.expect("the registry reloads");
+}
+
 #[tokio::test]
 async fn health_crosses_a_restart_and_a_quarantine_does_not() {
     let directory = tempfile::tempdir().unwrap();
@@ -250,6 +259,7 @@ async fn health_crosses_a_restart_and_a_quarantine_does_not() {
     let failure = NetError::timed_out(endpoint.label(), Duration::from_secs(1));
 
     let first = Services::start(offline_config(), deps_on(directory.path(), &clock)).await.unwrap();
+    add_my_node(&first).await;
     let health = first.network().health();
     health.record_success(&endpoint, Duration::from_millis(120));
     for _ in 0..3 {
@@ -313,6 +323,7 @@ async fn a_restart_that_touches_no_endpoint_does_not_age_its_health_again() {
 
     let first_run =
         Services::start(offline_config(), deps_on(directory.path(), &clock)).await.unwrap();
+    add_my_node(&first_run).await;
     first_run.network().health().record_failure(&endpoint, &failure);
     first_run.network().health().record_failure(&endpoint, &failure);
     first_run.shutdown().await;

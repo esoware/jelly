@@ -133,6 +133,10 @@ pub enum UtxoError {
     NotATransaction,
     #[error("Transaction {txid} does not spend from this wallet.")]
     NotOurs { txid: Txid },
+    #[error(
+        "Transaction {txid} also spends from an address outside this wallet, so Jelly cannot replace it."
+    )]
+    SharedFunding { txid: Txid },
     #[error("Transaction {txid} is already confirmed.")]
     AlreadyConfirmed { txid: Txid },
     #[error("{txid} pays a script this build cannot name an address for")]
@@ -217,6 +221,7 @@ impl UtxoError {
             | Self::NotATxid
             | Self::NotATransaction
             | Self::NotOurs { .. }
+            | Self::SharedFunding { .. }
             | Self::AlreadyConfirmed { .. }
             | Self::UnnameableRecipient { .. }
             | Self::UnpricedDescendant { .. } => None,
@@ -264,6 +269,7 @@ impl UtxoError {
             | Self::NotATxid
             | Self::NotATransaction
             | Self::NotOurs { .. }
+            | Self::SharedFunding { .. }
             | Self::AlreadyConfirmed { .. }
             | Self::UnnameableRecipient { .. }
             | Self::UnpricedDescendant { .. } => FailureKind::Client,
@@ -310,6 +316,7 @@ impl UtxoError {
             | Self::NotATxid
             | Self::NotATransaction
             | Self::NotOurs { .. }
+            | Self::SharedFunding { .. }
             | Self::AlreadyConfirmed { .. }
             | Self::UnnameableRecipient { .. }
             | Self::UnpricedDescendant { .. } => Outcome::Fail,
@@ -366,6 +373,7 @@ impl UtxoError {
             | Self::FeeRate { .. }
             | Self::NotATxid
             | Self::NotOurs { .. }
+            | Self::SharedFunding { .. }
             | Self::AlreadyConfirmed { .. }) => ChainError::invalid_input(error),
         }
     }

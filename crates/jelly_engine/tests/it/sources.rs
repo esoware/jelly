@@ -151,6 +151,7 @@ async fn the_history_lists_a_shared_transaction_once_and_each_address_its_share(
             WalletEvent::TxUpdated(_) => announced += 1,
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxConfirmed(_)
+            | WalletEvent::TxDropped(_)
             | WalletEvent::TxRetracted(_)
             | WalletEvent::SyncProgress(_) => {}
         }

@@ -15,6 +15,7 @@ mod error;
 mod event;
 mod fee;
 mod fiat;
+mod lag;
 mod news;
 mod phrase;
 mod pin;
@@ -67,6 +68,7 @@ pub use crate::event::{
 };
 pub use crate::fee::{CustomFee, FeeLevel, FeeQuote, FeeSelection, LevelFee};
 pub use crate::fiat::FiatCurrency;
+pub use crate::lag::is_too_young_to_lag;
 pub use crate::news::TokenNews;
 pub use crate::phrase::{PhraseLength, phrase_words};
 pub use crate::pin::{PinStore, SpkiPin};
@@ -76,7 +78,7 @@ pub use crate::record::{
     TxDetection, TxDirection, TxOutcome, TxRecord, TxRecordBuilder, confirmations,
 };
 pub use crate::script::ScriptKind;
-pub use crate::secret::{KeyKind, KeyMaterial, SecretText};
+pub use crate::secret::{KeyKind, KeyMaterial, SecretText, collect_secret};
 pub use crate::send::{
     RawTx, SendAmount, SignedTx, TxDetail, TxPayload, TxPreview, TxRequest, TxWarning,
     TxWarningKind, UnsignedTx,

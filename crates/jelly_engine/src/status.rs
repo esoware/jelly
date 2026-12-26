@@ -9,6 +9,8 @@ use tokio::sync::watch;
 pub(crate) struct ChainHeights {
     pub(crate) synced_height: Option<u64>,
     pub(crate) tip_height: Option<u64>,
+    /// A pass can reach the tip with history left unread.
+    is_history_complete: bool,
 }
 
 #[derive(Debug, Default)]
@@ -46,11 +48,14 @@ impl StatusBoard {
         });
     }
 
-    /// A chain without heights has never finished a pass, in this session or an earlier one.
     pub(crate) fn expect_first_pass(&self, chain: ChainId) {
-        if !self.chains.lock().contains_key(&chain) {
+        if !self.chains.lock().get(&chain).is_some_and(|heights| heights.is_history_complete) {
             self.set_loading(chain, true);
         }
+    }
+
+    pub(crate) fn preload_complete_history(&self, chain: ChainId) {
+        self.update(chain, |heights| heights.is_history_complete = true);
     }
 
     pub(crate) fn clear(&self) {
@@ -70,6 +75,7 @@ impl StatusBoard {
         self.update(chain, |heights| {
             heights.synced_height = progress.synced_height;
             heights.tip_height = progress.tip_height;
+            heights.is_history_complete = progress.is_history_complete;
         });
         self.set_loading(chain, !progress.is_history_complete);
     }
@@ -156,6 +162,7 @@ mod tests {
         let board = StatusBoard::default();
         let mut loading = board.loading();
         board.preload_height(ChainId::Litecoin, 90);
+        board.preload_complete_history(ChainId::Litecoin);
         board.expect_first_pass(ChainId::Litecoin);
         assert!(!loading.has_changed().unwrap(), "an earlier session finished a pass");
 

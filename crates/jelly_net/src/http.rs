@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{EndpointLabel, FailureKind, ProxySetting};
-use reqwest::header::{CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::CONTENT_TYPE;
 use reqwest::redirect::Policy as RedirectPolicy;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
@@ -134,11 +134,7 @@ async fn send_with(
         .map_err(|source| transport_error(label, request.timeout, source))?;
 
     let status = response.status().as_u16();
-    let retry_after = response
-        .headers()
-        .get(RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(RetryAfter::parse);
+    let retry_after = RetryAfter::of(response.headers());
     let body = read_body(label, response, request.timeout, request.max_bytes).await?;
     Ok(HttpResponse { label: label.clone(), status, body, retry_after })
 }
@@ -258,10 +254,7 @@ impl HttpResponse {
     fn into_success(self) -> Result<(EndpointLabel, Vec<u8>), NetError> {
         match self.status {
             200..300 => Ok((self.label, self.body)),
-            429 | 503 => {
-                Err(NetError::RateLimited { endpoint: self.label, retry_after: self.retry_after })
-            }
-            status => Err(NetError::Status { endpoint: self.label, status }),
+            status => Err(NetError::refused(self.label, status, self.retry_after)),
         }
     }
 }

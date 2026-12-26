@@ -71,16 +71,10 @@ pub(crate) fn of_transaction(
     }
     let tx = tx_fields(row);
     let metadata = &row["meta"];
-    let hash = row
-        .get("hash")
-        .or_else(|| tx.get("hash"))
-        .and_then(Value::as_str)
-        .ok_or(XrpError::Protocol)?;
-    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(XrpError::Protocol);
-    }
+    let hash = transaction_hash(row)?;
     let sender = tx["Account"].as_str().ok_or(XrpError::Protocol)?;
     let is_sent_by_owner = sender == owner;
+    let is_fee_paid_by_owner = tx["Delegate"].as_str().unwrap_or(sender) == owner;
     let destination = tx["Destination"].as_str();
     let fee_drops = parse_drops(tx["Fee"].as_str().ok_or(XrpError::Protocol)?)?;
     let outcome =
@@ -91,18 +85,29 @@ pub(crate) fn of_transaction(
         };
     // A partial payment can deliver less than its `Amount`, so this reads the balance change.
     let Some(mut delta_drops) = balance_delta(metadata, owner)? else { return Ok(None) };
-    if is_sent_by_owner {
+    if is_fee_paid_by_owner {
         delta_drops += i128::from(fee_drops);
     }
-    if delta_drops == 0 && !is_sent_by_owner {
+    if delta_drops == 0 && !is_sent_by_owner && !is_fee_paid_by_owner {
         return Ok(None);
     }
-    let direction = if is_sent_by_owner && destination == Some(owner) {
-        TxDirection::SelfTransfer
-    } else if delta_drops > 0 {
+    // An XRP-only payment to oneself is temREDUNDANT, so a balance change means a swap.
+    let direction = if delta_drops > 0 {
         TxDirection::Incoming
+    } else if delta_drops == 0 && is_sent_by_owner && destination == Some(owner) {
+        TxDirection::SelfTransfer
     } else {
         TxDirection::Outgoing
+    };
+    let is_escrow_release =
+        matches!(tx["TransactionType"].as_str(), Some("EscrowFinish" | "EscrowCancel"));
+    let counterparty = if is_escrow_release && delta_drops > 0 {
+        // Any account may submit the release, and `Owner` is the one that funded the escrow.
+        tx["Owner"].as_str()
+    } else if is_sent_by_owner {
+        destination
+    } else {
+        Some(sender)
     };
     let amount = if outcome == TxOutcome::Failed {
         Amount::ZERO
@@ -117,13 +122,13 @@ pub(crate) fn of_transaction(
         amount,
     )
     .outcome(outcome);
-    if is_sent_by_owner {
+    if is_fee_paid_by_owner {
         record = record.fee(Amount::from(fee_drops));
-        if let Some(destination) = destination {
-            record = record.counterparty(destination);
-        }
-    } else {
-        record = record.counterparty(sender);
+    }
+    if let Some(counterparty) = counterparty
+        && (counterparty != owner || direction == TxDirection::SelfTransfer)
+    {
+        record = record.counterparty(counterparty);
     }
     let height = ledger_index(row)?;
     if height > tip {
@@ -140,6 +145,14 @@ pub(crate) fn of_transaction(
 /// `hash` and `ledger_index` sit on the row, except in a v1 `account_tx` row.
 fn tx_fields(row: &Value) -> &Value {
     row.get("tx").or_else(|| row.get("tx_json")).unwrap_or(row)
+}
+
+pub(crate) fn transaction_hash(row: &Value) -> Result<&str, XrpError> {
+    row.get("hash")
+        .or_else(|| tx_fields(row).get("hash"))
+        .and_then(Value::as_str)
+        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or(XrpError::Protocol)
 }
 
 pub(crate) fn ledger_index(row: &Value) -> Result<u32, XrpError> {
@@ -225,5 +238,91 @@ mod tests {
         let record = of_transaction(&row, &owner(), 40_010_838).unwrap().unwrap();
         assert_eq!(record.amount, Amount::ZERO);
         assert_eq!(record.fee, Some(Amount::from(12u64)));
+    }
+
+    /// Mainnet row. Fee rule: xrpl.org/docs/references/protocol/transactions/common-fields.
+    #[test]
+    fn bug_a_transaction_its_delegate_paid_for_moves_no_xrp_of_the_account() {
+        let account = "rEkWpCeherNQv9CDkYw6ZicYHuJuAgLRbt";
+        let delegate = "rf3Xo1DxCCMCwtLcqd887qBvRagQoacgUe";
+        let row = json!({"validated":true,"ledger_index":108_738_788,
+        "hash":"2831F2BF5A8441B1CE7167852F9FBFAEBE418CB265943725E175C8514C217F1B",
+        "Account":account,"Delegate":delegate,"TransactionType":"OfferCreate","Fee":"12",
+        "meta":{"TransactionResult":"tesSUCCESS","AffectedNodes":[
+            {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                "PreviousFields":{"Balance":"40389492"},
+                "FinalFields":{"Account":delegate,"Balance":"40389480"}}},
+            {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                "PreviousFields":{"Sequence":108_475_166},
+                "FinalFields":{"Account":account,"Balance":"1578506696"}}},
+        ]}});
+        let watched = Watched { address_id: 1, address: account.to_owned() };
+        let record = of_transaction(&row, &watched, 108_738_788).unwrap();
+        assert!(
+            record.as_ref().is_none_or(|record| record.amount.is_zero()),
+            "expected a transaction that left the account's balance alone to move nothing, got \
+             {record:?}"
+        );
+    }
+
+    #[test]
+    fn a_delegate_is_recorded_as_paying_only_the_fee_of_what_it_submits() {
+        let account = "rEkWpCeherNQv9CDkYw6ZicYHuJuAgLRbt";
+        let row = json!({"validated":true,"hash":"3C".repeat(32),"ledger_index":50_000,
+        "Account":account,"Delegate":OWNER,"TransactionType":"OfferCreate","Fee":"12",
+        "meta":{"TransactionResult":"tesSUCCESS","AffectedNodes":[
+            {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                "PreviousFields":{"Balance":"40389492"},
+                "FinalFields":{"Account":OWNER,"Balance":"40389480"}}},
+        ]}});
+        let record = of_transaction(&row, &owner(), 50_000).unwrap().unwrap();
+        assert_eq!((record.direction, record.amount), (TxDirection::Outgoing, Amount::ZERO));
+        assert_eq!(record.fee, Some(Amount::from(12u64)));
+    }
+
+    /// Mainnet row.
+    #[test]
+    fn bug_xrp_spent_on_another_currency_is_recorded_as_having_left_the_account() {
+        let account = "rHzDQZ4eCaBubGMJye8W2HBKLvJgNrAYSG";
+        let row = json!({"validated":true,"ledger_index":109_210_563,
+        "hash":"AF88CF86A4CA480BB74AE0BF3C848EE5135385DBA9BC7C458D36A2614261CF83",
+        "Account":account,"Destination":account,"TransactionType":"Payment","Fee":"12",
+        "SendMax":"5000010","Amount":{"currency":"EVR",
+            "issuer":"ra9g3LAJm9xJu8Awe7oWzR6VXFB1mpFtSe","value":"354.94303425"},
+        "meta":{"TransactionResult":"tesSUCCESS","AffectedNodes":[
+            {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                "PreviousFields":{"Balance":"41400010"},
+                "FinalFields":{"Account":account,"Balance":"36400000"}}},
+        ]}});
+        let watched = Watched { address_id: 1, address: account.to_owned() };
+        let record = of_transaction(&row, &watched, 109_210_563).unwrap().unwrap();
+        assert_eq!(
+            (record.direction, record.amount.base_units()),
+            (TxDirection::Outgoing, 4_999_998),
+            "expected the XRP the swap spent to have left the account, not to be a transfer \
+             between its own addresses"
+        );
+    }
+
+    #[test]
+    fn bug_a_finished_escrow_is_credited_to_the_account_that_funded_it() {
+        let funder = "rJQQbfdD5tKvitt9JAuvA16qWB8NZ8SrUF";
+        let finisher = "rPw6JAdM9BGwH4y4LxJQBDybaGNhFLCspU";
+        let row = json!({"validated":true,"hash":"3C".repeat(32),"ledger_index":50_000,
+        "Account":finisher,"Owner":funder,"OfferSequence":7,"TransactionType":"EscrowFinish",
+        "Fee":"12","meta":{"TransactionResult":"tesSUCCESS","AffectedNodes":[
+            {"ModifiedNode":{"LedgerEntryType":"AccountRoot",
+                "PreviousFields":{"Balance":"1000000"},
+                "FinalFields":{"Account":OWNER,"Balance":"26000000"}}},
+            {"DeletedNode":{"LedgerEntryType":"Escrow",
+                "FinalFields":{"Account":funder,"Destination":OWNER,"Amount":"25000000"}}},
+        ]}});
+        let record = of_transaction(&row, &owner(), 50_000).unwrap().unwrap();
+        assert_eq!(
+            record.counterparty.as_deref(),
+            Some(funder),
+            "expected the XRP to come from the account that put it in escrow, not from the \
+             stranger that submitted the finish"
+        );
     }
 }

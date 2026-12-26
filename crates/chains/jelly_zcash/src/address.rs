@@ -16,6 +16,9 @@ use crate::config::CHAIN;
 
 pub(crate) const CODEC: &dyn AddressCodec = &ZcashCodec;
 
+/// The longest is a unified address, about 210 characters with every receiver defined so far.
+const MAX_ADDRESS_LENGTH: usize = 1_024;
+
 #[derive(Debug)]
 struct ZcashCodec;
 
@@ -117,6 +120,10 @@ fn parse(value: &str) -> Result<TransparentAddress, AddressError> {
     if value.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
     }
+    // Base58 decoding is quadratic, and a server can name an input's address with any text.
+    if value.len() > MAX_ADDRESS_LENGTH {
+        return Err(AddressError::WrongLength { chain: CHAIN });
+    }
     // Bech32 allows all uppercase, but `zcash_address` reads only lowercase. A Zcash
     // Base58Check address always has a lowercase letter, so it's never lowered.
     let lowered;
@@ -142,6 +149,10 @@ fn parse(value: &str) -> Result<TransparentAddress, AddressError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
     use super::*;
     use crate::fixtures::{key, key_address};
 
@@ -161,5 +172,17 @@ mod tests {
         assert!(!is_pay_to_pubkey(&pay_to_pubkey(&key(9).public_compressed()), &address));
         let key_hash = TxOut::new(Zatoshis::from_u64(10_000).unwrap(), script(&address));
         assert!(!is_pay_to_pubkey(&key_hash, &address));
+    }
+
+    #[test]
+    fn bug_text_far_longer_than_an_address_is_refused_without_decoding_it() {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(CODEC.validate(&"z".repeat(4_000_000)).is_err()));
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "expected 4 MB of text to be refused by its length, since the time to decode it grows \
+             with the square of that"
+        );
     }
 }

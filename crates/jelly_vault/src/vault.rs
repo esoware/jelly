@@ -89,9 +89,9 @@ impl Vault {
     pub fn unlock(&self, password: &VaultPassword) -> Result<UnlockedVault, VaultError> {
         let (file, master, mac_key) = self.read_authentic()?;
         let derivation = file.derivation();
-        let password_keys = derivation.password_keys(&master, password, &self.wallet_id)?;
+        let password_keys =
+            derivation.proven_keys(&master, password, &self.wallet_id, &file.commitment)?;
         drop(master);
-        password_keys.check_commitment(&file.commitment)?;
 
         let keys = SessionKeys::new(&password_keys, mac_key, derivation);
         let plaintext = file.open(&keys.cipher)?;
@@ -135,11 +135,12 @@ impl Vault {
     }
 
     /// Falls back to the staged copy after an interrupted destroy. A missing or foreign file
-    /// never authorizes deleting a key that could belong to a moved vault.
+    /// never authorizes deleting a key that could belong to a moved vault. With the key gone
+    /// there is none to protect, and the file can never open again.
     pub fn authorize_destruction(&self) -> Result<(), VaultError> {
         let refusal = match self.read_authentic() {
-            Ok(_) => return Ok(()),
-            Err(error @ (VaultError::FileNotFound(_) | VaultError::KeychainMissing)) => error,
+            Ok(_) | Err(VaultError::KeychainMissing) => return Ok(()),
+            Err(error @ VaultError::FileNotFound(_)) => error,
             Err(error) => return Err(error),
         };
         let staged = Self { path: self.staged_path(), ..self.clone() };
@@ -193,7 +194,7 @@ impl Vault {
     }
 }
 
-/// Every mutation rewrites the file before it returns and rolls memory back if the write
+/// Every change rewrites the file before it returns and rolls memory back if the write
 /// fails.
 pub struct UnlockedVault {
     handle: Vault,
@@ -265,10 +266,9 @@ impl UnlockedVault {
     /// Costs a full KDF pass on purpose.
     pub fn verify_password(&self, password: &VaultPassword) -> Result<(), VaultError> {
         let master = self.handle.master()?;
-        let password_keys =
-            self.keys.derivation.password_keys(&master, password, &self.handle.wallet_id)?;
-        drop(master);
-        password_keys.check_commitment(&self.keys.commitment)
+        let SessionKeys { derivation, commitment, .. } = &self.keys;
+        derivation.proven_keys(&master, password, &self.handle.wallet_id, commitment)?;
+        Ok(())
     }
 
     pub fn insert(&mut self, blob: SecretBlob) -> Result<EntryId, VaultError> {
@@ -280,8 +280,12 @@ impl UnlockedVault {
         Ok(id)
     }
 
+    /// Most Monero passes put back the blob the entry already holds.
     pub fn replace(&mut self, id: EntryId, blob: SecretBlob) -> Result<(), VaultError> {
         let slot = self.entries.get_mut(&id).ok_or(VaultError::EntryNotFound(id))?;
+        if *slot == blob {
+            return Ok(());
+        }
         let previous = mem::replace(slot, blob);
         self.persist().inspect_err(|_| {
             self.entries.insert(id, previous);

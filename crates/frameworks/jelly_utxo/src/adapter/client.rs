@@ -1,16 +1,26 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use bitcoin::{Transaction, Txid, block};
-use jelly_core::FeeRate;
+use bitcoin::{Transaction, Txid};
+use jelly_core::{FeeRate, is_too_young_to_lag};
 use jelly_electrum::{
-    ElectrumClient, EstimationMode, HistogramBucket, MempoolInfo, ServedTx, classify_broadcast,
+    ElectrumClient, EstimationMode, HistogramBucket, MAX_BATCH, MempoolInfo, classify_broadcast,
 };
 use jelly_net::{NetError, Pool};
+use parking_lot::Mutex;
 
 use crate::error::{UtxoError, classify};
 use crate::original::Original;
-use crate::pass::{Snapshot, WatchedScript};
+use crate::pass::{Fetched, Snapshot, WatchedScript};
+
+const MAX_REFUSALS: usize = 3;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Horizon {
+    pub(super) highest_seen: u32,
+    pub(super) now_unix_seconds: i64,
+    pub(super) block_interval_seconds: u32,
+}
 
 #[derive(Debug)]
 pub(super) struct UtxoClient {
@@ -83,24 +93,78 @@ impl UtxoClient {
         self.call("watch", async |client| Ok(client)).await
     }
 
+    /// A server that is behind would give back coins spent since. It may only be catching up, so it
+    /// is passed over rather than failed.
+    ///
+    /// Servers limit an address's history differently, so another may serve one this one refuses.
     pub(super) async fn snapshot(
         &self,
         watched: &[WatchedScript<'_>],
+        horizon: Horizon,
     ) -> Result<Snapshot, UtxoError> {
-        self.call("sync", async |client| {
-            Snapshot::fetch(&client, watched)
-                .await
-                .map_err(|error| UtxoError::from_server(client.label(), error))
+        let partial: Mutex<Vec<Snapshot>> = Mutex::new(Vec::new());
+        let whole = self
+            .call("sync", async |client| {
+                let tip = client.tip_height().await?;
+                if is_stale(&client, tip, horizon).await? {
+                    let detail = "it is behind a block the wallet has seen";
+                    return Err(UtxoError::Net(NetError::passed_over(client.label(), detail)));
+                }
+                let snapshot = Snapshot::fetch(&client, watched, tip)
+                    .await
+                    .map_err(|error| UtxoError::from_server(client.label(), error))?;
+                if snapshot.refused.is_empty() {
+                    return Ok(snapshot);
+                }
+                let mut partial = partial.lock();
+                partial.push(snapshot);
+                if partial.len() < MAX_REFUSALS {
+                    let detail = "it won't serve the history of every address";
+                    return Err(UtxoError::Net(NetError::set_aside(client.label(), detail)));
+                }
+                Ok(fullest(&mut partial).expect("one was just added"))
+            })
+            .await;
+        whole.or_else(|error| fullest(&mut partial.lock()).ok_or(error))
+    }
+
+    /// `fetched` fills a batch at a time, so a server too slow for all of it still brings the next
+    /// attempt closer.
+    pub(super) async fn fetch_txs(
+        &self,
+        txids: &[Txid],
+        fetched: &mut Fetched,
+    ) -> Result<(), UtxoError> {
+        let fetched = Mutex::new(fetched);
+        self.call("transactions", async |client| {
+            let missing = fetched.lock().lacking(txids);
+            for batch in missing.chunks(MAX_BATCH) {
+                let served = client.txs(batch).await?;
+                fetched.lock().add(served);
+            }
+            Ok(())
         })
         .await
     }
 
-    pub(super) async fn txs(&self, txids: &[Txid]) -> Result<Vec<ServedTx>, UtxoError> {
-        self.call("transactions", async |client| Ok(client.txs(txids).await?)).await
-    }
-
-    pub(super) async fn headers(&self, heights: &[u32]) -> Result<Vec<block::Header>, UtxoError> {
-        self.call("block headers", async |client| Ok(client.block_headers(heights).await?)).await
+    pub(super) async fn fetch_headers(
+        &self,
+        heights: &[u32],
+        fetched: &mut Fetched,
+    ) -> Result<(), UtxoError> {
+        let headers = Mutex::new(&mut fetched.headers);
+        self.call("block headers", async |client| {
+            let missing: Vec<u32> = {
+                let headers = headers.lock();
+                heights.iter().filter(|height| !headers.contains_key(*height)).copied().collect()
+            };
+            for batch in missing.chunks(MAX_BATCH) {
+                let served = client.block_headers(batch).await?;
+                headers.lock().extend(batch.iter().copied().zip(served));
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn call<T, F, Fut>(&self, operation: &'static str, attempt: F) -> Result<T, UtxoError>
@@ -115,4 +179,26 @@ impl UtxoClient {
         };
         self.pool.call(operation, classify, mapped).await.map_err(UtxoError::from_net)
     }
+}
+
+fn fullest(partial: &mut Vec<Snapshot>) -> Option<Snapshot> {
+    let fewest = (0..partial.len()).min_by_key(|&index| partial[index].refused.len())?;
+    Some(partial.swap_remove(fewest))
+}
+
+/// An earlier server may have overstated `highest_seen`, as a tip too young to lag that far shows.
+async fn is_stale(
+    client: &ElectrumClient,
+    tip_height: u32,
+    horizon: Horizon,
+) -> Result<bool, UtxoError> {
+    let Horizon { highest_seen, now_unix_seconds, block_interval_seconds } = horizon;
+    let lag_blocks = highest_seen.saturating_sub(tip_height);
+    if lag_blocks == 0 {
+        return Ok(false);
+    }
+    let headers = client.block_headers(&[tip_height]).await?;
+    let mined_unix_seconds = headers.first().map_or(0, |header| i64::from(header.time));
+    let age_seconds = now_unix_seconds.saturating_sub(mined_unix_seconds);
+    Ok(!is_too_young_to_lag(lag_blocks, age_seconds, block_interval_seconds))
 }

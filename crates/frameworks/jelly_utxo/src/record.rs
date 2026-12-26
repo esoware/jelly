@@ -35,43 +35,32 @@ fn summarize(
     prevouts: &PrevoutMap,
 ) -> TxSummary {
     let mut ours_in = Amount::ZERO;
-    let mut total_in = Amount::ZERO;
-    let mut is_every_input_known = !tx.input.is_empty();
     let mut sender = None;
     let mut payer: Option<&Script> = None;
     let mut has_other_payer = false;
     let mut has_stranger = false;
 
-    for txin in &tx.input {
-        match prevouts.get(txin.previous_output) {
-            Some(previous) => {
-                let value = value_of(previous);
-                total_in = sum([total_in, value]);
-                let locking = params.locking(previous.script_pubkey.as_script()).script;
-                if locking == script_pubkey {
-                    ours_in = sum([ours_in, value]);
-                } else if sender.is_none() {
-                    sender = params.address_of(previous.script_pubkey.as_script());
-                }
-                if own_scripts.contains(&locking) {
-                    payer.get_or_insert(locking);
-                    has_other_payer |= locking != script_pubkey;
-                } else {
-                    has_stranger = true;
-                }
-            }
-            None => is_every_input_known = false,
+    for previous in tx.input.iter().filter_map(|txin| prevouts.get(txin.previous_output)) {
+        let locking = params.locking(previous.script_pubkey.as_script()).script;
+        if locking == script_pubkey {
+            ours_in = sum([ours_in, value_of(previous)]);
+        } else if sender.is_none() {
+            sender = params.address_of(previous.script_pubkey.as_script());
+        }
+        if own_scripts.contains(&locking) {
+            payer.get_or_insert(locking);
+            has_other_payer |= locking != script_pubkey;
+        } else {
+            has_stranger = true;
         }
     }
 
     let mut ours_out = Amount::ZERO;
-    let mut total_out = Amount::ZERO;
     let mut to_others = Amount::ZERO;
     let mut recipient = None;
     let mut stranger = None;
     for txout in &tx.output {
         let value = value_of(txout);
-        total_out = sum([total_out, value]);
         let locking = params.locking(txout.script_pubkey.as_script()).script;
         if locking == script_pubkey {
             ours_out = sum([ours_out, value]);
@@ -86,11 +75,7 @@ fn summarize(
         }
     }
 
-    let fee = if is_every_input_known && !tx.is_coinbase() {
-        total_in.checked_sub(total_out)
-    } else {
-        None
-    };
+    let fee = prevouts.fee_of(tx);
     // Strangers who fund a transaction with this wallet split its fee in a way it doesn't say,
     // so the wallet's share stays inside the amount.
     let is_shared = has_stranger && payer.is_some();

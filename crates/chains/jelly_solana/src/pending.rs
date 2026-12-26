@@ -5,9 +5,18 @@ use jelly_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::NATIVE;
-use crate::rpc::SignatureStatus;
+use crate::client::Tip;
+use crate::config::{NATIVE, SolanaConfig};
+use crate::rpc::{ListedSend, SignatureStatus};
 use crate::sign;
+
+const BLOCKHASH_BLOCKS: u64 = 150;
+
+/// Far past what mainnet needs, since it skips about one slot in twenty.
+const MAX_SLOTS_PER_BLOCK: u64 = 2;
+
+/// About ten minutes, for a stretch that skipped more.
+const SKIPPED_SLOTS: u64 = 1_500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +28,9 @@ pub(crate) struct Tracked {
     pub(crate) amount: u64,
     pub(crate) recipient: String,
     pub(crate) expiry_height: u64,
+    /// The fee and any rent deposit. Zero in a send an older build stored.
+    #[serde(default)]
+    pub(crate) charge_lamports: u64,
     /// Base64. A signed transaction is public, so storing it is safe.
     pub(crate) raw: String,
     #[serde(rename = "sent")]
@@ -32,6 +44,13 @@ impl Tracked {
 
     fn amount(&self) -> Amount {
         Amount::from(self.amount)
+    }
+
+    pub(crate) fn spends(&self, asset: AssetId) -> u64 {
+        let is_moved = self.asset == asset && self.recipient != self.payer;
+        let moved = if is_moved { self.amount } else { 0 };
+        let charged = if asset == NATIVE { self.charge_lamports } else { 0 };
+        moved.saturating_add(charged)
     }
 
     fn direction(&self) -> TxDirection {
@@ -108,7 +127,7 @@ pub(crate) enum Verdict {
         is_settled: bool,
     },
     InFlight,
-    /// No status past the last valid block height, so a rebuild is safe.
+    /// Only a guess from a missing status, since a node has none for a send past its ledger.
     Expired,
 }
 
@@ -125,6 +144,34 @@ pub(crate) fn verdict(
         },
         None if block_height <= expiry_height => Verdict::InFlight,
         None => Verdict::Expired,
+    }
+}
+
+/// Rooted rows of one payer, newest first, cut off at [`SolanaConfig::MAX_SIGNATURE_PAGE`].
+#[derive(Debug, Clone)]
+pub(crate) struct Listing {
+    pub(crate) tip: Tip,
+    pub(crate) rows: Vec<ListedSend>,
+    pub(crate) first_slot: Option<u64>,
+}
+
+impl Listing {
+    /// `None` when the node's ledger or the page stops short of where the send could have landed.
+    pub(crate) fn verdict(&self, entry: &Tracked) -> Option<Verdict> {
+        if let Some(row) = self.rows.iter().find(|row| row.signature == entry.signature) {
+            let is_failed = row.err.is_some();
+            return Some(Verdict::Landed { slot: row.slot, is_failed, is_settled: true });
+        }
+        let blocks_past = self.tip.block_height.checked_sub(entry.expiry_height)?;
+        let slots_back = blocks_past
+            .saturating_add(BLOCKHASH_BLOCKS)
+            .saturating_mul(MAX_SLOTS_PER_BLOCK)
+            .saturating_add(SKIPPED_SLOTS);
+        let built_after = self.tip.slot.saturating_sub(slots_back);
+        let is_kept = self.first_slot.is_some_and(|first_slot| first_slot <= built_after);
+        let is_listed_through = self.rows.len() < SolanaConfig::MAX_SIGNATURE_PAGE as usize
+            || self.rows.last().is_some_and(|row| row.slot < built_after);
+        (blocks_past > 0 && is_kept && is_listed_through).then_some(Verdict::Expired)
     }
 }
 
@@ -172,6 +219,49 @@ mod tests {
         assert_eq!(verdict(None, 1, 330), Verdict::InFlight);
         assert_eq!(verdict(None, 330, 330), Verdict::InFlight, "the last valid height still is");
         assert_eq!(verdict(None, 331, 330), Verdict::Expired);
+    }
+
+    #[test]
+    fn a_listing_calls_a_send_dead_only_when_it_reaches_back_past_it() {
+        const EXPIRY: u64 = 1_000_000;
+        const SLOT: u64 = 9_000_000;
+        let entry = Tracked { expiry_height: EXPIRY, ..tracked() };
+        let row =
+            |signature: &str, slot| ListedSend { signature: signature.to_owned(), slot, err: None };
+        let listing = |blocks_past: u64, first_slot, rows| Listing {
+            tip: Tip { slot: SLOT, block_height: EXPIRY + blocks_past },
+            rows,
+            first_slot,
+        };
+        let full_page = |oldest_slot| {
+            let count = SolanaConfig::MAX_SIGNATURE_PAGE as usize;
+            vec![row("another", oldest_slot); count]
+        };
+        for (case, listing, expected) in [
+            ("whole ledger", listing(1, Some(0), Vec::new()), Some(Verdict::Expired)),
+            (
+                "days of ledger",
+                listing(1, Some(SLOT - 500_000), Vec::new()),
+                Some(Verdict::Expired),
+            ),
+            ("still valid", listing(0, Some(0), Vec::new()), None),
+            ("pruned since", listing(1_000_000, Some(SLOT - 500_000), Vec::new()), None),
+            ("freshly started", listing(1, Some(SLOT - 160), Vec::new()), None),
+            ("ledger unreported", listing(1, None, Vec::new()), None),
+            ("cut off after it", listing(1, Some(0), full_page(SLOT - 10)), None),
+            (
+                "cut off before it",
+                listing(1, Some(0), full_page(SLOT - 5_000)),
+                Some(Verdict::Expired),
+            ),
+            (
+                "listed",
+                listing(1, None, vec![row("sig", 7)]),
+                Some(Verdict::Landed { slot: 7, is_failed: false, is_settled: true }),
+            ),
+        ] {
+            assert_eq!(listing.verdict(&entry), expected, "{case}");
+        }
     }
 
     #[test]

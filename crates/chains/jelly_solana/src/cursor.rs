@@ -102,6 +102,11 @@ impl SignaturePage {
         };
         Self { rows, end }
     }
+
+    /// From a node whose ledger doesn't hold the request's `before`, and so nothing below it.
+    pub(crate) fn unanchored(request: &PageRequest) -> Self {
+        Self::new(Vec::new(), request, Some(u64::MAX))
+    }
 }
 
 /// What a page says besides its rows.
@@ -175,11 +180,15 @@ impl Position {
         Some(PageRequest { limit, before: self.before.clone(), until, source: self.source() })
     }
 
+    /// A slot past the tip came from a wrong one, so it says nothing about what was read.
+    fn through_slot(&self) -> Option<u64> {
+        self.cursor.through_slot.filter(|through| *through <= self.tip_slot)
+    }
+
     fn mark_through(&mut self, tip_slot: u64) {
         let reached = tip_slot.saturating_sub(TIP_LAG_SLOTS);
         if self
-            .cursor
-            .through_slot
+            .through_slot()
             .is_none_or(|through| reached.saturating_sub(through) >= THROUGH_STEP_SLOTS)
         {
             self.cursor.through_slot = Some(reached);
@@ -220,7 +229,7 @@ impl Position {
                     .first_slot
                     .unwrap_or_else(|| self.tip_slot.saturating_sub(UNREPORTED_LEDGER_SLOTS));
                 let is_covered = end.has_reached_until
-                    || self.cursor.through_slot.is_some_and(|through| first_slot <= through);
+                    || self.through_slot().is_some_and(|through| first_slot <= through);
                 self.end_forward(is_covered);
                 true
             }
@@ -353,6 +362,10 @@ impl Walk {
         }
         self.page_ends.push(end);
         self.found.extend(rows);
+    }
+
+    pub(crate) const fn has_looked(&self) -> bool {
+        !self.page_ends.is_empty()
     }
 
     pub(crate) fn is_archived(&self, signature: &str) -> bool {
@@ -699,6 +712,27 @@ mod tests {
             let left: Vec<String> = (recorded..3).map(|i| format!("new{i:05}")).collect();
             assert_eq!(found, left, "{recorded} recorded: the gap and nothing older");
         }
+    }
+
+    #[test]
+    fn a_forward_walk_leaves_what_is_below_an_anchor_the_node_lacks_to_the_archive() {
+        let config = config();
+        let mut ledger = Ledger::new(2);
+        let (settled, _, _) = pass(&ledger, SignatureCursor::default(), &config);
+        ledger.prepend(6);
+
+        let mut walk = Walk::new(settled, &config, TIP);
+        let first = walk.next_page().expect("a first page");
+        walk.accept(ledger.page(&first));
+        let second = walk.next_page().expect("a second page");
+        walk.accept(SignaturePage::unanchored(&second));
+        let cursor = walk.finish(4, false);
+        assert_eq!(cursor.newest.as_deref(), Some("new00000"));
+        assert!(!cursor.is_complete(), "{cursor:?}");
+
+        let (cursor, found, _) = pass(&ledger, cursor, &config);
+        assert_eq!(found, ["new00004", "new00005"], "the gap and nothing older");
+        assert!(cursor.is_complete(), "{cursor:?}");
     }
 
     #[test]

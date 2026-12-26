@@ -71,15 +71,16 @@ impl BroadcastCode {
             Self::ServerBusy
             | Self::NoConnection
             | Self::NotEnoughEffectiveConnection
-            | Self::BlockUnsolidified => RetryPolicy::TryAnotherEndpoint,
+            | Self::BlockUnsolidified
+            // java-tron's answer to any exception, one thrown while it relays what it took included.
+            | Self::OtherError
+            | Self::Unclassified => RetryPolicy::TryAnotherEndpoint,
             Self::Success
             | Self::SigError
             | Self::ContractValidateError
             | Self::ContractExeError
             | Self::BandwidthError
-            | Self::TooBigTransactionError
-            | Self::OtherError
-            | Self::Unclassified => RetryPolicy::FinalEverywhere,
+            | Self::TooBigTransactionError => RetryPolicy::FinalEverywhere,
         }
     }
 
@@ -162,6 +163,14 @@ struct Response {
     txid: Option<String>,
 }
 
+pub(crate) fn is_turned_away(answer: &Answered) -> bool {
+    matches!(
+        BroadcastReply::read(answer),
+        Ok(BroadcastReply::Refused(rejection))
+            if rejection.retry == RetryPolicy::TryAnotherEndpoint
+    )
+}
+
 pub(crate) async fn deliver(
     client: &TronClient,
     signed: &[u8],
@@ -169,7 +178,18 @@ pub(crate) async fn deliver(
     let (raw_data, signature) = raw::signed_parts(signed)?;
     let json = json_body(&raw_data, &signature)?;
     let answer = client.broadcast(signed, json).await?;
-    BroadcastReply::read(&answer)
+    let reply = BroadcastReply::read(&answer)?;
+    Ok(match reply {
+        // java-tron answers `NOT_ENOUGH_EFFECTIVE_CONNECTION` after it took a transaction into its
+        // pool, so an endpoint that turned the bytes away can still have them mined.
+        BroadcastReply::Refused(rejection)
+            if answer.is_reoffer() && rejection.retry.proves_absent() =>
+        {
+            let retry = RetryPolicy::TryAnotherEndpoint;
+            BroadcastReply::Refused(Rejection { retry, ..rejection })
+        }
+        reply @ (BroadcastReply::Accepted { .. } | BroadcastReply::Refused(_)) => reply,
+    })
 }
 
 /// Fallback for a gateway without `broadcasthex`.
@@ -329,11 +349,11 @@ mod tests {
                 RejectionKind::Unclassified,
                 RetryPolicy::TryAnotherEndpoint,
             ),
-            ("OTHER_ERROR", RejectionKind::Unclassified, RetryPolicy::FinalEverywhere),
+            ("OTHER_ERROR", RejectionKind::Unclassified, RetryPolicy::TryAnotherEndpoint),
             (
                 "SOMETHING_THE_NODE_INVENTED",
                 RejectionKind::Unclassified,
-                RetryPolicy::FinalEverywhere,
+                RetryPolicy::TryAnotherEndpoint,
             ),
         ];
         for (text, kind, retry) in table {

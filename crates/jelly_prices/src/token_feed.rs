@@ -35,6 +35,7 @@ impl TokenPoller {
     }
 
     pub(crate) async fn run(mut self, mut enabled: watch::Receiver<bool>) {
+        let mut tokens = self.tokens.clone();
         loop {
             if !*enabled.borrow_and_update() {
                 self.feed.keep_tokens(&BTreeSet::new());
@@ -42,19 +43,18 @@ impl TokenPoller {
                     return;
                 }
             }
-            let tokens = self.tokens.borrow_and_update().clone();
-            self.feed.keep_tokens(&tokens);
-            let requests = TokenQuoteRequest::for_tokens(&tokens);
-            let delay = if requests.is_empty() {
-                None
-            } else {
-                let report = self.poll_once(&requests).await;
-                Some(self.schedule.next_delay(report))
-            };
+            let in_use = tokens.borrow_and_update().clone();
+            self.feed.keep_tokens(&in_use);
+            let requests = TokenQuoteRequest::for_tokens(&in_use);
+            // Cuts a pass short, since its next request could name a token no longer in use.
             let is_running = tokio::select! {
-                () = sleep(delay.unwrap_or_default()), if delay.is_some() => true,
-                changed = self.tokens.changed() => changed.is_ok(),
+                biased;
                 is_running = wait_until_disabled(&mut enabled) => is_running,
+                changed = tokens.changed() => changed.is_ok(),
+                () = async {
+                    let report = self.poll_once(&requests).await;
+                    sleep(self.schedule.next_delay(report)).await;
+                }, if !requests.is_empty() => true,
             };
             if !is_running {
                 return;
@@ -104,14 +104,14 @@ mod tests {
     use async_trait::async_trait;
     use jelly_core::{AssetId, ChainId, FiatCurrency, test_util::FakeClock};
     use parking_lot::Mutex;
-    use tokio::task::yield_now;
+    use tokio::sync::Notify;
     use tokio::time::advance;
 
     use super::*;
     use crate::candle::CandleRequest;
     use crate::config::PriceFeedConfig;
     use crate::error::PriceError;
-    use crate::fixtures::rate_limited;
+    use crate::fixtures::{rate_limited, settle};
     use crate::prices::Prices;
     use crate::quote::QuoteRequest;
 
@@ -126,6 +126,8 @@ mod tests {
         retry_after: Mutex<Option<Duration>>,
         /// How long ago the provider last saw the tokens trade.
         price_age_secs: Mutex<i64>,
+        held_answer: Mutex<Option<Arc<Notify>>>,
+        kraken_retry_after: Mutex<Option<Duration>>,
     }
 
     impl TokenFetch {
@@ -137,7 +139,7 @@ mod tests {
     #[async_trait]
     impl Fetch for TokenFetch {
         async fn fetch_quotes(&self, _request: &QuoteRequest) -> Result<String, PriceError> {
-            Err(PriceError::Refused)
+            Err(self.kraken_retry_after.lock().map_or(PriceError::Refused, rate_limited))
         }
 
         async fn fetch_candles(&self, _request: &CandleRequest) -> Result<String, PriceError> {
@@ -146,6 +148,10 @@ mod tests {
 
         async fn fetch_tokens(&self, request: &TokenQuoteRequest) -> Result<String, PriceError> {
             self.asked.lock().push(request.url().to_owned());
+            let held_answer = self.held_answer.lock().take();
+            if let Some(held_answer) = held_answer {
+                held_answer.notified().await;
+            }
             if *self.is_failing.lock() {
                 return Err(PriceError::Refused);
             }
@@ -169,12 +175,6 @@ mod tests {
         FakeClock::default().now_secs().unwrap()
     }
 
-    async fn settle() {
-        for _ in 0..16 {
-            yield_now().await;
-        }
-    }
-
     fn started(
         is_enabled: bool,
     ) -> (Prices, watch::Sender<BTreeSet<CustomToken>>, Arc<TokenFetch>) {
@@ -185,10 +185,18 @@ mod tests {
         is_enabled: bool,
         clock: Arc<FakeClock>,
     ) -> (Prices, watch::Sender<BTreeSet<CustomToken>>, Arc<TokenFetch>) {
+        started_with(&PriceFeedConfig { tickers: BTreeSet::new() }, is_enabled, clock)
+    }
+
+    fn started_with(
+        config: &PriceFeedConfig,
+        is_enabled: bool,
+        clock: Arc<FakeClock>,
+    ) -> (Prices, watch::Sender<BTreeSet<CustomToken>>, Arc<TokenFetch>) {
         let fetch = Arc::new(TokenFetch::default());
         let (tokens, in_use) = watch::channel(BTreeSet::new());
         let (prices, loops) = Prices::new(
-            &PriceFeedConfig { tickers: BTreeSet::new() },
+            config,
             FiatCurrency::Usd,
             is_enabled,
             in_use,
@@ -300,5 +308,41 @@ mod tests {
         advance(resting_for).await;
         settle().await;
         assert_eq!((fetch.asked(), prices.snapshot().len()), (3, 2), "the wait expired");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_pass_sends_no_further_request_once_the_feed_is_switched_off() {
+        let (prices, tokens, fetch) = started(true);
+        let answer = Arc::new(Notify::new());
+        *fetch.held_answer.lock() = Some(Arc::clone(&answer));
+        // One more than fits in a request.
+        tokens.send_replace((0..51).map(token).collect());
+        settle().await;
+        assert_eq!(fetch.asked(), 1, "the first request is waiting for its answer");
+
+        prices.set_enabled(false);
+        settle().await;
+        answer.notify_one();
+        settle().await;
+        assert_eq!(fetch.asked(), 1, "a switched-off feed asked about the remaining token");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_token_price_past_a_day_is_dropped_while_kraken_asks_to_be_left_alone() {
+        let clock = Arc::new(FakeClock::default());
+        let (prices, tokens, fetch) =
+            started_with(&PriceFeedConfig::default(), true, Arc::clone(&clock));
+        *fetch.kraken_retry_after.lock() = Some(Duration::from_hours(12));
+        *fetch.price_age_secs.lock() = 20 * 3_600;
+        settle().await;
+        tokens.send_replace([token(1)].into());
+        settle().await;
+        assert_eq!(prices.snapshot().len(), 1, "the token last traded less than a day ago");
+
+        let aging_for = Duration::from_hours(5);
+        clock.advance(aging_for);
+        advance(aging_for).await;
+        settle().await;
+        assert!(prices.snapshot().is_empty(), "a token was shown at a price older than a day");
     }
 }

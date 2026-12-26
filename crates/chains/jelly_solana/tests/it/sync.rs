@@ -766,6 +766,88 @@ mod walking {
     }
 
     #[tokio::test]
+    async fn bug_what_a_token_account_received_before_it_was_closed_is_still_recorded() {
+        let account = token_account_address(PEER, TokenId::UsdcSpl);
+        let transfer =
+            TX_USDC_TRANSFER.replace("2ocS3orPq3jyszjsJ4NozKWyhdotr3csDjAizmkj65aH", &account);
+        let harness = Harness::with(paged());
+        harness.node.quiet();
+        harness.node.always(Method::GetTransaction, Answer::raw(&transfer));
+        harness.node.at(
+            Method::GetAccountInfo,
+            &account,
+            Answer::ok(&common::token_account(PEER, common::USDC_MINT, 1)),
+        );
+        harness.node.seed_signatures(&account, 1);
+        harness.watch(&[watched(9, PEER)]).await.unwrap();
+        assert!(harness.sync().await.unwrap().is_history_complete);
+        harness.drain();
+
+        harness.node.prepend_signatures(&account, 1);
+        harness.node.at(Method::GetAccountInfo, &account, Answer::ok(&common::missing_account()));
+        harness.sync().await.unwrap();
+        let records = harness.records();
+        assert!(
+            records.iter().any(|record| record.txid.value() == "new00000"
+                && record.direction == TxDirection::Incoming),
+            "USDC that arrived before the owner closed the account is recorded: {records:?}"
+        );
+    }
+
+    async fn receiving(account: &str) -> Harness {
+        let transfer =
+            TX_USDC_TRANSFER.replace("2ocS3orPq3jyszjsJ4NozKWyhdotr3csDjAizmkj65aH", account);
+        let harness = Harness::with(paged());
+        harness.node.quiet();
+        harness.node.always(Method::GetTransaction, Answer::raw(&transfer));
+        harness.watch(&[watched(9, PEER)]).await.expect("the address is watched");
+        harness
+    }
+
+    fn recorded(harness: &Harness) -> Vec<String> {
+        harness.records().iter().map(|record| record.txid.value().to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_closed_token_account_is_walked_until_everything_before_it_closed_is_rooted() {
+        let account = token_account_address(PEER, TokenId::UsdcSpl);
+        let harness = receiving(&account).await;
+        let held = common::token_account(PEER, common::USDC_MINT, 1);
+        harness.node.at(Method::GetAccountInfo, &account, Answer::ok(&held));
+        harness.sync().await.unwrap();
+
+        harness.node.at(Method::GetAccountInfo, &account, Answer::ok(&common::missing_account()));
+        harness.sync().await.unwrap();
+        assert!(recorded(&harness).is_empty());
+
+        harness.node.seed_signatures(&account, 1);
+        harness.sync().await.unwrap();
+        assert_eq!(recorded(&harness), ["sig00000"], "rooted after the account closed");
+
+        harness.node.always(Method::GetSlot, Answer::ok(&json!(common::SLOT + 2_000)));
+        harness.sync().await.unwrap();
+        harness.node.forget_calls();
+        harness.sync().await.unwrap();
+        let walked = harness.node.calls_to(Method::GetSignaturesForAddress);
+        assert_eq!(walked.len(), 1, "only the owner is left: {walked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_token_account_opened_and_closed_between_passes_is_walked() {
+        let account = token_account_address(PEER, TokenId::UsdcSpl);
+        let harness = receiving(&account).await;
+        harness.sync().await.unwrap();
+
+        harness.node.seed_signatures(PEER, 1);
+        harness.node.seed_signatures(&account, 1).prepend_signatures(&account, 1);
+        harness.sync().await.unwrap();
+        assert_eq!(recorded(&harness), ["sig00000"], "what the owner signed");
+        harness.sync().await.unwrap();
+        let later = recorded(&harness);
+        assert!(later.iter().any(|txid| txid == "new00000"), "{later:?}");
+    }
+
+    #[tokio::test]
     async fn a_signature_that_arrives_later_is_picked_up() {
         let harness = Harness::with(paged());
         harness.node.quiet();
@@ -905,6 +987,32 @@ mod pruned {
     }
 
     #[tokio::test]
+    async fn bug_one_wrong_tip_does_not_write_off_history_no_node_has_listed() {
+        const ANOTHER_NETWORKS_TIP: u64 = 536_000_000;
+        let harness = Harness::with(paged());
+        harness.node.quiet();
+        harness.node.seed_signatures(PEER, 1);
+        harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        harness.node.always(Method::GetSlot, Answer::ok(&json!(ANOTHER_NETWORKS_TIP)));
+        harness.watch(&[watched(9, PEER)]).await.unwrap();
+        harness.sync().await.unwrap();
+        harness.drain();
+
+        harness.node.always(Method::GetSlot, Answer::ok(&json!(common::SLOT)));
+        harness.node.prepend_signatures(PEER, 1);
+        harness.node.prune(PEER, Answer::raw(TX_NATIVE_TRANSFER));
+        for _ in 0..3 {
+            harness.sync().await.unwrap();
+        }
+        let records = harness.records();
+        assert!(
+            records.iter().any(|record| record.txid.value() == "new00000"),
+            "a payment the node pruned before any pass listed it is read from an archive, whatever \
+             one tip said: {records:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_archive_lists_each_signature_once_and_no_more_than_a_pass_reads() {
         let config = SolanaConfig { signature_page_size: 10, ..paged() };
         let harness = pruned_with(config, 12, Answer::raw(TX_NATIVE_TRANSFER)).await;
@@ -994,6 +1102,8 @@ mod pruned {
 }
 
 mod budget {
+    use std::iter;
+    use std::slice::from_ref;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -1004,6 +1114,7 @@ mod budget {
         test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
     };
     use jelly_solana::{Answered, BroadcastReply, RpcCall, SolanaAdapter, SolanaError, SolanaNode};
+    use solana_pubkey::Pubkey;
     use tokio::sync::Notify;
     use tokio::task::yield_now;
     use tokio::time::sleep;
@@ -1011,34 +1122,37 @@ mod budget {
     use super::*;
     use crate::common::FakeNode;
 
-    /// Takes a second per `getTransaction` on both the runtime timer and the adapter's clock.
     #[derive(Debug)]
-    struct SlowTransactions {
+    struct SlowNode {
         inner: Arc<FakeNode>,
         clock: Arc<FakeClock>,
+        delay: Duration,
+        is_slow: fn(Method) -> bool,
     }
 
-    impl SlowTransactions {
-        async fn wait_if_fetching(&self, call: &RpcCall) {
-            if call.method() == Method::GetTransaction {
-                sleep(Duration::from_secs(1)).await;
-                self.clock.advance(Duration::from_secs(1));
+    impl SlowNode {
+        async fn wait_for(&self, calls: &[RpcCall]) {
+            for _ in calls.iter().filter(|call| (self.is_slow)(call.method())) {
+                sleep(self.delay).await;
+                self.clock.advance(self.delay);
             }
         }
     }
 
     #[async_trait]
-    impl SolanaNode for SlowTransactions {
+    impl SolanaNode for SlowNode {
         async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError> {
-            self.wait_if_fetching(call).await;
+            self.wait_for(from_ref(call)).await;
             self.inner.call(call).await
         }
 
         async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+            self.wait_for(calls).await;
             self.inner.batch(calls).await
         }
 
         async fn archive(&self, calls: &[RpcCall]) -> Result<Answered, SolanaError> {
+            self.wait_for(calls).await;
             self.inner.archive(calls).await
         }
 
@@ -1052,14 +1166,25 @@ mod budget {
         node.quiet();
         node.seed_signatures(OWNER, signatures);
         node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        let is_slow = |method| method == Method::GetTransaction;
+        adapter_over(node, SolanaConfig::default(), Duration::from_secs(1), is_slow)
+    }
+
+    fn adapter_over(
+        inner: Arc<FakeNode>,
+        config: SolanaConfig,
+        delay: Duration,
+        is_slow: fn(Method) -> bool,
+    ) -> (SolanaAdapter, Arc<FakeClock>, Arc<MemoryCursorStore>) {
         let clock = Arc::new(FakeClock::default());
         let cursors = Arc::new(MemoryCursorStore::new());
-        let slow = Arc::new(SlowTransactions { inner: node, clock: Arc::clone(&clock) });
+        let slow = Arc::new(SlowNode { inner, clock: Arc::clone(&clock), delay, is_slow });
         let adapter = SolanaAdapter::builder(
             slow,
             Arc::<MemoryCursorStore>::clone(&cursors),
             Arc::<FakeClock>::clone(&clock),
         )
+        .config(config)
         .build();
         (adapter, clock, cursors)
     }
@@ -1094,6 +1219,114 @@ mod budget {
             .expect("a pass that ran out of time stops with what it has");
         assert_eq!(progress.synced_height, None, "the history is not covered yet");
         assert!(cursors.advance_count() > 0, "the walk the pass made is kept for the next one");
+    }
+
+    #[tokio::test]
+    async fn bug_a_pass_a_failed_read_cuts_short_keeps_the_walk_it_made() {
+        let harness = Harness::new();
+        harness.node.quiet();
+        harness.node.seed_signatures(OWNER, 4);
+        harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        harness.node.at(Method::GetTransaction, "sig00003", Answer::Unreachable);
+        harness.watch_owner().await.unwrap();
+        for _ in 0..2 {
+            let _outcome = harness.sync().await;
+        }
+        let fetched: Vec<String> = harness
+            .node
+            .calls_to(Method::GetTransaction)
+            .into_iter()
+            .map(|call| call.first())
+            .collect();
+        assert_eq!(
+            fetched,
+            ["sig00000", "sig00001", "sig00002", "sig00003", "sig00003"],
+            "the second pass asks only for the transaction the first could not read"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_a_rate_limit_partway_through_a_history_keeps_the_pages_already_read() {
+        let harness = Harness::with(paged());
+        harness.node.quiet();
+        harness.node.seed_signatures(PEER, 5);
+        harness.node.limit_to_one_page(PEER);
+        harness.node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        harness.watch(&[watched(9, PEER)]).await.unwrap();
+        for _ in 0..3 {
+            let _outcome = harness.sync().await;
+        }
+        let records = harness.records();
+        assert!(
+            records.iter().any(|record| record.txid.value() == "sig00000"),
+            "every pass read the first page, but none recorded its payments: {records:?}"
+        );
+    }
+
+    /// The official endpoint allows 50 calls of `getAccountInfo` in ten seconds.
+    #[tokio::test]
+    async fn bug_balances_read_before_a_refused_batch_are_still_reported() {
+        let max_batch = u32::try_from(ACCOUNTS_PER_OWNER).unwrap();
+        let harness = Harness::with(SolanaConfig { max_batch, ..SolanaConfig::default() });
+        harness.node.quiet();
+        harness.node.at(Method::GetBalance, PEER, Answer::Unreachable);
+        harness.watch(&[watched(7, OWNER), watched(8, PEER)]).await.unwrap();
+        let _outcome = harness.sync().await;
+        let balances = harness.balances();
+        assert!(
+            balances.contains(&(7, native(), Amount::from(common::BALANCE_LAMPORTS))),
+            "the first address's balances were read before the second's were refused: {balances:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_wallet_with_thirty_addresses_still_records_its_history_one_call_at_a_time() {
+        /// How far apart `jelly_net` spaces the calls to one endpoint.
+        const CALL_INTERVAL: Duration = Duration::from_millis(200);
+        /// The engine's budget for a pass.
+        const PASS_BUDGET: Duration = Duration::from_secs(120);
+        let node = FakeNode::new();
+        node.quiet();
+        node.always(Method::GetAccountInfo, Answer::ok(&common::missing_account()));
+        node.seed_signatures(PEER, 1);
+        node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        let (adapter, clock, _) =
+            adapter_over(node, SolanaConfig::default(), CALL_INTERVAL, |_| true);
+        let others = (2..=30u8)
+            .map(|seed| watched(i64::from(seed), &Pubkey::new_from_array([seed; 32]).to_string()));
+        let addresses: Vec<_> = iter::once(watched(1, PEER)).chain(others).collect();
+        adapter.set_watch_set(&addresses).await.unwrap();
+
+        let events = FakeEventSink::new();
+        for _ in 0..5 {
+            let _outcome = adapter.sync(clock.deadline_in(PASS_BUDGET), &events).await;
+        }
+        assert!(
+            !events.records().is_empty(),
+            "a payment on the first address's first page is recorded within five whole passes"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bug_an_endpoint_too_slow_to_list_every_account_in_a_pass_gets_to_the_last_one() {
+        let node = FakeNode::new();
+        node.quiet();
+        node.seed_signatures(PEER, 1);
+        node.always(Method::GetTransaction, Answer::raw(TX_NATIVE_TRANSFER));
+        let config = SolanaConfig { max_batch: 1, ..SolanaConfig::default() };
+        let is_slow = |method| method == Method::GetSignaturesForAddress;
+        let (adapter, clock, _) = adapter_over(node, config, Duration::from_secs(20), is_slow);
+        let addresses = [watched(7, OWNER), watched(8, RECORDED), watched(9, PEER)];
+        adapter.set_watch_set(&addresses).await.unwrap();
+
+        let events = FakeEventSink::new();
+        let mut is_complete = false;
+        for _ in 0..3 * ACCOUNTS_PER_OWNER {
+            let deadline = clock.deadline_in(Duration::from_secs(60));
+            is_complete = adapter.sync(deadline, &events).await.unwrap().is_history_complete;
+        }
+        assert!(!events.records().is_empty(), "no pass asked about the last address");
+        assert!(is_complete, "every account was read, though not all by one pass");
     }
 
     #[tokio::test]

@@ -86,7 +86,11 @@ impl TronAdapter {
         Arc::clone(&self.watch.read())
     }
 
-    async fn resolve(&self, request: &TxRequest) -> Result<send::Plan, TronError> {
+    async fn resolve(
+        &self,
+        request: &TxRequest,
+        stamp: impl FnOnce(i64) -> i64 + Send,
+    ) -> Result<send::Plan, TronError> {
         let address_id = request.sole_source().ok_or(TronError::NotOneSource)?;
         self.states.ensure_readable()?;
         let watched = self.watch_set();
@@ -99,8 +103,9 @@ impl TronAdapter {
             config: &self.config,
             params: self.params.get(&self.client, self.clock.as_ref()).await,
             tokens: &self.tokens,
+            clock: self.clock.as_ref(),
         };
-        send::resolve(&inputs, request, sender).await
+        send::resolve(&inputs, request, sender, stamp).await
     }
 }
 
@@ -147,23 +152,17 @@ impl ChainAdapter for TronAdapter {
             clock: self.clock.as_ref(),
         };
         let running = sync::run(&inputs, &watched, &mut gates, deadline, events);
-        let Ok(progress) = timeout(cutoff, running).await else {
-            return Err(ChainError::endpoints_down(
-                CHAIN,
-                "a sync pass inside its deadline",
-                Vec::new(),
-            ));
-        };
-        Ok(progress?)
+        Ok(timeout(cutoff, running).await.map_err(|_| TronError::OutOfTime)??)
     }
 
     async fn quote_fee(&self, request: &TxRequest) -> Result<FeeQuote, ChainError> {
-        let plan = self.resolve(request).await?;
+        let plan = self.resolve(request, |head_millis| head_millis).await?;
         Ok(plan.quote(request.amount, &self.tokens)?)
     }
 
     async fn build_tx(&self, request: &TxRequest) -> Result<UnsignedTx, ChainError> {
-        let plan = self.resolve(request).await?;
+        let stamp = |head_millis| self.states.claim_timestamp(head_millis);
+        let plan = self.resolve(request, stamp).await?;
         Ok(plan.unsigned(&self.tokens)?)
     }
 
@@ -187,6 +186,8 @@ impl ChainAdapter for TronAdapter {
             expiration_millis: facts.header.expiration_millis,
             raw: hex::encode(signed.raw.as_bytes()),
             is_sent: false,
+            height: None,
+            is_reoffered: false,
         });
         Ok(signed)
     }
@@ -198,8 +199,9 @@ impl ChainAdapter for TronAdapter {
             return Err(TronError::ForeignChain { chain }.into());
         }
         let txid = tx.txid.value();
-        if self.states.mark_sent(txid).await?.is_none() {
-            return Err(TronError::Untracked.into());
+        if let Err(error) = self.states.mark_sent(txid).await {
+            let has_sent = self.states.has_sent(txid);
+            return Err(if has_sent { ChainError::unresolved(error) } else { error.into() });
         }
         let reply = broadcast::deliver(&self.client, tx.raw.as_bytes())
             .await
@@ -220,14 +222,12 @@ impl ChainAdapter for TronAdapter {
             BroadcastReply::Refused(rejection) if rejection.retry == RetryPolicy::AlreadyLanded => {
                 Ok(tx.txid.clone())
             }
-            BroadcastReply::Refused(rejection) if rejection.retry.proves_absent() => {
-                if let Some(address_id) = self.states.forget(txid) {
-                    self.states.persist_sends(address_id).await?;
-                }
-                Err(TronError::Rejected(rejection).into())
-            }
             BroadcastReply::Refused(rejection) => {
-                Err(ChainError::unresolved(TronError::Rejected(rejection)))
+                // A sync pass can have resent the bytes meanwhile and had them taken.
+                let is_absent = rejection.retry.proves_absent()
+                    && self.states.forget_refused(txid).await.map_err(ChainError::unresolved)?;
+                let error = TronError::Rejected(rejection);
+                Err(if is_absent { error.into() } else { ChainError::unresolved(error) })
             }
         }
     }

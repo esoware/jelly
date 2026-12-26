@@ -29,7 +29,7 @@ fn priced(tx: &Transaction, spent: u64) -> (u64, u64) {
     (spent - paid, tx.weight().to_vbytes_ceil())
 }
 
-async fn sent(amount: Option<u64>) -> Sent {
+async fn unseen(amount: Option<u64>) -> Sent {
     let (harness, wallet) = synced(Setup::on(&LITECOIN), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
     let request = match amount {
         Some(amount) => harness.request(wallet.theirs.address(), amount, RATE),
@@ -44,8 +44,13 @@ async fn sent(amount: Option<u64>) -> Sent {
         ledger = ledger.unconfirmed(&tx, CHANGE_VOUT, change.value.to_sat());
     }
     ledger.serve(&harness);
-    harness.sync().await.expect("the pass after the send succeeds");
     Sent { harness, wallet, signed, tx }
+}
+
+async fn sent(amount: Option<u64>) -> Sent {
+    let sent = unseen(amount).await;
+    sent.harness.sync().await.expect("the pass after the send succeeds");
+    sent
 }
 
 impl Sent {
@@ -214,4 +219,16 @@ async fn a_change_a_child_already_spends_names_the_transaction_to_speed_up_inste
         matches!(&error, ChainError::InvalidInput { detail: text, .. } if text.contains("already spent")),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn bug_a_send_no_pass_has_seen_yet_can_be_sped_up() {
+    let sent = unseen(Some(PAYMENT_SAT)).await;
+    let child = sent
+        .bump(&sent.signed.txid, &at(HIGHER))
+        .await
+        .expect("nothing has spent the change of a send just made");
+    let change = OutPoint { txid: sent.tx.compute_txid(), vout: CHANGE_VOUT };
+    let spent = payload(&child).tx.input[0].previous_output;
+    assert_eq!(spent, change, "the child should spend the change of the send it speeds up");
 }

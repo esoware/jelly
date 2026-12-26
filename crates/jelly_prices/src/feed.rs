@@ -60,10 +60,6 @@ impl PriceFeed {
         self.book.send_if_modified(PriceBook::clear);
     }
 
-    fn until_expiry(&self, now_unix_secs: i64) -> Option<Duration> {
-        self.book.borrow().until_expiry(now_unix_secs)
-    }
-
     fn publish(&self, quotes: &Quotes, now_unix_secs: i64) -> Published {
         let mut published = Published::default();
         self.book.send_if_modified(|book| {
@@ -137,9 +133,16 @@ impl PricePoller {
                     return;
                 }
             }
-            let report = self.poll_once().await;
-            let delay = self.schedule.next_delay(report);
-            if !self.expire_while(wait_out(delay, &mut enabled)).await {
+            let is_running = tokio::select! {
+                biased;
+                is_running = wait_until_disabled(&mut enabled) => is_running,
+                () = async {
+                    let report = self.poll_once().await;
+                    let delay = self.schedule.next_delay(report);
+                    self.expire_during(delay).await;
+                } => true,
+            };
+            if !is_running {
                 return;
             }
         }
@@ -189,16 +192,20 @@ impl PricePoller {
         report
     }
 
-    async fn expire_while(&self, waiting: impl Future<Output = bool>) -> bool {
+    /// The token poller publishes into the same book, which can bring the next expiry closer.
+    async fn expire_during(&self, delay: Duration) {
+        let mut book = self.feed.subscribe();
+        let waiting = sleep(delay);
         tokio::pin!(waiting);
         loop {
             let until_expiry = self
                 .clock
                 .now_secs()
                 .ok()
-                .and_then(|now_unix_secs| self.feed.until_expiry(now_unix_secs));
+                .and_then(|now_unix_secs| book.borrow_and_update().until_expiry(now_unix_secs));
             tokio::select! {
-                is_running = &mut waiting => return is_running,
+                () = &mut waiting => return,
+                Ok(()) = book.changed() => {}
                 () = sleep(until_expiry.unwrap_or_default()), if until_expiry.is_some() => {
                     if let Ok(now_unix_secs) = self.clock.now_secs() {
                         let discarded = self.feed.expire(now_unix_secs);
@@ -258,16 +265,10 @@ fn log_pass(report: &PassReport) {
     );
 }
 
-async fn wait_out(delay: Duration, enabled: &mut watch::Receiver<bool>) -> bool {
-    tokio::select! {
-        () = sleep(delay) => true,
-        is_running = wait_until_disabled(enabled) => is_running,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fmt;
+    use std::future::pending;
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -285,7 +286,7 @@ mod tests {
     use crate::book::DISCARD_AFTER;
     use crate::candle::CandleRequest;
     use crate::error::PriceError;
-    use crate::fixtures::{kraken_key, kraken_rate_key, rate_limited, rated_currencies};
+    use crate::fixtures::{kraken_key, kraken_rate_key, rate_limited, rated_currencies, settle};
     use crate::llama::TokenQuoteRequest;
     use crate::ticker::Ticker;
 
@@ -694,6 +695,34 @@ mod tests {
         task.await.expect("the task ends when the switch is dropped");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn bug_switching_off_during_a_request_withdraws_the_prices_at_once() {
+        let is_stalling = Arc::new(AtomicBool::new(false));
+        let script = everything_at("100.0");
+        let harness = harness(ScriptedFetch::new({
+            let is_stalling = Arc::clone(&is_stalling);
+            move |request| {
+                if is_stalling.load(Ordering::SeqCst) { Reply::Stalled } else { script(request) }
+            }
+        }));
+        let (switch, enabled) = watch::channel(true);
+        let fetch = Arc::clone(&harness.fetch);
+        let feed = harness.feed.clone();
+        let mut watcher = feed.subscribe();
+        tokio::spawn(harness.poller.run(enabled));
+
+        watcher.changed().await.expect("the feed publishes its first pass");
+        is_stalling.store(true, Ordering::SeqCst);
+        // The longest jittered cadence is 75 seconds.
+        advance(Duration::from_secs(76)).await;
+        settle().await;
+        assert_eq!(fetch.count(), 2, "the second request is waiting for its answer");
+
+        switch.send_replace(false);
+        settle().await;
+        assert!(feed.snapshot().is_empty(), "a switched-off feed served a price");
+    }
+
     /// Kraken lists the euro, pound, and Australian dollar in dollars, so a dollar buys
     /// half of each and two of every other currency.
     const PAIR_PRICE: &str = "2.0";
@@ -719,6 +748,7 @@ mod tests {
         Body(String),
         RateLimited(Duration),
         Unreachable,
+        Stalled,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -787,6 +817,7 @@ mod tests {
                     FailureKind::Connect,
                     io::Error::other("refused by the test"),
                 ))),
+                Reply::Stalled => pending().await,
             }
         }
 

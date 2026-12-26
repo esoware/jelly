@@ -3,7 +3,7 @@ use serde::Serialize;
 
 use crate::abi;
 use crate::address;
-use crate::cursor::Stream;
+use crate::cursor::{Position, Stream};
 
 wire_enum! {
     /// A full-node route is spelled as its java-tron method, which ends its `/wallet` path.
@@ -38,7 +38,20 @@ impl Route {
 /// The most rows a `/v1` history page holds.
 const MAX_PAGE_ROWS: u32 = 200;
 
-const HISTORY_PAGE_ROWS: u32 = 50;
+pub(crate) const HISTORY_PAGE_ROWS: u32 = 50;
+
+/// java-tron's `ChainConstant.BLOCK_SIZE` is 2,000,000 bytes. `TronGrid` writes each twice in hex.
+const MAX_BLOCK_ROWS_BYTES: usize = 10_485_760;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    Anything,
+    HeadSince {
+        timestamp_millis: i64,
+    },
+    /// A node answers `{}` for a transaction in a block it has dropped, as for one it never saw.
+    Transaction,
+}
 
 /// Path and query stay separate, since an endpoint's URL may carry a query holding an API key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +60,8 @@ pub struct Request {
     path: String,
     query: String,
     body: Option<String>,
+    wanted: Wanted,
+    max_response_bytes: usize,
 }
 
 impl Request {
@@ -66,12 +81,27 @@ impl Request {
         self.body.as_deref()
     }
 
+    pub(crate) const fn wanted(&self) -> Wanted {
+        self.wanted
+    }
+
+    pub(crate) const fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes
+    }
+
+    pub(crate) const fn wanting(mut self, wanted: Wanted) -> Self {
+        self.wanted = wanted;
+        self
+    }
+
     fn wallet(route: Route, body: String) -> Self {
         Self {
             route,
             path: format!("/wallet/{}", route.as_str()),
             query: String::new(),
             body: Some(body),
+            wanted: Wanted::Anything,
+            max_response_bytes: route.max_response_bytes(),
         }
     }
 
@@ -97,11 +127,14 @@ impl Request {
             query.push_str("&fingerprint=");
             query.push_str(cursor);
         }
+        let route = stream.route();
         Self {
-            route: stream.route(),
+            route,
             path: format!("/v1/accounts/{address}/{list}"),
             query,
             body: None,
+            wanted: Wanted::Anything,
+            max_response_bytes: route.max_response_bytes(),
         }
     }
 
@@ -187,9 +220,18 @@ impl Request {
         Self::wallet(Route::BroadcastTransaction, body)
     }
 
-    pub(crate) fn history(stream: Stream, address: &str, fingerprint: Option<&str>) -> Self {
-        let query = format!("limit={HISTORY_PAGE_ROWS}&order_by=block_timestamp,desc");
-        Self::indexer(stream, address, query, fingerprint)
+    pub(crate) fn history(stream: Stream, address: &str, position: &Position) -> Self {
+        let &Position { ref fingerprint, reached_millis, timed_rows } = position;
+        let rows = timed_rows.unwrap_or(HISTORY_PAGE_ROWS);
+        let mut query = format!("limit={rows}&order_by=block_timestamp,desc");
+        if timed_rows.is_some()
+            && let Some(until_millis) = reached_millis
+        {
+            // Inclusive, so no row that shares the time is passed over.
+            query.push_str("&max_timestamp=");
+            query.push_str(&until_millis.to_string());
+        }
+        Self::indexer(stream, address, query, fingerprint.as_deref())
     }
 
     /// Blocks are three seconds apart, so a millisecond either side holds only this block
@@ -200,7 +242,10 @@ impl Request {
             timestamp_millis.saturating_sub(1),
             timestamp_millis.saturating_add(1)
         );
-        Self::indexer(Stream::Native, address, query, fingerprint)
+        Self {
+            max_response_bytes: MAX_BLOCK_ROWS_BYTES,
+            ..Self::indexer(Stream::Native, address, query, fingerprint)
+        }
     }
 }
 
@@ -329,20 +374,22 @@ mod tests {
 
     #[test]
     fn a_history_request_keeps_its_arguments_out_of_the_path() {
-        let first = Request::history(Stream::Native, "TQLC", None);
+        let first = Request::history(Stream::Native, "TQLC", &Position::default());
         assert_eq!(first.body(), None, "a history page is a GET");
         assert_eq!(first.path(), "/v1/accounts/TQLC/transactions");
         assert_eq!(first.query(), "limit=50&order_by=block_timestamp,desc");
         assert!(!first.path().contains('?'), "{}", first.path());
 
-        let next = Request::history(Stream::Token, "TQLC", Some("Fp1"));
+        let position = Position::from("Fp1".to_owned());
+        let next = Request::history(Stream::Token, "TQLC", &position);
         assert_eq!(next.path(), "/v1/accounts/TQLC/transactions/trc20");
         assert_eq!(next.query(), "limit=50&order_by=block_timestamp,desc&fingerprint=Fp1");
     }
 
     #[test]
     fn internal_transfers_page_like_the_other_streams_and_a_parent_is_read_by_its_block() {
-        let page = Request::history(Stream::Internal, "TQLC", Some("Fp1"));
+        let position = Position::from("Fp1".to_owned());
+        let page = Request::history(Stream::Internal, "TQLC", &position);
         assert_eq!(page.route(), Route::InternalHistory);
         assert_eq!(page.body(), None);
         assert_eq!(page.path(), "/v1/accounts/TQLC/internal-transactions");

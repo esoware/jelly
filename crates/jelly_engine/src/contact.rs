@@ -40,7 +40,7 @@ impl WalletEngine {
         let new = NewContact {
             wallet_id: session.wallet_id(),
             chain,
-            address: self.inner.table.validate_address(chain, address)?.into_value(),
+            address: self.contact_address(chain, address)?,
             name: contact_name(name)?,
             note: contact_note(note),
         };
@@ -59,7 +59,7 @@ impl WalletEngine {
         let wallet_id = session.wallet_id();
         let current = self.inner.store.get_contact(wallet_id, contact_id).await?;
         let edit = ContactEdit {
-            address: self.inner.table.validate_address(current.chain, address)?.into_value(),
+            address: self.contact_address(current.chain, address)?,
             name: contact_name(name)?,
             note: contact_note(note),
         };
@@ -70,6 +70,10 @@ impl WalletEngine {
     pub async fn delete_contact(&self, contact_id: i64) -> Result<(), CoreError> {
         let session = self.require_session().await?;
         Ok(self.inner.store.delete_contact(session.wallet_id(), contact_id).await?)
+    }
+
+    fn contact_address(&self, chain: ChainId, value: &str) -> Result<String, CoreError> {
+        Ok(self.inner.table.contact_address(chain, value)?.into_value())
     }
 }
 

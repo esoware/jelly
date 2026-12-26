@@ -96,6 +96,8 @@ pub const PARAMS: UtxoParams = UtxoParams {
     // keys keeps its tokens.
     has_slp_tokens: true,
     confirmation_watch_depth: 6,
+    // The proposal for the upgrade of 15 May 2027. It is ten minutes until then.
+    block_interval_seconds: 60,
     coinbase_maturity: 100,
     pegout_maturity: 0,
     address_notes: &[

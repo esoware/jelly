@@ -37,12 +37,16 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::XautArbitrum,
     ],
     token_standard: "ERC-20",
+    // WETH here logs a wrap and an unwrap as transfers.
+    weth9: None,
     block_millis: 250,
     watch_floor: Duration::from_secs(6),
     fee_history_blocks: 20,
     // The sequencer ignores tips.
     min_priority_fee_wei: 0,
     max_priority_fee_wei: None,
+    // ArbOS caps the gas a transaction can use and refunds a limit above that.
+    max_tx_gas: None,
     // Covers a public node lagging the one that reported the tip.
     confirmations_target: 20,
     // The shipped endpoints that serve old logs accept this width.

@@ -1,5 +1,8 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+use jelly_core::Clock;
+use jelly_net::NetError;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -7,21 +10,32 @@ use serde_json::{Value, json};
 use crate::config::MAX_DROPS;
 use crate::error::XrpError;
 use crate::method::Method;
-use crate::node::{XrpNode, covers_range};
+use crate::node::{NewestLedger, XrpNode, covers_range};
+use crate::payload::Payment;
+use crate::record::{ledger_index, transaction_hash};
 
 const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
 const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
 const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
 const REFERENCE_FEE_DROPS: u64 = 10;
 const DELETION_SEQUENCE_GAP: u32 = 256;
-// rippled's page cap. It won't delete an account that owns over 1000 objects.
-const OBJECTS_PAGE_LIMIT: u32 = 400;
-const MAX_OBJECT_PAGES: usize = 3;
+// Up-to-date servers behind one address can be this far apart.
+const MAX_LEDGER_LAG: u64 = 2;
+// AccountDelete's 1000-object limit, in pages of at most 400 that count filtered-out objects.
+const OBJECT_PAGE_LIMITS: [u32; 3] = [400, 400, 200];
 const HISTORY_PAGE_LIMIT: u32 = 200;
+// rippled raises a lower limit to this.
+const MIN_HISTORY_PAGE_LIMIT: u32 = 10;
+
+pub(crate) const NODE_BEHIND: XrpError =
+    XrpError::Invalid("The XRP node is not up to date. Try again shortly.");
 
 #[derive(Debug)]
 pub(crate) struct XrpClient {
     node: Arc<dyn XrpNode>,
+    newest_ledger: NewestLedger,
+    reached_ledger: AtomicU32,
+    history_page_limit: AtomicU32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +65,11 @@ pub(crate) struct AccountRoot {
     first_nftoken_sequence: Option<u32>,
     #[serde(rename = "MintedNFTokens")]
     minted_nftokens: Option<u32>,
+    #[serde(rename = "BurnedNFTokens")]
+    burned_nftokens: Option<u32>,
+    /// rippled sets at most one of the three, on an account no key controls.
+    #[serde(rename = "AMMID", alias = "VaultID", alias = "LoanBrokerID")]
+    pseudo_account_id: Option<String>,
 }
 
 impl AccountRoot {
@@ -64,6 +83,15 @@ impl AccountRoot {
 
     pub(crate) const fn is_deposit_auth_required(&self) -> bool {
         self.flags & LSF_DEPOSIT_AUTH != 0
+    }
+
+    pub(crate) const fn is_pseudo_account(&self) -> bool {
+        self.pseudo_account_id.is_some()
+    }
+
+    /// An NFT someone else holds is in no object list of its issuer.
+    pub(crate) fn has_unburned_nfts(&self) -> bool {
+        self.minted_nftokens.unwrap_or(0) != self.burned_nftokens.unwrap_or(0)
     }
 
     /// rippled fails `AccountDelete` with `tecTOO_SOON` while the Sequence, or
@@ -143,7 +171,16 @@ fn drops_at(result: &Value, pointer: &str) -> Result<u64, XrpError> {
 
 impl XrpClient {
     pub(crate) fn new(node: Arc<dyn XrpNode>) -> Self {
-        Self { node }
+        Self {
+            node,
+            newest_ledger: NewestLedger::default(),
+            reached_ledger: AtomicU32::new(0),
+            history_page_limit: AtomicU32::new(HISTORY_PAGE_LIMIT),
+        }
+    }
+
+    pub(crate) fn mark_reached(&self, seq: u32) {
+        self.reached_ledger.fetch_max(seq, Ordering::Relaxed);
     }
 
     pub(crate) async fn ledger(&self) -> Result<Ledger, XrpError> {
@@ -157,6 +194,18 @@ impl XrpClient {
             || ledger.hash.len() != 64
         {
             return Err(XrpError::Protocol);
+        }
+        Ok(ledger)
+    }
+
+    /// A ledger older than a landed payment would give the next one the same sequence.
+    pub(crate) async fn newest_ledger(&self, clock: &dyn Clock) -> Result<Ledger, XrpError> {
+        let ledger = self.ledger().await?;
+        let seq = u64::from(ledger.seq);
+        let is_current = self.newest_ledger.admit(seq, ledger.close_time, clock.now_secs()?)
+            || self.newest_ledger.seq().saturating_sub(seq) <= MAX_LEDGER_LAG;
+        if !is_current || ledger.seq < self.reached_ledger.load(Ordering::Relaxed) {
+            return Err(NODE_BEHIND);
         }
         Ok(ledger)
     }
@@ -209,10 +258,10 @@ impl XrpClient {
         ledger: &Ledger,
     ) -> Result<bool, XrpError> {
         let mut marker: Option<Value> = None;
-        for _ in 0..MAX_OBJECT_PAGES {
+        for limit in OBJECT_PAGE_LIMITS {
             let mut params = json!({
                 "account": address, "ledger_hash": ledger.hash,
-                "deletion_blockers_only": true, "limit": OBJECTS_PAGE_LIMIT,
+                "deletion_blockers_only": true, "limit": limit,
             });
             if let Some(marker) = marker.take() {
                 params["marker"] = marker;
@@ -250,15 +299,27 @@ impl XrpClient {
         let mut params = json!({
             "account": address, "ledger_index_min": first_ledger,
             "ledger_index_max": last_ledger, "forward": true, "binary": false,
-            "limit": HISTORY_PAGE_LIMIT,
         });
         if let Some(marker) = marker {
             params["marker"] = marker.clone();
         }
-        let mut result = self.node.call(Method::AccountTx, params).await?;
-        if !covers_range(&result, u64::from(first_ledger), u64::from(last_ledger))
-            || result["account"] != address
-        {
+        let mut result = loop {
+            let limit = self.history_page_limit.load(Ordering::Relaxed);
+            params["limit"] = limit.into();
+            match self.node.call(Method::AccountTx, params.clone()).await {
+                Err(XrpError::Net(NetError::TooLarge { .. })) if limit > MIN_HISTORY_PAGE_LIMIT => {
+                    let narrower = (limit / 4).max(MIN_HISTORY_PAGE_LIMIT);
+                    self.history_page_limit.store(narrower, Ordering::Relaxed);
+                }
+                answered => {
+                    let answered = answered?;
+                    let wider = (limit * 2).min(HISTORY_PAGE_LIMIT);
+                    self.history_page_limit.store(wider, Ordering::Relaxed);
+                    break answered;
+                }
+            }
+        };
+        if !covers_range(&params, &result) || result["account"] != address {
             return Err(XrpError::Protocol);
         }
         let Some(Value::Array(rows)) = result.get_mut("transactions").map(Value::take) else {
@@ -266,6 +327,31 @@ impl XrpClient {
         };
         let marker = result.get_mut("marker").map(Value::take).filter(|value| !value.is_null());
         Ok(HistoryPage { rows, marker })
+    }
+
+    /// `None` proves the payment never applied.
+    pub(crate) async fn applied_row(
+        &self,
+        payment: &Payment,
+        hash: &str,
+    ) -> Result<Option<Value>, XrpError> {
+        let mut first_ledger = payment.first_ledger;
+        loop {
+            let page = self.history(&payment.from, first_ledger, payment.last_ledger, None).await?;
+            let reached_ledger = page.rows.last().map(ledger_index).transpose()?;
+            for row in page.rows {
+                if transaction_hash(&row)?.eq_ignore_ascii_case(hash) {
+                    return Ok(Some(row));
+                }
+            }
+            if page.marker.is_none() {
+                return Ok(None);
+            }
+            // Resuming from a marker can skip a row, as `Cursor::mark_read` explains.
+            first_ledger = reached_ledger
+                .filter(|reached| (first_ledger + 1..=payment.last_ledger).contains(reached))
+                .ok_or(XrpError::Protocol)?;
+        }
     }
 
     /// rippled's `searched_all` covers only `first_ledger..=last_ledger`.

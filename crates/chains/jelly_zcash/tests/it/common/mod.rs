@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CursorScope, CursorStore, KeyMaterial,
-    ReservationSlot, TxRequest, WatchedAddress,
+    Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CursorScope, CursorStore,
+    EndpointAttempt, EndpointLabel, FailureKind, KeyMaterial, ReservationSlot, TxRequest,
+    WatchedAddress,
     test_util::{FakeClock, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
+use jelly_net::NetError;
 use jelly_zcash::{ENTRY, Route, ZcashAdapter, ZcashError, ZcashNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -130,6 +132,7 @@ pub(crate) struct State {
     pub(crate) unconfirmed_balance: String,
     pub(crate) has_submission_error: bool,
     pub(crate) has_wrong_txid: bool,
+    pub(crate) is_rate_limited: bool,
     pub(crate) page_size: usize,
     pub(crate) missing_history_count: usize,
     pub(crate) submissions: Vec<String>,
@@ -172,6 +175,7 @@ impl Node {
                 unconfirmed_balance: String::from("0"),
                 has_submission_error: false,
                 has_wrong_txid: false,
+                is_rate_limited: false,
                 page_size: 1_000,
                 missing_history_count: 0,
                 submissions: Vec::new(),
@@ -270,6 +274,16 @@ impl ZcashNode for Node {
         let tx = Transaction::read(raw.as_slice(), BranchId::Sprout)
             .map_err(|_| ZcashError::Protocol)?;
         let mut state = self.state.lock();
+        if state.is_rate_limited {
+            let endpoint = EndpointLabel::new("https", "blockbook.example", None);
+            let attempt = EndpointAttempt::new(endpoint, FailureKind::RateLimited, "rate limited");
+            return Err(ZcashError::Net(NetError::AllFailed {
+                chain: CHAIN,
+                operation: "Zcash broadcast",
+                attempts: vec![attempt],
+                has_sent: false,
+            }));
+        }
         state.submissions.push(raw_hex.to_owned());
         if state.has_submission_error {
             return Err(ZcashError::Protocol);

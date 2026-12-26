@@ -43,12 +43,14 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::PaxgErc20,
     ],
     token_standard: "ERC-20",
+    weth9: Some("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"),
     block_millis: 12_000,
     watch_floor: Duration::from_secs(5),
     fee_history_blocks: 20,
     // Builders skip a transaction tipping under about 0.1 gwei.
     min_priority_fee_wei: 100_000_000,
     max_priority_fee_wei: None,
+    max_tx_gas: Some(16_777_216),
     // Covers a short reorg and a public node lagging the one that reported the tip.
     confirmations_target: 12,
     log_window_blocks: 1_000,

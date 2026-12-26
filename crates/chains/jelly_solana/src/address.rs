@@ -7,6 +7,9 @@ use crate::error::SolanaError;
 
 pub(crate) const CODEC: &dyn AddressCodec = &SolanaCodec;
 
+/// What thirty-two bytes take in Base58 at most.
+const MAX_ADDRESS_CHARS: usize = 44;
+
 #[derive(Debug)]
 struct SolanaCodec;
 
@@ -21,11 +24,15 @@ impl AddressCodec for SolanaCodec {
     }
 }
 
-/// Program-derived addresses are off the curve by design, so this doesn't check the curve.
+/// Program-derived addresses are off the curve by design, so this doesn't check the curve. The
+/// length comes first because decoding is quadratic, and a node can name an owner of any length.
 fn address_bytes(value: &str) -> Result<[u8; 32], AddressError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
+    }
+    if trimmed.len() > MAX_ADDRESS_CHARS {
+        return Err(AddressError::WrongLength { chain: CHAIN });
     }
     let raw = bs58::decode(trimmed).into_vec().map_err(|error| {
         let position = if let Base58Error::InvalidCharacter { index, .. }
@@ -48,6 +55,10 @@ pub(crate) fn parse(field: &'static str, value: &str) -> Result<Pubkey, SolanaEr
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
     use super::*;
     use crate::fixtures::OWNER;
 
@@ -64,6 +75,17 @@ mod tests {
             assert!(matches!(error, SolanaError::InvalidAddress { .. }), "{error:?}");
             assert!(!error.to_string().contains(bad) || bad.is_empty(), "{error}");
         }
+    }
+
+    #[test]
+    fn bug_an_address_far_too_long_is_refused_without_decoding_all_of_it() {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(address_bytes(&"z".repeat(4_000_000)).is_err()));
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "an address is at most 44 characters, and decoding 4 MB of them takes hours"
+        );
     }
 
     #[test]

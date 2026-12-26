@@ -32,12 +32,15 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::UsdsBase,
     ],
     token_standard: "ERC-20",
-    block_millis: 2_000,
+    weth9: Some("0x4200000000000000000000000000000000000006"),
+    // Since the Denim upgrade of 5 November 2026.
+    block_millis: 200,
     watch_floor: Duration::from_secs(6),
     fee_history_blocks: 30,
     // The tip op-geth suggests when blocks have room.
     min_priority_fee_wei: 1_000_000,
     max_priority_fee_wei: None,
+    max_tx_gas: Some(16_777_216),
     // Covers a public node lagging the one that reported the tip.
     confirmations_target: 10,
     // Every shipped endpoint that serves old logs accepts this width.

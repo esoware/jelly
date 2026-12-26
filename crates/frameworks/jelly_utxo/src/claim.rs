@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use bitcoin::{OutPoint, Txid};
 use parking_lot::Mutex;
@@ -9,29 +9,84 @@ use crate::utxo::Utxo;
 /// Keyed by unsigned txid, so a rebuild at another fee needs the old build discarded first.
 #[derive(Debug, Default)]
 pub(crate) struct OutpointClaims {
-    held: Mutex<BTreeMap<OutPoint, Hold>>,
+    ledger: Mutex<Ledger>,
 }
 
-#[derive(Debug, Clone)]
-struct Hold {
+#[derive(Debug, Default)]
+struct Ledger {
+    claims: Vec<Claim>,
+    /// By build. These outlive its claim, since a pass can see its coins spent by one it evicts.
+    evictions: BTreeMap<Txid, BTreeSet<Txid>>,
+}
+
+#[derive(Debug)]
+struct Claim {
     owner: Txid,
+    spends: Vec<Spend>,
+    /// The displaced send stands until the replacement broadcasts, so releasing that restores it.
+    displaced_by: Option<Txid>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Spend {
+    outpoint: OutPoint,
     is_spent_at_claim: bool,
-    /// The original still spends the coin until the replacement broadcasts, so releasing
-    /// the replacement restores this hold.
-    displaced: Option<Box<Self>>,
+}
+
+impl Claim {
+    fn names(&self, outpoint: OutPoint) -> bool {
+        self.spends.iter().any(|spend| spend.outpoint == outpoint)
+    }
+
+    /// A coin gone from `live` that was unspent at claim time means its transaction
+    /// confirmed or was replaced. A coin spent at claim time was never in `live`.
+    fn is_current(&self, live: &HashSet<OutPoint>) -> bool {
+        self.spends.iter().any(|spend| live.contains(&spend.outpoint))
+            && self
+                .spends
+                .iter()
+                .all(|spend| spend.is_spent_at_claim || live.contains(&spend.outpoint))
+    }
+}
+
+impl Ledger {
+    fn active(&self) -> impl Iterator<Item = &Claim> {
+        self.claims.iter().filter(|claim| claim.displaced_by.is_none())
+    }
+
+    fn holder(&self, outpoint: OutPoint) -> Option<Txid> {
+        self.active().find(|claim| claim.names(outpoint)).map(|claim| claim.owner)
+    }
+
+    fn held(&self) -> BTreeSet<OutPoint> {
+        self.active().flat_map(|claim| claim.spends.iter().map(|spend| spend.outpoint)).collect()
+    }
+
+    fn remove(&mut self, owner: Txid) {
+        let Some(index) = self.claims.iter().position(|claim| claim.owner == owner) else { return };
+        let removed = self.claims.remove(index);
+        for claim in &mut self.claims {
+            if claim.displaced_by == Some(owner) {
+                claim.displaced_by = removed.displaced_by;
+            }
+        }
+    }
 }
 
 impl OutpointClaims {
     pub(crate) fn claim(&self, owner: Txid, outpoints: &[OutPoint]) -> Result<(), UtxoError> {
-        let mut held = self.held.lock();
+        let mut ledger = self.ledger.lock();
         for outpoint in outpoints {
-            if held.get(outpoint).is_some_and(|current| current.owner != owner) {
+            if ledger.holder(*outpoint).is_some_and(|holder| holder != owner) {
                 return Err(UtxoError::OutpointClaimed { outpoint: *outpoint });
             }
         }
-        for outpoint in outpoints {
-            held.insert(*outpoint, Hold { owner, is_spent_at_claim: false, displaced: None });
-        }
+        let spends = outpoints
+            .iter()
+            .map(|outpoint| Spend { outpoint: *outpoint, is_spent_at_claim: false })
+            .collect();
+        ledger.remove(owner);
+        ledger.claims.push(Claim { owner, spends, displaced_by: None });
         Ok(())
     }
 
@@ -41,75 +96,88 @@ impl OutpointClaims {
         outpoints: &[OutPoint],
         already_spent: &[OutPoint],
     ) {
-        let mut held = self.held.lock();
-        let taken: HashSet<Txid> = outpoints
+        let mut ledger = self.ledger.lock();
+        ledger.remove(owner);
+        for claim in &mut ledger.claims {
+            if claim.displaced_by.is_none()
+                && outpoints.iter().any(|outpoint| claim.names(*outpoint))
+            {
+                claim.displaced_by = Some(owner);
+            }
+        }
+        let spends = outpoints
             .iter()
-            .filter_map(|outpoint| held.get(outpoint))
-            .map(|hold| hold.owner)
-            .filter(|holder| *holder != owner)
-            .collect();
-        let mut displaced: BTreeMap<OutPoint, Hold> =
-            held.extract_if(.., |_, hold| taken.contains(&hold.owner)).collect();
-        for outpoint in outpoints {
-            held.entry(*outpoint).or_insert_with(|| Hold {
-                owner,
+            .map(|outpoint| Spend {
+                outpoint: *outpoint,
                 is_spent_at_claim: already_spent.contains(outpoint),
-                displaced: displaced.remove(outpoint).map(Box::new),
-            });
+            })
+            .collect();
+        ledger.claims.push(Claim { owner, spends, displaced_by: None });
+    }
+
+    /// Nothing may build on what `txids` pay until `owner` is released, or one of them confirms.
+    pub(crate) fn evict(&self, owner: Txid, mut txids: BTreeSet<Txid>) {
+        txids.remove(&owner);
+        if !txids.is_empty() {
+            self.ledger.lock().evictions.insert(owner, txids);
         }
     }
 
+    pub(crate) fn evicted(&self) -> BTreeSet<Txid> {
+        self.ledger.lock().evictions.values().flatten().copied().collect()
+    }
+
+    /// Counts only builds no pass has seen, since a pass that sees one drops its claim.
+    pub(crate) fn built_on(&self, txids: &BTreeSet<Txid>) -> usize {
+        let ledger = self.ledger.lock();
+        ledger
+            .active()
+            .filter(|claim| claim.spends.iter().any(|spend| txids.contains(&spend.outpoint.txid)))
+            .count()
+    }
+
     pub(crate) fn release(&self, owner: Txid) {
-        let mut held = self.held.lock();
-        for hold in held.values_mut() {
-            if hold.owner == owner
-                && let Some(displaced) = hold.displaced.take()
-            {
-                *hold = *displaced;
-            }
-        }
-        held.retain(|_, hold| hold.owner != owner);
+        let mut ledger = self.ledger.lock();
+        ledger.remove(owner);
+        ledger.evictions.remove(&owner);
     }
 
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn owner(&self, outpoint: OutPoint) -> Option<Txid> {
-        self.held.lock().get(&outpoint).map(|hold| hold.owner)
+        self.ledger.lock().holder(outpoint)
     }
 
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn claimed(&self) -> Vec<OutPoint> {
-        self.held.lock().keys().copied().collect()
+        self.ledger.lock().held().into_iter().collect()
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.held.lock().len()
+        self.ledger.lock().held().len()
     }
 
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.held.lock().is_empty()
+        self.len() == 0
     }
 
     pub(crate) fn spendable(&self, coins: &[Utxo]) -> Vec<Utxo> {
-        let held = self.held.lock();
-        coins.iter().filter(|coin| !held.contains_key(&coin.outpoint())).cloned().collect()
+        let held = self.ledger.lock().held();
+        coins.iter().filter(|coin| !held.contains(&coin.outpoint())).cloned().collect()
     }
 
-    /// A coin gone from `live` that was unspent at claim time means its transaction
-    /// confirmed or was replaced. A coin spent at claim time was never in `live`.
     pub(crate) fn retain_live(&self, live: &[OutPoint]) {
         let live: HashSet<OutPoint> = live.iter().copied().collect();
-        let mut held = self.held.lock();
-        let mut holding_live: HashSet<Txid> = HashSet::new();
-        let mut stale: HashSet<Txid> = HashSet::new();
-        for (outpoint, hold) in held.iter() {
-            if live.contains(outpoint) {
-                holding_live.insert(hold.owner);
-            } else if !hold.is_spent_at_claim {
-                stale.insert(hold.owner);
-            }
+        let mut ledger = self.ledger.lock();
+        let gone: Vec<Txid> = ledger
+            .claims
+            .iter()
+            .filter(|claim| !claim.is_current(&live))
+            .map(|claim| claim.owner)
+            .collect();
+        for owner in gone {
+            ledger.remove(owner);
         }
-        held.retain(|_, hold| holding_live.contains(&hold.owner) && !stale.contains(&hold.owner));
     }
 }
 
@@ -239,5 +307,22 @@ mod tests {
         assert_eq!(claims.owner(outpoints[0]), Some(original));
         claims.retain_live(added);
         assert!(claims.is_empty(), "a pass that sees its coin spent releases it as before");
+    }
+
+    #[test]
+    fn bug_a_replacement_discarded_before_a_later_one_never_gets_its_coins_back() {
+        let added = OutPoint { txid: fixture_txid(1), vout: 0 };
+        let (first, second) = (fixture_txid(10), fixture_txid(11));
+        let claims = OutpointClaims::default();
+        claims.take_over(first, &[added], &[]);
+        claims.take_over(second, &[added], &[]);
+
+        claims.release(first);
+        claims.release(second);
+        assert_eq!(
+            claims.owner(added),
+            None,
+            "both replacements are discarded, so nothing should hold the coin they added"
+        );
     }
 }

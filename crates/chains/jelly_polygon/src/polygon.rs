@@ -34,6 +34,7 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::XautPolygon,
     ],
     token_standard: "ERC-20",
+    weth9: Some("0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270"),
     // Since the second stage of PIP-86.
     block_millis: 1_500,
     watch_floor: Duration::from_secs(6),
@@ -41,6 +42,8 @@ pub const PARAMS: EvmParams = EvmParams {
     // Bor refuses a tip under 25 gwei on mainnet.
     min_priority_fee_wei: 25_000_000_000,
     max_priority_fee_wei: None,
+    // Bor doubles the cap of EIP-7825.
+    max_tx_gas: Some(33_554_432),
     // Past milestone finality, plus room for a public node lagging the one that reported
     // the tip.
     confirmations_target: 16,

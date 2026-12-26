@@ -35,6 +35,7 @@ pub const PARAMS: EvmParams = EvmParams {
         TokenId::XautAvalanche,
     ],
     token_standard: "ERC-20",
+    weth9: Some("0xB31f66AA3C1e785363F0875A1B74E27b85FD66c7"),
     // Since Granite made the minimum block delay dynamic.
     block_millis: 1_000,
     watch_floor: Duration::from_secs(6),
@@ -42,6 +43,8 @@ pub const PARAMS: EvmParams = EvmParams {
     min_priority_fee_wei: 0,
     // The most the node's fee oracle suggests.
     max_priority_fee_wei: Some(150),
+    // Only the block's own limit applies.
+    max_tx_gas: None,
     // Execution settles at least five seconds after a block runs. The rest covers a
     // public node lagging the one that reported the tip.
     confirmations_target: 10,

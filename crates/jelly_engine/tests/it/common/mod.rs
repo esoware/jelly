@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::pending;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -134,6 +135,9 @@ pub(crate) struct FakeState {
     pub(crate) should_fail_watch_set: AtomicBool,
     pub(crate) should_fail_sync: AtomicBool,
     pub(crate) should_hang_sync: AtomicBool,
+    pub(crate) should_hang_reads: AtomicBool,
+    pub(crate) read_started: Notify,
+    pub(crate) has_unread_history: AtomicBool,
     pub(crate) is_behind: AtomicBool,
     emits_for: Mutex<Option<i64>>,
     counts_for: Mutex<Option<i64>>,
@@ -144,10 +148,12 @@ pub(crate) struct FakeState {
     pub(crate) bump_floor_sat_per_kwu: AtomicU64,
     refusal: Mutex<Option<Rejection>>,
     is_unresolved: AtomicBool,
+    is_unreachable: AtomicBool,
     previewed_chain: Mutex<Option<ChainId>>,
     /// `broadcast` takes the handle out, because the engine owns this state through its
     /// builder and a handle left here would keep the engine alive.
     delete_on_broadcast: Mutex<Option<(WalletEngine, i64)>>,
+    record_on_broadcast: Mutex<Option<(WalletEngine, TxRecord)>>,
     sign_delay: Mutex<Option<(Arc<BreakableClock>, Duration)>>,
     clock_broken_on_broadcast: Mutex<Option<Arc<BreakableClock>>>,
     pub(crate) used_addresses: Mutex<Vec<String>>,
@@ -179,6 +185,17 @@ impl FakeState {
         *self.delete_on_broadcast.lock() = Some((engine, address_id));
     }
 
+    pub(crate) fn record_during_broadcast(&self, engine: WalletEngine, record: TxRecord) {
+        *self.record_on_broadcast.lock() = Some((engine, record));
+    }
+
+    async fn read_from_node(&self) {
+        if self.should_hang_reads.load(Ordering::SeqCst) {
+            self.read_started.notify_one();
+            sleep(Duration::from_secs(3600)).await;
+        }
+    }
+
     pub(crate) fn sign_slowly(&self, clock: Arc<BreakableClock>, by: Duration) {
         *self.sign_delay.lock() = Some((clock, by));
     }
@@ -193,6 +210,10 @@ impl FakeState {
 
     pub(crate) fn leave_unresolved(&self) {
         self.is_unresolved.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn lose_every_endpoint(&self) {
+        self.is_unreachable.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn preview_chain(&self, chain: ChainId) {
@@ -309,6 +330,7 @@ impl ChainAdapter for FakeAdapter {
         _deadline: Deadline,
         events: &dyn EventSink,
     ) -> Result<ChainSyncProgress, ChainError> {
+        self.state.has_unread_history.store(false, Ordering::SeqCst);
         if self.state.should_hang_sync.load(Ordering::SeqCst) {
             sleep(Duration::from_secs(3600)).await;
         }
@@ -363,7 +385,14 @@ impl ChainAdapter for FakeAdapter {
         })
     }
 
+    async fn wait_activity(&self) {
+        if !self.state.has_unread_history.load(Ordering::SeqCst) {
+            pending::<()>().await;
+        }
+    }
+
     async fn quote_fee(&self, _request: &TxRequest) -> Result<FeeQuote, ChainError> {
+        self.state.read_from_node().await;
         Ok(FeeQuote {
             fee: Amount::from_base_units(1_000),
             custom: None,
@@ -406,6 +435,14 @@ impl ChainAdapter for FakeAdapter {
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         self.state.broadcasts.fetch_add(1, Ordering::SeqCst);
+        if self.state.is_unreachable.load(Ordering::SeqCst) {
+            return Err(ChainError::endpoints_down(self.chain, "broadcast", Vec::new()));
+        }
+        let recording = self.state.record_on_broadcast.lock().take();
+        if let Some((engine, record)) = recording {
+            test_util::event_sink(&engine).emit(WalletEvent::TxDetected(record)).await;
+            test_util::settled(&engine).await;
+        }
         let refusal = self.state.refusal.lock().clone();
         if let Some(refusal) = refusal {
             return Err(ChainError::Rejected(refusal));
@@ -454,6 +491,7 @@ impl ChainAdapter for FakeAdapter {
 #[async_trait]
 impl TokenReader for FakeAdapter {
     async fn token_facts(&self, _contract: &str) -> Result<Option<TokenFacts>, ChainError> {
+        self.state.read_from_node().await;
         Ok(self.state.token_facts.lock().clone())
     }
 }

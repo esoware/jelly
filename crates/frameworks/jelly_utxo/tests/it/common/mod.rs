@@ -164,7 +164,7 @@ pub(crate) fn checkpoint_header(params: &UtxoParams) -> Option<String> {
     } else if params.chain == ChainId::Litecoin {
         "litecoin2520000"
     } else {
-        "bitcoin840000"
+        "bitcoin975000"
     };
     Some(header_vector(name))
 }

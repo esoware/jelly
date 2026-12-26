@@ -12,6 +12,7 @@ mod index;
 mod logo;
 mod relay;
 mod stonfi;
+mod webp;
 
 pub use crate::error::{LogoError, SearchError};
 pub use crate::fetch::{Fetch, Question};

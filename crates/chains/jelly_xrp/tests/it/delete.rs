@@ -117,6 +117,21 @@ async fn a_deletion_pays_only_an_existing_recipient_that_accepts_it() {
 }
 
 #[tokio::test]
+async fn a_deletion_cannot_refill_an_empty_deposit_auth_account() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.balance_drops = 1_000_000;
+        state.recipient.flags = LSF_DEPOSIT_AUTH;
+        state.recipient.balance_drops = 0;
+    }
+    assert_refused(
+        &node.adapter().await.build_tx(&deletion()).await.unwrap_err(),
+        "This recipient has not authorized deposits from your XRP account.",
+    );
+}
+
+#[tokio::test]
 async fn an_account_used_within_256_ledgers_is_too_new_to_delete() {
     let node = Node::new();
     node.state.lock().sender.sequence = 90_000_000 - 256;
@@ -152,6 +167,34 @@ async fn an_account_that_owns_a_deletion_blocker_cannot_be_deleted() {
         node.state.lock().object_pages.push_back(empty_page.clone());
     }
     assert_refused(&adapter.build_tx(&deletion()).await.unwrap_err(), refusal);
+}
+
+#[tokio::test]
+async fn bug_an_issuer_whose_nfts_are_still_held_by_others_cannot_be_deleted() {
+    let node = Node::new();
+    node.state.lock().sender.minted_nftokens = Some(3);
+    let adapter = node.adapter().await;
+    // AccountDelete is tecHAS_OBLIGATIONS while MintedNFTokens differs from BurnedNFTokens.
+    let built = adapter.build_tx(&deletion()).await;
+    assert!(
+        matches!(built, Err(ChainError::InvalidInput { .. })),
+        "expected an account with three minted and no burned NFTs to be refused before its \
+         deletion burns the owner reserve, got {built:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_an_account_that_owns_over_a_thousand_objects_cannot_be_deleted() {
+    let node = Node::new();
+    node.state.lock().owner_count = 1_100;
+    let adapter = node.adapter().await;
+    // AccountDelete is tefTOO_BIG above 1000 objects, even if none is a blocker.
+    let built = adapter.build_tx(&deletion()).await;
+    assert!(
+        matches!(built, Err(ChainError::InvalidInput { .. })),
+        "expected an account that owns 1,100 objects to be refused, since no ledger can apply its \
+         deletion, got {built:?}"
+    );
 }
 
 #[tokio::test]

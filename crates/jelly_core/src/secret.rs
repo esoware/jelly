@@ -55,6 +55,14 @@ impl fmt::Debug for KeyMaterial {
     }
 }
 
+/// Sized up front, because a reallocation would leave an unwiped copy.
+pub fn collect_secret(chars: impl Iterator<Item = char> + Clone) -> Zeroizing<String> {
+    let mut collected =
+        Zeroizing::new(String::with_capacity(chars.clone().map(char::len_utf8).sum()));
+    collected.extend(chars);
+    collected
+}
+
 #[derive(Clone)]
 pub struct SecretText(SecretString);
 

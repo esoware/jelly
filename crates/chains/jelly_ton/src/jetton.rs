@@ -11,6 +11,8 @@ pub(crate) const TRANSFER: u32 = 0x0f8a_7ea5;
 pub(crate) const INTERNAL_TRANSFER: u32 = 0x178d_4519;
 const TRANSFER_NOTIFICATION: u32 = 0x7362_d09c;
 const EXCESSES: u32 = 0xd532_76db;
+pub(crate) const BURN: u32 = 0x595f_07bc;
+pub(crate) const BURN_NOTIFICATION: u32 = 0x7bdd_97de;
 /// Prefixes a bounced body, followed by the first 256 bits of the original.
 const BOUNCED: u32 = 0xffff_ffff;
 
@@ -35,8 +37,9 @@ pub(crate) fn master(token: Token) -> Result<TonAddress, TonError> {
 #[derive(Debug)]
 pub(crate) enum Body {
     Transfer { query_id: u64, amount: u128, destination: TonAddress },
+    Burn { query_id: u64, amount: u128 },
     InternalTransfer { amount: u128, from: TonAddress },
-    Notification,
+    Notification { query_id: u64, sender: TonAddress },
     Excesses { query_id: u64 },
     Bounced { op: u32, query_id: u64 },
     Other,
@@ -57,13 +60,23 @@ fn read(parser: &mut CellParser<'_>) -> Option<Body> {
             let destination = parser.load_address().ok()?;
             Some(Body::Transfer { query_id, amount, destination })
         }
+        BURN => {
+            let query_id = parser.load_u64(64).ok()?;
+            let amount = u128::try_from(&parser.load_coins().ok()?).ok()?;
+            Some(Body::Burn { query_id, amount })
+        }
         INTERNAL_TRANSFER => {
             parser.load_u64(64).ok()?;
             let amount = u128::try_from(&parser.load_coins().ok()?).ok()?;
             let from = parser.load_address().ok()?;
             Some(Body::InternalTransfer { amount, from })
         }
-        TRANSFER_NOTIFICATION => Some(Body::Notification),
+        TRANSFER_NOTIFICATION => {
+            let query_id = parser.load_u64(64).ok()?;
+            parser.load_coins().ok()?;
+            let sender = parser.load_address().ok()?;
+            Some(Body::Notification { query_id, sender })
+        }
         EXCESSES => Some(Body::Excesses { query_id: parser.load_u64(64).ok()? }),
         BOUNCED => {
             let op = parser.load_u32(32).ok()?;

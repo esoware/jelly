@@ -3,7 +3,10 @@ use std::time::Duration;
 use jelly_core::{Amount, ChainAdapter as _, Clock as _, CursorBytes, test_util::FakeEventSink};
 use jelly_monero::{MoneroConfig, test_util::account_balance};
 
-use crate::common::{Harness, config, reopen, replace_scan, stored_scan, stranger};
+use crate::common::{
+    CHAIN_BLOCKS, ChainBuilder, Harness, config, recorded_block, reopen, replace_scan, stored_scan,
+    stranger,
+};
 
 #[tokio::test]
 async fn a_restart_keeps_the_balance_without_scanning_again() {
@@ -114,5 +117,38 @@ async fn a_wider_subaddress_window_forces_a_rescan_at_the_next_unlock() {
         account_balance(&reopened, 0).total(),
         held,
         "and the rescan finds exactly what the narrower window did"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_coin_spent_in_blocks_a_raised_birthday_skips_is_not_counted() {
+    let partial = MoneroConfig { blocks_per_pass: 6, batch_blocks: 3, ..config() };
+    let harness = Harness::unsynced(partial).await;
+    let one_output = Amount::from(harness.recorded.output_amount);
+    let spent = harness.height + 10;
+    let image = harness.own_key_images()[0];
+    harness.node.serve(
+        ChainBuilder::new([0; 32])
+            .recorded(recorded_block(&harness.recorded))
+            .run(harness.height + 1, 9, 1)
+            .spending(spent, 1, [0xee; 32], &[image], 900)
+            .run(spent + 1, CHAIN_BLOCKS - 10, 1)
+            .finish(),
+    );
+    harness.sync().await;
+    assert_eq!(
+        account_balance(&harness.adapter, 0).total(),
+        Amount::from(harness.recorded.output_amount * 2),
+        "the restore found both coins and has not reached the block that spends one"
+    );
+
+    let raised = reopen(&harness, harness.account.clone(), harness.height + 100, config()).await;
+    let events = FakeEventSink::new();
+    raised.sync(harness.clock.deadline_in(Duration::from_secs(30)), &events).await.unwrap();
+    let total = account_balance(&raised, 0).total();
+    assert!(
+        total <= one_output,
+        "expected the coin spent in block {spent} not to count, since the wallet never read that \
+         block, but it holds {total:?} of coins worth {one_output:?} each"
     );
 }

@@ -6,6 +6,7 @@ use jelly_tokens::{FoundToken, Listing, LogoError};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::State;
+use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 
 use crate::command::{with_engine, with_services};
@@ -14,6 +15,9 @@ use crate::services::Services;
 use crate::state::AppState;
 
 const TARGET: &str = "jelly::app::token";
+
+/// Each one can allocate 256 MiB, and the blocking pool alone would run hundreds at once.
+static DRAWINGS: Semaphore = Semaphore::const_new(8);
 
 /// A suggestion, which `inspect_token` checks on the chain.
 #[derive(Debug, Serialize, Type)]
@@ -188,7 +192,9 @@ async fn drawn_again(logo: Option<String>) -> Result<Option<TokenLogo>, IpcError
 }
 
 async fn draw(image: String) -> Result<TokenLogo, IpcError> {
+    let slot = DRAWINGS.acquire().await.expect("the semaphore is never closed");
     let drawn = spawn_blocking(move || {
+        let _slot = slot;
         let encoded = image.rsplit_once(',').map_or(image.as_str(), |(_, encoded)| encoded);
         let bytes = BASE64.decode(encoded).map_err(|_| LogoError::Unreadable)?;
         jelly_tokens::draw(&bytes)

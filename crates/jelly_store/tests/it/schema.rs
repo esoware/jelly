@@ -312,3 +312,34 @@ async fn the_color_column_accepts_only_canonical_opaque_hex() {
         );
     }
 }
+
+#[tokio::test]
+async fn bug_a_rebuild_that_could_not_finish_is_still_reported_once_an_open_succeeds() {
+    let closed = common::harness().await.close().await;
+    fs::write(common::db_path(&closed.directory), b"this is not a database").unwrap();
+
+    // Stands in for a full disk. SQLite can't write a new file without its rollback journal.
+    let blocker = closed.directory.join(format!("{}-journal", common::DB_FILE));
+    fs::create_dir(&blocker).unwrap();
+    let blocked = common::open_in(&closed.directory, &closed.clock).await;
+    fs::remove_dir(&blocker).unwrap();
+    let freed = common::open_in(&closed.directory, &closed.clock).await;
+
+    let opens = [blocked, freed];
+    let has_reported = opens.iter().any(|open| matches!(open, Ok((_, Recovered::Rebuilt { .. }))));
+    assert!(
+        has_reported,
+        "the damaged file was moved aside and an empty one opened as if nothing had happened: \
+         {opens:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_finished_rebuild_is_reported_once() {
+    let closed = common::harness().await.close().await;
+    fs::write(common::db_path(&closed.directory), b"this is not a database").unwrap();
+    let rebuilt = closed.open().await;
+    assert!(matches!(rebuilt.recovered, Recovered::Rebuilt { .. }));
+
+    assert_eq!(rebuilt.close().await.open().await.recovered, Recovered::No);
+}

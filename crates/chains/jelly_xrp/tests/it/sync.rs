@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, CursorScope, CursorStore as _, Deadline, ScanStream,
+    ChainAdapter as _, ChainError, ChainId, CursorScope, CursorStore as _, Deadline, ScanStream,
     WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances},
 };
 use jelly_xrp::{Method, XrpAdapter, XrpError, XrpNode};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use super::common::{Node, OWNER, transaction, watched};
+use super::common::{Node, OWNER, RECIPIENT, transaction, watched};
 
 #[tokio::test]
 async fn history_pages_resume_across_adapter_restarts() {
@@ -62,6 +62,62 @@ async fn a_truncated_history_range_cannot_look_complete() {
     let error = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
     assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
     assert_eq!(node.cursors.advance_count(), 0);
+}
+
+#[tokio::test]
+async fn bug_an_address_whose_history_cannot_be_read_does_not_hide_the_next_ones_balance() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let second = WatchedAddressBuilder::new(2, ChainId::Xrp, RECIPIENT).build();
+    adapter.set_watch_set(&[watched(), second]).await.unwrap();
+    let sink = FakeEventSink::new();
+    for _ in 0..3 {
+        node.state.lock().pages.push_back(json!({"account":OWNER,"validated":true,
+            "ledger_index_min":89_000_000,"ledger_index_max":90_000_000,"transactions":[]}));
+        let _ = adapter.sync(Deadline::NEVER, &sink).await;
+    }
+    let updated: HashSet<i64> =
+        balances(&sink.drain()).into_iter().map(|(address_id, ..)| address_id).collect();
+    assert_eq!(
+        updated,
+        HashSet::from([1, 2]),
+        "expected both addresses to report a balance while the first one's history cannot be read"
+    );
+}
+
+#[tokio::test]
+async fn a_pass_with_no_endpoint_ready_stops_at_the_first_address() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let second = WatchedAddressBuilder::new(2, ChainId::Xrp, RECIPIENT).build();
+    adapter.set_watch_set(&[watched(), second]).await.unwrap();
+    node.state.lock().has_no_endpoint_ready = true;
+    let failed = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+    assert!(matches!(failed, Err(ChainError::EndpointsDown { .. })), "{failed:?}");
+    assert_eq!(node.calls_to(Method::AccountInfo).len(), 1);
+}
+
+#[tokio::test]
+async fn bug_a_balance_older_than_the_last_one_read_is_not_announced() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    for (ledger, balance_drops) in [(90_000_001, 7_999_990), (90_000_000, 10_000_000)] {
+        {
+            let mut state = node.state.lock();
+            state.ledger = ledger;
+            state.balance_drops = balance_drops;
+        }
+        let _ = adapter.sync(Deadline::NEVER, &sink).await;
+    }
+    let announced: Vec<u128> =
+        balances(&sink.drain()).into_iter().map(|(.., balance)| balance.base_units()).collect();
+    assert_eq!(
+        announced.last(),
+        Some(&7_999_990),
+        "expected the balance of validated ledger 90,000,001 to stand when the next server is \
+         still at 90,000,000, but the passes announced {announced:?}"
+    );
 }
 
 #[tokio::test]

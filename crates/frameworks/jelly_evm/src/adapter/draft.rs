@@ -10,11 +10,11 @@ use crate::address;
 use crate::client::Preflight;
 use crate::error::EvmError;
 use crate::fee::{FeeMarket, FeePair, GasLimit, GasSource, Overrides};
-use crate::ledger::Tracked;
+use crate::ledger::{Outgoing, Tracked};
 use crate::payload::{self, Shape};
 use crate::rpc::CallObject;
 use crate::send::{self, Plan};
-use crate::token::{TokenMeta, TokenTable};
+use crate::token::{TokenHolding, TokenMeta, TokenTable};
 
 const TARGET: &str = "jelly::evm::adapter";
 
@@ -26,6 +26,8 @@ pub(super) struct Draft {
     pub(super) asset: AssetId,
     pub(super) token: Option<TokenMeta>,
     pub(super) amount: SendAmount,
+    /// Keeps a sped-up send-max from adding coin that came in since.
+    pub(super) at_most: Option<Amount>,
     pub(super) overrides: Overrides,
     pub(super) is_cancel: bool,
 }
@@ -42,6 +44,7 @@ impl Draft {
             asset: request.asset,
             token: tokens.of_asset(request.asset)?,
             amount: request.amount,
+            at_most: None,
             overrides: Overrides::of(request)?,
             is_cancel: false,
         })
@@ -66,15 +69,28 @@ impl EvmAdapter {
         let to = draft.to.map_err(EvmError::InvalidAddress)?;
         let token = draft.token;
 
-        let (read, market) = self.preflight(from, token, overrides.pins_the_fee()).await?;
+        // Nothing may stand in the way of a cancel, which only lowers what the sends take.
+        let has_outgoing =
+            !draft.is_cancel && self.ledger.lock().has_sends_besides(from, overrides.nonce);
+        let (read, market) =
+            self.preflight(from, token, overrides.pins_the_fee(), has_outgoing).await?;
 
         let ttl_millis = duration_millis(self.config.reservation_ttl);
-        let (nonce, replaces) = {
+        let (nonce, replaces, outgoing) = {
             let mut ledger = self.ledger.lock();
             ledger.expire_held(self.clock.elapsed_millis(), ttl_millis);
             let nonce = overrides.nonce.unwrap_or_else(|| ledger.next_nonce(from, read.nonce));
-            (nonce, ledger.replacement_floor(from, nonce)?)
+            let outgoing = match read.mined_nonce {
+                Some(mined_nonce) => ledger.outgoing(from, draft.asset, mined_nonce, nonce)?,
+                None => Outgoing::default(),
+            };
+            (nonce, ledger.replacement_floor(from, nonce)?, outgoing)
         };
+        let native_wei = read.native_balance_wei.saturating_sub(outgoing.native_wei);
+        let holding = read.token.map(|holding| TokenHolding {
+            balance: holding.balance.saturating_sub(outgoing.token_units),
+            ..holding
+        });
         // Only a request pinning both halves lacks a market, so the zero is never read.
         let automatic = market.map_or(FeePair::ZERO, |market| market.level(overrides.level));
         let pair = overrides.pair(automatic, replaces)?;
@@ -92,13 +108,18 @@ impl EvmAdapter {
         // A recipient's code can spend more gas on a payment than on nothing, so
         // send-max estimates with the whole balance.
         let provisional = match draft.amount {
-            SendAmount::Max => {
-                read.token.map_or(read.native_balance_wei, |holding| holding.balance)
-            }
+            SendAmount::Max => holding.map_or(native_wei, |holding| holding.balance),
             SendAmount::Exact { value } => value.base_units(),
         };
+        // An estimate of a transfer the balance can't cover only says that it fails.
+        if overrides.gas_limit.is_none()
+            && calldata.is_none()
+            && let Some(holding) = holding
+        {
+            send::check_token_funding(draft.asset, provisional, holding)?;
+        }
         let shape = Shape::of(token, to, provisional, calldata.as_ref());
-        let gas = self.gas_limit(overrides, from, &shape, read.native_balance_wei).await?;
+        let gas = self.gas_limit(overrides, from, &shape, native_wei).await?;
         // The provisional amount is never below the real one, so the sized
         // transaction is never shorter and its L1 fee is an upper bound.
         let data_fee_wei = if self.params.has_l1_data_fee {
@@ -107,19 +128,23 @@ impl EvmAdapter {
         } else {
             0
         };
+        let native_wei = native_wei.saturating_sub(data_fee_wei.saturating_mul(outgoing.sends));
 
-        // A native send with calldata attaches no coin.
-        let is_coinless_call = token.is_none() && calldata.is_some();
+        // Calldata replaces the transfer, so no known amount moves.
+        let is_call = calldata.is_some();
         let amount = match draft.amount {
-            _ if is_coinless_call => Amount::ZERO,
-            SendAmount::Max => send::send_max_amount(
-                draft.asset,
-                read.native_balance_wei,
-                read.token,
-                pair,
-                gas.limit(),
-                data_fee_wei,
-            )?,
+            _ if is_call => Amount::ZERO,
+            SendAmount::Max => {
+                let everything = send::send_max_amount(
+                    draft.asset,
+                    native_wei,
+                    holding,
+                    pair,
+                    gas.limit(),
+                    data_fee_wei,
+                )?;
+                draft.at_most.map_or(everything, |at_most| everything.min(at_most))
+            }
             SendAmount::Exact { value } => value,
         };
 
@@ -128,16 +153,17 @@ impl EvmAdapter {
             from,
             to,
             asset: draft.asset,
-            token: read.token,
+            token: holding,
             amount,
-            should_send_max: draft.amount == SendAmount::Max && !is_coinless_call,
+            should_send_max: draft.amount == SendAmount::Max && !is_call,
+            reduced_from: draft.at_most.filter(|at_most| amount < *at_most),
             nonce,
             is_nonce_pinned: overrides.nonce.is_some(),
             market,
             fee: pair,
             gas,
             calldata,
-            native_balance_wei: read.native_balance_wei,
+            native_balance_wei: native_wei,
             replaces,
             is_cancel: draft.is_cancel,
             data_fee_wei,
@@ -152,10 +178,11 @@ impl EvmAdapter {
         from: Address,
         token: Option<TokenMeta>,
         is_fee_pinned: bool,
+        should_count_mined: bool,
     ) -> Result<(Preflight, Option<FeeMarket>), EvmError> {
         let blocks = self.params.fee_history_blocks;
         if !is_fee_pinned {
-            let read = self.client.preflight(from, token, Some(blocks)).await?;
+            let read = self.client.preflight(from, token, Some(blocks), should_count_mined).await?;
             let market = read
                 .fees
                 .as_ref()
@@ -163,8 +190,10 @@ impl EvmAdapter {
                 .transpose()?;
             return Ok((read, market));
         }
-        let (read, history) =
-            join!(self.client.preflight(from, token, None), self.client.fee_history(blocks));
+        let (read, history) = join!(
+            self.client.preflight(from, token, None, should_count_mined),
+            self.client.fee_history(blocks)
+        );
         let market = history.and_then(|history| FeeMarket::from_history(&history, self.params));
         if let Err(error) = &market {
             tracing::warn!(
@@ -186,7 +215,7 @@ impl EvmAdapter {
         native_balance_wei: u128,
     ) -> Result<GasLimit, EvmError> {
         if let Some(limit) = overrides.gas_limit {
-            return GasLimit::new(limit, GasSource::UserOverride);
+            return GasLimit::new(limit, GasSource::UserOverride, self.params);
         }
         let call = CallObject {
             from: Some(from),
@@ -197,7 +226,7 @@ impl EvmAdapter {
         let estimate = self.client.estimate_gas(&call).await.map_err(|error| {
             if matches!(error, EvmError::Reverted { .. }) { EvmError::WouldFail } else { error }
         })?;
-        GasLimit::estimated(estimate)
+        GasLimit::estimated(estimate, self.params)
     }
 
     pub(super) async fn prepare(&self, draft: &Draft) -> Result<UnsignedTx, EvmError> {

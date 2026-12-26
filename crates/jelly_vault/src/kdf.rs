@@ -1,7 +1,9 @@
 use std::fmt;
 
 use argon2::{Algorithm, Argon2, Version};
+use jelly_core::collect_secret;
 use secrecy::{ExposeSecret as _, SecretString};
+use unicode_normalization::UnicodeNormalization as _;
 use zeroize::Zeroizing;
 
 use crate::error::VaultError;
@@ -19,6 +21,23 @@ pub struct VaultPassword(SecretString);
 impl VaultPassword {
     pub const fn new(value: SecretString) -> Self {
         Self(value)
+    }
+
+    /// Vaults are sealed under NFC, since keyboards can type one password as different bytes.
+    pub(crate) fn composed(&self) -> Self {
+        Self(SecretString::from(collect_secret(self.0.expose_secret().nfc()).as_str()))
+    }
+
+    /// Earlier builds sealed a vault under the bytes as typed, so it opens under those too.
+    pub(crate) fn forms(&self) -> Vec<Self> {
+        let typed = self.0.expose_secret();
+        let mut forms = vec![self.composed()];
+        for form in [typed, collect_secret(typed.nfd()).as_str()].map(SecretString::from) {
+            if forms.iter().all(|known| known.0.expose_secret() != form.expose_secret()) {
+                forms.push(Self(form));
+            }
+        }
+        forms
     }
 }
 

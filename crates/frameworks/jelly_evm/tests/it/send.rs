@@ -8,7 +8,8 @@ use jelly_evm::Method;
 
 use crate::common::{
     self, Answer, BASE, BSC, ETH, ETHEREUM, GWEI, Harness, L1_FEE_WEI, OWNER, PEER, POLYGON,
-    SECOND, USDC, USDT, detail, evm_fee, pinned, quantity, request, usdt, watched, word,
+    SECOND, TIP, USDC, USDT, detail, evm_fee, pinned, quantity, receipt_for, request, sheet, usdt,
+    watched, word,
 };
 
 fn ready(harness: &Harness, nonce: u64, native_wei: u128, token_units: Option<u128>) {
@@ -677,5 +678,114 @@ async fn an_op_stack_preview_names_the_l1_data_fee_and_counts_it_in_both_fees() 
         unsigned.preview.details.iter().all(|row| row.label != "L1 data fee"),
         "{:?}",
         unsigned.preview.details
+    );
+}
+
+#[tokio::test]
+async fn bug_a_short_token_balance_is_named_when_the_node_estimates_the_gas() {
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    ready(&harness, 0, ETH, Some(10));
+    harness.node.always(
+        Method::EstimateGas,
+        Answer::Error {
+            code: 3,
+            message: String::from("execution reverted: ERC20: transfer amount exceeds balance"),
+        },
+    );
+
+    match build(&harness, &request(PEER, usdt(), 11)).await {
+        Err(ChainError::InsufficientFunds { asset, needed, available }) => {
+            assert_eq!(asset, usdt());
+            assert_eq!((needed.base_units(), available.base_units()), (11, 10));
+        }
+        other => panic!("eleven units of a balance of ten is a short balance, not {other:?}"),
+    }
+}
+
+/// Geth counts the cost of the sender's pending transactions against the balance, in
+/// `ValidateTransactionWithState`, and refuses a send that overshoots it.
+#[tokio::test]
+async fn bug_a_send_max_leaves_what_a_pending_send_will_spend() {
+    let harness = Harness::signer(common::Setup::default(), 5).await;
+    harness.send(&pinned(PEER, ETHEREUM.native(), 3 * ETH, 30 * GWEI, GWEI, 21_000)).await;
+
+    let mut rest = pinned(PEER, ETHEREUM.native(), 0, 30 * GWEI, GWEI, 21_000);
+    rest.amount = SendAmount::Max;
+    let quote = harness.adapter.quote_fee(&rest).await.unwrap();
+    let max = quote.max_amount.expect("a send-max names its amount").base_units();
+    let fee = 30 * GWEI * 21_000;
+    assert!(
+        max <= 5 * ETH - (3 * ETH + fee) - fee,
+        "three of the five coins are already on their way out, but the send-max offers {max} wei"
+    );
+}
+
+#[tokio::test]
+async fn bug_empty_hex_data_leaves_a_payment_as_it_was_asked_for() {
+    let harness = Harness::ethereum();
+    harness.watch_owner().await.unwrap();
+    ready(&harness, 0, 5 * ETH, None);
+
+    let mut payment = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
+    payment.data = Some(String::from("0x"));
+    let preview = build(&harness, &payment).await.unwrap().preview;
+    assert_eq!(preview.amount.base_units(), ETH, "there is no call to replace the payment");
+}
+
+#[tokio::test]
+async fn bug_a_gap_below_a_sent_nonce_is_still_filled_first_after_a_restart() {
+    let harness = Harness::signer(common::Setup::default(), 5).await;
+    let request = pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000);
+    let superseded = build(&harness, &request).await.unwrap();
+    harness.send(&request).await;
+    let tracker = harness.adapter.pending_tracker().expect("the adapter tracks its sends");
+    tracker.discard(&superseded).await.unwrap();
+
+    let restarted = harness.carrying(&[]);
+    restarted.watch(&[watched(7, ChainId::Ethereum, common::SIGNER)]).await.unwrap();
+    let next = build(&restarted, &request).await.unwrap();
+    assert_eq!(
+        detail(&next.preview.details, "Nonce"),
+        "5",
+        "the send at nonce 6 and every later one wait for nonce 5"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_build_never_takes_the_nonce_of_a_send_already_mined() {
+    let harness = Harness::sent().await;
+    let txid = harness.stored_txids().await.remove(0);
+    harness.node.quiet(&sheet(4 * ETH));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, TIP - 100)));
+    harness.sync().await.unwrap();
+    assert_eq!(harness.adapter.in_flight(), 0, "the send at nonce 12 is mined and settled");
+
+    let next = build(&harness, &pinned(PEER, ETHEREUM.native(), ETH, 30 * GWEI, GWEI, 21_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        detail(&next.preview.details, "Nonce"),
+        "13",
+        "a node that trails the chain still counts twelve, but the wallet saw nonce 12 mined, so a \
+         payment that takes it again can never confirm"
+    );
+}
+
+/// Geth's pool checks only the coin a sender's pending transactions cost, so it takes both sends
+/// and the second one reverts in its block.
+#[tokio::test]
+async fn bug_a_token_send_never_silently_spends_what_a_pending_one_will_take() {
+    let harness = Harness::signer(common::Setup::default(), 5).await;
+    harness.node.always(Method::Call, Answer::ok(&word(10_000_000)));
+    harness.send(&pinned(PEER, usdt(), 8_000_000, 30 * GWEI, GWEI, 65_000)).await;
+
+    let second = pinned(SECOND, usdt(), 5_000_000, 30 * GWEI, GWEI, 65_000);
+    let is_silent =
+        build(&harness, &second).await.is_ok_and(|unsigned| unsigned.preview.warnings.is_empty());
+    assert!(
+        !is_silent,
+        "eight of the ten USDT are already on their way out, so a payment of five more should be \
+         refused or warned about before it burns its gas"
     );
 }

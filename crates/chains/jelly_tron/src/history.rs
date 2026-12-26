@@ -13,6 +13,7 @@ use serde::Deserialize;
 use crate::abi;
 use crate::address;
 use crate::config::{CHAIN, TRX};
+use crate::cursor::Position;
 use crate::pending::millis_to_secs;
 use crate::raw::Contract;
 use crate::rpc::{ContractResult, EventLog, TransactionInfo};
@@ -27,6 +28,8 @@ pub(crate) struct Page<T> {
     pub(crate) data: Vec<T>,
     #[serde(default)]
     meta: PageMeta,
+    #[serde(skip)]
+    pub(crate) next: Option<Position>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

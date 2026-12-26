@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::iter::repeat_n;
+use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,10 +22,7 @@ use jelly_evm::{
     Answered, EvmAdapter, EvmConfig, EvmError, EvmNode, EvmParams, HistoryApi, Method, RpcCall,
     test_util::FakeHistory,
 };
-use jelly_net::{
-    Endpoint, HttpClient, HttpConnector, HttpEndpoint, NetError, NetRuntime, NoIdentity,
-    PacerPolicy, Pool,
-};
+use jelly_net::{HttpEndpoint, NetError, Pool, test_util};
 use parking_lot::Mutex;
 use serde_json::value::RawValue;
 use tokio::time::sleep;
@@ -141,8 +139,13 @@ pub(crate) fn fixture(file: &str, key: &str) -> String {
     body.get(key).unwrap_or_else(|| panic!("{file} has no {key}")).to_string()
 }
 
+const ASKED_TXID: &str = "asked txid";
+
 pub(crate) fn receipt(key: &str) -> String {
-    fixture("get_receipt.json", key)
+    let mut body: serde_json::Value =
+        serde_json::from_str(&fixture("get_receipt.json", key)).expect("a json receipt");
+    body["transactionHash"] = serde_json::json!(ASKED_TXID);
+    body.to_string()
 }
 
 pub(crate) fn gwei_text(wei: u128) -> String {
@@ -315,6 +318,11 @@ impl FakeNode {
             .lock()
             .push(Call { method: call.method(), params: call.params().get().to_owned() });
         match self.take(call.method()) {
+            Answer::Result(json) if json.contains(ASKED_TXID) => {
+                let [asked]: [String; 1] =
+                    serde_json::from_str(call.params().get()).expect("one transaction id");
+                Ok(raw(&json.replace(ASKED_TXID, &asked)))
+            }
             Answer::Result(json) => Ok(raw(&json)),
             Answer::Error { code, message } => Err(EvmError::from_net(
                 call.method(),
@@ -332,6 +340,49 @@ fn raw(json: &str) -> Box<RawValue> {
     RawValue::from_string(json.to_owned()).expect("a scripted answer is json")
 }
 
+#[derive(Debug)]
+pub(crate) struct SlowCalls {
+    inner: Arc<FakeNode>,
+    clock: Arc<FakeClock>,
+    method: Method,
+    delay: Duration,
+}
+
+impl SlowCalls {
+    pub(crate) fn new(
+        inner: Arc<FakeNode>,
+        clock: &Arc<FakeClock>,
+        method: Method,
+        delay: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self { inner, clock: Arc::clone(clock), method, delay })
+    }
+
+    async fn wait(&self, calls: &[RpcCall]) {
+        if calls.iter().any(|call| call.method() == self.method) {
+            sleep(self.delay).await;
+            self.clock.advance(self.delay);
+        }
+    }
+}
+
+#[async_trait]
+impl EvmNode for SlowCalls {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.wait(from_ref(call)).await;
+        self.inner.call(call).await
+    }
+
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
+        self.wait(calls).await;
+        self.inner.batch(calls).await
+    }
+
+    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.inner.broadcast(call).await
+    }
+}
+
 #[async_trait]
 impl EvmNode for FakeNode {
     async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
@@ -339,11 +390,20 @@ impl EvmNode for FakeNode {
         Ok(Answered::new(endpoint(), vec![self.answer(call)?]))
     }
 
+    /// Has every block a log query asks about, whatever heights are scripted for other reads.
     async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
         self.wait().await;
+        let window_end = calls.iter().find(|call| call.method() == Method::GetLogs).map(|call| {
+            let filter: serde_json::Value =
+                serde_json::from_str(call.params().get()).expect("a log filter is json");
+            raw(&filter[0]["toBlock"].to_string())
+        });
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
-            results.push(self.answer(call)?);
+            results.push(match &window_end {
+                Some(height) if call.method() == Method::BlockNumber => height.clone(),
+                Some(_) | None => self.answer(call)?,
+            });
         }
         Ok(Answered::new(endpoint(), results))
     }
@@ -564,13 +624,5 @@ pub(crate) const fn usdt() -> AssetId {
 }
 
 pub(crate) fn http_pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
-    let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-    let http = HttpClient::new(None).expect("the http client builds");
-    let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
-    let connector = HttpConnector::new(http, Arc::new(NoIdentity));
-    let endpoints = urls
-        .iter()
-        .map(|url| Endpoint::parse(chain, Transport::HttpJsonrpc, url).expect("a valid url"))
-        .collect();
-    Arc::new(runtime.pool(chain, Transport::HttpJsonrpc, Arc::new(connector), endpoints))
+    test_util::http_pool(chain, Transport::HttpJsonrpc, Arc::new(FakeClock::default()), urls)
 }

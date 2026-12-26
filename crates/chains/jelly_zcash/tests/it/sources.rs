@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CoreError, CursorBytes, CursorScope, CursorStore,
     Deadline, HeldReservation, KeyMaterial, ReservationSlot, ScanAdvance, ScanStream, ScriptKind,
-    SendAmount, TxRecord, TxRequest,
+    SendAmount, TxOutcome, TxRecord, TxRequest,
     test_util::{FakeEventSink, MemoryCursorStore, RefusingCursorStore, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
@@ -249,8 +249,9 @@ fn pooled_history(has_owner_paid_first: bool) -> (Arc<Node>, String) {
 
 type Rows = BTreeMap<(i64, String), TxRecord>;
 
-/// The rows the engine's store ends up with after a pass over `ids`.
-async fn synced(adapter: &ZcashAdapter, second: &str, ids: &[i64]) -> Rows {
+/// Mirrors the engine's store, which keeps the row of a record no pass repeats and deletes an
+/// address's rows with it.
+async fn sync_into(rows: &mut Rows, adapter: &ZcashAdapter, second: &str, ids: &[i64]) {
     let addresses: Vec<_> =
         [watched(), WatchedAddressBuilder::new(SECOND_ID, CHAIN, second).build()]
             .into_iter()
@@ -262,10 +263,12 @@ async fn synced(adapter: &ZcashAdapter, second: &str, ids: &[i64]) -> Rows {
     assert!(progress.is_history_complete, "one pass reads it all");
     let records = events.records();
     assert!(records.iter().all(|record| record.is_whole), "a stored fee would stay");
-    records
-        .into_iter()
-        .map(|record| ((record.address_id, record.txid.value().to_owned()), record))
-        .collect()
+    rows.retain(|(address_id, _), _| ids.contains(address_id));
+    rows.extend(
+        records
+            .into_iter()
+            .map(|record| ((record.address_id, record.txid.value().to_owned()), record)),
+    );
 }
 
 #[tokio::test]
@@ -280,15 +283,18 @@ async fn adding_an_address_never_used_reads_no_settled_transaction_again() {
         state.address_history.insert(second.clone(), Vec::new());
     }
     let adapter = node.adapter().await;
-    let before = synced(&adapter, &second, &[1]).await;
+    let mut rows = Rows::new();
+    sync_into(&mut rows, &adapter, &second, &[1]).await;
+    let before = rows.clone();
     let first_reads = node.state.lock().single_reads;
     assert!(first_reads > 0 && !before.is_empty());
 
     for ids in [&[1, SECOND_ID][..], &[1, SECOND_ID]] {
-        assert_eq!(synced(&adapter, &second, ids).await, before);
+        sync_into(&mut rows, &adapter, &second, ids).await;
+        assert_eq!(rows, before);
         assert_eq!(node.state.lock().single_reads, first_reads);
     }
-    synced(&adapter, &second, &[1]).await;
+    sync_into(&mut rows, &adapter, &second, &[1]).await;
     assert!(node.state.lock().single_reads > first_reads, "a lost address may have paid a fee");
 }
 
@@ -302,13 +308,55 @@ async fn a_change_of_addresses_leaves_the_records_a_first_sync_would_make() {
     ] {
         for has_owner_paid_first in [true, false] {
             let (fresh, second) = pooled_history(has_owner_paid_first);
-            let expected = synced(&fresh.adapter().await, &second, after).await;
+            let mut expected = Rows::new();
+            sync_into(&mut expected, &fresh.adapter().await, &second, after).await;
 
             let (node, _) = pooled_history(has_owner_paid_first);
             let adapter = node.adapter().await;
-            synced(&adapter, &second, before).await;
-            let rows = synced(&adapter, &second, after).await;
+            let mut rows = Rows::new();
+            for ids in [before, after] {
+                sync_into(&mut rows, &adapter, &second, ids).await;
+            }
             assert_eq!(rows, expected, "{before:?} {after:?} {has_owner_paid_first}");
         }
     }
+}
+
+#[tokio::test]
+async fn bug_a_pooled_send_that_expires_unmined_is_reported_as_failed_under_every_source() {
+    let (node, adapter, second) = two_sources().await;
+    let unsigned = adapter.build_tx(&pooled(&[1, SECOND_ID], 1_200_000)).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key(), second_key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let tx = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+    let txid = signed.txid.value().to_owned();
+    {
+        let mut state = node.state.lock();
+        state.transactions.insert(txid.clone(), document(&tx, None));
+        state.history.insert(0, txid.clone());
+        state.address_history.insert(second.clone(), vec![txid.clone()]);
+    }
+    let mut pending = Rows::new();
+    sync_into(&mut pending, &adapter, &second, &[1, SECOND_ID]).await;
+    assert!(pending.contains_key(&(SECOND_ID, txid.clone())), "both addresses list the send");
+    {
+        let mut state = node.state.lock();
+        state.height += 60;
+        state.history.remove(0);
+        state.address_history.insert(second, Vec::new());
+    }
+    let events = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &events).await.unwrap();
+    let ended: BTreeMap<i64, TxOutcome> = events
+        .records()
+        .into_iter()
+        .filter(|record| record.txid.value() == txid)
+        .map(|record| (record.address_id, record.outcome))
+        .collect();
+    assert_eq!(
+        ended,
+        BTreeMap::from([(1, TxOutcome::Failed), (SECOND_ID, TxOutcome::Failed)]),
+        "expected each address the expired send was recorded under to end as failed, because one \
+         left unknown keeps the whole send pending in Activity"
+    );
 }

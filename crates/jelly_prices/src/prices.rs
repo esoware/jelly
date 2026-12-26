@@ -12,6 +12,7 @@ use crate::config::PriceFeedConfig;
 use crate::feed::PriceFeed;
 use crate::fetch::{Fetch, RestingFetch};
 use crate::history::{PriceHistory, PriceHistoryFeed};
+use crate::switch::wait_until_disabled;
 use crate::token_feed::TokenPoller;
 
 const TARGET: &str = "jelly::prices";
@@ -71,10 +72,13 @@ impl Prices {
     }
 
     pub async fn chart(&self, asset: AssetId, interval: CandleInterval) -> Option<PriceChart> {
-        if !*self.switch.borrow() {
-            return None;
-        }
-        match self.charts.chart(asset, interval, self.quotes.currency()).await {
+        let mut enabled = self.switch.subscribe();
+        let loaded = tokio::select! {
+            biased;
+            _ = wait_until_disabled(&mut enabled) => return None,
+            loaded = self.charts.chart(asset, interval, self.quotes.currency()) => loaded,
+        };
+        match loaded {
             Ok(chart) => Some(chart),
             Err(error) => {
                 tracing::warn!(target: TARGET, %error, "a price chart wasn't loaded");
@@ -97,19 +101,25 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
-    use jelly_core::{ChainId, test_util::FakeClock};
+    use jelly_core::{ChainId, Token, TokenId, test_util::FakeClock};
+    use tokio::sync::Semaphore;
+    use tokio::task::yield_now;
 
     use super::*;
     use crate::candle::CandleRequest;
     use crate::error::PriceError;
+    use crate::fixtures::settle;
     use crate::llama::TokenQuoteRequest;
     use crate::quote::QuoteRequest;
 
     const BTC: AssetId = AssetId::Native(ChainId::Bitcoin);
+    const ETH: AssetId = AssetId::Native(ChainId::Ethereum);
+    const WETH: AssetId = AssetId::Token(Token::Listed(TokenId::WethErc20));
 
     #[derive(Debug, Default)]
     struct RefusingFetch {
         candle_requests: AtomicUsize,
+        held_refusals: Option<Semaphore>,
     }
 
     #[async_trait]
@@ -119,7 +129,12 @@ mod tests {
         }
 
         async fn fetch_candles(&self, _request: &CandleRequest) -> Result<String, PriceError> {
+            // One dropped at its first poll is never sent.
+            yield_now().await;
             self.candle_requests.fetch_add(1, Ordering::SeqCst);
+            if let Some(held_refusals) = &self.held_refusals {
+                let _permit = held_refusals.acquire().await.expect("the semaphore stays open");
+            }
             Err(PriceError::Refused)
         }
 
@@ -145,5 +160,35 @@ mod tests {
         prices.set_enabled(true);
         assert!(prices.chart(BTC, CandleInterval::Day).await.is_none(), "a refusal is no chart");
         assert_eq!(fetch.candle_requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn bug_a_chart_waiting_its_turn_sends_nothing_once_the_feed_is_switched_off() {
+        let fetch = Arc::new(RefusingFetch {
+            held_refusals: Some(Semaphore::new(0)),
+            ..RefusingFetch::default()
+        });
+        let (prices, _loops) = Prices::new(
+            &PriceFeedConfig::default(),
+            FiatCurrency::Usd,
+            true,
+            watch::channel(BTreeSet::new()).1,
+            Arc::<RefusingFetch>::clone(&fetch),
+            Arc::new(FakeClock::default()),
+        );
+        let switching_off = async {
+            settle().await;
+            let sent = fetch.candle_requests.load(Ordering::SeqCst);
+            assert_eq!(sent, 1, "wrapped ether waits for the request it shares with ether");
+            prices.set_enabled(false);
+            settle().await;
+            fetch.held_refusals.as_ref().expect("the refusals are held").add_permits(1);
+        };
+        tokio::join!(
+            prices.chart(ETH, CandleInterval::Day),
+            prices.chart(WETH, CandleInterval::Day),
+            switching_off,
+        );
+        assert_eq!(fetch.candle_requests.load(Ordering::SeqCst), 1, "fetched while off");
     }
 }

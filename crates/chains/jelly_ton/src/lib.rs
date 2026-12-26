@@ -4,10 +4,12 @@
 
 mod adapter;
 mod address;
+mod boc;
 mod client;
 mod config;
 mod content;
 mod cursor;
+mod dict;
 mod entry;
 mod error;
 #[cfg(test)]

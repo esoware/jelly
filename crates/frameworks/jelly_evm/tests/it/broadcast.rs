@@ -1,13 +1,17 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, ChainError, ChainId, Clock, CursorStore, RawTx, RejectionKind, RetryPolicy,
-    SignedTx, TxId, TxOutcome,
-    test_util::{FakeClock, RefusingCursorStore},
+    ChainAdapter as _, ChainError, ChainId, Clock, CoreError, CursorBytes, CursorScope,
+    CursorStore, HeldReservation, RawTx, RejectionKind, ReservationSlot, RetryPolicy, ScanAdvance,
+    ScanStream, SignedTx, TxId, TxOutcome,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, RefusingCursorStore},
 };
-use jelly_evm::{EvmAdapter, Method};
+use jelly_evm::{Answered, EvmAdapter, EvmError, EvmNode, Method, RpcCall};
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 use crate::common::{
     Answer, ETH, ETHEREUM, FakeNode, GWEI, Harness, PEER, SIGNER, Setup, TEST_KEY, TIP, detail,
@@ -41,6 +45,57 @@ async fn a_send_whose_sent_set_write_failed_never_leaves_and_frees_its_nonce() {
         "12",
         "a transaction no node was ever sent cannot confirm, so its nonce is free"
     );
+}
+
+#[derive(Debug)]
+struct StoreFailsOnSend {
+    inner: Arc<FakeNode>,
+    store: Arc<RefusingCursorStore>,
+}
+
+#[async_trait]
+impl EvmNode for StoreFailsOnSend {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.inner.call(call).await
+    }
+
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
+        self.inner.batch(calls).await
+    }
+
+    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.store.reservation_refusal().store(true, Ordering::SeqCst);
+        self.inner.broadcast(call).await
+    }
+}
+
+async fn signed_over_a_store_that_fails_on_send() -> (Arc<FakeNode>, EvmAdapter, SignedTx) {
+    let node = FakeNode::new();
+    let store = Arc::new(RefusingCursorStore::default());
+    let failing = StoreFailsOnSend { inner: Arc::clone(&node), store: Arc::clone(&store) };
+    let clock = Arc::new(FakeClock::default());
+    let (adapter, signed) = signed_payment(&node, Arc::new(failing), store, &clock).await;
+    (node, adapter, signed)
+}
+
+#[tokio::test]
+async fn a_refused_send_the_store_cannot_forget_stays_unresolved_and_followed() {
+    let (node, adapter, signed) = signed_over_a_store_that_fails_on_send().await;
+    node.on(Method::SendRawTransaction, Answer::refused("transaction underpriced"));
+    let refused = adapter.broadcast(&signed).await;
+    assert!(matches!(refused, Err(ChainError::Unresolved(_))), "{refused:?}");
+    assert_eq!(adapter.in_flight(), 1);
+}
+
+#[tokio::test]
+async fn a_retry_that_cannot_be_stored_leaves_the_earlier_attempt_unresolved() {
+    let (node, adapter, signed) = signed_over_a_store_that_fails_on_send().await;
+    node.on(Method::SendRawTransaction, Answer::Unreachable);
+    adapter.broadcast(&signed).await.expect_err("the outcome is unknown");
+    let retried = adapter.broadcast(&signed).await;
+    assert!(matches!(retried, Err(ChainError::Unresolved(_))), "{retried:?}");
+    assert_eq!(node.calls_to(Method::SendRawTransaction).len(), 1);
+    assert_eq!(adapter.in_flight(), 1);
 }
 
 async fn signed() -> (Harness, SignedTx) {
@@ -326,4 +381,163 @@ async fn a_transaction_id_that_is_not_thirty_two_bytes_is_refused() {
         SignedTx { raw: RawTx::from_bytes(vec![0x02]), txid: TxId::new(ChainId::Ethereum, "0xab") };
     let error = harness.adapter.broadcast(&malformed).await.expect_err("not an id");
     assert!(matches!(error, ChainError::InvalidInput { .. }), "{error:?}");
+}
+
+async fn signed_payment(
+    node: &FakeNode,
+    asked: Arc<dyn EvmNode>,
+    cursors: Arc<dyn CursorStore>,
+    clock: &Arc<FakeClock>,
+) -> (EvmAdapter, SignedTx) {
+    node.quiet(&sheet(5 * ETH));
+    node.always(Method::GetTransactionCount, Answer::ok(&quantity(7)));
+    node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
+    node.always(Method::FeeHistory, Answer::ok(&fixture("fee_history.json", "result")));
+    node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    node.always(Method::GetTransactionByHash, Answer::ok("null"));
+    let adapter =
+        EvmAdapter::builder(ETHEREUM, asked, cursors, Arc::<FakeClock>::clone(clock)).build();
+    adapter
+        .set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)])
+        .await
+        .expect("the address is watched");
+    let unsigned = adapter.build_tx(&payment(PEER, 7)).await.expect("the payment builds");
+    let signed = adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).expect("the owner signs");
+    node.always(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
+    (adapter, signed)
+}
+
+#[derive(Debug, Default)]
+struct SlowFirstSend {
+    inner: Arc<FakeNode>,
+    has_asked: AtomicBool,
+    asked: Notify,
+    released: Notify,
+}
+
+#[async_trait]
+impl EvmNode for SlowFirstSend {
+    async fn call(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        self.inner.call(call).await
+    }
+
+    async fn batch(&self, calls: &[RpcCall]) -> Result<Answered, EvmError> {
+        self.inner.batch(calls).await
+    }
+
+    async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError> {
+        if !self.has_asked.swap(true, Ordering::SeqCst) {
+            self.asked.notify_one();
+            self.released.notified().await;
+            if !self.inner.calls_to(Method::SendRawTransaction).is_empty() {
+                let refusal = Answer::refused("nonce too low: next nonce 8, tx nonce 7");
+                self.inner.on(Method::SendRawTransaction, refusal);
+            }
+        }
+        self.inner.broadcast(call).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_send_a_pass_resent_during_its_broadcast_is_still_followed() {
+    let node = FakeNode::new();
+    let slow = Arc::new(SlowFirstSend { inner: Arc::clone(&node), ..SlowFirstSend::default() });
+    let clock = Arc::new(FakeClock::default());
+    let cursors = Arc::new(MemoryCursorStore::new());
+    let (adapter, signed) =
+        signed_payment(&node, Arc::<SlowFirstSend>::clone(&slow), cursors, &clock).await;
+
+    let pass = async {
+        slow.asked.notified().await;
+        let events = FakeEventSink::new();
+        let budget = Duration::from_secs(60);
+        let _ = timeout(budget, adapter.sync(clock.deadline_in(budget), &events)).await;
+        slow.released.notify_one();
+    };
+    let (sent, ()) = tokio::join!(adapter.broadcast(&signed), pass);
+    assert!(
+        !matches!(sent, Err(ChainError::Rejected(_))),
+        "the bytes are in a block, so the user must not be told to send again: {sent:?}"
+    );
+    assert_eq!(adapter.in_flight(), 1, "the send is followed to its receipt");
+}
+
+#[derive(Debug, Default)]
+struct SlowFirstReservation {
+    inner: MemoryCursorStore,
+    has_asked: AtomicBool,
+    asked: Notify,
+    released: Notify,
+}
+
+#[async_trait]
+impl CursorStore for SlowFirstReservation {
+    async fn load_scans(
+        &self,
+        scopes: &[CursorScope],
+        streams: &[ScanStream],
+    ) -> Result<Vec<ScanAdvance>, CoreError> {
+        self.inner.load_scans(scopes, streams).await
+    }
+
+    async fn load_reservations(
+        &self,
+        scopes: &[CursorScope],
+        slots: &[ReservationSlot],
+    ) -> Result<Vec<HeldReservation>, CoreError> {
+        self.inner.load_reservations(scopes, slots).await
+    }
+
+    async fn advance(
+        &self,
+        scope: CursorScope,
+        stream: ScanStream,
+        cursor: CursorBytes,
+    ) -> Result<(), CoreError> {
+        self.inner.advance(scope, stream, cursor).await
+    }
+
+    async fn reserve(
+        &self,
+        scope: CursorScope,
+        slot: ReservationSlot,
+        payload: CursorBytes,
+    ) -> Result<(), CoreError> {
+        if !self.has_asked.swap(true, Ordering::SeqCst) {
+            self.asked.notify_one();
+            self.released.notified().await;
+        }
+        self.inner.reserve(scope, slot, payload).await
+    }
+
+    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
+        self.inner.reserve_all(reservations).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_pass_never_sends_a_payment_whose_reservation_is_not_stored_yet() {
+    let node = FakeNode::new();
+    let store = Arc::new(SlowFirstReservation::default());
+    let clock = Arc::new(FakeClock::default());
+    let cursors = Arc::<SlowFirstReservation>::clone(&store);
+    let (adapter, signed) =
+        signed_payment(&node, Arc::<FakeNode>::clone(&node), cursors, &clock).await;
+
+    let pass = async {
+        store.asked.notified().await;
+        let events = FakeEventSink::new();
+        let budget = Duration::from_secs(60);
+        let _ = timeout(budget, adapter.sync(clock.deadline_in(budget), &events)).await;
+        let sent = node.calls_to(Method::SendRawTransaction).len();
+        store.released.notify_one();
+        sent
+    };
+    let (broadcast, sent_unstored) = tokio::join!(adapter.broadcast(&signed), pass);
+    broadcast.unwrap();
+    assert_eq!(
+        sent_unstored, 0,
+        "the sent set is saved before the bytes go out, since a crash or a failed write here \
+         frees the nonce of a payment that is already on its way"
+    );
 }

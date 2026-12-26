@@ -8,8 +8,8 @@ use jelly_core::EndpointLabel;
 use jelly_net::{Connect, Endpoint, HttpClient, HttpRequest, Identity, NetError};
 use monero_daemon_rpc::{HttpTransport, MoneroDaemon};
 use monero_interface::{
-    EvaluateUnlocked, InterfaceError, ProvidesBlockchainMeta, ProvidesDecoys,
-    ProvidesScannableBlocks, ProvidesTransactions, ScannableBlock, TransactionsError,
+    EvaluateUnlocked, InterfaceError, ProvidesDecoys, ProvidesScannableBlocks, ScannableBlock,
+    TransactionsError,
 };
 use monero_wallet::ed25519::Point;
 use monero_wallet::transaction::Transaction;
@@ -22,7 +22,10 @@ use crate::broadcast::BroadcastReply;
 use crate::error::MoneroError;
 use crate::fee::{self, FeeLadder, MoneroPriority};
 use crate::identity;
-use crate::rpc::{FeeEstimateAnswer, HeadersAnswer, InfoAnswer, PoolStatsAnswer, SendRawAnswer};
+use crate::rpc::{
+    FeeEstimateAnswer, HeadersAnswer, InfoAnswer, PoolStatsAnswer, SendRawAnswer, TipAnswer,
+    TransactionsAnswer,
+};
 
 const TARGET: &str = "jelly::monero::daemon";
 
@@ -33,6 +36,9 @@ const FEE_GRACE_BLOCKS: u32 = 10;
 const SMALL_ANSWER_BYTES: usize = 4096;
 
 const HEADERS_ANSWER_BYTES: usize = 16_384;
+
+/// Room for any transaction monerod relays, which weighs at most 149400.
+const TRANSACTION_ANSWER_BYTES: usize = 150_000;
 
 #[derive(Debug, Clone)]
 struct JellyTransport {
@@ -94,6 +100,12 @@ impl HttpTransport for JellyTransport {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NodeTip {
+    pub height: u64,
+    pub is_synchronized: bool,
+}
+
 /// The URL can carry credentials, so `Debug` shows only the label.
 pub(crate) struct DaemonEndpoint {
     daemon: MoneroDaemon<JellyTransport>,
@@ -128,29 +140,52 @@ impl DaemonEndpoint {
         self.transport.endpoint.url()
     }
 
-    const fn label(&self) -> &EndpointLabel {
+    pub(crate) const fn label(&self) -> &EndpointLabel {
         self.transport.endpoint.label()
     }
 
-    pub(crate) async fn latest_block_number(&self) -> Result<usize, NetError> {
-        ProvidesBlockchainMeta::latest_block_number(&self.daemon)
-            .await
-            .map_err(|error| self.transport.recover(&error))
+    /// monerod's `height` counts blocks, so its last block is one below.
+    pub(crate) async fn tip(&self) -> Result<NodeTip, NetError> {
+        let answer: TipAnswer = self.json_rpc("get_info", &json!({}), SMALL_ANSWER_BYTES).await?;
+        let height =
+            answer.height.checked_sub(1).filter(|_| answer.status == "OK").ok_or_else(|| {
+                MoneroError::answer(self.label(), "the node reported no chain tip")
+            })?;
+        Ok(NodeTip { height, is_synchronized: answer.synchronized })
     }
 
     pub(crate) async fn scannable_blocks(
         &self,
         range: RangeInclusive<usize>,
     ) -> Result<Vec<ScannableBlock>, NetError> {
-        ProvidesScannableBlocks::contiguous_scannable_blocks(&self.daemon, range)
-            .await
-            .map_err(|error| self.transport.recover(&error))
+        let end = *range.end();
+        let answer =
+            ProvidesScannableBlocks::contiguous_scannable_blocks(&self.daemon, range).await;
+        self.checked_at(end, answer).await
     }
 
     pub(crate) async fn output_distribution(&self, height: usize) -> Result<Vec<u64>, NetError> {
-        ProvidesDecoys::ringct_output_distribution(&self.daemon, ..=height)
-            .await
-            .map_err(|error| self.transport.recover(&error))
+        let answer = ProvidesDecoys::ringct_output_distribution(&self.daemon, ..=height).await;
+        self.checked_at(height, answer).await
+    }
+
+    /// monerod refuses a height past its tip like a bad request, so only the tip tells them apart.
+    async fn checked_at<T: Send>(
+        &self,
+        height: usize,
+        answer: Result<T, InterfaceError>,
+    ) -> Result<T, NetError> {
+        let error = match answer {
+            Ok(answer) => return Ok(answer),
+            Err(error) => self.transport.recover(&error),
+        };
+        let is_behind = matches!(error, NetError::Protocol { .. })
+            && self.tip().await.is_ok_and(|tip| tip.height < height as u64);
+        Err(if is_behind {
+            NetError::passed_over(self.label(), "it has not reached the block this request needs")
+        } else {
+            error
+        })
     }
 
     pub(crate) async fn ring_members(
@@ -162,12 +197,15 @@ impl DaemonEndpoint {
             .map_err(|error| self.recover_transactions_error(error))
     }
 
+    /// Asked here because the library can't read an answer without a `txs`.
     pub(crate) async fn is_known(&self, txid: [u8; 32]) -> Result<bool, NetError> {
-        match ProvidesTransactions::pruned_transactions(&self.daemon, &[txid]).await {
-            Ok(found) => Ok(!found.is_empty()),
-            Err(TransactionsError::TransactionNotFound) => Ok(false),
-            Err(other) => Err(self.recover_transactions_error(other)),
-        }
+        let txid = hex::encode(txid);
+        let params = json!({ "txs_hashes": [txid], "prune": true });
+        let answer: TransactionsAnswer =
+            self.rpc("get_transactions", &params, TRANSACTION_ANSWER_BYTES).await?;
+        answer.holds(&txid).ok_or_else(|| {
+            MoneroError::answer(self.label(), "the node did not say whether it holds it").into()
+        })
     }
 
     pub(crate) async fn fee_ladder(&self) -> Result<FeeLadder, NetError> {
@@ -241,6 +279,9 @@ impl DaemonEndpoint {
         });
         let answer: SendRawAnswer =
             self.rpc("send_raw_transaction", &params, SMALL_ANSWER_BYTES).await?;
+        if answer.is_busy() {
+            return Err(NetError::rate_limited(self.label()));
+        }
         Ok(answer.read())
     }
 
@@ -328,5 +369,40 @@ impl Connect<DaemonEndpoint> for MoneroConnector {
         _connection: &DaemonEndpoint,
     ) -> Result<Identity, NetError> {
         identity::identify(&self.client, endpoint).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jelly_core::Transport;
+    use jelly_net::test_util::LoopbackHttp;
+
+    use super::*;
+    use crate::params::CHAIN;
+
+    #[tokio::test]
+    async fn bug_a_transaction_the_daemon_does_not_hold_is_reported_as_unknown() {
+        const NO_BATCHES: &str = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32700,"message":""}}"#;
+        // epee's `serialize_stl_container_t_obj` leaves out an empty container, here `txs`.
+        const MISSED: &str = r#"{"credits":0,"missed_tx":["0101010101010101010101010101010101010101010101010101010101010101"],"status":"OK","top_hash":"","untrusted":false}"#;
+        let server = LoopbackHttp::start(|request| {
+            let body = if request.path() == "/json_rpc" { NO_BATCHES } else { MISSED };
+            ("200 OK", body.to_owned())
+        })
+        .await
+        .expect("a loopback server");
+        let endpoint =
+            Endpoint::parse(CHAIN, Transport::MoneroRpc, server.url()).expect("a loopback url");
+        let client = HttpClient::new(None).expect("an http client");
+        let daemon = DaemonEndpoint::open(client, &endpoint, Duration::from_secs(5))
+            .await
+            .expect("the daemon answers");
+
+        let answer = daemon.is_known([1; 32]).await;
+        assert!(
+            matches!(answer, Ok(false)),
+            "expected a transaction in no block and no pool to be unknown, so a dropped send is \
+             resent or given up, got {answer:?}"
+        );
     }
 }

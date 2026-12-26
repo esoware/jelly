@@ -19,6 +19,9 @@ statements! {
     ///
     /// `?19` marks a record that yields to a stored full row, `?20` one that can be a speed-up, and
     /// `?21` one whose height only stands in for a block the provider didn't name.
+    ///
+    /// `?22` marks a send known only from being broadcast. It names the whole amount and an
+    /// estimated fee under one address, so it changes nothing a pass has already read.
     UPSERT =
         "INSERT INTO txs \
            (wallet_id, address_id, chain, asset, txid, direction, outcome, detection, amount, \
@@ -40,7 +43,8 @@ statements! {
              WHEN ?21 THEN COALESCE(height, excluded.height) \
              ELSE COALESCE(excluded.height, height) END, \
            timestamp = CASE WHEN ?18 AND height IS NOT NULL THEN excluded.timestamp \
-             ELSE COALESCE(excluded.timestamp, timestamp) END";
+             ELSE COALESCE(excluded.timestamp, timestamp) END \
+         WHERE NOT (?22 AND detection = 'full' AND (outcome <> 'unknown' OR height IS NOT NULL))";
 
     /// EVM indexers list the owner's call to a token contract as its own native transaction,
     /// even when the call reverted. The token row already says all the native row does.
@@ -67,8 +71,12 @@ statements! {
 
     RETRACT = "DELETE FROM txs WHERE address_id = ?1 AND asset = ?2 AND txid = ?3";
 
+    /// A revert goes with the block that ran it. A send that failed without a block stays failed.
     CLEAR_INCLUSION =
-        "UPDATE txs SET height = NULL, timestamp = NULL WHERE chain = ?1 AND txid = ?2";
+        "UPDATE txs SET height = NULL, timestamp = NULL, \
+           outcome = CASE WHEN outcome = 'failed' AND height IS NOT NULL THEN 'unknown' \
+             ELSE outcome END \
+         WHERE chain = ?1 AND txid = ?2";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +109,11 @@ impl Writer<'_> {
         // A reverted call logged no transfer to yield to.
         let should_yield = record.detection == TxDetection::BalanceDelta
             || (record.is_from_call && record.outcome != TxOutcome::Failed);
+        let is_only_broadcast = record.detection == TxDetection::Full
+            && record.outcome == TxOutcome::Unknown
+            && record.height.is_none()
+            && !record.is_whole
+            && !record.is_from_call;
         let asset = record.asset.key();
         let is_known: bool = sql::required(
             self.connection,
@@ -134,6 +147,7 @@ impl Writer<'_> {
                 should_yield,
                 record.can_be_speed_up,
                 record.has_stand_in_height,
+                is_only_broadcast,
             ],
         )
         .constrained(TX, UNIQUE_COLUMNS)?;

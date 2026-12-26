@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use jelly_core::{ChainId, CoreError, PhraseLength, SecretText, WalletColor};
 use jelly_engine::{
@@ -12,6 +13,9 @@ use jelly_vault::{
     Argon2Params, MasterKey, MasterKeyStore, Vault, VaultError,
     test_util::{MemoryKeyStore, password},
 };
+use parking_lot::Mutex;
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 use crate::common::{OTHER_PASSWORD, PASSWORD, harness, harness_in, harness_with_keystore, secret};
 
@@ -533,4 +537,75 @@ async fn settings_do_not_need_an_open_wallet() {
     harness.engine.set_auto_lock_minutes(settings.auto_lock_minutes + 1).await.unwrap();
     let after = harness.engine.app_settings().await;
     assert_eq!(after.auto_lock_minutes, settings.auto_lock_minutes + 1);
+}
+
+#[derive(Debug, Default)]
+struct PromptingKeyStore {
+    store: MemoryKeyStore,
+    asked: Notify,
+    answer: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl MasterKeyStore for PromptingKeyStore {
+    fn get(&self, wallet_id: &str) -> Result<Option<MasterKey>, VaultError> {
+        let answer = self.answer.lock().take();
+        if let Some(answer) = answer {
+            self.asked.notify_one();
+            answer.recv().map_err(|_| VaultError::KeychainUnavailable)?;
+        }
+        self.store.get(wallet_id)
+    }
+
+    fn put(&self, wallet_id: &str, key: &MasterKey) -> Result<(), VaultError> {
+        self.store.put(wallet_id, key)
+    }
+
+    fn delete(&self, wallet_id: &str) -> Result<(), VaultError> {
+        self.store.delete(wallet_id)
+    }
+}
+
+#[tokio::test]
+async fn bug_a_key_created_as_the_wallet_locks_is_refused_or_kept() {
+    let harness = harness_with_keystore(Arc::<PromptingKeyStore>::default()).await;
+    let (engine, keystore) = (&harness.engine, &harness.keystore);
+    let wallet = harness.seed_wallet("keys").await.wallet;
+    let (sender, receiver) = mpsc::channel();
+    *keystore.answer.lock() = Some(receiver);
+    let exporting = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.export_seed_phrase(secret(PASSWORD)).await })
+    };
+    keystore.asked.notified().await;
+    let mut creating = Box::pin(engine.create_imported_address(ChainId::Ethereum, None, None));
+    timeout(Duration::from_millis(100), &mut creating)
+        .await
+        .expect_err("the export's password check holds the vault");
+
+    let reopened = Notify::new();
+    let reopening = async {
+        engine.lock_wallet().await;
+        engine.unlock_wallet(wallet.id, secret(PASSWORD), None).await.unwrap();
+        reopened.notify_one();
+    };
+    let finishing = async {
+        let _ = timeout(Duration::from_secs(2), reopened.notified()).await;
+        sender.send(()).unwrap();
+        creating.await
+    };
+    let ((), created) = tokio::join!(reopening, finishing);
+    exporting.await.unwrap().unwrap();
+
+    engine.create_imported_address(ChainId::Solana, None, None).await.unwrap();
+    if let Ok(created) = created {
+        engine.lock_wallet().await;
+        engine.unlock_wallet(wallet.id, secret(PASSWORD), None).await.unwrap();
+        let exported = engine.export_private_key(created.id, secret(PASSWORD)).await;
+        assert!(
+            exported.is_ok(),
+            "the wallet lists {}, so it must still hold its only key: {:?}",
+            created.address,
+            exported.err()
+        );
+    }
 }

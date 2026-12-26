@@ -32,6 +32,7 @@ pub(crate) struct ChainLoop {
 impl ChainLoop {
     pub(crate) async fn run(self, weak: Weak<Inner>) {
         let mut failures: u32 = 0;
+        let mut stored = None;
         loop {
             if self.supervision.is_cancelled() {
                 break;
@@ -39,12 +40,13 @@ impl ChainLoop {
             let Some(inner) = weak.upgrade() else {
                 break;
             };
-            let Some(outcome) = self.supervision.run_until_cancelled(self.pass(&inner)).await
-            else {
+            let pass = self.pass(&inner, &mut stored);
+            let Some(outcome) = self.supervision.run_until_cancelled(pass).await else {
                 break;
             };
+            let has_synced = matches!(outcome, Ok(true));
             let wait = match outcome {
-                Ok(()) => {
+                Ok(_) => {
                     failures = 0;
                     self.poll
                 }
@@ -74,7 +76,8 @@ impl ChainLoop {
                 biased;
                 () = self.supervision.cancelled() => break,
                 () = self.slot.kicked() => {}
-                () = self.adapter.wait_activity() => {}
+                // An adapter with history left to read answers at once until its next sync.
+                () = self.adapter.wait_activity(), if has_synced => {}
                 () = sleep(wait) => {}
             }
         }
@@ -82,13 +85,17 @@ impl ChainLoop {
 
     /// Canceling the supervision token drops the pass at an await. Committed batches stay
     /// atomic, and uncommitted work resumes from the last cursor.
-    async fn pass(&self, inner: &Inner) -> Result<(), CoreError> {
+    async fn pass(
+        &self,
+        inner: &Inner,
+        stored: &mut Option<ChainStatePatch>,
+    ) -> Result<bool, CoreError> {
         let chain = self.chain;
         let session = inner.session.current().ok_or(CoreError::Locked)?;
         let rows = inner.store.list_addresses(session.wallet_id(), Some(chain)).await?;
         if rows.is_empty() {
             inner.chains.status.set_loading(chain, false);
-            return Ok(());
+            return Ok(false);
         }
         inner.chains.status.expect_first_pass(chain);
         self.adapter.set_watch_set(&watch_set(&session, rows).await?).await?;
@@ -99,7 +106,7 @@ impl ChainLoop {
         match pass.await {
             Ok(Ok(progress)) => {
                 inner.chains.status.record_success(chain, progress);
-                persist_height(inner, session.wallet_id(), progress).await;
+                persist_progress(inner, session.wallet_id(), progress, stored).await;
                 // Straight out, because the pump would deliver it after the status this pass
                 // just recorded.
                 inner.events.publish(WalletEvent::SyncProgress(progress));
@@ -107,7 +114,7 @@ impl ChainLoop {
                     let prior_tip = self.slot.announce_tip(tip);
                     announce_confirmations(inner, session.wallet_id(), chain, prior_tip, tip).await;
                 }
-                Ok(())
+                Ok(true)
             }
             Ok(Err(error)) => Err(CoreError::Chain(error)),
             Err(_) => Err(CoreError::internal_without_source(
@@ -191,17 +198,28 @@ async fn announce_confirmations(
     }
 }
 
-async fn persist_height(inner: &Inner, wallet_id: i64, progress: ChainSyncProgress) {
-    let Some(height) = progress.synced_height else {
-        return;
+/// Only this writes these columns, so a patch equal to the last one stored changes nothing.
+async fn persist_progress(
+    inner: &Inner,
+    wallet_id: i64,
+    progress: ChainSyncProgress,
+    stored: &mut Option<ChainStatePatch>,
+) {
+    let patch = ChainStatePatch {
+        synced_height: progress.synced_height.map_or(Patch::Keep, Patch::Set),
+        is_history_complete: Some(progress.is_history_complete),
+        ..ChainStatePatch::default()
     };
-    let patch = ChainStatePatch { synced_height: Patch::Set(height), ..ChainStatePatch::default() };
-    if let Err(error) = inner.store.set_chain_state(wallet_id, progress.chain, patch).await {
-        tracing::warn!(
+    if *stored == Some(patch) {
+        return;
+    }
+    match inner.store.set_chain_state(wallet_id, progress.chain, patch).await {
+        Ok(()) => *stored = Some(patch),
+        Err(error) => tracing::warn!(
             target: TARGET,
             %error,
-            "could not record the synced height"
-        );
+            "could not record how far a chain is synced"
+        ),
     }
 }
 

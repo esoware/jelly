@@ -1,8 +1,6 @@
-use std::slice::from_ref;
-
 use bitcoin::consensus::deserialize;
 use bitcoin::hashes::Hash as _;
-use bitcoin::{OutPoint, Transaction, Txid};
+use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
 use jelly_core::{Amount, FeeRate, ScriptKind, SendAmount};
 
 use crate::build::{BuildRequest, BuiltTx, Source, build_tx};
@@ -202,15 +200,32 @@ pub(crate) fn sent_original(
     rate: FeeRate,
     funded: u64,
 ) -> (Original, Vec<Transaction>) {
-    let coin = confirmed(&scene.ours, 1, funded);
-    let built = scene.build(amount, rate, from_ref(&coin)).expect("the scene builds the send");
+    sent_original_from(scene, amount, rate, &[confirmed(&scene.ours, 1, funded)])
+}
+
+pub(crate) fn sent_original_from(
+    scene: &Scene,
+    amount: Option<u64>,
+    rate: FeeRate,
+    coins: &[Utxo],
+) -> (Original, Vec<Transaction>) {
+    let built = scene.build(amount, rate, coins).expect("the scene builds the send");
     let signed = sign_tx(&scene.params, &built.payload, &[scene.ours.material()])
         .expect("the scene's own key signs");
-    let funding = vec![tx_paying(&[(scene.ours.script_pubkey(), funded)])];
-    // The input has to name the funding fixture's outpoint for the original to
+    let spent: Vec<(ScriptBuf, u64)> = built
+        .selection
+        .inputs
+        .iter()
+        .map(Utxo::tx_out)
+        .map(|txout| (txout.script_pubkey, txout.value.to_sat()))
+        .collect();
+    let funding = vec![tx_paying(&spent)];
+    // The inputs have to name the funding fixture's outpoints for the original to
     // resolve.
     let mut tx: Transaction = deserialize(signed.raw()).expect("a signed transaction decodes");
-    tx.input[0].previous_output = OutPoint { txid: funding[0].compute_txid(), vout: 0 };
+    for (vout, txin) in (0..).zip(&mut tx.input) {
+        txin.previous_output = OutPoint { txid: funding[0].compute_txid(), vout };
+    }
     let original = Original::new(tx, &funding).expect("the original resolves against its funding");
     (original, funding)
 }

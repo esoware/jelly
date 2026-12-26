@@ -1,19 +1,24 @@
+use std::collections::BTreeSet;
+use std::mem::take;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter as _, Clock as _, Deadline, TxDirection, TxOutcome, WalletEvent,
-    test_util::{FakeClock, FakeEventSink, MemoryCursorStore},
+    ChainAdapter as _, ChainError, ChainId, ChainSyncProgress, Clock as _, Deadline, ScriptKind,
+    TxDirection, TxId, TxOutcome, WalletEvent,
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances},
 };
-use jelly_zcash::{Route, ZcashAdapter, ZcashError, ZcashNode};
+use jelly_keypair::Secp256k1Key;
+use jelly_net::NetError;
+use jelly_zcash::{ENTRY, Route, ZcashAdapter, ZcashError, ZcashNode};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 use zcash_transparent::bundle::OutPoint;
 
 use super::common::{
-    HEIGHT, Node, OWNER, RECIPIENT, consolidation, document, pay_to_owner_pubkey, transaction,
-    watched,
+    CHAIN, HEIGHT, Node, OWNER, RECIPIENT, consolidation, document, pay_to_owner_pubkey,
+    transaction, watched,
 };
 
 fn seed_rewards(node: &Node, count: u64) {
@@ -28,6 +33,9 @@ fn seed_rewards(node: &Node, count: u64) {
 
 /// Matches `PooledNode`'s pause before each read.
 const READ_PACE: Duration = Duration::from_secs(2);
+
+/// Matches the engine's budget for one pass.
+const PASS_BUDGET: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 struct PacedNode {
@@ -45,6 +53,26 @@ impl ZcashNode for PacedNode {
     async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
         self.node.broadcast(raw_hex).await
     }
+}
+
+fn adapter_through(node: &Node, reads: impl ZcashNode + 'static) -> ZcashAdapter {
+    ZcashAdapter::new(
+        Arc::new(reads),
+        Arc::<MemoryCursorStore>::clone(&node.cursors),
+        Arc::<FakeClock>::clone(&node.clock),
+    )
+}
+
+fn paced(node: &Arc<Node>) -> ZcashAdapter {
+    adapter_through(node, PacedNode { node: Arc::clone(node) })
+}
+
+async fn timed_pass(
+    node: &Node,
+    adapter: &ZcashAdapter,
+    sink: &FakeEventSink,
+) -> Result<ChainSyncProgress, ChainError> {
+    adapter.sync(node.clock.deadline_in(PASS_BUDGET), sink).await
 }
 
 #[tokio::test]
@@ -89,7 +117,7 @@ async fn pagination_is_complete_and_reorgs_clear_inclusions() {
     }
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
     let events = sink.drain();
-    assert!(events.iter().any(|event| matches!(event, WalletEvent::TxConfirmed(record) if record.txid.value() == txid && record.confirmations == 0)));
+    assert!(events.contains(&WalletEvent::TxDropped(TxId::new(ChainId::Zcash, &txid))));
     assert!(events.iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.txid.value() == node.funding.txid().to_string() && record.height.is_none() && record.outcome == TxOutcome::Success)));
 }
 
@@ -125,10 +153,8 @@ async fn a_partial_pass_after_a_reorg_reports_no_unvisited_history_as_dropped() 
         .drain()
         .into_iter()
         .filter_map(|event| {
-            if let WalletEvent::TxConfirmed(confirmation) = event
-                && confirmation.confirmations == 0
-            {
-                Some(confirmation.txid.value().to_owned())
+            if let WalletEvent::TxDropped(txid) = event {
+                Some(txid.value().to_owned())
             } else {
                 None
             }
@@ -188,18 +214,13 @@ async fn a_transaction_with_more_inputs_than_one_pass_can_fetch_is_finished_by_l
         state.transactions.insert(txid.clone(), document(&merged, Some(HEIGHT - 10)));
         state.history.insert(0, txid);
     }
-    let adapter = ZcashAdapter::new(
-        Arc::new(PacedNode { node: Arc::clone(&node) }),
-        Arc::<MemoryCursorStore>::clone(&node.cursors),
-        Arc::<FakeClock>::clone(&node.clock),
-    );
+    let adapter = paced(&node);
     adapter.set_watch_set(&[watched()]).await.unwrap();
     let sink = FakeEventSink::new();
     let mut outcomes = Vec::new();
     for _ in 0..10 {
-        let deadline = node.clock.deadline_in(Duration::from_secs(120));
         let outcome =
-            adapter.sync(deadline, &sink).await.map(|progress| progress.is_history_complete);
+            timed_pass(&node, &adapter, &sink).await.map(|progress| progress.is_history_complete);
         let is_complete = matches!(outcome, Ok(true));
         outcomes.push(outcome);
         if is_complete {
@@ -252,4 +273,354 @@ async fn a_page_and_single_reads_give_the_same_records() {
         seen.push(sink.drain());
     }
     assert_eq!(seen[0], seen[1]);
+}
+
+#[tokio::test]
+async fn bug_an_output_of_zero_to_the_address_does_not_stop_its_sync() {
+    let node = Node::new();
+    let empty = transaction(OutPoint::NULL, OWNER, 0);
+    let txid = empty.txid().to_string();
+    {
+        let mut state = node.state.lock();
+        state.transactions.insert(txid.clone(), document(&empty, Some(HEIGHT)));
+        state.history.insert(0, txid);
+    }
+    let adapter = node.adapter().await;
+    let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+    // Consensus allows an output of zero zatoshis, and Blockbook lists it under its address.
+    assert!(
+        progress.as_ref().is_ok_and(|progress| progress.is_history_complete),
+        "expected a mined transaction paying the address nothing to leave its history syncing, \
+         got {progress:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_an_incoming_payment_that_expires_unmined_is_reported_as_never_landing() {
+    let node = Node::new();
+    let txid = node.funding.txid().to_string();
+    node.state.lock().transactions.insert(txid.clone(), document(&node.funding, None));
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    assert!(sink.records().iter().any(|record| record.txid.value() == txid));
+    {
+        let mut state = node.state.lock();
+        state.height += 60;
+        state.history.clear();
+        state.balance = String::from("0");
+    }
+    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
+    let outcome = sink.records().last().map(|record| record.outcome);
+    // ZIP 203: a transaction can't be mined after its expiry height, here twenty blocks back.
+    assert!(
+        matches!(outcome, Some(TxOutcome::Failed | TxOutcome::Replaced)),
+        "expected a payment that expired in the mempool to be reported as ended, because an \
+         unknown outcome leaves it pending in Activity for good, got {outcome:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_repeated_passes_keep_reading_every_address_of_a_wallet_with_twenty() {
+    let node = Node::new();
+    let mut addresses = vec![watched()];
+    for seed in 1..20u8 {
+        let key = Secp256k1Key::from_secret_bytes(&[seed; 32]).unwrap().key_material();
+        let address = ENTRY.address(&key, Some(ScriptKind::P2pkh)).unwrap();
+        addresses.push(WatchedAddressBuilder::new(i64::from(seed) + 1, CHAIN, &address).build());
+        node.state.lock().address_history.insert(address, Vec::new());
+    }
+    let adapter = paced(&node);
+    adapter.set_watch_set(&addresses).await.unwrap();
+    let sink = FakeEventSink::new();
+    let mut outcomes = vec![timed_pass(&node, &adapter, &sink).await];
+    sink.drain();
+    for _ in 0..5 {
+        outcomes.push(timed_pass(&node, &adapter, &sink).await);
+    }
+    let read: BTreeSet<i64> =
+        balances(&sink.drain()).into_iter().map(|(address_id, ..)| address_id).collect();
+    let unread: Vec<i64> =
+        addresses.iter().map(|entry| entry.id).filter(|id| !read.contains(id)).collect();
+    assert!(
+        unread.is_empty(),
+        "expected five more passes to refresh every balance, but those of addresses {unread:?} \
+         were never read again: {outcomes:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_an_address_with_more_history_pages_than_one_pass_reads_still_shows_its_balance() {
+    let node = Node::new();
+    seed_rewards(&node, 80);
+    node.state.lock().page_size = 1;
+    let adapter = paced(&node);
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let sink = FakeEventSink::new();
+    let mut outcomes = Vec::new();
+    for _ in 0..5 {
+        outcomes.push(timed_pass(&node, &adapter, &sink).await);
+    }
+    assert!(
+        !balances(&sink.drain()).is_empty(),
+        "expected five passes, time enough for 300 reads, to get through 81 pages and report the \
+         balance, but each one started over: {outcomes:?}"
+    );
+}
+
+#[derive(Debug)]
+struct TiringNode {
+    node: Arc<Node>,
+}
+
+#[async_trait]
+impl ZcashNode for TiringNode {
+    async fn get(&self, route: Route<'_>) -> Result<Value, ZcashError> {
+        if matches!(route, Route::HistoryTxs { page: 2.., .. } | Route::Tx(_)) {
+            return Err(NetError::NoneReady { chain: CHAIN, operation: "Zcash read" }.into());
+        }
+        self.node.get(route).await
+    }
+
+    async fn broadcast(&self, raw_hex: &str) -> Result<String, ZcashError> {
+        self.node.broadcast(raw_hex).await
+    }
+}
+
+#[tokio::test]
+async fn bug_a_pass_a_failed_read_cuts_short_keeps_the_pages_it_read() {
+    let node = Node::new();
+    seed_rewards(&node, 60);
+    let adapter = adapter_through(&node, TiringNode { node: Arc::clone(&node) });
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let sink = FakeEventSink::new();
+    let progress = adapter.sync(Deadline::NEVER, &sink).await;
+    assert_eq!(
+        sink.records().len(),
+        50,
+        "expected the fifty transactions of the page that was read to be kept when the next read \
+         fails, so the next pass goes on from there: {progress:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_payment_mined_after_the_pass_read_its_tip_does_not_fail_the_pass() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        state.has_history_txs = false;
+        let txid = node.funding.txid().to_string();
+        state.transactions.insert(txid, document(&node.funding, Some(HEIGHT + 1)));
+    }
+    let adapter = node.adapter().await;
+    let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+    assert!(
+        progress.is_ok(),
+        "expected a payment mined one block after the pass read its tip to leave the pass \
+         working when it is read on its own, as it does on a page, got {progress:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_an_address_whose_history_cannot_be_read_does_not_hide_the_next_ones_balance() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        let txid = node.funding.txid().to_string();
+        state.transactions.get_mut(&txid).unwrap()["hex"] = json!("00");
+        state.address_history.insert(RECIPIENT.to_owned(), Vec::new());
+    }
+    let adapter = node.adapter().await;
+    let second = WatchedAddressBuilder::new(2, CHAIN, RECIPIENT).build();
+    adapter.set_watch_set(&[watched(), second]).await.unwrap();
+    let sink = FakeEventSink::new();
+    let mut outcomes = Vec::new();
+    for _ in 0..2 {
+        outcomes.push(adapter.sync(Deadline::NEVER, &sink).await);
+    }
+    let reported: BTreeSet<i64> =
+        balances(&sink.drain()).into_iter().map(|(address_id, ..)| address_id).collect();
+    assert_eq!(
+        reported,
+        BTreeSet::from([1, 2]),
+        "expected both addresses to report a balance while a transaction of the first one can't \
+         be decoded: {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_server_far_behind_does_not_take_back_a_payment_seen_mined() {
+    const BLOCKS_BEHIND: u32 = 2_000;
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    sink.drain();
+    {
+        let mut state = node.state.lock();
+        state.height -= BLOCKS_BEHIND;
+        state.block_age_secs = i64::from(BLOCKS_BEHIND) * 75;
+        state.history.clear();
+        state.balance = String::from("0");
+    }
+    let progress = adapter.sync(Deadline::NEVER, &sink).await;
+    let events = sink.drain();
+    let txid = node.funding.txid().to_string();
+    // Zebra reorganizes at most 1,000 blocks and zcashd 99, so this tip is only behind the last.
+    assert!(
+        !events.contains(&WalletEvent::TxDropped(TxId::new(ChainId::Zcash, &txid))),
+        "expected a payment with six confirmations to stay mined when a server {BLOCKS_BEHIND} \
+         blocks behind the last one doesn't have it yet, got {progress:?} and {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_endpoint_a_few_blocks_behind_changes_nothing() {
+    for (blocks_behind, block_age_secs) in [(1, 0), (8, 600)] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        let sink = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        sink.drain();
+        {
+            let mut state = node.state.lock();
+            state.height -= blocks_behind;
+            state.block_age_secs = block_age_secs;
+            state.history.clear();
+            state.balance = String::from("0");
+        }
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap_err();
+        assert!(sink.is_empty(), "{blocks_behind}: {:?}", sink.drain());
+    }
+}
+
+#[tokio::test]
+async fn a_tip_the_chain_never_reached_does_not_stop_later_passes() {
+    for false_lead_blocks in [5_000, 99, 8] {
+        let node = Node::new();
+        node.state.lock().height += false_lead_blocks;
+        let adapter = node.adapter().await;
+        let sink = FakeEventSink::new();
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        sink.drain();
+        node.state.lock().height -= false_lead_blocks;
+        let progress = adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        assert_eq!(progress.synced_height, Some(u64::from(HEIGHT)));
+        assert_eq!(sink.records().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_mined_payment_an_endpoint_leaves_out_stays_mined() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    sink.drain();
+    let history = {
+        let mut state = node.state.lock();
+        state.height += 60;
+        take(&mut state.history)
+    };
+    for _ in 0..2 {
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    }
+    let events = sink.drain();
+    let is_about_a_tx = |event: &WalletEvent| {
+        matches!(
+            event,
+            WalletEvent::TxDetected(_) | WalletEvent::TxConfirmed(_) | WalletEvent::TxDropped(_)
+        )
+    };
+    assert!(!events.iter().any(is_about_a_tx), "{events:?}");
+    node.state.lock().history = history;
+    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+    assert!(matches!(sink.records().as_slice(), [record] if record.confirmations == 66));
+}
+
+#[tokio::test]
+async fn a_settled_payment_is_reported_once_a_session() {
+    let node = Node::new();
+    node.state.lock().height += 200;
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    let mut reported = Vec::new();
+    for _ in 0..3 {
+        adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        reported.push(sink.records().len());
+        sink.drain();
+        node.state.lock().height += 1;
+    }
+    assert_eq!(reported, [1, 0, 0]);
+
+    let restarted = node.adapter().await;
+    restarted.sync(Deadline::NEVER, &sink).await.unwrap();
+    assert_eq!(sink.records().len(), 1, "a new session can't tell what became of the rows");
+}
+
+#[tokio::test]
+async fn a_payment_taken_back_under_one_address_is_reported_again_under_the_other() {
+    let other = WatchedAddressBuilder::new(2, CHAIN, RECIPIENT).build();
+    for addresses in [[watched(), other.clone()], [other, watched()]] {
+        let node = Node::new();
+        let txid = node.funding.txid().to_string();
+        {
+            let mut state = node.state.lock();
+            state.height += 200;
+            state.address_history.insert(RECIPIENT.to_owned(), vec![txid.clone()]);
+        }
+        let adapter = node.adapter().await;
+        adapter.set_watch_set(&addresses).await.unwrap();
+        let sink = FakeEventSink::new();
+        for _ in 0..2 {
+            adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        }
+        sink.drain();
+        {
+            let mut state = node.state.lock();
+            state.hash = "cd".repeat(32);
+            state.history.clear();
+        }
+        for _ in 0..2 {
+            adapter.sync(Deadline::NEVER, &sink).await.unwrap();
+        }
+        let mut events = sink.drain().into_iter();
+        let dropped = WalletEvent::TxDropped(TxId::new(CHAIN, &txid));
+        assert!(events.any(|event| event == dropped));
+        assert!(
+            events.any(|event| matches!(event, WalletEvent::TxDetected(record)
+                if record.address_id == 2 && record.height == Some(u64::from(HEIGHT - 5)))),
+            "the other address still lists it"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_payment_a_reorg_undid_is_dropped_once_a_later_pass_reads_it_all() {
+    let node = Node::new();
+    let orphan = transaction(OutPoint::NULL, OWNER, 50_000);
+    let txid = orphan.txid().to_string();
+    {
+        let mut state = node.state.lock();
+        state.has_history_txs = false;
+        state.transactions.insert(txid.clone(), document(&orphan, Some(HEIGHT)));
+        state.history.insert(0, txid.clone());
+    }
+    seed_rewards(&node, 102);
+    let adapter = node.adapter().await;
+    let sink = FakeEventSink::new();
+    while !adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete {}
+    {
+        let mut state = node.state.lock();
+        state.hash = "cd".repeat(32);
+        state.history.remove(0);
+    }
+    assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
+    sink.drain();
+    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
+    let last = sink.records().into_iter().rfind(|record| record.txid.value() == txid);
+    assert_eq!(
+        last.map(|record| (record.outcome, record.height)),
+        Some((TxOutcome::Unknown, None))
+    );
 }

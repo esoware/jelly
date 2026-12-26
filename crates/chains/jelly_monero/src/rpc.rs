@@ -48,6 +48,10 @@ impl FeeEstimateAnswer {
                 [scale(unimportant)?, scale(normal)?, scale(elevated)?]
             }
         };
+        // Rounding up to a mask at the ceiling adds at most one weight unit's fee.
+        if self.quantization_mask > MAX_PICONERO_PER_WEIGHT {
+            return Err(MoneroError::answer(endpoint, "the node rounds fees up too far"));
+        }
         let ladder = FeeLadder::new(per_weight, self.quantization_mask)
             .ok_or_else(|| MoneroError::answer(endpoint, "the node quoted a zero fee"))?;
         for rate in ladder.rates() {
@@ -68,6 +72,41 @@ pub(crate) struct InfoAnswer {
     pub(crate) status: String,
     pub(crate) height: u64,
     pub(crate) block_weight_limit: u64,
+}
+
+/// Read apart from [`InfoAnswer`], so a tip needs none of the fields a fee does.
+#[derive(Debug, Deserialize)]
+pub(crate) struct TipAnswer {
+    pub(crate) status: String,
+    pub(crate) height: u64,
+    pub(crate) synchronized: bool,
+}
+
+/// monerod leaves out an array that would be empty.
+#[derive(Debug, Deserialize)]
+pub(crate) struct TransactionsAnswer {
+    status: String,
+    #[serde(default)]
+    txs: Vec<HeldTransaction>,
+    #[serde(default)]
+    missed_tx: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HeldTransaction {
+    tx_hash: String,
+}
+
+impl TransactionsAnswer {
+    pub(crate) fn holds(&self, txid: &str) -> Option<bool> {
+        if self.status != "OK" {
+            return None;
+        }
+        if self.txs.iter().any(|held| held.tx_hash == txid) {
+            return Some(true);
+        }
+        self.missed_tx.iter().any(|missed| missed == txid).then_some(false)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,6 +173,11 @@ impl SendRawAnswer {
         }
     }
 
+    /// monerod answers this from `CHECK_CORE_READY`, before it reads the transaction.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.status == "BUSY"
+    }
+
     fn refusal(&self) -> Option<BroadcastRefusal> {
         BroadcastRefusal::ALL.into_iter().find(|refusal| self.is_set(*refusal))
     }
@@ -155,7 +199,7 @@ mod tests {
     use monero_interface::FeeRate;
 
     use super::*;
-    use crate::fee::MoneroPriority;
+    use crate::fee::{MoneroPriority, estimate_fee, estimate_weight};
 
     fn estimate(json: &str) -> FeeEstimateAnswer {
         serde_json::from_str(json).expect("the fixture parses")
@@ -218,6 +262,25 @@ mod tests {
         for rest in &seen[1..] {
             assert!(matches!(rest, MoneroError::Answer { .. }), "{rest:?}");
         }
+    }
+
+    #[test]
+    fn bug_a_quantization_mask_cannot_lift_a_fee_past_the_ceiling() {
+        // monerod's own mask is 10^4, from `PER_KB_FEE_QUANTIZATION_DECIMALS`. This is 5 XMR.
+        let answer = estimate(
+            r#"{"status":"OK","fees":[20000,80000,320000,4000000],"fee":20000,
+                "quantization_mask":5000000000000}"#,
+        );
+        let ceiling = u128::from(MAX_PICONERO_PER_WEIGHT) * u128::from(estimate_weight(1));
+        let fee = answer
+            .ladder(&endpoint())
+            .ok()
+            .map(|ladder| estimate_fee(ladder.rate(MoneroPriority::Unimportant), 1).base_units());
+        assert!(
+            fee.is_none_or(|fee| fee <= ceiling),
+            "expected a quote that costs more than {ceiling} piconero to be refused, but a \
+             one-input transaction pays {fee:?}"
+        );
     }
 
     #[test]

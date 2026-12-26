@@ -27,11 +27,13 @@ const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
         chain_id,
         tokens,
         token_standard,
+        weth9,
         block_millis,
         watch_floor,
         fee_history_blocks,
         min_priority_fee_wei,
         max_priority_fee_wei,
+        max_tx_gas,
         confirmations_target,
         log_window_blocks,
         backfill_floor,
@@ -44,11 +46,13 @@ const fn shipped(params: &jelly_evm::EvmParams) -> EvmParams {
         chain_id,
         tokens,
         token_standard,
+        weth9,
         block_millis,
         watch_floor,
         fee_history_blocks,
         min_priority_fee_wei,
         max_priority_fee_wei,
+        max_tx_gas,
         confirmations_target,
         log_window_blocks,
         backfill_floor,
@@ -77,7 +81,8 @@ pub(crate) fn pair(cap: u128) -> FeePair {
 }
 
 pub(crate) fn payment(from: Address, to: Address) -> Intent {
-    Intent { from, asset: NATIVE, to, amount: Amount::from_base_units(1) }
+    let amount = Amount::from_base_units(1);
+    Intent { from, asset: NATIVE, to, amount, is_send_max: false }
 }
 
 pub(crate) fn held(from: Address, nonce: u64, cap: u128) -> Tracked {
@@ -94,7 +99,7 @@ pub(crate) fn txid_of(seed: u8) -> B256 {
 }
 
 pub(crate) fn signed(from: Address, nonce: u64, cap: u128, seed: u8) -> Tracked {
-    Tracked::signed(payment(from, address(9)), nonce, pair(cap), None, envelope(seed))
+    Tracked::signed(payment(from, address(9)), nonce, pair(cap), None, None, envelope(seed))
 }
 
 pub(crate) fn sent_ledger(seed: u8) -> Ledger {

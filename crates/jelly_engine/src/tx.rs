@@ -28,7 +28,7 @@ impl WalletEngine {
         let (session, _sending) = self.begin_send().await?;
         let (request, _sources) = self.resolve_request(&session, request).await?;
         let adapter = self.adapter(request.asset.chain())?;
-        Ok(adapter.quote_fee(&request).await?)
+        session.until_locked(adapter.quote_fee(&request)).await
     }
 
     pub async fn prepare_tx(&self, request: TxRequest) -> Result<PreparedTx, CoreError> {
@@ -37,7 +37,7 @@ impl WalletEngine {
         let chain = request.asset.chain();
         let adapter = self.adapter(chain)?;
         self.evict_stale().await;
-        let unsigned = adapter.build_tx(&request).await?;
+        let unsigned = session.until_locked(adapter.build_tx(&request)).await?;
         let signers = signers_of(&unsigned.preview, &sources)?;
         self.hold(chain, signers, &adapter, unsigned)
     }
@@ -45,10 +45,10 @@ impl WalletEngine {
     /// Reserves nothing. A fee level is raised to the network's floor for the bump, so
     /// [`WalletEngine::bump_fee`] never refuses it as too cheap.
     pub async fn quote_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, CoreError> {
-        let (_session, _sending) = self.begin_send().await?;
+        let (session, _sending) = self.begin_send().await?;
         let adapter = self.adapter(txid.chain())?;
         let bump = adapter.fee_bump().ok_or_else(no_replacement)?;
-        Ok(bump.quote_bump(txid, fee).await?)
+        session.until_locked(bump.quote_bump(txid, fee)).await
     }
 
     /// Only the price comes from `fee`. Everything else comes from the transaction being
@@ -59,7 +59,7 @@ impl WalletEngine {
         let adapter = self.adapter(txid.chain())?;
         let bump = adapter.fee_bump().ok_or_else(no_replacement)?;
         self.evict_stale().await;
-        let unsigned = bump.build_bump(txid, fee).await?;
+        let unsigned = session.until_locked(bump.build_bump(txid, fee)).await?;
         self.hold_replacement(&session, txid.chain(), &adapter, unsigned).await
     }
 
@@ -69,10 +69,10 @@ impl WalletEngine {
         txid: &TxId,
         fee: &FeeSelection,
     ) -> Result<FeeQuote, CoreError> {
-        let (_session, _sending) = self.begin_send().await?;
+        let (session, _sending) = self.begin_send().await?;
         let adapter = self.adapter(txid.chain())?;
         let cancel = adapter.tx_cancel().ok_or_else(no_cancel)?;
-        Ok(cancel.quote_cancel(txid, fee).await?)
+        session.until_locked(cancel.quote_cancel(txid, fee)).await
     }
 
     /// Only the price comes from `fee`, as in [`WalletEngine::bump_fee`].
@@ -86,7 +86,7 @@ impl WalletEngine {
         let adapter = self.adapter(txid.chain())?;
         let cancel = adapter.tx_cancel().ok_or_else(no_cancel)?;
         self.evict_stale().await;
-        let unsigned = cancel.build_cancel(txid, fee).await?;
+        let unsigned = session.until_locked(cancel.build_cancel(txid, fee)).await?;
         self.hold_replacement(&session, txid.chain(), &adapter, unsigned).await
     }
 
@@ -145,8 +145,7 @@ impl WalletEngine {
                 (signed.txid, Some(error))
             }
             Err(error) => {
-                // Only a refusal proves the transaction can never land.
-                if matches!(error, ChainError::Rejected(_)) {
+                if !matches!(error, ChainError::Unresolved(_)) {
                     release(&spent).await;
                 }
                 return Err(CoreError::Chain(error));

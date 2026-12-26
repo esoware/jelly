@@ -48,48 +48,100 @@ pub(crate) fn record_block(
     mut block: Scanned,
     tip: u64,
 ) -> Vec<TxRecord> {
-    let mut receipts = record_receipts(state, &mut block);
+    let mut receipts = record_receipts(watched, state, &mut block);
     let mut records = record_spends(watched, state, &block, tip, &mut receipts);
     records.extend(payment_records(watched, &block, tip, &receipts));
     state.note_block(block.block);
     records
 }
 
+/// For addresses the scan passed unwatched, as after a restore, or under an id since deleted.
+pub(crate) fn late_payment_records(
+    watched: &Watched,
+    state: &mut ScanState,
+    tip: u64,
+) -> Vec<TxRecord> {
+    let unreported = state.take_unreported(watched);
+    if unreported.is_empty() {
+        return Vec::new();
+    }
+    let mut funding: BTreeMap<[u8; 32], (Subaddress, u64)> = BTreeMap::new();
+    for output in state.outputs() {
+        if let Some(spend) = output.spend() {
+            let largest = funding.entry(spend.txid).or_insert((Subaddress::PRIMARY, 0));
+            if output.amount() > largest.1 {
+                *largest = (output.subaddress(), output.amount());
+            }
+        }
+    }
+    let mut payments: BTreeMap<([u8; 32], Subaddress), (&OwnedOutput, u128)> = BTreeMap::new();
+    for (position, amount) in unreported {
+        let output = &state.outputs()[position];
+        let txid = output.output().transaction();
+        let subaddress = output.subaddress();
+        let sender = state
+            .sends()
+            .sent_from(&txid)
+            .or_else(|| funding.get(&txid).map(|&(subaddress, _)| subaddress));
+        if sender.is_some_and(|sender| is_home(watched, sender, subaddress)) {
+            continue;
+        }
+        payments.entry((txid, subaddress)).or_insert((output, 0)).1 += u128::from(amount);
+    }
+    payments
+        .into_iter()
+        .filter_map(|((txid, subaddress), (output, amount))| {
+            let address_id = watched.address_id_of(subaddress)?;
+            let (height, timestamp_secs) = (output.height(), output.timestamp_secs());
+            Some(payment_record(address_id, txid, amount, height, timestamp_secs, tip))
+        })
+        .collect()
+}
+
 /// Amounts in piconero.
 #[derive(Debug, Default)]
 struct Receipts {
-    /// Keyed by account because a spend nets only against what came back to its own
-    /// account. A payment to another of this wallet's accounts leaves like any other.
-    received_by_txid_and_account: BTreeMap<([u8; 32], u32), u128>,
+    received: BTreeMap<([u8; 32], Subaddress), u128>,
     payments: BTreeMap<([u8; 32], Subaddress), u128>,
 }
 
-fn record_receipts(state: &mut ScanState, block: &mut Scanned) -> Receipts {
+fn record_receipts(watched: &Watched, state: &mut ScanState, block: &mut Scanned) -> Receipts {
     let mut receipts = Receipts::default();
     for owned in mem::take(&mut block.outputs) {
         let amount = owned.amount();
-        let txid = owned.output().transaction();
         let subaddress = owned.subaddress();
-        let received_key = (txid, subaddress.major);
-        match state.record_output(owned) {
-            Recorded::Fresh => {
-                *receipts.received_by_txid_and_account.entry(received_key).or_default() +=
-                    u128::from(amount);
-                *receipts.payments.entry((txid, subaddress)).or_default() += u128::from(amount);
-            }
+        let key = (owned.output().transaction(), subaddress);
+        let owned = owned.with_reported_to(watched.address_id_of(subaddress));
+        let (received, is_new) = match state.record_output(owned) {
+            Recorded::Fresh => (amount, true),
             // A rescanned block. A spend in it still nets against this output.
-            Recorded::Again => {
-                *receipts.received_by_txid_and_account.entry(received_key).or_default() +=
-                    u128::from(amount);
+            Recorded::Again => (amount, false),
+            Recorded::Raised { by } => (by, true),
+            Recorded::Burnt => {
+                tracing::warn!(
+                    target: TARGET,
+                    height = block.block.height,
+                    "ignoring a monero output whose key was already seen (the burning bug)"
+                );
+                continue;
             }
-            Recorded::Burnt => tracing::warn!(
-                target: TARGET,
-                height = block.block.height,
-                "ignoring a monero output whose key was already seen (the burning bug)"
-            ),
+        };
+        *receipts.received.entry(key).or_default() += u128::from(received);
+        if is_new {
+            *receipts.payments.entry(key).or_default() += u128::from(received);
         }
     }
     receipts
+}
+
+/// Change goes to the account's primary address, and the store keeps one row per address
+/// and transaction.
+fn is_home(watched: &Watched, sender: Subaddress, subaddress: Subaddress) -> bool {
+    subaddress == sender
+        || subaddress == sender.account_primary()
+        || watched
+            .attribute(sender)
+            .is_some_and(|address_id| watched.address_id_of(subaddress) == Some(address_id))
 }
 
 fn payment_records(
@@ -101,28 +153,38 @@ fn payment_records(
     let mut records = Vec::new();
     for (&(txid, subaddress), &amount) in &receipts.payments {
         let Some(address_id) = watched.address_id_of(subaddress) else { continue };
-        records.push(
-            TxRecord::builder(
-                ASSET,
-                address_id,
-                TxId::new(CHAIN, hex::encode(txid)),
-                TxDirection::Incoming,
-                Amount::from_base_units(amount),
-            )
-            .confirmed_at(block.block.height, timestamp_of(block.timestamp_secs), tip)
-            .outcome(TxOutcome::Success)
-            .detection(TxDetection::Full)
-            .build(),
-        );
+        let height = block.block.height;
+        records.push(payment_record(address_id, txid, amount, height, block.timestamp_secs, tip));
     }
     records
+}
+
+fn payment_record(
+    address_id: i64,
+    txid: [u8; 32],
+    amount: u128,
+    height: u64,
+    timestamp_secs: u64,
+    tip: u64,
+) -> TxRecord {
+    TxRecord::builder(
+        ASSET,
+        address_id,
+        TxId::new(CHAIN, hex::encode(txid)),
+        TxDirection::Incoming,
+        Amount::from_base_units(amount),
+    )
+    .confirmed_at(height, timestamp_of(timestamp_secs), tip)
+    .outcome(TxOutcome::Success)
+    .detection(TxDetection::Full)
+    .build()
 }
 
 /// A send of ours stays under the subaddress the engine filed it under when it went
 /// out, or the engine's row never resolves.
 ///
-/// Change goes to the account's primary address, so it comes out of
-/// `receipts.payments` and nets against the spend instead.
+/// What it paid the account's other subaddresses stays in the amount sent, because the
+/// engine takes their incoming rows off it.
 fn record_spends(
     watched: &Watched,
     state: &mut ScanState,
@@ -153,7 +215,9 @@ fn record_spends(
             .sent_from(&spending.txid)
             .or_else(|| funded_by.map(|(subaddress, _)| subaddress))
             .unwrap_or(Subaddress::PRIMARY);
-        receipts.payments.remove(&(spending.txid, subaddress.account_primary()));
+        receipts.payments.retain(|&(txid, paid), _| {
+            txid != spending.txid || !is_home(watched, subaddress, paid)
+        });
         let Some(address_id) = watched.attribute(subaddress) else {
             tracing::warn!(
                 target: TARGET,
@@ -162,24 +226,36 @@ fn record_spends(
             );
             continue;
         };
-        let returned_piconero = receipts
-            .received_by_txid_and_account
-            .get(&(spending.txid, subaddress.major))
-            .copied()
-            .unwrap_or_default();
+        let mut returned_piconero = 0;
+        let mut moved_piconero = 0;
+        for (&(txid, paid), &received) in &receipts.received {
+            if txid != spending.txid || paid.major != subaddress.major {
+                continue;
+            }
+            if is_home(watched, subaddress, paid) {
+                returned_piconero += received;
+            } else {
+                moved_piconero += received;
+            }
+        }
         // A block a node made up can return more than it spent.
-        let net_piconero = spent_piconero
+        let left_piconero = spent_piconero
             .saturating_sub(returned_piconero)
             .saturating_sub(u128::from(spending.fee_piconero));
-        let direction =
-            if net_piconero == 0 { TxDirection::SelfTransfer } else { TxDirection::Outgoing };
+        let (direction, amount_piconero) = if left_piconero > moved_piconero {
+            (TxDirection::Outgoing, left_piconero)
+        } else if moved_piconero > 0 {
+            (TxDirection::SelfTransfer, moved_piconero)
+        } else {
+            (TxDirection::SelfTransfer, returned_piconero)
+        };
         records.push(
             TxRecord::builder(
                 ASSET,
                 address_id,
                 TxId::new(CHAIN, hex::encode(spending.txid)),
                 direction,
-                Amount::from_base_units(net_piconero),
+                Amount::from_base_units(amount_piconero),
             )
             .fee(Amount::from(spending.fee_piconero))
             .confirmed_at(block.block.height, timestamp_of(block.timestamp_secs), tip)
@@ -200,4 +276,74 @@ const fn pruned_fee_of(transaction: &Transaction<Pruned>) -> u64 {
 
 fn timestamp_of(block_time_secs: u64) -> Option<i64> {
     i64::try_from(block_time_secs).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use jelly_core::{ChainId, test_util::WatchedAddressBuilder};
+    use monero_wallet::{WalletOutput, ed25519::Point};
+
+    use super::*;
+    use crate::fixtures::PUBLIC_SPEND;
+
+    const FUNDING_IMAGE: [u8; 32] = [0x5e; 32];
+
+    /// Bytes in the order of `WalletOutput::write`.
+    fn output(txid: [u8; 32], index: u8, amount: u64, minor: u32) -> OwnedOutput {
+        let mut bytes = txid.to_vec();
+        bytes.extend_from_slice(&u64::from(index).to_le_bytes());
+        bytes.extend_from_slice(&u64::from(index).to_le_bytes());
+        bytes.extend_from_slice(&Point::biased_hash([index; 32]).compress().to_bytes());
+        bytes.extend_from_slice(&[0; 64]);
+        bytes.extend_from_slice(&amount.to_le_bytes());
+        bytes.push(0);
+        bytes.push(u8::from(minor > 0));
+        if minor > 0 {
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&minor.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0, 0]);
+        let output = WalletOutput::read(&mut bytes.as_slice()).expect("the output decodes");
+        let key_image = if index == 0 { FUNDING_IMAGE } else { [index; 32] };
+        OwnedOutput::new(output, 100, 0, key_image, None)
+    }
+
+    #[test]
+    fn bug_a_payment_beside_one_to_its_own_subaddress_keeps_what_the_stranger_got() {
+        let watched = Watched::from(
+            [(7, 0), (8, 1)]
+                .map(|(id, minor)| {
+                    WatchedAddressBuilder::new(id, ChainId::Monero, "4AAA")
+                        .subaddress(0, minor)
+                        .build()
+                })
+                .as_slice(),
+        );
+        let mut state = ScanState::new(PUBLIC_SPEND, 0, (1, 2));
+        state.record_output(output([0xaa; 32], 0, 10_000, 0));
+
+        // wallet2 can open the exported seed words and pay several addresses in one transaction.
+        let txid = [0xbb; 32];
+        let block = Scanned {
+            block: BlockRef { height: 200, hash: [1; 32] },
+            timestamp_secs: 0,
+            outputs: vec![output(txid, 1, 3_000, 1), output(txid, 2, 1_900, 0)],
+            spends: vec![SpendingTx { txid, key_images: vec![FUNDING_IMAGE], fee_piconero: 100 }],
+        };
+        let records = record_block(&watched, &mut state, block, 200);
+        let total = |direction: TxDirection| -> u128 {
+            records
+                .iter()
+                .filter(|record| record.direction == direction)
+                .map(|record| record.amount.base_units())
+                .sum()
+        };
+        // The engine's `entry_of_group` shows the outgoing rows less the incoming ones.
+        assert_eq!(
+            total(TxDirection::Outgoing) - total(TxDirection::Incoming),
+            5_000,
+            "expected Activity to show the 5000 piconero a stranger got beside the 3000 the wallet \
+             paid its own subaddress, got {records:?}"
+        );
+    }
 }

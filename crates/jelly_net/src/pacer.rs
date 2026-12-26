@@ -84,6 +84,12 @@ impl Lane {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub wait: Duration,
+    pub is_short_of_tokens: bool,
+}
+
 /// Lanes span chains, because a provider's rate limit doesn't know which chain asked.
 #[derive(Debug)]
 pub(crate) struct Pacer {
@@ -111,28 +117,32 @@ impl Pacer {
         Self::ready_lane(&mut lanes, url, &self.policy, now_millis).wait(&self.policy, now_millis)
     }
 
-    pub(crate) fn try_acquire(&self, url: &str) -> Result<OwnedSemaphorePermit, Duration> {
+    pub(crate) fn try_acquire(&self, url: &str) -> Result<OwnedSemaphorePermit, Refusal> {
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
         let lane = Self::ready_lane(&mut lanes, url, &self.policy, now_millis);
         let wait = lane.wait(&self.policy, now_millis);
         if wait > Duration::ZERO {
-            return Err(wait);
+            let is_short_of_tokens =
+                lane.cooldown_until_millis <= now_millis && lane.slots.available_permits() > 0;
+            return Err(Refusal { wait, is_short_of_tokens });
         }
-        let slot =
-            Arc::clone(&lane.slots).try_acquire_owned().map_err(|_| self.policy.min_interval)?;
+        let slot = Arc::clone(&lane.slots)
+            .try_acquire_owned()
+            .map_err(|_| Refusal { wait: self.policy.min_interval, is_short_of_tokens: false })?;
         lane.tokens -= 1;
         Ok(slot)
     }
 
+    /// Leaves a cooldown running, since the request went out before it began.
     pub(crate) fn record_success(&self, url: &str) {
         let now_millis = self.clock.elapsed_millis();
         let mut lanes = self.lanes.lock();
         let lane = Self::lane(&mut lanes, url, &self.policy, now_millis);
         lane.consecutive_failures = 0;
-        lane.cooldown_until_millis = 0;
     }
 
+    /// A request that fails during a cooldown was sent before it began, so the longer wait holds.
     pub(crate) fn record_failure(&self, url: &str, retry_after: Option<RetryAfter>) {
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let now_millis = self.clock.elapsed_millis();
@@ -144,7 +154,8 @@ impl Pacer {
             || backoff(&self.policy, lane.consecutive_failures, jitter),
             |value| value.resolve(now_unix_secs),
         );
-        lane.cooldown_until_millis = now_millis.saturating_add(duration_millis(wait));
+        lane.cooldown_until_millis =
+            lane.cooldown_until_millis.max(now_millis.saturating_add(duration_millis(wait)));
     }
 
     pub(crate) fn reset(&self) {
@@ -217,8 +228,8 @@ mod tests {
         drop(pacer.try_acquire(URL).expect("token one"));
         drop(pacer.try_acquire(URL).expect("token two"));
 
-        let wait = pacer.try_acquire(URL).expect_err("the burst is spent");
-        assert_eq!(wait, Duration::from_millis(200));
+        let refusal = pacer.try_acquire(URL).expect_err("the burst is spent");
+        assert_eq!(refusal, Refusal { wait: Duration::from_millis(200), is_short_of_tokens: true });
         assert_eq!(pacer.ready_in(URL), Duration::from_millis(200));
 
         clock.advance(Duration::from_millis(200));
@@ -305,6 +316,38 @@ mod tests {
             let wait = pacer.ready_in(URL);
             assert!(wait <= policy().backoff_ceiling, "{wait:?}");
         }
+    }
+
+    fn rate_limited_with_one_in_flight() -> Pacer {
+        let pacer = Pacer::new(PacerPolicy::DEFAULT, Arc::new(FakeClock::default()));
+        let in_flight = [pacer.try_acquire(URL), pacer.try_acquire(URL)];
+        assert!(in_flight.iter().all(Result::is_ok), "{in_flight:?}");
+        pacer.record_failure(URL, RetryAfter::parse("120"));
+        pacer
+    }
+
+    #[test]
+    fn bug_an_answer_that_was_already_in_flight_does_not_end_a_retry_after_cooldown() {
+        let pacer = rate_limited_with_one_in_flight();
+        pacer.record_success(URL);
+
+        assert_eq!(
+            pacer.ready_in(URL),
+            Duration::from_secs(120),
+            "the answered request went out before the server asked for 120 seconds of quiet"
+        );
+    }
+
+    #[test]
+    fn bug_a_failure_that_was_already_in_flight_does_not_shorten_a_retry_after_cooldown() {
+        let pacer = rate_limited_with_one_in_flight();
+        pacer.record_failure(URL, None);
+
+        let wait = pacer.ready_in(URL);
+        assert!(
+            wait >= Duration::from_secs(120),
+            "the server asked for 120 seconds, but a later timeout cut that to {wait:?}"
+        );
     }
 
     #[test]

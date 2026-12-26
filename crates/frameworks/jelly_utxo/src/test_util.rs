@@ -370,11 +370,11 @@ pub const BITCOIN: UtxoParams = UtxoParams {
         0xe2, 0x6f,
     ],
     checkpoint: Some(KnownBlock {
-        height: 840_000,
+        height: 975_000,
         hash: [
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x20, 0x28, 0x3a, 0x03,
-            0x27, 0x48, 0xce, 0xf8, 0x22, 0x78, 0x73, 0xff, 0x48, 0x72, 0x68, 0x9b, 0xf2, 0x3f,
-            0x1c, 0xda, 0x83, 0xa5,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xbe, 0x5a, 0x79, 0xad,
+            0xba, 0x90, 0x6d, 0x80, 0xe7, 0x5f, 0x34, 0xb8, 0xfe, 0x8b, 0x42, 0x98, 0x3b, 0xa1,
+            0x27, 0xfa, 0xef, 0xd0,
         ],
     }),
     is_merge_mined: false,
@@ -399,6 +399,7 @@ pub const BITCOIN: UtxoParams = UtxoParams {
     has_cash_tokens: false,
     has_slp_tokens: false,
     confirmation_watch_depth: 6,
+    block_interval_seconds: 600,
     coinbase_maturity: 100,
     pegout_maturity: 0,
     address_notes: &[],
@@ -451,6 +452,7 @@ pub const LITECOIN: UtxoParams = UtxoParams {
     has_cash_tokens: false,
     has_slp_tokens: false,
     confirmation_watch_depth: 6,
+    block_interval_seconds: 150,
     coinbase_maturity: 100,
     pegout_maturity: 6,
     address_notes: &[AddressNote {
@@ -458,10 +460,20 @@ pub const LITECOIN: UtxoParams = UtxoParams {
         kind: TxWarningKind::AmbiguousAddress,
         message: "This legacy 3... address is valid on both Litecoin and Bitcoin. Confirm the recipient expects Litecoin before sending.",
     }],
-    address_refusals: &[AddressRefusal {
-        prefix: "ltcmweb",
-        message: "Jelly cannot send to or scan Litecoin MWEB addresses. Use a regular Litecoin address.",
-    }],
+    address_refusals: &[
+        AddressRefusal {
+            prefix: "ltcmweb",
+            message: "Jelly cannot send to or scan Litecoin MWEB addresses. Use a regular Litecoin address.",
+        },
+        AddressRefusal {
+            prefix: "ltc1g",
+            message: "This address belongs to Litecoin's MWEB, and nobody holds a key to it. A payment to it would be lost. Use a regular Litecoin address.",
+        },
+        AddressRefusal {
+            prefix: "ltc1f",
+            message: "This address moves coins into Litecoin's MWEB, which Jelly cannot do. Use a regular Litecoin address.",
+        },
+    ],
     fee_ceiling: Amount::from_base_units(2_000_000),
     long_term_fee_rate: FeeRate::from_sat_per_kwu(250),
 };
@@ -501,6 +513,7 @@ pub const BITCOIN_CASH: UtxoParams = UtxoParams {
     has_cash_tokens: true,
     has_slp_tokens: true,
     confirmation_watch_depth: 6,
+    block_interval_seconds: 60,
     coinbase_maturity: 100,
     pegout_maturity: 0,
     address_notes: &[
@@ -552,6 +565,7 @@ pub const DOGECOIN: UtxoParams = UtxoParams {
     has_cash_tokens: false,
     has_slp_tokens: false,
     confirmation_watch_depth: 6,
+    block_interval_seconds: 60,
     coinbase_maturity: 240,
     pegout_maturity: 0,
     address_notes: &[],

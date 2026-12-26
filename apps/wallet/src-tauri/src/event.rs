@@ -61,15 +61,15 @@ where
     }
 }
 
-/// Startup owns this task.
+/// Outlasts a failed phase, which a proxy repair can still change.
 pub(crate) async fn startup_pump(handle: AppHandle, mut phases: watch::Receiver<Phase>) {
     loop {
-        let (status, is_terminal) = {
+        let (status, is_ready) = {
             let phase = phases.borrow_and_update();
-            (phase.status(), phase.is_terminal())
+            (phase.status(), matches!(*phase, Phase::Ready(_)))
         };
         emit(&handle, &StartupChanged(status));
-        if is_terminal || phases.changed().await.is_err() {
+        if is_ready || phases.changed().await.is_err() {
             return;
         }
     }
@@ -129,7 +129,9 @@ async fn wallet_event_pump(handle: AppHandle, mut events: broadcast::Receiver<Wa
             Ok(WalletEvent::TxUpdated(_) | WalletEvent::TxRetracted(_)) => {
                 emit(&handle, &TxUpdated);
             }
-            Ok(WalletEvent::TxConfirmed(_)) => emit(&handle, &TxConfirmed),
+            Ok(WalletEvent::TxConfirmed(_) | WalletEvent::TxDropped(_)) => {
+                emit(&handle, &TxConfirmed);
+            }
             // `LoadingChainsChanged` carries the part the frontend shows.
             Ok(WalletEvent::SyncProgress(_)) => {}
             Err(RecvError::Lagged(dropped)) => {

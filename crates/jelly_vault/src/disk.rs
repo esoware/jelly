@@ -24,9 +24,15 @@ pub(crate) fn create(destination: &Path, bytes: &[u8]) -> Result<(), VaultError>
 
 pub(crate) fn write(destination: &Path, bytes: &[u8]) -> Result<(), VaultError> {
     let directory = parent_of(destination);
-    stage(directory, bytes)?
-        .persist(destination)
+    let staged = stage(directory, bytes)?
+        .into_temp_path()
+        .keep()
         .map_err(|error| VaultError::io(destination, error.error))?;
+    // Not `persist`, which on Windows can't replace a file another program holds open.
+    fs::rename(&staged, destination).map_err(|error| {
+        let _ = fs::remove_file(&staged);
+        VaultError::io(destination, error)
+    })?;
     sync_dir(directory);
     Ok(())
 }
@@ -92,6 +98,19 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"first");
         write(&path, b"second-and-longer").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"second-and-longer");
+    }
+
+    /// `std::fs::rename` asks Windows for `FILE_RENAME_POSIX_SEMANTICS`. `MoveFileExW` doesn't.
+    #[test]
+    fn bug_write_replaces_a_file_another_reader_holds_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wallet.vault");
+        write(&path, b"first").unwrap();
+
+        let _reader = fs::File::open(&path).unwrap();
+        let written = write(&path, b"second");
+        assert!(written.is_ok(), "an open reader must not block a write: {written:?}");
+        assert_eq!(fs::read(&path).unwrap(), b"second");
     }
 
     #[test]

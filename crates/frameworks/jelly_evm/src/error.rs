@@ -107,10 +107,8 @@ pub enum EvmError {
     HistoryKeyMissing,
     #[error("the history api refused the request: {0}")]
     HistoryRefused(HistoryRefusal),
-    #[error(
-        "the history api answered in a shape this build cannot read at line {line} column {column}"
-    )]
-    HistoryShape { line: usize, column: usize },
+    #[error("the history api answered in a shape this build cannot read")]
+    HistoryShape,
 
     #[error("evm signing needs a secp256k1 key, not {got}")]
     WrongKeyKind { got: KeyKind },
@@ -140,7 +138,9 @@ impl EvmError {
             NetError::Rpc { endpoint, code, message } => {
                 Self::from_rpc(method, endpoint, code, message)
             }
-            NetError::TooLarge { endpoint, .. } if method == Method::GetLogs => {
+            NetError::TooLarge { endpoint, .. } | NetError::Status { endpoint, status: 413 }
+                if method == Method::GetLogs =>
+            {
                 Self::LogWindowTooWide { endpoint }
             }
             other @ (NetError::Endpoint { .. }
@@ -149,6 +149,7 @@ impl EvmError {
             | NetError::TooLarge { .. }
             | NetError::Status { .. }
             | NetError::RateLimited { .. }
+            | NetError::PassedOver { .. }
             | NetError::WrongNetwork { .. }
             | NetError::NoEndpoints { .. }
             | NetError::NoneReady { .. }
@@ -221,7 +222,7 @@ impl EvmError {
             | Self::AbiDecode { .. }
             | Self::Payload { .. }
             | Self::HistoryKeyMissing
-            | Self::HistoryShape { .. }
+            | Self::HistoryShape
             | Self::WrongKeyKind { .. }
             | Self::WrongKeyLength { .. }
             | Self::KeyNotOwner
@@ -249,7 +250,7 @@ impl From<EvmError> for ChainError {
             | EvmError::NoContract { .. }
             | EvmError::AbiDecode { .. }
             | EvmError::HistoryRefused(_)
-            | EvmError::HistoryShape { .. }
+            | EvmError::HistoryShape
             | EvmError::ValueTooWide { .. }) => Self::rpc(error),
 
             error @ (EvmError::ForeignChain { .. }
@@ -303,6 +304,7 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
         | NetError::TooLarge { .. }
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
+        | NetError::PassedOver { .. }
         | NetError::WrongNetwork { .. }
         | NetError::NoEndpoints { .. }
         | NetError::NoneReady { .. }
@@ -314,22 +316,25 @@ pub(crate) fn classify(error: &NetError) -> Outcome {
 }
 
 /// A window complaint or an oversized answer fails at once so the window shrinks, instead of
-/// costing a request per endpoint.
+/// costing a request per endpoint. OP Labs and `QuickNode` complain with HTTP 413.
 ///
 /// A host that won't serve logs is skipped without a penalty, so it stays up for the balance reads
-/// that follow.
+/// that follow. Hosts also word limits of their own as invalid params.
 pub(crate) fn classify_logs(error: &NetError) -> Outcome {
     match *error {
         NetError::Rpc { ref message, .. } if is_range_complaint(message) => Outcome::Fail,
         NetError::Rpc { ref message, .. } if is_log_refusal(message) => Outcome::Skip,
-        NetError::TooLarge { .. } => Outcome::Fail,
-        NetError::Status { status: 403, .. } => Outcome::Skip,
+        NetError::TooLarge { .. } | NetError::Status { status: 413, .. } => Outcome::Fail,
+        NetError::Rpc { code: INVALID_PARAMS_CODE, .. } | NetError::Status { status: 403, .. } => {
+            Outcome::Skip
+        }
         NetError::Endpoint { .. }
         | NetError::Timeout { .. }
         | NetError::Protocol { .. }
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
         | NetError::Rpc { .. }
+        | NetError::PassedOver { .. }
         | NetError::WrongNetwork { .. }
         | NetError::NoEndpoints { .. }
         | NetError::NoneReady { .. }
@@ -357,6 +362,7 @@ pub(crate) fn classify_broadcast(error: &NetError) -> Outcome {
         | NetError::TooLarge { .. }
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
+        | NetError::PassedOver { .. }
         | NetError::WrongNetwork { .. }
         | NetError::NoEndpoints { .. }
         | NetError::NoneReady { .. }
@@ -396,17 +402,28 @@ fn is_log_refusal(message: &str) -> bool {
 }
 
 /// Gateways such as Pocket Network's can route to a backend far behind the tip, whose
-/// refusal names the block range though the width is fine.
+/// refusal names the block range though the width is fine. Bor calls such a range invalid.
 fn is_behind_head(lowercase: &str) -> bool {
-    lowercase.contains("beyond current head")
+    lowercase.contains("beyond current head") || lowercase.contains("invalid block range params")
 }
 
+/// Contracts older than `REVERT` fail on `INVALID` or a bad jump, in geth's or reth's wording.
 fn is_revert(message: &str) -> bool {
+    const NEEDLES: [&str; 6] = [
+        "execution reverted",
+        "gas required exceeds allowance",
+        "invalid opcode: invalid",
+        "invalidfeopcode",
+        "invalid jump destination",
+        "evm error: invalidjump",
+    ];
     let text = message.to_ascii_lowercase();
-    text.contains("execution reverted") || text.contains("gas required exceeds allowance")
+    NEEDLES.iter().any(|needle| text.contains(needle))
 }
 
 const GETH_REVERT_CODE: i64 = 3;
+
+const INVALID_PARAMS_CODE: i64 = -32_602;
 
 #[cfg(test)]
 mod tests {
@@ -560,5 +577,55 @@ mod tests {
         assert!(is_revert("execution reverted: ERC20: insufficient allowance"));
         assert!(is_revert("gas required exceeds allowance (30000000)"));
         assert!(!is_revert("nonce too low"));
+    }
+
+    #[test]
+    fn bug_a_log_window_refused_with_http_413_is_narrowed() {
+        let refusal = || NetError::Status { endpoint: endpoint(), status: 413 };
+        assert!(
+            EvmError::from_net(Method::GetLogs, refusal()).is_window_too_wide(),
+            "the log walk halves its window only for this error"
+        );
+        assert_eq!(classify_logs(&refusal()), Outcome::Fail, "so the window shrinks at once");
+    }
+
+    /// How 48 Club's and Tenderly's public nodes word their own limits.
+    #[test]
+    fn bug_a_limit_of_one_log_host_does_not_keep_the_query_from_the_others() {
+        for message in [
+            "only the latest 250 blocks are served: fromBlock must be >= 141242122",
+            "invalid params",
+        ] {
+            assert_ne!(
+                classify_logs(&rpc(-32602, message)),
+                Outcome::Fail,
+                "another host serves this query: {message}"
+            );
+        }
+    }
+
+    /// Bor's `errInvalidBlockRange`.
+    #[test]
+    fn bug_a_bor_host_behind_the_tip_is_skipped_rather_than_shrinking_the_window() {
+        let behind = || rpc(-32000, "invalid block range params");
+        let error = EvmError::from_net(Method::GetLogs, behind());
+        assert!(!error.is_window_too_wide(), "a narrower window ends at the same tip: {error:?}");
+        assert_eq!(classify_logs(&behind()), Outcome::Skip);
+    }
+
+    /// The wording of geth and reth for `USDT`, whose `SafeMath` asserts instead of reverting.
+    #[test]
+    fn bug_a_call_that_hits_an_invalid_opcode_fails_everywhere_and_is_named_a_revert() {
+        for (code, message) in
+            [(-32000, "invalid opcode: INVALID"), (-32003, "EVM error: InvalidFEOpcode")]
+        {
+            assert_eq!(
+                classify(&rpc(code, message)),
+                Outcome::Fail,
+                "every node runs the call the same way, so none is to blame: {message}"
+            );
+            let error = EvmError::from_net(Method::EstimateGas, rpc(code, message));
+            assert!(matches!(error, EvmError::Reverted { .. }), "{error:?}");
+        }
     }
 }

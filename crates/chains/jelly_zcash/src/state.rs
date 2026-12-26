@@ -162,6 +162,14 @@ impl States {
         })
     }
 
+    pub(crate) fn is_own_send(&self, txid: &str) -> bool {
+        self.pending
+            .read()
+            .values()
+            .flatten()
+            .any(|send| send.is_sent() && send.signed().is_some_and(|signed| signed.txid == txid))
+    }
+
     pub(crate) fn hold(&self, payment: &Payment) {
         let mut pending = self.pending.write();
         for source in &payment.sources {
@@ -200,20 +208,8 @@ impl States {
     /// Stores before marking, so a failed write keeps the payment from being broadcast.
     pub(crate) async fn mark_sent(&self, payment: &Payment) -> Result<(), ZcashError> {
         self.ensure_readable()?;
-        let mut reservations = Vec::with_capacity(payment.sources.len());
-        for source in &payment.sources {
-            let sends = self
-                .held(source.address_id)
-                .iter()
-                .filter(|send| send.is_sent() || send.payment == *payment)
-                .map(|send| StoredSend::of(send).ok_or(NOT_SIGNED))
-                .collect::<Result<Vec<_>, _>>()?;
-            reservations.push(HeldReservation {
-                scope: CursorScope::Address(source.address_id),
-                slot: ReservationSlot::ZcashSends,
-                payload: Sends::encode(sends),
-            });
-        }
+        let reservations =
+            self.reservations(payment, |send| send.is_sent() || send.payment == *payment)?;
         self.cursors.reserve_all(reservations).await?;
         self.update(payment, |send| {
             let signed = send.signed().cloned().ok_or(NOT_SIGNED)?;
@@ -221,6 +217,43 @@ impl States {
             Ok(())
         })
         .map_err(|_| ZcashError::Internal("a Zcash send is no longer pending"))
+    }
+
+    /// Call only when no endpoint can have read the payment, in any attempt. Stores before
+    /// releasing, so a failed write leaves its coins held.
+    pub(crate) async fn withdraw(&self, payment: &Payment) -> Result<(), ZcashError> {
+        self.ensure_readable()?;
+        let reservations =
+            self.reservations(payment, |send| send.is_sent() && send.payment != *payment)?;
+        self.cursors.reserve_all(reservations).await?;
+        for sends in self.pending.write().values_mut() {
+            sends.retain(|send| send.payment != *payment);
+        }
+        Ok(())
+    }
+
+    fn reservations(
+        &self,
+        payment: &Payment,
+        is_stored: impl Fn(&Pending) -> bool,
+    ) -> Result<Vec<HeldReservation>, ZcashError> {
+        payment
+            .sources
+            .iter()
+            .map(|source| {
+                let sends = self
+                    .held(source.address_id)
+                    .iter()
+                    .filter(|send| is_stored(send))
+                    .map(|send| StoredSend::of(send).ok_or(NOT_SIGNED))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(HeldReservation {
+                    scope: CursorScope::Address(source.address_id),
+                    slot: ReservationSlot::ZcashSends,
+                    payload: Sends::encode(sends),
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn release_unsent(&self, payment: &Payment) {

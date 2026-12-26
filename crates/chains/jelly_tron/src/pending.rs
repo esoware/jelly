@@ -1,13 +1,15 @@
 //! After an ambiguous failure, resend the identical bytes. A fresh timestamp would make a
 //! second payment.
 
-use jelly_core::{
-    Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder, confirmations,
-};
+use jelly_core::{Amount, AssetId, TxDirection, TxId, TxOutcome, TxRecord, TxRecordBuilder};
 use serde::{Deserialize, Serialize};
 
-use crate::entry::SPEC;
+use crate::error::TronError;
+use crate::raw::{self, Header};
 use crate::rpc::{BlockRef, ContractResult, TransactionInfo};
+
+/// java-tron's `ChainConstant.BLOCK_PRODUCED_INTERVAL`. Two blocks are never closer.
+const BLOCK_MILLIS: i64 = 3_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,9 +26,22 @@ pub(crate) struct Tracked {
     pub(crate) raw: String,
     #[serde(rename = "sent")]
     pub(crate) is_sent: bool,
+    /// The block it was last reported in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) height: Option<u64>,
+    /// Offered in more than one attempt, so a refusal of one proves nothing.
+    #[serde(skip)]
+    pub(crate) is_reoffered: bool,
 }
 
 impl Tracked {
+    pub(crate) fn header(&self) -> Result<Header, TronError> {
+        let signed = hex::decode(&self.raw)
+            .map_err(|_| TronError::Foreign { detail: "stored bytes that are not hex" })?;
+        let (raw_data, _) = raw::signed_parts(&signed)?;
+        Ok(raw::decode(&raw_data)?.header)
+    }
+
     fn record(&self, moved: Amount, outcome: TxOutcome, fee: Amount) -> TxRecordBuilder {
         let direction = if self.recipient == self.owner {
             TxDirection::SelfTransfer
@@ -90,12 +105,8 @@ pub(crate) enum Verdict {
     Expired,
 }
 
-pub(crate) fn verdict(
-    info: &TransactionInfo,
-    is_held: bool,
-    tip: &BlockRef,
-    expiration_millis: i64,
-) -> Verdict {
+/// `is_held` while a block could still take the send.
+pub(crate) fn verdict(info: &TransactionInfo, is_held: bool, tip: &BlockRef) -> Verdict {
     if let Some(height) = info.height() {
         let landed = Landed {
             height,
@@ -103,13 +114,21 @@ pub(crate) fn verdict(
             fee_sun: info.fee_sun(),
             result: info.result(),
         };
-        let is_settled = confirmations(Some(height), tip.number) >= SPEC.settled_confirmations;
-        return Verdict::Landed { landed, is_settled };
+        return Verdict::Landed { landed, is_settled: tip.has_settled(height) };
     }
-    if is_held || !has_expired(tip, expiration_millis) {
-        return Verdict::InFlight;
-    }
-    Verdict::Expired
+    if is_held { Verdict::InFlight } else { Verdict::Expired }
+}
+
+/// Counted from the block the header names by its low sixteen bits, so a missed slot or a head far
+/// past it only puts the answer too high. A head before that block is no use here.
+///
+/// The last block is one more, since java-tron can judge a block by the time of the one before.
+pub(crate) fn last_height(header: &Header, tip: &BlockRef) -> u64 {
+    let named = u64::from(u16::from_be_bytes(header.ref_block_bytes));
+    let blocks_since = tip.number.wrapping_sub(named) % (1 << 16);
+    let window_millis = header.expiration_millis.saturating_sub(header.timestamp_millis);
+    let window_blocks = u64::try_from(window_millis / BLOCK_MILLIS).unwrap_or_default() + 1;
+    tip.number.saturating_sub(blocks_since) + window_blocks
 }
 
 /// java-tron refuses a transaction whose expiration isn't after the head block's timestamp.
@@ -122,7 +141,7 @@ mod tests {
     use jelly_core::TokenId;
 
     use super::*;
-    use crate::fixtures::tracked;
+    use crate::fixtures::{header, tracked};
 
     fn info(body: &str) -> TransactionInfo {
         serde_json::from_str(body).expect("a receipt decodes")
@@ -135,7 +154,7 @@ mod tests {
     #[test]
     fn a_receipt_means_it_landed_and_it_settles_once_it_is_deep_enough() {
         let receipt = info(r#"{"id":"aa","blockNumber":100,"blockTimeStamp":1000,"fee":265000}"#);
-        let shallow = verdict(&receipt, false, &tip(100, 0), 1_000_000);
+        let shallow = verdict(&receipt, false, &tip(100, 0));
         let Verdict::Landed { landed, is_settled } = shallow else {
             panic!("a receipt is a landing");
         };
@@ -144,21 +163,29 @@ mod tests {
         assert_eq!(landed.result, ContractResult::Success);
         assert!(!is_settled, "one block deep is not solidified");
 
-        let deep = verdict(&receipt, false, &tip(118, 0), 1_000_000);
+        let deep = verdict(&receipt, false, &tip(118, 0));
         assert!(matches!(deep, Verdict::Landed { is_settled: true, .. }));
     }
 
     #[test]
-    fn no_receipt_is_in_flight_while_a_node_holds_it_or_the_window_is_open() {
+    fn no_receipt_is_in_flight_only_while_the_send_is_held() {
         let missing = info("{}");
-        assert_eq!(verdict(&missing, true, &tip(0, 9_000_000), 1_000_000), Verdict::InFlight);
-        assert_eq!(verdict(&missing, false, &tip(0, 999_999), 1_000_000), Verdict::InFlight);
+        assert_eq!(verdict(&missing, true, &tip(9_000, 0)), Verdict::InFlight);
+        assert_eq!(verdict(&missing, false, &tip(9_000, 0)), Verdict::Expired);
+    }
+
+    #[test]
+    fn a_window_ends_no_earlier_than_the_last_block_that_could_take_the_send() {
+        let header = header();
+        let built_on = 85_304_913;
+        for blocks in [0, 1, 200, 65_535] {
+            assert_eq!(last_height(&header, &tip(built_on + blocks, 0)), built_on + 201);
+        }
         assert_eq!(
-            verdict(&missing, false, &tip(0, 1_000_000), 1_000_000),
-            Verdict::Expired,
-            "java-tron refuses a transaction whose expiration is not after the head block"
+            last_height(&header, &tip(built_on + 65_536, 0)),
+            built_on + 65_737,
+            "the block's low bits come round again, which only makes the wait longer"
         );
-        assert_eq!(verdict(&missing, false, &tip(0, 1_000_001), 1_000_000), Verdict::Expired);
     }
 
     #[test]
@@ -166,7 +193,7 @@ mod tests {
         let receipt = info(
             r#"{"id":"aa","blockNumber":9,"blockTimeStamp":9000,"fee":345000,"receipt":{"result":"OUT_OF_ENERGY"}}"#,
         );
-        let Verdict::Landed { landed, .. } = verdict(&receipt, false, &tip(9, 0), 1) else {
+        let Verdict::Landed { landed, .. } = verdict(&receipt, false, &tip(9, 0)) else {
             panic!("a receipt is a landing");
         };
         let record = tracked("aa", 7).landed_record(&landed, 9);

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bitcoin::Txid;
 use jelly_core::{ChainId, Rejection, RejectionKind, RetryPolicy, Transport, test_util::FakeClock};
 use jelly_electrum::{
     ElectrumClient, ElectrumError, Method, ProtocolVersion, classify, classify_broadcast,
@@ -20,19 +21,35 @@ fn runtime() -> (Arc<NetRuntime>, Arc<FakeClock>) {
     (runtime, clock)
 }
 
-fn pool_on(fake: &FakeElectrum, runtime: &Arc<NetRuntime>) -> Arc<Pool<ElectrumClient>> {
-    let endpoint = Endpoint::parse(ChainId::Bitcoin, Transport::ElectrumSsl, ENDPOINT_URL)
-        .expect("a canonical url");
+fn pool_at(
+    urls: &[&str],
+    fake: &FakeElectrum,
+    runtime: &Arc<NetRuntime>,
+) -> Arc<Pool<ElectrumClient>> {
+    let endpoints = urls
+        .iter()
+        .map(|url| {
+            Endpoint::parse(ChainId::Bitcoin, Transport::ElectrumSsl, url).expect("a canonical url")
+        })
+        .collect();
     Arc::new(runtime.pool(
         ChainId::Bitcoin,
         Transport::ElectrumSsl,
         Arc::new(fake.connector(bitcoin_chain())),
-        vec![endpoint],
+        endpoints,
     ))
+}
+
+fn pool_on(fake: &FakeElectrum, runtime: &Arc<NetRuntime>) -> Arc<Pool<ElectrumClient>> {
+    pool_at(&[ENDPOINT_URL], fake, runtime)
 }
 
 fn pool_over(fake: &FakeElectrum) -> Arc<Pool<ElectrumClient>> {
     pool_on(fake, &runtime().0)
+}
+
+fn pool_of_two(fake: &FakeElectrum) -> Arc<Pool<ElectrumClient>> {
+    pool_at(&[ENDPOINT_URL, "ssl://electrum2.invalid:50002"], fake, &runtime().0)
 }
 
 fn rejected(retry: RetryPolicy) -> ElectrumError {
@@ -120,6 +137,13 @@ mod walking {
         .map_err(ElectrumError::from)
     }
 
+    async fn broadcast_on(pool: &Pool<ElectrumClient>) -> Result<Txid, NetError> {
+        pool.broadcast_once("broadcast", classify_broadcast, async |client: Arc<ElectrumClient>| {
+            client.broadcast(&tx()).await.map_err(NetError::from)
+        })
+        .await
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_pool_answers_through_the_typed_api() {
         let fake = FakeElectrum::new();
@@ -198,13 +222,7 @@ mod walking {
                 Method::Broadcast,
                 Answer::Error { code: -26, message: message.to_owned() },
             );
-            let pool = pool_over(&fake);
-            let tx = Arc::new(tx());
-            let error = pool
-                .broadcast_once("broadcast", classify_broadcast, |client: Arc<ElectrumClient>| {
-                    let tx = Arc::clone(&tx);
-                    async move { client.broadcast(&tx).await.map_err(NetError::from) }
-                })
+            let error = broadcast_on(&pool_over(&fake))
                 .await
                 .map_err(ElectrumError::from)
                 .expect_err("the node refuses");
@@ -212,6 +230,52 @@ mod walking {
             assert_eq!(rejection.kind, kind, "{message}");
             assert_eq!(rejection.retry, retry, "{message}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_broadcast_whose_reconnect_fails_goes_to_the_next_endpoint() {
+        let txid = tx().compute_txid();
+        for reconnected in [Answer::HangUp, Answer::Silence] {
+            let fake = FakeElectrum::new();
+            fake.always(Method::Broadcast, Answer::Result(quoted(&txid.to_string())));
+            let pool = pool_of_two(&fake);
+            let client = pool
+                .call("watch", classify, async |client: Arc<ElectrumClient>| Ok(client))
+                .await
+                .expect("the first endpoint connects");
+            fake.on(Method::HeadersSubscribe, Answer::HangUp);
+            client.watch(&[]).await.expect_err("the first endpoint closes its socket");
+            fake.on(Method::ServerVersion, reconnected.clone());
+
+            let sent = broadcast_on(&pool).await;
+            assert_eq!(
+                sent.as_ref().ok(),
+                Some(&txid),
+                "expected the second endpoint to take the transaction, since the first one was \
+                 never sent it, but its reconnect met {reconnected:?} and the send ended with \
+                 {sent:?}"
+            );
+            assert_eq!(fake.calls_to(Method::Broadcast).len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bug_a_broadcast_electrumx_turned_away_unread_goes_to_the_next_endpoint() {
+        let txid = tx().compute_txid();
+        let fake = FakeElectrum::new();
+        fake.on(
+            Method::Broadcast,
+            Answer::Error { code: -101, message: "excessive resource usage".to_owned() },
+        );
+        fake.always(Method::Broadcast, Answer::Result(quoted(&txid.to_string())));
+
+        let sent = broadcast_on(&pool_of_two(&fake)).await;
+        assert_eq!(
+            sent.as_ref().ok(),
+            Some(&txid),
+            "expected the second endpoint to take the transaction, since the first one turned it \
+             away unread, but the send ended with {sent:?}"
+        );
     }
 
     /// The pool identifies an endpoint once per session, so only the rebuilt client's own

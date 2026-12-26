@@ -193,6 +193,12 @@ pub(crate) fn estimate_fee(rate: FeeRate, input_count: usize) -> Amount {
     Amount::from_base_units(rate.calculate_fee_from_weight(estimate_weight(input_count)))
 }
 
+/// wallet2's rule. A sweep leaves empty change, which costs more to spend than it holds.
+pub(crate) fn is_worth_spending(amount_piconero: u64, rate: FeeRate) -> bool {
+    let input_weight = estimate_weight(2) - estimate_weight(1);
+    u128::from(amount_piconero) > u128::from(rate.per_weight()) * u128::from(input_weight)
+}
+
 /// Expects amounts largest first. The build starts from this count too, so a quote and
 /// its build agree on inputs.
 pub(crate) fn inputs_for(
@@ -201,7 +207,11 @@ pub(crate) fn inputs_for(
     rate: FeeRate,
 ) -> usize {
     let Some(target_piconero) = target_piconero else {
-        return amounts_piconero.into_iter().count().max(1);
+        return amounts_piconero
+            .into_iter()
+            .take_while(|&amount| is_worth_spending(amount, rate))
+            .count()
+            .max(1);
     };
     let mut held_piconero: u128 = 0;
     let mut count = 0;

@@ -9,12 +9,13 @@ use zcash_transparent::bundle::{OutPoint, TxOut};
 use crate::address::{CODEC, is_pay_to_pubkey, script};
 use crate::client::TxInfo;
 use crate::config::CHAIN;
+use crate::entry::SPEC;
 use crate::error::ZcashError;
 use crate::payload::Payment;
 use crate::zat::add;
 
 /// Stored in the `zcash.transactions` scan cursor, so field names are a disk format.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
     txid: String,
@@ -25,6 +26,10 @@ pub(crate) struct Record {
     counterparty: Option<String>,
     pub(crate) height: Option<u32>,
     timestamp: Option<i64>,
+    /// The last block that can hold the transaction. `None` when it never expires, or was read
+    /// before this was kept.
+    #[serde(default)]
+    expiry_height: Option<u32>,
 }
 
 impl Record {
@@ -42,7 +47,29 @@ impl Record {
             counterparty: (!is_self).then(|| payment.to.clone()),
             height: None,
             timestamp: None,
+            expiry_height: Some(payment.expiry_height),
         }
+    }
+
+    pub(crate) fn is_settled(&self, tip_height: u32) -> bool {
+        self.height
+            .is_some_and(|height| height <= tip_height.saturating_sub(SPEC.settled_confirmations))
+    }
+
+    pub(crate) const fn can_expire(&self) -> bool {
+        self.expiry_height.is_some()
+    }
+
+    pub(crate) fn has_expired(&self, tip_height: u32) -> bool {
+        self.expiry_height.is_some_and(|expiry_height| tip_height > expiry_height)
+    }
+
+    /// An expired transaction moved nothing and paid no fee.
+    pub(crate) fn failed(&self, address_id: i64, tip_height: u32) -> TxRecord {
+        let mut failed = self.tx_record(address_id, tip_height, TxOutcome::Failed);
+        failed.amount = Amount::ZERO;
+        failed.fee = failed.fee.map(|_| Amount::ZERO);
+        failed
     }
 
     pub(crate) fn tx_record(
@@ -78,9 +105,11 @@ impl Record {
     }
 }
 
-/// With several wallet addresses paying in, each record is what its address lost or
-/// gained, and the fee goes to the owner of the first wallet input, so the records add up
-/// to what left the wallet.
+/// Each record is what its address lost or gained. The fee goes to the owner of the first wallet
+/// input, so the records add up to what left the wallet.
+///
+/// Strangers who helped fund it split its fee in a way it doesn't say, so the wallet's share stays
+/// inside the amount.
 pub(crate) fn summarize(
     info: &TxInfo,
     address: &str,
@@ -95,37 +124,47 @@ pub(crate) fn summarize(
     let bundle = info.tx.transparent_bundle().ok_or(ZcashError::Protocol)?;
     let mut ours_in_zat = 0;
     let mut ours_out_zat = 0;
-    let mut others_out_zat = 0;
+    let mut total_in_zat = 0;
+    let mut total_out_zat = u64::from(info.tx.zip233_amount());
     let mut sender = None;
     let mut recipient = None;
     let mut stranger = None;
     let mut payer = None;
-    let mut has_other_payer = false;
+    let mut is_spender = false;
+    let mut is_receiver = false;
+    let mut has_stranger = false;
     if !is_coinbase(&info.tx) {
         for input in bundle.vin() {
             let output = previous_outputs.get(input.prevout()).ok_or(ZcashError::Protocol)?;
+            let value_zat = u64::from(output.value());
+            total_in_zat = add(total_in_zat, value_zat)?;
             let owner = owner_of(output);
             if owner == Some(address) {
-                ours_in_zat = add(ours_in_zat, u64::from(output.value()))?;
+                is_spender = true;
+                ours_in_zat = add(ours_in_zat, value_zat)?;
             } else if sender.is_none() {
                 sender = CODEC.address_of(&output.script_pubkey().0.0);
             }
-            if let Some(owner) = owner {
-                payer.get_or_insert(owner);
-                has_other_payer |= owner != address;
+            match owner {
+                Some(owner) => {
+                    payer.get_or_insert(owner);
+                }
+                None => has_stranger = true,
             }
         }
     }
     // No address names a post-quantum output, but it still pays someone else.
     for output in bundle.pq_outputs() {
-        others_out_zat = add(others_out_zat, u64::from(output.value()))?;
+        total_out_zat = add(total_out_zat, u64::from(output.value()))?;
     }
     for output in bundle.vout() {
+        let value_zat = u64::from(output.value());
+        total_out_zat = add(total_out_zat, value_zat)?;
         let owner = owner_of(output);
         if owner == Some(address) {
-            ours_out_zat = add(ours_out_zat, u64::from(output.value()))?;
+            is_receiver = true;
+            ours_out_zat = add(ours_out_zat, value_zat)?;
         } else {
-            others_out_zat = add(others_out_zat, u64::from(output.value()))?;
             let named = CODEC.address_of(&output.script_pubkey().0.0);
             if recipient.is_none() {
                 recipient.clone_from(&named);
@@ -135,10 +174,10 @@ pub(crate) fn summarize(
             }
         }
     }
-    if ours_in_zat == 0 && ours_out_zat == 0 {
+    if !is_spender && !is_receiver {
         return Err(ZcashError::Protocol);
     }
-    let fee_zat = if is_coinbase(&info.tx) {
+    let whole_fee_zat = if is_coinbase(&info.tx) {
         None
     } else {
         info.tx
@@ -146,41 +185,30 @@ pub(crate) fn summarize(
             .map_err(|_| ZcashError::Protocol)?
             .map(u64::from)
     };
-    let is_shielded = info.tx.sprout_bundle().is_some()
-        || info.tx.sapling_bundle().is_some()
-        || info.tx.orchard_bundle().is_some()
-        || info.tx.ironwood_bundle().is_some()
-        || !info.tx.uninterpreted_bundles().is_empty();
-    let paid = stranger.or(recipient);
-    let (direction, amount_zat, counterparty) = if has_other_payer {
-        let charged_zat = if payer == Some(address) { fee_zat.unwrap_or_default() } else { 0 };
-        let cost_zat = add(ours_out_zat, charged_zat)?;
+    let fee_zat = whole_fee_zat
+        .filter(|_| payer == Some(address) && !has_stranger)
+        // Shielded or post-quantum funds make up a shortfall, and don't say whose they are.
+        .filter(|fee_zat| total_in_zat >= total_out_zat + fee_zat);
+    let cost_zat = add(ours_out_zat, fee_zat.unwrap_or_default())?;
+    // What no output explains went to a shielded recipient we can't see.
+    let (direction, amount_zat, counterparty) = if is_spender {
         match ours_in_zat.checked_sub(cost_zat) {
             Some(0) => (TxDirection::SelfTransfer, ours_out_zat, None),
-            Some(lost_zat) => (TxDirection::Outgoing, lost_zat, paid),
+            Some(lost_zat) => (TxDirection::Outgoing, lost_zat, stranger.or(recipient)),
             None => (TxDirection::Incoming, cost_zat - ours_in_zat, sender),
         }
     } else {
-        let spent_zat =
-            ours_in_zat.saturating_sub(ours_out_zat).saturating_sub(fee_zat.unwrap_or_default());
-        // Paying no one else transparently is a self transfer, unless shielded parts took
-        // more than the fee. The rest then went to a shielded recipient we can't see.
-        if ours_out_zat > ours_in_zat {
-            (TxDirection::Incoming, ours_out_zat - ours_in_zat, sender)
-        } else if others_out_zat == 0 && (!is_shielded || spent_zat == 0) {
-            (TxDirection::SelfTransfer, ours_out_zat, None)
-        } else {
-            (TxDirection::Outgoing, spent_zat, paid)
-        }
+        (TxDirection::Incoming, ours_out_zat, sender)
     };
     Ok(Record {
         txid: info.tx.txid().to_string(),
         direction,
         amount_zat,
-        fee_zat: fee_zat.filter(|_| payer == Some(address)),
+        fee_zat,
         counterparty,
         height: info.height,
         timestamp: info.block_unix_secs,
+        expiry_height: Some(u32::from(info.tx.expiry_height())).filter(|height| *height > 0),
     })
 }
 
@@ -189,7 +217,10 @@ mod tests {
     use std::sync::Arc;
 
     use zcash_primitives::transaction::{Authorized, TransactionData, TxVersion};
-    use zcash_protocol::consensus::{BlockHeight, BranchId, MAIN_NETWORK};
+    use zcash_protocol::{
+        consensus::{BlockHeight, BranchId, MAIN_NETWORK},
+        value::ZatBalance,
+    };
     use zcash_script::script::Code;
     use zcash_transparent::{
         address::Script,
@@ -263,5 +294,53 @@ mod tests {
         let received = summarize(&info, &change, &own, &previous).unwrap();
         assert_eq!((received.direction, received.amount_zat), (TxDirection::Incoming, 10_000));
         assert_eq!(sent.amount_zat - received.amount_zat, 120_000);
+    }
+
+    #[test]
+    fn bug_a_payment_strangers_helped_fund_costs_the_address_only_what_it_put_in() {
+        let (ours, theirs) = (key_address(7), key_address(9));
+        let own = BTreeSet::from([ours.clone()]);
+        let (info, previous) =
+            pooled(&[(&ours, 20_000), (&theirs, 980_000)], vec![output(&theirs, 900_000)]);
+        let record = summarize(&info, &ours, &own, &previous).unwrap();
+        assert_eq!(record.direction, TxDirection::Outgoing);
+        assert_eq!(
+            record.amount_zat + record.fee_zat.unwrap_or_default(),
+            20_000,
+            "expected the amount and fee to add up to the 20000 zatoshis the address spent, not \
+             the whole fee the strangers mostly paid, got {record:?}"
+        );
+    }
+
+    #[test]
+    fn bug_value_removed_from_circulation_is_recorded_as_spent() {
+        let ours = key_address(7);
+        let own = BTreeSet::from([ours.clone()]);
+        let (spending, previous) = pooled(&[(&ours, 100_000)], vec![output(&ours, 38_000)]);
+        // ZIP 233: a v7 transaction can remove value from circulation, which no output shows.
+        let tx = TransactionData::<Authorized>::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            BlockHeight::from_u32(3_700_000),
+            ZatBalance::const_from_i64(62_000),
+            |point| previous.get(point).map(TxOut::value),
+            Zatoshis::const_from_u64(60_000),
+            Zatoshis::const_from_u64(2_000),
+            spending.tx.transparent_bundle().cloned(),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let info = TxInfo { tx: Arc::new(tx), ..spending };
+        let record = summarize(&info, &ours, &own, &previous).unwrap();
+        assert_eq!(
+            (record.direction, record.amount_zat, record.fee_zat),
+            (TxDirection::Outgoing, 60_000, Some(2_000)),
+            "expected the 60000 zatoshis that left the wallet for no one to be spent, not a \
+             transfer to itself that lost only the fee"
+        );
     }
 }

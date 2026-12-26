@@ -6,14 +6,14 @@ use jelly_net::{Endpoint, HttpConnector, Network, ProbeReport};
 use crate::adapter::TonAdapter;
 use crate::entry::SPEC;
 use crate::identity::TonIdentity;
-use crate::node::PooledNode;
+use crate::node::{PooledNode, REQUEST_SPACING};
 
 pub async fn build(
     network: &Network,
     request: &BuildRequest,
 ) -> Result<Arc<dyn ChainAdapter>, BuildError> {
     let pool = network.primary_pool(&SPEC, rpc(network))?;
-    let node = PooledNode::new(pool, network.http()).map_err(ChainError::from)?;
+    let node = PooledNode::new(pool, network.http(), REQUEST_SPACING).map_err(ChainError::from)?;
     let adapter = TonAdapter::new(
         Arc::new(node),
         Arc::clone(&request.cursors),

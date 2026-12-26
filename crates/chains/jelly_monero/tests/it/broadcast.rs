@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
@@ -10,9 +11,11 @@ use jelly_core::{
 };
 use jelly_monero::test_util::{account_balance, in_flight, key_images, refusal};
 use parking_lot::Mutex;
+use tokio::sync::Notify;
+use tokio::time::timeout;
 
 use crate::common::{
-    ENDPOINT, FakeNode, Harness, config, fixture_adapter, stored_scan, stored_sends,
+    ENDPOINT, FakeNode, Harness, base_chain, config, fixture_adapter, stored_scan, stored_sends,
 };
 
 #[tokio::test]
@@ -221,6 +224,50 @@ async fn retrying_after_reservation_persistence_fails_never_sends_untracked_byte
 }
 
 #[tokio::test]
+async fn a_refused_send_whose_release_cannot_be_stored_stays_unresolved() {
+    let mut harness = Harness::new().await;
+    let cursors = Arc::new(FailOnceReservationStore {
+        stored: Arc::clone(&harness.cursors),
+        node: Arc::clone(&harness.node),
+        should_fail_reserve: AtomicBool::new(false),
+        reserved_before_broadcast: Mutex::new(None),
+    });
+    harness.adapter = fixture_adapter(
+        Arc::<FakeNode>::clone(&harness.node),
+        Arc::<FailOnceReservationStore>::clone(&cursors),
+        Arc::<FakeClock>::clone(&harness.clock),
+        config(),
+    )
+    .await;
+    harness.node.refuse_with(Some(refusal("fee too low")));
+    harness.node.hook_broadcasts(move |_| {
+        cursors.should_fail_reserve.store(true, Ordering::SeqCst);
+        Box::pin(async {})
+    });
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    let error = harness.adapter.broadcast(&signed).await.expect_err("the node refused it");
+    assert_eq!(
+        (error.code(), in_flight(&harness.adapter)),
+        (ErrorCode::Unresolved, 1),
+        "the stored reservation would have the next session send it again: {error}"
+    );
+}
+
+#[tokio::test]
+async fn a_send_that_already_landed_is_never_answered_as_if_it_had_not_gone_out() {
+    let harness = Harness::new().await;
+    let (_, signed) = harness.send(Some(1_000)).await;
+    let landed = harness.tip + 1;
+    harness.node.serve(base_chain(harness.height).landed(landed, 1, &signed).finish());
+    harness.node.set_tip(landed);
+    harness.sync().await;
+    assert_eq!(in_flight(&harness.adapter), 0, "the scan settled it");
+    let error = harness.adapter.broadcast(&signed).await.expect_err("it is no longer in flight");
+    assert_eq!(error.code(), ErrorCode::Unresolved, "{error}");
+}
+
+#[tokio::test]
 async fn a_refusal_the_network_will_never_accept_releases_the_inputs_at_once() {
     let harness = Harness::new().await;
     let spendable = account_balance(&harness.adapter, 0).spendable();
@@ -312,5 +359,72 @@ async fn a_refusal_that_says_it_did_not_land_releases_the_inputs() {
         account_balance(&harness.adapter, 0).spendable(),
         spendable,
         "the rebuild the refusal asks for needs these inputs back"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_refusal_from_another_node_keeps_a_send_whose_ring_node_may_have_taken_it() {
+    let harness = Harness::new().await;
+    harness.node.lose_named_answers();
+    harness.node.refuse_with(Some(refusal("busy")));
+
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    let error = harness.adapter.broadcast(&signed).await.expect_err("no node confirmed it");
+    assert_eq!(
+        harness.node.published(),
+        vec![signed.raw.as_bytes().to_vec()],
+        "the ring node took the bytes and only its answer was lost"
+    );
+
+    assert_eq!(
+        (error.code(), in_flight(&harness.adapter)),
+        (ErrorCode::Unresolved, 1),
+        "expected the send to stay unresolved with its inputs reserved, since the ring node may \
+         relay it, but a second node's refusal released them: {error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bug_a_refused_first_attempt_keeps_a_send_an_overlapping_pass_delivered() {
+    let harness = Harness::new().await;
+    let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
+    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    harness.node.hook_broadcasts({
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        move |endpoint| {
+            let should_hold = endpoint.is_some();
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            Box::pin(async move {
+                if should_hold {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            })
+        }
+    });
+
+    let overlapping = async {
+        entered.notified().await;
+        harness.node.set_named_unreachable(true);
+        let _ = timeout(Duration::from_secs(60), harness.sync()).await;
+        harness.node.set_named_unreachable(false);
+        harness.node.refuse_with(Some(refusal("invalid input")));
+        release.notify_one();
+    };
+    let (sent, ()) = tokio::join!(harness.adapter.broadcast(&signed), overlapping);
+
+    let delivered = harness.node.published().len();
+    let is_reported_unsent = matches!(sent, Err(ChainError::Rejected(_)));
+    assert!(
+        delivered == 0 || (in_flight(&harness.adapter) == 1 && !is_reported_unsent),
+        "expected a send another node took from a pass to stay in flight, but the refusal the ring \
+         node gave the first attempt released its inputs: {delivered} delivered, {} in flight, and \
+         the broadcast answered {sent:?}",
+        in_flight(&harness.adapter)
     );
 }

@@ -52,6 +52,7 @@ pub(crate) fn tracked(signature: &str, address_id: i64) -> Tracked {
         amount: 1_000,
         recipient: String::from("peer"),
         expiry_height: 330,
+        charge_lamports: 5_000,
         raw: String::from("AQID"),
         is_sent: false,
     }

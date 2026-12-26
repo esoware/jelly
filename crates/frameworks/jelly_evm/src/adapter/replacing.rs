@@ -45,12 +45,15 @@ impl Replacing {
 
     fn speed_up(self, tokens: &TokenTable, fee: &FeeSelection) -> Result<Draft, EvmError> {
         let price = self.price(fee)?;
+        let paid = self.original.amount;
+        let is_send_max = self.original.is_send_max;
         Ok(Draft {
             from_address_id: self.from_address_id,
             to: Ok(self.original.to),
             asset: self.original.asset,
             token: tokens.of_sent(self.original.asset)?,
-            amount: SendAmount::Exact { value: self.original.amount },
+            amount: if is_send_max { SendAmount::Max } else { SendAmount::Exact { value: paid } },
+            at_most: is_send_max.then_some(paid),
             overrides: Overrides { calldata: self.original.calldata, ..price },
             is_cancel: false,
         })
@@ -65,6 +68,7 @@ impl Replacing {
             asset: native,
             token: None,
             amount: SendAmount::Exact { value: Amount::ZERO },
+            at_most: None,
             overrides: self.price(fee)?,
             is_cancel: true,
         })

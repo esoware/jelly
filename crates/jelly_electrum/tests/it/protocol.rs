@@ -105,7 +105,7 @@ mod scripts {
         fake.always(Method::GetHistory, Answer::Result(raw(HISTORY, "/result")));
         let client = fake.client().await.expect("the fake negotiates");
         let answered = client.histories(&[script()]).await.expect("a history");
-        let entries = answered.first().expect("one script, one history");
+        let entries = answered[0].as_ref().expect("one script, one history");
         let want = vector(HISTORY);
 
         assert_eq!(
@@ -154,7 +154,9 @@ mod scripts {
 
         let first = client.histories(&[script()]).await.expect("a history");
         let second = client.histories(&[script()]).await.expect("a history");
-        let digest = |answered: &[Vec<HistoryEntry>]| HistoryDigest::of(&answered[0]);
+        let digest = |answered: &[Result<Vec<HistoryEntry>, ElectrumError>]| {
+            HistoryDigest::of(answered[0].as_ref().expect("one script, one history"))
+        };
         assert_eq!(digest(&first), digest(&second));
         assert!(digest(&first).is_some());
     }
@@ -170,7 +172,9 @@ mod scripts {
 
         let before = client.histories(&[script()]).await.expect("a history");
         let after = client.histories(&[script()]).await.expect("a history");
-        assert_ne!(HistoryDigest::of(&before[0]), HistoryDigest::of(&after[0]));
+        let [before, after] =
+            [&before[0], &after[0]].map(|listed| listed.as_ref().expect("one script, one history"));
+        assert_ne!(HistoryDigest::of(before), HistoryDigest::of(after));
     }
 
     #[tokio::test]
@@ -179,7 +183,7 @@ mod scripts {
         fake.always(Method::ListUnspent, Answer::Result(raw(LISTUNSPENT, "/result")));
         let client = fake.client().await.expect("the fake negotiates");
         let answered = client.unspents(&[script()]).await.expect("unspents");
-        let unspents = answered.first().expect("one script, one list");
+        let unspents = answered[0].as_ref().expect("one script, one list");
         let want = vector(LISTUNSPENT);
 
         let outpoints: Vec<String> =

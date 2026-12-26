@@ -1,3 +1,4 @@
+use std::mem::replace;
 use std::slice::from_ref;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -6,7 +7,7 @@ use std::time::Duration;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope, CursorStore as _,
     Deadline, ReservationSlot, ScanStream, ScriptKind, SignedTx, TokenId, TxOutcome,
-    test_util::{ControlledCursorStore, FakeEventSink, assert_refused},
+    test_util::{ControlledCursorStore, FakeEventSink, RefusingCursorStore, assert_refused},
 };
 use jelly_ton::TonAdapter;
 use serde_json::{Value, json};
@@ -15,8 +16,8 @@ use tonlib_core::tlb_types::tlb::TLB as _;
 use tonlib_core::types::TonAddress;
 
 use super::common::{
-    Node, RECIPIENT, USDT_SECRET, key, key_of, outbound, replay_usdt, request, row, watched,
-    watched_as,
+    Node, RECIPIENT, USDT_SECRET, key, key_of, outbound, replay_usdt, request, row, three_passes,
+    watched, watched_as,
 };
 
 const BUSY: &str = "Wait for the pending TON payment to finish before sending again.";
@@ -174,6 +175,21 @@ async fn send_before_a_long_walk(node: &Arc<Node>) -> (TonAdapter, SignedTx) {
     (adapter, signed)
 }
 
+fn land(node: &Node, signed: &SignedTx) -> Value {
+    let mut state = node.state.lock();
+    let owner = state.sender.clone();
+    let recipient = TonAddress::from_base64_url(RECIPIENT).expect("the recipient parses");
+    let unix_secs = node.clock.now_secs().expect("the clock reads");
+    let at = (50_000_000_000_001, u32::try_from(unix_secs).expect("the time fits"));
+    let inbound = Cell::from_boc(signed.raw.as_bytes()).expect("the send is a BOC").to_arc();
+    let paid = outbound(&owner, &recipient, 10, Cell::default().to_arc(), at)
+        .expect("the message serializes");
+    let landed =
+        row(&owner, &inbound, vec![paid], &state.position, at, false).expect("the row serializes");
+    state.position = landed["transaction_id"].clone();
+    landed
+}
+
 #[tokio::test]
 async fn a_send_that_never_landed_expires_while_a_long_history_is_still_being_read() {
     let node = Node::new();
@@ -195,17 +211,8 @@ async fn a_send_that_lands_past_the_head_of_a_long_walk_is_resent_until_then_and
     adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
     assert_eq!(node.state.lock().submissions.len(), 2);
     assert_refused(&adapter.build_tx(&request()).await.unwrap_err(), BUSY);
-    {
-        let mut state = node.state.lock();
-        let owner = state.sender.clone();
-        let recipient = TonAddress::from_base64_url(RECIPIENT).unwrap();
-        let at = (50_000_000_000_001, u32::try_from(node.clock.now_secs().unwrap()).unwrap());
-        let inbound = Cell::from_boc(signed.raw.as_bytes()).unwrap().to_arc();
-        let paid = outbound(&owner, &recipient, 10, Cell::default().to_arc(), at).unwrap();
-        let landed = row(&owner, &inbound, vec![paid], &state.position, at, false).unwrap();
-        state.position = landed["transaction_id"].clone();
-        state.pages.push_back(json!([landed]));
-    }
+    let landed = land(&node, &signed);
+    node.state.lock().pages.push_back(json!([landed]));
     let events = FakeEventSink::new();
     let progress = adapter.sync(Deadline::NEVER, &events).await.unwrap();
     assert!(!progress.is_history_complete);
@@ -376,4 +383,94 @@ async fn unreadable_stored_state_blocks_every_build_broadcast_and_pass_and_is_le
             assert_eq!(node.state.lock().submissions.len(), 1);
         }
     }
+}
+
+#[tokio::test]
+async fn a_payment_that_already_left_stays_unresolved_when_sending_it_again_fails() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let tx = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    node.clock.advance(Duration::from_secs(301));
+    let expired = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(expired, ChainError::Unresolved(_)), "{expired:?}");
+
+    let row: Value = serde_json::from_str(include_str!("../fixtures/settlement.json")).unwrap();
+    {
+        let mut state = node.state.lock();
+        state.position = row["transaction_id"].clone();
+        state.pages.push_back(json!([row]));
+    }
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    let landed = adapter.broadcast(&signed).await.unwrap_err();
+    assert!(matches!(landed, ChainError::Unresolved(_)), "{landed:?}");
+    assert_eq!(node.state.lock().submissions.len(), 1);
+}
+
+#[tokio::test]
+async fn bug_a_broadcast_stopped_by_a_failed_write_releases_its_address() {
+    let node = Node::new();
+    let cursors = Arc::new(RefusingCursorStore::default());
+    let adapter = node.adapter_over(Arc::<RefusingCursorStore>::clone(&cursors));
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    let tx = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    cursors.reservation_refusal().store(true, Ordering::SeqCst);
+    let error = adapter.broadcast(&signed).await.unwrap_err();
+    // The engine discards a payment only after a rejection.
+    assert!(!matches!(error, ChainError::Rejected(_)), "{error:?}");
+    cursors.reservation_refusal().store(false, Ordering::SeqCst);
+    assert!(node.state.lock().submissions.is_empty());
+    let rebuilt = adapter.build_tx(&request()).await;
+    assert!(rebuilt.is_ok(), "the payment never left, yet it blocks the next one: {rebuilt:?}");
+}
+
+#[tokio::test]
+async fn bug_a_send_settles_while_an_older_page_of_history_cannot_be_read() {
+    let node = Node::new();
+    let (adapter, signed) = send_before_a_long_walk(&node).await;
+    {
+        let mut state = node.state.lock();
+        state.oldest_lt = state.position["lt"].as_str().unwrap().parse().unwrap();
+        state.pages.truncate(1);
+    }
+    let _ = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
+    let landed = land(&node, &signed);
+    node.state.lock().pages = vec![json!([landed]); 9].into();
+    let events = FakeEventSink::new();
+    let outcomes = three_passes(&adapter, &events).await;
+    let next = adapter.build_tx(&request()).await;
+    assert!(
+        next.is_ok() && events.records().iter().any(|record| record.txid == signed.txid),
+        "the node serves the send as the newest transaction: {next:?}, {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_send_is_never_built_on_a_state_older_than_the_last_send() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    let tx = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&tx, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    let row: Value = serde_json::from_str(include_str!("../fixtures/settlement.json")).unwrap();
+    let before_send = {
+        let mut state = node.state.lock();
+        state.seqno = 2;
+        state.pages.push_back(json!([row]));
+        replace(&mut state.position, row["transaction_id"].clone())
+    };
+    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+    {
+        let mut state = node.state.lock();
+        state.tip -= 1;
+        state.seqno = 1;
+        state.position = before_send;
+    }
+    let next = adapter.build_tx(&request()).await;
+    let is_used = next.as_ref().is_ok_and(|next| {
+        next.preview.details.iter().any(|row| row.label == "Sequence" && row.value == "1")
+    });
+    assert!(!is_used, "the wallet contract refuses a sequence number it has used: {next:?}");
 }

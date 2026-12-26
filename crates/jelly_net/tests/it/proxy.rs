@@ -8,7 +8,10 @@ use jelly_core::{
     ChainId, Clock, FailureKind, PinStore, ProxySetting, Transport,
     test_util::{FakeClock, MemoryPinStore},
 };
-use jelly_net::{Dialer, Endpoint, HttpClient, HttpRequest, NetError, test_util::read_head};
+use jelly_net::{
+    Dialer, Endpoint, HttpClient, HttpRequest, NetError,
+    test_util::{LoopbackHttp, read_head},
+};
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -51,7 +54,7 @@ async fn take(stream: &mut TcpStream, seen: &Seen, count: usize) -> io::Result<V
     Ok(buffer)
 }
 
-fn socks_proxy(listener: TcpListener, seen: Seen) -> JoinHandle<io::Result<()>> {
+fn socks_proxy(listener: TcpListener, seen: Seen, reply: u8) -> JoinHandle<io::Result<()>> {
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await?;
         take(&mut stream, &seen, 3).await?;
@@ -59,7 +62,7 @@ fn socks_proxy(listener: TcpListener, seen: Seen) -> JoinHandle<io::Result<()>> 
 
         let head = take(&mut stream, &seen, 5).await?;
         take(&mut stream, &seen, usize::from(head[4]) + 2).await?;
-        stream.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await
+        stream.write_all(&[0x05, reply, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await
     })
 }
 
@@ -80,7 +83,7 @@ fn http_proxy(
 async fn a_socks_proxy_is_handed_the_target_as_a_name() {
     let (address, listening) = listener().await.expect("a loopback port");
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let proxy_task = socks_proxy(listening, Arc::clone(&seen));
+    let proxy_task = socks_proxy(listening, Arc::clone(&seen), 0x00);
 
     let proxy = ProxySetting::Socks5h { url: format!("socks5h://{address}") };
     let error = dialer(proxy)
@@ -269,7 +272,7 @@ async fn an_http_proxy_is_asked_for_an_ipv6_target_in_brackets() {
 async fn a_socks_proxy_address_without_a_scheme_reaches_the_proxy_from_a_raw_socket() {
     let (address, listening) = listener().await.expect("a loopback port");
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let proxy_task = socks_proxy(listening, Arc::clone(&seen));
+    let proxy_task = socks_proxy(listening, Arc::clone(&seen), 0x00);
 
     let proxy = ProxySetting::Socks5h { url: address.to_string() };
     HttpClient::new(Some(&proxy)).expect("the shared http client takes the address");
@@ -379,4 +382,40 @@ async fn an_http_proxy_address_with_credentials_authenticates_with_them() {
         });
     assert!(has_credentials, "{head}");
     proxy_task.await.expect("the proxy task ran").expect("the proxy read the whole request");
+}
+
+#[tokio::test]
+async fn bug_a_socks_proxy_whose_host_is_not_ascii_is_never_bypassed_by_the_http_client() {
+    let target =
+        LoopbackHttp::start(|_| ("200 OK", String::new())).await.expect("a loopback server");
+    let endpoint = endpoint(target.url()).expect("a loopback endpoint");
+
+    // The zero width space a web page can leave in copied text.
+    let proxy = ProxySetting::Socks5h { url: "socks5h://127.0.0.1\u{200b}:9050".to_owned() };
+    if let Ok(http) = HttpClient::new(Some(&proxy)) {
+        let _ = http.send(&endpoint, "", HttpRequest::get(Duration::from_secs(5))).await;
+    }
+
+    assert!(
+        target.requests().is_empty(),
+        "with a proxy configured, the request should go through it or fail, but it went \
+         straight to the endpoint"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_target_the_socks_proxy_cannot_reach_is_a_connect_failure() {
+    let (address, listening) = listener().await.expect("a loopback port");
+    // RFC 1928, section 6: 0x04 is host unreachable.
+    let proxy_task = socks_proxy(listening, Seen::default(), 0x04);
+
+    let proxy = ProxySetting::Socks5h { url: format!("socks5h://{address}") };
+    let error = dialer(proxy).connect(&target()).await.expect_err("the target is unreachable");
+    proxy_task.await.expect("the proxy task ran").expect("the proxy read the whole request");
+
+    assert_eq!(
+        error.kind(),
+        FailureKind::Connect,
+        "no connection was made, so nothing can have been sent: {error}"
+    );
 }

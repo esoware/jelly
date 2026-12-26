@@ -17,8 +17,12 @@ use serde_json::value::{RawValue, to_raw_value};
 
 use crate::broadcast::BroadcastReply;
 use crate::config::CHAIN;
-use crate::error::{self, INVALID_REQUEST, PARSE_ERROR, SolanaError};
+use crate::error::{self, ANCHOR_NOT_FOUND, INVALID_REQUEST, PARSE_ERROR, SolanaError};
 use crate::method::Method;
+use crate::rpc::{
+    BlockhashInfo, Commitment, CommitmentQuery, Contextual, PrioritizationFee, RawAccount,
+    SignatureRow, SignatureStatus, Simulation, TransactionRow,
+};
 
 const TARGET: &str = "jelly::solana::node";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -31,13 +35,20 @@ const PRUNED_RECHECK: Duration = Duration::from_secs(600);
 pub struct RpcCall {
     method: Method,
     params: Box<RawValue>,
+    least_expiry_height: u64,
 }
 
 impl RpcCall {
     /// `params` is the whole positional list, usually a tuple.
     pub(crate) fn new<P: Serialize>(method: Method, params: &P) -> Self {
         let params = to_raw_value(params).expect("rpc parameters are plain json values");
-        Self { method, params }
+        Self { method, params, least_expiry_height: 0 }
+    }
+
+    /// A node behind the network hands out a blockhash that is already dead at `block_height`.
+    pub(crate) fn blockhash(commitment: Commitment, block_height: u64) -> Self {
+        let query = (CommitmentQuery { commitment },);
+        Self { least_expiry_height: block_height, ..Self::new(Method::GetLatestBlockhash, &query) }
     }
 
     pub const fn method(&self) -> Method {
@@ -108,7 +119,8 @@ impl Answered {
 /// `call` tries endpoints until one answers, `batch` keeps call order, and `broadcast` tries
 /// one endpoint only, so a transport failure leaves the outcome unknown.
 ///
-/// An endpoint that refuses `getFirstAvailableBlock` answers it `null`, in a batch too.
+/// A refused `getFirstAvailableBlock` answers `null`, in a batch too. So does a signature page
+/// whose `before` the endpoint's ledger doesn't hold.
 #[async_trait]
 pub trait SolanaNode: Send + Sync + fmt::Debug {
     async fn call(&self, call: &RpcCall) -> Result<Answered, SolanaError>;
@@ -193,7 +205,7 @@ impl PooledNode {
                 let request = request.clone();
                 async move {
                     let answer = endpoint.rpc(&request, REQUEST_TIMEOUT).await;
-                    let result = null_if_refused(method, answer)?;
+                    let result = usable(endpoint.label(), call, answer)?;
                     Ok(Answered::new(endpoint.label().clone(), vec![result]))
                 }
             })
@@ -290,13 +302,14 @@ impl SolanaNode for PooledNode {
                 let (first_block, items) = (first_block.clone(), items.clone());
                 async move {
                     let label = endpoint.label().clone();
-                    let first_slot = endpoint.rpc(&first_block, REQUEST_TIMEOUT).await?;
+                    let first_slot: u64 = endpoint.rpc(&first_block, REQUEST_TIMEOUT).await?;
                     if first_slot > 0 {
                         let recheck_at = clock.deadline_in(PRUNED_RECHECK);
                         ledgers.lock().insert(label.clone(), Ledger::Pruned { recheck_at });
-                        return Err(
-                            SolanaError::PrunedLedger { endpoint: label, first_slot }.into()
-                        );
+                        return Err(NetError::passed_over(
+                            &label,
+                            "it does not keep the whole ledger",
+                        ));
                     }
                     ledgers.lock().insert(label, Ledger::Whole);
                     answer_on(&endpoint, calls, &items, singles, is_batching).await
@@ -329,15 +342,49 @@ impl SolanaNode for PooledNode {
     }
 }
 
-fn null_if_refused(
-    method: Method,
+/// Checked while the pool can still pass over the endpoint.
+fn usable(
+    endpoint: &EndpointLabel,
+    call: &RpcCall,
     answer: Result<Box<RawValue>, NetError>,
 ) -> Result<Box<RawValue>, NetError> {
-    match answer {
-        Err(NetError::Rpc { .. }) if method == Method::GetFirstAvailableBlock => {
-            Ok(RawValue::NULL.to_owned())
+    let method = call.method();
+    let result = match (method, answer) {
+        (Method::GetFirstAvailableBlock, Err(NetError::Rpc { .. }))
+        | (Method::GetSignaturesForAddress, Err(NetError::Rpc { code: ANCHOR_NOT_FOUND, .. })) => {
+            return Ok(RawValue::NULL.to_owned());
         }
-        answer => answer,
+        (_, answer) => answer?,
+    };
+    check_shape(method, &result)
+        .map_err(|source| SolanaError::unreadable(endpoint, method, &source))?;
+    let is_dead = method == Method::GetLatestBlockhash
+        && serde_json::from_str::<Contextual<BlockhashInfo>>(result.get())
+            .is_ok_and(|read| read.value.last_valid_block_height < call.least_expiry_height);
+    if is_dead {
+        return Err(NetError::passed_over(endpoint, "its newest blockhash has already expired"));
+    }
+    Ok(result)
+}
+
+fn check_shape(method: Method, result: &RawValue) -> serde_json::Result<()> {
+    fn reads<T: DeserializeOwned>(result: &RawValue) -> serde_json::Result<()> {
+        serde_json::from_str::<T>(result.get()).map(drop)
+    }
+    match method {
+        Method::GetGenesisHash | Method::SendTransaction => reads::<String>(result),
+        Method::GetFirstAvailableBlock => reads::<Option<u64>>(result),
+        Method::GetSlot | Method::GetBlockHeight | Method::GetMinimumBalanceForRentExemption => {
+            reads::<u64>(result)
+        }
+        Method::GetBalance => reads::<Contextual<u64>>(result),
+        Method::GetAccountInfo => reads::<Contextual<Option<RawAccount>>>(result),
+        Method::GetLatestBlockhash => reads::<Contextual<BlockhashInfo>>(result),
+        Method::GetRecentPrioritizationFees => reads::<Vec<PrioritizationFee>>(result),
+        Method::GetSignaturesForAddress => reads::<Vec<SignatureRow>>(result),
+        Method::GetSignatureStatuses => reads::<Contextual<Vec<Option<SignatureStatus>>>>(result),
+        Method::GetTransaction => reads::<Option<TransactionRow>>(result),
+        Method::SimulateTransaction => reads::<Contextual<Simulation>>(result),
     }
 }
 
@@ -358,7 +405,7 @@ async fn answer_on(
             // The official endpoint answers any batch of two or more as rate limited, however
             // idle the caller was, and takes the same calls one at a time. A real limit refuses
             // the single call too.
-            Err(NetError::RateLimited { .. }) => {
+            Err(NetError::RateLimited { .. } | NetError::Status { status: 413, .. }) => {
                 let (first, rest) = items.split_first().expect("a batch carries at least one call");
                 let mut answers = answer_each(endpoint, from_ref(first)).await?;
                 singles.lock().insert(endpoint.label().clone());
@@ -371,7 +418,7 @@ async fn answer_on(
     let results = calls
         .iter()
         .zip(answers)
-        .map(|(call, answer)| null_if_refused(call.method(), answer))
+        .map(|(call, answer)| usable(endpoint.label(), call, answer))
         .collect::<Result<_, _>>()?;
     Ok(Answered::new(endpoint.label().clone(), results))
 }
@@ -420,6 +467,7 @@ fn should_retry_singly(error: &SolanaError) -> bool {
         | NetError::Status { .. }
         | NetError::RateLimited { .. }
         | NetError::Rpc { .. }
+        | NetError::PassedOver { .. }
         | NetError::WrongNetwork { .. }
         | NetError::NoEndpoints { .. }
         | NetError::NoneReady { .. }
@@ -432,32 +480,24 @@ fn should_retry_singly(error: &SolanaError) -> bool {
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        ChainId, EndpointAttempt, SystemClock, Transport,
-        test_util::{FakeClock, endpoint},
+        ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _, EndpointAttempt,
+        ScanStream, SystemClock, Transport,
+        test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, endpoint},
     };
-    use jelly_net::{
-        HttpClient, HttpConnector, NetRuntime, NoIdentity, PacerPolicy, test_util::LoopbackHttp,
-    };
+    use jelly_net::test_util::{LoopbackHttp, http_pool};
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::adapter::SolanaAdapter;
     use crate::client::{SolanaClient, Source};
     use crate::config::SolanaConfig;
     use crate::cursor::{SignatureCursor, Walk};
-    use crate::rpc::{Commitment, CommitmentQuery};
+    use crate::fixtures::OWNER;
+    use crate::route::Route;
 
     /// Building a pool opens no socket, so nothing is identified.
     fn pool(chain: ChainId, urls: &[&str]) -> Arc<Pool<HttpEndpoint>> {
-        let http = HttpClient::new(None).expect("an http client");
-        let runtime = NetRuntime::with_pacing(Arc::new(SystemClock), PacerPolicy::UNTHROTTLED);
-        let connector = HttpConnector::new(http, Arc::new(NoIdentity));
-        let endpoints = urls
-            .iter()
-            .map(|url| {
-                Endpoint::parse(chain, Transport::HttpJsonrpc, url).expect("an endpoint url")
-            })
-            .collect();
-        Arc::new(runtime.pool(chain, Transport::HttpJsonrpc, Arc::new(connector), endpoints))
+        http_pool(chain, Transport::HttpJsonrpc, Arc::new(SystemClock), urls)
     }
 
     fn node(chain: ChainId, urls: &[&str]) -> Result<PooledNode, SolanaError> {
@@ -533,10 +573,17 @@ mod tests {
 
     /// Answers one call at a time, and refuses any method not in `results`.
     async fn serving(results: &'static [(Method, &'static str)]) -> LoopbackHttp {
+        refusing_batches("429 Too Many Requests", results).await
+    }
+
+    async fn refusing_batches(
+        status: &'static str,
+        results: &'static [(Method, &'static str)],
+    ) -> LoopbackHttp {
         LoopbackHttp::start(move |request| {
             let call: Value = serde_json::from_str(&request.body).expect("a json request");
             if call.is_array() {
-                return ("429 Too Many Requests", String::from("{}"));
+                return (status, String::from("{}"));
             }
             let served = results.iter().find(|(method, _)| call["method"] == method.as_str());
             match served {
@@ -546,6 +593,16 @@ mod tests {
                 }
                 None => ("429 Too Many Requests", String::from("{}")),
             }
+        })
+        .await
+        .expect("a loopback server")
+    }
+
+    async fn answering(
+        answer: impl Fn(&str, &Value) -> Result<Value, i64> + Send + Sync + 'static,
+    ) -> LoopbackHttp {
+        LoopbackHttp::json_rpc(move |method, params| {
+            answer(method, params).map_err(|code| (code, "refused"))
         })
         .await
         .expect("a loopback server")
@@ -603,25 +660,14 @@ mod tests {
             .into_iter()
             .flat_map(|code| cases.map(|case| (code, case)))
         {
-            let server = LoopbackHttp::start(move |request| {
-                let document: Value = serde_json::from_str(&request.body).expect("a json request");
-                let answer = |call: &Value| {
-                    let id = &call["id"];
-                    if call["method"] == Method::GetFirstAvailableBlock.as_str() {
-                        let error = json!({ "code": code, "message": "refused" });
-                        json!({ "jsonrpc": "2.0", "id": id, "error": error })
-                    } else {
-                        json!({ "jsonrpc": "2.0", "id": id, "result": [] })
-                    }
-                };
-                let body = match document.as_array() {
-                    Some(calls) => Value::Array(calls.iter().map(answer).collect()),
-                    None => answer(&document),
-                };
-                ("200 OK", body.to_string())
+            let server = answering(move |method, _| {
+                if method == Method::GetFirstAvailableBlock.as_str() {
+                    Err(code)
+                } else {
+                    Ok(json!([]))
+                }
             })
-            .await
-            .expect("a loopback server");
+            .await;
             let node = node(ChainId::Solana, &[server.url()]).unwrap();
             node.is_batching.store(is_batching, Ordering::SeqCst);
             if is_single {
@@ -641,6 +687,114 @@ mod tests {
             }
             assert!(!walk.finish(0, false).is_complete(), "{case}: no first block ends no history");
         }
+    }
+
+    /// Agave without long-term storage refuses a `before` its ledger no longer holds with `-32020`.
+    #[tokio::test]
+    async fn bug_a_backfill_anchor_the_node_has_pruned_does_not_hold_back_newer_history() {
+        const TRANSACTION: &str = include_str!("../tests/fixtures/tx_native_transfer.json");
+        let server = answering(|method, params| match method {
+            "getSlot" => Ok(json!(10_000_000)),
+            "getBlockHeight" => Ok(json!(9_000_000)),
+            "getFirstAvailableBlock" => Ok(json!(9_500_000)),
+            "getBalance" => Ok(json!({ "value": 0 })),
+            "getAccountInfo" => Ok(json!({ "value": null })),
+            "getTransaction" => Ok(serde_json::from_str(TRANSACTION).expect("a transaction")),
+            "getSignaturesForAddress" if params[1]["before"] == "pruned" => Err(-32020),
+            "getSignaturesForAddress" if params[0] == OWNER.to_string() => {
+                Ok(json!([{ "signature": "newer", "slot": 9_999_999 }]))
+            }
+            _ => Ok(json!([])),
+        })
+        .await;
+        let half_read = json!({ "version": 2, "scan": {
+            "newest": "read",
+            "backfillBefore": "pruned",
+            "throughSlot": 9_600_000,
+            "backfillComplete": false,
+        } });
+        let cursors = Arc::new(MemoryCursorStore::new());
+        cursors
+            .advance(
+                CursorScope::Address(7),
+                ScanStream::SolanaSignatures,
+                CursorBytes::new(half_read.to_string().into_bytes()),
+            )
+            .await
+            .unwrap();
+        let node = node(ChainId::Solana, &[server.url()]).unwrap();
+        let adapter =
+            SolanaAdapter::builder(Arc::new(node), cursors, Arc::new(SystemClock)).build();
+        let owner = WatchedAddressBuilder::new(7, ChainId::Solana, &OWNER.to_string()).build();
+        adapter.set_watch_set(&[owner]).await.unwrap();
+
+        let events = FakeEventSink::new();
+        let outcome = adapter.sync(Deadline::NEVER, &events).await;
+        let recorded: Vec<String> =
+            events.records().iter().map(|record| record.txid.value().to_owned()).collect();
+        assert_eq!(recorded, ["newer"], "only older history waits for an archive: {outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn bug_an_endpoint_whose_answer_cannot_be_read_is_passed_over_for_the_next() {
+        let broken = answering(|_, _| Ok(Value::Null)).await;
+        let working = answering(|_, _| Ok(json!(7))).await;
+        let node = node(ChainId::Solana, &[broken.url(), working.url()]).unwrap();
+        let tip = SolanaClient::new(Arc::new(node), &SolanaConfig::default()).tip().await;
+        assert!(
+            tip.as_ref().is_ok_and(|tip| tip.slot == 7),
+            "a slot of null is no answer, and the next endpoint has one: {tip:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bug_a_blockhash_the_wallet_has_already_seen_expire_is_asked_of_the_next_endpoint() {
+        const BLOCK_HEIGHT: u64 = 1_000;
+        let handing_out = |expiry_height: u64| {
+            answering(move |method, _| {
+                Ok(match method {
+                    "getLatestBlockhash" => json!({ "context": { "slot": 1 }, "value": {
+                        "blockhash": "HezQLwwK3aecM7H2cRSqFhidamdAHUNXcUgiyP7FcTjA",
+                        "lastValidBlockHeight": expiry_height,
+                    } }),
+                    "getBalance" => json!({ "context": { "slot": 1 }, "value": 0 }),
+                    _ => json!({ "context": { "slot": 1 }, "value": null }),
+                })
+            })
+        };
+        let route = Route::native(OWNER, OWNER);
+        for is_batching in [true, false] {
+            let behind = handing_out(BLOCK_HEIGHT - 1).await;
+            let current = handing_out(BLOCK_HEIGHT + 150).await;
+            let read = async |urls: &[&str]| {
+                let node = node(ChainId::Solana, urls).unwrap();
+                node.is_batching.store(is_batching, Ordering::SeqCst);
+                let client = SolanaClient::new(Arc::new(node), &SolanaConfig::default());
+                client.build_reads(&route, BLOCK_HEIGHT, &[]).await
+            };
+
+            let reads = read(&[behind.url(), current.url()]).await;
+            assert!(
+                reads.as_ref().is_ok_and(|reads| {
+                    reads.blockhash.last_valid_block_height == BLOCK_HEIGHT + 150
+                }),
+                "batching: {is_batching}, the second endpoint has a live one: {reads:?}"
+            );
+            let reads = read(&[behind.url()]).await;
+            assert!(reads.is_err(), "a payment on a dead blockhash can never land: {reads:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bug_a_batch_refused_with_http_413_is_sent_one_call_at_a_time() {
+        let server = refusing_batches("413 Payload Too Large", &[(Method::GetSlot, "7")]).await;
+        let node = node(ChainId::Solana, &[server.url()]).unwrap();
+        let answered = node.batch(&[slot_call(), slot_call()]).await;
+        assert!(
+            answered.as_ref().is_ok_and(|answered| answered.results.len() == 2),
+            "the endpoint answers each call alone, and refuses the same batch in every pass: \
+             {answered:?}"
+        );
     }
 
     #[tokio::test]

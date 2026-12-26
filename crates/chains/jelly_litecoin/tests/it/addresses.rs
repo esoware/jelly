@@ -130,6 +130,13 @@ fn every_litecoin_form_this_build_spends_passes_the_gate_untouched() {
     }
 }
 
+/// LIP-0002's anyone-can-spend `ExtAddr`, this one from block 3235608.
+#[test]
+fn bug_an_mweb_extension_address_is_refused_as_a_recipient() {
+    let extension = "ltc1g7gus7ahr39y36jvc6309uqv68zqtwm94tfd4nx0kgm5p23k296msh38ugn";
+    assert!(PARAMS.canonical(extension).is_err(), "{extension} should be refused");
+}
+
 #[test]
 fn payment_uris_yield_the_address_they_pay() {
     for case in &vectors().uris.accepted {

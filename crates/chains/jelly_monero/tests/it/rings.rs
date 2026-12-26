@@ -1,7 +1,16 @@
-use jelly_core::{ChainAdapter as _, SignedTx};
-use monero_wallet::WalletOutput;
+use std::future::ready;
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+use std::time::Duration;
 
-use crate::common::{Harness, config, reopen, rings_in, stored_sends};
+use jelly_core::{ChainAdapter as _, Clock as _, SignedTx, test_util::FakeEventSink};
+use monero_wallet::WalletOutput;
+use parking_lot::Mutex;
+
+use crate::common::{
+    CHAIN_BLOCKS, ChainBuilder, Harness, base_chain, config, recorded_block, reopen, rings_in,
+    stored_sends,
+};
 
 async fn abandoned(harness: &Harness, amount: u64) -> SignedTx {
     let unsigned =
@@ -66,4 +75,99 @@ async fn reusing_a_ring_asks_only_the_node_the_distribution_came_from() {
     let endpoints = harness.node.ring_endpoints();
     assert_eq!(endpoints.len(), asked + 1, "one request validates the ring");
     assert!(endpoints.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+async fn misplaced() -> Harness {
+    let harness = Harness::unsynced(config()).await;
+    // monero-interface's `ScannableBlock` says that nothing checks this index.
+    let mut misplaced = recorded_block(&harness.recorded);
+    let index = misplaced.output_index_for_first_ringct_output.expect("the block holds outputs");
+    misplaced.output_index_for_first_ringct_output = Some(index + 1_000);
+    harness.node.serve(
+        ChainBuilder::new([0; 32])
+            .recorded(misplaced)
+            .run(harness.height + 1, CHAIN_BLOCKS, 1)
+            .finish(),
+    );
+    let events = FakeEventSink::new();
+    let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+    let _ = harness.adapter.sync(deadline, &events).await;
+
+    harness.node.serve(base_chain(harness.height).finish());
+    harness.sync().await;
+    harness
+}
+
+#[tokio::test]
+async fn bug_a_wrong_output_index_from_one_node_does_not_strand_the_coins_for_good() {
+    let harness = misplaced().await;
+    let request = harness.request(Some(1_000));
+    let mut built = harness.adapter.build_tx(&request).await;
+    if built.is_err() {
+        harness.sync().await;
+        built = harness.adapter.build_tx(&request).await;
+    }
+    assert!(
+        built.is_ok(),
+        "expected the coins to become spendable once every node is honest, but the wallet keeps \
+         the index the first one made up: {:?}",
+        built.err()
+    );
+}
+
+#[tokio::test]
+async fn bug_a_misplaced_coin_no_node_answered_for_is_checked_again_on_the_next_pass() {
+    let harness = misplaced().await;
+    let request = harness.request(Some(1_000));
+    harness.adapter.build_tx(&request).await.expect_err("the ring node has no such coin there");
+
+    harness.node.time_out_blocks_when(|_| true);
+    harness.sync().await;
+    harness.node.time_out_blocks_when(|_| false);
+    harness.sync().await;
+    let built = harness.adapter.build_tx(&request).await;
+    assert!(
+        built.is_ok(),
+        "expected the coin to be placed right once a node answers for it, got {:?}",
+        built.err()
+    );
+}
+
+#[tokio::test]
+async fn bug_failed_requests_never_narrow_a_recheck_to_the_block_of_the_coin() {
+    let harness = misplaced().await;
+    let request = harness.request(Some(1_000));
+    harness.adapter.build_tx(&request).await.expect_err("the ring node has no such coin there");
+
+    harness.node.serve(
+        ChainBuilder::new([0; 32])
+            .recorded(recorded_block(&harness.recorded))
+            .run(harness.height + 1, CHAIN_BLOCKS + 1, 1)
+            .finish(),
+    );
+    harness.node.set_tip(harness.tip + 1);
+    harness.node.time_out_blocks_when(|_| true);
+    for _ in 0..10 {
+        let deadline = harness.clock.deadline_in(Duration::from_secs(30));
+        harness.adapter.sync(deadline, &FakeEventSink::new()).await.expect_err("no block arrives");
+    }
+    harness.node.time_out_blocks_when(|_| false);
+    let asked: Arc<Mutex<Vec<RangeInclusive<u64>>>> = Arc::default();
+    let seen = Arc::clone(&asked);
+    harness.node.hook_blocks(move |range| {
+        seen.lock().push(range.clone());
+        Box::pin(ready(()))
+    });
+    harness.sync().await;
+    let rechecks: Vec<u64> = asked
+        .lock()
+        .iter()
+        .filter(|range| range.contains(&harness.height))
+        .map(|range| range.end() - range.start() + 1)
+        .collect();
+    assert!(!rechecks.is_empty(), "the coin in doubt was not checked again");
+    assert!(
+        rechecks.iter().all(|&count| count == config().batch_blocks),
+        "after ten failed requests the node was asked for {rechecks:?} blocks around the coin"
+    );
 }

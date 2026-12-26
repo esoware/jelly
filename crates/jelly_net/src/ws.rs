@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::{Bytes, Message};
+use tokio_tungstenite::tungstenite::{self, Bytes, Message};
 use url::Url;
 
 use crate::connect::{Connect, Identity, IdentityCheck};
@@ -32,6 +32,7 @@ use crate::endpoint::{Endpoint, UrlRejection};
 use crate::error::NetError;
 use crate::jsonrpc::{JsonRpcRequest, JsonRpcResponse, decode_result, envelope_result};
 use crate::pool::{Outcome, Pool};
+use crate::retry_after::RetryAfter;
 
 const TARGET: &str = "jelly::net::ws";
 
@@ -124,36 +125,28 @@ impl WsClient {
     pub async fn register(&self, subscriptions: &[WsSubscription]) -> Result<(), NetError> {
         let connection = self.connection().await?;
         let mut guard = self.watching.lock().await;
-        match guard.as_mut() {
-            Some(state) if Arc::ptr_eq(&state.connection, &connection) => {
-                for subscription in subscriptions {
-                    if !state.registered.contains(subscription) {
-                        connection.subscribe(subscription).await?;
-                        state.registered.push(subscription.clone());
-                    }
-                }
-            }
-            _ => {
-                let mut registered = Vec::with_capacity(subscriptions.len());
-                for subscription in subscriptions {
-                    connection.subscribe(subscription).await?;
-                    registered.push(subscription.clone());
-                }
-                let seen = *connection.notices().borrow();
-                let last_wake_millis = guard.as_ref().map_or(0, |state| state.last_wake_millis);
-                *guard = Some(WatchState {
-                    connection: Arc::clone(&connection),
-                    registered,
-                    seen,
-                    last_wake_millis,
-                    is_fresh: true,
-                });
+        let last_wake_millis = guard.as_ref().map_or(0, |state| state.last_wake_millis);
+        let state = match guard.as_mut() {
+            Some(state) if Arc::ptr_eq(&state.connection, &connection) => state,
+            _ => guard.insert(WatchState {
+                connection: Arc::clone(&connection),
+                registered: Vec::with_capacity(subscriptions.len()),
+                seen: *connection.notices().borrow(),
+                last_wake_millis,
+                is_fresh: true,
+            }),
+        };
+        for subscription in subscriptions {
+            if !state.registered.contains(subscription) {
+                connection.subscribe(subscription).await?;
+                state.registered.push(subscription.clone());
+                state.is_fresh = true;
             }
         }
         Ok(())
     }
 
-    /// Returns at once after a fresh registration, so sync covers the unwatched gap.
+    /// Returns at once after a registration added something, so sync covers the unwatched gap.
     /// Canceling keeps unread pushes for the next call.
     pub async fn wait_notice(&self, floor: Duration) -> Result<(), NetError> {
         let _waiting = self.notice_wait.lock().await;
@@ -272,6 +265,17 @@ fn handshake_request(label: &EndpointLabel, url: &str) -> Result<Request, NetErr
     Ok(request)
 }
 
+/// Drops the answer, whose `Location` header can repeat a keyed URL.
+fn handshake_failure(label: &EndpointLabel, source: tungstenite::Error) -> NetError {
+    let tungstenite::Error::Http(answer) = source else {
+        return NetError::endpoint(label, FailureKind::Protocol, source);
+    };
+    if answer.status().is_success() {
+        return NetError::protocol(label, "the server did not switch to a websocket");
+    }
+    NetError::refused(label.clone(), answer.status().as_u16(), RetryAfter::of(answer.headers()))
+}
+
 struct WsConnection {
     /// First, so a drop aborts both loops before closing `outgoing` could end the write loop
     /// with a close frame.
@@ -304,7 +308,7 @@ impl WsConnection {
         let (stream, _response) =
             tokio_tungstenite::client_async_with_config(request, io, Some(config))
                 .await
-                .map_err(|source| NetError::endpoint(&label, FailureKind::Protocol, source))?;
+                .map_err(|source| handshake_failure(&label, source))?;
         let (sink, reader) = stream.split();
 
         let (outgoing, queue) = mpsc::channel(QUEUE_DEPTH);

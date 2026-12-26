@@ -138,6 +138,8 @@ forward! { transact =>
         |writer| writer.set_endpoint_pinned(chain, &url, is_pinned);
     fn delete_endpoint(chain: ChainId, url: String) -> () =
         |writer| writer.delete_endpoint(chain, &url);
+    fn delete_endpoint_health(chain: ChainId, url: String) -> () =
+        |writer| writer.delete_endpoint_health(chain, &url);
 
     fn put_pin(row: PinRow) -> () = |writer| writer.put_pin(&row);
 

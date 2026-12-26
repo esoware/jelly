@@ -18,6 +18,9 @@ const MAX_SCRYPT_MEMORY_BYTES: u64 = 1 << 30;
 /// can't refuse because its `r * p` overflows first.
 const MAX_SCRYPT_WORK_BYTES: u64 = 1 << 30;
 
+/// Covers SHA-256's padding and HMAC's outer hash.
+const HMAC_OVERHEAD_BYTES: u64 = 128;
+
 const MAX_PBKDF2_ROUNDS: u64 = 10_000_000;
 
 const PBKDF2_BLOCK_BYTES: usize = 32;
@@ -106,9 +109,15 @@ pub(crate) fn decrypt_keystore_v3(
     let mut plain = Zeroizing::new(ciphertext);
     Aes128Ctr::new(aes_key.into(), (&iv).into()).apply_keystream(&mut plain);
 
-    let secret = <&[u8; 32]>::try_from(plain.as_slice())
-        .map_err(|_| KeyError::InvalidKeyLength { got: plain.len() })?;
-    let key = Secp256k1Key::from_secret_bytes(secret)?;
+    let mut secret = Zeroizing::new([0u8; 32]);
+    // Before go-ethereum 7cc6b801e0 (September 2016), geth left out a key's leading zero bytes.
+    // A shorter payload may be no key, such as the Ledger path TRON's wallet-cli stores.
+    if !(30..=secret.len()).contains(&plain.len()) {
+        return Err(KeyError::InvalidKeyLength { got: plain.len() });
+    }
+    let leading_zeros = secret.len() - plain.len();
+    secret[leading_zeros..].copy_from_slice(&plain);
+    let key = Secp256k1Key::from_secret_bytes(&secret)?;
 
     // Optional, but a well-formed one must match the key.
     if let Some(claimed) = document.address.as_deref().map(hex_body)
@@ -148,7 +157,19 @@ impl ScryptParams {
         if memory_bytes > MAX_SCRYPT_MEMORY_BYTES {
             return Err(KeyError::KeystoreParams);
         }
-        if memory_bytes.saturating_mul(u64::from(self.p)) > MAX_SCRYPT_WORK_BYTES {
+        let mixed_bytes = memory_bytes.saturating_mul(u64::from(self.p));
+        if mixed_bytes > MAX_SCRYPT_WORK_BYTES {
+            return Err(KeyError::KeystoreParams);
+        }
+        // RFC 7914 section 6: the first PBKDF2 pass hashes the salt once per 32 bytes of the
+        // `128 * r * p` block, and the last hashes the block once per 32 bytes of the key.
+        let block_bytes = mixed_bytes / self.n;
+        let salt_passes = block_bytes / PBKDF2_BLOCK_BYTES as u64;
+        let block_passes = self.dklen.div_ceil(PBKDF2_BLOCK_BYTES) as u64;
+        let hashed_bytes = salt_passes
+            .saturating_mul(salt.len() as u64 + HMAC_OVERHEAD_BYTES)
+            .saturating_add(block_passes * block_bytes);
+        if hashed_bytes > MAX_SCRYPT_WORK_BYTES {
             return Err(KeyError::KeystoreParams);
         }
         let log_n =
@@ -198,6 +219,10 @@ fn unhex(text: &str) -> Result<Vec<u8>, KeyError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
     use jelly_core::test_util::{MARKER, assert_redacted};
     use serde::Deserialize;
 
@@ -350,5 +375,95 @@ mod tests {
         let key =
             decrypt_keystore_v3(&capitalized, &secret_text(&suite.password)).expect("decrypt");
         assert_eq!(key.with_secret_bytes(|secret| hex::encode(secret)), suite.secret);
+    }
+
+    /// geth's `31_byte_key` vector.
+    #[test]
+    fn bug_a_geth_key_file_without_the_leading_zero_byte_decrypts() {
+        let document = r#"{
+            "crypto": {
+                "cipher": "aes-128-ctr",
+                "cipherparams": {"iv": "e0c41130a323adc1446fc82f724bca2f"},
+                "ciphertext": "9517cd5bdbe69076f9bf5057248c6c050141e970efa36ce53692d5d59a3984",
+                "kdf": "scrypt",
+                "kdfparams": {
+                    "dklen": 32,
+                    "n": 2,
+                    "r": 8,
+                    "p": 1,
+                    "salt": "711f816911c92d649fb4c84b047915679933555030b3552c1212609b38208c63"
+                },
+                "mac": "d5e116151c6aa71470e67a7d42c9620c75c4d23229847dcc127794f0732b0db5"
+            },
+            "id": "fecfc4ce-e956-48fd-953b-30f8b52ed66c",
+            "version": 3
+        }"#;
+        let key = decrypt_keystore_v3(document, &secret_text("foo"))
+            .expect("the 31 bytes are the key without its leading zero");
+        assert_eq!(
+            key.with_secret_bytes(|secret| hex::encode(secret)),
+            "00fa7b3db73dc7dfdf8c5fbdb796d741e4488628c41fc4febd9160a866ba0f35"
+        );
+    }
+
+    fn sealed(payload: &[u8], password: &SecretText) -> String {
+        let params = serde_json::json!({"dklen": 32, "n": 2, "r": 8, "p": 1, "salt": "00"});
+        let derived = derive_key("scrypt", &params, password).unwrap();
+        let mut ciphertext = payload.to_vec();
+        let aes_key = derived.first_chunk::<16>().unwrap();
+        Aes128Ctr::new(aes_key.into(), (&[0u8; 16]).into()).apply_keystream(&mut ciphertext);
+        let mac = Keccak256::new().chain_update(&derived[16..32]).chain_update(&ciphertext);
+        let crypto = serde_json::json!({
+            "cipher": "aes-128-ctr",
+            "cipherparams": {"iv": "00".repeat(16)},
+            "ciphertext": hex::encode(&ciphertext),
+            "kdf": "scrypt",
+            "kdfparams": params,
+            "mac": hex::encode(mac.finalize()),
+        });
+        serde_json::json!({"crypto": crypto, "version": 3}).to_string()
+    }
+
+    #[test]
+    fn only_a_payload_short_by_a_leading_zero_or_two_is_padded_to_a_key() {
+        let password = secret_text("foo");
+        for length in [17, 29, 33] {
+            let refused = decrypt_keystore_v3(&sealed(&vec![0x6d; length], &password), &password);
+            assert!(
+                matches!(refused, Err(KeyError::InvalidKeyLength { got }) if got == length),
+                "{length} bytes: {refused:?}"
+            );
+        }
+        for length in 30..=32 {
+            let key = decrypt_keystore_v3(&sealed(&vec![0x6d; length], &password), &password)
+                .expect("the payload is a key");
+            let expected = "00".repeat(32 - length) + &"6d".repeat(length);
+            assert_eq!(key.with_secret_bytes(|secret| hex::encode(secret)), expected);
+        }
+    }
+
+    #[test]
+    fn bug_a_long_salt_cannot_stretch_the_scrypt_work_past_its_cap() {
+        let suite = vectors();
+        // 2^22 passes over a salt of 2^18 bytes.
+        let document = suite
+            .scrypt
+            .replace(r#""n":262144"#, r#""n":2"#)
+            .replace(r#""p":8"#, r#""p":1048576"#)
+            .replace(
+                "ab0c7876052600dd703518d6fc3fe8984592145b591fc8fb5c6d43190334ba19",
+                &"00".repeat(1 << 18),
+            );
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            sender.send(decrypt_keystore_v3(&document, &secret_text(&suite.password)))
+        });
+        let outcome = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a terabyte of work is refused before it starts");
+        assert!(
+            matches!(outcome, Err(KeyError::KeystoreParams | KeyError::KeystoreMalformed)),
+            "{outcome:?}"
+        );
     }
 }

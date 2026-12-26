@@ -1,6 +1,7 @@
 mod bump;
 mod child_paying;
 mod client;
+mod holdings;
 mod market;
 mod quote;
 mod replacing;
@@ -15,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bitcoin::Txid;
 use jelly_core::{
     AssetId, ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline,
     EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TxId, TxRequest,
@@ -36,7 +38,6 @@ use crate::error::UtxoError;
 use crate::fee_api::FeeApi;
 use crate::params::UtxoParams;
 use crate::pass::Fetched;
-use crate::utxo::Utxo;
 
 const TARGET: &str = "jelly::utxo::adapter";
 
@@ -158,40 +159,13 @@ impl UtxoAdapter {
         }
     }
 
-    /// Reads coins and tip under one lock, so a build can't pair one pass's coins with
-    /// another pass's height.
-    async fn snapshot(&self, sources: &[Watched]) -> Result<(Vec<Utxo>, Option<u32>), UtxoError> {
-        let (mut coins, unreported, tip) = {
-            let state = self.state.read();
-            let mut coins = Vec::new();
-            let mut unreported = Vec::new();
-            for source in sources {
-                match state.spendable(source.address_id, &self.claims) {
-                    Some(known) => coins.extend(known),
-                    None => unreported.push(source),
-                }
-            }
-            (coins, unreported, state.tip())
-        };
-        if unreported.is_empty() {
-            return Ok((coins, tip));
-        }
-        let mut stored = self.load_cursors(unreported.iter().copied()).await?;
-        for source in unreported {
-            if let Some(cursor) = stored.remove(&source.address_id) {
-                coins.extend(self.claims.spendable(&cursor.restore(&source.script)));
-            }
-        }
-        Ok((coins, None))
-    }
-
     async fn fee_context(&self) -> FeeContext {
         self.fee_cache.get(&self.params, &self.client, self.clock.as_ref()).await
     }
 
     async fn plan(&self, sources: Vec<Watched>, request: &TxRequest) -> Result<Plan, UtxoError> {
-        let (coins, tip) = self.snapshot(&sources).await?;
-        Plan::resolve(&self.params, &self.client, sources, coins, tip, request).await
+        let holdings = self.holdings(&sources).await?;
+        Plan::resolve(&self.params, &self.client, sources, holdings, request).await
     }
 
     async fn quote(&self, request: &TxRequest) -> Result<FeeQuote, UtxoError> {
@@ -210,8 +184,13 @@ impl UtxoAdapter {
         let rate = fee_context.rate_of(&self.params, &request.fee)?;
         let plan = self.plan(sources, request).await?;
         let built = send::build(&self.params, &fee_context, &plan, rate)?;
-        self.claims.claim(built.payload.unsigned_txid(), &built.payload.outpoints())?;
-        send::unsigned(&self.params, &built, &fee_context, 0)
+        let (owner, outpoints) = (built.payload.unsigned_txid(), built.payload.outpoints());
+        let conflicts = plan.conflicts(&outpoints);
+        let mut unsigned = send::unsigned(&self.params, &built, &fee_context, 0)?;
+        unsigned.preview.warnings.extend(plan.contested_warnings(&self.params, &conflicts));
+        self.claims.claim(owner, &outpoints)?;
+        self.claims.evict(owner, conflicts);
+        Ok(unsigned)
     }
 
     fn sign(&self, tx: &UnsignedTx, keys: &[KeyMaterial]) -> Result<SignedTx, UtxoError> {
@@ -222,6 +201,12 @@ impl UtxoAdapter {
     async fn deliver(&self, tx: &SignedTx) -> Result<TxId, UtxoError> {
         self.ensure_readable()?;
         send::deliver(&self.params, &self.client, tx).await
+    }
+
+    /// A rebuilt payment can have the same txid, so a refused one may already be on another server.
+    async fn can_be_pending(&self, tx: &SignedTx) -> bool {
+        let Ok(txid) = tx.txid.value().parse::<Txid>() else { return false };
+        self.unsettled().await.map_or(true, |unsettled| unsettled.contains(&txid))
     }
 }
 
@@ -262,7 +247,6 @@ impl ChainAdapter for UtxoAdapter {
                 Vec::new(),
             ));
         };
-        self.is_behind.store(!progress.is_history_complete, Ordering::Release);
         Ok(progress)
     }
 
@@ -307,14 +291,17 @@ impl ChainAdapter for UtxoAdapter {
     /// Records nothing. The build claimed the coins, and they stay claimed until a pass
     /// sees them spent.
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
-        self.deliver(tx).await.map_err(|error| {
-            // No pass resends a transaction, so one that no server read is simply not sent.
-            let is_unresolved =
-                error.rejection().is_some_and(|rejection| !rejection.retry.proves_absent())
-                    || matches!(error, UtxoError::Net(NetError::AllFailed { has_sent: true, .. }));
-            let error = error.into_chain_error(self.params.chain);
-            if is_unresolved { ChainError::unresolved(error) } else { error }
-        })
+        let error = match self.deliver(tx).await {
+            Ok(txid) => return Ok(txid),
+            Err(error) => error,
+        };
+        // No pass resends a transaction, so one that no server read is simply not sent.
+        let is_unresolved =
+            error.rejection().is_some_and(|rejection| !rejection.retry.proves_absent())
+                || matches!(error, UtxoError::Net(ref inner) if !inner.is_unsent())
+                || self.can_be_pending(tx).await;
+        let error = error.into_chain_error(self.params.chain);
+        Err(if is_unresolved { ChainError::unresolved(error) } else { error })
     }
 
     fn fee_bump(&self) -> Option<&dyn FeeBump> {
@@ -338,8 +325,72 @@ impl PendingTracker for UtxoAdapter {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
+    use jelly_core::{
+        Transport,
+        test_util::{FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder},
+    };
+    use jelly_electrum::test_util::ENDPOINT_URL;
+    use jelly_net::{Endpoint, NetRuntime, PacerPolicy};
+
     use super::*;
+    use crate::fixtures::{RECEIVED_SAT, Received, received};
+    use crate::test_util::{
+        BITCOIN, BLOCK_UNIX_SECONDS, FakeChain, MINED_AT, TIP, tx_spending, units,
+    };
+    use crate::utxo::{Origin, Utxo};
 
     const fn assert_send_sync<T: Send + Sync>() {}
     const _: () = assert_send_sync::<UtxoAdapter>();
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn bug_a_pass_never_frees_a_spent_coin_while_a_build_still_reads_it_as_unspent() {
+        let Received { ours, theirs, funding, payment } = received();
+        let send = tx_spending(&payment, 0, &[(theirs.script_pubkey(), 100_000)]);
+        let (txid, spent) = (send.compute_txid(), send.input[0].previous_output);
+        let chain = FakeChain::new();
+        chain.server.serves_bitcoin();
+        chain.tip(TIP, BLOCK_UNIX_SECONDS);
+        chain.header(BLOCK_UNIX_SECONDS);
+        chain.history(&[(payment.compute_txid(), i32::try_from(MINED_AT).unwrap()), (txid, 0)]);
+        chain.unspent(&[]);
+        chain.transactions(&[funding, payment, send]);
+
+        let params = UtxoParams { checkpoint: None, ..BITCOIN };
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
+        let runtime = NetRuntime::with_pacing(Arc::clone(&clock), PacerPolicy::UNTHROTTLED);
+        let connector = Arc::new(chain.server.connector(params.electrum_chain()));
+        let endpoint = Endpoint::parse(params.chain, Transport::ElectrumSsl, ENDPOINT_URL).unwrap();
+        let pool = runtime.pool(params.chain, Transport::ElectrumSsl, connector, vec![endpoint]);
+        let cursors = Arc::new(MemoryCursorStore::new());
+        let adapter = UtxoAdapter::new(&params, Arc::new(pool), cursors, clock, None).unwrap();
+        let watched = WatchedAddressBuilder::new(7, params.chain, ours.address()).build();
+        adapter.set_watch_set(&[watched]).await.unwrap();
+        let script = ours.script().clone();
+        let coin = Utxo::new(spent, units(RECEIVED_SAT), script, Some(MINED_AT), Origin::Ordinary);
+        adapter.state.write().record(7, vec![coin], &[], Arc::default());
+        adapter.claims.claim(txid, &[spent]).unwrap();
+
+        let adapter = Arc::new(adapter);
+        let passing = Arc::clone(&adapter);
+        let (pass, offered) = {
+            let reading = adapter.state.read();
+            let pass = tokio::spawn(async move {
+                let deadline = passing.clock.deadline_in(Duration::from_secs(60));
+                passing.sync(deadline, &FakeEventSink::new()).await
+            });
+            // A waiting writer turns new readers away, so this ends when the pass has to publish.
+            while !pass.is_finished() && adapter.state.try_read().is_some() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            (pass, reading.spendable(7, &adapter.claims).unwrap())
+        };
+        pass.await.unwrap().unwrap();
+        assert!(
+            offered.is_empty(),
+            "the send in the mempool should hold its coin until the pass publishes the new coins, \
+             but a build was offered {offered:?}"
+        );
+    }
 }

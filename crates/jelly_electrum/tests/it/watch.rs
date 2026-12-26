@@ -73,14 +73,14 @@ async fn a_changed_script_set_reregisters_before_waiting() {
 
 #[tokio::test]
 async fn a_refused_script_registration_degrades_to_headers_instead_of_failing() {
-    let fake = watching_fake();
-    fake.always(
-        Method::ScripthashSubscribe,
-        Answer::Error { code: 1, message: "history too large".to_owned() },
-    );
-    let client = fake.client().await.expect("the fake negotiates");
-    client.watch(&[script()]).await.expect("a refusal costs granularity, not the watch");
-    assert!(fake.has_been_called(Method::HeadersSubscribe), "the header registration stands");
+    for (code, message) in [(1, "history too large"), (-101, "excessive resource usage")] {
+        let fake = watching_fake();
+        let refusal = Answer::Error { code, message: message.to_owned() };
+        fake.always(Method::ScripthashSubscribe, refusal);
+        let client = fake.client().await.expect("the fake negotiates");
+        client.watch(&[script()]).await.expect("a refusal costs granularity, not the watch");
+        assert!(fake.has_been_called(Method::HeadersSubscribe), "the header registration stands");
+    }
 }
 
 #[tokio::test(start_paused = true)]

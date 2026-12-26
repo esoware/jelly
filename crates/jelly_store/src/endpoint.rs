@@ -51,6 +51,8 @@ statements! {
            last_failure = excluded.last_failure, \
            last_error = excluded.last_error";
 
+    DELETE_HEALTH = "DELETE FROM endpoint_health WHERE chain = ?1 AND url = ?2";
+
     LIST_HEALTH =
         "SELECT chain, url, score_permille, successes, failures, consecutive_failures, \
            latency_ms, last_success, last_failure, last_error FROM endpoint_health \
@@ -141,6 +143,15 @@ impl Writer<'_> {
             let id = EndpointLabel::from_url(url).to_string();
             return Err(StoreError::NotFound { entity: ENDPOINT, id });
         }
+        Ok(())
+    }
+
+    pub(crate) fn delete_endpoint_health(
+        &self,
+        chain: ChainId,
+        url: &str,
+    ) -> Result<(), StoreError> {
+        sql::run(self.connection, DELETE_HEALTH, params![chain.as_str(), url])?;
         Ok(())
     }
 

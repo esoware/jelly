@@ -106,7 +106,6 @@ fn served(token_rows: &str) -> Harness {
 async fn assert_each_adapter_read_everything_once(harness: &Harness) {
     harness.clock.advance(Duration::from_secs(600));
     harness.sync().await.expect("the pass completes");
-    let floor = ETHEREUM.backfill_floor;
     let starts: Vec<u64> = harness
         .history
         .as_ref()
@@ -115,8 +114,8 @@ async fn assert_each_adapter_read_everything_once(harness: &Harness) {
         .iter()
         .map(|(_, start)| *start)
         .collect();
-    assert_eq!(starts[..4], [floor; 4], "both adapters read the whole history");
-    assert!(starts[4..].iter().all(|start| *start > floor), "and only once: {starts:?}");
+    assert_eq!(starts[..4], [0; 4], "both adapters read the whole history");
+    assert!(starts[4..].iter().all(|start| *start > 0), "and only once: {starts:?}");
 }
 
 #[tokio::test]
@@ -170,11 +169,11 @@ async fn a_token_added_again_at_another_scale_before_any_pass_reads_the_whole_hi
     let harness = served(&transfer_rows()).rebuilt_with(&[ape()]).await;
     read_start(&harness, Some(7_000)).await;
     let harness = harness.rebuilt_with(&[ape()]).await;
-    assert!(read_start(&harness, Some(7_000)).await > ETHEREUM.backfill_floor);
+    assert!(read_start(&harness, Some(7_000)).await > 0);
 
     let rescaled = CustomToken::new(ChainId::Ethereum, APE, 6).unwrap();
     let harness = harness.rebuilt_with(&[]).await.rebuilt_with(&[rescaled]).await;
-    assert_eq!(read_start(&harness, Some(7_000)).await, ETHEREUM.backfill_floor);
+    assert_eq!(read_start(&harness, Some(7_000)).await, 0);
 }
 
 #[tokio::test]
@@ -191,7 +190,7 @@ async fn a_change_of_tokens_undone_after_a_pass_cut_short_reads_the_whole_histor
         harness.sync().await.expect_err("no balance was read");
         let harness = harness.rebuilt_with(kept).await;
         let start = read_start(&harness, ape_balance).await;
-        assert_eq!(start, ETHEREUM.backfill_floor, "{tried:?} in place of {kept:?}");
+        assert_eq!(start, 0, "{tried:?} in place of {kept:?}");
     }
 }
 

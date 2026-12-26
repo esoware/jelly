@@ -241,6 +241,16 @@ fn settled_confirmations_match_each_chains_finality() {
     }
 }
 
+/// Base's 200 ms blocks: <https://docs.base.org/upgrades/denim/200ms-blocks>.
+#[test]
+fn bug_base_gives_a_late_indexer_an_hour_of_real_blocks() {
+    let waited_secs = jelly_base::PARAMS.indexer_lag_blocks() * 200 / 1_000;
+    assert!(
+        waited_secs >= 3_600,
+        "expected an hour before a block's history counts as read, got {waited_secs} s"
+    );
+}
+
 /// The frontend shows `default_path`, but the engine derives from its parsed template.
 #[test]
 fn default_paths_match_their_parsed_templates() {

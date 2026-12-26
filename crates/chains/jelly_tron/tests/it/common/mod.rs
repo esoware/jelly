@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, ChainSyncProgress, Clock as _, CustomToken,
     Deadline, FailureKind, KeyKind, KeyMaterial, Token, TokenId, TxDetail, TxPreview, TxRequest,
-    TxWarningKind, UnsignedTx, WatchedAddress,
+    TxWarningKind, UnsignedTx, WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
         endpoint, key_material_of,
@@ -438,13 +438,17 @@ pub(crate) async fn pass(harness: &Harness, sink: &FakeEventSink) -> ChainSyncPr
 }
 
 /// The tip `now_block.json` holds, some seconds on.
-pub(crate) fn head_after(secs: i64) -> Answer {
-    Answer::body(&format!(
+pub(crate) fn head_json(secs: i64) -> String {
+    format!(
         r#"{{"blockID":"000000000515a651af7c721ebc0c55d84f973b989508d8f40ba10affa980fd3e",
             "block_header":{{"raw_data":{{"number":{},"timestamp":{}}}}}}}"#,
         85_304_913 + secs / 3,
         1_786_585_806_000 + secs * 1_000
-    ))
+    )
+}
+
+pub(crate) fn head_after(secs: i64) -> Answer {
+    Answer::Body(head_json(secs))
 }
 
 pub(crate) fn word(value: u128) -> String {
@@ -460,6 +464,23 @@ pub(crate) fn history_page(rows: &[&str], fingerprint: Option<&str>) -> Answer {
     let next =
         fingerprint.map_or_else(String::new, |cursor| format!(r#""fingerprint":"{cursor}""#));
     Answer::body(&format!(r#"{{"data":[{}],"meta":{{{next}}}}}"#, rows.join(",")))
+}
+
+/// The block the engine keeps for a transaction.
+pub(crate) fn block_kept(events: &[WalletEvent], txid: &str) -> Option<u64> {
+    let mut kept = None;
+    for event in events {
+        if let WalletEvent::TxDetected(record) = event
+            && record.txid.value() == txid
+        {
+            kept = record.height.or(kept);
+        } else if let WalletEvent::TxDropped(dropped) = event
+            && dropped.value() == txid
+        {
+            kept = None;
+        }
+    }
+    kept
 }
 
 pub(crate) fn transfer_row(

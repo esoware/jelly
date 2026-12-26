@@ -14,7 +14,7 @@ use tokio::sync::MutexGuard;
 use zeroize::Zeroizing;
 
 use crate::chains::{enabled_chains, restore_heights};
-use crate::error::blocking;
+use crate::error::{blocking, derivation_slot};
 use crate::seed::{self, NewSeed, SeedSource};
 use crate::session::{LockReason, LockState, Session};
 use crate::{WalletEngine, derive};
@@ -169,7 +169,13 @@ impl WalletEngine {
         require_new_password(&new)?;
         let current = VaultPassword::new(current);
         let new = VaultPassword::new(new);
-        session.vault_write(move |vault| vault.change_password(&current, &new)).await
+        let slot = derivation_slot().await;
+        session
+            .vault_write(move |vault| {
+                let _slot = slot;
+                vault.change_password(&current, &new)
+            })
+            .await
     }
 
     pub async fn update_wallet(

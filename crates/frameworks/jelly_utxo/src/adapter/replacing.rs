@@ -1,15 +1,18 @@
-use bitcoin::{Script, ScriptBuf};
-use jelly_core::{FeeRate, TxDirection};
+use std::collections::BTreeSet;
+
+use bitcoin::{Script, ScriptBuf, Txid};
+use jelly_core::{Amount, FeeRate, TxDirection};
 
 use crate::adapter::market::FeeContext;
-use crate::adapter::state::Descendants;
 use crate::adapter::watched::{Watched, sources_led_by, sources_of, spenders};
 use crate::build::BuiltTx;
 use crate::cursor::CursorPending;
 use crate::error::UtxoError;
+use crate::fee::check_relay_floor;
 use crate::original::Original;
 use crate::params::UtxoParams;
 use crate::replacement::{ReplacementRequest, build_replacement, min_replacement_rate};
+use crate::unsettled::Eviction;
 use crate::utxo::Utxo;
 
 /// Misidentifying the change only shifts which output pays the higher fee, never
@@ -20,7 +23,7 @@ pub(super) struct Replacing {
     sources: Vec<Watched>,
     recipient: ScriptBuf,
     recipient_address: String,
-    descendants: Descendants,
+    eviction: Eviction,
 }
 
 impl Replacing {
@@ -28,11 +31,18 @@ impl Replacing {
         params: &UtxoParams,
         watched: &[Watched],
         original: Original,
-        descendants: Descendants,
+        eviction: Eviction,
     ) -> Result<Self, UtxoError> {
         let txid = original.txid();
         let pays = |entry: &Watched, script: &Script| entry.script.script_pubkey() == script;
         let spenders = spenders(watched, &original)?;
+        let owned = original
+            .inputs()
+            .iter()
+            .filter(|coin| watched.iter().any(|entry| pays(entry, coin.script_pubkey())));
+        if owned.count() < original.tx().input.len() {
+            return Err(UtxoError::SharedFunding { txid });
+        }
         let outputs = &original.tx().output;
         let recipient_index = outputs
             .iter()
@@ -49,14 +59,14 @@ impl Replacing {
         let sources = sources_led_by(change, spenders);
         let recipient_address =
             params.address_of(&recipient).ok_or(UtxoError::UnnameableRecipient { txid })?;
-        Ok(Self { original, sources, recipient, recipient_address, descendants })
+        Ok(Self { original, sources, recipient, recipient_address, eviction })
     }
 
     pub(super) fn min_rate(&self, fee_context: &FeeContext) -> Result<FeeRate, UtxoError> {
         min_replacement_rate(
             fee_context.incremental_relay_fee,
             &self.original,
-            self.descendants.fee,
+            self.eviction.descendant_fee,
         )
     }
 
@@ -72,13 +82,20 @@ impl Replacing {
             } else {
                 TxDirection::Outgoing
             };
-        CursorPending { txid: self.original.txid(), direction, spends: self.original.spends() }
+        CursorPending {
+            txid: self.original.txid(),
+            direction,
+            spends: self.original.spends(),
+            fee: Some(self.original.fee()),
+            height: None,
+        }
     }
 
-    pub(super) const fn evicted(&self) -> usize {
-        self.descendants.count
+    pub(super) const fn evicted(&self) -> &BTreeSet<Txid> {
+        &self.eviction.txids
     }
 
+    /// The minimum leaves out what the descendants paid, which the planner adds to the fee.
     pub(super) fn build(
         &self,
         params: &UtxoParams,
@@ -87,6 +104,11 @@ impl Replacing {
         tip_height: u32,
         rate: FeeRate,
     ) -> Result<BuiltTx, UtxoError> {
+        if rate > self.original.rate() {
+            let incremental = fee_context.incremental_relay_fee;
+            let minimum = min_replacement_rate(incremental, &self.original, Amount::ZERO)?;
+            check_relay_floor(params, rate, minimum.max(fee_context.relay_floor))?;
+        }
         let request = ReplacementRequest {
             fee_rate: rate,
             sources: sources_of(&self.sources),
@@ -94,7 +116,7 @@ impl Replacing {
             to_script: &self.recipient,
             extras,
             tip_height,
-            descendant_fee: self.descendants.fee,
+            descendant_fee: self.eviction.descendant_fee,
             incremental_relay_fee: fee_context.incremental_relay_fee,
         };
         build_replacement(params, &self.original, &request)

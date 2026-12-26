@@ -116,3 +116,32 @@ async fn a_locked_wallet_has_no_book_to_read_or_write() {
     let removed = harness.engine.delete_contact(saved.id).await;
     assert!(matches!(removed, Err(CoreError::Locked)), "{removed:?}");
 }
+
+/// Exchanges credit a TON deposit by its comment.
+#[tokio::test]
+async fn bug_a_contact_never_silently_loses_the_comment_its_payment_request_carries() {
+    const REQUEST: &str =
+        "ton://transfer/UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx?text=deposit-4711";
+    let harness = harness().await;
+    harness.seed_wallet("book").await;
+
+    let outcome = harness.engine.add_contact(ChainId::Ton, REQUEST, "Exchange", None).await;
+    if let Ok(saved) = outcome {
+        assert!(
+            saved.address.contains("deposit-4711"),
+            "the comment must be kept or the request refused, but the contact pays {} without it",
+            saved.address
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_only_suggests_an_amount_is_saved_as_its_address() {
+    const ADDRESS: &str = "UQDYW_1eScJVxtitoBRksvoV9cCYo4uKGWLVNIHB1JqRRyQx";
+    let harness = harness().await;
+    harness.seed_wallet("book").await;
+
+    let request = format!("ton://transfer/{ADDRESS}?amount=100&text=");
+    let saved = harness.engine.add_contact(ChainId::Ton, &request, "Friend", None).await.unwrap();
+    assert_eq!(saved.address, ADDRESS);
+}

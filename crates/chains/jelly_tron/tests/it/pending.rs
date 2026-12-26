@@ -16,7 +16,8 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, Harness, TRX, head_after, key_material, ready, request, sender, watched,
+    Answer, FakeNode, Harness, TRX, block_kept, head_after, key_material, ready, request, sender,
+    watched,
 };
 
 /// Past the expiration of every build in these tests.
@@ -389,4 +390,66 @@ async fn unreadable_stored_sends_block_every_build_broadcast_and_pass() {
                 .with_bytes(|stored| stored == bytes)
         );
     }
+}
+
+/// java-tron solidifies a block once 19 of the 27 super representatives build on it, and two calls
+/// to one public gateway can reach nodes some blocks apart.
+#[tokio::test]
+async fn bug_a_send_is_not_reported_dead_before_the_blocks_it_could_be_in_are_solidified() {
+    let fake = sender()
+        .on(Route::NowBlock, head_after(603))
+        .on(Route::NowBlock, head_after(615))
+        .on(Route::TransactionById, Answer::body("{}"))
+        .on(Route::TransactionInfoById, Answer::body("{}"))
+        .on(
+            Route::TransactionInfoById,
+            Answer::body(r#"{"id":"aa","blockNumber":85305113,"fee":265000}"#),
+        );
+    let harness = ready(&fake).await;
+    let _ = sent(&harness).await;
+
+    let sink = FakeEventSink::new();
+    let mut outcomes = Vec::new();
+    for _ in 0..2u8 {
+        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+        outcomes.extend(records(&sink.drain()).into_iter().map(|record| record.outcome));
+    }
+    assert_eq!(
+        outcomes,
+        [TxOutcome::Success],
+        "a send mined in its last block is not first reported failed by a head one block past its \
+         expiration"
+    );
+}
+
+/// java-tron's `Manager.switchFork` puts the transactions of a dropped block back in the pool.
+#[tokio::test]
+async fn bug_a_send_a_fork_took_out_of_its_block_is_reported_as_no_longer_in_one() {
+    let fake = sender()
+        .on(Route::NowBlock, head_after(3))
+        .on(Route::NowBlock, head_after(30))
+        .on(Route::NowBlock, head_after(90))
+        .on(
+            Route::TransactionInfoById,
+            Answer::body(r#"{"id":"aa","blockNumber":85304914,"blockTimeStamp":1786585809000}"#),
+        )
+        .on(Route::TransactionInfoById, Answer::body("{}"))
+        .on(Route::TransactionById, Answer::body(r#"{"txID":"aa"}"#));
+    let harness = ready(&fake).await;
+    let signed = sent(&harness).await;
+
+    let sink = FakeEventSink::new();
+    harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+    let mut events = sink.drain();
+    assert_eq!(block_kept(&events, signed.txid.value()), Some(85_304_914), "the send landed");
+    for _ in 0..3u8 {
+        harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
+        events.extend(sink.drain());
+    }
+    assert_eq!(
+        block_kept(&events, signed.txid.value()),
+        None,
+        "a send back in the pool, with no receipt thirty blocks on, does not go on gaining \
+         confirmations in the block that lost it"
+    );
 }

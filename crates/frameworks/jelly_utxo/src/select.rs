@@ -157,9 +157,6 @@ fn fewest(
     candidates: &[Utxo],
     change_floor: Amount,
 ) -> Result<(usize, Priced), UtxoError> {
-    if price(request, target, candidates, change_floor).is_none() {
-        return Err(insufficient(request, target, candidates));
-    }
     let mut input_wu = 0;
     let mut too_few = 0;
     for (count, coin) in (1..).zip(candidates) {
@@ -172,6 +169,9 @@ fn fewest(
             return Ok((count, found));
         }
         too_few = count;
+    }
+    if price(request, target, candidates, change_floor).is_none() {
+        return Err(insufficient(request, target, candidates));
     }
     // Every candidate adds more than its input costs, so apart from rounding a longer
     // run pays whenever a shorter one does.
@@ -803,6 +803,17 @@ mod tests {
             matches!(refused, Err(UtxoError::TooManyInputs { inputs: 681 })),
             "expected a refusal for the coin count, got {refused:?}"
         );
+    }
+
+    /// A P2TR input weighs 57.5 vB and a node rounds the total up, so a coin worth a little more
+    /// than its own weight can still cost more than it holds.
+    #[test]
+    fn bug_a_payment_one_coin_covers_is_not_refused_for_a_dust_coin_beside_it() {
+        let scene = scene(&BITCOIN, ScriptKind::P2tr);
+        let request = scene.selection(100_000, TEN_PER_VB);
+        let coins = scene.coins(&[101_110, 576]);
+        scene.select(&request, &coins[..1]).expect("the large coin pays with nothing left over");
+        scene.select(&request, &coins).expect("a second coin can't make the payment unaffordable");
     }
 
     #[test]

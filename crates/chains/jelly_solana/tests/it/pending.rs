@@ -9,15 +9,12 @@ use jelly_solana::{Method, SolanaAdapter, SolanaConfig};
 use serde_json::json;
 
 use crate::common::{
-    self, Answer, FakeNode, Harness, PEER, native, owner_key, request, statuses, stock_usdc, usdc,
+    self, Answer, FakeNode, Harness, PEER, native, owner_key, request, sent, statuses, stock_usdc,
+    usdc,
 };
 
 async fn in_flight(harness: &Harness) -> SignedTx {
-    let unsigned =
-        harness.adapter.build_tx(&request(PEER, native(), 1_000)).await.expect("it builds");
-    let signed = harness.adapter.sign_tx(&unsigned, &[owner_key()]).expect("the owner signs");
-    harness.node.always(Method::SendTransaction, Answer::ok(&json!(signed.txid.value())));
-    harness.adapter.broadcast(&signed).await.expect("the node takes the bytes");
+    let signed = sent(harness, &request(PEER, native(), 1_000)).await;
     harness.drain();
     harness.node.forget_calls();
     signed
@@ -179,6 +176,49 @@ async fn a_send_whose_window_has_closed_is_reported_dead_with_no_fee() {
     assert_eq!(record.amount, Amount::from_base_units(1_000), "what was attempted");
     assert_eq!(harness.adapter.in_flight(), 0);
     assert_eq!(harness.node.count(Method::SendTransaction), 0, "a dead transaction is not resent");
+}
+
+#[tokio::test]
+async fn bug_a_send_older_than_the_nodes_ledger_is_not_reported_dead_on_its_silence() {
+    let harness = Harness::priced().await;
+    harness.node.always(
+        Method::GetLatestBlockhash,
+        Answer::ok(&common::contextual(&json!({
+            "blockhash": common::BLOCKHASH,
+            "lastValidBlockHeight": common::BLOCK_HEIGHT - 1_000_000,
+        }))),
+    );
+    in_flight(&harness).await;
+
+    harness.node.archive_answers(Answer::Unreachable);
+    harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
+    harness.sync().await.unwrap();
+    let records = harness.records();
+    assert!(
+        records.iter().all(|record| record.outcome != TxOutcome::Failed),
+        "the send may have landed in a block the node has dropped, and a user told it failed pays \
+         again: {records:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_send_with_no_status_that_is_listed_for_its_payer_is_reported_landed() {
+    let harness = Harness::priced().await;
+    let signed = in_flight(&harness).await;
+    harness.node.at(
+        Method::GetSignaturesForAddress,
+        common::OWNER,
+        Answer::ok(&json!([{ "signature": signed.txid.value(), "slot": 7, "err": null }])),
+    );
+    harness.node.always(Method::GetTransaction, Answer::Unreachable);
+    harness.node.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
+    harness.node.always(Method::GetBlockHeight, Answer::ok(&json!(common::EXPIRY_HEIGHT + 1)));
+
+    harness.sync().await.expect_err("the walk cannot read the transaction");
+    let records = harness.records();
+    let landed: Vec<_> = records.iter().map(|record| (record.outcome, record.height)).collect();
+    assert_eq!(landed, [(TxOutcome::Success, Some(7))]);
+    assert_eq!(harness.adapter.in_flight(), 0);
 }
 
 #[tokio::test]

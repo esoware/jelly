@@ -1,7 +1,7 @@
 use bitcoin::bech32::Fe32;
 use bitcoin::hashes::Hash as _;
 use bitcoin::opcodes::all::{OP_EQUAL, OP_HASH256};
-use bitcoin::{PubkeyHash, Script, ScriptBuf, ScriptHash};
+use bitcoin::{PubkeyHash, Script, ScriptBuf, ScriptHash, base58};
 use jelly_core::{Address, AddressCodec, AddressError, ChainId, ScriptKind};
 use jelly_utxo::{Base58Versions, Legacy, is_legacy};
 
@@ -62,11 +62,20 @@ fn parse(value: &str) -> Result<Parsed, AddressError> {
     if trimmed.is_empty() {
         return Err(AddressError::Empty { chain: CHAIN });
     }
-    let is_base32 = trimmed.chars().all(|character| Fe32::from_char(character).is_ok());
-    if !is_legacy(trimmed) && (trimmed.contains(':') || is_base32) {
+    if !is_legacy(trimmed) && (trimmed.contains(':') || is_bare_cashaddr(trimmed)) {
         parse_cashaddr(trimmed)
     } else {
         parse_legacy(trimmed)
+    }
+}
+
+/// The first character encodes the reserved bit and the type, so the four known types start
+/// with `q`, `p`, `z`, or `r`, and `3`, which starts a legacy script hash, sets the reserved bit.
+fn is_bare_cashaddr(text: &str) -> bool {
+    match text.chars().next().map(|first| first.to_ascii_lowercase()) {
+        Some('q' | 'p' | 'z' | 'r') => true,
+        Some('3') | None => false,
+        Some(_) => text.chars().all(|character| Fe32::from_char(character).is_ok()),
     }
 }
 
@@ -106,12 +115,25 @@ fn parse_cashaddr(value: &str) -> Result<Parsed, AddressError> {
 }
 
 fn parse_legacy(value: &str) -> Result<Parsed, AddressError> {
+    if let Some(hash) = legacy_p2sh32_hash(value) {
+        return Ok(Parsed { canonical: value.to_owned(), script: p2sh32_script(hash), kind: None });
+    }
     let legacy = LEGACY.decode(CHAIN, value)?;
     let kind = match legacy {
         Legacy::PubkeyHash(_) => Some(ScriptKind::P2pkh),
         Legacy::ScriptHash(_) => None,
     };
     Ok(Parsed { canonical: value.to_owned(), script: legacy.script_pubkey(), kind })
+}
+
+/// Bitcoin Cash Node's `DecodeLegacyAddr` takes 32 bytes under the script hash version too.
+fn legacy_p2sh32_hash(value: &str) -> Option<[u8; 32]> {
+    let decoded = base58::decode_check(value).ok()?;
+    let (&version, hash) = decoded.split_first()?;
+    if version != LEGACY.p2sh {
+        return None;
+    }
+    hash.try_into().ok()
 }
 
 /// P2SH32, which Bitcoin Cash added in May 2023.

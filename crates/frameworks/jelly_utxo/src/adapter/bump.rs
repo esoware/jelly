@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::slice::from_ref;
 
 use async_trait::async_trait;
 use bitcoin::Txid;
@@ -6,6 +7,7 @@ use jelly_core::{ChainError, FeeBump, FeeQuote, FeeRate, FeeSelection, TxId, Uns
 
 use crate::adapter::UtxoAdapter;
 use crate::adapter::child_paying::ChildPaying;
+use crate::adapter::holdings::Holdings;
 use crate::adapter::market::FeeContext;
 use crate::adapter::replacing::Replacing;
 use crate::adapter::{quote, send};
@@ -14,6 +16,7 @@ use crate::cpfp::Unconfirmed;
 use crate::error::UtxoError;
 use crate::original::Original;
 use crate::params::{BumpMethod, UtxoParams};
+use crate::preview::conflict_warning;
 use crate::utxo::Utxo;
 
 /// `DEFAULT_ANCESTOR_LIMIT` in Bitcoin Core and Litecoin Core, less one for the child.
@@ -30,6 +33,8 @@ struct ResolvedBump {
     fee_context: FeeContext,
     tip_height: u32,
     floor: FeeRate,
+    evicted: usize,
+    rivals: BTreeSet<Txid>,
 }
 
 impl ResolvedBump {
@@ -41,13 +46,6 @@ impl ResolvedBump {
             Bumping::Child(ref child) => {
                 child.build(params, &self.fee_context, &self.coins, self.tip_height, rate)
             }
-        }
-    }
-
-    const fn evicted(&self) -> usize {
-        match self.bumping {
-            Bumping::Replace(ref replacing) => replacing.evicted(),
-            Bumping::Child(_) => 0,
         }
     }
 }
@@ -70,12 +68,12 @@ impl UtxoAdapter {
         let original = self.pending_original(txid).await?;
         let bumping = match method {
             BumpMethod::Replace => {
-                let descendants = self.state.read().descendants(original.txid())?;
+                let eviction = self.unsettled().await?.eviction(original.txid())?;
                 Bumping::Replace(Replacing::resolve(
                     &self.params,
                     &self.watch_set(),
                     original,
-                    descendants,
+                    eviction,
                 )?)
             }
             BumpMethod::ChildPaysForParent => {
@@ -90,9 +88,28 @@ impl UtxoAdapter {
             }
             Bumping::Child(ref child) => (child.min_rate(), child.sources()),
         };
-        let (coins, known_tip) = self.snapshot(sources).await?;
-        let tip_height = send::tip_height(&self.client, known_tip).await?;
-        Ok(ResolvedBump { bumping, coins, fee_context, tip_height, floor })
+        let Holdings { free: mut coins, unsettled, tip, .. } = self.holdings(sources).await?;
+        let mut rivals = BTreeSet::new();
+        let evicted = match bumping {
+            Bumping::Replace(ref replacing) => {
+                let evicted = replacing.evicted();
+                rivals = unsettled.conflicts(&replacing.pending().spends);
+                rivals.retain(|txid| !evicted.contains(txid));
+                evicted.len() - 1 + self.claims.built_on(evicted)
+            }
+            Bumping::Child(ref child) => {
+                // No pass has listed the change of a send just made.
+                let change = child.change();
+                if !self.state.read().is_listed(&change.outpoint().txid)
+                    && unsettled.spenders(change.outpoint()).next().is_none()
+                {
+                    coins.extend(self.claims.spendable(from_ref(change)));
+                }
+                0
+            }
+        };
+        let tip_height = send::tip_height(&self.client, tip).await?;
+        Ok(ResolvedBump { bumping, coins, fee_context, tip_height, floor, evicted, rivals })
     }
 
     async fn quote_bump_at(&self, txid: &TxId, fee: &FeeSelection) -> Result<FeeQuote, UtxoError> {
@@ -115,6 +132,9 @@ impl UtxoAdapter {
         let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.floor)?;
         let built = resolved.build(&self.params, rate)?;
         let payload = &built.payload;
+        let mut unsigned =
+            send::unsigned(&self.params, &built, &resolved.fee_context, resolved.evicted)?;
+        unsigned.preview.warnings.extend(resolved.rivals.iter().copied().map(conflict_warning));
         match resolved.bumping {
             Bumping::Replace(ref replacing) => {
                 // A pass that never sees the original can't settle it as replaced, so
@@ -129,18 +149,17 @@ impl UtxoAdapter {
                         self.store_cursor(source.address_id, cursor).await?;
                     }
                 }
+                self.state.write().remember([&pending]);
                 drop(pass);
-                self.claims.take_over(
-                    payload.unsigned_txid(),
-                    &payload.outpoints(),
-                    &pending.spends,
-                );
+                let owner = payload.unsigned_txid();
+                self.claims.take_over(owner, &payload.outpoints(), &pending.spends);
+                self.claims.evict(owner, replacing.evicted() | &resolved.rivals);
             }
             Bumping::Child(_) => {
                 self.claims.claim(payload.unsigned_txid(), &payload.outpoints())?;
             }
         }
-        send::unsigned(&self.params, &built, &resolved.fee_context, resolved.evicted())
+        Ok(unsigned)
     }
 
     /// Every input's funding paid the wallet, so the last pass knows whether each

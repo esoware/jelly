@@ -6,12 +6,14 @@ use jelly_core::{
     CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,
     ScanStream, SignedTx,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
+use crate::client::Ledger;
 use crate::config::CHAIN;
 use crate::cursor::Cursor;
 use crate::error::XrpError;
+use crate::node::NewestLedger;
 use crate::payload::Payment;
 use crate::pending::{Pending, SignedBlob, Stage};
 use crate::sign;
@@ -66,11 +68,17 @@ pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     is_blocked: AtomicBool,
     pending: RwLock<BTreeMap<i64, Pending>>,
+    balance_ledgers: Mutex<BTreeMap<i64, NewestLedger>>,
 }
 
 impl States {
     pub(crate) fn new(cursors: Arc<dyn CursorStore>) -> Self {
-        Self { cursors, is_blocked: AtomicBool::new(false), pending: RwLock::new(BTreeMap::new()) }
+        Self {
+            cursors,
+            is_blocked: AtomicBool::new(false),
+            pending: RwLock::new(BTreeMap::new()),
+            balance_ledgers: Mutex::default(),
+        }
     }
 
     fn block_spending(&self) {
@@ -130,6 +138,25 @@ impl States {
         self.pending.read().contains_key(&address_id)
     }
 
+    pub(crate) fn awaited(&self, address_id: i64, hash: &str) -> Option<Payment> {
+        self.held(address_id)
+            .filter(|entry| matches!(&entry.stage, Stage::Sent(signed) if signed.hash == hash))
+            .map(|entry| entry.payment)
+    }
+
+    pub(crate) fn admit_balance(
+        &self,
+        address_id: i64,
+        ledger: &Ledger,
+        now_unix_secs: i64,
+    ) -> bool {
+        self.balance_ledgers.lock().entry(address_id).or_default().admit(
+            ledger.seq.into(),
+            ledger.close_time,
+            now_unix_secs,
+        )
+    }
+
     pub(crate) fn hold(&self, address_id: i64, payment: Payment) {
         self.pending.write().insert(address_id, Pending { payment, stage: Stage::Built });
     }
@@ -171,7 +198,10 @@ impl States {
         if signed.blob != presented.blob {
             return Err(invalid);
         }
-        self.persist_sent(address_id, &payment, &signed).await?;
+        if let Err(error) = self.persist_sent(address_id, &payment, &signed).await {
+            self.release_unsent(&payment);
+            return Err(error);
+        }
         self.pending.write().insert(address_id, Pending { payment, stage: Stage::Sent(signed) });
         Ok(presented.blob)
     }

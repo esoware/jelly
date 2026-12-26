@@ -313,3 +313,79 @@ async fn a_send_from_many_coins_reads_their_transactions_in_pages() {
         assert_eq!(node.state.lock().single_reads, single_reads, "a later quote reads none again");
     }
 }
+
+#[tokio::test]
+async fn bug_a_custom_fee_can_reach_ten_times_the_zip_317_fee_once_revision_2_applies() {
+    let node = Node::new();
+    // ZIP 2009: from height 3590000 the marginal fee is 1000 and weight_ratio_cap is 10.
+    node.state.lock().height = 3_590_000;
+    let adapter = node.adapter().await;
+    let mut request = request();
+    assert_eq!(adapter.quote_fee(&request).await.unwrap().fee.base_units(), 2_000);
+    request.fee = FeeSelection::Total { fee: Amount::from_base_units(20_000) };
+    let quote = adapter.quote_fee(&request).await;
+    assert!(
+        quote.as_ref().is_ok_and(|quote| quote.fee.base_units() == 20_000),
+        "expected a fee of ten times the conventional 2000 zatoshis, which a block template still \
+         weighs in full, to be accepted, got {quote:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_someone_elses_unconfirmed_payment_is_not_spent() {
+    let node = Node::new();
+    {
+        let mut state = node.state.lock();
+        let txid = node.funding.txid().to_string();
+        state.transactions.insert(txid, document(&node.funding, None));
+        state.coins[0]["confirmations"] = 0.into();
+    }
+    let adapter = node.adapter().await;
+    let built = adapter.build_tx(&request()).await;
+    assert!(
+        built.is_err(),
+        "expected no payment to be built on a stranger's transaction that is still in the \
+         mempool and can expire there, got {built:?}"
+    );
+}
+
+#[tokio::test]
+async fn bug_a_tip_older_than_a_payments_whole_lifetime_is_refused() {
+    let node = Node::new();
+    // ZIP 203: a payment expires after about 50 minutes of blocks.
+    node.state.lock().block_age_secs = 3_500;
+    let adapter = node.adapter().await;
+    let built = adapter.build_tx(&request()).await;
+    assert!(
+        built.is_err(),
+        "expected an endpoint further behind than a payment's whole lifetime to be refused, got \
+         {built:?}"
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_change_is_spent_and_someone_elses_unconfirmed_payment_is_named_as_short() {
+    let node = Node::new();
+    let adapter = node.adapter().await;
+    node.state.lock().coins[0]["confirmations"] = 0.into();
+    assert_refused(
+        &adapter.build_tx(&request()).await.unwrap_err(),
+        "0.01 ZEC of the balance comes from payments that are not confirmed yet. Send it once \
+         they confirm.",
+    );
+    node.state.lock().coins[0]["confirmations"] = 1.into();
+    let unsigned = adapter.build_tx(&request()).await.unwrap();
+    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
+    adapter.broadcast(&signed).await.unwrap();
+    {
+        let mut state = node.state.lock();
+        let txid = signed.txid.value().to_owned();
+        let sent = Transaction::read(signed.raw.as_bytes(), BranchId::Sprout).unwrap();
+        state.transactions.insert(txid.clone(), document(&sent, None));
+        state.coins = json!([{"txid":txid,"vout":1,"value":"490000","confirmations":0}]);
+    }
+    let mut request = request();
+    request.amount = SendAmount::Max;
+    let unsigned = adapter.build_tx(&request).await.unwrap();
+    assert_eq!(unsigned.preview.amount.base_units(), 480_000);
+}

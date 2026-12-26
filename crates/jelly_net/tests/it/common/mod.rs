@@ -7,9 +7,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::{ChainId, FailureKind, Transport, test_util::FakeClock};
 use jelly_net::{
-    Connect, Endpoint, HealthTracker, Identity, NetError, NetRuntime, Outcome, PacerPolicy, Pool,
+    Connect, Endpoint, HealthTracker, Identity, NetError, NetRuntime, NoIdentity, Outcome,
+    PacerPolicy, Pool, WsConnector,
+    test_util::{direct_network, read_head},
 };
 use parking_lot::Mutex;
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -36,6 +39,28 @@ where
         }
     });
     Ok((address, server))
+}
+
+pub(crate) async fn refused_handshake(
+    address: impl FnOnce(SocketAddr) -> String,
+    reply: &str,
+) -> io::Result<(String, NetError)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = address(listener.local_addr()?);
+    let network = direct_network(&[]);
+    let dialer = network.ws_dialer().expect("a websocket dialer");
+    let connector = WsConnector::new(dialer, Arc::clone(network.clock()), Arc::new(NoIdentity));
+    let endpoint = Endpoint::parse(ChainId::Ethereum, Transport::WsJsonrpc, &url)
+        .expect("a loopback websocket endpoint");
+
+    let served = async {
+        let (mut stream, _) = listener.accept().await?;
+        let head = read_head(&mut stream).await?;
+        stream.write_all(reply.as_bytes()).await?;
+        Ok::<String, io::Error>(head)
+    };
+    let (head, connected) = tokio::join!(served, connector.connect(&endpoint));
+    Ok((head?, connected.expect_err("the server refuses the upgrade")))
 }
 
 #[derive(Debug)]

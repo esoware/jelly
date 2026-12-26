@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use jelly_core::{Amount, AssetId, BalanceUpdate, ChainId, CoreError, WalletEvent};
 use jelly_engine::{LockReason, LockState, TxQuery, test_util};
+use tokio::time::{pause, sleep};
 
 use crate::common::{PASSWORD, harness, record, secret};
 
@@ -146,4 +147,30 @@ async fn the_lock_state_channel_reports_every_transition() {
     test_util::poll_auto_lock(&harness.engine).await;
     states.changed().await.unwrap();
     assert_eq!(states.borrow_and_update().clone(), IDLE);
+}
+
+#[tokio::test]
+async fn bug_a_night_of_suspend_counts_toward_the_auto_lock() {
+    let harness = harness().await;
+    harness.seed_wallet("asleep").await;
+    harness.engine.set_auto_lock_minutes(15).await.unwrap();
+
+    harness.clock.suspend(Duration::from_hours(8));
+    let touched = harness.engine.touch_session().await;
+    assert!(
+        matches!(touched, Err(CoreError::Locked)),
+        "eight idle hours are past a 15 minute auto-lock, so the wallet must be locked: {touched:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_open_wallet_locks_by_itself_soon_after_a_suspend() {
+    let harness = harness().await;
+    harness.seed_wallet("asleep").await;
+    harness.engine.set_auto_lock_minutes(15).await.unwrap();
+    harness.clock.suspend(Duration::from_hours(8));
+
+    pause();
+    sleep(Duration::from_mins(1)).await;
+    assert_eq!(harness.engine.lock_state_now(), IDLE);
 }

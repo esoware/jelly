@@ -1,7 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, TxId,
+    WalletEvent,
 };
 
 use crate::broadcast::{self, BroadcastReply};
@@ -10,7 +11,7 @@ use crate::config::{CHAIN, TRX, TronConfig};
 use crate::error::TronError;
 use crate::gate::Gate;
 use crate::pending::{self, Tracked, Verdict, millis_to_secs};
-use crate::rpc::BlockRef;
+use crate::rpc::{BlockRef, Head};
 use crate::state::States;
 use crate::token::TokenTable;
 use crate::walk;
@@ -34,7 +35,8 @@ pub(crate) async fn run(
     deadline: Deadline,
     events: &dyn EventSink,
 ) -> Result<ChainSyncProgress, TronError> {
-    let tip = inputs.client.now_block().await?;
+    let head = inputs.client.now_block().await?;
+    let tip = head.block;
     gates.retain(|address_id, _| watched.iter().any(|entry| entry.address_id == *address_id));
     if watched.is_empty() {
         return Ok(progress(inputs, watched, tip));
@@ -43,7 +45,7 @@ pub(crate) async fn run(
     let reported_sends = if deadline.is_expired(inputs.clock) {
         HashSet::new()
     } else {
-        follow_up(inputs, tip, events).await?
+        follow_up(inputs, &head, events).await?
     };
 
     let start = inputs.states.begin_pass() % watched.len();
@@ -59,7 +61,7 @@ pub(crate) async fn run(
         let gate = gates.entry(entry.address_id).or_default();
         gate.observe(&balances, inputs.clock);
         let has_own_send = reported_sends.contains(&entry.address_id);
-        walk::run(inputs, entry, tip, deadline, events, gate, has_own_send).await;
+        walk::run(inputs, entry, &head, deadline, events, gate, has_own_send).await;
         events.try_emit(WalletEvent::SyncProgress(progress(inputs, watched, tip)));
     }
     Ok(progress(inputs, watched, tip))
@@ -117,17 +119,17 @@ fn emit_balance(events: &dyn EventSink, address_id: i64, asset: AssetId, balance
 
 async fn follow_up(
     inputs: &PassInputs<'_>,
-    tip: BlockRef,
+    head: &Head,
     events: &dyn EventSink,
 ) -> Result<HashSet<i64>, TronError> {
     let mut reported_ids = HashSet::new();
     let mut touched_ids = BTreeSet::new();
     for entry in inputs.states.pending() {
-        match follow_up_send(inputs, &entry, tip, events).await {
+        match follow_up_send(inputs, &entry, head, events).await {
             Ok(FollowedUp::Waiting) => {}
-            Ok(FollowedUp::Reported { forgotten }) => {
+            Ok(FollowedUp::Reported { changed }) => {
                 reported_ids.insert(entry.address_id);
-                touched_ids.extend(forgotten);
+                touched_ids.extend(changed);
             }
             Err(error) => tracing::warn!(
                 target: TARGET,
@@ -146,28 +148,43 @@ async fn follow_up(
 #[derive(Debug, Clone, Copy)]
 enum FollowedUp {
     Waiting,
-    Reported { forgotten: Option<i64> },
+    Reported { changed: Option<i64> },
 }
 
 async fn follow_up_send(
     inputs: &PassInputs<'_>,
     entry: &Tracked,
-    tip: BlockRef,
+    head: &Head,
     events: &dyn EventSink,
 ) -> Result<FollowedUp, TronError> {
+    let tip = head.block;
     if !entry.is_sent {
         if pending::has_expired(&tip, entry.expiration_millis) {
             inputs.states.forget_unsent(&entry.txid);
         }
         return Ok(FollowedUp::Waiting);
     }
-    let info = inputs.client.transaction_info(&entry.txid).await?;
-    let is_held_by_network = if info.height().is_some() {
-        true
+    let mined_millis = entry.expiration_millis;
+    let has_expired = pending::has_expired(&tip, mined_millis);
+    // Bytes that can't be read can't be told dead either.
+    let last_height = entry.header().map_or(u64::MAX, |header| pending::last_height(&header, &tip));
+    // Until the last block it can be in solidifies, a node a few blocks behind can miss it, or a
+    // fork can put it there.
+    let is_over = has_expired && tip.has_settled(last_height);
+    let receipt = if is_over {
+        inputs.client.receipt_everywhere(&entry.txid, mined_millis, head).await?
     } else {
-        inputs.client.holds_transaction(&entry.txid).await?
+        inputs.client.receipt(&entry.txid, Some(mined_millis), head).await?
     };
-    match pending::verdict(&info, is_held_by_network, &tip, entry.expiration_millis) {
+    let is_missing = receipt.row.height().is_none() && receipt.is_conclusive;
+    let has_lost_block = is_missing && entry.height.is_some_and(|height| tip.has_settled(height));
+    if has_lost_block {
+        events.emit(WalletEvent::TxDropped(TxId::new(CHAIN, &entry.txid))).await;
+    }
+    let is_held = !is_missing
+        || !is_over
+        || inputs.client.holds_transaction(&entry.txid, mined_millis, head).await?;
+    match pending::verdict(&receipt.row, is_held, &tip) {
         Verdict::Landed { landed, is_settled } => {
             events.emit(WalletEvent::TxDetected(entry.landed_record(&landed, tip.number))).await;
             if !landed.result.is_success() {
@@ -178,12 +195,21 @@ async fn follow_up_send(
                     "a transaction this wallet sent landed and failed"
                 );
             }
-            let forgotten = if is_settled { inputs.states.forget(&entry.txid) } else { None };
-            Ok(FollowedUp::Reported { forgotten })
+            let changed = if is_settled {
+                inputs.states.forget(&entry.txid)
+            } else {
+                inputs.states.set_height(&entry.txid, Some(landed.height))
+            };
+            Ok(FollowedUp::Reported { changed })
         }
         Verdict::InFlight => {
-            resend(inputs, entry).await;
-            Ok(FollowedUp::Waiting)
+            if !has_expired {
+                resend(inputs, entry).await;
+            }
+            if !has_lost_block {
+                return Ok(FollowedUp::Waiting);
+            }
+            Ok(FollowedUp::Reported { changed: inputs.states.set_height(&entry.txid, None) })
         }
         Verdict::Expired => {
             events
@@ -196,7 +222,7 @@ async fn follow_up_send(
                 txid = %entry.txid,
                 "a transaction this wallet sent expired without landing"
             );
-            Ok(FollowedUp::Reported { forgotten: inputs.states.forget(&entry.txid) })
+            Ok(FollowedUp::Reported { changed: inputs.states.forget(&entry.txid) })
         }
     }
 }
@@ -211,6 +237,9 @@ async fn resend(inputs: &PassInputs<'_>, entry: &Tracked) {
         );
         return;
     };
+    if !inputs.states.begin_resend(&entry.txid) {
+        return;
+    }
     match broadcast::deliver(inputs.client, &signed).await {
         Ok(BroadcastReply::Accepted { .. }) => tracing::debug!(
             target: TARGET,
