@@ -86,7 +86,12 @@ jobs:
                   echo "DBUS_SESSION_BUS_ADDRESS=$address" >> "$GITHUB_ENV"
                   echo -n ci | DBUS_SESSION_BUS_ADDRESS=$address gnome-keyring-daemon --unlock --components=secrets
 
+            # Windows keeps its temp folder on the slow system drive, where the stores tests write take half
+            # a second each to flush.
             - name: Run the tests
+              env:
+                  TEMP: ${{ runner.temp }}
+                  TMP: ${{ runner.temp }}
               run: just test
 
             # just test skips this because it writes to the developer's credential store.
