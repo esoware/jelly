@@ -4,7 +4,7 @@ use jelly_core::{ChainId, EndpointLabel, FailureKind, PinStore, SpkiPin};
 use parking_lot::Mutex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{VerifierBuilderError, WebPkiServerVerifier};
-use rustls::crypto::{CryptoProvider, ring, verify_tls13_signature_with_raw_key};
+use rustls::crypto::{CryptoProvider, aws_lc_rs, verify_tls13_signature_with_raw_key};
 use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, ConfigBuilder, DigitallySignedStruct, PeerMisbehaved,
@@ -18,11 +18,11 @@ use crate::error::NetError;
 use crate::spki::{public_key_parts, spki_sha256, subject_public_key_info};
 
 const NO_PROTOCOL_VERSION: &str =
-    "the ring provider does not support the default protocol versions";
+    "the crypto provider does not support the default protocol versions";
 
 fn crypto_provider() -> &'static Arc<CryptoProvider> {
     static CELL: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    CELL.get_or_init(|| Arc::new(ring::default_provider()))
+    CELL.get_or_init(|| Arc::new(aws_lc_rs::default_provider()))
 }
 
 /// Not the platform store, so a root installed by policy can't intercept wallet traffic.

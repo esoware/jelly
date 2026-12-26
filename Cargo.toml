@@ -93,7 +93,7 @@ secp256k1 = { version = "0.29.1", default-features = false, features = ["std", "
 reqwest       = { version = "0.13.5", default-features = false, features = ["http2", "rustls-no-provider", "socks", "gzip", "system-proxy"] }
 # reqwest's system proxy is this matcher, so sockets take the route a request would.
 hyper-util    = { version = "0.1.21", default-features = false, features = ["client-proxy", "client-proxy-system"] }
-rustls        = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls        = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls  = { version = "0.26.6", default-features = false }
 webpki-roots  = "1.0.9"
 # No TLS or connector. jelly_net dials the socket, so websockets use its TLS stack and egress policy.

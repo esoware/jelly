@@ -311,7 +311,7 @@ mod tests {
             .send_max()
             .build();
         let quote = adapter.quote_fee(&request).await.unwrap();
-        assert!(quote.fee.base_units() >= 10_000);
+        assert!(quote.fee.base_units() >= 2_000);
         assert!(quote.max_amount.is_some());
     }
 

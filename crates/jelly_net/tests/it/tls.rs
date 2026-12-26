@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use jelly_core::{ChainId, FailureKind, PinStore, SpkiPin, Transport, test_util::MemoryPinStore};
 use jelly_net::{Dialer, Endpoint, NetError};
-use rustls::crypto::ring;
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::version::{TLS12, TLS13};
@@ -26,11 +26,11 @@ async fn signing_server(
     versions: &[&'static SupportedProtocolVersion],
 ) -> io::Result<(u16, JoinHandle<io::Result<()>>)> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec()));
-    let signing = ring::sign::any_supported_type(&key).expect("a p-256 key");
+    let signing = aws_lc_rs::sign::any_supported_type(&key).expect("a p-256 key");
     let certified = CertifiedKey::new(vec![CertificateDer::from(V1_CERTIFICATE.to_vec())], signing);
-    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_protocol_versions(versions)
-        .expect("ring speaks every version")
+        .expect("the provider speaks every version")
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
     let acceptor = TlsAcceptor::from(Arc::new(config));
