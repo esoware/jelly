@@ -7,8 +7,8 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
 use jelly_electrum::{
-    ElectrumError, Method, ProtocolVersion,
-    test_util::{Answer, FakeElectrum, endpoint_label, script_hash},
+    ElectrumError, Method,
+    test_util::{Answer, FakeElectrum, script_hash},
 };
 use jelly_net::NetError;
 
@@ -19,10 +19,6 @@ use crate::common::{
 
 fn histogram() -> Answer {
     Answer::Result(raw(FEE_HISTOGRAM, "/result"))
-}
-
-fn unspents() -> Answer {
-    Answer::Result(raw(LISTUNSPENT, "/result"))
 }
 
 mod framing {
@@ -136,15 +132,6 @@ mod lifecycle {
         let error = client.broadcast(&tx()).await.expect_err("the socket closes");
         assert!(matches!(error, ElectrumError::Closed { .. }), "{error}");
         assert_eq!(fake.sockets_opened(), 1, "a send that may have landed is never repeated");
-    }
-
-    #[tokio::test]
-    async fn the_negotiated_version_is_what_the_server_offered() {
-        let fake = FakeElectrum::new();
-        let client = fake.client().await.expect("the fake negotiates");
-        assert_eq!(client.protocol().await, Some(ProtocolVersion::V1_6));
-        assert_eq!(client.software().await.as_deref(), Some("Fulcrum 1.12.0"));
-        assert_eq!(client.label(), &endpoint_label());
     }
 
     #[tokio::test]
@@ -337,7 +324,7 @@ mod pushes {
     async fn an_unsolicited_push_is_dropped_and_the_socket_carries_on() {
         let fake = FakeElectrum::new();
         fake.always(Method::FeeHistogram, histogram());
-        fake.always(Method::ListUnspent, unspents());
+        fake.always(Method::ListUnspent, Answer::Result(raw(LISTUNSPENT, "/result")));
         let client = fake.client().await.expect("the fake negotiates");
 
         fake.push_notification(

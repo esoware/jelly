@@ -1,13 +1,12 @@
 use jelly_core::{
-    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, FailureKind, TxDirection,
-    TxId, TxOutcome, TxRecord, WalletEvent,
+    Amount, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, FailureKind, HeldSend,
+    SendStage, TxDirection, TxOutcome, TxRecord, WalletEvent,
 };
 use jelly_net::NetError;
 
 use crate::client::{AccountRoot, Ledger, TxLookup, XrpClient};
 use crate::config::{CHAIN, XRP};
 use crate::error::XrpError;
-use crate::pending::{Pending, Stage};
 use crate::record::{self, ledger_index};
 use crate::state::States;
 use crate::watched::Watched;
@@ -111,32 +110,34 @@ impl Pass<'_> {
     async fn follow_up(&self, entry: &Watched) -> Result<(), XrpError> {
         let Self { client, states, ref ledger, .. } = *self;
         let tip = ledger.seq;
-        let Some(Pending { payment, stage }) = states.held(entry.address_id) else {
+        let Some(HeldSend { payment, stage }) = states.held(entry.address_id) else {
             return Ok(());
         };
         let has_expired = tip > payment.last_ledger;
-        let Stage::Sent(signed) = stage else {
+        let SendStage::Sent(signed) = stage else {
             if has_expired {
                 states.release(entry.address_id);
             }
             return Ok(());
         };
-        let applied =
-            match client.tx(&signed.hash, payment.first_ledger, payment.last_ledger).await? {
-                TxLookup::Validated(row) => Some(row),
-                // rippled answers `tx` from its cache first, so an unvalidated copy proves nothing.
-                TxLookup::NotFound { has_searched_all: true } | TxLookup::Unvalidated
-                    if has_expired =>
-                {
-                    client.applied_row(&payment, &signed.hash).await?
-                }
-                TxLookup::NotFound { .. } if !has_expired => {
-                    states.persist_sent(entry.address_id, &payment, &signed).await?;
-                    let _ = client.submit(&signed.blob).await;
-                    return Ok(());
-                }
-                TxLookup::NotFound { .. } | TxLookup::Unvalidated => return Ok(()),
-            };
+        let applied = match client
+            .tx(signed.txid.value(), payment.first_ledger, payment.last_ledger)
+            .await?
+        {
+            TxLookup::Validated(row) => Some(row),
+            // rippled answers `tx` from its cache first, so an unvalidated copy proves nothing.
+            TxLookup::NotFound { has_searched_all: true } | TxLookup::Unvalidated
+                if has_expired =>
+            {
+                client.applied_row(&payment, signed.txid.value()).await?
+            }
+            TxLookup::NotFound { .. } if !has_expired => {
+                states.persist_sent(entry.address_id, &payment, &signed).await?;
+                let _ = client.submit(&signed.raw).await;
+                return Ok(());
+            }
+            TxLookup::NotFound { .. } | TxLookup::Unvalidated => return Ok(()),
+        };
         let record = if let Some(row) = applied {
             // It can land in a ledger validated after this pass read its tip.
             let height = ledger_index(&row)?.min(payment.last_ledger);
@@ -148,7 +149,7 @@ impl Pass<'_> {
             TxRecord::builder(
                 XRP,
                 entry.address_id,
-                TxId::new(CHAIN, &signed.hash),
+                signed.txid,
                 TxDirection::Outgoing,
                 Amount::ZERO,
             )

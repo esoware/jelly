@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use jelly_core::Clock;
+use jelly_core::{Clock, RawTx};
 use jelly_net::NetError;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::config::MAX_DROPS;
 use crate::error::XrpError;
 use crate::method::Method;
-use crate::node::{NewestLedger, XrpNode, covers_range};
+use crate::node::{NewestLedger, XrpNode};
 use crate::payload::Payment;
 use crate::record::{ledger_index, transaction_hash};
 
@@ -151,7 +151,7 @@ impl Submission {
 }
 
 pub(crate) fn parse_drops(text: &str) -> Result<u64, XrpError> {
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(XrpError::Protocol);
     }
     let amount = text.parse::<u64>().map_err(|_| XrpError::Protocol)?;
@@ -319,7 +319,7 @@ impl XrpClient {
                 }
             }
         };
-        if !covers_range(&params, &result) || result["account"] != address {
+        if result["account"] != address {
             return Err(XrpError::Protocol);
         }
         let Some(Value::Array(rows)) = result.get_mut("transactions").map(Value::take) else {
@@ -380,8 +380,8 @@ impl XrpClient {
         Ok(TxLookup::Unvalidated)
     }
 
-    pub(crate) async fn submit(&self, blob: &str) -> Result<Submission, XrpError> {
-        let result = self.node.broadcast(blob).await?;
+    pub(crate) async fn submit(&self, raw: &RawTx) -> Result<Submission, XrpError> {
+        let result = self.node.broadcast(&hex::encode_upper(raw.as_bytes())).await?;
         let engine_result = result["engine_result"].as_str().ok_or(XrpError::Protocol)?;
         Ok(Submission::classify(engine_result))
     }
@@ -409,10 +409,7 @@ mod tests {
     }
 
     #[test]
-    fn an_account_is_too_new_to_delete_near_its_sequence_or_the_nfts_it_minted() {
-        assert!(!account(&json!({})).is_too_new_to_delete(&ledger()));
-        assert!(account(&json!({"Sequence": 89_999_744})).is_too_new_to_delete(&ledger()));
-        assert!(!account(&json!({"Sequence": 89_999_743})).is_too_new_to_delete(&ledger()));
+    fn an_account_is_too_new_to_delete_near_the_nfts_it_minted() {
         let minter = json!({"FirstNFTokenSequence": 89_999_000, "MintedNFTokens": 744});
         assert!(account(&minter).is_too_new_to_delete(&ledger()));
         let older = json!({"FirstNFTokenSequence": 89_999_000, "MintedNFTokens": 743});

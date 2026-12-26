@@ -41,7 +41,7 @@ pub(crate) const CHANGE_VOUT: u32 = 1;
 /// header and the client refuses two adjacent headers that don't chain.
 pub(crate) const MINED_LATER: u32 = 799_950;
 
-pub(crate) const LITECOIN_BLOCK_ZERO_HEADER: &str = "010000000000000000000000000000000000000000000000000000000000000000000000d9ced4ed1130f7b7faad9be25323ffafa33232a17c3edf6cfd97bee6bafbdd97b9aa8e4ef0ff0f1ecd513f7c";
+const LITECOIN_BLOCK_ZERO_HEADER: &str = "010000000000000000000000000000000000000000000000000000000000000000000000d9ced4ed1130f7b7faad9be25323ffafa33232a17c3edf6cfd97bee6bafbdd97b9aa8e4ef0ff0f1ecd513f7c";
 
 const HEADERS: &str = include_str!("../../vectors/headers.json");
 
@@ -69,25 +69,15 @@ pub(crate) fn quoted(text: &str) -> String {
 }
 
 pub(crate) fn address_vectors(params: &UtxoParams) -> Value {
-    let text = match params.chain {
-        ChainId::Bitcoin => include_str!("../../vectors/bitcoin/addresses.json"),
-        ChainId::Litecoin => include_str!("../../vectors/litecoin/addresses.json"),
-        ChainId::BitcoinCash => include_str!("../../vectors/bitcoin_cash/addresses.json"),
-        ChainId::Dogecoin => include_str!("../../vectors/dogecoin/addresses.json"),
-        other @ (ChainId::Zcash
-        | ChainId::Ethereum
-        | ChainId::Arbitrum
-        | ChainId::Base
-        | ChainId::Optimism
-        | ChainId::Bsc
-        | ChainId::Polygon
-        | ChainId::Avalanche
-        | ChainId::Solana
-        | ChainId::Tron
-        | ChainId::Xrp
-        | ChainId::Ton
-        | ChainId::Monero) => panic!("{other} has no utxo table"),
-    };
+    let (_, text) = [
+        (ChainId::Bitcoin, include_str!("../../vectors/bitcoin/addresses.json")),
+        (ChainId::Litecoin, include_str!("../../vectors/litecoin/addresses.json")),
+        (ChainId::BitcoinCash, include_str!("../../vectors/bitcoin_cash/addresses.json")),
+        (ChainId::Dogecoin, include_str!("../../vectors/dogecoin/addresses.json")),
+    ]
+    .into_iter()
+    .find(|&(chain, _)| chain == params.chain)
+    .expect("every table has address vectors");
     serde_json::from_str(text).expect("the address vectors parse")
 }
 
@@ -126,25 +116,10 @@ pub(crate) fn number(value: &Value, key: &str) -> u64 {
 }
 
 pub(crate) fn spec(params: &UtxoParams) -> &'static ChainSpec {
-    match params.chain {
-        ChainId::Bitcoin => &jelly_bitcoin::SPEC,
-        ChainId::Litecoin => &jelly_litecoin::SPEC,
-        ChainId::BitcoinCash => &jelly_bitcoin_cash::SPEC,
-        ChainId::Dogecoin => &jelly_dogecoin::SPEC,
-        other @ (ChainId::Zcash
-        | ChainId::Ethereum
-        | ChainId::Arbitrum
-        | ChainId::Base
-        | ChainId::Optimism
-        | ChainId::Bsc
-        | ChainId::Polygon
-        | ChainId::Avalanche
-        | ChainId::Solana
-        | ChainId::Tron
-        | ChainId::Xrp
-        | ChainId::Ton
-        | ChainId::Monero) => panic!("{other} has no utxo table"),
-    }
+    [&jelly_bitcoin::SPEC, &jelly_litecoin::SPEC, &jelly_bitcoin_cash::SPEC, &jelly_dogecoin::SPEC]
+        .into_iter()
+        .find(|spec| spec.chain == params.chain)
+        .expect("every table has a spec")
 }
 
 pub(crate) fn genesis_header(params: &UtxoParams) -> String {
@@ -171,12 +146,6 @@ pub(crate) fn checkpoint_header(params: &UtxoParams) -> Option<String> {
 
 pub(crate) fn watched(params: &UtxoParams, id: i64, address: &str) -> WatchedAddress {
     WatchedAddressBuilder::new(id, params.chain, address).build()
-}
-
-pub(crate) fn request(params: &UtxoParams, to: &str, amount: u64, sat_per_vb: &str) -> TxRequest {
-    TxRequestBuilder::new(7, to, AssetId::Native(params.chain), units(amount))
-        .fee(FeeSelection::Rate { rate: sat_per_vb.to_owned() })
-        .build()
 }
 
 pub(crate) fn drain(params: &UtxoParams, to: &str, fee: FeeSelection) -> TxRequest {
@@ -371,7 +340,9 @@ impl Harness {
     }
 
     pub(crate) fn request(&self, to: &str, amount: u64, sat_per_vb: &str) -> TxRequest {
-        request(&self.params, to, amount, sat_per_vb)
+        TxRequestBuilder::new(7, to, AssetId::Native(self.params.chain), units(amount))
+            .fee(FeeSelection::Rate { rate: sat_per_vb.to_owned() })
+            .build()
     }
 
     pub(crate) fn key(&self, kind: ScriptKind, seed: u8) -> TestKey {

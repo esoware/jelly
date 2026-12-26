@@ -28,7 +28,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_tx_url: Some("https://xmrchain.net/tx/{txid}"),
     explorer_address_url: None,
     transports: &[Transport::MoneroRpc],
-    primary_transport: Transport::MoneroRpc,
     can_bump_fee: false,
     can_cancel: false,
     can_track_sends: true,
@@ -62,10 +61,7 @@ impl ChainEntry for MoneroEntry {
         CODEC.validate(request_target(value)?)
     }
 
-    fn address(&self, key: &KeyMaterial, script: Option<ScriptKind>) -> Result<String, KeyError> {
-        if script.is_some() {
-            return Err(KeyError::ScriptNotApplicable { chain: CHAIN });
-        }
+    fn address(&self, key: &KeyMaterial, _script: Option<ScriptKind>) -> Result<String, KeyError> {
         Ok(MoneroKeys::try_from(key)?.address(0, 0))
     }
 

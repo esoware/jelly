@@ -126,25 +126,17 @@ struct Snapshot {
 #[derive(Debug)]
 pub(crate) struct History {
     snapshot: Snapshot,
-    total_pages: u32,
+    pub(crate) total_pages: u32,
     pages_read: u32,
     pub(crate) balance_zat: u64,
     pub(crate) txids: Vec<String>,
 }
 
 impl History {
-    fn is_same_snapshot(&self, other: &Self) -> bool {
-        self.snapshot == other.snapshot
-    }
-
     pub(crate) fn is_continued_from(&self, newest: &Self) -> bool {
-        self.is_same_snapshot(newest)
+        self.snapshot == newest.snapshot
             && self.total_pages == newest.total_pages
             && self.txids.starts_with(&newest.txids)
-    }
-
-    pub(crate) const fn is_one_page(&self) -> bool {
-        self.total_pages <= 1
     }
 
     pub(crate) fn next_page(&self) -> Option<u32> {
@@ -152,7 +144,7 @@ impl History {
     }
 
     pub(crate) fn extend(&mut self, next: Self) -> Result<(), ZcashError> {
-        if next.total_pages != self.total_pages || !next.is_same_snapshot(self) {
+        if next.total_pages != self.total_pages || next.snapshot != self.snapshot {
             return Err(ZcashError::Protocol);
         }
         self.pages_read += 1;

@@ -35,7 +35,7 @@ impl From<LogoError> for CoreError {
             LogoError::NotALink
             | LogoError::NotDownloaded
             | LogoError::TooLarge
-            | LogoError::Unreadable => Self::invalid_input("logo", error.to_string()),
+            | LogoError::Unreadable => Self::invalid_input(error.to_string()),
         }
     }
 }

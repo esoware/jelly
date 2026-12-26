@@ -1,4 +1,3 @@
-import { useRender } from "@base-ui/react/use-render"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import type { PointerEvent, ReactNode } from "react"
 
@@ -6,6 +5,7 @@ import { appendClassName } from "@/lib/class-name.ts"
 import { Button } from "@/ui/button.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { isMotionReduced } from "@/ui/motion.ts"
+import { SegmentedGroup } from "@/ui/segmented.tsx"
 
 import "@/ui/carousel.css"
 
@@ -50,11 +50,10 @@ function fitSpacer(spacer: HTMLElement, viewport: HTMLElement): void {
 interface CarouselProps {
     activeKey: string
     className?: string | undefined
-    frame: useRender.RenderProp
     children: ReactNode
 }
 
-export function Carousel({ activeKey, className, frame, children }: CarouselProps) {
+export function Carousel({ activeKey, className, children }: CarouselProps) {
     const scrollerRef = useRef<HTMLDivElement>(null)
     const viewportRef = useRef<HTMLDivElement>(null)
     const trackRef = useRef<HTMLDivElement>(null)
@@ -180,60 +179,53 @@ export function Carousel({ activeKey, className, frame, children }: CarouselProp
         }
     }
 
-    const strip = useRender({
-        render: frame,
-        props: {
-            className: "relative min-w-0 overflow-clip rounded-full",
-            children: (
+    const strip = (
+        <SegmentedGroup variant="accent" className="min-w-0 overflow-clip">
+            <div
+                ref={scrollerRef}
+                className="relative scrollbar-none overflow-x-hidden overflow-y-auto overscroll-y-contain data-[dragging=true]:cursor-grabbing data-[dragging=true]:select-none"
+                data-dragging={isDragging}
+                onScroll={(event) => {
+                    const viewport = viewportRef.current
+                    if (viewport !== null) {
+                        viewport.scrollLeft = event.currentTarget.scrollTop
+                        mirroredLeftRef.current = viewport.scrollLeft
+                    }
+                }}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerEnd}
+                onPointerCancel={handlePointerEnd}
+                onClickCapture={(event) => {
+                    if (shouldSwallowClickRef.current) {
+                        shouldSwallowClickRef.current = false
+                        event.stopPropagation()
+                        event.preventDefault()
+                    }
+                }}
+            >
                 <div
-                    ref={scrollerRef}
-                    className="relative scrollbar-none overflow-x-hidden overflow-y-auto overscroll-y-contain data-[dragging=true]:cursor-grabbing data-[dragging=true]:select-none"
-                    data-dragging={isDragging}
+                    ref={viewportRef}
+                    className="sticky top-0 flex overflow-hidden mask-[linear-gradient(to_right,transparent,#000_var(--carousel-fade-before),#000_calc(100%-var(--carousel-fade-after)),transparent)] transition-[--carousel-fade-before,--carousel-fade-after] duration-base ease-standard data-[after=true]:[--carousel-fade-after:--spacing(10)] data-[before=true]:[--carousel-fade-before:--spacing(10)]"
+                    data-before={edges.hasBefore}
+                    data-after={edges.hasAfter}
                     onScroll={(event) => {
-                        const viewport = viewportRef.current
-                        if (viewport !== null) {
-                            viewport.scrollLeft = event.currentTarget.scrollTop
-                            mirroredLeftRef.current = viewport.scrollLeft
-                        }
-                    }}
-                    onPointerDown={handlePointerDown}
-                    onPointerMove={handlePointerMove}
-                    onPointerUp={handlePointerEnd}
-                    onPointerCancel={handlePointerEnd}
-                    onClickCapture={(event) => {
-                        if (shouldSwallowClickRef.current) {
-                            shouldSwallowClickRef.current = false
-                            event.stopPropagation()
-                            event.preventDefault()
+                        const viewport = event.currentTarget
+                        setEdges((current) => settle(current, edgesOf(viewport)))
+                        const scroller = scrollerRef.current
+                        if (scroller !== null && viewport.scrollLeft !== mirroredLeftRef.current) {
+                            scroller.scrollTop = viewport.scrollLeft
                         }
                     }}
                 >
-                    <div
-                        ref={viewportRef}
-                        className="sticky top-0 flex overflow-hidden mask-[linear-gradient(to_right,transparent,#000_var(--carousel-fade-before),#000_calc(100%-var(--carousel-fade-after)),transparent)] transition-[--carousel-fade-before,--carousel-fade-after] duration-base ease-standard data-[after=true]:[--carousel-fade-after:--spacing(10)] data-[before=true]:[--carousel-fade-before:--spacing(10)]"
-                        data-before={edges.hasBefore}
-                        data-after={edges.hasAfter}
-                        onScroll={(event) => {
-                            const viewport = event.currentTarget
-                            setEdges((current) => settle(current, edgesOf(viewport)))
-                            const scroller = scrollerRef.current
-                            if (
-                                scroller !== null &&
-                                viewport.scrollLeft !== mirroredLeftRef.current
-                            ) {
-                                scroller.scrollTop = viewport.scrollLeft
-                            }
-                        }}
-                    >
-                        <div ref={trackRef} className="flex w-max shrink-0">
-                            {children}
-                        </div>
+                    <div ref={trackRef} className="flex w-max shrink-0">
+                        {children}
                     </div>
-                    <div ref={spacerRef} className="absolute top-full left-0 w-px" />
                 </div>
-            ),
-        },
-    })
+                <div ref={spacerRef} className="absolute top-full left-0 w-px" />
+            </div>
+        </SegmentedGroup>
+    )
 
     return (
         <div

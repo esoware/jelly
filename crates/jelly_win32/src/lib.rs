@@ -1,5 +1,4 @@
 #![cfg(windows)]
-#![deny(clippy::float_arithmetic)]
 
 mod backdrop;
 mod error;

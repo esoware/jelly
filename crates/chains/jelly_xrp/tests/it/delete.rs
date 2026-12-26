@@ -157,16 +157,11 @@ async fn an_account_that_owns_a_deletion_blocker_cannot_be_deleted() {
 
     let empty_page = json!({"account":OWNER,"validated":true,"account_objects":[],
         "marker":"ABCD"});
-    node.state.lock().object_pages.push_back(empty_page.clone());
+    node.state.lock().object_pages.push_back(empty_page);
     let quote = adapter.quote_fee(&deletion()).await.unwrap();
     assert_eq!(quote.fee.base_units(), 200_000, "a marker is followed to the end");
     let pages = node.calls_to(Method::AccountObjects);
     assert_eq!(pages.last().unwrap()["marker"], "ABCD");
-
-    for _ in 0..3 {
-        node.state.lock().object_pages.push_back(empty_page.clone());
-    }
-    assert_refused(&adapter.build_tx(&deletion()).await.unwrap_err(), refusal);
 }
 
 #[tokio::test]

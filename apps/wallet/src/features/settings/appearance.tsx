@@ -3,8 +3,7 @@ import { useSuspenseQuery } from "@tanstack/react-query"
 import type { BackdropSetting } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { appQueries } from "@/query/app.ts"
-import { useIpcMutation } from "@/query/mutation.ts"
-import { patchSettings, settingKeys, settingQueries } from "@/query/setting.ts"
+import { settingQueries, useSettingMutation } from "@/query/setting.ts"
 import { Field } from "@/ui/field.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
 import { Switch } from "@/ui/switch.tsx"
@@ -13,21 +12,15 @@ export function AppearanceView() {
     const settings = useSuspenseQuery(settingQueries.all())
     const windowBackdrop = useSuspenseQuery(appQueries.windowBackdrop())
 
-    const saveBackdrop = useIpcMutation<null, BackdropSetting>({
+    const saveBackdrop = useSettingMutation<BackdropSetting>({
         mutationFn: ipc.setBackdrop,
-        invalidates: [settingKeys.root],
-        optimistic: (client, backdrop) => {
-            patchSettings(client, { backdrop })
-        },
+        patch: (backdrop) => ({ backdrop }),
         errorTitle: "Could not change the window background",
     })
 
-    const saveReducedMotion = useIpcMutation<null, boolean>({
+    const saveReducedMotion = useSettingMutation<boolean>({
         mutationFn: ipc.setReducedMotionEnabled,
-        invalidates: [settingKeys.root],
-        optimistic: (client, isEnabled) => {
-            patchSettings(client, { isReducedMotionEnabled: isEnabled })
-        },
+        patch: (isEnabled) => ({ isReducedMotionEnabled: isEnabled }),
         errorTitle: "Could not change the motion setting",
     })
 

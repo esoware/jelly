@@ -15,7 +15,7 @@ use crate::common::{
 fn diverging(height: u64, shared: u64, extra: u64, salt: u8) -> (Vec<ScannableBlock>, u64) {
     let forked_at = height + 1 + shared;
     let after = CHAIN_BLOCKS - shared + extra;
-    let blocks = ChainBuilder::new([0; 32])
+    let blocks = ChainBuilder::default()
         .recorded(recorded_block(&recorded()))
         .run(height + 1, shared, 1)
         .run(forked_at, after, salt)
@@ -25,7 +25,7 @@ fn diverging(height: u64, shared: u64, extra: u64, salt: u8) -> (Vec<ScannableBl
 
 fn replaced(height: u64, extra: u64, salt: u8) -> (Vec<ScannableBlock>, u64) {
     let count = CHAIN_BLOCKS + 1 + extra;
-    let blocks = ChainBuilder::new([0; 32]).run(height, count, salt).finish();
+    let blocks = ChainBuilder::default().run(height, count, salt).finish();
     (blocks, height + count - 1)
 }
 
@@ -83,7 +83,7 @@ async fn a_payment_a_reorganization_removed_stops_counting() {
     harness.node.serve(blocks);
     harness.node.set_tip(tip);
 
-    let (gave_up, _) = harness.sync().await;
+    let (gave_up, mut events) = harness.sync().await;
     assert_eq!(
         gave_up.synced_height,
         Some(harness.height),
@@ -95,10 +95,16 @@ async fn a_payment_a_reorganization_removed_stops_counting() {
         "a payment on a chain that no longer exists is not a balance"
     );
 
-    let (rescanned, events) = harness.sync().await;
+    let (rescanned, rescan_events) = harness.sync().await;
     assert_eq!(rescanned.synced_height, Some(tip));
-    assert!(records(&events).is_empty(), "there is no payment on this chain");
+    assert!(records(&rescan_events).is_empty(), "there is no payment on this chain");
     assert_eq!(account_balance(&harness.adapter, 0).total(), Amount::ZERO);
+    events.extend(rescan_events);
+    assert_eq!(
+        balances_announced(&events, PRIMARY_ID).last(),
+        Some(&Amount::ZERO),
+        "the interface was last told the address held the vanished payment"
+    );
 }
 
 #[tokio::test]
@@ -107,7 +113,7 @@ async fn a_chain_that_shrank_resumes_from_its_new_tip() {
     let shorter = harness.height + 50;
     harness.node.set_tip(shorter);
     harness.node.serve(
-        ChainBuilder::new([0; 32])
+        ChainBuilder::default()
             .recorded(recorded_block(&recorded()))
             .run(harness.height + 1, 50, 1)
             .finish(),
@@ -129,7 +135,7 @@ async fn a_pass_over_the_same_chain_downloads_only_the_new_blocks() {
     for round in 0..3 {
         let grown = CHAIN_BLOCKS + round * 2 + 2;
         harness.node.serve(
-            ChainBuilder::new([0; 32])
+            ChainBuilder::default()
                 .recorded(recorded_block(&recorded()))
                 .run(harness.height + 1, grown, 1)
                 .finish(),
@@ -145,26 +151,6 @@ async fn a_pass_over_the_same_chain_downloads_only_the_new_blocks() {
         assert!(records(&events).is_empty(), "round {round} reported something twice");
         assert_eq!(account_balance(&harness.adapter, 0).total(), held);
     }
-}
-
-#[tokio::test]
-async fn a_payment_a_reorganization_removed_announces_the_empty_balance_it_left() {
-    let harness = Harness::new().await;
-    assert!(account_balance(&harness.adapter, 0).spendable() > Amount::ZERO);
-
-    let (blocks, tip) = replaced(harness.height, 4, 9);
-    harness.node.serve(blocks);
-    harness.node.set_tip(tip);
-    let (_, mut events) = harness.sync().await;
-    let (_, rescanned) = harness.sync().await;
-    events.extend(rescanned);
-
-    assert_eq!(account_balance(&harness.adapter, 0).total(), Amount::ZERO);
-    assert_eq!(
-        balances_announced(&events, PRIMARY_ID).last(),
-        Some(&Amount::ZERO),
-        "the interface was last told the address held the vanished payment"
-    );
 }
 
 #[tokio::test]

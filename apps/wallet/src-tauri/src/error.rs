@@ -1,5 +1,3 @@
-use std::io;
-
 use jelly_core::{
     Amount, AssetId, ChainError, ChainId, CoreError, EndpointAttempt, ErrorCode, Rejection,
     RejectionKind, RetryPolicy, SkipReason, wire_enum,
@@ -9,13 +7,10 @@ use serde::Serialize;
 use specta::Type;
 use tokio::task::JoinError;
 
+const GENERIC_MESSAGE: &str = "Jelly could not complete the request.";
+
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
-    #[error("the async runtime couldn't be built")]
-    Runtime {
-        #[source]
-        source: io::Error,
-    },
     #[error("the application data directory is unavailable")]
     DataDirectory {
         #[source]
@@ -38,7 +33,7 @@ wire_enum! {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
 #[serde(untagged)]
 pub enum IpcErrorCode {
     Domain(ErrorCode),
@@ -82,17 +77,11 @@ impl IpcError {
     }
 
     pub fn prices_unavailable() -> Self {
-        Self::new(
-            IpcErrorCode::Shell(ShellErrorCode::PricesUnavailable),
-            "Prices are unavailable right now.",
-        )
+        Self::new(IpcErrorCode::Shell(ShellErrorCode::PricesUnavailable), GENERIC_MESSAGE)
     }
 
     pub fn token_search_unavailable() -> Self {
-        Self::new(
-            IpcErrorCode::Shell(ShellErrorCode::TokenSearchUnavailable),
-            "Token search is unavailable right now.",
-        )
+        Self::new(IpcErrorCode::Shell(ShellErrorCode::TokenSearchUnavailable), GENERIC_MESSAGE)
     }
 
     pub(crate) fn invalid_input(message: &'static str) -> Self {
@@ -114,7 +103,7 @@ impl From<CoreError> for IpcError {
         let code = IpcErrorCode::from(error.code());
         let detail = match error {
             CoreError::Chain(ChainError::InvalidInput { detail: message, .. })
-            | CoreError::InvalidInput { detail: message, .. } => {
+            | CoreError::InvalidInput { detail: message } => {
                 return Self { code, message, detail: None };
             }
             CoreError::Chain(ChainError::EndpointsDown { chain, attempts, .. }) => {
@@ -155,11 +144,7 @@ impl From<CoreError> for IpcError {
             | CoreError::Keychain { .. }
             | CoreError::Internal { .. } => None,
         };
-        Self {
-            code,
-            message: String::from("Jelly could not complete the request."),
-            detail: detail.map(Box::new),
-        }
+        Self { code, message: String::from(GENERIC_MESSAGE), detail: detail.map(Box::new) }
     }
 }
 
@@ -192,10 +177,7 @@ impl From<StartupError> for IpcError {
 impl From<JoinError> for IpcError {
     fn from(error: JoinError) -> Self {
         if error.is_panic() {
-            return Self::new(
-                IpcErrorCode::Shell(ShellErrorCode::Panic),
-                "Jelly encountered an internal error.",
-            );
+            return Self::new(IpcErrorCode::Shell(ShellErrorCode::Panic), GENERIC_MESSAGE);
         }
         Self::internal("The operation was canceled.")
     }

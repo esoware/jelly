@@ -1,7 +1,6 @@
 mod common;
 
 mod broadcast;
-mod capabilities;
 mod entry;
 mod fee;
 mod history;
@@ -13,4 +12,3 @@ mod sign;
 mod sync;
 mod tokens;
 mod vectors;
-mod wiring;

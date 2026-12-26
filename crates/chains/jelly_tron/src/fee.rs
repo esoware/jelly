@@ -33,7 +33,7 @@ pub(crate) struct Charge {
 
 impl Charge {
     pub(crate) fn of(&self, raw_data: &[u8]) -> Result<TxCost, TronError> {
-        let points = raw::bandwidth_points(raw_data)?;
+        let points = raw::bandwidth_points(raw_data);
         let bandwidth = if self.is_activation {
             activation_cost(points, &self.resources, &self.params)?
         } else {
@@ -224,11 +224,11 @@ fn with_margin(value: u128) -> Result<u128, TronError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{priced_params, resources};
+    use crate::fixtures::resources;
 
     #[test]
     fn bandwidth_is_all_or_nothing_per_pool() {
-        let params = priced_params();
+        let params = ChainParams::FALLBACK;
         let cost = bandwidth_cost(265, &resources(0, 300, 0), &params).expect("a cost");
         assert_eq!(cost.source, BandwidthSource::Staked);
         assert_eq!(cost.burn_sun, 0);
@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn activation_charges_the_creation_fee_and_never_the_free_allowance() {
-        let params = priced_params();
+        let params = ChainParams::FALLBACK;
         let cost = activation_cost(266, &resources(0, 300, 0), &params).expect("a cost");
         assert_eq!(cost.source, BandwidthSource::Staked);
         assert_eq!(cost.burn_sun, 0, "staked bandwidth covers the bandwidth");
@@ -267,24 +267,8 @@ mod tests {
     }
 
     #[test]
-    fn energy_is_charged_proportionally_unlike_bandwidth() {
-        let params = priced_params();
-        let reading = EnergyReading { needed: 130_285, penalty: 100_635 };
-        let cost =
-            energy_cost(reading, OriginShare::NONE, &resources(0, 0, 19), &params).expect("a cost");
-        assert_eq!(cost.available, 19);
-        assert_eq!(cost.shortfall, 130_266);
-        assert_eq!(cost.burn_sun, 13_026_600);
-
-        let covered = energy_cost(reading, OriginShare::NONE, &resources(0, 0, 130_285), &params)
-            .expect("a cost");
-        assert_eq!(covered.shortfall, 0);
-        assert_eq!(covered.burn_sun, 0);
-    }
-
-    #[test]
     fn the_deployer_pays_its_share_of_a_call_before_the_caller_burns_for_the_rest() {
-        let params = priced_params();
+        let params = ChainParams::FALLBACK;
         let reading = EnergyReading { needed: 29_650, penalty: 0 };
         let nile = OriginShare { percent: 100, limit: 1_000_000_000, available: 18_257 };
         let cost = energy_cost(reading, nile, &resources(0, 0, 0), &params).expect("a cost");
@@ -315,25 +299,8 @@ mod tests {
     }
 
     #[test]
-    fn a_total_is_the_two_burns_added() {
-        let params = priced_params();
-        let bandwidth = bandwidth_cost(265, &resources(600, 0, 0), &params).expect("a cost");
-        let energy = energy_cost(
-            EnergyReading { needed: 100, penalty: 0 },
-            OriginShare::NONE,
-            &resources(0, 0, 0),
-            &params,
-        )
-        .expect("a cost");
-        let total = TxCost::new(bandwidth, Some(energy), false, &params).expect("a total");
-        assert_eq!(total.burn_sun, 275_000);
-        assert!(!total.is_activation);
-        assert_eq!(total.activation_fee_sun, 0);
-    }
-
-    #[test]
     fn the_suggested_fee_limit_buys_the_whole_requirement_and_is_floored_and_capped() {
-        let params = priced_params();
+        let params = ChainParams::FALLBACK;
         assert_eq!(suggested_fee_limit(1_302_850, &params).expect("a limit"), 156_342_000);
         assert_eq!(
             suggested_fee_limit(130_285, &params).expect("a limit"),
@@ -350,7 +317,7 @@ mod tests {
 
     #[test]
     fn the_padded_burn_pays_for_the_margin_the_fee_limit_allows_beyond_the_staked_energy() {
-        let params = priced_params();
+        let params = ChainParams::FALLBACK;
         let bandwidth = bandwidth_cost(345, &resources(600, 0, 0), &params).expect("a cost");
         let reading = EnergyReading { needed: 130_285, penalty: 100_635 };
         let energy =

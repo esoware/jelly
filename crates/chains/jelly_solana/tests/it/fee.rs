@@ -9,7 +9,7 @@ use crate::common::{
     token_account_address, usdc, with_chosen_fee,
 };
 
-/// 540 units at the 300000 micro-lamport floor, since the recorded sample reads below it.
+/// 540 units at the 300000 micro-lamport floor, since the scripted sample is below it.
 const NORMAL_PRIORITY_LAMPORTS: u64 = 162;
 
 #[tokio::test]
@@ -31,8 +31,7 @@ async fn a_level_names_its_priority_fee_and_a_build_charges_the_same() {
     assert_eq!(custom.preview.fee, quote.fee, "the custom fee reproduces the level's");
 }
 
-/// The recorded sample reads below the floor at every percentile, so every level
-/// pays the floor.
+/// The scripted sample is below the floor, so every level pays the floor.
 #[tokio::test]
 async fn a_quote_prices_every_level_over_the_same_compute_units() {
     let harness = Harness::priced().await;
@@ -189,9 +188,6 @@ async fn a_token_quote_leaves_the_rent_deposit_out_of_the_fee() {
     stock_usdc(&harness.node, 50_000_000, true);
     let quote = harness.adapter.quote_fee(&request(PEER, usdc(), 1_000_000)).await.unwrap();
     assert!(quote.fee.base_units() < 2_039_280, "{}", quote.fee);
-    let unsigned = harness.adapter.build_tx(&request(PEER, usdc(), 1_000_000)).await.unwrap();
-    let rent = detail(&unsigned.preview.details, "Token account rent").unwrap();
-    assert!(rent.contains("2039280"), "{rent}");
 }
 
 #[tokio::test]

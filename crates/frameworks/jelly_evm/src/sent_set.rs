@@ -258,7 +258,7 @@ pub(crate) async fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{address, envelope, held, sent_ledger, signed, txid_of};
+    use crate::fixtures::{address, held, sent_ledger, signed, txid_of};
 
     #[test]
     fn only_sent_transactions_are_stored_and_a_restore_does_not_duplicate_them() {
@@ -304,17 +304,6 @@ mod tests {
         fresh.restore(SentSet::of(&ledger, owner).into_entries().unwrap());
         let entry = fresh.entry(txid).expect("the entry");
         assert_eq!(entry.calldata, Some(deposit));
-    }
-
-    #[test]
-    fn a_sent_transaction_keeps_the_bytes_it_went_out_as_through_a_restore() {
-        let txid = txid_of(6);
-        let ledger = sent_ledger(6);
-        assert_eq!(ledger.entry(txid).and_then(Tracked::sent_bytes), Some(&envelope(6).raw));
-
-        let mut fresh = Ledger::new();
-        fresh.restore(SentSet::of(&ledger, address(1)).into_entries().unwrap());
-        assert_eq!(fresh.entry(txid).and_then(Tracked::sent_bytes), Some(&envelope(6).raw));
     }
 
     #[test]

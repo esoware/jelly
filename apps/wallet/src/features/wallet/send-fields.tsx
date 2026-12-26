@@ -52,8 +52,6 @@ function SourceOptions({ chain, addresses, balanceFor }: SourceOptionsProps) {
     )
 }
 
-const CHOOSE_ADDRESS = "Choose an address"
-
 interface SourceFieldsProps {
     chain: ChainId
     addresses: readonly AddressRecord[]
@@ -81,7 +79,7 @@ export function SourceFields({
     const first = sources.at(0) ?? null
     const sourceLabel =
         first === null ? (
-            <span className="truncate font-mono text-caption">{CHOOSE_ADDRESS}</span>
+            <span className="truncate font-mono text-caption">Choose an address</span>
         ) : (
             <AddressList
                 addresses={sources.map((row) => row.address)}

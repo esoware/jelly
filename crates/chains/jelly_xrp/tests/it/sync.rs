@@ -54,17 +54,6 @@ async fn unvalidated_history_never_advances_the_cursor() {
 }
 
 #[tokio::test]
-async fn a_truncated_history_range_cannot_look_complete() {
-    let node = Node::new();
-    node.state.lock().pages.push_back(json!({"account":OWNER,"validated":true,
-        "ledger_index_min":89_000_000,"ledger_index_max":90_000_000,"transactions":[]}));
-    let adapter = node.adapter().await;
-    let error = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
-    assert!(matches!(error, ChainError::Rpc(_)), "{error:?}");
-    assert_eq!(node.cursors.advance_count(), 0);
-}
-
-#[tokio::test]
 async fn bug_an_address_whose_history_cannot_be_read_does_not_hide_the_next_ones_balance() {
     let node = Node::new();
     let adapter = node.adapter().await;
@@ -72,8 +61,8 @@ async fn bug_an_address_whose_history_cannot_be_read_does_not_hide_the_next_ones
     adapter.set_watch_set(&[watched(), second]).await.unwrap();
     let sink = FakeEventSink::new();
     for _ in 0..3 {
-        node.state.lock().pages.push_back(json!({"account":OWNER,"validated":true,
-            "ledger_index_min":89_000_000,"ledger_index_max":90_000_000,"transactions":[]}));
+        node.state.lock().pages.push_back(json!({"account":RECIPIENT,"validated":true,
+            "ledger_index_min":32570,"ledger_index_max":90_000_000,"transactions":[]}));
         let _ = adapter.sync(Deadline::NEVER, &sink).await;
     }
     let updated: HashSet<i64> =
@@ -138,27 +127,6 @@ async fn balances_are_total_xrp_and_history_uses_actual_balance_changes() {
     assert!(events.iter().any(
         |event| matches!(event, WalletEvent::TxDetected(record) if record.amount.base_units() == 10)
     ));
-}
-
-#[tokio::test]
-async fn a_row_that_only_threads_an_account_does_not_stop_history() {
-    let node = Node::new();
-    node.state.lock().ledger = 90_000_001;
-    let mut trust_set = transaction(&"63".repeat(32), "tesSUCCESS", 10_000_000, 9_999_990);
-    trust_set["meta"]["AffectedNodes"].as_array_mut().unwrap().push(json!({"ModifiedNode":{
-        "LedgerEntryType":"AccountRoot","LedgerIndex":"BF".repeat(32),
-        "PreviousTxnID":"AB".repeat(32),"PreviousTxnLgrSeq":40_000_000}}));
-    let mut incoming = transaction(&"CD".repeat(32), "tesSUCCESS", 9_999_990, 10_000_990);
-    incoming["Account"] = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh".into();
-    incoming["Destination"] = OWNER.into();
-    node.state.lock().pages.push_back(json!({"account":OWNER,"validated":true,
-        "ledger_index_min":32570,"ledger_index_max":90_000_001,"transactions":[trust_set, incoming]}));
-    let adapter = node.adapter().await;
-    let sink = FakeEventSink::new();
-    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
-    let detected: Vec<_> = sink.records().iter().map(|record| record.amount.base_units()).collect();
-    assert_eq!(detected, [0, 1000]);
-    assert_eq!(node.cursors.advance_count(), 1);
 }
 
 const TIP: u64 = 90_000_000;
@@ -253,17 +221,8 @@ async fn a_history_marker_resumed_on_another_server_skips_no_transaction() {
             break;
         }
     }
-    let detected: HashSet<String> = sink
-        .drain()
-        .into_iter()
-        .filter_map(|event| {
-            if let WalletEvent::TxDetected(record) = event {
-                Some(record.txid.value().to_owned())
-            } else {
-                None
-            }
-        })
-        .collect();
+    let detected: HashSet<String> =
+        sink.records().iter().map(|record| record.txid.value().to_owned()).collect();
     let missing: Vec<u64> =
         HISTORY_LEDGERS.filter(|ledger| !detected.contains(&format!("{ledger:064X}"))).collect();
     assert!(

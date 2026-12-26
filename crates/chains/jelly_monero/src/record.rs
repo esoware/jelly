@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::mem;
 
-use jelly_core::{Amount, TxDetection, TxDirection, TxId, TxOutcome, TxRecord};
+use jelly_core::{Amount, TxDirection, TxId, TxRecord};
 use monero_interface::ScannableBlock;
 use monero_wallet::transaction::{Pruned, Transaction};
 
@@ -112,11 +112,9 @@ fn record_receipts(watched: &Watched, state: &mut ScanState, block: &mut Scanned
         let subaddress = owned.subaddress();
         let key = (owned.output().transaction(), subaddress);
         let owned = owned.with_reported_to(watched.address_id_of(subaddress));
-        let (received, is_new) = match state.record_output(owned) {
-            Recorded::Fresh => (amount, true),
-            // A rescanned block. A spend in it still nets against this output.
-            Recorded::Again => (amount, false),
-            Recorded::Raised { by } => (by, true),
+        let received = match state.record_output(owned) {
+            Recorded::Fresh => amount,
+            Recorded::Raised { by } => by,
             Recorded::Burnt => {
                 tracing::warn!(
                     target: TARGET,
@@ -127,9 +125,7 @@ fn record_receipts(watched: &Watched, state: &mut ScanState, block: &mut Scanned
             }
         };
         *receipts.received.entry(key).or_default() += u128::from(received);
-        if is_new {
-            *receipts.payments.entry(key).or_default() += u128::from(received);
-        }
+        *receipts.payments.entry(key).or_default() += u128::from(received);
     }
     receipts
 }
@@ -175,8 +171,6 @@ fn payment_record(
         Amount::from_base_units(amount),
     )
     .confirmed_at(height, timestamp_of(timestamp_secs), tip)
-    .outcome(TxOutcome::Success)
-    .detection(TxDetection::Full)
     .build()
 }
 
@@ -207,14 +201,8 @@ fn record_spends(
                 funded_by = Some((output.subaddress(), amount));
             }
         }
-        if spent_piconero == 0 {
-            continue;
-        }
-        let subaddress = state
-            .sends()
-            .sent_from(&spending.txid)
-            .or_else(|| funded_by.map(|(subaddress, _)| subaddress))
-            .unwrap_or(Subaddress::PRIMARY);
+        let Some((funder, _)) = funded_by.filter(|&(_, largest)| largest > 0) else { continue };
+        let subaddress = state.sends().sent_from(&spending.txid).unwrap_or(funder);
         receipts.payments.retain(|&(txid, paid), _| {
             txid != spending.txid || !is_home(watched, subaddress, paid)
         });
@@ -259,8 +247,6 @@ fn record_spends(
             )
             .fee(Amount::from(spending.fee_piconero))
             .confirmed_at(block.block.height, timestamp_of(block.timestamp_secs), tip)
-            .outcome(TxOutcome::Success)
-            .detection(TxDetection::Full)
             .build(),
         );
     }

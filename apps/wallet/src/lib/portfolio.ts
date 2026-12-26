@@ -1,5 +1,4 @@
 import type {
-    Amount,
     AssetId,
     AssetTotal,
     BalanceRecord,
@@ -17,15 +16,9 @@ const TENTHS_PER_PERCENT = 10n
 
 const TENTHS_PER_WHOLE = 1000n
 
-interface Position {
-    asset: AssetId
-    amount: Amount
-    decimals: number
-}
-
-export interface Holdings extends Position {
+export interface Holdings extends AssetTotal {
     chain: ChainId
-    tokens: readonly Position[]
+    tokens: readonly AssetTotal[]
 }
 
 export function holdingsFor(chain: ChainId, totals: readonly AssetTotal[]): Holdings {
@@ -35,22 +28,17 @@ export function holdingsFor(chain: ChainId, totals: readonly AssetTotal[]): Hold
         chain,
         asset,
         amount: native?.amount ?? "0",
-        decimals: assetDecimals(asset),
-        tokens: totals
-            .filter((row) => row.asset.kind === "token" && assetChain(row.asset) === chain)
-            .map((row) => ({
-                asset: row.asset,
-                amount: row.amount,
-                decimals: assetDecimals(row.asset),
-            })),
+        tokens: totals.filter(
+            (row) => row.asset.kind === "token" && assetChain(row.asset) === chain,
+        ),
     }
 }
 
-export function positionOf(holdings: Holdings, asset: AssetId): Position {
+export function positionOf(holdings: Holdings, asset: AssetId): AssetTotal {
     const held = [holdings, ...holdings.tokens].find((position) =>
         isSameAsset(position.asset, asset),
     )
-    return held ?? { asset, amount: "0", decimals: assetDecimals(asset) }
+    return held ?? { asset, amount: "0" }
 }
 
 export function addressBalance(
@@ -68,7 +56,7 @@ export function holdsFunds(
     return balances.some((row) => addressIds.includes(row.addressId) && !isZeroAmount(row.amount))
 }
 
-export interface AssetValue extends Position {
+export interface AssetValue extends AssetTotal {
     value: bigint
     isPriced: boolean
     isStale: boolean
@@ -86,12 +74,11 @@ export function allocate(holdings: readonly Holdings[], prices: Prices): Allocat
     const assets = holdings
         .flatMap((entry) => [entry, ...entry.tokens])
         .filter((position) => !isZeroAmount(position.amount))
-        .map(({ asset, amount, decimals }): AssetValue => {
-            const value = fiatValue(amount, decimals, priceForAsset(asset, prices))
+        .map(({ asset, amount }): AssetValue => {
+            const value = fiatValue(amount, assetDecimals(asset), priceForAsset(asset, prices))
             return {
                 asset,
                 amount,
-                decimals,
                 value: value ?? 0n,
                 isPriced: value !== null,
                 isStale: value !== null && isPriceStale(asset, prices),
@@ -118,9 +105,6 @@ interface SliceWeight {
 }
 
 export function sliceWeights(allocation: Allocation): SliceWeight[] {
-    if (allocation.total <= 0n) {
-        return []
-    }
     return allocation.assets
         .filter((entry) => entry.value > 0n)
         .map(({ asset, value }) => ({

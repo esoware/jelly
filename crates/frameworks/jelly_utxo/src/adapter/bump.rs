@@ -117,10 +117,10 @@ impl UtxoAdapter {
         let rate = resolved.fee_context.bump_rate_of(&self.params, fee, resolved.floor)?;
         let built = resolved.build(&self.params, rate)?;
         let levels = quote::level_fees(&self.params, &resolved.fee_context, |level_rate| {
-            Ok(resolved.build(&self.params, level_rate.max(resolved.floor))?.selection.fee)
+            Ok(resolved.build(&self.params, level_rate.max(resolved.floor))?.payload.fee())
         });
         Ok(FeeQuote {
-            fee: built.selection.fee,
+            fee: built.payload.fee(),
             custom: Some(quote::custom(rate)),
             max_amount: None,
             levels,

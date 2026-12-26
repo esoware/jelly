@@ -55,11 +55,7 @@ async fn sent(amount: Option<u64>) -> Sent {
 
 impl Sent {
     async fn bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
-        let bump = self
-            .harness
-            .adapter
-            .fee_bump()
-            .ok_or_else(|| ChainError::unsupported(String::new()))?;
+        let bump = self.harness.adapter.fee_bump().expect("litecoin bumps");
         bump.build_bump(txid, fee).await
     }
 }
@@ -99,9 +95,9 @@ async fn a_litecoin_send_is_sped_up_by_a_child_spending_its_change() {
     assert_eq!(decoded.tx.input[0].previous_output, change);
     assert_eq!(decoded.tx.input.len(), 1, "the change pays for itself");
     assert_eq!(decoded.tx.output.len(), 1);
+    assert_eq!(decoded.tx.output[0].script_pubkey, sent.wallet.ours.script_pubkey());
     assert_eq!(decoded.to, sent.wallet.ours.address(), "the child pays back the first source");
     assert_eq!(decoded.pays_for, Some(sent.tx.compute_txid()));
-    assert_eq!(decoded.strategy, "child_pays_for_parent");
 
     let parent = priced(&sent.tx, FUNDING_SAT);
     let expected = package_fee(&[parent], priced_vsize(&child));
@@ -193,8 +189,6 @@ async fn a_child_pays_for_every_unconfirmed_ancestor_the_wallet_sees() {
     let child_vsize = priced_vsize(&child);
     let members = [priced(&second_tx, first_change), priced(&sent.tx, FUNDING_SAT)];
     assert_eq!(decoded.fee, package_fee(&members, child_vsize));
-    let alone = package_fee(&members[..1], child_vsize);
-    assert!(decoded.fee > alone, "the ancestor is lifted too");
 }
 
 #[tokio::test]

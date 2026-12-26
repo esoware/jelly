@@ -9,11 +9,11 @@ use async_trait::async_trait;
 use jelly_core::{
     AdapterBuilder, AdapterSet, Address, Amount, AssetId, BalanceUpdate, BuildRequest,
     ChainAdapter, ChainError, ChainId, ChainOutcome, ChainSyncProgress, CursorBytes, CursorScope,
-    CursorStore, Deadline, EventSink, FeeBump, FeeQuote, FeeRate, FeeSelection, KeyKind,
-    KeyMaterial, PendingTracker, PhraseLength, RawTx, Rejection, RejectionKind, RetryPolicy,
-    ScanStream, ScriptProbe, SecretText, SendAmount, SignedTx, SkipReason, Subaddresses,
-    TokenFacts, TokenReader, TxCancel, TxDirection, TxId, TxPayload, TxPreview, TxRecord,
-    TxRequest, UnsignedTx, WalletColor, WalletEvent, WatchedAddress,
+    CursorStore, Deadline, EventSink, FeeBump, FeeQuote, FeeSelection, KeyMaterial, PendingTracker,
+    PhraseLength, RawTx, Rejection, RejectionKind, RetryPolicy, ScanStream, ScriptProbe,
+    SecretText, SendAmount, SignedTx, SkipReason, Subaddresses, TokenFacts, TokenReader, TxCancel,
+    TxDirection, TxId, TxPayload, TxPreview, TxRecord, TxRequest, UnsignedTx, WalletColor,
+    WalletEvent, WatchedAddress,
 };
 use jelly_engine::{
     CreatedWallet, EngineConfig, EngineDeps, PassphraseInput, WalletEngine,
@@ -29,7 +29,6 @@ use tokio::sync::{
     watch,
 };
 use tokio::time::sleep;
-use zeroize::Zeroizing;
 
 pub(crate) const PASSWORD: &str = "correct horse battery staple";
 pub(crate) const OTHER_PASSWORD: &str = "trombone marmalade ninety";
@@ -45,12 +44,6 @@ pub(crate) struct Harness<K = MemoryKeyStore> {
     pub(crate) keystore: Arc<K>,
     /// Declared last so the engine drops before the directory is removed.
     pub(crate) scratch: TempDir,
-}
-
-impl<K> fmt::Debug for Harness<K> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Harness").field("directory", &self.scratch.path()).finish_non_exhaustive()
-    }
 }
 
 pub(crate) async fn harness() -> Harness {
@@ -88,13 +81,21 @@ pub(crate) async fn harness_in<K: MasterKeyStore + 'static>(
 
 impl<K: MasterKeyStore> Harness<K> {
     pub(crate) async fn seed_wallet(&self, name: &str) -> CreatedWallet {
+        self.seed_wallet_with(name, PassphraseInput::None).await
+    }
+
+    pub(crate) async fn seed_wallet_with(
+        &self,
+        name: &str,
+        passphrase: PassphraseInput,
+    ) -> CreatedWallet {
         self.engine
             .create_seed_wallet(
                 name,
                 WalletColor::default(),
                 secret(PASSWORD),
                 PhraseLength::Twelve,
-                PassphraseInput::None,
+                passphrase,
             )
             .await
             .expect("the wallet is created")
@@ -119,7 +120,6 @@ pub(crate) fn stored(value: &str) -> PassphraseInput {
 /// the adapter itself die with its session.
 #[derive(Debug, Default)]
 pub(crate) struct FakeState {
-    syncs: AtomicU64,
     watch_sets: watch::Sender<u64>,
     broadcasts: AtomicU64,
     pub(crate) signs: AtomicU64,
@@ -145,7 +145,6 @@ pub(crate) struct FakeState {
     pub(crate) tip: AtomicU64,
     fee: Mutex<Option<Amount>>,
     rent: Mutex<Option<Amount>>,
-    pub(crate) bump_floor_sat_per_kwu: AtomicU64,
     refusal: Mutex<Option<Rejection>>,
     is_unresolved: AtomicBool,
     is_unreachable: AtomicBool,
@@ -229,7 +228,7 @@ impl FakeState {
     }
 
     pub(crate) fn sync_count(&self) -> u64 {
-        self.syncs.load(Ordering::SeqCst)
+        self.pass_number.load(Ordering::SeqCst)
     }
 
     pub(crate) fn watch_set_count(&self) -> u64 {
@@ -256,8 +255,6 @@ pub(crate) struct FakeAdapter {
     chain: ChainId,
     state: Arc<FakeState>,
     cursors: Arc<dyn CursorStore>,
-    /// Stands in for the key material a real adapter holds until it's dropped.
-    _key: KeyMaterial,
 }
 
 impl fmt::Debug for FakeAdapter {
@@ -267,13 +264,8 @@ impl fmt::Debug for FakeAdapter {
 }
 
 impl FakeAdapter {
-    fn new(chain: ChainId, state: Arc<FakeState>, cursors: Arc<dyn CursorStore>) -> Self {
-        Self {
-            chain,
-            state,
-            cursors,
-            _key: KeyMaterial::new(KeyKind::Secp256k1, Zeroizing::new(vec![7u8; 32])),
-        }
+    const fn new(chain: ChainId, state: Arc<FakeState>, cursors: Arc<dyn CursorStore>) -> Self {
+        Self { chain, state, cursors }
     }
 
     const fn asset(&self) -> AssetId {
@@ -312,10 +304,6 @@ impl FakeAdapter {
 
 #[async_trait]
 impl ChainAdapter for FakeAdapter {
-    fn chain(&self) -> ChainId {
-        self.chain
-    }
-
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         self.state.watch_sets.send_modify(|handed| *handed += 1);
         if self.state.should_fail_watch_set.load(Ordering::SeqCst) {
@@ -376,7 +364,6 @@ impl ChainAdapter for FakeAdapter {
             .build();
             events.emit(WalletEvent::TxDetected(record)).await;
         }
-        self.state.syncs.fetch_add(1, Ordering::SeqCst);
         Ok(ChainSyncProgress {
             chain: self.chain,
             synced_height: Some(tip),
@@ -547,36 +534,15 @@ impl TxCancel for FakeAdapter {
 #[async_trait]
 impl FeeBump for FakeAdapter {
     async fn quote_bump(&self, _txid: &TxId, _fee: &FeeSelection) -> Result<FeeQuote, ChainError> {
-        let floor =
-            FeeRate::from_sat_per_kwu(self.state.bump_floor_sat_per_kwu.load(Ordering::SeqCst));
         Ok(FeeQuote {
-            fee: Amount::from(floor.sat_per_kwu()),
-            custom: Some(FeeSelection::Rate { rate: floor.format_sat_per_vb() }),
+            fee: Amount::from_base_units(2_000),
+            custom: None,
             max_amount: None,
             levels: Vec::new(),
         })
     }
 
-    /// The engine relies on the adapter, not itself, to refuse a bump below the floor.
-    async fn build_bump(&self, txid: &TxId, fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
-        let floor =
-            FeeRate::from_sat_per_kwu(self.state.bump_floor_sat_per_kwu.load(Ordering::SeqCst));
-        let asked = match *fee {
-            FeeSelection::Level { .. } => floor,
-            FeeSelection::Rate { ref rate } => {
-                FeeRate::parse_sat_per_vb(rate).map_err(ChainError::invalid_address)?
-            }
-            FeeSelection::Evm { .. } | FeeSelection::Solana { .. } | FeeSelection::Total { .. } => {
-                return Err(ChainError::unsupported("that is not this chain's fee shape"));
-            }
-        };
-        if asked < floor {
-            return Err(ChainError::Rejected(Rejection::new(
-                RejectionKind::BelowIncrementalRelayFee,
-                RetryPolicy::DidNotLand,
-                "the replacement has to pay more",
-            )));
-        }
+    async fn build_bump(&self, txid: &TxId, _fee: &FeeSelection) -> Result<UnsignedTx, ChainError> {
         let from = self.state.last_from.lock().clone();
         Ok(UnsignedTx {
             preview: self.preview(
@@ -728,9 +694,6 @@ pub(crate) fn drain(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<Wallet
     }
 }
 
-/// A sync loop publishes each pass's final progress straight to this channel, so it's
-/// never safe to assert the channel is empty. Tests assert that nothing was detected
-/// instead.
 pub(crate) fn detected_so_far(events: &mut broadcast::Receiver<WalletEvent>) -> Vec<String> {
     drain(events)
         .into_iter()

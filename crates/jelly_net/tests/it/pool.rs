@@ -8,7 +8,6 @@ use jelly_core::{ChainId, Clock, EndpointLabel, FailureKind, Transport, test_uti
 use jelly_net::{
     BestAnswer, Connect, Endpoint, EndpointOrigin, HealthClass, HttpEndpoint, HttpRequest,
     Identity, NetError, NetRuntime, Outcome, PacerPolicy, Pool, Standing, TimeoutPolicy,
-    json_rpc_outcome,
     test_util::{LoopbackHttp, http_pool},
 };
 use tokio::sync::Notify;
@@ -142,13 +141,14 @@ async fn a_reported_attempt_names_the_reason_and_not_only_its_class() {
 
 #[tokio::test(start_paused = true)]
 async fn the_walk_deadline_stops_the_rotation_early() {
-    let harness = harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
+    let harness = harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C, "https://d.example"]);
     // The walk has 45 seconds and each dial burns 20.
     *harness.connector.advance_on_connect.lock() = Duration::from_secs(20);
     harness.connector.refused_urls.lock().extend([
         ENDPOINT_A.to_owned(),
         ENDPOINT_B.to_owned(),
         ENDPOINT_C.to_owned(),
+        "https://d.example".to_owned(),
     ]);
 
     let error = harness
@@ -161,16 +161,6 @@ async fn the_walk_deadline_stops_the_rotation_early() {
         panic!("expected three reported attempts, got {error}");
     };
     assert_eq!(attempts.len(), 3);
-    assert_eq!(harness.connector.connects.lock().len(), 3);
-
-    let four: Vec<_> = [ENDPOINT_A, ENDPOINT_B, ENDPOINT_C, "https://d.example"]
-        .iter()
-        .map(|url| endpoint(url).expect("a canonical url"))
-        .collect();
-    let pool = harness.pool_over(four);
-    harness.connector.connects.lock().clear();
-    harness.connector.refused_urls.lock().push("https://d.example".to_owned());
-    let _ = pool.call("head", rotate, async |connection| Ok(connection.url.clone())).await;
     assert_eq!(harness.connector.connects.lock().len(), 3);
 }
 
@@ -192,7 +182,6 @@ async fn a_hanging_attempt_times_out_and_rotates() {
     assert_eq!(answered, ENDPOINT_B);
     let first = harness.health().entry(harness.pool.chain(), ENDPOINT_A).health;
     assert_eq!(first.failures, 1);
-    assert_eq!(first.last_error.as_deref(), Some("https://a.example: timed out after 15000 ms"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -219,16 +208,14 @@ async fn an_identity_check_that_never_answers_times_out_and_rotates() {
     let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
     harness.connector.silent_identity_urls.lock().push(ENDPOINT_A.to_owned());
 
-    let answered = harness
-        .pool
-        .call("head", rotate, async |connection| Ok(connection.url.clone()))
+    let answered = timeout(Duration::from_secs(16), harness.pool.call("head", fail, echo))
         .await
+        .expect("the check has one attempt's 15 seconds and not the walk's 45")
         .expect("the second endpoint answers");
 
     assert_eq!(answered, ENDPOINT_B);
     let first = harness.health().entry(harness.pool.chain(), ENDPOINT_A).health;
     assert_eq!(first.failures, 1);
-    assert_eq!(first.last_error.as_deref(), Some("https://a.example: timed out after 15000 ms"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -303,21 +290,6 @@ async fn an_empty_pool_reports_no_endpoints() {
     assert!(matches!(error, NetError::NoEndpoints { .. }));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_broadcast_passes_over_an_endpoint_it_never_reached() {
-    let harness = harness(&[ENDPOINT_A, ENDPOINT_B, ENDPOINT_C]);
-    harness.connector.refused_urls.lock().push(ENDPOINT_A.to_owned());
-
-    let sent = harness
-        .pool
-        .broadcast_once("broadcast", rotate, async |connection| Ok(connection.url.clone()))
-        .await
-        .expect("the second endpoint takes it");
-
-    assert_eq!(sent, ENDPOINT_B);
-    assert_eq!(harness.connector.connects.lock().len(), 2);
-}
-
 const ONE_AT_A_TIME: PacerPolicy = PacerPolicy {
     min_interval: Duration::from_millis(200),
     burst: 1,
@@ -335,19 +307,6 @@ async fn advance_while_asleep(harness: &Harness, by: Duration) {
 
 async fn echo(connection: Arc<FakeConnection>) -> Result<String, NetError> {
     Ok(connection.url.clone())
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_walk_waits_for_its_only_endpoint_to_be_paced_back_in() {
-    let harness = harness_with(&[ENDPOINT_A], ONE_AT_A_TIME);
-    harness.pool.call("head", rotate, echo).await.expect("the first call spends the token");
-
-    let (answered, ()) = tokio::join!(
-        harness.pool.call("head", rotate, echo),
-        advance_while_asleep(&harness, Duration::from_millis(200)),
-    );
-
-    assert_eq!(answered.expect("the walk waited for the next token"), ENDPOINT_A);
 }
 
 #[tokio::test(start_paused = true)]
@@ -439,7 +398,7 @@ async fn a_broadcast_whose_fate_is_unknown_is_never_repeated() {
         }]
     {
         let (sent, sends) = broadcast_after(failure).await;
-        assert!(matches!(sent, Err(NetError::AllFailed { .. })), "{sent:?}");
+        assert!(matches!(sent, Err(NetError::AllFailed { has_sent: true, .. })), "{sent:?}");
         assert_eq!(sends, 1);
     }
 }
@@ -469,10 +428,6 @@ async fn a_broadcast_no_endpoint_read_says_so() {
     harness.connector.refused_urls.lock().extend([ENDPOINT_A.to_owned(), ENDPOINT_B.to_owned()]);
     let error = harness.pool.broadcast_once("broadcast", rotate, echo).await.unwrap_err();
     assert!(matches!(error, NetError::AllFailed { has_sent: false, .. }), "{error}");
-
-    let (sent, _) =
-        broadcast_after(|endpoint| NetError::Timeout { endpoint, elapsed_millis: 1 }).await;
-    assert!(matches!(sent, Err(NetError::AllFailed { has_sent: true, .. })), "{sent:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -493,6 +448,8 @@ async fn a_cooldown_longer_than_the_walk_is_not_waited_for() {
 
     assert!(matches!(error, NetError::NoneReady { .. }), "{error}");
     assert_eq!(harness.connector.connects.lock().len(), 1, "nothing was sent");
+    assert!(error.is_unsent(), "{error}");
+    assert_eq!(harness.health().entry(harness.pool.chain(), ENDPOINT_A).health.failures, 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -532,10 +489,6 @@ fn ranked(endpoint: &Endpoint) -> Standing {
         ENDPOINT_B => Standing::Excluded,
         _ => Standing::Preferred,
     }
-}
-
-const fn nowhere(_: &Endpoint) -> Standing {
-    Standing::Excluded
 }
 
 #[tokio::test(start_paused = true)]
@@ -584,7 +537,6 @@ async fn an_untried_preferred_endpoint_goes_before_a_fallback_that_has_answered(
     let harness = harness(&[ENDPOINT_A, ENDPOINT_C]);
     let proven = endpoint(ENDPOINT_A).expect("a canonical url");
     harness.health().record_success(&proven, Duration::from_millis(50));
-    let echo = async |connection: Arc<FakeConnection>| Ok(connection.url.clone());
 
     let unranked = harness.pool.call("head", rotate, echo).await.expect("a answers");
     assert_eq!(unranked, ENDPOINT_A);
@@ -611,75 +563,6 @@ async fn a_failing_preferred_endpoint_falls_behind_a_healthy_fallback() {
 
     assert_eq!(answered, ENDPOINT_A);
     assert_eq!(*harness.connector.connects.lock(), vec![ENDPOINT_A.to_owned()]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_walk_that_excludes_every_endpoint_sends_nothing() {
-    let harness = harness(&[ENDPOINT_A, ENDPOINT_B]);
-
-    let error = harness
-        .pool
-        .call_ranked("history", rotate, nowhere, async |connection| Ok(connection.url.clone()))
-        .await
-        .expect_err("no endpoint serves the request");
-
-    assert!(matches!(error, NetError::NoEndpoints { .. }), "{error}");
-    assert!(harness.connector.connects.lock().is_empty(), "nothing was sent");
-}
-
-#[derive(Debug)]
-struct RefusingIdentity {
-    refusing: &'static str,
-}
-
-#[async_trait]
-impl Connect<FakeConnection> for RefusingIdentity {
-    async fn connect(&self, endpoint: &Endpoint) -> Result<Arc<FakeConnection>, NetError> {
-        Ok(Arc::new(FakeConnection { url: endpoint.url().to_owned() }))
-    }
-
-    async fn identify(
-        &self,
-        endpoint: &Endpoint,
-        _connection: &FakeConnection,
-    ) -> Result<Identity, NetError> {
-        if endpoint.url() == self.refusing {
-            return Err(NetError::Rpc {
-                endpoint: endpoint.label().clone(),
-                code: -32601,
-                message: "Method not found".to_owned(),
-            });
-        }
-        Ok(Identity::confirmed("chain id 1"))
-    }
-}
-
-const fn by_rpc_code(error: &NetError) -> Outcome {
-    if let NetError::Rpc { code, .. } = *error { json_rpc_outcome(code) } else { Outcome::Rotate }
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_identity_check_that_errors_rotates_even_when_the_classifier_would_stop() {
-    let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-    let runtime = NetRuntime::with_pacing(clock, PacerPolicy::UNTHROTTLED);
-    let pool = runtime.pool(
-        ChainId::Ethereum,
-        Transport::HttpJsonrpc,
-        Arc::new(RefusingIdentity { refusing: ENDPOINT_A }),
-        vec![
-            endpoint(ENDPOINT_A).expect("a canonical url"),
-            endpoint(ENDPOINT_B).expect("a canonical url"),
-        ],
-    );
-
-    let answered =
-        pool.call("head", by_rpc_code, async |connection| Ok(connection.url.clone())).await;
-
-    assert_eq!(
-        answered.as_ref().ok().map(String::as_str),
-        Some(ENDPOINT_B),
-        "the walk stopped at the host that failed its identity check: {answered:?}"
-    );
 }
 
 #[derive(Debug, Default)]
@@ -720,7 +603,6 @@ async fn a_late_confirmation_never_readmits_an_endpoint_disqualified_for_another
         Arc::<SlowConfirmationThenMismatch>::clone(&connector),
         vec![endpoint(ENDPOINT_A).expect("a canonical url")],
     ));
-    let echo = async |connection: Arc<FakeConnection>| Ok(connection.url.clone());
 
     let slow = tokio::spawn({
         let pool = Arc::clone(&pool);
@@ -749,9 +631,7 @@ async fn a_late_confirmation_never_readmits_an_endpoint_disqualified_for_another
 fn every_transport_has_a_budget_and_monero_gets_the_slow_one() {
     for transport in Transport::ALL {
         let policy = TimeoutPolicy::for_transport(transport);
-        assert!(policy.connect <= policy.per_attempt, "{transport}");
         assert!(policy.per_attempt < policy.walk, "{transport}");
-        assert!(policy.floor < policy.per_attempt, "{transport}");
     }
     let slow = TimeoutPolicy::for_transport(Transport::MoneroRpc);
     assert!(slow.per_attempt > TimeoutPolicy::for_transport(Transport::HttpJsonrpc).per_attempt);

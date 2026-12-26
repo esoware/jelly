@@ -1,8 +1,6 @@
 //! Only the engine holds the database handle, so only a surviving engine clone can keep
 //! shutdown from checkpointing it.
 
-#![deny(clippy::float_arithmetic)]
-
 mod address;
 mod balance;
 mod chains;

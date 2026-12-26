@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
@@ -39,14 +38,12 @@ pub(crate) struct CommitmentQuery {
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct AccountQuery {
     pub(crate) encoding: Encoding,
     pub(crate) commitment: Commitment,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct PageQuery<'a> {
     pub(crate) limit: u32,
     pub(crate) commitment: Commitment,
@@ -121,7 +118,6 @@ pub(crate) struct RawAccount {
 
 /// The node's `decimals` stays unread. The scale comes from the compiled registry.
 #[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct UiTokenAmount {
     #[serde(deserialize_with = "decimal_u64")]
     pub(crate) amount: u64,
@@ -134,7 +130,6 @@ pub(crate) struct PrioritizationFee {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct SignatureRow {
     pub(crate) signature: String,
     pub(crate) slot: u64,
@@ -144,7 +139,6 @@ pub(crate) struct SignatureRow {
 pub(crate) struct ListedSend {
     pub(crate) signature: String,
     pub(crate) slot: u64,
-    #[serde(default)]
     pub(crate) err: Option<TransactionFailure>,
 }
 
@@ -152,10 +146,8 @@ pub(crate) struct ListedSend {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SignatureStatus {
     pub(crate) slot: u64,
-    #[serde(default)]
     pub(crate) err: Option<TransactionFailure>,
     /// Older nodes omit it, which counts as `processed`.
-    #[serde(default)]
     pub(crate) confirmation_status: Option<Commitment>,
 }
 
@@ -168,9 +160,7 @@ impl SignatureStatus {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Simulation {
-    #[serde(default)]
     pub(crate) err: Option<TransactionFailure>,
-    #[serde(default)]
     pub(crate) units_consumed: Option<u64>,
 }
 
@@ -213,10 +203,8 @@ impl<'de> Deserialize<'de> for TransactionFailure {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TransactionRow {
     pub(crate) slot: u64,
-    #[serde(default)]
     pub(crate) block_time: Option<i64>,
     pub(crate) transaction: ParsedTransaction,
-    #[serde(default)]
     pub(crate) meta: Option<TransactionMeta>,
 }
 
@@ -241,7 +229,6 @@ pub(crate) struct ParsedAccountKey {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ParsedInstruction {
-    #[serde(default)]
     pub(crate) program: Option<String>,
     /// spl-memo's `parsed` is a bare string, so an unreadable shape counts as absent.
     #[serde(default, deserialize_with = "readable_or_absent")]
@@ -252,20 +239,15 @@ pub(crate) struct ParsedInstruction {
 pub(crate) struct ParsedBody {
     #[serde(rename = "type")]
     pub(crate) kind: String,
-    #[serde(default)]
     pub(crate) info: Option<ParsedInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ParsedInfo {
-    #[serde(default)]
     pub(crate) source: Option<String>,
-    #[serde(default)]
     pub(crate) destination: Option<String>,
-    #[serde(default)]
     pub(crate) lamports: Option<u64>,
-    #[serde(default)]
     pub(crate) new_account: Option<String>,
     /// Base units, from a token `transfer`. The checked transfers carry `tokenAmount` instead.
     #[serde(default, deserialize_with = "readable_or_absent")]
@@ -287,7 +269,6 @@ impl ParsedInfo {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TransactionMeta {
-    #[serde(default)]
     pub(crate) err: Option<TransactionFailure>,
     #[serde(default)]
     pub(crate) fee: u64,
@@ -315,7 +296,6 @@ pub(crate) struct TokenBalance {
     pub(crate) account_index: usize,
     pub(crate) mint: String,
     /// Absent on very old records, which then can't be this wallet's.
-    #[serde(default)]
     pub(crate) owner: Option<String>,
     pub(crate) ui_token_amount: UiTokenAmount,
 }
@@ -326,7 +306,6 @@ pub(crate) struct TokenBalance {
 pub(crate) struct Envelope<'a> {
     #[serde(borrow, default)]
     pub(crate) result: Option<&'a RawValue>,
-    #[serde(default)]
     pub(crate) error: Option<RpcErrorObject>,
 }
 
@@ -334,32 +313,29 @@ pub(crate) struct Envelope<'a> {
 pub(crate) struct RpcErrorObject {
     pub(crate) code: i64,
     pub(crate) message: String,
-    #[serde(default)]
     pub(crate) data: Option<Preflight>,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(crate) struct Preflight {
-    #[serde(default)]
     pub(crate) err: Option<TransactionFailure>,
     #[serde(default, deserialize_with = "nullable_list")]
     pub(crate) logs: Vec<String>,
 }
 
 fn decimal_u64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    let text = Cow::<'de, str>::deserialize(deserializer)?;
+    let text = String::deserialize(deserializer)?;
     text.parse::<u64>().map_err(|_| D::Error::custom("base units are not a whole number"))
 }
 
 fn base58_pubkey<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Pubkey, D::Error> {
-    let text = Cow::<'de, str>::deserialize(deserializer)?;
+    let text = String::deserialize(deserializer)?;
     address::parse("account owner", &text)
         .map_err(|_| D::Error::custom("an account owner is not an address"))
 }
 
 fn base64_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error> {
-    let (text, encoding) = <(Cow<'de, str>, Encoding)>::deserialize(deserializer)?;
+    let (text, encoding) = <(String, Encoding)>::deserialize(deserializer)?;
     if encoding != Encoding::Base64 {
         return Ok(None);
     }
@@ -367,7 +343,7 @@ fn base64_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<
 }
 
 fn base58_hash<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Hash, D::Error> {
-    let text = Cow::<'de, str>::deserialize(deserializer)?;
+    let text = String::deserialize(deserializer)?;
     text.parse().map_err(|_| D::Error::custom("a blockhash is not a hash"))
 }
 

@@ -25,11 +25,13 @@ pub(crate) fn resolve(addresses: &[WatchedAddress]) -> Result<Vec<Watched>, XrpE
 
 #[cfg(test)]
 mod tests {
-    use jelly_core::{ChainId, test_util::WatchedAddressBuilder};
+    use jelly_core::{
+        ChainId,
+        test_util::{WatchedAddressBuilder, assert_refused},
+    };
 
     use super::*;
     use crate::address::CODEC;
-    use crate::fixtures::assert_refused;
 
     const OWNER: &str = "rfxdLwsZnoespnTDDb1Xhvbc8EFNdztaoq";
 
@@ -46,14 +48,14 @@ mod tests {
         let owner = WatchedAddressBuilder::new(7, CHAIN, OWNER).build();
         let unreadable = WatchedAddressBuilder::new(8, CHAIN, "not an address").build();
         assert_refused(
-            &resolve(&[owner.clone(), unreadable]).unwrap_err(),
+            &resolve(&[owner.clone(), unreadable]).unwrap_err().into(),
             "The XRP source address is not valid.",
         );
         let untagged_only = "An XRP source must be an untagged mainnet account.";
         let tagged = CODEC.validate(&format!("xrpl:{OWNER}?dt=0")).unwrap().into_value();
         let tagged = WatchedAddressBuilder::new(8, CHAIN, &tagged).build();
-        assert_refused(&resolve(&[owner.clone(), tagged]).unwrap_err(), untagged_only);
+        assert_refused(&resolve(&[owner.clone(), tagged]).unwrap_err().into(), untagged_only);
         let foreign = WatchedAddressBuilder::new(8, ChainId::Bitcoin, OWNER).build();
-        assert_refused(&resolve(&[owner, foreign]).unwrap_err(), untagged_only);
+        assert_refused(&resolve(&[owner, foreign]).unwrap_err().into(), untagged_only);
     }
 }

@@ -32,7 +32,6 @@ interface PnpmPackage {
 
 const ACCEPTED_PATTERN = /^accepted = \[(?<list>[^\]]*)\]/mu
 const QUOTED_PATTERN = /"(?<value>[^"]*)"/gu
-const LICENSE_TOKEN_PATTERN = /[()]|[^\s()]+/gu
 const SEVERAL_LICENSES_PATTERN = /\s(?:AND|OR)\s/u
 const LICENSE_FILE_PATTERN = /^(?:licen[cs]e|copying)/iu
 const LEADING_BLANK_LINES_PATTERN = /^\s*\n/u
@@ -111,43 +110,6 @@ function findLicenseText(
         )
     }
     return SEVERAL_LICENSES_PATTERN.test(expression) ? null : (files[0]?.text ?? null)
-}
-
-function chooseLicenses(tokens: string[]): string[] | null {
-    for (const operator of ["OR", "AND"]) {
-        const operands: string[][] = [[]]
-        let depth = 0
-        for (const token of tokens) {
-            if (token === "(") {
-                depth += 1
-            } else if (token === ")") {
-                depth -= 1
-            }
-            if (depth === 0 && token === operator) {
-                operands.push([])
-            } else {
-                operands.at(-1)?.push(token)
-            }
-        }
-        if (operands.length > 1) {
-            const choices = operands.map((operand) => chooseLicenses(operand))
-            if (operator === "AND") {
-                return choices.every((choice) => choice !== null) ? choices.flat() : null
-            }
-            const ranked = choices
-                .filter((choice) => choice !== null)
-                .map((choice) => ({
-                    choice,
-                    rank: Math.max(...choice.map((license) => acceptedLicenses.indexOf(license))),
-                }))
-            return ranked.toSorted((left, right) => left.rank - right.rank)[0]?.choice ?? null
-        }
-    }
-    if (tokens[0] === "(") {
-        return chooseLicenses(tokens.slice(1, -1))
-    }
-    const license = tokens.join(" ")
-    return acceptedLicenses.includes(license) ? [license] : null
 }
 
 function addComponent(
@@ -307,26 +269,25 @@ if (
 }
 const packageSections = new Map<string, Section>()
 for (const { name, license: expression, versions, paths } of packages) {
-    const chosen = chooseLicenses(expression.match(LICENSE_TOKEN_PATTERN) ?? [])
-    if (chosen === null) {
+    const options = expression.split(" OR ")
+    const license = acceptedLicenses.find((accepted) => options.includes(accepted))
+    if (license === undefined || expression.includes("(")) {
         throw new Error(`${name} is under ${expression}, which about.toml doesn't accept.`)
     }
     for (const [index, path] of paths.entries()) {
         const component = `${name} ${versions[index] ?? ""}`
-        for (const license of chosen) {
-            const fileText = findLicenseText(path, expression, license, component)
-            const text = fileText ?? standardTexts.get(license)
-            if (text === undefined) {
-                throw new Error(
-                    `${component} ships no copy of ${license}, and no crate needs its standard text.`,
-                )
-            }
-            addComponent(
-                packageSections,
-                { title: license, intro: fileText === null ? STANDARD_TEXT_INTRO : USED_BY, text },
-                component,
+        const fileText = findLicenseText(path, expression, license, component)
+        const text = fileText ?? standardTexts.get(license)
+        if (text === undefined) {
+            throw new Error(
+                `${component} ships no copy of ${license}, and no crate needs its standard text.`,
             )
         }
+        addComponent(
+            packageSections,
+            { title: license, intro: fileText === null ? STANDARD_TEXT_INTRO : USED_BY, text },
+            component,
+        )
     }
 }
 

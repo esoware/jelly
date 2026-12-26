@@ -1,7 +1,7 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::CoreError;
 use crate::wire_enum;
@@ -58,7 +58,7 @@ wire_enum! {
 }
 
 /// Monero payloads can hold output keys, key images, and signed transactions.
-#[derive(Clone, Default, PartialEq, Eq, Zeroize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CursorBytes(Zeroizing<Vec<u8>>);
 
 impl CursorBytes {
@@ -85,8 +85,6 @@ impl CursorBytes {
         read(&self.0)
     }
 }
-
-impl ZeroizeOnDrop for CursorBytes {}
 
 impl fmt::Debug for CursorBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

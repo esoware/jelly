@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use jelly_core::{BuildError, BuildRequest, ChainAdapter, ChainError};
+use jelly_core::{BuildError, BuildRequest, ChainAdapter};
 use jelly_net::{Endpoint, HttpConnector, Network, ProbeReport};
 
 use crate::adapter::ZcashAdapter;
@@ -13,7 +13,7 @@ pub async fn build(
     request: &BuildRequest,
 ) -> Result<Arc<dyn ChainAdapter>, BuildError> {
     let pool = network.primary_pool(&SPEC, blockbook(network))?;
-    let node = PooledNode::new(pool, READ_SPACING).map_err(ChainError::from)?;
+    let node = PooledNode::new(pool, READ_SPACING);
     let adapter = ZcashAdapter::new(
         Arc::new(node),
         Arc::clone(&request.cursors),
@@ -24,11 +24,7 @@ pub async fn build(
 
 /// Uses the pool's connector, so the endpoint editor and the pool's guard can't disagree.
 pub async fn probe(network: &Network, endpoint: &Endpoint) -> ProbeReport {
-    if endpoint.transport() == SPEC.primary_transport {
-        jelly_net::probe(&blockbook(network), network.clock().as_ref(), endpoint).await
-    } else {
-        ProbeReport::unused_transport(endpoint.label())
-    }
+    jelly_net::probe(&blockbook(network), network.clock().as_ref(), endpoint).await
 }
 
 fn blockbook(network: &Network) -> HttpConnector {

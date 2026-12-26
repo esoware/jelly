@@ -130,8 +130,7 @@ forward! { transact =>
     fn forget_reconstructible_scans(address_ids: Vec<i64>) -> () =
         |writer| writer.forget_reconstructible_scans(&address_ids);
 
-    fn add_endpoint(chain: ChainId, url: String, display: String) -> () =
-        |writer| writer.add_endpoint(chain, &url, &display);
+    fn add_endpoint(chain: ChainId, url: String) -> () = |writer| writer.add_endpoint(chain, &url);
     fn set_endpoint_enabled(chain: ChainId, url: String, is_enabled: bool) -> () =
         |writer| writer.set_endpoint_enabled(chain, &url, is_enabled);
     fn set_endpoint_pinned(chain: ChainId, url: String, is_pinned: bool) -> () =
@@ -255,7 +254,6 @@ mod tests {
             name: name.to_owned(),
             color: WalletColor::default(),
             passphrase_policy: PassphrasePolicy::None,
-            account_index: 0,
         }
     }
 
@@ -293,12 +291,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(address_created_at, now);
-        assert_eq!(address.derivation_index, Some(0));
-        assert_eq!(store.get_wallet_settings(wallet.id).await.unwrap().account_index, 0);
-
-        let doomed = wallet.id;
-        store.transact(move |writer| writer.delete_wallet(doomed)).await.unwrap();
-        assert!(store.list_wallets().await.unwrap().is_empty());
     }
 
     #[tokio::test]

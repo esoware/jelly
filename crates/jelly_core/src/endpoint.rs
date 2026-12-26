@@ -118,8 +118,6 @@ fn label_text<S: Serializer>(label: &EndpointLabel, serializer: S) -> Result<S::
 pub struct EndpointOverride {
     /// Canonical.
     pub url: String,
-    /// As the user typed it.
-    pub display: String,
     pub is_enabled: bool,
     pub is_pinned: bool,
 }
@@ -127,8 +125,7 @@ pub struct EndpointOverride {
 #[cfg(feature = "test-util")]
 impl EndpointOverride {
     pub fn new(url: impl Into<String>) -> Self {
-        let url = url.into();
-        Self { url: url.clone(), display: url, is_enabled: true, is_pinned: false }
+        Self { url: url.into(), is_enabled: true, is_pinned: false }
     }
 }
 
@@ -151,8 +148,6 @@ pub struct EndpointHealth {
     pub latency_ms: Option<u64>,
     pub last_success_unix_secs: Option<i64>,
     pub last_failure_unix_secs: Option<i64>,
-    /// Already redacted.
-    pub last_error: Option<String>,
 }
 
 impl EndpointHealth {
@@ -170,7 +165,6 @@ impl Default for EndpointHealth {
             latency_ms: None,
             last_success_unix_secs: None,
             last_failure_unix_secs: None,
-            last_error: None,
         }
     }
 }

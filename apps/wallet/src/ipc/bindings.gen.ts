@@ -163,7 +163,6 @@ export const commands = {
 	getStartupStatus: () => typedError<StartupStatus, IpcError>(__TAURI_INVOKE("get_startup_status")),
 	/**  Takes effect once Jelly is reopened. */
 	repairProxy: (proxy: { kind: "system" } | { kind: "socks5h"; url: string } | { kind: "http"; url: string } | null) => typedError<null, IpcError>(__TAURI_INVOKE("repair_proxy", { proxy })),
-	getPlatform: () => typedError<Platform, IpcError>(__TAURI_INVOKE("get_platform")),
 	getWindowBackdrop: () => typedError<WindowBackdrop, IpcError>(__TAURI_INVOKE("get_window_backdrop")),
 	getWindowControls: () => typedError<WindowControls, IpcError>(__TAURI_INVOKE("get_window_controls")),
 	listChainMetadata: () => typedError<ChainMeta[], IpcError>(__TAURI_INVOKE("list_chain_metadata")),
@@ -415,8 +414,8 @@ export type FeeSelection =
 /**  Decimal text in the chain's fee rate unit. */
 { kind: "rate"; rate: string } | 
 /**
- *  Integers in decimal or `0x`-prefixed hex. An absent field takes the normal level's
- *  value, and an absent gas limit is estimated.
+ *  Integers in decimal. An absent field takes the normal level's value, and an absent gas
+ *  limit is estimated.
  */
 { kind: "evm"; gasLimit: string | null; maxFeePerGas: string | null; maxPriorityFeePerGas: string | null } | 
 /**  The whole priority fee, spread over the measured compute units. */
@@ -481,8 +480,6 @@ export type PendingTxId = string;
 
 export type PhraseLength = "twelve" | "twenty_four";
 
-export type Platform = "macos" | "windows" | "linux";
-
 export type PreparedTx = {
 	id: PendingTxId,
 	preview: TxPreview,
@@ -526,7 +523,7 @@ export type PricesChanged = PriceSnapshot;
 
 export type ProbeFailure = "timed_out" | "no_connection" | "tls" | "dropped" | "http_status" | "rate_limited" | "bad_answer" | "not_probed";
 
-export type ProbeReport = { kind: "verified"; latencyMs: number } | { kind: "reachable"; latencyMs: number } | { kind: "wrong_network" } | { kind: "unreachable"; failure: ProbeFailure };
+export type ProbeReport = { kind: "reachable"; latencyMs: number } | { kind: "wrong_network" } | { kind: "unreachable"; failure: ProbeFailure };
 
 export type ProxySetting = { kind: "system" } | { kind: "socks5h"; url: string } | { kind: "http"; url: string };
 

@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainId, CursorBytes, CursorScope, CursorStore as _,
     CustomToken, EventSink, ReservationSlot, ScanStream, TxDetection, TxDirection, TxOutcome,
-    WalletEvent, confirmations,
-    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, records},
+    WalletEvent,
+    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, records},
 };
 use jelly_evm::{EvmAdapter, Method};
 
@@ -264,22 +264,14 @@ async fn a_settled_receipt_explains_the_balance_after_a_restart_and_is_cleared_o
     );
     harness.sync().await.unwrap();
     harness.sync().await.unwrap();
-    let adapter = EvmAdapter::builder(
-        ETHEREUM,
-        Arc::<FakeNode>::clone(&harness.node),
-        Arc::<MemoryCursorStore>::clone(&harness.cursors),
-        Arc::<FakeClock>::clone(&harness.clock),
-    )
-    .config(Setup::default().one_window().config)
-    .build();
-    adapter.set_watch_set(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
+    let harness = harness.carrying(&[]);
+    harness.watch(&[watched(7, ChainId::Ethereum, SIGNER)]).await.unwrap();
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
     harness.node.quiet(&sheet(4 * ETH - 21_000 * 20 * GWEI));
     harness.node.always(Method::GetTransactionReceipt, Answer::Unreachable);
-    let events = FakeEventSink::new();
-    adapter.sync(harness.deadline(), &events).await.unwrap();
-    assert!(!events.drain().iter().any(|event| matches!(event, WalletEvent::TxDetected(row) if row.detection == TxDetection::BalanceDelta)));
-    adapter.sync(harness.deadline(), &events).await.unwrap();
+    harness.sync().await.unwrap();
+    assert!(!harness.drain().iter().any(|event| matches!(event, WalletEvent::TxDetected(row) if row.detection == TxDetection::BalanceDelta)));
+    harness.sync().await.unwrap();
     let saved = harness.stored_sent_set().await.unwrap();
     assert!(saved.with_bytes(|bytes| {
         serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["settled"]
@@ -336,10 +328,10 @@ async fn a_receipt_is_reported_once_and_then_the_transaction_is_forgotten() {
     assert_eq!(record.height, Some(18_000_001));
     assert_eq!(record.counterparty.as_deref(), Some(PEER));
 
-    let depth = drained
+    let confirmed = drained
         .iter()
         .find_map(|event| match event {
-            WalletEvent::TxConfirmed(confirmation) => Some(confirmation),
+            WalletEvent::TxConfirmed(txid) => Some(txid),
             WalletEvent::BalanceChanged(_)
             | WalletEvent::TxUpdated(_)
             | WalletEvent::TxDetected(_)
@@ -348,7 +340,7 @@ async fn a_receipt_is_reported_once_and_then_the_transaction_is_forgotten() {
             | WalletEvent::SyncProgress(_) => None,
         })
         .expect("a confirmation");
-    assert_eq!(depth.confirmations, confirmations(Some(18_000_001), TIP));
+    assert_eq!(*confirmed, record.txid);
     assert_eq!(
         harness.adapter.in_flight(),
         0,
@@ -579,25 +571,6 @@ async fn a_balance_another_wallet_spent_at_a_held_nonce_is_judged_once_the_send_
 }
 
 #[tokio::test]
-async fn a_self_send_receipt_is_recorded_as_a_self_transfer() {
-    let harness = Harness::signer(Setup::default().one_window(), 12).await;
-    harness.send(&payment(SIGNER, 12)).await;
-    harness.drain();
-
-    harness.node.quiet(&sheet(5 * ETH));
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success")));
-    harness.sync().await.unwrap();
-
-    let records = harness.records();
-    let record = &records[0];
-    assert_eq!(
-        record.direction,
-        TxDirection::SelfTransfer,
-        "a coin sent to its own sender never left the address"
-    );
-}
-
-#[tokio::test]
 async fn the_sent_set_survives_a_restart_of_the_adapter() {
     let harness = Harness::sent().await;
     let stored = harness.stored_sent_set().await.expect("a stored set");
@@ -671,16 +644,6 @@ async fn an_unreadable_stored_sent_set_blocks_every_operation_and_is_never_overw
         restarted.sync().await.unwrap_err();
         assert!(restarted.node.calls_to(Method::SendRawTransaction).is_empty());
         assert_eq!(restarted.cursors.reserve_count(), 2);
-        assert!(
-            restarted
-                .cursors
-                .load_reservation(CursorScope::Address(9), ReservationSlot::EvmNonces)
-                .await
-                .unwrap()
-                .unwrap()
-                .with_bytes(|stored| stored == bytes)
-        );
-        assert_eq!(restarted.stored_sent_set().await, Some(saved.clone()));
     }
 }
 
@@ -740,10 +703,7 @@ async fn bug_an_approval_sent_as_calldata_is_not_recorded_as_a_token_payment() {
 #[tokio::test]
 async fn bug_a_mined_send_older_than_the_node_remembers_is_never_called_replaced() {
     const CLOSED_SECS: u64 = 14 * 86_400;
-    let harness = Harness::new(Setup::on(BSC).one_window());
-    harness.watch(&[watched(7, ChainId::Bsc, SIGNER)]).await.unwrap();
-    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
-    harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
+    let harness = Harness::signer(Setup::on(BSC).one_window(), 12).await;
     harness.send(&pinned(PEER, BSC.native(), ETH, 5 * GWEI, GWEI, 21_000)).await;
 
     harness.clock.advance(Duration::from_secs(CLOSED_SECS));

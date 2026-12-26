@@ -1,6 +1,5 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query"
 import { useDeferredValue, useState } from "react"
-import type { ReactNode } from "react"
 
 import { NORMAL_FEE, withEstimatedGas } from "@/features/wallet/fee-form.ts"
 import { FeeSection, quoteOf, useFeeQuote } from "@/features/wallet/fee.tsx"
@@ -33,12 +32,10 @@ import type { Parsed } from "@/lib/format.ts"
 import { addressBalance } from "@/lib/portfolio.ts"
 import { addressQueries } from "@/query/address.ts"
 import { moneyQueries } from "@/query/money.ts"
-import { useIpcMutation } from "@/query/mutation.ts"
-import { patchSettings, settingKeys, settingQueries } from "@/query/setting.ts"
+import { settingQueries, useSettingMutation } from "@/query/setting.ts"
 import type { QuoteTarget } from "@/query/tx.ts"
 import { useFiatCurrency, usePrice } from "@/store.ts"
 import { Button } from "@/ui/button.tsx"
-import { Callout } from "@/ui/callout.tsx"
 import {
     Dialog,
     DialogBody,
@@ -50,54 +47,7 @@ import {
     DialogTitle,
     DialogTransition,
 } from "@/ui/dialog.tsx"
-import { EmptyState } from "@/ui/empty-state.tsx"
-import { Skeleton } from "@/ui/skeleton.tsx"
-import type { ListState } from "@/widgets/list-status.tsx"
-
-interface SourceGateProps {
-    state: ListState
-    hasSource: boolean
-    children: ReactNode
-}
-
-function SourceGate({ state, hasSource, children }: SourceGateProps) {
-    if (state.isPending) {
-        return (
-            <>
-                <Skeleton className="h-control-md" />
-                <Skeleton className="h-control-md" />
-                <Skeleton className="h-control-md" />
-            </>
-        )
-    }
-    if (state.error !== null) {
-        return (
-            <>
-                <Callout tone="danger" heading="Could not load your addresses">
-                    {describeFailure(state.error)}
-                </Callout>
-                <Button
-                    variant="secondary"
-                    onClick={() => {
-                        void state.refetch()
-                    }}
-                >
-                    Try again
-                </Button>
-            </>
-        )
-    }
-    if (!hasSource) {
-        return (
-            <EmptyState
-                isCompact
-                title="No address to send from"
-                description="Add an address in the addresses panel first."
-            />
-        )
-    }
-    return children
-}
+import { ListStatus } from "@/widgets/list-status.tsx"
 
 interface SendContentProps {
     chain: ChainId
@@ -126,12 +76,9 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
     const [fee, setFee] = useState<FeeSelection>(NORMAL_FEE)
     const [formErrors, setFormErrors] = useState<SendFormErrors>({})
 
-    const saveEntry = useIpcMutation<null, AmountEntry>({
+    const saveEntry = useSettingMutation<AmountEntry>({
         mutationFn: ipc.setAmountEntry,
-        invalidates: [settingKeys.root],
-        optimistic: (client, amountEntry) => {
-            patchSettings(client, { amountEntry })
-        },
+        patch: (amountEntry) => ({ amountEntry }),
         errorTitle: "Could not change how amounts are entered",
     })
 
@@ -231,7 +178,16 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                         <DialogTitle>{`Send ${assetLabel(asset)}`}</DialogTitle>
                     </DialogHeader>
                     <DialogBody>
-                        <SourceGate state={addresses} hasSource={sourceAddresses.length > 0}>
+                        <ListStatus
+                            state={addresses}
+                            isEmpty={sourceAddresses.length === 0}
+                            isCompact
+                            errorTitle="Could not load your addresses"
+                            emptyTitle="No address to send from"
+                            emptyDescription="Add an address in the addresses panel first."
+                            skeletonRowCount={3}
+                            skeletonClassName="h-control-md"
+                        >
                             <SourceFields
                                 chain={chain}
                                 addresses={sourceAddresses}
@@ -337,7 +293,7 @@ function SendContent({ chain, defaultAsset, onSent }: SendContentProps) {
                                 quote={feeQuote}
                                 onFeeChange={setFee}
                             />
-                        </SourceGate>
+                        </ListStatus>
                     </DialogBody>
                     <DialogFooter>
                         {flow.error === null ? null : (

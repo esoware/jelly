@@ -42,7 +42,6 @@
         font-synthesis: none;
         cursor: default;
         user-select: none;
-        transform: translateZ(0);
         will-change: transform;
     }
 
@@ -51,7 +50,6 @@
     }
 
     #root {
-        isolation: isolate;
         will-change: filter;
     }
 

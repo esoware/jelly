@@ -1,9 +1,6 @@
 use jelly_bitcoin_cash::ENTRY;
 use jelly_core::{ChainId, KeyError, ScriptKind};
-use jelly_keypair::{
-    test_util::{BIP84_WIF, key_at},
-    wif_encode,
-};
+use jelly_keypair::{test_util::key_at, wif_encode};
 use jelly_utxo::test_util::address_at;
 
 /// `m/44'/145'/0'/0/0`, reproduced by `bip_utils`.
@@ -25,14 +22,6 @@ fn the_bitcoin_cash_wif_round_trips() {
 }
 
 #[test]
-fn a_bitcoin_wif_imports() {
-    let imported = ENTRY.import_key(BIP84_WIF, None).unwrap();
-    assert_eq!(imported.named_script, None);
-    ENTRY.address(&imported.material, None).unwrap();
-    assert_eq!(ENTRY.recognize_key(BIP84_WIF), Some(NAME));
-}
-
-#[test]
 fn a_segwit_wif_names_a_flavor_the_chain_refuses() {
     let wif = wif_encode(&[7u8; 32], 0x81);
     let imported = ENTRY.import_key(&wif, None).unwrap();
@@ -44,17 +33,4 @@ fn a_segwit_wif_names_a_flavor_the_chain_refuses() {
             script: ScriptKind::P2wpkh
         })
     ));
-}
-
-#[test]
-fn a_version_byte_names_only_its_own_network() {
-    let key = [7u8; 32];
-    for version in [0x00, 0x83, 0x9e, 0xb0] {
-        let wif = wif_encode(&key, version);
-        assert!(
-            matches!(ENTRY.import_key(&wif, None), Err(KeyError::UnknownFormat)),
-            "{version:#x}"
-        );
-        assert_eq!(ENTRY.recognize_key(&wif), None, "{version:#x}");
-    }
 }

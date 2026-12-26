@@ -10,7 +10,7 @@ import {
     RemoveAddressDialog,
 } from "@/features/wallet/address-dialogs.tsx"
 import type { AddressRecord, AssetId, BalanceRecord, ChainId } from "@/ipc/bindings.gen.ts"
-import { hasCode, ipc } from "@/ipc/client.ts"
+import { ipc } from "@/ipc/client.ts"
 import {
     SCRIPT_LABELS,
     chainMeta,
@@ -44,7 +44,6 @@ import {
     useDialogPayload,
 } from "@/ui/dialog.tsx"
 import type { DialogPayload, DialogStateProps } from "@/ui/dialog.tsx"
-import { EmptyState } from "@/ui/empty-state.tsx"
 import { Icon } from "@/ui/icon.tsx"
 import { Input } from "@/ui/input.tsx"
 import { Menu, MenuGroup, MenuItem, MenuPopup, MenuTrigger } from "@/ui/menu.tsx"
@@ -84,7 +83,6 @@ function LabelField({ label, onCommit }: LabelFieldProps) {
                 size="sm"
                 autoComplete="off"
                 placeholder="Label"
-                className="w-full"
                 value={draft}
                 onChange={(e) => {
                     setDraft(e.target.value)
@@ -302,8 +300,7 @@ function XpubCard({ addressId, derivedPath }: XpubCardProps) {
     const lookup = useQuery(addressQueries.xpubAt(lookupPath))
 
     const xpubValue = xpub.data ?? null
-    const isUnsupported =
-        hasCode(xpub.error, "unsupported") || (xpub.isSuccess && xpubValue === null)
+    const isUnsupported = xpub.isSuccess && xpubValue === null
 
     return (
         <Card className="space-y-2 p-3">
@@ -334,11 +331,11 @@ function XpubCard({ addressId, derivedPath }: XpubCardProps) {
             {isUnsupported ? (
                 <p className="text-caption text-fg-muted">{UNSUPPORTED_XPUB}</p>
             ) : null}
-            {!isUnsupported && xpub.error !== null ? (
+            {xpub.error === null ? null : (
                 <Callout tone="danger" heading="Could not fetch the public key">
                     {describeFailure(xpub.error)}
                 </Callout>
-            ) : null}
+            )}
 
             {derivedPath === null ? null : (
                 <Collapsible>
@@ -423,41 +420,22 @@ function AddressDetails({ address }: AddressDetailsProps) {
 }
 
 interface AddressDetailsDialogProps extends DialogStateProps {
-    chain: ChainId
-    addressId: number
+    address: AddressRecord
 }
 
-function AddressDetailsDialog({
-    open,
-    onOpenChange,
-    onOpenChangeComplete,
-    chain,
-    addressId,
-}: AddressDetailsDialogProps) {
-    const match = useQuery({
-        ...addressQueries.list(chain),
-        select: (rows) => rows.find((row) => row.id === addressId) ?? null,
-    })
-    const address = match.data ?? null
-
+function AddressDetailsDialog({ address, ...dialog }: AddressDetailsDialogProps) {
     return (
-        <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={onOpenChangeComplete}>
+        <Dialog {...dialog}>
             <DialogPopup size="lg">
                 <DialogHeader>
                     <DialogTitle>Address details</DialogTitle>
-                    {address === null ? null : (
-                        <DialogDescription render={<div />}>
-                            <MonoWithCopy value={address.address} />
-                        </DialogDescription>
-                    )}
+                    <DialogDescription render={<div />}>
+                        <MonoWithCopy value={address.address} />
+                    </DialogDescription>
                 </DialogHeader>
 
                 <DialogBody>
-                    {address === null ? (
-                        <EmptyState isCompact title="This address is no longer in the list" />
-                    ) : (
-                        <AddressDetails address={address} />
-                    )}
+                    <AddressDetails address={address} />
                 </DialogBody>
 
                 <DialogFooter>
@@ -492,12 +470,10 @@ function AddressDialogs({ chain, rows, dialog }: AddressDialogsProps) {
             return <ImportKeyDialog {...dialog.props} chain={chain} />
         }
         case "details": {
-            return (
-                <AddressDetailsDialog
-                    {...dialog.props}
-                    chain={chain}
-                    addressId={dialog.payload.addressId}
-                />
+            const { addressId } = dialog.payload
+            const address = rows.find((entry) => entry.id === addressId)
+            return address === undefined ? null : (
+                <AddressDetailsDialog {...dialog.props} address={address} />
             )
         }
         case "export": {

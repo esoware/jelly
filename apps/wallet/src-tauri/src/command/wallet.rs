@@ -80,7 +80,7 @@ pub(crate) async fn unlock_wallet(
     let password = SecretString::from(password);
     let passphrase = passphrase.map(SecretText::new);
     with_engine(&state, async move |engine| {
-        engine.unlock_wallet(wallet_id, password, passphrase).await.map(|_| ())
+        engine.unlock_wallet(wallet_id, password, passphrase).await
     })
     .await
 }

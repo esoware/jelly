@@ -1,18 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/jelly_core",
-    "crates/jelly_keypair",
-    "crates/jelly_mnemonic",
-    "crates/jelly_vault",
-    "crates/jelly_store",
-    "crates/jelly_net",
-    "crates/jelly_electrum",
-    "crates/jelly_prices",
-    "crates/jelly_tokens",
-    "crates/jelly_engine",
-    "crates/jelly_chains",
-    "crates/jelly_win32",
+    "crates/jelly_*",
     "crates/frameworks/*",
     "crates/chains/*",
     "apps/wallet/src-tauri",
@@ -302,22 +291,13 @@ verbose_file_reads                   = "warn"
 wildcard_enum_match_arm              = "warn"
 
 [profile.dev]
-opt-level = 0
-debug     = "line-tables-only"
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
 
 [profile.release]
-opt-level      = 3
 lto            = "fat"
 codegen-units  = 1
 strip          = true
 overflow-checks = true
-panic          = "unwind"
-
-[profile.profiling]
-inherits = "release"
-debug    = "line-tables-only"
-strip    = "debuginfo"
-lto      = "thin"

@@ -182,3 +182,30 @@ impl SignedTx {
         self.txid.chain()
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct HeldSend<P> {
+    pub payment: P,
+    pub stage: SendStage,
+}
+
+/// Only `Sent` is stored.
+#[derive(Debug, Clone)]
+pub enum SendStage {
+    Built,
+    Signed(SignedTx),
+    Sent(SignedTx),
+}
+
+impl<P> HeldSend<P> {
+    pub const fn signed(&self) -> Option<&SignedTx> {
+        match &self.stage {
+            SendStage::Built => None,
+            SendStage::Signed(signed) | SendStage::Sent(signed) => Some(signed),
+        }
+    }
+
+    pub const fn is_sent(&self) -> bool {
+        matches!(self.stage, SendStage::Sent(_))
+    }
+}

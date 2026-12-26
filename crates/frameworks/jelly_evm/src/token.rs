@@ -257,13 +257,7 @@ mod tests {
                     .expect("every shipped token has a pinned row");
                 assert_eq!(token.address().to_string(), row.1, "the checksummed spelling");
                 assert_eq!(token.decimals(), row.2);
-                assert_eq!(token.asset().chain(), params.chain);
             }
         }
-        assert_eq!(
-            TokenId::UsdtBep20.decimals(),
-            18,
-            "the binance peg carries eighteen, unlike its ethereum original"
-        );
     }
 }

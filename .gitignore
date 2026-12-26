@@ -6,7 +6,6 @@ dist/
 .env
 *.log
 .vscode/*
-!.vscode/extensions.json
 .idea/
 .DS_Store
 apps/wallet/src-tauri/gen/schemas/

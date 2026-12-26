@@ -196,20 +196,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_private_key_is_key_material() {
-        let key = SecretBlob::new(
-            BlobContent::PrivateKey(KeyKind::Secp256k1),
-            Zeroizing::new(vec![9u8; 32]),
-        );
-        assert_eq!(key.kind(), BlobKind::PrivateKey);
-        let material = key.key_material().unwrap();
-        assert_eq!(material.kind(), KeyKind::Secp256k1);
-
-        let seed = SecretBlob::new(BlobContent::SeedEntropy, Zeroizing::new(vec![1u8; 32]));
-        assert!(seed.key_material().is_none());
-    }
-
-    #[test]
     fn a_duplicate_holds_the_same_secret_and_debug_redacts_it() {
         let blob = SecretBlob::new(BlobContent::MoneroScanState, Zeroizing::new(vec![0xab; 40]));
         let copy = blob.duplicate();

@@ -33,25 +33,11 @@ impl Default for EngineConfig {
     }
 }
 
-impl EngineConfig {
-    pub(crate) fn pass_watchdog(&self) -> Duration {
-        self.pass_budget + self.pass_grace.max(Duration::from_millis(1))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use jelly_core::Deadline;
 
     use super::*;
-
-    #[test]
-    fn the_watchdog_always_outlasts_the_budget() {
-        for grace in [Duration::ZERO, Duration::from_millis(1), Duration::from_secs(30)] {
-            let config = EngineConfig { pass_grace: grace, ..EngineConfig::default() };
-            assert!(config.pass_watchdog() > config.pass_budget, "grace {grace:?}");
-        }
-    }
 
     #[test]
     fn the_watchdog_waits_longer_than_an_adapter_waits_on_itself() {

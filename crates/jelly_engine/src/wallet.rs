@@ -27,7 +27,7 @@ const VAULT_DIR: &str = "vaults";
 /// only a machine with hundreds of orphans reaches this.
 const MAX_SKIPPED_IDS: usize = 256;
 
-const ACCOUNT_INDEX: u32 = 0;
+pub(crate) const ACCOUNT_INDEX: u32 = 0;
 
 #[cfg_attr(feature = "ipc", derive(specta::Type))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -58,14 +58,8 @@ impl fmt::Debug for CreatedWallet {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PassphraseInput {
     None,
-    #[serde(rename_all = "camelCase")]
-    Stored {
-        value: SecretText,
-    },
-    #[serde(rename_all = "camelCase")]
-    Prompt {
-        value: SecretText,
-    },
+    Stored { value: SecretText },
+    Prompt { value: SecretText },
 }
 
 impl PassphraseInput {
@@ -128,7 +122,7 @@ impl WalletEngine {
         wallet_id: i64,
         password: SecretString,
         passphrase: Option<SecretText>,
-    ) -> Result<WalletRecord, CoreError> {
+    ) -> Result<(), CoreError> {
         let _transition = self.begin_transition().await?;
         let row = self.inner.store.get_wallet(wallet_id).await?;
         let settings = self.inner.store.get_wallet_settings(wallet_id).await?;
@@ -154,10 +148,9 @@ impl WalletEngine {
         // anything.
         self.verify_passphrase(&session).await?;
 
-        let record = self.wallet_record(row).await?;
-        self.install_session(session, &record);
+        self.install_session(session, row.name);
         self.publish_adapters().await;
-        Ok(record)
+        Ok(())
     }
 
     pub async fn change_password(
@@ -282,14 +275,9 @@ impl WalletEngine {
         passphrase: PassphraseInput,
     ) -> Result<CreatedWallet, CoreError> {
         require_new_password(&password)?;
-        let new = NewWallet {
-            name: wallet_name(name)?,
-            color,
-            passphrase_policy: passphrase.policy(),
-            account_index: ACCOUNT_INDEX,
-        };
-        let (phrase, seed) =
-            seed::derive_seed(source, passphrase, ACCOUNT_INDEX, self.inner.table).await?;
+        let new =
+            NewWallet { name: wallet_name(name)?, color, passphrase_policy: passphrase.policy() };
+        let (phrase, seed) = seed::derive_seed(source, passphrase, self.inner.table).await?;
         let wallet = self.create_wallet(&new, VaultPassword::new(password), seed).await?;
         Ok(CreatedWallet { wallet, phrase })
     }
@@ -324,7 +312,7 @@ impl WalletEngine {
         };
         let session =
             Session::new(wallet_id, vault, keys, self.inner.clock.as_ref(), self.inner.table);
-        self.install_session(Arc::new(session), &record);
+        self.install_session(Arc::new(session), record.name.clone());
         self.publish_adapters().await;
         Ok(record)
     }
@@ -403,7 +391,7 @@ impl WalletEngine {
 
 fn require_new_password(password: &SecretString) -> Result<(), CoreError> {
     if password.expose_secret().is_empty() {
-        return Err(CoreError::invalid_input("password", "Enter a password."));
+        return Err(CoreError::invalid_input("Enter a password."));
     }
     Ok(())
 }
@@ -411,7 +399,7 @@ fn require_new_password(password: &SecretString) -> Result<(), CoreError> {
 fn wallet_name(name: &str) -> Result<String, CoreError> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err(CoreError::invalid_input("name", "Name the wallet."));
+        return Err(CoreError::invalid_input("Name the wallet."));
     }
     Ok(trimmed.to_owned())
 }

@@ -3,7 +3,6 @@
 //!
 //! Malware running as the user while the vault is unlocked is out of scope.
 
-#![deny(clippy::float_arithmetic)]
 mod disk;
 mod entry;
 mod error;

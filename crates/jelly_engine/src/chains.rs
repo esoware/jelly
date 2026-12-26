@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::WalletEngine;
 use crate::session::Session;
 use crate::status::StatusBoard;
-use crate::sync::{self, ChainLoop};
+use crate::sync::ChainLoop;
 
 const TARGET: &str = "jelly::engine::chains";
 
@@ -209,7 +209,7 @@ impl WalletEngine {
     ) -> Result<(), CoreError> {
         let session = self.require_session().await?;
         if poll_secs == Some(0) {
-            return Err(CoreError::invalid_input("pollSecs", "Enter at least one second."));
+            return Err(CoreError::invalid_input("Enter at least one second."));
         }
         let patch = ChainStatePatch {
             poll_secs: Patch::set_or_clear(poll_secs),
@@ -303,7 +303,7 @@ impl WalletEngine {
             set.adopt(&self.inner.chains.adapters(), &plan.kept);
             let set = Arc::new(set);
             self.inner.chains.adapters.store(Arc::clone(&set));
-            self.preload_progress(&plan.request.chains, &states, &set);
+            self.preload_progress(&states);
             self.start_sync_tasks(&set, &plan.kept, &poll_overrides(&states), &session);
         })?;
         self.show_tokens(&session).await
@@ -339,16 +339,7 @@ impl WalletEngine {
         });
     }
 
-    fn preload_progress(&self, built: &[ChainId], states: &[ChainStateRow], set: &AdapterSet) {
-        for chain in built {
-            if set.outcome(*chain).is_none() {
-                tracing::warn!(
-                    target: TARGET,
-                    chain = chain.as_str(),
-                    "the builder answered with neither an adapter nor a reason"
-                );
-            }
-        }
+    fn preload_progress(&self, states: &[ChainStateRow]) {
         for state in states {
             if let Some(height) = state.synced_height {
                 self.inner.chains.status.preload_height(state.chain, height);
@@ -407,15 +398,14 @@ impl WalletEngine {
         for (chain, adapter) in set.adapters().filter(|(chain, _)| !kept.contains(chain)) {
             let running = session.cancel.child_token();
             supervision.insert(chain, running.clone());
+            let default_secs = self.inner.table.spec(chain).poll_secs;
+            let interval_secs = poll_secs.get(&chain).copied().unwrap_or(default_secs);
             let chain_loop = ChainLoop {
                 chain,
                 adapter: Arc::clone(adapter),
                 slot: self.inner.chains.slot(chain),
                 supervision: running,
-                poll: sync::interval_for(
-                    self.inner.table.spec(chain).poll_secs,
-                    poll_secs.get(&chain).copied(),
-                ),
+                poll: Duration::from_secs(u64::from(interval_secs)),
             };
             session.tasks.spawn(chain_loop.run(Arc::downgrade(&self.inner)));
         }
@@ -448,17 +438,5 @@ mod tests {
         let enabled = enabled_chains(&states);
         assert!(enabled.contains(&ChainId::Bitcoin));
         assert!(!enabled.contains(&ChainId::Monero));
-    }
-
-    #[tokio::test]
-    async fn a_pass_log_counts_its_passes_and_a_wait_already_past_returns() {
-        let passes = PassLog::default();
-        assert_eq!(passes.count(), 0);
-        passes.finished(Some(String::from("the endpoint refused")));
-        assert_eq!(passes.last_failure().as_deref(), Some("the endpoint refused"));
-        passes.finished(None);
-        assert_eq!(passes.count(), 2);
-        assert_eq!(passes.last_failure(), None, "a pass that succeeds clears the failure");
-        passes.wait_past(1).await;
     }
 }

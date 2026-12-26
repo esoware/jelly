@@ -8,7 +8,7 @@ use jelly_net::{BestAnswer, HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use crate::config::{CHAIN, RIPPLE_EPOCH_UNIX_SECONDS};
+use crate::config::RIPPLE_EPOCH_UNIX_SECONDS;
 use crate::error::XrpError;
 use crate::method::Method;
 
@@ -34,14 +34,8 @@ pub(crate) struct PooledNode {
 }
 
 impl PooledNode {
-    pub(crate) fn new(
-        pool: Arc<Pool<HttpEndpoint>>,
-        clock: Arc<dyn Clock>,
-    ) -> Result<Self, XrpError> {
-        if pool.chain() != CHAIN || pool.endpoints().is_empty() {
-            return Err(XrpError::Invalid("Configure an XRP mainnet endpoint."));
-        }
-        Ok(Self { pool, clock, newest_ledger: NewestLedger::default() })
+    pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>, clock: Arc<dyn Clock>) -> Self {
+        Self { pool, clock, newest_ledger: NewestLedger::default() }
     }
 
     fn inconclusive_rank(&self, method: Method, params: &Value, result: &Value) -> Option<u64> {
@@ -129,7 +123,7 @@ const fn is_ahead_of_clock(close_time: i64, now_unix_secs: i64) -> bool {
 }
 
 /// `actNotFound` covers nothing: rippled and Clio list even a deleted or unknown account.
-pub(crate) fn covers_range(params: &Value, result: &Value) -> bool {
+fn covers_range(params: &Value, result: &Value) -> bool {
     let first_ledger = |range: &Value| range["ledger_index_min"].as_u64();
     result["validated"] == true
         && first_ledger(result)
@@ -254,7 +248,7 @@ mod tests {
     use super::*;
     use crate::adapter::XrpAdapter;
     use crate::client::XrpClient;
-    use crate::config::XRP;
+    use crate::config::{CHAIN, XRP};
     use crate::entry::SPEC;
 
     const DELETED: &str = "rf2c74F1Z2BrvL1dV7WMHYo6Jyaw446Fre";
@@ -295,7 +289,7 @@ mod tests {
     fn node(servers: &[&LoopbackHttp], clock: Arc<dyn Clock>) -> Arc<PooledNode> {
         let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
         let pool = http_pool(CHAIN, Transport::HttpJsonrpc, Arc::clone(&clock), &urls);
-        Arc::new(PooledNode::new(pool, clock).expect("an XRP pool"))
+        Arc::new(PooledNode::new(pool, clock))
     }
 
     async fn adapter(servers: &[&LoopbackHttp], clock: Arc<dyn Clock>) -> XrpAdapter {

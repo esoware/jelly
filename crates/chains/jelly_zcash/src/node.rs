@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jelly_core::{EndpointLabel, Transport};
+use jelly_core::EndpointLabel;
 use jelly_net::{
     BestAnswer, Endpoint, HttpEndpoint, HttpRequest, NetError, Outcome, Pool, Standing,
 };
@@ -13,7 +13,6 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
 
-use crate::config::CHAIN;
 use crate::error::ZcashError;
 use crate::route::Route;
 use crate::status::Status;
@@ -64,17 +63,8 @@ const fn rotate(_error: &NetError) -> Outcome {
 }
 
 impl PooledNode {
-    pub(crate) fn new(
-        pool: Arc<Pool<HttpEndpoint>>,
-        spacing: Duration,
-    ) -> Result<Self, ZcashError> {
-        if pool.chain() != CHAIN
-            || pool.endpoints().is_empty()
-            || pool.endpoints().iter().any(|endpoint| endpoint.transport() != Transport::Blockbook)
-        {
-            return Err(ZcashError::Invalid("Configure a Zcash mainnet Blockbook endpoint."));
-        }
-        Ok(Self { pool, spacing, gate: Mutex::new(()), view: RwLock::default() })
+    pub(crate) fn new(pool: Arc<Pool<HttpEndpoint>>, spacing: Duration) -> Self {
+        Self { pool, spacing, gate: Mutex::new(()), view: RwLock::default() }
     }
 
     fn standing(&self, endpoint: &Endpoint) -> Standing {
@@ -225,7 +215,7 @@ impl ZcashNode for PooledNode {
 #[cfg(test)]
 mod tests {
     use jelly_core::{
-        Amount, AssetId, ChainAdapter as _, Clock as _, FailureKind, SystemClock,
+        Amount, AssetId, ChainAdapter as _, Clock as _, FailureKind, SystemClock, Transport,
         test_util::{
             FakeEventSink, MemoryCursorStore, MemoryPinStore, TxRequestBuilder,
             WatchedAddressBuilder,
@@ -242,7 +232,7 @@ mod tests {
     use super::*;
     use crate::adapter::ZcashAdapter;
     use crate::client::ZcashClient;
-    use crate::config::branch_at;
+    use crate::config::{CHAIN, branch_at};
     use crate::entry::{ENTRY, SPEC};
     use crate::fixtures::RECIPIENT;
     use crate::identity::ZcashIdentity;
@@ -252,7 +242,7 @@ mod tests {
     fn node_over(servers: &[&LoopbackHttp]) -> Arc<PooledNode> {
         let urls: Vec<&str> = servers.iter().map(|server| server.url()).collect();
         let pool = http_pool(CHAIN, Transport::Blockbook, Arc::new(SystemClock), &urls);
-        Arc::new(PooledNode::new(pool, Duration::ZERO).unwrap())
+        Arc::new(PooledNode::new(pool, Duration::ZERO))
     }
 
     fn block_hash(height: u32) -> String {
@@ -292,7 +282,7 @@ mod tests {
                 .unwrap();
         let connector = HttpConnector::new(network.http(), Arc::new(ZcashIdentity));
         let pool = network.primary_pool(&SPEC, connector).unwrap();
-        let node = Arc::new(PooledNode::new(pool, READ_SPACING).unwrap());
+        let node = Arc::new(PooledNode::new(pool, READ_SPACING));
         let txid = "52c4eb4e838492bc2b34e1cd5d07ffc0328722934e7d4f1002d47d0fe73e54bb";
         let document = node.get(Route::Tx(txid)).await.unwrap();
         let raw = hex::decode(document["hex"].as_str().unwrap()).unwrap();

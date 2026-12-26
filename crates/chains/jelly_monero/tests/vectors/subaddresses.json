@@ -1,9 +1,6 @@
 {
     "_source": "Published wallet2 output from knaccc/subaddress-js test/index.test.js, corroborated by the monero-oxide monero-address test constants. The integrated address and its payment ID are the monero-address 0.1.0 PAYMENT_ID and INTEGRATED test constants. Rows with crossChecked true have no published source and were reproduced by an independent implementation.",
     "spendKey": "8d8c8eeca38ac3b46aa293fd519b3860e96b5f873c12a95e3e1cdeda0bac4903",
-    "viewKey": "99c57d1f0f997bc8ca98559a0ccc3fada3899756e63d1516dba58b7e468cfc05",
-    "publicSpend": "f8631661f6ab4e6fda310c797330d86e23a682f20d5bc8cc27b18051191f16d7",
-    "publicView": "4a1535063ad1fee2dabbf909d4fd9a873e29541b401f0944754e17c9a41820ce",
     "primary": "4B33mFPMq6mKi7Eiyd5XuyKRVMGVZz1Rqb9ZTyGApXW5d1aT7UBDZ89ewmnWFkzJ5wPd2SFbn313vCT8a4E2Qf4KQH4pNey",
     "integrated": {
         "paymentId": "b8963a57855cf73f",

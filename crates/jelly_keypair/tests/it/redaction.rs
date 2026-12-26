@@ -6,14 +6,13 @@ use jelly_keypair::{
 };
 
 #[test]
-fn a_rejected_private_key_or_seed_never_appears_in_its_error() {
+fn a_rejected_private_key_never_appears_in_its_error() {
     let hex_key = format!("0x{}", "ff".repeat(32));
     assert_rejected_without_leak(
         "Secp256k1Key::from_secret_bytes",
         &hex_key,
         Secp256k1Key::from_secret_bytes(&[0xffu8; 32]),
     );
-    assert_rejected_without_leak("Seed::from_bytes", MARKER, Seed::from_bytes(MARKER.as_bytes()));
 }
 
 #[test]

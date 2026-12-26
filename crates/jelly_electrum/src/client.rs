@@ -5,13 +5,12 @@ use std::time::Duration;
 
 use bitcoin::{ScriptBuf, Transaction, Txid, block};
 use jelly_core::{EndpointLabel, FailureKind, FeeRate, Transport};
-use jelly_net::{Identity, NetError, TimeoutPolicy};
+use jelly_net::{Identity, NetError, TimeoutPolicy, WsSockets};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 
 use crate::chain::ElectrumChain;
 use crate::connection::Connection;
-use crate::connector::SocketSource;
 use crate::error::ElectrumError;
 use crate::fee::{EstimationMode, HistogramBucket, MempoolInfo};
 use crate::history::HistoryEntry;
@@ -31,7 +30,7 @@ const _: () = assert!(
 );
 
 pub struct ElectrumClient {
-    sockets: Box<dyn SocketSource>,
+    sockets: Box<dyn WsSockets>,
     chain: ElectrumChain,
     cached: AsyncMutex<Option<Cached>>,
     sockets_opened: AtomicU64,
@@ -55,7 +54,7 @@ impl ElectrumClient {
     /// Defers the chain proof to first use, so [`Self::verify_identity`] reports a wrong
     /// chain as a mismatch instead of a failed connect.
     pub(crate) async fn open(
-        sockets: Box<dyn SocketSource>,
+        sockets: Box<dyn WsSockets>,
         chain: ElectrumChain,
     ) -> Result<Self, ElectrumError> {
         let connection = Arc::new(Connection::open(sockets.as_ref(), chain).await?);

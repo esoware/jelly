@@ -26,12 +26,6 @@ const ITEM_CLASSES = {
     cards: "min-w-0 flex-1 items-start gap-2 rounded-lg bg-surface px-3 py-2 text-left text-fg-muted hover:not-data-active:bg-hover data-active:bg-active data-active:text-fg",
 } as const satisfies Record<SegmentedVariant, string>
 
-const MARK_CLASSES = {
-    bar: "size-icon-md",
-    accent: "size-5",
-    cards: "size-icon-lg",
-} as const satisfies Record<SegmentedVariant, string>
-
 const ActiveContext = createContext<string | null>(null)
 
 const PillContext = createContext<RefObject<HTMLSpanElement | null> | null>(null)
@@ -48,7 +42,6 @@ function slide(element: HTMLElement, from: DOMRect, to: DOMRect): void {
 
 interface SegmentedTabsProps<T extends string> {
     value: T
-    values: readonly T[]
     onValueChange: (value: T) => void
     orientation?: "horizontal" | "vertical" | undefined
     children: ReactNode
@@ -56,7 +49,6 @@ interface SegmentedTabsProps<T extends string> {
 
 export function SegmentedTabs<T extends string>({
     value,
-    values,
     onValueChange,
     orientation,
     children,
@@ -83,19 +75,12 @@ export function SegmentedTabs<T extends string>({
         const from = source.getBoundingClientRect()
         const to = target.getBoundingClientRect()
         const group = target.closest<HTMLElement>(".segmented")
-        const variant = group?.dataset["variant"]
         const flyer = flyerRef.current
         const origin = flyer?.parentElement?.getBoundingClientRect()
-        if (
-            source.closest(".segmented") === group ||
-            variant === undefined ||
-            flyer === null ||
-            origin === undefined
-        ) {
+        if (source.closest(".segmented") === group || flyer === null || origin === undefined) {
             slide(pill, from, to)
             return
         }
-        flyer.dataset["variant"] = variant
         flyer.style.left = `${String(to.left - origin.left)}px`
         flyer.style.top = `${String(to.top - origin.top)}px`
         flyer.style.width = `${String(to.width)}px`
@@ -109,17 +94,12 @@ export function SegmentedTabs<T extends string>({
             value={value}
             orientation={orientation}
             className="relative isolate"
-            onValueChange={(next: unknown) => {
-                const picked = values.find((candidate) => candidate === next)
-                if (picked !== undefined) {
-                    onValueChange(picked)
-                }
-            }}
+            onValueChange={onValueChange}
         >
             <span
                 key={value}
                 ref={flyerRef}
-                className="pointer-events-none absolute -z-1 hidden data-sliding:block data-sliding:animate-slide data-[variant=accent]:rounded-full data-[variant=accent]:bg-accent-active data-[variant=bar]:rounded-full data-[variant=bar]:bg-active"
+                className="pointer-events-none absolute -z-1 hidden rounded-full bg-accent-active data-sliding:block data-sliding:animate-slide"
                 onAnimationEnd={(event) => {
                     delete event.currentTarget.dataset["sliding"]
                     const pill = pillRef.current
@@ -135,14 +115,7 @@ export function SegmentedTabs<T extends string>({
     )
 }
 
-interface SegmentedListProps {
-    className?: string | undefined
-    children: ReactNode
-}
-
-export function SegmentedList({ className, children }: SegmentedListProps) {
-    return <Tabs.List className={className}>{children}</Tabs.List>
-}
+export const SegmentedList = Tabs.List
 
 interface SegmentedGroupProps {
     variant: SegmentedVariant
@@ -155,7 +128,6 @@ export function SegmentedGroup({ variant, className, render, children }: Segment
     return useRender({
         render,
         props: {
-            "data-variant": variant,
             className: appendClassName(
                 `segmented relative z-0 flex data-[orientation=vertical]:flex-col ${GROUP_CLASSES[variant]}`,
                 className,
@@ -187,9 +159,7 @@ export function SegmentedTab<T extends string>({ item }: SegmentedTabProps<T>) {
                 />
             ) : null}
             {item.icon === undefined ? null : (
-                <span
-                    className={`flex shrink-0 items-center justify-center opacity-70 transition-opacity in-data-active:opacity-100 [:where(&>*)]:size-full ${MARK_CLASSES[variant]}`}
-                >
+                <span className="flex size-5 shrink-0 items-center justify-center opacity-70 transition-opacity in-data-active:opacity-100 [:where(&>*)]:size-full">
                     {item.icon}
                 </span>
             )}
@@ -220,12 +190,7 @@ export function Segmented<T extends string>({
     className,
 }: SegmentedProps<T>) {
     return (
-        <SegmentedTabs
-            value={value}
-            values={items.map((item) => item.value)}
-            orientation={orientation}
-            onValueChange={onValueChange}
-        >
+        <SegmentedTabs value={value} orientation={orientation} onValueChange={onValueChange}>
             <SegmentedGroup variant={variant} className={className} render={<Tabs.List />}>
                 {items.map((item) => (
                     <SegmentedTab key={item.value} item={item} />

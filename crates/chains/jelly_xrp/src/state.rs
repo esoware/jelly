@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jelly_core::{
-    CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,
-    ScanStream, SignedTx,
+    CursorBytes, CursorScope, CursorStore, HeldReservation, HeldSend, RawTx, ReservationSlot,
+    ScanAdvance, ScanStream, SendStage, SignedTx, TxId,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,6 @@ use crate::cursor::Cursor;
 use crate::error::XrpError;
 use crate::node::NewestLedger;
 use crate::payload::Payment;
-use crate::pending::{Pending, SignedBlob, Stage};
 use crate::sign;
 
 const MISMATCH: XrpError = XrpError::Internal("a stored XRP send does not match its hash");
@@ -45,7 +44,7 @@ impl Sends {
         CursorBytes::new(bytes)
     }
 
-    fn decode(bytes: &[u8]) -> Result<Option<Pending>, XrpError> {
+    fn decode(bytes: &[u8]) -> Result<Option<HeldSend<Payment>>, XrpError> {
         let wire: Self = serde_json::from_slice(bytes)
             .map_err(|_| XrpError::Internal("a stored XRP send is not readable"))?;
         if wire.version != SENDS_VERSION {
@@ -59,7 +58,8 @@ impl Sends {
         if sign::txid(&raw) != hash {
             return Err(MISMATCH);
         }
-        Ok(Some(Pending { payment, stage: Stage::Sent(SignedBlob { hash, blob }) }))
+        let signed = SignedTx { raw: RawTx::from_bytes(raw), txid: TxId::new(CHAIN, hash) };
+        Ok(Some(HeldSend { payment, stage: SendStage::Sent(signed) }))
     }
 }
 
@@ -67,7 +67,7 @@ impl Sends {
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     is_blocked: AtomicBool,
-    pending: RwLock<BTreeMap<i64, Pending>>,
+    pending: RwLock<BTreeMap<i64, HeldSend<Payment>>>,
     balance_ledgers: Mutex<BTreeMap<i64, NewestLedger>>,
 }
 
@@ -130,7 +130,7 @@ impl States {
         Ok(())
     }
 
-    pub(crate) fn held(&self, address_id: i64) -> Option<Pending> {
+    pub(crate) fn held(&self, address_id: i64) -> Option<HeldSend<Payment>> {
         self.pending.read().get(&address_id).cloned()
     }
 
@@ -140,7 +140,9 @@ impl States {
 
     pub(crate) fn awaited(&self, address_id: i64, hash: &str) -> Option<Payment> {
         self.held(address_id)
-            .filter(|entry| matches!(&entry.stage, Stage::Sent(signed) if signed.hash == hash))
+            .filter(|entry| {
+                matches!(&entry.stage, SendStage::Sent(signed) if signed.txid.value() == hash)
+            })
             .map(|entry| entry.payment)
     }
 
@@ -158,7 +160,7 @@ impl States {
     }
 
     pub(crate) fn hold(&self, address_id: i64, payment: Payment) {
-        self.pending.write().insert(address_id, Pending { payment, stage: Stage::Built });
+        self.pending.write().insert(address_id, HeldSend { payment, stage: SendStage::Built });
     }
 
     pub(crate) fn attach_signed(
@@ -174,36 +176,33 @@ impl States {
         if entry.is_sent() {
             return Err(XrpError::Busy);
         }
-        entry.stage = Stage::Signed(SignedBlob::from(signed));
+        entry.stage = SendStage::Signed(signed.clone());
         Ok(())
     }
 
-    /// Persists before returning the blob, so a failed write keeps the payment from leaving.
-    pub(crate) async fn mark_sent(&self, tx: &SignedTx) -> Result<String, XrpError> {
+    /// Persists before returning, so a failed write keeps the payment from leaving.
+    pub(crate) async fn mark_sent(&self, tx: &SignedTx) -> Result<(), XrpError> {
         self.ensure_readable()?;
-        let invalid = XrpError::Invalid("The signed XRP payment is not valid.");
         if tx.chain() != CHAIN || sign::txid(tx.raw.as_bytes()) != tx.txid.value() {
-            return Err(invalid);
+            return Err(XrpError::Invalid("The signed XRP payment is not valid."));
         }
-        let presented = SignedBlob::from(tx);
         let (address_id, payment, signed) = self
             .pending
             .read()
             .iter()
             .find_map(|(address_id, entry)| {
-                let signed = entry.signed().filter(|signed| signed.hash == presented.hash)?;
+                let signed = entry.signed().filter(|signed| signed.txid == tx.txid)?;
                 Some((*address_id, entry.payment.clone(), signed.clone()))
             })
             .ok_or(XrpError::Invalid("Build the XRP payment again before sending."))?;
-        if signed.blob != presented.blob {
-            return Err(invalid);
-        }
         if let Err(error) = self.persist_sent(address_id, &payment, &signed).await {
             self.release_unsent(&payment);
             return Err(error);
         }
-        self.pending.write().insert(address_id, Pending { payment, stage: Stage::Sent(signed) });
-        Ok(presented.blob)
+        self.pending
+            .write()
+            .insert(address_id, HeldSend { payment, stage: SendStage::Sent(signed) });
+        Ok(())
     }
 
     pub(crate) fn release(&self, address_id: i64) {
@@ -218,12 +217,12 @@ impl States {
         &self,
         address_id: i64,
         payment: &Payment,
-        signed: &SignedBlob,
+        signed: &SignedTx,
     ) -> Result<(), XrpError> {
         let sent = StoredSend {
             payment: payment.clone(),
-            hash: signed.hash.clone(),
-            blob: signed.blob.clone(),
+            hash: signed.txid.value().to_owned(),
+            blob: hex::encode_upper(signed.raw.as_bytes()),
         };
         self.persist(address_id, Some(sent)).await
     }
@@ -249,7 +248,7 @@ fn scopes(address_ids: &[i64]) -> Vec<CursorScope> {
 fn restore(
     scans: &[ScanAdvance],
     rows: &[HeldReservation],
-) -> Result<BTreeMap<i64, Pending>, XrpError> {
+) -> Result<BTreeMap<i64, HeldSend<Payment>>, XrpError> {
     for row in scans {
         row.cursor.with_bytes(Cursor::decode)?;
     }

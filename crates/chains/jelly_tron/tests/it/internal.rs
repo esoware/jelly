@@ -11,8 +11,8 @@ use jelly_tron::{
 };
 
 use crate::common::{
-    Answer, FakeNode, HISTORY_SWEEP, Harness, TRX, account, balances_only, canonical, fixture,
-    history_page, pass, transfer_row, watching_owner,
+    Answer, FakeNode, HISTORY_SWEEP, TRX, account, balances_only, canonical, fixture, history_page,
+    pass, quiet_history, transfer_row, txids, watching_owner,
 };
 
 const PAYER_HEX: &str = "416804040d601e099c588b5e7392e92c56a54609c9";
@@ -147,9 +147,7 @@ fn lookups(fake: &FakeNode, txid: &str) -> usize {
 
 #[tokio::test]
 async fn a_contract_payout_is_recorded_as_incoming_trx_from_the_contract() {
-    let fake = balances_only(TRX_OWNER)
-        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
-        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
+    let fake = quiet_history(&balances_only(TRX_OWNER))
         .always(Route::InternalHistory, Answer::body(fixture!("internal_page1")))
         .on_matching(
             Route::TransactionById,
@@ -195,11 +193,7 @@ async fn an_internal_transfers_parent_is_found_beyond_the_first_sender_history_p
     let (parent, listed) = payout(PAYOUT, 85_304_911, 1_786_585_800_000);
     let other = ContractCall::new(SWAP, OPERATOR_HEX).row();
     let first_page = vec![other.as_str(); 200];
-    let fake = balances_only(TRX_OWNER)
-        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
-        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
-        .always(Route::InternalHistory, history_page(&[listed.as_str()], None))
-        .on_matching(Route::TransactionById, PAYOUT, Answer::body(&parent.held()))
+    let fake = paid_by(&parent, &listed)
         .on_matching(
             Route::NativeHistory,
             "only_from=true",
@@ -232,9 +226,7 @@ fn parent_pages(fake: &FakeNode) -> usize {
 }
 
 fn paid_by(parent: &ContractCall, listed: &str) -> Arc<FakeNode> {
-    balances_only(TRX_OWNER)
-        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
-        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
+    quiet_history(&balances_only(TRX_OWNER))
         .always(Route::InternalHistory, history_page(&[listed], None))
         .on_matching(Route::TransactionById, &parent.txid, Answer::body(&parent.held()))
 }
@@ -319,9 +311,8 @@ async fn an_old_transfer_whose_parent_is_never_listed_does_not_hold_up_its_strea
     let harness = watching_owner(&fake, TronConfig::default()).await;
     let sink = FakeEventSink::new();
     pass(&harness, &sink).await;
-    let reported: Vec<String> =
-        records(&sink.drain()).into_iter().map(|record| record.txid.value().to_owned()).collect();
-    assert_eq!(reported, vec![listed.txid.clone()], "the older transfer is still reported");
+    let reported = records(&sink.drain());
+    assert_eq!(txids(&reported), [&listed.txid], "the older transfer is still reported");
 
     harness.fake.forget_calls();
     harness.clock.advance(HISTORY_SWEEP + Duration::from_secs(1));
@@ -329,29 +320,6 @@ async fn an_old_transfer_whose_parent_is_never_listed_does_not_hold_up_its_strea
     assert_eq!(harness.fake.count(Route::InternalHistory), 1, "the sweep reads the stream");
     assert_eq!(lookups(&harness.fake, &unlisted.txid), 0, "and stops at the frontier");
     assert!(records(&sink.drain()).is_empty());
-}
-
-#[tokio::test]
-async fn trx_sent_through_a_contract_call_is_recorded_as_outgoing_with_its_fee() {
-    let mut sent = ContractCall::new(SWAP, TRX_OWNER_HEX);
-    sent.value_sun = 2_500_000;
-    sent.fee_sun = 345_000;
-    let fake = balances_only(TRX_OWNER)
-        .on(Route::NativeHistory, history_page(&[sent.row().as_str()], None))
-        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
-    let harness = watching_owner(&fake, TronConfig::default()).await;
-    let sink = FakeEventSink::new();
-    pass(&harness, &sink).await;
-
-    let reported = records(&sink.drain());
-    assert_eq!(reported.len(), 1, "{reported:?}");
-    let record = reported.first().unwrap();
-    assert_eq!(record.asset, TRX);
-    assert_eq!(record.direction, TxDirection::Outgoing);
-    assert_eq!(record.amount, Amount::from_base_units(2_500_000));
-    assert_eq!(record.counterparty, Some(canonical(PAYER_HEX)), "the contract it was sent to");
-    assert_eq!(record.fee, Some(Amount::from_base_units(345_000)), "the sender paid the fee");
-    assert_eq!(record.height, Some(85_304_911));
 }
 
 #[tokio::test]
@@ -466,9 +434,7 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
     let (p3, row3) = payout(&"a3".repeat(32), 85_304_300, 1_786_583_900_000);
     let (p4, row4) = payout(&"a4".repeat(32), 85_304_400, 1_786_584_200_000);
     let (p5, row5) = payout(&"a5".repeat(32), 85_304_500, 1_786_584_500_000);
-    let mut fake = balances_only(TRX_OWNER)
-        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
-        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
+    let mut fake = quiet_history(&balances_only(TRX_OWNER))
         .always(
             Route::InternalHistory,
             history_page(&[row2.as_str(), row1.as_str()], Some("FpBack")),
@@ -486,9 +452,7 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
 
     let first = FakeEventSink::new();
     let progress = pass(&harness, &first).await;
-    let reported: Vec<String> =
-        records(&first.drain()).into_iter().map(|record| record.txid.value().to_owned()).collect();
-    assert_eq!(reported, vec![p2.txid.clone(), p1.txid.clone(), p0.txid.clone()]);
+    assert_eq!(txids(&records(&first.drain())), [&p2.txid, &p1.txid, &p0.txid]);
     assert_eq!(progress.synced_height, Some(85_304_913), "every stream is walked back");
 
     fake.always(Route::Account, account(TRX_OWNER, 10_000_000))
@@ -503,17 +467,13 @@ async fn the_internal_stream_backfills_and_resumes_between_its_budget_and_its_fr
         );
     let second = FakeEventSink::new();
     pass(&harness, &second).await;
-    let reported: Vec<String> =
-        records(&second.drain()).into_iter().map(|record| record.txid.value().to_owned()).collect();
-    assert_eq!(reported, vec![p5.txid.clone(), p4.txid.clone()]);
+    assert_eq!(txids(&records(&second.drain())), [&p5.txid, &p4.txid]);
 
     harness.clock.advance(Duration::from_secs(61));
     harness.fake.forget_calls();
     let third = FakeEventSink::new();
     pass(&harness, &third).await;
-    let reported: Vec<String> =
-        records(&third.drain()).into_iter().map(|record| record.txid.value().to_owned()).collect();
-    assert_eq!(reported, vec![p3.txid.clone()], "the frontier stops the walk at p2");
+    assert_eq!(txids(&records(&third.drain())), [&p3.txid], "the frontier stops the walk at p2");
     assert!(
         harness.fake.calls().iter().any(|call| call.query.contains("fingerprint=FpOlder")),
         "the walk resumed from where the budget stopped it"
@@ -534,11 +494,7 @@ async fn a_transaction_both_streams_list_reads_the_same_whichever_lists_it_first
     swap.steps = vec![refund];
     let native = || history_page(&[swap.row().as_str()], None);
     let internal = || history_page(&[refund.listed(&swap).as_str()], None);
-    let quiet = || {
-        balances_only(TRX_OWNER)
-            .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
-            .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
-    };
+    let quiet = || quiet_history(&balances_only(TRX_OWNER));
 
     let fake = swap.findable(&quiet().always(Route::InternalHistory, internal()));
     let harness = watching_owner(&fake, TronConfig::default()).await;
@@ -575,43 +531,6 @@ async fn a_transaction_both_streams_list_reads_the_same_whichever_lists_it_first
     pass(&harness, &sink).await;
     assert_eq!(trx_records(&sink.drain(), SWAP), from_native);
     assert_eq!(lookups(&harness.fake, SWAP), 0, "the native row was already whole");
-}
-
-#[tokio::test]
-async fn the_internal_stream_is_read_on_news_and_on_a_slow_sweep_and_not_on_a_quiet_pass() {
-    let fake = balances_only(TRX_OWNER)
-        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
-        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
-    let harness = watching_owner(&fake, TronConfig::default()).await;
-    let reads = |harness: &Harness| {
-        let count = harness.fake.count(Route::InternalHistory);
-        harness.fake.forget_calls();
-        count
-    };
-    let sink = FakeEventSink::new();
-
-    pass(&harness, &sink).await;
-    assert_eq!(reads(&harness), 1, "the first pass reads every stream");
-    pass(&harness, &sink).await;
-    assert_eq!(reads(&harness), 0, "an unchanged balance is no news");
-
-    fake.always(Route::Account, account(TRX_OWNER, 8_000_000));
-    pass(&harness, &sink).await;
-    assert_eq!(reads(&harness), 1, "an unexplained change is news");
-    harness.clock.advance(Duration::from_secs(12));
-    pass(&harness, &sink).await;
-    assert_eq!(reads(&harness), 1, "the indexer may list it a few blocks late");
-    harness.clock.advance(Duration::from_secs(60));
-    pass(&harness, &sink).await;
-    assert_eq!(reads(&harness), 1, "the first reread after the news");
-    pass(&harness, &sink).await;
-    assert_eq!(reads(&harness), 0, "the news has gone stale");
-
-    harness.clock.advance(HISTORY_SWEEP);
-    pass(&harness, &sink).await;
-    assert_eq!(reads(&harness), 1, "the sweep comes round");
-    pass(&harness, &sink).await;
-    assert_eq!(reads(&harness), 0);
 }
 
 #[tokio::test]

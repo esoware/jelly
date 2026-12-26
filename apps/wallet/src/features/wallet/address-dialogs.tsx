@@ -118,12 +118,7 @@ interface NewAddressDialogProps extends DialogStateProps {
     chain: ChainId
 }
 
-export function NewAddressDialog({
-    open,
-    onOpenChange,
-    onOpenChangeComplete,
-    chain,
-}: NewAddressDialogProps) {
+export function NewAddressDialog({ chain, ...dialog }: NewAddressDialogProps) {
     const [label, setLabel] = useState("")
     const [script, setScript] = useState<ScriptKind | null>(null)
     const isSubaddress = chainMeta(chain).hasSubaddresses
@@ -134,15 +129,13 @@ export function NewAddressDialog({
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Address added",
         onDone: () => {
-            onOpenChange(false)
+            dialog.onOpenChange(false)
         },
     })
 
     return (
         <FormDialog
-            open={open}
-            onOpenChange={onOpenChange}
-            onOpenChangeComplete={onOpenChangeComplete}
+            {...dialog}
             size="sm"
             title={isSubaddress ? "New subaddress" : "New address"}
             description={
@@ -167,12 +160,7 @@ interface CustomPathDialogProps extends DialogStateProps {
     chain: ChainId
 }
 
-export function CustomPathDialog({
-    open,
-    onOpenChange,
-    onOpenChangeComplete,
-    chain,
-}: CustomPathDialogProps) {
+export function CustomPathDialog({ chain, ...dialog }: CustomPathDialogProps) {
     const [path, setPath] = useState("")
     const [label, setLabel] = useState("")
     const [script, setScript] = useState<ScriptKind | null>(null)
@@ -184,7 +172,7 @@ export function CustomPathDialog({
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Address added",
         onDone: () => {
-            onOpenChange(false)
+            dialog.onOpenChange(false)
         },
     })
 
@@ -194,9 +182,7 @@ export function CustomPathDialog({
 
     return (
         <FormDialog
-            open={open}
-            onOpenChange={onOpenChange}
-            onOpenChangeComplete={onOpenChangeComplete}
+            {...dialog}
             size="sm"
             title="Address at a custom path"
             description={
@@ -242,12 +228,7 @@ interface GenerateKeyDialogProps extends DialogStateProps {
     chain: ChainId
 }
 
-export function GenerateKeyDialog({
-    open,
-    onOpenChange,
-    onOpenChangeComplete,
-    chain,
-}: GenerateKeyDialogProps) {
+export function GenerateKeyDialog({ chain, ...dialog }: GenerateKeyDialogProps) {
     const [label, setLabel] = useState("")
     const [script, setScript] = useState<ScriptKind | null>(null)
 
@@ -257,15 +238,13 @@ export function GenerateKeyDialog({
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Key generated",
         onDone: () => {
-            onOpenChange(false)
+            dialog.onOpenChange(false)
         },
     })
 
     return (
         <FormDialog
-            open={open}
-            onOpenChange={onOpenChange}
-            onOpenChangeComplete={onOpenChangeComplete}
+            {...dialog}
             size="sm"
             title="Generate a standalone key"
             description={GENERATE_KEY_DESCRIPTION}
@@ -290,30 +269,20 @@ const TON_DESCRIPTION =
 
 const KEY_ROWS = 4
 
-const KEYSTORE_MARKER = /"crypto"|"Crypto"|"ciphertext"/u
-
-function isKeystore(text: string): boolean {
-    return (text.startsWith("{") || text.startsWith("[")) && KEYSTORE_MARKER.test(text)
-}
-
 interface ImportKeyDialogProps extends DialogStateProps {
     chain: ChainId
 }
 
-export function ImportKeyDialog({
-    open,
-    onOpenChange,
-    onOpenChangeComplete,
-    chain,
-}: ImportKeyDialogProps) {
+export function ImportKeyDialog({ chain, ...dialog }: ImportKeyDialogProps) {
     const [material, setMaterial] = useState("")
     const [keyPassword, setKeyPassword] = useState("")
     const [label, setLabel] = useState("")
     const [script, setScript] = useState<ScriptKind | null>(null)
 
     const trimmedMaterial = material.trim()
+    const isKeystore = trimmedMaterial.startsWith("{") && /"[cC]rypto"/u.test(trimmedMaterial)
     const isTonPhrase = chain === "ton" && trimmedMaterial.split(/\s+/u).length > 1
-    const hasPasswordField = isKeystore(trimmedMaterial) || isTonPhrase
+    const hasPasswordField = isKeystore || isTonPhrase
 
     const importKey = useIpcMutation<null>({
         mutationFn: () =>
@@ -328,15 +297,13 @@ export function ImportKeyDialog({
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Key imported",
         onDone: () => {
-            onOpenChange(false)
+            dialog.onOpenChange(false)
         },
     })
 
     return (
         <FormDialog
-            open={open}
-            onOpenChange={onOpenChange}
-            onOpenChangeComplete={onOpenChangeComplete}
+            {...dialog}
             title="Import a private key"
             description={chain === "ton" ? TON_DESCRIPTION : IMPORT_KEY_DESCRIPTION}
             submitLabel="Import"
@@ -425,12 +392,7 @@ interface RemoveAddressDialogProps extends DialogStateProps {
     row: AddressRecord
 }
 
-export function RemoveAddressDialog({
-    open,
-    onOpenChange,
-    onOpenChangeComplete,
-    row,
-}: RemoveAddressDialogProps) {
+export function RemoveAddressDialog({ row, ...dialog }: RemoveAddressDialogProps) {
     const balances = useQuery(moneyQueries.balances())
     const hasFunds = holdsFunds(balances.data ?? [], [row.id])
     const removal = removalOf(row.source)
@@ -441,17 +403,12 @@ export function RemoveAddressDialog({
         invalidates: ADDRESS_CHANGE_KEYS,
         successToast: "Address removed",
         onDone: () => {
-            onOpenChange(false)
+            dialog.onOpenChange(false)
         },
     })
 
     return (
-        <Dialog
-            open={open}
-            isLocked={remove.isPending}
-            onOpenChange={onOpenChange}
-            onOpenChangeComplete={onOpenChangeComplete}
-        >
+        <Dialog {...dialog} isLocked={remove.isPending}>
             <DialogPopup size="sm" hasCloseButton={!remove.isPending}>
                 <DialogHeader>
                     <DialogTitle>Remove address</DialogTitle>
@@ -504,13 +461,7 @@ interface DeleteKeyDialogProps extends DialogStateProps {
     addressId: number
 }
 
-export function DeleteKeyDialog({
-    open,
-    onOpenChange,
-    onOpenChangeComplete,
-    rows,
-    addressId,
-}: DeleteKeyDialogProps) {
+export function DeleteKeyDialog({ rows, addressId, ...dialog }: DeleteKeyDialogProps) {
     const balances = useQuery(moneyQueries.balances())
     const deleteKey = useIpcMutation<null, DeleteKey>({
         mutationFn: (variables) =>
@@ -520,7 +471,7 @@ export function DeleteKeyDialog({
         errorTitle: "Could not delete the key",
         successToast: "Key deleted",
         onDone: () => {
-            onOpenChange(false)
+            dialog.onOpenChange(false)
         },
     })
 
@@ -534,9 +485,7 @@ export function DeleteKeyDialog({
 
     return (
         <TypedConfirmDialog
-            open={open}
-            onOpenChange={onOpenChange}
-            onOpenChangeComplete={onOpenChangeComplete}
+            {...dialog}
             title="Delete key"
             description={
                 <>

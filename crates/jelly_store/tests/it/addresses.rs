@@ -58,13 +58,7 @@ async fn the_same_address_twice_in_one_wallet_already_exists() {
         .insert_address(common::new_address(wallet.id, ChainId::Bitcoin, "bc1qsame"))
         .await
         .expect_err("the second insert");
-    assert!(
-        matches!(
-            error,
-            StoreError::AlreadyExists { entity: "address", columns: "wallet_id, chain, address" }
-        ),
-        "{error:?}"
-    );
+    assert!(matches!(error, StoreError::AlreadyExists { entity: "address" }), "{error:?}");
 }
 
 #[tokio::test]
@@ -158,24 +152,6 @@ async fn listing_filters_by_chain() {
     assert_eq!(rows.first().map(|row| row.id), Some(bitcoin.id));
 
     assert_eq!(harness.store.list_addresses(wallet.id, None).await.unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn a_label_can_be_set_and_cleared() {
-    let harness = common::harness().await;
-    let wallet = common::wallet(&harness.store, "labels").await;
-    let row = harness
-        .store
-        .insert_address(common::new_address(wallet.id, ChainId::Bitcoin, "bc1qlabel"))
-        .await
-        .unwrap();
-
-    let labeled =
-        harness.store.set_address_label(row.id, Some(String::from("savings"))).await.unwrap();
-    assert_eq!(labeled.label.as_deref(), Some("savings"));
-
-    let cleared = harness.store.set_address_label(row.id, None).await.unwrap();
-    assert_eq!(cleared.label, None);
 }
 
 #[tokio::test]

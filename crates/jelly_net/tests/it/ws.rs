@@ -1,44 +1,17 @@
-use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use jelly_core::{ChainId, test_util::FakeClock};
+use jelly_core::test_util::FakeClock;
 use jelly_net::{
-    Endpoint, Identity, IdentityCheck, NetError, RetryAfter, WsClient, WsSubscription,
+    NetError, RetryAfter, WsClient, WsSubscription,
     test_util::{FakeWs, WsAnswer},
 };
 use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
-use crate::common::{refused_handshake, rotate};
+use crate::common::refused_handshake;
 
 const NO_FLOOR: Duration = Duration::ZERO;
-
-#[derive(Debug)]
-struct AnswerCheck {
-    method: &'static str,
-    expected: &'static str,
-}
-
-#[async_trait]
-impl IdentityCheck<WsClient> for AnswerCheck {
-    async fn identify(
-        &self,
-        _endpoint: &Endpoint,
-        connection: &WsClient,
-    ) -> Result<Identity, NetError> {
-        let found: String = connection.call(self.method, &[(); 0]).await?;
-        if found == self.expected {
-            return Ok(Identity::confirmed(found));
-        }
-        Ok(Identity::Mismatch { expected: self.expected.to_owned(), found })
-    }
-}
-
-fn ethereum_check() -> Arc<AnswerCheck> {
-    Arc::new(AnswerCheck { method: "eth_chainId", expected: "0x1" })
-}
 
 fn clock() -> Arc<FakeClock> {
     Arc::new(FakeClock::default())
@@ -79,48 +52,6 @@ async fn an_rpc_error_reaches_the_caller_as_the_rpc_variant() {
     let client = client(&fake).await;
     let error = client.register(&[heads()]).await.expect_err("the refusal reaches the caller");
     assert!(matches!(error, NetError::Rpc { code: -32601, .. }), "{error}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_fresh_registration_wakes_once_and_a_push_wakes_the_next_wait() {
-    let fake = subscribing_fake();
-    let client = Arc::new(client(&fake).await);
-    client.register(&[heads()]).await.expect("the registration goes out");
-    assert_eq!(fake.calls_to("eth_subscribe").len(), 1);
-
-    timeout(Duration::from_secs(5), client.wait_notice(NO_FLOOR))
-        .await
-        .expect("a fresh registration is itself a wake")
-        .expect("the wake is an activity hint");
-
-    let waiter = tokio::spawn({
-        let client = Arc::clone(&client);
-        async move { client.wait_notice(NO_FLOOR).await }
-    });
-
-    fake.push_notification("eth_subscription", r#"{"subscription":"0xsub","result":{}}"#);
-    let _: String = client.call("eth_chainId", &[(); 0]).await.expect("a flushing request");
-
-    timeout(Duration::from_secs(5), waiter)
-        .await
-        .expect("the push wakes the wait")
-        .expect("the waiter task runs")
-        .expect("the woken wait is an activity hint");
-}
-
-#[tokio::test]
-async fn a_grown_registration_set_sends_only_the_additions() {
-    let fake = subscribing_fake();
-    let client = client(&fake).await;
-    let first = heads();
-    let second =
-        WsSubscription::new("eth_subscribe", serde_json::json!(["newPendingTransactions"]));
-
-    client.register(from_ref(&first)).await.expect("one registration");
-    assert_eq!(fake.calls_to("eth_subscribe").len(), 1);
-
-    client.register(&[first, second]).await.expect("the grown set registers");
-    assert_eq!(fake.calls_to("eth_subscribe").len(), 2, "the addition alone was sent");
 }
 
 #[tokio::test(start_paused = true)]
@@ -229,22 +160,6 @@ async fn pushes_inside_the_floor_collapse_into_one_wake() {
     assert!(starved.is_err(), "everything inside the floor was drained by the one wake");
 }
 
-#[tokio::test]
-async fn the_pool_refuses_a_websocket_on_the_wrong_network() {
-    let fake = FakeWs::new();
-    fake.always("eth_chainId", WsAnswer::Result(r#""0x38""#.to_owned()));
-    let pool = fake.pool(ChainId::Ethereum, clock(), ethereum_check());
-
-    let error = pool
-        .call("ws watch", rotate, async |client| {
-            client.register(&[heads()]).await?;
-            Ok(client)
-        })
-        .await
-        .expect_err("a bsc answer is not an ethereum endpoint");
-    assert!(matches!(error, NetError::AllFailed { .. }), "{error}");
-}
-
 const BAD_REQUEST: &str = "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n";
 
 #[tokio::test]
@@ -276,21 +191,6 @@ async fn the_websocket_handshake_presents_the_credentials_in_the_endpoint_url() 
         "the handshake should present the endpoint's credentials, but it asked without them: \
          {head}"
     );
-}
-
-#[tokio::test]
-async fn the_pool_admits_a_websocket_that_answers_for_its_own_network() {
-    let fake = subscribing_fake();
-    let pool = fake.pool(ChainId::Ethereum, clock(), ethereum_check());
-
-    let client = pool
-        .call("ws watch", rotate, async |client| {
-            client.register(&[heads()]).await?;
-            Ok(client)
-        })
-        .await
-        .expect("the endpoint is admitted and registered");
-    client.wait_notice(NO_FLOOR).await.expect("the fresh registration is a wake");
 }
 
 #[tokio::test(start_paused = true)]

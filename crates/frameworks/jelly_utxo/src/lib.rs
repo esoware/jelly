@@ -1,6 +1,5 @@
 //! Every fee comes from `fee::fee_for`.
 
-#![deny(clippy::float_arithmetic)]
 mod adapter;
 mod address;
 mod build;
@@ -43,8 +42,7 @@ pub use crate::error::UtxoError;
 pub use crate::fee_api::{FeeApi, MempoolFeeApi, RecommendedFees};
 pub use crate::legacy::{Base58Versions, Legacy, is_legacy};
 pub use crate::params::{
-    AddressNote, AddressRefusal, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, Replacement,
-    UtxoParams,
+    AddressNote, AddressRefusal, Auction, BumpMethod, DustRule, FeeMarket, KnownBlock, UtxoParams,
 };
 pub use crate::wif::WifFormat;
 pub use crate::wiring::{build, probe};

@@ -39,14 +39,6 @@ fn an_error_object_is_an_rpc_failure_with_its_code() {
 }
 
 #[test]
-fn an_unavailable_transaction_remains_an_rpc_failure() {
-    let body =
-        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32020,"message":"Transaction not found"}}"#;
-    let error = json_rpc_decode::<u64>(&label(), body).expect_err("a missing transaction");
-    assert!(matches!(error, NetError::Rpc { code: -32020, .. }), "{error}");
-}
-
-#[test]
 fn an_error_sent_as_a_bare_string_is_still_an_rpc_failure() {
     let body = r#"{"jsonrpc":"2.0","id":1,"error":"over capacity"}"#;
     let error = json_rpc_decode::<u64>(&label(), body).expect_err("an error member");

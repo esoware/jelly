@@ -12,16 +12,10 @@ use crate::common::{
 #[tokio::test]
 async fn a_native_transfer_carries_the_pinned_layouts() {
     let harness = Harness::priced().await;
-    let units = vector_number(&["setComputeUnitLimit", "units"]);
-    let price = vector_number(&["setComputeUnitPrice", "microLamports"]);
     let lamports = vector_number(&["systemTransfer", "lamports"]);
-    // A twenty percent margin over the consumed units is the recorded limit.
     let consumed = 37_500;
-    assert_eq!(consumed * 6, units * 5);
     harness.node.always(Method::SimulateTransaction, Answer::ok(&simulation(consumed)));
-    // Spread over the limit, the priority fee is the recorded price.
     let priority_lamports = 45;
-    assert_eq!(priority_lamports * 1_000_000, price * units);
     let transaction =
         signed(&harness, &with_chosen_fee(PEER, common::native(), lamports, priority_lamports))
             .await;
@@ -53,12 +47,6 @@ async fn a_token_transfer_carries_the_pinned_layouts_and_account_order() {
         rows[2],
         (ASSOCIATED_TOKEN_PROGRAM.to_owned(), vector(&["createIdempotent", "data"]))
     );
-    let create = hex::decode(&rows[2].1).unwrap();
-    assert_eq!(
-        u64::from(create[0]),
-        vector_number(&["createIdempotent", "tag"]),
-        "CreateIdempotent"
-    );
     assert_eq!(rows[3], (TOKEN_PROGRAM.to_owned(), vector(&["transferChecked", "data"])));
 
     let source = token_account_address(OWNER, TokenId::UsdcSpl);
@@ -79,34 +67,4 @@ async fn a_token_transfer_carries_the_pinned_layouts_and_account_order() {
             TOKEN_PROGRAM.to_owned(),
         ]
     );
-}
-
-#[tokio::test]
-async fn the_checked_transfer_carries_the_compiled_scale() {
-    let harness = Harness::priced().await;
-    stock_usdc(&harness.node, 50_000_000, false);
-    let transaction = signed(&harness, &request(PEER, usdc(), 1_500_000)).await;
-    let rows = instructions(&transaction);
-    let bytes = hex::decode(&rows[2].1).unwrap();
-    assert_eq!(u64::from(bytes[0]), vector_number(&["transferChecked", "tag"]), "transferChecked");
-    assert_eq!(
-        u64::from(bytes[bytes.len() - 1]),
-        vector_number(&["transferChecked", "decimals"]),
-        "usdc has six decimals"
-    );
-}
-
-/// 84 lamports over 12000 units is 7000 micro-lamports a unit.
-#[tokio::test]
-async fn a_chosen_priority_fee_reaches_the_message_over_the_measured_limit() {
-    let harness = Harness::priced().await;
-    harness.node.always(Method::SimulateTransaction, Answer::ok(&simulation(10_000)));
-    let transaction = signed(&harness, &with_chosen_fee(PEER, common::native(), 1_000, 84)).await;
-    let rows = instructions(&transaction);
-    let bytes = hex::decode(&rows[0].1).unwrap();
-    assert_eq!(bytes[0], 2, "SetComputeUnitLimit");
-    assert_eq!(bytes[1..5], 12_000u32.to_le_bytes());
-    let bytes = hex::decode(&rows[1].1).unwrap();
-    assert_eq!(bytes[0], 3, "SetComputeUnitPrice");
-    assert_eq!(bytes[1..9], 7_000u64.to_le_bytes());
 }

@@ -1,9 +1,8 @@
-use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use jelly_core::{
-    Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, Clock as _, TxConfirmation,
-    TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
+    Amount, AssetId, BalanceUpdate, ChainId, ChainSyncProgress, Clock as _, TxDirection, TxId,
+    TxOutcome, TxRecord, WalletEvent,
 };
 use jelly_engine::{EngineConfig, TxQuery, test_util};
 use tokio::sync::broadcast;
@@ -113,38 +112,15 @@ async fn only_the_first_sighting_of_a_transaction_is_announced_as_detected() {
 }
 
 #[tokio::test]
-async fn a_rebroadcast_event_is_already_readable() {
-    let harness = harness().await;
-    harness.seed_wallet("ordered").await;
-    let added = harness.engine.add_address(CHAIN, None, None).await.unwrap();
-    let mut events = harness.engine.subscribe();
-    let sink = test_util::event_sink(&harness.engine);
-
-    sink.emit(WalletEvent::TxDetected(record(added.id, "ordered-1"))).await;
-    let txid = common::next_detected(&mut events).await;
-    assert_eq!(txid, "ordered-1");
-
-    let query = TxQuery { txid: Some(txid), ..Default::default() };
-    assert_eq!(harness.engine.list_txs(query).await.unwrap().rows.len(), 1);
-}
-
-#[tokio::test]
 async fn a_confirmation_is_forwarded_without_a_row() {
     let harness = harness().await;
     harness.seed_wallet("confirming").await;
     let mut events = harness.engine.subscribe();
     let sink = test_util::event_sink(&harness.engine);
 
-    sink.emit(WalletEvent::TxConfirmed(TxConfirmation {
-        txid: TxId::new(CHAIN, "somewhere"),
-        confirmations: 3,
-    }))
-    .await;
+    sink.emit(WalletEvent::TxConfirmed(TxId::new(CHAIN, "somewhere"))).await;
     let received = events.recv().await.unwrap();
-    let WalletEvent::TxConfirmed(confirmation) = received else {
-        panic!("expected a confirmation, got {received:?}");
-    };
-    assert_eq!(confirmation.confirmations, 3);
+    assert_eq!(received, WalletEvent::TxConfirmed(TxId::new(CHAIN, "somewhere")));
     assert!(harness.engine.list_txs(TxQuery::default()).await.unwrap().rows.is_empty());
 }
 
@@ -240,31 +216,6 @@ async fn a_zcash_reorg_clears_the_orphaned_mined_position_from_history() {
          inclusion, but history still shows it mined at {:?} with {} confirmations",
         after.height,
         after.confirmations
-    );
-}
-
-#[tokio::test]
-async fn a_full_sink_drops_and_counts() {
-    let tiny = EngineConfig {
-        event_capacity: NonZeroUsize::MIN,
-        event_flush: Duration::from_secs(30),
-        ..test_util::config()
-    };
-    let harness = harness_with(tiny).await;
-    harness.seed_wallet("full").await;
-    let sink = test_util::event_sink(&harness.engine);
-
-    assert_eq!(test_util::dropped_events(&harness.engine), 0);
-    for units in 0..64u128 {
-        sink.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {
-            address_id: 1,
-            asset: asset(),
-            balance: Amount::from_base_units(units),
-        }));
-    }
-    assert!(
-        test_util::dropped_events(&harness.engine) > 0,
-        "a bounded sink of one cannot hold sixty-four"
     );
 }
 

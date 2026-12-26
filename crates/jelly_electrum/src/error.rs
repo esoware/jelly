@@ -1,9 +1,7 @@
 use std::time::Duration;
 
 use bitcoin::BlockHash;
-use jelly_core::{
-    ChainError, ChainId, EndpointLabel, FailureKind, Rejection, RetryPolicy, duration_millis,
-};
+use jelly_core::{ChainError, EndpointLabel, FailureKind, Rejection, duration_millis};
 use jelly_net::{NetError, Outcome};
 
 use crate::method::Method;
@@ -104,13 +102,7 @@ impl ElectrumError {
     /// below the protocol that added the method, so rotating would penalize the whole pool.
     pub const fn outcome(&self) -> Outcome {
         match *self {
-            Self::Rejected { ref rejection, .. } => match rejection.retry {
-                RetryPolicy::TryAnotherEndpoint => Outcome::Rotate,
-                RetryPolicy::DidNotLand
-                | RetryPolicy::FinalEverywhere
-                | RetryPolicy::AlreadyLanded => Outcome::Fail,
-            },
-            Self::MethodUnavailable { .. } => Outcome::Fail,
+            Self::Rejected { .. } | Self::MethodUnavailable { .. } => Outcome::Fail,
             Self::Net(_)
             | Self::Closed { .. }
             | Self::Timeout { .. }
@@ -128,13 +120,10 @@ impl ElectrumError {
         if let Self::Rejected { ref rejection, .. } = *self { Some(rejection) } else { None }
     }
 
-    pub fn into_chain_error(self, chain: ChainId) -> ChainError {
+    pub fn into_chain_error(self) -> ChainError {
         match self {
             Self::Net(net) => ChainError::from(net),
             Self::Rejected { rejection, .. } => ChainError::Rejected(rejection),
-            Self::VersionTooNew { found, .. } => {
-                ChainError::protocol_too_new(chain, found.to_string())
-            }
             other @ (Self::Closed { .. }
             | Self::Timeout { .. }
             | Self::Protocol { .. }
@@ -142,6 +131,7 @@ impl ElectrumError {
             | Self::BatchLength { .. }
             | Self::UnreadableVersion { .. }
             | Self::VersionTooOld { .. }
+            | Self::VersionTooNew { .. }
             | Self::MethodUnavailable { .. }
             | Self::WrongChain { .. }) => ChainError::rpc(other),
         }
@@ -150,19 +140,11 @@ impl ElectrumError {
 
 impl From<ElectrumError> for NetError {
     fn from(error: ElectrumError) -> Self {
-        let endpoint = match error {
-            ElectrumError::Net(net) => return net,
-            ElectrumError::Closed { ref endpoint }
-            | ElectrumError::Timeout { ref endpoint, .. }
-            | ElectrumError::Protocol { ref endpoint, .. }
-            | ElectrumError::Rpc { ref endpoint, .. }
-            | ElectrumError::BatchLength { ref endpoint, .. }
-            | ElectrumError::UnreadableVersion { ref endpoint, .. }
-            | ElectrumError::VersionTooOld { ref endpoint, .. }
-            | ElectrumError::VersionTooNew { ref endpoint, .. }
-            | ElectrumError::MethodUnavailable { ref endpoint, .. }
-            | ElectrumError::WrongChain { ref endpoint, .. }
-            | ElectrumError::Rejected { ref endpoint, .. } => endpoint.clone(),
+        if let ElectrumError::Net(net) = error {
+            return net;
+        }
+        let Some(endpoint) = error.label().cloned() else {
+            return Self::config("an electrum failure with no endpoint", error);
         };
         let kind = error.kind();
         Self::endpoint(&endpoint, kind, error)

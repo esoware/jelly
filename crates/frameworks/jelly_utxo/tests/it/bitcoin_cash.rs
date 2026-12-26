@@ -11,6 +11,7 @@ use jelly_utxo::{
     UtxoParams,
     test_util::{
         BLOCK_UNIX_SECONDS, MINED_AT, TIP, TestKey, test_key, tx_paying, tx_spending, units,
+        with_tokens,
     },
 };
 
@@ -23,15 +24,6 @@ const FUNDING_SAT: u64 = 500_000;
 const PAYMENT_SAT: u64 = 100_000;
 const TOKEN_DUST_SAT: u64 = 800;
 
-/// A prefix carrying 100 fungible tokens of a made-up category.
-fn with_tokens(script: &ScriptBuf) -> ScriptBuf {
-    let mut bytes = vec![0xef];
-    bytes.extend_from_slice(&[0xbb; 32]);
-    bytes.extend_from_slice(&[0x10, 0x64]);
-    bytes.extend_from_slice(script.as_bytes());
-    ScriptBuf::from(bytes)
-}
-
 fn amounts(events: &[WalletEvent]) -> Vec<Amount> {
     balances(events).into_iter().map(|(_, _, balance)| balance).collect()
 }
@@ -43,8 +35,8 @@ struct Holding {
     payment: Transaction,
 }
 
-async fn holding(cursors: Arc<MemoryCursorStore>) -> Holding {
-    let harness = Harness::over(Setup::on(&BITCOIN_CASH), cursors);
+async fn holding(params: &UtxoParams, cursors: Arc<MemoryCursorStore>) -> Holding {
+    let harness = Harness::over(Setup::on(params), cursors);
     let ours = harness.key(ScriptKind::P2pkh, 1);
     let theirs = harness.key(ScriptKind::P2pkh, 2);
     let funding = tx_paying(&[(theirs.script_pubkey(), FUNDING_SAT + TOKEN_DUST_SAT + 1_000)]);
@@ -62,14 +54,14 @@ async fn holding(cursors: Arc<MemoryCursorStore>) -> Holding {
         .unspent(&payment, 0, FUNDING_SAT, MINED_AT)
         .unspent(&payment, 1, TOKEN_DUST_SAT, MINED_AT)
         .serve(&harness);
-    harness.watch(&[watched(&BITCOIN_CASH, 7, ours.address())]).await.expect("ours is watchable");
+    harness.watch(&[watched(params, 7, ours.address())]).await.expect("ours is watchable");
     Holding { harness, ours, theirs, payment }
 }
 
 #[tokio::test]
 async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent() {
     let Holding { harness, theirs, payment, .. } =
-        holding(Arc::new(MemoryCursorStore::new())).await;
+        holding(&BITCOIN_CASH, Arc::new(MemoryCursorStore::new())).await;
     harness.sync().await.unwrap();
     let emitted = harness.drain();
     assert_eq!(amounts(&emitted), [units(FUNDING_SAT + TOKEN_DUST_SAT)]);
@@ -107,7 +99,7 @@ async fn a_coin_that_carries_tokens_counts_toward_the_balance_and_is_never_spent
 #[tokio::test]
 async fn a_later_session_keeps_a_coin_with_tokens_out_of_a_build() {
     let cursors = Arc::new(MemoryCursorStore::new());
-    let first = holding(Arc::clone(&cursors)).await;
+    let first = holding(&BITCOIN_CASH, Arc::clone(&cursors)).await;
     first.harness.sync().await.unwrap();
 
     let later = Harness::over(Setup::on(&BITCOIN_CASH), cursors);
@@ -131,25 +123,7 @@ async fn a_later_session_keeps_a_coin_with_tokens_out_of_a_build() {
 
 #[tokio::test]
 async fn a_token_prefix_means_nothing_on_a_chain_without_tokens() {
-    let harness = Harness::new(Setup::on(&BITCOIN));
-    let ours = harness.key(ScriptKind::P2wpkh, 1);
-    let theirs = harness.key(ScriptKind::P2wpkh, 2);
-    let funding = tx_paying(&[(theirs.script_pubkey(), FUNDING_SAT + TOKEN_DUST_SAT + 1_000)]);
-    let payment = tx_spending(
-        &funding,
-        0,
-        &[
-            (ours.script_pubkey(), FUNDING_SAT),
-            (with_tokens(&ours.script_pubkey()), TOKEN_DUST_SAT),
-        ],
-    );
-    Ledger::new()
-        .known(&funding)
-        .confirmed(&payment, MINED_AT)
-        .unspent(&payment, 0, FUNDING_SAT, MINED_AT)
-        .unspent(&payment, 1, TOKEN_DUST_SAT, MINED_AT)
-        .serve(&harness);
-    harness.watch(&[watched(&BITCOIN, 7, ours.address())]).await.unwrap();
+    let Holding { harness, .. } = holding(&BITCOIN, Arc::new(MemoryCursorStore::new())).await;
     harness.sync().await.unwrap();
     assert_eq!(amounts(&harness.drain()), [units(FUNDING_SAT)]);
 }

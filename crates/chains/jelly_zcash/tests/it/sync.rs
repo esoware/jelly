@@ -121,53 +121,40 @@ async fn pagination_is_complete_and_reorgs_clear_inclusions() {
     assert!(events.iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.txid.value() == node.funding.txid().to_string() && record.height.is_none() && record.outcome == TxOutcome::Success)));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn large_histories_resume_after_a_partial_pass_and_restart() {
     let node = Node::new();
     node.state.lock().has_history_txs = false;
-    seed_rewards(&node, 102);
-    let adapter = node.adapter().await;
+    seed_rewards(&node, 80);
+    let adapter = paced(&node);
+    adapter.set_watch_set(&[watched()]).await.unwrap();
     let sink = FakeEventSink::new();
-    assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
+    assert!(!timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
     assert_eq!(node.cursors.advance_count(), 1);
     drop(adapter);
-    let adapter = node.adapter().await;
-    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
+    let adapter = paced(&node);
+    adapter.set_watch_set(&[watched()]).await.unwrap();
+    assert!(timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
     assert_eq!(node.cursors.advance_count(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_partial_pass_after_a_reorg_reports_no_unvisited_history_as_dropped() {
     let node = Node::new();
     node.state.lock().has_history_txs = false;
-    seed_rewards(&node, 102);
-    let adapter = node.adapter().await;
+    seed_rewards(&node, 80);
+    let adapter = paced(&node);
+    adapter.set_watch_set(&[watched()]).await.unwrap();
     let sink = FakeEventSink::new();
-    assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
-    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
+    assert!(!timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
+    assert!(timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
     sink.drain();
     node.state.lock().hash = "cd".repeat(32);
-    assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
-    let history = node.state.lock().history.clone();
-    let dropped: Vec<String> = sink
-        .drain()
-        .into_iter()
-        .filter_map(|event| {
-            if let WalletEvent::TxDropped(txid) = event {
-                Some(txid.value().to_owned())
-            } else {
-                None
-            }
-        })
-        .filter(|txid| history.contains(txid))
-        .collect();
+    assert!(!timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
+    let events = sink.drain();
     assert!(
-        dropped.is_empty(),
-        "expected no dropped inclusion for a transaction the pass never revisited and that is \
-         still confirmed at height {}, but {} were reported dropped, such as {:?}",
-        HEIGHT - 100,
-        dropped.len(),
-        dropped.first()
+        !events.iter().any(|event| matches!(event, WalletEvent::TxDropped(_))),
+        "expected no dropped inclusion for a transaction the pass never revisited, got {events:?}"
     );
 }
 
@@ -449,34 +436,8 @@ async fn bug_an_address_whose_history_cannot_be_read_does_not_hide_the_next_ones
 }
 
 #[tokio::test]
-async fn bug_a_server_far_behind_does_not_take_back_a_payment_seen_mined() {
-    const BLOCKS_BEHIND: u32 = 2_000;
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let sink = FakeEventSink::new();
-    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-    sink.drain();
-    {
-        let mut state = node.state.lock();
-        state.height -= BLOCKS_BEHIND;
-        state.block_age_secs = i64::from(BLOCKS_BEHIND) * 75;
-        state.history.clear();
-        state.balance = String::from("0");
-    }
-    let progress = adapter.sync(Deadline::NEVER, &sink).await;
-    let events = sink.drain();
-    let txid = node.funding.txid().to_string();
-    // Zebra reorganizes at most 1,000 blocks and zcashd 99, so this tip is only behind the last.
-    assert!(
-        !events.contains(&WalletEvent::TxDropped(TxId::new(ChainId::Zcash, &txid))),
-        "expected a payment with six confirmations to stay mined when a server {BLOCKS_BEHIND} \
-         blocks behind the last one doesn't have it yet, got {progress:?} and {events:?}"
-    );
-}
-
-#[tokio::test]
-async fn an_endpoint_a_few_blocks_behind_changes_nothing() {
-    for (blocks_behind, block_age_secs) in [(1, 0), (8, 600)] {
+async fn an_endpoint_behind_the_last_tip_changes_nothing() {
+    for (blocks_behind, block_age_secs) in [(1, 0), (8, 600), (2_000, 150_000)] {
         let node = Node::new();
         let adapter = node.adapter().await;
         let sink = FakeEventSink::new();
@@ -548,7 +509,6 @@ async fn a_settled_payment_is_reported_once_a_session() {
     for _ in 0..3 {
         adapter.sync(Deadline::NEVER, &sink).await.unwrap();
         reported.push(sink.records().len());
-        sink.drain();
         node.state.lock().height += 1;
     }
     assert_eq!(reported, [1, 0, 0]);
@@ -595,7 +555,7 @@ async fn a_payment_taken_back_under_one_address_is_reported_again_under_the_othe
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_payment_a_reorg_undid_is_dropped_once_a_later_pass_reads_it_all() {
     let node = Node::new();
     let orphan = transaction(OutPoint::NULL, OWNER, 50_000);
@@ -606,18 +566,19 @@ async fn a_payment_a_reorg_undid_is_dropped_once_a_later_pass_reads_it_all() {
         state.transactions.insert(txid.clone(), document(&orphan, Some(HEIGHT)));
         state.history.insert(0, txid.clone());
     }
-    seed_rewards(&node, 102);
-    let adapter = node.adapter().await;
+    seed_rewards(&node, 80);
+    let adapter = paced(&node);
+    adapter.set_watch_set(&[watched()]).await.unwrap();
     let sink = FakeEventSink::new();
-    while !adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete {}
+    while !timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete {}
     {
         let mut state = node.state.lock();
         state.hash = "cd".repeat(32);
         state.history.remove(0);
     }
-    assert!(!adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
+    assert!(!timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
     sink.drain();
-    assert!(adapter.sync(Deadline::NEVER, &sink).await.unwrap().is_history_complete);
+    assert!(timed_pass(&node, &adapter, &sink).await.unwrap().is_history_complete);
     let last = sink.records().into_iter().rfind(|record| record.txid.value() == txid);
     assert_eq!(
         last.map(|record| (record.outcome, record.height)),

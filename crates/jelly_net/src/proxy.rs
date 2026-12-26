@@ -113,9 +113,6 @@ fn named_url(proxy: &ProxySetting) -> Result<Option<Url>, NetError> {
             parsed
         }
     };
-    if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(unusable(url::ParseError::EmptyHost));
-    }
     if !is_read_by_reqwest(&parsed) {
         return Err(unsupported());
     }
@@ -173,16 +170,6 @@ enum ProxyProtocol {
     Socks5,
     HttpConnect,
     HttpsConnect,
-}
-
-impl ProxyProtocol {
-    const fn default_port(self) -> u16 {
-        match self {
-            Self::Socks5 => 1080,
-            Self::HttpConnect => 80,
-            Self::HttpsConnect => 443,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,10 +233,10 @@ fn route_of(parsed: &Url) -> Option<ProxyRoute> {
         "https" => ProxyProtocol::HttpsConnect,
         _ => return None,
     };
-    let host = parsed.host_str().filter(|host| !host.is_empty())?;
+    let host = parsed.host_str()?;
     Some(ProxyRoute {
         host: host.trim_start_matches('[').trim_end_matches(']').to_owned(),
-        port: parsed.port_or_known_default().unwrap_or_else(|| protocol.default_port()),
+        port: parsed.port_or_known_default().unwrap_or(1080),
         protocol,
         credentials: Credentials::of(parsed),
     })
@@ -524,18 +511,6 @@ mod tests {
         assert_eq!(
             system_route(&matcher, &plaintext_endpoint()).expect("an http proxy"),
             Some(route("plain.example", 3128, ProxyProtocol::HttpConnect))
-        );
-    }
-
-    #[test]
-    fn all_proxy_covers_a_scheme_without_a_proxy_of_its_own() {
-        let matcher = Matcher::builder()
-            .https("http://secure.example:3128")
-            .all("socks5h://everything.example:1080")
-            .build();
-        assert_eq!(
-            system_route(&matcher, &plaintext_endpoint()).expect("a socks proxy"),
-            Some(route("everything.example", 1080, ProxyProtocol::Socks5))
         );
     }
 

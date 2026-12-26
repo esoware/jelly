@@ -45,7 +45,7 @@ export const MS_PER_SECOND = 1000
 
 export const SECONDS_PER_DAY = 86_400
 
-const DAY_FORMAT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" })
+export const MONTH_DAY_FORMAT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" })
 
 const DAY_YEAR_FORMAT = new Intl.DateTimeFormat("en-US", {
     month: "short",
@@ -73,7 +73,7 @@ function dateText(at: Date): string {
     return `${String(at.getFullYear())}-${pad2(at.getMonth() + 1)}-${pad2(at.getDate())}`
 }
 
-function clockText(at: Date): string {
+export function clockText(at: Date): string {
     return `${pad2(at.getHours())}:${pad2(at.getMinutes())}`
 }
 
@@ -104,7 +104,7 @@ export function formatDay(unixSeconds: number | null, now = new Date()): string 
         return "Yesterday"
     }
     return at.getFullYear() === now.getFullYear()
-        ? DAY_FORMAT.format(at)
+        ? MONTH_DAY_FORMAT.format(at)
         : DAY_YEAR_FORMAT.format(at)
 }
 

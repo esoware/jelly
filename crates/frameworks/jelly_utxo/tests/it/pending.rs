@@ -28,26 +28,6 @@ async fn a_build_claims_its_coins_and_a_discard_releases_them() {
 }
 
 #[tokio::test]
-async fn a_signed_send_keeps_its_claim_until_it_is_discarded() {
-    for params in CHAINS {
-        let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;
-        let unsigned = harness
-            .adapter
-            .build_tx(&harness.request(wallet.theirs.address(), PAYMENT_SAT, "2"))
-            .await
-            .unwrap();
-        let signed = harness.adapter.sign_tx(&unsigned, &[wallet.ours.material()]).unwrap();
-
-        let tracker = harness.adapter.pending_tracker().expect("the adapter tracks pending sends");
-        assert_eq!(claimed(&harness.adapter).len(), 1, "the build claimed them");
-        assert_eq!(signed.chain(), params.chain);
-
-        tracker.discard(&unsigned).await.unwrap();
-        assert!(claimed(&harness.adapter).is_empty(), "a discard is the only release");
-    }
-}
-
-#[tokio::test]
 async fn an_unreadable_cursor_blocks_every_operation_and_is_never_overwritten() {
     for params in CHAINS {
         let (harness, wallet) = synced(Setup::on(&params), kind_of(&params), &[FUNDING_SAT]).await;

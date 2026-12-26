@@ -4,7 +4,6 @@ use jelly_core::{
 use jelly_net::NetError;
 
 use crate::config::CHAIN;
-use crate::preview::trx_text;
 use crate::route::Route;
 
 #[derive(Debug, thiserror::Error)]
@@ -62,24 +61,11 @@ pub enum TronError {
     AmountZero,
     #[error("The amount exceeds TRON's limit.")]
     AmountTooLarge,
-    #[error(
-        "{} needed and only {} available in {}",
-        needed.format(asset.decimals()),
-        available.format(asset.decimals()),
-        asset.symbol()
-    )]
+    #[error("insufficient funds")]
     InsufficientFunds { asset: AssetId, needed: Amount, available: Amount },
 
-    #[error(
-        "The fee limit of {} exceeds the network maximum of {}.",
-        trx_text(*requested_sun),
-        trx_text(*maximum_sun)
-    )]
-    FeeLimitAboveMaximum { requested_sun: u64, maximum_sun: u64 },
     #[error("The value for {what} exceeds TRON's limit.")]
     Overflow { what: &'static str },
-    #[error("The transaction is {bytes} bytes. The maximum is {maximum_bytes} bytes.")]
-    TransactionTooLarge { bytes: usize, maximum_bytes: usize },
 
     #[error("the unsigned transaction payload is not one this build produced: {detail}")]
     Payload { detail: &'static str },
@@ -133,9 +119,7 @@ impl From<TronError> for ChainError {
             | TronError::HeadTooOld
             | TronError::AmountZero
             | TronError::AmountTooLarge
-            | TronError::FeeLimitAboveMaximum { .. }
-            | TronError::Overflow { .. }
-            | TronError::TransactionTooLarge { .. }) => Self::invalid_input(error),
+            | TronError::Overflow { .. }) => Self::invalid_input(error),
 
             error @ (TronError::Payload { .. }
             | TronError::Foreign { .. }

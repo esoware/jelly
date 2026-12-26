@@ -2,7 +2,7 @@ use bitcoin::bech32::Fe32;
 use bitcoin::hashes::Hash as _;
 use bitcoin::opcodes::all::{OP_EQUAL, OP_HASH256};
 use bitcoin::{PubkeyHash, Script, ScriptBuf, ScriptHash, base58};
-use jelly_core::{Address, AddressCodec, AddressError, ChainId, ScriptKind};
+use jelly_core::{Address, AddressCodec, AddressError, ChainId};
 use jelly_utxo::{Base58Versions, Legacy, is_legacy};
 
 use crate::bitcoin_cash::SPEC;
@@ -25,20 +25,12 @@ const TOKEN_AWARE_P2SH: u8 = 3;
 pub(crate) struct CashAddrCodec;
 
 impl AddressCodec for CashAddrCodec {
-    fn chain(&self) -> ChainId {
-        CHAIN
-    }
-
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
         Ok(Address::assume_canonical(CHAIN, parse(value)?.canonical))
     }
 
-    fn script_pubkey(&self, value: &str) -> Result<Vec<u8>, AddressError> {
-        Ok(parse(value)?.script.into_bytes())
-    }
-
-    fn script_kind(&self, value: &str) -> Option<ScriptKind> {
-        parse(value).ok()?.kind
+    fn script_pubkey(&self, value: &str) -> Option<Vec<u8>> {
+        Some(parse(value).ok()?.script.into_bytes())
     }
 
     fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {
@@ -54,7 +46,6 @@ impl AddressCodec for CashAddrCodec {
 struct Parsed {
     canonical: String,
     script: ScriptBuf,
-    kind: Option<ScriptKind>,
 }
 
 fn parse(value: &str) -> Result<Parsed, AddressError> {
@@ -93,37 +84,32 @@ fn parse_cashaddr(value: &str) -> Result<Parsed, AddressError> {
         return Err(AddressError::WrongNetwork { chain: CHAIN });
     }
     let hash = decoded.hash.as_slice();
-    let (script, kind) = match decoded.address_type() {
+    let script = match decoded.address_type() {
         P2PKH | TOKEN_AWARE_P2PKH => {
             let pubkey_hash = PubkeyHash::from_slice(hash)
                 .map_err(|_| AddressError::WrongLength { chain: CHAIN })?;
-            (ScriptBuf::new_p2pkh(&pubkey_hash), Some(ScriptKind::P2pkh))
+            ScriptBuf::new_p2pkh(&pubkey_hash)
         }
         P2SH | TOKEN_AWARE_P2SH => {
-            let script = if let Ok(long_hash) = <[u8; 32]>::try_from(hash) {
+            if let Ok(long_hash) = <[u8; 32]>::try_from(hash) {
                 p2sh32_script(long_hash)
             } else {
                 let script_hash = ScriptHash::from_slice(hash)
                     .map_err(|_| AddressError::WrongLength { chain: CHAIN })?;
                 ScriptBuf::new_p2sh(&script_hash)
-            };
-            (script, None)
+            }
         }
         _ => return Err(AddressError::Invalid { chain: CHAIN }),
     };
-    Ok(Parsed { canonical: decoded.encode(), script, kind })
+    Ok(Parsed { canonical: decoded.encode(), script })
 }
 
 fn parse_legacy(value: &str) -> Result<Parsed, AddressError> {
     if let Some(hash) = legacy_p2sh32_hash(value) {
-        return Ok(Parsed { canonical: value.to_owned(), script: p2sh32_script(hash), kind: None });
+        return Ok(Parsed { canonical: value.to_owned(), script: p2sh32_script(hash) });
     }
     let legacy = LEGACY.decode(CHAIN, value)?;
-    let kind = match legacy {
-        Legacy::PubkeyHash(_) => Some(ScriptKind::P2pkh),
-        Legacy::ScriptHash(_) => None,
-    };
-    Ok(Parsed { canonical: value.to_owned(), script: legacy.script_pubkey(), kind })
+    Ok(Parsed { canonical: value.to_owned(), script: legacy.script_pubkey() })
 }
 
 /// Bitcoin Cash Node's `DecodeLegacyAddr` takes 32 bytes under the script hash version too.

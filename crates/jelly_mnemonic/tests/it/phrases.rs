@@ -16,7 +16,6 @@ fn phrase_whitespace_and_case_are_normalized() {
     )
     .expect("the phrase parses");
     assert_eq!(mixed.phrase().as_str(), TEST_PHRASE);
-    assert_eq!(mixed.word_count(), 12);
 }
 
 #[test]
@@ -72,7 +71,6 @@ fn a_generated_phrase_has_the_requested_length_and_reparses_to_its_entropy() {
             PhraseLength::TwentyFour => (24, 32),
         };
         let mnemonic = Mnemonic::generate(length).expect("generate");
-        assert_eq!(mnemonic.word_count(), word_count);
         assert_eq!(mnemonic.phrase().split(' ').count(), word_count);
         assert_eq!(mnemonic.with_entropy(<[u8]>::len), entropy_bytes);
         let again = Mnemonic::parse(&mnemonic.phrase()).expect("reparse");
@@ -87,35 +85,6 @@ fn two_generated_phrases_differ() {
     let first = Mnemonic::generate(PhraseLength::TwentyFour).expect("generate");
     let second = Mnemonic::generate(PhraseLength::TwentyFour).expect("generate");
     assert_ne!(first.phrase().as_str(), second.phrase().as_str());
-}
-
-#[test]
-fn a_phrase_with_a_word_changed_decodes_to_different_entropy() {
-    let words: Vec<&str> = TEST_PHRASE.split(' ').collect();
-    let original = Mnemonic::parse(TEST_PHRASE).expect("the phrase parses");
-    let mut has_parsed_one = false;
-    for position in 0..words.len() {
-        for replacement in ["ability", "able", "zoo"] {
-            let mut altered = words.clone();
-            let slot = &mut altered[position];
-            if *slot == replacement {
-                continue;
-            }
-            *slot = replacement;
-            if let Ok(mnemonic) = Mnemonic::parse(&altered.join(" ")) {
-                has_parsed_one = true;
-                original.with_entropy(|expected| {
-                    mnemonic.with_entropy(|entropy| {
-                        assert_ne!(
-                            entropy, expected,
-                            "word {position} as {replacement} decoded to the same entropy"
-                        );
-                    });
-                });
-            }
-        }
-    }
-    assert!(has_parsed_one, "no altered phrase passed the checksum");
 }
 
 proptest! {

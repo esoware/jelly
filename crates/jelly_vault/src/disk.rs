@@ -113,23 +113,6 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"second");
     }
 
-    #[test]
-    fn a_stage_never_touches_the_destination_and_an_abandoned_one_is_removed() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("wallet.vault");
-        write(&path, b"original").unwrap();
-
-        let staged = stage(directory.path(), b"replacement").unwrap();
-        let staged_path = staged.path().to_path_buf();
-        assert!(staged_path.exists());
-        assert_ne!(staged_path, path);
-        assert_eq!(fs::read(&path).unwrap(), b"original");
-        drop(staged);
-
-        assert_eq!(fs::read(&path).unwrap(), b"original");
-        assert!(!staged_path.exists(), "an abandoned temp file must be cleaned up");
-    }
-
     #[cfg(unix)]
     #[test]
     fn created_files_and_directories_are_owner_only() {

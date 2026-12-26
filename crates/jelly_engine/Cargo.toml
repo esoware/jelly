@@ -10,7 +10,6 @@ publish      = false
 workspace = true
 
 [features]
-default = []
 ipc = ["dep:specta", "jelly_core/ipc"]
 # Test seams. Enable only from [dev-dependencies].
 test-util = ["jelly_core/test-util"]

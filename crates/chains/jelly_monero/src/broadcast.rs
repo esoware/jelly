@@ -45,22 +45,6 @@ impl BroadcastRefusal {
         }
     }
 
-    /// Only reaches the log. The frontend words a refusal from its [`RejectionKind`].
-    const fn explain(self) -> &'static str {
-        match self {
-            Self::DoubleSpend => "one of the coins this transaction spends is already spent",
-            Self::InvalidInput => "one of the ring members is gone; rebuild the transaction",
-            Self::Overspend => "the inputs do not cover the payment and the fee",
-            Self::FeeTooLow => "the fee is below the network's relay floor; raise the priority",
-            Self::LowMixin => "the ring is not the size consensus requires",
-            Self::InvalidOutput => "the network refused one of the outputs",
-            Self::TooFewOutputs => "monero requires at least two outputs",
-            Self::TooBig => "the transaction is too large to relay; split the send",
-            Self::NotRelayed => "this node declined to relay it; another node may accept it",
-            Self::Unclassified => "the node refused the transaction",
-        }
-    }
-
     pub(crate) fn classify(reason: &str) -> Self {
         let lower = reason.to_ascii_lowercase();
         let has = |needle: &str| lower.contains(needle);
@@ -87,8 +71,7 @@ impl BroadcastRefusal {
 
     pub(crate) fn into_rejection(self, reason: &str) -> Rejection {
         let trimmed = reason.trim();
-        let detail =
-            if trimmed.is_empty() { self.explain().to_owned() } else { trimmed.to_owned() };
+        let detail = if trimmed.is_empty() { self.as_str() } else { trimmed };
         Rejection::new(self.kind(), self.retry(), detail)
     }
 }
@@ -102,15 +85,6 @@ pub enum BroadcastReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn every_refusal_class_has_a_distinct_spelling_and_a_sentence() {
-        for refusal in BroadcastRefusal::ALL {
-            assert_eq!(BroadcastRefusal::parse(refusal.as_str()), Some(refusal));
-            assert!(!refusal.explain().is_empty());
-        }
-        assert_eq!(BroadcastRefusal::COUNT, 10);
-    }
 
     #[test]
     fn a_refusal_that_can_never_land_is_final_everywhere_and_no_other_is() {
@@ -160,9 +134,9 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_reason_still_produces_a_sentence_and_a_reason_is_never_dropped() {
+    fn an_empty_reason_still_names_the_class_and_a_reason_is_never_dropped() {
         let empty = BroadcastRefusal::DoubleSpend.into_rejection("   ");
-        assert_eq!(empty.detail, BroadcastRefusal::DoubleSpend.explain());
+        assert_eq!(empty.detail, BroadcastRefusal::DoubleSpend.as_str());
         let given = BroadcastRefusal::FeeTooLow.into_rejection("  fee too low  ");
         assert_eq!(given.detail, "fee too low");
     }

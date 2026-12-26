@@ -5,10 +5,7 @@ use std::time::Duration;
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, Clock as _, CursorBytes, CursorScope, CursorStore as _,
     Deadline, ReservationSlot, SignedTx, TxDirection, TxOutcome,
-    test_util::{
-        ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, RefusingCursorStore,
-        records,
-    },
+    test_util::{ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, records},
 };
 use jelly_tron::{
     Route, TronAdapter,
@@ -179,23 +176,6 @@ async fn a_send_whose_window_has_closed_and_that_no_node_holds_is_reported_dead(
 }
 
 #[tokio::test]
-async fn a_send_inside_its_window_that_no_node_holds_yet_is_still_in_flight() {
-    let fake = sender()
-        .on(Route::TransactionInfoById, Answer::body("{}"))
-        .on(Route::TransactionById, Answer::body("{}"));
-    let harness = ready(&fake).await;
-    let _ = sent(&harness).await;
-    let sink = FakeEventSink::new();
-    harness.adapter.sync(harness.deadline(), &sink).await.unwrap();
-    assert!(records(&sink.drain()).is_empty());
-    assert_eq!(
-        harness.adapter.in_flight(),
-        1,
-        "propagation takes a moment, and the window is still open"
-    );
-}
-
-#[tokio::test]
 async fn a_follow_up_that_will_not_answer_leaves_the_send_alone() {
     let fake = sender().on(Route::TransactionInfoById, Answer::Transport);
     let harness = ready(&fake).await;
@@ -283,14 +263,12 @@ async fn a_pass_whose_deadline_has_passed_leaves_the_send_alone() {
     assert!(records(&sink.drain()).is_empty());
 }
 
-async fn unwritable(
-    fake: &Arc<FakeNode>,
-) -> (TronAdapter, Arc<RefusingCursorStore>, Arc<FakeClock>) {
-    let store = Arc::new(RefusingCursorStore::default());
+async fn unwritable(fake: &Arc<FakeNode>) -> (TronAdapter, Arc<MemoryCursorStore>, Arc<FakeClock>) {
+    let store = Arc::new(MemoryCursorStore::default());
     let clock = Arc::new(FakeClock::default());
     let adapter = TronAdapter::new(
         Arc::<FakeNode>::clone(fake),
-        Arc::<RefusingCursorStore>::clone(&store),
+        Arc::<MemoryCursorStore>::clone(&store),
         Arc::<FakeClock>::clone(&clock),
         &[],
     );

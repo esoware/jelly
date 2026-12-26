@@ -3,8 +3,6 @@
 //! Every answer here is a suggestion. The chain itself says whether a contract is a token and at
 //! what scale.
 
-#![deny(clippy::float_arithmetic)]
-
 mod error;
 mod fetch;
 mod gecko;

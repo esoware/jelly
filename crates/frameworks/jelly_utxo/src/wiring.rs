@@ -34,13 +34,7 @@ pub async fn build(
 
 /// Uses the pool's own connector, so the endpoint editor and the pool's guard can't
 /// disagree.
-///
-/// The registry probes REST services itself, so any other transport here came from
-/// outside the registry.
 pub async fn probe(params: &UtxoParams, network: &Network, endpoint: &Endpoint) -> ProbeReport {
-    if endpoint.transport() != Transport::ElectrumSsl {
-        return ProbeReport::unused_transport(endpoint.label());
-    }
     match electrum(network, params) {
         Ok(connector) => jelly_net::probe(&connector, network.clock().as_ref(), endpoint).await,
         Err(error) => ProbeReport::from_failure(endpoint.label(), &error),

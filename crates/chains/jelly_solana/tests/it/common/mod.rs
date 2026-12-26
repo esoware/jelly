@@ -73,7 +73,6 @@ pub(crate) const ACCOUNTS_PER_OWNER: usize = SOLANA_TOKEN_IDS.len() + 1;
 
 // Recorded mainnet answers.
 pub(crate) const BALANCE_BODY: &str = include_str!("../../fixtures/get_balance.json");
-pub(crate) const RECENT_FEES: &str = include_str!("../../fixtures/recent_prioritization_fees.json");
 /// [`RECORDED`]'s associated USDC account, read by address.
 pub(crate) const TOKEN_ACCOUNT_USDC: &str = include_str!("../../fixtures/token_account_usdc.json");
 pub(crate) const TX_NATIVE_TRANSFER: &str = include_str!("../../fixtures/tx_native_transfer.json");
@@ -253,7 +252,10 @@ impl FakeNode {
         );
         self.always(Method::GetAccountInfo, Answer::ok(&system_account()));
         self.always(Method::GetMinimumBalanceForRentExemption, Answer::ok(&json!(890_880)));
-        self.always(Method::GetRecentPrioritizationFees, Answer::raw(RECENT_FEES));
+        self.always(
+            Method::GetRecentPrioritizationFees,
+            Answer::ok(&json!([{ "slot": SLOT, "prioritizationFee": 18_255 }])),
+        );
         self.always(Method::SimulateTransaction, Answer::ok(&simulation(450)));
         self.always(Method::GetSignatureStatuses, Answer::ok(&statuses(&[None])));
         self
@@ -329,6 +331,10 @@ impl FakeNode {
         self.calls().into_iter().filter(|call| call.method == method).collect()
     }
 
+    pub(crate) fn first_params(&self, method: Method) -> Vec<String> {
+        self.calls_to(method).iter().map(Call::first).collect()
+    }
+
     pub(crate) fn count(&self, method: Method) -> usize {
         self.calls_to(method).len()
     }
@@ -370,7 +376,7 @@ impl FakeNode {
         if call.method() == Method::GetFirstAvailableBlock {
             let is_pruned = !is_archive && self.archived.lock().is_some();
             let first_slot = if is_pruned { SLOT - 568_000 } else { 0 };
-            return raw(call.method(), &first_slot.to_string());
+            return Ok(raw(&first_slot.to_string()));
         }
         self.calls
             .lock()
@@ -389,7 +395,7 @@ impl FakeNode {
                     .lock()
                     .extend(listed.filter_map(|row| row["signature"].as_str()).map(str::to_owned));
             }
-            return raw(call.method(), &page.to_string());
+            return Ok(raw(&page.to_string()));
         }
 
         let archived = self
@@ -399,7 +405,7 @@ impl FakeNode {
             .filter(|_| is_archive && call.method() == Method::GetTransaction);
         match archived.unwrap_or_else(|| self.take(call)) {
             Answer::Result(json) => match Self::unsupported_version(call, &json) {
-                None => raw(call.method(), &json),
+                None => Ok(raw(&json)),
                 Some(version) => Err(SolanaError::from_net(
                     call.method(),
                     NetError::Rpc {
@@ -438,17 +444,8 @@ impl FakeNode {
     }
 }
 
-fn raw(method: Method, json: &str) -> Result<Box<RawValue>, SolanaError> {
-    RawValue::from_string(json.to_owned()).map_err(|_| {
-        SolanaError::from_net(
-            method,
-            NetError::Rpc {
-                endpoint: endpoint(),
-                code: -32700,
-                message: String::from("the scripted answer is not json"),
-            },
-        )
-    })
+fn raw(json: &str) -> Box<RawValue> {
+    RawValue::from_string(json.to_owned()).expect("the scripted answer is json")
 }
 
 #[async_trait]
@@ -612,7 +609,7 @@ pub(crate) const fn account_bytes(token: TokenId) -> u64 {
 }
 
 pub(crate) fn watched(id: i64, address: &str) -> WatchedAddress {
-    WatchedAddressBuilder::new(id, ChainId::Solana, address).derived("m/44'/501'/0'/0'").build()
+    WatchedAddressBuilder::new(id, ChainId::Solana, address).build()
 }
 
 pub(crate) fn owner_key() -> KeyMaterial {
@@ -736,7 +733,6 @@ pub(crate) fn stock_token(node: &FakeNode, token: TokenId, amount: u64, should_c
         &account_bytes(token).to_string(),
         Answer::ok(&json!(rent_lamports)),
     );
-    node.at(Method::GetMinimumBalanceForRentExemption, "0", Answer::ok(&json!(890_880)));
 }
 
 pub(crate) fn recorded_mint(name: &str) -> Value {

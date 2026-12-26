@@ -3,12 +3,11 @@ use rusqlite::params;
 
 use crate::address::AddressOwner;
 use crate::codec::{self, Column};
-use crate::error::{Classify as _, StoreError};
+use crate::error::StoreError;
 use crate::sql::{self, statements};
 use crate::store::Writer;
 
 pub(crate) const TX: &str = "transaction";
-const UNIQUE_COLUMNS: &str = "address_id, asset, txid";
 
 statements! {
     /// `?17` marks a record read from the whole transaction, so one without a fee takes a stored
@@ -149,8 +148,7 @@ impl Writer<'_> {
                 record.has_stand_in_height,
                 is_only_broadcast,
             ],
-        )
-        .constrained(TX, UNIQUE_COLUMNS)?;
+        )?;
         if let Some(placeholder) = &record.replaces {
             sql::run(
                 self.connection,
@@ -186,7 +184,6 @@ impl Writer<'_> {
         Ok(if is_known || is_redundant { TxWrite::Updated } else { TxWrite::Inserted })
     }
 
-    /// Whether there was a row to delete.
     pub fn retract_native_tx(&self, retraction: &TxRetraction) -> Result<bool, StoreError> {
         let TxRetraction { address_id, txid } = retraction;
         let native = AssetId::Native(txid.chain()).key();

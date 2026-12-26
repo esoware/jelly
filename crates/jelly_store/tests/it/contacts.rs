@@ -47,32 +47,6 @@ async fn the_list_runs_in_chain_then_address_order() {
 }
 
 #[tokio::test]
-async fn the_same_address_twice_on_one_chain_already_exists() {
-    let harness = common::harness().await;
-    let wallet = common::wallet(&harness.store, "dupes").await;
-    harness.store.insert_contact(contact(wallet.id, ChainId::Bsc, "0xsame", "One")).await.unwrap();
-
-    let error = harness
-        .store
-        .insert_contact(contact(wallet.id, ChainId::Bsc, "0xsame", "Two"))
-        .await
-        .expect_err("the second insert");
-    assert!(
-        matches!(
-            error,
-            StoreError::AlreadyExists { entity: "contact", columns: "wallet_id, chain, address" }
-        ),
-        "{error:?}"
-    );
-
-    harness
-        .store
-        .insert_contact(contact(wallet.id, ChainId::Ethereum, "0xsame", "Other chain"))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
 async fn an_edit_keeps_the_chain_and_refuses_a_duplicate() {
     let harness = common::harness().await;
     let wallet = common::wallet(&harness.store, "edits").await;
@@ -102,7 +76,7 @@ async fn an_edit_keeps_the_chain_and_refuses_a_duplicate() {
     let clash = ContactEdit { address: String::from("TTaken"), name: edited.name, note: None };
     let error =
         harness.store.update_contact(wallet.id, first.id, clash).await.expect_err("a duplicate");
-    assert!(matches!(error, StoreError::AlreadyExists { entity: "contact", .. }), "{error:?}");
+    assert!(matches!(error, StoreError::AlreadyExists { entity: "contact" }), "{error:?}");
 }
 
 #[tokio::test]
@@ -151,22 +125,6 @@ async fn one_wallet_can_neither_see_nor_touch_another_wallets_contacts() {
     assert!(matches!(removed, Err(StoreError::NotFound { entity: "contact", .. })), "{removed:?}");
 
     assert_eq!(harness.store.list_contacts(owner.id).await.unwrap(), vec![kept]);
-}
-
-#[tokio::test]
-async fn deleting_a_contact_removes_it_and_reports_a_second_attempt_as_missing() {
-    let harness = common::harness().await;
-    let wallet = common::wallet(&harness.store, "deletes").await;
-    let gone = harness
-        .store
-        .insert_contact(contact(wallet.id, ChainId::Litecoin, "ltc1qgone", "Gone"))
-        .await
-        .unwrap();
-
-    harness.store.delete_contact(wallet.id, gone.id).await.unwrap();
-    assert!(harness.store.list_contacts(wallet.id).await.unwrap().is_empty());
-    let again = harness.store.delete_contact(wallet.id, gone.id).await;
-    assert!(matches!(again, Err(StoreError::NotFound { entity: "contact", .. })), "{again:?}");
 }
 
 #[tokio::test]

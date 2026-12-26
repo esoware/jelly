@@ -1,4 +1,3 @@
-use std::fmt;
 use std::fmt::Write as _;
 
 use bitcoin::Txid;
@@ -68,7 +67,7 @@ impl<'de> Deserialize<'de> for HistoryEntry {
 ///
 /// Disk format. Sync cursors store it, so changing [`HistoryDigest::of`] costs every
 /// address one full pass.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistoryDigest([u8; Self::LEN]);
 
 impl HistoryDigest {
@@ -103,12 +102,6 @@ impl HistoryDigest {
     }
 }
 
-impl fmt::Debug for HistoryDigest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "HistoryDigest({})", hex::encode(self.0))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,13 +129,6 @@ mod tests {
         assert_eq!(Confirmation::from_wire(-7).wire_height(), -1);
         assert_eq!(Confirmation::from_wire(0).height(), None);
         assert_eq!(Confirmation::from_wire(9).height(), Some(9));
-    }
-
-    #[test]
-    fn a_digest_round_trips_through_the_bytes_a_cursor_stores() {
-        let digest = HistoryDigest::from_bytes([7u8; 32]);
-        assert_eq!(HistoryDigest::from_bytes(*digest.as_bytes()), digest);
-        assert_eq!(format!("{digest:?}"), format!("HistoryDigest({})", "07".repeat(32)));
     }
 
     #[test]

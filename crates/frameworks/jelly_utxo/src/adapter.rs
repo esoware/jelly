@@ -18,12 +18,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitcoin::Txid;
 use jelly_core::{
-    AssetId, ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline,
-    EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TxId, TxRequest,
-    UnsignedTx, WatchedAddress,
+    AssetId, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
+    FeeBump, FeeQuote, KeyMaterial, PendingTracker, SignedTx, TxId, TxRequest, UnsignedTx,
+    WatchedAddress,
 };
 use jelly_electrum::ElectrumClient;
-use jelly_net::{NetError, Pool};
+use jelly_net::Pool;
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
@@ -81,9 +81,6 @@ impl UtxoAdapter {
     ) -> Result<Self, ChainError> {
         let chain = params.chain;
         params.check_chain(pool.chain()).map_err(|error| error.into_chain_error(chain))?;
-        if pool.endpoints().is_empty() {
-            return Err(NetError::NoEndpoints { chain }.into());
-        }
         Ok(Self {
             params: *params,
             client: UtxoClient::new(pool),
@@ -212,10 +209,6 @@ impl UtxoAdapter {
 
 #[async_trait]
 impl ChainAdapter for UtxoAdapter {
-    fn chain(&self) -> ChainId {
-        self.params.chain
-    }
-
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         let _pass = self.pass.lock().await;
         self.admit(addresses).await.map_err(|error| error.into_chain_error(self.params.chain))
@@ -335,10 +328,8 @@ mod tests {
     use jelly_net::{Endpoint, NetRuntime, PacerPolicy};
 
     use super::*;
-    use crate::fixtures::{RECEIVED_SAT, Received, received};
-    use crate::test_util::{
-        BITCOIN, BLOCK_UNIX_SECONDS, FakeChain, MINED_AT, TIP, tx_spending, units,
-    };
+    use crate::fixtures::{BITCOIN, RECEIVED_SAT, Received, received};
+    use crate::test_util::{BLOCK_UNIX_SECONDS, FakeChain, MINED_AT, TIP, tx_spending, units};
     use crate::utxo::{Origin, Utxo};
 
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -357,7 +348,7 @@ mod tests {
         chain.unspent(&[]);
         chain.transactions(&[funding, payment, send]);
 
-        let params = UtxoParams { checkpoint: None, ..BITCOIN };
+        let params = UtxoParams { checkpoint: None, ..*BITCOIN };
         let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
         let runtime = NetRuntime::with_pacing(Arc::clone(&clock), PacerPolicy::UNTHROTTLED);
         let connector = Arc::new(chain.server.connector(params.electrum_chain()));

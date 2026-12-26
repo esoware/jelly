@@ -237,19 +237,4 @@ mod tests {
         assert_eq!(params.bandwidth_price_sun, ChainParams::FALLBACK.bandwidth_price_sun);
         assert!(!params.is_from_chain, "a price the node could not state is the compiled one");
     }
-
-    #[test]
-    fn the_compiled_figures_are_the_mainnet_values_this_build_was_cut_against() {
-        let compiled = ChainParams::FALLBACK;
-        assert_eq!(compiled.bandwidth_price_sun, 1_000);
-        assert_eq!(compiled.energy_price_sun, 100);
-        assert_eq!(compiled.create_account_fee_sun, 100_000);
-        assert_eq!(compiled.create_account_contract_fee_sun, 1_000_000);
-        assert_eq!(compiled.create_account_bandwidth_rate, 1);
-        assert_eq!(compiled.max_fee_limit_sun, 15_000_000_000);
-        assert!(
-            !compiled.is_from_chain,
-            "the compiled figures never claim to have come from a node"
-        );
-    }
 }

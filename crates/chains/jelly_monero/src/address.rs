@@ -1,4 +1,4 @@
-use jelly_core::{Address, AddressCodec, AddressError, ChainId, payment_uri};
+use jelly_core::{Address, AddressCodec, AddressError, payment_uri};
 use monero_address::{MoneroAddress, Network};
 
 use crate::entry::SPEC;
@@ -11,10 +11,6 @@ pub(crate) const CODEC: &dyn AddressCodec = &MoneroCodec;
 struct MoneroCodec;
 
 impl AddressCodec for MoneroCodec {
-    fn chain(&self) -> ChainId {
-        CHAIN
-    }
-
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
         Ok(Address::assume_canonical(CHAIN, parse(value)?.to_string()))
     }
@@ -52,29 +48,8 @@ pub(crate) fn request_target(value: &str) -> Result<&str, AddressError> {
     Ok(uri.target)
 }
 
-#[derive(Debug)]
-pub(crate) struct Recipient {
-    address: MoneroAddress,
-    canonical: String,
-}
-
-impl Recipient {
-    pub(crate) fn parse(value: &str) -> Result<Self, MoneroError> {
-        let address = request_target(value).and_then(parse).map_err(MoneroError::Address)?;
-        Ok(Self { address, canonical: address.to_string() })
-    }
-
-    pub(crate) const fn address(&self) -> MoneroAddress {
-        self.address
-    }
-
-    pub(crate) fn canonical(&self) -> &str {
-        &self.canonical
-    }
-
-    pub(crate) fn payment_id(&self) -> Option<[u8; 8]> {
-        self.address.payment_id()
-    }
+pub(crate) fn parse_recipient(value: &str) -> Result<MoneroAddress, MoneroError> {
+    request_target(value).and_then(parse).map_err(MoneroError::Address)
 }
 
 #[cfg(test)]
@@ -86,7 +61,6 @@ mod tests {
 
     #[derive(Deserialize)]
     struct AddressVectors {
-        primary: String,
         integrated: Integrated,
     }
 
@@ -107,32 +81,23 @@ mod tests {
             .expect("hex")
             .try_into()
             .expect("an eight-byte payment id");
-        let primary =
-            MoneroAddress::from_str(Network::Mainnet, &vectors.primary).expect("the primary");
-        assert_eq!(
-            primary.with_payment_id(payment_id).expect("a legacy address").to_string(),
-            integrated.address,
-            "the vector is the primary address carrying the payment id"
-        );
-
-        let recipient = Recipient::parse(&integrated.address).expect("an integrated address");
+        let recipient = parse_recipient(&integrated.address).expect("an integrated address");
         assert_eq!(recipient.payment_id(), Some(payment_id));
-        assert_eq!(recipient.canonical(), integrated.address);
+        assert_eq!(recipient.to_string(), integrated.address);
     }
 
     #[test]
     fn whitespace_is_trimmed_and_the_canonical_form_is_what_travels() {
         let account = account();
         let wanted = account.address(0, 7);
-        let parsed = Recipient::parse(&format!("  {wanted}\n")).expect("a subaddress");
-        assert_eq!(parsed.canonical(), wanted);
-        assert_eq!(parsed.address().to_string(), wanted);
+        let parsed = parse_recipient(&format!("  {wanted}\n")).expect("a subaddress");
+        assert_eq!(parsed.to_string(), wanted);
     }
 
     #[test]
     fn a_refused_address_never_reaches_the_message() {
         let garbage = "4not_a_real_address_at_all_but_quite_long_indeed";
-        let error = Recipient::parse(garbage).expect_err("garbage");
+        let error = parse_recipient(garbage).expect_err("garbage");
         let rendered = format!("{error} {error:?}");
         assert!(!rendered.contains("not_a_real_address"), "{rendered}");
         assert!(matches!(error, MoneroError::Address(_)), "{error}");

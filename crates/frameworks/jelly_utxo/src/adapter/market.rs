@@ -41,12 +41,7 @@ impl FeeContext {
     }
 
     pub(super) const fn level(&self, level: FeeLevel) -> FeeRate {
-        let [slow, normal, fast] = self.levels;
-        match level {
-            FeeLevel::Slow => slow,
-            FeeLevel::Normal => normal,
-            FeeLevel::Fast => fast,
-        }
+        level.pick(self.levels)
     }
 
     pub(super) fn rate_of(
@@ -161,7 +156,7 @@ async fn bid(
         Ok(buckets) => {
             let read = auction
                 .target_blocks
-                .map(|target_blocks| rate_from_histogram(auction, target_blocks, &buckets));
+                .map(|target_blocks| rate_from_histogram(target_blocks, &buckets));
             if let [Some(slow), Some(normal), Some(fast)] = read {
                 return settle([slow, normal, fast]);
             }

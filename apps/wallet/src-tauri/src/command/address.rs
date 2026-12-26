@@ -87,7 +87,7 @@ pub(crate) async fn import_private_key(
     label: Option<String>,
 ) -> Result<(), IpcError> {
     let input = SecretText::new(input);
-    let key_password = key_password.map(SecretString::from);
+    let key_password = key_password.map(SecretText::new);
     with_engine(&state, async move |engine| {
         engine.import_private_key(chain, input, key_password, script, label).await.map(|_| ())
     })

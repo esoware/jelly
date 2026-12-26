@@ -120,9 +120,6 @@ impl Writer<'_> {
         &self,
         address_ids: &[i64],
     ) -> Result<(), StoreError> {
-        if address_ids.is_empty() {
-            return Ok(());
-        }
         let names = ScanStream::ALL
             .into_iter()
             .filter(|stream| stream.is_reconstructible())

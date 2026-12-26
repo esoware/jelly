@@ -28,7 +28,6 @@ pub(crate) struct Record {
     timestamp: Option<i64>,
     /// The last block that can hold the transaction. `None` when it never expires, or was read
     /// before this was kept.
-    #[serde(default)]
     expiry_height: Option<u32>,
 }
 
@@ -177,14 +176,11 @@ pub(crate) fn summarize(
     if !is_spender && !is_receiver {
         return Err(ZcashError::Protocol);
     }
-    let whole_fee_zat = if is_coinbase(&info.tx) {
-        None
-    } else {
-        info.tx
-            .fee_paid::<BalanceError, _>(|point| Ok(previous_outputs.get(point).map(TxOut::value)))
-            .map_err(|_| ZcashError::Protocol)?
-            .map(u64::from)
-    };
+    let whole_fee_zat = info
+        .tx
+        .fee_paid::<BalanceError, _>(|point| Ok(previous_outputs.get(point).map(TxOut::value)))
+        .map_err(|_| ZcashError::Protocol)?
+        .map(u64::from);
     let fee_zat = whole_fee_zat
         .filter(|_| payer == Some(address) && !has_stranger)
         // Shielded or post-quantum funds make up a shortfall, and don't say whose they are.

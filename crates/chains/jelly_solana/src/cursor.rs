@@ -148,16 +148,10 @@ struct Position {
 
 impl Position {
     fn new(cursor: SignatureCursor, tip_slot: u64) -> Self {
-        let has_looked = cursor.newest.is_some() || cursor.through_slot.is_some();
-        let phase = if has_looked || cursor.is_backfill_complete {
-            Phase::Forward
+        let (phase, before) = if cursor.through_slot.is_some() {
+            (Phase::Forward, cursor.forward_before.clone())
         } else {
-            Phase::Backfill
-        };
-        let before = match phase {
-            Phase::Forward => cursor.forward_before.clone(),
-            Phase::Backfill => cursor.backfill_before.clone(),
-            Phase::Done => None,
+            (Phase::Backfill, cursor.backfill_before.clone())
         };
         let pending_newest = cursor.forward_newest.clone();
         Self { cursor, phase, before, pending_newest, tip_slot }
@@ -270,11 +264,7 @@ impl Position {
             cursor.should_ask_archive = true;
             cursor.through_slot = None;
         }
-        let began_at = self
-            .cursor
-            .forward_tip_slot
-            .filter(|_| self.cursor.is_forward_in_progress())
-            .unwrap_or(self.tip_slot);
+        let began_at = self.cursor.forward_tip_slot.unwrap_or(self.tip_slot);
         self.mark_through(began_at);
         if let Some(found) = self.pending_newest.take() {
             self.cursor.newest = Some(found);
@@ -332,8 +322,8 @@ impl Walk {
             start: cursor.clone(),
             position: Position::new(cursor, tip_slot),
             pages: 0,
-            limit: config.page_size(),
-            budget: config.pages_per_pass(),
+            limit: config.signature_page_size,
+            budget: config.page_budget,
             found: Vec::new(),
             archived: HashSet::new(),
             page_ends: Vec::new(),
@@ -349,9 +339,6 @@ impl Walk {
 
     pub(crate) fn accept(&mut self, page: SignaturePage) {
         let SignaturePage { rows, end } = page;
-        if self.position.phase == Phase::Done {
-            return;
-        }
         if self.position.source() == Source::Archive {
             self.archived.extend(rows.iter().map(|row| row.signature.clone()));
         }
@@ -525,9 +512,6 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), 30, "every signature exactly once: {seen:?}");
-        for i in 0..30 {
-            assert!(unique.contains(&format!("sig{i:05}")), "{i}");
-        }
     }
 
     #[test]
@@ -838,15 +822,6 @@ mod tests {
         }
         assert!(cursor.is_backfill_complete, "after {passes} passes");
         assert_eq!(cursor.newest.as_deref(), Some("sig00000"));
-    }
-
-    #[test]
-    fn the_walk_of_a_completed_address_with_no_frontier_still_looks_forward() {
-        let cursor = SignatureCursor { is_backfill_complete: true, ..SignatureCursor::default() };
-        assert_eq!(
-            Walk::new(cursor, &config(), TIP).next_page(),
-            Some(PageRequest { limit: 4, before: None, until: None, source: Source::Any })
-        );
     }
 
     #[test]

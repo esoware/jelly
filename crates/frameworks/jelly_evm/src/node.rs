@@ -32,14 +32,10 @@ impl RpcCall {
         Self { method, params, least_height: 0, can_be_unknown: false }
     }
 
-    pub(crate) fn bare(method: Method) -> Self {
-        Self::new(method, &[(); 0])
-    }
-
     /// A node short of `least` is passed over. Asked first in a batch, this bounds what the calls
     /// after it can have seen.
     pub(crate) fn height(least: u64) -> Self {
-        Self { least_height: least, ..Self::bare(Method::BlockNumber) }
+        Self { least_height: least, ..Self::new(Method::BlockNumber, &[(); 0]) }
     }
 
     /// For a contract call that can fail on every node. In a batch, its failure comes back as null.
@@ -114,17 +110,6 @@ impl Answered {
         &self.endpoint
     }
 
-    pub(crate) fn check_count(&self, method: Method, asked: usize) -> Result<(), EvmError> {
-        if self.results.len() == asked {
-            return Ok(());
-        }
-        Err(EvmError::answer(
-            &self.endpoint,
-            method,
-            format!("a batch of {asked} answered with {}", self.results.len()),
-        ))
-    }
-
     pub(crate) fn decode<T: DeserializeOwned>(&self, method: Method) -> Result<T, EvmError> {
         self.decode_at(0, method)
     }
@@ -163,17 +148,9 @@ pub trait EvmNode: Send + Sync + fmt::Debug {
     async fn broadcast(&self, call: &RpcCall) -> Result<Answered, EvmError>;
 }
 
+#[derive(Debug)]
 pub struct PooledNode {
     pool: Arc<Pool<HttpEndpoint>>,
-}
-
-impl fmt::Debug for PooledNode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PooledNode")
-            .field("chain", &self.pool.chain())
-            .field("endpoints", &self.pool.endpoints().len())
-            .finish_non_exhaustive()
-    }
 }
 
 impl PooledNode {
@@ -181,9 +158,6 @@ impl PooledNode {
         let chain = pool.chain();
         if chain != params.chain {
             return Err(EvmError::ForeignChain { chain });
-        }
-        if pool.endpoints().is_empty() {
-            return Err(EvmError::Net(NetError::NoEndpoints { chain }));
         }
         Ok(Self { pool })
     }
@@ -310,19 +284,19 @@ fn document(id: u64, call: &RpcCall) -> Result<JsonRpcRequest, EvmError> {
 
 #[cfg(test)]
 mod tests {
+    use alloy::eips::BlockNumberOrTag;
     use jelly_core::test_util::endpoint;
 
     use super::*;
-    use crate::rpc::BlockTag;
 
     #[test]
     fn a_call_serializes_its_parameter_list_once_and_keeps_its_method() {
-        let call = RpcCall::new(Method::GetTransactionCount, &("0xabc", BlockTag::Pending));
+        let call = RpcCall::new(Method::GetTransactionCount, &("0xabc", BlockNumberOrTag::Pending));
         assert_eq!(call.method(), Method::GetTransactionCount);
         assert_eq!(call.params().get(), r#"["0xabc","pending"]"#);
 
-        let bare = RpcCall::bare(Method::BlockNumber);
-        assert_eq!(bare.params().get(), "[]");
+        let height = RpcCall::height(0);
+        assert_eq!(height.params().get(), "[]");
     }
 
     #[test]
@@ -350,9 +324,6 @@ mod tests {
     #[test]
     fn an_answer_decodes_by_position_and_names_the_endpoint_when_it_cannot() {
         let batch = answered(&["\"0x1\"", "null", "{\"nope\":1}"]);
-        batch.check_count(Method::GetBalance, 3).unwrap();
-        let short = batch.check_count(Method::GetBalance, 4).expect_err("one answer short");
-        assert!(short.to_string().contains("a batch of 4 answered with 3"), "{short}");
         assert_eq!(
             batch.decode_at::<U256>(0, Method::GetBalance).expect("a quantity"),
             U256::from(1)
@@ -369,12 +340,5 @@ mod tests {
 
         let missing = batch.decode_at::<u64>(9, Method::GetBalance).expect_err("out of range");
         assert!(missing.to_string().contains("position 9"), "{missing}");
-    }
-
-    #[test]
-    fn an_empty_answer_decodes_nothing() {
-        let empty = answered(&[]);
-        empty.check_count(Method::BlockNumber, 0).unwrap();
-        empty.decode::<u64>(Method::BlockNumber).unwrap_err();
     }
 }

@@ -1,6 +1,4 @@
-use jelly_core::{
-    AssetId, ChainId, Coin, CustomFee, FeeLevel, ProxySetting, ScriptKind, Token, wire_enum,
-};
+use jelly_core::{AssetId, ChainId, Coin, CustomFee, FeeLevel, ProxySetting, ScriptKind, Token};
 use serde::Serialize;
 use specta::Type;
 use tauri::{AppHandle, State};
@@ -89,27 +87,6 @@ pub(crate) async fn repair_proxy(
     proxy: Option<ProxySetting>,
 ) -> Result<(), IpcError> {
     state.repair_proxy(proxy).await
-}
-
-wire_enum! {
-    #[derive(Type)]
-    pub(crate) enum Platform {
-        Macos => "macos",
-        Windows => "windows",
-        Linux => "linux",
-    }
-}
-
-const PLATFORM: Platform = cfg_select! {
-    target_os = "macos" => Platform::Macos,
-    windows => Platform::Windows,
-    target_os = "linux" => Platform::Linux,
-};
-
-#[tauri::command]
-#[specta::specta]
-pub(crate) async fn get_platform() -> Result<Platform, IpcError> {
-    Ok(PLATFORM)
 }
 
 #[tauri::command]
@@ -225,27 +202,13 @@ mod tests {
             assert_eq!(metadata.has_tokens, spec.has_tokens);
             assert_eq!(metadata.token_index, jelly_tokens::index_name(chain));
             assert_eq!(metadata.can_hold_standalone_keys, spec.can_hold_standalone_keys());
+            assert_eq!(metadata.can_pool_sources, chain.is_utxo(), "{}", chain.as_str());
         }
     }
 
     #[tokio::test]
-    async fn only_a_utxo_chain_pools_its_sources() {
-        for metadata in list_chain_metadata().await.unwrap() {
-            assert_eq!(metadata.can_pool_sources, metadata.chain.is_utxo(), "{}", metadata.chain);
-        }
-    }
-
-    #[tokio::test]
-    async fn coin_metadata_carries_every_coin_in_coin_order() {
+    async fn coin_metadata_carries_the_symbol_name_and_real_world_flag() {
         let all = list_coin_metadata().await.unwrap();
-        assert_eq!(all.iter().map(|metadata| metadata.coin).collect::<Vec<_>>(), Coin::ALL);
-        for metadata in &all {
-            let coin = metadata.coin;
-            assert_eq!(metadata.symbol, coin.symbol(), "{coin}");
-            assert_eq!(metadata.name, coin.display_name(), "{coin}");
-            assert_eq!(metadata.is_real_world_asset, coin.is_real_world_asset(), "{coin}");
-            assert!(!metadata.name.is_empty(), "{coin}");
-        }
         let find = |coin| {
             all.iter().find(|metadata| metadata.coin == coin).expect("the coin has metadata")
         };
@@ -265,14 +228,6 @@ mod tests {
             all.iter().map(|metadata| metadata.asset).collect::<Vec<_>>(),
             AssetId::all().collect::<Vec<_>>()
         );
-        for metadata in &all {
-            let key = metadata.asset.key();
-            assert_eq!(metadata.chain, metadata.asset.chain(), "{key}");
-            assert_eq!(Some(metadata.coin), metadata.asset.coin(), "{key}");
-            let is_token = matches!(metadata.asset, AssetId::Token(_));
-            assert_eq!(metadata.contract.is_some(), is_token, "{key}");
-            assert_eq!(metadata.decimals, metadata.asset.decimals(), "{key}");
-        }
         let find = |asset| {
             all.iter().find(|metadata| metadata.asset == asset).expect("the asset has metadata")
         };

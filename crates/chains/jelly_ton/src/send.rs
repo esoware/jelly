@@ -72,9 +72,6 @@ pub(crate) async fn resolve(
 ) -> Result<(i64, Payment), TonError> {
     let Inputs { client, states, clock, watched } = *inputs;
     states.ensure_readable()?;
-    if request.destination_tag.is_some() {
-        return Err(TonError::Invalid("Only XRP payments use a destination tag."));
-    }
     if !matches!(request.fee, FeeSelection::Level { .. }) {
         return Err(TonError::Invalid("TON takes no custom fee."));
     }

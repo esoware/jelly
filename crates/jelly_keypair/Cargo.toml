@@ -10,7 +10,6 @@ publish      = false
 workspace = true
 
 [features]
-default = []
 test-util = []
 
 [dependencies]
@@ -38,5 +37,4 @@ zeroize          = { workspace = true }
 jelly_core = { workspace = true, features = ["test-util"] }
 jelly_keypair = { workspace = true, features = ["test-util"] }
 
-alloy-primitives = { workspace = true }
-proptest         = { workspace = true }
+proptest = { workspace = true }

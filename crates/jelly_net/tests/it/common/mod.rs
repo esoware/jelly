@@ -68,7 +68,7 @@ pub(crate) struct FakeConnection {
     pub(crate) url: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct FakeConnector {
     pub(crate) clock: Arc<FakeClock>,
     pub(crate) connects: Mutex<Vec<String>>,
@@ -78,21 +78,6 @@ pub(crate) struct FakeConnector {
     pub(crate) advance_on_connect: Mutex<Duration>,
     pub(crate) silent_identity_urls: Mutex<Vec<String>>,
     pub(crate) silent_connect_urls: Mutex<Vec<String>>,
-}
-
-impl FakeConnector {
-    const fn new(clock: Arc<FakeClock>) -> Self {
-        Self {
-            clock,
-            connects: Mutex::new(Vec::new()),
-            identity_checks: Mutex::new(Vec::new()),
-            refused_urls: Mutex::new(Vec::new()),
-            wrong_network_urls: Mutex::new(Vec::new()),
-            advance_on_connect: Mutex::new(Duration::ZERO),
-            silent_identity_urls: Mutex::new(Vec::new()),
-            silent_connect_urls: Mutex::new(Vec::new()),
-        }
-    }
 }
 
 #[async_trait]
@@ -164,7 +149,7 @@ pub(crate) fn harness(urls: &[&str]) -> Harness {
 pub(crate) fn harness_with(urls: &[&str], pacing: PacerPolicy) -> Harness {
     let clock = Arc::new(FakeClock::default());
     let runtime = NetRuntime::with_pacing(Arc::<FakeClock>::clone(&clock), pacing);
-    let connector = Arc::new(FakeConnector::new(clock));
+    let connector = Arc::new(FakeConnector { clock, ..FakeConnector::default() });
     let endpoints = urls.iter().map(|url| endpoint(url).expect("a canonical url")).collect();
     let pool = runtime.pool(
         ChainId::Ethereum,

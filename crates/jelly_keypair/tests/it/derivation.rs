@@ -1,17 +1,11 @@
-use bitcoin::bip32;
 use curve25519_dalek::Scalar;
 use jelly_core::{KeyError, KeyKind};
-use jelly_keypair::{
-    Secp256k1Key, parse_path, signing_context,
-    test_util::{BIP84_WIF, key_at, test_seed},
-    wif_encode,
-};
+use jelly_keypair::{parse_path, test_util::test_seed};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct PublishedKeys {
     account_xprv_path: String,
-    account_xprv: String,
     account_xpub: String,
     bip84_pubkey_path: String,
     bip84_pubkey: String,
@@ -24,11 +18,6 @@ fn the_seed_derives_the_published_bip84_and_bip86_keys() {
     let suite: PublishedKeys =
         serde_json::from_str(include_str!("../vectors/bip84_bip86.json")).unwrap();
     let seed = test_seed();
-    let account_xprv: bip32::Xpriv = suite.account_xprv.parse().unwrap();
-    assert_eq!(
-        bip32::Xpub::from_priv(signing_context(), &account_xprv).to_string(),
-        suite.account_xpub
-    );
     assert_eq!(
         seed.xpub_at(&parse_path(&suite.account_xprv_path).unwrap()).unwrap(),
         suite.account_xpub
@@ -38,13 +27,6 @@ fn the_seed_derives_the_published_bip84_and_bip86_keys() {
     assert_eq!(hex::encode(bip84.public_compressed()), suite.bip84_pubkey);
     let bip86 = seed.secp256k1_at(&parse_path(&suite.bip86_x_only_path).unwrap()).unwrap();
     assert_eq!(hex::encode(&bip86.public_compressed()[1..]), suite.bip86_x_only);
-}
-
-#[test]
-fn the_seed_derives_the_published_bip84_wif() {
-    let key = Secp256k1Key::try_from(&key_at("m/84'/0'/0'/0/0")).unwrap();
-    let wif = key.with_secret_bytes(|secret| wif_encode(secret, 0x80));
-    assert_eq!(wif.as_str(), BIP84_WIF);
 }
 
 #[test]

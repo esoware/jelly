@@ -1,6 +1,6 @@
 use jelly_core::{
     Amount, AssetId, BalanceUpdate, ChainSyncProgress, Clock, Deadline, EventSink, FailureKind,
-    Token, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent,
+    HeldSend, SendStage, Token, TxDirection, TxOutcome, TxRecord, WalletEvent,
 };
 use jelly_net::NetError;
 
@@ -9,7 +9,6 @@ use crate::config::CHAIN;
 use crate::cursor::{Cursor, JettonCursor, Stream};
 use crate::error::TonError;
 use crate::history::{JettonWallet, Reader, Reading, Returns};
-use crate::pending::{Pending, Stage};
 use crate::state::States;
 use crate::watched::Watched;
 
@@ -293,16 +292,16 @@ impl Pass<'_> {
 
     async fn follow_up(&self, sync_utime: u32) -> Result<(), TonError> {
         let address_id = self.entry.address_id;
-        let Some(Pending { payment, stage }) = self.states.held(address_id) else {
+        let Some(HeldSend { payment, stage }) = self.states.held(address_id) else {
             return Ok(());
         };
         if sync_utime > payment.valid_until {
-            if let Stage::Sent(signed) = &stage {
+            if let SendStage::Sent(signed) = &stage {
                 // An expired external message never executed, so it charged no fee.
                 let record = TxRecord::builder(
                     payment.asset(),
                     address_id,
-                    TxId::new(CHAIN, &signed.hash),
+                    signed.txid.clone(),
                     TxDirection::Outgoing,
                     Amount::ZERO,
                 )
@@ -313,9 +312,8 @@ impl Pass<'_> {
                 self.events.emit(WalletEvent::TxDetected(record)).await;
             }
             self.states.settle(address_id).await?;
-        } else if let Stage::Sent(signed) = &stage {
-            self.states.persist_sent(address_id, &payment, signed).await?;
-            let _ = self.client.broadcast(&signed.boc).await;
+        } else if let SendStage::Sent(signed) = &stage {
+            let _ = self.client.broadcast(&signed.raw).await;
         }
         Ok(())
     }

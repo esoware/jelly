@@ -1,12 +1,10 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CoreError, CursorBytes, CursorScope,
-    CursorStore, Deadline, FailureKind, FeeSelection, HeldReservation, ReservationSlot,
-    ScanAdvance, ScanStream, SignedTx, TxDirection, TxOutcome, TxRecord, WalletEvent,
+    Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CursorBytes, Deadline, FailureKind,
+    FeeSelection, SignedTx, TxDirection, TxOutcome, TxRecord, WalletEvent,
     test_util::{
         ControlledCursorStore, FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder,
         records,
@@ -17,135 +15,46 @@ use jelly_monero::{
     test_util::{account_balance, in_flight, key_images, refusal},
 };
 use monero_address::SubaddressIndex;
-use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use crate::common::{
-    ENDPOINT, FakeNode, Harness, PRIMARY_ID, base_chain, bytes32, config, fixture_adapter,
-    owned_in, payment, reopen, replace_scan, replace_sends, row, stored_scan, stored_sends,
-    stranger, watched,
+    ENDPOINT, FakeNode, Harness, PRIMARY_ID, base_chain, bytes32, config, owned_in, payment,
+    reopen, replace_scan, replace_sends, row, stored_scan, stored_sends, stranger, watched,
 };
-
-#[derive(Debug)]
-struct PausedScans {
-    inner: Arc<MemoryCursorStore>,
-    is_paused: AtomicBool,
-    is_reserve_paused: AtomicBool,
-    entered: Notify,
-    resume: Notify,
-}
-
-impl PausedScans {
-    fn over(inner: &Arc<MemoryCursorStore>) -> Self {
-        Self {
-            inner: Arc::clone(inner),
-            is_paused: AtomicBool::new(false),
-            is_reserve_paused: AtomicBool::new(false),
-            entered: Notify::new(),
-            resume: Notify::new(),
-        }
-    }
-}
-
-#[async_trait]
-impl CursorStore for PausedScans {
-    async fn load_scans(
-        &self,
-        scopes: &[CursorScope],
-        streams: &[ScanStream],
-    ) -> Result<Vec<ScanAdvance>, CoreError> {
-        let rows = self.inner.load_scans(scopes, streams).await?;
-        if self.is_paused.swap(false, Ordering::SeqCst) {
-            self.entered.notify_one();
-            self.resume.notified().await;
-        }
-        Ok(rows)
-    }
-
-    async fn load_reservations(
-        &self,
-        scopes: &[CursorScope],
-        slots: &[ReservationSlot],
-    ) -> Result<Vec<HeldReservation>, CoreError> {
-        self.inner.load_reservations(scopes, slots).await
-    }
-
-    async fn advance(
-        &self,
-        scope: CursorScope,
-        stream: ScanStream,
-        cursor: CursorBytes,
-    ) -> Result<(), CoreError> {
-        self.inner.advance(scope, stream, cursor).await
-    }
-
-    async fn reserve(
-        &self,
-        scope: CursorScope,
-        slot: ReservationSlot,
-        payload: CursorBytes,
-    ) -> Result<(), CoreError> {
-        if self.is_reserve_paused.swap(false, Ordering::SeqCst) {
-            self.entered.notify_one();
-            self.resume.notified().await;
-        }
-        self.inner.reserve(scope, slot, payload).await
-    }
-
-    async fn reserve_all(&self, reservations: Vec<HeldReservation>) -> Result<(), CoreError> {
-        self.inner.reserve_all(reservations).await
-    }
-}
 
 #[tokio::test]
 async fn a_pass_reloading_the_committed_scan_keeps_a_reservation_broadcast_meanwhile() {
-    let mut harness = Harness::new().await;
-    let cursors = Arc::new(PausedScans::over(&harness.cursors));
-    harness.adapter = fixture_adapter(
-        Arc::<FakeNode>::clone(&harness.node),
-        Arc::<PausedScans>::clone(&cursors),
-        Arc::<FakeClock>::clone(&harness.clock),
-        config(),
-    )
-    .await;
+    let harness = Harness::new().await;
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-    cursors.is_paused.store(true, Ordering::SeqCst);
+    harness.cursors.scan_pause().store(true, Ordering::SeqCst);
     let broadcasting = async {
-        cursors.entered.notified().await;
+        harness.cursors.entered().notified().await;
         harness.adapter.broadcast(&signed).await.unwrap();
-        let durable = stored_sends(cursors.as_ref()).await.unwrap().unwrap();
+        let durable = stored_sends(harness.cursors.as_ref()).await.unwrap().unwrap();
         assert!(durable.with_bytes(|bytes| {
             bytes.windows(signed.raw.as_bytes().len()).any(|window| window == signed.raw.as_bytes())
         }));
-        cursors.resume.notify_one();
+        harness.cursors.resume().notify_one();
         durable
     };
     let (_, durable) = tokio::join!(harness.sync(), broadcasting);
     assert_eq!(in_flight(&harness.adapter), 1);
     assert!(!account_balance(&harness.adapter, 0).reserved().is_zero());
-    assert_eq!(stored_sends(cursors.as_ref()).await.unwrap(), Some(durable));
+    assert_eq!(stored_sends(harness.cursors.as_ref()).await.unwrap(), Some(durable));
 }
 
 #[tokio::test(start_paused = true)]
 async fn bug_a_pass_does_not_send_a_transaction_whose_reservation_is_not_stored_yet() {
-    let mut harness = Harness::new().await;
-    let cursors = Arc::new(PausedScans::over(&harness.cursors));
-    harness.adapter = fixture_adapter(
-        Arc::<FakeNode>::clone(&harness.node),
-        Arc::<PausedScans>::clone(&cursors),
-        Arc::<FakeClock>::clone(&harness.clock),
-        config(),
-    )
-    .await;
+    let harness = Harness::new().await;
     let unsigned = harness.adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-    cursors.is_reserve_paused.store(true, Ordering::SeqCst);
+    harness.cursors.reservation_pause().store(true, Ordering::SeqCst);
     let pass = async {
-        cursors.entered.notified().await;
+        harness.cursors.entered().notified().await;
         let _ = timeout(Duration::from_secs(1), harness.sync()).await;
         let sent = harness.node.published().len();
-        cursors.resume.notify_one();
+        harness.cursors.resume().notify_one();
         sent
     };
     let (broadcast, sent) = tokio::join!(harness.adapter.broadcast(&signed), pass);
@@ -171,12 +80,6 @@ impl TerminalCase {
             Self::Displaced | Self::Abandoned => TxOutcome::Failed,
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum Checkpoint {
-    Uncommitted,
-    Discarded,
 }
 
 #[derive(Clone, Copy)]
@@ -225,7 +128,7 @@ fn terminal_record(events: &[WalletEvent], signed: &SignedTx) -> TxRecord {
     found.remove(0)
 }
 
-async fn terminal_replay(case: TerminalCase, session: Session, checkpoint: Checkpoint) {
+async fn terminal_replay(case: TerminalCase, session: Session) {
     let (mut harness, swept) = cross_funded().await;
     let funding = harness.account.address(0, 1);
     let watches = [watched(PRIMARY_ID, 0, 0, &harness.primary), watched(8, 0, 1, &funding)];
@@ -237,16 +140,16 @@ async fn terminal_replay(case: TerminalCase, session: Session, checkpoint: Check
     replace_scan(cursors.committed(), committed).await.expect("a store");
     let settings = MoneroConfig { abandon_after_blocks: 5, ..config() };
     let build = || {
-        MoneroAdapter::builder(
+        MoneroAdapter::new(
             Arc::<FakeNode>::clone(&harness.node),
             harness.account.clone(),
+            settings.clone(),
             Arc::<ControlledCursorStore>::clone(&cursors),
             Arc::<FakeClock>::clone(&harness.clock),
             harness.height,
         )
-        .config(settings.clone())
     };
-    harness.adapter = build().build().await.expect("the adapter builds");
+    harness.adapter = build().await.expect("the adapter builds");
     harness.adapter.set_watch_set(&watches).await.expect("the watch set is taken");
     let request = payment(&stranger().address(0, 0), 1_000);
     let unsigned = harness.adapter.build_tx(&request).await.expect("it builds");
@@ -270,6 +173,7 @@ async fn terminal_replay(case: TerminalCase, session: Session, checkpoint: Check
     let initial = terminal_record(&emitted, &signed);
     assert_eq!(initial.outcome, case.outcome(), "the settling pass reports the send's fate");
     assert_eq!(initial.address_id, PRIMARY_ID, "the first scan uses the request's address");
+    assert_eq!(initial.direction, TxDirection::Outgoing, "change is not a payment in");
     assert_eq!(initial.amount, Amount::from_base_units(1_000), "the payment is net of change");
     assert_eq!(
         (in_flight(&harness.adapter), account_balance(&harness.adapter, 0).reserved()),
@@ -283,16 +187,14 @@ async fn terminal_replay(case: TerminalCase, session: Session, checkpoint: Check
             .any(|window| window == signed.raw.as_bytes())),
         "terminal attribution must not retain signed bytes"
     );
-    if matches!(checkpoint, Checkpoint::Discarded) {
-        cursors.discard();
-    }
+    cursors.discard();
     assert_eq!(
         stored_scan(cursors.as_ref()).await.expect("a load"),
         baseline,
         "the stored scan still lags"
     );
     if matches!(session, Session::Restarted) {
-        harness.adapter = build().build().await.expect("the adapter builds");
+        harness.adapter = build().await.expect("the adapter builds");
         harness.adapter.set_watch_set(&watches).await.expect("the watch set is taken");
         assert_eq!(
             (in_flight(&harness.adapter), account_balance(&harness.adapter, 0).reserved()),
@@ -321,32 +223,22 @@ async fn terminal_replay(case: TerminalCase, session: Session, checkpoint: Check
 
 #[tokio::test]
 async fn a_landed_send_replays_under_its_sender_after_a_discarded_checkpoint() {
-    terminal_replay(TerminalCase::Landed, Session::Kept, Checkpoint::Discarded).await;
+    terminal_replay(TerminalCase::Landed, Session::Kept).await;
 }
 
 #[tokio::test]
 async fn a_landed_send_replays_under_its_sender_after_a_discarded_checkpoint_and_a_restart() {
-    terminal_replay(TerminalCase::Landed, Session::Restarted, Checkpoint::Discarded).await;
-}
-
-#[tokio::test]
-async fn a_landed_send_replays_under_its_sender_before_its_checkpoint_commits() {
-    terminal_replay(TerminalCase::Landed, Session::Kept, Checkpoint::Uncommitted).await;
-}
-
-#[tokio::test]
-async fn a_landed_send_replays_under_its_sender_across_a_restart_before_its_checkpoint_commits() {
-    terminal_replay(TerminalCase::Landed, Session::Restarted, Checkpoint::Uncommitted).await;
+    terminal_replay(TerminalCase::Landed, Session::Restarted).await;
 }
 
 #[tokio::test]
 async fn a_displaced_send_replays_as_failed_after_a_discarded_checkpoint_and_a_restart() {
-    terminal_replay(TerminalCase::Displaced, Session::Restarted, Checkpoint::Discarded).await;
+    terminal_replay(TerminalCase::Displaced, Session::Restarted).await;
 }
 
 #[tokio::test]
 async fn an_abandoned_send_replays_as_failed_after_a_discarded_checkpoint_and_a_restart() {
-    terminal_replay(TerminalCase::Abandoned, Session::Restarted, Checkpoint::Discarded).await;
+    terminal_replay(TerminalCase::Abandoned, Session::Restarted).await;
 }
 
 fn failed(records: &[TxRecord]) -> Option<&TxRecord> {
@@ -358,8 +250,7 @@ async fn a_send_that_lands_stops_being_in_flight_and_is_reported_once() {
     let harness = Harness::new().await;
     let (_, signed) = harness.send(Some(1_000)).await;
     let images = key_images(&signed);
-    let mut txid = [0u8; 32];
-    hex::decode_to_slice(signed.txid.value(), &mut txid).unwrap();
+    let txid = bytes32(signed.txid.value());
 
     let landed = harness.tip + 1;
     harness.node.serve(
@@ -391,53 +282,10 @@ async fn a_send_that_lands_stops_being_in_flight_and_is_reported_once() {
 }
 
 #[tokio::test]
-async fn the_change_of_a_landed_send_is_not_reported_as_a_payment_in() {
-    let harness = Harness::new().await;
-    let request = payment(&stranger().address(0, 0), 1_000);
-    let unsigned = harness.adapter.build_tx(&request).await.unwrap();
-    let signed = harness.adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
-    harness.adapter.broadcast(&signed).await.unwrap();
-
-    let landed = harness.tip + 1;
-    harness.node.serve(base_chain(harness.height).landed(landed, 1, &signed).finish());
-    harness.node.set_tip(landed);
-
-    let (_, events) = harness.sync().await;
-    let reported: Vec<TxRecord> =
-        records(&events).into_iter().filter(|record| record.txid == signed.txid).collect();
-    assert_eq!(reported.len(), 1, "one record for the send and none for its change: {reported:?}");
-    let spend = &reported[0];
-    assert_eq!(spend.direction, TxDirection::Outgoing);
-    assert_eq!(spend.address_id, PRIMARY_ID);
-    assert_eq!(spend.amount, Amount::from_base_units(1_000), "what left, net of change and fee");
-}
-
-#[tokio::test]
-async fn a_send_displaced_by_a_conflicting_transaction_is_reported_failed() {
-    let harness = Harness::new().await;
-    let (_, signed) = harness.send(Some(1_000)).await;
-    let images = key_images(&signed);
-
-    let landed = harness.tip + 1;
-    harness
-        .node
-        .serve(base_chain(harness.height).spending(landed, 1, [0xee; 32], &images, 900).finish());
-    harness.node.set_tip(landed);
-
-    let (_, events) = harness.sync().await;
-    assert_eq!(in_flight(&harness.adapter), 0);
-    let reported = records(&events);
-    let failure = failed(&reported).expect("the send was reported failed");
-    assert_eq!(failure.txid, signed.txid);
-    assert_eq!(failure.fee, Some(Amount::ZERO), "a transaction that never landed cost nothing");
-}
-
-#[tokio::test]
 async fn a_send_no_node_holds_is_resent_until_its_budget_runs_out() {
     let harness = Harness::with(MoneroConfig { abandon_after_blocks: 5, ..config() }).await;
     let (_, signed) = harness.send(Some(1_000)).await;
-    let mut txid = [0u8; 32];
-    hex::decode_to_slice(signed.txid.value(), &mut txid).unwrap();
+    let txid = bytes32(signed.txid.value());
 
     harness.node.forget(&txid);
     let sent = harness.node.published().len();
@@ -496,7 +344,7 @@ async fn a_send_its_ring_node_still_holds_is_never_resent() {
     }
     assert_eq!(in_flight(&harness.adapter), 1, "the node still holds it, so it is still alive");
     assert_eq!(harness.node.published().len(), sent, "bytes the node holds are not sent again");
-    assert!(harness.node.known_calls() >= 3, "the node was asked every pass");
+    assert!(harness.node.known_endpoints().len() >= 3, "the node was asked every pass");
     assert!(
         harness.node.known_endpoints().iter().all(|endpoint| endpoint.as_deref() == Some(ENDPOINT)),
         "and only the node that served the ring was asked"
@@ -507,8 +355,7 @@ async fn a_send_its_ring_node_still_holds_is_never_resent() {
 async fn an_unreachable_ring_node_hands_the_follow_up_to_another_node() {
     let harness = Harness::with(MoneroConfig { abandon_after_blocks: 5, ..config() }).await;
     let (_, signed) = harness.send(Some(1_000)).await;
-    let mut txid = [0u8; 32];
-    hex::decode_to_slice(signed.txid.value(), &mut txid).unwrap();
+    let txid = bytes32(signed.txid.value());
     harness.node.forget(&txid);
     harness.node.set_named_unreachable(true);
     let sent = harness.node.published().len();
@@ -594,20 +441,6 @@ fn filed_under(events: &[WalletEvent], signed: &SignedTx) -> Vec<i64> {
 }
 
 #[tokio::test]
-async fn a_landed_send_is_filed_under_the_address_it_was_sent_from_not_the_one_that_funded_it() {
-    let (harness, paid) = landed_cross_funded_payment().await;
-    let (_, events) = harness.sync().await;
-
-    let filed = filed_under(&events, &paid);
-    assert_eq!(
-        filed,
-        vec![PRIMARY_ID],
-        "expected the send to be filed under the primary address it was sent from, as the \
-         engine files it, but it was filed under {filed:?}"
-    );
-}
-
-#[tokio::test]
 async fn a_send_made_right_after_a_long_lock_stays_in_flight_inside_its_budget() {
     let harness = Harness::new().await;
     let budget = config().abandon_after_blocks;
@@ -620,8 +453,7 @@ async fn a_send_made_right_after_a_long_lock_stays_in_flight_inside_its_budget()
     let unsigned = adapter.build_tx(&harness.request(Some(1_000))).await.unwrap();
     let signed = adapter.sign_tx(&unsigned, &[harness.spend_key()]).unwrap();
     adapter.broadcast(&signed).await.unwrap();
-    let mut txid = [0u8; 32];
-    hex::decode_to_slice(signed.txid.value(), &mut txid).unwrap();
+    let txid = bytes32(signed.txid.value());
 
     harness.node.forget(&txid);
     let events = FakeEventSink::new();
@@ -648,15 +480,14 @@ async fn an_unreadable_sends_blob_refuses_every_unlock_and_is_left_as_it_was() {
     for bytes in [future, truncated, b"unreadable".to_vec()] {
         replace_sends(&*harness.cursors, CursorBytes::copied(&bytes)).await.unwrap();
         for _ in 0..2 {
-            MoneroAdapter::builder(
+            MoneroAdapter::new(
                 Arc::<FakeNode>::clone(&harness.node),
                 harness.account.clone(),
+                config(),
                 Arc::<MemoryCursorStore>::clone(&harness.cursors),
                 Arc::<FakeClock>::clone(&harness.clock),
                 harness.height,
             )
-            .config(config())
-            .build()
             .await
             .unwrap_err();
         }

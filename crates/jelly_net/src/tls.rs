@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use jelly_core::{ChainId, Clock, EndpointLabel, FailureKind, PinStore, SpkiPin};
+use jelly_core::{ChainId, EndpointLabel, FailureKind, PinStore, SpkiPin};
 use parking_lot::Mutex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{VerifierBuilderError, WebPkiServerVerifier};
@@ -68,20 +68,15 @@ pub(crate) struct PinnedTls {
     builder: ConfigBuilder<ClientConfig, WantsVerifier>,
     ca: Arc<WebPkiServerVerifier>,
     pins: Arc<dyn PinStore>,
-    clock: Arc<dyn Clock>,
     chain: ChainId,
 }
 
 impl PinnedTls {
-    pub(crate) fn new(
-        pins: Arc<dyn PinStore>,
-        clock: Arc<dyn Clock>,
-        chain: ChainId,
-    ) -> Result<Self, NetError> {
+    pub(crate) fn new(pins: Arc<dyn PinStore>, chain: ChainId) -> Result<Self, NetError> {
         let builder = ClientConfig::builder_with_provider(Arc::clone(crypto_provider()))
             .with_safe_default_protocol_versions()
             .map_err(|source| NetError::config(NO_PROTOCOL_VERSION, source))?;
-        Ok(Self { builder, ca: ca_verifier()?, pins, clock, chain })
+        Ok(Self { builder, ca: ca_verifier()?, pins, chain })
     }
 
     /// Records a key only after the handshake, whose signature proves that the server holds it.
@@ -96,7 +91,6 @@ impl PinnedTls {
             ca: Arc::clone(&self.ca),
             provider: Arc::clone(crypto_provider()),
             pins: Arc::clone(&self.pins),
-            clock: Arc::clone(&self.clock),
             chain: self.chain,
             port,
             presented: Mutex::new(None),
@@ -161,7 +155,6 @@ struct TofuVerifier {
     ca: Arc<WebPkiServerVerifier>,
     provider: Arc<CryptoProvider>,
     pins: Arc<dyn PinStore>,
-    clock: Arc<dyn Clock>,
     chain: ChainId,
     port: u16,
     presented: Mutex<Option<Presented>>,
@@ -170,13 +163,14 @@ struct TofuVerifier {
 impl TofuVerifier {
     fn is_new(&self, presented: &Presented) -> Result<bool, rustls::Error> {
         let Presented { host, sha256, is_ca_valid } = presented;
-        let recorded = self.pins.get(self.chain, host, self.port).map_err(|_| no_pin_store())?;
+        let recorded = self.pins.get(self.chain, host, self.port);
         match verdict(recorded.as_ref(), sha256, *is_ca_valid) {
             Verdict::Known => Ok(false),
             Verdict::Record => Ok(true),
             // Key hashes are safe to log, and a report needs both.
             Verdict::Refused(pin) => Err(rustls::Error::General(format!(
-                "the tls key for {host} changed: pinned {pin}, presented {}",
+                "the tls key for {host} changed: pinned {}, presented {}",
+                hex::encode(pin.sha256),
                 hex::encode(sha256)
             ))),
         }
@@ -186,18 +180,11 @@ impl TofuVerifier {
     fn record(&self) -> Result<(), rustls::Error> {
         let Some(presented) = self.presented.lock().take() else { return Ok(()) };
         if self.is_new(&presented)? {
-            let first_seen = self.clock.now_secs().unwrap_or_default();
-            let pin = SpkiPin { sha256: presented.sha256, first_seen_unix_secs: first_seen };
-            self.pins
-                .put(self.chain, &presented.host, self.port, pin)
-                .map_err(|_| no_pin_store())?;
+            let pin = SpkiPin { sha256: presented.sha256 };
+            self.pins.put(self.chain, &presented.host, self.port, pin);
         }
         Ok(())
     }
-}
-
-fn no_pin_store() -> rustls::Error {
-    rustls::Error::General("pin store unavailable".to_owned())
 }
 
 impl ServerCertVerifier for TofuVerifier {
@@ -290,7 +277,7 @@ mod tests {
     const SECOND: [u8; 32] = [9u8; 32];
 
     fn pinned(key: [u8; 32]) -> SpkiPin {
-        SpkiPin { sha256: key, first_seen_unix_secs: 1_700_000_000 }
+        SpkiPin { sha256: key }
     }
 
     #[test]

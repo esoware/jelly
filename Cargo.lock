@@ -3869,10 +3869,7 @@ version = "0.4.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
- "jelly_keypair",
  "jelly_net",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -3881,10 +3878,8 @@ version = "0.4.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
- "jelly_keypair",
  "jelly_net",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -3893,24 +3888,18 @@ version = "0.4.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
- "jelly_keypair",
  "jelly_net",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
 name = "jelly_bitcoin"
 version = "0.4.0"
 dependencies = [
- "bitcoin",
  "hex",
  "jelly_core",
  "jelly_keypair",
  "jelly_net",
  "jelly_utxo",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -3925,7 +3914,6 @@ dependencies = [
  "jelly_utxo",
  "serde",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -3934,10 +3922,7 @@ version = "0.4.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
- "jelly_keypair",
  "jelly_net",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -3993,14 +3978,10 @@ dependencies = [
 name = "jelly_dogecoin"
 version = "0.4.0"
 dependencies = [
- "bitcoin",
- "hex",
  "jelly_core",
  "jelly_keypair",
  "jelly_net",
  "jelly_utxo",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -4059,7 +4040,6 @@ version = "0.4.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
- "jelly_keypair",
  "jelly_net",
  "serde_json",
  "tokio",
@@ -4096,7 +4076,6 @@ name = "jelly_keypair"
 version = "0.4.0"
 dependencies = [
  "aes",
- "alloy-primitives",
  "bitcoin",
  "ctr",
  "curve25519-dalek 5.1.0",
@@ -4122,14 +4101,10 @@ dependencies = [
 name = "jelly_litecoin"
 version = "0.4.0"
 dependencies = [
- "bitcoin",
- "hex",
  "jelly_core",
  "jelly_keypair",
  "jelly_net",
  "jelly_utxo",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -4213,10 +4188,7 @@ version = "0.4.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
- "jelly_keypair",
  "jelly_net",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -4225,10 +4197,7 @@ version = "0.4.0"
 dependencies = [
  "jelly_core",
  "jelly_evm",
- "jelly_keypair",
  "jelly_net",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -4291,7 +4260,6 @@ dependencies = [
  "hex",
  "jelly_core",
  "parking_lot",
- "proptest",
  "rusqlite",
  "serde_json",
  "tempfile",

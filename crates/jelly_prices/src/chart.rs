@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +7,6 @@ use serde::Serialize;
 use tokio::sync::Mutex;
 
 use crate::candle::{Candle, CandleInterval, CandleRequest, Market};
-use crate::config::PriceFeedConfig;
 use crate::error::PriceError;
 use crate::fetch::Fetch;
 use crate::kraken::RatePair;
@@ -26,7 +25,6 @@ type Slot = Arc<Mutex<Option<Held>>>;
 
 #[derive(Debug)]
 pub(crate) struct PriceCharts {
-    tickers: BTreeSet<Ticker>,
     fetch: Arc<dyn Fetch>,
     clock: Arc<dyn Clock>,
     slots: Mutex<BTreeMap<(Market, CandleInterval), Slot>>,
@@ -39,12 +37,8 @@ struct Held {
 }
 
 impl PriceCharts {
-    pub(crate) fn new(
-        config: &PriceFeedConfig,
-        fetch: Arc<dyn Fetch>,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
-        Self { tickers: config.tickers.clone(), fetch, clock, slots: Mutex::default() }
+    pub(crate) fn new(fetch: Arc<dyn Fetch>, clock: Arc<dyn Clock>) -> Self {
+        Self { fetch, clock, slots: Mutex::default() }
     }
 
     pub(crate) async fn chart(
@@ -53,11 +47,7 @@ impl PriceCharts {
         interval: CandleInterval,
         currency: FiatCurrency,
     ) -> Result<PriceChart, PriceError> {
-        let ticker = asset
-            .coin()
-            .map(Ticker::of)
-            .filter(|ticker| self.tickers.contains(ticker))
-            .ok_or(PriceError::Absent)?;
+        let ticker = asset.coin().map(Ticker::of).ok_or(PriceError::Absent)?;
         let dollar_candles = self.candles(CandleRequest::asset(ticker, interval));
         let Some(rate) = RatePair::of(currency) else {
             return Ok(PriceChart { currency, candles: dollar_candles.await?.to_vec() });
@@ -185,14 +175,11 @@ mod tests {
         clock: Arc<FakeClock>,
     }
 
-    fn harness(config: &PriceFeedConfig) -> Harness {
+    fn harness() -> Harness {
         let fetch = Arc::new(CandleFetch::default());
         let clock = Arc::new(FakeClock::default());
-        let charts = PriceCharts::new(
-            config,
-            Arc::<CandleFetch>::clone(&fetch),
-            Arc::<FakeClock>::clone(&clock),
-        );
+        let charts =
+            PriceCharts::new(Arc::<CandleFetch>::clone(&fetch), Arc::<FakeClock>::clone(&clock));
         Harness { charts, fetch, clock }
     }
 
@@ -206,7 +193,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dollar_chart_is_one_request_for_the_assets_ticker() {
-        let Harness { charts, fetch, .. } = harness(&PriceFeedConfig::default());
+        let Harness { charts, fetch, .. } = harness();
         let chart = charts.chart(BTC, CandleInterval::Hour, FiatCurrency::Usd).await.unwrap();
         let [first, second, third] = opens(CandleInterval::Hour);
         assert_eq!(
@@ -222,7 +209,7 @@ mod tests {
 
     #[tokio::test]
     async fn another_currency_converts_each_candle_at_the_latest_rate_by_then() {
-        let Harness { charts, .. } = harness(&PriceFeedConfig::default());
+        let Harness { charts, .. } = harness();
         let chart = charts.chart(BTC, CandleInterval::Day, FiatCurrency::Eur).await.unwrap();
         let [_, second, third] = opens(CandleInterval::Day);
         let encoded = serde_json::to_value(&chart).unwrap();
@@ -250,7 +237,7 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_candles_are_reused_and_one_currencys_rates_serve_every_coin() {
-        let Harness { charts, fetch, clock } = harness(&PriceFeedConfig::default());
+        let Harness { charts, fetch, clock } = harness();
         for _ in 0..2u8 {
             charts.chart(BTC, CandleInterval::Hour, FiatCurrency::Eur).await.unwrap();
         }
@@ -270,7 +257,7 @@ mod tests {
 
     #[tokio::test]
     async fn charts_asked_for_at_once_share_one_request() {
-        let Harness { charts, fetch, .. } = harness(&PriceFeedConfig::default());
+        let Harness { charts, fetch, .. } = harness();
         let (first, second) = tokio::join!(
             charts.chart(BTC, CandleInterval::Hour, FiatCurrency::Usd),
             charts.chart(BTC, CandleInterval::Hour, FiatCurrency::Usd),
@@ -281,7 +268,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failure_is_not_kept() {
-        let Harness { charts, fetch, .. } = harness(&PriceFeedConfig::default());
+        let Harness { charts, fetch, .. } = harness();
         fetch.is_failing.store(true, Ordering::SeqCst);
         assert!(matches!(
             charts.chart(BTC, CandleInterval::Hour, FiatCurrency::Usd).await,
@@ -290,16 +277,5 @@ mod tests {
         fetch.is_failing.store(false, Ordering::SeqCst);
         charts.chart(BTC, CandleInterval::Hour, FiatCurrency::Usd).await.unwrap();
         assert_eq!(fetch.calls().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn an_asset_whose_ticker_is_not_configured_sends_nothing() {
-        let config = PriceFeedConfig { tickers: BTreeSet::from([Ticker::of(Coin::Eth)]) };
-        let Harness { charts, fetch, .. } = harness(&config);
-        assert!(matches!(
-            charts.chart(BTC, CandleInterval::Hour, FiatCurrency::Eur).await,
-            Err(PriceError::Absent)
-        ));
-        assert!(fetch.calls().is_empty());
     }
 }

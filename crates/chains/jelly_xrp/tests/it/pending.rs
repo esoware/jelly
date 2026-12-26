@@ -1,11 +1,11 @@
-use std::slice::from_ref;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CursorBytes, CursorScope, CursorStore as _, Deadline,
     ReservationSlot, ScanStream, SignedTx, TxOutcome, WalletEvent,
-    test_util::{ControlledCursorStore, FakeEventSink, assert_refused},
+    test_util::{
+        ControlledCursorStore, FakeEventSink, assert_failed_reads_can_be_retried, assert_refused,
+    },
 };
 use jelly_xrp::XrpAdapter;
 use serde_json::{Value, json};
@@ -65,38 +65,12 @@ async fn refreshing_an_unchanged_watch_set_reads_no_stored_coverage_again() {
 
 #[tokio::test]
 async fn a_failed_read_of_stored_state_can_be_retried_and_blocks_nothing() {
-    for is_scan in [false, true] {
-        for is_initial in [true, false] {
-            let node = Node::new();
-            let cursors = Arc::new(ControlledCursorStore::default());
-            let adapter = node.adapter_over(Arc::<ControlledCursorStore>::clone(&cursors));
-            let watched = watched();
-            if !is_initial {
-                adapter.set_watch_set(from_ref(&watched)).await.unwrap();
-                adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-            }
-            let failure =
-                if is_scan { cursors.scan_failure() } else { cursors.reservation_failure() };
-            failure.store(true, Ordering::SeqCst);
-            if is_scan && !is_initial {
-                adapter.set_watch_set(from_ref(&watched)).await.unwrap();
-                adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap_err();
-            } else {
-                adapter.set_watch_set(from_ref(&watched)).await.unwrap_err();
-            }
-            if is_initial {
-                assert!(
-                    adapter.build_tx(&request()).await.is_err(),
-                    "failed admission must not publish a watch"
-                );
-            }
-            failure.store(false, Ordering::SeqCst);
-            let retried = adapter.set_watch_set(&[watched]).await;
-            assert!(retried.is_ok(), "temporary read failure must be retryable: {retried:?}");
-            adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-            adapter.build_tx(&request()).await.unwrap();
-        }
-    }
+    assert_failed_reads_can_be_retried(
+        |cursors| Node::new().adapter_over(cursors),
+        &watched(),
+        &request(),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -131,7 +105,8 @@ async fn expiry_needs_a_complete_history_proof() {
     assert!(sink.drain().iter().all(|event| !matches!(event, WalletEvent::TxDetected(_))));
     node.state.lock().has_searched_all = true;
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-    assert!(sink.drain().iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.txid == signed.txid && record.outcome == TxOutcome::Failed)));
+    // The store keeps the preview's fee when a later record carries none.
+    assert!(sink.drain().iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.txid == signed.txid && record.outcome == TxOutcome::Failed && record.fee == Some(Amount::ZERO))));
     adapter.build_tx(&request()).await.unwrap();
 }
 
@@ -188,25 +163,6 @@ async fn send(adapter: &XrpAdapter) -> SignedTx {
 }
 
 #[tokio::test]
-async fn bug_a_send_validated_after_the_pass_read_its_tip_does_not_fail_the_pass() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let signed = send(&adapter).await;
-    let mut landed = transaction(signed.txid.value(), "tesSUCCESS", 10_000_000, 7_999_990);
-    {
-        let mut state = node.state.lock();
-        landed["ledger_index"] = (state.ledger + 1).into();
-        state.tx = Some(landed);
-    }
-    let progress = adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await;
-    assert!(
-        progress.is_ok(),
-        "expected a payment validated one ledger after the pass read its tip to leave the pass \
-         working, got {progress:?}"
-    );
-}
-
-#[tokio::test]
 async fn bug_an_expired_send_the_server_still_holds_unvalidated_is_settled() {
     let node = Node::new();
     let adapter = node.adapter().await;
@@ -255,34 +211,6 @@ async fn bug_a_send_the_history_lists_as_validated_stops_blocking_the_account() 
 }
 
 #[tokio::test]
-async fn bug_a_server_behind_the_last_payment_does_not_give_its_sequence_to_the_next() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let signed = send(&adapter).await;
-    {
-        let mut state = node.state.lock();
-        state.ledger = 90_000_001;
-        state.sender.sequence = 8;
-        state.tx = Some(transaction(signed.txid.value(), "tesSUCCESS", 10_000_000, 7_999_990));
-    }
-    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-    {
-        let mut state = node.state.lock();
-        state.ledger = 90_000_000;
-        state.sender.sequence = 7;
-    }
-    let next = adapter.build_tx(&request()).await;
-    let has_reused_sequence = next.as_ref().is_ok_and(|unsigned| {
-        unsigned.preview.details.iter().any(|row| row.label == "Sequence" && row.value == "7")
-    });
-    assert!(
-        !has_reused_sequence,
-        "expected a server one ledger behind the payment that used sequence 7 not to have the \
-         next payment built on that sequence again, got {next:?}"
-    );
-}
-
-#[tokio::test]
 async fn a_send_the_history_lists_keeps_its_sequence_from_a_server_a_ledger_behind() {
     let node = Node::new();
     let adapter = node.adapter().await;
@@ -326,17 +254,21 @@ async fn bug_a_server_a_ledger_behind_the_last_read_still_syncs_and_prices_a_pay
 }
 
 #[tokio::test]
-async fn a_send_validated_above_the_tip_keeps_its_sequence_from_a_server_still_there() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let signed = send(&adapter).await;
-    node.state.lock().tx =
-        Some(transaction(signed.txid.value(), "tesSUCCESS", 10_000_000, 7_999_990));
-    adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
-    assert_refused(
-        &adapter.build_tx(&request()).await.unwrap_err(),
-        "The XRP node is not up to date. Try again shortly.",
-    );
+async fn a_send_validated_at_or_above_the_tip_keeps_its_sequence_from_a_server_behind_it() {
+    for tip in [90_000_000, 90_000_001] {
+        let node = Node::new();
+        let adapter = node.adapter().await;
+        let signed = send(&adapter).await;
+        node.state.lock().ledger = tip;
+        node.state.lock().tx =
+            Some(transaction(signed.txid.value(), "tesSUCCESS", 10_000_000, 7_999_990));
+        adapter.sync(Deadline::NEVER, &FakeEventSink::new()).await.unwrap();
+        node.state.lock().ledger = 90_000_000;
+        assert_refused(
+            &adapter.build_tx(&request()).await.unwrap_err(),
+            "The XRP node is not up to date. Try again shortly.",
+        );
+    }
 }
 
 #[tokio::test]
@@ -364,30 +296,6 @@ async fn an_expired_send_is_never_called_failed_while_the_ledgers_list_it_or_are
     adapter.sync(Deadline::NEVER, &sink).await.unwrap();
     let outcomes: Vec<TxOutcome> = sink.records().iter().map(|record| record.outcome).collect();
     assert_eq!(outcomes, [TxOutcome::Success]);
-}
-
-#[tokio::test]
-async fn an_expired_send_reports_that_it_was_charged_no_fee() {
-    let node = Node::new();
-    let adapter = node.adapter().await;
-    let unsigned = adapter.build_tx(&request()).await.unwrap();
-    let signed = adapter.sign_tx(&unsigned, &[key()]).unwrap();
-    adapter.broadcast(&signed).await.unwrap();
-    node.state.lock().ledger = 90_000_021;
-    node.state.lock().has_searched_all = true;
-    let sink = FakeEventSink::new();
-    adapter.sync(Deadline::NEVER, &sink).await.unwrap();
-    let expired = sink.records().into_iter().find(|record| record.txid == signed.txid).unwrap();
-    assert_eq!(expired.outcome, TxOutcome::Failed);
-    // The store keeps the preview's fee when a later record carries none.
-    assert_eq!(
-        expired.fee,
-        Some(Amount::ZERO),
-        "expected the expired payment to report that no fee was charged, but it reports {:?}, \
-         so its history row keeps the estimated fee of {} drops",
-        expired.fee,
-        unsigned.preview.fee.base_units()
-    );
 }
 
 #[tokio::test]

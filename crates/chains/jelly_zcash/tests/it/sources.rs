@@ -7,7 +7,7 @@ use jelly_core::{
     Amount, ChainAdapter as _, ChainError, CoreError, CursorBytes, CursorScope, CursorStore,
     Deadline, HeldReservation, KeyMaterial, ReservationSlot, ScanAdvance, ScanStream, ScriptKind,
     SendAmount, TxOutcome, TxRecord, TxRequest,
-    test_util::{FakeEventSink, MemoryCursorStore, RefusingCursorStore, WatchedAddressBuilder},
+    test_util::{FakeEventSink, MemoryCursorStore, WatchedAddressBuilder},
 };
 use jelly_keypair::Secp256k1Key;
 use jelly_zcash::{ENTRY, ZcashAdapter};
@@ -116,10 +116,10 @@ async fn a_send_max_spends_every_source() {
 }
 
 #[tokio::test]
-async fn a_failed_send_write_leaves_every_source_releasable() {
+async fn a_failed_send_write_releases_every_source() {
     let (node, _, second) = two_sources().await;
-    let cursors = Arc::new(RefusingCursorStore::default());
-    let adapter = node.adapter_over(Arc::<RefusingCursorStore>::clone(&cursors));
+    let cursors = Arc::new(MemoryCursorStore::default());
+    let adapter = node.adapter_over(Arc::<MemoryCursorStore>::clone(&cursors));
     adapter
         .set_watch_set(&[watched(), WatchedAddressBuilder::new(SECOND_ID, CHAIN, &second).build()])
         .await
@@ -130,7 +130,6 @@ async fn a_failed_send_write_leaves_every_source_releasable() {
     cursors.reservation_refusal().store(true, Ordering::SeqCst);
     adapter.broadcast(&signed).await.unwrap_err();
     assert!(node.state.lock().submissions.is_empty());
-    adapter.pending_tracker().unwrap().discard(&unsigned).await.unwrap();
     cursors.reservation_refusal().store(false, Ordering::SeqCst);
     adapter.build_tx(&request).await.unwrap();
 }

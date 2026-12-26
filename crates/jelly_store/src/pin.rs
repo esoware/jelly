@@ -8,7 +8,6 @@ use crate::store::{Reader, Writer};
 
 const PIN: &str = "tls pin";
 
-/// Stored for a pin recorded before pins were keyed by port. No connection dials port 0.
 const NO_PORT: u16 = 0;
 
 statements! {
@@ -21,7 +20,7 @@ statements! {
            spki_sha256 = excluded.spki_sha256, first_seen = excluded.first_seen";
 
     LIST =
-        "SELECT chain, host, port, spki_sha256, first_seen FROM tls_pins \
+        "SELECT chain, host, port, spki_sha256 FROM tls_pins \
          ORDER BY chain ASC, host ASC, port ASC";
 }
 
@@ -36,7 +35,6 @@ pub struct PinRow {
 }
 
 const CHAIN: Column = Column::new(PIN, "chain");
-const SPKI_SHA256: Column = Column::new(PIN, "spki_sha256");
 
 fn map(row: &Row<'_>) -> Result<PinRow, StoreError> {
     let port: u16 = row.get("port")?;
@@ -44,10 +42,7 @@ fn map(row: &Row<'_>) -> Result<PinRow, StoreError> {
         chain: codec::wire(row, CHAIN, ChainId::parse)?,
         host: row.get("host")?,
         port: (port != NO_PORT).then_some(port),
-        pin: SpkiPin {
-            sha256: codec::sha256(row, SPKI_SHA256)?,
-            first_seen_unix_secs: row.get("first_seen")?,
-        },
+        pin: SpkiPin { sha256: row.get("spki_sha256")? },
     })
 }
 
@@ -68,7 +63,7 @@ impl Writer<'_> {
                 host.trim().to_ascii_lowercase(),
                 port.unwrap_or(NO_PORT),
                 pin.sha256.as_slice(),
-                pin.first_seen_unix_secs,
+                self.now_unix_secs,
             ],
         )?;
         Ok(())

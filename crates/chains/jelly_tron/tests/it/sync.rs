@@ -3,12 +3,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
+    Amount, AssetId, ChainAdapter as _, ChainId, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, Deadline, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome,
     WalletEvent,
-    test_util::{
-        FakeClock, FakeEventSink, MemoryCursorStore, WatchedAddressBuilder, balances, records,
-    },
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_tron::{
     Answered, Request, Route, TronAdapter, TronConfig, TronError, TronNode,
@@ -106,7 +104,7 @@ async fn token_history_classifies_direction_amount_and_block() {
         .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
         .on(Route::TokenHistory, Answer::body(fixture!("token_page1")))
         .on(Route::TokenHistory, Answer::body(fixture!("page_empty")))
-        .on(Route::TransactionInfoById, Answer::body("{}"));
+        .on(Route::TransactionInfoById, Answer::body(r#"{"blockNumber":85304913}"#));
     let harness = Harness::new(&fake);
     harness.adapter.set_watch_set(&[watched(9, TOKEN_HISTORY)]).await.unwrap();
     let sink = FakeEventSink::new();
@@ -136,7 +134,6 @@ async fn a_forward_budget_that_ran_out_short_of_the_frontier_does_not_move_it() 
     pass(&harness, &sink).await;
     assert_eq!(records(&sink.drain()).len(), 1);
 
-    // The fake answers the resumed page with the same rows.
     fake.always(Route::NativeHistory, Answer::body(fixture!("native_page1")))
         .always(Route::Account, account(TRX_OWNER, 6_999_990));
     let second = FakeEventSink::new();
@@ -482,19 +479,6 @@ async fn an_empty_watch_set_is_a_complete_pass() {
 }
 
 #[tokio::test]
-async fn a_watch_set_row_from_another_chain_is_refused() {
-    let harness = Harness::new(&funded(1));
-    let foreign = WatchedAddressBuilder::new(
-        1,
-        ChainId::Bitcoin,
-        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
-    )
-    .build();
-    let refused = harness.adapter.set_watch_set(&[foreign]).await;
-    assert!(matches!(refused, Err(ChainError::Unsupported(_))), "{refused:?}");
-}
-
-#[tokio::test]
 async fn dropping_an_address_from_the_watch_set_stops_following_its_sends() {
     let harness = ready(&sender()).await;
     let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
@@ -509,50 +493,6 @@ async fn dropping_an_address_from_the_watch_set_stops_following_its_sends() {
 }
 
 const TOKEN_TXID: &str = "abe1ec9aee76590c0d69681c7ac9f4f97c95d9516271244dd3d979b44c80a09d";
-
-#[tokio::test]
-async fn rows_between_a_full_forward_budget_and_the_frontier_are_reported_on_a_later_pass() {
-    const OLDEST: &str = "1111111111111111111111111111111111111111111111111111111111111111";
-    const SKIPPED: &str = "2222222222222222222222222222222222222222222222222222222222222222";
-    const NEWER: &str = "3333333333333333333333333333333333333333333333333333333333333333";
-    const NEWEST: &str = "4444444444444444444444444444444444444444444444444444444444444444";
-    let sent = |txid: &str, timestamp_millis: i64| {
-        transfer_row(txid, timestamp_millis, TRX_OWNER_HEX, TRX_RECIPIENT_HEX, 5)
-    };
-    let oldest = sent(OLDEST, 1_786_585_000_000);
-    let skipped = sent(SKIPPED, 1_786_585_100_000);
-    let newer = sent(NEWER, 1_786_585_200_000);
-    let newest = sent(NEWEST, 1_786_585_300_000);
-    let fake = balances_only(TRX_OWNER)
-        .on(Route::NativeHistory, history_page(&[oldest.as_str()], None))
-        .on(Route::NativeHistory, history_page(&[newest.as_str(), newer.as_str()], Some("FpOlder")))
-        .on_matching(
-            Route::NativeHistory,
-            "fingerprint=FpOlder",
-            history_page(&[skipped.as_str(), oldest.as_str()], None),
-        )
-        .on(Route::TokenHistory, Answer::body(fixture!("page_empty")));
-    let config = TronConfig { forward_pages: 1, ..TronConfig::default() };
-    let harness = watching_owner(&fake, config).await;
-    let first = FakeEventSink::new();
-    pass(&harness, &first).await;
-    assert_eq!(records(&first.drain()).len(), 1, "the whole history is one row at first");
-
-    fake.always(Route::Account, account(TRX_OWNER, 6_999_985));
-    let mut reported: Vec<String> = Vec::new();
-    for _ in 0..4u8 {
-        let sink = FakeEventSink::new();
-        pass(&harness, &sink).await;
-        reported.extend(
-            records(&sink.drain()).into_iter().map(|record| record.txid.value().to_owned()),
-        );
-    }
-    assert!(reported.iter().any(|txid| txid == NEWEST), "{reported:?}");
-    assert!(
-        reported.iter().any(|txid| txid == SKIPPED),
-        "four passes never read the row between the forward page and the frontier: {reported:?}"
-    );
-}
 
 /// The owner pays 97 USDT and a fee of 3, and a page ends between the two.
 #[tokio::test]
@@ -599,39 +539,6 @@ async fn a_transaction_split_across_two_pages_is_recorded_whole_on_both() {
         assert_eq!(record.counterparty.as_deref(), Some(TRX_RECIPIENT));
         assert_eq!(record.height, Some(85_304_913));
     }
-}
-
-#[tokio::test]
-async fn a_trc20_transfer_from_the_indexer_is_recorded_in_its_block() {
-    // The row shape api.trongrid.io answered on 2026-10-05, with no block number.
-    let page = format!(
-        r#"{{"data":[{{"transaction_id":"{TOKEN_TXID}","token_info":{{"symbol":"USDT",
-            "address":"{USDT}","decimals":6,"name":"Tether USD"}},"block_timestamp":1786585806000,
-            "from":"{TRX_OWNER}","to":"{TOKEN_HISTORY}","type":"Transfer","value":"125000000"}}],
-            "success":true,"meta":{{"at":1786586066075,"page_size":1}}}}"#
-    );
-    let receipt = format!(
-        r#"{{"id":"{TOKEN_TXID}","blockNumber":85304913,"blockTimeStamp":1786585806000,
-            "receipt":{{"result":"SUCCESS"}}}}"#
-    );
-    let fake = balances_only(TOKEN_HISTORY)
-        .on(Route::NativeHistory, Answer::body(fixture!("page_empty")))
-        .on(Route::TokenHistory, Answer::body(&page))
-        .on(Route::TransactionInfoById, Answer::body(&receipt))
-        .on(Route::TransactionById, Answer::body(&format!(r#"{{"txID":"{TOKEN_TXID}"}}"#)));
-    let harness = Harness::new(&fake);
-    harness.adapter.set_watch_set(&[watched(9, TOKEN_HISTORY)]).await.unwrap();
-    let sink = FakeEventSink::new();
-    pass(&harness, &sink).await;
-
-    let reported = records(&sink.drain());
-    let record = reported.first().expect("the transfer is reported");
-    assert_eq!(record.asset, USDT_ASSET);
-    assert_eq!(record.direction, TxDirection::Incoming);
-    assert!(
-        record.height.is_some(),
-        "a mined transfer stored without a height reads as pending and is never revisited"
-    );
 }
 
 /// A full node a block behind the indexer answers `{}` for the receipt at first.

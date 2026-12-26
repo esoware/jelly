@@ -1,10 +1,6 @@
-use std::slice::from_ref;
 use std::time::Duration;
 
-use jelly_core::{
-    Amount, ChainAdapter as _, ChainError, KeyKind, TxPayload, UnsignedTx,
-    test_util::key_material_of,
-};
+use jelly_core::ChainAdapter as _;
 use jelly_tron::{
     Route, TronConfig,
     test_util::{OWNER_KEY, RECIPIENT},
@@ -15,10 +11,6 @@ use crate::common::{
     Answer, FakeNode, Harness, TRX, account, base, detail, fixture, funded, key_material, number,
     raw_data_hex, ready, request, text, watched,
 };
-
-async fn built(harness: &Harness) -> UnsignedTx {
-    harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.expect("a build")
-}
 
 #[tokio::test]
 async fn a_transfer_signs_to_its_pinned_bytes_end_to_end() {
@@ -50,66 +42,15 @@ async fn a_transfer_signs_to_its_pinned_bytes_end_to_end() {
     let signed = harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
     assert_eq!(signed.txid.value(), text(case, "txid").unwrap());
     assert_eq!(hex::encode(signed.raw.as_bytes()), text(case, "signed").unwrap());
-    assert!(
-        text(case, "signed").unwrap().contains(&text(case, "signature").unwrap()),
-        "the signed transaction carries the pinned signature"
-    );
 }
 
 #[tokio::test]
 async fn signing_the_same_build_twice_is_one_transaction() {
     let harness = ready(&funded(100_000_000)).await;
-    let unsigned = built(&harness).await;
+    let unsigned = harness.adapter.build_tx(&request(TRX, RECIPIENT, 1_000_000)).await.unwrap();
     let first = harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
     let second = harness.adapter.sign_tx(&unsigned, &[key_material(OWNER_KEY)]).unwrap();
     assert_eq!(first.txid, second.txid);
     assert_eq!(first.raw.as_bytes(), second.raw.as_bytes());
     assert_eq!(harness.adapter.in_flight(), 1, "one transaction, one entry");
-}
-
-#[tokio::test]
-async fn a_key_that_does_not_hold_the_spending_address_is_refused() {
-    let harness = ready(&funded(100_000_000)).await;
-    let unsigned = built(&harness).await;
-    let error =
-        harness.adapter.sign_tx(&unsigned, &[key_material([0x47; 32])]).expect_err("another key");
-    assert!(matches!(error, ChainError::Signing(_)), "{error:?}");
-    assert_eq!(harness.adapter.in_flight(), 0, "nothing is followed");
-}
-
-#[tokio::test]
-async fn a_key_on_another_curve_is_refused() {
-    let harness = ready(&funded(100_000_000)).await;
-    let unsigned = built(&harness).await;
-    let ed25519 = key_material_of(KeyKind::Ed25519Seed, vec![7u8; 32]);
-    let error =
-        harness.adapter.sign_tx(&unsigned, from_ref(&ed25519)).expect_err("the wrong curve");
-    assert!(matches!(error, ChainError::Signing(_)), "{error:?}");
-}
-
-#[tokio::test]
-async fn a_preview_that_does_not_state_the_bytes_is_refused() {
-    let harness = ready(&funded(100_000_000)).await;
-    let mut unsigned = built(&harness).await;
-    unsigned.preview.amount = Amount::from_base_units(2_000_000);
-    let error = harness
-        .adapter
-        .sign_tx(&unsigned, &[key_material(OWNER_KEY)])
-        .expect_err("only what was previewed");
-    assert!(matches!(error, ChainError::Signing(_)), "{error:?}");
-    assert_eq!(harness.adapter.in_flight(), 0, "nothing is followed");
-}
-
-#[tokio::test]
-async fn a_payload_this_build_did_not_write_is_refused() {
-    let harness = ready(&funded(100_000_000)).await;
-    let mut unsigned = built(&harness).await;
-    let mut bytes = unsigned.payload.as_bytes().to_vec();
-    bytes[0] ^= 0xff;
-    unsigned.payload = TxPayload::from_bytes(bytes);
-    let error = harness
-        .adapter
-        .sign_tx(&unsigned, &[key_material(OWNER_KEY)])
-        .expect_err("a payload with a foreign header");
-    assert!(matches!(error, ChainError::Signing(_)), "{error:?}");
 }

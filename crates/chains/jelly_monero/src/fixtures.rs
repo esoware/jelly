@@ -1,23 +1,11 @@
-use jelly_core::{KeyKind, KeyMaterial};
-use jelly_keypair::{PathTemplate, test_util::test_seed};
-use monero_interface::ScannableBlock;
 use monero_wallet::Scanner;
-use monero_wallet::block::Block;
-use monero_wallet::transaction::{Pruned, Transaction};
-use serde::Deserialize;
 
 use crate::account::MoneroAccount;
-use crate::entry::SPEC;
 use crate::keys::MoneroKeys;
+use crate::pending::InFlight;
 use crate::state::OwnedOutput;
-
-pub(crate) fn hd_account(index: u32) -> KeyMaterial {
-    let path = PathTemplate::parse(SPEC.default_path).path_at(index).expect("a default path");
-    let material =
-        test_seed().key_material_at(KeyKind::MoneroSpend, &path).expect("an account key");
-    assert_eq!(material.kind(), SPEC.key_kind);
-    material
-}
+use crate::subaddress::Subaddress;
+use crate::test_util::{recorded, recorded_block};
 
 pub(crate) const SPEND_KEY: [u8; 32] = [7u8; 32];
 
@@ -25,43 +13,29 @@ pub(crate) const SPEND_KEY: [u8; 32] = [7u8; 32];
 pub(crate) const PUBLIC_SPEND: [u8; 32] = [0x11; 32];
 
 pub(crate) fn account() -> MoneroAccount {
-    MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&SPEND_KEY)).expect("the keys are usable")
+    MoneroAccount::from(MoneroKeys::from_spend_bytes(&SPEND_KEY))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Recorded {
-    spend_key: String,
-    block: String,
-    pruned_transactions: Vec<String>,
-    output_index_for_first_ringct_output: Option<u64>,
+pub(crate) fn in_flight(txid: [u8; 32], key_images: Vec<[u8; 32]>) -> InFlight {
+    InFlight {
+        txid,
+        key_images,
+        raw: Vec::new(),
+        sent_at_height: 1_000,
+        amount_piconero: 500,
+        recipient: "4AAA".to_owned(),
+        subaddress: Subaddress::PRIMARY,
+        endpoint: "https://user:secret@node.invalid:18081".to_owned(),
+    }
 }
 
 pub(crate) fn recorded_outputs() -> Vec<OwnedOutput> {
-    let recorded: Recorded =
-        serde_json::from_str(include_str!("../tests/fixtures/test_chain_block.json"))
-            .expect("the fixture parses");
+    let recorded = recorded();
     let spend: [u8; 32] =
         hex::decode(&recorded.spend_key).expect("hex").try_into().expect("a 32-byte spend key");
-    let account =
-        MoneroAccount::try_from(MoneroKeys::from_spend_bytes(&spend)).expect("a usable spend key");
-    let block = Block::read(&mut hex::decode(&recorded.block).expect("hex").as_slice())
-        .expect("the block decodes");
-    let transactions = recorded
-        .pruned_transactions
-        .iter()
-        .map(|raw| {
-            Transaction::<Pruned>::read(&mut hex::decode(raw).expect("hex").as_slice())
-                .expect("the transaction decodes")
-        })
-        .collect();
-    let scannable = ScannableBlock {
-        block,
-        transactions,
-        output_index_for_first_ringct_output: recorded.output_index_for_first_ringct_output,
-    };
+    let account = MoneroAccount::from(MoneroKeys::from_spend_bytes(&spend));
     Scanner::new(account.view_pair().clone())
-        .scan(scannable)
+        .scan(recorded_block(&recorded))
         .expect("the block scans")
         .ignore_additional_timelock()
         .into_iter()

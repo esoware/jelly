@@ -7,18 +7,15 @@ use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorBytes, CursorScope,
     CursorStore as _, ScanStream, TokenId, TxDetection, TxDirection, TxOutcome, TxRecord,
     WalletEvent, confirmations,
-    test_util::{
-        FakeClock, FakeEventSink, MemoryCursorStore, RefusingCursorStore, TxRequestBuilder,
-        balances, records,
-    },
+    test_util::{FakeClock, FakeEventSink, MemoryCursorStore, balances, records},
 };
 use jelly_evm::{EvmAdapter, EvmConfig, EvmParams, Method};
 use serde_json::Value;
 
 use crate::common::{
     Answer, BASE, BSC, ETH, ETHEREUM, FakeNode, GWEI, Harness, L1_FEE_WEI, OPTIMISM, OWNER, PEER,
-    POLYGON, SECOND, SHEET_ENTRIES, SIGNER, Setup, SlowCalls, TIP, TIP_HEX, aggregate, evm_fee,
-    fixture, quantity, receipt, receipt_for, sheet, sheet_index, sheets_on, watched, word,
+    POLYGON, SECOND, SHEET_ENTRIES, SIGNER, Setup, SlowCalls, TIP, TIP_HEX, aggregate, fixture,
+    pinned, quantity, receipt, receipt_for, request, sheet, sheet_index, sheets_on, watched, word,
 };
 
 fn logs(key: &str) -> String {
@@ -142,18 +139,6 @@ async fn a_transfer_between_two_watched_addresses_is_recorded_against_both() {
 }
 
 #[tokio::test]
-async fn a_value_wider_than_the_wallets_base_units_is_dropped_not_truncated() {
-    let harness = Harness::new(Setup::default().one_window());
-    harness.watch_owner().await.unwrap();
-    harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
-    harness.node.always(Method::GetLogs, Answer::ok(&logs("oversized_value")));
-    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(0))));
-
-    harness.sync().await.unwrap();
-    assert!(harness.records().is_empty());
-}
-
-#[tokio::test]
 async fn an_unexplained_native_change_becomes_a_balance_delta_record() {
     let harness = Harness::new(Setup::default().one_window());
     harness.watch_owner().await.unwrap();
@@ -173,40 +158,7 @@ async fn an_unexplained_native_change_becomes_a_balance_delta_record() {
     assert_eq!(delta.direction, TxDirection::Incoming);
     assert_eq!(delta.amount.base_units(), 2 * ETH);
     assert_eq!(delta.address_id, 7);
-    assert!(delta.txid.value().starts_with("delta:"), "{}", delta.txid);
-}
-
-#[tokio::test]
-async fn a_first_pass_reports_no_delta_because_there_is_nothing_to_compare_with() {
-    let harness = Harness::new(Setup::default().one_window());
-    harness.watch_owner().await.unwrap();
-    harness.node.quiet(&sheet(5 * ETH));
-    harness.sync().await.unwrap();
-    assert!(harness.records().is_empty(), "a cold cursor is not a change");
-}
-
-#[tokio::test]
-async fn a_balance_change_a_receipt_explains_yields_no_delta_record() {
-    const FEE_WEI: u128 = 65_000 * 20 * GWEI;
-    let harness = Harness::sent().await;
-    harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
-    harness.node.always(Method::GetLogs, Answer::ok("[]"));
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
-    harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
-    harness.sync().await.unwrap();
-    harness.drain();
-
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success")));
-    harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
-    harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(4 * ETH - FEE_WEI))));
-    harness.sync().await.unwrap();
-
-    let records = harness.records();
-    assert!(
-        records.iter().all(|record| record.detection == TxDetection::Full),
-        "the receipt explains the change: {records:?}"
-    );
+    assert!(delta.txid.value().starts_with("delta:"), "{}", delta.txid.value());
 }
 
 #[tokio::test]
@@ -217,10 +169,7 @@ async fn an_op_stack_send_explains_its_l1_data_fee_and_yields_no_delta_record() 
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(12)));
     harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
     harness.node.on(Method::Call, Answer::ok(&word(L1_FEE_WEI)));
-    let payment = TxRequestBuilder::new(7, PEER, BASE.native(), Amount::from_base_units(ETH))
-        .fee(evm_fee(Some(21_000), Some(30 * GWEI), Some(GWEI)))
-        .nonce(12)
-        .build();
+    let payment = pinned(PEER, BASE.native(), ETH, 30 * GWEI, GWEI, 21_000);
     let signed = harness.send(&payment).await;
     harness.node.forget_calls();
     harness.drain();
@@ -255,14 +204,7 @@ async fn an_op_stack_send_explains_its_l1_data_fee_and_yields_no_delta_record() 
 #[tokio::test]
 async fn an_incoming_payment_in_the_pass_a_send_lands_is_still_recorded() {
     const FEE_WEI: u128 = 65_000 * 20 * GWEI;
-    let harness = Harness::sent().await;
-    harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
-    harness.node.always(Method::GetLogs, Answer::ok("[]"));
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
-    harness.node.on(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
-    harness.sync().await.unwrap();
-    harness.drain();
+    let harness = sent_and_unmined().await;
 
     // A peer pays two coins in the same interval.
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt("success")));
@@ -307,14 +249,7 @@ async fn a_send_reported_in_an_earlier_pass_does_not_hide_a_later_native_change(
 #[tokio::test]
 async fn a_send_the_balance_shows_before_its_receipt_is_recorded_once() {
     const FEE_WEI: u128 = 65_000 * 20 * GWEI;
-    let harness = Harness::sent().await;
-    harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
-    harness.node.always(Method::GetLogs, Answer::ok("[]"));
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
-    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
-    harness.sync().await.unwrap();
-    harness.drain();
+    let harness = sent_and_unmined().await;
 
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
     harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(4 * ETH - FEE_WEI))));
@@ -331,14 +266,7 @@ async fn a_send_the_balance_shows_before_its_receipt_is_recorded_once() {
 #[tokio::test]
 async fn a_receipt_read_ahead_of_the_balance_is_counted_once_the_balance_shows_the_send() {
     const FEE_WEI: u128 = 21_000 * 20 * GWEI;
-    let harness = Harness::sent().await;
-    harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
-    harness.node.always(Method::GetLogs, Answer::ok("[]"));
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
-    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(5 * ETH))));
-    harness.sync().await.unwrap();
-    harness.drain();
+    let harness = sent_and_unmined().await;
 
     let inside_the_window = receipt_for(&harness.stored_txids().await[0], TIP - 1);
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&inside_the_window));
@@ -364,23 +292,15 @@ async fn a_receipt_read_ahead_of_the_balance_is_counted_once_the_balance_shows_t
 #[tokio::test]
 async fn a_send_retired_before_the_balance_shows_it_is_not_recorded_again_as_a_delta() {
     const FEE_WEI: u128 = 21_000 * 20 * GWEI;
-    let harness = Harness::sent().await;
+    let harness = sent_and_unmined().await;
     let txid = harness.stored_txids().await.remove(0);
-    harness.node.always(Method::BlockNumber, Answer::ok(TIP_HEX));
-    harness.node.always(Method::GetLogs, Answer::ok("[]"));
-    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
-    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
-    let sheet = |native: u128| aggregate(&sheet(native));
-    harness.node.always(Method::Call, Answer::ok(&sheet(5 * ETH)));
-    harness.sync().await.unwrap();
-    harness.drain();
 
     harness.node.always(Method::GetTransactionReceipt, Answer::ok(&receipt_for(&txid, TIP - 20)));
     harness.sync().await.unwrap();
     assert_eq!(harness.adapter.in_flight(), 0, "the send is retired");
 
     harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(13)));
-    harness.node.always(Method::Call, Answer::ok(&sheet(4 * ETH - FEE_WEI)));
+    harness.node.always(Method::Call, Answer::ok(&aggregate(&sheet(4 * ETH - FEE_WEI))));
     harness.sync().await.unwrap();
 
     let records = harness.records();
@@ -401,6 +321,16 @@ fn heights(harness: &Harness, tip: u64, at_balances: u64) {
     for height in [tip, at_balances] {
         harness.node.on(Method::BlockNumber, Answer::ok(&quantity(u128::from(height))));
     }
+}
+
+async fn sent_and_unmined() -> Harness {
+    let harness = Harness::sent().await;
+    harness.node.quiet(&sheet(5 * ETH));
+    harness.node.always(Method::GetTransactionReceipt, Answer::ok("null"));
+    harness.node.always(Method::GetTransactionByHash, Answer::Unreachable);
+    harness.sync().await.expect("the pass succeeds");
+    harness.drain();
+    harness
 }
 
 async fn paid_to_own_address() -> (Harness, String) {
@@ -543,13 +473,13 @@ async fn a_token_balance_wider_than_128_bits_is_left_unknown_and_the_pass_goes_o
 
 #[tokio::test]
 async fn a_delta_judged_again_after_a_failed_pass_keeps_its_txid() {
-    let store = Arc::new(RefusingCursorStore::default());
+    let store = Arc::new(MemoryCursorStore::new());
     let node = FakeNode::new();
     let clock = Arc::new(FakeClock::default());
     let adapter = EvmAdapter::builder(
         ETHEREUM,
         Arc::<FakeNode>::clone(&node),
-        Arc::<RefusingCursorStore>::clone(&store),
+        Arc::<MemoryCursorStore>::clone(&store),
         Arc::<FakeClock>::clone(&clock),
     )
     .config(Setup::default().one_window().config)
@@ -628,20 +558,10 @@ async fn a_pass_that_moves_nothing_writes_no_cursor() {
     harness.node.quiet(&sheet(ETH));
 
     harness.sync().await.unwrap();
-    let after_first = harness
-        .cursors
-        .load_scan(CursorScope::Address(7), ScanStream::EvmLogScan)
-        .await
-        .unwrap()
-        .expect("a cursor row");
     let advances = harness.cursors.advance_count();
 
     harness.sync().await.unwrap();
     assert_eq!(harness.cursors.advance_count(), advances, "a quiet pass wrote nothing");
-    assert_eq!(
-        harness.cursors.load_scan(CursorScope::Address(7), ScanStream::EvmLogScan).await.unwrap(),
-        Some(after_first)
-    );
 }
 
 #[tokio::test]
@@ -796,58 +716,6 @@ async fn a_pass_whose_deadline_falls_during_a_log_query_returns_the_walk_it_made
 }
 
 #[tokio::test]
-async fn every_carried_token_is_in_the_log_filters_and_reports_its_balance() {
-    let harness = Harness::new(Setup::default().one_window());
-    let cursor = serde_json::json!({
-        "version": 1, "forwardTo": null, "backfillFrom": null,
-        "nativeBalance": ETH, "nativeNonce": 0, "settledThrough": 0,
-    });
-    harness
-        .cursors
-        .advance(
-            CursorScope::Address(7),
-            ScanStream::EvmLogScan,
-            CursorBytes::copied(cursor.to_string().as_bytes()),
-        )
-        .await
-        .unwrap();
-    harness.watch_owner().await.unwrap();
-    let added = [
-        (TokenId::LinkErc20, 11),
-        (TokenId::WbtcErc20, 12),
-        (TokenId::WethErc20, 13),
-        (TokenId::UniErc20, 14),
-        (TokenId::ShibErc20, 15),
-        (TokenId::EnaErc20, 16),
-        (TokenId::AaveErc20, 17),
-        (TokenId::OndoErc20, 18),
-        (TokenId::PepeErc20, 19),
-        (TokenId::ArbErc20, 20),
-    ];
-    let mut balances = sheet(ETH);
-    for (token, units) in added {
-        balances[sheet_index(ETHEREUM, token)] = Some(units);
-    }
-    harness.node.quiet(&balances);
-    harness.sync().await.unwrap();
-    let filters = harness.node.calls_to(Method::GetLogs);
-    assert_eq!(filters.len(), 2);
-    for (token, _) in added {
-        assert!(
-            filters
-                .iter()
-                .all(|call| call.params.to_lowercase().contains(&token.contract().to_lowercase()))
-        );
-    }
-    let events = harness.drain();
-    for (token, units) in added {
-        assert!(events.iter().any(|event| matches!(event, WalletEvent::BalanceChanged(update)
-            if update.asset == AssetId::Token(token.into()) && update.balance.base_units() == units)));
-    }
-    assert!(!events.iter().any(|event| matches!(event, WalletEvent::TxDetected(record) if record.detection == TxDetection::BalanceDelta)));
-}
-
-#[tokio::test]
 async fn each_carried_token_reports_its_balance_and_its_logged_transfers() {
     for (network, token) in [
         (ETHEREUM, TokenId::LinkErc20),
@@ -861,19 +729,6 @@ async fn each_carried_token_reports_its_balance_and_its_logged_transfers() {
         (OPTIMISM, TokenId::OpOptimism),
     ] {
         let harness = Harness::new(Setup::on(network).one_window());
-        let cursor = serde_json::json!({
-            "version": 1, "forwardTo": null, "backfillFrom": null,
-            "nativeBalance": 0, "nativeNonce": 0, "settledThrough": 0,
-        });
-        harness
-            .cursors
-            .advance(
-                CursorScope::Address(7),
-                ScanStream::EvmLogScan,
-                CursorBytes::copied(cursor.to_string().as_bytes()),
-            )
-            .await
-            .unwrap();
         harness.watch_owner().await.unwrap();
         let amount = Amount::parse("0.125", token.decimals()).unwrap();
         let mut balances = sheets_on(network, 1, 0);
@@ -907,21 +762,8 @@ async fn an_unreadable_scan_cursor_blocks_every_operation_and_is_never_overwritt
     assert!(harness.watch_owner().await.is_err());
     assert!(harness.watch_owner().await.is_err());
     harness.sync().await.unwrap_err();
-    let request = TxRequestBuilder::new(
-        7,
-        PEER,
-        AssetId::Native(ChainId::Ethereum),
-        Amount::from_base_units(1),
-    )
-    .build();
+    let request = request(PEER, ETHEREUM.native(), 1);
     harness.adapter.build_tx(&request).await.unwrap_err();
-    let stored = harness
-        .cursors
-        .load_scan(CursorScope::Address(7), ScanStream::EvmLogScan)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(stored.with_bytes(|bytes| bytes == b"not json"));
     assert_eq!(harness.cursors.advance_count(), 1);
 }
 

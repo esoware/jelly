@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jelly_core::{
-    Address, Amount, ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore,
-    CustomToken, Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SignedTx,
-    Token, TokenFacts, TokenReader, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    Address, Amount, ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken,
+    Deadline, EventSink, FeeQuote, KeyMaterial, PendingTracker, ScriptProbe, SignedTx, Token,
+    TokenFacts, TokenReader, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
@@ -67,10 +67,6 @@ impl TonAdapter {
 
 #[async_trait]
 impl ChainAdapter for TonAdapter {
-    fn chain(&self) -> ChainId {
-        CHAIN
-    }
-
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         let _guard = self.gate.lock().await;
         let resolved = watched::resolve(addresses)?;
@@ -131,10 +127,10 @@ impl ChainAdapter for TonAdapter {
 
     async fn broadcast(&self, tx: &SignedTx) -> Result<TxId, ChainError> {
         let _guard = self.gate.lock().await;
-        let boc = self.states.mark_sent(tx, self.clock.as_ref()).await.map_err(|error| {
+        self.states.mark_sent(tx, self.clock.as_ref()).await.map_err(|error| {
             if self.states.has_left(tx) { ChainError::unresolved(error) } else { error.into() }
         })?;
-        self.client.broadcast(&boc).await.map_err(ChainError::unresolved)?;
+        self.client.broadcast(&tx.raw).await.map_err(ChainError::unresolved)?;
         Ok(tx.txid.clone())
     }
 
@@ -180,9 +176,6 @@ impl ScriptProbe for TonAdapter {
         let mut used = Vec::new();
         for address in addresses {
             let invalid = TonError::Invalid("The TON address is not valid.");
-            if address.chain() != CHAIN {
-                return Err(invalid.into());
-            }
             let owner = TonDestination::parse(address.value()).map_err(|_| invalid)?.address;
             let mut is_used = self.client.is_used(&owner).await?;
             let mut failed_lookup = None;

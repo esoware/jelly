@@ -216,8 +216,7 @@ fn progress(
     let mut every_address_scanned = true;
     let mut is_history_complete = true;
     for entry in watched {
-        let unread = ScanCursor::default();
-        let cursor = cursors.get(&entry.address_id).unwrap_or(&unread);
+        let cursor = &cursors[&entry.address_id];
         let has_caught_up = if let Some(indexing_by_address) = indexing_by_address {
             indexing_by_address.get(&entry.address_id).is_some_and(Indexing::has_read_all)
         } else {

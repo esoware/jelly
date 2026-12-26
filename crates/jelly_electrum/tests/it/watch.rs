@@ -9,13 +9,10 @@ use tokio::time::timeout;
 
 use crate::common::script;
 
-fn tip_answer() -> Answer {
-    Answer::Result(format!(r#"{{"height":100,"hex":"{}"}}"#, bitcoin_genesis_header()))
-}
-
 fn watching_fake() -> FakeElectrum {
     let fake = FakeElectrum::new();
-    fake.always(Method::HeadersSubscribe, tip_answer());
+    let tip = format!(r#"{{"height":100,"hex":"{}"}}"#, bitcoin_genesis_header());
+    fake.always(Method::HeadersSubscribe, Answer::Result(tip));
     fake.always(Method::ScripthashSubscribe, Answer::Result("null".to_owned()));
     fake
 }

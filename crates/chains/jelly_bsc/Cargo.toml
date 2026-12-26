@@ -13,11 +13,3 @@ workspace = true
 jelly_core = { workspace = true }
 jelly_evm  = { workspace = true }
 jelly_net  = { workspace = true }
-
-[dev-dependencies]
-jelly_evm     = { workspace = true, features = ["test-util"] }
-jelly_keypair = { workspace = true, features = ["test-util"] }
-jelly_net     = { workspace = true, features = ["test-util"] }
-
-serde_json = { workspace = true }
-tokio      = { workspace = true }

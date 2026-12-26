@@ -8,7 +8,6 @@ use crate::store::{Reader, Writer};
 use crate::wallet::WALLET;
 
 const CONTACT: &str = "contact";
-const UNIQUE_COLUMNS: &str = "wallet_id, chain, address";
 
 macro_rules! columns {
     () => {
@@ -111,7 +110,7 @@ impl Writer<'_> {
             "an insert returned no contact",
         )
         .referring_to(WALLET, *wallet_id)
-        .constrained(CONTACT, UNIQUE_COLUMNS)
+        .constrained(CONTACT)
     }
 
     pub(crate) fn update_contact(
@@ -127,7 +126,7 @@ impl Writer<'_> {
             params![wallet_id, contact_id, address, name, note],
             map,
         )
-        .constrained(CONTACT, UNIQUE_COLUMNS)?
+        .constrained(CONTACT)?
         .ok_or_else(|| StoreError::not_found(CONTACT, contact_id))
     }
 

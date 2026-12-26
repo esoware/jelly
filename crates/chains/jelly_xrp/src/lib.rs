@@ -1,7 +1,5 @@
 //! XRP Ledger mainnet.
 
-#![deny(clippy::float_arithmetic)]
-
 mod adapter;
 mod address;
 mod client;
@@ -9,13 +7,10 @@ mod config;
 mod cursor;
 mod entry;
 mod error;
-#[cfg(test)]
-mod fixtures;
 mod identity;
 mod method;
 mod node;
 mod payload;
-mod pending;
 mod preview;
 mod record;
 mod send;

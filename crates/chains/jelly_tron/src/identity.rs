@@ -2,10 +2,9 @@ use async_trait::async_trait;
 use jelly_core::EndpointLabel;
 use jelly_net::{
     Endpoint, HttpEndpoint, HttpRequest, IDENTITY_TIMEOUT, Identity, IdentityCheck, NetError,
+    unparsed,
 };
 use serde::Deserialize;
-
-const TARGET: &str = "jelly::tron::identity";
 
 const GENESIS_BLOCK_ID: &str = "00000000000000001ebf88508a03865c71d452e25f4d51194196a1d22b6653dc";
 
@@ -33,17 +32,8 @@ struct BlockZero {
 }
 
 fn verdict(endpoint: &EndpointLabel, body: &str) -> Result<Identity, NetError> {
-    let block: BlockZero = serde_json::from_str(body).map_err(|source| {
-        // serde's message quotes the answer back.
-        tracing::debug!(
-            target: TARGET,
-            endpoint = %endpoint,
-            line = source.line(),
-            column = source.column(),
-            "block zero does not parse"
-        );
-        NetError::protocol(endpoint, "the answer carries no block id")
-    })?;
+    let block: BlockZero = serde_json::from_str(body)
+        .map_err(|source| unparsed(endpoint, &source, "the answer carries no block id"))?;
     if block.block_id == GENESIS_BLOCK_ID {
         return Ok(Identity::confirmed(format!("tron genesis {GENESIS_BLOCK_ID}")));
     }

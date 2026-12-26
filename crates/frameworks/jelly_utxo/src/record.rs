@@ -111,8 +111,7 @@ fn can_be_speed_up(
 ) -> bool {
     let is_own = |script: &Script| own_scripts.contains(&params.locking(script).script);
     let [output] = tx.output.as_slice() else { return false };
-    !tx.is_coinbase()
-        && is_own(output.script_pubkey.as_script())
+    is_own(output.script_pubkey.as_script())
         && tx.input.iter().all(|txin| {
             prevouts
                 .get(txin.previous_output)
@@ -180,8 +179,6 @@ pub(crate) fn tx_record(
         builder =
             builder.confirmed_at(u64::from(at.height), at.unix_seconds, u64::from(tip_height));
     }
-    // Every record comes from a decoded transaction, so detection stays the default
-    // `Full`.
     (builder.build(), summary.fee)
 }
 
@@ -191,8 +188,9 @@ mod tests {
     use jelly_core::ScriptKind;
 
     use super::*;
+    use crate::fixtures::{BITCOIN, BITCOIN_CASH};
     use crate::test_util::{
-        BITCOIN, BITCOIN_CASH, TestKey, test_key, tx_paying, tx_spending, tx_spending_each, units,
+        TestKey, test_key, tx_paying, tx_spending, tx_spending_each, units, with_tokens,
     };
 
     fn pooled(
@@ -333,14 +331,6 @@ mod tests {
             assert_eq!((record.pays_for, record.can_be_speed_up), (None, false));
             assert!(!record.amount.is_zero(), "it is a payment");
         }
-    }
-
-    fn with_tokens(script: &ScriptBuf) -> ScriptBuf {
-        let mut bytes = vec![0xef];
-        bytes.extend_from_slice(&[0xbb; 32]);
-        bytes.extend_from_slice(&[0x10, 0x01]);
-        bytes.extend_from_slice(script.as_bytes());
-        ScriptBuf::from(bytes)
     }
 
     #[test]

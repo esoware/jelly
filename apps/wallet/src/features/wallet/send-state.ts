@@ -16,7 +16,7 @@ import { attempt, hasCode, ipc } from "@/ipc/client.ts"
 import { isZeroAmount } from "@/lib/amount.ts"
 import { chainMeta, isSameAsset } from "@/lib/chain.ts"
 import { describeFailure } from "@/lib/failure.ts"
-import { MAX_U32, WHOLE_NUMBER } from "@/lib/format.ts"
+import { MAX_U32, WHOLE_NUMBER, parseOptionalWhole } from "@/lib/format.ts"
 import type { Parsed } from "@/lib/format.ts"
 import { moneyKeys } from "@/query/money.ts"
 import { useIpcMutation } from "@/query/mutation.ts"
@@ -45,21 +45,6 @@ export type SendFormErrors = Partial<Record<SendFieldKey, string>>
 type SendRequestResult =
     | { isOk: true; request: TxRequest }
     | { isOk: false; errors: SendFormErrors }
-
-function parseNonce(raw: string): Parsed<number | null> {
-    const text = raw.trim()
-    if (text === "") {
-        return { isOk: true, value: null }
-    }
-    if (!WHOLE_NUMBER.test(text)) {
-        return { isOk: false, error: "Enter the nonce as a whole number." }
-    }
-    const value = Number(text)
-    if (!Number.isSafeInteger(value)) {
-        return { isOk: false, error: "Enter a smaller nonce." }
-    }
-    return { isOk: true, value }
-}
 
 function parseData(raw: string): Parsed<string | null> {
     const text = raw.trim()
@@ -107,7 +92,11 @@ export function buildTxRequest(values: SendFormValues, fee: FeeSelection): SendR
         }
     }
 
-    const nonce = parseNonce(values.nonce)
+    const nonce = parseOptionalWhole(
+        values.nonce,
+        Number.MAX_SAFE_INTEGER,
+        "Enter the nonce as a whole number.",
+    )
     if (!nonce.isOk) {
         errors.nonce = nonce.error
     }

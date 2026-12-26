@@ -6,7 +6,7 @@ import type { IpcError } from "@/ipc/client.ts"
 import { describeFailure } from "@/lib/failure.ts"
 import { notify } from "@/ui/toast.tsx"
 
-interface IpcMutationOptions<TData, TVariables> {
+export interface IpcMutationOptions<TData, TVariables> {
     mutationFn: (variables: TVariables) => Promise<TData>
     errorTitle: string
     invalidates?: readonly QueryKey[] | ((variables: TVariables) => readonly QueryKey[]) | undefined

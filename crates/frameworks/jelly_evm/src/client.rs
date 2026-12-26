@@ -9,9 +9,7 @@ use crate::error::EvmError;
 use crate::fee;
 use crate::method::Method;
 use crate::node::{Answered, EvmNode, RpcCall};
-use crate::rpc::{
-    BlockTag, CallObject, FeeHistory, KnownTx, Landing, LogEntry, LogFilter, Receipt,
-};
+use crate::rpc::{CallObject, FeeHistory, KnownTx, Landing, LogEntry, LogFilter, Receipt};
 use crate::token::{TokenHolding, TokenMeta};
 use crate::units;
 
@@ -30,16 +28,18 @@ pub(crate) enum BalanceRead {
 impl BalanceRead {
     fn call(self) -> RpcCall {
         match self {
-            Self::Native { owner } => RpcCall::new(Method::GetBalance, &(owner, BlockTag::Latest)),
+            Self::Native { owner } => {
+                RpcCall::new(Method::GetBalance, &(owner, BlockNumberOrTag::Latest))
+            }
             Self::Token { owner, token } => RpcCall::new(
                 Method::Call,
                 &(
                     CallObject::read(token.address(), abi::balance_of_calldata(owner)),
-                    BlockTag::Latest,
+                    BlockNumberOrTag::Latest,
                 ),
             ),
             Self::Nonce { owner } => {
-                RpcCall::new(Method::GetTransactionCount, &(owner, BlockTag::Latest))
+                RpcCall::new(Method::GetTransactionCount, &(owner, BlockNumberOrTag::Latest))
             }
         }
     }
@@ -108,7 +108,7 @@ impl EvmClient {
     }
 
     pub(crate) async fn estimate_gas(&self, object: &CallObject) -> Result<u64, EvmError> {
-        let call = RpcCall::new(Method::EstimateGas, &(object, BlockTag::Latest));
+        let call = RpcCall::new(Method::EstimateGas, &(object, BlockNumberOrTag::Latest));
         units::to_u64("gas estimate", self.node.call(&call).await?.decode(Method::EstimateGas)?)
     }
 
@@ -121,7 +121,6 @@ impl EvmClient {
     ) -> Result<(Vec<LogEntry>, u64), EvmError> {
         let calls = [RpcCall::height(least), RpcCall::new(Method::GetLogs, &(filter,))];
         let answered = self.node.batch(&calls).await?;
-        answered.check_count(Method::GetLogs, calls.len())?;
         let height = height_at(&answered, 0)?;
         Ok((answered.decode_at(1, Method::GetLogs)?, height))
     }
@@ -131,7 +130,6 @@ impl EvmClient {
         calls
             .extend(txids.iter().map(|txid| RpcCall::new(Method::GetTransactionReceipt, &(txid,))));
         let answered = self.node.batch(&calls).await?;
-        answered.check_count(Method::GetTransactionReceipt, calls.len())?;
         let mut unmined = Vec::new();
         for (index, txid) in (1..).zip(txids) {
             let receipt: Option<Receipt> =
@@ -153,7 +151,6 @@ impl EvmClient {
             .map(|txid| RpcCall::new(Method::GetTransactionReceipt, &(txid,)))
             .collect();
         let answered = self.node.batch(&calls).await?;
-        answered.check_count(Method::GetTransactionReceipt, txids.len())?;
         txids
             .iter()
             .enumerate()
@@ -193,7 +190,6 @@ impl EvmClient {
             calls.push(RpcCall::new(Method::GetTransactionByHash, &(txid,)));
         }
         let answered = self.node.batch(&calls).await?;
-        answered.check_count(Method::GetTransactionCount, calls.len())?;
         let mut nonces = Vec::with_capacity(owners.len());
         for (position, owner) in owners.iter().enumerate() {
             let nonce: U256 = answered.decode_at(position, Method::GetTransactionCount)?;
@@ -263,7 +259,7 @@ impl EvmClient {
             Method::Call,
             &(
                 CallObject::read(MULTICALL3, abi::aggregate3_calldata(calls.to_vec())),
-                BlockTag::Latest,
+                BlockNumberOrTag::Latest,
             ),
         );
         let rows = self.aggregated(&self.node.call(&call).await?, calls.len())?;
@@ -324,12 +320,14 @@ impl EvmClient {
         let mut batch = Vec::with_capacity(nonces.len() + 2);
         batch.push(RpcCall::new(
             Method::Call,
-            &(CallObject::read(MULTICALL3, abi::aggregate3_calldata(calls)), BlockTag::Latest),
+            &(
+                CallObject::read(MULTICALL3, abi::aggregate3_calldata(calls)),
+                BlockNumberOrTag::Latest,
+            ),
         ));
         batch.extend(nonces);
         batch.push(RpcCall::height(FIRST_SYNCED_BLOCK));
         let answered = self.node.batch(&batch).await?;
-        answered.check_count(Method::Call, batch.len())?;
         let height = height_at(&answered, batch.len() - 1)?;
         let mut balances = self.aggregated(&answered, aggregated)?.into_iter();
         let mut position = 0;
@@ -363,7 +361,6 @@ impl EvmClient {
             .collect();
         calls.push(RpcCall::height(FIRST_SYNCED_BLOCK));
         let answered = self.node.batch(&calls).await?;
-        answered.check_count(Method::GetBalance, calls.len())?;
         let rows = reads
             .iter()
             .enumerate()
@@ -388,7 +385,9 @@ impl EvmClient {
         let native_read = BalanceRead::Native { owner };
         let token_read = token.map(|token| (token, BalanceRead::Token { owner, token }));
         let mut calls = vec![
-            RpcCall::new(Method::GetTransactionCount, &(owner, BlockTag::Pending)),
+            // Counts the sender's executable mempool, so two sends in a row don't read the same
+            // nonce.
+            RpcCall::new(Method::GetTransactionCount, &(owner, BlockNumberOrTag::Pending)),
             native_read.call(),
         ];
         if let Some((_, read)) = token_read {
@@ -403,7 +402,6 @@ impl EvmClient {
         }
 
         let answered = self.node.batch(&calls).await?;
-        answered.check_count(Method::GetTransactionCount, calls.len())?;
         let nonce: U256 = answered.decode_at(0, Method::GetTransactionCount)?;
         let native = native_read.decode(&answered, 1)?;
         let mut next = 2;
@@ -436,7 +434,7 @@ impl EvmClient {
         let calldata = abi::l1_fee_upper_bound_calldata(unsigned_tx_size);
         let call = RpcCall::new(
             Method::Call,
-            &(CallObject::read(abi::GAS_PRICE_ORACLE, calldata), BlockTag::Latest),
+            &(CallObject::read(abi::GAS_PRICE_ORACLE, calldata), BlockNumberOrTag::Latest),
         );
         let returned: Bytes = self.node.call(&call).await?.decode(Method::Call)?;
         if returned.is_empty() {
@@ -454,7 +452,7 @@ impl EvmClient {
 fn fee_history_call(blocks: u64) -> RpcCall {
     RpcCall::new(
         Method::FeeHistory,
-        &(U256::from(blocks.max(1)), BlockTag::Latest, fee::REWARD_PERCENTILES),
+        &(U256::from(blocks.max(1)), BlockNumberOrTag::Latest, fee::REWARD_PERCENTILES),
     )
 }
 

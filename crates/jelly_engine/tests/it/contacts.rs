@@ -7,9 +7,10 @@ use crate::common::{PASSWORD, harness, secret};
 const CHECKSUMMED: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
 const BAD_CHECKSUM: &str = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAeD";
 const BITCOIN: &str = "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu";
+const NOT_BITCOIN: &str = "The Bitcoin address has an invalid character at position 1.";
 
 fn is_invalid(outcome: &Result<impl Debug, CoreError>, wanted: &str) -> bool {
-    matches!(outcome, Err(CoreError::InvalidInput { field, .. }) if *field == wanted)
+    matches!(outcome, Err(CoreError::InvalidInput { detail }) if detail == wanted)
 }
 
 #[tokio::test]
@@ -37,12 +38,15 @@ async fn an_address_the_chain_refuses_never_reaches_the_book() {
     harness.seed_wallet("strict").await;
 
     let typo = harness.engine.add_contact(ChainId::Ethereum, BAD_CHECKSUM, "Typo", None).await;
-    assert!(is_invalid(&typo, "address"), "{typo:?}");
+    assert!(
+        is_invalid(&typo, "The Ethereum address checksum is incorrect. Check the address."),
+        "{typo:?}"
+    );
     let wrong_chain =
         harness.engine.add_contact(ChainId::Bitcoin, CHECKSUMMED, "Wrong", None).await;
-    assert!(is_invalid(&wrong_chain, "address"), "{wrong_chain:?}");
+    assert!(is_invalid(&wrong_chain, NOT_BITCOIN), "{wrong_chain:?}");
     let nameless = harness.engine.add_contact(ChainId::Bitcoin, BITCOIN, " ", None).await;
-    assert!(is_invalid(&nameless, "name"), "{nameless:?}");
+    assert!(is_invalid(&nameless, "Enter a name for this contact."), "{nameless:?}");
 
     assert!(harness.engine.list_contacts().await.unwrap().is_empty());
 }
@@ -67,7 +71,7 @@ async fn an_edit_checks_the_new_address_against_the_saved_chain() {
     let saved = harness.engine.add_contact(ChainId::Bitcoin, BITCOIN, "Bob", None).await.unwrap();
 
     let refused = harness.engine.update_contact(saved.id, CHECKSUMMED, "Bob", None).await;
-    assert!(is_invalid(&refused, "address"), "{refused:?}");
+    assert!(is_invalid(&refused, NOT_BITCOIN), "{refused:?}");
 
     let edited = harness
         .engine

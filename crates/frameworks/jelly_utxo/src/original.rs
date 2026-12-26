@@ -89,7 +89,7 @@ mod tests {
     #[test]
     fn an_original_carries_the_fee_and_rate_it_actually_paid() {
         let scene = bitcoin_scene();
-        let (original, _) = sent_original(&scene, Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
+        let original = sent_original(&scene, Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
         assert_eq!(original.inputs().len(), 1);
         assert_eq!(original.inputs()[0].value(), units(FUNDED_SAT));
         assert!(original.is_replaceable());
@@ -101,7 +101,7 @@ mod tests {
     #[test]
     fn an_original_whose_funding_is_missing_is_refused() {
         let scene = bitcoin_scene();
-        let (original, _) = sent_original(&scene, Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
+        let original = sent_original(&scene, Some(PAID_SAT), ONE_PER_VB, FUNDED_SAT);
         assert!(matches!(
             Original::new(original.tx().clone(), &[]),
             Err(UtxoError::MissingPrevout { index: 0 })

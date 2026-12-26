@@ -39,9 +39,7 @@ export function useDialogPayload<T>(): DialogPayload<T> {
         },
         props: {
             open: isOpen,
-            onOpenChange: (open) => {
-                setIsOpen(open)
-            },
+            onOpenChange: setIsOpen,
             onOpenChangeComplete: (open) => {
                 if (!open && !isOpen) {
                     setPayload(null)
@@ -132,7 +130,7 @@ export function DialogPopup({ size = "md", hasCloseButton = true, children }: Di
                 <BaseDialog.Popup
                     ref={bindPopup}
                     inert={!isOpen}
-                    className={`relative flex max-h-full min-h-0 w-full motion-pop flex-col overflow-hidden rounded-xl overlay-lg outline-none app-region-no-drag ${POPUP_SIZE_CLASSES[size]}`}
+                    className={`relative flex max-h-full min-h-0 w-full motion-pop flex-col overflow-hidden rounded-xl border border-edge bg-surface shadow-lg outline-none app-region-no-drag ${POPUP_SIZE_CLASSES[size]}`}
                 >
                     <RetainedChildren isOpen={isOpen}>{children}</RetainedChildren>
                     {hasCloseButton ? (

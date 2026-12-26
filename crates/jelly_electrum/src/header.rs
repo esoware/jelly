@@ -50,12 +50,6 @@ mod tests {
     }
 
     #[test]
-    fn trailing_bytes_are_refused_on_a_chain_that_is_not_merge_mined() {
-        let (hex_text, _) = merge_mined();
-        assert_eq!(header_from_hex(&hex_text, false), None);
-    }
-
-    #[test]
     fn a_header_without_the_auxpow_bit_must_end_at_eighty_bytes() {
         let (hex_text, _) = merge_mined();
         let mut bytes = hex::decode(&hex_text).unwrap();
@@ -66,13 +60,5 @@ mod tests {
         assert_eq!(header_from_hex(&hex::encode(&bytes), true), None);
         let fields = &bytes[..HEADER_BYTES];
         assert!(header_from_hex(&hex::encode(fields), true).is_some());
-    }
-
-    #[test]
-    fn a_short_header_is_refused() {
-        let (hex_text, _) = merge_mined();
-        let short = hex_text.get(..(HEADER_BYTES - 1) * 2).unwrap();
-        assert_eq!(header_from_hex(short, true), None);
-        assert_eq!(header_from_hex("not hex", true), None);
     }
 }

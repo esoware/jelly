@@ -48,8 +48,9 @@ async fn the_chains_without_segwit_derive_bip44_pay_to_public_key_hash() {
         assert!(added.address.starts_with(leading), "{}", added.address);
 
         let refused = harness.engine.add_address(chain, Some(ScriptKind::P2wpkh), None).await;
+        let wanted = format!("{} does not support this address type.", chain.display_name());
         assert!(
-            matches!(refused, Err(CoreError::InvalidInput { field: "key", .. })),
+            matches!(refused, Err(CoreError::InvalidInput { ref detail }) if *detail == wanted),
             "{chain:?} has no segwit family: {refused:?}"
         );
     }
@@ -86,18 +87,21 @@ async fn a_flavor_the_chain_does_not_have_is_refused() {
 
     let refused = harness.engine.add_address(ChainId::Litecoin, Some(ScriptKind::P2tr), None).await;
     assert!(
-        matches!(refused, Err(CoreError::InvalidInput { field: "key", .. })),
+        matches!(refused, Err(CoreError::InvalidInput { ref detail })
+            if detail == "Litecoin does not support this address type."),
         "litecoin has no taproot family: {refused:?}"
     );
     let refused =
         harness.engine.add_address(ChainId::Ethereum, Some(ScriptKind::P2wpkh), None).await;
     assert!(
-        matches!(refused, Err(CoreError::InvalidInput { field: "key", .. })),
+        matches!(refused, Err(CoreError::InvalidInput { ref detail })
+            if detail == "Ethereum addresses do not have a script type."),
         "an account chain has no script flavors: {refused:?}"
     );
     let refused = harness.engine.add_address(ChainId::Monero, Some(ScriptKind::P2tr), None).await;
     assert!(
-        matches!(refused, Err(CoreError::InvalidInput { field: "key", .. })),
+        matches!(refused, Err(CoreError::InvalidInput { ref detail })
+            if detail == "Monero addresses do not have a script type."),
         "neither does monero: {refused:?}"
     );
 
@@ -234,30 +238,21 @@ async fn a_standalone_key_round_trips_and_can_be_deleted() {
     assert!(added.address.starts_with("bc1q"), "{}", added.address);
 
     let exported = harness.engine.export_private_key(id, secret(PASSWORD)).await.unwrap();
-    let reimport = async || {
-        harness
-            .engine
-            .import_private_key(
-                ChainId::Bitcoin,
-                SecretText::new(exported.as_str().to_owned()),
-                None,
-                Some(ScriptKind::P2wpkh),
-                None,
-            )
-            .await
-    };
-    let refused = reimport().await;
-    assert!(matches!(refused, Err(CoreError::AlreadyExists { .. })), "{refused:?}");
 
-    let refused = harness.engine.delete_key(id, secret(PASSWORD), "please").await;
-    assert!(matches!(refused, Err(CoreError::ConfirmationRequired { .. })), "{refused:?}");
+    for wrong in ["delete", "DELETE ", ""] {
+        let refused = harness.engine.delete_key(id, secret(PASSWORD), wrong).await;
+        assert!(matches!(refused, Err(CoreError::ConfirmationRequired { .. })), "{refused:?}");
+    }
     let refused = harness.engine.delete_key(id, secret(OTHER_PASSWORD), "DELETE").await;
     assert!(matches!(refused, Err(CoreError::WrongPassword)), "{refused:?}");
 
     harness.engine.delete_key(id, secret(PASSWORD), "DELETE").await.unwrap();
     assert!(harness.engine.list_addresses(None).await.unwrap().is_empty());
 
-    let restored = reimport().await.unwrap();
+    let key = SecretText::new(exported.as_str().to_owned());
+    let script = Some(ScriptKind::P2wpkh);
+    let restored =
+        harness.engine.import_private_key(ChainId::Bitcoin, key, None, script, None).await.unwrap();
     assert_eq!(restored.address, added.address);
 }
 

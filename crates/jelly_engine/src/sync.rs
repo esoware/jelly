@@ -2,11 +2,11 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use jelly_core::{
-    Address, ChainAdapter, ChainId, ChainSyncProgress, CoreError, KeyKind, TxConfirmation, TxId,
-    WalletEvent, WatchedAddress, confirmations, duration_millis, random_bytes,
+    Address, ChainAdapter, ChainId, ChainSyncProgress, CoreError, KeyKind, TxId, WalletEvent,
+    WatchedAddress, confirmations, full_jitter,
 };
 use jelly_keypair::Ed25519Key;
-use jelly_store::{AddressRow, ChainStatePatch, Patch, TxFilter};
+use jelly_store::{AddressRow, ChainStatePatch, TxFilter};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -33,13 +33,7 @@ impl ChainLoop {
     pub(crate) async fn run(self, weak: Weak<Inner>) {
         let mut failures: u32 = 0;
         let mut stored = None;
-        loop {
-            if self.supervision.is_cancelled() {
-                break;
-            }
-            let Some(inner) = weak.upgrade() else {
-                break;
-            };
+        while let Some(inner) = weak.upgrade() {
             let pass = self.pass(&inner, &mut stored);
             let Some(outcome) = self.supervision.run_until_cancelled(pass).await else {
                 break;
@@ -102,14 +96,12 @@ impl ChainLoop {
 
         let sink = inner.events.sink();
         let deadline = inner.clock.deadline_in(inner.config.pass_budget);
-        let pass = timeout(inner.config.pass_watchdog(), self.adapter.sync(deadline, &sink));
+        let watchdog = inner.config.pass_budget + inner.config.pass_grace;
+        let pass = timeout(watchdog, self.adapter.sync(deadline, &sink));
         match pass.await {
             Ok(Ok(progress)) => {
                 inner.chains.status.record_success(chain, progress);
                 persist_progress(inner, session.wallet_id(), progress, stored).await;
-                // Straight out, because the pump would deliver it after the status this pass
-                // just recorded.
-                inner.events.publish(WalletEvent::SyncProgress(progress));
                 if let Some(tip) = progress.tip_height {
                     let prior_tip = self.slot.announce_tip(tip);
                     announce_confirmations(inner, session.wallet_id(), chain, prior_tip, tip).await;
@@ -190,10 +182,7 @@ async fn announce_confirmations(
         let is_announceable_before =
             prior_tip.is_some_and(|prior| is_announceable(row.height, prior));
         if is_announceable_before || is_announceable(row.height, tip) {
-            inner.events.publish(WalletEvent::TxConfirmed(TxConfirmation {
-                txid: TxId::new(chain, row.txid),
-                confirmations: confirmations(row.height, tip),
-            }));
+            inner.events.publish(WalletEvent::TxConfirmed(TxId::new(chain, row.txid)));
         }
     }
 }
@@ -206,7 +195,7 @@ async fn persist_progress(
     stored: &mut Option<ChainStatePatch>,
 ) {
     let patch = ChainStatePatch {
-        synced_height: progress.synced_height.map_or(Patch::Keep, Patch::Set),
+        synced_height: progress.synced_height,
         is_history_complete: Some(progress.is_history_complete),
         ..ChainStatePatch::default()
     };
@@ -223,22 +212,8 @@ async fn persist_progress(
     }
 }
 
-pub(crate) fn interval_for(default_secs: u32, wallet_override_secs: Option<u32>) -> Duration {
-    Duration::from_secs(u64::from(wallet_override_secs.unwrap_or(default_secs)))
-}
-
 fn backoff(base: Duration, failures: u32) -> Duration {
-    if failures == 0 {
-        return base;
-    }
     full_jitter((base * (1 << failures.min(16))).min(SYNC_BACKOFF_MAX))
-}
-
-fn full_jitter(ceiling: Duration) -> Duration {
-    let Ok(bytes) = random_bytes::<8>() else {
-        return ceiling;
-    };
-    Duration::from_millis(u64::from_be_bytes(*bytes) % (duration_millis(ceiling) + 1))
 }
 
 #[cfg(test)]
@@ -248,15 +223,8 @@ mod tests {
     #[test]
     fn backoff_never_exceeds_its_cap() {
         let base = Duration::from_secs(5);
-        assert_eq!(backoff(base, 0), base);
         for failures in 1..=20 {
             assert!(backoff(base, failures) <= SYNC_BACKOFF_MAX);
         }
-    }
-
-    #[test]
-    fn intervals_prefer_the_wallet_override() {
-        assert_eq!(interval_for(30, Some(7)), Duration::from_secs(7));
-        assert_eq!(interval_for(8, None), Duration::from_secs(8));
     }
 }

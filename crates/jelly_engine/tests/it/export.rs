@@ -1,4 +1,4 @@
-use jelly_core::{ChainId, CoreError, PhraseLength, ScriptKind, WalletColor};
+use jelly_core::{ChainId, CoreError, ScriptKind};
 use jelly_engine::PassphraseInput;
 
 use crate::common::{OTHER_PASSWORD, PASSWORD, harness, prompt, secret, stored};
@@ -53,17 +53,7 @@ async fn a_stored_passphrase_exports_unchanged_after_reopening_and_password_rota
     const PASSPHRASE: &str = "  eleven\t marmots\n\u{e9}\u{301}  ";
 
     let harness = harness().await;
-    let created = harness
-        .engine
-        .create_seed_wallet(
-            "stored",
-            WalletColor::default(),
-            secret(PASSWORD),
-            PhraseLength::Twelve,
-            stored(PASSPHRASE),
-        )
-        .await
-        .unwrap();
+    let created = harness.seed_wallet_with("stored", stored(PASSPHRASE)).await;
     harness.engine.lock_wallet().await;
     harness.engine.unlock_wallet(created.wallet.id, secret(PASSWORD), None).await.unwrap();
 
@@ -83,17 +73,7 @@ async fn a_passphrase_that_is_not_stored_cannot_be_exported() {
     for (name, passphrase) in
         [("no passphrase", PassphraseInput::None), ("prompted", prompt("eleven marmots"))]
     {
-        harness
-            .engine
-            .create_seed_wallet(
-                name,
-                WalletColor::default(),
-                secret(PASSWORD),
-                PhraseLength::Twelve,
-                passphrase,
-            )
-            .await
-            .unwrap();
+        harness.seed_wallet_with(name, passphrase).await;
 
         let refused = harness.engine.export_seed_passphrase(secret(PASSWORD)).await;
         assert!(matches!(refused, Err(CoreError::NotFound { .. })), "{refused:?}");

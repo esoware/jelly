@@ -1,5 +1,3 @@
-#[cfg(any(test, feature = "test-util"))]
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
@@ -41,24 +39,13 @@ pub(crate) struct Events {
     sender: mpsc::Sender<Inbound>,
     outbound: broadcast::Sender<WalletEvent>,
     losses: AtomicU64,
-    #[cfg(any(test, feature = "test-util"))]
-    dropped: Arc<AtomicU64>,
 }
 
 impl Events {
     pub(crate) fn new(capacity: usize) -> (Self, mpsc::Receiver<Inbound>) {
         let (sender, receiver) = mpsc::channel(capacity);
         let (outbound, _) = broadcast::channel(capacity);
-        (
-            Self {
-                sender,
-                outbound,
-                losses: AtomicU64::new(0),
-                #[cfg(any(test, feature = "test-util"))]
-                dropped: Arc::new(AtomicU64::new(0)),
-            },
-            receiver,
-        )
+        (Self { sender, outbound, losses: AtomicU64::new(0) }, receiver)
     }
 
     /// Counts the times the pump dropped rows it couldn't persist. A scope read after a
@@ -72,11 +59,7 @@ impl Events {
     }
 
     pub(crate) fn sink(&self) -> EngineSink {
-        EngineSink {
-            sender: self.sender.clone(),
-            #[cfg(any(test, feature = "test-util"))]
-            dropped: Arc::clone(&self.dropped),
-        }
+        EngineSink { sender: self.sender.clone() }
     }
 
     /// Waits for room instead of dropping, because losing the cursor would cost a rescan.
@@ -100,18 +83,11 @@ impl Events {
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<WalletEvent> {
         self.outbound.subscribe()
     }
-
-    #[cfg(any(test, feature = "test-util"))]
-    pub(crate) fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::SeqCst)
-    }
 }
 
 #[derive(Debug)]
 pub(crate) struct EngineSink {
     sender: mpsc::Sender<Inbound>,
-    #[cfg(any(test, feature = "test-util"))]
-    dropped: Arc<AtomicU64>,
 }
 
 #[async_trait]
@@ -122,12 +98,7 @@ impl EventSink for EngineSink {
     }
 
     fn try_emit(&self, event: WalletEvent) {
-        let outcome = self.sender.try_send(Inbound::Event(event));
-        #[cfg(any(test, feature = "test-util"))]
-        if outcome.is_err() {
-            self.dropped.fetch_add(1, Ordering::SeqCst);
-        }
-        drop(outcome);
+        let _ = self.sender.try_send(Inbound::Event(event));
     }
 }
 
@@ -135,5 +106,23 @@ pub(crate) const fn announcement(record: TxRecord, write: TxWrite) -> WalletEven
     match write {
         TxWrite::Inserted => WalletEvent::TxDetected(record),
         TxWrite::Updated => WalletEvent::TxUpdated(record),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jelly_core::{ChainId, ChainSyncProgress};
+
+    use super::*;
+
+    #[test]
+    fn a_full_sink_drops_what_does_not_fit() {
+        let (events, mut inbound) = Events::new(1);
+        let sink = events.sink();
+        let progress = ChainSyncProgress::at_tip(ChainId::Bitcoin, 1, false);
+        sink.try_emit(WalletEvent::SyncProgress(progress));
+        sink.try_emit(WalletEvent::SyncProgress(progress));
+        inbound.try_recv().unwrap();
+        inbound.try_recv().unwrap_err();
     }
 }

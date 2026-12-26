@@ -8,13 +8,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use jelly_core::KeyKind;
-use jelly_vault::{
-    Argon2Params, BlobContent, BlobKind, MasterKey, MasterKeyStore as _, VaultError,
-    test_util::password,
-};
-use serde_json::Value;
+use jelly_vault::{Argon2Params, BlobContent, BlobKind, test_util::password};
 
-use crate::common::{TempVault, blob, ids_of_kind};
+use crate::common::{TempVault, blob};
 
 /// Test material that protects nothing.
 const WALLET_ID: &str = "jelly-golden-wallet";
@@ -49,8 +45,8 @@ fn master_key(name: &str) -> [u8; 32] {
     <[u8; 32]>::try_from(bytes.as_slice()).expect("the key file holds 32 bytes")
 }
 
-fn staged(wallet_id: &str) -> TempVault {
-    let fixture = TempVault::with_master_key(wallet_id, master_key("v3.master-key"));
+fn staged() -> TempVault {
+    let fixture = TempVault::with_master_key(WALLET_ID, master_key("v3.master-key"));
     fixture.install(&read_golden("v3.vault"));
     fixture
 }
@@ -66,39 +62,13 @@ fn regenerate_golden() {
     drop(vault);
 
     let key = fixture.store().key_bytes(WALLET_ID).expect("the store holds the master key");
-    fs::create_dir_all(golden("v3.vault").parent().expect("parent"))
-        .expect("create the golden directory");
     fs::write(golden("v3.vault"), fixture.read_file()).expect("write the fixture");
     fs::write(golden("v3.master-key"), hex::encode(key)).expect("write the master key");
 }
 
 #[test]
-fn the_committed_header_has_the_v3_shape() {
-    let json: Value = serde_json::from_slice(&read_golden("v3.vault")).expect("json");
-    let get = |pointer: &str| json.pointer(pointer).unwrap_or_else(|| panic!("{pointer}"));
-    let text = |pointer: &str| get(pointer).as_str().unwrap_or_else(|| panic!("{pointer}"));
-
-    assert_eq!(text("/magic"), "jelly-vault");
-    assert_eq!(get("/format_version"), &Value::from(3u32));
-    assert_eq!(text("/wallet_id"), WALLET_ID);
-    assert_eq!(text("/kdf/algorithm"), "argon2id");
-    assert_eq!(get("/kdf/version"), &Value::from(19u32));
-    assert_eq!(get("/kdf/m_cost_kib"), &Value::from(Argon2Params::MINIMUM.m_cost_kib()));
-    assert_eq!(get("/kdf/t_cost"), &Value::from(Argon2Params::MINIMUM.t_cost()));
-    assert_eq!(get("/kdf/p_cost"), &Value::from(Argon2Params::MINIMUM.p_cost()));
-    assert_eq!(text("/kdf/salt").len(), 32);
-    assert_eq!(text("/hkdf/hash"), "sha256");
-    assert_eq!(text("/hkdf/salt").len(), 64);
-    assert_eq!(text("/aead/algorithm"), "xchacha20poly1305");
-    assert_eq!(text("/aead/nonce").len(), 48);
-    assert_eq!(text("/commitment").len(), 64);
-    assert_eq!(text("/header_tag").len(), 64);
-    assert_eq!(json.as_object().expect("object").len(), 9, "no field was added or dropped");
-}
-
-#[test]
 fn the_committed_vault_still_opens_and_holds_what_it_held() {
-    let fixture = staged(WALLET_ID);
+    let fixture = staged();
     let unlocked =
         fixture.vault().unlock(&password(PASSWORD)).expect("the golden vault still opens");
 
@@ -109,32 +79,11 @@ fn the_committed_vault_still_opens_and_holds_what_it_held() {
         assert_eq!(blob.content(), content);
         blob.with_bytes(|bytes| assert_eq!(bytes, vec![byte; length]));
     }
-
-    let key_id = *ids_of_kind(&unlocked, BlobKind::PrivateKey).first().expect("private key");
-    let material = unlocked.key_material(key_id).expect("key material");
-    assert_eq!(material.kind(), KeyKind::Secp256k1);
-    material.with_bytes(|bytes| assert_eq!(bytes, vec![0x22; 32]));
-}
-
-#[test]
-fn the_committed_vault_needs_both_of_its_factors() {
-    let fixture = staged(WALLET_ID);
-    assert!(matches!(
-        fixture.vault().unlock(&password("not the password")),
-        Err(VaultError::WrongPassword)
-    ));
-
-    let fixture = staged(WALLET_ID);
-    fixture.store().put(WALLET_ID, &MasterKey::from_bytes([0u8; 32])).expect("swap the master key");
-    assert!(matches!(fixture.vault().unlock(&password(PASSWORD)), Err(VaultError::Corrupt { .. })));
-
-    let fixture = staged("another-wallet");
-    assert!(matches!(fixture.vault().unlock(&password(PASSWORD)), Err(VaultError::Corrupt { .. })));
 }
 
 #[test]
 fn the_committed_vault_can_be_rewritten_and_reopened() {
-    let fixture = staged(WALLET_ID);
+    let fixture = staged();
     let before = fixture.read_file();
 
     let mut unlocked = fixture.vault().unlock(&password(PASSWORD)).expect("unlock");

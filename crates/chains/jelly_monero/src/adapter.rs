@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink,
-    FeeQuote, KeyMaterial, RetryPolicy, SignedTx, Subaddresses, TxId, TxRequest, UnsignedTx,
-    WatchedAddress, duration_millis, sole_key,
+    ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, Deadline, EventSink, FeeQuote,
+    KeyMaterial, SignedTx, Subaddresses, TxId, TxRequest, UnsignedTx, WatchedAddress,
+    duration_millis, sole_key,
 };
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Mutex as AsyncMutex;
@@ -98,48 +98,32 @@ impl fmt::Debug for MoneroAdapter {
     }
 }
 
-pub struct MoneroAdapterBuilder {
-    node: Arc<dyn MoneroNode>,
-    account: MoneroAccount,
-    config: MoneroConfig,
-    cursors: Arc<dyn CursorStore>,
-    clock: Arc<dyn Clock>,
-    restore_height: u64,
-}
-
-impl fmt::Debug for MoneroAdapterBuilder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MoneroAdapterBuilder")
-            .field("account", &self.account)
-            .field("restore_height", &self.restore_height)
-            .finish_non_exhaustive()
-    }
-}
-
-impl MoneroAdapterBuilder {
-    #[cfg(feature = "test-util")]
-    #[must_use]
-    pub const fn config(mut self, config: MoneroConfig) -> Self {
-        self.config = config;
-        self
-    }
-
-    pub async fn build(self) -> Result<MoneroAdapter, ChainError> {
-        let blobs = Blobs::new(self.cursors);
+impl MoneroAdapter {
+    /// A `restore_height` above the wallet's birthday misses funds silently. Pass zero
+    /// when unsure.
+    pub async fn new(
+        node: Arc<dyn MoneroNode>,
+        account: MoneroAccount,
+        config: MoneroConfig,
+        cursors: Arc<dyn CursorStore>,
+        clock: Arc<dyn Clock>,
+        restore_height: u64,
+    ) -> Result<Self, ChainError> {
+        let blobs = Blobs::new(cursors);
         let state = blobs
             .restore(
-                self.account.public_spend(),
-                self.restore_height,
-                (self.config.lookahead_major, self.config.lookahead_minor),
+                account.public_spend(),
+                restore_height,
+                (config.lookahead_major, config.lookahead_minor),
             )
             .await?;
-        let carried = AsyncMutex::new(Carried::new(&self.config));
-        Ok(MoneroAdapter {
-            node: self.node,
-            account: Arc::new(self.account),
-            config: self.config,
+        let carried = AsyncMutex::new(Carried::new(&config));
+        Ok(Self {
+            node,
+            account: Arc::new(account),
+            config,
             blobs,
-            clock: self.clock,
+            clock,
             state: Mutex::new(state),
             watched: RwLock::new(Arc::default()),
             awaiting_broadcast: Mutex::new(VecDeque::new()),
@@ -147,27 +131,6 @@ impl MoneroAdapterBuilder {
             distribution: AsyncMutex::new(None),
             carried,
         })
-    }
-}
-
-impl MoneroAdapter {
-    /// A `restore_height` above the wallet's birthday misses funds silently. Pass zero
-    /// when unsure.
-    pub fn builder(
-        node: Arc<dyn MoneroNode>,
-        account: MoneroAccount,
-        cursors: Arc<dyn CursorStore>,
-        clock: Arc<dyn Clock>,
-        restore_height: u64,
-    ) -> MoneroAdapterBuilder {
-        MoneroAdapterBuilder {
-            node,
-            account,
-            config: MoneroConfig::default(),
-            cursors,
-            clock,
-            restore_height,
-        }
     }
 
     #[cfg(feature = "test-util")]
@@ -240,7 +203,7 @@ impl MoneroAdapter {
     /// than every decoy in its ring.
     fn plan(
         &self,
-        parsed: send::Request,
+        parsed: &send::Request,
         ladder: &FeeLadder,
         ring_height: u64,
     ) -> Result<send::Plan, MoneroError> {
@@ -253,10 +216,10 @@ impl MoneroAdapter {
         if parsed.target_piconero.is_none() {
             spendable_outputs.retain(|owned| fee::is_worth_spending(owned.amount(), rate));
         }
-        let is_truncated = spendable_outputs.len() > self.config.inputs();
+        let is_truncated = spendable_outputs.len() > self.config.max_inputs;
         let candidates = spendable_outputs
             .into_iter()
-            .take(self.config.inputs())
+            .take(self.config.max_inputs)
             .map(|owned| {
                 let key_image = owned.key_image();
                 Candidate {
@@ -340,10 +303,6 @@ impl MoneroAdapter {
 
 #[async_trait]
 impl ChainAdapter for MoneroAdapter {
-    fn chain(&self) -> ChainId {
-        CHAIN
-    }
-
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         let watched = Watched::from(addresses);
         // Lock order is state, then watched.
@@ -407,7 +366,7 @@ impl ChainAdapter for MoneroAdapter {
         let parsed = send::Request::parse(request, &self.watched.read())?;
         let ladder = self.ladder().await?;
         let distribution = self.distribution(parsed.subaddress.major).await?;
-        let plan = self.plan(parsed, &ladder, distribution.height())?;
+        let plan = self.plan(&parsed, &ladder, distribution.height())?;
         let mut chosen = BTreeMap::new();
         let built = send::build(
             self.node.as_ref(),
@@ -479,9 +438,6 @@ impl ChainAdapter for MoneroAdapter {
                 .map_err(ChainError::unresolved)?;
         match reply {
             BroadcastReply::Accepted => Ok(TxId::new(CHAIN, hex::encode(txid))),
-            BroadcastReply::Refused(rejection) if rejection.retry == RetryPolicy::AlreadyLanded => {
-                Ok(TxId::new(CHAIN, hex::encode(txid)))
-            }
             // A refusal proves that no node holds it only if none could have read it before.
             BroadcastReply::Refused(rejection)
                 if rejection.retry.proves_absent()
@@ -592,7 +548,7 @@ mod tests {
             })
             .collect();
         let pool = runtime.pool(CHAIN, Transport::MoneroRpc, Arc::new(connector), endpoints);
-        (runtime, PooledNode::new(Arc::new(pool)).expect("a monero pool"))
+        (runtime, PooledNode::new(Arc::new(pool)))
     }
 
     async fn adapter(daemons: &[&LoopbackHttp]) -> MoneroAdapter {
@@ -600,8 +556,7 @@ mod tests {
         let (_, node) = pooled(daemons);
         let node = Arc::new(node);
         let cursors = Arc::new(MemoryCursorStore::new());
-        MoneroAdapter::builder(node, account(), cursors, clock, HEIGHT)
-            .build()
+        MoneroAdapter::new(node, account(), MoneroConfig::default(), cursors, clock, HEIGHT)
             .await
             .expect("the adapter builds")
     }

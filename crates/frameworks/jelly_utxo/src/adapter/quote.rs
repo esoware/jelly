@@ -5,6 +5,7 @@ use crate::adapter::send::{self, Plan};
 use crate::error::UtxoError;
 use crate::fee::fee_for;
 use crate::params::UtxoParams;
+use crate::utxo::value_of;
 use crate::weight::predict_weight;
 
 fn price(
@@ -15,7 +16,8 @@ fn price(
 ) -> Result<(Amount, Option<Amount>), UtxoError> {
     match send::build(params, fee_context, plan, rate) {
         Ok(built) => {
-            Ok((built.selection.fee, plan.is_send_max().then_some(built.selection.recipient_value)))
+            let paid = value_of(&built.payload.unsigned_tx().output[0]);
+            Ok((built.payload.fee(), plan.is_send_max().then_some(paid)))
         }
         Err(UtxoError::InsufficientFunds { .. } | UtxoError::Unconfirmed { .. })
             if !plan.is_send_max() =>

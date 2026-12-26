@@ -13,13 +13,14 @@ use jelly_keypair::{
 use jelly_mnemonic::Mnemonic;
 use jelly_store::{AddressRow, NewAddress};
 use jelly_vault::{BlobContent, EntryId, SecretBlob};
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::SecretString;
 use serde::Serialize;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use crate::error::derivation_slot;
 use crate::session::Session;
+use crate::wallet::ACCOUNT_INDEX;
 use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::address";
@@ -97,7 +98,7 @@ impl WalletEngine {
         if spec.has_subaddresses {
             return self.add_subaddress_for(&session, chain, script, label).await;
         }
-        let family = family_for(spec, script)?;
+        let family = family_for(spec, script);
         // TON's wallet versions share one path family, so only a same-flavor address takes
         // an index.
         let flavor = spec.resolve_script(None, script)?;
@@ -153,10 +154,9 @@ impl WalletEngine {
         script: Option<ScriptKind>,
         label: Option<String>,
     ) -> Result<AddressRecord, CoreError> {
-        session.account_key(chain)?;
         // Only refuses a requested flavor, since a subaddress chain has none.
         session.entry(chain).spec().resolve_script(None, script)?;
-        let major = session.account();
+        let major = ACCOUNT_INDEX;
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
@@ -213,22 +213,20 @@ impl WalletEngine {
         &self,
         chain: ChainId,
         input: SecretText,
-        key_password: Option<SecretString>,
+        key_password: Option<SecretText>,
         script: Option<ScriptKind>,
         label: Option<String>,
     ) -> Result<AddressRecord, CoreError> {
         let session = self.require_session().await?;
         require_standalone_keys(self.inner.table.spec(chain))?;
-        let password =
-            key_password.map(|password| SecretText::new(password.expose_secret().to_owned()));
         let table = self.inner.table;
         let slot = derivation_slot().await;
         // A keystore file's KDF can run for a second.
         let key = session
             .derive(move |session| {
                 let _slot = slot;
-                let ImportedKey { material, named_script } =
-                    input.with_str(|input| import_key(table, chain, input, password.as_ref()))?;
+                let ImportedKey { material, named_script } = input
+                    .with_str(|input| import_key(table, chain, input, key_password.as_ref()))?;
                 StandaloneKey::new(session.entry(chain), material, script.or(named_script))
             })
             .await?;
@@ -267,7 +265,11 @@ impl WalletEngine {
         password: SecretString,
         confirmation: &str,
     ) -> Result<(), CoreError> {
-        require_confirmation(confirmation)?;
+        if confirmation != DELETE_KEY_CONFIRMATION {
+            return Err(CoreError::ConfirmationRequired {
+                expected: String::from(DELETE_KEY_CONFIRMATION),
+            });
+        }
         let session = self.require_session().await?;
         let row = self.require_row(session.wallet_id(), address_id).await?;
         let KeySource::Imported { ref vault_entry } = row.source else {
@@ -424,7 +426,7 @@ impl WalletEngine {
                 let address = entry.address(&key, script_kind)?;
                 // Solana's family varies a middle component. A path outside the family falls
                 // back to its last component.
-                let derivation_index = family_for(spec, script_kind)?
+                let derivation_index = family_for(spec, script_kind)
                     .index_of(&path)
                     .or_else(|| path.as_ref().last().copied().map(child_index));
                 Ok::<_, CoreError>(NewAddress {
@@ -510,23 +512,18 @@ fn import_key(
     input: &str,
     password: Option<&SecretText>,
 ) -> Result<ImportedKey, KeyError> {
-    let is_phrase = Mnemonic::parse(input).is_ok();
     match table.import_key(chain, input, password) {
-        Err(_) if is_phrase => Err(KeyError::SeedPhrase),
+        Err(_) if Mnemonic::parse(input).is_ok() => Err(KeyError::SeedPhrase),
         outcome => outcome,
     }
 }
 
 /// Each flavor gets its purpose's family, because one path in another flavor makes
 /// addresses other wallets never scan during recovery.
-fn family_for(spec: &ChainSpec, script: Option<ScriptKind>) -> Result<PathTemplate, CoreError> {
-    let Some(script) = script else {
-        return Ok(PathTemplate::parse(spec.default_path));
-    };
-    spec.resolve_script(None, Some(script))?;
-    match script.purpose() {
-        Some(purpose) => Ok(PathTemplate::bip44(purpose, spec.slip44)),
-        None => Ok(PathTemplate::parse(spec.default_path)),
+fn family_for(spec: &ChainSpec, script: Option<ScriptKind>) -> PathTemplate {
+    match script.and_then(ScriptKind::purpose) {
+        Some(purpose) => PathTemplate::bip44(purpose, spec.slip44),
+        None => PathTemplate::parse(spec.default_path),
     }
 }
 
@@ -535,14 +532,6 @@ const fn require_standalone_keys(spec: &ChainSpec) -> Result<(), CoreError> {
         Ok(())
     } else {
         Err(CoreError::Unsupported("this chain holds no standalone keys"))
-    }
-}
-
-fn require_confirmation(confirmation: &str) -> Result<(), CoreError> {
-    if confirmation == DELETE_KEY_CONFIRMATION {
-        Ok(())
-    } else {
-        Err(CoreError::ConfirmationRequired { expected: String::from(DELETE_KEY_CONFIRMATION) })
     }
 }
 
@@ -594,16 +583,5 @@ mod tests {
         let mut row = subaddress(7);
         row.source = KeySource::Subaddress { major: 1, minor: 7 };
         assert_eq!(next_minor(&[row], 0), 0);
-    }
-
-    #[test]
-    fn the_key_deletion_confirmation_is_exact() {
-        require_confirmation(DELETE_KEY_CONFIRMATION).unwrap();
-        for wrong in ["delete", "DELETE ", "", "please"] {
-            assert!(matches!(
-                require_confirmation(wrong),
-                Err(CoreError::ConfirmationRequired { .. })
-            ));
-        }
     }
 }

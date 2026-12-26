@@ -37,7 +37,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_tx_url: Some("https://blockbook.zec.zelcore.io/tx/{txid}"),
     explorer_address_url: Some("https://blockbook.zec.zelcore.io/address/{address}"),
     transports: &[Transport::Blockbook],
-    primary_transport: Transport::Blockbook,
     can_bump_fee: false,
     can_cancel: false,
     can_track_sends: true,

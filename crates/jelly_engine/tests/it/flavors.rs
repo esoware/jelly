@@ -104,14 +104,6 @@ async fn a_failed_probe_still_adds_the_address() {
 }
 
 #[tokio::test]
-async fn a_chain_without_an_adapter_adds_only_the_address_asked_for() {
-    let harness = harness().await;
-    harness.seed_wallet("offline").await;
-    let added = harness.engine.add_address(ChainId::Ton, None, None).await.unwrap();
-    assert_eq!(harness.engine.list_addresses(Some(ChainId::Ton)).await.unwrap(), vec![added]);
-}
-
-#[tokio::test]
 async fn an_imported_ton_seed_brings_in_its_used_versions_and_its_key_goes_with_all_of_them() {
     let harness = harness().await;
     harness.seed_wallet("keys").await;

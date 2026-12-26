@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use jelly_core::{
     Amount, ChainAdapter, ChainError, ChainId, ChainSpec, CoreError, FeeQuote, FeeSelection,
-    PendingTxId, SignedTx, TxDetection, TxDirection, TxId, TxOutcome, TxPreview, TxRecord,
-    TxRequest, TxWarning, TxWarningKind, UnsignedTx, random_bytes,
+    PendingTxId, SignedTx, TxDirection, TxId, TxOutcome, TxPreview, TxRecord, TxRequest, TxWarning,
+    TxWarningKind, UnsignedTx, random_bytes,
 };
 use jelly_store::{AddressRow, StoreError, SyncBatch, TxFilter, TxWrite};
 use secrecy::SecretString;
@@ -20,8 +20,6 @@ use crate::session::Session;
 use crate::{WalletEngine, derive};
 
 const TARGET: &str = "jelly::engine::tx";
-
-const SOURCES: &str = "fromAddressIds";
 
 impl WalletEngine {
     pub async fn quote_fees(&self, request: TxRequest) -> Result<FeeQuote, CoreError> {
@@ -308,11 +306,11 @@ impl WalletEngine {
     ) -> Result<(TxRequest, Vec<AddressRow>), CoreError> {
         let ids = &request.from_address_ids;
         if ids.is_empty() {
-            return Err(CoreError::invalid_input(SOURCES, "Choose an address to send from."));
+            return Err(CoreError::invalid_input("Choose an address to send from."));
         }
         let mut named = BTreeSet::new();
         if !ids.iter().all(|id| named.insert(id)) {
-            return Err(CoreError::invalid_input(SOURCES, "Choose each address once."));
+            return Err(CoreError::invalid_input("Choose each address once."));
         }
         let mut rows = Vec::with_capacity(ids.len());
         for &address_id in ids {
@@ -320,33 +318,27 @@ impl WalletEngine {
         }
         let chain = request.asset.chain();
         if rows.iter().any(|row| row.chain != chain) {
-            return Err(CoreError::invalid_input("asset", "Choose an asset on this chain."));
+            return Err(CoreError::invalid_input("Choose an asset on this chain."));
         }
         if !chain.is_utxo() && rows.len() != 1 {
-            return Err(CoreError::invalid_input(SOURCES, "Choose one address to send from."));
+            return Err(CoreError::invalid_input("Choose one address to send from."));
         }
         let rows = derive::verify_rows(session, rows).await?;
         let spec = self.inner.table.spec(chain);
         if request.destination_tag.is_some() && !spec.has_destination_tags {
-            return Err(CoreError::invalid_input(
-                "destinationTag",
-                "Only XRP payments use a destination tag.",
-            ));
+            return Err(CoreError::invalid_input("Only XRP payments use a destination tag."));
         }
         if request.comment.is_some() && !spec.has_comments {
-            return Err(CoreError::invalid_input("comment", "Only TON payments use a comment."));
+            return Err(CoreError::invalid_input("Only TON payments use a comment."));
         }
         if request.should_delete_account && !spec.can_delete_account {
-            return Err(CoreError::invalid_input(
-                "shouldDeleteAccount",
-                "Only an XRP account can be deleted.",
-            ));
+            return Err(CoreError::invalid_input("Only an XRP account can be deleted."));
         }
         if request.nonce.is_some() && !spec.can_pin_nonce {
-            return Err(CoreError::invalid_input("nonce", "Only an EVM send takes a nonce."));
+            return Err(CoreError::invalid_input("Only an EVM send takes a nonce."));
         }
         if request.data.is_some() && !spec.can_carry_data {
-            return Err(CoreError::invalid_input("data", "Only an EVM send carries data."));
+            return Err(CoreError::invalid_input("Only an EVM send carries data."));
         }
         request.to = self.inner.table.payment_target(chain, &request.to)?;
         Ok((request, rows))
@@ -431,7 +423,6 @@ fn sent_record(pending: &PendingTx, txid: &TxId, seen_unix_secs: i64) -> TxRecor
     .fee(preview.fee)
     .counterparty(preview.to.clone())
     .outcome(TxOutcome::Unknown)
-    .detection(TxDetection::Full)
     .seen_at(seen_unix_secs);
     if let Some(rent) = preview.rent {
         record = record.rent(rent);

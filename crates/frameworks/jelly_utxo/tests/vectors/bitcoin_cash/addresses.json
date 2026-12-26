@@ -1,13 +1,5 @@
 {
     "_recorded": "Derived from the secp256k1 generator point, the public key behind the BIP-173 example addresses, as CashAddr by bip_utils, an independent implementation. The legacy rows are the same key hash under Bitcoin's version bytes, which Bitcoin Cash kept.",
-    "pubkey": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-    "derived": [
-        {
-            "scriptKind": "p2pkh",
-            "address": "bitcoincash:qp63uahgrxged4z5jswyt5dn5v3lzsem6cy4spdc2h",
-            "scriptPubkey": "76a914751e76e8199196d454941c45d1b3a323f1433bd688ac"
-        }
-    ],
     "canonical": [
         {
             "input": "qp63uahgrxged4z5jswyt5dn5v3lzsem6cy4spdc2h",

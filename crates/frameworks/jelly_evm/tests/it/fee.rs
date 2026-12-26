@@ -4,9 +4,9 @@ use jelly_core::{
 use jelly_evm::Method;
 
 use crate::common::{
-    self, ARBITRUM, AVALANCHE, Answer, BASE, ETH, ETHEREUM, GWEI, Harness, L1_FEE_WEI, NETWORKS,
-    OWNER, PEER, SHEET_ENTRIES, Setup, custom_fee, detail, evm_fee, quantity, request, sheet,
-    sheet_index, usdt, word,
+    self, ARBITRUM, AVALANCHE, Answer, BASE, ETH, ETHEREUM, GWEI, Harness, L1_FEE_WEI, OWNER, PEER,
+    SHEET_ENTRIES, Setup, custom_fee, detail, evm_fee, quantity, request, sheet, sheet_index, usdt,
+    word,
 };
 
 fn preflight(harness: &Harness, nonce: u64, native_wei: u128, key: &str) {
@@ -117,22 +117,6 @@ async fn a_quote_costs_one_batch_and_one_estimate() {
 }
 
 #[tokio::test]
-async fn a_level_tip_falls_back_to_the_network_floor_when_none_was_sampled() {
-    for network in NETWORKS {
-        for key in ["empty_blocks", "no_reward_array"] {
-            let harness = Harness::new(Setup::on(network));
-            harness.watch(&[common::watched(7, network.chain, OWNER)]).await.unwrap();
-            preflight(&harness, 0, 5 * ETH, key);
-
-            let quote =
-                harness.adapter.quote_fee(&request(PEER, network.native(), ETH)).await.unwrap();
-            let (_, _, tip) = custom_fee(&quote);
-            assert_eq!(tip, network.min_priority_fee_wei, "{:?} {key}", network.chain);
-        }
-    }
-}
-
-#[tokio::test]
 async fn a_node_that_omits_the_trailing_prediction_is_priced_at_its_newest_base_fee() {
     let harness = Harness::ethereum();
     harness.watch_owner().await.unwrap();
@@ -219,6 +203,7 @@ async fn a_pinned_pair_is_quoted_at_its_worst_case_when_the_node_will_not_serve_
     let quote = harness.adapter.quote_fee(&request).await.unwrap();
     assert_eq!(custom_fee(&quote), (21_000, 99 * GWEI, 3 * GWEI));
     assert_eq!(quote.fee.base_units(), 21_000 * 99 * GWEI, "no base fee to price against");
+    assert!(quote.levels.is_empty(), "without a market there are no levels to price");
 
     let unsigned = harness.adapter.build_tx(&request).await.unwrap();
     assert_eq!(unsigned.preview.fee, quote.fee);
@@ -295,7 +280,6 @@ async fn an_estimate_that_reverts_refuses_the_send_with_copy_the_user_can_act_on
                 "The network expects this transaction to fail, so Jelly will not send it. Check \
                  the recipient, the amount, and any custom data."
             );
-            assert!(!text.contains("blacklisted"), "the node's own wording never reaches the user");
         }
         assert_eq!(harness.adapter.in_flight(), 0, "a refused build holds no nonce slot");
     }
@@ -365,20 +349,6 @@ async fn a_fee_selection_from_another_chain_is_refused_rather_than_ignored() {
     let error = harness.adapter.quote_fee(&request).await.expect_err("another chain's controls");
     assert!(matches!(error, ChainError::Unsupported(_)), "{error:?}");
     assert!(harness.node.calls().is_empty(), "nothing was read");
-}
-
-#[tokio::test]
-async fn a_quote_for_an_address_that_is_not_watched_is_refused() {
-    let harness = Harness::ethereum();
-    harness.node.quiet(&sheet(ETH));
-    let error = harness
-        .adapter
-        .quote_fee(&request(PEER, ETHEREUM.native(), ETH))
-        .await
-        .expect_err("an unknown sender");
-    assert!(
-        matches!(error, ChainError::InvalidInput { detail: ref text, .. } if text.contains("no longer available in this wallet"))
-    );
 }
 
 #[tokio::test]

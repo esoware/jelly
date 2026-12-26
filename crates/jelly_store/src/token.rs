@@ -11,7 +11,6 @@ use crate::wallet::WALLET;
 
 const TOKEN: &str = "token";
 const HIDDEN: &str = "hidden token";
-const UNIQUE_COLUMNS: &str = "wallet_id, chain, contract";
 
 statements! {
     INSERT =
@@ -129,7 +128,7 @@ impl Writer<'_> {
             ],
         )
         .referring_to(WALLET, wallet_id)
-        .constrained(TOKEN, UNIQUE_COLUMNS)?;
+        .constrained(TOKEN)?;
         self.set_token_hidden(wallet_id, (*token).into(), false)
     }
 
@@ -151,8 +150,7 @@ impl Writer<'_> {
                 label.logo.as_ref().map(|logo| &logo.webp),
                 label.logo.as_ref().map(|logo| &logo.color),
             ],
-        )
-        .constrained(TOKEN, UNIQUE_COLUMNS)?;
+        )?;
         found(changed, token)
     }
 

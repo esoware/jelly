@@ -1,9 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy::primitives::{Address, B256};
-use jelly_core::{
-    AssetId, TxConfirmation, TxId, TxRecord, TxRetraction, WalletEvent, confirmations,
-};
+use jelly_core::{AssetId, TxId, TxRecord, TxRetraction, WalletEvent, confirmations};
 
 use super::balances::Explained;
 use super::{PassInputs, TARGET, name_placeholder};
@@ -134,9 +132,8 @@ pub(super) async fn poll_sends(
         records,
         retractions,
         dropped,
-        depths,
+        confirmed,
         landings,
-        replaced,
         retired,
         resends,
         unmined,
@@ -157,8 +154,8 @@ pub(super) async fn poll_sends(
     for txid in dropped {
         inputs.events.emit(WalletEvent::TxDropped(txid)).await;
     }
-    for depth in depths {
-        inputs.events.emit(WalletEvent::TxConfirmed(depth)).await;
+    for txid in confirmed {
+        inputs.events.emit(WalletEvent::TxConfirmed(txid)).await;
     }
     resend(inputs, &resends).await;
     {
@@ -174,11 +171,7 @@ pub(super) async fn poll_sends(
                     .filter_map(|txid| ledger.mark_unmined(txid, found.at_block, step_blocks)),
             );
         }
-        for (txid, receipt) in retired
-            .into_iter()
-            .map(|(txid, receipt)| (txid, Some(receipt)))
-            .chain(replaced.into_iter().map(|txid| (txid, None)))
-        {
+        for (txid, receipt) in retired {
             let Some(tracked) = ledger.entry(txid) else { continue };
             let Some(address_id) = address_of(watched, tracked.from) else { continue };
             let committed = cursors.get(&address_id).map_or(0, |cursor| cursor.settled_through);
@@ -266,10 +259,9 @@ struct Verdicts {
     records: Vec<TxRecord>,
     retractions: Vec<TxRetraction>,
     dropped: Vec<TxId>,
-    depths: Vec<TxConfirmation>,
+    confirmed: Vec<TxId>,
     landings: Vec<(B256, Option<Landing>)>,
-    replaced: BTreeSet<B256>,
-    retired: Vec<(B256, Receipt)>,
+    retired: Vec<(B256, Option<Receipt>)>,
     resends: Vec<B256>,
     unmined: Vec<B256>,
 }
@@ -351,13 +343,10 @@ fn judge(
             if should_report && has_reverted(receipt) {
                 verdicts.retractions.extend(income_retraction(watched, tracked, entry.txid));
             }
-            verdicts.depths.push(TxConfirmation {
-                txid: TxId::new(chain, entry.txid.to_string()),
-                confirmations: depth,
-            });
+            verdicts.confirmed.push(TxId::new(chain, entry.txid.to_string()));
             verdicts.landings.push((entry.txid, Some(landing)));
             if depth >= target {
-                verdicts.retired.push((entry.txid, receipt.clone()));
+                verdicts.retired.push((entry.txid, Some(receipt.clone())));
             }
             verdicts.touched.insert(entry.from);
             verdicts.spends.push(Spend {
@@ -387,10 +376,9 @@ fn judge(
         }
         let is_unmined = place.is_some() && !is_still_mined;
         if landed_deep.contains(&(tracked.from, tracked.nonce)) || (is_nonce_taken && is_unmined) {
-            if verdicts.replaced.insert(entry.txid) {
-                verdicts.records.push(record::of_replaced(tracked, address_id, entry.txid));
-                verdicts.retractions.extend(income_retraction(watched, tracked, entry.txid));
-            }
+            verdicts.retired.push((entry.txid, None));
+            verdicts.records.push(record::of_replaced(tracked, address_id, entry.txid));
+            verdicts.retractions.extend(income_retraction(watched, tracked, entry.txid));
             verdicts.touched.insert(entry.from);
             continue;
         }

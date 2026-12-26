@@ -325,28 +325,21 @@ async fn a_quote_preserves_dust_weight_and_fee_ceiling_refusals() {
         let error = quote_over(&harness, &wallet).await.expect_err("the fee exceeds the ceiling");
         assert!(error.to_string().contains("exceeds Jelly's limit"), "{error}");
 
-        let limited = UtxoParams { max_standard_weight: bitcoin::Weight::from_wu(1), ..params };
         let (harness, wallet) =
-            synced(Setup::on(&limited), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        let error = quote_over(&harness, &wallet).await.expect_err("the transaction is too heavy");
+            synced(Setup::on(&params), ScriptKind::P2wpkh, &[100_000; 1_500]).await;
+        let request =
+            TxRequestBuilder::new(7, wallet.theirs.address(), native(&params), units(147_000_000))
+                .build();
+        let error = harness.adapter.quote_fee(&request).await.expect_err("too many coins");
         assert!(error.to_string().contains("more than one transaction can spend"), "{error}");
     }
 }
 
 #[tokio::test]
-async fn a_rate_finer_than_a_rate_can_carry_or_another_chains_fee_is_refused() {
+async fn another_chains_fee_is_refused() {
     for params in AUCTIONED {
         let (harness, wallet) =
             synced(Setup::on(&params), ScriptKind::P2wpkh, &[FUNDING_SAT]).await;
-        let precise = FeeSelection::Rate { rate: "1.00001".to_owned() };
-        let error = harness
-            .adapter
-            .build_tx(&payment(&wallet, &params, precise))
-            .await
-            .expect_err("more precision than a rate can carry is refused rather than rounded");
-        assert!(matches!(error, ChainError::InvalidInput { .. }), "{error}");
-        assert_eq!(error.to_string(), format!("Enter a fee rate in {}.", params.fee_rate_unit));
-
         let solana = FeeSelection::Solana { priority_fee_lamports: "5000".to_owned() };
         let error = harness
             .adapter

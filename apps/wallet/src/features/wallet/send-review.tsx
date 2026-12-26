@@ -181,7 +181,7 @@ export function ReviewStep({ flow }: ReviewStepProps) {
     }
     const passwordError = state.status === "preview" ? state.passwordError : null
     const isSending = flow.isSubmitting
-    const canConfirm = preview !== null && password !== "" && !isSending
+    const canConfirm = password !== "" && !isSending
 
     if (state.status === "unresolved") {
         return (
@@ -201,6 +201,10 @@ export function ReviewStep({ flow }: ReviewStepProps) {
         )
     }
 
+    if (preview === null) {
+        return null
+    }
+
     return (
         <DialogForm
             onSubmit={() => {
@@ -215,87 +219,77 @@ export function ReviewStep({ flow }: ReviewStepProps) {
             </DialogHeader>
 
             <DialogBody>
-                {preview === null ? null : (
-                    <>
-                        {preview.warnings.map((warning, i) => (
-                            <Callout
-                                key={`${String(i)}:${warning.kind}`}
-                                {...WARNING_CALLOUTS[warning.kind]}
-                            >
-                                {warning.message}
-                            </Callout>
-                        ))}
+                {preview.warnings.map((warning, i) => (
+                    <Callout
+                        key={`${String(i)}:${warning.kind}`}
+                        {...WARNING_CALLOUTS[warning.kind]}
+                    >
+                        {warning.message}
+                    </Callout>
+                ))}
 
-                        <Card className="flex flex-col gap-1 p-3 text-body">
-                            <p className="flex flex-wrap items-baseline gap-x-2">
+                <Card className="flex flex-col gap-1 p-3 text-body">
+                    <p className="flex flex-wrap items-baseline gap-x-2">
+                        <CryptoAmount
+                            amount={preview.amount}
+                            asset={preview.asset}
+                            className="text-headline"
+                        />
+                        <FiatAmount
+                            amount={preview.amount}
+                            asset={preview.asset}
+                            className="text-fg-muted"
+                        />
+                    </p>
+                    <ReviewRow label="Chain">
+                        <ChainLogo chain={preview.chain} className="size-icon-sm" />
+                        <span className="truncate">{chainName(preview.chain)}</span>
+                    </ReviewRow>
+                    <ReviewRow label="From">
+                        <AddressList addresses={preview.from} className="font-mono select-text" />
+                    </ReviewRow>
+                    <ReviewRow label="To">
+                        <MonoWithCopy value={preview.to} />
+                    </ReviewRow>
+                    {chainMeta(preview.chain).hasDestinationTags ? (
+                        <ReviewRow label="Destination tag">
+                            <span>
+                                {preview.destinationTag === null
+                                    ? "None"
+                                    : String(preview.destinationTag)}
+                            </span>
+                        </ReviewRow>
+                    ) : null}
+                    <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+                        <ReviewCost label="Fee">
+                            <CryptoAmount amount={preview.fee} asset={nativeAsset(preview.chain)} />
+                            <FiatAmount
+                                amount={preview.fee}
+                                asset={nativeAsset(preview.chain)}
+                                className="text-caption text-fg-faint"
+                            />
+                        </ReviewCost>
+                        {preview.rent === null ? null : (
+                            <ReviewCost label="Token account rent">
                                 <CryptoAmount
-                                    amount={preview.amount}
-                                    asset={preview.asset}
-                                    className="text-headline"
+                                    amount={preview.rent}
+                                    asset={nativeAsset(preview.chain)}
                                 />
                                 <FiatAmount
-                                    amount={preview.amount}
-                                    asset={preview.asset}
-                                    className="text-fg-muted"
+                                    amount={preview.rent}
+                                    asset={nativeAsset(preview.chain)}
+                                    className="text-caption text-fg-faint"
                                 />
-                            </p>
-                            <ReviewRow label="Chain">
-                                <ChainLogo chain={preview.chain} className="size-icon-sm" />
-                                <span className="truncate">{chainName(preview.chain)}</span>
-                            </ReviewRow>
-                            <ReviewRow label="From">
-                                <AddressList
-                                    addresses={preview.from}
-                                    className="font-mono select-text"
-                                />
-                            </ReviewRow>
-                            <ReviewRow label="To">
-                                <MonoWithCopy value={preview.to} />
-                            </ReviewRow>
-                            {chainMeta(preview.chain).hasDestinationTags ? (
-                                <ReviewRow label="Destination tag">
-                                    <span>
-                                        {preview.destinationTag === null
-                                            ? "None"
-                                            : String(preview.destinationTag)}
-                                    </span>
-                                </ReviewRow>
-                            ) : null}
-                            <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-                                <ReviewCost label="Fee">
-                                    <CryptoAmount
-                                        amount={preview.fee}
-                                        asset={nativeAsset(preview.chain)}
-                                    />
-                                    <FiatAmount
-                                        amount={preview.fee}
-                                        asset={nativeAsset(preview.chain)}
-                                        className="text-caption text-fg-faint"
-                                    />
-                                </ReviewCost>
-                                {preview.rent === null ? null : (
-                                    <ReviewCost label="Token account rent">
-                                        <CryptoAmount
-                                            amount={preview.rent}
-                                            asset={nativeAsset(preview.chain)}
-                                        />
-                                        <FiatAmount
-                                            amount={preview.rent}
-                                            asset={nativeAsset(preview.chain)}
-                                            className="text-caption text-fg-faint"
-                                        />
-                                    </ReviewCost>
-                                )}
-                                <ReviewCost label="Total">
-                                    <span className="flex flex-wrap items-baseline gap-1 font-semibold">
-                                        <TotalAmount preview={preview} />
-                                    </span>
-                                    <TotalFiat preview={preview} />
-                                </ReviewCost>
-                            </div>
-                        </Card>
-                    </>
-                )}
+                            </ReviewCost>
+                        )}
+                        <ReviewCost label="Total">
+                            <span className="flex flex-wrap items-baseline gap-1 font-semibold">
+                                <TotalAmount preview={preview} />
+                            </span>
+                            <TotalFiat preview={preview} />
+                        </ReviewCost>
+                    </div>
+                </Card>
 
                 <Field label="Password" error={passwordError}>
                     <PasswordInput
@@ -341,14 +335,10 @@ export function ReviewStep({ flow }: ReviewStepProps) {
             <DetailsDialog
                 open={isDetailsOpen}
                 onOpenChange={setIsDetailsOpen}
-                items={
-                    preview === null
-                        ? []
-                        : [
-                              { label: "From", value: <SourceList sources={preview.from} /> },
-                              ...preview.details,
-                          ]
-                }
+                items={[
+                    { label: "From", value: <SourceList sources={preview.from} /> },
+                    ...preview.details,
+                ]}
             />
         </DialogForm>
     )

@@ -1,15 +1,13 @@
 use bitcoin::bech32::primitives::decode::SegwitHrpstringError;
 use bitcoin::bech32::{Fe32, Hrp, segwit};
 use bitcoin::{Script, ScriptBuf, WitnessProgram, WitnessVersion};
-use jelly_core::{Address, AddressCodec, AddressError, ChainId, ScriptKind};
+use jelly_core::{Address, AddressCodec, AddressError, ChainId};
 
 use crate::legacy::{Base58Versions, Legacy};
 
 /// Above the longest base58 encoding of a 21-byte payload and its checksum.
 const MAX_LEGACY_CHARS: usize = 50;
 
-/// The wallet can pay forms it derives no key for, so P2WSH and unknown witness
-/// versions get an output script but no [`AddressCodec::script_kind`].
 #[derive(Debug)]
 pub struct UtxoCodec {
     pub chain: ChainId,
@@ -22,24 +20,15 @@ pub struct UtxoCodec {
 struct Parsed {
     canonical: String,
     script: ScriptBuf,
-    kind: Option<ScriptKind>,
 }
 
 impl AddressCodec for UtxoCodec {
-    fn chain(&self) -> ChainId {
-        self.chain
-    }
-
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
         Ok(Address::assume_canonical(self.chain, self.parse(value)?.canonical))
     }
 
-    fn script_pubkey(&self, value: &str) -> Result<Vec<u8>, AddressError> {
-        Ok(self.parse(value)?.script.into_bytes())
-    }
-
-    fn script_kind(&self, value: &str) -> Option<ScriptKind> {
-        self.parse(value).ok()?.kind
+    fn script_pubkey(&self, value: &str) -> Option<Vec<u8>> {
+        Some(self.parse(value).ok()?.script.into_bytes())
     }
 
     /// Renders every witness version, so a preview never hides a recipient it can
@@ -92,11 +81,6 @@ impl UtxoCodec {
         if self.hrp() != Some(parsed_hrp) {
             return Err(AddressError::WrongNetwork { chain });
         }
-        let kind = match (version.to_u8(), program.len()) {
-            (0, 20) => Some(ScriptKind::P2wpkh),
-            (1, 32) => Some(ScriptKind::P2tr),
-            _ => None,
-        };
         let witness_program = WitnessVersion::try_from(version)
             .ok()
             .and_then(|witness_version| WitnessProgram::new(witness_version, program).ok())
@@ -104,19 +88,12 @@ impl UtxoCodec {
         Ok(Parsed {
             canonical: value.to_ascii_lowercase(),
             script: ScriptBuf::new_witness_program(&witness_program),
-            kind,
         })
     }
 
-    /// The hash hides the redeem script, so P2SH reads as wrapped segwit on a segwit
-    /// chain.
     fn parse_base58(&self, value: &str) -> Result<Parsed, AddressError> {
         let legacy = self.base58.decode(self.chain, value)?;
-        let kind = match legacy {
-            Legacy::PubkeyHash(_) => Some(ScriptKind::P2pkh),
-            Legacy::ScriptHash(_) => self.segwit_hrp.map(|_| ScriptKind::P2shP2wpkh),
-        };
-        Ok(Parsed { canonical: value.to_owned(), script: legacy.script_pubkey(), kind })
+        Ok(Parsed { canonical: value.to_owned(), script: legacy.script_pubkey() })
     }
 }
 
@@ -161,7 +138,7 @@ mod tests {
     use bitcoin::base58;
 
     use super::*;
-    use crate::test_util::BITCOIN;
+    use crate::fixtures::BITCOIN;
 
     #[test]
     fn length_errors_do_not_confuse_text_and_payload_sizes() {

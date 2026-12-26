@@ -1,6 +1,6 @@
 use std::fmt;
 
-use jelly_core::{Amount, TxDetection, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent};
+use jelly_core::{Amount, TxDirection, TxId, TxOutcome, TxRecord, WalletEvent};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::broadcast::BroadcastReply;
@@ -111,8 +111,7 @@ impl TerminalSend {
         )
         .fee(Amount::ZERO)
         .counterparty(self.recipient.clone())
-        .outcome(TxOutcome::Failed)
-        .detection(TxDetection::Full);
+        .outcome(TxOutcome::Failed);
         if let Some(seen_at) = seen_at {
             builder = builder.seen_at(seen_at);
         }
@@ -129,12 +128,12 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
         let verdict = send.settled(&pass.state.lock());
         match verdict {
             Some(Settled::Landed { height }) => {
-                pass.state.lock().retire_landed(&send.txid)?;
+                pass.state.lock().retire_landed(&send.txid);
                 tracing::info!(target: TARGET, height, "a monero send landed");
                 continue;
             }
             Some(Settled::Displaced) => {
-                pass.state.lock().retire_failed(&send.txid)?;
+                pass.state.lock().retire_failed(&send.txid);
                 continue;
             }
             None => {}
@@ -169,7 +168,7 @@ pub(crate) async fn follow_up(pass: &Pass<'_>, has_acknowledged: bool) -> Result
         let should_resend = {
             let mut state = pass.state.lock();
             if send.is_dead(&state, pass.config.abandon_after_blocks) {
-                state.retire_failed(&send.txid)?;
+                state.retire_failed(&send.txid);
                 continue;
             }
             let tip = state.tip_height();
@@ -235,37 +234,14 @@ async fn resend(pass: &Pass<'_>, send: &InFlight, via: Option<&str>) {
 
 async fn report_failed(pass: &Pass<'_>, send: &TerminalSend) {
     let Some(address_id) = pass.watched.attribute(send.subaddress) else { return };
-    let seen_at = match pass.clock.now_secs() {
-        Ok(secs) => Some(secs),
-        Err(error) => {
-            tracing::warn!(
-                target: TARGET,
-                %error,
-                "the system clock is unreadable, so this record is left for the store to time"
-            );
-            None
-        }
-    };
+    let seen_at = pass.clock.now_secs().ok();
     pass.events.emit(WalletEvent::TxDetected(send.failed_record(address_id, seen_at))).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::PUBLIC_SPEND;
-
-    fn send(images: Vec<[u8; 32]>) -> InFlight {
-        InFlight {
-            txid: [0xaa; 32],
-            key_images: images,
-            raw: Vec::new(),
-            sent_at_height: 1_000,
-            amount_piconero: 500,
-            recipient: "4AAA".to_owned(),
-            subaddress: Subaddress::PRIMARY,
-            endpoint: "https://user:secret@node.invalid:18081".to_owned(),
-        }
-    }
+    use crate::fixtures::{PUBLIC_SPEND, in_flight};
 
     fn terminal() -> TerminalSend {
         TerminalSend {
@@ -279,20 +255,15 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_send_debug_line_carries_no_recipient_and_zeroizing_clears_it() {
-        let mut terminal = terminal();
+    fn a_terminal_send_debug_line_carries_no_recipient() {
+        let terminal = terminal();
         assert!(!format!("{terminal:?}").contains("4AAA"));
-        terminal.zeroize();
-        assert!(terminal.recipient.is_empty());
-        assert_eq!(terminal.txid, [0; 32]);
-        assert_eq!(terminal.amount_piconero, 0);
-        assert_eq!(terminal.checkpoint, 0);
     }
 
     #[test]
     fn a_debug_line_names_the_txid_and_carries_no_key_image_or_signed_byte() {
         let key_image = [0x5eu8; 32];
-        let mut send = send(vec![key_image]);
+        let mut send = in_flight([0xaa; 32], vec![key_image]);
         send.raw = vec![0xab; 64];
         let rendered = format!("{send:?}");
         assert!(rendered.contains(&hex::encode([0xaa; 32])), "{rendered}");
@@ -304,7 +275,7 @@ mod tests {
 
     #[test]
     fn an_age_is_measured_from_the_height_it_was_sent_at() {
-        let send = send(vec![[1; 32]]);
+        let send = in_flight([0xaa; 32], vec![[1; 32]]);
         assert_eq!(send.age_at(999), 0);
         assert_eq!(send.age_at(1_000), 0);
         assert_eq!(send.age_at(1_720), 720);
@@ -313,7 +284,7 @@ mod tests {
     #[test]
     fn a_send_with_nothing_observed_is_not_settled() {
         let state = ScanState::new(PUBLIC_SPEND, 0, (1, 1));
-        assert_eq!(send(vec![[1; 32]]).settled(&state), None);
+        assert_eq!(in_flight([0xaa; 32], vec![[1; 32]]).settled(&state), None);
     }
 
     #[test]

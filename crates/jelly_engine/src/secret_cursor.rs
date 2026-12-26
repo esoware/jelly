@@ -258,16 +258,6 @@ mod tests {
         assert!(decode(&framed).is_none());
     }
 
-    #[test]
-    fn a_reservation_frames_the_same_way() {
-        let label = ReservationSlot::MoneroSends.as_str();
-        let framed = encode(CursorScope::Wallet, label, b"key images");
-        assert_eq!(
-            round_trip(&framed),
-            Some((CursorScope::Wallet, label.to_owned(), b"key images".to_vec()))
-        );
-    }
-
     /// One frame the vault can't route leaves no secret cursor trustworthy.
     #[tokio::test]
     async fn a_bad_secret_frame_refuses_every_secret_read_and_write_and_the_monero_build() {

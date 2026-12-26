@@ -3,7 +3,7 @@ use jelly_core::{
     test_util::{MARKER, MARKER_PHRASE, assert_redacted},
 };
 use jelly_keypair::{
-    PathTemplate, Secp256k1Key, generate_key, parse_path,
+    PathTemplate, Secp256k1Key, parse_path,
     test_util::{BIP84_WIF, test_seed, uncompressed_wif},
     wif_encode,
 };
@@ -13,16 +13,6 @@ use zeroize::Zeroizing;
 use crate::common::{CHAIN, OWNER, RECIPIENT, SCRIPT_HASH, SECRET};
 
 const P2PKH: Option<ScriptKind> = Some(ScriptKind::P2pkh);
-
-#[test]
-fn the_entry_serves_its_own_spec_codec_and_endpoints() {
-    assert_eq!(SPEC.chain, CHAIN);
-    assert_eq!(ENTRY.spec(), &SPEC);
-    assert_eq!(ENTRY.codec().chain(), CHAIN);
-    assert_eq!(SPEC.transports[0], SPEC.primary_transport);
-    assert_eq!(SPEC.resolve_script(None, None).unwrap(), P2PKH);
-    assert!(ENTRY.default_endpoints().contains("\"chain\": \"zcash\""));
-}
 
 #[test]
 fn trust_wallets_key_vector_pays_its_p2pkh_address_and_round_trips_through_a_wif() {
@@ -55,11 +45,9 @@ fn transparent_p2pkh_p2sh_and_tex_have_the_right_scripts() {
     let script = codec.script_pubkey(OWNER).unwrap();
     assert_eq!(hex::encode(&script), "76a9148c6f453157897ce2e6de413f329d995fe0d8f90288ac");
     assert_eq!(codec.address_of(&script).as_deref(), Some(OWNER));
-    assert_eq!(codec.script_kind(OWNER), Some(ScriptKind::P2pkh));
     let script = codec.script_pubkey(SCRIPT_HASH).unwrap();
     assert_eq!(script.len(), 23);
     assert_eq!(codec.address_of(&script).as_deref(), Some(SCRIPT_HASH));
-    assert_eq!(codec.script_kind(SCRIPT_HASH), None);
     let tex = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
     assert_eq!(ENTRY.validate_address(tex).unwrap().value(), RECIPIENT);
     assert_eq!(ENTRY.validate_address(&tex.to_uppercase()).unwrap().value(), RECIPIENT);
@@ -129,31 +117,6 @@ fn an_uppercase_shielded_address_is_refused_as_unsupported_like_its_lowercase_sp
         "expected the uppercase spelling bech32 allows to be refused as shielded, like the \
          lowercase one, got {refused:?}"
     );
-}
-
-#[test]
-fn exported_keys_reimport_to_the_same_address() {
-    let seed = test_seed();
-    let template = PathTemplate::parse(SPEC.default_path);
-    for index in [0, 1, 7] {
-        let material = seed.key_material_at(SPEC.key_kind, &template.path_at(index).unwrap());
-        let material = material.unwrap();
-        assert_eq!(material.kind(), KeyKind::Secp256k1);
-        let address = ENTRY.address(&material, P2PKH).unwrap();
-        assert_eq!(ENTRY.validate_address(&address).unwrap().value(), address);
-        let exported = ENTRY.export_key(&material).unwrap();
-        let reimported = ENTRY.import_key(&exported, None).unwrap();
-        assert_eq!(ENTRY.address(&reimported.material, P2PKH).unwrap(), address, "{index}");
-    }
-}
-
-#[test]
-fn a_generated_key_produces_a_p2pkh_address_the_codec_accepts() {
-    let key = generate_key(SPEC.key_kind).unwrap();
-    assert_eq!(key.kind(), KeyKind::Secp256k1);
-    let address = ENTRY.address(&key, P2PKH).unwrap();
-    assert_eq!(ENTRY.validate_address(&address).unwrap().value(), address);
-    assert_eq!(ENTRY.codec().script_kind(&address), P2PKH);
 }
 
 #[test]

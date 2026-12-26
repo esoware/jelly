@@ -1,4 +1,3 @@
-mod capabilities;
 mod common;
 mod entry;
 mod live;
@@ -7,4 +6,3 @@ mod probe;
 mod send;
 mod sync;
 mod tokens;
-mod wiring;

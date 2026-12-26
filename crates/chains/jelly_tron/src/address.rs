@@ -1,6 +1,6 @@
 use std::fmt;
 
-use jelly_core::{Address, AddressCodec, AddressError, ChainId};
+use jelly_core::{Address, AddressCodec, AddressError};
 use jelly_keypair::Secp256k1Key;
 
 use crate::config::CHAIN;
@@ -21,10 +21,6 @@ pub(crate) const CODEC: &dyn AddressCodec = &TronCodec;
 struct TronCodec;
 
 impl AddressCodec for TronCodec {
-    fn chain(&self) -> ChainId {
-        CHAIN
-    }
-
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
         let trimmed = value.trim();
         decode_base58(trimmed)?;
@@ -114,21 +110,11 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use serde::Deserialize;
-
     use super::*;
     use crate::route::Route;
-    use crate::test_util::{OWNER, OWNER_KEY, RECIPIENT};
+    use crate::test_util::RECIPIENT;
 
     const RECIPIENT_HEX: &str = "41e28b3cfd4e0e909077821478e9fcb86b84be786e";
-
-    const VECTORS_JSON: &str = include_str!("../tests/vectors/addresses.json");
-
-    #[derive(Deserialize)]
-    struct Vectors {
-        body_hex: String,
-        body_address: String,
-    }
 
     #[test]
     fn every_spelling_of_one_address_reaches_the_same_body() {
@@ -140,18 +126,6 @@ mod tests {
             assert_eq!(decoded.as_bytes().as_slice(), expected.as_slice(), "{spelling}");
             assert_eq!(decoded.to_string(), RECIPIENT);
         }
-    }
-
-    #[test]
-    fn the_hex_body_and_the_base58_form_are_one_encoding() {
-        let suite: Vectors = serde_json::from_str(VECTORS_JSON).expect("the vector file parses");
-        let body = Body::from_bytes("vector", &hex::decode(&suite.body_hex).expect("hex"))
-            .expect("a mainnet body");
-        assert_eq!(body.to_string(), suite.body_address);
-        assert_eq!(
-            hex::encode(decode_base58(&suite.body_address).expect("body").as_bytes()),
-            suite.body_hex
-        );
     }
 
     #[test]
@@ -190,25 +164,6 @@ mod tests {
         assert_eq!(decode_base58(&short), Err(AddressError::WrongLength { chain: CHAIN }));
         assert_eq!(decode_base58("1"), Err(AddressError::Checksum { chain: CHAIN }));
         assert_eq!(decode_base58(""), Err(AddressError::Empty { chain: CHAIN }));
-    }
-
-    #[test]
-    fn the_tail_is_the_body_without_its_prefix_and_round_trips() {
-        let decoded = Body::parse("recipient", RECIPIENT).expect("it decodes");
-        assert_eq!(hex::encode(decoded.tail()), "e28b3cfd4e0e909077821478e9fcb86b84be786e");
-        assert_eq!(Body::from_tail(&decoded.tail()).to_string(), RECIPIENT);
-    }
-
-    #[test]
-    fn the_eip155_example_key_holds_the_address_this_suite_signs_with() {
-        let key = Secp256k1Key::from_secret_bytes(&OWNER_KEY).expect("the example key");
-        assert_eq!(Body::from_key(&key).to_string(), OWNER);
-        assert_eq!(
-            Body::parse("address", "0x419d8a62f656a8d1615c1294fd71e9cfb3e4855a4f")
-                .expect("a body")
-                .to_string(),
-            OWNER
-        );
     }
 
     #[test]

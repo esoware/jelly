@@ -1,14 +1,12 @@
 use std::sync::Arc;
 
-use bitcoin::Weight;
 use jelly_core::{
     Amount, BuildError, BuildRequest, ChainAdapter, ChainEntry, ChainId, ChainSpec, CustomFee,
     FeeLevel, FeeRate, KeyKind, ScanStream, ScriptKind, Transport,
 };
 use jelly_net::{Endpoint, Network, ProbeReport};
 use jelly_utxo::{
-    Base58Versions, BumpMethod, DustRule, FeeMarket, Replacement, UtxoCodec, UtxoEntry, UtxoParams,
-    WifFormat,
+    Base58Versions, BumpMethod, DustRule, FeeMarket, UtxoCodec, UtxoEntry, UtxoParams, WifFormat,
 };
 
 const FEE_RATE_UNIT: &str = "koinu/B";
@@ -33,7 +31,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_tx_url: Some("https://dogechain.info/tx/{txid}"),
     explorer_address_url: Some("https://dogechain.info/address/{address}"),
     transports: &[Transport::ElectrumSsl],
-    primary_transport: Transport::ElectrumSsl,
     can_bump_fee: true,
     can_cancel: false,
     can_track_sends: false,
@@ -67,7 +64,6 @@ pub const PARAMS: UtxoParams = UtxoParams {
     ],
     checkpoint: None,
     is_merge_mined: true,
-    has_segwit: false,
     scan_stream: ScanStream::DogecoinElectrumStatus,
     // Dogecoin Core's 0.01 DOGE soft dust limit. An output below it costs that much
     // again in fee, so the reference wallet never writes one.
@@ -76,19 +72,17 @@ pub const PARAMS: UtxoParams = UtxoParams {
     incremental_relay_fee: FeeRate::from_sat_per_kwu(2_500),
     // `MAX_MONEY` bounds one transaction's outputs. Dogecoin has no supply cap.
     max_money: Amount::from_base_units(10_000_000_000 * 100_000_000),
-    max_standard_weight: Weight::from_wu(400_000),
     min_tx_fee: FeeRate::from_sat_per_kwu(250_000),
     // Server estimates swing by two orders of magnitude between neighboring targets,
     // and Dogecoin Core's wallet pays the recommended rate anyway.
     fee_market: FeeMarket::Flat,
     // Dogecoin Core 1.14 relays BIP-125 replacements by default.
-    replacement: Replacement::ByDefault,
+    should_signal_replacement: true,
     bump_method: Some(BumpMethod::Replace),
     has_height_locktime: true,
-    sighash_fork_id: None,
+    has_fork_id: false,
     has_cash_tokens: false,
     has_slp_tokens: false,
-    confirmation_watch_depth: 6,
     block_interval_seconds: 60,
     // `COINBASE_MATURITY` has been 240 since block 145000.
     coinbase_maturity: 240,

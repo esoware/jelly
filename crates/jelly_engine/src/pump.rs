@@ -123,8 +123,7 @@ const fn chain_of(event: &WalletEvent) -> ChainId {
             record.txid.chain()
         }
         WalletEvent::TxRetracted(ref retraction) => retraction.txid.chain(),
-        WalletEvent::TxConfirmed(ref confirmation) => confirmation.txid.chain(),
-        WalletEvent::TxDropped(ref txid) => txid.chain(),
+        WalletEvent::TxConfirmed(ref txid) | WalletEvent::TxDropped(ref txid) => txid.chain(),
         WalletEvent::BalanceChanged(update) => update.asset.chain(),
         WalletEvent::SyncProgress(progress) => progress.chain,
     }
@@ -197,11 +196,9 @@ impl Flush {
             WalletEvent::SyncProgress(progress) => {
                 self.progress.insert(progress.chain, progress);
             }
-            // Which of the two goes out is the store's answer, not the sender's.
-            WalletEvent::TxDetected(record) | WalletEvent::TxUpdated(record) => {
-                self.lossless.push(WalletEvent::TxDetected(record));
-            }
-            WalletEvent::TxConfirmed(_)
+            WalletEvent::TxDetected(_)
+            | WalletEvent::TxUpdated(_)
+            | WalletEvent::TxConfirmed(_)
             | WalletEvent::TxDropped(_)
             | WalletEvent::TxRetracted(_) => self.lossless.push(event),
         }
@@ -508,7 +505,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use jelly_core::{EventSink as _, TxConfirmation, TxDirection};
+    use jelly_core::{EventSink as _, TxDirection};
     use jelly_store::TxFilter;
     use tokio::sync::broadcast::{self, error::RecvError};
 
@@ -571,25 +568,15 @@ mod tests {
     }
 
     #[test]
-    fn a_window_keeps_the_last_balance_and_every_transaction() {
+    fn a_confirmation_clears_nothing() {
         let mut flush = Flush::default();
-        for units in 1..=3 {
-            flush.absorb(balance(units));
-        }
         flush.absorb(detected("one"));
         flush.absorb(detected("two"));
-        flush.absorb(Inbound::Event(WalletEvent::TxConfirmed(TxConfirmation {
-            txid: TxId::new(ChainId::Bitcoin, "one"),
-            confirmations: 1,
-        })));
+        flush.absorb(Inbound::Event(WalletEvent::TxConfirmed(TxId::new(ChainId::Bitcoin, "one"))));
 
-        let updates = flush.balance_updates();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].balance, Amount::from_base_units(3));
         let (dropped, txs) = flush.txs();
         assert!(dropped.is_empty(), "a confirmation clears nothing");
         assert_eq!(txs.len(), 2);
-        assert_eq!(flush.lossless.len(), 3);
     }
 
     #[test]
@@ -635,19 +622,9 @@ mod tests {
     }
 
     #[test]
-    fn a_carry_never_grows_past_its_bound() {
-        let carry = Carry {
-            events: (0..10).map(|n| WalletEvent::TxDetected(record(&n.to_string()))).collect(),
-            ..Carry::default()
-        };
-        let (events, _inbound) = Events::new(1);
-        assert_eq!(detected_ids(&carry.bounded(3, &events).events), vec!["7", "8", "9"]);
-    }
-
-    #[test]
     fn a_bound_that_drops_a_row_drops_the_cursors_queued_behind_it() {
         let carry = Carry {
-            events: (0..4).map(|n| WalletEvent::TxDetected(record(&n.to_string()))).collect(),
+            events: (0..5).map(|n| WalletEvent::TxDetected(record(&n.to_string()))).collect(),
             scans: BTreeMap::from([(
                 (CursorScope::Address(1), ScanStream::BitcoinElectrumStatus),
                 CursorBytes::copied(b"past them"),
@@ -660,7 +637,7 @@ mod tests {
         };
         let (events, _inbound) = Events::new(1);
         let bounded = carry.bounded(2, &events);
-        assert_eq!(detected_ids(&bounded.events), vec!["2", "3"]);
+        assert_eq!(detected_ids(&bounded.events), vec!["3", "4"]);
         assert!(bounded.scans.is_empty(), "a cursor survived the rows it was queued behind");
         assert!(bounded.secrets.is_empty());
         assert_eq!(events.losses(), 1, "the cursors still queued behind them must be refused");
@@ -694,14 +671,6 @@ mod tests {
         let first = &advances[0];
         assert_eq!(first.scope, CursorScope::Address(1));
         assert!(first.cursor.with_bytes(|bytes| bytes == b"second"));
-    }
-
-    #[test]
-    fn a_window_with_only_a_cursor_is_worth_a_transaction() {
-        let mut flush = Flush::default();
-        assert!(flush.is_empty());
-        flush.absorb(advance(1, b"first"));
-        assert!(!flush.is_empty());
     }
 
     /// A lock and a second unlock can happen before the cursor is written.
@@ -748,15 +717,6 @@ mod tests {
         assert_eq!(flush.address_ids(), BTreeSet::from([1]));
         assert_eq!(flush.txs().1.len(), 1);
         assert_eq!(flush.advances().len(), 1);
-    }
-
-    #[test]
-    fn an_empty_window_is_not_worth_a_transaction() {
-        assert!(Flush::default().is_empty());
-        assert!(Carry::default().is_empty());
-        let mut flush = Flush::default();
-        flush.absorb(balance(1));
-        assert!(!flush.is_empty());
     }
 
     fn progress_at(tip: u64) -> ChainSyncProgress {

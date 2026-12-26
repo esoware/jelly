@@ -142,7 +142,7 @@ impl AddressWalk<'_> {
         let mut oldest_millis = None;
         let mut is_caught_up = false;
         let mut has_ended = false;
-        for _ in 0..self.inputs.config.forward_budget() {
+        for _ in 0..self.inputs.config.forward_pages {
             let page = match self.read_page(stream, position.as_ref(), Some(&*cursor)).await {
                 Ok(page) => page,
                 Err(error) => {
@@ -469,9 +469,9 @@ impl AddressWalk<'_> {
         is_forward: bool,
     ) -> Result<(), TronError> {
         let tip = self.head.block;
-        let height = match row.height() {
+        let height = match row.height().or_else(|| self.heights.get(row.txid()).copied()) {
             Some(height) => Some(height),
-            None => self.height_of(stream, row, is_forward).await?,
+            None => self.receipt(stream, row, is_forward).await?.height(),
         };
         if height.is_none() {
             self.unplaced_txids.insert(row.txid().to_owned());
@@ -495,18 +495,6 @@ impl AddressWalk<'_> {
             self.events.emit(WalletEvent::TxDetected(record)).await;
         }
         Ok(())
-    }
-
-    async fn height_of<T: Recorded + Sync>(
-        &mut self,
-        stream: Stream,
-        row: &T,
-        is_forward: bool,
-    ) -> Result<Option<u64>, TronError> {
-        if let Some(height) = self.heights.get(row.txid()) {
-            return Ok(Some(*height));
-        }
-        Ok(self.receipt(stream, row, is_forward).await?.height())
     }
 
     async fn receipt<T: Recorded + Sync>(

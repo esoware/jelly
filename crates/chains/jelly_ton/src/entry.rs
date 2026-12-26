@@ -34,7 +34,6 @@ pub const SPEC: ChainSpec = ChainSpec {
     explorer_tx_url: Some("https://tonviewer.com/transaction/{txid}"),
     explorer_address_url: Some("https://tonviewer.com/{address}"),
     transports: &[Transport::HttpJsonrpc],
-    primary_transport: Transport::HttpJsonrpc,
     can_bump_fee: false,
     can_cancel: false,
     can_track_sends: true,

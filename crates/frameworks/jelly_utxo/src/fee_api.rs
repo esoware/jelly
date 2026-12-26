@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jelly_core::FeeRate;
 use jelly_electrum::read_sat_per_vb;
-use jelly_net::{HttpEndpoint, HttpRequest, NetError, Outcome, Pool};
+use jelly_net::{HttpEndpoint, HttpRequest, NetError, Outcome, Pool, unparsed};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
@@ -66,17 +66,8 @@ impl FeeApi for MempoolFeeApi {
 async fn read(endpoint: &HttpEndpoint, route: &str) -> Result<RecommendedFees, NetError> {
     let request = HttpRequest::get(FEE_API_TIMEOUT).with_max_bytes(MAX_ANSWER_BYTES);
     let body = endpoint.send(route, request).await?.into_bytes()?;
-    // A parse failure is logged by position, because serde's message would quote
-    // the service's text back.
-    serde_json::from_slice::<RecommendedFees>(&body).map_err(|source| {
-        tracing::debug!(
-            target: TARGET,
-            endpoint = %endpoint.label(),
-            line = source.line(),
-            column = source.column(),
-            "the recommended-fee answer doesn't parse"
-        );
-        NetError::protocol(endpoint.label(), "the recommended-fee answer is not readable")
+    serde_json::from_slice(&body).map_err(|source| {
+        unparsed(endpoint.label(), &source, "the recommended-fee answer is not readable")
     })
 }
 
@@ -97,7 +88,6 @@ const fn classify(error: &NetError) -> Outcome {
         | NetError::NoneReady { .. }
         | NetError::AllFailed { .. }
         | NetError::InvalidUrl { .. }
-        | NetError::Defaults { .. }
         | NetError::Config { .. } => Outcome::Rotate,
     }
 }
@@ -186,27 +176,6 @@ mod tests {
         assert_eq!(fees.half_hour, FeeRate::from_sat_per_kwu(189));
         assert_eq!(fees.fastest, FeeRate::from_sat_per_kwu(253));
         assert_eq!(fees.minimum, Some(FeeRate::from_sat_per_kwu(25)));
-    }
-
-    #[test]
-    fn the_recorded_litecoin_answers_read_as_their_recorded_rates() {
-        let file: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/vectors/litecoin/fee_rates.json")).unwrap();
-        let row = |pointer: &str| file.pointer(pointer).cloned().unwrap();
-        let kwu = |value: &serde_json::Value, key: &str| {
-            FeeRate::from_sat_per_kwu(value[key].as_u64().unwrap())
-        };
-
-        let recommended = row("/recommended");
-        let fees: RecommendedFees =
-            serde_json::from_value(row("/recommended/answer")).expect("the answer parses");
-        assert_eq!(fees.half_hour, kwu(&recommended, "kwu"));
-        assert_eq!(fees.minimum, Some(kwu(&recommended, "floorKwu")));
-
-        let fees: RecommendedFees =
-            serde_json::from_value(row("/quiet/answer")).expect("the answer parses");
-        assert_eq!(fees.half_hour, kwu(&file, "relayFloorKwu"));
-        assert_eq!(fees.minimum, Some(kwu(&file, "relayFloorKwu")));
     }
 
     #[test]

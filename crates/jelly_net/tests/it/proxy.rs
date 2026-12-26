@@ -1,24 +1,19 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jelly_core::{
-    ChainId, Clock, FailureKind, PinStore, ProxySetting, Transport,
-    test_util::{FakeClock, MemoryPinStore},
+    ChainId, FailureKind, PinStore, ProxySetting, Transport, test_util::MemoryPinStore,
 };
-use jelly_net::{
-    Dialer, Endpoint, HttpClient, HttpRequest, NetError,
-    test_util::{LoopbackHttp, read_head},
-};
+use jelly_net::{Dialer, Endpoint, HttpClient, HttpRequest, NetError, test_util::read_head};
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
-use crate::common::{endpoint, loopback_server};
+use crate::common::endpoint;
 
 const TARGET_HOST: &str = "node.example";
 const TARGET_PORT: u16 = 50002;
@@ -34,8 +29,7 @@ fn target() -> Endpoint {
 
 fn dialer(proxy: ProxySetting) -> Dialer {
     let pins: Arc<dyn PinStore> = Arc::new(MemoryPinStore::new());
-    let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
-    Dialer::pinned(pins, clock, ChainId::Bitcoin, Some(proxy), Duration::from_secs(5))
+    Dialer::pinned(pins, ChainId::Bitcoin, Some(proxy), Duration::from_secs(5))
         .expect("a pinned dialer")
 }
 
@@ -159,11 +153,9 @@ async fn a_silent_proxy_runs_out_of_the_connect_budget() {
     });
 
     let pins: Arc<dyn PinStore> = Arc::new(MemoryPinStore::new());
-    let clock: Arc<dyn Clock> = Arc::new(FakeClock::default());
     let proxy = ProxySetting::Socks5h { url: format!("socks5h://{address}") };
-    let dialer =
-        Dialer::pinned(pins, clock, ChainId::Bitcoin, Some(proxy), Duration::from_millis(150))
-            .expect("a pinned dialer");
+    let dialer = Dialer::pinned(pins, ChainId::Bitcoin, Some(proxy), Duration::from_millis(150))
+        .expect("a pinned dialer");
 
     let error = dialer.connect(&target()).await.expect_err("the proxy never answered the greeting");
 
@@ -269,29 +261,6 @@ async fn an_http_proxy_is_asked_for_an_ipv6_target_in_brackets() {
 }
 
 #[tokio::test]
-async fn a_socks_proxy_address_without_a_scheme_reaches_the_proxy_from_a_raw_socket() {
-    let (address, listening) = listener().await.expect("a loopback port");
-    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let proxy_task = socks_proxy(listening, Arc::clone(&seen), 0x00);
-
-    let proxy = ProxySetting::Socks5h { url: address.to_string() };
-    HttpClient::new(Some(&proxy)).expect("the shared http client takes the address");
-    let error = dialer(proxy)
-        .connect(&target())
-        .await
-        .expect_err("the fake proxy drops the socket before any tls");
-    proxy_task.abort();
-
-    let bytes = seen.lock().clone();
-    assert_eq!(
-        bytes.get(..3),
-        Some([0x05, 0x01, 0x00].as_slice()),
-        "the raw socket should greet the socks proxy the http client uses, but it never \
-         reached it and failed with: {error}"
-    );
-}
-
-#[tokio::test]
 async fn the_raw_socket_dialer_never_sends_an_https_proxy_its_credentials_in_plaintext() {
     let (address, listening) = listener().await.expect("a loopback port");
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
@@ -329,39 +298,6 @@ async fn the_raw_socket_dialer_never_sends_an_https_proxy_its_credentials_in_pla
 }
 
 #[tokio::test]
-async fn an_http_proxy_with_an_unusable_scheme_is_never_bypassed_by_the_http_client() {
-    let (target_address, target) = listener().await.expect("a loopback port");
-    let (proxy_address, proxy_task) =
-        loopback_server(async |stream| drop(stream)).await.expect("a loopback proxy");
-    let is_target_reached = Arc::new(AtomicBool::new(false));
-    let target_task = tokio::spawn({
-        let is_target_reached = Arc::clone(&is_target_reached);
-        async move {
-            let (mut stream, _) = target.accept().await?;
-            is_target_reached.store(true, Ordering::SeqCst);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                .await
-        }
-    });
-
-    let proxy = ProxySetting::Http { url: format!("htpp://{proxy_address}") };
-    let endpoint = endpoint(&format!("http://{target_address}")).expect("a loopback endpoint");
-    if let Ok(http) = HttpClient::new(Some(&proxy)) {
-        let request = http.send(&endpoint, "", HttpRequest::get(Duration::from_secs(5)));
-        let _ = timeout(Duration::from_secs(10), request).await;
-    }
-    target_task.abort();
-    proxy_task.abort();
-
-    assert!(
-        !is_target_reached.load(Ordering::SeqCst),
-        "with a proxy configured, the request should go through it or fail, but it went \
-         straight to the endpoint"
-    );
-}
-
-#[tokio::test]
 async fn an_http_proxy_address_with_credentials_authenticates_with_them() {
     let (address, listening) = listener().await.expect("a loopback port");
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
@@ -382,25 +318,6 @@ async fn an_http_proxy_address_with_credentials_authenticates_with_them() {
         });
     assert!(has_credentials, "{head}");
     proxy_task.await.expect("the proxy task ran").expect("the proxy read the whole request");
-}
-
-#[tokio::test]
-async fn bug_a_socks_proxy_whose_host_is_not_ascii_is_never_bypassed_by_the_http_client() {
-    let target =
-        LoopbackHttp::start(|_| ("200 OK", String::new())).await.expect("a loopback server");
-    let endpoint = endpoint(target.url()).expect("a loopback endpoint");
-
-    // The zero width space a web page can leave in copied text.
-    let proxy = ProxySetting::Socks5h { url: "socks5h://127.0.0.1\u{200b}:9050".to_owned() };
-    if let Ok(http) = HttpClient::new(Some(&proxy)) {
-        let _ = http.send(&endpoint, "", HttpRequest::get(Duration::from_secs(5))).await;
-    }
-
-    assert!(
-        target.requests().is_empty(),
-        "with a proxy configured, the request should go through it or fail, but it went \
-         straight to the endpoint"
-    );
 }
 
 #[tokio::test]

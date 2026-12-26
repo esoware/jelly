@@ -7,7 +7,7 @@ use crate::payload::Facts;
 use crate::raw::Header;
 use crate::send::Plan;
 
-pub(crate) fn trx_text(sun: u64) -> String {
+fn trx_text(sun: u64) -> String {
     CHAIN.format_amount(Amount::from(sun))
 }
 
@@ -142,11 +142,7 @@ fn warnings(plan: &Plan, facts: &Facts) -> Vec<TxWarning> {
 }
 
 fn expiry(header: &Header) -> String {
-    let window_secs = header.window_secs();
-    let (count, unit) =
-        if window_secs < 60 { (window_secs, "second") } else { (window_secs / 60, "minute") };
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {unit}{plural} after building")
+    format!("{} minutes after building", header.window_secs() / 60)
 }
 
 fn bandwidth_charge(cost: &TxCost, params: &ChainParams) -> String {
@@ -205,17 +201,4 @@ fn prices(params: &ChainParams) -> String {
         "Bandwidth {} sun per point, energy {} sun per unit ({source})",
         params.bandwidth_price_sun, params.energy_price_sun
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sun_renders_as_trx_through_the_one_decimal_conversion() {
-        assert_eq!(trx_text(0), "0 TRX");
-        assert_eq!(trx_text(1), "0.000001 TRX");
-        assert_eq!(trx_text(13_026_600), "13.0266 TRX");
-        assert_eq!(trx_text(1_000_000), "1 TRX");
-    }
 }

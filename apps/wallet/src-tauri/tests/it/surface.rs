@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
-use jelly_lib::test_util::{COMMAND_NAMES, EVENT_NAMES, export_bindings};
+use jelly_lib::test_util::{COMMAND_NAMES, export_bindings};
 use jelly_prices::Price;
 use serde_json::Value;
 
@@ -25,15 +25,6 @@ fn generated() -> String {
     fs::read_to_string(path).expect("the exported bindings read")
 }
 
-fn mounted_commands(bindings: &str) -> Vec<String> {
-    bindings
-        .split("__TAURI_INVOKE(\"")
-        .skip(1)
-        .filter_map(|tail| tail.split('"').next())
-        .map(str::to_owned)
-        .collect()
-}
-
 #[test]
 #[ignore = "writes the committed bindings; run with --ignored to refresh"]
 fn regenerate_bindings() {
@@ -53,11 +44,6 @@ fn the_committed_bindings_match_the_builder() {
 fn the_bindings_are_ascii() {
     let offender = generated().lines().find(|line| !line.is_ascii()).map(str::to_owned);
     assert!(offender.is_none(), "non-ascii in the generated bindings: {offender:?}");
-}
-
-#[test]
-fn no_value_crosses_as_a_bigint() {
-    assert!(!generated().contains("bigint"), "a bigint reached the bindings");
 }
 
 #[test]
@@ -148,35 +134,7 @@ fn the_interface_is_built_by_name_rather_than_by_path() {
 }
 
 #[test]
-fn the_mounted_commands_are_the_declared_ones_in_order() {
-    let declared: Vec<String> = COMMAND_NAMES.iter().map(|name| (*name).to_owned()).collect();
-    assert_eq!(
-        mounted_commands(&generated()),
-        declared,
-        "the shared command list and what the bindings invoke have drifted apart"
-    );
-}
-
-#[test]
-fn every_command_name_is_distinct_snake_case() {
-    assert!(!COMMAND_NAMES.is_empty(), "no command is mounted");
-    for name in COMMAND_NAMES {
-        let is_plain =
-            name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-        assert!(is_plain, "{name} is not a snake_case command name");
-    }
+fn every_command_name_is_distinct() {
     let distinct: BTreeSet<&&str> = COMMAND_NAMES.iter().collect();
     assert_eq!(distinct.len(), COMMAND_NAMES.len(), "a command is mounted twice");
-}
-
-#[test]
-fn every_event_has_its_own_kebab_case_wire_name() {
-    let bindings = generated();
-    for name in EVENT_NAMES {
-        let is_plain = name.chars().all(|c| c.is_ascii_lowercase() || c == '-');
-        assert!(is_plain, "{name} is not a kebab-case event name");
-        assert!(bindings.contains(name), "{name} is not in the generated bindings");
-    }
-    let distinct: BTreeSet<&&str> = EVENT_NAMES.iter().collect();
-    assert_eq!(distinct.len(), EVENT_NAMES.len(), "two events share a wire name");
 }

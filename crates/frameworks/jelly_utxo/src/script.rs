@@ -97,7 +97,8 @@ mod tests {
     use bitcoin::hashes::Hash as _;
 
     use super::*;
-    use crate::test_util::{BITCOIN, test_key};
+    use crate::fixtures::BITCOIN;
+    use crate::test_util::test_key;
 
     #[test]
     fn every_script_a_fixture_address_produces_classifies_back_to_its_kind() {

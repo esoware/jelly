@@ -3,16 +3,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jelly_core::{
-    CursorBytes, CursorScope, CursorStore, HeldReservation, ReservationSlot, ScanAdvance,
-    ScanStream, SignedTx,
+    CursorBytes, CursorScope, CursorStore, HeldReservation, HeldSend, RawTx, ReservationSlot,
+    ScanAdvance, ScanStream, SendStage, SignedTx, TxId,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
+use crate::config::CHAIN;
 use crate::cursor::Cursor;
 use crate::error::ZcashError;
 use crate::payload::Payment;
-use crate::pending::{Pending, SignedHex, Stage};
 use crate::sign;
 
 const MISMATCH: ZcashError =
@@ -30,12 +30,12 @@ struct StoredSend {
 }
 
 impl StoredSend {
-    fn of(send: &Pending) -> Option<Self> {
+    fn of(send: &HeldSend<Payment>) -> Option<Self> {
         let signed = send.signed()?;
         Some(Self {
             payment: send.payment.clone(),
-            txid: signed.txid.clone(),
-            raw_hex: signed.raw_hex.clone(),
+            txid: signed.txid.value().to_owned(),
+            raw_hex: hex::encode(signed.raw.as_bytes()),
         })
     }
 }
@@ -54,7 +54,7 @@ impl Sends {
         CursorBytes::new(bytes)
     }
 
-    fn decode(bytes: &[u8], address_id: i64) -> Result<Vec<Pending>, ZcashError> {
+    fn decode(bytes: &[u8], address_id: i64) -> Result<Vec<HeldSend<Payment>>, ZcashError> {
         let wire: Self = serde_json::from_slice(bytes)
             .map_err(|_| ZcashError::Internal("a stored Zcash send is not readable"))?;
         if wire.version != SENDS_VERSION {
@@ -66,12 +66,13 @@ impl Sends {
                 return Err(ZcashError::Internal("a stored Zcash send belongs to another address"));
             }
             payment.validate().map_err(|_| MISMATCH)?;
-            let raw = hex::decode(&raw_hex).map_err(|_| MISMATCH)?;
+            let raw = hex::decode(raw_hex).map_err(|_| MISMATCH)?;
             let tx = sign::decode(&raw).map_err(|_| MISMATCH)?;
             if !sign::matches_payment(&tx, &payment) || tx.txid().to_string() != txid {
                 return Err(MISMATCH);
             }
-            sends.push(Pending { payment, stage: Stage::Sent(SignedHex { txid, raw_hex }) });
+            let signed = SignedTx { raw: RawTx::from_bytes(raw), txid: TxId::new(CHAIN, txid) };
+            sends.push(HeldSend { payment, stage: SendStage::Sent(signed) });
         }
         Ok(sends)
     }
@@ -82,7 +83,7 @@ impl Sends {
 pub(crate) struct States {
     cursors: Arc<dyn CursorStore>,
     is_blocked: AtomicBool,
-    pending: RwLock<BTreeMap<i64, Vec<Pending>>>,
+    pending: RwLock<BTreeMap<i64, Vec<HeldSend<Payment>>>>,
 }
 
 impl States {
@@ -122,14 +123,8 @@ impl States {
         let mut pending = self.pending.write();
         pending.retain(|address_id, _| address_ids.contains(address_id));
         for (address_id, stored) in restored {
-            if !admitted.contains(&address_id) {
-                continue;
-            }
-            let held = pending.entry(address_id).or_default();
-            for send in stored {
-                if !held.iter().any(|other| other.payment == send.payment) {
-                    held.push(send);
-                }
+            if admitted.contains(&address_id) {
+                pending.entry(address_id).or_default().extend(stored);
             }
         }
         Ok(())
@@ -152,7 +147,7 @@ impl States {
         Ok(())
     }
 
-    pub(crate) fn held(&self, address_id: i64) -> Vec<Pending> {
+    pub(crate) fn held(&self, address_id: i64) -> Vec<HeldSend<Payment>> {
         self.pending.read().get(&address_id).cloned().unwrap_or_default()
     }
 
@@ -163,20 +158,20 @@ impl States {
     }
 
     pub(crate) fn is_own_send(&self, txid: &str) -> bool {
-        self.pending
-            .read()
-            .values()
-            .flatten()
-            .any(|send| send.is_sent() && send.signed().is_some_and(|signed| signed.txid == txid))
+        self.pending.read().values().flatten().any(|send| {
+            send.is_sent() && send.signed().is_some_and(|signed| signed.txid.value() == txid)
+        })
     }
 
+    /// A multi-source payment is held under each source, so every source's coins stay
+    /// reserved whichever state is read first.
     pub(crate) fn hold(&self, payment: &Payment) {
         let mut pending = self.pending.write();
         for source in &payment.sources {
             pending
                 .entry(source.address_id)
                 .or_default()
-                .push(Pending { payment: payment.clone(), stage: Stage::Built });
+                .push(HeldSend { payment: payment.clone(), stage: SendStage::Built });
         }
     }
 
@@ -185,17 +180,16 @@ impl States {
         payment: &Payment,
         signed: &SignedTx,
     ) -> Result<(), ZcashError> {
-        let signed = SignedHex::from(signed);
         self.update(payment, |send| {
             if send.is_sent() {
                 return Err(ZcashError::Invalid("This Zcash payment has already been submitted."));
             }
-            send.stage = Stage::Signed(signed.clone());
+            send.stage = SendStage::Signed(signed.clone());
             Ok(())
         })
     }
 
-    pub(crate) fn signed_payment(&self, signed: &SignedHex) -> Result<Payment, ZcashError> {
+    pub(crate) fn signed_payment(&self, signed: &SignedTx) -> Result<Payment, ZcashError> {
         self.pending
             .read()
             .values()
@@ -213,7 +207,7 @@ impl States {
         self.cursors.reserve_all(reservations).await?;
         self.update(payment, |send| {
             let signed = send.signed().cloned().ok_or(NOT_SIGNED)?;
-            send.stage = Stage::Sent(signed);
+            send.stage = SendStage::Sent(signed);
             Ok(())
         })
         .map_err(|_| ZcashError::Internal("a Zcash send is no longer pending"))
@@ -235,7 +229,7 @@ impl States {
     fn reservations(
         &self,
         payment: &Payment,
-        is_stored: impl Fn(&Pending) -> bool,
+        is_stored: impl Fn(&HeldSend<Payment>) -> bool,
     ) -> Result<Vec<HeldReservation>, ZcashError> {
         payment
             .sources
@@ -284,13 +278,15 @@ impl States {
             .filter(|send| send.is_sent())
             .filter_map(StoredSend::of)
             .collect();
-        self.persist(address_id, sent).await
+        let scope = CursorScope::Address(address_id);
+        self.cursors.reserve(scope, ReservationSlot::ZcashSends, Sends::encode(sent)).await?;
+        Ok(())
     }
 
     fn update(
         &self,
         payment: &Payment,
-        mut change: impl FnMut(&mut Pending) -> Result<(), ZcashError>,
+        mut change: impl FnMut(&mut HeldSend<Payment>) -> Result<(), ZcashError>,
     ) -> Result<(), ZcashError> {
         let mut pending = self.pending.write();
         let mut is_held = false;
@@ -311,12 +307,6 @@ impl States {
             Err(ZcashError::Invalid("Build the Zcash payment again before signing."))
         }
     }
-
-    async fn persist(&self, address_id: i64, pending: Vec<StoredSend>) -> Result<(), ZcashError> {
-        let scope = CursorScope::Address(address_id);
-        self.cursors.reserve(scope, ReservationSlot::ZcashSends, Sends::encode(pending)).await?;
-        Ok(())
-    }
 }
 
 fn scopes(address_ids: &[i64]) -> Vec<CursorScope> {
@@ -326,7 +316,7 @@ fn scopes(address_ids: &[i64]) -> Vec<CursorScope> {
 fn restore(
     scans: &[ScanAdvance],
     rows: &[HeldReservation],
-) -> Result<BTreeMap<i64, Vec<Pending>>, ZcashError> {
+) -> Result<BTreeMap<i64, Vec<HeldSend<Payment>>>, ZcashError> {
     for row in scans {
         row.cursor.with_bytes(Cursor::decode)?;
     }

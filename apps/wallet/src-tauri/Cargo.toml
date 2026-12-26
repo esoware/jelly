@@ -10,18 +10,12 @@ publish      = false
 workspace = true
 
 [features]
-default = []
 # Enable only from [dev-dependencies].
 test-util = ["dep:specta-typescript"]
 
 # Same-named library and binary write the same pdb on Windows.
 [lib]
 name = "jelly_lib"
-path = "src/lib.rs"
-
-[[bin]]
-name = "jelly"
-path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { workspace = true }

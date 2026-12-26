@@ -7,27 +7,12 @@ use jelly_engine::{TxQuery, test_util};
 use crate::common::{self, PASSWORD, harness, harness_in, record, secret};
 
 #[tokio::test]
-async fn shutdown_completes_with_the_event_pump_idle() {
-    let harness = harness().await;
-    harness.shut_down().await;
-}
-
-#[tokio::test]
-async fn shutdown_completes_with_a_wallet_open_and_chains_running() {
+async fn shutdown_retires_the_adapters_of_a_wallet_with_chains_running() {
     let harness = harness().await;
     harness.builder.install(&[ChainId::Bitcoin]);
     harness.seed_wallet("running").await;
     harness.engine.add_address(ChainId::Bitcoin, None, None).await.unwrap();
     harness.engine.sync_now(Some(ChainId::Bitcoin)).await.unwrap();
-
-    harness.shut_down().await;
-}
-
-#[tokio::test]
-async fn shutdown_retires_the_adapters_of_the_open_wallet() {
-    let harness = harness().await;
-    harness.builder.install(&[ChainId::Bitcoin]);
-    harness.seed_wallet("running").await;
     let weak = harness.builder.weak(ChainId::Bitcoin);
 
     harness.shut_down().await;
@@ -67,9 +52,9 @@ async fn shutdown_checkpoints_the_database_while_its_ports_live_on() {
     let remaining = fs::metadata(&log).map_or(0, |found| found.len());
     assert_eq!(remaining, 0, "the log was left for the next open to replay");
 
-    let pin = SpkiPin { sha256: [5u8; 32], first_seen_unix_secs: 6 };
-    pins.put(ChainId::Bitcoin, "node.example", 50002, pin).unwrap();
-    assert_eq!(pins.get(ChainId::Bitcoin, "node.example", 50002).unwrap(), Some(pin));
+    let pin = SpkiPin { sha256: [5u8; 32] };
+    pins.put(ChainId::Bitcoin, "node.example", 50002, pin);
+    assert_eq!(pins.get(ChainId::Bitcoin, "node.example", 50002), Some(pin));
     let refused = cursors.load_scan(CursorScope::Wallet, ScanStream::BitcoinElectrumStatus).await;
     assert!(matches!(refused, Err(CoreError::Locked)), "{refused:?}");
 }

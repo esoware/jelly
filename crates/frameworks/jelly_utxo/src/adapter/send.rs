@@ -17,7 +17,7 @@ use crate::params::UtxoParams;
 use crate::payload::UtxoPayload;
 use crate::preview::{PreviewQuote, conflict_warning, contested_warning, preview};
 use crate::script::SpendableScript;
-use crate::sign::sign_tx;
+use crate::sign::{Signed, sign_tx};
 use crate::utxo::Utxo;
 
 #[derive(Debug, Clone)]
@@ -121,11 +121,10 @@ pub(super) fn unsigned(
     evicted: usize,
 ) -> Result<UnsignedTx, UtxoError> {
     let quote = PreviewQuote {
-        relay_floor: fee_context.relay_floor,
         fast: fee_context.level(FeeLevel::Fast),
         slow_market: fee_context.slow_market,
         evicted,
-        left_out: built.selection.left_out,
+        left_out: built.left_out,
     };
     let preview = preview(params, &built.payload, quote)?;
     Ok(UnsignedTx { preview, payload: TxPayload::from_bytes(built.payload.encode()) })
@@ -146,7 +145,7 @@ pub(super) fn sign(
     if payload.intent().sources != tx.preview.from {
         return Err(UtxoError::payload("the sources differ from the preview's"));
     }
-    let (raw, txid) = sign_tx(params, &payload, keys)?.into_parts();
+    let Signed { raw, txid } = sign_tx(params, &payload, keys)?;
     Ok(SignedTx { raw: RawTx::from_bytes(raw), txid: params.txid(txid) })
 }
 

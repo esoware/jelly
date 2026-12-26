@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use jelly_core::{
-    BuildError, BuildRequest, ChainAdapter, ChainError, KeyService, SecretText, Transport,
-};
+use jelly_core::{BuildError, BuildRequest, ChainAdapter, KeyService, SecretText};
 use jelly_net::{Endpoint, HttpConnector, Network, ProbeReport};
 
 use crate::adapter::TronAdapter;
@@ -17,7 +15,7 @@ pub async fn build(
     let key = request
         .with_api_key(KeyService::TronGrid, |key| key.map(|key| SecretText::new(key.to_owned())));
     let pool = network.primary_pool(&SPEC, connector(network))?;
-    let node = PooledNode::new(pool, key).map_err(ChainError::from)?;
+    let node = PooledNode::new(pool, key);
 
     let adapter = TronAdapter::new(
         Arc::new(node),
@@ -30,9 +28,6 @@ pub async fn build(
 
 /// Uses the pool's connector, so the endpoint editor and the pool's guard can't disagree.
 pub async fn probe(network: &Network, endpoint: &Endpoint) -> ProbeReport {
-    if endpoint.transport() != Transport::TronHttp {
-        return ProbeReport::unused_transport(endpoint.label());
-    }
     jelly_net::probe(&connector(network), network.clock().as_ref(), endpoint).await
 }
 

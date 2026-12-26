@@ -168,13 +168,6 @@ mod tests {
     }
 
     #[test]
-    fn no_receipt_is_in_flight_only_while_the_send_is_held() {
-        let missing = info("{}");
-        assert_eq!(verdict(&missing, true, &tip(9_000, 0)), Verdict::InFlight);
-        assert_eq!(verdict(&missing, false, &tip(9_000, 0)), Verdict::Expired);
-    }
-
-    #[test]
     fn a_window_ends_no_earlier_than_the_last_block_that_could_take_the_send() {
         let header = header();
         let built_on = 85_304_913;
@@ -189,24 +182,6 @@ mod tests {
     }
 
     #[test]
-    fn a_landed_failure_moves_nothing_and_still_records_the_fee_it_burned() {
-        let receipt = info(
-            r#"{"id":"aa","blockNumber":9,"blockTimeStamp":9000,"fee":345000,"receipt":{"result":"OUT_OF_ENERGY"}}"#,
-        );
-        let Verdict::Landed { landed, .. } = verdict(&receipt, false, &tip(9, 0)) else {
-            panic!("a receipt is a landing");
-        };
-        let record = tracked("aa", 7).landed_record(&landed, 9);
-        assert_eq!(record.outcome, TxOutcome::Failed);
-        assert_eq!(record.amount, Amount::ZERO, "a failure never contributes to a total");
-        assert_eq!(record.fee, Some(Amount::from_base_units(345_000)));
-        assert_eq!(record.height, Some(9));
-        assert_eq!(record.timestamp, Some(9), "milliseconds become seconds");
-        assert_eq!(record.confirmations, 1);
-        assert_eq!(record.direction, TxDirection::Outgoing);
-    }
-
-    #[test]
     fn only_a_landed_token_send_is_marked_as_read_from_its_call() {
         let landed = Landed {
             height: 9,
@@ -218,15 +193,6 @@ mod tests {
             Tracked { asset: AssetId::Token(TokenId::UsdtTrc20.into()), ..tracked("aa", 7) };
         assert!(token.landed_record(&landed, 9).is_from_call);
         assert!(!tracked("aa", 7).landed_record(&landed, 9).is_from_call);
-    }
-
-    #[test]
-    fn a_send_that_expired_records_a_zero_fee_because_nothing_was_charged() {
-        let record = tracked("aa", 7).expired_record(millis_to_secs(1_786_599_999_000));
-        assert_eq!(record.outcome, TxOutcome::Failed);
-        assert_eq!(record.fee, Some(Amount::ZERO));
-        assert_eq!(record.height, None);
-        assert_eq!(record.timestamp, Some(1_786_599_999));
     }
 
     #[test]

@@ -36,12 +36,6 @@ pub struct BalanceUpdate {
     pub balance: Amount,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TxConfirmation {
-    pub txid: TxId,
-    pub confirmations: u32,
-}
-
 /// A transaction the address holds no native-asset row for. One is left from before the wallet
 /// carried the token it moved, or from a block a reorg removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +54,7 @@ pub enum WalletEvent {
     /// Only the engine publishes it.
     TxUpdated(TxRecord),
     /// Lossless and in order.
-    TxConfirmed(TxConfirmation),
+    TxConfirmed(TxId),
     /// Lossless and in order. A reorganization removed the block of every row the transaction has.
     TxDropped(TxId),
     /// Lossless and in order. Repeated whenever the transaction is read again.

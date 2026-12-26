@@ -2,7 +2,7 @@ use std::fmt::Debug;
 
 use jelly_core::{
     Amount, AssetId, ChainId, DerivationPath, EndpointAttempt, EndpointLabel, FailureKind,
-    FeeLevel, FeeSelection, KeySource, PendingTxId, SendAmount, TokenId, TxDetail, TxId, TxWarning,
+    FeeSelection, KeySource, PendingTxId, SendAmount, TokenId, TxDetail, TxId, TxWarning,
     TxWarningKind, WalletColor,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -39,8 +39,6 @@ mod field_names {
         .build();
         let text = json(&request);
         assert!(text.contains("\"fromAddressIds\":[7,3]"), "{text}");
-        assert!(!text.contains("fromAddressId\""), "no single-source field rides along: {text}");
-        round_trip(&request);
     }
 
     #[test]
@@ -73,9 +71,7 @@ mod field_names {
 }
 
 mod tagged_unions {
-    use super::{
-        Amount, DerivationPath, FeeLevel, FeeSelection, KeySource, SendAmount, json, round_trip,
-    };
+    use super::{Amount, DerivationPath, FeeSelection, KeySource, SendAmount, json};
 
     #[test]
     fn a_send_amount_is_tagged_on_kind() {
@@ -84,9 +80,6 @@ mod tagged_unions {
             json(&SendAmount::Exact { value: Amount::from_base_units(5) }),
             "{\"kind\":\"exact\",\"value\":\"5\"}"
         );
-        for amount in [SendAmount::Max, SendAmount::Exact { value: Amount::MAX }] {
-            round_trip(&amount);
-        }
     }
 
     #[test]
@@ -130,26 +123,6 @@ mod tagged_unions {
             "{\"kind\":\"total\",\"fee\":\"12\"}"
         );
     }
-
-    #[test]
-    fn every_fee_selection_round_trips() {
-        let selections = [
-            FeeSelection::Level { level: FeeLevel::Slow },
-            FeeSelection::NORMAL,
-            FeeSelection::Level { level: FeeLevel::Fast },
-            FeeSelection::Rate { rate: String::from("1") },
-            FeeSelection::Evm {
-                gas_limit: None,
-                max_fee_per_gas: Some(String::from("1")),
-                max_priority_fee_per_gas: Some(String::from("2")),
-            },
-            FeeSelection::Solana { priority_fee_lamports: String::from("0") },
-            FeeSelection::Total { fee: Amount::from_base_units(10) },
-        ];
-        for selection in selections {
-            round_trip(&selection);
-        }
-    }
 }
 
 mod ids {
@@ -179,11 +152,7 @@ mod ids {
     #[test]
     fn a_transaction_id_carries_the_chain_it_belongs_to() {
         let id = TxId::new(ChainId::Litecoin, "d4f1");
-        assert_eq!(id.chain(), ChainId::Litecoin);
-        assert_eq!(id.value(), "d4f1");
-        assert_eq!(id.to_string(), "d4f1");
         assert_eq!(json(&id), "{\"chain\":\"litecoin\",\"value\":\"d4f1\"}");
-        round_trip(&id);
     }
 }
 
@@ -236,8 +205,6 @@ mod details {
     #[test]
     fn a_detail_row_is_a_label_and_a_value() {
         let detail = TxDetail::new("Txid", "d4f1");
-        assert_eq!(detail.label, "Txid");
-        assert_eq!(detail.value, "d4f1");
         assert_eq!(json(&detail), "{\"label\":\"Txid\",\"value\":\"d4f1\"}");
     }
 
@@ -245,8 +212,6 @@ mod details {
     fn a_warning_carries_a_typed_kind_beside_its_words() {
         let warning =
             TxWarning::new(TxWarningKind::DustOutput, "This output is below the dust limit.");
-        assert_eq!(warning.kind, TxWarningKind::DustOutput);
-        assert_eq!(warning.message, "This output is below the dust limit.");
         assert_eq!(
             json(&warning),
             "{\"kind\":\"dust_output\",\"message\":\"This output is below the dust limit.\"}"

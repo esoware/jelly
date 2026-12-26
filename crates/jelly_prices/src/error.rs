@@ -63,12 +63,14 @@ mod tests {
     }
 
     #[test]
-    fn no_error_repeats_a_fragment_of_a_response_body() {
+    fn no_error_repeats_a_fragment_of_a_response_body_or_the_url() {
         for body in HOSTILE_BODIES {
             match planned(&[Ticker::of(Coin::Btc)]).decode(body) {
                 Err(error) => {
                     let text = rendered(&error);
                     assert!(!text.contains("SUPERSECRET"), "{text}");
+                    assert!(!text.contains("https://"), "{text}");
+                    assert!(!text.contains("api.kraken.com"), "{text}");
                 }
                 Ok(quotes) => {
                     let text = format!("{quotes:?}");
@@ -97,16 +99,5 @@ mod tests {
             .expect_err("an unknown pair is a refusal");
         assert!(matches!(error, PriceError::Refused));
         assert_eq!(error.to_string(), "Kraken refused the request");
-    }
-
-    #[test]
-    fn a_decode_error_never_carries_the_url() {
-        for body in HOSTILE_BODIES {
-            if let Err(error) = planned(&[Ticker::of(Coin::Btc)]).decode(body) {
-                let text = rendered(&error);
-                assert!(!text.contains("https://"), "{text}");
-                assert!(!text.contains("api.kraken.com"), "{text}");
-            }
-        }
     }
 }

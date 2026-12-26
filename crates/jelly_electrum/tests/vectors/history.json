@@ -33,7 +33,6 @@
     "expect": {
         "entries": 6,
         "confirmed": 3,
-        "first_confirmed_height": 2472,
-        "mempool_fees": [200, 300, 200]
+        "first_confirmed_height": 2472
     }
 }

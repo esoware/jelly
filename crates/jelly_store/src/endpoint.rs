@@ -10,15 +10,13 @@ use crate::store::{Reader, Writer};
 
 const ENDPOINT: &str = "endpoint";
 const HEALTH: &str = "endpoint health";
-const UNIQUE_COLUMNS: &str = "chain, url";
 
 statements! {
     /// Re-adding keeps the pin, because typing an endpoint again shouldn't unpin it.
     ADD =
         "INSERT INTO endpoint_overrides (chain, url, display, enabled, pinned) \
-         VALUES (?1, ?2, ?3, 1, 0) \
-         ON CONFLICT (chain, url) DO UPDATE SET \
-           display = excluded.display, enabled = 1";
+         VALUES (?1, ?2, ?2, 1, 0) \
+         ON CONFLICT (chain, url) DO UPDATE SET enabled = 1";
 
     SET_ENABLED =
         "INSERT INTO endpoint_overrides (chain, url, display, enabled, pinned) \
@@ -31,16 +29,17 @@ statements! {
          ON CONFLICT (chain, url) DO UPDATE SET pinned = excluded.pinned";
 
     LIST =
-        "SELECT chain, url, display, enabled, pinned FROM endpoint_overrides \
+        "SELECT chain, url, enabled, pinned FROM endpoint_overrides \
          ORDER BY chain ASC, url ASC";
 
     DELETE = "DELETE FROM endpoint_overrides WHERE chain = ?1 AND url = ?2";
 
+    /// `last_error` can hold a node's own text from version 0.4.0 or older, so an update clears it.
     UPSERT_HEALTH =
         "INSERT INTO endpoint_health \
            (chain, url, score_permille, successes, failures, consecutive_failures, latency_ms, \
-            last_success, last_failure, last_error) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+            last_success, last_failure) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
          ON CONFLICT (chain, url) DO UPDATE SET \
            score_permille = excluded.score_permille, \
            successes = excluded.successes, \
@@ -49,13 +48,13 @@ statements! {
            latency_ms = excluded.latency_ms, \
            last_success = excluded.last_success, \
            last_failure = excluded.last_failure, \
-           last_error = excluded.last_error";
+           last_error = NULL";
 
     DELETE_HEALTH = "DELETE FROM endpoint_health WHERE chain = ?1 AND url = ?2";
 
     LIST_HEALTH =
         "SELECT chain, url, score_permille, successes, failures, consecutive_failures, \
-           latency_ms, last_success, last_failure, last_error FROM endpoint_health \
+           latency_ms, last_success, last_failure FROM endpoint_health \
          ORDER BY chain ASC, url ASC";
 }
 
@@ -71,7 +70,6 @@ fn map(row: &Row<'_>) -> Result<(ChainId, EndpointOverride), StoreError> {
     let chain = codec::wire(row, CHAIN, ChainId::parse)?;
     let endpoint = EndpointOverride {
         url: row.get("url")?,
-        display: row.get("display")?,
         is_enabled: row.get("enabled")?,
         is_pinned: row.get("pinned")?,
     };
@@ -90,7 +88,6 @@ fn map_health(row: &Row<'_>) -> Result<EndpointHealthRecord, StoreError> {
             latency_ms: codec::optional_int(row, LATENCY_MS)?,
             last_success_unix_secs: row.get("last_success")?,
             last_failure_unix_secs: row.get("last_failure")?,
-            last_error: row.get("last_error")?,
         },
     })
 }
@@ -106,13 +103,8 @@ impl Reader<'_> {
 }
 
 impl Writer<'_> {
-    pub(crate) fn add_endpoint(
-        &self,
-        chain: ChainId,
-        url: &str,
-        display: &str,
-    ) -> Result<(), StoreError> {
-        sql::run(self.connection, ADD, params![chain.as_str(), url, display])?;
+    pub(crate) fn add_endpoint(&self, chain: ChainId, url: &str) -> Result<(), StoreError> {
+        sql::run(self.connection, ADD, params![chain.as_str(), url])?;
         Ok(())
     }
 
@@ -168,7 +160,6 @@ impl Writer<'_> {
                 latency_ms,
                 last_success_unix_secs,
                 last_failure_unix_secs,
-                last_error,
             } = health;
             sql::run(
                 self.connection,
@@ -183,10 +174,9 @@ impl Writer<'_> {
                     codec::optional_u64_to_db(*latency_ms, LATENCY_MS)?,
                     last_success_unix_secs,
                     last_failure_unix_secs,
-                    last_error,
                 ],
             )
-            .constrained(HEALTH, UNIQUE_COLUMNS)?;
+            .constrained(HEALTH)?;
         }
         Ok(())
     }

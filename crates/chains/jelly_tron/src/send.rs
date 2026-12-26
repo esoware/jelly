@@ -192,8 +192,9 @@ async fn token_transfer(
         );
         OriginShare::NONE
     });
-    let fee_limit_sun = fee::suggested_fee_limit(energy.needed, &common.params)?;
-    let header = header.with_fee_limit(fee_limit_sun, common.params.max_fee_limit_sun)?;
+    let fee_limit_sun = i64::try_from(fee::suggested_fee_limit(energy.needed, &common.params)?)
+        .expect("at most the network maximum, an i64");
+    let header = Header { fee_limit_sun, ..header };
 
     let charge = Charge {
         // A TRC-20 transfer never activates the recipient, since the balance lives in contract
@@ -266,7 +267,7 @@ fn settle_send_max(common: &Common, header: &Header, charge: &Charge) -> Result<
 mod tests {
     use super::*;
     use crate::fee::BandwidthSource;
-    use crate::fixtures::{body, header, priced_params, resources};
+    use crate::fixtures::{body, header, resources};
     use crate::test_util::{OWNER, RECIPIENT};
 
     fn common(balance: u64, resources: Resources) -> Common {
@@ -275,7 +276,7 @@ mod tests {
             from: body(OWNER),
             to: body(RECIPIENT),
             amount: SendAmount::Max,
-            params: priced_params(),
+            params: ChainParams::FALLBACK,
             resources,
             trx_balance_sun: balance,
         }
@@ -293,22 +294,6 @@ mod tests {
         assert_eq!(settled.cost.bandwidth.source, BandwidthSource::Free);
         assert_eq!(settled.cost.burn_sun, 0);
         assert_eq!(settled.amount_sun, 100_000_000, "nothing burns, so nothing is held back");
-    }
-
-    #[test]
-    fn send_max_on_a_burned_transfer_leaves_exactly_the_burn_behind() {
-        // No free allowance and no stake.
-        let common = common(100_000_000, resources(600, 0, 0));
-        let settled =
-            settle_send_max(&common, &header(), &charge(&common, false)).expect("it settles");
-        assert_eq!(settled.cost.bandwidth.source, BandwidthSource::Burned);
-        let spent = u128::from(settled.amount_sun) + u128::from(settled.cost.burn_sun);
-        assert_eq!(spent, 100_000_000, "the settled amount plus the burn is the whole balance");
-        assert_eq!(
-            raw::bandwidth_points(&settled.raw).expect("points"),
-            settled.cost.bandwidth.points,
-            "the cost is the cost of these exact bytes"
-        );
     }
 
     #[test]
@@ -350,7 +335,7 @@ mod tests {
         let points = |amount: u64| {
             let raw = raw::transfer(&header(), &body(OWNER), &body(RECIPIENT), amount)
                 .expect("a transfer builds");
-            raw::bandwidth_points(&raw).expect("points")
+            raw::bandwidth_points(&raw)
         };
         let short_points = points(BOUNDARY - 1);
         assert!(points(BOUNDARY) > short_points, "the wider amount costs one more byte");

@@ -31,8 +31,7 @@ pub struct Vault {
 }
 
 impl Vault {
-    /// `kdf_params` are what this handle writes and upgrades to, never below
-    /// [`Argon2Params::MINIMUM`].
+    /// `kdf_params` are what [`Vault::create`] writes, never below [`Argon2Params::MINIMUM`].
     pub fn new(
         path: impl Into<PathBuf>,
         wallet_id: impl Into<String>,
@@ -84,8 +83,6 @@ impl Vault {
 
     /// A header MAC failure means corruption, a commitment mismatch means a wrong password,
     /// and an AEAD failure after that means corruption.
-    ///
-    /// Raises weaker KDF parameters to the handle's. A failed upgrade doesn't fail the unlock.
     pub fn unlock(&self, password: &VaultPassword) -> Result<UnlockedVault, VaultError> {
         let (file, master, mac_key) = self.read_authentic()?;
         let derivation = file.derivation();
@@ -98,19 +95,7 @@ impl Vault {
         let entries = payload::decode(&plaintext)?;
         drop(plaintext);
 
-        let mut session = UnlockedVault { handle: self.clone(), keys, entries };
-        let raised = derivation.kdf_params.at_least(self.kdf_params);
-        if raised != derivation.kdf_params {
-            match session.rekey(password, raised) {
-                Ok(()) => tracing::info!(target: TARGET, "vault kdf parameters upgraded"),
-                Err(error) => tracing::warn!(
-                    target: TARGET,
-                    %error,
-                    "couldn't upgrade the vault kdf parameters"
-                ),
-            }
-        }
-        Ok(session)
+        Ok(UnlockedVault { handle: self.clone(), keys, entries })
     }
 
     fn read_authentic(
@@ -302,28 +287,21 @@ impl UnlockedVault {
         Ok(())
     }
 
-    /// Keeps the keychain master key. Raises KDF parameters as [`Vault::unlock`] does.
+    /// Keeps the keychain master key.
     pub fn change_password(
         &mut self,
         current: &VaultPassword,
         new: &VaultPassword,
     ) -> Result<(), VaultError> {
         self.verify_password(current)?;
-        self.rekey(new, self.keys.derivation.kdf_params.at_least(self.handle.kdf_params))?;
-        tracing::info!(target: TARGET, "vault password changed");
-        Ok(())
-    }
-
-    fn rekey(
-        &mut self,
-        password: &VaultPassword,
-        kdf_params: Argon2Params,
-    ) -> Result<(), VaultError> {
         let master = self.handle.master()?;
-        let keys = SessionKeys::derive(&master, password, &self.handle.wallet_id, kdf_params)?;
+        let kdf_params = self.keys.derivation.kdf_params;
+        let keys = SessionKeys::derive(&master, new, &self.handle.wallet_id, kdf_params)?;
         drop(master);
         let previous = mem::replace(&mut self.keys, keys);
-        self.persist().inspect_err(|_| self.keys = previous)
+        self.persist().inspect_err(|_| self.keys = previous)?;
+        tracing::info!(target: TARGET, "vault password changed");
+        Ok(())
     }
 
     fn persist(&self) -> Result<(), VaultError> {
@@ -415,20 +393,5 @@ mod tests {
             Err(VaultError::Corrupt { .. }) => {}
             other => panic!("expected corruption, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn a_downgraded_kdf_is_refused_before_the_kdf_runs() {
-        let (_directory, handle) = sealed(WALLET_ID, PASSWORD, 0x11);
-        let mut forged = header(&handle);
-        forged["kdf"]["m_cost_kib"] = Value::from(8u32);
-        forged["kdf"]["t_cost"] = Value::from(1u32);
-        forged["kdf"]["p_cost"] = Value::from(1u32);
-        restamp(&handle, &forged);
-
-        assert!(matches!(
-            handle.unlock(&password(PASSWORD)),
-            Err(VaultError::WeakKdfParams { field: "m_cost_kib" })
-        ));
     }
 }

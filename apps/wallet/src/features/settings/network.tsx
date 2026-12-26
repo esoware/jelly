@@ -79,7 +79,6 @@ const PROBE_FAILURE_OUTCOMES: Record<ProbeFailure, ProbeOutcome> = {
 
 function describeProbe(report: ProbeReport): ProbeOutcome {
     switch (report.kind) {
-        case "verified":
         case "reachable": {
             return {
                 tone: "info",

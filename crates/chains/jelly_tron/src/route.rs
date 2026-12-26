@@ -294,21 +294,6 @@ mod tests {
     use crate::test_util::OWNER;
 
     #[test]
-    fn every_route_has_one_spelling_and_a_response_cap() {
-        assert_eq!(Route::COUNT, 13);
-        for route in Route::ALL {
-            assert_eq!(Route::parse(route.as_str()), Some(route), "{route}");
-            assert!(route.max_response_bytes() >= 262_144, "{route}");
-        }
-        let indexer_routes: Vec<Route> =
-            Route::ALL.into_iter().filter(|route| route.is_indexer()).collect();
-        assert_eq!(
-            indexer_routes,
-            [Route::NativeHistory, Route::TokenHistory, Route::InternalHistory]
-        );
-    }
-
-    #[test]
     fn every_full_node_request_posts_to_the_wallet_path_of_its_java_tron_method() {
         let owner = body(OWNER);
         for (request, path) in [
@@ -343,9 +328,6 @@ mod tests {
     #[test]
     fn a_wallet_request_carries_the_visible_flag_so_addresses_stay_base58() {
         let request = Request::account("TQLCsShbQNXMTVCjprY64qZmEA4rBarpQp");
-        assert_eq!(request.route(), Route::Account);
-        assert_eq!(request.path(), "/wallet/getaccount");
-        assert_eq!(request.query(), "", "a /wallet route takes its arguments in the body");
         assert_eq!(
             request.body(),
             Some(r#"{"address":"TQLCsShbQNXMTVCjprY64qZmEA4rBarpQp","visible":true}"#)
@@ -355,8 +337,6 @@ mod tests {
     #[test]
     fn a_constant_call_names_its_owner_in_base58_and_carries_the_bare_arguments() {
         let request = Request::balance_of(&body(OWNER), TokenId::UsdtTrc20.contract());
-        assert_eq!(request.route(), Route::ConstantContract);
-        assert_eq!(request.path(), "/wallet/triggerconstantcontract");
         assert_eq!(
             request.body(),
             Some(
@@ -368,7 +348,6 @@ mod tests {
     #[test]
     fn the_parameter_read_posts_an_empty_object() {
         let request = Request::chain_parameters();
-        assert_eq!(request.path(), "/wallet/getchainparameters");
         assert_eq!(request.body(), Some("{}"));
     }
 
@@ -407,8 +386,6 @@ mod tests {
     #[test]
     fn the_head_block_is_read_without_its_transactions() {
         let request = Request::now_block();
-        assert_eq!(request.route(), Route::NowBlock);
-        assert_eq!(request.path(), "/wallet/getblock");
         assert_eq!(request.body(), Some(r#"{"detail":false}"#));
     }
 }

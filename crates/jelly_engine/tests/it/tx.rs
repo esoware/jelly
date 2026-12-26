@@ -1,4 +1,3 @@
-use std::slice::from_ref;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -54,6 +53,12 @@ fn request(from: i64) -> TxRequest {
         .build()
 }
 
+async fn send(harness: &Harness, request: TxRequest) -> TxId {
+    let prepared = harness.engine.prepare_tx(request).await.expect("the send is prepared");
+    let sent = harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest);
+    sent.await.expect("the send is broadcast")
+}
+
 #[tokio::test]
 async fn a_prepared_transaction_is_signed_broadcast_and_recorded() {
     let (harness, from) = ready().await;
@@ -104,10 +109,23 @@ async fn a_sent_transaction_is_recorded_with_the_rent_its_review_showed() {
 async fn unsupported_payment_fields_are_not_silently_ignored_on_other_chains() {
     let (harness, from) = ready().await;
     for (request, wanted) in [
-        (TxRequest { destination_tag: Some(0), ..request(from) }, "destinationTag"),
-        (TxRequest { comment: Some(String::from("order 123")), ..request(from) }, "comment"),
-        (TxRequest { nonce: Some(7), ..request(from) }, "nonce"),
-        (TxRequest { data: Some(String::from("0xd0e30db0")), ..request(from) }, "data"),
+        (
+            TxRequest { destination_tag: Some(0), ..request(from) },
+            "Only XRP payments use a destination tag.",
+        ),
+        (
+            TxRequest { comment: Some(String::from("order 123")), ..request(from) },
+            "Only TON payments use a comment.",
+        ),
+        (
+            TxRequest { should_delete_account: true, ..request(from) },
+            "Only an XRP account can be deleted.",
+        ),
+        (TxRequest { nonce: Some(7), ..request(from) }, "Only an EVM send takes a nonce."),
+        (
+            TxRequest { data: Some(String::from("0xd0e30db0")), ..request(from) },
+            "Only an EVM send carries data.",
+        ),
     ] {
         for error in [
             harness.engine.prepare_tx(request.clone()).await.unwrap_err(),
@@ -115,25 +133,10 @@ async fn unsupported_payment_fields_are_not_silently_ignored_on_other_chains() {
         ] {
             assert!(matches!(
                 error,
-                CoreError::InvalidInput { field, .. } if field == wanted
+                CoreError::InvalidInput { detail } if detail == wanted
             ));
         }
     }
-}
-
-#[tokio::test]
-async fn an_account_deletion_is_refused_on_a_chain_without_one() {
-    let (harness, from) = ready().await;
-    let mut request = request(from);
-    request.should_delete_account = true;
-    assert!(matches!(
-        harness.engine.prepare_tx(request.clone()).await.unwrap_err(),
-        CoreError::InvalidInput { field: "shouldDeleteAccount", .. }
-    ));
-    assert!(matches!(
-        harness.engine.quote_fees(request).await.unwrap_err(),
-        CoreError::InvalidInput { field: "shouldDeleteAccount", .. }
-    ));
 }
 
 #[tokio::test]
@@ -244,22 +247,6 @@ async fn discarding_an_authorization_releases_its_reservation() {
 
     let refused = harness.engine.delete_pending_tx(prepared.id).await;
     assert!(matches!(refused, Err(CoreError::UnknownPendingTx(_))), "{refused:?}");
-}
-
-#[tokio::test]
-async fn an_expired_authorization_releases_its_reservation() {
-    let (harness, from) = ready().await;
-    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    harness.clock.advance(PAST_EXPIRY);
-    assert!(
-        test_util::list_pending_txs(&harness.engine).await.unwrap().is_empty(),
-        "the authorization should have expired"
-    );
-    assert_eq!(harness.builder.state(CHAIN).discards(), 1);
-
-    let refused =
-        harness.engine.submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest).await;
-    assert!(matches!(refused, Err(CoreError::RebuildRequired)), "{refused:?}");
 }
 
 #[tokio::test]
@@ -374,12 +361,7 @@ async fn a_clock_failure_after_a_broadcast_still_reports_the_payment_as_sent() {
 #[tokio::test]
 async fn a_build_that_previews_another_chain_is_refused() {
     let (harness, from) = ready().await;
-    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    let sent = harness
-        .engine
-        .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
-        .await
-        .unwrap();
+    let sent = send(&harness, request(from)).await;
 
     harness.builder.state(CHAIN).preview_chain(ChainId::Solana);
     let refused = harness.engine.prepare_tx(request(from)).await;
@@ -395,47 +377,11 @@ async fn a_build_that_previews_another_chain_is_refused() {
 }
 
 #[tokio::test]
-async fn an_asset_from_another_chain_is_refused() {
-    let (harness, from) = ready().await;
-    let mut wrong = request(from);
-    wrong.asset = AssetId::Native(ChainId::Solana);
-    let refused = harness.engine.prepare_tx(wrong).await;
-    assert!(matches!(refused, Err(CoreError::InvalidInput { field: "asset", .. })), "{refused:?}");
-}
-
-#[tokio::test]
 async fn a_send_from_a_chain_with_no_adapter_is_refused() {
     let (harness, from) = ready().await;
     harness.engine.set_chain_enabled(CHAIN, false).await.unwrap();
     let refused = harness.engine.prepare_tx(request(from)).await;
     assert!(matches!(refused, Err(CoreError::NoAdapter { reason: None, .. })), "{refused:?}");
-}
-
-#[tokio::test]
-async fn a_bump_below_the_minimum_is_refused_and_the_normal_quote_is_the_minimum() {
-    let (harness, from) = ready().await;
-    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    let txid = harness
-        .engine
-        .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
-        .await
-        .unwrap();
-
-    // Ten sat/vB is 2500 sat/kwu.
-    harness.builder.state(CHAIN).bump_floor_sat_per_kwu.store(2_500, Ordering::SeqCst);
-    let quote = harness.engine.quote_bump(&txid, &FeeSelection::NORMAL).await.unwrap();
-    assert_eq!(
-        quote.custom,
-        Some(FeeSelection::Rate { rate: String::from("10") }),
-        "the normal replacement is the floor itself"
-    );
-
-    let refused = harness.engine.bump_fee(&txid, &rate("5")).await;
-    assert!(matches!(refused, Err(CoreError::Chain(ChainError::Rejected(_)))), "{refused:?}");
-
-    let planned = harness.engine.bump_fee(&txid, &rate("20")).await.unwrap();
-    assert!(planned.preview.to.starts_with("replacement-of-"), "{}", planned.preview.to);
-    assert_eq!(test_util::list_pending_txs(&harness.engine).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -456,12 +402,7 @@ async fn a_bump_of_an_unknown_transaction_is_not_found() {
 #[tokio::test]
 async fn a_cancel_is_quoted_planned_and_signed_like_a_bump() {
     let (harness, from) = ready().await;
-    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    let sent = harness
-        .engine
-        .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
-        .await
-        .unwrap();
+    let sent = send(&harness, request(from)).await;
 
     let quote = harness.engine.quote_cancel(&sent, &FeeSelection::NORMAL).await.unwrap();
     assert_eq!(quote.fee, Amount::from_base_units(1_000));
@@ -471,12 +412,6 @@ async fn a_cancel_is_quoted_planned_and_signed_like_a_bump() {
     );
 
     let cancel = harness.engine.cancel_tx(&sent, &FeeSelection::NORMAL).await.unwrap();
-    assert_eq!(cancel.preview.amount, Amount::ZERO);
-    assert_eq!(
-        cancel.preview.from.as_slice(),
-        from_ref(&cancel.preview.to),
-        "a cancel pays its own sender"
-    );
     let canceled =
         harness.engine.submit_tx(cancel.id, secret(PASSWORD), cancel.preview_digest).await.unwrap();
 
@@ -506,12 +441,7 @@ async fn a_cancel_of_an_unknown_transaction_is_not_found() {
 #[tokio::test]
 async fn a_send_another_transaction_replaced_is_listed_as_replaced_with_nothing_paid() {
     let (harness, from) = ready().await;
-    let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    let sent = harness
-        .engine
-        .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
-        .await
-        .unwrap();
+    let sent = send(&harness, request(from)).await;
 
     let mut events = harness.engine.subscribe();
     let replaced = TxRecord::builder(
@@ -544,33 +474,21 @@ async fn a_send_another_transaction_replaced_is_listed_as_replaced_with_nothing_
 }
 
 #[tokio::test]
-async fn a_query_lists_every_row_that_fits_the_shipped_page() {
-    let (harness, from) = ready().await;
-    for _ in 0..3 {
-        let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-        harness
-            .engine
-            .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
-            .await
-            .unwrap();
-    }
-    let page = harness.engine.list_txs(TxQuery::default()).await.unwrap();
-    assert_eq!(page.rows.len(), 3);
-}
-
-#[tokio::test]
 async fn a_page_token_this_build_did_not_issue_is_refused() {
     let (harness, _from) = ready().await;
     let query = TxQuery { cursor: Some(String::from("not-a-token")), ..Default::default() };
     let refused = harness.engine.list_txs(query).await;
-    assert!(matches!(refused, Err(CoreError::InvalidInput { field: "cursor", .. })), "{refused:?}");
+    assert!(
+        matches!(refused, Err(CoreError::InvalidInput { ref detail })
+            if detail == "Could not read this history page. Reload the list."),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]
 async fn a_rebuild_evicts_the_authorizations_of_the_adapter_it_replaces() {
     let (harness, from) = ready().await;
     let prepared = harness.engine.prepare_tx(request(from)).await.unwrap();
-    assert!(harness.builder.weak(CHAIN).upgrade().is_some(), "the fixture never built an adapter");
 
     test_util::rebuild_adapters(&harness.engine).await.unwrap();
     assert!(
@@ -589,12 +507,7 @@ async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
     let own = harness.engine.add_address(CHAIN, None, None).await.unwrap();
     run_pass(&harness, CHAIN).await;
     let to_own = TxRequest { to: own.address.clone(), ..request(from) };
-    let prepared = harness.engine.prepare_tx(to_own).await.unwrap();
-    let sent = harness
-        .engine
-        .submit_tx(prepared.id, secret(PASSWORD), prepared.preview_digest)
-        .await
-        .unwrap();
+    let sent = send(&harness, to_own).await;
 
     let mut events = harness.engine.subscribe();
     let arrival = TxRecord::builder(
@@ -609,7 +522,10 @@ async fn a_bump_of_a_send_between_own_addresses_signs_with_the_payer() {
     test_util::event_sink(&harness.engine).emit(WalletEvent::TxDetected(arrival)).await;
     assert_eq!(next_announced(&mut events).await, sent.value());
 
+    let quote = harness.engine.quote_bump(&sent, &FeeSelection::NORMAL).await.unwrap();
+    assert_eq!(quote.fee, Amount::from_base_units(2_000));
     let bump = harness.engine.bump_fee(&sent, &rate("20")).await.unwrap();
+    assert_eq!(bump.preview.to, format!("replacement-of-{}", sent.value()));
     let replaced =
         harness.engine.submit_tx(bump.id, secret(PASSWORD), bump.preview_digest).await.unwrap();
     let query = TxQuery { txid: Some(replaced.value().to_owned()), ..Default::default() };

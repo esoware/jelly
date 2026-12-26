@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use jelly_core::{
     AssetId, BalanceUpdate, ChainSyncProgress, CursorBytes, CursorScope, Deadline, EventSink,
-    TxConfirmation, WalletEvent,
+    WalletEvent,
 };
 
 use crate::adapter::UtxoAdapter;
@@ -200,13 +200,8 @@ async fn publish(params: &UtxoParams, events: &dyn EventSink, pass: &AddressPass
     }
     for record in &pass.records {
         events.emit(WalletEvent::TxDetected(record.clone())).await;
-        if record.confirmations > 0 && record.confirmations <= params.confirmation_watch_depth {
-            events
-                .emit(WalletEvent::TxConfirmed(TxConfirmation {
-                    txid: record.txid.clone(),
-                    confirmations: record.confirmations,
-                }))
-                .await;
+        if record.confirmations > 0 && record.confirmations <= pass::CONFIRMATION_WATCH_DEPTH {
+            events.emit(WalletEvent::TxConfirmed(record.txid.clone())).await;
         }
     }
     events.try_emit(WalletEvent::BalanceChanged(BalanceUpdate {

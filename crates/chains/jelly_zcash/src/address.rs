@@ -1,6 +1,6 @@
 use bitcoin::CompressedPublicKey;
 use bitcoin::hashes::Hash as _;
-use jelly_core::{Address, AddressCodec, AddressError, ChainId, KeyError, ScriptKind};
+use jelly_core::{Address, AddressCodec, AddressError, KeyError};
 use zcash_address::{ConversionError, ParseError, ToAddress as _, TryFromAddress, ZcashAddress};
 use zcash_protocol::{consensus::NetworkType, value::Zatoshis};
 use zcash_script::{
@@ -23,23 +23,12 @@ const MAX_ADDRESS_LENGTH: usize = 1_024;
 struct ZcashCodec;
 
 impl AddressCodec for ZcashCodec {
-    fn chain(&self) -> ChainId {
-        CHAIN
-    }
-
     fn validate(&self, value: &str) -> Result<Address, AddressError> {
         Ok(Address::assume_canonical(CHAIN, encode(parse(value)?)))
     }
 
-    fn script_pubkey(&self, value: &str) -> Result<Vec<u8>, AddressError> {
-        Ok(parse(value)?.script().to_bytes())
-    }
-
-    fn script_kind(&self, value: &str) -> Option<ScriptKind> {
-        match parse(value).ok()? {
-            TransparentAddress::PublicKeyHash(_) => Some(ScriptKind::P2pkh),
-            TransparentAddress::ScriptHash(_) => None,
-        }
+    fn script_pubkey(&self, value: &str) -> Option<Vec<u8>> {
+        Some(parse(value).ok()?.script().to_bytes())
     }
 
     fn address_of(&self, script_pubkey: &[u8]) -> Option<String> {

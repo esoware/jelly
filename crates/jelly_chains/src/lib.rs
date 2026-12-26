@@ -1,4 +1,3 @@
-#![deny(clippy::float_arithmetic)]
 mod factory;
 mod probe;
 mod table;

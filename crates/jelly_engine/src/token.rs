@@ -134,7 +134,6 @@ impl WalletEngine {
         let (read, _) = session.until_locked(self.read_token(chain, &contract)).await?;
         if read != token {
             return Err(CoreError::invalid_input(
-                "decimals",
                 "This token has changed since you looked it up. Look it up again.",
             ));
         }
@@ -196,19 +195,13 @@ impl WalletEngine {
             .token_reader()
             .ok_or(CoreError::Unsupported("this chain has no tokens to read"))?;
         let facts = reader.token_facts(contract).await?.ok_or_else(|| {
-            CoreError::invalid_input(
-                "contract",
-                format!(
-                    "There is no token at this address on {}. Check the address and the chain.",
-                    chain.display_name()
-                ),
-            )
+            CoreError::invalid_input(format!(
+                "There is no token at this address on {}. Check the address and the chain.",
+                chain.display_name()
+            ))
         })?;
         let token = CustomToken::new(chain, contract, facts.decimals).ok_or_else(|| {
-            CoreError::invalid_input(
-                "contract",
-                "This token has more decimals than Jelly supports.",
-            )
+            CoreError::invalid_input("This token has more decimals than Jelly supports.")
         })?;
         Ok((token, facts))
     }
@@ -216,9 +209,9 @@ impl WalletEngine {
 
 fn token_label(name: &str, symbol: &str, logo: Option<TokenLogo>) -> Result<TokenLabel, CoreError> {
     let name = clean_label(name, TokenFacts::MAX_NAME_CHARS)
-        .ok_or_else(|| CoreError::invalid_input("name", "Enter a name for this token."))?;
+        .ok_or_else(|| CoreError::invalid_input("Enter a name for this token."))?;
     let symbol = clean_label(symbol, TokenFacts::MAX_SYMBOL_CHARS)
-        .ok_or_else(|| CoreError::invalid_input("symbol", "Enter a ticker for this token."))?;
+        .ok_or_else(|| CoreError::invalid_input("Enter a ticker for this token."))?;
     Ok(TokenLabel { name, symbol, logo })
 }
 
@@ -227,7 +220,6 @@ fn twin(label: &str) -> Option<Coin> {
     let label = skeleton(label);
     iter::successors(Some(label.as_str()), |label| label.strip_prefix('$'))
         .map(|label| label.replace('$', "s"))
-        .filter(|label| !label.is_empty())
         .find_map(|label| {
             Coin::ALL.into_iter().find(|coin| {
                 skeleton(coin.symbol()) == label || skeleton(coin.display_name()) == label

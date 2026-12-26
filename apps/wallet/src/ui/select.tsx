@@ -53,13 +53,7 @@ export function MultiSelect<T extends string>({
     children,
 }: MultiSelectProps<T>) {
     return (
-        <BaseSelect.Root
-            multiple
-            value={values}
-            onValueChange={(next: T[]) => {
-                onValuesChange(next)
-            }}
-        >
+        <BaseSelect.Root multiple value={values} onValueChange={onValuesChange}>
             <SelectedValuesContext value={values}>{children}</SelectedValuesContext>
         </BaseSelect.Root>
     )

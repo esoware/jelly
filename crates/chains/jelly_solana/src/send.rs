@@ -43,15 +43,6 @@ fn chosen_priority_fee(selection: &FeeSelection) -> Result<Chosen, SolanaError> 
     }
 }
 
-const fn level_pricing(market: [Pricing; 3], level: FeeLevel) -> Pricing {
-    let [slow, normal, fast] = market;
-    match level {
-        FeeLevel::Slow => slow,
-        FeeLevel::Normal => normal,
-        FeeLevel::Fast => fast,
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Inputs<'a> {
     pub(crate) client: &'a SolanaClient,
@@ -115,7 +106,7 @@ pub(crate) async fn resolve(inputs: &Inputs<'_>, request: &TxRequest) -> Result<
     });
     let pricing = match chosen_fee {
         Chosen::Lamports(lamports) => Pricing::chosen(lamports, units.limit()),
-        Chosen::Level(level) => level_pricing(market, level),
+        Chosen::Level(level) => level.pick(market),
     };
     let amount = match request.amount {
         SendAmount::Max => send_max_amount(route.leg, &reads.available, pricing, units)?,

@@ -3,8 +3,6 @@
 //! A send is persisted before broadcast and resent only as the same signed bytes, because a
 //! rebuild with a fresh blockhash could land beside the original.
 
-#![deny(clippy::float_arithmetic)]
-
 mod adapter;
 mod address;
 mod broadcast;

@@ -4,8 +4,7 @@ import type { FiatCurrency } from "@/ipc/bindings.gen.ts"
 import { ipc } from "@/ipc/client.ts"
 import { CURRENCIES } from "@/lib/fiat.ts"
 import { loadPrices } from "@/query/money.ts"
-import { useIpcMutation } from "@/query/mutation.ts"
-import { patchSettings, settingKeys, settingQueries } from "@/query/setting.ts"
+import { settingQueries, useSettingMutation } from "@/query/setting.ts"
 import { resetPrices } from "@/store.ts"
 import { Field } from "@/ui/field.tsx"
 import { SectionHeader } from "@/ui/section-header.tsx"
@@ -17,15 +16,12 @@ function PriceFeedSettings() {
     const settings = useSuspenseQuery(settingQueries.all())
     const { isPriceFeedEnabled, isPriceChartEnabled } = settings.data
 
-    const saveFeed = useIpcMutation<null, boolean>({
+    const saveFeed = useSettingMutation<boolean>({
         mutationFn: ipc.setPriceFeedEnabled,
-        invalidates: [settingKeys.root],
-        optimistic: (client, isEnabled) => {
-            patchSettings(client, {
-                isPriceFeedEnabled: isEnabled,
-                amountEntry: isEnabled ? "fiat" : "units",
-            })
-        },
+        patch: (isEnabled) => ({
+            isPriceFeedEnabled: isEnabled,
+            amountEntry: isEnabled ? "fiat" : "units",
+        }),
         errorTitle: "Could not change the price feed",
         onDone: (_data, isEnabled) => {
             if (isEnabled) {
@@ -36,12 +32,9 @@ function PriceFeedSettings() {
         },
     })
 
-    const saveCharts = useIpcMutation<null, boolean>({
+    const saveCharts = useSettingMutation<boolean>({
         mutationFn: ipc.setPriceChartEnabled,
-        invalidates: [settingKeys.root],
-        optimistic: (client, isEnabled) => {
-            patchSettings(client, { isPriceChartEnabled: isEnabled })
-        },
+        patch: (isEnabled) => ({ isPriceChartEnabled: isEnabled }),
         errorTitle: "Could not change the price charts",
     })
 
@@ -96,12 +89,9 @@ export function CurrencyView() {
     const settings = useSuspenseQuery(settingQueries.all())
     const selected = settings.data.fiatCurrency
 
-    const save = useIpcMutation<null, FiatCurrency>({
+    const save = useSettingMutation<FiatCurrency>({
         mutationFn: ipc.setFiatCurrency,
-        invalidates: [settingKeys.root],
-        optimistic: (client, fiatCurrency) => {
-            patchSettings(client, { fiatCurrency })
-        },
+        patch: (fiatCurrency) => ({ fiatCurrency }),
         errorTitle: "Could not change the currency",
     })
 

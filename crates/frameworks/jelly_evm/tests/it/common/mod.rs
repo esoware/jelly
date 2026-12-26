@@ -12,7 +12,7 @@ use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainEntry, ChainError, ChainId, ChainSyncProgress, Clock,
     CursorBytes, CursorScope, CursorStore as _, CustomToken, Deadline, FeeQuote, FeeSelection,
     KeyKind, KeyMaterial, ReservationSlot, ScanStream, SignedTx, Token, TokenId, Transport,
-    TxDetail, TxRecord, TxRequest, WalletEvent, WatchedAddress,
+    TxDetail, TxRecord, TxRequest, UnsignedTx, WalletEvent, WatchedAddress,
     test_util::{
         FakeClock, FakeEventSink, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder,
         endpoint, key_material_of,
@@ -146,10 +146,6 @@ pub(crate) fn receipt(key: &str) -> String {
         serde_json::from_str(&fixture("get_receipt.json", key)).expect("a json receipt");
     body["transactionHash"] = serde_json::json!(ASKED_TXID);
     body.to_string()
-}
-
-pub(crate) fn gwei_text(wei: u128) -> String {
-    format!("{} gwei", Amount::from_base_units(wei).format(9))
 }
 
 pub(crate) fn word(value: u128) -> String {
@@ -447,6 +443,7 @@ impl Setup {
 
 #[derive(Debug)]
 pub(crate) struct Harness {
+    chain: ChainId,
     pub(crate) adapter: EvmAdapter,
     pub(crate) node: Arc<FakeNode>,
     pub(crate) history: Option<Arc<FakeHistory>>,
@@ -474,6 +471,7 @@ impl Harness {
             builder = builder.history(api);
         }
         Self {
+            chain: setup.params.chain,
             adapter: builder.build(),
             node,
             history: setup.history,
@@ -508,10 +506,6 @@ impl Harness {
         Self::new(Setup::default())
     }
 
-    pub(crate) fn chain(&self) -> ChainId {
-        self.adapter.chain()
-    }
-
     pub(crate) fn deadline(&self) -> Deadline {
         self.clock.deadline_in(Duration::from_secs(60))
     }
@@ -521,7 +515,7 @@ impl Harness {
     }
 
     pub(crate) async fn watch_owner(&self) -> Result<(), ChainError> {
-        self.watch(&[watched(7, self.chain(), OWNER)]).await
+        self.watch(&[watched(7, self.chain, OWNER)]).await
     }
 
     pub(crate) async fn sync(&self) -> Result<ChainSyncProgress, ChainError> {
@@ -538,10 +532,7 @@ impl Harness {
 
     pub(crate) async fn signer(setup: Setup, nonce: u64) -> Self {
         let harness = Self::new(setup);
-        harness
-            .watch(&[watched(7, ChainId::Ethereum, SIGNER)])
-            .await
-            .expect("the signer is watched");
+        harness.watch(&[watched(7, harness.chain, SIGNER)]).await.expect("the signer is watched");
         harness.node.always(Method::GetTransactionCount, Answer::ok(&quantity(u128::from(nonce))));
         harness.node.always(Method::GetBalance, Answer::ok(&quantity(5 * ETH)));
         harness
@@ -561,8 +552,12 @@ impl Harness {
 
     pub(crate) async fn send(&self, request: &TxRequest) -> SignedTx {
         let unsigned = self.adapter.build_tx(request).await.expect("the send builds");
+        self.send_built(&unsigned).await
+    }
+
+    pub(crate) async fn send_built(&self, unsigned: &UnsignedTx) -> SignedTx {
         let signed =
-            self.adapter.sign_tx(&unsigned, &[key_material(TEST_KEY)]).expect("the send signs");
+            self.adapter.sign_tx(unsigned, &[key_material(TEST_KEY)]).expect("the send signs");
         self.node
             .on(Method::SendRawTransaction, Answer::ok(&format!("\"{}\"", signed.txid.value())));
         self.adapter.broadcast(&signed).await.expect("the send goes out");

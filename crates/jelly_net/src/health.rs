@@ -61,7 +61,6 @@ fn decayed_score(health: &EndpointHealth, now_unix_secs: i64) -> u16 {
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthEntry {
-    pub url: String,
     pub class: HealthClass,
     pub health: EndpointHealth,
 }
@@ -93,7 +92,6 @@ impl HealthTracker {
             record.health.successes += 1;
             record.health.consecutive_failures = 0;
             record.health.last_success_unix_secs = Some(now_unix_secs);
-            record.health.last_error = None;
             record.health.latency_ms = Some(
                 record
                     .health
@@ -107,7 +105,6 @@ impl HealthTracker {
     pub fn record_failure(&self, endpoint: &Endpoint, error: &NetError) {
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
         let now_millis = self.clock.elapsed_millis();
-        let message = error.to_string();
         tracing::debug!(
             target: TARGET,
             chain = endpoint.chain().as_str(),
@@ -123,7 +120,6 @@ impl HealthTracker {
             record.health.consecutive_failures =
                 record.health.consecutive_failures.saturating_add(1);
             record.health.last_failure_unix_secs = Some(now_unix_secs);
-            record.health.last_error = Some(message);
             if record.health.consecutive_failures >= QUARANTINE_AFTER_FAILURES {
                 record.quarantine_until_millis = Some(now_millis + duration_millis(QUARANTINE_FOR));
             }
@@ -208,29 +204,10 @@ impl HealthTracker {
 
     #[cfg(any(test, feature = "test-util"))]
     pub fn entry(&self, chain: ChainId, url: &str) -> HealthEntry {
-        let records = self.records.lock();
-        self.entry_of(url, records.get(&chain).and_then(|urls| urls.get(url)))
-    }
-
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn snapshot(&self, chain: ChainId) -> Vec<HealthEntry> {
-        let mut rows: Vec<HealthEntry> = self
-            .records
-            .lock()
-            .get(&chain)
-            .into_iter()
-            .flatten()
-            .map(|(url, record)| self.entry_of(url, Some(record)))
-            .collect();
-        rows.sort_by(|a, b| a.url.cmp(&b.url));
-        rows
-    }
-
-    #[cfg(any(test, feature = "test-util"))]
-    fn entry_of(&self, url: &str, record: Option<&Record>) -> HealthEntry {
         let now_unix_secs = self.clock.now_secs().unwrap_or_default();
+        let records = self.records.lock();
+        let record = records.get(&chain).and_then(|urls| urls.get(url));
         HealthEntry {
-            url: url.to_owned(),
             class: record.map_or(HealthClass::Unknown, |record| self.class_of(record)),
             health: record.map_or_default(|record| EndpointHealth {
                 score_permille: decayed_score(&record.health, now_unix_secs),

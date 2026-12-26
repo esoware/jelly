@@ -2,7 +2,6 @@ mod common;
 
 mod broadcast;
 mod bump;
-mod capabilities;
 mod fee;
 mod history;
 mod keys;

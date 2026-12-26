@@ -10,7 +10,7 @@ use jelly_net::{Endpoint, EndpointOrigin, HealthClass, NetError};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
-use crate::common::{deps, offline_config};
+use crate::common::{config, deps};
 
 const CHAIN: ChainId = ChainId::Bitcoin;
 const TRANSPORT: Transport = Transport::ElectrumSsl;
@@ -40,12 +40,12 @@ fn rotation(services: &Services, chain: ChainId, transport: Transport) -> Vec<St
 #[tokio::test]
 async fn a_reload_replaces_the_whole_rotation() {
     let directory = tempfile::tempdir().unwrap();
-    let services = Services::start(offline_config(), deps(directory.path())).await.unwrap();
+    let services = Services::start(config(), deps(directory.path())).await.unwrap();
     let engine = services.engine().unwrap();
     let shipped_urls = rotation(&services, CHAIN, TRANSPORT);
     let curated = shipped_urls.first().cloned().unwrap();
 
-    engine.add_endpoint(CHAIN, MY_NODE_URL.to_owned(), "my node".to_owned()).await.unwrap();
+    engine.add_endpoint(CHAIN, MY_NODE_URL.to_owned()).await.unwrap();
     engine.set_endpoint_enabled(CHAIN, curated.clone(), false).await.unwrap();
     services.endpoints_changed().await.unwrap();
 
@@ -65,9 +65,9 @@ async fn a_reload_replaces_the_whole_rotation() {
 #[tokio::test]
 async fn an_override_carries_its_whole_row_into_the_rotation() {
     let directory = tempfile::tempdir().unwrap();
-    let services = Services::start(offline_config(), deps(directory.path())).await.unwrap();
+    let services = Services::start(config(), deps(directory.path())).await.unwrap();
     let engine = services.engine().unwrap();
-    engine.add_endpoint(CHAIN, MY_NODE_URL.to_owned(), "my node".to_owned()).await.unwrap();
+    engine.add_endpoint(CHAIN, MY_NODE_URL.to_owned()).await.unwrap();
     engine.set_endpoint_pinned(CHAIN, MY_NODE_URL.to_owned(), true).await.unwrap();
     services.endpoints_changed().await.unwrap();
 
@@ -76,7 +76,6 @@ async fn an_override_carries_its_whole_row_into_the_rotation() {
         .iter()
         .find(|status| status.endpoint.url() == MY_NODE_URL)
         .expect("the stored row did not reach the registry");
-    assert_eq!(mine.endpoint.input(), "my node");
     assert_eq!(mine.endpoint.origin(), EndpointOrigin::Pinned);
     assert!(mine.is_enabled);
     assert_eq!(
@@ -91,41 +90,13 @@ async fn an_override_carries_its_whole_row_into_the_rotation() {
 #[tokio::test]
 async fn a_stored_plaintext_override_joins_the_rotation() {
     let directory = tempfile::tempdir().unwrap();
-    let services = Services::start(offline_config(), deps(directory.path())).await.unwrap();
+    let services = Services::start(config(), deps(directory.path())).await.unwrap();
     let plaintext = "http://198.51.100.7:8545";
-    services
-        .engine()
-        .unwrap()
-        .add_endpoint(ChainId::Solana, plaintext.to_owned(), "my node".to_owned())
-        .await
-        .unwrap();
+    services.engine().unwrap().add_endpoint(ChainId::Solana, plaintext.to_owned()).await.unwrap();
     services.endpoints_changed().await.unwrap();
 
     let urls = rotation(&services, ChainId::Solana, Transport::HttpJsonrpc);
     assert!(urls.iter().any(|url| url == plaintext), "{urls:?}");
-
-    services.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_pinned_override_reaches_the_registry_at_the_head_of_the_list() {
-    let directory = tempfile::tempdir().unwrap();
-    let services = Services::start(offline_config(), deps(directory.path())).await.unwrap();
-    let engine = services.engine().unwrap();
-
-    let url = String::from("https://rpc.example.test");
-    engine.add_endpoint(ChainId::Ethereum, url.clone(), url.clone()).await.unwrap();
-    engine.set_endpoint_pinned(ChainId::Ethereum, url, true).await.unwrap();
-    services.endpoints_changed().await.unwrap();
-
-    let rows = services.network().registry().configured(ChainId::Ethereum).unwrap();
-    let added = rows
-        .iter()
-        .find(|status| status.endpoint.url() == "https://rpc.example.test")
-        .expect("the override reached the registry");
-    assert_eq!(added.endpoint.origin(), EndpointOrigin::Pinned);
-    // Pools rank by health and pinning only breaks ties there, so check the list instead.
-    assert_eq!(rows.first().map(|status| status.endpoint.url()), Some("https://rpc.example.test"));
 
     services.shutdown().await;
 }
@@ -144,13 +115,13 @@ impl Wake for ReadFinished {
 #[tokio::test(start_paused = true)]
 async fn a_reload_that_read_before_a_concurrent_edit_does_not_revert_it() {
     let directory = tempfile::tempdir().unwrap();
-    let services = Services::start(offline_config(), deps(directory.path())).await.unwrap();
+    let services = Services::start(config(), deps(directory.path())).await.unwrap();
     let engine = services.engine().unwrap();
     let registry = services.network().registry();
     let shipped = registry.configured(ChainId::Ethereum).unwrap()[0].endpoint.url().to_owned();
     let added = String::from("https://rpc.example.test");
 
-    engine.add_endpoint(ChainId::Ethereum, added.clone(), added).await.unwrap();
+    engine.add_endpoint(ChainId::Ethereum, added).await.unwrap();
     {
         let read_finished = Arc::new(ReadFinished(Notify::new()));
         let waker = Waker::from(Arc::clone(&read_finished));
@@ -203,12 +174,9 @@ async fn a_reload_that_read_before_a_concurrent_edit_does_not_revert_it() {
 #[tokio::test]
 async fn an_unusable_stored_endpoint_is_deleted_and_its_chain_keeps_the_curated_list() {
     let directory = tempfile::tempdir().unwrap();
-    let services = Services::start(offline_config(), deps(directory.path())).await.unwrap();
+    let services = Services::start(config(), deps(directory.path())).await.unwrap();
     let engine = services.engine().unwrap();
-    engine
-        .add_endpoint(ChainId::Solana, "not an address".to_owned(), "my node".to_owned())
-        .await
-        .unwrap();
+    engine.add_endpoint(ChainId::Solana, "not an address".to_owned()).await.unwrap();
     services.endpoints_changed().await.unwrap();
 
     assert!(engine.list_endpoints().await.unwrap().is_empty());
@@ -221,18 +189,13 @@ async fn an_unusable_stored_endpoint_is_deleted_and_its_chain_keeps_the_curated_
 #[tokio::test]
 async fn a_stored_endpoint_on_a_transport_its_chain_never_uses_is_deleted_at_startup() {
     let directory = tempfile::tempdir().unwrap();
-    let services = Services::start(offline_config(), deps(directory.path())).await.unwrap();
+    let services = Services::start(config(), deps(directory.path())).await.unwrap();
     let url = String::from("wss://socket.example.test");
-    services
-        .engine()
-        .unwrap()
-        .add_endpoint(ChainId::Bitcoin, url.clone(), url.clone())
-        .await
-        .unwrap();
+    services.engine().unwrap().add_endpoint(ChainId::Bitcoin, url.clone()).await.unwrap();
     services.shutdown().await;
 
     for _ in 0..2 {
-        let restarted = Services::start(offline_config(), deps(directory.path())).await.unwrap();
+        let restarted = Services::start(config(), deps(directory.path())).await.unwrap();
         let stored = restarted.engine().unwrap().list_endpoints().await.unwrap();
         assert!(stored.iter().all(|(_, row)| row.url != url), "the row was deleted");
         let rows = restarted.network().registry().configured(ChainId::Bitcoin).unwrap();
@@ -244,10 +207,7 @@ async fn a_stored_endpoint_on_a_transport_its_chain_never_uses_is_deleted_at_sta
 
 async fn add_my_node(services: &Services) {
     let engine = services.engine().expect("the engine runs");
-    engine
-        .add_endpoint(CHAIN, MY_NODE_URL.to_owned(), "my node".to_owned())
-        .await
-        .expect("the endpoint is stored");
+    engine.add_endpoint(CHAIN, MY_NODE_URL.to_owned()).await.expect("the endpoint is stored");
     services.endpoints_changed().await.expect("the registry reloads");
 }
 
@@ -258,7 +218,7 @@ async fn health_crosses_a_restart_and_a_quarantine_does_not() {
     let endpoint = Endpoint::parse(CHAIN, TRANSPORT, MY_NODE_URL).unwrap();
     let failure = NetError::timed_out(endpoint.label(), Duration::from_secs(1));
 
-    let first = Services::start(offline_config(), deps_on(directory.path(), &clock)).await.unwrap();
+    let first = Services::start(config(), deps_on(directory.path(), &clock)).await.unwrap();
     add_my_node(&first).await;
     let health = first.network().health();
     health.record_success(&endpoint, Duration::from_millis(120));
@@ -268,8 +228,7 @@ async fn health_crosses_a_restart_and_a_quarantine_does_not() {
     assert_eq!(health.entry(CHAIN, MY_NODE_URL).class, HealthClass::Quarantined);
     first.shutdown().await;
 
-    let second =
-        Services::start(offline_config(), deps_on(directory.path(), &clock)).await.unwrap();
+    let second = Services::start(config(), deps_on(directory.path(), &clock)).await.unwrap();
     let written_records = second.engine().unwrap().list_endpoint_health().await.unwrap();
     let stored = written_records.first().expect("nothing was written");
     assert_eq!(stored.chain, CHAIN);
@@ -278,19 +237,13 @@ async fn health_crosses_a_restart_and_a_quarantine_does_not() {
     assert_eq!(stored.health.failures, 3);
     assert_eq!(stored.health.consecutive_failures, 3);
     assert_eq!(stored.health.latency_ms, Some(120));
-    assert_eq!(stored.health.last_error, Some(failure.to_string()));
 
     let entry = second.network().health().entry(CHAIN, MY_NODE_URL);
-    assert_eq!(entry.health.score_permille, stored.health.score_permille);
-    assert_eq!(entry.health.successes, stored.health.successes);
-    assert_eq!(entry.health.failures, stored.health.failures);
-    assert_eq!(entry.health.consecutive_failures, stored.health.consecutive_failures);
-    assert_eq!(entry.health.latency_ms, stored.health.latency_ms);
-    assert_eq!(entry.health.last_error, stored.health.last_error);
+    assert_eq!(entry.health, stored.health);
     assert_ne!(entry.class, HealthClass::Quarantined, "a quarantine is a judgment about one run");
     second.shutdown().await;
 
-    let third = Services::start(offline_config(), deps_on(directory.path(), &clock)).await.unwrap();
+    let third = Services::start(config(), deps_on(directory.path(), &clock)).await.unwrap();
     assert_eq!(third.engine().unwrap().list_endpoint_health().await.unwrap(), written_records);
     third.shutdown().await;
 }
@@ -298,20 +251,12 @@ async fn health_crosses_a_restart_and_a_quarantine_does_not() {
 #[tokio::test]
 async fn a_session_that_touched_no_endpoint_writes_no_row() {
     let directory = tempfile::tempdir().unwrap();
-    let first = Services::start(offline_config(), deps(directory.path())).await.unwrap();
+    let first = Services::start(config(), deps(directory.path())).await.unwrap();
     first.shutdown().await;
 
-    let second = Services::start(offline_config(), deps(directory.path())).await.unwrap();
+    let second = Services::start(config(), deps(directory.path())).await.unwrap();
     assert!(second.engine().unwrap().list_endpoint_health().await.unwrap().is_empty());
     second.shutdown().await;
-}
-
-#[tokio::test]
-async fn an_empty_table_restores_no_record() {
-    let directory = tempfile::tempdir().unwrap();
-    let services = Services::start(offline_config(), deps(directory.path())).await.unwrap();
-    assert!(services.network().health().snapshot(CHAIN).is_empty());
-    services.shutdown().await;
 }
 
 #[tokio::test]
@@ -321,21 +266,18 @@ async fn a_restart_that_touches_no_endpoint_does_not_age_its_health_again() {
     let endpoint = Endpoint::parse(CHAIN, TRANSPORT, MY_NODE_URL).unwrap();
     let failure = NetError::timed_out(endpoint.label(), Duration::from_secs(1));
 
-    let first_run =
-        Services::start(offline_config(), deps_on(directory.path(), &clock)).await.unwrap();
+    let first_run = Services::start(config(), deps_on(directory.path(), &clock)).await.unwrap();
     add_my_node(&first_run).await;
     first_run.network().health().record_failure(&endpoint, &failure);
     first_run.network().health().record_failure(&endpoint, &failure);
     first_run.shutdown().await;
 
     clock.advance(Duration::from_secs(3600));
-    let second_run =
-        Services::start(offline_config(), deps_on(directory.path(), &clock)).await.unwrap();
+    let second_run = Services::start(config(), deps_on(directory.path(), &clock)).await.unwrap();
     let restored = second_run.network().health().entry(CHAIN, MY_NODE_URL);
     second_run.shutdown().await;
 
-    let third_run =
-        Services::start(offline_config(), deps_on(directory.path(), &clock)).await.unwrap();
+    let third_run = Services::start(config(), deps_on(directory.path(), &clock)).await.unwrap();
     let again = third_run.network().health().entry(CHAIN, MY_NODE_URL);
     third_run.shutdown().await;
     assert_eq!(

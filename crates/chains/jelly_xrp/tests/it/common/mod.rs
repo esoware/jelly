@@ -4,8 +4,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jelly_core::{
     Amount, AssetId, ChainAdapter as _, ChainError, ChainId, Clock as _, CursorScope, CursorStore,
-    FeeSelection, KeyKind, KeyMaterial, ReservationSlot, SendAmount, TxRequest, WatchedAddress,
-    test_util::{FakeClock, MemoryCursorStore, WatchedAddressBuilder, key_material_of},
+    KeyKind, KeyMaterial, ReservationSlot, SendAmount, TxRequest, WatchedAddress,
+    test_util::{
+        FakeClock, MemoryCursorStore, TxRequestBuilder, WatchedAddressBuilder, key_material_of,
+    },
 };
 use jelly_net::NetError;
 use jelly_xrp::{Method, XrpAdapter, XrpError, XrpNode};
@@ -225,18 +227,8 @@ pub(crate) fn watched() -> WatchedAddress {
 }
 
 pub(crate) fn request() -> TxRequest {
-    TxRequest {
-        from_address_ids: vec![1],
-        to: RECIPIENT.to_owned(),
-        destination_tag: None,
-        comment: None,
-        should_delete_account: false,
-        asset: AssetId::Native(ChainId::Xrp),
-        amount: SendAmount::Exact { value: Amount::from_base_units(2_000_000) },
-        fee: FeeSelection::NORMAL,
-        nonce: None,
-        data: None,
-    }
+    let amount = Amount::from_base_units(2_000_000);
+    TxRequestBuilder::new(1, RECIPIENT, AssetId::Native(ChainId::Xrp), amount).build()
 }
 
 pub(crate) fn deletion() -> TxRequest {

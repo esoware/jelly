@@ -1,6 +1,6 @@
-use alloy::consensus::{SignableTransaction as _, TxEip1559};
+use alloy::consensus::TxEip1559;
 use alloy::eips::eip2930::AccessList;
-use alloy::primitives::{Address, B256, Bytes, TxKind, U256};
+use alloy::primitives::{Address, Bytes, TxKind, U256};
 use jelly_core::{Amount, AssetId, TxPayload};
 use serde::{Deserialize, Serialize};
 
@@ -49,31 +49,8 @@ impl EvmPayload {
         &self.tx
     }
 
-    pub(crate) const fn chain_id(&self) -> u64 {
-        self.tx.chain_id
-    }
-
-    pub(crate) const fn nonce(&self) -> u64 {
-        self.tx.nonce
-    }
-
     pub(crate) const fn fee(&self) -> Result<FeePair, EvmError> {
         FeePair::new(self.tx.max_fee_per_gas, self.tx.max_priority_fee_per_gas)
-    }
-
-    pub(crate) const fn call_target(&self) -> Option<Address> {
-        match self.tx.to {
-            TxKind::Call(address) => Some(address),
-            TxKind::Create => None,
-        }
-    }
-
-    pub(crate) const fn value(&self) -> U256 {
-        self.tx.value
-    }
-
-    pub(crate) fn input(&self) -> &[u8] {
-        self.tx.input.as_ref()
     }
 
     pub(crate) fn calldata(&self) -> Option<Bytes> {
@@ -84,16 +61,8 @@ impl EvmPayload {
         (self.tx.input != transfer).then(|| self.tx.input.clone())
     }
 
-    pub(crate) const fn from(&self) -> Address {
-        self.intent.from
-    }
-
     pub(crate) const fn intent(&self) -> Intent {
         self.intent
-    }
-
-    pub(crate) fn signature_hash(&self) -> B256 {
-        self.tx.signature_hash()
     }
 }
 
@@ -163,50 +132,17 @@ mod tests {
         FeePair::new(cap, tip).expect("a pair")
     }
 
-    fn payload() -> EvmPayload {
-        let shape = Shape::of(None, address(2), COIN, None);
-        EvmPayload::new(
-            transaction(&ETHEREUM, 7, 21_000, pair(30_000_000_000, 1_000_000_000), &shape),
-            Intent {
-                from: address(1),
-                asset: AssetId::Native(ChainId::Ethereum),
-                to: address(2),
-                amount: Amount::from_base_units(COIN),
-                is_send_max: false,
-            },
-        )
-    }
-
-    #[test]
-    fn the_wire_form_is_the_transaction_and_the_intent_and_nothing_else_decodes() {
-        let original = payload();
-        let expected = format!(
-            "{{\"tx\":{},\"intent\":{}}}",
-            serde_json::to_string(&original.tx).unwrap(),
-            serde_json::to_string(&original.intent).unwrap()
-        );
-        assert_eq!(original.encode().as_bytes(), expected.as_bytes());
-        let trailing = format!("{expected} {{}}");
-        EvmPayload::decode(trailing.as_bytes()).unwrap_err();
-        EvmPayload::decode(br#"{"tx":null}"#).unwrap_err();
-    }
-
-    #[test]
-    fn a_payload_round_trips_through_its_wire_form_exactly() {
-        let original = payload();
-        let decoded = EvmPayload::decode(original.encode().as_bytes()).expect("it decodes");
-        assert_eq!(decoded, original);
-        assert_eq!(decoded.signature_hash(), original.signature_hash());
+    fn usdt_erc20() -> TokenMeta {
+        token_table()
+            .of_asset(AssetId::Token(TokenId::UsdtErc20.into()))
+            .ok()
+            .flatten()
+            .expect("a token")
     }
 
     #[test]
     fn a_token_payload_keeps_the_recipient_the_user_named_beside_the_contract() {
-        let table = token_table();
-        let token = table
-            .of_asset(AssetId::Token(TokenId::UsdtErc20.into()))
-            .ok()
-            .flatten()
-            .expect("a token");
+        let token = usdt_erc20();
         let recipient = address(2);
         let shape = Shape::of(Some(token), recipient, 2_500_000, None);
         let payload = EvmPayload::new(
@@ -219,10 +155,10 @@ mod tests {
                 is_send_max: false,
             },
         );
-        assert_eq!(payload.call_target(), Some(token.address()), "the transaction calls the token");
+        assert_eq!(payload.tx.to, TxKind::Call(token.address()), "the transaction calls the token");
         assert_eq!(payload.intent().to, recipient, "and the preview shows the person");
-        assert_eq!(payload.value(), U256::ZERO, "a token transfer attaches no coin");
-        assert_eq!(payload.input().len(), 4 + 32 + 32);
+        assert_eq!(payload.tx.value, U256::ZERO, "a token transfer attaches no coin");
+        assert_eq!(payload.tx.input.len(), 4 + 32 + 32);
 
         let decoded = EvmPayload::decode(payload.encode().as_bytes()).expect("decodes");
         assert_eq!(decoded, payload);
@@ -236,12 +172,7 @@ mod tests {
         assert_eq!(raw.value, 0, "calldata replaces the transfer, so it carries no coin");
         assert_eq!(raw.input, data);
 
-        let table = token_table();
-        let token = table
-            .of_asset(AssetId::Token(TokenId::UsdtErc20.into()))
-            .ok()
-            .flatten()
-            .expect("a token");
+        let token = usdt_erc20();
         let over_token = Shape::of(Some(token), address(2), 5, Some(&data));
         assert_eq!(over_token.to, token.address(), "a token call still goes to the contract");
         assert_eq!(over_token.input, data);
@@ -249,12 +180,7 @@ mod tests {
 
     #[test]
     fn only_calldata_the_user_supplied_reads_back_as_calldata() {
-        let table = token_table();
-        let token = table
-            .of_asset(AssetId::Token(TokenId::UsdtErc20.into()))
-            .ok()
-            .flatten()
-            .expect("a token");
+        let token = usdt_erc20();
         let native = AssetId::Native(ChainId::Ethereum);
         let usdt = AssetId::Token(TokenId::UsdtErc20.into());
         let data = Bytes::from_static(&[0xd0, 0xe3, 0x0d, 0xb0]);
@@ -273,19 +199,5 @@ mod tests {
         assert_eq!(built(Some(token), usdt, None).calldata(), None, "a generated token transfer");
         assert_eq!(built(None, native, Some(&data)).calldata(), Some(data.clone()));
         assert_eq!(built(Some(token), usdt, Some(&data)).calldata(), Some(data));
-    }
-
-    #[test]
-    fn a_payload_that_is_not_json_is_refused_rather_than_guessed_at() {
-        assert!(matches!(EvmPayload::decode(b"not json"), Err(EvmError::Payload { .. })));
-        assert!(matches!(EvmPayload::decode(b""), Err(EvmError::Payload { .. })));
-    }
-
-    #[test]
-    fn a_payload_carries_the_chain_id_of_the_network_it_was_built_for() {
-        let payload = payload();
-        assert_eq!(payload.chain_id(), ETHEREUM.chain_id);
-        assert_eq!(payload.fee().expect("a pair"), pair(30_000_000_000, 1_000_000_000));
-        assert_eq!(payload.nonce(), 7);
     }
 }

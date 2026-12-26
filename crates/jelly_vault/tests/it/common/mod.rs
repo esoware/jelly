@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use jelly_core::KeyKind;
 use jelly_vault::{
-    Argon2Params, BlobContent, BlobKind, EntryId, MasterKey, MasterKeyStore as _, SecretBlob,
-    UnlockedVault, Vault, VaultError,
+    Argon2Params, BlobContent, BlobKind, EntryId, SecretBlob, UnlockedVault, Vault, VaultError,
     test_util::{MemoryKeyStore, password},
 };
 use serde_json::Value;
@@ -49,7 +48,6 @@ pub(crate) fn missing_entry_id() -> EntryId {
 pub(crate) struct TempVault {
     _directory: TempDir,
     path: PathBuf,
-    wallet_id: String,
     store: Arc<MemoryKeyStore>,
     vault: Vault,
 }
@@ -72,7 +70,7 @@ impl TempVault {
             Arc::<MemoryKeyStore>::clone(&store),
             Argon2Params::MINIMUM,
         );
-        Self { _directory: directory, path, wallet_id: wallet_id.to_owned(), store, vault }
+        Self { _directory: directory, path, store, vault }
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -116,11 +114,6 @@ impl TempVault {
         let json = serde_json::from_slice(&self.read_file()).expect("the vault file is JSON");
         Forge { path: self.path.clone(), json }
     }
-
-    pub(crate) fn master_key(&self) -> MasterKey {
-        let stored = self.store.get(&self.wallet_id).expect("the store answers");
-        stored.expect("the store holds the master key")
-    }
 }
 
 #[derive(Debug)]
@@ -130,12 +123,10 @@ pub(crate) struct Forge {
 }
 
 impl Forge {
-    pub(crate) fn get(&self, pointer: &str) -> &Value {
-        self.json.pointer(pointer).unwrap_or_else(|| panic!("the file has no {pointer}"))
-    }
-
     pub(crate) fn string(&self, pointer: &str) -> &str {
-        self.get(pointer).as_str().unwrap_or_else(|| panic!("{pointer} is not a string"))
+        let value =
+            self.json.pointer(pointer).unwrap_or_else(|| panic!("the file has no {pointer}"));
+        value.as_str().unwrap_or_else(|| panic!("{pointer} is not a string"))
     }
 
     pub(crate) fn set(&mut self, pointer: &str, value: Value) {

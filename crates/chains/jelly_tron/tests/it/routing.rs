@@ -176,8 +176,7 @@ impl Hosts {
         let connector = Redirect { client, local: self.local.clone() };
         let pool =
             self.runtime.pool(ChainId::Tron, Transport::TronHttp, Arc::new(connector), endpoints);
-        let node = PooledNode::new(Arc::new(pool), key.map(|key| SecretText::new(key.to_owned())))
-            .expect("a tron pool with endpoints");
+        let node = PooledNode::new(Arc::new(pool), key.map(|key| SecretText::new(key.to_owned())));
         let adapter =
             TronAdapter::new(Arc::new(node), cursors, Arc::<FakeClock>::clone(&self.clock), &[]);
         adapter.set_watch_set(&[watched(1, OWNER)]).await.expect("the watch set is admitted");

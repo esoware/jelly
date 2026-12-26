@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
 use jelly_core::{
-    ChainAdapter, ChainError, ChainId, ChainSyncProgress, Clock, CursorStore, CustomToken,
-    Deadline, EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx,
-    TokenFacts, TokenReader, TxCancel, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
+    ChainAdapter, ChainError, ChainSyncProgress, Clock, CursorStore, CustomToken, Deadline,
+    EventSink, FeeBump, FeeQuote, KeyMaterial, PendingTracker, RawTx, SignedTx, TokenFacts,
+    TokenReader, TxCancel, TxId, TxRequest, UnsignedTx, WatchedAddress, sole_key,
 };
 use jelly_net::{Pool, WsClient, WsSubscription};
 use parking_lot::{Mutex, RwLock};
@@ -209,10 +209,6 @@ impl EvmAdapterBuilder {
 
 #[async_trait]
 impl ChainAdapter for EvmAdapter {
-    fn chain(&self) -> ChainId {
-        self.params.chain
-    }
-
     async fn set_watch_set(&self, addresses: &[WatchedAddress]) -> Result<(), ChainError> {
         let _pass = self.pass.lock().await;
         let _building = self.building.lock().await;
@@ -285,7 +281,7 @@ impl ChainAdapter for EvmAdapter {
         let key = sole_key(keys)?;
         self.ensure_readable()?;
         let payload = send::payload_of(tx, self.params)?;
-        if !self.watch_set().iter().any(|entry| entry.owner == payload.from()) {
+        if !self.watch_set().iter().any(|entry| entry.owner == payload.intent().from) {
             return Err(EvmError::UnwatchedSigner.into());
         }
         let envelope = sign::sign(&payload, key)?;
@@ -297,7 +293,7 @@ impl ChainAdapter for EvmAdapter {
         let signed_unix_secs = self.clock.now_secs().ok();
         self.ledger.lock().record_signed(Tracked::signed(
             intent,
-            payload.nonce(),
+            payload.tx().nonce,
             fee,
             calldata,
             signed_unix_secs,
@@ -376,7 +372,7 @@ impl TokenReader for EvmAdapter {
 impl PendingTracker for EvmAdapter {
     async fn discard(&self, tx: &UnsignedTx) -> Result<(), ChainError> {
         let payload = send::payload_of(tx, self.params)?;
-        self.ledger.lock().release_held(payload.from(), payload.nonce());
+        self.ledger.lock().release_held(payload.intent().from, payload.tx().nonce);
         Ok(())
     }
 }

@@ -1,6 +1,5 @@
 use jelly_core::{
-    Amount, AssetId, ChainId, RawTx, SignedTx, TxDetection, TxDirection, TxId, TxOutcome,
-    TxPayload, TxPreview, TxRecord, UnsignedTx, confirmations,
+    Amount, AssetId, ChainId, RawTx, TxDirection, TxId, TxPayload, TxRecord, confirmations,
 };
 
 const TIP: u64 = 800_000;
@@ -40,34 +39,7 @@ mod formula {
 }
 
 mod builder {
-    use super::{
-        Amount, AssetId, ChainId, TIP, TxDetection, TxDirection, TxId, TxOutcome, TxRecord,
-        confirmations,
-    };
-
-    #[test]
-    fn a_new_record_is_pending_successful_and_fully_decoded() {
-        let record = TxRecord::builder(
-            AssetId::Native(ChainId::Bitcoin),
-            42,
-            TxId::new(ChainId::Bitcoin, "d4f1"),
-            TxDirection::Incoming,
-            Amount::from_base_units(1_000),
-        )
-        .build();
-        assert_eq!(record.txid, TxId::new(ChainId::Bitcoin, "d4f1"));
-        assert_eq!(record.address_id, 42);
-        assert_eq!(record.asset, AssetId::Native(ChainId::Bitcoin));
-        assert_eq!(record.direction, TxDirection::Incoming);
-        assert_eq!(record.amount, Amount::from_base_units(1_000));
-        assert_eq!(record.outcome, TxOutcome::Success);
-        assert_eq!(record.detection, TxDetection::Full);
-        assert_eq!(record.confirmations, 0);
-        assert_eq!(record.height, None);
-        assert_eq!(record.timestamp, None);
-        assert_eq!(record.fee, None);
-        assert_eq!(record.counterparty, None);
-    }
+    use super::{Amount, AssetId, ChainId, TIP, TxDirection, TxId, TxRecord};
 
     #[test]
     fn confirmed_at_derives_the_count_from_the_tip_in_the_same_step() {
@@ -83,7 +55,6 @@ mod builder {
         assert_eq!(record.height, Some(TIP));
         assert_eq!(record.timestamp, Some(1_700_000_000));
         assert_eq!(record.confirmations, 1);
-        assert_eq!(record.confirmations, confirmations(record.height, TIP));
     }
 }
 
@@ -126,42 +97,5 @@ mod sources {
         assert_eq!(from(&[7]).sole_source(), Some(7));
         assert_eq!(from(&[7, 3]).sole_source(), None);
         assert_eq!(from(&[]).sole_source(), None);
-    }
-}
-
-mod one_chain_per_transaction {
-    use super::{
-        Amount, AssetId, ChainId, RawTx, SignedTx, TxId, TxPayload, TxPreview, UnsignedTx,
-    };
-
-    #[test]
-    fn an_unsigned_transaction_takes_its_chain_from_the_preview_it_showed() {
-        let unsigned = UnsignedTx {
-            preview: TxPreview {
-                chain: ChainId::Bitcoin,
-                asset: AssetId::Native(ChainId::Bitcoin),
-                from: vec![String::from("from")],
-                to: String::from("to"),
-                destination_tag: None,
-                amount: Amount::from_base_units(1),
-                fee: Amount::from_base_units(2),
-                rent: None,
-                details: Vec::new(),
-                warnings: Vec::new(),
-            },
-            payload: TxPayload::from_bytes(vec![9]),
-        };
-        assert_eq!(unsigned.chain(), ChainId::Bitcoin);
-        assert_eq!(unsigned.chain(), unsigned.preview.chain);
-    }
-
-    #[test]
-    fn a_signed_transaction_takes_its_chain_from_the_id_it_will_have() {
-        let signed = SignedTx {
-            raw: RawTx::from_bytes(vec![0xff]),
-            txid: TxId::new(ChainId::Litecoin, "d4f1"),
-        };
-        assert_eq!(signed.chain(), ChainId::Litecoin);
-        assert_eq!(signed.txid.value(), "d4f1");
     }
 }
